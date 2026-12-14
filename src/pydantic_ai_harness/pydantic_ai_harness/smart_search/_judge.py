@@ -18,8 +18,8 @@ import anyio
 from pydantic import BaseModel, Field
 
 from pydantic_ai import Agent
-from pydantic_ai._framing import neutralize_tags, second_model_prompt, wrap
 from pydantic_ai.capabilities._internal_agent import parent_instrumentation
+from pydantic_ai.framing import neutralize_tags, second_model_prompt, wrap
 from pydantic_ai.models import KnownModelName, Model
 from pydantic_ai.tools import RunContext
 from pydantic_ai_harness._judge import claim_request, claimed_request_limits

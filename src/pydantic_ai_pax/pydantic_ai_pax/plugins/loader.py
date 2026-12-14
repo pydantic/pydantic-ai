@@ -10,6 +10,7 @@ from collections.abc import AsyncGenerator, Awaitable, Callable, Collection, Map
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
+from types import ModuleType
 from typing import Generic, Literal, cast
 from uuid import uuid4
 
@@ -82,7 +83,13 @@ from pydantic_ai_pax.plugins.compatibility import (
     yielded_to,
 )
 from pydantic_ai_pax.plugins.describe import describe
-from pydantic_ai_pax.plugins.factories import CapabilitySettingsError, build, scope, settings_capability
+from pydantic_ai_pax.plugins.factories import (
+    CapabilitySettingsError,
+    build,
+    forget_file,
+    scope,
+    settings_capability,
+)
 from pydantic_ai_pax.plugins.git import ADD_USAGE, CHECKOUTS_DIR, checkout_dir, install_git_plugin
 from pydantic_ai_pax.plugins.menus import SettingsMenu
 from pydantic_ai_pax.plugins.process_plugins import (
@@ -663,6 +670,7 @@ class SessionPlugins(Generic[DepsT]):
         activating = process = False
         plugin: Plugin[BaseModel, DepsT] | None = None
         loaded: LoadedPlugin[DepsT] | None = None
+        module: ModuleType | None = None
         try:
             module = self._process.import_module(name, entry.declaration, fresh=fresh)
             activating = True
@@ -684,15 +692,16 @@ class SessionPlugins(Generic[DepsT]):
             with handling(self.live_session):
                 await loaded.dispatch(replace(self._session_start(), reason=reason))
         except asyncio.CancelledError:
-            await self._failed_load(entry, plugin, loaded)
+            await self._failed_load(entry, plugin, loaded, module)
             raise
         except Exception as exc:
-            await self._failed_load(entry, plugin, loaded)
+            await self._failed_load(entry, plugin, loaded, module)
             entry.error = f'{type(exc).__name__}: {exc}'
             if activating and isinstance(exc, ValidationError | CapabilitySettingsError):
                 raise PluginSettingsError(name, exc) from exc
             raise PluginError(name, exc) from exc
         entry.error = None
+        self._process.built_from(loaded, module)
         await self._unload_included(entry, loaded)
         if process:
             await self._process.share(name, loaded, origin=self)
@@ -850,9 +859,13 @@ class SessionPlugins(Generic[DepsT]):
         return CAPABILITY_REQUIREMENTS.get(entry.declaration.factory, {})
 
     async def _failed_load(
-        self, entry: PluginEntry[DepsT], plugin: Plugin[BaseModel, DepsT] | None, loaded: LoadedPlugin[DepsT] | None
+        self,
+        entry: PluginEntry[DepsT],
+        plugin: Plugin[BaseModel, DepsT] | None,
+        loaded: LoadedPlugin[DepsT] | None,
+        module: ModuleType | None,
     ) -> None:
-        """Give a plugin that was built the `session_end` it would get on unload, then drop it."""
+        """Give a plugin that was built the `session_end` it would get on unload, then drop it and its drop-in `module`."""
         try:
             if plugin is not None:
                 # Its own task keeps the handler's `CancelledError` apart from ours: the former is
@@ -872,6 +885,7 @@ class SessionPlugins(Generic[DepsT]):
         finally:
             self._drop(entry)
             self._process.forget_shared(entry.name, loaded=loaded)
+            forget_file(module)
         await checkpoint()
 
     async def unload(self, name: str, *, reason: SessionEndReason = 'exit') -> None:
@@ -909,6 +923,7 @@ class SessionPlugins(Generic[DepsT]):
                 await loaded.dispatch(SessionEnd(reason=reason))
         except Exception as exc:  # noqa: BLE001 -- unloading must finish even if the plugin misbehaves.
             self._report(name, exc, SessionEnd)
+        self._process.release(loaded)
 
     @property
     def in_turn(self) -> bool:

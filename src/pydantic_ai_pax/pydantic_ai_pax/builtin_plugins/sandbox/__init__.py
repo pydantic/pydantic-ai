@@ -39,7 +39,7 @@ from rich.console import RenderableType
 from pydantic_ai import AgentStreamEvent, RunContext
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.exceptions import UserError
-from pydantic_ai.messages import Authority, ModelMessage, ModelRequest, ModelResponse
+from pydantic_ai.messages import Authority, InstructionPart, ModelMessage, ModelRequest, ModelResponse
 from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.toolsets import FunctionToolset
@@ -224,12 +224,14 @@ class _ConversationSandbox(ConversationWorkspace[None]):
     """Supplies the run's workspace when the run's history names a sandbox."""
 
     plugin: 'SandboxPlugin' = field(repr=False)
+    id: str | None = field(default='conversation_sandbox', kw_only=True)
 
     def supplies(self, messages: Sequence[ModelMessage]) -> bool:
         return history_sandbox(messages) is not None
 
-    def get_instructions(self) -> Callable[[RunContext[None]], str]:
-        return self._instructions
+    def get_instructions(self) -> Callable[[RunContext[None]], InstructionPart]:
+        """Where the tools run; a change, such as `/workspace bubblewrap` or `/permissions full`, is appended."""
+        return lambda ctx: InstructionPart(self._instructions(ctx), dynamic=True, name='workspace', on_change='append')
 
     def local_wrapper(self) -> LocalWrapper[None] | None:
         return wrap_in_bubblewrap if self.plugin.bubblewrap() else None
@@ -246,7 +248,7 @@ class _ConversationSandbox(ConversationWorkspace[None]):
             desktop = (
                 ' The sandbox also has a desktop, which you see and control with the `computer` tool.'
                 if self.plugin.full_access()
-                else ' The sandbox also has a desktop, but you get the `computer` tool for it only once the user '
+                else ' The sandbox also has a desktop, but the `computer` tool for it works only once the user '
                 'runs /permissions full.'
             )
         return (
@@ -285,7 +287,7 @@ class _ConversationSandbox(ConversationWorkspace[None]):
         """
         if re.fullmatch(KEY_NAME, name) is None:
             return f'{name!r} is not an environment variable name: use capitals, digits, and underscores.'
-        if name in _SET_BY_CLAI:
+        if name in _SET_BY_PAX:
             return f'Pax sets {name} in the sandbox itself, so it cannot be replaced.'
         ref = _owned(ctx.workspace.ref)
         assert ref is not None  # `_in_sandbox` offers the tool only there.
@@ -846,7 +848,7 @@ def _saved_bubblewrap(database: Path, name: str, current: bool) -> bool:
         return current
 
 
-_SET_BY_CLAI = frozenset({'GH_TOKEN', *SANDBOX_ENV})
+_SET_BY_PAX = frozenset({'GH_TOKEN', *SANDBOX_ENV})
 """What `request_env` refuses: `GH_TOKEN` is Pax's GitHub login (a proxy's stand-in, or unset so the saved token is used)."""
 
 

@@ -11,6 +11,7 @@ import sys
 import weakref
 from collections.abc import AsyncIterator, Callable
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 from typing import ParamSpec
 
@@ -264,6 +265,47 @@ def test_a_streamed_cell_starts_with_its_arguments_so_far(args: str | dict[str, 
     assert isinstance(added, ItemAdded) and added.item.args == shown
 
 
+def test_a_part_the_browser_does_not_show_takes_its_index_over() -> None:
+    """A later response's part at an earlier cell's or text's index does not stream into that item.
+
+    Not a VCR test: translation is in-process, and no recording reliably reuses an index this way.
+    """
+    translate = EventTranslator().translate
+    translate(PartStartEvent(index=0, part=ToolCallPart('run_code', '', tool_call_id='cell')))
+    assert translate(PartStartEvent(index=0, part=ToolCallPart('shell', '', tool_call_id='c2'))) == []
+    assert translate(PartDeltaEvent(index=0, delta=ToolCallPartDelta(args_delta='{"command"'))) == []
+    translate(PartStartEvent(index=1, part=TextPart('hi')))
+    assert translate(PartStartEvent(index=1, part=NativeToolCallPart('web_search', {}))) == []
+    assert translate(PartDeltaEvent(index=1, delta=TextPartDelta('lost'))) == []
+
+
+def test_reset_forgets_the_turns_parts_writes_and_cells_but_keeps_item_ids_unique() -> None:
+    """Not a VCR test: translation is in-process, and what a turn leaves behind is not in any recording."""
+    translator = EventTranslator()
+    translate = translator.translate
+    cell = ToolCallPart('run_code', '', tool_call_id='cell')
+    called = FunctionToolCallEvent(part=replace(cell, args={'code': 'x'}))
+    added = [ItemAdded(item=Item(id='cell', kind='tool', name='run_code', args='{"code":"x"}', state='running'))]
+    translate(PartStartEvent(index=1, part=cell))
+    assert translate(called) == [ToolArgs(id='cell', args='{"code":"x"}')]
+    assert translate(called) == added, 'a completed cell is no longer streamed'
+    assert translate(PartStartEvent(index=0, part=TextPart(''))) == [
+        ItemAdded(item=Item(id='live1', kind='assistant', text=''))
+    ]
+    translate(PartStartEvent(index=1, part=cell))
+    request = FileChangeRequestedEvent(
+        tool_call_id='w1', path='n.py', root_dir='/w', operation='write', diff='+new', truncated=False
+    )
+    translate(request)
+    translator.reset()
+    assert translate(PartDeltaEvent(index=0, delta=TextPartDelta('lost'))) == []
+    assert translate(FileWrittenEvent(tool_call_id='w1', path='n.py', root_dir='/w', content_hash='h')) == []
+    assert translate(called) == added
+    assert translate(PartStartEvent(index=0, part=TextPart(''))) == [
+        ItemAdded(item=Item(id='live2', kind='assistant', text=''))
+    ]
+
+
 def test_the_item_log_follows_a_cell() -> None:
     log = ItemLog()
     log.apply(ItemAdded(item=Item(id='cell', kind='tool', name='run_code', state='running')))
@@ -338,8 +380,17 @@ def test_history_items() -> None:
     freed = weakref.ref(image)
     del image, image_only, listed
     assert freed() is None, 'not kept alive by its ID'
-    note = MontyCell(code='x = 1', returned='{}').note()
-    assert history_items([ModelRequest(parts=[UserPromptPart([note, 'what is x?'])])])[0].text == 'what is x?'
+    cell = MontyCell(code='x = 1', returned='{}').part()
+    assert [item.text for item in history_items([ModelRequest(parts=[cell, UserPromptPart('what is x?')])])] == [
+        'what is x?'
+    ], 'the Monty panel shows the cell'
+    typed = 'Between turns, the user ran this cell in Monty, the sandbox your `run_code` runs in: x'
+    assert (
+        history_items([ModelRequest(parts=[UserPromptPart([typed, BinaryContent(b'png', media_type='image/png')])])])[
+            0
+        ].text
+        == f'{typed}\n[image]'
+    )
     assert items[3].text.endswith('\n… 5 more characters') and len(items[3].text) < len(long) + 40
 
 
@@ -1389,6 +1440,21 @@ def test_web_flag_returns_after_the_web_ui(tmp_path: Path, monkeypatch: pytest.M
     monkeypatch.setattr('pydantic_ai_pax.cli.web.run_web', fake_run_web)
     monkeypatch.setattr(sys, 'argv', ['pax', '--web', '--database', str(tmp_path / 'c.db')])
     cli.run()
+
+
+async def test_cancelling_a_browser_wait_still_closes_its_dialog() -> None:
+    dialogs = BrowserDialogs(publish=lambda message: None)
+
+    async def forever(show: Callable[[str], None]) -> None:
+        await anyio.sleep_forever()
+
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        async with anyio.create_task_group() as group:
+            group.start_soon(partial(dialogs.wait, title='Signing in', description='Finish it.', task=forever))
+            await anyio.wait_all_tasks_blocked()
+            assert dialogs.dialogs
+            group.cancel_scope.cancel()
+    assert dialogs.dialogs == [], 'a cancelled wait left browsers behind its modal'
 
 
 async def test_browser_dialogs_back_out_and_cancel_a_wait() -> None:

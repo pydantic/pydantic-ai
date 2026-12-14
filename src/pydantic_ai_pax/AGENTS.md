@@ -131,7 +131,7 @@ Plugins load and unload while Pax runs. The rules that make that safe:
 - **Plugins are per live session; declarations are per process.** Each live
   session's `SessionPlugins` (`plugins/loader.py`) holds its loaded instances,
   guards, and deferred ends, and is its `host.plugins`. They all join the
-  process's `ProcessPlugins` (`plugins/process_plugins.py`, held by `ClaiProcess`):
+  process's `ProcessPlugins` (`plugins/process_plugins.py`, held by `PaxProcess`):
   declarations, staged `/plugins add` settings, open settings menus, the change
   lock, and imports. `enable`, `disable`, `remove`, and `reload` run in the session
   they came from under that lock (`ProcessPlugins.change`), then every other live
@@ -160,7 +160,7 @@ Plugins load and unload while Pax runs. The rules that make that safe:
   sessions" is their contract, with the six rules every plugin follows. Change them
   as public API, and update that section in the same PR.
 - **A process holds many live sessions; a conversation is live in one.**
-  `ClaiProcess.live` (`runtime/live_runtimes.py`) is `host.live`. `create_shell`
+  `PaxProcess.live` (`runtime/live_runtimes.py`) is `host.live`. `create_shell`
   adds each `SessionRuntime` and `SessionRuntime.close` removes it; close a
   runtime with `close`, never with `loader.close` alone. `open` returns the session
   already holding a conversation, and `Session.resume` refuses one another session
@@ -173,14 +173,14 @@ Plugins load and unload while Pax runs. The rules that make that safe:
   watcher, or terminal focus. `/set` of anything but `model` and `run.*` reaches
   every live session (`CommandContext.adopt`) unless its project file sets it.
   There is no turn cap.
-- **Per session on `SessionRuntime`, per process on `ClaiProcess`; never the other
-  way.** `ClaiProcess` (`runtime/process.py`) holds what exists once: the stores,
+- **Per session on `SessionRuntime`, per process on `PaxProcess`; never the other
+  way.** `PaxProcess` (`runtime/process.py`) holds what exists once: the stores,
   `ProcessPlugins`, the task owner and router, the namer, the Codex providers, and
   `live`. `SessionRuntime` (`runtime/session_runtime.py`) holds what each live session
   has: its `Session`, commands, `SessionPlugins`, status, interrupts, input queue,
   forks, and folder (`Session.workspace`, which plugins read as `host.directory`).
   `Terminal` holds what only the terminal has, whichever session it shows.
-  A per-session value on `ClaiProcess` leaks between sessions; a process value on a
+  A per-session value on `PaxProcess` leaks between sessions; a process value on a
   runtime is built twice or closes with one session. Module-level mutable state is
   process state too, so keep it off modules. Never call `os.chdir` or read
   `Path.cwd()` for a session's folder after startup: pass `Session.workspace` (or

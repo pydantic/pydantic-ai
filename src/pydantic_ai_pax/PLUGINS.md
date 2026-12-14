@@ -77,7 +77,7 @@ separately.
  URL: https://mcp.example.com   |
  OAuth sign-in: on              |
  On demand: on                  |
- Description: (from the server) |
+ Description: (server name)     |
  JSON Configuration (valid)     | {"type": "http", "url": "https://...", "auth": "oauth", "timeout": 330}
  Load example for http          |
  Save & Install                 | Configuration is valid
@@ -188,11 +188,11 @@ conversation, also after `/resume`, until it is compacted; after that the agent 
 when it needs it. The server connects only once the
 agent loads it, so an unused server costs one catalog line and no process.
 
-Without a `description`, the catalog shows the first line of the server's own
-instructions, or its title, once it has connected in this session (after
-`/mcp start`, `/mcp tools`, or a load), and `Tools from the NAME MCP server.`
-before that. A `description` you write is the better choice: the agent decides
-whether to load the server from it. `/mcp tools NAME` lists the tools either way.
+Without a `description`, the catalog line is `Tools from the NAME MCP server.`, and
+it stays the same when the server connects or fails: the catalog is part of the
+agent's instructions, so it never carries the server's own instructions or title.
+Write a `description`: the agent decides whether to load the server from it.
+`/mcp tools NAME` lists the tools either way.
 
 Set `"defer_loading": false` (or switch off **On demand** in the form) to keep a
 server eager when most prompts use it: loading it costs the agent an extra step.
@@ -895,10 +895,11 @@ port today, so the panel opens the live view in a window beside the web UI. The 
 
 Agent runs and UI records nest under a `Pax session` root whose
 `agent_session_id` is the saved conversation ID. Leaving a conversation, with
-`/clear`, `/new` or `/resume`, ends its root unless another live session holds it;
-resuming it later opens a new root under the ended one, in the same trace, until
-`ROOT_LIFETIME`. Unloading the plugin ends its roots; reloading starts new traces
-with the same saved conversation IDs. A root is exported only when it ends, so a
+`/clear`, `/new` or `/resume`, or closing its live session, ends its root unless
+another live session holds it, so it is exported at once; resuming it later
+opens a new root under the ended one, in the same trace, until `ROOT_LIFETIME`.
+Unloading the plugin ends its roots; reloading starts new traces with the same
+saved conversation IDs. A root is exported only when it ends, so a
 `Pax session opened` log under it carries its `agent_session_id` and email
 from the start. With `--resume`, the root opens before the conversation is
 chosen, so it is logged again with the saved ID once startup selects it.
@@ -914,8 +915,10 @@ the `user.email` attribute.
 the **Logfire project** setup, while `token` still names the key that setup
 saved. A token from elsewhere, a setup made before this setting existed, or a
 server that does not report the email leaves roots untagged until setup runs
-again. `git-email` uses `git config user.email` (Git is queried only then), and
-`false` turns the tag off. Set **User tag** in
+again. `git-email` uses `git config user.email` (Git is queried only then), in
+each live session's workspace, so sessions in different repositories get their
+own email; a root that opened before Git answered is tagged then, with a second
+`Pax session opened` log. `false` turns the tag off. Set **User tag** in
 `/plugins configure observability`.
 
 `ui_events` (default `true`; set `false` to opt out) also records Pax's UI interactions on the same
@@ -1585,7 +1588,8 @@ and image markers out), or the command's own if a plugin rewrote the line. A ski
 takes the line's place in the prompt, as before. One whose `SKILL.md` has less than `'operator'`
 authority leaves the line and follows it as a `SkillCommandPart` with its `WorkspaceSource`, as
 data. A skill outside the repository (the git root above the launch directory), such as a personal
-one, is yours unless a `workspace.untrusted_paths` entry covers it. A run in another workspace, such
+one, is yours unless a `workspace.untrusted_paths` entry covers it; one linking into the repository
+has its target's authority there. A run in another workspace, such
 as a sandbox's, judges the `SKILL.md` in the launch directory with the folder's trust
 (`run_folder_authority`) and lowered paths. A cancelled turn sends nothing later.
 `TurnStart.text` is the command line (`/review app.py`), not the rendered `SKILL.md`, so `on_turn_start`
@@ -2308,9 +2312,9 @@ orchestrator's conversation picked the option `Destroy ID` for that workspace; t
 ask that way. Its questions show only in the orchestrator chat and only you answer them there,
 never the terminal, so the model cannot give the answer itself.
 `session_start` and `session_send` send prompts only: a `/command` would run in the workspace's
-session with no one there to confirm it (`/workspaces destroy` there, for one), so the tools refuse
-it and the model asks you to type it yourself. A settings dialog you open in the page never
-shows to the orchestrator.
+session with no one there to confirm it (`/workspaces destroy` there, for one), and a `!` shell line
+runs only in the terminal, so the tools refuse both before starting a session, and the model asks you
+to run it yourself. A settings dialog you open in the page never shows to the orchestrator.
 
 **Approving is yours.** An approval a workspace's session asks for waits for you in that
 session's page or the terminal: a tool call `/permissions` holds, a `requires_approval=True` tool's

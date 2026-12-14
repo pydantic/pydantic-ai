@@ -218,7 +218,7 @@ async def test_restarts_are_refused_while_other_sessions_run_turns(
     await home.close('exit')
 
 
-async def test_a_session_shown_in_the_terminal_restarts_clai(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_a_session_shown_in_the_terminal_restarts_pax(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """A hidden session cannot open a terminal menu or restart Pax; the shown session can restart."""
     desk = Desk(tmp_path)
     home, terminal = desk.home, desk.terminal
@@ -1499,7 +1499,7 @@ async def test_a_failed_reload_from_a_shown_session_keeps_its_conversation(
     def broken(build: Callable[[], object]) -> object:
         raise error
 
-    monkeypatch.setattr('pydantic_ai_pax.app.reload_clai', broken)
+    monkeypatch.setattr('pydantic_ai_pax.app.reload_pax', broken)
     conversations: list[str] = []
 
     async def drive() -> None:
