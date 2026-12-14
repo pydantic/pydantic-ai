@@ -110,11 +110,11 @@ class LogfireMCPPlugin(Plugin[LogfireMCPSettings]):
             source=source, actions={'key': partial(_pick_key, source=source), URL: partial(_pick_url, source=source)}
         )
 
-    async def configure(self) -> str:
+    async def _configure(self) -> str:
         # Only the terminal menu has a moment it opens, so only it switches to the Logfire last set up; see `_seed`.
         source = LogfireMCPSource(self.host)
         seeded = await anyio.to_thread.run_sync(_seed, source) if self.host.console.is_terminal else None
-        shown = await super().configure()
+        shown = await super()._configure()
         if seeded is None:
             return shown
         return seeded if shown == f'{source.title}: nothing changed.' else f'{seeded}\n{shown}'
