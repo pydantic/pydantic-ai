@@ -262,12 +262,16 @@ class CapabilityStateWrite:
     """The serialized value the unit left."""
 
 
-@dataclass
 class _Copy:
-    capability: AbstractCapability[Any]
-    state: CapabilityState[Any]
-    base: Any
-    value: Any
+    """A call's or unit's copy of one state: the serialized value it started from, and its value now."""
+
+    def __init__(self, capability: AbstractCapability[Any], state: CapabilityState[Any], base: Any, value: Any) -> None:
+        self.capability = capability
+        # An instance attribute, not a class-level field: a type checker treats a class-level `CapabilityState` as the
+        # descriptor it is, so reading it from an instance would go through `CapabilityState.__get__`.
+        self.state = state
+        self.base = base
+        self.value = value
 
 
 class StateCopies:
@@ -435,9 +439,11 @@ class CapabilityStateValues:
 
     def _get(self, capability: AbstractCapability[Any], state: CapabilityState[StateT]) -> StateT:
         _, values = self._values.setdefault(id(capability), (capability, {}))
-        if state not in values:
-            values[state] = state.factory()
-        return values[state]
+        if state in values:
+            return values[state]
+        # Sync tools run on their own threads, so two can create the value at once: `setdefault` is atomic, so both
+        # get the one stored first, rather than the second replacing the value the first call already holds.
+        return values.setdefault(state, state.factory())
 
     def _set(self, capability: AbstractCapability[Any], state: CapabilityState[StateT], value: StateT) -> None:
         _, values = self._values.setdefault(id(capability), (capability, {}))

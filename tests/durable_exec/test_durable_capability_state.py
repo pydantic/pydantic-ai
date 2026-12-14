@@ -18,12 +18,13 @@ from pydantic import ValidationError
 from pydantic_ai import Agent, RunContext
 from pydantic_ai._capability_state import TOOL_CALL_OUTCOMES, CapabilityStateWrite
 from pydantic_ai._enqueue import UnitSideEffects
-from pydantic_ai.capabilities import AbstractCapability, CapabilityState
+from pydantic_ai.capabilities import AbstractCapability, CapabilityState, ValidatedToolArgs
 from pydantic_ai.durable_exec import JSON_CODEC
 from pydantic_ai.durable_exec._toolset import CallToolResult, wrap_tool_call_result
 from pydantic_ai.exceptions import ApprovalRequired, CallDeferred, ModelRetry, RunCancelled, ToolFailed, UserError
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.tools import ToolDefinition
 
 from .._inline_snapshot import snapshot
 from .._timeouts import READINESS_WAIT_TIMEOUT
@@ -240,8 +241,14 @@ class _RecoverErrors(AbstractCapability[Any]):
     """Turns a tool's unexpected error into its result, so the run goes on after it."""
 
     async def on_tool_execute_error(
-        self, ctx: RunContext[Any], *, call: Any, tool_def: Any, args: Any, error: Exception
-    ) -> Any:
+        self,
+        ctx: RunContext[Any],
+        *,
+        call: ToolCallPart,
+        tool_def: ToolDefinition,
+        args: ValidatedToolArgs,
+        error: Exception,
+    ) -> str:
         return f'recovered from {error}'
 
 
