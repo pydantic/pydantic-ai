@@ -3508,6 +3508,23 @@ def test_output_type_union_function_member_any_arg(
     assert agent.run_sync('Hello').output == expected
 
 
+def test_output_type_union_function_member_any_arg_not_picked_after_validation_error():
+    """A value that `on_output_validate_error` returns comes with no picked member, so an `Any` argument matches nothing."""
+
+    def recover(ctx: RunContext[Any], /, *, output_context: OutputContext, output: Any, error: Exception) -> object:
+        return 'recovered'
+
+    def return_invalid(_: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[TextPart(content='not json')])
+
+    agent = Agent(
+        FunctionModel(return_invalid),
+        output_type=NativeOutput([union_any_to_str, Banana]),
+        capabilities=[Hooks(output_validate_error=recover)],
+    )
+    assert agent.run_sync('Hello').output == 'recovered'
+
+
 UnionIntsListAlias = TypeAliasType('UnionIntsListAlias', list[int])
 UnionFinalAlias = TypeAliasType('UnionFinalAlias', Final[int])
 

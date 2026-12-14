@@ -1500,6 +1500,7 @@ class UnionOutputProcessor(BaseObjectOutputProcessor[OutputDataT]):
         type still matches that inner's `output_type`, use that kind. Otherwise — hook swapped
         the value for a different union member, or we're on the error-recovery path with no
         kind — resolve by `isinstance` so the output function still runs for the new type.
+        When no member matches, an output function whose argument is `Any` still runs if it is the picked member.
         """
         kind: str | None = state
         if kind is not None:
