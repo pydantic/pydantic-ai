@@ -276,7 +276,7 @@ capabilities = [Shell(), BackgroundTools(tools=['run_command'])]
 ```
 
 The model gets a started message at once and the command's output as a follow-up
-message when it exits, within its `timeout_seconds`; the run waits for it. To hear
+message when it exits, within its `timeout`; the run waits for it. To hear
 when a process prints something, have the command wait for it, such as
 `until grep -m1 ERROR server.log; do sleep 1; done`. Commands read stdin at end of
 file: there is no tool to write to a running command's input.

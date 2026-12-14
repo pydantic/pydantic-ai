@@ -25,7 +25,7 @@ import pytest
 from inline_snapshot import snapshot
 from pydantic import BaseModel
 
-from pydantic_ai import Agent, RunContext, Tool, ToolAnnotations, ToolReturn
+from pydantic_ai import Agent, RunContext, Tool, ToolAnnotations, ToolReturn, capture_run_messages
 from pydantic_ai.capabilities import AbstractCapability, HandleDeferredToolCalls, ToolSearch
 from pydantic_ai.exceptions import ModelRetry, UsageLimitExceeded, UserError
 from pydantic_ai.messages import (
@@ -41,6 +41,7 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults, ToolDenied
 from pydantic_ai.toolsets import AbstractToolset, FunctionToolset, WrapperToolset
 from pydantic_ai.usage import UsageLimits
+from pydantic_ai.workspaces import WorkspaceUnavailableError
 from pydantic_ai_harness import WorkLog
 from pydantic_ai_harness.work_log import InMemoryWorkLogStore
 from tests._timeouts import READINESS_WAIT_TIMEOUT
@@ -183,6 +184,18 @@ async def _run(
 
 
 class TestIPythonCodeMode:
+    async def test_run_code_takes_the_strictest_visibility_of_its_tools(self, kernel: IPythonKernel) -> None:
+        def secret() -> str:
+            return 'secret'
+
+        tools = [Tool(secret, ui_visibility='private')]
+        agent = Agent(_scripted('secret()'), capabilities=[IPythonCodeMode(kernel=kernel)], tools=tools)
+        messages = (await agent.run('Run the code')).all_messages()
+        [returned] = [
+            p for m in messages for p in m.parts if isinstance(p, ToolReturnPart) and p.tool_name == 'run_code'
+        ]
+        assert (returned.content, returned.ui_visibility) == ('secret', 'private')
+
     async def test_results_follow_the_code_mode_return_shapes(self, kernel: IPythonKernel) -> None:
         assert await _run(
             IPythonCodeMode(kernel=kernel),
@@ -638,6 +651,29 @@ def book(*, trip: Trip, travellers: int) -> str:
         )
         with pytest.raises(UsageLimitExceeded):
             await agent.run('Run the code', usage_limits=UsageLimits(tool_calls_limit=2))
+
+    @pytest.mark.parametrize(
+        'code',
+        [
+            pytest.param('read_workspace()', id='uncaught'),
+            pytest.param(
+                'try:\n    read_workspace()\nexcept Exception as exc:\n    caught = str(exc)\ncaught',
+                id='caught-in-snippet',
+            ),
+        ],
+    )
+    async def test_workspace_unavailable_error_ends_run(self, kernel: IPythonKernel, code: str) -> None:
+        """A nested tool raising `WorkspaceUnavailableError` ends the run instead of leaking details to the model."""
+
+        def read_workspace() -> str:
+            raise WorkspaceUnavailableError('SSH connection to internal-box.prod.internal lost')
+
+        agent = Agent(_scripted(code), capabilities=[IPythonCodeMode(kernel=kernel)], tools=[Tool(read_workspace)])
+        with capture_run_messages() as messages:
+            with pytest.raises(WorkspaceUnavailableError, match='internal-box\\.prod\\.internal'):
+                await agent.run('Run the code')
+
+        assert 'internal-box.prod.internal' not in str(messages)
 
     async def test_a_tool_named_run_code_is_rejected(self, kernel: IPythonKernel) -> None:
         def run_code() -> str:

@@ -21,6 +21,7 @@ from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.usage import RunUsage
 from pydantic_ai_harness.ask_user import AskUser, AskUserRequest, AskUserResponse
 from pydantic_ai_harness.permissions import PermissionDecision, PermissionRequest
 from pydantic_ai_harness.planning import (
@@ -28,6 +29,7 @@ from pydantic_ai_harness.planning import (
     PlanCreatedEvent,
     PlanItem,
     Planning,
+    PlanUpdatedEvent,
     SqlitePlanStore,
     TaskStatus,
 )
@@ -448,6 +450,42 @@ async def test_progress_follows_plan_steps_and_titles(monkeypatch: pytest.Monkey
     assert titles(output) == ['Auth refactor', 'Writing tests', 'Implement fix', 'Auth refactor']
     # Plan updates do not emit redundant OSC 7501 reports.
     assert reports(output) == [IDLE, WORKING, DONE]
+
+
+async def test_a_plan_event_naming_another_planning_shows_the_runs_own_plan(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A plan event's `capability_id` is whatever its emitter set, so the title follows the run's `Planning` by type.
+
+    Dispatched with a hand-built context: a run can't hold the decoy `Planning` beside the real one (a repeated id
+    keeps one, another id's tools clash).
+    """
+    monkeypatch.setenv('TERM', 'xterm-ghostty')
+    output = _Tty()
+    conversation = Transcript(title='Auth refactor')
+    plugin = load_plugin(
+        TerminalStatusPlugin,
+        PluginHost(name='terminal_status', console=Console(file=output), conversation=conversation, settings={}),
+    )
+    await plugin.dispatch(SessionStart(agent=Agent(TestModel(), deps_type=type(None))))
+    await plugin.dispatch(TurnStart(text='prompt'))
+    own, decoy = InMemoryPlanStore(), InMemoryPlanStore()
+    await own.set_items([PlanItem(id='a', content='Real step', status=TaskStatus.in_progress)])
+    forged = PlanItem(id='b', content='Forged step', status=TaskStatus.in_progress)
+    await decoy.set_items([forged])
+    ctx = RunContext[None](
+        deps=None,
+        model=TestModel(),
+        usage=RunUsage(),
+        capabilities={'planning': Planning[None](store=own), 'decoy': Planning[None](store=decoy, id='decoy')},
+    )
+
+    capabilities: list[AbstractCapability[None]] = [
+        cap for cap in plugin.capabilities if isinstance(cap, AbstractCapability)
+    ]
+    assert len(capabilities) == len(plugin.capabilities)
+    for capability in capabilities:
+        await capability.on_event(ctx, event=PlanUpdatedEvent(item=forged, capability_id='decoy'))
+
+    assert titles(output)[-1] == 'Real step'
 
 
 @pytest.mark.parametrize(

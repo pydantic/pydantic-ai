@@ -201,6 +201,27 @@ async def test_without_the_extra_enabling_names_the_install_command_and_the_laun
     await relaunched.close('exit')
 
 
+async def test_the_install_command_keeps_the_extras_pax_was_installed_with(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def not_installed(name: str) -> None:
+        return None
+
+    monkeypatch.setattr(browser_module, 'find_spec', not_installed)
+    environment = tmp_path / 'pydantic-ai-pax'
+    environment.mkdir()
+    (environment / 'uv-receipt.toml').write_text(
+        '[tool]\nrequirements = [{ name = "pydantic-ai-pax", extras = ["groq"] }]\n', encoding='utf-8'
+    )
+    monkeypatch.setattr(sys, 'prefix', str(environment))
+    plugins = loader(tmp_path, io.StringIO())
+    await plugins.load_all()
+    with pytest.raises(PluginError, match='needs Playwright') as raised:
+        await plugins.enable('browser')
+    assert "uv tool install 'pydantic-ai-pax[groq,playwright]'" in str(raised.value)
+    await plugins.close('exit')
+
+
 @needs_playwright
 async def test_a_missing_chromium_is_reported_when_the_capability_loads(
     tmp_path: Path, chromium: Path, monkeypatch: pytest.MonkeyPatch

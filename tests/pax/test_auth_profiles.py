@@ -7,7 +7,9 @@ from collections.abc import AsyncIterator
 from pathlib import Path
 
 import pytest
+from anthropic import AsyncAnthropic
 from inline_snapshot import snapshot
+from openai import AsyncOpenAI
 from pydantic import SecretStr
 from rich.console import Console
 
@@ -15,9 +17,10 @@ from pydantic_ai import Agent
 from pydantic_ai.exceptions import ModelHTTPError, UserError
 from pydantic_ai.messages import ModelMessage, ModelResponse
 from pydantic_ai.models import Model, override_allow_model_requests
+from pydantic_ai.models.anthropic import AnthropicModel
 from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.function import AgentInfo, FunctionModel
-from pydantic_ai.models.openai import OpenAIResponsesModel
+from pydantic_ai.models.openai import OpenAIChatModel, OpenAIResponsesModel
 from pydantic_ai.models.openai_codex import OpenAICodexModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.providers.github_copilot import GitHubCopilotCredentials
@@ -35,7 +38,7 @@ from pydantic_ai_pax.config.credential_store import (
     save_codex_credentials,
 )
 from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.models import SignInCancelled, github_copilot, key_profiles, openrouter, vllm
+from pydantic_ai_pax.models import SignInCancelled, compatible, github_copilot, key_profiles, openrouter
 from pydantic_ai_pax.models.chains import settings_model
 from pydantic_ai_pax.models.model_catalog import check_installed
 from pydantic_ai_pax.models.model_options import model_options, validate_model_options
@@ -246,7 +249,7 @@ async def test_core_providers_need_a_profile_and_an_api_key(monkeypatch: pytest.
         save_key_connection(account='openai@work', token=KeyReference(name='GONE'), value='{}')
 
 
-@pytest.mark.parametrize('provider', ['openrouter', 'vllm'])
+@pytest.mark.parametrize('provider', ['openrouter', 'openai-compatible', 'anthropic-compatible', 'vllm'])
 @pytest.mark.parametrize('cancel', [False, True])
 async def test_connection_profiles_reuse_the_connection_prompt(
     monkeypatch: pytest.MonkeyPatch, provider: str, *, cancel: bool
@@ -257,11 +260,12 @@ async def test_connection_profiles_reuse_the_connection_prompt(
         assert console is shell, 'the sign-in prints through the shell console, into the transcript'
         return None if cancel else openrouter.Connection(token=SecretStr('or-key'))
 
-    async def vllm_prompt() -> vllm.Connection | None:
-        return None if cancel else vllm.Connection(url='http://lab:8000/v1', token=SecretStr('lab-key'))
+    async def compatible_prompt(name: str) -> compatible.Connection | None:
+        assert name == ('anthropic-compatible' if provider == 'anthropic-compatible' else 'openai-compatible')
+        return None if cancel else compatible.Connection(url='http://lab:8000/v1', token=SecretStr('lab-key'))
 
     monkeypatch.setattr(openrouter, 'prompt_connection', openrouter_prompt)
-    monkeypatch.setattr(vllm, 'prompt_connection', vllm_prompt)
+    monkeypatch.setattr(compatible, 'prompt_connection', compatible_prompt)
     message = await login_command([f'{provider}@lab'], codex=CodexAuth(shell))
     if cancel:
         assert message == 'Sign-in cancelled.'
@@ -269,14 +273,17 @@ async def test_connection_profiles_reuse_the_connection_prompt(
         return
     assert message.startswith(f'{provider}@lab connected')
     assert load_codex_credentials(account=provider) is None
-    built = openrouter.model('openrouter@lab:openai/x') if provider == 'openrouter' else vllm.model('vllm@lab:openai/x')
+    build = openrouter.model if provider == 'openrouter' else compatible.model
+    built = build(f'{provider}@lab:openai/x')
+    assert isinstance(built, AnthropicModel if provider == 'anthropic-compatible' else OpenAIChatModel)
     assert built.model_name == 'openai/x'
+    assert isinstance(built.client, AsyncAnthropic | AsyncOpenAI)
     assert built.client.api_key == ('or-key' if provider == 'openrouter' else 'lab-key')
 
 
-@pytest.mark.parametrize('provider', ['openrouter', 'vllm'])
+@pytest.mark.parametrize('provider', ['openrouter', 'openai-compatible', 'anthropic-compatible', 'vllm'])
 def test_connection_profile_errors_name_the_profile_login(provider: str) -> None:
-    build = openrouter.model if provider == 'openrouter' else vllm.model
+    build = openrouter.model if provider == 'openrouter' else compatible.model
     with pytest.raises(UserError, match=f'Connect first through /login {provider}@lab'):
         build(f'{provider}@lab:x')
     save_codex_credentials(account=f'{provider}@lab', value='not json')
@@ -511,11 +518,11 @@ def test_chains_and_profiles_take_their_model_settings(tmp_path: Path) -> None:
     # A profile offers the same controls as its provider's default account.
     assert model_options(model='openai-codex@work:gpt-6-astra') == model_options(model='openai-codex:gpt-6-astra')
     assert 'anthropic_thinking_mode' in model_options(model='anthropic@work:claude-sonnet-4-5')
-    with pytest.raises(ValueError, match='requires thinking for xhigh'):
-        validate_model_options(
-            model='anthropic@work:claude-opus-5',
-            form=ModelSettingsForm(anthropic_thinking_mode='disabled', anthropic_effort='xhigh'),
-        )
+    for model in ('anthropic@work:claude-opus-5', 'anthropic-compatible:claude-opus-5'):
+        with pytest.raises(ValueError, match='requires thinking for xhigh'):
+            validate_model_options(
+                model=model, form=ModelSettingsForm(anthropic_thinking_mode='disabled', anthropic_effort='xhigh')
+            )
     check_installed('openai@work:gpt-5')
 
     context = CommandContext(

@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import builtins
 import warnings
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -24,8 +24,9 @@ from pydantic_ai.messages import (
     is_multi_modal_content,
 )
 from pydantic_ai.tool_manager import ToolManager
-from pydantic_ai.tools import AgentDepsT, RunContext, ToolDenied
+from pydantic_ai.tools import AgentDepsT, RunContext, ToolDenied, ToolUIVisibility
 from pydantic_ai.toolsets.abstract import ToolsetTool
+from pydantic_ai.workspaces import WorkspaceUnavailableError
 from pydantic_ai_harness._plan_mode_kinds import EXIT_PLAN_MODE_KIND
 from pydantic_ai_harness.guardrails._capability import input_guardrails_allow
 
@@ -47,6 +48,15 @@ kernel puts the tool in the namespace ahead of the builtin, so the model's own `
 tool. All of CPython's builtins, not just the current sandbox's set, so a builtin added later
 cannot take over a tool that works today.
 """
+
+
+def strictest_ui_visibility(tool_defs: Iterable[ToolDefinition]) -> ToolUIVisibility | None:
+    """The strictest non-public `ui_visibility` of `tool_defs`, for a tool that returns their results as its own.
+
+    `None` when none is stricter than `'public'`, so the outer tool keeps the adapter's default.
+    """
+    visibilities = {tool_def.ui_visibility for tool_def in tool_defs}
+    return next((v for v in ('private', 'redacted') if v in visibilities), None)
 
 
 def can_be_sandboxed(tool_def: ToolDefinition) -> bool:
@@ -162,8 +172,8 @@ class NestedCallOutcome:
     denied_message: str | None = None
     """Set when a handler denied the call, so the history records `outcome='denied'`."""
 
-    usage_limit_exceeded: UsageLimitExceeded | None = None
-    """Set, along with `error`, when `tool_calls_limit` refused the call before it ran; it ends the run."""
+    run_ending_error: UsageLimitExceeded | WorkspaceUnavailableError | None = None
+    """Set, along with `error`, when the call failed in a way that must end the run (e.g. `tool_calls_limit` or `WorkspaceUnavailableError`)."""
 
     tool_kind: ToolPartKind | None = None
     """The called tool's `tool_kind`, so the history records the same typed parts a direct call would."""
@@ -206,7 +216,7 @@ async def run_nested_call(tool_manager: ToolManager[AgentDepsT], call_part: Tool
     try:
         reserved = reserve_nested_call(ctx)
     except UsageLimitExceeded as exc:
-        return NestedCallOutcome(error=exc, usage_limit_exceeded=exc, tool_kind=tool_kind)
+        return NestedCallOutcome(error=exc, run_ending_error=exc, tool_kind=tool_kind)
     try:
         result = await tool_manager.handle_call(call_part, wrap_validation_errors=False)
     except (CallDeferred, ApprovalRequired) as exc:
@@ -220,6 +230,13 @@ async def run_nested_call(tool_manager: ToolManager[AgentDepsT], call_part: Tool
         )
         error.__cause__ = exc
         return NestedCallOutcome(error=error, tool_kind=tool_kind)
+    except WorkspaceUnavailableError as exc:
+        # A lost workspace ends the run rather than leaking backend details to the sandbox or model.
+        return NestedCallOutcome(
+            error=RuntimeError('The workspace is no longer available.'),
+            run_ending_error=exc,
+            tool_kind=tool_kind,
+        )
     except Exception as exc:
         return NestedCallOutcome(error=exc, tool_kind=tool_kind)
     finally:
