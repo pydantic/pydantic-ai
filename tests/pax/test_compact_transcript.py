@@ -1848,3 +1848,70 @@ async def test_non_tty_monochrome_failure_and_reused_tool_call_ids() -> None:
     ]
     surf_keep.transcript.toggle_details()
     assert '+ kept_line' in '\n'.join(_rows(surf_keep, width=100))
+
+
+async def test_expanded_diffs_render_again_when_diff_blocks_or_the_background_change() -> None:
+    blocks = False
+    surf = PromptSurface(output=io.StringIO(), size=lambda: (40, 30))
+    con = Console(file=surf, force_terminal=True, color_system='truecolor', width=40)
+    compact = CompactTranscript(con, render_markdown=render_markdown)
+    compact.add_tool_call(_call('edit_file', 'e1', path='a.py'))
+    compact.handle_capability(
+        FileEditedEvent(
+            path='a.py', root_dir='/tmp', content_hash='h', diff='-old\n+new', truncated=False, tool_call_id='e1'
+        )
+    )
+    compact.add_tool_result(_result('edit_file', 'e1'))
+    compact.close(trailing_blank=True)
+    surf.transcript.toggle_details()
+
+    def frame() -> tuple[str, ...]:
+        return surf.transcript.frame(width=40, height=50).rows
+
+    with theme.use(lambda: 'default', diff_blocks=lambda: blocks):
+        lines = frame()
+        blocks = True
+        assert frame() != lines
+    with theme.use(lambda: 'default', background='#FFFFFF'):
+        assert frame() != lines
+
+
+async def test_evicting_an_expanded_blocks_rows_releases_its_entries_renders() -> None:
+    renders = 0
+
+    def counting_render(*, source: str, width: int, thinking: bool, colors: ColorSystemName | None) -> str:
+        nonlocal renders
+        renders += 1
+        return render_markdown(source=source, width=width, thinking=thinking, colors=colors)
+
+    transcript = TranscriptBuffer(max_lines=5)
+    surf = PromptSurface(output=io.StringIO(), size=lambda: (80, 30), transcript=transcript)
+    con = Console(file=surf, force_terminal=True, color_system=None, width=80)
+    compact = CompactTranscript(con, render_markdown=counting_render)
+    compact.add_note('\n\n'.join('abcdefgh'))
+    compact.close(trailing_blank=False)
+    transcript.toggle_details()
+    item = transcript.ids()[0]
+    assert len(transcript.rows(item, width=80)) == transcript.max_lines
+    before = renders
+
+    def echo(*, source: str, width: int) -> str:
+        del width
+        return source
+
+    other = surf.markdown(render=echo, width=80)
+    other.write('ok\n')
+    assert transcript.rows(transcript.ids()[-2], width=80) == ('ok',)
+    transcript.rows(item, width=80)
+    assert renders == before + 1
+
+
+async def test_evicted_tool_entries_release_their_charged_chars() -> None:
+    con = Console(file=io.StringIO(), width=80)
+    compact = CompactTranscript(con, render_markdown=render_markdown, max_entries=1)
+    charged: list[int] = []
+    for index in range(3):
+        compact.add_tool_call(_call('lookup', f'f{index}'))
+        compact.add_tool_result(_result('lookup', f'f{index}', 'boom ' * 40, outcome='failed'))
+        charged.append(compact._state.charged_chars)  # pyright: ignore[reportPrivateUsage]
+    assert charged[0] == charged[1] == charged[2]

@@ -85,7 +85,7 @@ class RenderMarkdown(Protocol):
     def __call__(self, *, source: str, width: int, thinking: bool, colors: ColorSystemName | None) -> str: ...
 
 
-_RenderCacheKey = tuple[int, str, ColorSystemName | None]
+_RenderCacheKey = tuple[int, tuple[str, str | None, bool], ColorSystemName | None]
 
 
 @dataclass
@@ -492,7 +492,7 @@ def _render_expanded_entry(
     render_markdown: RenderMarkdown,
     shell_lines: int,
 ) -> str:
-    key: _RenderCacheKey = (width, theme.name(), colors)
+    key: _RenderCacheKey = (width, theme.render_key(), colors)
     cacheable = isinstance(entry, _NoteEntry) or entry.done
     if cacheable and entry.rendered_cache is not None and entry.rendered_cache[0] == key:
         return entry.rendered_cache[1]
@@ -540,6 +540,11 @@ def _render_expanded(
     if state.trailing_blank:
         output.write('\n')
     return output.getvalue()
+
+
+def _release_renders(state: _ProcessState) -> None:
+    for entry in state.entries:
+        entry.rendered_cache = None
 
 
 @dataclass
@@ -823,9 +828,8 @@ class CompactTranscript:
             self._state.dropped_entries += 1
             if isinstance(evicted, _ToolEntry):
                 self._state.dropped_failed += int(evicted.failed)
-                self._state.overhead_chars = max(
-                    0, self._state.overhead_chars - len(evicted.preview) - len(evicted.file_path)
-                )
+                retained = (evicted.preview, evicted.file_path, evicted.failure_reason, evicted.native_summary)
+                self._state.overhead_chars = max(0, self._state.overhead_chars - sum(map(len, retained)))
                 if evicted.tool_call_id is not None:
                     self._by_id.pop(evicted.tool_call_id, None)
         self._state.entries.append(entry)
@@ -990,6 +994,7 @@ class CompactTranscript:
                 ),
             )
             state.block = self._block
+            self._block.released = partial(_release_renders, state)
             # Mark non-empty once so `TranscriptBuffer.printed_details()` detects expandable blocks.
             self._block.extend('\n')
         self._block.invalidate(extra_chars=self._state.charged_chars)

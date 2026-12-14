@@ -273,6 +273,10 @@ def inspection_argument(part: ToolCallPart) -> str | None:
     return ' '.join(part for part in parts if part)
 
 
+_MAX_PREVIEW_LINE = 4_096
+"""Most of an unfinished preview line kept; its row shows only a terminal's width of it."""
+
+
 @dataclass
 class ShellPreview:
     """Count displayed logical lines across output chunks."""
@@ -475,7 +479,10 @@ class ToolOutput:
                     shell_text(preview.pending, preview.decoder)
                     preview.pending = ''
                     preview.carriage_return = False
-                preview.pending += char
+                if len(preview.pending) < _MAX_PREVIEW_LINE:
+                    preview.pending += char
+                else:
+                    preview.cut = True
 
     def _shell_line(self, tool_call_id: str | None, preview: ShellPreview) -> None:
         if not (self._blank_owed and self._owed == tool_call_id):
@@ -534,9 +541,10 @@ class ToolOutput:
         self._outputs.clear()
 
     def discard_call(self, tool_call_id: str) -> None:
-        """Release proposed diffs and the header label after a tool result, including refusals and retries."""
+        """Release proposed diffs and the header state after a tool result, including refusals and retries."""
         self._file_changes.discard(tool_call_id)
         self._labels.pop(tool_call_id, None)
+        self._headers -= {(tool_call_id, name) for name in ('shell', 'write_file', 'edit_file')}
 
     def render(self, event: AgentStreamEvent) -> bool:
         """Return whether this event belongs to the specialized tool display."""

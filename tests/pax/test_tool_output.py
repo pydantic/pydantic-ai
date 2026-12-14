@@ -639,3 +639,18 @@ async def test_a_live_command_expands_to_what_the_shell_tool_returned_without_it
     rows = [Text.from_ansi(row).plain.rstrip() for row in surface.transcript.frame(width=80, height=24).rows]
     start = next(index for index, row in enumerate(rows) if row.startswith('  ⎿ exit 0'))
     assert rows[start + 1 : start + 5] == ['    one', '    two', '    three', '']
+
+
+async def test_a_newline_less_preview_line_and_refused_calls_stay_bounded() -> None:
+    renderer = StreamRenderer(Console(file=io.StringIO(), width=40), stop_loading=lambda: None, show_tool_output=True)
+    tool_output = renderer._tool_output  # pyright: ignore[reportPrivateUsage]
+    await renderer.on_stream_event(CommandStartedEvent(tool_call_id='long', command='yes', pid=1))
+    for _ in range(100):
+        await renderer.on_stream_event(CommandOutputEvent(tool_call_id='long', text='y' * 10_000))
+    assert len(tool_output._shells['long'].pending) < 10_000  # pyright: ignore[reportPrivateUsage]
+    for name, args in (('shell', {'command': 'rm -rf /'}), ('write_file', {'path': 'a.txt', 'content': ''})):
+        await renderer.on_stream_event(FunctionToolCallEvent(part=ToolCallPart(name, args, tool_call_id=name)))
+        await renderer.on_stream_event(
+            FunctionToolResultEvent(part=ToolReturnPart(name, 'Refused.', tool_call_id=name, outcome='failed'))
+        )
+    assert tool_output._headers == set()  # pyright: ignore[reportPrivateUsage]

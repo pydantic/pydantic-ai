@@ -330,6 +330,8 @@ class MarkdownBlock(io.StringIO):
         self._stream = _Lines(max_chars=max_chars, max_lines=max_lines)
         self.changed: Callable[[], None] = _ignore
         """Called once the block grows, freezes or ends; its transcript sets it."""
+        self.released: Callable[[], None] = _ignore
+        """Called once `release` drops the rows, so a renderer can drop what it cached too."""
         self.streaming = streaming
         """Until `end`, the stream's own rows show at every width, wrapped again if it changed."""
         self._resized_while_streaming = False
@@ -355,6 +357,7 @@ class MarkdownBlock(io.StringIO):
         vars(block).setdefault('part', None)
         vars(block).setdefault('_revision', 0)
         vars(block).setdefault('_extra_chars', 0)
+        vars(block).setdefault('released', _ignore)
         # Blocks from before a reload have no wrap flags, so render their rows again.
         block.drop_rows()
         return block
@@ -427,6 +430,11 @@ class MarkdownBlock(io.StringIO):
         """Drop cached rows and wrap flags; the next read renders them again."""
         self._rows, self._continued = ((), ()), ()
 
+    def release(self) -> None:
+        """Drop cached rows and whatever the renderer cached for them, for the transcript's memory limits."""
+        self.drop_rows()
+        self.released()
+
     def _lines(self, *, width: int) -> list[_Line]:
         key = (width, theme.name())
         render = self.expanded if self.details and self.expanded is not None else self._render
@@ -445,7 +453,7 @@ class MarkdownBlock(io.StringIO):
         """Rows at `width`; the cache follows theme, source, and `details`, not just width."""
         source = None if self.source is None else len(self.source)
         expanded = self.details and self.expanded is not None
-        key = (width, theme.name(), source, self._stream.revision, self._revision, self.streaming, expanded)
+        key = (width, theme.render_key(), source, self._stream.revision, self._revision, self.streaming, expanded)
         if self._rows[0] != key:
             lines = self._lines(width=width)
             self._rows = (key, tuple(row for line in lines for row in line.rows(width=width)))
@@ -563,7 +571,7 @@ class TranscriptBuffer:
         while self._lines > self.max_lines or self._chars > self.max_chars:
             self._first += 1
             item = self._items.popleft()
-            self._evict_cache(item)
+            self._evict_cache(item, release=True)
             dropped = _size(item)
             self._chars -= dropped[0]
             self._lines -= dropped[1]
@@ -581,7 +589,7 @@ class TranscriptBuffer:
         while self._cached_rows > self.max_lines and len(self._row_cache) > 1:
             evicted, evicted_count = self._row_cache.popitem(last=False)
             self._cached_rows -= evicted_count
-            evicted.drop_rows()
+            evicted.release()
 
     @contextmanager
     def painting(self) -> Generator[None]:
@@ -611,14 +619,17 @@ class TranscriptBuffer:
             if block in self._paint_reads:
                 continue
             self._cached_rows -= self._row_cache.pop(block)
-            block.drop_rows()
+            block.release()
         self._paint_reads = set()
 
-    def _evict_cache(self, item: _Item) -> None:
+    def _evict_cache(self, item: _Item, *, release: bool = False) -> None:
         if isinstance(item, MarkdownBlock):
             self._cached_rows -= self._row_cache.pop(item, 0)
             self._paint_reads.discard(item)
-            item.drop_rows()
+            if release:
+                item.release()
+            else:
+                item.drop_rows()
 
     def _watch(self, block: MarkdownBlock, *, item: int) -> Callable[[], None]:
         """Keep the limits' counts current as the block with id `item` changes, then ask for a frame."""
