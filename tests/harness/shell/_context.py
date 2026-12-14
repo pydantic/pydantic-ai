@@ -11,6 +11,7 @@ from pydantic_ai import RunContext
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.usage import RunUsage
 from pydantic_ai.workspaces import LocalWorkspaceBackend, Workspace
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 
 
 def run_context(working_dir: Path) -> RunContext[None]:
@@ -25,19 +26,19 @@ def run_context(working_dir: Path) -> RunContext[None]:
     )
 
 
-HELD_DEADLINE = 120
-"""Seconds a held job waits for its file before it ends on its own. A test sets the file within a few seconds."""
+SET_DEADLINE = f'end=$(($(date +%s)+{READINESS_WAIT_TIMEOUT}))'
+"""Shell that sets `$end`, the time a held job gives up: a test waits that long for what it causes, so only a hang reaches it."""
+
+PAST_DEADLINE = '[ $(date +%s) -ge $end ]'
 
 
 def bounded_until(condition: str, *, sleep: str = '0.01') -> str:
-    """Shell that waits until `condition` holds, or `HELD_DEADLINE` seconds have passed.
+    """Shell that waits until `condition` holds, or the deadline `SET_DEADLINE` sets has passed.
 
     A job runs under `setsid`, so one that outlives a killed pytest waits on a file in a removed test directory
     unless its wait ends on its own.
     """
-    return (
-        f'end=$(($(date +%s)+{HELD_DEADLINE})); until {condition} || [ $(date +%s) -ge $end ]; do sleep {sleep}; done'
-    )
+    return f'{SET_DEADLINE}; until {condition} || {PAST_DEADLINE}; do sleep {sleep}; done'
 
 
 def kill_jobs(working_dir: Path) -> None:

@@ -17,14 +17,14 @@ from pydantic_ai.workspaces import CommandResult, FileEntry, LocalWorkspaceBacke
 from pydantic_ai_harness.shell import Shell
 
 from .._tool_calls import call_tool
-from ._context import HELD_DEADLINE, bounded_until, run_context
+from ._context import PAST_DEADLINE, SET_DEADLINE, bounded_until, run_context
 from .test_persistent import Recorder, shell
 
 pytestmark = [pytest.mark.skipif(os.name == 'nt', reason='POSIX shell commands and process groups')]
 
 NOTICE = '[Log exceeded max_log_bytes=2000; earlier output was cleared.]'
-CHATTY = f"end=$(($(date +%s)+{HELD_DEADLINE})); while [ $(date +%s) -lt $end ]; do printf '%01000d\\n' 0{{redirect}}; sleep 0.01; done"
-"""Writes about 100 KB a second until stopped, or until `HELD_DEADLINE` seconds have passed."""
+CHATTY = f"{SET_DEADLINE}; until {PAST_DEADLINE}; do printf '%01000d\\n' 0{{redirect}}; sleep 0.01; done"
+"""Writes about 100 KB a second until stopped, or until the deadline `SET_DEADLINE` sets has passed."""
 
 
 @pytest.fixture(autouse=True)
