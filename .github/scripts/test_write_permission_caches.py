@@ -19,8 +19,12 @@ from workflow_caches import GITHUB, CompositeAction, Job, Step, Workflow, load, 
 # `actions/stale` keeps its progress between runs in a cache, and no input turns that off.
 EXEMPT = {('stale.yml', 'stale')}
 
-# The refs a privileged job may check out before it calls a local action with `./`.
-TRUSTED_CHECKOUT_REFS = {'${{ github.event.repository.default_branch }}', '${{ job.workflow_sha }}'}
+# The ref a privileged job checks out before it calls a local action with `./`.
+DEFAULT_BRANCH = '${{ github.event.repository.default_branch }}'
+
+# Checkouts of the workflow's own commit: no `ref`, or this one. It is the default branch unless a pull request event or
+# a manual run picks another.
+OWN_COMMIT_REFS = {'', '${{ job.workflow_sha }}'}
 
 # The events whose runs check out the pull request's merge commit.
 PULL_REQUEST_EVENTS = {'pull_request', 'pull_request_review', 'pull_request_review_comment', 'merge_group'}
@@ -39,28 +43,32 @@ def _has_write(permissions: dict[str, str] | str | None) -> bool:
     return permissions != 'read-all'
 
 
-def _jobs() -> Iterator[tuple[tuple[str, str], Job, bool, bool]]:
-    """Each job, whether it has a write permission, and whether it holds a secret other than `GITHUB_TOKEN`."""
+def _jobs() -> Iterator[tuple[tuple[str, str], Job, bool, bool, set[str]]]:
+    """Each job, whether it has a write permission, whether it holds a secret other than `GITHUB_TOKEN`, and the
+    events that start its workflow.
+    """
     for path in sorted((GITHUB / 'workflows').glob('*.yml')):
         raw_workflow = TypeAdapter(dict[str, object]).validate_python(load(path))
         raw_jobs = TypeAdapter(dict[str, object]).validate_python(raw_workflow['jobs'])
         workflow = Workflow.model_validate(raw_workflow)
+        triggers = TypeAdapter(dict[str, object] | list[str] | str).validate_python(raw_workflow['on'])
+        events = {triggers} if isinstance(triggers, str) else set(triggers)
         for name, job in workflow.jobs.items():
             writes = _has_write(workflow.permissions if job.permissions is None else job.permissions)
             holds_secret = SECRET.search(str(raw_jobs[name]) + str(raw_workflow.get('env', ''))) is not None
-            yield (path.name, name), job, writes, holds_secret
+            yield (path.name, name), job, writes, holds_secret, events
 
 
 def _jobs_with_write_permissions() -> Iterator[tuple[tuple[str, str], Job]]:
-    for job_id, job, writes, _ in _jobs():
+    for job_id, job, writes, _, _ in _jobs():
         if writes:
             yield job_id, job
 
 
-def _privileged_jobs() -> Iterator[tuple[tuple[str, str], Job]]:
-    for job_id, job, writes, holds_secret in _jobs():
+def _privileged_jobs() -> Iterator[tuple[tuple[str, str], Job, set[str]]]:
+    for job_id, job, writes, holds_secret, events in _jobs():
         if writes or holds_secret:
-            yield job_id, job
+            yield job_id, job, events
 
 
 def test_jobs_with_write_permissions_build_from_clean_caches():
@@ -73,34 +81,24 @@ def test_jobs_with_write_permissions_build_from_clean_caches():
 def test_privileged_jobs_run_no_local_action_with_a_dollar_slash_reference():
     """`$/` is the running workflow's commit, the pull request's merge commit on a pull request event."""
     calls = {
-        job_id: [step.uses for step in job.steps if step.uses.startswith('$/')] for job_id, job in _privileged_jobs()
+        job_id: [step.uses for step in job.steps if step.uses.startswith('$/')] for job_id, job, _ in _privileged_jobs()
     }
     assert {job_id: uses for job_id, uses in calls.items() if uses} == {}
 
 
 def test_privileged_jobs_calling_dot_slash_check_out_the_default_branch():
-    """`./` resolves against the job's checkout, so a privileged job checks out the default branch, or the workflow's
-    own commit, before it calls a local action.
+    """`./` resolves against the job's checkout, so a privileged job checks out the default branch before it calls a
+    local action. A checkout of the workflow's own commit counts only where no pull request event starts the workflow.
     """
     offenders: dict[tuple[str, str], list[str]] = {}
-    for job_id, job in _privileged_jobs():
+    for job_id, job, events in _privileged_jobs():
         checked_out: dict[str, str] = {}
         for step in job.steps:
             if step.action == 'actions/checkout':
                 checked_out[step.options.get('path', '')] = step.options.get('ref', '')
             elif step.uses.startswith('./'):
                 ref = checked_out.get('.gh-aw-detector' if step.uses.startswith('./.gh-aw-detector/') else '')
-                if ref == '':
-                    # Without `ref`, the checkout is the workflow's own commit: the default branch unless a pull
-                    # request event picks another. A manual run picks one too, as `job.workflow_sha` does.
-                    triggers = TypeAdapter(dict[str, object] | list[str] | str).validate_python(
-                        TypeAdapter(dict[str, object]).validate_python(load(GITHUB / 'workflows' / job_id[0]))['on']
-                    )
-                    events = {triggers} if isinstance(triggers, str) else set(triggers)
-                    trusted = not events & PULL_REQUEST_EVENTS
-                else:
-                    trusted = ref in TRUSTED_CHECKOUT_REFS
-                if not trusted:
+                if ref != DEFAULT_BRANCH and not (ref in OWN_COMMIT_REFS and not events & PULL_REQUEST_EVENTS):
                     offenders.setdefault(job_id, []).append(step.uses)
     assert offenders == {}
 
