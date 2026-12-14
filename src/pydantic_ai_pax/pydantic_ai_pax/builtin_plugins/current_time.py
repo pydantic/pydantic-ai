@@ -17,18 +17,20 @@ from pydantic_ai_pax.plugins import DepsT, NoSettings, Plugin
 
 
 def local_zone() -> tzinfo:
-    """This machine's time zone: by name where `TZ` or `/etc/localtime` gives one, else the current UTC offset."""
+    """This machine's time zone: by name from `TZ`, or `/etc/localtime` when `TZ` is unset, else the current UTC offset."""
     if name := os.environ.get('TZ', '').removeprefix(':'):
         try:
             return ZoneInfo(name)
         except (ZoneInfoNotFoundError, ValueError):
             pass
-    try:
-        parts = Path('/etc/localtime').resolve(strict=True).parts
-        return ZoneInfo('/'.join(parts[parts.index('zoneinfo') + 1 :]))
-    except (OSError, ValueError, ZoneInfoNotFoundError):
-        pass
-    # Windows, or a system that copies the zone file instead of linking it: the offset, named as the system names it.
+    else:
+        try:
+            parts = Path('/etc/localtime').resolve(strict=True).parts
+            return ZoneInfo('/'.join(parts[parts.index('zoneinfo') + 1 :]))
+        except (OSError, ValueError, ZoneInfoNotFoundError):
+            pass
+    # Windows, a copied zone file, or a `TZ` libc reads but tzdata has no key for (`JST-9`), which overrides
+    # `/etc/localtime`: the offset, named as the system names it.
     zone = datetime.now().astimezone().tzinfo
     assert zone is not None, 'an aware datetime has a tzinfo'
     return zone

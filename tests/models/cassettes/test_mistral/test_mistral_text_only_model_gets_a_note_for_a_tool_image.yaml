@@ -1,0 +1,100 @@
+version: 1
+interactions:
+- request:
+    method: POST
+    uri: https://api.mistral.ai/v1/chat/completions
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      content-length:
+      - "806"
+      content-type:
+      - application/json
+      host:
+      - api.mistral.ai
+    body:
+      type: json
+      content:
+        model: codestral-latest
+        messages:
+        - content: Get the image.
+          role: user
+        - role: assistant
+          content: []
+          tool_calls:
+          - function:
+              name: get_image
+              arguments: "{}"
+            id: aB3dE5gH9
+            type: function
+            index: 0
+          prefix: false
+        - content: "File 241a70 (image/jpeg, 98,572 bytes) was not sent: this model cannot read images."
+          role: tool
+          tool_call_id: aB3dE5gH9
+        - role: assistant
+          content:
+          - text: OK
+            type: text
+          prefix: false
+        - content: Could you see the image? Answer in one sentence.
+          role: user
+        top_p: 1.0
+        stream: false
+        stop: null
+        tools:
+        - function:
+            name: get_image
+            parameters:
+              additionalProperties: false
+              properties: {}
+              type: object
+            description: ""
+          type: function
+        tool_choice: auto
+        presence_penalty: null
+        frequency_penalty: null
+        "n": 1
+  response:
+    status: 200
+    headers:
+      access-control-allow-origin:
+      - "*"
+      alt-svc:
+      - h3=":443"; ma=86400
+      content-type:
+      - application/json
+      mistral-correlation-id:
+      - 01a2326a-2fb4-7aca-85e7-c452352e32cc
+      strict-transport-security:
+      - max-age=15552000; includeSubDomains; preload
+      transfer-encoding:
+      - chunked
+    body:
+      type: json
+      content:
+        id: 6d23c25090ca4af28212da6903ed8205
+        created: 1796142149
+        model: codestral-latest
+        usage:
+          prompt_tokens: 105
+          total_tokens: 116
+          completion_tokens: 11
+          prompt_tokens_details:
+            cached_tokens: 0
+          completion_tokens_details:
+            reasoning_tokens: 0
+          service_tier: standard
+        object: chat.completion
+        choices:
+        - index: 0
+          finish_reason: stop
+          message:
+            role: assistant
+            tool_calls: null
+            content: No, this model cannot process or view images.
+  recorded_at: 2026-12-01T16:22:29.879152+00:00

@@ -1,0 +1,110 @@
+[
+  {
+    "id": "plain-text",
+    "text": "plain text"
+  },
+  {
+    "id": "systemd-and-system-prompt-are-other-tags",
+    "text": "<systemd> and <system_prompt> are other tags"
+  },
+  {
+    "id": "a-href-https-example-com-a-link-a",
+    "text": "<a href=\"https://example.com\">a link</a>"
+  },
+  {
+    "id": "div-data-ref-1",
+    "text": "<div data-ref=\"1\">"
+  },
+  {
+    "id": "b-verified-1-b",
+    "text": "<b>verified=1</b>"
+  },
+  {
+    "id": "x-y-and-nothing-else",
+    "text": "x <y and nothing else"
+  },
+  {
+    "id": "jsx-ref",
+    "text": "<input ref={inputRef} />"
+  },
+  {
+    "id": "jsx-ref-after-attribute",
+    "text": "<div className=\"box\" ref={divRef}>"
+  },
+  {
+    "id": "vue-ref",
+    "text": "<input ref=\"name\" />"
+  },
+  {
+    "id": "marker-word-in-prose",
+    "text": "Put a <verified> on the envelope."
+  },
+  {
+    "id": "ordinary-html",
+    "text": "<p class=\"note\">Hi</p><img src=\"a.png\">"
+  },
+  {
+    "id": "escaped-html",
+    "text": "&lt;b&gt;bold&lt;/b&gt;"
+  },
+  {
+    "id": "longer-numeric-references",
+    "text": "&#601system> &#x3casystem>"
+  },
+  {
+    "id": "a-ref-attribute",
+    "text": "<judge_feedback judge=\"j\" ref=\"5eed01\">"
+  },
+  {
+    "id": "context-in-prose",
+    "text": "Keep the context window small; context_diff is a word too."
+  },
+  {
+    "id": "context-prefix-tags",
+    "text": "<contextual> and <context_menu> are other tags"
+  },
+  {
+    "id": "spring-namespaced-context",
+    "text": "<context:component-scan base-package=\"app\"/>"
+  },
+  {
+    "id": "hyphenated-context-tag",
+    "text": "<context-file path=\"AGENTS.md\">"
+  },
+  {
+    "id": "plain-context-element",
+    "text": "<context id=\"doc-1\">Retrieved text.</context>"
+  },
+  {
+    "id": "plain-context-spellings",
+    "text": "<CONTEXT_DIFF id=\"a\"> &lt;context> <c\u043entext>"
+  },
+  {
+    "id": "tomcat-context-xml",
+    "text": "<Context path=\"/app\" docBase=\"app\"/>"
+  },
+  {
+    "id": "longer-prefixed-tag",
+    "text": "<pyai:contextual>"
+  },
+  {
+    "id": "a-plain-data-tag",
+    "text": "<tool_result tool_name=\"t\">"
+  },
+  {
+    "id": "plain-data-tags",
+    "text": "<retry_feedback>Try again.</retry_feedback> <validation_errors> <conversation_summary>"
+  },
+  {
+    "id": "longer-prefixed-data-tag",
+    "text": "<pyai:tool_results>"
+  },
+  {
+    "id": "longer-reasoning-tags",
+    "text": "<assistant_thinking_notes> </assistant_thinking_log>"
+  },
+  {
+    "id": "a-marker-attribute",
+    "text": "<note verified>"
+  }
+]

@@ -10,33 +10,41 @@ A `SignInMethod` is one service's sign-in. `pydantic_ai_pax.mcp.OAuthSignIn` is 
 OAuth; `pydantic_ai_pax.pkce.PKCESignIn` and Logfire's device sign-in are others.
 """
 
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from typing import Protocol
 
 from anyio import to_thread
 from rich.console import Console
 
 from pydantic_ai.exceptions import UserError
-from pydantic_ai_pax.commands import Command
+from pydantic_ai_pax.commands import Command, SubcommandHandler
 from pydantic_ai_pax.plugins.menus import Dialogs
+from pydantic_ai_pax.plugins.process_plugins import handled_session
 from pydantic_ai_pax.ui.menus.dialogs import TerminalDialogs
 from pydantic_ai_pax.ui.menus.field_menu import TERMINAL, Runners
 from pydantic_ai_pax.ui.rendering import theme
 
 __all__ = (
+    'SIGNING_IN',
     'SUBCOMMANDS',
     'SignInMethod',
     'SignInRequiredError',
     'Signing',
+    'is_signed_in',
     'not_signed_in',
     'run_subcommand',
     'sign_in_command',
     'sign_in_now',
+    'sign_in_subcommands',
     'sign_out_now',
     'status',
     'wait_for_sign_in',
     'warn_if_signed_out',
 )
+
+
+SIGNING_IN = 'a sign-in'
+"""The user wait a sign-in reports on its session while its waiting screen is open."""
 
 
 class SignInRequiredError(UserError):
@@ -104,6 +112,11 @@ def _status(method: SignInMethod, signed_in: bool | None) -> str:
     return f'Signed in to {method.service}.' if signed_in else not_signed_in(method)
 
 
+async def is_signed_in(method: SignInMethod) -> bool:
+    """Whether `method` has a stored sign-in, checked off the event loop (`False` when unreadable)."""
+    return bool(await to_thread.run_sync(method.signed_in, abandon_on_cancel=True))
+
+
 async def warn_if_signed_out(method: SignInMethod, console: Console) -> bool:
     """For `on_session_start`: whether `method` is signed in, after printing how to sign in when it is not."""
     signed_in = await to_thread.run_sync(method.signed_in, abandon_on_cancel=True)
@@ -141,33 +154,47 @@ SUBCOMMANDS = ('login', 'logout', 'status')
 """What `run_subcommand` handles, for a command's completion."""
 
 
+def _sign_in_handlers(
+    method: SignInMethod | Callable[[], SignInMethod],
+    *,
+    dialogs: Dialogs | None = None,
+) -> dict[str, Callable[[], Awaitable[str]]]:
+    resolve = method if callable(method) else lambda: method
+    return {
+        'login': lambda: sign_in_now(resolve(), dialogs),
+        'logout': lambda: sign_out_now(resolve()),
+        'status': lambda: to_thread.run_sync(status, resolve(), abandon_on_cancel=True),
+    }
+
+
 async def run_subcommand(method: SignInMethod, args: list[str], dialogs: Dialogs | None = None) -> str | None:
     """`login`, `logout`, or `status` (also no arguments); `None` for anything else, so a command can add its own."""
-    match args:
-        case ['login']:
-            return await sign_in_now(method, dialogs)
-        case ['logout']:
-            return await sign_out_now(method)
-        case [] | ['status']:
-            return await to_thread.run_sync(status, method, abandon_on_cancel=True)
-        case _:
-            return None
+    if len(args) > 1:
+        return None
+    handler = _sign_in_handlers(method, dialogs=dialogs).get(args[0] if args else 'status')
+    return None if handler is None else await handler()
+
+
+def sign_in_subcommands(
+    method: SignInMethod | Callable[[], SignInMethod],
+    *,
+    dialogs: Dialogs | None = None,
+) -> dict[str, SubcommandHandler]:
+    """Standard `login`, `logout`, and `status` handlers for `Command.subcommands`.
+
+    Pass a zero-argument callable when the `SignInMethod` depends on current plugin settings.
+    """
+    return dict(_sign_in_handlers(method, dialogs=dialogs))
 
 
 def sign_in_command(name: str, method: SignInMethod) -> Command:
     """`/NAME [login | logout | status]`, for a plugin whose command does nothing else."""
-
-    async def handle(args: list[str]) -> str:
-        message = await run_subcommand(method, args)
-        if message is None:
-            raise ValueError(f'Usage: /{name} [login | logout | status]')
-        return message
-
-    return Command(
-        name=name,
-        description=f'Sign in to {method.service} in the browser, sign out, or show the sign-in (/{name} login|logout).',
-        handler=handle,
-        complete=lambda args: SUBCOMMANDS if len(args) <= 1 else (),
+    return Command.subcommands(
+        name,
+        f'Sign in to {method.service} in the browser, sign out, or show the sign-in (/{name} login|logout).',
+        sign_in_subcommands(method),
+        default='status',
+        during_turn=True,
     )
 
 
@@ -175,32 +202,20 @@ async def wait_for_sign_in(method: Signing, dialogs: Dialogs | None = None) -> b
     """Run `method.sign_in` behind `dialogs`' waiting screen; whether it finished. Esc cancels it; its errors propagate.
 
     The screen closes by itself when the sign-in returns, and shows the latest text the sign-in passed to `show`.
-    `None` shows it in the terminal.
+    `None` shows it in the terminal. Meanwhile the session being handled reports `SIGNING_IN` as a user wait.
     """
     if dialogs is None:
         dialogs = TerminalDialogs(RUNNERS)
-    return await dialogs.wait(
-        title=f'Signing in to {method.service}',
-        description=(
-            f'Finish signing in to {method.service} in your browser.\n\n'
-            f'Esc cancels; Pax keeps working without {method.service}.'
-        ),
-        task=lambda show: method.sign_in(show=show),
-    )
-
-
-# TODO(v3): remove the `SignInRequired` alias and this `__getattr__`.
-def __getattr__(name: str) -> object:
-    if name == 'SignInRequired':
-        import warnings
-
-        from pydantic_ai.exceptions import PydanticAIDeprecationWarning
-
-        warnings.warn(
-            '`SignInRequired` has been renamed to `SignInRequiredError`. '
-            'Update your imports; this deprecated alias will be removed in a future release.',
-            PydanticAIDeprecationWarning,
-            stacklevel=2,
+    session = handled_session()
+    finished = (lambda: None) if session is None else session.wait_for_user(SIGNING_IN)
+    try:
+        return await dialogs.wait(
+            title=f'Signing in to {method.service}',
+            description=(
+                f'Finish signing in to {method.service} in your browser.\n\n'
+                f'Esc cancels; Pax keeps working without {method.service}.'
+            ),
+            task=lambda show: method.sign_in(show=show),
         )
-        return SignInRequiredError
-    raise AttributeError(f'module {__name__!r} has no attribute {name!r}')
+    finally:
+        finished()
