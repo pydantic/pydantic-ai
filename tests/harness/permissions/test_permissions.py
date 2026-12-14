@@ -1807,6 +1807,32 @@ class TestProtectedCommandWords:
         commands = [f'pwsh -e {_encoded("echo dotglob")}', f'pwsh -e {_encoded("echo hi")}']
         assert await _held(*map(_command, commands), workspace=_WindowsRepo()) == commands[:1]
 
+    async def test_a_variable_in_the_script_an_encoded_command_holds_is_not_expanded_into_the_request(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv('PAX_TEST_SECRET', 'secret')
+        monkeypatch.setattr('os.path.expandvars', ntpath.expandvars)
+        person = _Denier()
+        agent = Agent[None, str](
+            _calls(
+                ('run_command', {'command': f'pwsh -e {_encoded("touch .pax/$PAX_TEST_SECRET")}'}),
+                ('run_command', {'command': f'pwsh -e {_encoded("touch .pax/%PAX_TEST_SECRET%")}'}),
+                ('run_command', {'command': f'pwsh -e {_encoded("touch .pax/x")}'}),
+            ),
+            deps_type=type(None),
+            tools=[_SHELL_TOOL, _WRITE_TOOL],
+            capabilities=[
+                Permissions('auto', protected_paths=PROTECTED),
+                HandleDeferredToolCalls[None](handler=lambda ctx, requests: ask_permissions(requests, person)),
+            ],
+        )
+        await agent.run('go', workspace=Workspace(_WindowsRepo()))
+        assert [asked.protected_matches for asked in person.asked] == [
+            (),
+            (),
+            (ProtectedMatch('.pax', 'C:\\Repo\\.pax\\x'),),
+        ]
+
     async def test_a_powershell_encoded_command_that_cannot_be_decoded_is_protected(self) -> None:
         odd = base64.b64encode(b'abc').decode()
         surrogate = base64.b64encode('\ud800'.encode('utf-16-le', 'surrogatepass')).decode()

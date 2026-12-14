@@ -680,6 +680,13 @@ def names_variable(text: str, *, posix: bool) -> bool:
     return '$' in text or (not posix and '%' in text)
 
 
+def command_names_variable(command: str, *, posix: bool) -> bool:
+    """Whether `command` may name a variable this process expands, in its text or, on Windows, in a script it decodes."""
+    if names_variable(command, posix=False):
+        return True
+    return not posix and any(names_variable(word, posix=False) for word in _words(command, posix=posix) or ())
+
+
 def _words(command: str, *, posix: bool, depth: int = 0) -> list[str] | None:
     """`command`'s words, their parts around a backtick or `=`, and what follows a short option's letters.
 
