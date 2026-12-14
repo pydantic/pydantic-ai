@@ -35,7 +35,13 @@ from pydantic_ai_pax.ui.prompt.prompt_surface import (
 from pydantic_ai_pax.ui.prompt.prompt_transcript import MarkdownBlock, TranscriptBuffer
 from pydantic_ai_pax.ui.prompt.transcript_view import TranscriptView
 from pydantic_ai_pax.ui.rendering import theme
-from pydantic_ai_pax.ui.terminal_osc import scan_terminal_controls
+from pydantic_ai_pax.ui.terminal_osc import (
+    ProgressState,
+    osc_notification,
+    osc_progress,
+    osc_title,
+    scan_terminal_controls,
+)
 from tests._regex_steps import GROWTH_LIMIT
 from tests.pax.surface_terminal import SurfaceTerminal
 
@@ -1571,7 +1577,15 @@ def test_markdown_changes_hold_the_lock_that_paints_take(
     assert free and not any(free), 'a paint on another thread could run mid-change'
 
 
-@pytest.mark.parametrize('control', ['\x1b]0;Auth refactor\x07', '\x1b]9;4;3\x07'])
+@pytest.mark.parametrize(
+    'control',
+    [
+        osc_title('Auth refactor'),
+        osc_progress(ProgressState.INDETERMINATE, env={}),
+        osc_progress(ProgressState.INDETERMINATE, env={'TMUX': '1'}),
+        osc_notification('Task finished.', env={'TMUX': '1'}),
+    ],
+)
 def test_title_and_progress_controls_do_not_force_a_full_repaint(control: str) -> None:
     screen = Screen()
     screen.surface.paint(ROWS)

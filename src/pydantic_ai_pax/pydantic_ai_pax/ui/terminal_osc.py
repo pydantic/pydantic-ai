@@ -38,6 +38,8 @@ class TerminalTitleState:
 
 def recolours(control: str) -> bool:
     """Whether a forwarded control may change the terminal's colours; titles, notifications and progress do not."""
+    if control.startswith(_TMUX_PREFIX):
+        control = control.removeprefix(_TMUX_PREFIX).replace('\x1b\x1b', '\x1b')
     return not control.startswith(('\x1b]0;', '\x1b]1;', '\x1b]2;', '\x1b]9;', SAVE_TITLE, RESTORE_TITLE))
 
 

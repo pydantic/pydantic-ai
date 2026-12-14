@@ -227,6 +227,7 @@ async def test_model_menu_rows_details_and_flow(tmp_path: Path) -> None:
     assert menu.details(MenuItem('stray', value='nope')) == ''
     assert menu.build() is not None
     marker = menu.settings_marker(object(), priced)
+    assert marker is not None
     # `Tab` closes the list for the model's settings menu, then the list opens again on that model.
     script = Script(
         lists=[pick('anthropic'), marker, pick('max_tokens'), MenuResult(cancelled=True), pick(priced.value)],
@@ -832,6 +833,7 @@ def test_a_provider_without_models_says_so(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     context, _ = make_context(tmp_path)
-    monkeypatch.setattr('pydantic_ai_pax.ui.menus.model_menu.menu_key', lambda: Key.ESCAPE)
+    keys = iter([Key.TAB, 'ctrl-s', Key.ESCAPE])
+    monkeypatch.setattr('pydantic_ai_pax.ui.menus.model_menu.menu_key', lambda: next(keys))
     assert ModelMenu(context).for_provider('openrouter').build().run().cancelled
     assert 'No models for this provider.' in capsys.readouterr().out

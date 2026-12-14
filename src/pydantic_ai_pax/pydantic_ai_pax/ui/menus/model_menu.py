@@ -292,9 +292,9 @@ class ModelMenu:
             .build()
         )
 
-    def settings_marker(self, menu: object, item: MenuItem) -> MenuResult:
-        """Tab: hand the model back to the loop tagged for its settings editor."""
-        return MenuResult(item=MenuItem(item.label, value=_EditSettings(str(item.value))))
+    def settings_marker(self, menu: object, item: MenuItem) -> MenuResult | None:
+        """Tab: hand the model back to the loop tagged for its settings editor; a placeholder row has none."""
+        return None if item.disabled else MenuResult(item=MenuItem(item.label, value=_EditSettings(str(item.value))))
 
     def choose(self, name: str) -> str:
         """Make `name` the model for the next prompt."""
