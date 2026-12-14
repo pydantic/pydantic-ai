@@ -513,7 +513,7 @@ class _WorkLogAfterAReset(AbstractCapability[None]):
     """With another strategy, `work_log` for a run whose history an earlier `reset` cleared.
 
     Its notice stays in the history, naming `search_work_log` and `read_work_log`, so the run keeps them.
-    A class, not a capability function, which code mode can't inspect.
+    It binds no file system, permissions or tool guard, as code mode, which can't see it before the run, trusts.
     """
 
     work_log: AbstractCapability[None]

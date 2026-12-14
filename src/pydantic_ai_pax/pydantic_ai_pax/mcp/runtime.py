@@ -374,7 +374,7 @@ class MCPServers:
 
 @dataclass
 class OnDemandServers(AbstractCapability[None]):
-    """`MCPServers.capability` for each run: a class, not a capability function, which code mode can't inspect."""
+    """`MCPServers.capability` for each run; it binds no file system, permissions or tool guard, as code mode, which can't see it before the run, trusts."""
 
     servers: MCPServers
 

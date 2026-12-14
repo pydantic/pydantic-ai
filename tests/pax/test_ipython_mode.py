@@ -760,7 +760,10 @@ class TestIPythonCodeModeBehavior:
         assert script.tool_names == [['run_code']]
 
     async def test_stock_plugins_allow_ipython_backend(self, tmp_path: Path) -> None:
-        """Pax's default plugins hide no permissions or tool guards, so stock Pax can use the IPython backend."""
+        """Pax's default plugins hide no permissions or tool guards, so stock Pax can use the IPython backend.
+
+        No model request is made: the refusal is decided from the capabilities before any, so no cassette applies.
+        """
         shell = _make_shell(tmp_path, Agent(TestModel()), builtin_plugins=STOCK_PLUGINS)
         try:
             await shell.loader.load_all()

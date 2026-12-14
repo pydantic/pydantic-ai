@@ -8,9 +8,10 @@ import io
 import json
 import re
 from collections.abc import AsyncIterable, AsyncIterator, Sequence
+from contextlib import AsyncExitStack
 from dataclasses import replace
 from pathlib import Path
-from typing import Literal
+from typing import Literal, cast
 
 import anyio
 from pydantic import BaseModel, JsonValue
@@ -35,6 +36,7 @@ from pydantic_ai.messages import (
     ModelMessage,
     ModelRequest,
     ModelResponse,
+    OperatorSource,
     RetryFeedbackPart,
     TextPart,
     ToolCallPart,
@@ -54,11 +56,15 @@ from pydantic_ai_harness.code_mode import (
     SpeculativeCallMissedEvent,
 )
 from pydantic_ai_harness.coder import Coder
+from pydantic_ai_harness.compaction import ResetNoticePart
 from pydantic_ai_harness.file_system import FileSystem
 from pydantic_ai_harness.guardrails import GuardrailResult, ToolGuardrail
 from pydantic_ai_harness.permissions import PermissionMode, PermissionRule, Permissions
+from pydantic_ai_harness.repo_context import RepoContext
 from pydantic_ai_harness.shell import Shell
+from pydantic_ai_harness.timers import Timers
 from pydantic_ai_harness.tool_call_judge import ToolCallJudge
+from pydantic_ai_harness.work_log import WorkLog
 from pydantic_ai_pax import Session, StreamRenderer
 from pydantic_ai_pax.app import create_stock_agent
 from pydantic_ai_pax.builtin_plugins.compaction import CompactionPlugin
@@ -77,10 +83,12 @@ from pydantic_ai_pax.runtime.sandbox_calls import SandboxCallFinishedEvent, Sand
 from pydantic_ai_pax.runtime.session_runtime import create_shell
 from pydantic_ai_pax.runtime.speculation import Speculation, SpeculationCounters
 from pydantic_ai_pax.runtime.speculative_mode import (
+    HOST_GUARDED_TOOLS,
     NATIVE_TOOLS,
     ShowSandboxCalls,
     SpeculativeExecution,
     WorkspaceCodeMode,
+    guarded_tools,
     guidance,
     speculative_capabilities,
 )
@@ -787,20 +795,28 @@ class TestWorkspaceMount:
         assert mount([coder, *plugin.capabilities]) == expected
 
     @pytest.mark.parametrize(
-        ('plugin_type', 'settings'),
+        ('plugin_type', 'settings', 'built'),
         [
-            (CompactionPlugin, {}),
-            (CompactionPlugin, {'strategy': 'reset'}),
-            (RepoContextPlugin, {}),
-            (MCPPlugin, {}),
-            (TimersPlugin, {}),
+            (CompactionPlugin, {}, WorkLog),
+            (CompactionPlugin, {'strategy': 'reset'}, WorkLog),
+            (RepoContextPlugin, {}, RepoContext),
+            (MCPPlugin, {'servers': {'docs': {'type': 'stdio', 'command': 'unused'}}}, Toolset),
+            (TimersPlugin, {}, Timers),
         ],
         ids=['compaction', 'compaction_reset', 'repo_context', 'mcp', 'timers'],
     )
     async def test_default_plugins_keep_the_mount(
-        self, tmp_path: Path, plugin_type: type[Plugin[BaseModel, None]], settings: dict[str, JsonValue]
+        self,
+        tmp_path: Path,
+        plugin_type: type[Plugin[BaseModel, None]],
+        settings: dict[str, JsonValue],
+        built: type[AbstractCapability[None]],
     ) -> None:
-        """Default plugins whose capabilities resolve per run hide no `FileSystem` or tool guard, so they cost no mount."""
+        """Default plugins whose capabilities resolve per run cost no mount, and what they resolve to guards nothing.
+
+        Code mode trusts what their `for_run` builds, so this resolves it too. No model request is made: the mount is
+        computed from the capabilities before any, so there is nothing for a cassette to record.
+        """
         host = PluginHost[None](
             name='plugin',
             console=Console(file=io.StringIO()),
@@ -813,8 +829,32 @@ class TestWorkspaceMount:
         coder = Coder[None](unrestricted_filesystem=True, repo_context=False)
         assert mount([coder, *plugin.capabilities]) == 'read-write'
 
+        # A history an earlier `reset` cleared, so compaction binds its work log.
+        notice = ResetNoticePart(content='Cleared.', source=OperatorSource(), number=1, work_log=None, kept_responses=0)
+        ctx = RunContext[None](
+            deps=None,
+            model=TestModel(),
+            usage=RunUsage(),
+            messages=[ModelRequest(parts=[notice])],
+            conversation_id=host.conversation.conversation_id,
+            workspace=Workspace(LocalWorkspaceBackend(tmp_path)),
+        )
+        leaves: list[AbstractCapability[None]] = []
+        async with AsyncExitStack() as stack:
+            if isinstance(plugin.plugin, TimersPlugin):
+                await stack.enter_async_context(plugin.plugin.timers.opened())
+            for capability in plugin.capabilities:
+                assert isinstance(capability, AbstractCapability)
+                (await cast('AbstractCapability[None]', capability).for_run(ctx)).apply(leaves.append)
+        assert any(isinstance(leaf, built) for leaf in leaves)
+        assert not any(isinstance(leaf, FileSystem | Permissions | DynamicCapability) for leaf in leaves)
+        assert not guarded_tools(leaves, HOST_GUARDED_TOOLS)
+
     async def test_stock_plugins_keep_the_mount(self, tmp_path: Path) -> None:
-        """Stock Pax binds every default plugin beside the sandbox, and still mounts its workspace."""
+        """Stock Pax binds every default plugin beside the sandbox, and still mounts its workspace.
+
+        No model request is made: the mount is computed before any, so there is nothing for a cassette to record.
+        """
         store = SettingsStore(tmp_path / 'config.db')
         store.set('run.code_mode', True)
         shell = create_shell(
@@ -936,7 +976,10 @@ class TestWorkspaceMount:
         assert guidance('remote').strip() in (instructions[0] or '')
 
     async def test_windows_workspace_is_mounted(self, tmp_path: Path) -> None:
-        """A `'windows'` workspace is this machine too, so the guidance describes its mount, not a remote one."""
+        """A `'windows'` workspace is this machine too, so the guidance describes its mount, not a remote one.
+
+        A function model reads the guidance: it is local instructions, which no provider response changes.
+        """
         instructions: list[str | None] = []
 
         def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:

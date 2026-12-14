@@ -78,10 +78,11 @@ they agree in the same PR.
 - **Pax moments are `on_<subject>_<moment>`** (`on_turn_start`). Core hooks stay
   core's, reached through a `Hooks` capability. Do not wrap a core hook in a
   plugin method.
-- **Built-in plugins bind capabilities code mode can inspect.** Code mode mounts
-  nothing beside a capability function or a `Hooks`, since neither shows what it
-  guards before the run. Build a per-run capability in a class's `for_run`, and
-  put a hook that checks no tool on your own capability.
+- **Built-in plugins bind no capability function or `Hooks`.** Code mode mounts
+  nothing beside either. A built-in may build a per-run capability in a class's
+  `for_run` only when what it builds binds no `FileSystem`, `Permissions` or tool
+  guard: code mode can't see it before the run, and trusts it. Put a hook that
+  checks no tool on your own capability.
 - **Payloads are kw-only dataclasses.** Not `BaseModel`. Pydantic is for the
   settings JSON boundary only.
 - **No `getattr`/`hasattr` on a plugin** to discover what it supports. It
