@@ -37,12 +37,10 @@ from pydantic_ai import ModelMessage, ModelRequestContext, ModelResponse, RunCon
 from pydantic_ai.capabilities import (
     AbstractCapability,
     AgentCapability,
-    CapabilityFunc,
     CombinedCapability,
     CompactionRequest,
     CompactionResult,
     CompactionThreshold,
-    Hooks,
     NativeCompaction,
     on_event,
 )
@@ -501,6 +499,36 @@ def configured_settings(plugins: PluginCatalog | None) -> CompactionSettings:
 
 
 @dataclass
+class _InheritForkWorkLog(AbstractCapability[None]):
+    """Start a fork's work log from the log it was forked from, at the fork's first run.
+
+    Pax tells no plugin about a fork, but a fork's history keeps the conversation ID of every message it copied.
+    Not a `Hooks`, beside which code mode mounts nothing, since it can't tell which tools one checks.
+    """
+
+    logs: SessionWorkLogStore
+
+    async def before_run(self, ctx: RunContext[None]) -> None:
+        assert ctx.conversation_id is not None, 'every run resolves a conversation id at its start'
+        await self.logs.inherit(ctx.conversation_id, ctx.messages)
+
+
+@dataclass
+class _WorkLogAfterAReset(AbstractCapability[None]):
+    """With another strategy, `work_log` for a run whose history an earlier `reset` cleared.
+
+    Its notice stays in the history, naming `search_work_log` and `read_work_log`, so the run keeps them.
+    Code mode can't see what this builds before the run and trusts it, so it must bind no `FileSystem`,
+    `Permissions` or tool guard.
+    """
+
+    work_log: AbstractCapability[None]
+
+    async def for_run(self, ctx: RunContext[None]) -> AbstractCapability[None]:
+        return await self.work_log.for_run(ctx) if _was_reset(ctx.messages) else self
+
+
+@dataclass
 class _ContextGauge(AbstractCapability[None]):
     """Show each request's size in the status row as it goes out; the response's reported usage replaces it."""
 
@@ -614,31 +642,10 @@ class CompactionPlugin(Plugin[CompactionSettings]):
                 threshold_tokens=self.settings.threshold_tokens,
             ),
             *self._history_search(),
-            self._fork_work_logs() if reset else self._work_log_after_a_reset(),
+            _InheritForkWorkLog(self._logs)
+            if reset
+            else _WorkLogAfterAReset(CombinedCapability[None]([self.work_log, _InheritForkWorkLog(self._logs)])),
         )
-
-    def _work_log_after_a_reset(self) -> CapabilityFunc[None]:
-        """With another strategy, the work log for a run whose history an earlier `reset` cleared.
-
-        Its notice stays in the history, naming `search_work_log` and `read_work_log`, so the run keeps them.
-        """
-        work_log = CombinedCapability[None]([self.work_log, self._fork_work_logs()])
-        return lambda ctx: work_log if _was_reset(ctx.messages) else None
-
-    def _fork_work_logs(self) -> Hooks[None]:
-        """Start a fork's work log from the log it was forked from, at the fork's first run.
-
-        Pax tells no plugin about a fork, but a fork's history keeps the conversation ID of every message it copied.
-        """
-        logs = self._logs
-        hooks = Hooks[None]()
-
-        @hooks.on.before_run
-        async def inherit(ctx: RunContext[None]) -> None:
-            assert ctx.conversation_id is not None, 'every run resolves a conversation id at its start'
-            await logs.inherit(ctx.conversation_id, ctx.messages)
-
-        return hooks
 
     def _history_search(self) -> tuple[ConversationSearch[None], ...]:
         """With `search_history` on, a search over the steps this conversation saved, where compaction keeps the originals.
