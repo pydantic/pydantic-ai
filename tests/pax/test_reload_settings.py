@@ -206,10 +206,10 @@ async def test_reload_checks_project_permissions_against_the_saved_mode(
     assert shell.context.project.pending == {'run.permissions': 'full'}
 
 
-async def test_reload_waits_for_import_warming_and_exit_stops_it(
+async def test_exit_stops_import_warming_and_reload_does_not(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rebuilt: list[SessionRuntime[None, str]]
 ) -> None:
-    """`/reload` re-imports only after warming finished; `/exit` stops warming between modules instead of waiting."""
+    """`/exit` stops warming between modules instead of waiting; `/reload` leaves it to finish."""
     warmings: list[warm_imports.Warming] = []
     start = warm_imports.start
 
@@ -218,12 +218,12 @@ async def test_reload_waits_for_import_warming_and_exit_stops_it(
         return warming
 
     monkeypatch.setattr(warm_imports, 'start', recorded)
-    at_reload: list[tuple[bool, bool]] = []
+    stopped_at_reload: list[bool] = []
     rebuild = app.reload_clai
 
     def reload(build: Callable[[], SessionRuntime[None, str]]) -> SessionRuntime[None, str]:
         [warming] = warmings
-        at_reload.append((warming.is_alive(), warming.stopped.is_set()))
+        stopped_at_reload.append(warming.stopped.is_set())
         return rebuild(build)
 
     monkeypatch.setattr(app, 'reload_clai', reload)
@@ -236,7 +236,7 @@ async def test_reload_waits_for_import_warming_and_exit_stops_it(
         store=SettingsStore(tmp_path / 'config.db'),
         builtin_plugins=[],
     )
-    assert at_reload == [(False, False)]
+    assert stopped_at_reload == [False]
     [warming] = warmings
     assert warming.stopped.is_set()
 
