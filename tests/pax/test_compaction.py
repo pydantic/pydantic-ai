@@ -2154,11 +2154,22 @@ async def test_a_decision_model_puts_relevance_compaction_ahead_of_the_strategy(
 
 
 async def test_the_decision_models_client_closes_at_session_end() -> None:
-    """Not a VCR test: a cassette records requests, not whether the decision model's client is closed."""
+    """Even when closing the chain fails.
+
+    Not a VCR test: a cassette records requests, not whether the decision model's client is closed.
+    """
     judge = http_judge()
     loaded = await load_prepared(CompactionPlugin, decision_host('compaction', decision_model=NAME, judge=judge))
+    compaction = loaded.plugin
+    assert isinstance(compaction, CompactionPlugin)
     assert not judge.client.is_closed
-    await loaded.dispatch(SessionEnd(reason='exit'))
+
+    async def fail() -> None:
+        raise RuntimeError('chain close failed')
+
+    compaction.chain.aclose = fail
+    with pytest.raises(RuntimeError, match='chain close failed'):
+        await compaction.on_session_end(SessionEnd(reason='exit'))
     assert judge.client.is_closed
 
 

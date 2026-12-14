@@ -765,8 +765,10 @@ class CompactionPlugin(Plugin[CompactionSettings]):
     async def on_session_end(self, event: SessionEnd) -> None:
         self.host.status.context_window = None
         self.host.status.context_alert = False
-        await self.chain.aclose()
-        await self._models.aclose()
+        try:
+            await self.chain.aclose()
+        finally:
+            await self._models.aclose()
 
     async def _compact_natively(self, before: list[ModelMessage], model: Model | str) -> str | None:
         """`/compact` with the provider's compaction, or `None` to leave it to the chain.
