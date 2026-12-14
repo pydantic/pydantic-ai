@@ -204,6 +204,21 @@ async def test_oversized_urls_remain_visible_without_repeated_metadata(*, length
         assert output.getvalue().count(url) == 1
 
 
+@pytest.mark.parametrize('length', [2048, 2520])
+async def test_history_replay_caps_wrapped_bare_urls(length: int) -> None:
+    """`smooth=False`, as `/resume` replays history, repeats a wrapped URL's metadata only while it is within `MAX_LINK`."""
+    url = 'https://example.com/' + 'x' * (length - len('https://example.com/'))
+    output = io.StringIO()
+    console = Console(file=output, force_terminal=True, width=80)
+    renderer = StreamRenderer(console, stop_loading=lambda: None, smooth=False)
+    await renderer.on_stream_event(PartStartEvent(index=0, part=TextPart(f'See {url} now')))
+    await renderer.finish()
+    assert ''.join(Text.from_ansi(output.getvalue()).plain.split()) == f'See{url}now'
+    assert ('\x1b]8;;' + url in output.getvalue()) is (length <= MAX_LINK)
+    if length > MAX_LINK:
+        assert len(output.getvalue()) < 2 * length
+
+
 def test_oversized_url_does_not_amplify_slow_label_chunks() -> None:
     output = io.StringIO()
     writer = LinkOutput(output=output)

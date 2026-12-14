@@ -215,7 +215,8 @@ class MarkdownRenderer(Renderer):
             return url
         # Reset only the foreground so surrounding bold and thinking dim continue after the link.
         label = f'{fg_color(self.style.link)}{url}\x1b[39m'
-        link = make_link(url, label) if self.features.hyperlinks else f'{UNDERLINE_ON}{label}{UNDERLINE_OFF}'
+        linked = self.features.hyperlinks and len(url) <= MAX_LINK
+        link = make_link(url, label) if linked else f'{UNDERLINE_ON}{label}{UNDERLINE_OFF}'
         return link + self._enclosing
 
 
@@ -657,14 +658,21 @@ class StreamRenderer:
         """Go on with the open part where the console prints now, as when the terminal shows another session."""
         index, thinking, buffer = self._index, self._thinking, self._buffer
         continuation = markdown.continuation()
-        # The line still arriving goes where the rest of the part does.
-        self._buffer = ''
-        await self.finish()
+        self._carry_buffer()
+        # A trailing blank line would land on the new surface, inside the part.
+        await self._drain_markdown()
+        self._close_group()
         self._index, self._thinking = index, thinking
         self._start_part(continuation)
         self._buffer = buffer
         if self._block is not None:
             self._block.extend(buffer)
+
+    def _carry_buffer(self) -> None:
+        """Take the line still arriving out of the open part, as it goes where the rest of the part does."""
+        if self._block is not None and self._block.source is not None:
+            self._block.source = self._block.source.removesuffix(self._buffer)
+        self._buffer = ''
 
     def _start_part(self, continuation: tuple[Parser, str] | None = None) -> None:
         # Before the part's transcript item opens, so the blank line lands above it.
@@ -688,6 +696,8 @@ class StreamRenderer:
         if self.console.is_terminal and self.smooth:
             self._writer = self._make_writer(output)
             self._writer.start()
+        elif self.console.is_terminal:
+            output = LinkOutput(output=output)
         self._markdown = MarkdownPipeline(
             output=self._writer or output,  # pyright: ignore[reportArgumentType]
             console=self.console,
