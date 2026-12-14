@@ -4,7 +4,7 @@ import dataclasses
 import inspect
 from dataclasses import dataclass
 from datetime import date
-from typing import Annotated
+from typing import Annotated, Any, cast
 
 import pytest
 from pydantic import BaseModel, ConfigDict, Field, Json, SecretStr, computed_field, with_config
@@ -910,11 +910,12 @@ async def test_only_capability_operation_payloads_after_processed_history_carry_
     ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage(), run_id='run', run_step=1)
 
     unset = transport.dump(CapabilityOperationParams(ctx, arguments={}))
-    assert isinstance(unset['run_context'], dict)
-    assert '_history_processed' not in unset['run_context']
+    unset_context = cast(dict[str, Any], unset['run_context'])
+    assert '_history_processed' not in unset_context
     assert not transport.load(unset, runtime=None).history_processed
 
     processed = transport.dump(CapabilityOperationParams(ctx, arguments={}, history_processed=True))
-    assert isinstance(processed['run_context'], dict)
-    assert processed['run_context']['_history_processed'] is True
+    processed_context = cast(dict[str, Any], processed['run_context'])
+    assert processed_context['_history_processed'] is True
+    assert {k: v for k, v in processed_context.items() if k != '_history_processed'} == unset_context
     assert transport.load(processed, runtime=None).history_processed

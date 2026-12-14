@@ -283,6 +283,7 @@ class RenderCapabilityOperationTransport(Generic[AgentDepsT], RenderJSONTranspor
     def dump(self, params: CapabilityOperationParams) -> JSONObject:
         payload = _CapabilityOperationPayload(
             arguments=dump_json_object(dict[str, object], params.arguments),
+            # The flag sits beside the codec's own keys, which `load` splits off before the codec reads them.
             run_context=serialized_with_history_processed(self._context_codec.dump(params.run_context), params),
             model_id=params.model_id,
         )

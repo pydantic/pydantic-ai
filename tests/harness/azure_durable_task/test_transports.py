@@ -6,7 +6,7 @@ from dataclasses import replace
 from datetime import datetime, timedelta
 from functools import partial
 from importlib import import_module
-from typing import Annotated, Any, Self
+from typing import Annotated, Any, Self, cast
 from uuid import UUID
 
 import pytest
@@ -804,13 +804,12 @@ async def test_only_capability_operation_activity_inputs_after_processed_history
 
     async with capability._activity_scope(None):  # pyright: ignore[reportPrivateUsage]
         unset = transport.dump(CapabilityOperationParams(ctx, arguments={}))
-        assert isinstance(unset, dict) and isinstance(unset['parameters'], dict)
-        assert isinstance(unset['parameters']['context'], dict)
-        assert '_history_processed' not in unset['parameters']['context']['context']
+        unset_context = cast(dict[str, Any], unset)['parameters']['context']['context']
+        assert '_history_processed' not in unset_context
         assert not transport.load(unset, runtime=None).history_processed
 
         processed = transport.dump(CapabilityOperationParams(ctx, arguments={}, history_processed=True))
-        assert isinstance(processed, dict) and isinstance(processed['parameters'], dict)
-        assert isinstance(processed['parameters']['context'], dict)
-        assert processed['parameters']['context']['context']['_history_processed'] is True
+        processed_context = cast(dict[str, Any], processed)['parameters']['context']['context']
+        assert processed_context['_history_processed'] is True
+        assert {k: v for k, v in processed_context.items() if k != '_history_processed'} == unset_context
         assert transport.load(processed, runtime=None).history_processed
