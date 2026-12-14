@@ -29,6 +29,7 @@ from pydantic_ai.messages import (
     post_compaction_window,
 )
 from pydantic_ai.tools import AgentDepsT, RunContext, ToolDefinition, ToolSelector
+from pydantic_ai_harness._code_tools import check_native_capabilities
 from pydantic_ai_harness._combine import one_per_id
 
 # From `_monty_exec`, whose guarded import names the `code-mode` extra when `pydantic-monty` is missing.
@@ -359,10 +360,7 @@ class CodeMode(AbstractCapability[AgentDepsT]):
                 f"`speculate` accepts a list of tool names or the string 'declared', not {self.speculate!r}. "
                 'To allowlist one tool, pass a one-element list.'
             )
-        entries: Sequence[object] = self.native_capabilities
-        for entry in entries:
-            if not (isinstance(entry, type) and issubclass(entry, AbstractCapability)):
-                raise UserError(f'`native_capabilities` takes capability classes such as `FileSystem`, not {entry!r}.')
+        check_native_capabilities(self.native_capabilities)
 
     @classmethod
     def from_spec(

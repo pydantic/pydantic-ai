@@ -19,7 +19,7 @@ from pydantic_core import to_json, to_jsonable_python
 from typing_extensions import TypedDict, TypeIs
 
 from pydantic_ai import AbstractToolset, RunContext, ToolDefinition, WrapperToolset
-from pydantic_ai.capabilities import AbstractCapability, WrapperCapability
+from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.durable_exec import DurabilityEngineSpec
 from pydantic_ai.durable_exec._capability_operation import durable_operation_dispatch
 from pydantic_ai.durable_exec._patches import replay_patched
@@ -60,6 +60,7 @@ from pydantic_ai_harness._code_tools import (
     NestedCallOutcome,
     can_be_sandboxed,
     contains_multimodal,
+    from_native_capability,
     partition_callable_tools,
     record_nested_call,
     run_nested_call,
@@ -1128,12 +1129,12 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
     max_retries: int = 3
     """Maximum number of retries for the `run_code` tool (syntax errors count as retries)."""
 
-    native_capabilities: Sequence[type[AbstractCapability[Any]]] = field(default=(), kw_only=True)
-    """Capability classes whose tools stay native, matched against each tool's contributing capability."""
-
     # Keyword-only: `os_access`, `mount`, and `dynamic_catalog` shipped as positional parameters,
     # so inserting these into the positional sequence would silently rebind existing callers'
     # arguments (an `OSAccess` passed fourth would land in `max_tool_calls`).
+    native_capabilities: Sequence[type[AbstractCapability[Any]]] = field(default=(), kw_only=True)
+    """Capability classes whose tools stay native, matched against each tool's contributing capability."""
+
     max_tool_calls: int = field(default=100, kw_only=True)
     """Maximum nested tool calls dispatched by one `run_code` invocation.
 
@@ -1534,19 +1535,9 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
         """Whether `tools` sandboxes `tool_def`; `'all'` leaves `ToolDefinition.defer` tools native."""
         if self.tools == 'all' and tool_def.defer:
             return False
-        if self._from_native_capability(ctx, tool_def):
+        if from_native_capability(ctx, tool_def, self.native_capabilities):
             return False
         return await matches_tool_selector(self.tools, ctx, tool_def)
-
-    def _from_native_capability(self, ctx: RunContext[AgentDepsT], tool_def: ToolDefinition) -> bool:
-        """Whether the tool's capability, or one it wraps (e.g. `PrefixTools`), is a `native_capabilities` instance."""
-        kinds = tuple(self.native_capabilities)
-        owner = ctx.capabilities.get(tool_def.capability_id or '')
-        while owner is not None:
-            if isinstance(owner, kinds):
-                return True
-            owner = owner.wrapped if isinstance(owner, WrapperCapability) else None
-        return False
 
     async def call_tool(
         self, name: str, tool_args: dict[str, Any], ctx: RunContext[AgentDepsT], tool: ToolsetTool[AgentDepsT]

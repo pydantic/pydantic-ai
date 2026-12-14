@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from typing import Annotated, Any, NotRequired, Self
 
@@ -20,6 +21,7 @@ from pydantic_ai.toolsets.abstract import SchemaValidatorProt, ToolsetTool
 from pydantic_ai_harness._code_tools import (
     can_be_sandboxed,
     contains_multimodal,
+    from_native_capability,
     partition_callable_tools,
     record_nested_call,
     run_nested_call,
@@ -199,6 +201,9 @@ class IPythonCodeModeToolset(WrapperToolset[AgentDepsT]):
     max_retries: int = 3
     """Maximum number of retries for the `run_code` tool; a cell that raises counts as one."""
 
+    native_capabilities: Sequence[type[AbstractCapability[Any]]] = field(default=(), kw_only=True)
+    """Capability classes whose tools stay native, matched against each tool's contributing capability."""
+
     max_tool_calls: int = field(default=100, kw_only=True)
     """Maximum function calls one `run_code` call may make; calls past it raise in the kernel."""
 
@@ -267,6 +272,7 @@ class IPythonCodeModeToolset(WrapperToolset[AgentDepsT]):
             if (
                 can_be_sandboxed(tool_def)
                 and ctx.is_tool_available(tool_def)
+                and not from_native_capability(ctx, tool_def, self.native_capabilities)
                 and await matches_tool_selector(self.tool_selector, ctx, tool_def)
             ):
                 in_kernel[name] = tool

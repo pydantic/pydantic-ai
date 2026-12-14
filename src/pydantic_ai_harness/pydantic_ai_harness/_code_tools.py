@@ -12,6 +12,7 @@ from dataclasses import dataclass, replace
 from typing import Any
 
 from pydantic_ai import ToolDefinition
+from pydantic_ai.capabilities import AbstractCapability, WrapperCapability
 from pydantic_ai.computer_use import COMPUTER_KIND
 from pydantic_ai.exceptions import ApprovalRequired, CallDeferred, UsageLimitExceeded, UserError
 from pydantic_ai.function_signature import FunctionSignature, _to_python_identifier  # pyright: ignore[reportPrivateUsage]
@@ -76,6 +77,26 @@ def can_be_sandboxed(tool_def: ToolDefinition) -> bool:
     if metadata.get(FOLD_INTO_CODE_MODE) is True:
         return True
     return metadata.get(NATIVE_IN_CODE_MODE) is not True and not is_code_execution_tool(tool_def)
+
+
+def check_native_capabilities(classes: Sequence[object]) -> None:
+    """Refuse a `native_capabilities` entry that isn't a capability class."""
+    for entry in classes:
+        if not (isinstance(entry, type) and issubclass(entry, AbstractCapability)):
+            raise UserError(f'`native_capabilities` takes capability classes such as `FileSystem`, not {entry!r}.')
+
+
+def from_native_capability(
+    ctx: RunContext[Any], tool_def: ToolDefinition, classes: Sequence[type[AbstractCapability[Any]]]
+) -> bool:
+    """Whether the tool's capability, or one it wraps (e.g. `PrefixTools`), is an instance of one of `classes`."""
+    kinds = tuple(classes)
+    owner = ctx.capabilities.get(tool_def.capability_id or '')
+    while owner is not None:
+        if isinstance(owner, kinds):
+            return True
+        owner = owner.wrapped if isinstance(owner, WrapperCapability) else None
+    return False
 
 
 def is_code_execution_tool(tool_def: ToolDefinition) -> bool:
