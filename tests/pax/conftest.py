@@ -19,7 +19,7 @@ from pydantic_ai_pax.config import Settings, credential_store
 from tests.pax.cli_runner import CliRunner
 
 # Keep browser-only fixtures out of ordinary test collection.
-collect_ignore: list[str] = ['browser'] if os.environ.get('CLAI2_BROWSER_TESTS') != '1' else []
+collect_ignore: list[str] = ['browser'] if os.environ.get('PAX_BROWSER_TESTS') != '1' else []
 
 
 @pytest.fixture(scope='session')

@@ -169,7 +169,8 @@ def test_login_choices_group_and_describe_providers(monkeypatch: pytest.MonkeyPa
         ('plugin', 'claude', 'claude-code'),
         ('plugin', 'solo', 'solo'),
         ('connection', 'openrouter', 'openrouter'),
-        ('connection', 'vllm', 'vllm'),
+        ('connection', 'openai-compatible', 'openai-compatible'),
+        ('connection', 'anthropic-compatible', 'anthropic-compatible'),
         ('api key', 'anthropic', 'anthropic'),
         ('api key', 'openai', 'openai'),
     ]
@@ -277,6 +278,47 @@ async def test_plain_names_pool_accounts_while_the_setting_is_on(tmp_path: Path)
     assert answers(await resolver.resolve('claude-code:opus')) == ['default answered opus']
     with pytest.raises(UserError, match=r'claude-code@Work:opus: Profile .Work. must be'):
         await resolver.resolve('claude-code@Work:opus')
+
+
+async def test_a_pool_skips_a_plugin_account_whose_sign_in_is_gone(tmp_path: Path) -> None:
+    # A plugin keeps its own tokens, so `/accounts` lists `work` after they are gone; only building its model tells.
+    built: list[str] = []
+    signed_in = True
+
+    def resolve(name: str) -> Model:
+        if not signed_in:
+            raise UserError('Sign in to Claude Code first: /login claude-code.')
+        built.append(name)
+        return TestModel(custom_output_text=f'default answered {name}')
+
+    def resolve_profile(name: str, profile: str) -> Model:
+        raise UserError(f'Sign in to Claude Code first: /login claude-code@{profile}.')
+
+    providers = {'claude-code': ModelProvider(prefix='claude-code', resolve=resolve, resolve_profile=resolve_profile)}
+    store = store_at(tmp_path)
+    resolver = ModelResolver(
+        console=Console(file=io.StringIO()),
+        plugins=lambda: providers,
+        store=store,
+        settings=lambda: Settings(pool_accounts=True),
+    )
+    remember(store, login='claude', profile=None, plugin=plugin_login())
+    remember(store, login='claude', profile='work', plugin=plugin_login())
+    store.move_account(provider='claude-code', profile='work', offset=-1)
+    # The pool had two accounts, so the one left still runs plain names, pinned.
+    assert await resolver.expand('claude-code:opus') == ['claude-code@default:opus']
+    assert await resolver.expand('claude-code@*:opus') == ['claude-code@default:opus']
+    built.clear()
+    assert answers(await resolver.resolve('claude-code:opus')) == ['default answered opus']
+    assert built == ['opus']  # The model built to check the account is the one that runs.
+    # Naming the account still says how to sign in to it.
+    with pytest.raises(UserError, match='/login claude-code@work'):
+        await resolver.resolve('claude-code@work:opus')
+    # With every account signed out, the pool says how to sign in again rather than falling back.
+    signed_in = False
+    for name in ('claude-code:opus', 'claude-code@*:opus'):
+        with pytest.raises(UserError, match='/login claude-code@work'):
+            await resolver.resolve(name)
 
 
 async def test_set_accounts_pool_applies_to_the_next_run(tmp_path: Path) -> None:
