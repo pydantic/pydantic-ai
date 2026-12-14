@@ -7774,7 +7774,7 @@ def test_cache_key_run_context_projection_forks_on_the_egress_proxy() -> None:
 
     def projected(network: Network) -> dict[str, Any]:
         ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage(), network=network)
-        return _replace_run_context({'ctx': ctx})['ctx']
+        return projected_cache_inputs({'ctx': ctx})['ctx']
 
     assert 'network' not in projected(Network())
     first = projected(Network(proxy=EgressProxy('http://user:secret@proxy-a.internal:3128')))

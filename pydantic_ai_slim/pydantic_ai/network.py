@@ -63,12 +63,14 @@ class EgressProxy:
             object.__setattr__(self, 'headers', dict(self.headers))
 
     def __repr__(self) -> str:
-        parts = urlsplit(self.url)
-        if '@' in parts.netloc:
-            _, _, host_port = parts.netloc.rpartition('@')
-            redacted_url = urlunsplit(parts._replace(netloc=f'***@{host_port}'))
-        else:
-            redacted_url = self.url
+        # Imported here: `_utils` is not yet importable while `RunContext` imports this module.
+        from ._utils import redact_url
+
+        # Without its user info and with every query value replaced; the user info is marked as there.
+        parts = urlsplit(redact_url(self.url))
+        if '@' in urlsplit(self.url).netloc:
+            parts = parts._replace(netloc=f'***@{parts.netloc}')
+        redacted_url = urlunsplit(parts)
         redacted_headers = dict.fromkeys(self.headers, '***') if self.headers is not None else None
         return f'EgressProxy(url={redacted_url!r}, headers={redacted_headers!r}, verify={self.verify!r})'
 

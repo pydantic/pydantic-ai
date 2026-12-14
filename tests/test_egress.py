@@ -40,6 +40,7 @@ from pydantic_ai.capabilities import (
     WebFetch,
     WrapperCapability,
 )
+from pydantic_ai.common_tools.web_fetch import web_fetch_tool
 from pydantic_ai.durable_exec import DurabilityEngineSpec, DurableRunContext
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
@@ -537,14 +538,17 @@ class TestEgressRouting:
         ]
 
     async def test_without_egress_the_fetch_error_keeps_its_text(self) -> None:
+        """Without a proxy the model reads the connection failure itself, not the proxy message."""
         agent = Agent(
             calls_then_replies('web_fetch', {'url': 'http://127.0.0.1:1/hello'}),
-            capabilities=[WebFetch(native=False, local=True)],
+            capabilities=[WebFetch(native=False, local=web_fetch_tool(allow_local_urls=True))],
         )
         result = await agent.run('fetch it')
 
         (message,) = retry_messages(result.all_messages())
+        assert message.startswith('Failed to fetch http://127.0.0.1:1/hello: ')
         assert 'proxy request failed' not in message
+        assert 'All connection attempts failed' in message
 
 
 def retry_messages(messages: list[ModelMessage]) -> list[str]:
@@ -677,6 +681,7 @@ class TestEgressProxy:
         assert "url='http://***@proxy.internal:3128'" in redacted
         assert "headers={'X-Proxy-Token': '***'}" in redacted
         assert 'tok-s3cr3t' not in repr(EgressProxy('http://tok-s3cr3t@proxy.internal:3128'))
+        assert 'gateway-token' not in repr(EgressProxy('https://proxy.internal/gateway?token=gateway-token'))
 
     def test_an_explicit_proxy_authorization_header_overrides_the_url_credentials(self) -> None:
         proxy = to_httpx2_proxy(
