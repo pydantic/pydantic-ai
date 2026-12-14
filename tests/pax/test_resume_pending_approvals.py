@@ -507,6 +507,16 @@ async def test_pending_row_previews_pending_counts_not_recovery_text(
     assert 'Pending approvals: 1. Pending questions: 0.' in previews[0]
     assert 'Unknown effects:' not in previews[0]
 
+    # Browsed from another folder, the same pause previews as the interrupted turn resuming there loads.
+    elsewhere = tmp_path / 'elsewhere'
+    elsewhere.mkdir()
+    other, _ = _shell(elsewhere, tmp_path / 'preview_after', _removing_agent(ran))
+    assert await other.sessions.command([]) == ''
+    await other.close('exit')
+    assert len(previews) == 2
+    assert 'Pending approvals:' not in previews[1]
+    assert 'Unknown effects:' in previews[1]
+
 
 async def test_cancelled_approval_settles_on_restart_and_clears_on_new_prompt(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
