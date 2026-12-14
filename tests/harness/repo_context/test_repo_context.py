@@ -617,7 +617,7 @@ Instruction files (`AGENTS.md`, `CLAUDE.md`) apply to the directory they are in 
         _write(repo / 'AGENTS.md', 'repo root')
         _write(repo / 'packages' / 'AGENTS.md', 'packages')
         _write(repo / 'packages' / 'foo' / 'AGENTS.md', 'foo package')
-        cap = RepoContext[object](walk_up='repo_root', nested_traversal=False)
+        cap = RepoContext[object](nested_traversal=False)
         ctx = _run_context(workspace=Workspace(LocalWorkspaceBackend(repo / 'packages' / 'foo')))
         await cap.before_run(ctx)
         assert _render_capability_instructions(cap, ctx) == snapshot("""\
@@ -650,15 +650,21 @@ project
         with pytest.raises(UserError, match=r"takes a sequence of names, e\.g\. `\('\.git',\)`"):
             RepoContext[object](root_markers='.git')
 
-    def test_home_dir_and_a_repo_root_walk_up_are_exclusive(self, tmp_path: Path) -> None:
-        with pytest.raises(UserError, match="either `home_dir` or `walk_up='repo_root'`"):
-            RepoContext[object](home_dir=tmp_path, walk_up='repo_root')
+    async def test_home_dir_replaces_the_repo_root_as_the_stopping_point(self, tmp_path: Path) -> None:
+        _write(tmp_path / 'AGENTS.md', 'home')
+        (tmp_path / 'repo' / '.git').mkdir(parents=True)
+        _write(tmp_path / 'repo' / 'AGENTS.md', 'repo root')
+        cap = RepoContext[object](home_dir=tmp_path, nested_traversal=False)
+        assert cap.walk_up == 'repo_root'
+        ctx = _run_context(workspace=Workspace(LocalWorkspaceBackend(tmp_path / 'repo')))
+        await cap.before_run(ctx)
+        assert 'home' in (_render_capability_instructions(cap, ctx) or '')
 
-    async def test_by_default_only_the_working_dir_is_scanned(self, tmp_path: Path) -> None:
+    async def test_walk_up_none_scans_only_the_working_dir(self, tmp_path: Path) -> None:
         (tmp_path / '.git').mkdir()
         _write(tmp_path / 'AGENTS.md', 'repo root')
         _write(tmp_path / 'project' / 'AGENTS.md', 'project')
-        cap = RepoContext[object](nested_traversal=False)
+        cap = RepoContext[object](walk_up=None, nested_traversal=False)
         ctx = _run_context(workspace=Workspace(LocalWorkspaceBackend(tmp_path / 'project')))
         await cap.before_run(ctx)
         assert _render_capability_instructions(cap, ctx) == '<context-file path="AGENTS.md">\nproject\n</context-file>'
