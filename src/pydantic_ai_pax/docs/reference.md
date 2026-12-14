@@ -2174,8 +2174,8 @@ would continue in, from the conversation and the agent's capabilities, calling i
 none of a run's hooks. A line never creates an environment: a sandbox that your first prompt sets up refuses
 `!` lines until then. Pax also refuses them, and saves nothing, for an agent that chooses its workspace in runs
 of its own, such as a durable engine's agent, rather than run them here, where the agent's commands don't. A
-workspace that only a capability function returns isn't known until a run starts, so Pax doesn't check it: a
-`!` line runs on this machine unless another workspace capability is registered after the function.
+capability function isn't called to decide whether a line leaves this machine: a `!` line runs here unless
+another workspace capability is registered after the function.
 
 A bare `!` or `!!` is sent to the agent as an ordinary prompt. Queued `!` lines
 run in order with other queued input. `/help` lists the syntax.
