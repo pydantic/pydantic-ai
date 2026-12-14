@@ -84,26 +84,24 @@ def test_privileged_jobs_calling_dot_slash_check_out_the_default_branch():
     """
     offenders: dict[tuple[str, str], list[str]] = {}
     for job_id, job in _privileged_jobs():
+        checked_out: dict[str, str] = {}
         for step in job.steps:
-            if not step.uses.startswith('./'):
-                continue
-            checkout_path = '.gh-aw-detector' if step.uses.startswith('./.gh-aw-detector/') else ''
-            refs = [
-                other.options.get('ref', '')
-                for other in job.steps
-                if other.action == 'actions/checkout' and other.options.get('path', '') == checkout_path
-            ]
-            if '' in refs:
-                # Without `ref`, the checkout is the workflow's own commit: the default branch unless a pull request
-                # event or a manual run picks another.
-                triggers = TypeAdapter(dict[str, object] | list[str] | str).validate_python(
-                    TypeAdapter(dict[str, object]).validate_python(load(GITHUB / 'workflows' / job_id[0]))['on']
-                )
-                events = {triggers} if isinstance(triggers, str) else set(triggers)
-                if not events & PULL_REQUEST_EVENTS:
-                    continue
-            if not any(ref in TRUSTED_CHECKOUT_REFS for ref in refs):
-                offenders.setdefault(job_id, []).append(step.uses)
+            if step.action == 'actions/checkout':
+                checked_out[step.options.get('path', '')] = step.options.get('ref', '')
+            elif step.uses.startswith('./'):
+                ref = checked_out.get('.gh-aw-detector' if step.uses.startswith('./.gh-aw-detector/') else '')
+                if ref == '':
+                    # Without `ref`, the checkout is the workflow's own commit: the default branch unless a pull
+                    # request event picks another. A manual run picks one too, as `job.workflow_sha` does.
+                    triggers = TypeAdapter(dict[str, object] | list[str] | str).validate_python(
+                        TypeAdapter(dict[str, object]).validate_python(load(GITHUB / 'workflows' / job_id[0]))['on']
+                    )
+                    events = {triggers} if isinstance(triggers, str) else set(triggers)
+                    trusted = not events & PULL_REQUEST_EVENTS
+                else:
+                    trusted = ref in TRUSTED_CHECKOUT_REFS
+                if not trusted:
+                    offenders.setdefault(job_id, []).append(step.uses)
     assert offenders == {}
 
 

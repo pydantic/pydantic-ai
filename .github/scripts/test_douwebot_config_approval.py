@@ -723,7 +723,7 @@ def test_prior_findings_skip_only_heads_that_already_have_douwebot_findings(
 
 # Callers on a pull request event never restore a cache, so they install every run.
 NO_CACHE_CALLERS = {'bots.yml', 'pr-review-checks.yml'}
-CALLS_SETUP_TOOLS = re.compile(r'uses: \./(?:\.gh-aw-detector/)?\.github/actions/setup-douwebot-tools')
+CALLS_SETUP_TOOLS = re.compile(r"""uses: ["']?\./(?:\.gh-aw-detector/)?\.github/actions/setup-douwebot-tools""")
 
 
 def test_setup_douwebot_tools_installs_opencode_from_its_lockfile():
