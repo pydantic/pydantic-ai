@@ -181,6 +181,18 @@ def test_each_turn_enters_and_closes_its_model(make_web: MakeWeb) -> None:
     assert (model.entered - before[0], model.open) == (1, before[1])
 
 
+def test_a_turn_on_a_model_name_leaves_it_to_core(make_web: MakeWeb) -> None:
+    """A default model name reaches core unentered, which builds the model, so its error is the turn's."""
+    web_ = make_web(Agent('nowhere:model', deps_type=type(None), defer_model_check=True), extra=[WORKSPACES])
+    with web_.client.websocket_connect(
+        f'/ws?token={TOKEN}&protocol={PROTOCOL}', headers={'origin': 'http://testserver'}
+    ) as socket:
+        opened(socket)
+        web_.post('/api/orchestrator/input', {'text': 'Say hello'})
+        ended = orchestrator_until(socket, TurnEnded)[1]
+    assert (ended.outcome, ended.error) == ('failed', 'Unknown model: nowhere:model')
+
+
 def test_stopping_failing_and_starting_over(make_web: MakeWeb, tmp_path: Path) -> None:
     web_ = orchestrated(make_web)
     orchestrator = web_.plugin.service.orchestrator
