@@ -773,3 +773,44 @@ async def test_only_dynamic_tool_call_activity_inputs_carry_the_discovered_finge
         assert isinstance(dynamic_input, dict) and isinstance(dynamic_input['parameters'], dict)
         del dynamic_input['parameters']['discovered_fingerprint']
         assert dynamic_transport.load(dynamic_input, runtime=None).discovered_fingerprint is None
+
+
+async def test_only_capability_operation_activity_inputs_after_processed_history_carry_the_flag() -> None:
+    """A capability operation's activity input carries the history processed flag only when it's set.
+
+    Any other input is what it was before the flag was carried, and an input without it decodes as unset.
+    """
+    from pydantic_ai.durable_exec import CapabilityOperationParams
+
+    class BeforeModelRequest(AbstractCapability[object]):
+        id = 'before'
+
+        @durable_operation('before_model_request')
+        async def before_model_request(  # pragma: no cover - only its declaration is used
+            self, ctx: RunContext[object], request_context: ModelRequestContext
+        ) -> ModelRequestContext:
+            return request_context
+
+    agent = Agent(
+        TestModel(),
+        name='history-processed-transport',
+        capabilities=[BeforeModelRequest(), AzureDurableTaskDurability()],
+    )
+    capability = AzureDurableTaskDurability.from_agent(agent)
+    assert capability is not None
+    declaration = capability._capability_declarations[('before', 'before_model_request')]  # pyright: ignore[reportPrivateUsage]
+    transport = capability.get_durable_operation_backend().parameter_transports.capability_operation(declaration)
+    ctx = RunContext[object](deps=None, model=TestModel(), usage=RunUsage(), run_id='run', run_step=1)
+
+    async with capability._activity_scope(None):  # pyright: ignore[reportPrivateUsage]
+        unset = transport.dump(CapabilityOperationParams(ctx, arguments={}))
+        assert isinstance(unset, dict) and isinstance(unset['parameters'], dict)
+        assert isinstance(unset['parameters']['context'], dict)
+        assert '_history_processed' not in unset['parameters']['context']['context']
+        assert not transport.load(unset, runtime=None).history_processed
+
+        processed = transport.dump(CapabilityOperationParams(ctx, arguments={}, history_processed=True))
+        assert isinstance(processed, dict) and isinstance(processed['parameters'], dict)
+        assert isinstance(processed['parameters']['context'], dict)
+        assert processed['parameters']['context']['context']['_history_processed'] is True
+        assert transport.load(processed, runtime=None).history_processed

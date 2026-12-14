@@ -879,3 +879,42 @@ async def test_only_dynamic_tool_call_payloads_carry_the_discovered_fingerprint(
 
     del dynamic_payload['discovered_fingerprint']
     assert dynamic_transport.load(dynamic_payload, runtime=None).discovered_fingerprint is None
+
+
+async def test_only_capability_operation_payloads_after_processed_history_carry_the_flag() -> None:
+    """A capability operation's payload carries the history processed flag only when it's set.
+
+    Any other payload is what it was before the flag was carried, and a payload without it decodes as unset.
+    """
+    from pydantic_ai.capabilities import durable_operation
+    from pydantic_ai.durable_exec import CapabilityOperationParams
+
+    class BeforeModelRequest(AbstractCapability[None]):
+        id = 'before'
+
+        @durable_operation('before_model_request')
+        async def before_model_request(  # pragma: no cover - only its declaration is used
+            self, ctx: RunContext[None], request_context: ModelRequestContext
+        ) -> ModelRequestContext:
+            return request_context
+
+    agent = Agent(
+        TestModel(),
+        name='history-processed-transport',
+        capabilities=[BeforeModelRequest(), RenderWorkflows(Workflows())],
+    )
+    runtime = RenderWorkflows.from_agent(agent)
+    assert runtime is not None
+    declaration = runtime._capability_declarations[('before', 'before_model_request')]  # pyright: ignore[reportPrivateUsage]
+    transport = runtime.get_durable_operation_backend().parameter_transports.capability_operation(declaration)
+    ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage(), run_id='run', run_step=1)
+
+    unset = transport.dump(CapabilityOperationParams(ctx, arguments={}))
+    assert isinstance(unset['run_context'], dict)
+    assert '_history_processed' not in unset['run_context']
+    assert not transport.load(unset, runtime=None).history_processed
+
+    processed = transport.dump(CapabilityOperationParams(ctx, arguments={}, history_processed=True))
+    assert isinstance(processed['run_context'], dict)
+    assert processed['run_context']['_history_processed'] is True
+    assert transport.load(processed, runtime=None).history_processed
