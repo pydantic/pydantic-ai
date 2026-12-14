@@ -554,6 +554,61 @@ class TestBlockedKeywords:
             blocked_keywords([])
 
 
+_ANTHROPIC_KEY = 'sk-ant-api03-' + 'A' * 40
+
+
+class TestUnicodeEvasion:
+    """Detectors match text as a reader sees it, and a redaction takes the original span (#17742)."""
+
+    @pytest.mark.parametrize(
+        'text',
+        [
+            'Project\u200b Atlas ships',
+            '\uff30\uff52\uff4f\uff4a\uff45\uff43\uff54 \uff21\uff54\uff4c\uff41\uff53 ships',
+            'Project\u00a0Atlas ships',
+            'Proj\u00adect Atlas ships',
+        ],
+        ids=['zero-width-space', 'full-width', 'no-break-space', 'soft-hyphen'],
+    )
+    def test_a_hidden_or_full_width_keyword_is_blocked(self, text: str):
+        assert blocked_keywords(['Project Atlas'], whole_words=True)(text).action == 'block'
+
+    def test_a_full_width_keyword_matches_plain_text(self):
+        assert blocked_keywords(['\uff33\uff45\uff43\uff52\uff45\uff54'])('a secret').action == 'block'
+
+    def test_a_keyword_of_only_hidden_characters_is_refused(self):
+        with pytest.raises(UserError, match='empty keyword'):
+            blocked_keywords(['\u200b'])
+
+    @pytest.mark.parametrize(
+        'key',
+        [
+            'sk-ant-\u200bapi03-' + 'A' * 40,
+            'sk-ant-\u00adapi03-' + 'A' * 40,
+            '\uff53\uff4b\uff0d\uff41\uff4e\uff54\uff0d\uff41\uff50\uff49\uff10\uff13\uff0d' + 'A' * 40,
+        ],
+        ids=['zero-width-space', 'soft-hyphen', 'full-width'],
+    )
+    def test_a_hidden_or_full_width_key_is_redacted_whole(self, key: str):
+        assert secret_data()(f'key {key} end').replacement == 'key [redacted:anthropic_key] end'
+
+    def test_folded_text_around_a_match_is_kept_as_written(self):
+        text = f'\ufb01le \u00bd cafe\u0301 {_ANTHROPIC_KEY}\u200b.'
+        assert secret_data()(text).replacement == '\ufb01le \u00bd cafe\u0301 [redacted:anthropic_key].'
+
+    def test_a_leading_hidden_character_is_kept(self):
+        assert secret_data()(f'\u200b{_ANTHROPIC_KEY}').replacement == '\u200b[redacted:anthropic_key]'
+
+    def test_matches_inside_one_expanded_character_replace_it_once(self):
+        assert secret_data(only=[], extra={'one': '1'})('a \u2152 b').replacement == 'a [redacted:one] b'
+
+    def test_an_empty_match_is_not_redacted(self):
+        assert secret_data(only=[], extra={'empty': 'q*'})('abc').action == 'allow'
+
+    def test_personal_data_sees_through_a_hidden_character(self):
+        assert redact_personal_data('mail ann\u200b@example.com').replacement == 'mail [redacted:email]'
+
+
 class TestForText:
     """A text detector meeting a value that is not text."""
 

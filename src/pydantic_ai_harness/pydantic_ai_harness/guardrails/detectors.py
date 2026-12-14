@@ -37,6 +37,7 @@ from typing import Literal
 
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import ToolReturn
+from pydantic_ai_harness._unicode_fold import fold, fold_spans
 from pydantic_ai_harness.guardrails._shared import GuardrailResult, TextDetector as TextDetector
 from pydantic_ai_harness.guardrails._tool_guardrail import ToolResultInfo
 from pydantic_ai_harness.guardrails._tool_return_text import (
@@ -294,15 +295,17 @@ def _redactor(
         text = _require_text(text)
         cleaned = text
         for name, pattern, valid in compiled:
-            substitution = placeholder.replace('{name}', name)
-
-            def replace(match: re.Match[str], valid: Callable[[str], bool] | None = valid, out: str = substitution):
-                # A function rather than a template string: `re.sub` reads
-                # backreferences in a replacement, so a placeholder containing
-                # `\g<0>` would re-emit the very text being redacted.
-                return out if valid is None or valid(match.group()) else match.group()
-
-            cleaned = pattern.sub(replace, cleaned)
+            # Each pass folds afresh: the previous one changed the text.
+            folded, starts, ends = fold_spans(cleaned)
+            parts: list[str] = []
+            kept = 0
+            for match in pattern.finditer(folded):
+                start, end = match.span()
+                if start == end or (valid is not None and not valid(match.group())) or starts[start] < kept:
+                    continue
+                parts += [cleaned[kept : starts[start]], placeholder.replace('{name}', name)]
+                kept = ends[end - 1]
+            cleaned = ''.join(parts) + cleaned[kept:]
         return GuardrailResult.replace(cleaned) if cleaned != text else GuardrailResult.allow()
 
     return detect
@@ -380,7 +383,7 @@ def blocked_keywords(
             f'block nearly every input. Pass a sequence: blocked_keywords([{keywords!r}]).'
         )
     flags = 0 if case_sensitive else re.IGNORECASE
-    terms = tuple(keywords)
+    terms = tuple(map(fold, keywords))
     if any(not keyword for keyword in terms):
         raise UserError('blocked_keywords() was given an empty keyword, which would match every input.')
     compiled = tuple(
@@ -395,8 +398,9 @@ def blocked_keywords(
 
     def detect(text: object) -> GuardrailResult:
         text = _require_text(text)
+        folded = fold(text)
         for pattern in compiled:
-            match = pattern.search(text)
+            match = pattern.search(folded)
             if match:
                 return GuardrailResult.block(message or f'Blocked term: {match.group()!r}.')
         return GuardrailResult.allow()

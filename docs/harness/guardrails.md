@@ -177,6 +177,8 @@ An input guard rewrites the prompt in place, so the model receives the broken co
 
 **What these do not do.** A regex finds credentials by shape. It does not find prompt injection, which is ordinary language, or understand context, so a redactor will sometimes take a string that only looks like a key. Use detectors as one layer among other controls.
 
+Detectors match text as a reader sees it: NFKC-normalized, with default-ignorable characters such as a zero-width space or a soft hyphen removed, so full-width letters or an invisible character inside a match do not hide it. A redaction replaces the original span, hidden characters included. An encoded value, such as base64 or hex, still gets past any regex.
+
 ## `GuardrailResult`
 
 Construct a `GuardrailResult` with its classmethods, not the raw fields:
