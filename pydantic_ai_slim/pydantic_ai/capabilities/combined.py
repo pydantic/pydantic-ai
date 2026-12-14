@@ -721,7 +721,13 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
         newly_activated: list[AbstractCapability[AgentDepsT]] = []
         try:
             for capability in self._dispatch:
-                if id(capability) in activated or (cap_ctx := _ctx_for_active_cap(capability, ctx)) is None:
+                if (cap_ctx := _ctx_for_active_cap(capability, ctx)) is None:
+                    continue
+                if id(capability) in activated:
+                    # Already active, but a combination it passes `on_activate` straight on to, like a per-step
+                    # `DynamicCapability`'s, can hold a deferred capability loaded since: activate that one now.
+                    if (inner := _activation_combination(capability)) is not None:
+                        newly_activated.extend(await inner._activate(cap_ctx))
                     continue
                 try:
                     await capability.on_activate(cap_ctx)
@@ -1532,6 +1538,16 @@ def _settings_entry(
 
         return attributed_settings
     return cap_settings
+
+
+def _activation_combination(capability: AbstractCapability[AgentDepsT]) -> CombinedCapability[AgentDepsT] | None:
+    """The combination that `capability`'s `on_activate` only passes on to, through wrappers that don't override it.
+
+    Activating that combination again activates only what in it isn't active yet, so it's safe for a recorded one.
+    """
+    while isinstance(capability, WrapperCapability) and type(capability).on_activate is WrapperCapability.on_activate:
+        capability = capability.wrapped
+    return capability if isinstance(capability, CombinedCapability) else None
 
 
 async def _deactivate_in_order(
