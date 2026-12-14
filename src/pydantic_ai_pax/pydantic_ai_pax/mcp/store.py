@@ -201,13 +201,13 @@ class MCPStore:
         return servers
 
     def _runs(self, path: Path, servers: Servers) -> list[Path]:
-        """The repository files the stdio `servers` of the project file at `path` run from the session's folder."""
+        """The repository files the stdio `servers` of the project file at `path` run, from the folder each starts in."""
         root = _root(path)
         return [
             file
             for server in servers.values()
             if isinstance(server, StdioServer)
-            for file in command_files([server.command, *server.args], root, self.workspace)
+            for file in command_files([server.command, *server.args], root, self.workspace / (server.cwd or ''))
         ]
 
 

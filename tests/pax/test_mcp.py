@@ -380,7 +380,12 @@ async def test_project_stdio_relative_command_anchors_to_project_root(tmp_path: 
 
 
 @pytest.mark.parametrize(
-    'server', [{'command': './scripts/mcp-server'}, {'command': 'sh', 'args': ['scripts/mcp-server']}]
+    'server',
+    [
+        {'command': './scripts/mcp-server'},
+        {'command': 'sh', 'args': ['scripts/mcp-server']},
+        {'command': 'sh', 'args': ['mcp-server'], 'cwd': 'scripts'},
+    ],
 )
 def test_trust_covers_the_repository_program_a_project_server_runs(
     tmp_path: Path, server: dict[str, JsonValue]

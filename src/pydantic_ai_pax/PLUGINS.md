@@ -757,7 +757,10 @@ and each word of a command naming a file there, such as the script in
 `hooks` or one of those files change, they stay off until you enable
 `project_hooks` again, and removing them stops them too. Pax checks those files
 every time it starts the command, taking a word from the session's folder; a
-word with a `{name}` placeholder is not checked. One that changed, or a file
+word a tool call's argument filled in is the call's, so it is not checked. A
+file passed as a plain argument, such as `["ruff", "check", "src/app.py"]`, needs
+approving again after every edit too: pass a file the agent edits through a
+`{name}` placeholder or name its folder instead. One that changed, or a file
 that appeared since, does not start: it is reported as a failed command, or for
 `before_tool` as a blocked one, which stops the call instead of letting it
 through. The check runs just before the start, so a change landing between the

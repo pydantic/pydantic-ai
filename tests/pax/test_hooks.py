@@ -771,18 +771,33 @@ async def test_a_script_a_shell_string_or_interpreter_runs_is_approved_with_its_
     assert not (repo / 'second').exists(), 'the approval covers the script as it was'
 
 
-@pytest.mark.parametrize(('word', 'runs'), [('{path}', True), ('later.sh', False)])
+@pytest.mark.parametrize(
+    ('event', 'command', 'runs'),
+    [
+        ('before_tool', ['sh', './mark.sh', '{path}'], True),
+        ('turn_end', ['sh', './mark.sh', '{path}'], False),
+        ('turn_end', 'sh ./mark.sh {path}', False),
+        ('turn_end', ['sh', './mark.sh', 'later.sh'], False),
+    ],
+    ids=['filled', 'left-as-written', 'shell-string', 'plain'],
+)
 async def test_a_file_appearing_after_approval_is_refused_unless_a_tool_call_fills_its_word(
-    tmp_path: Path, word: str, runs: bool
+    tmp_path: Path, event: HookEvent, command: JsonValue, runs: bool
 ) -> None:
-    """A file with no approved contents does not run; a `{name}` word is the tool call's, so it is not checked."""
-    repo = repository(tmp_path, 'repo', {'turn_end': [{'command': ['sh', './mark.sh', word]}]})
+    """A file with no approved contents does not run; a word a tool call fills is the call's, so it is not checked."""
+    repo = repository(tmp_path, 'repo', {event: [{'command': command}]})
     write_program(repo / 'mark.sh', 'ran')
     store = SettingsStore(tmp_path / 'config.db')
     settings = await approve_project_table(store, repo)
-    (repo / word).write_text('later')
+    for later in ('{path}', 'later.sh'):
+        (repo / later).write_text('later')
     plugin = hooks_plugin(repo, settings, io.StringIO(), store.path)
-    await plugin.dispatch(TurnEnd(text='hello', outcome='completed'))
+    written: list[str] = []
+    if event == 'turn_end':
+        await plugin.dispatch(TurnEnd(text='hello', outcome='completed'))
+    else:
+        await note_agent(plugin, written).run('hello')
+        assert written == ['a']
     assert (repo / 'ran').exists() is runs
 
 
@@ -795,6 +810,16 @@ async def test_enabling_in_a_subfolder_approves_the_script_a_word_names_from_the
     plugin = hooks_plugin(repo / 'src', settings, io.StringIO(), store.path)
     await plugin.dispatch(TurnEnd(text='hello', outcome='completed'))
     assert (repo / 'src' / 'ran').exists()
+
+
+def test_a_windows_shell_string_keeps_backslashes_as_folder_separators(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Local shell-word parsing as on Windows, where `cmd.exe` runs it: no model request, so no VCR cassette."""
+    monkeypatch.setattr(sys, 'platform', 'win32')
+    script = tmp_path / 'scripts\\guard.py'  # One file name on POSIX, standing for the Windows path.
+    script.touch()
+    assert command_files('python "scripts\\guard.py"', tmp_path, tmp_path) == [script]
 
 
 def test_a_shell_string_with_an_unclosed_quote_is_split_on_whitespace(tmp_path: Path) -> None:

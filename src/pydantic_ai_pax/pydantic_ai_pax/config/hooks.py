@@ -5,8 +5,8 @@ without importing it.
 """
 
 import os
-import re
 import shlex
+import sys
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Annotated, Literal, get_args
@@ -19,8 +19,6 @@ PROJECT_HOOKS = 'project_hooks'
 """The id of the declaration a project file's `hooks` table becomes, which `/plugins enable` approves."""
 
 HookEvent = Literal['before_tool', 'after_tool', 'turn_start', 'turn_end']
-PLACEHOLDER = re.compile(r'\{(\w+)\}')
-"""A `{name}` in a hook's argv, filled from the tool's arguments."""
 
 
 def project_program(program: str, root: Path) -> str:
@@ -35,7 +33,7 @@ def command_files(command: str | Sequence[str], root: Path, cwd: Path) -> list[P
 
     An argv's program counts when `project_program` takes it from `root` or it is an absolute path inside it.
     Any other word counts when it names a file inside `root` from `cwd`, such as the script an interpreter
-    runs; one with a `{name}` placeholder is chosen by the tool call, so it does not.
+    runs. A shell string is split as `cmd.exe` would on Windows, where a backslash separates folders.
     """
     inside = os.path.normpath(root)
     if isinstance(command, str):
@@ -45,7 +43,7 @@ def command_files(command: str | Sequence[str], root: Path, cwd: Path) -> list[P
         found = project_program(program, root)
         absolute = Path(program).is_absolute() and Path(os.path.normpath(program)).is_relative_to(inside)
         programs = [Path(found)] if found != program or absolute else []
-    named = (cwd / word for word in words if not PLACEHOLDER.search(word))
+    named = (cwd / word for word in words)
     return [
         *programs,
         *(path for path in named if Path(os.path.normpath(path)).is_relative_to(inside) and path.is_file()),
@@ -53,12 +51,14 @@ def command_files(command: str | Sequence[str], root: Path, cwd: Path) -> list[P
 
 
 def _words(command: str) -> list[str]:
-    lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
+    posix = sys.platform != 'win32'
+    lexer = shlex.shlex(command, posix=posix, punctuation_chars=True)
     lexer.whitespace_split = True
     try:
-        return list(lexer)
+        words = list(lexer)
     except ValueError:  # An unclosed quote.
         return command.split()
+    return words if posix else [word.strip('"') for word in words]
 
 
 class HookCommand(BaseModel):

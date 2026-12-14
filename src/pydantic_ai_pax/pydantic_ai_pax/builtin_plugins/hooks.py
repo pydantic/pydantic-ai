@@ -28,7 +28,6 @@ from pydantic_ai.messages import ToolCallPart, ToolReturn
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai_pax.config.hooks import (
     HOOKS_FACTORY,
-    PLACEHOLDER,
     PROJECT_HOOKS,
     HookCommand,
     HookEvent,
@@ -48,6 +47,7 @@ RESULT_CHARS = 4000
 """How much of a tool's result an `after_tool` payload carries."""
 SHOWN_CHARS = 1000
 """How much of a command, with its filled arguments, a warning or span shows."""
+_PLACEHOLDER = re.compile(r'\{(\w+)\}')
 _BATCH_VALUE = re.compile(r'[A-Za-z0-9_ .:/\\@+-]*')
 """What a value filled into the arguments of a `.bat` or `.cmd` program, or of `cmd` itself, may hold on Windows."""
 
@@ -69,7 +69,7 @@ def fill(part: str, args: Mapping[str, object]) -> str:
         found = args.get(match[1])
         return str(found) if isinstance(found, str | int | float) else match[0]
 
-    return PLACEHOLDER.sub(value, part)
+    return _PLACEHOLDER.sub(value, part)
 
 
 def summary(result: object) -> str:
@@ -237,7 +237,7 @@ class HooksPlugin(Plugin[HooksSettings, DepsT]):
         # Windows drops trailing dots and spaces from a file name.
         base = '' if isinstance(argv, str) else ntpath.basename(argv[0].rstrip('. ')).lower()
         if sys.platform == 'win32' and (ntpath.splitext(base)[1] in ('.bat', '.cmd') or base in ('cmd', 'cmd.exe')):
-            for name in PLACEHOLDER.findall(' '.join(command.command[1:])):
+            for name in _PLACEHOLDER.findall(' '.join(command.command[1:])):
                 value = args.get(name)
                 if isinstance(value, str) and not _BATCH_VALUE.fullmatch(value):
                     return HookRun(
@@ -247,7 +247,7 @@ class HooksPlugin(Plugin[HooksSettings, DepsT]):
                     )
         if self.root is None:
             return None
-        changed = await anyio.to_thread.run_sync(self._changed, command, self.root)
+        changed = await anyio.to_thread.run_sync(self._changed, command, argv, self.root)
         if changed is None:
             return None
         return HookRun(
@@ -255,9 +255,15 @@ class HooksPlugin(Plugin[HooksSettings, DepsT]):
             stderr=f'{changed} is not as you approved it; run /plugins enable {PROJECT_HOOKS} to approve it as it is now.',
         )
 
-    def _changed(self, command: HookCommand, root: Path) -> Path | None:
-        """The first project file `command` runs that lacks the contents `/plugins enable` approved."""
-        for path in command_files(command.command, root, self.host.workspace):
+    def _changed(self, command: HookCommand, argv: str | list[str], root: Path) -> Path | None:
+        """The first project file `command`, run as `argv`, runs without the contents `/plugins enable` approved.
+
+        A word the tool call filled is the call's, such as a file it edits, so only words left as written count.
+        """
+        configured = command.command
+        if isinstance(configured, list):
+            configured = [configured[0], *(word for word, run in zip(configured[1:], argv[1:]) if word == run)]
+        for path in command_files(configured, root, self.host.workspace):
             if self.store is None or self.store.approved_sha256(path, HOOKS_FACTORY) != file_sha256(path):
                 return path
         return None
