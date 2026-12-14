@@ -201,7 +201,11 @@ def test_restricts_tool_call_id_characters_by_client(build: Callable[[], Anthrop
 
 
 def test_restricts_tool_call_id_characters_provider_profile_wins() -> None:
-    """A provider's own `model_profile()` value wins over the default `AnthropicModel` sets by client class."""
+    """A provider's own `model_profile()` value wins over the default `AnthropicModel` sets by client class.
+
+    A unit test, not a VCR one: it checks profile resolution alone. `test_foreign_tool_call_ids_are_rewritten` pins
+    what each flag value sends.
+    """
 
     class KeepsToolCallIdsProvider(AnthropicProvider):
         @staticmethod
@@ -287,6 +291,7 @@ async def _sent_tool_ids(history: list[ModelMessage], stream: bool) -> list[str]
 
 @pytest.mark.parametrize('stream', [False, True])
 async def test_foreign_tool_call_id_is_hashed(allow_model_requests: None, stream: bool) -> None:
+    """A unit test, not a VCR one: the streamed path needs a mocked event stream the recorded test doesn't cover."""
     history = _history(GEMINI_TOOL_CALL_ID)
     tool_use_id, tool_result_id = await _sent_tool_ids(history, stream)
 
@@ -300,5 +305,6 @@ async def test_foreign_tool_call_id_is_hashed(allow_model_requests: None, stream
 
 @pytest.mark.parametrize('stream', [False, True])
 async def test_valid_tool_call_id_is_sent_unchanged(allow_model_requests: None, stream: bool) -> None:
+    """A unit test, not a VCR one: it covers a valid ID on the streamed and non-streamed paths without recordings."""
     sent = await _sent_tool_ids(_history(ANTHROPIC_TOOL_CALL_ID), stream)
     assert sent == [ANTHROPIC_TOOL_CALL_ID, ANTHROPIC_TOOL_CALL_ID]
