@@ -140,7 +140,7 @@ async def resolve_external_event(hatchet: Hatchet, token: str, payload: object) 
         UserError: The token was not handed out by a Hatchet durable task, or `payload` can't be converted to JSON.
     """
     _check_token(token)
-    await hatchet.event.aio_push(_EVENT_KEY, {'payload': _to_json(payload)}, scope=token)
+    await hatchet.events.aio_push(_EVENT_KEY, {'payload': _to_json(payload)}, scope=token)
 
 
 async def fail_external_event(hatchet: Hatchet, token: str, reason: str) -> None:
@@ -159,7 +159,7 @@ async def fail_external_event(hatchet: Hatchet, token: str, reason: str) -> None
         UserError: The token was not handed out by a Hatchet durable task.
     """
     _check_token(token)
-    await hatchet.event.aio_push(_EVENT_KEY, {'error': reason}, scope=token)
+    await hatchet.events.aio_push(_EVENT_KEY, {'error': reason}, scope=token)
 
 
 def _check_token(token: str) -> None:

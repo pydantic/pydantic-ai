@@ -31,7 +31,7 @@ from ..conftest import try_import
 
 with try_import() as imports_successful:
     from hatchet_sdk import DurableContext, Hatchet, Standalone
-    from hatchet_sdk.runnables.eviction import EvictionPolicy
+    from hatchet_sdk.runnables.eviction import DEFAULT_DURABLE_TASK_EVICTION_POLICY, EvictionPolicy
 
     from pydantic_ai._run_durability import RunDurability
     from pydantic_ai.durable_exec.hatchet import HatchetDurability, fail_external_event, resolve_external_event
@@ -121,13 +121,14 @@ def _build(hatchet: Hatchet) -> tuple[App, list[Any]]:
             capabilities=[agent_durability, handler],
         )
         agent.tool_plain(name='delete', requires_approval=True)(_delete)
-        policy = {'eviction_policy': EvictionPolicy(ttl=eviction_ttl)} if eviction_ttl is not None else {}
 
         @hatchet.durable_task(
             name=f'pydantic_ai_test_external_{name}',
             input_validator=Prompt,
             idempotency=one_run_per_prompt(),
-            **policy,
+            eviction_policy=DEFAULT_DURABLE_TASK_EVICTION_POLICY
+            if eviction_ttl is None
+            else EvictionPolicy(ttl=eviction_ttl),
         )
         async def run(input: Prompt, ctx: DurableContext) -> dict[str, Any]:
             return {'output': (await agent.run(input.prompt)).output}
@@ -140,7 +141,7 @@ def _build(hatchet: Hatchet) -> tuple[App, list[Any]]:
         await resolve_external_event(hatchet, token, _approve(requests))
 
     async def push_something_else(ctx: RunContext[None], requests: DeferredToolRequests, token: str) -> None:
-        await hatchet.event.aio_push(_EVENT_KEY, {'approvals': {'call-1': True}}, scope=token)
+        await hatchet.events.aio_push(_EVENT_KEY, {'approvals': {'call-1': True}}, scope=token)
 
     def answer_at_once(ctx: RunContext[None], requests: DeferredToolRequests, token: str) -> DeferredToolResults:
         _current().asked_about.append([call.tool_call_id for call in requests.approvals])
@@ -313,7 +314,11 @@ async def test_an_ask_that_is_not_a_durable_operation_is_refused() -> None:
         await waiter.wait('plain', ask=plain, timeout=None)
 
 
-@pytest.mark.parametrize('resolve', [resolve_external_event, lambda h, t, _: fail_external_event(h, t, 'no')])
+async def _fail(hatchet: Hatchet, token: str, payload: object) -> None:
+    await fail_external_event(hatchet, token, 'no')
+
+
+@pytest.mark.parametrize('resolve', [resolve_external_event, _fail])
 async def test_a_token_from_elsewhere_is_refused(app: App, resolve: Any) -> None:
     with pytest.raises(UserError, match='not handed out by a wait for an external event in a Hatchet durable task'):
         await resolve(app.hatchet, 'not-a-token', {})

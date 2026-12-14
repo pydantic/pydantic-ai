@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import signal
 import threading
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from datetime import timedelta
 from typing import Any, TypeVar
@@ -85,7 +85,7 @@ async def start(run: Standalone[Prompt, OutputT], prompt: str = 'hi') -> TaskRun
 @contextmanager
 def embedded_hatchet_worker(
     tmp_path_factory: pytest.TempPathFactory, build: Callable[[Hatchet], tuple[T, list[Any]]]
-) -> Iterator[T]:
+) -> Generator[T]:
     """An embedded Hatchet engine and a worker serving the workflows `build` returns, yielding what else it returns."""
     # A data directory of its own, so the tests never share a database with a developer's embedded engine, and
     # durable streams enabled for the tenant the engine creates in it. The engine reads the setting from the
