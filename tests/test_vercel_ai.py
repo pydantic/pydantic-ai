@@ -3901,7 +3901,11 @@ class _RefuseResponses(AbstractCapability[None]):
 async def test_run_stream_refusal_without_text_finishes_with_content_filter(
     chunks: list[str | dict[int, DeltaThinkingPart]],
 ):
-    """A refusal with no text raises `ContentFilterError`; it finishes as `content-filter`, not as an error."""
+    """A refusal with no text raises `ContentFilterError`; it finishes as `content-filter`, not as an error.
+
+    Not a VCR test: no provider recording yields an empty or thinking-only refusal on demand, so the refusal is
+    synthesized with a `FunctionModel` and a capability that marks each response `content_filter`.
+    """
 
     async def refuse(
         messages: list[ModelMessage], agent_info: AgentInfo

@@ -27,7 +27,7 @@ from acp import RequestError, schema
 from pydantic import BaseModel
 
 from pydantic_ai import Agent, DeferredToolRequests, RunContext, Tool, UsageLimitExceeded
-from pydantic_ai.capabilities import AbstractCapability, Capability, Hooks
+from pydantic_ai.capabilities import AbstractCapability, Capability, Hooks, RaiseContentFilterError
 from pydantic_ai.exceptions import ApprovalRequired
 from pydantic_ai.messages import (
     AgentStreamEvent,
@@ -49,7 +49,14 @@ from pydantic_ai.messages import (
     UserPromptPart,
 )
 from pydantic_ai.models import ModelRequestContext
-from pydantic_ai.models.function import AgentInfo, DeltaThinkingPart, DeltaToolCall, FunctionModel
+from pydantic_ai.models.function import (
+    AgentInfo,
+    DeltaThinkingCalls,
+    DeltaThinkingPart,
+    DeltaToolCall,
+    DeltaToolCalls,
+    FunctionModel,
+)
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.toolsets import CombinedToolset, FunctionToolset
 from pydantic_ai.usage import RunUsage, UsageLimits
@@ -703,12 +710,12 @@ class TestStreaming:
 
 @dataclass
 class _RefuseWhenNoText(AbstractCapability[None]):
-    """Mark a response with no text as an Anthropic-style refusal, so the run ends in `ContentFilterError`."""
+    """Mark a response with no text and no tool calls as an Anthropic-style refusal, so the run ends in `ContentFilterError`."""
 
     async def after_model_request(
         self, ctx: RunContext[None], *, request_context: ModelRequestContext, response: ModelResponse
     ) -> ModelResponse:
-        if response.text:
+        if response.text or response.tool_calls:
             return response
         return replace(response, finish_reason='content_filter')
 
@@ -905,6 +912,59 @@ class TestStopReason:
             part.content for message in follow_up_messages for part in message.parts if isinstance(part, UserPromptPart)
         ]
         assert prompts == [['go'], ['next']]
+
+    @pytest.mark.parametrize('after_tool_call', [False, True], ids=['second-turn', 'after-tool-call'])
+    async def test_raised_refusal_keeps_the_history_it_did_not_append(self, after_tool_call: bool) -> None:
+        """`RaiseContentFilterError` raises before the refused response reaches history, so nothing is dropped from it."""
+        follow_up_messages: list[ModelMessage] = []
+
+        async def stream(
+            messages: list[ModelMessage], info: AgentInfo
+        ) -> AsyncIterator[str | DeltaToolCalls | DeltaThinkingCalls]:
+            prompt = _last_prompt(messages)
+            if prompt == 'three':
+                follow_up_messages.extend(messages)
+                yield 'done'
+            elif (
+                prompt == 'two'
+                or isinstance(messages[-1], ModelRequest)
+                and any(isinstance(part, ToolReturnPart) for part in messages[-1].parts)
+            ):
+                yield {0: DeltaThinkingPart(content='I should refuse.')}
+            elif after_tool_call:
+                yield {0: DeltaToolCall(name='spin', json_args='{}')}
+            else:
+                yield 'ok'
+
+        agent = Agent(
+            FunctionModel(stream_function=stream),
+            deps_type=type(None),
+            capabilities=[RaiseContentFilterError(), _RefuseWhenNoText()],
+        )
+
+        @agent.tool_plain
+        def spin() -> str:
+            return 'again'
+
+        adapter: PydanticAIACPAgent[None, str] = PydanticAIACPAgent(agent)
+        session_id = await _start(adapter, FakeClient())
+        if not after_tool_call:
+            await adapter.prompt(prompt=[acp.text_block('one')], session_id=session_id, message_id='m1')
+        first = 'go' if after_tool_call else 'two'
+
+        refused = await adapter.prompt(prompt=[acp.text_block(first)], session_id=session_id, message_id='m2')
+        assert refused.stop_reason == 'refusal'
+        follow_up = await adapter.prompt(prompt=[acp.text_block('three')], session_id=session_id, message_id='m3')
+        assert follow_up.stop_reason == 'end_turn'
+
+        calls = {part.tool_call_id for m in follow_up_messages for part in m.parts if isinstance(part, ToolCallPart)}
+        returns = {
+            part.tool_call_id for m in follow_up_messages for part in m.parts if isinstance(part, ToolReturnPart)
+        }
+        assert calls == returns
+        responses = [m for m in follow_up_messages if isinstance(m, ModelResponse)]
+        assert len(responses) == 1
+        assert bool(calls) == after_tool_call
 
     async def test_tool_calls_limit_commits_the_turn_without_the_unrun_calls(self) -> None:
         """A limit hit before a response's tool calls run leaves those calls out of the committed history."""
