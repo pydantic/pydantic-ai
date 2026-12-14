@@ -91,8 +91,11 @@ _INVOKE_EXPRESSIONS = frozenset({'iex', 'invoke-expression'})
 _WINDOWS_SHELLS = _POWERSHELLS | _SHELLS | {'cmd'}
 """The programs on Windows whose scripts are looked into."""
 
-_CMD_FLAGS = frozenset({'/c', '/k'})
-"""The `cmd` switches Microsoft documents as running the command text that follows them."""
+_CMD_SWITCHES = re.compile(r'(cmd(?:\.exe)?)?(?:/[a-z](?::[^/]*)?)+', re.IGNORECASE)
+"""`cmd`'s switches as it reads them, run together or after the program's name, as in `/d/c` or `cmd/c`."""
+
+_CMD_SCRIPT_SWITCHES = frozenset('ckr')
+"""The `cmd` switches that run the command text that follows them: `/c`, `/k` and `/r`."""
 
 _POWERSHELL_DASHES = '-\u2013\u2014\u2015/'
 """What starts a PowerShell switch: `-`, the en dash, em dash and horizontal bar it reads as one, and `/`."""
@@ -759,6 +762,8 @@ def _tokens(command: str, *, posix: bool, grouping: bool = False, keep_quotes: b
 
 def _program(word: str) -> str:
     """The program a Windows word names: its file name in lowercase, without `.exe`."""
+    if (switches := _CMD_SWITCHES.fullmatch(word)) and switches[1]:
+        return 'cmd'
     return word.replace('\\', '/').rsplit('/', 1)[-1].lower().removesuffix('.exe')
 
 
@@ -782,7 +787,9 @@ def _is_script_switch(program: str, word: str) -> bool:
         name = _powershell_switch(word)
         return bool(name) and ('command'.startswith(name) or name in {'cwa', 'commandwithargs'})
     if program == 'cmd':
-        return word.lower() in _CMD_FLAGS
+        return bool(_CMD_SWITCHES.fullmatch(word)) and not _CMD_SCRIPT_SWITCHES.isdisjoint(
+            re.findall('/([a-z])', word.lower())
+        )
     return bool(_SCRIPT_FLAG.fullmatch(word))
 
 
@@ -795,20 +802,34 @@ def _windows_scripts(words: list[str], raw: list[str]) -> list[str]:
     one has it either.
     """
     unswitched: set[str] = set()
+    scanned = 0
     for i, word in enumerate(words):
         program = _program(word)
-        if program == 'eval':
-            return [' '.join(map(_script_text, raw[i + 1 :]))]
-        if program in _INVOKE_EXPRESSIONS:
-            return list(dict.fromkeys(map(_script_text, raw[i + 1 :])))
+        if (evaluated := _evaluated_scripts(program, raw, i)) is not None:
+            return evaluated
         if program not in _WINDOWS_SHELLS:
             continue
         if program not in unswitched and (scripts := _after_script_switch(program, words, raw, i)) is not None:
             return scripts
         unswitched.add(program)
-        if program in _POWERSHELLS and (positional := _positional_scripts(words, raw, i)):
-            return positional
+        if program in _POWERSHELLS and i >= scanned:
+            positional, scanned = _positional_scripts(words, raw, i)
+            if positional:
+                return positional
     return []
+
+
+def _evaluated_scripts(program: str, raw: list[str], index: int) -> list[str] | None:
+    """The scripts `eval` or `Invoke-Expression` at `index` runs; `None` for another program.
+
+    `eval` joins its words into one script. `Invoke-Expression` runs one string, so each word counts alone, and so
+    does the word before it, as in `"..." | iex`.
+    """
+    if program == 'eval':
+        return [' '.join(map(_script_text, raw[index + 1 :]))]
+    if program in _INVOKE_EXPRESSIONS:
+        return list(dict.fromkeys(map(_script_text, [*raw[max(index - 1, 0) : index], *raw[index + 1 :]])))
+    return None
 
 
 def _after_script_switch(program: str, words: list[str], raw: list[str], start: int) -> list[str] | None:
@@ -817,23 +838,28 @@ def _after_script_switch(program: str, words: list[str], raw: list[str], start: 
     A PowerShell's words that are no switch count too, as Windows PowerShell runs a positional word before the switch
     as part of its command.
     """
-    flag = next((j for j in range(start + 1, len(words)) if _is_script_switch(program, words[j])), None)
+    flag = next((j for j in range(start, len(words)) if _is_script_switch(program, words[j])), None)
     if flag is None:
         return None
-    positional = _positional_scripts(words, raw, start) if program in _POWERSHELLS else []
+    positional = _positional_scripts(words, raw, start)[0] if program in _POWERSHELLS else []
     return list(dict.fromkeys([*positional, *map(_script_text, raw[flag + 1 :])]))
 
 
-def _positional_scripts(words: list[str], raw: list[str], start: int) -> list[str]:
-    """The words after the PowerShell at index `start` that are no switch, up to a `-File`."""
+def _positional_scripts(words: list[str], raw: list[str], start: int) -> tuple[list[str], int]:
+    """The words after the PowerShell at index `start` that are no switch, up to a `-File`, and where that ends.
+
+    With no such word, every word up to the end holds no other PowerShell's positional words either.
+    """
     scripts: list[str] = []
+    end = len(words)
     for j in range(start + 1, len(words)):
         name = _powershell_switch(words[j])
         if name is None:
             scripts.append(_script_text(raw[j]))
         elif name and 'file'.startswith(name):
+            end = j
             break
-    return list(dict.fromkeys(scripts))
+    return list(dict.fromkeys(scripts)), end
 
 
 def _scripts(words: list[str], raw: list[str], *, posix: bool) -> list[str]:

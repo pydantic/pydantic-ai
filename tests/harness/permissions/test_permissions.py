@@ -1714,6 +1714,45 @@ class TestProtectedCommandWords:
         ]
         assert await _held(*map(_command, commands), workspace=_WindowsRepo()) == commands[:2]
 
+    async def test_a_cmd_switch_in_any_spelling_runs_a_script(self) -> None:
+        commands = [
+            'cmd /d/c "echo x > .pax\\y"',
+            'cmd /s/c "echo x > .pax\\y"',
+            'cmd/c "echo x > .pax\\y"',
+            'cmd.exe/c "echo x > .pax\\y"',
+            'cmd /r "echo x > .pax\\y"',
+            'cmd /c/q "echo x > .pax\\y"',
+            'cmd /d/c "echo hi"',
+            'cmd /q "echo x > .pax\\y"',
+        ]
+        assert await _held(*map(_command, commands), workspace=_WindowsRepo()) == commands[:6]
+
+    async def test_a_string_piped_into_invoke_expression_is_checked(self) -> None:
+        commands = [
+            '"Set-Content .pax\\settings.json x" | iex',
+            "echo 'Remove-Item .pax\\settings.json' | Invoke-Expression",
+            '"echo hi" | iex',
+        ]
+        assert await _held(*map(_command, commands), workspace=_WindowsRepo()) == commands[:2]
+
+    async def test_a_windows_powershell_switch_word_repeated_is_read_in_linear_time(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A word such as `/pwsh` is a program and a switch at once, and each is read once per word, not per program."""
+        module = importlib.import_module('pydantic_ai_harness.permissions._protected')
+        original = getattr(module, '_powershell_switch')
+        looked: list[str] = []
+
+        def counting(word: str) -> str | None:
+            looked.append(word)
+            return original(word)
+
+        monkeypatch.setattr('pydantic_ai_harness.permissions._protected._powershell_switch', counting)
+        for command in ('/pwsh ' * 400, '/pwsh ' * 400 + '-f', '/pwsh -f ' * 200):
+            looked.clear()
+            assert await _held(_command(command), workspace=_WindowsRepo()) == []
+            assert len(looked) <= 6 * 400
+
     async def test_a_windows_eval_joins_its_words_into_one_script(self) -> None:
         commands = [
             'eval echo x \'>\' ".pax\\settings.json"',
