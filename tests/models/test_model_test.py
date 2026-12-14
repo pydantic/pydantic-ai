@@ -766,7 +766,7 @@ def test_falsy_const_tool_args() -> None:
         ),
     ],
 )
-def test_json_pointer_ref_tool_args(name: str, ref: str, expected: list[dict[str, Any]]) -> None:
+def test_json_pointer_ref_tool_args(name: str, ref: str, expected: list[dict[str, dict[str, str]]]) -> None:
     """A local JSON-pointer `$ref` is followed like a `$defs` one when generating tool arguments.
 
     The MCP TypeScript SDK sends this shape for a zod v3 tool `{ from: Address, to: Address }`: the reused
