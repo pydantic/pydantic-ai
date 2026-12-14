@@ -23,7 +23,7 @@ from cassetter import RawRequest, RawResponse
 
 from pydantic_ai import Agent
 from pydantic_ai.agent import WrapperAgent
-from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai.capabilities import AbstractCapability, ProcessHistory
 from pydantic_ai.exceptions import (
     ModelConnectionError,
     ModelHTTPError,
@@ -225,6 +225,29 @@ async def test_agent_realtime_offer_carries_the_bound_history() -> None:
     history = [ModelRequest(parts=[UserPromptPart(content='My name is Ada.')])]
     answer = await Agent().realtime(_LegacyModel(), message_history=history).answer_webrtc_offer(SAMPLE_SDP_OFFER)
     assert answer.sdp == SAMPLE_SDP_OFFER
+
+
+async def test_agent_realtime_offer_carries_the_processed_history() -> None:
+    """The offer seeds the history the history processors leave, as a session does.
+
+    Otherwise a redaction `ProcessHistory` applies to a session's seed would be skipped for a call whose offer seeds
+    the history.
+    """
+    history = [ModelRequest(parts=[UserPromptPart(content='My code is secret-42.')])]
+    redacted: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart(content='[redacted]')])]
+    model = _SignalingModel()
+
+    def redact(messages: list[ModelMessage]) -> list[ModelMessage]:
+        return redacted
+
+    agent = Agent(capabilities=[ProcessHistory(redact)])
+    await agent.realtime(model, message_history=history).answer_webrtc_offer(SAMPLE_SDP_OFFER)
+    assert model.message_history == redacted
+
+    # With nothing bound, there's nothing to process, and the offer seeds nothing.
+    model = _SignalingModel()
+    await agent.realtime(model).answer_webrtc_offer(SAMPLE_SDP_OFFER)
+    assert model.message_history is None
 
 
 async def test_agent_realtime_signaling_resolves_bound_run_identity() -> None:
@@ -1248,3 +1271,26 @@ def test_chaining_a_hang_up_error_never_repeats_or_loops() -> None:
     looped.__context__, inner.__context__ = inner, looped
     _chain_context(looped, session_error)
     assert looped.__context__ is inner and inner.__context__ is looped
+
+
+async def test_azure_hang_up_redacts_echoed_header_value() -> None:
+    """The HTTP client echoes a header value it rejects, such as a key with a trailing newline; the message omits it.
+
+    Not a VCR test: a cassette can't replay a raised exception, so a mock transport raises it.
+    """
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        raise httpx2.LocalProtocolError("Illegal header value b'Bearer sk-SECRET-KEY-1234\\n'")
+
+    provider = AzureProvider(
+        azure_endpoint='https://example.openai.azure.com/openai/v1',
+        api_key='k',
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler)),
+    )
+    with pytest.raises(ModelConnectionError) as exc_info:
+        await AzureRealtimeModel('gpt-realtime', provider=provider).hang_up(
+            WebRTCSession(provider_name='azure', session_id='rtc_x')
+        )
+
+    assert exc_info.value.message == "Illegal header value '[redacted]'"
+    assert isinstance(exc_info.value.__cause__, httpx2.LocalProtocolError)

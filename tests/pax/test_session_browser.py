@@ -740,3 +740,10 @@ def test_sources_filter_and_idle_worktrees_fold(tmp_path: Path) -> None:
         (key, widget.identity(str(feature)).root),
         (key, module.OLDER),
     ]
+
+
+def test_an_unbound_key_keeps_the_projects_pane() -> None:
+    widget, _ = browser()
+    widget.mode = 'projects'
+    assert widget.handle_key('x') is None
+    assert widget.mode == 'projects'

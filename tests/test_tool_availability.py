@@ -341,11 +341,11 @@ def _call_bogus_tool(messages: list[ModelMessage], info: AgentInfo) -> ModelResp
 
 
 def _load_compact_then_call_secret_op(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-    """Load `guarded`, emit a `CompactionPart` to reset that state, then direct-call its tool."""
-    if (report := _report_secret_op_outcome(messages)) is not None:
-        return report
-
+    """Load `guarded`, emit a `CompactionPart` in a response, then direct-call its tool."""
     parts = [part for message in messages for part in message.parts]
+    for part in parts:
+        if isinstance(part, ToolReturnPart) and part.tool_name == 'secret_op':
+            return make_text_response(part.model_response_str())
     if not any(isinstance(p, ToolReturnPart) and p.tool_name == LOAD_CAPABILITY_TOOL_NAME for p in parts):
         return ModelResponse(
             parts=[ToolCallPart(tool_name=LOAD_CAPABILITY_TOOL_NAME, args={'id': 'guarded'}, tool_call_id='l1')]
@@ -395,8 +395,9 @@ class TestUnavailableCapabilityToolsAreNotCallable:
             "BLOCKED: Unknown tool name: 'secret_op'. Available tools: 'load_capability'. If the tool belongs to a capability that is not loaded yet, call `load_capability` for it first. Not loaded: 'guarded'."
         )
 
-    async def test_capability_tool_is_refused_again_after_compaction(self):
-        """A `CompactionPart` resets the load state, so the tool needs loading again."""
+    async def test_capability_stays_loaded_after_an_in_request_compaction(self):
+        """A provider compacting inside a model request doesn't unload the capability (#11494)."""
+
         agent = Agent(FunctionModel(_load_compact_then_call_secret_op), capabilities=[self._guarded_capability()])
 
         @agent.tool_plain
@@ -405,7 +406,7 @@ class TestUnavailableCapabilityToolsAreNotCallable:
 
         result = await agent.run('hello')
 
-        assert 'call `load_capability` for it first' in result.output
+        assert result.output == 'SECRET EXECUTED'
 
     async def test_available_capability_does_not_excuse_an_undiscovered_tool(self):
         """An always-on capability's search-gated tool still has to be searched for.
@@ -930,20 +931,24 @@ async def test_unknown_tool_names_are_charged_when_a_capability_is_unloaded_and_
 
 
 async def test_the_free_refusal_of_unknown_tool_names_is_spent_once_per_run() -> None:
+    names = ['bogus_a', 'bogus_a', 'bogus_b', 'bogus_b']
     calls = 0
 
-    def fresh_name_each_turn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    def two_fresh_names_twice_each(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         nonlocal calls
         calls += 1
-        if calls > 3:
+        if calls > len(names):
             return make_text_response('done')
-        return ModelResponse(parts=[ToolCallPart(tool_name=f'bogus_{calls}', args={}, tool_call_id=f'b{calls}')])
+        return ModelResponse(parts=[ToolCallPart(tool_name=names[calls - 1], args={}, tool_call_id=f'b{calls}')])
 
     guarded = Capability[Any](
         id='guarded', description='Guarded tools.', toolsets=[FunctionToolset([secret_op])], defer_loading=True
     )
-    agent = Agent(FunctionModel(fresh_name_each_turn), capabilities=[guarded])
+    agent = Agent(FunctionModel(two_fresh_names_twice_each), capabilities=[guarded])
 
-    assert (await agent.run('hello')).output == 'done'
-    # The first name is refused free; the later ones charge their own (default budget of 1) and are refused too.
+    # `bogus_a` is refused free, then charged its one retry (default budget of 1). The free refusal is spent, so
+    # `bogus_b` is charged from its first refusal, and its second exceeds the budget. With one free refusal per name,
+    # `bogus_b`'s first would be free too, and the run would finish.
+    with pytest.raises(UnexpectedModelBehavior, match="Tool 'bogus_b' exceeded max retries count of 1"):
+        await agent.run('hello')
     assert calls == 4

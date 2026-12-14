@@ -46,7 +46,7 @@ Our realtime support means speech-to-speech models: one persistent connection, a
 
 If you keep LiveKit's cascaded pipeline for the call, you can still use a Pydantic AI agent afterwards for structured output or follow-up. LiveKit records the call as a `ChatContext` in `AgentSession.history`, not as Pydantic AI [message history](../message-history.md), so convert its items to [`ModelRequest`][pydantic_ai.messages.ModelRequest]s and [`ModelResponse`][pydantic_ai.messages.ModelResponse]s first:
 
-```python {test="skip" typecheck="skip - livekit-agents is not installed in the test environment"}
+```python {test="skip - needs livekit-agents, which the docs tests do not install" typecheck="skip - livekit-agents is not installed in the test environment"}
 from livekit.agents import AgentSession, llm
 from pydantic import BaseModel
 

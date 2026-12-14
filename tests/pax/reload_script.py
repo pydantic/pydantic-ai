@@ -262,13 +262,13 @@ async def transcript_reload(root: Path) -> None:
     from pydantic_ai_pax.runtime.reloading import reload_clai
     from pydantic_ai_pax.ui.prompt import prompt_transcript
 
-    transcript = prompt_transcript.TranscriptBuffer(max_lines=3, max_chars=100)
+    transcript = prompt_transcript.TranscriptBuffer(max_lines=6, max_chars=100)
     transcript.write('before\n')
 
     def render(*, source: str, width: int) -> str:
         return source + '\n'
 
-    block = transcript.markdown(render=render, width=80, changed=lambda: None)
+    block = transcript.markdown(render=render, width=80)
     block.extend('markdown')
     block.write('markdown\n')
     model = TestModel(call_tools=[], custom_output_text='hello')

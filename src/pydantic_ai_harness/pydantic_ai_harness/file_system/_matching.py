@@ -10,14 +10,18 @@ from pydantic_core import SchemaError, SchemaValidator, core_schema
 
 from pydantic_ai.exceptions import ModelRetry
 from pydantic_ai_harness.file_system._changes import split_lines
+from pydantic_ai_harness.file_system._long_lines import cut_around_search
 
 
-def matching_lines(text: str, search: Callable[[str], bool], rel_str: str, limit: int) -> tuple[list[str], bool]:
+def matching_lines(
+    text: str, search: Callable[[str], bool], rel_str: str, limit: int, max_line_chars: int | None
+) -> tuple[list[str], bool]:
     """Match one file's lines with `search`, keeping at most `limit` of them.
 
     Returns the formatted matches and whether a further match had to be
     dropped, so the caller reports truncation only when output was cut. A
-    `limit` of zero or less keeps nothing.
+    `limit` of zero or less keeps nothing. A line longer than `max_line_chars`
+    is cut to a window around its first match.
     """
     matches: list[str] = []
     for line_num, line in enumerate(split_lines(text), start=1):
@@ -25,6 +29,8 @@ def matching_lines(text: str, search: Callable[[str], bool], rel_str: str, limit
         if search(line):
             if len(matches) >= limit:
                 return matches, True
+            if max_line_chars is not None and len(line) > max_line_chars:
+                line = cut_around_search(line, line_num, max_line_chars, search)
             matches.append(f'{rel_str}:{line_num}:{line}')
     return matches, False
 

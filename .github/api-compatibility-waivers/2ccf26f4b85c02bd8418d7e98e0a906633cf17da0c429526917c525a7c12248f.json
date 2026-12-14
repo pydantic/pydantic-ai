@@ -1,0 +1,5 @@
+{
+  "against": "v2.79.0",
+  "reason": "Drops `SubAgents.after_output_process`, which drained delegations by hand: the run's `ctx.in_flight` registry now waits for them (#16503). The hook is still there, inherited from `AbstractCapability`.",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/16559"
+}

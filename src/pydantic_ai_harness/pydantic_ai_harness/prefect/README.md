@@ -49,3 +49,7 @@ async def answer(question: str) -> str:
 
 The [Prefect docs](https://pydantic.dev/docs/ai/capabilities/durable_execution/prefect/) cover task
 configuration, caching, streaming, and the rest of the integration.
+
+## Telemetry
+
+`PrefectDurability` emits no spans of its own. Pydantic AI's agent run, model request, and tool spans come from core, and Prefect records the flow and task runs. The integration is the one in [`pydantic_ai.durable_exec.prefect`](https://github.com/pydantic/pydantic-ai/tree/main/pydantic_ai_slim/pydantic_ai/durable_exec/prefect/), re-exported here.

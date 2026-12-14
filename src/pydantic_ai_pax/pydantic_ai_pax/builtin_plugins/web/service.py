@@ -328,7 +328,7 @@ class WebService:
             if directory != default.session.workspace:
                 if not self.catalog.follows_workspace:
                     raise ValueError(f'This Pax works in {default.session.workspace}. Start Pax in {directory}.')
-                default.session.send_input(f'/workspace {directory}')
+                default.session.send_input(f'/cd {directory}')
             else:
                 default.session.send_input('/new')
             return default.id

@@ -73,6 +73,7 @@ from pydantic_ai.workspaces import (
 )
 from pydantic_ai.workspaces.workspace import workspace_layers
 
+from .conftest import IsStr
 from .workspace_fakes import (
     ConnectOnlyWorkspaceCapability,
     DecliningWorkspaceCapability,
@@ -1312,6 +1313,70 @@ async def test_for_run_cannot_change_the_workspace_selected_before_it(tmp_path: 
         await Agent(TestModel(), capabilities=[ReadOnlyPerRun(tmp_path)]).run('go')
 
 
+async def test_for_run_returning_a_new_capability_keeps_an_attached_sandbox_workspace() -> None:
+    """A backend that gets its `ref` when it attaches doesn't read as swapped to the post-`for_run` check.
+
+    `for_run` reads the workspace, which attaches (and gives a ref to) the one selected before it; the
+    check then asks the capabilities again, which builds a fresh backend that has no ref yet. That isn't a change.
+    """
+    provider = InMemoryProvider()
+
+    class ReadsAndRebuilds(AbstractCapability[Any]):
+        async def for_run(self, ctx: RunContext[Any]) -> AbstractCapability[Any]:
+            await ctx.workspace.working_dir()
+            return ReadsAndRebuilds()
+
+    result = await Agent(TestModel(), capabilities=[provider.capability(), ReadsAndRebuilds()]).run('go')
+
+    assert result.workspace.ref == WorkspaceRef(provider=provider.name, id='env-1')
+
+
+async def test_for_run_returning_a_new_capability_keeps_a_retained_sandbox_backend() -> None:
+    """A capability that hands out the same backend each time isn't swapped when `for_run` attaches it."""
+    provider = InMemoryProvider()
+    backend = provider.backend(None)
+
+    class RetainsBackend(AbstractCapability[Any]):
+        def get_workspace(self, ctx: RunContext[Any], *, ref: WorkspaceRef | None) -> WorkspaceBackend:
+            return backend
+
+        async def for_run(self, ctx: RunContext[Any]) -> AbstractCapability[Any]:
+            await ctx.workspace.working_dir()
+            return RetainsBackend()
+
+    result = await Agent(TestModel(), capabilities=[RetainsBackend()]).run('go')
+
+    assert result.workspace.ref == WorkspaceRef(provider=provider.name, id='env-1')
+
+
+async def test_for_run_cannot_swap_a_sandbox_workspace_for_one_with_another_ref() -> None:
+    provider = InMemoryProvider()
+
+    class OtherRef(AbstractCapability[Any]):
+        def get_workspace(self, ctx: RunContext[Any], *, ref: WorkspaceRef | None) -> WorkspaceBackend:
+            return provider.backend(WorkspaceRef(provider=provider.name, id='env-2'))
+
+    class SwapsWorkspace(AbstractCapability[Any]):
+        async def for_run(self, ctx: RunContext[Any]) -> AbstractCapability[Any]:
+            await ctx.workspace.working_dir()
+            return OtherRef()
+
+    with pytest.raises(UserError, match="A capability's `for_run` changed the workspace"):
+        await Agent(TestModel(), capabilities=[SwapsWorkspace(), provider.capability()]).run('go')
+
+
+async def test_for_run_cannot_swap_a_sandbox_workspace_for_another_one() -> None:
+    provider = InMemoryProvider()
+
+    class SwapsWorkspace(AbstractCapability[Any]):
+        async def for_run(self, ctx: RunContext[Any]) -> AbstractCapability[Any]:
+            await ctx.workspace.working_dir()
+            return provider.capability(read_only=True)
+
+    with pytest.raises(UserError, match="A capability's `for_run` changed the workspace"):
+        await Agent(TestModel(), capabilities=[SwapsWorkspace(), provider.capability()]).run('go')
+
+
 async def test_failed_run_error_hook_exposes_workspace_ref_for_cleanup() -> None:
     backend = FakeWorkspace('failed-run')
     seen: list[WorkspaceRef | None] = []
@@ -2338,6 +2403,14 @@ class TestWindowsPaths:
         with pytest.raises(UserError, match='must implement `SupportsRunInDirectory`'):
             await workspace.run(['rg'], cwd='src')
 
+    async def test_move_and_copy_refuse_the_working_directory_in_any_case(self) -> None:
+        """Windows filesystems ignore case, so `C:\\PROJECT` is the working directory `C:\\project`."""
+        workspace = Workspace(FakeWindowsBackend())
+        for operation in (workspace.move, workspace.copy):
+            for root in ('C:\\PROJECT', 'c:/Project', 'C:\\'):
+                with pytest.raises(ValueError, match='the workspace root or its ancestor'):
+                    await operation(root, 'D:\\elsewhere')
+
 
 @posix_only
 def test_windows_workspace_needs_windows(tmp_path: Path) -> None:
@@ -2345,3 +2418,490 @@ def test_windows_workspace_needs_windows(tmp_path: Path) -> None:
         WindowsWorkspaceBackend(tmp_path)
     with pytest.raises(NotImplementedError, match='only runs on Windows'):
         WindowsWorkspace(tmp_path)
+
+
+async def test_a_backend_with_commands_moves_and_copies_without_running_one() -> None:
+    """A file operation never becomes a command, which a sandbox or a command approval policy would see."""
+    backend = FakeWorkspace('commands', {'/workspace/a.txt': b'a'})
+    workspace = Workspace(backend)
+
+    await workspace.copy('a.txt', 'b.txt')
+    await workspace.move('a.txt', 'c.txt')
+
+    assert backend.files == {'/workspace/b.txt': b'a', '/workspace/c.txt': b'a'}
+    assert backend.commands == []
+
+
+class _CaseFoldingWorkspace(FakeWorkspace):
+    """A filesystem that ignores case but keeps it, like macOS's: every spelling of a path names the same file."""
+
+    def _stored(self, path: str) -> str:
+        return next((stored for stored in self.files if stored.casefold() == path.casefold()), path)
+
+    async def read_bytes(self, path: str) -> bytes:
+        return await super().read_bytes(self._stored(path))
+
+    async def write_bytes(self, path: str, data: bytes) -> None:
+        await super().write_bytes(self._stored(path), data)
+
+    async def stat(self, path: str) -> FileEntry:
+        return await super().stat(self._stored(path))
+
+    async def remove(self, path: str) -> None:
+        await super().remove(self._stored(path))
+
+
+class _OwnWritesWorkspace(WrapperWorkspace):
+    """A wrapper that overrides a file method, so `move` goes through its file methods."""
+
+    async def write_bytes(self, path: str, data: bytes) -> None:
+        await super().write_bytes(path, data)
+
+
+@pytest.mark.parametrize('wrapped', [False, True])
+async def test_a_move_to_another_case_keeps_the_file(wrapped: bool) -> None:
+    """On a filesystem that ignores case, writing the file onto its new spelling and removing the old one loses it."""
+    backend = _CaseFoldingWorkspace('case-folding', {'/workspace/notes.txt': b'notes'})
+    workspace = _OwnWritesWorkspace(Workspace(backend)) if wrapped else Workspace(backend)
+    await workspace.move('notes.txt', 'Notes.txt')
+    assert backend.files == {'/workspace/Notes.txt': b'notes'}
+
+
+async def test_a_move_to_another_case_replaces_that_file_where_case_matters() -> None:
+    backend = FakeWorkspace('case-sensitive', {'/workspace/A.txt': b'A', '/workspace/a.txt': b'a'})
+    await Workspace(backend).move('A.txt', 'a.txt')
+    assert backend.files == {'/workspace/a.txt': b'A'}
+
+
+@pytest.mark.parametrize('wrapped', [False, True])
+async def test_a_directory_into_itself_in_another_case_is_refused(wrapped: bool) -> None:
+    """On a filesystem that ignores case, `SRC/inner` is inside `src`, so a composed move would remove the copy too."""
+    files = {'/workspace/src/a.txt': b'a'}
+    backend = _CaseFoldingWorkspace('case-folding', files.copy())
+    workspace = _OwnWritesWorkspace(Workspace(backend)) if wrapped else Workspace(backend)
+
+    for operation in (workspace.move, workspace.copy):
+        with pytest.raises(ValueError, match='onto or into itself'):
+            await operation('src', 'SRC/inner')
+        assert backend.files == files
+
+
+class _RefusesRemovingTheOldName(WrapperWorkspace):
+    async def remove(self, path: str) -> None:
+        if path == '/workspace/notes.txt':
+            raise WorkspaceReadOnlyError(f'no removing {path!r}')
+        await super().remove(path)
+
+
+class _RefusesWritingTheNewName(WrapperWorkspace):
+    async def write_bytes(self, path: str, data: bytes) -> None:
+        if path == '/workspace/Notes.txt':
+            raise WorkspaceReadOnlyError(f'no writing {path!r}')
+        await super().write_bytes(path, data)
+
+
+@pytest.mark.parametrize('wrapper', [_RefusesRemovingTheOldName, _RefusesWritingTheNewName])
+async def test_a_refused_move_to_another_case_leaves_the_file_where_it_was(wrapper: type[WrapperWorkspace]) -> None:
+    """The temporary sibling goes, and a file already removed from its old name is put back there."""
+    backend = FakeWorkspace('case-refused', {'/workspace/notes.txt': b'notes'})
+
+    with pytest.raises(WorkspaceReadOnlyError, match=r'^no '):
+        await wrapper(Workspace(backend)).move('notes.txt', 'Notes.txt')
+
+    assert backend.files == {'/workspace/notes.txt': b'notes'}
+
+
+class _FailingWriteBackend(FilesystemOnlyWorkspaceBackend):
+    """A filesystem-only backend whose writes to one path fail."""
+
+    def __init__(self, inner: FakeWorkspace, failing: str) -> None:
+        super().__init__(inner)
+        self.failing = failing
+
+    async def write_bytes(self, path: str, data: bytes) -> None:
+        if path == self.failing:
+            raise PermissionError(path)
+        await super().write_bytes(path, data)
+
+
+async def test_a_tree_copy_that_fails_partway_removes_what_it_wrote() -> None:
+    """Only the tree this call created goes: `src` and everything else stay."""
+    files = {'/workspace/src/a.txt': b'a', '/workspace/src/sub/b.txt': b'b', '/workspace/other.txt': b'o'}
+    inner = FakeWorkspace('failing-tree', files.copy())
+    workspace = Workspace(_FailingWriteBackend(inner, '/workspace/dst/sub/b.txt'))
+
+    for operation in (workspace.copy, workspace.move):
+        with pytest.raises(PermissionError):
+            await operation('src', 'dst')
+        assert inner.files == files
+        assert not await workspace.exists('dst')
+
+
+class _RacingWriteBackend(_FailingWriteBackend):
+    """A backend where someone else writes into the destination tree just before the failing write."""
+
+    async def write_bytes(self, path: str, data: bytes) -> None:
+        if path == self.failing:
+            await super().write_bytes('/workspace/dst/theirs.txt', b't')
+        await super().write_bytes(path, data)
+
+
+async def test_a_tree_copy_that_fails_partway_keeps_what_someone_else_wrote_there() -> None:
+    """A failed copy removes only what it created, not a directory someone else filled meanwhile."""
+    files = {'/workspace/src/a.txt': b'a', '/workspace/src/sub/b.txt': b'b'}
+    inner = FakeWorkspace('racing-tree', files.copy())
+    workspace = Workspace(_RacingWriteBackend(inner, '/workspace/dst/sub/b.txt'))
+
+    with pytest.raises(PermissionError):
+        await workspace.copy('src', 'dst')
+
+    assert inner.files == {**files, '/workspace/dst/theirs.txt': b't'}
+    assert '/workspace/dst/sub' not in inner.directories
+
+
+class _RacingDirBackend(_FailingWriteBackend):
+    """A backend where someone else makes a directory of the destination tree as soon as the copy makes `dst`."""
+
+    async def make_dir(self, path: str) -> None:
+        await super().make_dir(path)
+        if path == '/workspace/dst':
+            await super().make_dir('/workspace/dst/sub')
+
+
+@pytest.mark.parametrize('failing', ['', '/workspace/dst/sub/b.txt'])
+async def test_a_tree_copy_into_a_directory_someone_else_made_keeps_it(failing: str) -> None:
+    """A file the copy writes into a directory it didn't make is only its own once written; that directory stays."""
+    files = {'/workspace/src/a.txt': b'a', '/workspace/src/sub/b.txt': b'b'}
+    inner = FakeWorkspace('racing-dir', files.copy())
+    workspace = Workspace(_RacingDirBackend(inner, failing))
+
+    if not failing:
+        await workspace.copy('src', 'dst')
+        assert inner.files == {**files, '/workspace/dst/a.txt': b'a', '/workspace/dst/sub/b.txt': b'b'}
+        return
+    with pytest.raises(PermissionError):
+        await workspace.copy('src', 'dst')
+    assert inner.files == files
+    assert '/workspace/dst/sub' in inner.directories
+
+
+class _ListsAnOddEntryBackend(FilesystemOnlyWorkspaceBackend):
+    """A filesystem-only backend whose listing of `/workspace/src` has one more entry, as a broken parser might."""
+
+    def __init__(self, inner: FakeWorkspace, entry: FileEntry) -> None:
+        super().__init__(inner)
+        self.entry = entry
+
+    async def list_dir(self, path: str) -> Sequence[FileEntry]:
+        entries = await super().list_dir(path)
+        return [*entries, self.entry] if path == '/workspace/src' else entries
+
+
+@pytest.mark.parametrize(
+    ('name', 'path'),
+    [
+        ('', '/workspace/src'),
+        ('.', '/workspace/src'),
+        ('..', '/workspace'),
+        ('sub/secret.txt', '/workspace/src/sub/secret.txt'),
+        ('note\nsecret.txt', '/workspace/src/note\nsecret.txt'),
+        ('note\rsecret.txt', '/workspace/src/note\rsecret.txt'),
+        ('note\u2028secret.txt', '/workspace/src/note\u2028secret.txt'),
+        ('note\u2029secret.txt', '/workspace/src/note\u2029secret.txt'),
+        # A link name split at a line break leaves its second half as a path relative to the working directory.
+        ('secret.txt', 'secret.txt'),
+        ('secret.txt', '/workspace/secret.txt'),
+    ],
+)
+async def test_a_tree_copy_refuses_a_listed_entry_outside_the_directory(name: str, path: str) -> None:
+    """An entry that isn't a direct child of the listed directory fails the copy before anything is written."""
+    files = {'/workspace/src/a.txt': b'a', '/workspace/secret.txt': b's'}
+    inner = FakeWorkspace('odd-entry', files.copy())
+    workspace = Workspace(_ListsAnOddEntryBackend(inner, FileEntry(name=name, path=path, is_dir=False, size=None)))
+
+    for operation in (workspace.copy, workspace.move):
+        with pytest.raises(WorkspaceError, match=r"^cannot copy '/workspace/src': its listing has an entry "):
+            await operation('src', 'dst')
+        assert inner.files == files
+        assert not await workspace.exists('dst')
+
+
+class _MovingBackend(FilesystemOnlyWorkspaceBackend):
+    """A filesystem-only backend that can move files but not copy them."""
+
+    def __init__(self, inner: FakeWorkspace, *, fail: bool = False) -> None:
+        super().__init__(inner)
+        self.fail = fail
+        self.moves: list[tuple[str, str]] = []
+
+    async def move(self, src: str, dst: str) -> None:
+        self.moves.append((src, dst))
+        if self.fail:
+            raise PermissionError(dst)
+        await self.write_bytes(dst, await self.read_bytes(src))
+        await self.remove(src)
+
+
+async def test_a_copy_moves_each_file_into_place_when_the_backend_can_move() -> None:
+    inner = FakeWorkspace('moving', {'/workspace/src/a.txt': b'a', '/workspace/src/sub/b.txt': b'b'})
+    backend = _MovingBackend(inner)
+    workspace = Workspace(backend)
+
+    await workspace.copy('src', 'dst')
+
+    assert inner.files == {
+        '/workspace/src/a.txt': b'a',
+        '/workspace/src/sub/b.txt': b'b',
+        '/workspace/dst/a.txt': b'a',
+        '/workspace/dst/sub/b.txt': b'b',
+    }
+    assert sorted(backend.moves, key=lambda move: move[1]) == [
+        (IsStr(regex=r'/workspace/dst/\.pydantic-ai-\w+\.tmp'), '/workspace/dst/a.txt'),
+        (IsStr(regex=r'/workspace/dst/sub/\.pydantic-ai-\w+\.tmp'), '/workspace/dst/sub/b.txt'),
+    ]
+
+    # A move is the backend's own.
+    backend.moves.clear()
+    await workspace.move('dst/a.txt', 'moved.txt')
+    assert backend.moves == [('/workspace/dst/a.txt', '/workspace/moved.txt')]
+
+
+async def test_a_copy_removes_its_partial_file_when_the_backends_move_fails() -> None:
+    inner = FakeWorkspace('failing', {'/workspace/a.txt': b'a'})
+
+    with pytest.raises(PermissionError):
+        await Workspace(_MovingBackend(inner, fail=True)).copy('a.txt', 'b.txt')
+
+    assert inner.files == {'/workspace/a.txt': b'a'}
+
+
+class _CopyingBackend(FilesystemOnlyWorkspaceBackend):
+    """A filesystem-only backend that can copy files but not move them."""
+
+    def __init__(self, inner: FakeWorkspace) -> None:
+        super().__init__(inner)
+        self.copies: list[tuple[str, str]] = []
+
+    async def copy(self, src: str, dst: str) -> None:
+        self.copies.append((src, dst))
+        await self.write_bytes(dst, await self.read_bytes(src))
+
+
+async def test_a_move_uses_the_backends_own_copy_when_it_cannot_move() -> None:
+    inner = FakeWorkspace('copying', {'/workspace/a.txt': b'a', '/workspace/dir/b.txt': b'b'})
+    backend = _CopyingBackend(inner)
+    workspace = Workspace(backend)
+
+    await workspace.move('a.txt', 'b.txt')
+
+    assert backend.copies == [('/workspace/a.txt', '/workspace/b.txt')]
+    assert inner.files == {'/workspace/b.txt': b'a', '/workspace/dir/b.txt': b'b'}
+
+    # The same refusals as a native move run first, and nothing is copied or removed.
+    with pytest.raises(IsADirectoryError):
+        await workspace.move('b.txt', 'dir')
+    assert backend.copies == [('/workspace/a.txt', '/workspace/b.txt')]
+    assert inner.files == {'/workspace/b.txt': b'a', '/workspace/dir/b.txt': b'b'}
+
+    # A case-only rename still goes through a temporary sibling, which is safe where case is ignored.
+    await workspace.move('b.txt', 'B.txt')
+    assert backend.copies == [('/workspace/a.txt', '/workspace/b.txt')]
+    assert inner.files == {'/workspace/B.txt': b'a', '/workspace/dir/b.txt': b'b'}
+
+    # A wrapper that overrides a file method moves through its own file methods, not the backend's copy.
+    await _OwnWritesWorkspace(workspace).move('B.txt', 'c.txt')
+    assert backend.copies == [('/workspace/a.txt', '/workspace/b.txt')]
+    assert inner.files == {'/workspace/c.txt': b'a', '/workspace/dir/b.txt': b'b'}
+
+
+async def test_a_plain_wrapper_uses_the_backends_own_move() -> None:
+    inner = FakeWorkspace('wrapped', {'/workspace/a.txt': b'a'})
+    backend = _MovingBackend(inner)
+
+    await WrapperWorkspace(Workspace(backend)).move('a.txt', 'b.txt')
+
+    assert backend.moves == [('/workspace/a.txt', '/workspace/b.txt')]
+    assert inner.files == {'/workspace/b.txt': b'a'}
+
+
+class _LoggedWrites(WrapperWorkspace):
+    """A wrapper overriding `write_bytes`, so its `move` and `copy` go through its file methods."""
+
+    def __init__(self, wrapped: Workspace) -> None:
+        super().__init__(wrapped)
+        self.writes: list[str] = []
+
+    async def write_bytes(self, path: str, data: bytes) -> None:
+        self.writes.append(path)
+        await self.wrapped.write_bytes(path, data)
+
+
+def _local_tree(root: Path) -> dict[str, str | None]:
+    """Every entry under `root`, with a file's text, `None` for a directory and `'-> target'` for a symlink."""
+    return {
+        path.relative_to(root).as_posix(): (
+            f'-> {os.readlink(path)}' if path.is_symlink() else path.read_text() if path.is_file() else None
+        )
+        for path in sorted(root.rglob('*'))
+    }
+
+
+@posix_only
+async def test_a_tree_copy_through_file_methods_refuses_a_directory_symlink_before_writing(tmp_path: Path) -> None:
+    """Copying what a directory symlink leads to could recurse without end, or copy a tree into itself."""
+    (tmp_path / 'tree' / 'sub').mkdir(parents=True)
+    (tmp_path / 'tree' / 'a.txt').write_text('a')
+    (tmp_path / 'tree' / 'sub' / 'loop').symlink_to('..', target_is_directory=True)
+    (tmp_path / 'src').mkdir()
+    (tmp_path / 'src' / 'b.txt').write_text('b')
+    (tmp_path / 'link').symlink_to('src', target_is_directory=True)
+    before = _local_tree(tmp_path)
+    logged = _LoggedWrites(Workspace(LocalWorkspaceBackend(tmp_path)))
+
+    for operation in (logged.copy, logged.move):
+        with pytest.raises(OSError, match='a symlink to a directory, without a backend that copies itself'):
+            await operation('tree', 'copied')
+        with pytest.raises(ValueError, match=r"^cannot copy '\S+/link' into itself$"):
+            await operation('link', 'src/out')
+
+    assert _local_tree(tmp_path) == before
+    assert logged.writes == []
+
+
+@posix_only
+async def test_a_wrapper_overriding_file_methods_gets_move_and_copy_through_them(tmp_path: Path) -> None:
+    """The wrapped workspace's own move and copy would skip the wrapper's `write_bytes`, and with it its policy."""
+    (tmp_path / 'a.txt').write_text('a')
+    (tmp_path / 'dir').mkdir()
+    (tmp_path / 'dir' / 'x.txt').write_text('x')
+
+    def tree() -> dict[str, str | None]:
+        return _local_tree(tmp_path)
+
+    class NoWrites(WrapperWorkspace):
+        async def write_bytes(self, path: str, data: bytes) -> None:
+            raise WorkspaceReadOnlyError(f'no writes to {path!r}')
+
+    blocked = NoWrites(Workspace(LocalWorkspaceBackend(tmp_path)))
+    for operation in (blocked.move, blocked.copy, Workspace(blocked).move, Workspace(blocked).copy):
+        with pytest.raises(WorkspaceReadOnlyError, match='no writes'):
+            await operation('a.txt', 'b.txt')
+    assert tree() == {'a.txt': 'a', 'dir': None, 'dir/x.txt': 'x'}
+
+    logged = _LoggedWrites(Workspace(LocalWorkspaceBackend(tmp_path)))
+    await logged.copy('dir', 'copied')
+    await logged.move('a.txt', 'b.txt')
+
+    root = tmp_path.resolve()
+    assert logged.writes == [str(root / 'copied' / 'x.txt'), str(root / 'b.txt')]
+    assert tree() == {'b.txt': 'a', 'copied': None, 'copied/x.txt': 'x', 'dir': None, 'dir/x.txt': 'x'}
+
+
+@posix_only
+async def test_a_wrapper_refuses_a_symlink_at_the_destination_before_touching_anything(tmp_path: Path) -> None:
+    """Removing the link and writing the file aren't one step a wrapper checks, so a refused write would lose it."""
+    (tmp_path / 'a.txt').write_text('a')
+    (tmp_path / 'b.txt').write_text('b')
+    (tmp_path / 'to_b').symlink_to('b.txt')
+    before = _local_tree(tmp_path)
+
+    class RefusesTheDestination(_LoggedWrites):
+        """Allows a write beside the link, and removing it, but not a write to the link's own path."""
+
+        def __init__(self, wrapped: Workspace) -> None:
+            super().__init__(wrapped)
+            self.removed: list[str] = []
+
+        async def write_bytes(self, path: str, data: bytes) -> None:  # pragma: no cover
+            if path.endswith('to_b'):
+                raise WorkspaceReadOnlyError(f'no writes to {path!r}')
+            await super().write_bytes(path, data)
+
+        async def remove(self, path: str) -> None:  # pragma: no cover
+            self.removed.append(path)
+            await self.wrapped.remove(path)
+
+    wrapper = RefusesTheDestination(Workspace(LocalWorkspaceBackend(tmp_path)))
+    link = tmp_path.resolve() / 'to_b'
+    for operation in (wrapper.copy, wrapper.move, Workspace(wrapper).copy):
+        with pytest.raises(
+            FileExistsError,
+            match=rf"^cannot replace a symlink at '{re.escape(str(link))}' through RefusesTheDestination; remove it first$",
+        ):
+            await operation('a.txt', 'to_b')
+
+    assert _local_tree(tmp_path) == before
+    assert (wrapper.writes, wrapper.removed) == ([], [])
+
+
+class _RefusesMakingDirs(WrapperWorkspace):
+    async def make_dir(self, path: str) -> None:
+        raise PermissionError(f'no directory at {path!r}')
+
+
+class _RefusesReading(WrapperWorkspace):
+    async def read_bytes(self, path: str) -> bytes:
+        raise PermissionError(f'no reading {path!r}')
+
+
+class _HidesPrivate(WrapperWorkspace):
+    async def resolve(self, path: str, *, base: str | None = None) -> str:
+        resolved = await super().resolve(path, base=base)
+        if posixpath.basename(resolved) == 'private':
+            raise PermissionError(f'no access to {resolved!r}')
+        return resolved
+
+
+@posix_only
+@pytest.mark.parametrize('wrapper', [_RefusesMakingDirs, _RefusesReading, _HidesPrivate])
+async def test_a_wrapper_overriding_any_file_method_gets_move_and_copy_through_it(
+    tmp_path: Path, wrapper: type[WrapperWorkspace]
+) -> None:
+    """The local backend's own copy would succeed, skipping the wrapper's policy on directories, reads or paths."""
+    (tmp_path / 'dir' / 'private').mkdir(parents=True)
+    (tmp_path / 'dir' / 'x.txt').write_text('x')
+    (tmp_path / 'dir' / 'private' / 'y.txt').write_text('y')
+    before = _local_tree(tmp_path)
+    workspace = Workspace(wrapper(Workspace(LocalWorkspaceBackend(tmp_path))))
+
+    for operation in (workspace.copy, workspace.move):
+        with pytest.raises(PermissionError, match=r'^no '):
+            await operation('dir', 'copied')
+
+    assert _local_tree(tmp_path) == before
+
+
+class _GuardsTransfers(WrapperWorkspace):
+    """A wrapper whose policy is only its own `move` and `copy`."""
+
+    async def move(self, src: str, dst: str) -> None:
+        raise PermissionError(f'no moving {src!r}')
+
+    async def copy(self, src: str, dst: str) -> None:
+        raise PermissionError(f'no copying {src!r}')
+
+
+@posix_only
+async def test_an_outer_wrapper_never_builds_a_transfer_past_an_inner_transfer_policy(tmp_path: Path) -> None:
+    """Building `move` from file methods would skip the inner wrapper's own `move`, so it raises before any change."""
+    (tmp_path / 'a.txt').write_text('a')
+    guard = _GuardsTransfers(Workspace(LocalWorkspaceBackend(tmp_path)))
+    for operation in (guard.move, guard.copy):
+        with pytest.raises(PermissionError, match=r'^no '):
+            await operation('a.txt', 'b.txt')
+
+    logged = _LoggedWrites(guard)
+    for verb, operation in (('move', logged.move), ('copy', logged.copy), ('move', Workspace(logged).move)):
+        with pytest.raises(
+            UserError,
+            match=rf'^Cannot {verb} through `_LoggedWrites`: the wrapped `_GuardsTransfers` overrides `{verb}` but none',
+        ):
+            await operation('a.txt', 'b.txt')
+    assert _local_tree(tmp_path) == {'a.txt': 'a'}
+    assert logged.writes == []
+
+    # A wrapper that applies its policy in its file methods too is honored through them.
+    read_only = _LoggedWrites(ReadOnlyWorkspace(Workspace(LocalWorkspaceBackend(tmp_path))))
+    with pytest.raises(WorkspaceReadOnlyError):
+        await read_only.copy('a.txt', 'b.txt')
+    assert _local_tree(tmp_path) == {'a.txt': 'a'}
