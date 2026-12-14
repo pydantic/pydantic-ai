@@ -12,7 +12,7 @@ interactions:
       connection:
       - keep-alive
       content-length:
-      - "905"
+      - "1041"
       content-type:
       - application/json
       host:
@@ -25,34 +25,42 @@ interactions:
         fields:
           customer:
             type: text
+            nullable: false
             instructions: "Field: customer"
           amount:
             type: number
             decimals: 2
             unit: USD
+            nullable: false
             instructions: "Field: amount"
           day:
             type: date
             null_threshold: 0.5
+            nullable: false
             instructions: "Field: day"
           clock:
             type: time
+            nullable: false
             instructions: "Field: clock"
           instant:
             type: datetime
+            nullable: false
             instructions: "Field: instant"
           reviewers:
             type: list
             items: text
+            nullable: false
             instructions: "Field: reviewers"
           amounts:
             type: list
             items: number
             decimals: 2
+            nullable: false
             instructions: "Field: amounts"
           days:
             type: list
             items: date
+            nullable: false
             instructions: "Field: days"
         options:
           return_state_text: true
@@ -87,10 +95,10 @@ interactions:
               - 29
               grounding_method: literal_source
               span_method: unique_literal_match
-              p_null: 0.01590621932792759
-              p_null_method: ar_first_token_null_probability
-              confidence: 0.9830415699677832
-              log_probability: -0.01710387085039855
+              p_null: 0
+              p_null_method: schema_disallows_null
+              confidence: 0.9988553199083192
+              log_probability: -0.0011453357383217622
               confidence_method: ar_sequence_probability
             amount:
               type: number
@@ -103,10 +111,10 @@ interactions:
               span:
               - 49
               - 55
-              p_null: 0.0005875991720125059
-              p_null_method: ar_first_token_null_probability
-              confidence: 0.9934720748025018
-              log_probability: -0.00654932528414065
+              p_null: 0
+              p_null_method: schema_disallows_null
+              confidence: 0.9917899109155032
+              log_probability: -0.008243977477832232
               confidence_method: ar_sequence_probability
               span_method: unique_literal_match
             day:
@@ -194,12 +202,12 @@ interactions:
           usage:
             state_tokens: 116
             image_tokens: 0
-            schema_tokens: 7016
-            input_tokens: 9220
+            schema_tokens: 7012
+            input_tokens: 9216
             output_tokens: 54
             passes: 6
           state_text: "Lab record for Northwind Labs. Invoice total USD 120.50. Sample received on 2026-10-14. Reviewed at 09:15. Signed off on 2026-10-20 at 14:30. Reviewers: Mara S, Ada Fox. Line items: 10.25 and 20.5. Follow-ups on 2026-11-02 and 2026-11-09."
         success: true
         errors: []
         messages: []
-  recorded_at: 2026-12-14T13:56:41.710458+00:00
+  recorded_at: 2026-12-14T17:05:11.819103+00:00

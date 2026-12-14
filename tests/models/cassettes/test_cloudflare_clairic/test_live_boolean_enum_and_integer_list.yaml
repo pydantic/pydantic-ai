@@ -12,7 +12,7 @@ interactions:
       connection:
       - keep-alive
       content-length:
-      - "420"
+      - "471"
       content-type:
       - application/json
       host:
@@ -25,6 +25,7 @@ interactions:
         fields:
           paid:
             type: boolean
+            nullable: false
             instructions: "Field: paid"
           status:
             type: enum
@@ -32,11 +33,13 @@ interactions:
             - pending
             - shipped
             - delivered
+            nullable: false
             instructions: "Field: status"
           quantities:
             type: list
             items: number
             integer: true
+            nullable: false
             instructions: "Field: quantities"
         options:
           return_state_text: true
@@ -67,10 +70,10 @@ interactions:
               tokens: 2
               raw: "true"
               span: null
-              p_null: 0.00010888343011023548
-              p_null_method: ar_first_token_null_probability
-              confidence: 0.9997675959037476
-              log_probability: -0.0002324311062693596
+              p_null: 0
+              p_null_method: schema_disallows_null
+              confidence: 0.9998909353997704
+              log_probability: -0.00010907054820563644
               confidence_method: ar_sequence_probability
             status:
               type: enum
@@ -83,10 +86,10 @@ interactions:
               span:
               - 30
               - 37
-              p_null: 7.658114747499321e-9
-              p_null_method: ar_first_token_null_probability
-              confidence: 0.9999980926550052
-              log_probability: -1.9073468138230965e-6
+              p_null: 0
+              p_null_method: schema_disallows_null
+              confidence: 0.9999973774024796
+              log_probability: -2.622600959512056e-6
               confidence_method: ar_sequence_probability
               span_method: unique_literal_match
             quantities:
@@ -121,12 +124,12 @@ interactions:
           usage:
             state_tokens: 24
             image_tokens: 0
-            schema_tokens: 710
-            input_tokens: 950
+            schema_tokens: 706
+            input_tokens: 946
             output_tokens: 23
             passes: 5
           state_text: "Invoice 7. Paid: yes. Status: shipped. Order quantities: 3, 5 and 8."
         success: true
         errors: []
         messages: []
-  recorded_at: 2026-12-14T16:00:22.205398+00:00
+  recorded_at: 2026-12-14T17:04:47.519711+00:00

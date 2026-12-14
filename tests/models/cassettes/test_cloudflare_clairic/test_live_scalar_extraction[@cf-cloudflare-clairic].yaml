@@ -12,7 +12,7 @@ interactions:
       connection:
       - keep-alive
       content-length:
-      - "292"
+      - "326"
       content-type:
       - application/json
       host:
@@ -25,9 +25,11 @@ interactions:
         fields:
           vendor:
             type: text
+            nullable: false
             instructions: "Field: vendor"
           total:
             type: number
+            nullable: false
             instructions: "Field: total"
         options:
           return_state_text: true
@@ -62,10 +64,10 @@ interactions:
               - 61
               grounding_method: literal_source
               span_method: unique_literal_match
-              p_null: 0.00003535507312684757
-              p_null_method: ar_first_token_null_probability
-              confidence: 0.9995431058030252
-              log_probability: -0.0004569986049318686
+              p_null: 0
+              p_null_method: schema_disallows_null
+              confidence: 0.9993846945557412
+              log_probability: -0.0006154948223411338
               confidence_method: ar_sequence_probability
             total:
               type: number
@@ -78,22 +80,22 @@ interactions:
               span:
               - 69
               - 75
-              p_null: 3.5007898814756853e-6
-              p_null_method: ar_first_token_null_probability
-              confidence: 0.9998289544181016
-              log_probability: -0.0001710602118620841
+              p_null: 0
+              p_null_method: schema_disallows_null
+              confidence: 0.9997712736970432
+              log_probability: -0.0002287524648068029
               confidence_method: ar_sequence_probability
               span_method: unique_literal_match
           truncated: false
           usage:
             state_tokens: 21
             image_tokens: 0
-            schema_tokens: 138
-            input_tokens: 180
+            schema_tokens: 134
+            input_tokens: 176
             output_tokens: 12
             passes: 6
           state_text: "Extract the vendor and total from this invoice: Acme Supplies, total $42.75."
         success: true
         errors: []
         messages: []
-  recorded_at: 2026-12-14T08:20:54.821079+00:00
+  recorded_at: 2026-12-14T17:03:58.302683+00:00

@@ -12,7 +12,7 @@ interactions:
       connection:
       - keep-alive
       content-length:
-      - "131656"
+      - "131673"
       content-type:
       - application/json
       host:
@@ -26,6 +26,7 @@ interactions:
           fruit_count:
             type: number
             integer: true
+            nullable: false
             instructions: "Field: fruit_count"
         options:
           return_state_text: true
@@ -59,21 +60,21 @@ interactions:
               tokens: 2
               raw: "1"
               span: null
-              p_null: 5.629423262410016e-10
-              p_null_method: ar_first_token_null_probability
-              confidence: 0.983537270197048
-              log_probability: -0.01659974639869688
+              p_null: 0
+              p_null_method: schema_disallows_null
+              confidence: 0.9854972876085198
+              log_probability: -0.014608904692977376
               confidence_method: ar_sequence_probability
           truncated: false
           usage:
             state_tokens: 0
             image_tokens: 342
-            schema_tokens: 108
-            input_tokens: 450
+            schema_tokens: 106
+            input_tokens: 448
             output_tokens: 2
             passes: 2
           state_text: ""
         success: true
         errors: []
         messages: []
-  recorded_at: 2026-12-14T13:57:44.524229+00:00
+  recorded_at: 2026-12-14T17:05:27.103742+00:00

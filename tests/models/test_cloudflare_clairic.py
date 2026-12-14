@@ -169,8 +169,11 @@ async def test_agent_native_output_with_textless_profile():
     assert body['fields']['article'] == {
         'type': 'number',
         'integer': True,
+        'nullable': False,
         'instructions': 'Extract the amended article and dates.\n\nField: article',
     }
+    # Only a field that does not allow `None` is sent as non-nullable; `str | None` keeps Cloudflare's default.
+    assert 'nullable' not in body['fields']['target']
     assert body['options'] == {'return_state_text': True, 'include_quantiles': False}
     assert 'tools' not in body
 
@@ -1276,9 +1279,9 @@ async def test_live_boolean_enum_and_integer_list(request_capture: RequestCaptur
     assert {
         name: {key: value for key, value in spec.items() if key != 'instructions'} for name, spec in fields.items()
     } == {
-        'paid': {'type': 'boolean'},
-        'status': {'type': 'enum', 'enum': ['pending', 'shipped', 'delivered']},
-        'quantities': {'type': 'list', 'items': 'number', 'integer': True},
+        'paid': {'type': 'boolean', 'nullable': False},
+        'status': {'type': 'enum', 'enum': ['pending', 'shipped', 'delivered'], 'nullable': False},
+        'quantities': {'type': 'list', 'items': 'number', 'integer': True, 'nullable': False},
     }
     assert result.output == Order(paid=True, status='shipped', quantities=[3, 5, 8])
 
@@ -1342,6 +1345,8 @@ async def test_live_scalar_controls(request_capture: RequestCapture):
     fields = _sent_fields(request_capture.body('/ai/run/@cf/cloudflare/clairic'))
     assert fields['amount']['decimals'] == fields['amounts']['decimals'] == 2
     assert fields['day']['null_threshold'] == 0.5
+    # Accepted live together with `null_threshold`: a field that does not allow `None` is sent as non-nullable.
+    assert fields['day']['nullable'] is False
     assert 'null_threshold' not in fields['amount']
     output = result.output
     assert (output.customer, output.amount, output.day) == ('Northwind Labs', 120.5, date(2026, 10, 14))

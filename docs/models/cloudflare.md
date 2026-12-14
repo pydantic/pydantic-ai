@@ -263,14 +263,17 @@ Use field names and `Field(description=...)` to describe each task.
 | `ClairicDateEstimate` | `estimate` | Date point prediction and full distribution. |
 | `ClairicForecast` | `forecast` | Numeric forecast arrays and per-step distributions. |
 | Nullable supported fields | Same native field | Native `null` remains `None`; guesses never replace missing values. |
+| Fields that do not allow `None` | Same native field with `nullable=false` | Clairic answers instead of returning `null`. |
 
 Nested objects other than the distribution types, integer and non-string enums, non-null unions, arbitrary
 JSON Schema constraints and nullable list items are unsupported. Clairic's `integer` flag applies to scalar
 numbers and numeric durations; `list[int]` is an integer number list. Cloudflare's `compute` field type is not exposed yet:
 [#17824](https://github.com/pydantic/pydantic-ai/issues/17824) tracks it. Unsupported field schemas raise
 [`UserError`][pydantic_ai.exceptions.UserError] before HTTP.
-A required scalar receiving `null` enters normal output-validation retries; use nullable fields for
-information that may be absent.
+A field whose type does not allow `None` is sent with `nullable: false`, so Clairic answers it rather than
+returning `null`, and when the input lacks the value the answer is a guess that output validation cannot tell
+from a read one. Declare the field `X | None` for information that may be absent: it keeps Cloudflare's default,
+which lets Clairic answer `null`.
 
 ### Field controls
 

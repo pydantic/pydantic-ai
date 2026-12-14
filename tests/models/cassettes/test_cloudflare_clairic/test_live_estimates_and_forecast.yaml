@@ -12,7 +12,7 @@ interactions:
       connection:
       - keep-alive
       content-length:
-      - "1255"
+      - "1323"
       content-type:
       - application/json
       host:
@@ -28,6 +28,7 @@ interactions:
             max: 120
             min: 0
             step: 1
+            nullable: false
             instructions: |-
               Field: payment_days
 
@@ -40,6 +41,7 @@ interactions:
             max: 2027-01-31
             min: 2026-10-01
             step: 1
+            nullable: false
             instructions: |-
               Field: payment_date
 
@@ -51,6 +53,7 @@ interactions:
             max: 1000
             min: 0
             step: 10
+            nullable: false
             instructions: |-
               Field: collections
 
@@ -61,6 +64,7 @@ interactions:
           service_duration:
             type: duration
             unit: seconds
+            nullable: false
             instructions: "Field: service_duration"
         options:
           return_state_text: true
@@ -658,4 +662,4 @@ interactions:
         success: true
         errors: []
         messages: []
-  recorded_at: 2026-12-14T13:56:14.080515+00:00
+  recorded_at: 2026-12-14T17:04:58.060689+00:00

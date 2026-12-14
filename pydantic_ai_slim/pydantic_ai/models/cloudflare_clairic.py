@@ -665,6 +665,11 @@ def _clairic_fields(
         if not isinstance(prop, dict):
             raise UserError(f'Unsupported Cloudflare Clairic schema for field {name!r}.')
         spec = _clairic_field(prop, name)
+        if 'anyOf' not in prop:
+            # Only a nullable union can answer `null`: Cloudflare's `nullable` field flag defaults to true, and
+            # `false` means the answer cannot be null (https://developers.cloudflare.com/workers-ai/models/clairic/schema-input.json).
+            # Accepted live on every field type on 2026-12-14.
+            spec['nullable'] = False
         instructions = [instruction_text, output.description, f'Field: {name}', *_field_descriptions(schema, prop)]
         spec['instructions'] = '\n\n'.join(instruction for instruction in instructions if instruction)
         fields[wire_name] = spec

@@ -12,7 +12,7 @@ interactions:
       connection:
       - keep-alive
       content-length:
-      - "487"
+      - "504"
       content-type:
       - application/json
       host:
@@ -27,6 +27,7 @@ interactions:
             type: estimate
             max: 100
             min: 0
+            nullable: false
             instructions: |-
               Field: amount
 
@@ -75,4 +76,4 @@ interactions:
         success: true
         errors: []
         messages: []
-  recorded_at: 2026-12-14T08:21:32.634600+00:00
+  recorded_at: 2026-12-14T17:04:22.926528+00:00
