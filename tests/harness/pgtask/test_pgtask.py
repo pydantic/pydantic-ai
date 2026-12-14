@@ -925,6 +925,22 @@ class TestCapabilityOperation:
         assert calls == ['started']
         assert ('cap__capability__recorder.record', 0) in await checkpoints(pgtask_db, task_id)
 
+    async def test_per_run_operation_the_agent_did_not_bind_is_refused(self, pgtask_db: PGTaskDatabase) -> None:
+        class Recorder(AbstractCapability[object]):
+            id = 'recorder'
+
+            @durable_operation('record')
+            async def record(self, ctx: RunContext[object]) -> None:  # pragma: no cover
+                pass
+
+        agent = Agent(_make_model(), name='cap', capabilities=[PGTaskDurability()])
+
+        async def body(attempt: int) -> None:
+            with pytest.raises(UserError, match=r'pgtask task are not supported when .* not bind: Recorder'):
+                await agent.run('hi', capabilities=[Recorder()])
+
+        await run_in_task(pgtask_db, body)
+
 
 class TestParallelExecutionMode:
     async def test_occurrences_follow_scheduling_order_not_completion(self, pgtask_db: PGTaskDatabase) -> None:

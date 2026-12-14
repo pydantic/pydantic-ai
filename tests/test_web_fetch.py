@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import sys
 import time
@@ -1911,6 +1912,13 @@ class TestMarkdownConverter:
 
 
 class TestWebFetchToolFactory:
+    def test_refuses_local_urls_by_default(self):
+        """The default matters: the model picks the URL, so reaching this machine's network is opt-in."""
+        local = web_fetch_tool().function
+        assert inspect.ismethod(local)
+        assert isinstance(local.__self__, WebFetchLocalTool)
+        assert local.__self__.allow_local_urls is False
+
     def test_creates_tool(self):
         """web_fetch_tool() returns a Tool with correct name."""
         tool = web_fetch_tool()

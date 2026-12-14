@@ -448,8 +448,13 @@ def saved_message(form: ServerForm, server: Server) -> str:
     """Next steps after saving, plus anything that will stop the server from connecting."""
     verb = 'Updated' if form.editing else 'Added'
     lines = [f'{verb} {form.name}. The agent can use it on your next prompt; /mcp start {form.name} connects now.']
-    if isinstance(server, StdioServer) and shutil.which(server.command) is None:
-        lines.append(f'{server.command} is not on PATH; install it before starting {form.name}.')
+    if isinstance(server, StdioServer):
+        try:
+            found = shutil.which(program_executable(server.command, pathext=True))
+        except FileNotFoundError:  # the lookup `/mcp start` makes
+            found = None
+        if found is None:
+            lines.append(f'{server.command} is not on PATH; install it before starting {form.name}.')
     unset = missing(server)
     if unset:
         lines.append(f'Set {", ".join(unset)} in your environment; the saved file only holds the reference.')
