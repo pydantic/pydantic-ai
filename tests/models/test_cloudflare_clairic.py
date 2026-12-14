@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
@@ -1123,7 +1124,7 @@ async def test_incompatible_controls_fail_before_http(
     schema: dict[str, JsonValue], controls: dict[str, JsonValue], error: str
 ):
     captured = mock_model({})
-    with pytest.raises(UserError, match=error):
+    with pytest.raises(UserError, match=re.escape(error)):
         await captured.model.request(
             [ModelRequest.user_text_prompt('state')],
             None,
@@ -1180,7 +1181,7 @@ async def test_invalid_prediction_controls(result_type: str, controls: dict[str,
         'x-cloudflare-clairic-result': result_type,
         'x-cloudflare-clairic': controls,
     }
-    with pytest.raises(UserError, match=error):
+    with pytest.raises(UserError, match=re.escape(error)):
         await captured.model.request(
             [ModelRequest.user_text_prompt('state')], None, params({'type': 'object', 'properties': {'x': schema}})
         )
