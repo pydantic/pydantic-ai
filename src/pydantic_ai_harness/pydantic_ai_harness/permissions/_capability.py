@@ -218,7 +218,8 @@ class Permissions(AbstractCapability[AgentDepsT]):
     applies from the run's next call.
 
     Outside `'full'`, a call that changes one of `protected_paths`, or runs one of `protected_commands`, always
-    asks, whatever the rules allow, and an `ApprovalReviewer` leaves it to the person.
+    asks, whatever the rules allow, and an `ApprovalReviewer` leaves it to the person. Writes through a `CodeMode`
+    mount and the code of an IPython cell aren't checked against them.
     """
 
     mode: PermissionMode | Callable[[RunContext[AgentDepsT]], PermissionMode] = 'full'
@@ -246,7 +247,7 @@ class Permissions(AbstractCapability[AgentDepsT]):
     split as the shell would: a path a command builds at run time, such as with `cd` first, is not seen.
 
     A command that can't be checked asks, such as one over 64 KiB; the Protected paths section of the permissions
-    docs lists every case.
+    docs lists every case. Writes through a `CodeMode` mount and the code of an IPython cell aren't checked.
     """
 
     protected_commands: Sequence[str] = ()

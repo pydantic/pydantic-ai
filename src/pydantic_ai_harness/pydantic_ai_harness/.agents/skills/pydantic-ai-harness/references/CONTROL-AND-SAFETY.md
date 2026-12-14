@@ -433,7 +433,7 @@ permission mode asks about by raising `ApprovalRequired`: `'full'` (default) ask
 commands and cells matching `ask_commands` (`DEFAULT_ASK_COMMANDS`: `rm -rf`, `git push`, `sudo`, network clients,
 installs), and `'read-only'` asks about every write, command and cell, and downgrades `CodeMode` `'read-write'` mounts
 to `'read-only'` (`'overlay'` mounts stay writable), as `PlanMode` does. A cell asks as a command does, since it can
-write files and run `!` shell lines, but a rule's `command` and `protected_paths` don't look inside it. `'auto'` lets
+write files and run `!` shell lines, but a rule's `command`, `protected_paths`, and `protected_commands` don't look inside it. `'auto'` lets
 the ACP editor's `write_file` run, since the ACP client, not a file-system root, decides where it can write: gate it
 with `'read-only'` or `protected_paths`. Other tools are not checked unless a rule matches them.
 
@@ -453,7 +453,7 @@ and the request is `person_only`: `ApprovalReviewer` never reviews it and `remem
 `PermissionRequest.protected_matches` names each glob matched and where, as `ProtectedMatch(glob, location)`;
 for a command, the location may be the folder holding a protected path or where a copied file would land.
 A deny rule still refuses it. It is checked best effort, by the command's
-text.
+text. Writes through a `CodeMode` mount aren't checked against `protected_paths` in `'full'` or `'auto'`.
 
 ```python {test="skip"}
 from pydantic_ai import Agent

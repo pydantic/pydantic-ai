@@ -98,8 +98,8 @@ In a [durable](../durable_execution/overview.md) run, `approval_ask` takes a res
 
 - **File writes** are the `FileSystem` tools `write_file`, `edit_file`, and `create_directory`, recognized by their tool kind, so a renamed or prefixed tool is still recognized. They only reach files inside the file system's root, so `'auto'` lets them run. The exception is the ACP editor's `write_file`: it writes through the client, which decides its reach, yet `'auto'` still lets it run. Use `'read-only'` or `protected_paths` to gate it.
 - **Commands** are the tools whose metadata declares `code_arg_language='shell'` and a `code_arg_name`, the argument holding the command, as the `Shell` tools that take a command (`run_command`, `start_command`, and `shell`) do.
-- **IPython cells** are the `run_code` calls of [`IPythonCodeMode`](ipython-code-mode.md), recognized by their tool kind. A cell can write files and run `!` shell lines, so it asks as a command does: `'read-only'` asks before every cell, and `'auto'` before a cell whose code matches `ask_commands`. A rule's `command` and `protected_paths` don't look inside a cell.
-- **[`CodeMode`](code-mode.md) mounts** can't ask before each write, so in `'read-only'` a `'read-write'` mount is read-only for the run's code, as [`PlanMode`](plan-mode.md) makes it, and a write through it fails. `'full'` and `'auto'` leave mounts as configured.
+- **IPython cells** are the `run_code` calls of [`IPythonCodeMode`](ipython-code-mode.md), recognized by their tool kind. A cell can write files and run `!` shell lines, so it asks as a command does: `'read-only'` asks before every cell, and `'auto'` before a cell whose code matches `ask_commands`. A rule's `command`, `protected_paths`, and `protected_commands` don't look inside a cell.
+- **[`CodeMode`](code-mode.md) mounts** can't ask before each write, so in `'read-only'` a `'read-write'` mount is read-only for the run's code, as [`PlanMode`](plan-mode.md) makes it, and a write through it fails. `'full'` and `'auto'` leave mounts as configured, and writes through them aren't checked against `protected_paths`.
 - **Sub-agents** run only the capabilities that reach them. A delegate does not see a `Permissions` passed to the parent's run, so pass it in [`SubAgents(shared_capabilities=[permissions, handler])`](subagents.md) to check delegates too.
 - Every other tool runs in every mode, unless a [rule](#rules) matches it. Gate a tool of your own with `requires_approval=True`, a [`ToolGuardrail`](guardrails.md), or a [`ToolCallJudge`](tool-call-judge.md).
 
@@ -210,7 +210,7 @@ permissions = Permissions(
 
 ## Protected paths
 
-`protected_paths` names paths only a person may approve a change to, such as the agent's own settings, as globs. `protected_commands` names commands that change them, such as the agent's own settings command, as words like an ask rule's `command`. Outside `'full'`, a call that changes one always asks:
+`protected_paths` names paths only a person may approve a change to, such as the agent's own settings, as globs. `protected_commands` names commands that change them, such as the agent's own settings command, as words like an ask rule's `command`. Outside `'full'`, a call that changes one always asks. Writes through a [`CodeMode`](#which-calls-are-checked) mount and the code of an IPython cell aren't checked against them:
 
 ```python
 from pydantic_ai_harness.permissions import Permissions
