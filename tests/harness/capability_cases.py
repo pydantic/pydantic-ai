@@ -1126,7 +1126,9 @@ CASES: dict[str, CapabilityCase] = {
         streams=(Stream('capability_parts', 'operator', 'operator', None),),
     ),
     'RestateChangedInstructions': CapabilityCase(
-        Anonymous('only a request hook; two would each enqueue the same restatement')
+        Anonymous('only a request hook; two would each enqueue the same restatement'),
+        # The operator's own agent and run instructions, repeated as a request-scoped reminder.
+        streams=(Stream('capability_parts', 'operator', 'operator', None),),
     ),
     'ReportStaleFiles': CapabilityCase(Anonymous('only an event listener and a hook; two would send two notices')),
     'ResetCompaction': CapabilityCase(
