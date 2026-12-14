@@ -2407,8 +2407,12 @@ class TestSentenceTransformers:
             'sentence_transformers.SentenceTransformer', MagicMock(side_effect=OSError('Unable to load weights'))
         )
 
+        skip = MagicMock(side_effect=AssertionError('a load failure must not skip'))
+        monkeypatch.setattr(pytest, 'skip', skip)
+
         with pytest.raises(OSError, match='Unable to load weights'):
             _load_stsb_bert_tiny_model()
+        skip.assert_not_called()
 
     @pytest.fixture
     def embedder(self, stsb_bert_tiny_model: Any) -> Embedder:
