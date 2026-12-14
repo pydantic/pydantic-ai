@@ -35,7 +35,7 @@ import {
   type Chat,
 } from './state'
 import { WorkersContext } from './workers'
-import { loadDrafts, nextRevision, saveSessionDraft, setSessionDraft, storedDraft, type Drafts } from './drafts'
+import { loadDrafts, saveSessionDraft, setSessionDraft, storedDraft, type Drafts } from './drafts'
 
 type Theme = 'dark' | 'light'
 /** What the main pane shows: the session, or the orchestrator chat. */
@@ -174,12 +174,14 @@ export function App() {
   const closeCommandPalette = useCallback(() => setCommandPalette(false), [])
   // Each session's unsent text draft, by conversation ID, kept across session switches and reloads.
   const [drafts, setDrafts] = useState<Drafts>(loadDrafts)
-  const draftRevisions = useRef(new Map<string, number>())
+  // A draft's revision while a send of it is pending, so an edit meanwhile keeps the send from restoring or clearing it.
+  const draftRevisions = useRef(new Map<string, { revision: number; sends: number }>())
   const draftKey = shown ?? ''
   const draft = drafts.get(draftKey) ?? ''
   const setDraft = useCallback(
     (text: string) => {
-      nextRevision(draftRevisions.current, draftKey)
+      const pending = draftRevisions.current.get(draftKey)
+      if (pending) pending.revision += 1
       setDrafts((all) => setSessionDraft(all, draftKey, text))
       if (shown !== null) saveSessionDraft(shown, text)
     },
@@ -189,20 +191,25 @@ export function App() {
     async (submitted: string, enter: () => Promise<void>) => {
       const id = shown
       const key = draftKey
-      const revision = nextRevision(draftRevisions.current, key)
+      const pending = draftRevisions.current.get(key) ?? { revision: 0, sends: 0 }
+      draftRevisions.current.set(key, pending)
+      const revision = ++pending.revision
+      pending.sends += 1
       const stored = id === null ? null : storedDraft(id)
       // Clear the composer immediately, but keep `localStorage` until the server accepts the send.
       setDrafts((all) => setSessionDraft(all, key, ''))
       try {
         await enter()
-        if (draftRevisions.current.get(key) === revision && id !== null) saveSessionDraft(id, '')
+        if (pending.revision === revision && id !== null) saveSessionDraft(id, '')
       } catch (error) {
-        if (draftRevisions.current.get(key) === revision) {
+        if (pending.revision === revision) {
           setDrafts((all) => setSessionDraft(all, key, submitted))
           // Another tab may have changed or cleared the stored draft meanwhile; keep its choice.
           if (id !== null && storedDraft(id) === stored) saveSessionDraft(id, submitted)
         }
         throw error
+      } finally {
+        if (--pending.sends === 0) draftRevisions.current.delete(key)
       }
     },
     [draftKey, shown],

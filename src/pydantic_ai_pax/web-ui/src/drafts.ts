@@ -145,8 +145,8 @@ export function loadDrafts(): Drafts {
   return new Map(kept.map((entry) => [entry.id, entry.text]))
 }
 
-/** Drop the entries of `map` set longest ago beyond `DRAFT_LIMIT`, as stored drafts are. */
-function latest<V>(map: Map<string, V>): Map<string, V> {
+/** Drop the drafts set longest ago beyond `DRAFT_LIMIT`, as stored drafts are. */
+function latest(map: Map<string, string>): Map<string, string> {
   for (const key of map.keys()) {
     if (map.size <= DRAFT_LIMIT) break
     map.delete(key)
@@ -166,14 +166,6 @@ export function setSessionDraft(drafts: Drafts, id: string, text: string): Draft
   const next = new Map(drafts)
   next.delete(id)
   return latest(next.set(id, text))
-}
-
-/** Count a new revision of `id`'s draft in `revisions`, which keeps the latest drafts' as `setSessionDraft` does. */
-export function nextRevision(revisions: Map<string, number>, id: string): number {
-  const revision = (revisions.get(id) ?? 0) + 1
-  revisions.delete(id)
-  latest(revisions.set(id, revision))
-  return revision
 }
 
 /** Persist one session's draft under its own `localStorage` key, removing it when empty or oversized and pruning overflow. */
