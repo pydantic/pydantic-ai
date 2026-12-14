@@ -2368,7 +2368,7 @@ class TestCodeMode:
         [({NATIVE_IN_CODE_MODE: True}, False), ({NATIVE_IN_CODE_MODE: True, FOLD_INTO_CODE_MODE: True}, True)],
         ids=['native', 'fold-wins'],
     )
-    async def test_native_in_code_mode_metadata(self, metadata: dict[str, Any], sandboxed: bool) -> None:
+    async def test_native_in_code_mode_metadata(self, metadata: dict[str, bool], sandboxed: bool) -> None:
         """`NATIVE_IN_CODE_MODE` keeps a tool native under any selector, unless `FOLD_INTO_CODE_MODE` folds it."""
         td = dc_replace(_make_address_tool_def('check_job', 'Check a job.', 'street'), metadata=metadata)
         wrapper = CodeMode[object](['check_job'], dynamic_catalog=False).get_wrapper_toolset(_StaticToolset([td]))
