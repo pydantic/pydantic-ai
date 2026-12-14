@@ -26,10 +26,11 @@ class Interrupts:
         self._clock = clock
         self._last: float | None = None
         self.exit_requested = False
-        self._runs: list[tuple[Callable[[bool], None], float]] = []
-        """How to cancel each operation `run` awaits, and when it started, newest last; runs can end in any order."""
-        self._handler: _Handler | None = None
-        """The Ctrl+C handler of the operation `run` awaits now."""
+        self._runs: list[tuple[Callable[[bool], None], float, _Handler]] = []
+        """How to cancel each operation `run` awaits, when it started, and its Ctrl+C handler, newest last.
+
+        Runs can end in any order; the newest still running is the one `cancel`, `elapsed` and `focus` act on.
+        """
 
     def press(self) -> bool:
         """Share the double-press window between running and input modes."""
@@ -58,8 +59,9 @@ class Interrupts:
     def focus(self, *, signals: bool) -> None:
         """Take Ctrl+C, or give it up, also for the operation `run` awaits now: the terminal moved to or from it."""
         self.signals = signals
-        if self._handler is not None:
-            self._take(self._handler) if signals else self._give(self._handler)
+        if self._runs:
+            handler = self._runs[-1][2]
+            self._take(handler) if signals else self._give(handler)
 
     async def run(self, operation: Awaitable[None]) -> bool:
         """Return false for user cancellation; propagate external task cancellation."""
@@ -85,9 +87,8 @@ class Interrupts:
             # Cancelling from the loop keeps those steps whole and also wakes an idle selector.
             loop.call_soon_threadsafe(cancel, True)
 
-        outer, self._handler = self._handler, _Handler(handle=on_signal, loop=loop)
-        handler = self._handler
-        entry = (cancel, self._clock())
+        handler = _Handler(handle=on_signal, loop=loop)
+        entry = (cancel, self._clock(), handler)
         self._runs.append(entry)
         try:
             self._take(handler)
@@ -106,7 +107,6 @@ class Interrupts:
         finally:
             self._runs.remove(entry)
             self._give(handler)
-            self._handler = outer
 
     def _take(self, handler: '_Handler') -> None:
         global _stop_waking

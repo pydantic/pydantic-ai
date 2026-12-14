@@ -262,6 +262,40 @@ def test_a_spurious_wakeup_finds_the_wakeup_socket_empty() -> None:
         _drain(reader)
 
 
+async def test_an_overlapping_run_that_ends_first_leaves_the_other_in_charge() -> None:
+    """Run A starts, then B; A ends first: B is the one cancelled and timed, and once it ends `focus` takes nothing."""
+    original = signal.getsignal(signal.SIGINT)
+    original_wakeup_fd = wakeup_fd()
+    now = 0.0
+    interrupts = Interrupts(clock=lambda: now)
+    started = [asyncio.Event(), asyncio.Event()]
+    finish = asyncio.Event()
+
+    async def first() -> None:
+        started[0].set()
+        await finish.wait()
+
+    async def second() -> None:
+        started[1].set()
+        await asyncio.Event().wait()
+
+    one = asyncio.create_task(interrupts.run(first()))
+    await started[0].wait()
+    now = 1.0
+    two = asyncio.create_task(interrupts.run(second()))
+    await started[1].wait()
+    finish.set()
+    assert await one
+    now = 3.0
+    assert interrupts.active
+    assert interrupts.elapsed == 2
+    assert interrupts.cancel(exit_on_repeat=False)
+    assert not await two
+    interrupts.focus(signals=True)
+    assert signal.getsignal(signal.SIGINT) is original
+    assert wakeup_fd() == original_wakeup_fd
+
+
 def test_double_press_window() -> None:
     now = 0.0
     interrupts = Interrupts(clock=lambda: now)

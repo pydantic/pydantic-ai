@@ -460,10 +460,11 @@ class LivePrompt:
         except (OSError, ValueError, NotImplementedError, Image.DecompressionBombError) as exc:
             self.images.paste_failed(exc, clock=self.clock)
         finally:
+            # Also after an unexpected error, so no key typed meanwhile is lost; closing the editor drops them.
             keys, self._pasted_keys = self._pasted_keys or [], None
-        self.refresh_completions()
-        for key, data in keys:
-            self.feed(key, data)
+            self.refresh_completions()
+            for key, data in keys:
+                self.feed(key, data)
         self.paint()
 
     def feed(self, key: str, data: str = '') -> None:
