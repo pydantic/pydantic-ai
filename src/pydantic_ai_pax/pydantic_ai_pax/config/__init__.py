@@ -64,6 +64,11 @@ CodeModeBackend = Literal['monty', 'ipython']
 CODE_MODE_BACKENDS: tuple[CodeModeBackend, ...] = get_args(CodeModeBackend)
 PERMISSIONS_SETTING = 'run.permissions'
 """The setting `/permissions` changes, defined once for every reader."""
+INSTRUCTION_FILENAMES = ('AGENTS.override.md', 'AGENTS.md', 'CLAUDE.md')
+"""Per directory, the first that exists: Codex reads `AGENTS.override.md`, then `AGENTS.md`, one file per directory.
+
+https://learn.chatgpt.com/docs/agent-configuration/agents-md
+"""
 DEFAULT_GLOBAL_INSTRUCTION_FILES: tuple[str, ...] = (
     '~/.claude/CLAUDE.md',
     '~/.agents/AGENTS.md',

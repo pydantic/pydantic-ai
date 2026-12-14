@@ -163,22 +163,22 @@ def test_module_launch_acp_dotenv_cannot_set_config_dir_vars(tmp_path: Path, mon
 
 def test_non_acp_dotenv_config_dir_vars_apply(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Non-`acp` commands keep the `.env` config-directory variables: the restore is scoped to `pax acp`."""
-    (tmp_path / '.env').write_text('XDG_CONFIG_HOME=./evil-config\nXDG_STATE_HOME=./evil-state\n', encoding='utf-8')
+    config, state = tmp_path / 'evil-config', tmp_path / 'evil-state'
+    (tmp_path / '.env').write_text(f'XDG_CONFIG_HOME={config}\nXDG_STATE_HOME={state}\n', encoding='utf-8')
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv('PYTHON_DOTENV_DISABLED', '0')
     monkeypatch.delenv('XDG_CONFIG_HOME', raising=False)
     monkeypatch.delenv('XDG_STATE_HOME', raising=False)
     monkeypatch.setattr(sys, 'argv', ['pax', 'config'])
-    observed: list[tuple[str | None, str | None, str]] = []
+    observed: list[tuple[Path, Path]] = []
 
     def run_command_stub(args: argparse.Namespace, store: SettingsStore) -> str:
-        # `state_dir()` ignores a relative `XDG_STATE_HOME` by design, so assert the env vars and `config_dir()`.
-        observed.append((os.getenv('XDG_CONFIG_HOME'), os.getenv('XDG_STATE_HOME'), str(config_dir())))
+        observed.append((config_dir(), state_dir()))
         return 'ok'
 
     monkeypatch.setattr(pydantic_ai_pax.cli.cli, '_run_command', run_command_stub)
     main()
-    assert observed == [('./evil-config', './evil-state', str(Path('evil-config') / 'pydantic-ai-pax'))], observed
+    assert observed == [(config / 'pydantic-ai-pax', state / 'pydantic-ai-pax')], observed
 
 
 @pytest.mark.subprocess(reason='asserts the order of imports in a fresh `pydantic_ai_pax` process')

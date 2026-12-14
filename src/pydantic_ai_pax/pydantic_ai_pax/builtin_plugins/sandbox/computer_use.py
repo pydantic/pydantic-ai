@@ -12,7 +12,7 @@ from pydantic_ai import (
     FunctionToolCallEvent,
     RunContext,
 )
-from pydantic_ai.capabilities import AbstractCapability, WrapperCapability
+from pydantic_ai.capabilities import AbstractCapability, ValidatedToolArgs, WrapperCapability
 from pydantic_ai.computer_use import (
     COMPUTER_KIND,
     Click,
@@ -31,7 +31,8 @@ from pydantic_ai.computer_use import (
     Wait,
     Zoom,
 )
-from pydantic_ai.messages import ModelMessage, ModelResponse
+from pydantic_ai.exceptions import SkipToolExecution
+from pydantic_ai.messages import ModelMessage, ModelResponse, ToolCallPart
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai_harness.computer_use import ActionsPerformedEvent, ComputerUse, SupportsDisplay
 from pydantic_ai_pax.ui.rendering import theme
@@ -153,18 +154,21 @@ def render_computer_event(event: AgentStreamEvent) -> RenderableType | None:
 
 @dataclass
 class _FullAccessComputerUse(WrapperCapability[None]):
-    """Harness `ComputerUse` without the `computer` tool in a step that starts after `/permissions` left `full`.
+    """Harness `ComputerUse` that refuses `computer` calls once `/permissions` leaves `full`.
 
-    A turn already running sees that change at its next step.
+    The tool stays declared for the run, so a mid-run change doesn't move the cached tools prefix.
     """
 
     full_access: Callable[[], bool] = field(repr=False)
 
-    async def prepare_tools(self, ctx: RunContext[None], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
-        tool_defs = await super().prepare_tools(ctx, tool_defs)
-        if self.full_access():
-            return tool_defs
-        return [tool_def for tool_def in tool_defs if tool_def.tool_kind != COMPUTER_KIND.id]
+    async def before_tool_execute(
+        self, ctx: RunContext[None], *, call: ToolCallPart, tool_def: ToolDefinition, args: ValidatedToolArgs
+    ) -> ValidatedToolArgs:
+        if tool_def.tool_kind == COMPUTER_KIND.id and not self.full_access():
+            raise SkipToolExecution(
+                'The user left /permissions full, so the computer tool does nothing until they run it again.'
+            )
+        return await super().before_tool_execute(ctx, call=call, tool_def=tool_def, args=args)
 
 
 @dataclass
@@ -175,8 +179,8 @@ class DesktopComputerUse(AbstractCapability[None]):
     """
 
     full_access: Callable[[], bool] = field(repr=False)
-    """Whether `/permissions` is `full`, read at each run and each step: like harness on a read-only workspace, no
-    `computer` tool otherwise, as the screen can change anything."""
+    """Whether `/permissions` is `full`, read at each run and each `computer` call: like harness on a read-only
+    workspace, no `computer` tool in a run that starts outside it, as the screen can change anything."""
     _computer_use: ComputerUse[None] = field(default_factory=ComputerUse[None], init=False, repr=False)
 
     async def for_run(self, ctx: RunContext[None]) -> AbstractCapability[None]:
