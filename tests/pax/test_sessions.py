@@ -70,7 +70,7 @@ from pydantic_ai_pax.runtime.session import (
     SessionStepStore,
 )
 from pydantic_ai_pax.runtime.sessions import PersistencePlugin, Sessions
-from pydantic_ai_pax.runtime.write_diffs import WRITE_DIFF, WriteDiffs
+from pydantic_ai_pax.runtime.write_diffs import WRITE_DIFF, SqliteWriteDiffs, WriteDiffs
 from tests.harness.step_persistence._histories import CountingMediaStore, lookup_twice
 from tests.pax.test_session_browser import repository
 
@@ -1332,5 +1332,8 @@ async def test_fork_without_write_diff_recorder_skips_store_copy(tmp_path: Path)
     session = saved_session(tmp_path)
     await session.prompt('first')
     assert session.write_diffs is None
+    source = session.summary.id
     forked = await session.fork(message_count=None, notify=False)
-    assert forked.id == session.summary.id
+    assert forked.id != source
+    store = SqliteWriteDiffs(database=tmp_path / 'sessions.db', conversation_id=forked.id)
+    assert await anyio.to_thread.run_sync(store.load) == {}
