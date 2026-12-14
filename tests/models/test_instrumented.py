@@ -3804,7 +3804,11 @@ def test_response_part_renders_as_classified(part_type: type, version: Literal[5
     ],
 )
 def test_operational_setting_attributes(settings: dict[str, object] | None, expected: dict[str, object]):
-    """Only the shared operational settings go on a span without content, and only as numbers, flags or codes."""
+    """Only the shared operational settings go on a span without content, and only as numbers, flags or codes.
+
+    Unit test because no embedding or image model accepts a setting with the wrong value type, so only a direct call
+    reaches these rejections.
+    """
     assert operational_setting_attributes(settings) == expected
 
 

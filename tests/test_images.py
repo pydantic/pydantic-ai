@@ -5103,20 +5103,27 @@ async def test_instrumentation_omits_empty_recorded_settings(capfire: CaptureLog
 
 
 @pytest.mark.skipif(not logfire_imports_successful(), reason='logfire not installed')
+@pytest.mark.parametrize('include_model_request_parameters', [True, False])
 @pytest.mark.parametrize('include_content', [True, False])
 async def test_instrumentation_records_settings_only_with_include_content(
-    capfire: CaptureLogfire, include_content: bool
+    capfire: CaptureLogfire, include_content: bool, include_model_request_parameters: bool
 ):
-    """A provider setting can carry prompt text, so the settings dict is recorded only with `include_content`."""
+    """A provider setting can carry prompt text, so the settings dict is recorded only with `include_content`.
+
+    Image generation also keeps its `include_model_request_parameters` gate, so the dict needs both flags.
+    """
     generator = ImageGenerator(
-        TestImageGenerationModel(), instrument=InstrumentationSettings(include_content=include_content)
+        TestImageGenerationModel(),
+        instrument=InstrumentationSettings(
+            include_content=include_content, include_model_request_parameters=include_model_request_parameters
+        ),
     )
     settings: CloudflareImageGenerationSettings = {'cloudflare_negative_prompt': 'no robots with red eyes'}
     await generator.generate('tiny robot', settings=settings)
 
     spans = capfire.exporter.exported_spans_as_dict(parse_json_attributes=True)
     span = next(span for span in spans if 'image_generation' in span['name'])
-    if include_content:
+    if include_content and include_model_request_parameters:
         assert span['attributes']['image_generation_settings'] == {
             'cloudflare_negative_prompt': 'no robots with red eyes'
         }
