@@ -594,6 +594,7 @@ async def test_the_menu_shows_each_token_source(monkeypatch: pytest.MonkeyPatch)
     assert form.current(token) == 'browser sign-in' and form.current(read_only) == 'true'
     assert 'No API key' in form.reset(token)
     assert form.problem(read_only, 'false') is None and form.problem(read_only, 'anything') is not None
+    assert form.problem(token, 'anything') is None, 'the token row is chosen through its action'
     form.connection.key = KeyReference(name='SHARED_GRAIN')
     assert form.current(token) == '/keys: SHARED_GRAIN'
     monkeypatch.setenv('GRAIN_ACCESS_TOKEN', 'grain-token')
