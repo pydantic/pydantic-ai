@@ -26,6 +26,7 @@ from pydantic_core import PydanticSerializationError
 
 from pydantic_ai.exceptions import ToolFailed
 from pydantic_ai.messages import (
+    AgentStreamEvent,
     DeferredToolRequestsEvent,
     DeferredToolResultsEvent,
     ModelMessage,
@@ -35,8 +36,8 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults, ToolDenied
 from pydantic_ai_harness.step_persistence.conversations import ConversationSummary
-from pydantic_ai_pax.runtime.auxiliary_usage import SessionsDb, is_lock_error
 from pydantic_ai_pax.runtime.permissions import UNANSWERED
+from pydantic_ai_pax.runtime.sessions_db import SessionsDb, is_lock_error
 
 _REQUESTS_ADAPTER = TypeAdapter(DeferredToolRequests)
 PAUSED_OUTCOMES = ('running', 'cancelled')
@@ -69,9 +70,9 @@ class PendingDeferred:
 def pending_notice(requests: DeferredToolRequests, *, unattended: bool = False) -> str:
     """Short resume notice naming what was left pending when the session stopped.
 
-    Continuing checks approvals again under the current permissions (which may allow them without asking) and asks
-    questions again; a new prompt sent first denies or fails them. `unattended` (no one to ask, as in headless
-    `-p --resume`) gets the fail-closed wording only.
+    The resumed turn starts at once: it checks approvals again under the current permissions (which may allow them
+    without asking) and asks questions again, and Esc declines it. `unattended` (no one to ask, as in headless
+    `-p --resume`, where the new prompt denies them) gets the fail-closed wording.
     """
     approvals, calls = len(requests.approvals), len(requests.calls)
     if approvals and calls:
@@ -84,7 +85,7 @@ def pending_notice(requests: DeferredToolRequests, *, unattended: bool = False) 
         return f' Pending {noun} will be denied.'
     pronoun = 'it' if approvals + calls == 1 else 'them'
     again = 'checked again under the current permissions' if approvals else 'asked again'
-    return f' Pending {noun} will be {again}; a new prompt sent first denies {pronoun}.'
+    return f' Pending {noun} will be {again}; press Esc to decline {pronoun}.'
 
 
 def unanswered_deferred_results(requests: DeferredToolRequests) -> DeferredToolResults:
@@ -258,7 +259,7 @@ class PendingCheckpoint:
             return None
         return pending
 
-    async def observe(self, run_id: str | None, messages: Sequence[ModelMessage], event: object) -> None:
+    async def observe(self, run_id: str | None, messages: Sequence[ModelMessage], event: AgentStreamEvent) -> None:
         """Save a pause whose calls are all pending, and strictly delete it once an inline answer settles any of them.
 
         Core yields `DeferredToolResultsEvent` (and this awaits the delete) before running the settled calls, so the

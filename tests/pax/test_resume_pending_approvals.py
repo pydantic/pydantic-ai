@@ -283,7 +283,7 @@ async def test_resume_after_crash_reasks_pending_approval(tmp_path: Path, approv
         part.tool_call_id for part in checkpoint_response.parts if isinstance(part, ToolCallPart)
     ]
     assert (
-        'Pending approval will be checked again under the current permissions; a new prompt sent first denies it.'
+        'Pending approval will be checked again under the current permissions; press Esc to decline it.'
         in output.getvalue()
     )
     if approved:
@@ -1023,23 +1023,23 @@ async def test_pending_deferred_store_and_notice_edges(
     call_q2 = ToolCallPart('ask_user_question', {'questions': []}, tool_call_id='q2')
     assert (
         pending_notice(DeferredToolRequests(approvals=[call_a]))
-        == ' Pending approval will be checked again under the current permissions; a new prompt sent first denies it.'
+        == ' Pending approval will be checked again under the current permissions; press Esc to decline it.'
     )
     assert (
         pending_notice(DeferredToolRequests(approvals=[call_a, call_a2]))
-        == ' Pending approvals will be checked again under the current permissions; a new prompt sent first denies them.'
+        == ' Pending approvals will be checked again under the current permissions; press Esc to decline them.'
     )
     assert (
         pending_notice(DeferredToolRequests(calls=[call_q]))
-        == ' Pending question will be asked again; a new prompt sent first denies it.'
+        == ' Pending question will be asked again; press Esc to decline it.'
     )
     assert (
         pending_notice(DeferredToolRequests(calls=[call_q, call_q2]))
-        == ' Pending questions will be asked again; a new prompt sent first denies them.'
+        == ' Pending questions will be asked again; press Esc to decline them.'
     )
     assert (
         pending_notice(DeferredToolRequests(approvals=[call_a], calls=[call_q]))
-        == ' Pending approvals and questions will be checked again under the current permissions; a new prompt sent first denies them.'
+        == ' Pending approvals and questions will be checked again under the current permissions; press Esc to decline them.'
     )
     assert (
         pending_notice(DeferredToolRequests(approvals=[call_a]), unattended=True) == ' Pending approval will be denied.'

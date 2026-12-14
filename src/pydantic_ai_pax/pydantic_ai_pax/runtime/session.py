@@ -87,7 +87,6 @@ from pydantic_ai_pax.runtime.auxiliary_usage import (
     AuxiliaryUsage,
     AuxiliaryUsageStore,
     has_recorded_usage,
-    is_lock_error,
     merge_auxiliary_usage,
     usage_from_messages,
 )
@@ -106,6 +105,7 @@ from pydantic_ai_pax.runtime.processes import git_executable
 from pydantic_ai_pax.runtime.project_identity import ProjectIdentity, git_checkout, project_identity
 from pydantic_ai_pax.runtime.project_instructions import ProjectInstructions
 from pydantic_ai_pax.runtime.repl_state import ReplStates
+from pydantic_ai_pax.runtime.sessions_db import is_lock_error
 from pydantic_ai_pax.runtime.task_prompts import TASK_PROMPT, TaskPrompt
 from pydantic_ai_pax.runtime.workspace_trust import (
     WorkspaceTrust,
