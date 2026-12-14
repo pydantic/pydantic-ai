@@ -385,10 +385,10 @@ def estimate_context_tokens(
     context window, is the expensive one.
     """
     if anchor := _latest_usage_anchor(messages):
-        index, message, restored = anchor
+        index, message, (start, end) = anchor
         anchored = context_tokens(message)
         segments = [
-            *collect_message_text(messages[:restored]),
+            *collect_message_text(messages[start:end]),
             *collect_message_text(messages[index + 1 :]),
             *_revealed_tool_schema_text(messages[index + 1 :], model_request_parameters),
         ]
@@ -465,8 +465,8 @@ def has_reported_usage(messages: Sequence[ModelMessage]) -> bool:
     )
 
 
-def _latest_usage_anchor(messages: Sequence[ModelMessage]) -> tuple[int, ModelResponse, int] | None:
-    """Return the latest usage anchor's index and response, and how many leading messages it never measured.
+def _latest_usage_anchor(messages: Sequence[ModelMessage]) -> tuple[int, ModelResponse, tuple[int, int]] | None:
+    """Return the latest usage anchor's index and response, and the slice of messages it never measured.
 
     A response before the latest `CompactionPart` measured the history that compaction replaced. So did one the
     compaction kept as it was, after its part: core records how many responses with usage a compaction kept on the
@@ -500,22 +500,31 @@ def _latest_usage_anchor(messages: Sequence[ModelMessage]) -> tuple[int, ModelRe
     return index, response, _unmeasured_prefix(messages, index, response, holder)
 
 
-def _unmeasured_prefix(messages: Sequence[ModelMessage], index: int, anchor: ModelResponse, holder: int | None) -> int:
-    """How many leading messages a reloaded history holds that the compacted request, and so `anchor`, never sent.
+def _unmeasured_prefix(
+    messages: Sequence[ModelMessage], index: int, anchor: ModelResponse, holder: int | None
+) -> tuple[int, int]:
+    """The slice of messages a reloaded history holds that the compacted request, and so `anchor`, never sent.
 
-    Only a response of the compacting run measured the compacted history alone: a later run sent what it reloaded.
+    Those are the messages the compaction replaced: after the ones it kept ahead of its part, which stay at the start
+    of the stored history, and before the responses it holds. Only a response of the compacting run measured the
+    compacted history alone: a later run sent what it reloaded.
     """
     stop = -1 if holder is None else holder - 1
-    for position in range(index - 1, stop, -1):
-        request = messages[position]
-        if not isinstance(request, ModelRequest) or (size := compacted_size(request)) is None:
-            continue
-        answer = next(message for message in messages[position + 1 :] if isinstance(message, ModelResponse))
-        if answer.run_id != anchor.run_id:
-            return 0
-        responses = [i for i in range(position, -1, -1) if isinstance(messages[i], ModelResponse)]
-        return responses[size] + 1 if len(responses) > size else 0
-    return 0
+    record = next(
+        (
+            (position, size)
+            for position in range(index - 1, stop, -1)
+            if isinstance(request := messages[position], ModelRequest) and (size := compacted_size(request)) is not None
+        ),
+        None,
+    )
+    if record is None:
+        return 0, 0
+    position, (prefix, held) = record
+    answer = next(message for message in messages[position + 1 :] if isinstance(message, ModelResponse))
+    responses = [i for i in range(position, -1, -1) if isinstance(messages[i], ModelResponse)]
+    end = responses[held] + 1 if len(responses) > held else 0
+    return (prefix, end) if answer.run_id == anchor.run_id and end > prefix else (0, 0)
 
 
 def _revealed_tool_names(messages: Sequence[ModelMessage]) -> set[str]:

@@ -9596,6 +9596,7 @@ async def test_dbos_durability_compaction_runs_model_calls_as_steps(dbos: DBOS) 
         [
             'durability_compaction__model.request_stream',
             'durability_compaction__model.request',
+            'DBOS.patch-pydantic_ai:compacted_size',
             'durability_compaction__model.request_stream',
             'durability_compaction__model.request_stream',
         ]

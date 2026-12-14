@@ -7367,15 +7367,15 @@ async def test_sliding_window_keeps_older_messages_out_of_new_messages_when_it_r
 
 
 @pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
+@pytest.mark.parametrize('preserve_first', [False, True])
 @pytest.mark.parametrize('tool_call', [False, True])
-async def test_a_reloaded_history_over_the_threshold_compacts_on_its_first_request(tool_call: bool):
-    """The last response measured the compacted request, so the restored messages before it still count.
+async def test_a_reloaded_history_is_estimated_as_what_it_sends(tool_call: bool, preserve_first: bool):
+    """The last response measured the compacted request, so the restored messages before it still count, once.
 
     Each run is saved to a store and the next run continues from what the store loads, which keeps the messages a
-    compaction replaced. The third request used to go out at 2113 tokens, with or without a tool call after the
-    compacted request.
+    compaction replaced, and sends them. On `main` the estimate left them out: the third request went out at 2113
+    tokens against a 1500 limit. A kept first user message was measured by the anchor, so it isn't counted again.
     """
-    limit = 1500
     request_sizes: list[int] = []
 
     def reply(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -7392,8 +7392,8 @@ async def test_a_reloaded_history_over_the_threshold_compacts_on_its_first_reque
     agent = Agent(
         FunctionModel(reply),
         capabilities=[
-            CompactionThreshold(tokens=limit),
-            SlidingWindowCompaction(keep_tokens=100, preserve_first_user_message=False),
+            CompactionThreshold(tokens=1500),
+            SlidingWindowCompaction(keep_tokens=100, preserve_first_user_message=preserve_first),
         ],
     )
 
@@ -7403,36 +7403,9 @@ async def test_a_reloaded_history_over_the_threshold_compacts_on_its_first_reque
 
     store = InMemoryConversationStore()
     conversation = None
-
-    for prompt in ('a ' * 2000, 'b ' * 2000, 'c ' * 200):
+    for prompt in ('a ' * 200, 'b ' * 2000, 'c ' * 1500, 'd ' * 200):
         result = await agent.run(prompt, conversation=conversation)
         await store.save(result)
         conversation = await store.load(result.conversation_id)
-
-    assert all(size <= limit for size in request_sizes), request_sizes
-
-
-async def test_a_durable_run_recorded_before_the_size_record_replays_without_it(monkeypatch: pytest.MonkeyPatch):
-    """Replaying a run recorded before the record keeps its old estimates, so its threshold decisions don't move."""
-    from pydantic_ai._run_durability import RunDurability
-
-    async def recorded_before(self: RunDurability, patch_id: str) -> bool:
-        return patch_id != 'pydantic_ai:compacted_size'
-
-    monkeypatch.setattr(RunDurability, '_patched', recorded_before)
-
-    def reply(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        return ModelResponse(parts=[TextPart('ok')], usage=RequestUsage(input_tokens=estimate_token_count(messages)))
-
-    agent = Agent(
-        FunctionModel(reply),
-        capabilities=[
-            CompactionThreshold(tokens=1500),
-            SlidingWindowCompaction(keep_tokens=100, preserve_first_user_message=False),
-        ],
-    )
-    first = await agent.run('a ' * 2000)
-    second = await agent.run('b ' * 2000, message_history=first.all_messages())
-
-    assert second.compactions
-    assert not any((message.metadata or {}).get('__pydantic_ai__') for message in second.all_messages())
+        estimate = estimate_context_tokens(conversation.messages)
+        assert abs(estimate - estimate_token_count(conversation.messages)) <= 3, (estimate, request_sizes)

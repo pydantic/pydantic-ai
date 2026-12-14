@@ -130,7 +130,6 @@ from ._capability_parts import has_capability_parts
 from ._compaction_requests import CompactionRequests, RequestedCompaction
 from ._compaction_view import CompactionView
 from ._context_size import (
-    COMPACTED_SIZE_PATCH,
     context_input_tokens,
     context_tokens,
     mark_compacted_size,
@@ -168,6 +167,7 @@ from ._run_context import (
 from ._telemetry import current_run_span
 from ._unsupported_settings import suppress_warnings as suppress_unsupported_setting_warnings
 from .conversation import Conversation
+from .durable_exec._patches import replay_patched
 from .exceptions import RequestLimitApproachingWarning, ToolRetryError
 from .messages import (
     _DEFERRED_PAUSE_KEY,  # pyright: ignore[reportPrivateUsage]
@@ -1259,14 +1259,20 @@ def _mark_kept_responses(committed: Sequence[_messages.ModelMessage], holder: in
 
 
 async def _mark_compacted_size(
-    run_context: RunContext[Any], committed: Sequence[_messages.ModelMessage], holder: int, *, sends: bool
+    run_context: RunContext[Any],
+    history: Sequence[_messages.ModelMessage],
+    committed: Sequence[_messages.ModelMessage],
+    holder: int,
+    *,
+    sends: bool,
 ) -> None:
-    """Record on the request a compaction ends with how many responses the compacted history holds, if it's sent.
+    """Record the history a compaction kept ahead of what it replaced, and the responses it left, if it's sent.
 
-    A conversation store keeps the messages the compaction replaced, so a reloaded history can hold more before the
-    compacted request than it sent: the size estimate finds them with this. Only for a part in a request: a provider
-    trims the history before a part in a response itself, so a reload sends no more than the compaction left. A durable
-    run recorded before the record replays without it, so its estimates don't change.
+    The record goes on the request the compacted history ends with.
+    A conversation store keeps the messages the compaction replaced, so a reloaded history can hold more than the
+    compacted request sent: the size estimate finds them with this. Only for a part in a request: a provider trims
+    the history before a part in a response itself, so a reload sends no more than the compaction left. A durable run
+    recorded before the record replays without it, so its estimates don't change.
     """
     if not (
         sends
@@ -1274,8 +1280,13 @@ async def _mark_compacted_size(
         and isinstance(last := committed[-1], _messages.ModelRequest)
     ):
         return
-    if await run_context.durability._patched(COMPACTED_SIZE_PATCH):  # pyright: ignore[reportPrivateUsage]
-        mark_compacted_size(last, sum(isinstance(message, _messages.ModelResponse) for message in committed))
+    from .durable_exec._base import COMPACTED_SIZE_PATCH
+
+    if not await replay_patched(run_context, COMPACTED_SIZE_PATCH):
+        return  # pragma: no cover
+    kept = {id(message) for message in committed}
+    prefix = next((i for i, message in enumerate(history) if id(message) not in kept), len(history))
+    mark_compacted_size(last, prefix, sum(isinstance(message, _messages.ModelResponse) for message in committed))
 
 
 def _drop_added_request(
@@ -5385,7 +5396,13 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         # at the start of the run's, so the position holds after it too.
         position = _part_position(committed, result.part)
         _mark_kept_responses(committed, position.message_index)
-        await _mark_compacted_size(run_context, committed, position.message_index, sends=not ctx.deps.compaction_only)
+        await _mark_compacted_size(
+            run_context,
+            ctx.state.message_history,
+            committed,
+            position.message_index,
+            sends=not ctx.deps.compaction_only,
+        )
         compaction.record = record = _messages.CompactionRecord(
             part=result.part,
             handler=result.handler,

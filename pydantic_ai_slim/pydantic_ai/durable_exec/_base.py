@@ -378,6 +378,12 @@ handler's, tool call's or next model request's. Engines with a patch primitive (
 only where it is set.
 """
 
+COMPACTED_SIZE_PATCH = 'pydantic_ai:compacted_size'
+"""Patch ID marking durable histories in which a compaction records the size of the history it left.
+
+The record changes the token estimate of a history reloaded after it, so a run recorded before it replays without one.
+"""
+
 REFUSE_OUTPUT_WHILE_PENDING_PATCH = 'pydantic_ai:refuse_output_while_pending'
 """Patch ID marking durable histories in which an output tool call is refused while work runs or content is queued.
 

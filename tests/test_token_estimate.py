@@ -134,7 +134,7 @@ def test_compaction_anchoring_is_pinned():
 
 def test_a_reloaded_compaction_counts_what_its_run_never_sent():
     """The compacting run's responses measured the compacted history; a later run's measured what it reloaded."""
-    size = {'__pydantic_ai__': {'compacted_size': 0}}
+    size = {'__pydantic_ai__': {'compacted_size': [0, 0]}}
     reloaded: list[ModelMessage] = [
         ModelRequest(parts=[UserPromptPart(TEXTS['prose'])], run_id='1'),
         ModelResponse(parts=[TextPart('ok')], usage=RequestUsage(input_tokens=30), run_id='1'),
