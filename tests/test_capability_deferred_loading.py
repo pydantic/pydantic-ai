@@ -4476,6 +4476,13 @@ async def test_the_catalog_reaches_models_in_the_request_parameters_and_the_tool
     first, second = render_anthropic_bodies(recorded)
     assert first is not None and second is not None
     assert first['tools'] == [tool for tool in second['tools'] if tool['name'] != 'refund_status']
+    # The load adds the capability's tool, as a deferred entry, and nothing else.
+    assert [(tool['name'], tool.get('defer_loading')) for tool in first['tools']] == snapshot(
+        [('load_capability', None), ('pydantic_ai_deferred_tools', True)]
+    )
+    assert [(tool['name'], tool.get('defer_loading')) for tool in second['tools']] == snapshot(
+        [('load_capability', None), ('pydantic_ai_deferred_tools', True), ('refund_status', True)]
+    )
     assert json.dumps(first['system'], sort_keys=True) == json.dumps(second['system'], sort_keys=True)
     assert second['messages'][: len(first['messages'])] == first['messages']
 
