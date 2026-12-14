@@ -8,6 +8,7 @@ from starlette.testclient import WebSocketTestSession
 
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import ProcessHistory
+from pydantic_ai.messages import ModelMessage
 from pydantic_ai.models.test import TestModel
 from pydantic_ai_pax.builtin_plugins.web.protocol import (
     PROTOCOL,
@@ -236,10 +237,14 @@ def test_history_replaced_outside_a_turn_reaches_the_browser(make_web: MakeWeb) 
 
 def test_a_turn_that_compacts_its_history_sends_the_browser_a_snapshot(make_web: MakeWeb) -> None:
     """Prompts a turn's compaction drops leave the browser, which no longer offers to edit them."""
+
+    def compact(messages: list[ModelMessage]) -> list[ModelMessage]:
+        return messages[-1:] if len(messages) > 3 else messages
+
     agent = Agent(
         TestModel(call_tools=[], custom_output_text='done'),
         deps_type=type(None),
-        capabilities=[ProcessHistory(lambda messages: messages[-1:] if len(messages) > 3 else messages)],
+        capabilities=[ProcessHistory(compact)],
     )
     web_ = make_web(agent)
 
