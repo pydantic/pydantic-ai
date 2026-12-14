@@ -229,6 +229,7 @@ def run(*, splash: Splash | None = None, launcher_env: dict[str, str | None] | N
     parser.add_argument('--version', action='store_true', help='Print the installed Pax version and exit')
     parser.add_argument('--request-limit', type=int)
     parser.add_argument('--database', type=Path, help='Settings database location')
+    parser.set_defaults(database_as_typed=None)
     parser.add_argument(
         'command',
         nargs='?',
@@ -325,6 +326,8 @@ def _launch(
     try:
         store = SettingsStore(args.database)
         store.path = store.path.resolve()
+        if args.database_as_typed is not None:
+            store.typed_path = args.database_as_typed
         if _ran_without_a_session(args, store):
             return
         if args.command:
@@ -533,7 +536,8 @@ def _resolve_paths(args: argparse.Namespace) -> None:
     """Resolve `--database`, `--token-file`, and a spec-file `--agent` against the launch directory."""
     if args.database is not None:
         # Before `--worktree` changes directory, so a restart after `/update` reopens the same database.
-        args.database = args.database.absolute()
+        args.database_as_typed = args.database.absolute()
+        args.database = args.database.resolve()
     if args.token_file is not None:
         args.token_file = args.token_file.resolve()  # Also before `--worktree` changes directory.
     if args.agent is not None:

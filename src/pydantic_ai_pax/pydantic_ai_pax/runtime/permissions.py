@@ -143,8 +143,8 @@ def protected_paths(store: SettingsStore | None = None) -> tuple[str, ...]:
 
     The user's Pax folder (its settings database, credential files, and plugins folder) under its name and its
     name before the rename, the `store`'s settings database and plugins folder when they are elsewhere, as typed and
-    resolved, every project's `.pax/` and `.clai/` folders, the user's Git config files, every repository's `.git/hooks/` and
-    Git config files, including a submodule's, the files Pax keeps beside the `store`'s settings database (its
+    resolved, every project's `.pax/` and `.clai/` folders, the user's Git config files, every repository's
+    `.git/hooks/` and Git config files, including a submodule's, the files Pax keeps beside the `store`'s settings database (its
     saved conversations, plans, code mode's state, work logs, prompt history, and logs), and the folders
     `pax sessions` finds live processes through, each as written and resolved.
     """
