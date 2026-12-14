@@ -168,7 +168,7 @@ async def test_a_window_that_drops_the_first_user_message_keeps_the_system_promp
 VARIANT = 'Answer in Spanish, in the style this provider prefers.'
 
 
-async def _send_variant(ctx: RunContext[None], request_context: ModelRequestContext) -> ModelRequestContext:
+async def _send_variant(ctx: RunContext[object], request_context: ModelRequestContext) -> ModelRequestContext:
     """Sends a variant of the standing system prompt in this request only, as a provider-specific prompt would."""
     first, *rest = request_context.messages
     assert isinstance(first, ModelRequest)
@@ -194,7 +194,7 @@ def _summarizer() -> FunctionModel:
 )
 @pytest.mark.parametrize('prompt', ['do the task', None], ids=['with a prompt', 'without a prompt'])
 async def test_a_variant_of_the_system_prompt_sent_in_one_request_isnt_committed(
-    strategy: Callable[[], AbstractCapability[None]], prompt: str | None
+    strategy: Callable[[], AbstractCapability[object]], prompt: str | None
 ):
     """A hook's request-only variant of the standing system prompt is sent, and the history keeps the original."""
     sent: list[list[str]] = []
@@ -216,12 +216,12 @@ async def test_a_variant_of_the_system_prompt_sent_in_one_request_isnt_committed
             return ModelResponse(parts=[ToolCallPart('step', {}, tool_call_id=f'call_{steps}')])
         return ModelResponse(parts=[TextPart('done')])
 
-    capabilities: list[AbstractCapability[None]] = [
+    capabilities: list[AbstractCapability[object]] = [
         Hooks(prepare_model_request=_send_variant),
         CompactPastMessages(5),
         strategy(),
     ]
-    agent: Agent[None, str] = Agent(FunctionModel(respond), system_prompt=SYSTEM_PROMPT, capabilities=capabilities)
+    agent = Agent(FunctionModel(respond), system_prompt=SYSTEM_PROMPT, capabilities=capabilities)
 
     @agent.tool_plain
     def step() -> str:
