@@ -365,7 +365,7 @@ class OpenAIModelProfile(ModelProfile, total=False):
     Set to `False` for strict OpenAI-compatible backends (e.g. some LiteLLM/vLLM deployments) that require
     exactly one initial system message; consecutive system messages at the start will be merged into one
     (joined with two newlines) before being sent, and `OpenAIChatModel` sets `supports_inline_system_prompts` to
-    `False` so no system message is sent mid-conversation."""
+    `False` (unless the profile passed in sets it) so no system message is sent mid-conversation."""
 
     openai_chat_streaming_requires_finish_reason: bool
     """Whether a streamed Chat Completions response must include a non-null `finish_reason`. Default: `False`.
