@@ -584,6 +584,21 @@ Tag names are lowercase snake_case. `register_tag` raises a [`UserError`][pydant
 
 `wrap`, `open_tag` and `close_tag` take data tags only, and raise for `'system'`: the framework's voice tag is rendered only by Pydantic AI, from a [`SystemPromptPart`][pydantic_ai.messages.SystemPromptPart] on a model with no mid-conversation system role. Put instructions you wrote in a `SystemPromptPart`, and frame everything else in a data tag.
 
+A capability that runs a second model over the conversation, such as a judge or summarizer given a flattened transcript, runs it inside [`second_model_prompt()`][pydantic_ai.framing.second_model_prompt], so its requests get no [lookalike notes or announcement](../message-history.md#framework-frames-and-content-fidelity) meant for the conversation's own model:
+
+```python {title="framing_second_model.py"}
+from pydantic_ai import Agent
+from pydantic_ai.framing import second_model_prompt
+from pydantic_ai.models.test import TestModel
+
+judge = Agent(TestModel(custom_output_text='yes'), instructions='Did the assistant finish the task? Answer yes or no.')
+
+with second_model_prompt():
+    verdict = judge.run_sync('user: Rename the file.\nassistant: Renamed it.')
+print(verdict.output)
+#> yes
+```
+
 `register_tag` is the low-level primitive: an API that declares a tag for you is expected to call it when its class or module is defined, which is just as import-time and deterministic.
 
 !!! warning "Register tags before the first request"

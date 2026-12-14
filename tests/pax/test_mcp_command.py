@@ -152,7 +152,7 @@ def test_form_rows_preview_and_examples(tmp_path: Path) -> None:
         'Server Type: stdio',
         'Command: npx -y @modelcontextprotocol/server-filesystem /path/to/dir',
         'On demand: on',
-        'Description: (from the server)',
+        'Description: (server name)',
         'JSON Configuration (valid)',
         'Load example for stdio',
         'Save & Install',
@@ -394,7 +394,7 @@ def test_the_editor_on_windows_comes_from_path_never_the_working_directory(
 
     monkeypatch.setenv('VISUAL', f'{program} --wait')
     monkeypatch.setattr(mcp_form, 'program_executable', partial(program_executable, windows=True))
-    monkeypatch.setattr(text_editor.subprocess, 'call', call)
+    monkeypatch.setattr(text_editor, 'launch_editor', call)
     assert edit_in_editor('{}') == '{}'
     assert handed == [[str(trusted.resolve() / 'edit.exe'), '--wait']], 'the arguments after the program are kept'
     monkeypatch.setenv('PATH', os.pathsep.join(('', '.')))
