@@ -17,7 +17,6 @@ import pytest
 from inline_snapshot import snapshot
 
 from pydantic_ai import Agent, AgentRunResult, RunContext
-from pydantic_ai._run_durability import RunDurability
 from pydantic_ai.capabilities import AbstractCapability, CompactionThreshold, PrefixTools
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
@@ -38,6 +37,7 @@ from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.profiles import ModelProfile
+from pydantic_ai.tools import RunDurability
 from pydantic_ai.usage import RunUsage
 from pydantic_ai.workspaces import AuthorityWorkspace, FileEntry, LocalWorkspaceBackend, Workspace, WrapperWorkspace
 from pydantic_ai_harness import HarnessDeprecationWarning
