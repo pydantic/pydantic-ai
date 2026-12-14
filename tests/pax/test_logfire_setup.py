@@ -218,7 +218,7 @@ async def test_the_terminal_menu_runs_setup_from_the_project_row(
     host = make_host(terminal=True)
     plugin = load_plugin(logfire_plugin.LogfirePlugin, host)
     try:
-        assert plugin.plugin.has_configure
+        assert plugin.plugin.settings_menu() is not None
         message = await plugin.plugin.configure()
     finally:
         await plugin.dispatch(SessionEnd(reason='exit'))

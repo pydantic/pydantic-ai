@@ -128,6 +128,24 @@ def tool_return_agent(settings: InstrumentationSettings) -> Agent[None, str]:
     return agent
 
 
+def tool_return_part_agent(settings: InstrumentationSettings) -> Agent[None, str]:
+    """An agent whose tool keeps a nested tool's return part in its `ToolReturn.metadata`, as `CodeMode` does."""
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('gen_image', {})])
+        return ModelResponse(parts=[TextPart('a kiwi')])
+
+    agent = Agent(FunctionModel(respond), capabilities=[Instrumentation(settings=settings)], name='agent')
+
+    @agent.tool_plain
+    def gen_image() -> ToolReturn:
+        part = ToolReturnPart('draw', IMAGE, tool_call_id='nested', metadata={'thumbnail': IMAGE})
+        return ToolReturn(return_value='stored', metadata={'tool_returns': {'nested': part}})
+
+    return agent
+
+
 def image_output_agent(settings: InstrumentationSettings) -> Agent[None, BinaryImage]:
     """An agent whose own output is an image."""
 
@@ -293,6 +311,38 @@ CASES = [
                 'return_value': REDACTED_IMAGE_PART,
                 'content': ['here it is', REDACTED_IMAGE_PART],
                 'metadata': {'img': REDACTED_IMAGE_PART},
+                'tools': None,
+                'kind': 'tool-return',
+            }
+        ),
+    ),
+    Case(
+        id='tool_return_part_in_tool_return_metadata',
+        build=tool_return_part_agent,
+        span_name='execute_tool gen_image',
+        attribute='gen_ai.tool.call.result',
+        redacted=snapshot(
+            {
+                'return_value': 'stored',
+                'content': None,
+                'metadata': {
+                    'tool_returns': {
+                        'nested': {
+                            'tool_name': 'draw',
+                            'content': REDACTED_IMAGE,
+                            'tool_call_id': 'nested',
+                            'tool_kind': None,
+                            'ui_visibility': None,
+                            'metadata': {'thumbnail': REDACTED_IMAGE},
+                            'timestamp': IsStr(),
+                            'outcome': 'success',
+                            'retry': None,
+                            'answered_by': None,
+                            'part_kind': 'tool-return',
+                            'content_file_digests': [],
+                        }
+                    }
+                },
                 'tools': None,
                 'kind': 'tool-return',
             }
@@ -518,6 +568,58 @@ async def test_self_referential_output_is_recorded_without_its_binary(capfire: C
     assert [span['attributes']['final_result'] for span in spans if span['name'] == 'invoke_agent agent'] == snapshot(
         [{'img': REDACTED_IMAGE, 'self': '<circular reference>'}]
     )
+
+
+async def test_image_that_contains_itself_is_recorded_without_its_binary(capfire: CaptureLogfire) -> None:
+    """A cycle through an image's own `vendor_metadata` is marked the same way as one through a container."""
+
+    def cycle() -> dict[str, Any]:
+        image = BinaryImage(data=IMAGE.data, media_type='image/png', vendor_metadata={})
+        assert image.vendor_metadata is not None
+        image.vendor_metadata['self'] = image
+        return {'img': image}
+
+    await output_agent(cycle).run('make an image')
+
+    spans = capfire.exporter.exported_spans_as_dict(parse_json_attributes=True)
+    assert [span['attributes']['final_result'] for span in spans if span['name'] == 'invoke_agent agent'] == snapshot(
+        [
+            {
+                'img': {
+                    'media_type': 'image/png',
+                    'vendor_metadata': {'self': '<circular reference>'},
+                    'kind': 'binary',
+                    'identifier': '734658',
+                }
+            }
+        ]
+    )
+
+
+class _MappingImage(BinaryImage, Mapping[str, Any]):
+    """An image that is also a mapping, exposing its data."""
+
+    def __getitem__(self, key: str) -> Any:
+        return getattr(self, key)
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(['data'])
+
+    def __len__(self) -> int:
+        return 1
+
+
+async def test_image_that_is_a_mapping_is_redacted(capfire: CaptureLogfire) -> None:
+    """An image is redacted even when it is also a mapping, which the walk would otherwise recurse into."""
+    image = _MappingImage(data=IMAGE.data, media_type='image/png')
+    assert len(image) == 1
+    assert dict(image) == {'data': IMAGE.data}
+    await output_agent(lambda: [image]).run('make an image')
+
+    spans = capfire.exporter.exported_spans_as_dict(parse_json_attributes=True)
+    assert [span['attributes']['final_result'] for span in spans if span['name'] == 'invoke_agent agent'] == [
+        [REDACTED_IMAGE]
+    ]
 
 
 async def test_output_the_walk_cannot_traverse_does_not_crash_the_run(capfire: CaptureLogfire) -> None:

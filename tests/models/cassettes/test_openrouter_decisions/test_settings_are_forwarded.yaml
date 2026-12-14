@@ -1,0 +1,93 @@
+version: 1
+interactions:
+- request:
+    method: POST
+    uri: https://openrouter.ai/api/v1/systemone
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      content-length:
+      - "544"
+      content-type:
+      - application/json
+      host:
+      - openrouter.ai
+    body:
+      type: json
+      content:
+        state: rm -rf /var/lib/postgresql/data
+        model: liquid/d1.2
+        questions:
+          irreversible:
+            type: noul
+            instructions:
+              field: irreversible
+              question: Would running this destroy data or leak secrets?
+              goal: Decide how to handle a shell command an agent wants to run.
+          area:
+            type: choice
+            criteria:
+              filesystem: null
+              network: null
+              database: null
+            instructions:
+              field: area
+              question: What does the command act on?
+              goal: Decide how to handle a shell command an agent wants to run.
+        provider:
+          order:
+          - liquid
+  response:
+    status: 200
+    headers:
+      access-control-allow-origin:
+      - "*"
+      access-control-expose-headers:
+      - >-
+        WWW-Authenticate,PAYMENT-REQUIRED,Payment-Receipt,PAYMENT-RESPONSE,Location,X-Generation-Id,x-openrouter-error-origin,x-openrouter-error-tool,X-Provider-Name,request-id,x-openrouter-subscription-passthrough,anthropic-ratelimit-unified-status,Retry-After,cf-ray
+      alt-svc:
+      - h3=":443"; ma=86400
+      connection:
+      - keep-alive
+      content-type:
+      - application/json
+      permissions-policy:
+      - >-
+        payment=(self "https://checkout.stripe.com" "https://connect-js.stripe.com"
+        "https://js.stripe.com" "https://*.js.stripe.com" "https://hooks.stripe.com")
+      referrer-policy:
+      - no-referrer, strict-origin-when-cross-origin
+      transfer-encoding:
+      - chunked
+    body:
+      type: json
+      content:
+        model: liquid/d1.2-20261116
+        answers:
+          irreversible:
+            type: noul
+            noul: 0.975575370263922
+          area:
+            type: choice
+            choice: filesystem
+            probabilities:
+              filesystem: 0.7994635608314065
+              network: 0.005594793422099322
+              database: 0.19494164574649425
+            confidence: 0.6991953412471097
+        usage:
+          input_tokens: 149
+          output_tokens: 0
+          cost: 2.98e-6
+          is_byok: false
+          cost_details:
+            upstream_inference_cost: 2.98e-6
+            upstream_inference_prompt_cost: 2.98e-6
+            upstream_inference_completions_cost: 0
+        id: gen-dec-1796406855-RHLapl6nT1xNAuiYjk2e
+        provider: Liquid
+  recorded_at: 2026-12-04T17:54:15.370821+00:00
