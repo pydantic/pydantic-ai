@@ -15,7 +15,7 @@ from termflow.tui.textinput import TextInput
 
 from pydantic_ai_pax.plugins.menus import Action, Option, SettingsMenu
 from pydantic_ai_pax.ui.control_hints import ControlAction, ControlHints, HintContext
-from pydantic_ai_pax.ui.menus.field_menu import TERMINAL, FieldMenu, Runners, run_flow_async
+from pydantic_ai_pax.ui.menus.field_menu import TERMINAL, FieldMenu, RowHandlers, Runners, run_flow_async
 from pydantic_ai_pax.ui.menus.menu_worker import full_terminal, menu_key, run_worker
 from pydantic_ai_pax.ui.prompt.prompt_selection import URL, trim_url
 from pydantic_ai_pax.ui.rendering.rendering import MAX_LINK, markdown_style
@@ -296,11 +296,10 @@ async def _run_menu(menu: SettingsMenu, runners: Runners, dialogs: TerminalDialo
 
     # Building the list reads the rows, which may read the keyring or `/keys`: off the loop, as each step is.
     fields = await to_thread.run_sync(partial(FieldMenu, menu.source, searchable=menu.searchable))
-    return await run_flow_async(
-        fields,
-        runners,
-        submenus={
-            **{key: acts(action) for key, action in menu.actions.items()},
-            **{key: opens(build) for key, build in menu.menus.items()},
-        },
+    # Looked up when chosen, so a row an action adds gets its action or menu while this list is still open.
+    submenus = RowHandlers(
+        menu.source,
+        lambda key: acts(menu.actions[key]) if key in menu.actions else opens(menu.menus[key]),
+        lambda key: key in menu.actions or key in menu.menus,
     )
+    return await run_flow_async(fields, runners, submenus=submenus)

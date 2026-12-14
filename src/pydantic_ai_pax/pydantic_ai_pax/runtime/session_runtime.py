@@ -2460,19 +2460,18 @@ def _report_muted(text: str, console: Console) -> None:
 
 async def _execute_command(commands: Commands, text: str, *, console: Console) -> CommandEnd:
     """Run a command and show its result; the caller tells plugins, outside the scope that Esc cancels."""
-    ended = CommandEnd(text=text)
     try:
         result = await commands.execute_async(text)
         # The echoed command already ends in a blank line; a menu closed without changes adds nothing.
-        if not is_silent(result):
-            ended.output = result
-            console.print(linkify_text(terminal_plain_text(result)), highlight=False)
-            console.print()
+        if is_silent(result):
+            return CommandEnd(text=text)
+        console.print(linkify_text(terminal_plain_text(result)), highlight=False)
+        console.print()
     except Exception as exc:  # noqa: BLE001 -- command failures must not exit the interactive shell.
-        ended.error = exc
         console.print(terminal_plain_text(str(exc)), style=theme.color(theme.ERROR), markup=False, highlight=False)
         console.print()
-    return ended
+        return CommandEnd(text=text, error=exc)
+    return CommandEnd(text=text, output=result)
 
 
 def _select_default(context: CommandContext, model: str) -> bool:

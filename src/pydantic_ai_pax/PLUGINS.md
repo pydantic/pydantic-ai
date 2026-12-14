@@ -3317,7 +3317,7 @@ validation. A project override takes precedence again on the next startup.
 
 ```python
 from rich.console import Console
-from pydantic_ai_pax import theme
+from pydantic_ai_pax.ui.rendering import theme
 
 Console().print('Ready for your next prompt.', style=theme.color(theme.INFO))
 ```

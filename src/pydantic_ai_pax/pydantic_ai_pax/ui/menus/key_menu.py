@@ -19,7 +19,7 @@ from pydantic_ai_pax.config import api_keys
 from pydantic_ai_pax.config.credential_store import credentials_path
 from pydantic_ai_pax.plugins.menus import Action, Dialogs, FieldRow, Option, SettingsMenu
 from pydantic_ai_pax.ui.menus.dialogs import TerminalDialogs
-from pydantic_ai_pax.ui.menus.field_menu import TERMINAL, Runners, picked, save_and_close_item
+from pydantic_ai_pax.ui.menus.field_menu import TERMINAL, RowHandlers, Runners, picked, save_and_close_item
 from pydantic_ai_pax.ui.menus.menu_worker import full_terminal, menu_key, run_worker
 from pydantic_ai_pax.ui.menus.slash_search import KeyHandler, slash_search
 from pydantic_ai_pax.ui.rendering.rendering import markdown_style
@@ -209,13 +209,10 @@ def key_action(change: Callable[[Dialogs], Awaitable[str]]) -> Action:
 
 
 def keys_menu() -> SettingsMenu:
-    """`/keys` as a declared menu: a row per saved key that replaces, renames, or deletes it, and one that adds one.
-
-    Reads the saved names, so call it off the loop.
-    """
-    actions: dict[str, Action] = {name: key_action(partial(change_key, name)) for name in KeysSource().names()}
-    actions[ADD] = key_action(add_key)
-    return SettingsMenu(source=KeysSource(), actions=actions, searchable=False)
+    """`/keys` as a declared menu: a row per saved key that replaces, renames, or deletes it, and one that adds one."""
+    source = KeysSource()
+    actions = RowHandlers(source, lambda name: key_action(add_key if name == ADD else partial(change_key, name)))
+    return SettingsMenu(source=source, actions=actions, searchable=False)
 
 
 def build_keys_menu(*, names: list[str], message: str = '') -> Menu:

@@ -3,6 +3,7 @@
 import keyring
 import pytest
 from keyring.errors import KeyringError, NoKeyringError
+from termflow.tui import MenuItem
 from termflow.tui.menu import MenuResult
 from termflow.tui.textinput import TextInputResult
 
@@ -10,8 +11,17 @@ from pydantic_ai.exceptions import UserError
 from pydantic_ai_pax.config import api_keys
 from pydantic_ai_pax.config.credential_store import save_codex_credentials
 from pydantic_ai_pax.ui.menus import key_menu
+from pydantic_ai_pax.ui.menus.dialogs import run_settings_menu
 from pydantic_ai_pax.ui.menus.field_menu import FieldMenu, is_save_and_close, save_and_close_item
-from pydantic_ai_pax.ui.menus.key_menu import KeyAction, KeysSource, build_keys_menu, keys_command, run_keys_flow
+from pydantic_ai_pax.ui.menus.key_menu import (
+    ADD,
+    KeyAction,
+    KeysSource,
+    build_keys_menu,
+    keys_command,
+    keys_menu,
+    run_keys_flow,
+)
 from tests.pax.menu_script import Script, pick, typed
 
 
@@ -182,3 +192,17 @@ def test_disabled_row_has_no_key_actions(monkeypatch: pytest.MonkeyPatch) -> Non
     pressed = iter(['/', 'z', 'enter', 'r', 'd', 'escape', 'escape'])
     monkeypatch.setattr(key_menu, 'menu_key', lambda: next(pressed))
     assert build_keys_menu(names=['KEY'], message='zzz status').run().cancelled
+
+
+async def test_the_keys_menu_follows_keys_saved_while_it_is_open() -> None:
+    api_keys.save_key(name='KEY', value='secret')
+    menu = keys_menu()
+    api_keys.save_key(name='LATER', value='secret')
+    assert set(menu.actions) == {'KEY', 'LATER', ADD}
+    reset = FieldMenu(menu.source, searchable=False).reset_marker(object(), MenuItem('LATER', value='LATER'))
+    script = Script(
+        lists=[reset, pick('LATER'), MenuResult(cancelled=True)], choices=[MenuResult(cancelled=True)], texts=[]
+    )
+    # Reset is refused with a message, and the key saved after the menu was built opens its own action.
+    assert await run_settings_menu(menu, script.runners) == ['An API key is required. Delete it from its menu instead.']
+    assert script.opened == ['list', 'list', 'choice', 'list']

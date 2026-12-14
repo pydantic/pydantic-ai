@@ -159,6 +159,14 @@ async def test_removing_a_model_confirms_and_keeps_the_protected_ones(tmp_path: 
     assert _remove(context, GPT) == (False, f'Kept {GPT}: it became the saved default.')
 
 
+def test_the_models_menu_follows_models_added_while_it_is_open(tmp_path: Path) -> None:
+    context, _ = make_context(tmp_path)
+    menu = models_menu(context)
+    context.store.add_model(name=GPT)
+    assert GPT in menu.menus
+    assert set(menu.menus) == set(context.store.models())
+
+
 async def test_a_row_that_opens_a_menu_opens_it_in_the_terminal(tmp_path: Path) -> None:
     """`run_settings_menu` shows the menu a row opens, here a saved model's settings, then its own list again."""
     context, _ = make_context(tmp_path)

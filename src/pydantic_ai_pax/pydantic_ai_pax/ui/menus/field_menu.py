@@ -1,10 +1,12 @@
 """A full-screen editor for a set of named, validated fields. `/set`, `/model add`, and plugin settings use it."""
 
 import json
-from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import Awaitable, Callable, Collection, Iterator, Mapping, Sequence
+from dataclasses import dataclass, field
 from functools import partial
+from typing import TypeVar
 
+from anyio import to_thread
 from pydantic import JsonValue
 from termflow.tui import MenuBuilder, MenuItem, TextInputBuilder
 from termflow.tui.menu import Menu, MenuResult
@@ -33,6 +35,7 @@ SAVE_AND_CLOSE = 'Save & close'
 SAVE_AND_CLOSE_DETAILS = 'Leave this menu. Each change was saved as you made it.'
 _LIST_HINT = 'Enter edit - R reset - Esc close (changes are saved)'
 _PREVIEW_LIST_WIDTH = 30
+T = TypeVar('T')
 
 
 class _SaveAndClose:
@@ -277,6 +280,36 @@ class FieldMenu:
         return next((row for row in self.rows if row.key == key), None)
 
 
+@dataclass
+class RowHandlers(Mapping[str, T]):
+    """`handler(key)` for each row of `source` that `handles`, so a row added after the menu was built gets one too.
+
+    Listing reads the rows, which may touch the keyring; a lookup reuses the keys last listed and reads again only
+    for a key they lack.
+    """
+
+    source: FieldSource
+    handler: Callable[[str], T]
+    handles: Callable[[str], bool] = lambda _: True
+    _listed: frozenset[str] = field(default=frozenset[str](), init=False, repr=False)
+
+    def __iter__(self) -> Iterator[str]:
+        keys = [row.key for row in self.source.rows() if self.handles(row.key)]
+        self._listed = frozenset(keys)
+        return iter(keys)
+
+    def __len__(self) -> int:
+        return sum(1 for _ in self)
+
+    def __contains__(self, key: object) -> bool:
+        return key in self._listed or (isinstance(key, str) and self.handles(key) and key in frozenset(self))
+
+    def __getitem__(self, key: str) -> T:
+        if key not in self:
+            raise KeyError(key)
+        return self.handler(key)
+
+
 ListRunner = Callable[[Menu], MenuResult]
 TextRunner = Callable[[TextInput], TextInputResult]
 
@@ -344,16 +377,18 @@ async def run_flow_async(
     Each widget runs in its own `run_worker`, so a submenu can open its own worker without nesting one
     terminal owner inside another. A submenu that returns `CloseMenu` closes the list too.
     """
+    # Not `submenus or ()`: sizing a `RowHandlers` reads its rows, which stay off the loop, as the lookup below does.
+    submenus = {} if submenus is None else submenus
     messages: list[str] = []
     cursor = 0
     while True:
-        step = await run_worker(partial(_next_step, menu, runners, cursor, messages, submenus or ()))
+        step = await run_worker(partial(_next_step, menu, runners, cursor, messages, submenus))
         if step is None:
             return messages
         row, cursor = step
         if row is None:
             continue
-        if submenus and row.key in submenus:
+        if await to_thread.run_sync(submenus.__contains__, row.key):
             done = await submenus[row.key]()
             messages.extend(done)
             if isinstance(done, CloseMenu):
@@ -386,7 +421,10 @@ def _selected(menu: FieldMenu, result: MenuResult, messages: list[str]) -> tuple
     if row is None:
         return (None, 0) if reset else None
     if reset:
-        messages.append(menu.reset(row))
+        try:
+            messages.append(menu.reset(row))
+        except ValueError as exc:
+            messages.append(first_error(exc))
         return None, menu.rows.index(row)
     return row, menu.rows.index(row)
 

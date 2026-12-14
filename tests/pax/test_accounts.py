@@ -877,6 +877,16 @@ async def test_a_listed_keyed_default_account_uses_the_environment(
         Settings.model_validate({'accounts': [{'account': 'codex@work'}, {'account': 'openai-codex@work'}]})
 
 
+def test_the_accounts_menu_follows_accounts_added_while_it_is_open(tmp_path: Path) -> None:
+    async def sign_in(target: str, dialogs: Dialogs) -> str:
+        raise AssertionError(target)  # pragma: no cover
+
+    menu = accounts_settings_menu(store_at(tmp_path), sign_in=sign_in, plugins=dict, forget=print)
+    save_codex_credentials(account='openai-codex@late', value=CODEX)
+    assert 'openai-codex@late' in menu.actions
+    assert set(menu.actions) == {row.key for row in menu.source.rows()}
+
+
 async def test_a_listed_account_is_never_offered_a_move(tmp_path: Path) -> None:
     store = store_at(tmp_path)
     for name in ('openai-codex@work', 'openai-codex@home', 'openai-codex@side'):

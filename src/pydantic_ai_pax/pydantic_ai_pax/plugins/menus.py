@@ -24,6 +24,7 @@ __all__ = (
     'FieldRow',
     'FieldSource',
     'ModelFieldSource',
+    'NOT_SET',
     'Option',
     'SettingsMenu',
 )

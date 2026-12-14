@@ -770,6 +770,16 @@ async def test_plugins_catalog_edits_only_a_declared_menu_one_edit_at_a_time(tmp
     assert harness.loader.settings_menu('declared') is None
 
 
+async def test_an_unknown_plugin_is_a_lookup_error(tmp_path: Path) -> None:
+    harness = Harness(tmp_path)
+    assert harness.loader.settings_menu('missing') is None
+    for change in (harness.loader.enable, harness.loader.disable, harness.loader.reload):
+        with pytest.raises(LookupError, match=r'^Unknown plugin: missing$') as raised:
+            await change('missing')
+        # Still a `ValueError`, as it was, so `/plugins` shows it as a usage error.
+        assert isinstance(raised.value, ValueError)
+
+
 async def test_concurrent_unloads_end_a_plugin_once(tmp_path: Path) -> None:
     """Two browser tabs, or the panel and the terminal, may unload the same plugin at once."""
     harness = Harness(tmp_path)
