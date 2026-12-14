@@ -186,8 +186,8 @@ search capability, or wrap the extra one in [`PrefixTools`][pydantic_ai.capabili
 To use the provider's native search where there is one and Firecrawl's
 elsewhere, set `native=True`. `get_page` stays Firecrawl's on every model. To
 use Firecrawl as the fallback of core [`WebSearch`](../capabilities/web-search.md) instead, with
-its native options, pass its tool, and its page reader to core `WebFetch`; the model then sees
-`web_search` and `web_fetch` on every model:
+its native options, pass its search tool there and its page reader to core `WebFetch`. The model then
+sees `web_search` and `web_fetch` on every model:
 
 ```python {title="firecrawl_fallback.py" lint="skip"}
 from pydantic_ai.capabilities import WebFetch, WebSearch

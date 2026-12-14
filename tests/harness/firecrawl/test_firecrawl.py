@@ -31,6 +31,7 @@ from pydantic_ai_harness.firecrawl import (
     FirecrawlSource,
     HttpFirecrawlClient,
 )
+from tests.harness._web_fetch_fallback import fetch_through_core_web_fetch
 
 
 @pytest.fixture(autouse=True)
@@ -232,13 +233,15 @@ This domain is for use in documentation examples without needing permission. Thi
             WebSearchTool(blocked_domains=['b.dev'])
         ]
 
-    def test_web_fetch_tool_is_get_page_as_a_core_web_fetch_fallback(self):
-        """`WebFetch(local=...)` gets `get_page` under core's tool name; no request is made."""
-        search = FirecrawlSearch[None](client=FakeClient())
-        tool = search.web_fetch_tool()
-
-        assert tool.name == 'web_fetch'
-        assert tool.function.__name__ == 'get_page'
+    async def test_web_fetch_tool_is_a_core_web_fetch_fallback(self):
+        """`WebFetch(local=...)` sends `web_fetch` only without native fetch, and runs Firecrawl's `get_page` for it."""
+        client = FakeClient(page={'markdown': 'hello page', 'metadata': {'title': 'A', 'url': 'https://a.dev'}})
+        native, local, returned = await fetch_through_core_web_fetch(
+            FirecrawlSearch[object](client=client).web_fetch_tool(), 'https://a.dev'
+        )
+        assert (native, local) == ([], ['web_fetch'])
+        assert client.urls == ['https://a.dev']
+        assert returned.metadata == {'sources': [{'url': 'https://a.dev', 'title': 'A'}]}
 
     def test_web_search_tool_is_a_core_web_search_fallback(self):
         tool = FirecrawlSearch[None](client=FakeClient()).web_search_tool()

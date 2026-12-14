@@ -45,6 +45,7 @@ from pydantic_ai_harness.youdotcom import (
     YouSearchToolset,
 )
 from pydantic_ai_harness.youdotcom._toolset import default_client
+from tests.harness._web_fetch_fallback import fetch_through_core_web_fetch
 
 
 def _text(output: ToolReturn[str]) -> str:
@@ -852,13 +853,15 @@ class TestAgentSpec:
         assert tools == ['web_search', 'get_page']
         assert natives == []
 
-    def test_web_fetch_tool_is_get_page_as_a_core_web_fetch_fallback(self) -> None:
-        """`WebFetch(local=...)` gets `get_page` under core's tool name; no request is made."""
-        you = YouSearch[object](client=_FakeYouClient())
-        tool = you.web_fetch_tool()
-
-        assert tool.name == 'web_fetch'
-        assert tool.function.__name__ == 'get_page'
+    async def test_web_fetch_tool_is_a_core_web_fetch_fallback(self) -> None:
+        """`WebFetch(local=...)` sends `web_fetch` only without native fetch, and runs You.com's `get_page` for it."""
+        client = _FakeYouClient(contents_response=_contents(markdown='hello page'))
+        native, local, returned = await fetch_through_core_web_fetch(
+            YouSearch[object](client=client).web_fetch_tool(), 'https://a.dev'
+        )
+        assert (native, local) == ([], ['web_fetch'])
+        assert [call['urls'] for call in client.contents_calls] == [['https://a.dev']]
+        assert returned.metadata == {'sources': [{'url': 'https://a.dev', 'title': 'A'}]}
 
     async def test_web_search_tool_is_a_core_web_search_fallback(self) -> None:
         client = _FakeYouClient(search_response=_search(_web('https://a.dev', title='A', highlights=['alpha'])))

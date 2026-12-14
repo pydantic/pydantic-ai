@@ -46,6 +46,7 @@ from pydantic_ai.native_tools import AbstractNativeTool, WebSearchTool
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai_harness import HarnessDeprecationWarning
 from pydantic_ai_harness.exa import ExaSearch, ExaSearchToolset
+from tests.harness._web_fetch_fallback import fetch_through_core_web_fetch
 
 
 def _text(output: ToolReturn[str]) -> str:
@@ -784,13 +785,15 @@ class TestAgentSpec:
         assert tools == ['web_search', 'get_page']
         assert natives == []
 
-    def test_web_fetch_tool_is_get_page_as_a_core_web_fetch_fallback(self) -> None:
-        """`WebFetch(local=...)` gets `get_page` under core's tool name; no request is made."""
-        exa = ExaSearch[object](client=_FakeExaClient())
-        tool = exa.web_fetch_tool()
-
-        assert tool.name == 'web_fetch'
-        assert tool.function.__name__ == 'get_page'
+    async def test_web_fetch_tool_is_a_core_web_fetch_fallback(self) -> None:
+        """`WebFetch(local=...)` sends `web_fetch` only without native fetch, and runs Exa's `get_page` for it."""
+        client = _FakeExaClient(contents_response=_response(_result('https://a.dev', title='A', text='alpha')))
+        native, local, returned = await fetch_through_core_web_fetch(
+            ExaSearch[object](client=client).web_fetch_tool(), 'https://a.dev'
+        )
+        assert (native, local) == ([], ['web_fetch'])
+        assert [url for url, _ in client.get_contents_calls] == ['https://a.dev']
+        assert returned.metadata == {'sources': [{'url': 'https://a.dev', 'title': 'A'}]}
 
     async def test_web_search_tool_is_a_core_web_search_fallback(self) -> None:
         client = _FakeExaClient(search_response=_response(_result('https://a.dev', title='A', highlights=['alpha'])))
