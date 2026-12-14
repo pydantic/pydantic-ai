@@ -42,7 +42,11 @@ with try_import() as starlette_import_successful:
 pytestmark = pytest.mark.skipif(not starlette_import_successful(), reason='starlette not installed')
 
 
-def _lookup_then_email() -> Agent[None, str | DeferredToolRequests]:
+_Output = str | DeferredToolRequests
+"""The output type of the agent `_lookup_then_email` builds."""
+
+
+def _lookup_then_email() -> Agent[None, _Output]:
     """An agent that looks the weather up, then asks to send an email, which needs approval, then answers.
 
     Its first run makes two model calls and ends on the approval; the run that continues after it makes one.
@@ -59,7 +63,7 @@ def _lookup_then_email() -> Agent[None, str | DeferredToolRequests]:
         else:
             yield 'Sent.'
 
-    agent: Agent[None, str | DeferredToolRequests] = Agent(
+    agent: Agent[None, _Output] = Agent(
         FunctionModel(stream_function=stream_function), output_type=[str, DeferredToolRequests]
     )
 
@@ -83,9 +87,9 @@ class _Runs:
     """
 
     usages: list[RequestUsage]
-    results: list[AgentRunResult[Any]] = field(default_factory=list[AgentRunResult[Any]])
+    results: list[AgentRunResult[_Output]] = field(default_factory=list[AgentRunResult[_Output]])
 
-    def on_complete(self, result: AgentRunResult[Any]) -> None:
+    def on_complete(self, result: AgentRunResult[_Output]) -> None:
         for message in result.new_messages():
             if isinstance(message, ModelResponse):
                 message.usage = self.usages.pop(0)
@@ -96,7 +100,7 @@ def _submit(text: str) -> SubmitMessage:
     return SubmitMessage(id='chat', messages=[UIMessage(id='user-1', role='user', parts=[TextUIPart(text=text)])])
 
 
-async def _events(adapter: VercelAIAdapter[Any, Any], runs: _Runs | None = None) -> list[str]:
+async def _events(adapter: VercelAIAdapter[None, _Output], runs: _Runs | None = None) -> list[str]:
     """The SSE events the adapter's run streams."""
     on_complete = runs.on_complete if runs is not None else None
     return [event async for event in adapter.encode_stream(adapter.run_stream(on_complete=on_complete))]
@@ -167,7 +171,7 @@ async def test_usage_leaves_out_the_history_the_run_was_given():
     async def stream_function(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
         yield 'Again.'
 
-    def on_complete(result: AgentRunResult[Any]) -> None:
+    def on_complete(result: AgentRunResult[str]) -> None:
         # The client's history carries no usage, so give the reloaded response some to prove it is left out.
         history_response, new_response = (m for m in result.all_messages() if isinstance(m, ModelResponse))
         history_response.usage = RequestUsage(input_tokens=10, output_tokens=1)
