@@ -2627,7 +2627,7 @@ def test_imported_context_saved_as_metadata_is_still_recognized() -> None:
     assert context(saved) == ('file', '<system-reminder>Contents</system-reminder>') and not is_typed_prompt(saved)
     assert is_typed_prompt(UserPromptPart('Typed'))
     # Pax's own context, such as a recorded `/sandbox`, is still saved this way.
-    own = imported_context('The user ran /sandbox.', source='clai', kind='sandbox', at=datetime.now(UTC))
+    own = imported_context('The user ran /sandbox.', source='pax', kind='sandbox', at=datetime.now(UTC))
     assert imported_kind(own) == 'sandbox' and not is_typed_prompt(own)
 
 

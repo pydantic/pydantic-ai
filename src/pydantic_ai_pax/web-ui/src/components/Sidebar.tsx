@@ -160,16 +160,16 @@ export const Sidebar = forwardRef<SidebarHandle, Props>(function Sidebar(
   ref,
 ) {
   const [query, setQuery] = useState('')
-  const [view, setView] = useState<View>(() => stored('clai-sidebar-view', 'projects', isView))
+  const [view, setView] = useState<View>(() => stored('pax-sidebar-view', 'projects', isView))
   const previous = useRef<View>('projects')
   // The list paints from the last one fetched while it is fetched again.
-  const [projects, setProjects] = useState<Project[]>(() => stored('clai-sidebar-cache', [], isList))
+  const [projects, setProjects] = useState<Project[]>(() => stored('pax-sidebar-cache', [], isList))
   /** The search the listed sessions answer, so Enter never opens a result of an earlier one. */
   const [answered, setAnswered] = useState('')
   /** The search whose first result Enter asked to open before its results arrived. */
   const openFirst = useRef<string | null>(null)
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>(() =>
-    stored('clai-sidebar-collapsed', {}, isFlags),
+    stored('pax-sidebar-collapsed', {}, isFlags),
   )
   const [menu, setMenu] = useState<string | null>(null)
   const [menuUp, setMenuUp] = useState(false)
@@ -180,8 +180,8 @@ export const Sidebar = forwardRef<SidebarHandle, Props>(function Sidebar(
   const aside = useRef<HTMLElement>(null)
   const archived = view === 'archived'
 
-  useEffect(() => keep('clai-sidebar-view', view), [view])
-  useEffect(() => keep('clai-sidebar-collapsed', collapsed), [collapsed])
+  useEffect(() => keep('pax-sidebar-view', view), [view])
+  useEffect(() => keep('pax-sidebar-collapsed', collapsed), [collapsed])
 
   /** The session picked from Attention, which stays listed there while it opens and shows. */
   const pickedHere = useRef<string | null>(null)
@@ -228,7 +228,7 @@ export const Sidebar = forwardRef<SidebarHandle, Props>(function Sidebar(
       if (id !== loading.current) return
       setProjects(found)
       setAnswered(query)
-      if (!query && !archived) keep('clai-sidebar-cache', found)
+      if (!query && !archived) keep('pax-sidebar-cache', found)
     } catch (error) {
       // An Enter waiting on this search's results is dropped with them, so a later refresh opens nothing by itself.
       if (openFirst.current === query) openFirst.current = null

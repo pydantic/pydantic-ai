@@ -104,7 +104,7 @@ function useRising(count: number, ms: number): number {
 }
 
 function initialTheme(): Theme {
-  const saved = localStorage.getItem('clai-theme')
+  const saved = localStorage.getItem('pax-theme')
   if (saved === 'dark' || saved === 'light') return saved
   return window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark'
 }
@@ -119,15 +119,15 @@ export function App() {
   const session = useMemo(() => sessionApi(shown), [shown])
   const [orchestration, dispatchOrchestrator] = useReducer(reduceOrchestrator, initialOrchestrator)
   const [pane, setPane] = useState<Pane>(() =>
-    localStorage.getItem('clai-pane') === 'orchestrator' ? 'orchestrator' : 'session',
+    localStorage.getItem('pax-pane') === 'orchestrator' ? 'orchestrator' : 'session',
   )
   const [connection, setConnection] = useState<Connection>('connecting')
   const [theme, setTheme] = useState<Theme>(initialTheme)
   const [sidebar, setSidebar] = useState(true)
   // Monty, the Changes panel, and a plugin's side panel share the right-hand column: opening one closes the others.
-  const [changes, setChanges] = useState(() => localStorage.getItem('clai-changes') === 'open')
+  const [changes, setChanges] = useState(() => localStorage.getItem('pax-changes') === 'open')
   const [monty, setMonty] = useState(
-    () => localStorage.getItem('clai-monty') === 'open' && !changes && !localStorage.getItem('clai-side-panel'),
+    () => localStorage.getItem('pax-monty') === 'open' && !changes && !localStorage.getItem('pax-side-panel'),
   )
   const [preview, setPreview] = useState<Saved | null>(null)
   // The session the user picked, until it shows: Pax makes it live, then its snapshot comes.
@@ -167,8 +167,8 @@ export function App() {
   const [choosing, setChoosing] = useState(false)
   const [panels, setPanels] = useState<PanelInfo[]>([])
   // Which plugin side panel is open, and how wide, as this browser last left them.
-  const [sidePanel, setSidePanel] = useState(() => localStorage.getItem('clai-side-panel'))
-  const [panelWidth, setPanelWidth] = useState(() => Number(localStorage.getItem('clai-side-panel-width')) || 440)
+  const [sidePanel, setSidePanel] = useState(() => localStorage.getItem('pax-side-panel'))
+  const [panelWidth, setPanelWidth] = useState(() => Number(localStorage.getItem('pax-side-panel-width')) || 440)
   // The command palette, with every command the registry offers.
   const [commandPalette, setCommandPalette] = useState(false)
   const closeCommandPalette = useCallback(() => setCommandPalette(false), [])
@@ -291,9 +291,9 @@ export function App() {
     return () => window.clearTimeout(timer)
   }, [awaiting])
 
-  useEffect(() => localStorage.setItem('clai-monty', monty ? 'open' : 'closed'), [monty])
-  useEffect(() => localStorage.setItem('clai-changes', changes ? 'open' : 'closed'), [changes])
-  useEffect(() => localStorage.setItem('clai-pane', pane), [pane])
+  useEffect(() => localStorage.setItem('pax-monty', monty ? 'open' : 'closed'), [monty])
+  useEffect(() => localStorage.setItem('pax-changes', changes ? 'open' : 'closed'), [changes])
+  useEffect(() => localStorage.setItem('pax-pane', pane), [pane])
 
   // A command or the plugins panel may have turned `workspaces` on or off, which the orchestrator needs, or
   // saved another default model, which it runs on.
@@ -307,8 +307,8 @@ export function App() {
       .catch(() => undefined)
   }, [pluginsVersion, settingsVersion])
   useEffect(() => {
-    if (sidePanel) localStorage.setItem('clai-side-panel', sidePanel)
-    else localStorage.removeItem('clai-side-panel')
+    if (sidePanel) localStorage.setItem('pax-side-panel', sidePanel)
+    else localStorage.removeItem('pax-side-panel')
   }, [sidePanel])
 
   // Panels follow the conversation: ask again on connecting, switching sessions, each turn's start and end, once the
@@ -394,7 +394,7 @@ export function App() {
   const painted = useRef<string[]>([])
   useEffect(() => {
     const root = document.documentElement
-    localStorage.setItem('clai-theme', theme)
+    localStorage.setItem('pax-theme', theme)
     for (const name of painted.current) root.style.removeProperty(name)
     const variables = palette ? paletteVariables(palette) : {}
     for (const [name, value] of Object.entries(variables)) root.style.setProperty(name, value)
@@ -1010,7 +1010,7 @@ export function App() {
           width={panelWidth}
           onResize={(width, done) => {
             setPanelWidth(width)
-            if (done) localStorage.setItem('clai-side-panel-width', String(width))
+            if (done) localStorage.setItem('pax-side-panel-width', String(width))
           }}
           onClose={() => setSidePanel(null)}
           onSettings={(plugin) => {

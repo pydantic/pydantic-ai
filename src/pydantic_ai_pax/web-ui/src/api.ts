@@ -27,12 +27,12 @@ import type {
 
 // The page's token: the server puts it in a meta tag; `npm run dev` serves its own page, so the address has it.
 const token =
-  document.querySelector<HTMLMetaElement>('meta[name="clai-token"]')?.content ??
+  document.querySelector<HTMLMetaElement>('meta[name="pax-token"]')?.content ??
   new URLSearchParams(location.search).get('token') ??
   ''
 
-const RELOADED = 'clai-reloaded-for'
-const RELOADED_FROM = 'clai-reloaded-from'
+const RELOADED = 'pax-reloaded-for'
+const RELOADED_FROM = 'pax-reloaded-from'
 
 /** The version of Pax whose bundle this page loaded again for, after `/update` restarted it; `null` otherwise. */
 export const reloadedFor = sessionStorage.getItem(RELOADED)
@@ -62,7 +62,7 @@ function problem(detail: unknown): { message: string; fields: Record<string, str
 export async function call<T>(method: string, path: string, body?: unknown): Promise<T> {
   const response = await fetch(path, {
     method,
-    headers: { 'x-clai-token': token, ...(body === undefined ? {} : { 'content-type': 'application/json' }) },
+    headers: { 'x-pax-token': token, ...(body === undefined ? {} : { 'content-type': 'application/json' }) },
     body: body === undefined ? undefined : JSON.stringify(body),
   })
   if (!response.ok) {
@@ -91,7 +91,7 @@ const images = new Map<string, Promise<string>>()
 function image(base: string, id: string): Promise<string> {
   let found = images.get(id)
   if (!found) {
-    found = fetch(`${base}/images/${encodeURIComponent(id)}`, { headers: { 'x-clai-token': token } })
+    found = fetch(`${base}/images/${encodeURIComponent(id)}`, { headers: { 'x-pax-token': token } })
       .then(async (response) => {
         if (!response.ok) throw new ApiError(response.statusText, response.status)
         const blob = await response.blob()
@@ -305,7 +305,7 @@ export function connect(
   let timer: number | undefined
   const retry = async () => {
     if (++failures >= 3) {
-      const check = await fetch('/api/state', { headers: { 'x-clai-token': token } }).catch(() => null)
+      const check = await fetch('/api/state', { headers: { 'x-pax-token': token } }).catch(() => null)
       if (check?.status === 403) {
         onState('expired')
         return

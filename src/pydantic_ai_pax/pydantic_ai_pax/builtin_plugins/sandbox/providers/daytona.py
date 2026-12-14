@@ -31,8 +31,10 @@ if TYPE_CHECKING:
 
 KEY_NAME = 'DAYTONA_API_KEY'
 
-SECRET_LABEL = 'clai-github-secret'
+SECRET_LABEL = 'pax-github-secret'
 """The sandbox label naming its GitHub secret, so `delete` deletes the secret too."""
+FORMER_SECRET_LABEL = 'clai-github-secret'
+"""`SECRET_LABEL` on sandboxes made before the `pax` name."""
 
 DESKTOP_PORT = 6080
 """Where the desktop's noVNC page and its websockify proxy listen in the sandbox (live, 2026-11-25)."""
@@ -90,7 +92,7 @@ class DaytonaProvider:
                 # Daytona refuses a sandbox naming a secret that does not exist yet, so the secret comes first.
                 secret = await client.secret.create(
                     daytona.CreateSecretParams(
-                        name=f'CLAI_GITHUB_{uuid.uuid4().hex.upper()}', value=github.token, hosts=list(GITHUB_HOSTS)
+                        name=f'PAX_GITHUB_{uuid.uuid4().hex.upper()}', value=github.token, hosts=list(GITHUB_HOSTS)
                     )
                 )
             backend = DaytonaSandboxBackend(
@@ -160,7 +162,8 @@ class DaytonaProvider:
         client = await to_thread.run_sync(self._client)
         try:
             try:
-                secret = (await client.get(ref.id)).labels.get(SECRET_LABEL)
+                labels = (await client.get(ref.id)).labels
+                secret = labels.get(SECRET_LABEL, labels.get(FORMER_SECRET_LABEL))
             except daytona.DaytonaNotFoundError:
                 secret = None
             # The secret goes first: its id is only in the sandbox's label, so a failure here leaves the sandbox

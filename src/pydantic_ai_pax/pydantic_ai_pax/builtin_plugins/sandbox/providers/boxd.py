@@ -32,8 +32,10 @@ if TYPE_CHECKING:
 
 KEY_NAME = 'BOXD_API_KEY'
 
-SECRET_PREFIX = 'CLAI_GITHUB_'
+SECRET_PREFIX = 'PAX_GITHUB_'
 """How `delete` tells Pax's GitHub secrets from the user's others."""
+FORMER_SECRET_PREFIX = 'CLAI_GITHUB_'
+"""`SECRET_PREFIX` of secrets made before the `pax` name, which `delete` cleans up too."""
 
 _SCOPE = 'private-unattached'
 
@@ -143,7 +145,11 @@ class BoxdProvider:
             # timer. Another `/workspace boxd` caught between making its secret and its machine fails, as boxd
             # refuses a machine naming a missing secret.
             for secret in await client.secrets.list():
-                if secret.name.startswith(SECRET_PREFIX) and secret.scope == _SCOPE and secret.bound_machines == 0:
+                if (
+                    secret.name.startswith((SECRET_PREFIX, FORMER_SECRET_PREFIX))
+                    and secret.scope == _SCOPE
+                    and secret.bound_machines == 0
+                ):
                     await client.secrets.delete(secret.name, scope=_SCOPE)
         finally:
             await client.close()

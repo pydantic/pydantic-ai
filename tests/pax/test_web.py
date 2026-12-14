@@ -1275,7 +1275,7 @@ def test_new_session_checks_out_a_new_worktree(make_web: 'MakeWeb', tmp_path: Pa
     assert output('-C', root, 'rev-parse', 'HEAD') == output('-C', str(repo), 'rev-parse', 'HEAD')
     status, root = add({'repo': str(repo)})
     assert status == 200 and re.fullmatch(r'worktree-[0-9a-f]{8}', Path(root).name)
-    assert output('-C', root, 'branch', '--show-current') == f'clai-{Path(root).name}'
+    assert output('-C', root, 'branch', '--show-current') == f'pax-{Path(root).name}'
 
     plain = tmp_path / 'plain'
     plain.mkdir()
@@ -1811,7 +1811,7 @@ def test_access_checks(make_web: 'MakeWeb') -> None:
     assert client.get(f'/?token={TOKEN}', headers={'host': 'evil.example'}).status_code == 403
 
     page = client.get(f'/?token={TOKEN}')
-    assert f'<meta name="clai-token" content="{TOKEN}"></head>' in page.text
+    assert f'<meta name="pax-token" content="{TOKEN}"></head>' in page.text
     assert "frame-ancestors 'none'" in page.headers['content-security-policy']
     assert 'set-cookie' not in page.headers, 'cookies reach every port of the host'
 
@@ -1834,7 +1834,7 @@ def test_assets_are_versioned_cached_and_compressed(make_web: 'MakeWeb', tmp_pat
     page = client.get(f'/?token={TOKEN}').text
     assert f'src="/assets/app.js?v={version}"' in page
     assert 'href="/assets/index.css"' in page, 'a link to a missing file is left alone'
-    assert TOKEN not in page.replace(f'<meta name="clai-token" content="{TOKEN}">', '')
+    assert TOKEN not in page.replace(f'<meta name="pax-token" content="{TOKEN}">', '')
     other = TestClient(
         create_app(service=web_.plugin.service, token='next-launch', hosts=HOSTS, static=tmp_path / 'static')
     )

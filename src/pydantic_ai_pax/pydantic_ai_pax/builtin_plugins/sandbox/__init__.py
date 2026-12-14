@@ -714,7 +714,7 @@ class SandboxPlugin(Plugin[SandboxSettings]):
         """Save `/computer-use on|off` as an exchange, as `/workspace` saves its own."""
         state = 'on' if on else 'off'
         request = imported_context(
-            f'The user ran /computer-use {state}.', source='clai', kind=f'computer-use-{state}', at=datetime.now(UTC)
+            f'The user ran /computer-use {state}.', source='pax', kind=f'computer-use-{state}', at=datetime.now(UTC)
         )
         messages = self.host.conversation.messages
         # The trust the sandbox is held to goes with this response too, since a `/compact` can keep it and drop every
@@ -754,7 +754,7 @@ class SandboxPlugin(Plugin[SandboxSettings]):
             # typed, so `/rewind` cannot cut the history back to before it. The response only names the sandbox:
             # it is empty, so providers send nothing for it, and the run's instructions say where the tools run.
             request = imported_context(
-                f'The user ran /workspace {provider.name}.', source='clai', kind='sandbox', at=datetime.now(UTC)
+                f'The user ran /workspace {provider.name}.', source='pax', kind='sandbox', at=datetime.now(UTC)
             )
             response = ModelResponse(parts=[], workspace_ref=ref, metadata={COMPUTER_USE: True} if desktop else None)
             await conversation.commit_messages([ModelRequest(parts=[request]), response])

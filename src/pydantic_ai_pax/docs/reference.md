@@ -4275,7 +4275,7 @@ Whether a server started in the sandbox can be reached from outside is also up t
 which Docker deployments reject, so on a server whose ingress is reachable, anything listening in the
 sandbox answers without a token.
 
-`daytona` keeps the token in a `CLAI_GITHUB_...` secret of your Daytona organization, which
+`daytona` keeps the token in a `PAX_GITHUB_...` secret of your Daytona organization, which
 `/workspace delete` deletes with the sandbox. A sandbox deleted outside Pax, in Daytona's dashboard or CLI
 or by Daytona's auto-delete, leaves its secret behind: delete it on Daytona's Secrets page.
 

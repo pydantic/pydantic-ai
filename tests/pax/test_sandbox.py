@@ -430,10 +430,10 @@ class TestSeed:
         assert (copy / 'README.md').read_text(encoding='utf-8') == 'hello, edited\n'
         assert git(copy, 'remote', 'get-url', 'origin') == CLONE_URL
         assert git(copy, 'config', '--file', f'{copy}.gitconfig', 'user.name') == 'Ada'
-        assert git(copy, 'for-each-ref', 'refs/clai-seed') == ''
+        assert git(copy, 'for-each-ref', 'refs/pax-seed') == ''
         # Reading the checkout changed nothing there.
         assert status(checkout) == before
-        assert git(checkout, 'for-each-ref', 'refs/clai-seed') == ''
+        assert git(checkout, 'for-each-ref', 'refs/pax-seed') == ''
 
     async def test_pushed_and_clean(self, checkout: Path, provider: FakeProvider) -> None:
         git(checkout, 'checkout', '--quiet', '.')
@@ -473,7 +473,7 @@ class TestSeed:
             tasks.start_soon(seed, second_backend, taken)
         for ref in (first, second):
             assert git(provider.folder(ref), 'rev-parse', 'HEAD') == git(checkout, 'rev-parse', 'HEAD')
-        assert git(checkout, 'for-each-ref', 'refs/clai-seed') == ''
+        assert git(checkout, 'for-each-ref', 'refs/pax-seed') == ''
 
     async def test_no_commits_yet(self, tmp_path: Path, provider: FakeProvider) -> None:
         directory = tmp_path / 'fresh'
@@ -1542,7 +1542,7 @@ class TestBoxd:
     ) -> None:
         fake, account = fake_boxd
         fake.host_root = tmp_path.resolve()
-        secret = 'CLAI_GITHUB_' + '0' * 32
+        secret = 'PAX_GITHUB_' + '0' * 32
         numbers = itertools.count()
         monkeypatch.setattr(uuid, 'uuid4', lambda: uuid.UUID(int=next(numbers)))  # the secret's name is the first
         # boxd sets the secret's variable to its stand-in; the fake's commands run here, so this stands in for that.
@@ -1599,7 +1599,7 @@ class TestBoxd:
         fake, account = fake_boxd
         fake.host_root = tmp_path.resolve()
         monkeypatch.setattr(uuid, 'uuid4', lambda: uuid.UUID(int=0))
-        monkeypatch.setenv('CLAI_GITHUB_' + '0' * 32, 'bxds_stand-in')
+        monkeypatch.setenv('PAX_GITHUB_' + '0' * 32, 'bxds_stand-in')
         provider = boxd_provider.BoxdProvider(working_dir=str(tmp_path / 'workspace'))
         ref, backend = await provider.create(github=GitHubCredential(login='Ada', token='gho_x'))
         await provider.close(backend)
@@ -1621,7 +1621,7 @@ class TestBoxd:
         numbers = itertools.count()
         monkeypatch.setattr(uuid, 'uuid4', lambda: uuid.UUID(int=next(numbers)))
         for number in range(20):
-            monkeypatch.setenv(f'CLAI_GITHUB_{uuid.UUID(int=number).hex.upper()}', 'bxds_stand-in')
+            monkeypatch.setenv(f'PAX_GITHUB_{uuid.UUID(int=number).hex.upper()}', 'bxds_stand-in')
         provider = boxd_provider.BoxdProvider(working_dir=str(tmp_path / 'workspace'))
         github = GitHubCredential(login='Ada', token='gho_x')
         gone, backend = await provider.create(github=github)
@@ -1629,6 +1629,8 @@ class TestBoxd:
         kept, backend = await provider.create(github=github)
         await provider.close(backend)
         account.secrets['USER_OWN'] = ('x', 'private-unattached', [], [])
+        # One made before the `pax` name, whose machine is gone too.
+        account.secrets['CLAI_GITHUB_' + 'F' * 32] = ('x', 'private-unattached', [], [])
         # boxd deleted the first machine itself, so only its secret is left.
         from pydantic_ai_harness.boxd_sandbox import BoxdSandbox
 
@@ -1657,7 +1659,7 @@ class TestBoxd:
             raised = boxd.APIStatusError
         else:
             # boxd put the token itself in the machine instead of a stand-in.
-            monkeypatch.setenv('CLAI_GITHUB_' + '0' * 32, 'gho_x')
+            monkeypatch.setenv('PAX_GITHUB_' + '0' * 32, 'gho_x')
             raised = RuntimeError
         provider = boxd_provider.BoxdProvider(working_dir=str(tmp_path / 'workspace'))
         with pytest.raises(raised):
@@ -1695,8 +1697,8 @@ def test_the_credential_helper(tmp_path: Path, gh_token: str | None) -> None:
     [line] = [line for line in clone_script(Snapshot()).splitlines() if '.helper ' in line]
     helper = shlex.split(line)[-1].removeprefix('!')
     home = tmp_path / 'sandbox-home'
-    (home / '.config/clai').mkdir(parents=True)
-    (home / '.config/clai/github-token').write_text('gho_saved', encoding='utf-8')
+    (home / '.config/pax').mkdir(parents=True)
+    (home / '.config/pax/github-token').write_text('gho_saved', encoding='utf-8')
     env = {'HOME': str(home), 'PATH': os.environ['PATH'], **({} if gh_token is None else {'GH_TOKEN': gh_token})}
     result = subprocess.run(['sh', '-c', f'{helper} get'], env=env, capture_output=True, text=True, check=True)
     assert result.stdout == f'username=x-access-token\npassword={gh_token or "gho_saved"}\n'
@@ -1740,7 +1742,7 @@ async def test_a_provider_that_puts_the_token_in_the_sandbox_says_so(checkout: P
     loaded = load(checkout)
     message = await plugin_of(loaded).command(['fake'])
     # `/workspace` wrote the login into the sandbox's home, which the fake shares with the test.
-    assert (Path(os.environ['HOME']) / '.config/clai/github-token').read_text(encoding='utf-8') == 'gho_secret'
+    assert (Path(os.environ['HOME']) / '.config/pax/github-token').read_text(encoding='utf-8') == 'gho_secret'
     assert (
         'The token is saved in the sandbox, where anything run there can read it, until the sandbox is deleted.'
         in message
@@ -1759,14 +1761,14 @@ async def test_a_provider_that_puts_the_token_in_the_sandbox_says_so(checkout: P
 GITHUB = GitHubCredential(login='Ada', token='gho_x')
 
 SIGNED_IN = {
-    '.config/clai/github-token': ('gho_x', 0o600),
+    '.config/pax/github-token': ('gho_x', 0o600),
     '.config/gh/hosts.yml': ('github.com:\n    oauth_token: gho_x\n    user: Ada\n    git_protocol: https\n', 0o600),
 }
 
 
 def signed_in(home: Path) -> dict[str, tuple[str, int]]:
     """The GitHub login `give_github_login` wrote under `home`, with each file's mode."""
-    assert stat.S_IMODE((home / '.config/clai').stat().st_mode) == 0o700
+    assert stat.S_IMODE((home / '.config/pax').stat().st_mode) == 0o700
     return {
         name: ((home / name).read_text(encoding='utf-8'), stat.S_IMODE((home / name).stat().st_mode))
         for name in SIGNED_IN
@@ -1941,14 +1943,14 @@ class TestDaytona:
         monkeypatch.setenv('GH_TOKEN', 'dtn_secret_1')
         provider = daytona_provider.DaytonaProvider(working_dir=str(tmp_path / 'workspace'))
         ref, backend = await provider.create(github=GITHUB)
-        secret = 'CLAI_GITHUB_' + '0' * 32
+        secret = 'PAX_GITHUB_' + '0' * 32
         assert account.secrets == {'sec-1': (secret, 'gho_x', list(GITHUB_HOSTS))}
         [params] = fake.create_params
         # Only the secret's name reaches the sandbox; Daytona's proxy holds the token.
         assert params.env_vars == SANDBOX_ENV
         assert params.secrets == {'GH_TOKEN': secret}
         [made] = fake.sandboxes
-        assert made.labels == {'created-by': 'pydantic-ai', 'clai-github-secret': 'sec-1'}  # type: ignore[attr-defined]
+        assert made.labels == {'created-by': 'pydantic-ai', 'pax-github-secret': 'sec-1'}  # type: ignore[attr-defined]
         assert ref == backend.ref == WorkspaceRef(provider='daytona', id='sb-1')
         reopened = provider.reopen(ref)
         assert reopened.ref == ref
@@ -1974,7 +1976,8 @@ class TestDaytona:
         await provider.close(reopened)
         await provider.close(backend)
         await provider.close(backend)  # Closing again has nothing left to close.
-        # Deleting the sandbox deletes its secret, so the token ends with it.
+        # Deleting the sandbox deletes its secret, so the token ends with it, also under the label from before `pax`.
+        made.labels = {'created-by': 'pydantic-ai', 'clai-github-secret': 'sec-1'}  # type: ignore[attr-defined]
         await provider.delete(ref)
         assert account.secrets == {}
         # Deleting again finds neither.
@@ -2455,7 +2458,7 @@ class TestOpenSandbox:
         # The sandbox's `git` and `gh` hold only the stand-in the proxy replaces.
         stand_in = GitHubCredential(login='Ada', token='placeholder')
         assert signed_in(Path(os.environ['HOME'])) == {
-            '.config/clai/github-token': ('placeholder', 0o600),
+            '.config/pax/github-token': ('placeholder', 0o600),
             '.config/gh/hosts.yml': (
                 f'github.com:\n    oauth_token: {stand_in.token}\n    user: Ada\n    git_protocol: https\n',
                 0o600,

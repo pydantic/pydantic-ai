@@ -292,7 +292,7 @@ async def test_a_workspace_session_from_start_to_answer(tmp_path: Path, reposito
         assert workspace.startswith('project-')
         path = (await tools.workspaces().get(workspace)).path
         assert await tools.workspace_list() == (
-            f'{workspace}  local-worktree  clai-{workspace}  {path}\nKinds: local-worktree.'
+            f'{workspace}  local-worktree  pax-{workspace}  {path}\nKinds: local-worktree.'
         )
 
         started = await tools.session_start(made.ctx, workspace, 'say hi')
@@ -309,7 +309,7 @@ async def test_a_workspace_session_from_start_to_answer(tmp_path: Path, reposito
         # The sidebar lists it under its repository, on the workspace's branch, as any other session.
         [project] = [project for project in await made.service.projects() if project.name == 'project']
         [checkout] = project.worktrees
-        assert (checkout.root, checkout.label) == (str(path), f'clai-{workspace}')
+        assert (checkout.root, checkout.label) == (str(path), f'pax-{workspace}')
         assert [session.id for session in checkout.sessions] == [conversation]
 
         read = await tools.session_read(workspace, last=1)
@@ -931,7 +931,7 @@ async def test_the_page_opens_a_workspaces_session(tmp_path: Path, repository: P
         # removed meanwhile is not offered.
         [project] = [project for project in await service.projects() if project.name == 'project']
         assert [(checkout.root, checkout.label, checkout.sessions) for checkout in project.worktrees] == [
-            (str(path), f'clai-{workspace}', [])
+            (str(path), f'pax-{workspace}', [])
         ]
         assert [project.name for project in await service.projects('hi')] == []
 
