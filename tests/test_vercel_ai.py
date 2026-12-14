@@ -5832,6 +5832,7 @@ async def test_adapter_dispatch_request_timeout():
                 timestamp=IsDatetime(),
                 run_id=IsStr(),
                 conversation_id='foo',
+                metadata={'__pydantic_ai__': {'after_model_request_skipped': True}},
                 state='interrupted',
             ),
         ]

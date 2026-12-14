@@ -572,6 +572,7 @@ async def test_failed_continuation_request_raises(
                     provider_response_id='request-1',
                     run_id=IsStr(),
                     conversation_id=IsStr(),
+                    metadata={'__pydantic_ai__': {'after_model_request_skipped': True}},
                     state='interrupted',
                 )
             ]
@@ -663,7 +664,7 @@ async def test_stream_drop_that_would_repeat_output_raises(allow_model_requests:
                 provider_response_id='request-1',
                 run_id=IsStr(),
                 conversation_id=IsStr(),
-                metadata={'__pydantic_ai__': {'context_input_tokens': 8}},
+                metadata={'__pydantic_ai__': {'context_input_tokens': 8, 'after_model_request_skipped': True}},
                 state='interrupted',
             )
         ]

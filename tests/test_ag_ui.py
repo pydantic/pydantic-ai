@@ -11347,6 +11347,7 @@ async def test_run_timeout_finishes_like_cancellation() -> None:
             timestamp=IsDatetime(),
             run_id=IsStr(),
             conversation_id=IsStr(),
+            metadata={'__pydantic_ai__': {'after_model_request_skipped': True}},
             state='interrupted',
         )
     )

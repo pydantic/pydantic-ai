@@ -4756,6 +4756,7 @@ async def test_google_stream_usage_survives_mid_stream_error(
             provider_response_id='resp-1',
             run_id=IsStr(),
             conversation_id=IsStr(),
+            metadata={'__pydantic_ai__': {'after_model_request_skipped': True}},
             state='interrupted',
         )
     )
