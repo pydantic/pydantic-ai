@@ -268,10 +268,7 @@ class SessionView:
                 self._log.items.update((item.id, item) for item in message.items if isinstance(item, Item))
                 self._ready.set()
             case TurnStarted():
-                self.running = True
-                self._dequeue(command=False)
-                if message.item is not None:
-                    self._log.items[message.item.id] = message.item
+                self._start(message.item)
             case TurnEnded():
                 self.running, self.last_turn = False, message
                 self._drop_left()
@@ -300,6 +297,12 @@ class SessionView:
                     self._log.apply(message)
         self._changed.set()
         self._changed = anyio.Event()
+
+    def _start(self, prompt: Item | None) -> None:
+        self.running = True
+        self._dequeue(command=False)
+        if prompt is not None:
+            self._log.items[prompt.id] = prompt
 
     def _dequeue(self, *, command: bool) -> None:
         # A command such as `/compact` may start ahead of prompts sent before it.
