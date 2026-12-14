@@ -27,6 +27,16 @@ class TranscriptView(Widget):
         self._shown: list[_Position] = []
         """The rows the last `window` returned, top to bottom."""
 
+    @property
+    def width(self) -> int:
+        """The width the last `window` wrapped to."""
+        return self._width
+
+    @property
+    def shown(self) -> list[_Position]:
+        """The `(item, row)` behind each row the last `window` returned, top to bottom."""
+        return self._shown
+
     def follow(self) -> None:
         """Show the newest rows again."""
         self.anchor = None
