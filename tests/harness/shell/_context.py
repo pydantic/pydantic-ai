@@ -26,19 +26,23 @@ def run_context(working_dir: Path) -> RunContext[None]:
     )
 
 
-SET_DEADLINE = f'end=$(($(date +%s)+{READINESS_WAIT_TIMEOUT}))'
+def set_deadline(seconds: int) -> str:
+    return f'end=$(($(date +%s)+{seconds}))'
+
+
+SET_DEADLINE = set_deadline(READINESS_WAIT_TIMEOUT)
 """Shell that sets `$end`, the time a held job gives up: a test waits that long for what it causes, so only a hang reaches it."""
 
 PAST_DEADLINE = '[ $(date +%s) -ge $end ]'
 
 
-def bounded_until(condition: str, *, sleep: str = '0.01') -> str:
-    """Shell that waits until `condition` holds, or the deadline `SET_DEADLINE` sets has passed.
+def bounded_until(condition: str, *, sleep: str = '0.01', seconds: int = READINESS_WAIT_TIMEOUT) -> str:
+    """Shell that waits until `condition` holds, or the deadline, `seconds` from the start, has passed.
 
     A job runs under `setsid`, so one that outlives a killed pytest waits on a file in a removed test directory
     unless its wait ends on its own.
     """
-    return f'{SET_DEADLINE}; until {condition} || {PAST_DEADLINE}; do sleep {sleep}; done'
+    return f'{set_deadline(seconds)}; until {condition} || {PAST_DEADLINE}; do sleep {sleep}; done'
 
 
 def kill_jobs(working_dir: Path) -> None:
