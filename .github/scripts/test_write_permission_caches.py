@@ -10,6 +10,7 @@ from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
+from pydantic import TypeAdapter
 
 sys.path.insert(0, str(Path(__file__).parent))
 
@@ -45,10 +46,12 @@ def _privileged_jobs() -> Iterator[tuple[tuple[str, str], Job]]:
     """Jobs with a write permission, and jobs that hold a secret other than `GITHUB_TOKEN`."""
     for path in sorted((GITHUB / 'workflows').glob('*.yml')):
         raw = load(path)
-        assert isinstance(raw, dict)
+        raw_jobs = TypeAdapter(dict[str, object]).validate_python(
+            TypeAdapter(dict[str, object]).validate_python(raw)['jobs']
+        )
         workflow = Workflow.model_validate(raw)
         for name, job in workflow.jobs.items():
-            holds_secret = re.search(r'secrets\.(?!GITHUB_TOKEN\b)', str(raw['jobs'][name]))
+            holds_secret = re.search(r'secrets\.(?!GITHUB_TOKEN\b)', str(raw_jobs[name]))
             if holds_secret or _has_write(workflow.permissions if job.permissions is None else job.permissions):
                 yield (path.name, name), job
 
