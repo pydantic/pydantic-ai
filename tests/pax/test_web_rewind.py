@@ -237,19 +237,23 @@ def test_history_replaced_outside_a_turn_reaches_the_browser(make_web: MakeWeb) 
         assert running.result(timeout=READINESS_WAIT_TIMEOUT) == 'exit'
 
 
-@pytest.mark.parametrize('fails', [False, True])
-def test_a_turn_that_compacts_its_history_sends_the_browser_a_snapshot(make_web: MakeWeb, fails: bool) -> None:
-    """Prompts a turn's compaction drops leave the browser, which no longer offers to edit them, even if the turn fails."""
+@pytest.mark.parametrize('outcome', ['completed', 'failed', 'cancelled'])
+def test_a_turn_that_compacts_its_history_sends_the_browser_a_snapshot(make_web: MakeWeb, outcome: str) -> None:
+    """Prompts a turn's compaction drops leave the browser, which no longer offers to edit them, however the turn ends."""
 
     def compact(messages: list[ModelMessage]) -> list[ModelMessage]:
         return messages[-1:] if len(messages) > 3 else messages
 
     answered: list[None] = []
+    stuck = anyio.Event()
 
     async def answer(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
         answered.append(None)
-        if fails and len(answered) == 3:
+        if len(answered) == 3 and outcome == 'failed':
             raise RuntimeError('provider down')
+        if len(answered) == 3 and outcome == 'cancelled':
+            stuck.set()
+            await anyio.sleep_forever()
         yield 'done'
 
     agent = Agent(FunctionModel(stream_function=answer), deps_type=type(None), capabilities=[ProcessHistory(compact)])
@@ -257,6 +261,9 @@ def test_a_turn_that_compacts_its_history_sends_the_browser_a_snapshot(make_web:
 
     def turn(text: str) -> list[Snapshot]:
         web_.post('/api/input', {'text': text})
+        if text == 'C' and outcome == 'cancelled':
+            web_.portal.call(stuck.wait)
+            assert web_.post('/api/interrupt').json() == {'interrupted': True}
         receive_until(socket, TurnEnded)
         received, _ = receive_until(socket, SessionsChanged)
         return [message for message in received if isinstance(message, Snapshot)]

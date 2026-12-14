@@ -2398,8 +2398,9 @@ class Session(Generic[DepsT, OutputT]):
         previous = self._messages
         try:
             result = await self._prompt(text, images=images, model=model, model_settings=model_settings)
-        except Exception:
-            await self._replaced_since(previous)
+        except BaseException:
+            with move_on_after(5, shield=True):
+                await self._replaced_since(previous)
             raise
         await self._replaced_since(previous)
         return result
