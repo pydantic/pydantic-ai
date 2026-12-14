@@ -76,6 +76,7 @@ from ...exceptions import (
     SuspendedResponseExpired,
     UnsupportedSettingWarning,
     UserError,
+    _FeatureUnsupportedNotImplementedError,  # pyright: ignore[reportPrivateUsage]
     _TokenCountingUnavailableError,  # pyright: ignore[reportPrivateUsage]
 )
 from ...messages import (
@@ -3855,7 +3856,13 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             elif isinstance(item, CachePoint):
                 self._map_user_prompt_cache_point(content)
             elif is_multi_modal_content(item):
-                content.append(await OpenAIResponsesModel._map_file_to_response_content(item, 'user prompts'))  # pyright: ignore[reportArgumentType]
+                content.append(
+                    await OpenAIResponsesModel._map_file_to_response_content(
+                        item,  # pyright: ignore[reportArgumentType]
+                        'user prompts',
+                        model_name=self.model_name,
+                    )
+                )
             else:
                 raise RuntimeError(f'Unsupported content type: {type(item)}')  # pragma: no cover
         return responses.EasyInputMessageParam(role='user', content=content)
@@ -3886,10 +3893,12 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
     async def _map_file_to_response_content(
         item: BinaryContent | ImageUrl | DocumentUrl | AudioUrl | VideoUrl,
         context: str,
+        *,
+        model_name: str,
     ) -> ResponseInputImageContentParam | ResponseInputFileContentParam:
         """Map a multimodal file item to its OpenAI Responses API content param."""
         if isinstance(item, BinaryContent):
-            return binary_content_to_response_content(item, context)
+            return binary_content_to_response_content(item, context, model_name=model_name)
         elif isinstance(item, ImageUrl):
             detail: Literal['auto', 'low', 'high'] = 'auto'
             image_url = item.url
@@ -3916,7 +3925,9 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
                 file_url=item.url,
             )
         else:
-            raise NotImplementedError(f'VideoUrl is not supported in OpenAI Responses {context}')
+            raise _FeatureUnsupportedNotImplementedError(
+                model_name, 'video_input', f'VideoUrl is not supported in OpenAI Responses {context}'
+            )
 
     async def _map_tool_return_output(
         self,
@@ -3937,7 +3948,13 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             if isinstance(item, UploadedFile):
                 output.append(self._map_uploaded_file_to_response_content(item))
             elif is_multi_modal_content(item):
-                output.append(await OpenAIResponsesModel._map_file_to_response_content(item, 'tool returns'))  # pyright: ignore[reportArgumentType]
+                output.append(
+                    await OpenAIResponsesModel._map_file_to_response_content(
+                        item,  # pyright: ignore[reportArgumentType]
+                        'tool returns',
+                        model_name=self.model_name,
+                    )
+                )
             elif isinstance(item, str):  # pragma: no branch
                 output.append(ResponseInputTextContentParam(type='input_text', text=item))
         return output
@@ -4109,7 +4126,7 @@ def uploaded_file_to_response_content(
 
 
 def binary_content_to_response_content(
-    item: BinaryContent, context: str
+    item: BinaryContent, context: str, *, model_name: str
 ) -> ResponseInputImageContentParam | ResponseInputFileContentParam:
     """Map a `BinaryContent` to its OpenAI Responses API content param."""
     if item.is_image:
@@ -4128,8 +4145,12 @@ def binary_content_to_response_content(
             filename=f'filename.{item.format}',
         )
     elif item.is_audio:
-        raise NotImplementedError(f'BinaryContent with audio is not supported in OpenAI Responses {context}')
+        raise _FeatureUnsupportedNotImplementedError(
+            model_name, 'audio_input', f'BinaryContent with audio is not supported in OpenAI Responses {context}'
+        )
     elif item.is_video:
-        raise NotImplementedError(f'BinaryContent with video is not supported in OpenAI Responses {context}')
+        raise _FeatureUnsupportedNotImplementedError(
+            model_name, 'video_input', f'BinaryContent with video is not supported in OpenAI Responses {context}'
+        )
     else:  # pragma: no cover
         raise RuntimeError(f'Unsupported binary content type: {item.media_type}')

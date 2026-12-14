@@ -154,7 +154,7 @@ if TYPE_CHECKING:
     from .stackone import StackOne
     from .step_persistence import StepPersistence
     from .sub_agents import DelegatedTask, DelegationReports, SubAgent, SubAgents
-    from .system_reminders import SystemReminders
+    from .system_reminders import RestateChangedInstructions, SystemReminders
     from .temporal import TemporalDurability
     from .timers import Timers
     from .tool_bridge import ToolBridge
@@ -306,6 +306,7 @@ __all__ = [
     'RequireVerification',
     'Researcher',
     'ResetCompaction',
+    'RestateChangedInstructions',
     'Slack',
     'Timers',
     'SSHWorkspace',
@@ -483,6 +484,7 @@ _LAZY_EXPORTS = {
     'RequireVerification': 'require_verification',
     'Researcher': 'researcher',
     'ResetCompaction': 'compaction',
+    'RestateChangedInstructions': 'system_reminders',
     'Slack': 'slack',
     'Timers': 'timers',
     'SHELL_TOOL_NAMES': 'shell',
