@@ -350,7 +350,7 @@ class LiveRuntimes(JoinedSessions):
         for live in list(self._live.values()):
             if live.runtime is not origin:
                 try:
-                    live.runtime.context.adopt(key, origin.context.settings)
+                    live.runtime.context.adopt(key)
                 except Exception:
                     # Saved and applied where it was set; one session failing to follow must not undo that.
                     _LOGGER.exception('Live session %s did not follow %s', live.runtime.live_session.id, key)

@@ -284,12 +284,16 @@ class CommandContext:
             case _:
                 return config_command(self.store, args)  # Raises the same errors `pax config` does.
 
-    def adopt(self, key: str, source: Settings) -> None:
-        """Apply `key` as `source`, another live session's settings, holds it now, unless the project file sets it here."""
+    def adopt(self, key: str) -> None:
+        """Apply `key` as saved now, after another live session saved it, unless the project file sets it here.
+
+        Read from the store rather than that session, so saves racing across sessions all end on the last one.
+        """
         field = SETTING_FIELDS[key]
         with self.edits:
             if self.from_project(key):
                 return
+            source = self.store.load()
             updated = self.settings.model_dump(exclude_unset=True)
             if field in source.model_fields_set:
                 updated[field] = source.model_dump(include={field})[field]

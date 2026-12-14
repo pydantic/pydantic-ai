@@ -389,17 +389,20 @@ def test_pax_config_set_of_a_bare_model_name_from_a_shell_points_to_the_session(
     assert store.overrides() == {}
 
 
-def test_adopting_another_sessions_setting_holds_the_edit_lock(tmp_path: Path) -> None:
-    """`adopt` takes the same lock as `/set`, so a live session following another never loses an edit made here.
+def test_adopting_another_sessions_setting_holds_the_edit_lock_and_follows_the_store(tmp_path: Path) -> None:
+    """`adopt` takes the same lock as `/set`, and applies the saved value, not the one the saving session holds now.
+
+    So an edit made here is never lost, and two sessions saving at once both end on the last save.
 
     Not a VCR test: following another session's setting makes no provider request.
     """
     context, _ = make_context(tmp_path)
     source, _ = make_context(tmp_path)
     source.set_setting(['display.thinking', 'false'])
+    source.settings = source.settings.model_copy(update={'thinking': True})
     held: list[bool] = []
     context.apply_setting = lambda key, settings: held.append(context.edits.locked())
-    context.adopt('display.thinking', source.settings)
+    context.adopt('display.thinking')
     assert (context.settings.thinking, held) == (False, [True])
 
 
