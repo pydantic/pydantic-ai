@@ -116,7 +116,8 @@ class PrefectEngine:
             attempts += 1
             try:
                 output: str | BaseException = (await agent.run(prompt)).output
-            except Exception as error:  # pragma: lax no cover - no case raises mid-run under this engine since `PydanticAIDocs` is supported (#15623)
+            # No case raises mid-run under this engine since `PydanticAIDocs` is supported (#15623).
+            except Exception as error:  # pragma: lax no cover
                 output = error
             if attempts == 1:
                 context = FlowRunContext.get()

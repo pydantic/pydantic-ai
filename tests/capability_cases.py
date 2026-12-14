@@ -219,8 +219,10 @@ class DurableSteps:
     function tool, which runs in its activity, `capability__<id>__<operation>` for a `durable_operation` that
     workflow code calls, and `mcp_server__<toolset id>__<operation>` for an MCP server."""
     prefect: tuple[str, ...] = ()
-    """Prefect task names, without the suffix that names a run of one: `Call Tool: <tool name>` for a function tool,
-    `Capability: <id>.<operation>` for a `durable_operation`, and `Call MCP Tool: <tool name>` for an MCP server."""
+    """Prefect task names, without the `<agent name>__` prefix of a task named after the agent (such as a workspace's
+    `workspace_create_token`): `Call Tool: <tool name>` for a function tool, `Capability: <id>.<operation>` for a
+    `durable_operation`, and `Get MCP Tools: <toolset id>`, `Get MCP Instructions: <toolset id>` and
+    `Call MCP Tool: <tool name>` for an MCP server."""
     streams: bool = False
     """Whether the run's model requests are streamed units (`model.request_stream`, `model_request_stream`), as they
     are when a capability listens for events. The unit's name is persisted like the others, so a case whose model
