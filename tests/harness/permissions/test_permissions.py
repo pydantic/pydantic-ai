@@ -1653,10 +1653,35 @@ class TestProtectedCommandWords:
         ]
         assert await _held(*map(_command, commands), workspace=_WindowsRepo()) == commands[:8]
 
-    async def test_a_windows_shell_word_repeated_is_checked_quickly(self) -> None:
-        """Each word is read once, not once per shell word before it: a quadratic read of these takes minutes."""
-        commands = ['sh ' * 20000, 'cmd ' * 15000, '/pwsh ' * 10000, '/pwsh -f ' * 6000]
-        assert await _held(*map(_command, commands), workspace=_WindowsRepo()) == []
+    async def test_a_windows_shell_word_repeated_is_scanned_in_linear_time(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Count the switch checks at two sizes. This reaches for two private scanners because wall-clock bounds flake
+        and a command big enough to be slow under a quadratic scan makes a slow test (tests/AGENTS.md, "Test cost").
+        """
+        module = importlib.import_module('pydantic_ai_harness.permissions._protected')
+        checks: list[str] = []
+
+        def counted(name: str) -> None:
+            original = getattr(module, name)
+
+            def count(*args: str) -> object:
+                checks.append(name)
+                return original(*args)
+
+            monkeypatch.setattr(module, name, count)
+
+        counted('_is_script_switch')
+        counted('_powershell_switch')
+
+        async def count_for(command: str, size: int) -> int:
+            checks.clear()
+            assert await _held(_command(command * size), workspace=_WindowsRepo()) == []
+            return len(checks)
+
+        for command in ('sh ', 'cmd ', '/pwsh ', '/pwsh -f '):
+            # Doubling the input at most about doubles the checks: a quadratic scan quadruples them.
+            assert await count_for(command, 400) <= 2.5 * await count_for(command, 200)
 
     async def test_a_powershell_command_without_a_switch_is_checked(self) -> None:
         """Windows PowerShell 5.1 runs the first positional argument as its `-Command`."""
