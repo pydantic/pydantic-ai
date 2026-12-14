@@ -180,8 +180,8 @@ _WAITS: dict[_Engine, tuple[bool, bool]] = {
     'temporal': (True, True),
     # A DBOS message ends the wait, which `DBOS.recv_async` holds in the workflow's own coroutine.
     'dbos': (True, True),
-    # No waiter yet (#12975); a durable sleep is a plain sleep in the flow's process.
-    'prefect': (False, True),
+    # A flow run input ends the wait, which the flow polls for in its own process.
+    'prefect': (True, True),
     # A callback ends the wait, but waiting raises `SuspendExecution`, which ends the invocation and the run.
     'aws_lambda': (True, False),
     # An event ends the wait, but waiting raises `SuspendTask`, which ends the run.
