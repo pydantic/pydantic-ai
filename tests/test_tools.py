@@ -7578,7 +7578,7 @@ async def _run_validated_call(toolset: AbstractToolset[None], name: str, args: d
 
 @pytest.mark.parametrize('use_async', [False, True])
 async def test_args_validator_var_positional_tool(use_async: bool):
-    """A validator that mirrors a `*args` tool receives the values positionally (#16225)."""
+    """A validator that mirrors a `*args` tool receives the values positionally (#16225). Not a VCR test: it checks internal validator dispatch, which no provider request exercises."""
     received: list[tuple[int, ...]] = []
 
     def sum_all(ctx: RunContext[None], *nums: int) -> int:
@@ -7597,7 +7597,7 @@ async def test_args_validator_var_positional_tool(use_async: bool):
 
 
 async def test_args_validator_positional_only_tool():
-    """A validator that mirrors a positional-only tool receives the values positionally (#16225)."""
+    """A validator that mirrors a positional-only tool receives the values positionally (#16225). Not a VCR test: it checks internal validator dispatch, which no provider request exercises."""
     received: list[tuple[Any, ...]] = []
 
     def mixed(a: int, b: int = 2, /, *rest: int, c: int = 0) -> int:
@@ -7612,7 +7612,7 @@ async def test_args_validator_positional_only_tool():
 
 
 async def test_args_validator_generic_signature_keeps_keyword_arguments():
-    """A generic `(ctx, *args, **kwargs)` validator still gets every argument by keyword, whatever the tool looks like."""
+    """A generic `(ctx, *args, **kwargs)` validator still gets every argument by keyword. Not a VCR test: it checks internal validator dispatch, which no provider request exercises."""
     received: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
 
     def validate(ctx: RunContext[None], *args: Any, **kwargs: Any) -> None:
@@ -7631,7 +7631,7 @@ async def test_args_validator_generic_signature_keeps_keyword_arguments():
 
 
 async def test_args_validator_custom_toolset_tool_keeps_keyword_arguments():
-    """A tool that isn't a function tool has no Python signature to mirror, so its validator gets keyword arguments."""
+    """A tool that isn't a function tool has no Python signature to mirror, so its validator gets keyword arguments. Not a VCR test: it checks internal validator dispatch, which no provider request exercises."""
     received: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
 
     def validate(ctx: RunContext[None], *args: Any, **kwargs: Any) -> None:
@@ -7668,7 +7668,7 @@ async def test_args_validator_custom_toolset_tool_keeps_keyword_arguments():
 
 
 async def test_args_validator_leaves_arguments_intact_for_call_tool():
-    """The validator's positional split doesn't pop the arguments that `call_tool` receives afterwards."""
+    """The validator's positional split doesn't pop the arguments that `call_tool` receives afterwards. Not a VCR test: it checks internal validator dispatch, which no provider request exercises."""
     seen: list[dict[str, Any]] = []
 
     def sum_all(ctx: RunContext[None], first: int, /, *rest: int) -> int:
@@ -7697,8 +7697,10 @@ async def test_args_validator_leaves_arguments_intact_for_call_tool():
     ],
 )
 async def test_args_validator_var_positional_tool_exceptions(exc: Exception, raised: type[Exception], message: str):
+    """`ModelRetry` and `ToolFailed` raised by a mirror validator keep their meaning. Not a VCR test: it checks internal validator dispatch, which no provider request exercises."""
+
     def sum_all(ctx: RunContext[None], *nums: int) -> int:
-        return sum(nums)
+        return sum(nums)  # pragma: no cover
 
     def validate(ctx: RunContext[None], *nums: int) -> None:
         raise exc
@@ -7709,8 +7711,10 @@ async def test_args_validator_var_positional_tool_exceptions(exc: Exception, rai
 
 
 async def test_args_validator_positional_call_does_not_chain_bind_error():
+    """A validator's own exception isn't chained onto the internal `bind` error. Not a VCR test: it checks internal validator dispatch, which no provider request exercises."""
+
     def sum_all(ctx: RunContext[None], *nums: int) -> int:
-        return sum(nums)
+        return sum(nums)  # pragma: no cover
 
     def validate(ctx: RunContext[None], *nums: int) -> None:
         raise ValueError('boom')
@@ -7719,3 +7723,24 @@ async def test_args_validator_positional_call_does_not_chain_bind_error():
     with pytest.raises(ValueError, match='boom') as exc_info:
         await _run_validated_call(toolset, 'sum_all', {'nums': [1]})
     assert exc_info.value.__context__ is None
+
+
+async def test_args_validator_with_unreadable_signature_is_called_as_before():
+    """A validator whose signature can't be read is called with keyword arguments, as before.
+
+    Not a VCR test: it checks internal validator dispatch, which no provider request exercises.
+    """
+    received: list[dict[str, Any]] = []
+
+    class Unreadable:
+        __signature__ = 'not a signature'
+
+        def __call__(self, ctx: RunContext[None], *nums: int, **kwargs: Any) -> None:
+            received.append(kwargs)
+
+    def sum_all(ctx: RunContext[None], *nums: int) -> int:
+        return sum(nums)
+
+    toolset = FunctionToolset([Tool(sum_all, args_validator=Unreadable())])
+    assert await _run_validated_call(toolset, 'sum_all', {'nums': [1, 2]}) == 3
+    assert received == [{'nums': [1, 2]}]

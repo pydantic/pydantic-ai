@@ -1372,7 +1372,10 @@ async def test_validation_error_crosses_call_tool_result_boundary() -> None:
 
 @pytest.mark.parametrize('is_async', [False, True])
 async def test_args_validator_signature_matched_args_across_boundary(is_async: bool) -> None:
-    """A validator that mirrors a `*args` or positional-only tool runs inside the durable unit on JSON-decoded arguments."""
+    """A validator that mirrors a `*args` tool runs inside the durable unit on JSON-decoded arguments.
+
+    Not a VCR test: it checks argument binding across the JSON codec, which no provider request exercises.
+    """
     received: list[tuple[Any, ...]] = []
 
     def typed(ctx: RunContext[None], first: int, /, *rest: int) -> int:
