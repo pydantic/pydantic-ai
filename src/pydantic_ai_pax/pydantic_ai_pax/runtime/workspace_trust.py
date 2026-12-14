@@ -27,6 +27,7 @@ from typing import Self, TypeVar
 
 from pydantic_ai.capabilities import AbstractCapability, AgentCapability, LocalWorkspace, WrapperCapability
 from pydantic_ai.messages import Authority
+from pydantic_ai.workspaces._authority_paths import authority_layer
 from pydantic_ai_pax.config import TrustLevel
 from pydantic_ai_pax.config.project_settings import PROJECT_FILES, repository_directories
 from pydantic_ai_pax.config.settings_store import SettingsStore
@@ -102,8 +103,12 @@ def local_workspace_roots(capabilities: Sequence[AgentCapability[DepsT]]) -> set
 
 
 def _is_pax_pick(workspace: LocalWorkspace[DepsT], launch_directory: Path) -> bool:
-    """Whether `workspace`, at the default `'operator'` authority, works in the launch directory."""
-    return workspace.authority == 'operator' and works_in(workspace, launch_directory)
+    """Whether `workspace`, at the default `'operator'` authority for its root, works in the launch directory.
+
+    A mapping that lowers only paths below the root, such as `{'vendor': 'none'}`, still leaves the root at
+    `'operator'`, so the folder is still Pax's pick.
+    """
+    return authority_layer(workspace.authority)[0] == 'operator' and works_in(workspace, launch_directory)
 
 
 def works_in(workspace: LocalWorkspace[DepsT], launch_directory: Path) -> bool:

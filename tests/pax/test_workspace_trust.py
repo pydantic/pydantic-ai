@@ -429,6 +429,9 @@ def test_needs_folder_trust_decides_from_the_workspace_roots(tmp_path: Path, mon
     assert not needs_folder_trust([], launch, workspaceless=True), '`--agent` gets no workspace from Pax'
     assert needs_folder_trust([LocalWorkspace('.')], launch)
     assert needs_folder_trust([LocalWorkspace(link)], launch)
+    # Lowering only a path below the root leaves the root at 'operator': still Pax's pick, so it still asks.
+    assert needs_folder_trust([LocalWorkspace('.', authority={'vendor': 'none'})], launch)
+    assert not needs_folder_trust([LocalWorkspace('.', authority={'.': 'user', 'vendor': 'none'})], launch)
     # A link the checkout retargets into a folder in it still gets the question; a folder named directly doesn't.
     (launch / 'docs').mkdir()
     current = tmp_path / 'current'
