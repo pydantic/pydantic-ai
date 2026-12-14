@@ -32,8 +32,8 @@ from pydantic_ai_pax.builtin_plugins.browser import DESCRIPTION, BrowserPlugin, 
 from pydantic_ai_pax.commands import Commands
 from pydantic_ai_pax.config import PERMISSIONS_SETTING, PluginSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.plugins import PluginHost, SessionStart, load_plugin
-from pydantic_ai_pax.plugins.loader import PluginError, PluginLoader
+from pydantic_ai_pax.plugins import PluginError, PluginHost, SessionStart, load_plugin
+from pydantic_ai_pax.plugins.loader import PluginLoader
 from pydantic_ai_pax.runtime.permissions import TOOL_UNANSWERED, approval_handler, session_permissions, unattended_only
 from tests.conftest import try_import
 from tests.function_model_prefix import TOOLS_CHANGE_MID_RUN

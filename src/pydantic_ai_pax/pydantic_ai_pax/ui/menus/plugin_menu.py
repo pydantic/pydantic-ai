@@ -10,9 +10,9 @@ from termflow.tui import MenuBuilder, MenuItem
 from termflow.tui.menu import Menu, MenuResult
 from termflow.tui.terminal import terminal_size
 
-from pydantic_ai_pax.plugins import DepsT
+from pydantic_ai_pax.plugins import DepsT, PluginError
 from pydantic_ai_pax.plugins.describe import describe
-from pydantic_ai_pax.plugins.loader import TURN_NOTICE, PluginEntry, PluginError, SessionPlugins, plugin_summary
+from pydantic_ai_pax.plugins.loader import TURN_NOTICE, PluginEntry, SessionPlugins, plugin_summary
 from pydantic_ai_pax.ui.menus.field_menu import SAVE_AND_CLOSE_DETAILS, is_save_and_close, save_and_close_item
 from pydantic_ai_pax.ui.menus.menu_worker import menu_key, run_worker
 from pydantic_ai_pax.ui.menus.slash_search import slash_search

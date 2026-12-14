@@ -32,7 +32,9 @@ from pydantic_ai_pax.plugins import (
     LiveSession,
     NoSettings,
     Plugin,
+    PluginError,
     PluginHost,
+    PluginSettingsError,
     SessionCatalog,
     SessionEnd,
     SessionStart,
@@ -41,7 +43,7 @@ from pydantic_ai_pax.plugins import (
     TurnStart,
     load_plugin,
 )
-from pydantic_ai_pax.plugins.loader import TURN_NOTICE, PluginError, PluginLoader, PluginSettingsError
+from pydantic_ai_pax.plugins.loader import TURN_NOTICE, PluginLoader
 from pydantic_ai_pax.plugins.menus import SettingsMenu
 from pydantic_ai_pax.plugins.process_plugins import ProcessPlugins, handling
 

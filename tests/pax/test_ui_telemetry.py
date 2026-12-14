@@ -36,8 +36,8 @@ from pydantic_ai_pax.commands import Command, Commands
 from pydantic_ai_pax.config import Settings, UpdateChannel
 from pydantic_ai_pax.config.api_keys import delete_key, prompt_api_key, rename_key, save_key
 from pydantic_ai_pax.config.settings_store import SettingsStore
+from pydantic_ai_pax.plugins import PluginError, PluginSettingsError
 from pydantic_ai_pax.plugins.keys import choose_key
-from pydantic_ai_pax.plugins.loader import PluginError, PluginSettingsError
 from pydantic_ai_pax.runtime.session import Session
 from pydantic_ai_pax.ui import telemetry
 from pydantic_ai_pax.ui.menus.field_menu import FieldMenu, FieldRow, Runners, run_flow

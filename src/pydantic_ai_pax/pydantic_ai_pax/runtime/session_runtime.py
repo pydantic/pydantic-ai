@@ -96,6 +96,7 @@ from pydantic_ai_pax.plugins import (
     ConversationChanged,
     ConversationDeleted,
     InstallProgress,
+    PluginError,
     QueuedInput,
     Renderer,
     SessionEndReason,
@@ -108,7 +109,7 @@ from pydantic_ai_pax.plugins import (
     bare_screen,
 )
 from pydantic_ai_pax.plugins.compatibility import agent_included, agent_yielded
-from pydantic_ai_pax.plugins.loader import PluginError, SessionPlugins
+from pydantic_ai_pax.plugins.loader import SessionPlugins
 from pydantic_ai_pax.plugins.menus import SettingsMenu
 from pydantic_ai_pax.plugins.process_plugins import LiveRuntime, handling
 from pydantic_ai_pax.runtime import image_codec
