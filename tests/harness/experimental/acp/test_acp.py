@@ -28,8 +28,9 @@ from acp import RequestError, schema
 from pydantic import BaseModel
 
 from pydantic_ai import Agent, DeferredToolRequests, RunContext, Tool, UsageLimitExceeded
-from pydantic_ai.capabilities import AbstractCapability, Capability, Hooks, RaiseContentFilterError
-from pydantic_ai.exceptions import ApprovalRequired
+from pydantic_ai._agent_graph import ModelRequestNode
+from pydantic_ai.capabilities import AbstractCapability, AgentNode, Capability, Hooks, RaiseContentFilterError
+from pydantic_ai.exceptions import ApprovalRequired, ContentFilterError
 from pydantic_ai.messages import (
     AgentStreamEvent,
     BinaryContent,
@@ -1103,6 +1104,35 @@ class TestStopReason:
             part.content for message in follow_up_messages for part in message.parts if isinstance(part, UserPromptPart)
         ]
         assert prompts == [['go'], ['three']] if after_tool_call else [['one'], ['two'], ['three']]
+
+    async def test_refusal_raised_before_the_request_keeps_the_earlier_response(self) -> None:
+        """A `ContentFilterError` raised before the turn's request is built drops no earlier response."""
+        follow_up_messages: list[ModelMessage] = []
+        armed = False
+
+        async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+            if _last_prompt(messages) == 'three':
+                follow_up_messages.extend(messages)
+            yield 'ok'
+
+        @dataclass
+        class RaiseBeforeRequest(AbstractCapability[None]):
+            async def before_node_run(self, ctx: RunContext[None], *, node: AgentNode[None]) -> AgentNode[None]:
+                if armed and isinstance(node, ModelRequestNode):
+                    raise ContentFilterError('blocked before the request')
+                return node
+
+        agent = Agent(FunctionModel(stream_function=stream), deps_type=type(None), capabilities=[RaiseBeforeRequest()])
+        adapter: PydanticAIACPAgent[None, str] = PydanticAIACPAgent(agent)
+        session_id = await _start(adapter, FakeClient())
+        await adapter.prompt(prompt=[acp.text_block('one')], session_id=session_id, message_id='m1')
+        armed = True
+        refused = await adapter.prompt(prompt=[acp.text_block('two')], session_id=session_id, message_id='m2')
+        assert refused.stop_reason == 'refusal'
+        armed = False
+        await adapter.prompt(prompt=[acp.text_block('three')], session_id=session_id, message_id='m3')
+
+        assert [m.text for m in follow_up_messages if isinstance(m, ModelResponse)] == ['ok']
 
     async def test_tool_calls_limit_commits_the_turn_without_the_unrun_calls(self) -> None:
         """A limit hit before a response's tool calls run leaves those calls out of the committed history."""
