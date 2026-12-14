@@ -838,7 +838,10 @@ class TestObservability:
 
 class TestCheapModelDefault:
     async def test_no_model_reviews_on_the_small_sibling_of_the_run_model(self) -> None:
-        """The review keeps the run's data-handling settings, not the ones tuned for the run's model."""
+        """The review keeps the run's data-handling settings, not the ones tuned for the run's model.
+
+        Hand-built Responses payloads, not a cassette: no OpenAI key was available to record one (#17846).
+        """
         seen: list[str] = []
         reviews: list[dict[str, object]] = []
 
