@@ -216,11 +216,12 @@ async def test_a_variant_of_the_system_prompt_sent_in_one_request_isnt_committed
             return ModelResponse(parts=[ToolCallPart('step', {}, tool_call_id=f'call_{steps}')])
         return ModelResponse(parts=[TextPart('done')])
 
-    agent = Agent(
-        FunctionModel(respond),
-        system_prompt=SYSTEM_PROMPT,
-        capabilities=[Hooks(prepare_model_request=_send_variant), CompactPastMessages(5), strategy()],
-    )
+    capabilities: list[AbstractCapability[None]] = [
+        Hooks(prepare_model_request=_send_variant),
+        CompactPastMessages(5),
+        strategy(),
+    ]
+    agent: Agent[None, str] = Agent(FunctionModel(respond), system_prompt=SYSTEM_PROMPT, capabilities=capabilities)
 
     @agent.tool_plain
     def step() -> str:
