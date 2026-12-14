@@ -136,18 +136,6 @@ def _extract_command_id(messages: list[ModelMessage]) -> str:
     )
 
 
-def _extract_output_path(messages: list[ModelMessage]) -> str:
-    return next(
-        line.split('Output: ', 1)[1].strip()
-        for msg in reversed(messages)
-        if isinstance(msg, ModelRequest)
-        for part in msg.parts
-        if isinstance(part, ToolReturnPart) and isinstance(part.content, str)
-        for line in part.content.splitlines()
-        if line.startswith('Output: ')
-    )
-
-
 def _extract_status_path(messages: list[ModelMessage]) -> str:
     return next(
         line.split('Status: ', 1)[1].strip()
@@ -663,7 +651,7 @@ async def test_stop_command_suppresses_wake(tmp_path: Path) -> None:
         if turn_step == 7:
             turn2_done.set()
             return ModelResponse(parts=[TextPart('Stopped finished job.')])
-        return ModelResponse(parts=[TextPart('unexpected')])
+        return ModelResponse(parts=[TextPart('unexpected')])  # pragma: no cover
 
     agent = Agent(streamed(respond), capabilities=[Shell(denied_commands=[], secret_env={})])
     marker_tool(agent)
@@ -1409,7 +1397,7 @@ async def test_sigkilled_shell_job_without_published_status_drops_watch(tmp_path
 
             async def is_alive() -> bool:
                 alive = not gate.is_set()
-                if not alive:
+                if not alive:  # pragma: no branch
                     dropped.set()
                 return alive
 
@@ -1431,7 +1419,7 @@ async def test_sigkilled_shell_job_without_published_status_drops_watch(tmp_path
     shell = _make_shell(tmp_path, agent)
 
     def wake() -> None:
-        shell.wake()
+        shell.wake()  # pragma: no cover
 
     shell.shell_jobs = ShellJobWatcher(
         conversation_id=lambda: shell.session.summary.id,
@@ -1476,7 +1464,6 @@ async def test_session_preserves_sole_combined_capability_plugin_with_shell_jobs
     host_dir = tmp_path / 'host'
     host_dir.mkdir()
     working_dirs: list[str] = []
-    wakes = 0
 
     class Probe(AbstractCapability[None]):
         async def before_run(self, ctx: RunContext[None]) -> None:
@@ -1486,12 +1473,8 @@ async def test_session_preserves_sole_combined_capability_plugin_with_shell_jobs
         def get_workspace(self, ctx: RunContext[None], *, ref: WorkspaceRef | None) -> WorkspaceBackend:
             return LocalWorkspaceBackend(sandbox)
 
-    decided = anyio.Event()
-
     def record_wake() -> None:
-        nonlocal wakes
-        wakes += 1
-        decided.set()
+        raise AssertionError('no job, so no wake')  # pragma: no cover
 
     model = TestModel(custom_output_text='ok')
     agent = Agent(
@@ -1521,4 +1504,3 @@ async def test_session_preserves_sole_combined_capability_plugin_with_shell_jobs
         'notify you automatically' not in part.content
         for part in (model.last_model_request_parameters.instruction_parts or ())
     )
-    assert wakes == 0

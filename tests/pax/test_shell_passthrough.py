@@ -21,6 +21,7 @@ from pydantic_ai import Agent, ModelRequestContext, RunContext
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.messages import (
     InstructionBaselinePart,
+    InstructionPart,
     ModelMessage,
     ModelRequest,
     ModelRequestPart,
@@ -837,7 +838,9 @@ async def test_shell_output_saved_as_untrusted_data_not_user_prompt(
     saved = await conversations.get(conversation_id=summary.id)
     shell_request = saved.messages[0]
     assert isinstance(shell_request, ModelRequest)
-    # The shell-job notification hint is recorded as an instruction baseline beside the prompt parts.
+    # The shell-job notification hint opens the instruction window, so the request records exactly one baseline.
+    [baseline] = [part for part in shell_request.parts if isinstance(part, InstructionBaselinePart)]
+    assert [block.name for block in baseline.instructions if isinstance(block, InstructionPart)] == ['notifications']
     parts: list[ModelRequestPart] = [
         part for part in shell_request.parts if not isinstance(part, InstructionBaselinePart)
     ]

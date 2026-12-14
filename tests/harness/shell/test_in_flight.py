@@ -299,7 +299,7 @@ async def test_a_cancelled_start_command_emit_stops_the_launched_job(
             registries.append(self.in_flight)
             assert _live(self.in_flight) != []
             raise anyio.get_cancelled_exc_class()('cancelled at emit')
-        return await emit(self, event)
+        return await emit(self, event)  # pragma: no cover
 
     monkeypatch.setattr(RunContext, 'emit', cancelled_emit)
     agent = Agent(

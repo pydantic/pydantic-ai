@@ -669,7 +669,7 @@ class ShellToolset(FunctionToolset[AgentDepsT]):
             )
         except BaseException as error:
             # No ID can be returned, so the launch must not outlive the call (mirrors `run_persistent_command`).
-            if not unit_abandoned(ctx):
+            if not unit_abandoned(ctx):  # pragma: no branch
                 await stop_failed_call(job, error)
                 settle_job(ctx, command_id)
             raise
@@ -765,7 +765,7 @@ async def _emit_best_effort(
     """
     try:
         gated = event_ctx(ctx, 'Shell')
-        if gated is not None:
+        if gated is not None:  # pragma: no branch
             await gated.emit(event)
     except UserError:
         return

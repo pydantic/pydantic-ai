@@ -68,7 +68,7 @@ class _RecordingEvents(AbstractCapability[object]):
 
     @on_event(CommandCollectedEvent)
     async def on_collected(self, ctx: RunContext[object], event: CommandCollectedEvent) -> None:
-        self.collected.append(event)
+        self.collected.append(event)  # pragma: no cover
 
 
 class _WindowsWorkspaceBackend:
@@ -79,6 +79,7 @@ class _WindowsWorkspaceBackend:
 
     def __init__(self) -> None:
         self.alive = True
+        self.started: bytes | None = b'134000000000000000'
         self.commands: list[WorkspaceCommand] = []
         self.status_reads = 0
 
@@ -95,12 +96,12 @@ class _WindowsWorkspaceBackend:
         return path.endswith('.gitignore')
 
     async def read_bytes(self, path: str) -> bytes:
-        if path.endswith('wrapper.started'):
-            return b'134000000000000000'
         if path.endswith('status.json'):
             self.status_reads += 1
             return b'{"pid": 42, "exit_code": null}'
-        raise FileNotFoundError(path)
+        if self.started is None:
+            raise FileNotFoundError(path)
+        return self.started
 
     async def write_bytes(self, path: str, data: bytes) -> None:
         raise NotImplementedError
@@ -143,7 +144,7 @@ async def _wait_finished(job: BackgroundShellJob) -> int | None:
 def _pid_state(pid: int) -> str:
     try:
         return Path(f'/proc/{pid}/stat').read_text(encoding='utf-8').split(') ')[1][0]
-    except OSError:  # no `/proc`, or the process is already gone
+    except OSError:  # pragma: no cover -- no `/proc`, or the process is already gone
         return 'unknown'
 
 
@@ -157,19 +158,19 @@ async def _wait_alive(job: BackgroundShellJob) -> None:
     state = _pid_state(job.pid)
     if state == 'unknown':
         # No `/proc` (e.g. macOS): the state probe cannot distinguish alive from dead, so rely on `is_alive()`.
-        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):  # pragma: no cover
             # real-wait: the detached supervisor becomes visible to `kill -0` once the OS schedules it
             while not await job.is_alive():
                 await anyio.sleep(0.02)
-        return
+        return  # pragma: no cover
     if not _is_alive_state(state):
-        pytest.skip(f'supervisor pid {job.pid} already dead before liveness check (state: {state})')
+        pytest.skip(f'supervisor pid {job.pid} already dead before liveness check (state: {state})')  # pragma: no cover
     try:
         with anyio.fail_after(READINESS_WAIT_TIMEOUT):
             # real-wait: the detached supervisor becomes visible to `kill -0` once the OS schedules it; a live `/proc` state also counts, as `kill -0` through the workspace can lag the host's view of the pid.
             while not await job.is_alive() and not _is_alive_state(_pid_state(job.pid)):
-                await anyio.sleep(0.02)
-    except TimeoutError:
+                await anyio.sleep(0.02)  # pragma: no cover
+    except TimeoutError:  # pragma: no cover
         state = _pid_state(job.pid)
         if not _is_alive_state(state):
             pytest.skip(f'supervisor pid {job.pid} died during liveness wait (state: {state})')
@@ -406,15 +407,15 @@ class TestShellBackgroundEvents:
 
             try:
                 os.killpg(job.pid, signal.SIGKILL)
-            except ProcessLookupError:
+            except ProcessLookupError:  # pragma: no cover
                 pytest.skip(f'supervisor pid {job.pid} exited before the kill')
             state = _pid_state(job.pid)
-            if state != 'unknown' and not _is_alive_state(state):
+            if state != 'unknown' and not _is_alive_state(state):  # pragma: no cover
                 pytest.skip(f'supervisor pid {job.pid} already dead before post-kill drain (state: {state})')
             with anyio.fail_after(READINESS_WAIT_TIMEOUT):
                 # real-wait: waiting for the OS to terminate the SIGKILLed supervisor
                 while await job.is_alive():
-                    await anyio.sleep(0.02)
+                    await anyio.sleep(0.02)  # pragma: no cover
             assert await job.status() == (True, None)
         finally:
             _release_fifo(gate)
@@ -473,11 +474,12 @@ class TestShellBackgroundEvents:
             return backend.status_reads
 
         async def _wait_polls_and_step(target: int, step_clock: float) -> None:
+            # The watcher's poll sleep is not injectable; the fake clock moves exactly once per observed poll.
             with anyio.fail_after(READINESS_WAIT_TIMEOUT):
-                # real-wait: watcher polls against the fake backend on real sleeps; status reads are the poll marker
-                while _status_reads() < target:
+                while (seen := _status_reads()) < target:
+                    while _status_reads() == seen:
+                        await anyio.lowlevel.checkpoint()
                     clock[0] += step_clock
-                    await anyio.sleep(0.005)
 
         async with watcher.opened():
             await agent.run('start windows job', workspace=backend, conversation_id='conv-win')
@@ -490,9 +492,8 @@ class TestShellBackgroundEvents:
             # Advancing the clock past the window lets exactly one liveness check run and resets it.
             clock[0] += 0.2
             with anyio.fail_after(READINESS_WAIT_TIMEOUT):
-                # real-wait: the poll loop runs on real sleeps; the fake clock above gates the liveness window
                 while _liveness_calls() < 1:
-                    await anyio.sleep(0.005)
+                    await anyio.lowlevel.checkpoint()
             after_first = _status_reads()
             # Three more polls inside the reset window stay throttled.
             clock[0] += 0.1
@@ -503,11 +504,34 @@ class TestShellBackgroundEvents:
             backend.alive = False
             clock[0] += 0.2
             with anyio.fail_after(READINESS_WAIT_TIMEOUT):
-                # real-wait: the poll loop runs on real sleeps; the fake clock above gates the liveness window
                 while _liveness_calls() < 2:
-                    await anyio.sleep(0.005)
+                    await anyio.lowlevel.checkpoint()
             assert _liveness_calls() == 2
             assert not watcher.waiting('conv-win')
+
+    async def test_windows_liveness_without_a_readable_start_time_checks_the_pid(self) -> None:
+        """Not a VCR test: an unreadable or rewritten `wrapper.started` falls back to `Get-Process` on the PID alone."""
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) == 1:
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart('shell', {'command': 'Start-Sleep 60', 'mode': 'background'}, tool_call_id='bg')
+                    ]
+                )
+            return ModelResponse(parts=[TextPart('started')])
+
+        backend = _WindowsWorkspaceBackend()
+        recorder = _RecordingEvents()
+        agent = Agent(streamed(respond), capabilities=[Shell(denied_commands=[], tools=['shell']), recorder])
+        await agent.run('start windows job', workspace=backend)
+        job = recorder.backgrounded[0].job
+        assert job is not None
+        for started in (b'not a start time', None):
+            backend.started = started
+            backend.commands.clear()
+            assert await job.is_alive() is True
+            assert backend.commands == ['if (Get-Process -Id 42 -ErrorAction Ignore) { exit 0 } else { exit 1 }']
 
     @pytest.mark.moves_cache_prefix(
         reason='prepare_tools rewrites the shell description when the watcher toggles active/inactive across the two runs'
@@ -985,7 +1009,7 @@ class TestShellJobWatcherAndReports:
         )
 
         async def status_done() -> tuple[bool, int | None]:
-            return False, 0
+            return False, 0  # pragma: no cover
 
         # Ignored when not opened.
         watcher.on_job_started(_fake_job(conversation_id='conv-a', status=status_done))
@@ -1073,7 +1097,7 @@ class TestShellJobWatcherAndReports:
             wakes += 1
 
         async def status_done() -> tuple[bool, int | None]:
-            return False, 0
+            return False, 0  # pragma: no cover
 
         watcher = ShellJobWatcher(
             conversation_id=lambda: 'conv-a',
@@ -1093,7 +1117,7 @@ class TestShellJobWatcherAndReports:
                 if polls == 1:
                     return True, None
                 await gate.wait()
-                return False, 0
+                return False, 0  # pragma: no cover
 
             job = _fake_job(job_id='e' * 32, conversation_id='conv-a', status=poll_then_finish)
             watcher.on_job_started(job)
@@ -1152,7 +1176,7 @@ class TestShellJobWatcherAndReports:
             watcher.on_job_started(_fake_job(job_id='a' * 32, conversation_id='conv-a', status=closed_status))
             await closed_agent.run('hi', conversation_id='conv-a')
             while not watcher.waiting('conv-a'):
-                await anyio.lowlevel.checkpoint()
+                await anyio.lowlevel.checkpoint()  # pragma: no cover
             assert wakes == wakes_before + 1
 
             # `on_job_collected` for an unrelated job leaves other pending notices intact, then drops matching ones.

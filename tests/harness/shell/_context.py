@@ -136,4 +136,4 @@ def tool_return_text(messages: list[ModelMessage], tool_name: str) -> str:
             for part in reversed(message.parts):
                 if isinstance(part, ToolReturnPart) and part.tool_name == tool_name and isinstance(part.content, str):
                     return parse_command_id(part.content) if tool_name == 'start_command' else part.content
-    raise AssertionError(f'no {tool_name} return in messages')
+    raise AssertionError(f'no {tool_name} return in messages')  # pragma: no cover

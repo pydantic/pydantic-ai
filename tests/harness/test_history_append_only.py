@@ -671,7 +671,7 @@ def _shell_job_reports(
         return (not finished.is_set(), 0 if finished.is_set() else None)
 
     async def job_alive() -> bool:
-        return not finished.is_set()
+        return not finished.is_set()  # pragma: no cover
 
     job = fake_job(
         status=job_status,

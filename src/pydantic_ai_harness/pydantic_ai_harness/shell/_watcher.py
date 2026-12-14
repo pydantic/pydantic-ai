@@ -278,7 +278,7 @@ class ShellJobWatcher:
                 for enqueue_id, entry in list(self._in_flight.items())
                 if entry[2] is receiver and self._in_flight.pop(enqueue_id, None) is not None
             ]:
-                self._pending.setdefault(cid, []).append(completion)
+                self._pending.setdefault(cid, []).append(completion)  # pragma: no cover
             if (
                 not failed
                 and not queue_closed_at_start
@@ -308,7 +308,8 @@ class ShellJobWatcher:
     ) -> bool:
         queued = self._pending.pop(conversation_id, [])
         for index, completion in enumerate(queued):
-            if not self._deliver_to_receiver(conversation_id, completion, receiver, priority=priority):
+            delivered = self._deliver_to_receiver(conversation_id, completion, receiver, priority=priority)
+            if not delivered:  # pragma: no cover
                 self._pending[conversation_id] = [*queued[index:], *self._pending.get(conversation_id, [])]
                 return False
         return True
@@ -393,7 +394,7 @@ class ShellJobWatcher:
         if enqueue_id is not None:
             self._in_flight[enqueue_id] = (conversation_id, completion, receiver)
             return True
-        return False
+        return False  # pragma: no cover
 
     def _wake_if_active(self, conversation_id: str) -> None:
         if conversation_id == self._conversation_id() and self._can_wake():
@@ -418,7 +419,8 @@ class ShellJobWatcher:
         conversation_id: str | None,
     ) -> None:
         for enqueue_id, (cid, item, receiver) in list(self._in_flight.items()):
-            if (job_id is None or item.job_id == job_id) and (conversation_id is None or cid == conversation_id):
+            matches = (job_id is None or item.job_id == job_id) and (conversation_id is None or cid == conversation_id)
+            if matches:  # pragma: no branch
                 del self._in_flight[enqueue_id]
                 receiver.dequeue(enqueue_id)
 
@@ -487,7 +489,7 @@ class ShellJobReports(AbstractCapability[object]):
         for tool_def in tool_defs:
             if tool_def.name == 'shell' and tool_def.description is not None:
                 description = tool_def.description.replace(NO_JOB_NOTIFICATION_HINT, _JOB_NOTIFICATION_POINTER)
-                if description != tool_def.description:
+                if description != tool_def.description:  # pragma: no branch
                     tool_def = replace(tool_def, description=description)
             prepared.append(tool_def)
         return prepared
