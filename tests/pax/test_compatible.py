@@ -373,3 +373,6 @@ def test_anthropic_model(monkeypatch: pytest.MonkeyPatch) -> None:
     assert (
         compatible.model('anthropic-compatible:x', base_url='https://gw.example/v1/').base_url == 'https://gw.example'
     )
+    monkeypatch.setenv('ANTHROPIC_CUSTOM_HEADERS', 'Authorization: Bearer gateway-token')
+    with pytest.raises(UserError, match='Unset ANTHROPIC_CUSTOM_HEADERS'):
+        compatible.model('anthropic-compatible:glm-5.3')

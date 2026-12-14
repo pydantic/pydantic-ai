@@ -1,6 +1,7 @@
 """Connect to a trusted server with an OpenAI- or Anthropic-compatible API, such as vLLM, and list its `/v1/models`."""
 
 import json
+import os
 from collections.abc import Mapping
 from functools import partial
 from typing import TYPE_CHECKING
@@ -184,6 +185,9 @@ def model(name: str, *, base_url: str | None = None) -> 'OpenAIChatModel | Anthr
         raise UserError(f'Stored connection is invalid. Reconfigure through {setup}.') from None
     key = resolve_key(token=connection.token) or 'not-required'
     if provider == ANTHROPIC:
+        if os.environ.get('ANTHROPIC_CUSTOM_HEADERS'):
+            # The Anthropic SDK would send them, maybe with another service's token, to this server (#17801).
+            raise UserError(f'Unset ANTHROPIC_CUSTOM_HEADERS to use {name}: it would be sent to this server.')
         from pydantic_ai.models.anthropic import AnthropicModel
         from pydantic_ai.providers.anthropic import AnthropicProvider
 
