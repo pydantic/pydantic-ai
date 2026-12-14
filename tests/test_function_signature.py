@@ -920,6 +920,9 @@ class Inner(TypedDict):
     compile(rendered, '<test>', 'exec')
 
 
+# The tests down to `test_recursive_non_object_type_ref_renders_any` hand-build `$defs` shapes that no provider
+# request produces, so no recorded exchange can stand in for them and none is a VCR test: each calls
+# `FunctionSignature.from_schema` directly.
 def _chain_of_non_object_defs(depth: int) -> dict[str, Any]:
     """A schema whose non-object defs each `$ref` the next one twice."""
     defs: dict[str, Any] = {
@@ -940,7 +943,7 @@ def test_ref_chain_of_non_object_defs_stops_expanding_at_the_budget(monkeypatch:
 
     # At depth 10 the first def expands to over a thousand values.
     over_budget = FunctionSignature.from_schema(name='chain', parameters_schema=_chain_of_non_object_defs(10))
-    assert 'Any' in str(over_budget.params['x'].type)
+    assert str(over_budget.params['x'].type) == 'Any | None'
 
 
 def test_shared_non_object_def_is_not_charged_per_reference(monkeypatch: pytest.MonkeyPatch):
@@ -984,6 +987,94 @@ def test_mutually_recursive_non_object_defs_render_in_any_order():
         render(['A', 'B'])
         == render(['B', 'A'])
         == snapshot({'a': 'str | list[int | list[Any]]', 'b': 'int | list[str | list[Any]]'})
+    )
+
+
+def test_a_long_chain_of_non_object_defs_resolves_as_deep_as_it_did_before_the_budget():
+    """Resolving a def adds no stack frames per level, so the deepest chain that renders is the one that rendered before."""
+    depth = 250
+    defs: dict[str, Any] = {f'D{i}': {'allOf': [{'$ref': f'#/$defs/D{i + 1}'}]} for i in range(depth)}
+    defs[f'D{depth}'] = {'type': 'string'}
+    sig = FunctionSignature.from_schema(
+        name='chain',
+        parameters_schema={'type': 'object', 'properties': {'x': {'$ref': '#/$defs/D0'}}, '$defs': defs},
+    )
+    assert str(sig.params['x'].type) == 'str | None'
+
+
+def _rendered_with_types(parameters_schema: dict[str, Any]) -> tuple[str, list[str]]:
+    sig = FunctionSignature.from_schema(name='tool', parameters_schema=parameters_schema)
+    return sig.render('...'), FunctionSignature.render_type_definitions([sig], frozenset())
+
+
+def test_untitled_object_in_a_shared_non_object_def_is_named_for_each_reference():
+    """An object with no title is named after the path of the `$ref`, so each reference resolves the def anew."""
+    items = {'type': 'array', 'items': {'type': 'object', 'properties': {'a': {'type': 'integer'}}}}
+    assert _rendered_with_types(
+        {
+            'type': 'object',
+            'properties': {'first': {'$ref': '#/$defs/L'}, 'second': {'$ref': '#/$defs/L'}},
+            '$defs': {'L': items},
+        }
+    ) == snapshot(
+        (
+            """\
+def tool(*, first: list[ToolFirstitem] | None = None, second: list[ToolSeconditem] | None = None) -> Any:
+    ...\
+""",
+            [
+                """\
+class ToolFirstitem(TypedDict):
+    a: NotRequired[int]\
+""",
+                """\
+class ToolSeconditem(TypedDict):
+    a: NotRequired[int]\
+""",
+            ],
+        )
+    )
+
+    # Reached through an object def's fields, the same def is named for each field.
+    nullable_object = {'anyOf': [{'type': 'object', 'properties': {'a': {'type': 'integer'}}}, {'type': 'null'}]}
+    assert _rendered_with_types(
+        {
+            'type': 'object',
+            'properties': {'first': {'$ref': '#/$defs/L'}, 'o': {'$ref': '#/$defs/O'}},
+            '$defs': {
+                'L': nullable_object,
+                'O': {
+                    'type': 'object',
+                    'properties': {'f': {'$ref': '#/$defs/L'}, 'g': {'$ref': '#/$defs/L'}},
+                },
+            },
+        }
+    ) == snapshot(
+        (
+            """\
+def tool(*, first: ToolFirst | None | None = None, o: O | None = None) -> Any:
+    ...\
+""",
+            [
+                """\
+class O(TypedDict):
+    f: NotRequired[ToolOF | None]
+    g: NotRequired[ToolOG | None]\
+""",
+                """\
+class ToolOF(TypedDict):
+    a: NotRequired[int]\
+""",
+                """\
+class ToolOG(TypedDict):
+    a: NotRequired[int]\
+""",
+                """\
+class ToolFirst(TypedDict):
+    a: NotRequired[int]\
+""",
+            ],
+        )
     )
 
 
