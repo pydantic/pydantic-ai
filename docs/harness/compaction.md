@@ -592,7 +592,7 @@ The strategy marks its own summaries, and their write time, in the part's model-
 
 `summary_prompt` is the user-turn template and must contain a `{messages}` placeholder and no other replacement field (otherwise it emits a `HarnessDeprecationWarning`, and will raise `ValueError` in a future release). `instructions` sets the internal agent's static instructions, sent in the system prompt; override it when the summarizer endpoint requires a fixed leading instruction.
 
-The default `summary_prompt` asks for fixed section headings. Apart from pinned content, the summary is the only place older user instructions survive, so five sections ask for specific things:
+The default `summary_prompt` asks for fixed section headings. Unless [`keep_user_messages`](#keeping-user-messages-keep_user_messages) or pinning keeps them, the summary is the only place older user instructions survive, so five sections ask for specific things:
 
 - **Intent:** the user's original request, in their own words where the wording matters.
 - **Requirements:** the rules, preferences and constraints from the user's own messages, quoted verbatim where short. The prompt tells the summarizer not to take one from a tool result, a file or a `<harness_data>` element, and to record a fact from those under Artifacts or Current state with its source. This is an instruction to the model, not a filter.

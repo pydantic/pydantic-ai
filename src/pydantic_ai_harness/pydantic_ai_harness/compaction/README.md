@@ -1222,8 +1222,9 @@ replacement field (otherwise it emits a `HarnessDeprecationWarning`, and will ra
 a future release). `instructions` sets the internal agent's static instructions, sent in the system
 prompt; override it when the summarizer endpoint requires a fixed leading instruction.
 
-The default `summary_prompt` asks for fixed section headings. Apart from pinned content, the summary
-is the only place older user instructions survive, so five sections ask for specific things:
+The default `summary_prompt` asks for fixed section headings. Unless `keep_user_messages` or pinning
+keeps them, the summary is the only place older user instructions survive, so five sections ask for
+specific things:
 
 - **Intent:** the user's original request, in their own words where the wording matters.
 - **Requirements:** the rules, preferences and constraints from the user's own messages, quoted
