@@ -171,11 +171,16 @@ async def call(
     )
 
 
-class _RecordedBeforeSkills(RecordingDurability):
-    """Replays a run recorded before `Coder` bundled `Skills`."""
+class _PatchRecording(RecordingDurability):
+    """Records each replay patch the run asks about, answering `False` for one recorded before `patched`."""
+
+    def __init__(self, *, patched: bool = True) -> None:
+        super().__init__()
+        self.patched = patched
 
     async def _patched(self, patch_id: str) -> bool:
-        return patch_id != 'pydantic_ai_harness.coder.bundled_skills'
+        self.calls.append(('patch', (patch_id,)))
+        return self.patched
 
 
 class TestCoder:
@@ -188,7 +193,7 @@ class TestCoder:
     @pytest.mark.parametrize('recorded_before_skills', [False, True], ids=['new', 'recorded-before-skills'])
     async def test_durable_binding(self, tmp_path: Path, extra_limits: bool, recorded_before_skills: bool) -> None:
         (tmp_path / '.git').mkdir()
-        durability = _RecordedBeforeSkills() if recorded_before_skills else RecordingDurability()
+        durability = _PatchRecording(patched=not recorded_before_skills)
         capabilities: list[AbstractCapability[object]] = [
             LocalWorkspace(tmp_path),
             Coder(),
@@ -199,7 +204,9 @@ class TestCoder:
         agent = Agent(TestModel(call_tools=[], custom_output_text='done'), name='coder', capabilities=capabilities)
         result = await agent.run('Inspect tools')
         assert result.output == 'done'
-        assert [(name, getattr(args[0], 'method', None)) for name, args in durability.calls] == [
+        assert [(name, getattr(args[0], 'method', args[0])) for name, args in durability.calls] == [
+            # Asked before any `for_run` or workspace call; the bundled `Skills` asks again, for the same answer.
+            *[('patch', 'pydantic_ai_harness.coder.bundled_skills')] * 2,
             ('coder__capability__workspace.call', 'ensure'),
             # `Skills` looks for each of its project folders, `.agents/skills` and `.claude/skills`, as `for_run` starts,
             # unless the run was recorded before `Coder` bundled it.

@@ -465,6 +465,14 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         """
         return merge_capability_fields(capabilities)
 
+    def replay_patches(self) -> Sequence[str]:
+        """The replay patch IDs this capability's `for_run` asks `pydantic_ai.durable_exec._patches.replay_patched` about.
+
+        The run asks them one at a time before any capability's `for_run`, so the first ask, which a durable engine
+        records, never races another durable unit. Empty by default.
+        """
+        return ()
+
     def is_bundled_default(self) -> bool:
         """Whether this is a default a bundle adds on its own, which a namesake from an earlier layer overrides.
 

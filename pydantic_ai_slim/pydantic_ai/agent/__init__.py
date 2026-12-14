@@ -132,6 +132,7 @@ from ..capabilities.hooks import EventT, Hooks, OnEventHookFunc
 from ..capabilities.instrumentation import Instrumentation as InstrumentationCap
 from ..capabilities.wrapper import WrapperCapability
 from ..conversation import Conversation
+from ..durable_exec._patches import replay_patched
 from ..in_flight import InFlightRegistry
 from ..models import _SettingsLayer  # pyright: ignore[reportPrivateUsage]
 from ..models.instrumented import InstrumentationSettings, InstrumentedModel
@@ -4391,6 +4392,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         # durable-exec integrations rely on this for deterministic replay). Composing from the resolved
         # pieces yields the same structure as resolving a pre-composed tree, since the same
         # flatten-and-sort runs on the same resolved children either way.
+        await _ask_replay_patches(ctx, run_layers)
         resolved_layers, retained = await self._resolve_capability_layers(ctx, base_capability, run_layers)
         # The extras are the tail of `run_layers` (instrumentation, if added, is at the front). Slicing
         # from the front avoids the `[-0:]` full-list pitfall when there are no extras.
@@ -6103,6 +6105,15 @@ def _combine_layer_duplicates(
     if len(ids) == len(set(ids)):
         return layer
     return [_combine_duplicate_capabilities(CombinedCapability(list(layer)), [layer])]
+
+
+async def _ask_replay_patches(ctx: RunContext[AgentDepsT], layers: Sequence[AbstractCapability[AgentDepsT]]) -> None:
+    """Ask each capability's replay patches one at a time, before the `for_run` gather, at the same point every run."""
+    patch_ids = [
+        patch_id for layer in layers for leaf in leaf_capabilities(layer) for patch_id in leaf.replay_patches()
+    ]
+    for patch_id in dict.fromkeys(patch_ids):
+        await replay_patched(ctx, patch_id)
 
 
 def _without_bundled_defaults(

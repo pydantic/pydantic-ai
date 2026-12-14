@@ -1500,3 +1500,13 @@ async def test_a_run_level_bundled_default_keeps_the_agents_namesake(
     await agent.run('hi', capabilities=[wrap(Hint(run_text, bundled=bundled))])
 
     assert seen == [expected]
+
+
+def test_a_wrapper_reports_the_replay_patches_of_what_it_wraps() -> None:
+    @dataclass
+    class Patched(AbstractCapability[Any]):
+        def replay_patches(self) -> Sequence[str]:
+            return ('patch',)
+
+    assert WrapperCapability(Patched()).replay_patches() == ('patch',)
+    assert WrapperCapability(_Note()).replay_patches() == ()

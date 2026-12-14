@@ -409,6 +409,10 @@ class Skills(AbstractCapability[AgentDepsT]):
         merged._untrusted_toolset = None
         return merged
 
+    def replay_patches(self) -> Sequence[str]:
+        """Bundled discovery's patch, so a durable run recorded before `Coder` bundled skills replays without them."""
+        return (_BUNDLED_PATCH,) if self.is_bundled_default() else ()
+
     def is_bundled_default(self) -> bool:
         """Bundled workspace discovery, which an explicit `Skills` from an earlier layer overrides."""
         return all(source.confine_to_working_dir for source in self._sources)
