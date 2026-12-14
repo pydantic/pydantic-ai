@@ -337,7 +337,7 @@ def test_history_items() -> None:
     assert [item.text for item in history_items([ModelRequest(parts=[cell, UserPromptPart('what is x?')])])] == [
         'what is x?'
     ], 'the Monty panel shows the cell'
-    typed = 'Between turns, the user ran this cell in Monty'
+    typed = 'Between turns, the user ran this cell in Monty, the sandbox your `run_code` runs in: x'
     assert (
         history_items([ModelRequest(parts=[UserPromptPart([typed, BinaryContent(b'png', media_type='image/png')])])])[
             0
