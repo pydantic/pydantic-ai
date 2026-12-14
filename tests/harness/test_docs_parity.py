@@ -473,9 +473,9 @@ def _telemetry_documents(package: Path) -> dict[str, Path]:
     """The README and docs page of `package`, keyed by their path relative to the repository."""
     readme = package / 'README.md'
     documents = {str(readme.relative_to(_ROOT)): readme}
-    page_name = _PAGE_OF_PACKAGE.get(package.relative_to(_PACKAGE).as_posix())
-    if page_name is not None:
-        documents[f'docs/harness/{page_name}'] = _DOCS_DIR / page_name
+    # Every package with telemetry has a docs page, including the durable engines since their pages moved here.
+    page_name = _PAGE_OF_PACKAGE[package.relative_to(_PACKAGE).as_posix()]
+    documents[f'docs/harness/{page_name}'] = _DOCS_DIR / page_name
     return documents
 
 
