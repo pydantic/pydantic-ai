@@ -25,8 +25,8 @@ SUPPORT: Mapping[str, Support] = {
     ),
     'ModelFallback': Support(
         'broken',
-        "the step model's request fails and the fallback model's replaces it under a task named after that model, so "
-        "the run records one step-model request fewer than the suite counts, which the suite can't account for yet",
+        "recovery works: the fallback model's request is a task of its own, named after that model, which the suite "
+        "can't count as the run's model request yet",
         match=r'^the run recorded 1 `Model Request: function:respond:stream_response` units, not one per call',
         issue=15912,
     ),

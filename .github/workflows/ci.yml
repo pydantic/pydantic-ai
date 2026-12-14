@@ -1985,13 +1985,17 @@ jobs:
       - run: uv run --no-sync coverage run -m pytest -rs tests/harness/browser_use tests/harness/test_spec_conformance.py
       # The capability contracts skip `BrowserUse` on every other job.
       - run: uv run --no-sync coverage run -m pytest tests/harness/test_capability_contracts.py -k BrowserUse
-      # Likewise the durable conformance suites, which `--all-extras` gives DBOS and Temporal (#14802).
+      # Likewise the durable conformance suites, which `--all-extras` gives DBOS, Temporal and Prefect (#14802).
       - run: uv run --no-sync coverage run -m pytest tests/harness/test_durable_tool_io.py -k BrowserUse
       - run: uv run --no-sync coverage run -m pytest tests/harness/test_durable_temporal_replay.py -k BrowserUse
         env:
           # As in `test-durable-exec`, which runs this suite for every other case.
           BLOCKBUSTER_ENABLED: false
           TEMPORAL_DEBUG: '1'
+      - run: uv run --no-sync coverage run -m pytest tests/harness/test_durable_prefect.py -k BrowserUse
+        env:
+          # As in `test-durable-exec`: Prefect writes its result cache from inside the event loop.
+          BLOCKBUSTER_ENABLED: false
       - run: uv run --no-sync pyright -p tests/harness/browser_use
         env:
           PYRIGHT_PYTHON_IGNORE_WARNINGS: 1
