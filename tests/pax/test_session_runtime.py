@@ -658,7 +658,10 @@ async def test_an_answer_to_a_question_not_waited_on_ends_no_wait(tmp_path: Path
 
 
 def test_a_runtime_keeps_a_preset_write_diffs_recorder(tmp_path: Path) -> None:
-    """A runtime built over a session that already has a recorder keeps that instance."""
+    """A runtime built over a session that already has a recorder keeps that instance.
+
+    Not a VCR test: building a runtime sends no provider request.
+    """
     agent: Agent[None, str] = Agent(TestModel())
     session = Session(agent, deps=None, workspace=tmp_path)
     session.track_write_diffs()

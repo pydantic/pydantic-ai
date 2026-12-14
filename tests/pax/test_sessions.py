@@ -1323,6 +1323,8 @@ async def test_fork_without_write_diff_recorder_skips_store_copy(tmp_path: Path)
     await session.prompt('first')
     assert session.write_diffs is None
     source = session.summary.id
+    rows = SqliteWriteDiffs(database=tmp_path / 'sessions.db', conversation_id=source)
+    await anyio.to_thread.run_sync(rows.replace, {'w1': ('a.py', '-a', False)})
     forked = await session.fork(message_count=None, notify=False)
     assert forked.id != source
     store = SqliteWriteDiffs(database=tmp_path / 'sessions.db', conversation_id=forked.id)

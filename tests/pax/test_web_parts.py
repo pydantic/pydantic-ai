@@ -515,7 +515,10 @@ def test_a_reloaded_huge_write_overwrite_bounds_and_truncates_its_diff(make_web:
 
 
 def test_a_reloaded_write_ignores_invalid_diff_metadata() -> None:
-    """Failed writes or malformed saved diff metadata produce no diffs rather than failing reload."""
+    """Failed writes or malformed saved diff metadata produce no diffs rather than failing reload.
+
+    Not a VCR test: a recorded provider exchange cannot produce malformed `ToolReturnPart.metadata`.
+    """
     cases: dict[str, tuple[str, object]] = {
         'failed': ('failed', {WRITE_DIFF: {'path': 'a.py', 'diff': '-a\n+b', 'truncated': False}}),
         'no_meta': ('success', None),

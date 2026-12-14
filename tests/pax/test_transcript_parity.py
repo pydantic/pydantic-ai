@@ -289,18 +289,16 @@ def test_a_reload_shows_what_the_turns_showed_live(make_web: MakeWeb) -> None:
         '`history_entries` drifted, or add the field to `KNOWN_LIVE_ONLY` with why a reload cannot show it'
     )
     # Equal transcripts prove nothing if both lost the diffs: each edit must show its changed lines live.
-    live.append(Item(id='', kind='tool', name='write_file', diffs=[Diff(path='same.py', diff='')]))
-    edited: dict[str, list[str]] = {}
-    for entry in live:
-        if (
-            isinstance(entry, Item)
-            and entry.name in ('edit_file', 'write_file')
-            and isinstance(shown := compared(entry), Item)
-        ):
-            for diff in shown.diffs:
-                if diff.diff:
-                    edited.setdefault(diff.path, []).extend(diff.diff.splitlines())
-    assert edited.keys() == EDITS.keys() | {'new.py'}, (
+    edited = {
+        diff.path
+        for entry in live
+        if isinstance(entry, Item)
+        and entry.name in ('edit_file', 'write_file')
+        and isinstance(shown := compared(entry), Item)
+        for diff in shown.diffs
+        if diff.diff
+    }
+    assert edited == EDITS.keys() | {'new.py'}, (
         f'live edit_file/write_file cards show changed lines for {sorted(edited)}; want exactly the edited '
         'files plus new.py'
     )

@@ -1,4 +1,8 @@
-"""`WriteDiffs`: announced writes are committed, saved beside the history, and stamped for display."""
+"""`WriteDiffs`: announced writes are committed, saved beside the history, and stamped for display.
+
+Not VCR tests: `FunctionModel` drives the runs and the assertions pin recorder and side-table state, with no
+provider request to record.
+"""
 
 import json
 from collections.abc import AsyncIterator
