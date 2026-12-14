@@ -502,8 +502,8 @@ class SpeculationCoordinator(Generic[AgentDepsT]):
     ) -> None:
         """Record this step's dispatch ingredients; called by `CodeModeToolset.get_tools`.
 
-        Eligibility is resolved here: allowlisted names, minus `sequential` tools, whose
-        rendering as `def` gives execution an ordering contract that an early launch would break.
+        Eligibility is resolved here: allowlisted names, minus `sequential` tools, which
+        execution runs alone at their call, an ordering that an early launch would break.
         """
         if self.allowlist == 'declared':
             eligible = frozenset(

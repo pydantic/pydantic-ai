@@ -1,4 +1,4 @@
-"""`/sandbox kubernetes`: the GitHub token is written into the sandbox pod, where anything run there can read it.
+"""`/workspace kubernetes`: the GitHub token is written into the sandbox pod, where anything run there can read it.
 
 The sandbox is a pod claimed from a kubernetes-sigs/agent-sandbox warm pool on the cluster `kubectl`'s current
 context names. No proxy there can sign requests, so `give_github_login` writes the token into the pod's home.
@@ -6,7 +6,7 @@ sandboxd, the pod's command server, has no file API the backend uses, so the tok
 inside a command sent to sandboxd, through `kubectl port-forward`, as `Workspace` writes files there; anyone who
 can exec into the pod or read its volume can read it too. It goes when the claim is deleted, pod and volume with it.
 
-The claim has no time limit, so the sandbox lives until `/sandbox delete`.
+The claim has no time limit, so the sandbox lives until `/workspace delete`.
 """
 
 import shutil

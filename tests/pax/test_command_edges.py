@@ -19,6 +19,7 @@ from pydantic_ai_pax.commands import (
 from pydantic_ai_pax.config import PluginSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from tests.pax.cli_runner import CliRunner
+from tests.pax.menu_script import make_context
 
 
 def test_relative_paths_complete_in_the_workspace(tmp_path: Path) -> None:
@@ -342,3 +343,47 @@ async def test_command_subcommands_dispatch_completion_and_validation() -> None:
     assert await registry.execute_async('/toggle') == 'toggled'
     with pytest.raises(ValueError, match='Custom usage'):
         await registry.execute_async('/toggle nope')
+
+
+@pytest.mark.parametrize('command', ['set', 'config set'])
+@pytest.mark.parametrize('key', ['run.decision_model', 'sessions.naming_model'])
+@pytest.mark.parametrize(
+    ['typed', 'saved'],
+    [
+        ('system-one:nimble', 'system-one:nimble'),
+        ('\'"system-one:nimble"\'', 'system-one:nimble'),
+        ('null', None),
+        ("' null '", None),
+    ],
+)
+def test_a_nullable_model_setting_is_typed_the_same_in_set_and_config_set(
+    tmp_path: Path, command: str, key: str, typed: str, saved: str | None
+) -> None:
+    """Both commands take a bare model name, a JSON string or `null`.
+
+    Not a VCR test: typing a setting makes no provider request.
+    """
+    context, _ = make_context(tmp_path)
+    commands = Commands()
+    commands.register(Command(name='set', description='Settings', handler=context.set_setting))
+    commands.register(
+        Command(name='config', description='Settings', handler=lambda args: config_command(context.store, args))
+    )
+    commands.execute(f'/{command} {key} {typed}')
+    assert context.store.overrides() == {key: saved}
+
+
+@pytest.mark.parametrize('key', ['run.decision_model', 'sessions.naming_model'])
+def test_pax_config_set_of_a_bare_model_name_from_a_shell_points_to_the_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], key: str
+) -> None:
+    """The shell refuses these keys and names the in-session command.
+
+    Not a VCR test: the refusal happens before any provider request.
+    """
+    store = SettingsStore(tmp_path / 'config.db')
+    with pytest.raises(SystemExit) as error:
+        _clai2(monkeypatch, store, 'config', 'set', key, 'system-one:nimble')
+    assert error.value.code == 2
+    assert f'/config set {key} system-one:nimble' in capsys.readouterr().err
+    assert store.overrides() == {}

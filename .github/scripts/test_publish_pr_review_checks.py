@@ -549,6 +549,21 @@ def test_labeler_adds_area_labels_and_lists_the_evidence(tmp_path: Path) -> None
     assert _states(github) == [(HEAD, 'success')]
 
 
+def test_labeler_skipped_when_review_areas_is_not_checked_out(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A branch older than #16568 checks out no `review_areas.py`: the status publishes, and no label is read or added."""
+    import publish_pr_review_checks
+
+    monkeypatch.setattr(publish_pr_review_checks, 'review_areas', None)
+    github = FakeGitHub()
+    publish(github, _publish_env(tmp_path, _labeler(('message-history', 'Changes a part type in `a.py`.'))))
+    assert github.added == []
+    assert github.removal_reads == 0
+    assert _states(github) == [(HEAD, 'success')]
+    assert 'area labels skipped' in capsys.readouterr().out
+
+
 def test_labeler_rejects_an_id_outside_the_area_table(tmp_path: Path) -> None:
     """The model's ids are untrusted data: an unknown or look-alike id never becomes a label."""
     github = FakeGitHub()

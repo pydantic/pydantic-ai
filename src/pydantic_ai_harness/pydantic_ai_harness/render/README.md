@@ -334,6 +334,11 @@ The capability registers definitions for these operations:
 Render's limit of 500 task definitions per workflow service counts the entry task definition and these generated definitions.
 Each definition can produce many chained task runs, which Render schedules and bills individually.
 
+A `DynamicToolset`'s factory is re-resolved in each child task that lists or calls its tools, with that task's run
+context. If the tool it returns for a call has a different argument schema or `kind` than the one it listed, such as
+one that needs approval when the listed one didn't, the call raises a `UserError` instead of running the tool. What a
+`prepare_tools` or other wrapper changes in the listed tool doesn't count.
+
 ## Task names for capability toolsets
 
 Every registered leaf toolset needs a stable `id` because Render uses it in persisted task names. Pydantic AI rejects
@@ -507,10 +512,12 @@ If a tool needs `ctx.model`, supply a model instance as the agent's default or r
 `models={...}`. A chained task run resolves that instance in its own process, and calls through `ctx.model` run
 inside that task. A model specified only by a string has no registered instance available through `ctx.model`.
 
-## Execution and tracing
+## Starting runs
 
 Render's synchronous and asynchronous clients create root-level task runs through its API. To start a run of the entry task on a
 schedule, use a Render cron job.
+
+## Telemetry
 
 The capability emits no additional OpenTelemetry spans. Pydantic AI traces model and tool operations, while
 Render records task runs, retries, logs, and metrics. Configure Pydantic AI instrumentation when each worker
