@@ -866,8 +866,10 @@ def web_fetch_tool(
             From the first redirect that crosses origins on, the `Authorization`, `Cookie` and
             `Proxy-Authorization` headers it returns are dropped, as they are from `headers`; other
             headers it returns are sent to whatever host the request names. A `ValueError` or httpx
-            error the function raises reaches the model as a `ModelRetry` carrying its message; any
-            other exception, a returned `Host` included, ends the run.
+            error the function raises reaches the model as a `ModelRetry` carrying its message, in
+            which a header value an HTTP client rejects is replaced with `[redacted]`; any other
+            exception, a returned `Host` or a return value that isn't a mapping included, ends the
+            run.
     """
     return Tool[Any](
         WebFetchLocalTool(

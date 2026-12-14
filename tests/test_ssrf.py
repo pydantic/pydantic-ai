@@ -2394,6 +2394,16 @@ class TestSafeDownload:
                 per_request_headers=lambda request: dict(request.headers) | {'Signature': 'sig1=:abc:'},
             )
 
+    @pytest.mark.parametrize('returned', ['ab', [('Signature', 'sig1=:abc:')]], ids=['string', 'list of pairs'])
+    async def test_per_request_headers_must_return_a_mapping_or_none(
+        self, mock_dns: AsyncMock, returned: object
+    ) -> None:
+        """Anything but a mapping or `None` is a bug in the function, so it ends the run instead of being coerced."""
+        mock_dns.return_value = [(2, 1, 6, '', ('93.184.215.14', 0))]
+
+        with pytest.raises(UserError, match='`per_request_headers` must return a mapping of headers or `None`'):
+            await safe_download('https://a.example/', per_request_headers=lambda request: returned)  # pyright: ignore[reportArgumentType]
+
     async def test_per_request_headers_cannot_mutate_the_request_headers(
         self, serve_requests: Callable[[RequestHandler], None]
     ) -> None:

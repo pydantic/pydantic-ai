@@ -840,7 +840,7 @@ async def safe_download(
         ValueError: If the URL fails SSRF validation or domain validation, too many
                 redirects occur, the body exceeds `max_bytes`, or `max_bytes` is set and the body
                 has a content encoding other than `gzip` or `x-gzip`.
-        UserError: If `per_request_headers` returns a `Host` header.
+        UserError: If `per_request_headers` returns a `Host` header, or something but a mapping or `None`.
         httpx2.HTTPStatusError: If the response has an error status code. When legacy
             `httpx` is installed, this also matches `httpx.HTTPStatusError` handlers.
         httpx2.RequestError: If the request fails or the response body cannot be read.
@@ -956,7 +956,7 @@ async def _add_per_request_headers(
     """Return one request's `headers` with the ones `per_request_headers` returns for it, if it is set.
 
     Raises:
-        UserError: If `per_request_headers` returns a `Host` header.
+        UserError: If `per_request_headers` returns a `Host` header, or something but a mapping or `None`.
     """
     if per_request_headers is None:
         return headers
@@ -965,7 +965,14 @@ async def _add_per_request_headers(
         method='GET', url=str(url.copy_with(fragment=None)), headers=MappingProxyType(dict(headers))
     )
     # Read what it returns once, so the `Host` check covers what is sent.
-    added = dict(await await_maybe(per_request_headers(request)) or {})
+    returned = await await_maybe(per_request_headers(request))
+    if returned is None:
+        return headers
+    if not isinstance(returned, Mapping):
+        raise UserError(
+            f'`per_request_headers` must return a mapping of headers or `None`, not {type(returned).__name__}.'
+        )
+    added = dict(returned)
     if not added:
         return headers
     if any(name.lower() == 'host' for name in added):
