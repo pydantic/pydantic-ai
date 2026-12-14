@@ -1635,9 +1635,9 @@ async def test_a_process_plugin_follows_the_session_being_handled(
             host.send_input('typed')
             host.submit_prompt('submitted')
             host.interrupt()
-            calls.append(f'{host.workspace.name} {host.setting("theme")} {host.tasks} {host.idle}')
-            assert await host.resolve_model('chosen') == f'{host.workspace.name}:chosen'
-            assert host.model_settings('chosen') == {'temperature': 0.1 if host.workspace.name == 'a' else 0.2}
+            calls.append(f'{host.directory.name} {host.setting("theme")} {host.tasks} {host.idle}')
+            assert await host.resolve_model('chosen') == f'{host.directory.name}:chosen'
+            assert host.model_settings('chosen') == {'temperature': 0.1 if host.directory.name == 'a' else 0.2}
 
     Follows.__module__ = module.__name__
     module.__dict__['Follows'] = Follows
@@ -1681,7 +1681,7 @@ async def test_a_process_plugin_follows_the_session_being_handled(
         assert await live.plugin.host.resolve_model('chosen') == 'a:chosen'
         assert live.plugin.host.model_settings('chosen') == {'temperature': 0.1}
     other = process.live.get('b')
-    assert (other.running, other.workspace, other.tasks, other.sessions) == (True, tmp_path / 'b', None, None)
+    assert (other.running, other.directory, other.tasks, other.sessions) == (True, tmp_path / 'b', None, None)
     assert a.live_session.idle and not other.idle
     assert live.plugin.host.idle and not live.plugin.host.process_idle, 'a is idle, b is not'
     assert other.conversation is not a.live_session.conversation and other.status is not a.live_session.status
@@ -1853,7 +1853,7 @@ async def test_repo_context_walks_up_to_the_nearest_listed_root(
         console=Console(file=io.StringIO()),
         settings={'walk_up': True},
         setting=values.__getitem__,
-        workspace=lambda: workspace,
+        directory=lambda: workspace,
     )
     model = TestModel(call_tools=[])
     await Agent(model, deps_type=type(None), capabilities=load_plugin(RepoContextPlugin, host).capabilities).run(
@@ -2113,7 +2113,7 @@ async def test_repo_context_loads_user_global_files_before_repo_and_supports_opt
         console=Console(file=io.StringIO()),
         settings={'inventory_tool': True},
         setting=lambda key: store.load().model_dump()[SETTING_FIELDS[key]],
-        workspace=lambda: workspace,
+        directory=lambda: workspace,
     )
     loaded = load_plugin(RepoContextPlugin, host)
 
@@ -2202,7 +2202,7 @@ async def test_repo_context_loads_user_global_files_before_repo_and_supports_opt
         console=Console(file=io.StringIO()),
         settings={'global_files': False},
         setting=lambda key: store.load().model_dump()[SETTING_FIELDS[key]],
-        workspace=lambda: workspace,
+        directory=lambda: workspace,
     )
     loaded_off = load_plugin(RepoContextPlugin, host_off)
     model_plugin_off = TestModel(call_tools=[])
@@ -2223,7 +2223,7 @@ async def test_repo_context_loads_user_global_files_before_repo_and_supports_opt
         console=Console(file=io.StringIO()),
         settings={},
         setting=empty_settings.__getitem__,
-        workspace=lambda: workspace,
+        directory=lambda: workspace,
     )
     loaded_default = load_plugin(RepoContextPlugin, host_default)
     model_default = TestModel(call_tools=[])

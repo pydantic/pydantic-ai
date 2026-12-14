@@ -211,7 +211,7 @@ class WebService:
                     state=self._state(channel),
                     busy=channel.session.busy,
                     title=channel.session.conversation.title,
-                    workspace=str(channel.session.workspace),
+                    workspace=str(channel.session.directory),
                 )
                 for channel in self.channels()
             ]
@@ -319,15 +319,15 @@ class WebService:
         if workspace is not None:
             directory = await to_thread.run_sync(workspace_directory, workspace)
         else:
-            directory = None if (shown := self._default()) is None else shown.session.workspace
+            directory = None if (shown := self._default()) is None else shown.session.directory
         try:
-            session = await self.live.new(workspace=directory)
+            session = await self.live.new(directory=directory)
         except RuntimeError:
             # With no session live there is no default to start it in: `LookupError`.
             default = self.default()
-            if directory != default.session.workspace:
+            if directory != default.session.directory:
                 if not self.catalog.follows_workspace:
-                    raise ValueError(f'This Pax works in {default.session.workspace}. Start Pax in {directory}.')
+                    raise ValueError(f'This Pax works in {default.session.directory}. Start Pax in {directory}.')
                 default.session.send_input(f'/cd {directory}')
             else:
                 default.session.send_input('/new')
@@ -713,7 +713,7 @@ class WebService:
         entries = await self.catalog.listing(
             query=query, archived=None if include_archived else False, order_by='created_at'
         )
-        workspace = str(self.default().session.workspace)
+        workspace = str(self.default().session.directory)
         empty = [] if query else await checkouts(self.host.plugins)
         workspaces = {entry.workspace for entry in entries} | {workspace} | set(empty)
         known = dict(self._identities)
@@ -786,7 +786,7 @@ class WebService:
 
     async def _continuable(self, workspace: str) -> bool:
         """Whether a session saved in `workspace` can be opened: here, or there while Pax follows sessions."""
-        here, follows = str(self.default().session.workspace), self.catalog.follows_workspace
+        here, follows = str(self.default().session.directory), self.catalog.follows_workspace
         # Checking its folder stats it, so off the event loop.
         return await to_thread.run_sync(lambda: continuable(workspace, here=here, follows=follows))
 

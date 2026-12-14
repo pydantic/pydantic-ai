@@ -117,7 +117,7 @@ class Sessions(Generic[DepsT, OutputT]):
         """Whether `/resume ID` moves the session into its own directory rather than refusing another one."""
         return self.relocate is not None
 
-    async def resume(self, conversation_id: str, *, allow_other_workspace: bool = False, unarchive: bool = True) -> str:
+    async def resume(self, conversation_id: str, *, allow_other_directory: bool = False, unarchive: bool = True) -> str:
         """Restore a saved session, then show its history.
 
         With `relocate`, the session first moves into the directory it was saved in, unless the
@@ -136,23 +136,23 @@ class Sessions(Generic[DepsT, OutputT]):
             return shown
         # Held from before moving directory, so no other session resumes it meanwhile.
         with self.session.claim(target):
-            moved = await self._move_to(target, allow_other_workspace=allow_other_workspace)
+            moved = await self._move_to(target, allow_other_directory=allow_other_directory)
             notice = await self.session.resume(
                 conversation_id,
-                allow_other_workspace=allow_other_workspace,
+                allow_other_directory=allow_other_directory,
                 unarchive=unarchive,
                 continuation=continuation,
             )
         return notice + moved
 
-    async def _move_to(self, conversation_id: str, *, allow_other_workspace: bool) -> str:
+    async def _move_to(self, conversation_id: str, *, allow_other_directory: bool) -> str:
         """Move into the directory `conversation_id` was saved in, when `resume` says to; what to add to its notice."""
-        if (self.relocate is None or allow_other_workspace) and self.follow_imports is None:
+        if (self.relocate is None or allow_other_directory) and self.follow_imports is None:
             return ''
         summary = (await self.store.get(conversation_id=conversation_id)).summary
         if summary.workspace == self.session.workspace:
             return ''
-        if self.relocate is not None and not allow_other_workspace:
+        if self.relocate is not None and not allow_other_directory:
             await self.relocate(summary.workspace)
             return ''
         if source_of(summary) is None or (follow := await self._follower(summary.workspace)) is None:
@@ -160,7 +160,7 @@ class Sessions(Generic[DepsT, OutputT]):
         try:
             await follow(summary.workspace)
         except (ValueError, RuntimeError) as exc:
-            if not allow_other_workspace:
+            if not allow_other_directory:
                 raise
             # The browser confirmed continuing it here; `move` changed nothing.
             return f' Continuing here: {exc}'
@@ -490,7 +490,7 @@ class Sessions(Generic[DepsT, OutputT]):
         if self.session.running:
             # The browser opens mid-turn, but a running conversation cannot be swapped out.
             return f'A turn is running. Enter /resume {selected} to restore that session once it ends.'
-        return await self.resume(selected, allow_other_workspace=True, unarchive=unarchive)
+        return await self.resume(selected, allow_other_directory=True, unarchive=unarchive)
 
     async def _with_own_copies(
         self, saved: list[ConversationSummary], *, query: str, limit: int, source: ImportSource | None

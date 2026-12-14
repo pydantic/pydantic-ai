@@ -1488,9 +1488,9 @@ async def test_acp_scopes_plugins_to_session_cwd_and_closes_on_session_close(tmp
         '        f.write(line + "\\n")\n'
         'class ScopeProbe(Plugin):\n'
         '    async def on_session_start(self, event: SessionStart) -> None:\n'
-        '        await to_thread.run_sync(_append, f"start:{self.host.workspace}")\n'
+        '        await to_thread.run_sync(_append, f"start:{self.host.directory}")\n'
         '    async def on_session_end(self, event: SessionEnd) -> None:\n'
-        '        await to_thread.run_sync(_append, f"end:{event.reason}:{self.host.workspace}")\n',
+        '        await to_thread.run_sync(_append, f"end:{event.reason}:{self.host.directory}")\n',
         encoding='utf-8',
     )
 
@@ -1582,7 +1582,7 @@ async def test_acp_refuses_unchecked_named_delegate_when_sub_agents_enabled(tmp_
 
 
 async def test_acp_binds_live_session_for_process_scoped_plugins(tmp_path: Path) -> None:
-    """Process-scoped plugins see each ACP session's own `host.workspace` during that session's prompt."""
+    """Process-scoped plugins see each ACP session's own `host.directory` during that session's prompt."""
     first, second = tmp_path / 'first', tmp_path / 'second'
     first.mkdir()
     second.mkdir()
@@ -1595,7 +1595,7 @@ async def test_acp_binds_live_session_for_process_scoped_plugins(tmp_path: Path)
         '    def __init__(self, plugin):\n'
         '        self._plugin = plugin\n'
         '    def get_instructions(self):\n'
-        '        return lambda ctx: f"PROC_WS={self._plugin.host.workspace}"\n'
+        '        return lambda ctx: f"PROC_WS={self._plugin.host.directory}"\n'
         'class ProcWs(Plugin):\n'
         '    scope = "process"\n'
         '    def get_capabilities(self):\n'
@@ -2161,7 +2161,7 @@ async def test_acp_prompt_binds_the_live_session(tmp_path: Path) -> None:
             response = await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('Where are you?')])
     assert response.stop_reason == 'end_turn'
     assert client.asked == ['pwd']
-    assert handled[0] is not None and handled[0].host.workspace == tmp_path.resolve()
+    assert handled[0] is not None and handled[0].host.directory == tmp_path.resolve()
 
 
 async def test_a_client_without_capabilities_gets_no_terminal_auth(tmp_path: Path) -> None:

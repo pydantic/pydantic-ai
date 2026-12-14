@@ -324,7 +324,7 @@ class SessionPlugins(Generic[DepsT]):
             setting=setting,
             plugins=self,
             tasks=tasks,
-            workspace=workspace,
+            directory=workspace,
             default_model=default_model,
             default_model_name=default_model_name,
             resolve_model=resolve_model,
@@ -750,7 +750,7 @@ class SessionPlugins(Generic[DepsT]):
             setting=(lambda key: here().setting(key)) if process and setting else setting,
             plugins=_HerePlugins(here_plugins) if process else self,
             tasks=(lambda: here().tasks) if process else self._tasks,
-            workspace=(lambda: here().workspace) if process else self._workspace,
+            directory=(lambda: here().directory) if process else self._workspace,
             live=self._process.live if process else None,
             default_model=(lambda: binding.session._base.default_model()) if process else self._default_model,
             default_model_name=(lambda: binding.session._base.default_model_name())
@@ -963,7 +963,7 @@ class SessionPlugins(Generic[DepsT]):
     async def restart(self, *, project: Sequence[PluginSettings]) -> None:
         """Load every session-scoped plugin again, with `project` as the project file's declarations.
 
-        As Pax starting in another directory would: what a plugin read from `host.workspace`
+        As Pax starting in another directory would: what a plugin read from `host.directory`
         is read again. Process-scoped plugins, which no session's directory decides, stay loaded
         (so `web` keeps its page, and `observability` what it read at launch, such as the Git email),
         and their capabilities come after the others'.

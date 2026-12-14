@@ -148,7 +148,7 @@ class CDPBrowserPlugin(Plugin[CDPBrowserSettings, DepsT]):
         # Chrome reads this machine's files, so in a sandbox even a launch-folder file may be one the sandbox lacks.
         ref = latest_workspace_ref(ctx.messages)
         sandboxed = ref is not None and ref.provider != local_workspace_provider()
-        root = None if sandboxed else self.host.workspace
+        root = None if sandboxed else self.host.directory
         if not (outside := await uploads_outside(str(args.get('method')), args.get('params'), root=root)):
             return None
         # Name the file Chrome will read, which a symlink can hide.

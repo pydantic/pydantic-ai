@@ -744,7 +744,7 @@ class SandboxPlugin(Plugin[SandboxSettings]):
         if (missing := provider.missing(desktop=desktop)) is not None:
             raise ValueError(missing)
         github = await to_thread.run_sync(_github)
-        checkout = await to_thread.run_sync(snapshot, self.host.workspace)
+        checkout = await to_thread.run_sync(snapshot, self.host.directory)
         # A command runs with the editor and status row put away, so these lines are all the user sees meanwhile.
         self._progress(f'Starting the sandbox in {provider.title}...')
         ref, backend = await _create(provider, github, desktop=desktop)

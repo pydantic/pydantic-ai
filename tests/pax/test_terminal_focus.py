@@ -117,7 +117,7 @@ async def test_resume_of_a_session_live_in_the_browser_shows_it_without_forking(
         home.send_input('/cost')
         await until(desk.live, lambda: home.idle)
         assert ' live' not in toolbar(home), 'one live session shows nothing new'
-        b = await desk.live.new(workspace=desk.folder('b'))
+        b = await desk.live.new(directory=desk.folder('b'))
         other = desk.runtimes[b.id]
         b.send_input('go')
         await started['b'].wait()
@@ -181,8 +181,8 @@ async def test_restarts_are_refused_while_other_sessions_run_turns(
     await desk.process.conversations.listing()
     with anyio.fail_after(20):
         async with desk.live.serving():
-            b = await desk.live.new(workspace=desk.folder('b'))
-            c = await desk.live.new(workspace=desk.folder('c'))
+            b = await desk.live.new(directory=desk.folder('b'))
+            c = await desk.live.new(directory=desk.folder('c'))
             b.send_input('go')
             c.send_input('go')
             await started['b'].wait()
@@ -254,7 +254,7 @@ async def test_a_session_shown_from_another_folder_does_not_restart_clai(tmp_pat
     home = desk.home
 
     async def body() -> None:
-        b = await desk.live.new(workspace=desk.folder('b'))
+        b = await desk.live.new(directory=desk.folder('b'))
         assert await home.show_live(b.conversation.conversation_id) == ''
         for command in ('/reload', '/update now'):
             with pytest.raises(ValueError, match=r'where it started, and this session works in .*b; restart it'):
@@ -275,7 +275,7 @@ async def test_the_session_clai_started_with_closes_when_idle_while_another_is_s
         now[0] += desk.live.idle_after
         await desk.live.close_idle()
         assert home.live_session in desk.live.listing(), 'never while shown'
-        b = await desk.live.new(workspace=desk.folder('b'))
+        b = await desk.live.new(directory=desk.folder('b'))
         with pytest.raises(ValueError, match='runs under its own driver'):
             await desk.live.close(home.live_session.id)
         home.send_input(f'/resume {b.conversation.conversation_id}')
@@ -295,7 +295,7 @@ async def test_the_session_clai_started_with_ends_with_its_own_input_while_anoth
     home, terminal = desk.home, desk.terminal
 
     async def body() -> None:
-        b = await desk.live.new(workspace=desk.folder('b'))
+        b = await desk.live.new(directory=desk.folder('b'))
         await home.show_live(b.conversation.conversation_id)
         home.send_input('/exit')
         await until(desk.live, lambda: home.live_session not in desk.live.listing())
@@ -350,7 +350,7 @@ async def test_a_hidden_session_lists_the_input_it_drops_in_the_terminal(tmp_pat
     desk.agents = {'b': blocked('b', started, release, calls)}
     await desk.process.conversations.listing()
     async with desk.live.serving():
-        b = await desk.live.new(workspace=desk.folder('b'))
+        b = await desk.live.new(directory=desk.folder('b'))
         b.send_input('go')
         await started['b'].wait()
         b.send_input('queued in b')
@@ -371,7 +371,7 @@ async def test_a_console_that_cannot_print_the_dropped_input_still_closes_the_se
 ) -> None:
     desk = Desk(tmp_path)
     async with desk.live.serving():
-        b = desk.runtimes[(await desk.live.new(workspace=desk.folder('b'))).id]
+        b = desk.runtimes[(await desk.live.new(directory=desk.folder('b'))).id]
         b.session.unread_steering = ['caf\u00e9']
         shown = desk.live.shown_console = Console(file=io.StringIO())
 
@@ -391,7 +391,7 @@ async def test_line_mode_terminal_follows_the_session_shown(tmp_path: Path) -> N
         console=Console(file=io.StringIO()), transcript=TranscriptBuffer(), history=InMemoryHistory()
     )
     async with desk.live.serving():
-        b = desk.runtimes[(await desk.live.new(workspace=desk.folder('b'))).id]
+        b = desk.runtimes[(await desk.live.new(directory=desk.folder('b'))).id]
         terminal.attach(desk.home)
         prompt = terminal.prompt
         terminal.attach(b)
@@ -408,7 +408,7 @@ async def test_a_line_mode_terminal_has_no_composer_for_a_hidden_session_to_wait
     )
     answers: list[AskUserResponse | None] = []
     async with desk.live.serving():
-        b = desk.runtimes[(await desk.live.new(workspace=desk.folder('b'))).id]
+        b = desk.runtimes[(await desk.live.new(directory=desk.folder('b'))).id]
         terminal.attach(desk.home)
         terminal.attach(b)
         assert desk.home.terminal is None and desk.live.focused == b.live_session.id
@@ -464,7 +464,7 @@ async def test_the_resume_browser_shows_a_live_session_and_wakes_it_for_its_repo
     reported: list[str] = []
 
     async def body() -> None:
-        b = await desk.live.new(workspace=desk.folder('b'))
+        b = await desk.live.new(directory=desk.folder('b'))
         other = desk.runtimes[b.id]
 
         def reports(*, conversation_id: str) -> bool:
@@ -498,7 +498,7 @@ async def test_prompts_queued_for_a_session_stay_its_own_when_the_terminal_shows
     home, terminal = desk.home, desk.terminal
 
     async def body() -> None:
-        b = await desk.live.new(workspace=desk.folder('b'))
+        b = await desk.live.new(directory=desk.folder('b'))
         other = desk.runtimes[b.id]
 
         def pick(browser: SessionBrowser) -> str:
@@ -536,7 +536,7 @@ async def test_a_session_shown_mid_answer_streams_the_rest_in_the_terminal(tmp_p
     home, terminal = desk.home, desk.terminal
 
     async def body() -> None:
-        b = await desk.live.new(workspace=desk.folder('b'))
+        b = await desk.live.new(directory=desk.folder('b'))
         other = desk.runtimes[b.id]
         b.send_input('go')
         await streaming.wait()
@@ -614,7 +614,7 @@ async def test_a_hidden_sessions_picker_waits_to_be_shown(tmp_path: Path) -> Non
             entry.loaded.plugin for entry in home.loader.entries() if entry.loaded and entry.name == 'recorder'
         ]
         await settle(lambda: terminal.editor is not None)
-        b = await desk.live.new(workspace=desk.folder('b'))
+        b = await desk.live.new(directory=desk.folder('b'))
         await terminal.show(desk.runtimes[b.id])
         responses: list[AskUserResponse | None] = []
 
@@ -649,7 +649,7 @@ async def test_resuming_a_browser_session_with_a_held_command_opens_the_picker_o
             (web,) = [entry.loaded.plugin for entry in home.loader.entries() if entry.loaded and entry.name == 'web']
             assert isinstance(web, WebPlugin)
             answerer = web.service.answerer
-            b = await desk.live.new(workspace=desk.folder('b'))
+            b = await desk.live.new(directory=desk.folder('b'))
             other = desk.runtimes[b.id]
             b.send_input('/permissions auto')
             await until(desk.live, lambda: other.idle)
@@ -684,7 +684,7 @@ async def test_a_picker_waiting_on_an_overlay_does_not_open_after_focus_moves(
             (web,) = [entry.loaded.plugin for entry in home.loader.entries() if entry.loaded and entry.name == 'web']
             assert isinstance(web, WebPlugin)
             answerer = web.service.answerer
-            b = await desk.live.new(workspace=desk.folder('b'))
+            b = await desk.live.new(directory=desk.folder('b'))
             other = desk.runtimes[b.id]
             await settle(lambda: home.editor is not None)
             decisions: list[bool] = []
@@ -759,7 +759,7 @@ async def test_resuming_another_session_stops_a_background_forks_open_picker(
             (web,) = [entry.loaded.plugin for entry in home.loader.entries() if entry.loaded and entry.name == 'web']
             assert isinstance(web, WebPlugin)
             answerer = web.service.answerer
-            b = await desk.live.new(workspace=desk.folder('b'))
+            b = await desk.live.new(directory=desk.folder('b'))
             other = desk.runtimes[b.id]
             await settle(lambda: home.editor is not None)
             home.send_input('/permissions auto')
@@ -790,7 +790,7 @@ async def test_resuming_another_session_waits_for_a_non_picker_full_screen_owner
     result: list[str] = []
 
     async def body() -> None:
-        b = await desk.live.new(workspace=desk.folder('b'))
+        b = await desk.live.new(directory=desk.folder('b'))
         other = desk.runtimes[b.id]
         await settle(lambda: home.editor is not None)
 
@@ -823,7 +823,7 @@ async def test_a_picker_asked_during_resume_redraw_waits_for_the_redraw_to_finis
     redraw_entered, finish_redraw = anyio.Event(), anyio.Event()
 
     async def body() -> None:
-        b = await desk.live.new(workspace=desk.folder('b'))
+        b = await desk.live.new(directory=desk.folder('b'))
         other = desk.runtimes[b.id]
         await settle(lambda: home.editor is not None)
         original_show = other.sessions.show_resumed
@@ -887,7 +887,7 @@ async def test_a_process_scoped_plugin_using_host_console_opens_the_picker_for_a
         async def body() -> None:
             answerer = ProcessAsker.answerer
             assert answerer is not None
-            b = await desk.live.new(workspace=desk.folder('b'))
+            b = await desk.live.new(directory=desk.folder('b'))
             other = desk.runtimes[b.id]
             await settle(lambda: home.editor is not None)
             responses: list[AskUserResponse] = []
@@ -951,7 +951,7 @@ async def test_a_custom_console_picker_does_not_open_after_focus_moves_while_wai
         monkeypatch.setattr('pydantic_ai_pax.ui.prompt.question_input.create_input', lambda: qpipe)
 
         async def body() -> None:
-            b = await desk.live.new(workspace=desk.folder('b'))
+            b = await desk.live.new(directory=desk.folder('b'))
             other = desk.runtimes[b.id]
             await settle(lambda: home.editor is not None)
             answerer = TerminalAnswerer(
@@ -1006,7 +1006,7 @@ async def test_a_picker_entering_during_a_pending_release_backs_off_instead_of_b
             (web,) = [entry.loaded.plugin for entry in home.loader.entries() if entry.loaded and entry.name == 'web']
             assert isinstance(web, WebPlugin)
             answerer = web.service.answerer
-            b = await desk.live.new(workspace=desk.folder('b'))
+            b = await desk.live.new(directory=desk.folder('b'))
             other = desk.runtimes[b.id]
             await settle(lambda: home.editor is not None)
             decisions: list[bool] = []
@@ -1052,7 +1052,7 @@ async def test_a_hidden_sessions_approval_waits_to_be_shown_while_the_browser_ca
         (web,) = [entry.loaded.plugin for entry in home.loader.entries() if entry.loaded and entry.name == 'web']
         assert isinstance(web, WebPlugin)
         answerer = web.service.answerer
-        b = await desk.live.new(workspace=desk.folder('b'))
+        b = await desk.live.new(directory=desk.folder('b'))
         other = desk.runtimes[b.id]
         home.send_input('/permissions auto')
         home.send_input(f'/resume {b.conversation.conversation_id}')
@@ -1099,7 +1099,7 @@ async def test_the_live_count_shows_a_hidden_session_waiting_on_an_approval(
         (web,) = [entry.loaded.plugin for entry in home.loader.entries() if entry.loaded and entry.name == 'web']
         assert isinstance(web, WebPlugin)
         answerer = web.service.answerer
-        b = await desk.live.new(workspace=desk.folder('b'))
+        b = await desk.live.new(directory=desk.folder('b'))
         other = desk.runtimes[b.id]
         # Pin the editor clock so the idle repaint timer cannot mask a missing subscription repaint.
         assert terminal.editor is not None
@@ -1119,7 +1119,7 @@ async def test_the_live_count_shows_a_hidden_session_waiting_on_an_approval(
         assert toolbar(other).endswith(' 2 live · 1 waiting')
         assert any('2 live · 1 waiting' in line for line in desk.screen.lines())
         # A second hidden session waiting increases the count and repaints too.
-        c = await desk.live.new(workspace=desk.folder('c'))
+        c = await desk.live.new(directory=desk.folder('c'))
         second_wait = c.wait_for_user('an ask_user question')
         assert toolbar(other).endswith(' 3 live · 2 waiting')
         assert any('3 live · 2 waiting' in line for line in desk.screen.lines())
@@ -1152,7 +1152,7 @@ async def test_the_live_count_shows_a_terminal_only_hidden_session_waiting_on_an
     home, terminal = desk.home, desk.terminal
 
     async def body() -> None:
-        b = await desk.live.new(workspace=desk.folder('b'))
+        b = await desk.live.new(directory=desk.folder('b'))
         other = desk.runtimes[b.id]
         assert terminal.editor is not None
         terminal.editor.clock = lambda: 0.0
@@ -1186,7 +1186,7 @@ async def test_showing_a_session_again_drops_its_approvals_focus(tmp_path: Path)
     home, terminal = desk.home, desk.terminal
 
     async def body() -> None:
-        b = await desk.live.new(workspace=desk.folder('b'))
+        b = await desk.live.new(directory=desk.folder('b'))
         home.send_input('/permissions auto')
         home.send_input('clean up')
         await settle(lambda: home.questions.menu is not None)
@@ -1226,7 +1226,7 @@ async def test_closing_a_hidden_session_ends_the_approval_it_waits_to_show(tmp_p
         (web,) = [entry.loaded.plugin for entry in home.loader.entries() if entry.loaded and entry.name == 'web']
         assert isinstance(web, WebPlugin)
         answerer = web.service.answerer
-        b = await desk.live.new(workspace=desk.folder('b'))
+        b = await desk.live.new(directory=desk.folder('b'))
         home.send_input('/permissions auto')
         home.send_input(f'/resume {b.conversation.conversation_id}')
         await until(desk.live, lambda: terminal.shown is desk.runtimes[b.id] and home.idle)
@@ -1263,7 +1263,7 @@ async def test_an_approval_shown_again_prints_its_held_command_after_the_redraw(
     home, terminal = desk.home, desk.terminal
 
     async def body() -> None:
-        b = await desk.live.new(workspace=desk.folder('b'))
+        b = await desk.live.new(directory=desk.folder('b'))
         home.send_input('/permissions auto')
         home.send_input('clean up')
         await settle(lambda: home.questions.menu is not None)
@@ -1290,7 +1290,7 @@ async def test_an_approval_whose_turn_comes_while_hidden_prints_its_command_once
         (web,) = [entry.loaded.plugin for entry in home.loader.entries() if entry.loaded and entry.name == 'web']
         assert isinstance(web, WebPlugin)
         answerer = web.service.answerer
-        b = await desk.live.new(workspace=desk.folder('b'))
+        b = await desk.live.new(directory=desk.folder('b'))
         await settle(lambda: home.editor is not None)
 
         async def approve(request: PermissionRequest) -> None:
@@ -1346,7 +1346,7 @@ async def test_queued_images_stay_with_their_prompt_as_the_terminal_moves(
     green = BinaryContent(b'green', media_type='image/png')
 
     async def body() -> None:
-        b = await desk.live.new(workspace=desk.folder('b'))
+        b = await desk.live.new(directory=desk.folder('b'))
         other = desk.runtimes[b.id]
 
         def pick(browser: SessionBrowser) -> str:
@@ -1459,9 +1459,9 @@ async def test_chat_opens_sessions_for_the_browser_beside_the_terminal(tmp_path:
         live = Opener.live[0]
         assert isinstance(live, LiveRuntimes)
         (home,) = live.listing()
-        b = await live.new(workspace=elsewhere)
+        b = await live.new(directory=elsewhere)
         here = await live.new()
-        assert b.workspace == elsewhere.resolve() and here.workspace == home.workspace
+        assert b.directory == elsewhere.resolve() and here.directory == home.directory
         home.send_input(f'/resume {b.conversation.conversation_id}')
         await until(live, lambda: live.focused == b.id)
         # The session Pax started with ends first, from the browser; the terminal goes on showing the other.

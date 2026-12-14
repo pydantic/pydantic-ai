@@ -569,7 +569,7 @@ def _changes(app: FastAPI, service: WebService) -> None:
         scope: ChangeScope = 'session', diffs: bool = True, conversation_id: str | None = None
     ) -> Changes:
         channel = _run(service.default if conversation_id is None else lambda: service.session(conversation_id))
-        return await session_changes(channel.messages, channel.session.workspace, scope=scope, diffs=diffs)
+        return await session_changes(channel.messages, channel.session.directory, scope=scope, diffs=diffs)
 
     for prefix in ('/api', '/api/sessions/{conversation_id}'):
         app.get(f'{prefix}/changes')(changes)
@@ -742,7 +742,7 @@ def _git(app: FastAPI, service: WebService) -> None:
     """
 
     def workspace(conversation_id: str) -> Path:
-        return _run(lambda: service.session(conversation_id)).session.workspace
+        return _run(lambda: service.session(conversation_id)).session.directory
 
     def model(conversation_id: str) -> git_actions.ModelSource:
         return _run(lambda: service.session(conversation_id)).session.conversation.resolved_model

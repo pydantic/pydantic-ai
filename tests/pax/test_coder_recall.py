@@ -172,7 +172,7 @@ async def _run_search(
     result = await agent.run(
         'recall',
         conversation_id=host.conversation.conversation_id,
-        capabilities=[*loaded.capabilities, LocalWorkspace(host.workspace)],
+        capabilities=[*loaded.capabilities, LocalWorkspace(host.directory)],
     )
     [tool_return] = [
         part
@@ -205,7 +205,7 @@ def _coder_host(
         settings=settings,
         conversation=transcript,
         sessions=sessions,
-        workspace=lambda: workspace,
+        directory=lambda: workspace,
     )
 
 

@@ -179,7 +179,7 @@ class RepoContextPlugin(Plugin[RepoContextSettings, DepsT]):
     async def _nearest_root(self, walk_up_roots: Sequence[str]) -> Path | None:
         """The deepest of `walk_up_roots` that contains the workspace, or `None`."""
         # Compare resolved paths, so a root spelled through a symlink still contains the workspace.
-        working_dir = Path(await anyio.Path(self.host.workspace).resolve())
+        working_dir = Path(await anyio.Path(self.host.directory).resolve())
         roots: list[Path] = []
         for root in walk_up_roots:
             # Before Python 3.13, resolving a symlink loop raises; such a root cannot contain the workspace.

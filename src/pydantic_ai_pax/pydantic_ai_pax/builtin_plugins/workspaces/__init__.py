@@ -63,7 +63,7 @@ class WorkspacesPlugin(Plugin[WorkspacesSettings]):
     """Checkouts of a repository on their own branch: /workspaces makes, lists, and destroys them."""
 
     scope = 'process'
-    """One registry for the process; `host.workspace` follows the session that runs `/workspaces`."""
+    """One registry for the process; `host.directory` follows the session that runs `/workspaces`."""
 
     def __init__(self, host: PluginHost[None], settings: WorkspacesSettings) -> None:
         super().__init__(host, settings)
@@ -104,7 +104,7 @@ class WorkspacesPlugin(Plugin[WorkspacesSettings]):
                 return '\n'.join(describe(workspace) for workspace in listing)
             case ['create', kind, *rest] if len(rest) <= 2:
                 repo, ref = (*rest, '', '')[:2]
-                workspace = await self.workspaces.create(kind=kind, repo=repo, ref=ref, base=self.host.workspace)
+                workspace = await self.workspaces.create(kind=kind, repo=repo, ref=ref, base=self.host.directory)
                 return (
                     f'Created workspace {workspace.id} at {workspace.path} on branch {workspace.branch}. '
                     "Start a session there with the web UI's New session, or run Pax in it."

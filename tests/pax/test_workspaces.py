@@ -118,7 +118,7 @@ def loaded(
         name='workspaces',
         console=Console(file=StringIO()),
         settings=(settings or WorkspacesSettings()).model_dump(mode='json'),
-        workspace=workspace,
+        directory=workspace,
     )
     plugin = load_plugin(WorkspacesPlugin, host)
     assert isinstance(plugin.plugin, WorkspacesPlugin)

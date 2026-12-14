@@ -95,7 +95,7 @@ def load(folder: Path, settings: Mapping[str, JsonValue] | None = None) -> Loade
         console=Console(file=io.StringIO()),
         settings=dict(settings or {}),
         conversation=Transcript(),
-        workspace=lambda: folder,
+        directory=lambda: folder,
         setting={PERMISSIONS_SETTING: 'auto'}.__getitem__,
     )
     return load_plugin(SandboxPlugin, host)

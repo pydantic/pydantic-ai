@@ -124,7 +124,7 @@ session it was loaded in (its console, its conversation, a connection, a task), 
 the default, `scope = 'session'`, builds one instance per live session. Each one
 loads with its session and ends with it, including when an idle session closes, so a
 plugin written for the terminal needs no change as long as it keeps its state on
-`self` and reads its folder from `host.workspace` instead of the process's working
+`self` and reads its folder from `host.directory` instead of the process's working
 directory, which Pax never changes after startup.
 
 Some plugins own something the process can only have once: `web` listens on one port,

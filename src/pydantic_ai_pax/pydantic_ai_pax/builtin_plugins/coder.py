@@ -512,7 +512,7 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
         # Without a local workspace (Windows), the folders cannot be read here or by the run.
         if not self.settings.skill_folders or not supports_local_workspace():
             return
-        directory = self.host.workspace
+        directory = self.host.directory
         self._skills_repository = await self._repository(directory)
         libraries = await self._skill_libraries(self._skills_repository)
         self._skill_workspace = LocalWorkspaceBackend(directory)

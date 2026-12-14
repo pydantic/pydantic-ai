@@ -753,7 +753,7 @@ async def test_a_host_outside_the_loader_is_its_one_session() -> None:
     finished()
     finished()
     assert session.waiting_for is None
-    assert (session.session_id, session.workspace, session.conversation) == (None, Path.cwd(), host.conversation)
+    assert (session.session_id, session.directory, session.conversation) == (None, Path.cwd(), host.conversation)
     assert (session.status, session.sessions, session.tasks) == (host.status, None, None)
     assert host.process_idle, 'a bare host is always idle'
     assert (session.running, session.busy, session.idle, session.queued, session.watchers, session.interrupt()) == (

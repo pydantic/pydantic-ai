@@ -500,7 +500,7 @@ class AoePlugin(Plugin[AoeSettings]):
         if conversation_id is None or conversation.messages or conversation.title is not None:
             return
         try:
-            notice = await conversation.resume(conversation_id, allow_other_workspace=True)
+            notice = await conversation.resume(conversation_id, allow_other_directory=True)
         except (LookupError, ValueError, RuntimeError) as exc:
             _LOGGER.debug('aoe: could not resume %s', conversation_id, exc_info=True)
             notice = f'Could not resume conversation {conversation_id} of this AoE session: {exc}'

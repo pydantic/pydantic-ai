@@ -489,7 +489,7 @@ prompt the keyboard does:
   conversation fires `on_conversation_changed` at once, even while a turn runs, unlike background
   naming; deleting one fires `on_conversation_deleted`.
   `follows_workspace` says whether `/resume ID` moves the session into the directory it was saved
-  in (its `host.workspace`; the process's working directory never changes), as under
+  in (its `host.directory`; the process's working directory never changes), as under
   `pax --web`, rather than refusing a session saved elsewhere.
 - `self.host.plugins` is what `/plugins` manages, or `None` on a host built outside the loader:
   `listing()` returns a `PluginInfo` per plugin (name, description, origin, source, status, error,
@@ -1203,7 +1203,7 @@ history, never runs the model or replays a tool. Call it between turns, for exam
 `on_session_start`; it raises `RuntimeError` during a run, `LookupError` for an unknown ID,
 and `ValueError` for a conversation saved in another directory or when persistence is not
 configured.
-`resume(conversation_id, allow_other_workspace=True)` continues a conversation saved in another
+`resume(conversation_id, allow_other_directory=True)` continues a conversation saved in another
 directory in this one instead, as confirming it in the `/resume` browser does: tools then run
 in this directory, and the saved conversation keeps its original one. A conversation
 still running in another process is not taken over: the newest unarchived copy Pax made to
@@ -1235,14 +1235,14 @@ or the default `config.db`). A host built outside the shell has `None` unless it
 supplies `settings_database=`. Process-scoped plugins see the same path in every
 session; it does not follow `host.live.current()`.
 
-`host.workspace` is the directory the session works in: where its runs' file and
+`host.directory` is the directory the session works in: where its runs' file and
 shell tools work, and where its `AGENTS.md`, skills, `.pax/settings.json`, and MCP
 project files are read. Never read `Path.cwd()` or call `os.chdir`: Pax does not
 change the process's working directory after startup, and under `pax --web` each
-session has its own directory. Resolve a relative path against `host.workspace`,
-and start a subprocess with `cwd=host.workspace`. A host built outside the shell,
+session has its own directory. Resolve a relative path against `host.directory`,
+and start a subprocess with `cwd=host.directory`. A host built outside the shell,
 such as in a test, has the current directory, unless it was built with
-`workspace=`, a function returning another.
+`directory=`, a function returning another. `host.workspace` is a deprecated alias of `host.directory`.
 
 `host.warn(message)` and `host.info(message)` print a themed warning or
 informational notice to `host.console` with Rich markup disabled, so untrusted
@@ -1311,7 +1311,7 @@ from pydantic_ai_pax.plugins import Plugin, StatusSegment
 
 class Where(Plugin):
     def get_status_segments(self) -> Sequence[StatusSegment]:
-        return (lambda: self.host.workspace.name,)
+        return (lambda: self.host.directory.name,)
 ```
 
 The row is repainted about ten times a second while Pax works and once a second
@@ -1670,11 +1670,13 @@ these rules works the same in both.
    the last five sessions it showed). Only the
    session `pax --web` started with never closes this way. Opening a closed session
    again resumes it in a new session, with new instances.
-2. **Use `host.workspace`, never the process's directory.** Each session works in its
+2. **Use `host.directory`, never the process's directory.** Each session works in its
    own folder. Pax never changes the process's working directory after startup, so
    `Path.cwd()` is the folder Pax started in, not the session's. Never call
    `os.chdir`: it would move every session at once. Resolve a relative path against
-   `self.host.workspace`, and start a subprocess with `cwd=self.host.workspace`.
+   `self.host.directory`, and start a subprocess with `cwd=self.host.directory`. That is for shell-side
+   work, such as commands and status; tool-side work belongs in a capability and uses `ctx`'s workspace,
+   which may be a sandbox.
 3. **No module-level mutable state.** An installed module is imported once per
    process, so a dict, list, cache, or client at module level is shared by every live
    session. A drop-in or Git plugin file runs again for each session, so its module
@@ -1720,8 +1722,8 @@ class Turns(Plugin):
         self.finished: Counter[str] = Counter()  # One instance, so every session adds to it.
 
     async def on_turn_end(self, event: TurnEnd) -> None:
-        # Fires for each session's turns; `host.workspace` is the folder of the session that ran it.
-        self.finished[str(self.host.workspace)] += 1
+        # Fires for each session's turns; `host.directory` is the folder of the session that ran it.
+        self.finished[str(self.host.directory)] += 1
 
     def get_status_segments(self) -> Sequence[StatusSegment]:
         return (self._running,)
@@ -1771,7 +1773,7 @@ What changes for a process-scoped plugin:
 | `get(live_id)` | the live session with that `LiveSession.id`; raises `LookupError` when none is live |
 | `current()` | the session being handled now, or `None` outside a moment, command, or run |
 | `await open(conversation_id)` | the live session holding that saved conversation; when none does, resumes it in a new live session in the folder it was saved in. Concurrent calls for one conversation get the same session. A conversation another process runs continues in a fork of it, reusing one saved before, so the session's `conversation.conversation_id` differs from the one passed. Raises `LookupError` for an unknown conversation, `ValueError` when its folder is gone, and `RuntimeError` where Pax opens no other sessions |
-| `await new(workspace=None)` | a new live session with a new conversation, in `workspace`, by default the folder Pax started in. Raises `ValueError` unless `workspace` is an existing absolute folder, and `RuntimeError` where Pax opens no other sessions |
+| `await new(directory=None)` | a new live session with a new conversation, in `directory`, by default the folder Pax started in. Raises `ValueError` unless `workspace` is an existing absolute folder, and `RuntimeError` where Pax opens no other sessions |
 | `await close(live_id)` | close a live session, cancelling its turn; its plugins end with `'exit'`. Raises `LookupError` when none is live, and `ValueError` for a session its own driver runs: the one the terminal shows, or the one `pax --web` or `pax -p` started with. A host built outside Pax's shell raises `RuntimeError` |
 | `subscribe(listener)` | call `listener()` whenever a session opens or closes, or its running, queued (including an edit of its queue), waiting-for-user, or watched state may change; returns a function that unsubscribes. It is called synchronously, from the session's own loop, so it must be quick and must not raise |
 
@@ -1784,7 +1786,7 @@ A `LiveSession` is one live session:
 |---|---|
 | `id` | its ID, stable while it is live, even when its conversation changes with `/new` or `/resume` |
 | `session_id` | its current saved conversation's ID, as its `host.session_id` reads it |
-| `workspace` | the folder it works in |
+| `directory` | the folder it works in |
 | `conversation` | its history, as its `host.conversation` |
 | `status` | its status row |
 | `sessions` | the saved conversations its `/resume` lists |

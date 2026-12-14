@@ -235,6 +235,15 @@ def progress_events() -> tuple[TaskProgress, InstallProgress]:
 MENU_INTERNAL = r'` is a `/plugins` menu internal and will be removed in 1\.0'
 
 
+def test_host_workspace_is_a_deprecated_alias_of_directory(tmp_path: Path) -> None:
+    plugin_host = PluginHost(name='test', console=Console(file=io.StringIO()), settings={}, directory=lambda: tmp_path)
+    assert plugin_host.directory == tmp_path
+    with pytest.warns(
+        PydanticAIDeprecationWarning, match=r'`PluginHost\.workspace` is deprecated, use `PluginHost\.directory`'
+    ):
+        assert plugin_host.workspace == tmp_path  # pyright: ignore[reportDeprecated]
+
+
 async def test_task_and_install_progress_dispatch_to_their_on_hooks() -> None:
     seen: list[str] = []
 

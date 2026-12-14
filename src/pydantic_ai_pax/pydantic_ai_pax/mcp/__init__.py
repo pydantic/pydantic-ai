@@ -103,7 +103,7 @@ class MCPPlugin(Plugin[MCPSettings]):
     def __init__(self, host: PluginHost[None], settings: MCPSettings, *, store: MCPStore | None = None) -> None:
         """`store` defaults to the user's `mcp.json`, with the session's project files; tests pass their own."""
         super().__init__(host, settings)
-        self.servers = MCPServers(store or MCPStore(workspace=host.workspace), settings.servers)
+        self.servers = MCPServers(store or MCPStore(workspace=host.directory), settings.servers)
 
     def get_capabilities(self) -> Sequence[AgentCapability[None]]:
         return (

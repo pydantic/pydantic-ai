@@ -239,7 +239,7 @@ class LogfirePlugin(Plugin[LogfireSettings]):
 
     # The UI lifecycle goes only to this plugin's own instance: every enabled copy of the plugin hears these events.
     async def on_session_start(self, event: SessionStart) -> None:
-        self._session_tracing.start(await _user_email(self.settings, workspace=self.host.workspace))
+        self._session_tracing.start(await _user_email(self.settings, workspace=self.host.directory))
         agent_instrumentation.claim(self.instrumentation.settings)
         if self.settings.httpx:
             # Joined before instrumenting, so a session starting meanwhile doesn't instrument too.
