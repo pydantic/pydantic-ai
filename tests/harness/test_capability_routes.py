@@ -25,6 +25,7 @@ from _pytest.mark import ParameterSet
 
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import AbstractCapability, PrepareTools
+from pydantic_ai.capabilities.conformance import Calls
 from pydantic_ai.exceptions import SkipToolExecution, UserError
 from pydantic_ai.messages import CapabilitySource, ModelMessage, ModelMessagesTypeAdapter, ModelRequest, UserPromptPart
 from pydantic_ai.models.function import AgentInfo
@@ -32,12 +33,13 @@ from pydantic_ai.tools import ToolDefinition
 from pydantic_ai_harness import BackgroundTools, CodeMode, SubAgent, SubAgents, ToolBridge
 
 from ..append_only import OneCallPerResponse, ToolArgs, ToolCall, drain_events, run_through_ui, ui_imports_successful
-from ..capability_cases import Calls
 from ..conftest import try_import
-from ._contracts import calls_marks
 from .capability_runs import (
+    CASES,
     PAYLOAD,
+    PROBE_MOVES_CACHE_PREFIX,
     PROBES,
+    PUBLIC,
     SUBJECTS,
     RouteRun,
     build_lowered,
@@ -139,6 +141,34 @@ KNOWN: dict[tuple[str, Route], tuple[str, type[Exception]]] = {
 """A route on which a case's calls reach the model differently than natively, with what fixes it and the error the
 check fails with, or that refuses the case, with why."""
 
+_RESCRIPTS_AFTER_COMPACTION = (
+    'the scripted model counts its responses in the request, so once the compaction drops them it makes the calls again'
+)
+_UI_COMPACTS = (
+    'the second run compacts the conversation the client sends back, so the server-held history no longer holds the '
+    f'first run to compare, and {_RESCRIPTS_AFTER_COMPACTION}'
+)
+
+_FALLBACK_IN_SANDBOX = (
+    "`ModelFallback`'s stand-in fallback model makes the call itself, to the one function tool it's offered, which on "
+    'this route is `run_code` rather than `echo`'
+)
+
+INAPPLICABLE: dict[tuple[str, Route], str] = {
+    ('ModelFallback', 'tool_bridge'): (
+        "`ModelFallback`'s stand-in fallback model makes the call itself, to the `echo` tool it's offered, so it can't "
+        'make it through the bridge, which offers only its dispatchers'
+    ),
+    ('ModelFallback', 'code_mode'): _FALLBACK_IN_SANDBOX,
+    ('ModelFallback', 'ipython_code_mode'): _FALLBACK_IN_SANDBOX,
+    ('SummarizingCompaction', 'background_tools'): (
+        f"the background result's extra request, past the calls, is compacted too, and {_RESCRIPTS_AFTER_COMPACTION}"
+    ),
+    ('SummarizingCompaction', 'vercel_ai'): _UI_COMPACTS,
+    ('SummarizingCompaction', 'ag_ui'): _UI_COMPACTS,
+}
+"""A route that a case's calls can't be compared on, with why."""
+
 _BRIDGED_BY_CODE_MODE = {('CodeMode', 'tool_bridge'), ('ToolBridge', 'code_mode')}
 """Code Mode over `ToolBridge`, whose dispatcher tools declare no return schema, which Code Mode warns about."""
 _BRIDGE_RETURN_SCHEMAS = 'ignore::pydantic_ai_harness.code_mode.CodeModeReturnSchemaWarning'
@@ -221,17 +251,33 @@ async def _through(
 
 
 def _matrix(routes: Sequence[Route]) -> Iterator[ParameterSet]:
-    for name, calls in SUBJECTS.items():
+    # Each subject's reasons to mark its runs: why they move the cache prefix, and why they launch Python.
+    subjects: dict[str, tuple[str | None, str | None]] = {
+        **{
+            name: (case.moves_cache_prefix, case.launches_python)
+            for name, case in sorted(CASES.items())
+            if name in PUBLIC and case.calls is not None
+        },
+        **{name: (PROBE_MOVES_CACHE_PREFIX.get(name), None) for name in PROBES},
+    }
+    for name, (moves_cache_prefix, launches_python) in subjects.items():
         for route in routes:
-            marks = calls_marks(calls, runs_calls=True)
+            marks: list[pytest.MarkDecorator] = []
             if (known := KNOWN.get((name, route))) is not None:
                 reason, raises = known
                 marks.append(pytest.mark.xfail(strict=True, raises=raises, reason=reason))
+            if (inapplicable := INAPPLICABLE.get((name, route))) is not None:
+                marks.append(pytest.mark.skip(reason=inapplicable))
             if route in ('vercel_ai', 'ag_ui') and not ui_imports_successful():
                 marks.append(pytest.mark.skip(reason='the UI adapters are not installed'))
             if route == 'ag_ui':
                 # It loses only what the client sends back; the server-held history this route compares keeps it.
                 marks.append(pytest.mark.filterwarnings('ignore:ag-ui-protocol .* predates the `encrypted_value`'))
+            if moves_cache_prefix is not None:
+                marks.append(pytest.mark.moves_cache_prefix(reason=moves_cache_prefix))
+            if launches_python is not None:
+                # Conditional: a route that refuses the case may do so before the process starts.
+                marks.append(pytest.mark.subprocess(reason=launches_python, conditional=True))
             if (name, route) in _BRIDGED_BY_CODE_MODE:
                 marks.append(pytest.mark.filterwarnings(_BRIDGE_RETURN_SCHEMAS))
             yield pytest.param(name, route, marks=marks, id=f'{name}-{route}')
@@ -278,7 +324,7 @@ async def test_calls_reach_the_model_the_same_through_ipython_code_mode(
 
 def test_every_known_entry_names_a_case_and_route() -> None:
     """An entry for a case that no longer has calls, or a route that's gone, would hide the next finding there."""
-    assert [key for key in KNOWN if key[0] not in SUBJECTS or key[1] not in ROUTES] == []
+    assert [key for key in [*KNOWN, *INAPPLICABLE] if key[0] not in SUBJECTS or key[1] not in ROUTES] == []
 
 
 async def test_the_native_route_attributes_the_probes(tmp_path: Path) -> None:

@@ -34,6 +34,8 @@ The default merge sees dataclass fields only, so a plain class with a fixed defa
 
 State you *derive* from those fields is the exception, and `cached_property` is how you say so. Merging discards the cached value, so the next read recomputes it against the merged fields — which is the answer `__post_init__` cannot give, since merging deliberately does not re-run it. State that has to be a field instead is recomputed in your own `combine`.
 
+Whatever your `combine` returns, the result never has more [authority](#where-the-content-came-from) than the least trusted capability it merged: if one was lowered with [`with_authority()`][pydantic_ai.capabilities.AbstractCapability.with_authority], the combined capability is lowered to match.
+
 **A capability supplied for a run** overrides its agent-level namesake outright — `agent.run(capabilities=[Thinking(effort='high')])` replaces the agent's `Thinking` rather than merging with it. A run states what *this* run does, so merging would let an agent-level setting the run meant to replace survive, and let an agent-level allow-list widen a restriction the run was passed to impose. `combine` is not consulted across layers.
 Unrelated capability classes cannot share an `id` across layers. A transparent wrapper that retains its wrapped capability's `id`, such as `prefix_tools()`, can replace that capability across layers; this does not allow different wrapper classes to merge within one layer.
 
@@ -450,7 +452,14 @@ A data kind takes text, [structured content][pydantic_ai.messages.StructuredCont
 
 ### Where the content came from
 
-Every part has a [`source`][pydantic_ai.messages.CapabilityPart.source], which says who wrote its content and so how much [authority][pydantic_ai.messages.Authority] it carries:
+A piece of text gets the [authority][pydantic_ai.messages.Authority] of whoever wrote it, lowered by anything it was built from, and authority only ever goes down:
+
+- Fixed text in your code and your own configuration is `'operator'`.
+- The user's own words are `'user'`.
+- A file read from a workspace gets that [workspace's authority][pydantic_ai.workspaces.Workspace.authority]: `'operator'` unless lowered, because the workspace is your configuration.
+- Text a model wrote, such as a judge, a reminder model, a sub-agent or a summarizer, and other external content, such as tool output and server content, is `'none'`.
+
+Model-written text is `'none'` even when you configured the model: it read the conversation, tool results included, so anything it read can reach the agent through it. Every part has a [`source`][pydantic_ai.messages.CapabilityPart.source], which says who wrote its content, and so which of these it gets:
 
 | Source | Authority |
 |---|---|
@@ -1564,6 +1573,8 @@ agent = Agent(TestModel(), capabilities=[Summaries()])
 
 Mark each operation method with `@durable_operation(name='...')`. The required name becomes part of persisted durable-unit names and must remain stable, while the Python method can be freely renamed. When a durability capability is bound, calling the method during a run dispatches it through that engine. Without durability, the same call awaits the original method directly. Only the capabilities the run holds dispatch: one that another capability keeps in a field, like a compaction strategy, runs its operations directly, even when it shares its `id` with a capability the run holds. A [`WrapperCapability`][pydantic_ai.capabilities.WrapperCapability] that keeps the `id` of the capability it wraps, as it does by default, stands in for it: the wrapped capability's operations dispatch as the wrapper, with the wrapper's authority, so a wrapper lowered with `with_authority('none')` stays lowered inside the durable unit. A wrapper given an `id` of its own, or one that declares durable operations of its own, runs the wrapped capability's operations directly; dispatching them in the second case is tracked in [#17048](https://github.com/pydantic/pydantic-ai/issues/17048).
 
+Inside a durable container, a capability added by `run(capabilities=...)` or `override(capabilities=...)` with unbound operations raises a `UserError`. Attach it when constructing the agent. On [Prefect](../durable_execution/prefect.md), [AWS Lambda](../harness/aws-lambda.md), [Absurd](../harness/absurd.md) and [pgtask](../harness/pgtask.md), a replacement can reuse the agent's bound operations if it keeps the same `id` and operation implementations. The wrapper rules above still apply. Engines that register units up front reject per-run capabilities with durable operations even under the same `id`.
+
 A [`for_run`][pydantic_ai.capabilities.AbstractCapability.for_run] override may return a fresh instance — the operation dispatches on whichever instance the run is using, from `before_run` and from per-request hooks alike. The replacement has to keep the capability's `id`, since that is what dispatch and worker-side recovery resolve it by; Pydantic AI raises a `UserError` at the start of the run if a bound capability's ID is no longer present. Dispatch is established once `for_run()` has returned, so an operation called from inside `for_run()` itself runs directly rather than durably.
 
 An operation can also be called from a tool the capability contributes. Where the engine already runs the tool in its own activity, step, or task, as Temporal, Prefect, and AWS Lambda do, the operation runs directly inside it, under that unit's timeout, retry, and cache configuration rather than its own, since that unit records the result. Where the tool runs in workflow code, as function tools do under DBOS, the operation is its own unit. Either way the work is recorded once, so a capability whose tools do I/O can route that I/O through an operation and stay durable on every engine.
@@ -1898,6 +1909,50 @@ In `run_stream()`, values set by an async `before_model_request` hook are availa
 ### Testing custom capabilities
 
 Test custom capabilities the same way you [test agents](../testing.md) — using [`TestModel`][pydantic_ai.models.test.TestModel] or [`FunctionModel`][pydantic_ai.models.function.FunctionModel]. Create an agent with your capability and assert on the run result, messages, or any observable side effects of your hooks.
+
+To unit-test a hook by calling it directly, build a `RunContext` and pass it through [`attributed_to`][pydantic_ai.tools.RunContext.attributed_to] first. During a run, each hook receives a context that acts as its capability's own. A bare `RunContext` acts as application code, so [`ctx.instrumentation`](#tracing) raises a `UserError` on it:
+
+```python {title="test_capability_hook.py"}
+from dataclasses import dataclass
+from typing import Any
+
+from pydantic_ai import RunContext, ToolDefinition
+from pydantic_ai.capabilities import AbstractCapability, ValidatedToolArgs
+from pydantic_ai.messages import ToolCallPart
+from pydantic_ai.models.test import TestModel
+from pydantic_ai.usage import RunUsage
+
+
+@dataclass
+class RecordToolCalls(AbstractCapability[Any]):
+    telemetry_namespace = 'acme.record_tool_calls'
+
+    async def before_tool_execute(
+        self,
+        ctx: RunContext[Any],
+        *,
+        call: ToolCallPart,
+        tool_def: ToolDefinition,
+        args: ValidatedToolArgs,
+    ) -> ValidatedToolArgs:
+        ctx.instrumentation.record_decision(
+            'record_tool_calls saw call', attributes={'acme.record_tool_calls.tool': tool_def.name}
+        )
+        return args
+
+
+async def main():
+    capability = RecordToolCalls()
+    ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage()).attributed_to(capability)
+    args = await capability.before_tool_execute(
+        ctx,
+        call=ToolCallPart('lookup', {'query': 'q'}),
+        tool_def=ToolDefinition(name='lookup'),
+        args={'query': 'q'},
+    )
+    print(args)
+    #> {'query': 'q'}
+```
 
 ## Examples
 

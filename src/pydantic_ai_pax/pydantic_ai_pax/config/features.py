@@ -30,6 +30,7 @@ SUPPORTED_FEATURES: frozenset[str] = frozenset(
         'compaction-threshold-tokens',
         'compaction-search-history',
         'compaction-reset',
+        'compaction-native',
         'mcp-defer-loading',
         'mcp-authority',
         'aoe-titles',

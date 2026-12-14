@@ -1,6 +1,6 @@
 ---
 title: Repo Context
-description: "Load a repo's AGENTS.md and CLAUDE.md instruction files into a Pydantic AI agent and inventory its skills, subagents, and hooks under .claude or .agents."
+description: "Load a repo's AGENTS.md and CLAUDE.md instruction files into a Pydantic AI agent and inventory its skills, sub-agents, and hooks under .claude or .agents."
 ---
 
 # Repo Context
