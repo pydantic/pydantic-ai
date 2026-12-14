@@ -125,6 +125,8 @@ Twelve `async` methods fire outside the agent run, in the shell:
 | `on_install_progress` | `/update now` started installing a newer Pax, uv printed a line, or the install ended | `stage`, `target`, `text` | no |
 | `on_transcript_selection` | the user selected assistant text with the mouse; a handler still running when the session closes is cancelled | `block`, `start`, `end`, `text` | no |
 
+Every event but `TurnStart` is frozen: assigning to its fields raises `FrozenInstanceError`.
+
 `SessionStart.reason` says why the plugin loaded: `startup` with the session; `enabled` by
 `/plugins enable` or `add`, another session's change, or a plugin that included it being
 unloaded; `reloaded` when it was loaded here just before, as with `/plugins reload`, after
@@ -786,7 +788,8 @@ call, say) waits for the first block to exit. Do not nest it inside itself.
 ### Declare your settings: `Plugin[Model]`
 
 The JSON passed to `plugins add` is validated against the model named as the
-class's first type parameter, and the result is `self.settings`:
+class's first type parameter, and the result is `self.settings`. A parameter that is not a
+pydantic `BaseModel` raises `TypeError` when the class is defined:
 
 ```python
 from pydantic import BaseModel
@@ -1701,7 +1704,8 @@ these rules works the same in both.
 Some things should exist once per process, whatever the number of sessions: one
 server on one port, one global tracing setup, one registry every session shares. Set
 `scope = 'process'` on the class. The built-in `web`, `observability`, and `workspaces`
-plugins are process-scoped. Any other plugin should keep the default, `'session'`.
+plugins are process-scoped. Any other plugin should keep the default, `'session'`. Any other
+value raises `ValueError` when the class is defined.
 
 ```python
 from collections import Counter
