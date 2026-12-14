@@ -5,6 +5,8 @@ import json
 from collections.abc import Awaitable, Callable, Sequence
 from pathlib import Path
 
+import anyio
+import anyio.lowlevel
 import httpx2
 import keyring
 import pytest
@@ -19,6 +21,7 @@ from pydantic_ai.exceptions import FallbackExceptionGroup, ModelHTTPError, UserE
 from pydantic_ai.models import Model
 from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.providers.openai_codex import OpenAICodexProvider
 from pydantic_ai_pax.auth import CodexAuth, login_command
 from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.credential_store import has_credentials, save_codex_credentials
@@ -636,18 +639,44 @@ async def test_signing_out_drops_the_cached_codex_provider() -> None:
 
 
 async def test_signing_out_closes_the_dropped_codex_providers(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A provider a running turn still has entered closes when that turn exits.
+
+    Not a VCR test: provider HTTP client cleanup is internal resource lifecycle with no wire exchange.
+    """
     # Bypass `track_httpx_clients`' per-test client cache so each provider gets its own distinct HTTP client.
     monkeypatch.setattr('pydantic_ai.providers._oauth_provider.create_async_httpx2_client', httpx2.AsyncClient)
     async with CodexProviderHold({}) as codex:
         auth = CodexAuth(Console(file=io.StringIO()), providers=codex.providers, hold=codex.hold, release=codex.release)
-        held = (await auth.hold_provider(auth.account_provider('openai-codex@work'))).client
+        turn = await auth.model('openai-codex@work:gpt-6')
+        held = auth.account_provider('openai-codex@work').client
         unheld = auth.account_provider('openai-codex@work', 'https://codex.example').client
         kept = (await auth.hold_provider(auth.account_provider('openai-codex'))).client
-        await auth.forget('openai-codex@work')
+        async with turn:
+            await auth.forget('openai-codex@work')
+            assert not held.is_closed()
+            assert unheld.is_closed()
         assert held.is_closed()
-        assert unheld.is_closed()
         assert not kept.is_closed()
     assert kept.is_closed()
+
+
+async def test_concurrent_sign_outs_release_each_codex_provider_once() -> None:
+    """Not a VCR test: two sign-outs racing over the shared provider cache send no requests."""
+    released: list[OpenAICodexProvider] = []
+
+    async def release(provider: OpenAICodexProvider) -> None:
+        await anyio.lowlevel.checkpoint()
+        released.append(provider)
+
+    auth = CodexAuth(Console(file=io.StringIO()), release=release)
+    dropped = [
+        auth.account_provider('openai-codex@work'),
+        auth.account_provider('openai-codex@work', 'https://codex.example'),
+    ]
+    async with anyio.create_task_group() as signing_out:
+        signing_out.start_soon(auth.forget, 'openai-codex@work')
+        signing_out.start_soon(auth.forget, 'openai-codex@work')
+    assert released == dropped
 
 
 async def test_a_chain_can_pool_accounts_before_another_provider(tmp_path: Path) -> None:

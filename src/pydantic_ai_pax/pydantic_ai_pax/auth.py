@@ -432,8 +432,8 @@ class CodexAuth:
 
     async def forget(self, account: str) -> None:
         """Drop and release an account's cached providers after it signs in or out, so the next request reads its sign-in."""
-        for key in [key for key in self._providers if key.partition(' ')[0] == account]:
-            provider = self._providers.pop(key)
+        keys = [key for key in self._providers if key.partition(' ')[0] == account]
+        for provider in [self._providers.pop(key) for key in keys]:
             if self._release is not None:
                 await self._release(provider)
 
