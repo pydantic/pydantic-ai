@@ -469,6 +469,18 @@ async def test_restart_from_every_boundary_reproduces_the_request(scenario: Scen
     assert scenario.exercised(reference)
 
 
+def test_a_cut_after_a_suspended_response_is_continued_without_a_prompt():
+    """A suspended response expects a continuation, so its cut gets no new prompt, unlike a finished one."""
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('Hello.')]),
+        ModelResponse(parts=[TextPart('Thinking')], state='suspended'),
+    ]
+    [_, suspended] = cuts_at_every_message(history)
+    assert suspended.prompt is None
+    finished = cuts_at_every_message([history[0], ModelResponse(parts=[TextPart('Done.')])])
+    assert finished[-1].prompt == 'restart'
+
+
 async def test_a_restart_that_differs_names_the_cut_and_shows_a_diff():
     """The failure output names each cut whose restart sent another request, with a diff of the two."""
     built = 0
@@ -483,11 +495,47 @@ async def test_a_restart_that_differs_names_the_cut_and_shows_a_diff():
 
     with pytest.raises(AssertionError) as error:
         await assert_restart_reproduces_every_request(counting_agent, respond, ['Hello.'])
-    message = str(error.value)
-    assert message.startswith('2 of 2 restarts sent a different request than the original run:')
-    assert "turn 1 ('Hello.'), request 1: from the history before it with the turn input:" in message
-    assert '-  "instructions": "Agent number 1.",' in message
-    assert '+  "instructions": "Agent number 2.",' in message
+    assert str(error.value) == snapshot("""\
+2 of 2 restarts sent a different request than the original run:
+
+turn 1 ('Hello.'), request 1: from the history before it with the turn input:
+--- original run
++++ restart
+@@ -1,12 +1,12 @@
+ {
+   "allow_text_output": true,
+   "function_tools": [],
+-  "instructions": "Agent number 1.",
++  "instructions": "Agent number 2.",
+   "messages": [
+     {
+       "conversation_id": "<conversation_id>",
+-      "instructions": "Agent number 1.",
++      "instructions": "Agent number 2.",
+       "kind": "request",
+       "metadata": null,
+       "parts": [
+         {
+
+turn 1 ('Hello.'), request 1: from the stored request:
+--- original run
++++ restart
+@@ -1,12 +1,12 @@
+ {
+   "allow_text_output": true,
+   "function_tools": [],
+-  "instructions": "Agent number 1.",
++  "instructions": "Agent number 3.",
+   "messages": [
+     {
+       "conversation_id": "<conversation_id>",
+-      "instructions": "Agent number 1.",
++      "instructions": "Agent number 3.",
+       "kind": "request",
+       "metadata": null,
+       "parts": [
+         {\
+""")
 
 
 def test_comparison_only_ignores_the_fields_a_run_stamps_afresh():

@@ -267,12 +267,18 @@ async def record_reference(make_agent: AgentFactory, respond: FunctionDef, turns
 def cuts_at_every_message(history: Sequence[ModelMessage], *, prompt: str = 'restart') -> list[Cut]:
     """Cut a history with no reference run after every message.
 
-    A cut after a response that needs nothing more is resumed with `prompt`; any other cut without one.
+    A cut after a response that needs nothing more is resumed with `prompt`; any other cut without one, including
+    one after a suspended response, which the model continues.
     """
     cuts: list[Cut] = []
     for end in range(1, len(history) + 1):
         tail = history[end - 1]
-        done = isinstance(tail, ModelResponse) and not any(isinstance(part, ToolCallPart) for part in tail.parts)
+        # A suspended response expects a continuation, not a new prompt, as does one with tool calls to answer.
+        done = (
+            isinstance(tail, ModelResponse)
+            and tail.state != 'suspended'
+            and not any(isinstance(part, ToolCallPart) for part in tail.parts)
+        )
         kind = 'request' if isinstance(tail, ModelRequest) else 'response'
         cuts.append(
             Cut(
