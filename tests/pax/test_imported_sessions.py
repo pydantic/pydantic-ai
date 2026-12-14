@@ -903,6 +903,7 @@ COLLAPSED_KINDS = (
 
 
 def test_claude_code_import_collapses_configuration_attachments(tmp_path: Path) -> None:
+    """Each setup listing imports as a one-line note; not VCR: it parses a local transcript and makes no model request."""
     entries = [claude_entry('u1', None, 'user', 'Start')]
     parent = 'u1'
     for kind in [*COLLAPSED_KINDS, 'instructions']:
