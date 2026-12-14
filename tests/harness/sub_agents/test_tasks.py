@@ -2328,3 +2328,32 @@ async def test_delete_removes_saved_tasks_an_owner_did_not_load(tmp_path: Path, 
     assert list(json.loads((tmp_path / '.index').read_bytes())['tasks']) == [kept]
     async with DelegationTasks(directory=tmp_path).opened() as reopened:
         assert list(reopened.records) == [kept]
+
+
+async def test_a_deleted_task_settling_late_is_not_saved_again(tmp_path: Path) -> None:
+    async with DelegationTasks(directory=tmp_path).opened() as owner:
+        await delegate(owner, conversation_id='gone')
+        (record,) = owner.records.values()
+        assert await owner.delete('gone') == [record.id]
+        # As a foreground `delegate` woken by the drained worker marks it delivered.
+        await owner.save(record)
+        assert list(tmp_path.glob('*.json')) == []
+        await owner.restore(replace(record, status='finished'))
+        assert [path.name for path in tmp_path.glob('*.json')] == [f'{record.id}.json']
+
+
+async def test_delete_keeps_the_file_of_a_loaded_task_another_process_now_runs(tmp_path: Path) -> None:
+    async with DelegationTasks(directory=tmp_path).opened() as owner:
+        await delegate(owner, conversation_id='gone')
+        (record,) = owner.records.values()
+        # Resumed since by another live process, which saves it.
+        path = tmp_path / f'{record.id}.json'
+        resumed = {
+            **json.loads(path.read_text()),
+            'status': 'running',
+            'owner_pid': os.getpid(),
+            'started_at': time.time(),
+        }
+        path.write_text(json.dumps(resumed))
+        assert await owner.delete('gone') == [record.id]
+        assert path.exists()

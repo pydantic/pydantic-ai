@@ -562,6 +562,8 @@ class DelegationTasks:
         self._index_lock = anyio.Lock()
         self._holding: set[str] = set()
         """Settling tasks whose history `save` keeps in memory until their observers have been told."""
+        self._deleted: set[str] = set()
+        """Tasks `delete` forgot, which a run still settling must not save again."""
         self._history_on_disk: dict[str, bytes] = {}
         """Each settled task whose history is kept in its saved file only, so idle histories don't fill memory.
 
@@ -774,8 +776,10 @@ class DelegationTasks:
         """Atomically replace one child's persisted history.
 
         Once a settled task is saved, its history is kept in the file only: `history` reads it from there, and
-        a resume loads it back first.
+        a resume loads it back first. A task `delete` forgot is not saved again.
         """
+        if record.id in self._deleted:
+            return
         await self._write(record)
         if record.id not in self._holding:
             self._release(record)
@@ -848,6 +852,7 @@ class DelegationTasks:
         if self.directory is not None:
             await anyio.Path(self.directory).mkdir(parents=True, exist_ok=True)
         self.records[record.id] = record
+        self._deleted.discard(record.id)
         # Observers are told with its history, which it then keeps in the file only.
         with self._holding_history(record):
             await self.save(record)
@@ -1101,6 +1106,7 @@ class DelegationTasks:
             backgroundable=backgroundable,
         )
         self.records[record.id] = record
+        self._deleted.discard(record.id)
         return record
 
     def check_resume(self, task_id: str, *, conversation_id: str, agent_name: str) -> DelegationTask:
@@ -1218,6 +1224,7 @@ class DelegationTasks:
             return_exceptions=True,
         )
         task_ids = {record.id for record in records}
+        self._deleted |= task_ids
         for task_id in task_ids:
             del self.records[task_id]
             self._history_on_disk.pop(task_id, None)
@@ -1232,12 +1239,9 @@ class DelegationTasks:
         """Delete the saved files of `task_ids` and of `conversation_id`'s saved tasks no live process runs, returning the latter."""
         reader = _IndexedReader(index=await to_thread.run_sync(_read_index, directory))
         saved = await _discover(directory, read=reader)
-        found = {
-            task_id
-            for task_id, record in saved.tasks.items()
-            if record.conversation_id == conversation_id and not await _running_elsewhere(record)
-        }
-        deleted = task_ids | found
+        live = {task_id for task_id, record in saved.tasks.items() if await _running_elsewhere(record)}
+        found = {task_id for task_id, record in saved.tasks.items() if record.conversation_id == conversation_id} - live
+        deleted = (task_ids | found) - live
         entries = {task_id: entry for task_id, entry in reader.entries.items() if task_id not in deleted}
         await to_thread.run_sync(_unlink_saved, directory, deleted, entries)
         return found
