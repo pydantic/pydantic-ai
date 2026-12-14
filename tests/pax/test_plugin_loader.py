@@ -2240,6 +2240,7 @@ async def test_repo_context_loads_user_global_files_before_repo_and_supports_opt
 
 
 async def test_load_locks_are_dropped_once_free(tmp_path: Path) -> None:
+    """Load locks of unknown and finished loads are dropped; local plugin state with no provider request, so not a VCR test."""
     process = ProcessPlugins[None](store=SettingsStore(tmp_path / 'config.db'))
     harness = Harness(tmp_path, process=process)
     harness.write('kept')
@@ -2256,4 +2257,20 @@ async def test_load_locks_are_dropped_once_free(tmp_path: Path) -> None:
         tg.start_soon(wait_for_kept)
         await anyio.wait_all_tasks_blocked()
     assert waited == ['kept']
+    assert process._loading == {}  # pyright: ignore[reportPrivateUsage]
+
+
+async def test_a_cancelled_load_wait_leaves_no_lock(tmp_path: Path) -> None:
+    """Cancelling a session waiting to load a plugin; local plugin state with no provider request, so not a VCR test."""
+    process = ProcessPlugins[None](store=SettingsStore(tmp_path / 'config.db'))
+
+    async def wait_for_kept() -> None:
+        async with process.loading('kept'):
+            pass  # pragma: no cover
+
+    with anyio.CancelScope() as scope:
+        async with anyio.create_task_group() as tg, process.loading('kept'):
+            tg.start_soon(wait_for_kept)
+            await anyio.wait_all_tasks_blocked()
+            scope.cancel()
     assert process._loading == {}  # pyright: ignore[reportPrivateUsage]

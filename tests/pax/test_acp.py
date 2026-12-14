@@ -2173,18 +2173,24 @@ async def test_a_client_without_capabilities_gets_no_terminal_auth(tmp_path: Pat
 
 
 @pytest.mark.skipif(sys.platform == 'win32', reason='POSIX fd redirection test')
-def test_protocol_stdout_closes_its_fds_when_redirecting_fails(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize('failing', ['dup', 'dup2'])
+async def test_serve_acp_closes_its_fds_when_redirecting_stdout_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failing: str
+) -> None:
+    """A failed stdout redirect closes the fds it duplicated; local fd handling with no provider request, so not a VCR test."""
     r_out, w_out = os.pipe()
     r_err, w_err = os.pipe()
     duplicated: list[int] = []
     dup = os.dup
 
     def recording_dup(fd: int) -> int:
+        if failing == 'dup' and duplicated:
+            raise OSError('redirect failed')
         duplicated.append(new := dup(fd))
         return new
 
     def failing_dup2(fd: int, fd2: int) -> None:
-        raise OSError('dup2 failed')
+        raise OSError('redirect failed')
 
     with os.fdopen(w_out, 'w', encoding='utf-8') as out, os.fdopen(w_err, 'w', encoding='utf-8') as err:
         with monkeypatch.context() as patch:
@@ -2192,11 +2198,17 @@ def test_protocol_stdout_closes_its_fds_when_redirecting_fails(monkeypatch: pyte
             patch.setattr(sys, 'stderr', err)
             patch.setattr(os, 'dup', recording_dup)
             patch.setattr(os, 'dup2', failing_dup2)
-            with pytest.raises(OSError, match='dup2 failed'), pax_acp._protocol_stdout():  # pyright: ignore[reportPrivateUsage]
-                pass  # pragma: no cover
+            with pytest.raises(OSError, match='redirect failed'):
+                await pax_acp.serve_acp(
+                    workspace=tmp_path,
+                    model=TestModel(),
+                    store=SettingsStore(tmp_path / 'config.db'),
+                    usage_limits=UsageLimits(),
+                )
+            assert sys.stdout is out
     os.close(r_out)
     os.close(r_err)
-    assert len(duplicated) == 2
+    assert len(duplicated) == (1 if failing == 'dup' else 2)
     for fd in duplicated:
         with pytest.raises(OSError):
             os.fstat(fd)

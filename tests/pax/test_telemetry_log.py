@@ -265,6 +265,7 @@ async def test_an_unwritable_file_stays_quiet(
 
 
 def test_a_dotted_logger_name_writes_to_a_new_directory(tmp_path: Path) -> None:
+    """Local logging with no provider request, so not a VCR test."""
     log = tmp_path / 'logs' / 'dotted.log'
     with (
         unconfigured_logging(),

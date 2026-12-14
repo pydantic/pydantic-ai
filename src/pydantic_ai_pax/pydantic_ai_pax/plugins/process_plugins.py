@@ -729,7 +729,7 @@ class ProcessPlugins(Generic[DepsT]):
             async with lock:
                 yield
         finally:
-            if not lock.locked() and not lock.statistics().tasks_waiting:
+            if self._loading.get(name) is lock and not lock.locked() and not lock.statistics().tasks_waiting:
                 del self._loading[name]
 
     def bind(self, name: str, session: 'SessionPlugins[DepsT]') -> HostBinding[DepsT]:
