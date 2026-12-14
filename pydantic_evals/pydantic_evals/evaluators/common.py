@@ -214,7 +214,7 @@ def _update_combined_output(
 
 
 def _require_unit_score(score: float) -> float:
-    if not 0.0 <= score <= 1.0:
+    if score < 0.0 or score > 1.0:
         raise ValueError(f'Judge returned score {score}, outside the 0.0 to 1.0 range')
     return score
 

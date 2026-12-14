@@ -442,6 +442,29 @@ async def test_llm_judge_rejects_a_score_outside_range(score: float, as_tool_cal
         await evaluator.evaluate(MockContext(output='ok', inputs='x'))
 
 
+async def test_llm_judge_nan_score_stays_an_evaluator_failure_from_the_scalar_validation():
+    dataset = Dataset(
+        name='nan',
+        cases=[Case(name='c', inputs='x')],
+        evaluators=[
+            LLMJudge(
+                rubric='Is it safe?',
+                model=scoring_judge_model(float('nan'), as_tool_call=True),
+                score=OutputConfig(evaluation_name='score'),
+            )
+        ],
+    )
+
+    async def task(inputs: str) -> str:
+        return 'ok'
+
+    report = await dataset.evaluate(task, progress=False)
+
+    (failure,) = report.cases[0].evaluator_failures
+    assert failure.error_type == 'ValueError'
+    assert 'outside the 0.0 to 1.0 range' not in failure.error_message
+
+
 @pytest.mark.parametrize('as_tool_call', [True, False], ids=['tool', 'text'])
 async def test_llm_judge_assertion_only_keeps_the_verdict_when_the_unused_score_is_out_of_range(as_tool_call: bool):
     evaluator = LLMJudge(rubric='Is it safe?', model=scoring_judge_model(7.5, as_tool_call=as_tool_call))
