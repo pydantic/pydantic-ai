@@ -161,7 +161,8 @@ async def test_resumed_task_keeps_partial_output_of_its_own_run_only(tmp_path: P
     @child.tool_plain
     async def hang() -> str:
         await asyncio.sleep(WAIT)
-        return 'late'  # pragma: no cover - cancelled by the timeout
+        # Cancelled by the timeout.
+        return 'late'  # pragma: no cover
 
     capability = SubAgents(agents=[SubAgent(child, timeout=0.1, keep_partial_output=True)], agent_folders=None)
     owner = DelegationTasks(directory=tmp_path)
@@ -1830,7 +1831,8 @@ async def test_close_drains_many_children_concurrently(caplog: pytest.LogCapture
         async def save(self, record: DelegationTask) -> None:
             if self.closing:
                 saved.append(record.id)
-                if record.conversation_id == 'old':  # pragma: no cover -- only a drain that re-saves history gets here.
+                # Only a drain that re-saves history gets here.
+                if record.conversation_id == 'old':  # pragma: no cover
                     await anyio.sleep_forever()
                 if len(saved) == 48:
                     all_saving.set()
@@ -1941,41 +1943,28 @@ async def test_child_tool_call_budget_counts_from_the_calls_approved_at_launch()
     assert usage.tool_calls == 3
 
 
-async def test_child_tool_call_budget_ignores_sibling_calls_approved_at_launch() -> None:
-    # Sibling calls approved alongside the delegation may still fail and never be counted, so a child's
-    # budget doesn't start from them: once they fail, the child still gets only its own one call.
-    launched = asyncio.Event()
-    siblings_failed = asyncio.Event()
-    failed: list[None] = []
-    usage = RunUsage()
-
+async def test_parallel_children_each_get_their_own_tool_call_budget() -> None:
+    # Both delegations are in flight when each child launches, so neither eats into the other's budget of one call.
     def parent_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         if len(messages) == 1:
             return ModelResponse(
                 parts=[
-                    ToolCallPart('delegate_task', {'agent_name': 'worker', 'task': 'inspect'}, tool_call_id='delegate'),
-                    *(ToolCallPart('flaky', tool_call_id=f'flaky_{i}') for i in range(3)),
+                    ToolCallPart(
+                        'delegate_task', {'agent_name': 'worker', 'task': f'inspect {i}'}, tool_call_id=f'delegate_{i}'
+                    )
+                    for i in range(2)
                 ]
             )
         return ModelResponse(parts=[TextPart('parent finished')])
 
-    async def child_stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
-        calls_made = sum(isinstance(part, ToolReturnPart) for message in messages for part in message.parts)
-        if not calls_made:
-            launched.set()
-            await siblings_failed.wait()
-        if calls_made < 3:
-            yield {0: DeltaToolCall(name='work', json_args='{}', tool_call_id=f'work_{calls_made}')}
-        else:
-            yield 'worked'  # pragma: no cover - the budget stops the child first
-
-    child = Agent(FunctionModel(stream_function=child_stream), deps_type=object, name='worker')
+    child = Agent(TestModel(custom_output_text='evidence'), deps_type=object, name='worker')
 
     @child.tool_plain
     def work() -> str:
         return 'done'
 
     owner = DelegationTasks()
+    usage = RunUsage()
     async with owner.opened():
         with owner.bind():
             parent = Agent(
@@ -1986,19 +1975,46 @@ async def test_child_tool_call_budget_ignores_sibling_calls_approved_at_launch()
                     )
                 ],
             )
+            await parent.run('go', conversation_id='root', usage=usage, usage_limits=UsageLimits(tool_calls_limit=10))
+            assert [record.outcome for record in owner.records.values()] == ['ok', 'ok']
+    assert usage.tool_calls == 4
 
-            @parent.tool_plain
-            async def flaky() -> str:
-                await launched.wait()
-                failed.append(None)
-                if len(failed) == 3:
-                    siblings_failed.set()
-                raise ModelRetry('try again later')
 
+async def test_child_tool_call_budget_does_not_count_failed_calls() -> None:
+    # The child's first call asks for a retry, so its budget of one call is still free for the retry.
+    async def child_stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        attempts = sum(isinstance(part, ToolCallPart) for message in messages for part in message.parts)
+        if attempts < 2:
+            yield {0: DeltaToolCall(name='work', json_args='{}', tool_call_id=f'work_{attempts}')}
+        else:
+            yield 'worked'
+
+    child = Agent(FunctionModel(stream_function=child_stream), deps_type=object, name='worker')
+    tries: list[None] = []
+
+    @child.tool_plain
+    def work() -> str:
+        tries.append(None)
+        if len(tries) == 1:
+            raise ModelRetry('try again')
+        return 'done'
+
+    owner = DelegationTasks()
+    usage = RunUsage()
+    async with owner.opened():
+        with owner.bind():
+            parent = Agent(
+                parent_model(),
+                capabilities=[
+                    SubAgents(
+                        agents=[SubAgent(child, usage_limits=UsageLimits(tool_calls_limit=1))], agent_folders=None
+                    )
+                ],
+            )
             await parent.run('go', conversation_id='root', usage=usage, usage_limits=UsageLimits(tool_calls_limit=10))
             (record,) = owner.records.values()
-            assert record.outcome == 'budget'
-    assert usage.tool_calls == 2  # the child's one call and the delegation
+            assert record.outcome == 'ok'
+    assert usage.tool_calls == 2
 
 
 @pytest.mark.parametrize('contain_errors', [False, True])

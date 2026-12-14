@@ -1064,6 +1064,11 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
         ):
             raise exceptions.IncompleteToolCall(_output.incomplete_tool_call_message(self.ctx.state.last_max_tokens))
 
+    def _release_unrun_call(self, call: _messages.ToolCallPart) -> None:
+        """Release `call`'s reservation once it's settled without running, so other runs sharing the usage stop counting it."""
+        if self.tool_call_reservation is not None:
+            self.tool_call_reservation.release(call.tool_call_id)
+
     def _skip_function_call(self, call: _messages.ToolCallPart) -> Iterator[_messages.HandleResponseEvent]:
         """Record a 'not executed' stub for a call skipped because a final result was already processed.
 
@@ -1071,6 +1076,7 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
         `_record_output_part` does for a skipped output tool, so event-stream consumers (e.g. UI adapters)
         see the same result the message history records.
         """
+        self._release_unrun_call(call)
         part = _messages.ToolReturnPart(
             tool_name=call.tool_name,
             content=TOOL_SKIPPED_FINAL_ALREADY_PROCESSED,
@@ -1207,6 +1213,8 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
         else:
             validated = None
             call = tool_call
+        if not isinstance(tool_call_result, ToolApproved | None):
+            self._release_unrun_call(call)
 
         tool_result: Any
         try:

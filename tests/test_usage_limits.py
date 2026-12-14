@@ -57,7 +57,7 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai.output import ToolOutput
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.settings import ModelSettings
-from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits, enclosing_tool_calls
+from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
 
 from ._inline_snapshot import snapshot
 from .conftest import IsDatetime, IsInstance, IsNow, IsStr
@@ -1699,18 +1699,18 @@ async def test_tool_call_counted_inside_another_keeps_its_reservation() -> None:
         return ModelResponse(parts=[TextPart('delegated')])
 
     parent = Agent(FunctionModel(parent_model))
-    enclosing_after_child: list[int] = []
 
     @parent.tool
     async def delegate(ctx: RunContext[object]) -> str:
         # Without limits of its own, the delegate reserves nothing, but its call is still counted.
         result = await child.run('Work', usage=ctx.usage)
-        enclosing_after_child.append(enclosing_tool_calls(ctx.usage))
+        # The delegating call is still reserved, so a second delegate's call would take the tree past the limit.
+        with pytest.raises(UsageLimitExceeded):
+            await child.run('Work', usage=ctx.usage, usage_limits=ctx.usage_limits)
         return result.output
 
     usage = RunUsage()
     await parent.run('Delegate', usage=usage, usage_limits=UsageLimits(tool_calls_limit=2))
-    assert enclosing_after_child == [1]
     assert usage.tool_calls == 2
     await _assert_no_tool_calls_reserved(usage)
 
@@ -1771,6 +1771,56 @@ async def test_tool_call_approved_with_override_args_is_released_once_counted() 
     )
     assert result.output == 'done'
     assert usage.tool_calls == 3
+    await _assert_no_tool_calls_reserved(usage)
+
+
+async def test_tool_call_denied_on_resume_is_released_before_it_would_run() -> None:
+    """A call denied on resume never runs, so a delegate running alongside it isn't charged for it.
+
+    Not a VCR test: it pins the framework's own reservation bookkeeping across runs sharing a `RunUsage`, which is
+    deterministic and provider-independent, and needs calls held in flight at chosen points a recording can't order.
+    """
+
+    def child_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('work', tool_call_id='work')])
+        return ModelResponse(parts=[TextPart('worked')])
+
+    child = Agent(FunctionModel(child_model))
+
+    @child.tool_plain
+    def work() -> str:
+        return 'done'
+
+    def parent_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(
+                parts=[ToolCallPart('denied', tool_call_id='denied'), ToolCallPart('delegate', tool_call_id='delegate')]
+            )
+        return ModelResponse(parts=[TextPart('done')])
+
+    parent = Agent(FunctionModel(parent_model), output_type=[str, DeferredToolRequests])
+
+    @parent.tool_plain(requires_approval=True)
+    def denied() -> str:
+        raise AssertionError('denied calls never run')  # pragma: no cover
+
+    @parent.tool(requires_approval=True)
+    async def delegate(ctx: RunContext[object]) -> str:
+        result = await child.run('Work', usage=ctx.usage, usage_limits=ctx.usage_limits)
+        return result.output
+
+    first = await parent.run('Go')
+    assert isinstance(first.output, DeferredToolRequests)
+    usage = RunUsage()
+    result = await parent.run(
+        message_history=first.all_messages(),
+        deferred_tool_results=DeferredToolResults(approvals={'denied': False, 'delegate': True}),
+        usage=usage,
+        usage_limits=UsageLimits(tool_calls_limit=2),
+    )
+    assert result.output == 'done'
+    assert usage.tool_calls == 2
     await _assert_no_tool_calls_reserved(usage)
 
 

@@ -31,7 +31,6 @@ if TYPE_CHECKING:
 __all__ = (
     'ToolCallReservation',
     'release_counted_tool_call',
-    'reserved_enclosing_tool_calls',
     'reserved_tool_calls',
 )
 
@@ -47,8 +46,6 @@ calls against it, and a reservation keeps its `RunUsage` alive, so the `id` can'
 class _RunningCall:
     reservation: ToolCallReservation
     call: ToolCallPart
-    enclosing: _RunningCall | None
-    """The reserved call this one runs inside of, if any, like a delegating call around a delegate's call."""
     released: bool = False
 
     def release(self) -> None:
@@ -67,19 +64,6 @@ Each call runs in its own task, so concurrent calls each see their own.
 def reserved_tool_calls(usage: RunUsage) -> int:
     """How many approved calls on `usage` have not been counted in `usage.tool_calls`, or found not to be, yet."""
     return _reserved.get(id(usage), 0)
-
-
-def reserved_enclosing_tool_calls(usage: RunUsage) -> int:
-    """How many of the calls reserved against `usage` are running the current task, like the call delegating to it.
-
-    Unlike other reserved calls, these stay reserved for as long as the current task runs.
-    """
-    enclosing: list[_RunningCall] = []
-    running = _running_call.get()
-    while running is not None:
-        enclosing.append(running)
-        running = running.enclosing
-    return sum(not call.released and call.reservation.usage is usage for call in enclosing)
 
 
 class ToolCallReservation:
@@ -105,7 +89,7 @@ class ToolCallReservation:
     @contextmanager
     def running(self, call: ToolCallPart) -> Generator[None]:
         """Execute `call`, releasing its reservation once it's counted, or at the latest once it's done."""
-        running = _RunningCall(self, call, enclosing=_running_call.get())
+        running = _RunningCall(self, call)
         token = _running_call.set(running)
         try:
             yield

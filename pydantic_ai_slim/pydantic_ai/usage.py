@@ -17,7 +17,6 @@ from . import _utils
 from ._gateway_cost import gateway_reported_cost
 from ._genai_prices import iter_provider_references
 from ._removed_names import removed_names_getattr
-from ._tool_call_reservations import reserved_enclosing_tool_calls
 from ._warnings import (
     CostNotFoundWarning,
     PydanticAIDeprecationWarning,
@@ -26,7 +25,7 @@ from ._warnings import (
 )
 from .exceptions import UsageLimitExceeded
 
-__all__ = 'RequestUsage', 'RunUsage', 'UsageLimits', 'enclosing_tool_calls'
+__all__ = 'RequestUsage', 'RunUsage', 'UsageLimits'
 
 _FIRST_CLASS_TOKEN_DETAIL_KEYS = frozenset({'input_tokens', 'output_tokens'})
 """`details` keys whose names collide with the first-class `gen_ai.usage.{input,output}_tokens`
@@ -764,12 +763,3 @@ _REMOVED_IN_V2 = {
 # Kept from type checkers, which would otherwise accept any name on this module.
 if not TYPE_CHECKING:  # pragma: no branch
     __getattr__ = removed_names_getattr(__name__, _REMOVED_IN_V2)
-
-
-def enclosing_tool_calls(usage: RunUsage) -> int:
-    """How many tool calls reserved against `usage`'s `tool_calls_limit` are running the current task.
-
-    These are calls like the one delegating to the current run, which aren't counted in `usage.tool_calls` until
-    they finish, so a child budget made absolute from `usage` should add them.
-    """
-    return reserved_enclosing_tool_calls(usage)
