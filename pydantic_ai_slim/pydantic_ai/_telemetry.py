@@ -42,7 +42,14 @@ if TYPE_CHECKING:
     from ._run_context import RunContext
     from .capabilities.abstract import AbstractCapability
 
-__all__ = ('RunInstrumentation', 'SpanReference', 'bind_run_span', 'bind_tool_call_span', 'current_run_span')
+__all__ = (
+    'RunInstrumentation',
+    'SpanReference',
+    'bind_run_span',
+    'bind_tool_call_span',
+    'current_run_span',
+    'run_span_not_recording',
+)
 
 # Raised to defer, skip, retry or replace a call, not because it failed.
 _CONTROL_FLOW = (
@@ -108,7 +115,8 @@ class SpanReference:
 class _BoundRunSpan(NamedTuple):
     """The run span `Instrumentation` opened for one run."""
 
-    span: SpanReference
+    span: SpanReference | None
+    """`None` when the run span isn't recording."""
     run_id: str | None
 
 
@@ -120,7 +128,7 @@ def bind_run_span(span: Span, *, run_id: str | None) -> Generator[None]:
     """Make `span` the run span that the run's contexts reference, for the span's lifetime."""
     reference = SpanReference.of(span)
     previous = _bound_run_span.get()
-    _bound_run_span.set(None if reference is None else _BoundRunSpan(reference, run_id))
+    _bound_run_span.set(_BoundRunSpan(reference, run_id))
     try:
         yield
     finally:
@@ -132,6 +140,12 @@ def current_run_span(run_id: str | None) -> SpanReference | None:
     """The run span bound for `run_id`, to store on a context built while it's open."""
     bound = _bound_run_span.get()
     return bound.span if bound is not None and bound.run_id == run_id else None
+
+
+def run_span_not_recording(run_id: str | None) -> bool:
+    """Whether a run span is bound for `run_id` and isn't recording. Without a bound run span, it is `False`."""
+    bound = _bound_run_span.get()
+    return bound is not None and bound.run_id == run_id and bound.span is None
 
 
 class _TracedRun(NamedTuple):

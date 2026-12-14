@@ -26,6 +26,7 @@ from ._output import (
 )
 from ._parts_manager import tool_def_ui_visibility
 from ._run_context import AgentDepsT, RunContext, set_current_run_context
+from ._telemetry import run_span_not_recording
 from ._tool_args_trace import ToolArgsTrace
 from .concurrency import AbstractConcurrencyLimiter, get_concurrency_context
 from .exceptions import (
@@ -710,7 +711,12 @@ class ToolManager(Generic[AgentDepsT]):
         assert self.ctx is not None
         cap = self.root_capability
         trace: ToolArgsTrace | None = None
-        if cap is not None and self.ctx.trace_include_content and tool.tool_def.kind != 'output':
+        if (
+            cap is not None
+            and self.ctx.trace_include_content
+            and tool.tool_def.kind != 'output'
+            and not run_span_not_recording(self.ctx.run_id)
+        ):
             validation_hooks = cap._can_change_validated_args  # pyright: ignore[reportPrivateUsage]
             if validation_hooks or cap._can_change_executed_args:  # pyright: ignore[reportPrivateUsage]
                 trace = ToolArgsTrace(validation_hooks=validation_hooks)

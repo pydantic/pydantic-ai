@@ -45,7 +45,9 @@ from pydantic_ai import (
     ToolReturnPart,
     UserPromptPart,
     _otel_messages,
+    tool_manager,
 )
+from pydantic_ai._tool_args_trace import ToolArgsTrace
 from pydantic_ai._utils import get_traceparent
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
 from pydantic_ai.capabilities import (
@@ -105,7 +107,7 @@ with try_import():
     from opentelemetry.sdk.trace import ReadableSpan, Span, SpanProcessor, TracerProvider
     from opentelemetry.sdk.trace.export import SimpleSpanProcessor
     from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
-    from opentelemetry.sdk.trace.sampling import ALWAYS_OFF
+    from opentelemetry.sdk.trace.sampling import ALWAYS_OFF, ALWAYS_ON
 
 try:
     import logfire
@@ -5149,6 +5151,55 @@ def test_a_hook_that_changes_one_field_of_a_single_model_parameter_marks_only_th
     assert json.loads(str((span.attributes or {})['gen_ai.tool.call.arguments'])) == {'url': REDACTED, 'method': 'GET'}
     assert SECRET_URL not in str(span.attributes)
     assert REPLACEMENT_URL not in str(span.attributes)
+
+
+@pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
+@pytest.mark.parametrize('sampled', [True, False])
+def test_the_arguments_are_traced_only_when_the_run_span_records(
+    sampled: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Nothing is serialized for a span that isn't recording, so a run the sampler drops traces no arguments."""
+    traces: list[ToolArgsTrace] = []
+
+    class SpyTrace(ToolArgsTrace):
+        def __init__(self, *, validation_hooks: bool) -> None:
+            super().__init__(validation_hooks=validation_hooks)
+            traces.append(self)
+
+    monkeypatch.setattr(tool_manager, 'ToolArgsTrace', SpyTrace)
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider(sampler=ALWAYS_ON if sampled else ALWAYS_OFF)
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+
+    class ChangeUrl(AbstractCapability[Any]):
+        async def before_tool_execute(
+            self, ctx: RunContext[Any], *, call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, Any]
+        ) -> dict[str, Any]:
+            return {**args, 'url': REPLACEMENT_URL}
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('fetch', {'url': SECRET_URL}, tool_call_id='c1')])
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(
+        FunctionModel(model_fn),
+        capabilities=[
+            Instrumentation(
+                settings=InstrumentationSettings(version=5, include_content=True, tracer_provider=provider)
+            ),
+            ChangeUrl(),
+        ],
+    )
+
+    @agent.tool_plain
+    def fetch(url: str) -> str:
+        return url
+
+    result = agent.run_sync('Hello')
+
+    assert result.output == 'done'
+    assert len(traces) == (1 if sampled else 0)
 
 
 @pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
