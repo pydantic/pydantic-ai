@@ -9,8 +9,9 @@ other. Only the orchestrator's own agent gets these tools (`web.orchestrator`), 
 import asyncio
 import functools
 from collections import defaultdict
-from collections.abc import Awaitable, Callable, Sequence
-from dataclasses import dataclass, field
+from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, ParamSpec
 
 import anyio
@@ -22,7 +23,7 @@ from pydantic_ai.messages import ModelMessage, ModelRequest, ModelRequestPart, T
 from pydantic_ai_harness.ask_user import AskUserAnswer
 from pydantic_ai_pax.builtin_plugins.web.client import SessionView, WaitOutcome
 from pydantic_ai_pax.builtin_plugins.web.local_client import LocalClient, live_session
-from pydantic_ai_pax.builtin_plugins.web.protocol import Item, SessionsChanged
+from pydantic_ai_pax.builtin_plugins.web.protocol import Item, SessionsChanged, TurnEnded
 from pydantic_ai_pax.builtin_plugins.web.workspaces import required_workspaces, workspace_session
 from pydantic_ai_pax.builtin_plugins.workspaces import Workspaces, describe
 from pydantic_ai_pax.builtin_plugins.workspaces.manager import works_in
@@ -57,8 +58,8 @@ class _Link:
     view: SessionView
     task: asyncio.Task[None]
     live_id: str
-    reported: set[str] = field(default_factory=set[str])
-    """The open approvals `session_wait` has reported, which it no longer returns for."""
+    users: int = 0
+    """The tool calls using it now."""
 
 
 def _cut(text: str, chars: int) -> str:
@@ -165,13 +166,17 @@ class WorkspaceTools:
         """One per workspace, so tool calls the model makes at once follow its session once, not once each."""
         self._turns: dict[str, tuple[str, InFlightWork[None]]] = {}
         """Per workspace, the live session a run tracks and its work, until it settles."""
+        self._reported: defaultdict[str, set[str]] = defaultdict(set[str])
+        """Per workspace, the open approvals `session_wait` has reported, which it no longer returns for."""
+        self._ended: dict[str, tuple[str, TurnEnded]] = {}
+        """Per workspace no longer followed, its live session and how its last turn ended, which a snapshot leaves out."""
 
     def workspaces(self) -> Workspaces:
         """The registry with the kinds the `workspaces` plugin is configured with; `RuntimeError` while it is off."""
         return required_workspaces(self.service.host.plugins)
 
     async def view(self, workspace_id: str, *, start: bool = False) -> SessionView:
-        """The workspace's session, followed from first use until it closes; with `start`, a new one if it has none."""
+        """The workspace's session, followed until `disconnect`; with `start`, a new one if it has none."""
         async with self._locks[workspace_id]:
             link = self.links.get(workspace_id)
             if link is not None and not link.view.closed and await self._in_checkout(workspace_id, link.live_id):
@@ -179,6 +184,8 @@ class WorkspaceTools:
             await self.disconnect(workspace_id)
             channel = await workspace_session(self.service, workspace_id, start=start)
             view = SessionView(LocalClient(self.service, channel.session.id))
+            if (ended := self._ended.pop(workspace_id, None)) is not None and ended[0] == channel.session.id:
+                view.last_turn = ended[1]
             task = asyncio.create_task(view.follow(), name=f'pax-orchestrator-{workspace_id}')
             self.links[workspace_id] = _Link(view=view, task=task, live_id=channel.session.id)
             with anyio.move_on_after(CONNECT_TIMEOUT):
@@ -199,21 +206,49 @@ class WorkspaceTools:
             return False
         return works_in(session.workspace, (await self.workspaces().get(workspace_id)).path)
 
+    @asynccontextmanager
+    async def _using(self, workspace_id: str, *, start: bool = False) -> AsyncGenerator[SessionView]:
+        """The workspace's session for one tool call, after which it is followed only while a tracked turn runs.
+
+        Following counts as watching, which keeps an idle session from closing or being archived.
+        """
+        view = await self.view(workspace_id, start=start)
+        link = self.links[workspace_id]
+        link.users += 1
+        try:
+            yield view
+        finally:
+            link.users -= 1
+            if self._release(workspace_id, link):
+                await _ended(link)
+
+    def _release(self, workspace_id: str, link: _Link) -> bool:
+        """Stop following the link once no tool call uses or opens it and no tracked turn runs; whether it stopped."""
+        if (
+            link.users
+            or workspace_id in self._turns
+            or self._locks[workspace_id].locked()
+            or self.links.get(workspace_id) is not link
+        ):
+            return False
+        del self.links[workspace_id]
+        link.task.cancel()
+        if link.view.last_turn is not None:
+            self._ended[workspace_id] = (link.live_id, link.view.last_turn)
+        return True
+
     async def disconnect(self, workspace_id: str) -> None:
         """Stop following a workspace's session, which stays open until it is idle."""
-        link = self.links.pop(workspace_id, None)
-        if link is None:
-            return
-        link.task.cancel()
-        with anyio.CancelScope(shield=True):
-            await asyncio.gather(link.task, return_exceptions=True)
+        if (link := self.links.pop(workspace_id, None)) is not None:
+            link.task.cancel()
+            await _ended(link)
 
     async def close(self) -> None:
         """Stop following every workspace's session, and tracking its turn."""
-        for _, work in list(self._turns.values()):
-            work.cancel()
         for workspace_id in list(self.links):
             await self.disconnect(workspace_id)
+        for _, work in list(self._turns.values()):
+            work.cancel()
 
     def _track(self, ctx: RunContext[None], workspace_id: str, live_id: str) -> None:
         """Track the workspace session's work in the run's `in_flight` as detached work, settled once the session is idle."""
@@ -227,6 +262,8 @@ class WorkspaceTools:
         def untrack() -> None:
             unsubscribe()
             del self._turns[workspace_id]
+            if (link := self.links.get(workspace_id)) is not None:
+                self._release(workspace_id, link)
 
         def settle() -> None:
             session = live_session(self.service, live_id)
@@ -290,6 +327,8 @@ class WorkspaceTools:
         if (tracked := self._turns.get(workspace)) is not None:
             tracked[1].cancel()  # Forgotten: a kept checkout's session goes on, untracked.
         del self._locks[workspace], service.workspace_locks[workspace]
+        self._reported.pop(workspace, None)
+        self._ended.pop(workspace, None)
         service.hub.publish(SessionsChanged())
         kept = 'removed' if destroyed.teardown == 'remove' else 'kept'
         return f'Destroyed workspace {destroyed.id}; its checkout at {destroyed.path} was {kept}, its branch kept.'
@@ -297,43 +336,44 @@ class WorkspaceTools:
     async def session_start(self, ctx: RunContext[None], workspace: str, prompt: str) -> str:
         """Start a session in the workspace, unless it has one, and send it `prompt`; then `session_wait`."""
         _prompt_only(prompt)
-        view = await self.view(workspace, start=True)
-        live_id = self.links[workspace].live_id
-        await view.send(prompt)
-        self._track(ctx, workspace, live_id)
-        assert view.session is not None, 'a followed view has its snapshot'
-        return (
-            f'Workspace {workspace} runs session {view.session.id}, listed in the sidebar under its repository; '
-            'the prompt is sent. Wait with `session_wait`.'
-        )
+        async with self._using(workspace, start=True) as view:
+            await self._send(ctx, workspace, view, prompt)
+            assert view.session is not None, 'a followed view has its snapshot'
+            return (
+                f'Workspace {workspace} runs session {view.session.id}, listed in the sidebar under its repository; '
+                'the prompt is sent. Wait with `session_wait`.'
+            )
 
     async def session_send(self, ctx: RunContext[None], workspace: str, text: str) -> str:
         """Send another prompt to the workspace's session; it queues behind a running turn."""
         _prompt_only(text)
-        view = await self.view(workspace)
+        async with self._using(workspace) as view:
+            await self._send(ctx, workspace, view, text)
+        return 'Sent. Wait with `session_wait`.'
+
+    async def _send(self, ctx: RunContext[None], workspace: str, view: SessionView, text: str) -> None:
         live_id = self.links[workspace].live_id
         await view.send(text)
         self._track(ctx, workspace, live_id)
-        return 'Sent. Wait with `session_wait`.'
 
     async def session_read(self, workspace: str, last: int = 5) -> str:
         """The workspace's session in short: whether a turn runs, what it asks, and its `last` items."""
-        view = await self.view(workspace)
-        items = view.items
-        title = view.session.title if view.session is not None else None
-        lines = [f'Workspace {workspace}: {"a turn is running" if view.running else "idle"}; session {title!r}.']
-        if view.last_turn is not None:
-            lines.append(
-                f'Last turn: {view.last_turn.outcome}'
-                + (f' ({view.last_turn.error})' if view.last_turn.error else '')
-                + '.'
-            )
-        if asked := _asked(view):
-            lines.append(asked)
-        shown = items[-last:] if last > 0 else []
-        lines.append(f'Last {len(shown)} of {len(items)} items:')
-        lines += [summarize(item) for item in shown]
-        return '\n'.join(lines)
+        async with self._using(workspace) as view:
+            items = view.items
+            title = view.session.title if view.session is not None else None
+            lines = [f'Workspace {workspace}: {"a turn is running" if view.running else "idle"}; session {title!r}.']
+            if view.last_turn is not None:
+                lines.append(
+                    f'Last turn: {view.last_turn.outcome}'
+                    + (f' ({view.last_turn.error})' if view.last_turn.error else '')
+                    + '.'
+                )
+            if asked := _asked(view):
+                lines.append(asked)
+            shown = items[-last:] if last > 0 else []
+            lines.append(f'Last {len(shown)} of {len(items)} items:')
+            lines += [summarize(item) for item in shown]
+            return '\n'.join(lines)
 
     async def session_wait(self, ctx: RunContext[None], workspace: str, timeout: float = 300) -> str:
         """Wait up to `timeout` seconds until the turn ends or the session asks something; then its final answer.
@@ -341,27 +381,27 @@ class WorkspaceTools:
         It also returns when a tool call or a plan first waits for the user's approval. The reply also names the
         other workspaces this run prompted that are still busy.
         """
-        view = await self.view(workspace)
-        link = self.links[workspace]
-        link.reported.intersection_update(view.questions)
-        turns = ctx.in_flight.live(kind=TURN_KIND)
-        turn = next((work for work in turns if work.name == workspace), None)
-        outcome = await view.wait(timeout=min(max(timeout, 0), MAX_WAIT), ignoring=link.reported)
-        if outcome == 'idle' and turn is not None:
-            # The session goes idle just after its page hears the turn end, or stays busy with a command.
-            with anyio.move_on_after(SETTLE_GRACE):
-                await turn.wait()
-            # Another turn may have started meanwhile.
-            outcome = await view.wait(timeout=0, ignoring=link.reported)
-        running = [work.name for work in ctx.in_flight.live(kind=TURN_KIND) if work.name != workspace]
-        return await self._waited(workspace, link, view, outcome) + (
-            f'\nStill running: workspaces {", ".join(running)}.' if running else ''
-        )
+        async with self._using(workspace) as view:
+            live_id, reported = self.links[workspace].live_id, self._reported[workspace]
+            reported.intersection_update(view.questions)
+            turns = ctx.in_flight.live(kind=TURN_KIND)
+            turn = next((work for work in turns if work.name == workspace), None)
+            outcome = await view.wait(timeout=min(max(timeout, 0), MAX_WAIT), ignoring=reported)
+            if outcome == 'idle' and turn is not None:
+                # The session goes idle just after its page hears the turn end, or stays busy with a command.
+                with anyio.move_on_after(SETTLE_GRACE):
+                    await turn.wait()
+                # Another turn may have started meanwhile.
+                outcome = await view.wait(timeout=0, ignoring=reported)
+            running = [work.name for work in ctx.in_flight.live(kind=TURN_KIND) if work.name != workspace]
+            return await self._waited(workspace, live_id, view, outcome) + (
+                f'\nStill running: workspaces {", ".join(running)}.' if running else ''
+            )
 
-    async def _waited(self, workspace: str, link: _Link, view: SessionView, outcome: WaitOutcome) -> str:
+    async def _waited(self, workspace: str, live_id: str, view: SessionView, outcome: WaitOutcome) -> str:
         approvals = [request.id for request in view.questions.values() if request.needs_user_approval]
         if outcome == 'asking':
-            link.reported.update(approvals)
+            self._reported[workspace].update(approvals)
             if view.questions and all(request.needs_user_approval for request in view.questions.values()):
                 return (
                     f'Workspace {workspace} waits for the user to approve a tool call or a plan, which only they can do, in its '
@@ -373,7 +413,7 @@ class WorkspaceTools:
         if outcome == 'closed':
             await self.disconnect(workspace)
             # Following also ends when it falls too far behind, while the session goes on.
-            if live_session(self.service, link.live_id) is None:
+            if live_session(self.service, live_id) is None:
                 return f'The session of workspace {workspace} closed.'
             return f'Lost track of the session of workspace {workspace}, which is still open. Wait again to follow it.'
         answer = next((item.text for item in reversed(view.items) if item.kind == 'assistant'), '')
@@ -382,8 +422,8 @@ class WorkspaceTools:
 
     async def session_interrupt(self, workspace: str) -> str:
         """Stop the workspace's running turn, as Esc does."""
-        view = await self.view(workspace)
-        stopped = await view.client.interrupt()
+        async with self._using(workspace) as view:
+            stopped = await view.client.interrupt()
         return 'Interrupted.' if stopped else 'Nothing was running.'
 
     async def session_answer(self, workspace: str, request: str, answers: list[SessionAnswer] | None = None) -> str:
@@ -391,14 +431,19 @@ class WorkspaceTools:
 
         An approval the session asks for, of a tool call or a plan, is the user's to answer.
         """
-        view = await self.view(workspace)
-        if request not in view.questions:
-            return f'Workspace {workspace} has no open question {request!r}.'
-        if view.questions[request].needs_user_approval:
-            return f'Not answered: request {request!r} asks for an approval, which only the user can give.'
-        given = None if answers is None else [_answer(answer) for answer in answers]
-        await view.answer(request, given)
+        async with self._using(workspace) as view:
+            if request not in view.questions:
+                return f'Workspace {workspace} has no open question {request!r}.'
+            if view.questions[request].needs_user_approval:
+                return f'Not answered: request {request!r} asks for an approval, which only the user can give.'
+            given = None if answers is None else [_answer(answer) for answer in answers]
+            await view.answer(request, given)
         return 'Answered. Wait with `session_wait`.'
+
+
+async def _ended(link: _Link) -> None:
+    with anyio.CancelScope(shield=True):
+        await asyncio.gather(link.task, return_exceptions=True)
 
 
 def _prompt_only(text: str) -> None:

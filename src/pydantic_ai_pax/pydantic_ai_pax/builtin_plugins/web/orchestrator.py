@@ -284,9 +284,11 @@ class Orchestrator:
         self.answerer.reply(request_id, answers)
 
     async def clear(self) -> None:
-        """Start a new orchestrator chat, forgetting this one; its workspaces are kept."""
+        """Start a new orchestrator chat, forgetting this one; its workspaces are kept, their sessions no longer followed."""
         if self.running:
             raise RuntimeError('Stop the orchestrator before starting a new chat.')
+        if self._tools is not None:
+            await self._tools.close()
         await to_thread.run_sync(functools.partial(self.path.unlink, missing_ok=True))
         self._unsaved = None
         self._send(await self.state())

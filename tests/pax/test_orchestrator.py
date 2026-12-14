@@ -414,6 +414,45 @@ async def test_a_runs_session_turns_are_its_in_flight_work(
         assert blocking.state == 'cancelled' and tools.links == {}, 'no longer tracked'
 
 
+async def test_an_idle_workspace_session_is_no_longer_followed(tmp_path: Path, repository: Path) -> None:
+    """Once its turn settles, a workspace's session is no longer watched, so it can close when idle or be archived."""
+    async with parent(tmp_path) as made:
+        tools = made.tools
+        workspace = await created(tools, repository)
+        await tools.session_start(made.ctx, workspace, 'block')
+        await made.blocked.wait()
+        [session] = made.sessions_in((await tools.workspaces().get(workspace)).path)
+        assert session.watchers == 1, 'followed while its turn runs'
+        await tools.session_interrupt(workspace)
+        assert 'is idle' in await tools.session_wait(made.ctx, workspace, timeout=10)
+        assert (tools.links, session.watchers) == ({}, 0)
+        assert 'idle' in await tools.session_read(workspace)
+        assert (tools.links, session.watchers) == ({}, 0), 'followed only while read'
+
+        await tools.session_send(made.ctx, workspace, 'say hi')
+        [turn], link = made.ctx.in_flight.live(), tools.links[workspace]
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            await turn.wait()
+            await asyncio.gather(link.task, return_exceptions=True)
+        assert (tools.links, session.watchers) == ({}, 0), 'released once settled, with no tool call'
+
+        # A new orchestrator chat stops following the sessions the old one drove.
+        orchestrator = made.orchestrator
+
+        def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) == 1:
+                return ModelResponse(parts=[ToolCallPart('session_send', {'workspace': workspace, 'text': 'block'})])
+            return ModelResponse(parts=[TextPart('Sent.')])
+
+        agent = orchestrator.agent()
+        with agent.override(model=FunctionModel(model)):
+            await agent.run('go')
+        assert session.busy and session.watchers == 1
+        await orchestrator.clear()
+        assert session.watchers == 0
+        await made.tools.session_interrupt(workspace)
+
+
 async def test_a_sessions_turn_outlives_the_run_that_started_it(
     tmp_path: Path, repository: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
