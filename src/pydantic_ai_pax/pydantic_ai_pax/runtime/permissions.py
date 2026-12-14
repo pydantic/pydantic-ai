@@ -16,7 +16,7 @@ import inspect
 import unicodedata
 from collections.abc import Awaitable, Callable, Generator, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Literal, TypeGuard
 
@@ -223,6 +223,7 @@ def session_permissions(
     `unattended_only`.
     """
     cells: dict[tuple[str, int, str, str, str | None], bool] = {}
+    denials = _Denials()
     # One review at a time: each claims its request before the call, but not its tokens, so parallel reviews could
     # each pass the same remaining budget.
     one_at_a_time = anyio.Lock()
@@ -235,7 +236,7 @@ def session_permissions(
         typed, planning = typed_prompt(), plan_mode()
         async with one_at_a_time:
             with capture_run_messages() as reviewed:
-                cleared = await review_call(ctx, call, typed if mine else None, cells=cells)
+                cleared = await review_call(ctx, call, typed if mine else None, cells=cells, denials=denials)
         if reviewed and record_usage is not None:
             await record_usage(ctx.conversation_id, reviewed)
         # A steer during the review may withdraw what the user asked for in this conversation.
@@ -261,6 +262,7 @@ async def review_call(
     prompt: str | Sequence[UserContent] | None = None,
     *,
     cells: dict[tuple[str, int, str, str, str | None], bool] | None = None,
+    denials: '_Denials | None' = None,
 ) -> bool:
     """Whether a command `auto` leaves undecided runs: the run's model clears it, through harness `ApprovalReviewer`.
 
@@ -270,7 +272,8 @@ async def review_call(
     a cell, one with no model call to review, or one whose prompt has attachments the reviewer can't read goes to
     the user. Without a request-response model, `auto` stays rule-based and the command runs.
 
-    The latest cell's verdict is kept in `cells`, by run step, cell and prompt, so its other commands reuse it.
+    The latest cell's verdict is kept in `cells`, by run step, cell and prompt, so its other commands reuse it, and
+    `denials` keeps the denials found in the run's messages, so each review reads only what was added since.
     """
     if not is_request_response_model(ctx.model):
         return True
@@ -281,7 +284,7 @@ async def review_call(
         if len(texts) < len(prompt):
             return False
         prompt = '\n\n'.join(texts)
-    if made is None or _denied_before(ctx, call):
+    if made is None or _denied_before(ctx, call, denials or _Denials()):
         return False
     key = (ctx.run_id or '', ctx.run_step, made.tool_call_id, made.args_as_json_str(), prompt)
     if made is not call and cells is not None and key in cells:
@@ -327,7 +330,7 @@ def _written_in(ctx: RunContext[AgentDepsT], call: ToolCallPart, code: str) -> b
     return command is not None and (command in code or repr(command)[1:-1] in code)
 
 
-def _denied_before(ctx: RunContext[AgentDepsT], call: ToolCallPart) -> bool:
+def _denied_before(ctx: RunContext[AgentDepsT], call: ToolCallPart, denials: '_Denials') -> bool:
     """Whether the same command was denied earlier in the run's messages or the running cell, also in a `run_code` cell.
 
     Only the command counts, so a retry that changes how it runs, such as its timeout, is still the denied command.
@@ -335,7 +338,7 @@ def _denied_before(ctx: RunContext[AgentDepsT], call: ToolCallPart) -> bool:
     command = _command(ctx, call.tool_name, call.args_as_dict())
     return command is not None and any(
         name == call.tool_name and _command(ctx, name, earlier) == command
-        for name, earlier in _denied_calls(ctx.messages) + _denied_in_running_cell(ctx)
+        for name, earlier in denials.read(ctx.messages) + _denied_in_running_cell(ctx)
     )
 
 
@@ -345,24 +348,46 @@ def _command(ctx: RunContext[AgentDepsT], tool_name: str, args: dict[str, Any]) 
     return shell_command(tool_def, args) if tool_def is not None else None
 
 
-def _denied_calls(messages: Sequence[ModelMessage]) -> list[tuple[str, dict[str, Any]]]:
-    """The tool and arguments of each denied call in `messages`, and of each denied call code mode records.
+@dataclass
+class _Denials:
+    """The denied calls in a run's messages, read incrementally: a review reads only the messages added since the last.
 
-    Each is read when its denial is, so a later call that reuses its id can't change what was denied.
+    Each is read when its denial is, so a later call that reuses its id can't change what was denied. A message list
+    whose start or read prefix changed, as compaction does, is read again from the start.
     """
-    calls: dict[str, ToolCallPart] = {}
-    denied: list[ToolCallPart] = []
-    for part in (part for message in messages for part in message.parts):
-        if isinstance(part, ToolCallPart):
-            calls[part.tool_call_id] = part
-        elif isinstance(part, ToolReturnPart):
-            denied += _denied_by(part, calls)
-    return [(call.tool_name, call.args_as_dict()) for call in denied]
+
+    messages: Sequence[ModelMessage] = ()
+    read_count: int = 0
+    first: ModelMessage | None = None
+    last: ModelMessage | None = None
+    calls: dict[str, ToolCallPart] = field(default_factory=dict[str, ToolCallPart])
+    denied: list[tuple[str, dict[str, Any]]] = field(default_factory=list[tuple[str, dict[str, Any]]])
+
+    def read(self, messages: Sequence[ModelMessage]) -> list[tuple[str, dict[str, Any]]]:
+        """The tool and arguments of each denied call in `messages`, and of each denied call code mode records."""
+        start = self.read_count
+        unchanged = (
+            messages is self.messages
+            and start <= len(messages)
+            and (start == 0 or (messages[0] is self.first and messages[start - 1] is self.last))
+        )
+        if not unchanged:
+            self.messages, self.calls, self.denied, start = messages, {}, [], 0
+        for part in (part for message in messages[start:] for part in message.parts):
+            if isinstance(part, ToolCallPart):
+                self.calls[part.tool_call_id] = part
+            elif isinstance(part, ToolReturnPart):
+                self.denied += [(call.tool_name, call.args_as_dict()) for call in _denied_by(part, self.calls)]
+        self.read_count = len(messages)
+        self.first, self.last = (messages[0], messages[-1]) if messages else (None, None)
+        return self.denied
 
 
 def _denied_by(part: ToolReturnPart, calls: dict[str, ToolCallPart]) -> list[ToolCallPart]:
     """The calls `part` shows were denied: its own, and those of the `run_code` cell it returns."""
     own = [calls[part.tool_call_id]] if part.outcome == 'denied' and part.tool_call_id in calls else []
+    if part.metadata is None:
+        return own
     try:
         cell = _CellRecord.model_validate(part.metadata)
     except ValidationError:

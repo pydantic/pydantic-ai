@@ -776,6 +776,37 @@ async def test_plan_mode_turned_on_during_the_review_sends_the_command_to_the_us
     assert not await permissions.review(ctx, call)
 
 
+async def test_a_command_denied_earlier_in_the_run_asks_again_without_a_review(tmp_path: Path) -> None:
+    """Each review reads only the messages added since the last, and still finds a denial from an earlier step."""
+    (tmp_path / 'doomed').mkdir()
+    asked: list[PermissionRequest] = []
+    reviews: list[str] = []
+
+    async def deny(held: PermissionRequest) -> PermissionDecision:
+        asked.append(held)
+        return PermissionDecision(approved=False)
+
+    calls = iter([ToolCallPart('shell', {'command': 'ls doomed'}, tool_call_id=f'call{n}') for n in range(2)])
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if info.output_tools:
+            reviews.append(reviewer_prompt(messages))
+            return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {'response': 'yes'})])
+        return ModelResponse(parts=[next(calls, TextPart('done'))])
+
+    permissions = session_permissions(lambda: 'auto', conversation_id=lambda: 'c')
+    capabilities = [
+        LocalWorkspace(tmp_path),
+        Shell[object](tools=['shell'], denied_commands=[]),
+        *permissions,
+        approval_handler(deny),
+    ]
+    await Agent(FunctionModel(respond), capabilities=capabilities).run('go', conversation_id='c')
+
+    assert [request.subject for request in asked] == ['ls doomed', 'ls doomed']
+    assert len(reviews) == 1
+
+
 @dataclass
 class _Started(AbstractCapability[object]):
     """Sets `started` when a `shell` call reaches its checks."""
