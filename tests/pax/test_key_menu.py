@@ -9,7 +9,7 @@ from termflow.tui.textinput import TextInputResult
 
 from pydantic_ai.exceptions import UserError
 from pydantic_ai_pax.config import api_keys
-from pydantic_ai_pax.config.credential_store import save_codex_credentials
+from pydantic_ai_pax.config.credential_store import save_credentials
 from pydantic_ai_pax.ui.menus import key_menu
 from pydantic_ai_pax.ui.menus.dialogs import run_settings_menu
 from pydantic_ai_pax.ui.menus.field_menu import FieldMenu, is_save_and_close, save_and_close_item
@@ -165,12 +165,12 @@ def test_storage_rename_and_delete() -> None:
     api_keys.save_key(name='OTHER', value='other')
     with pytest.raises(ValueError, match='already exists'):
         api_keys.rename_key(name='KEY', new_name='OTHER')
-    save_codex_credentials(account='vllm', value='{"token":{"name":"KEY"}}')
-    save_codex_credentials(account='openrouter', value='{"token":"inline"}')
+    save_credentials(account='vllm', value='{"token":{"name":"KEY"}}')
+    save_credentials(account='openrouter', value='{"token":"inline"}')
     assert api_keys.key_users(name='KEY') == ['vllm']
     with pytest.raises(ValueError, match='used by vllm'):
         api_keys.rename_key(name='KEY', new_name='NEW')
-    save_codex_credentials(account='vllm', value='broken')
+    save_credentials(account='vllm', value='broken')
     with pytest.raises(UserError, match='invalid vllm'):
         api_keys.key_users(name='KEY')
     api_keys.delete_key(name='MISSING')
@@ -180,7 +180,7 @@ def test_storage_rename_and_delete() -> None:
 def test_rename_preserves_other_keys() -> None:
     api_keys.save_key(name='KEY', value='secret')
     api_keys.save_key(name='OTHER', value='other-secret')
-    save_codex_credentials(account='vllm', value='{"token":{"name":"OTHER"}}')
+    save_credentials(account='vllm', value='{"token":{"name":"OTHER"}}')
     assert api_keys.rename_key(name='KEY', new_name=' new ') == 'Renamed KEY to NEW.'
     assert set(api_keys.load_keys()) == {'NEW', 'OTHER'}
     assert api_keys.resolve_key(token=api_keys.KeyReference(name='NEW')) == 'secret'

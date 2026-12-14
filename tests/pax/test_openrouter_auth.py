@@ -225,7 +225,7 @@ async def test_browser_failure_preserves_connection(
     else:
         with pytest.raises(UserError, match='Login failed'):
             await openrouter.connect(context, [], console=QUIET)
-    raw = openrouter.load_codex_credentials(account='openrouter')
+    raw = openrouter.load_credentials(account='openrouter')
     assert raw is not None
     assert openrouter.Connection.model_validate_json(raw) == original
     assert context.settings.model != 'openrouter:my/model'

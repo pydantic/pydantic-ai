@@ -313,11 +313,11 @@ async def _sign_in(menu: AccountsMenu, target: str | None, *, login: Login, mess
         menu.notice = None
         return
     menu.focus = target
+    await menu.usage.stop(target)
     try:
         menu.notice = await login([target])
     except (UserError, ValueError) as exc:
         menu.notice = str(exc)
-    menu.usage.forget(target)
     messages.append(menu.notice)
 
 

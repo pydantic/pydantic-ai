@@ -9,7 +9,7 @@ import pytest
 
 from pydantic_ai.exceptions import UserError
 from pydantic_ai_pax.config import api_keys
-from pydantic_ai_pax.config.credential_store import load_codex_credentials
+from pydantic_ai_pax.config.credential_store import load_credentials
 from pydantic_ai_pax.models import compatible, openrouter
 
 
@@ -93,8 +93,8 @@ def test_connection_save_and_rename_share_lock(monkeypatch: pytest.MonkeyPatch, 
         saving.result(timeout=5)
     with pytest.raises(ValueError, match='used by'):
         api_keys.rename_key(name='KEY', new_name='NEW')
-    previous = load_codex_credentials(account=provider)
+    previous = load_credentials(account=provider)
     api_keys.delete_key(name='KEY')
     with pytest.raises(UserError, match='no longer exists'):
         save()
-    assert load_codex_credentials(account=provider) == previous
+    assert load_credentials(account=provider) == previous
