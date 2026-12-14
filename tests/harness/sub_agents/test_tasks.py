@@ -5,6 +5,7 @@ import gc
 import json
 import os
 import sys
+import time
 import weakref
 from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Callable, Sequence
 from contextlib import asynccontextmanager
@@ -2315,9 +2316,15 @@ async def test_delete_removes_saved_tasks_an_owner_did_not_load(tmp_path: Path, 
         (tmp_path / '.index').unlink()
     # Left running by a process that has exited.
     interrupted = tmp_path / f'{gone}.json'
-    interrupted.write_text(json.dumps({**json.loads(interrupted.read_text()), 'status': 'running', 'owner_pid': None}))
+    saved = {**json.loads(interrupted.read_text()), 'status': 'running'}
+    interrupted.write_text(json.dumps({**saved, 'owner_pid': None}))
+    # Still run by this live process, which keeps saving it.
+    live = 'd' * 32
+    (tmp_path / f'{live}.json').write_text(
+        json.dumps({**saved, 'id': live, 'owner_pid': os.getpid(), 'started_at': time.time()})
+    )
     assert await DelegationTasks(directory=tmp_path).delete('gone') == [gone]
-    assert [path.name for path in tmp_path.glob('*.json')] == [f'{kept}.json']
+    assert sorted(path.name for path in tmp_path.glob('*.json')) == [f'{kept}.json', f'{live}.json']
     assert list(json.loads((tmp_path / '.index').read_bytes())['tasks']) == [kept]
     async with DelegationTasks(directory=tmp_path).opened() as reopened:
         assert list(reopened.records) == [kept]

@@ -1333,8 +1333,12 @@ async def test_deleting_a_conversation_deletes_its_delegated_tasks(tmp_path: Pat
                 record.status, record.outcome = 'finished', 'ok'
                 await owner.restore(record)
                 router.progress[record.id] = Status(activity='done')
+                router.partial[record.id] = 'streamed'
+                router.partial_truncated.add(record.id)
+                router.started[record.id] = view
             await sessions.delete('gone')
-            assert list(owner.records) == list(router.progress) == [other.id]
+            assert list(owner.records) == list(router.progress) == list(router.partial) == [other.id]
+            assert router.partial_truncated == set(router.started) == {other.id}
         assert sorted(path.name for path in directory.glob('*.json')) == [f'{other.id}.json']
         assert list(json.loads((directory / '.index').read_bytes())['tasks']) == [other.id]
         async with router.opened(view=view) as reopened:
