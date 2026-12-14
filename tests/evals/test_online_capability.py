@@ -12,7 +12,7 @@ from .._inline_snapshot import snapshot
 from ..conftest import try_import
 
 with try_import() as imports_successful:
-    from opentelemetry.trace import StatusCode
+    from opentelemetry.trace import NoOpTracerProvider, StatusCode
 
     from pydantic_ai import Agent, RunContext
     from pydantic_ai.capabilities.abstract import AbstractCapability, WrapRunHandler
@@ -821,6 +821,8 @@ class Instrumented:
     """An `Instrumentation` capability passed to this one run."""
     instrument_all: bool | None = None
     """`Agent.instrument_all()`; `None` turns it off."""
+    records_spans: bool = True
+    """`False` gives the `Instrumentation` capability a tracer provider that records nothing."""
 
 
 async def run_evaluated_agent(case: Instrumented) -> list[str | None]:
@@ -841,7 +843,10 @@ async def run_evaluated_agent(case: Instrumented) -> list[str | None]:
     )
     capabilities: list[AbstractCapability[object]] = [evaluation]
     if case.capability is not None:
-        capabilities.append(Instrumentation(settings=InstrumentationSettings(include_content=case.capability)))
+        settings = InstrumentationSettings(
+            include_content=case.capability, tracer_provider=None if case.records_spans else NoOpTracerProvider()
+        )
+        capabilities.append(Instrumentation(settings=settings))
     agent = Agent(TestModel(custom_output_text=OUTPUT), capabilities=capabilities)
     if case.agent == 'off':
         agent.instrument = False
@@ -900,6 +905,9 @@ CONTENT_WITHHELD = [
     Instrumented(id='instrument_all_without_content', instrument_all=False),
     Instrumented(
         id='capability_without_content_under_instrument_all_with_content', capability=False, instrument_all=True
+    ),
+    Instrumented(
+        id='capability_without_content_and_a_tracer_that_records_nothing', capability=False, records_spans=False
     ),
 ]
 

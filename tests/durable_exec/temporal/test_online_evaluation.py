@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from datetime import timedelta
 
 import pytest
+from opentelemetry.trace import NoOpTracerProvider
 
 from pydantic_ai import Agent
 from pydantic_ai.capabilities.instrumentation import Instrumentation
@@ -246,6 +247,10 @@ _content_agents = {
     'worker_not_instrumented': _content_agent('worker_not_instrumented', None),
     'worker_without_content': _content_agent('worker_without_content', InstrumentationSettings(include_content=False)),
     'worker_with_content': _content_agent('worker_with_content', InstrumentationSettings(include_content=True)),
+    'worker_without_content_and_no_spans': _content_agent(
+        'worker_without_content_and_no_spans',
+        InstrumentationSettings(include_content=False, tracer_provider=NoOpTracerProvider()),
+    ),
 }
 # The workflow side of a deployment whose workflow worker doesn't instrument the agent while its activity worker may:
 # the same agent, under the same name, but uninstrumented. The worker registers only `_content_agents`.
@@ -271,6 +276,7 @@ class ContentWorkflow:
         ('worker_not_instrumented', True, 'judged prompt-sentinel'),
         ('worker_not_instrumented', False, None),
         ('worker_without_content', True, None),
+        ('worker_without_content_and_no_spans', True, None),
         ('worker_without_content', None, 'judged prompt-sentinel'),
         ('worker_with_content', True, 'judged prompt-sentinel'),
         ('worker_with_content', None, 'judged prompt-sentinel'),

@@ -14,12 +14,13 @@ from dataclasses import dataclass, field
 from typing import Annotated, Any, Self
 
 import logfire_api
-from opentelemetry.trace import NoOpTracer
 from pydantic import BaseModel, PlainSerializer, TypeAdapter, model_validator
 from typing_extensions import TypedDict
 
 from pydantic_ai.capabilities import durable_operation
+from pydantic_ai.capabilities._internal_agent import run_instrumentation
 from pydantic_ai.capabilities.abstract import AbstractCapability, WrapRunHandler
+from pydantic_ai.durable_exec._utils import agent_instrumentation_settings
 from pydantic_ai.run import AgentRunResult
 from pydantic_ai.tools import AgentDepsT, RunContext
 
@@ -247,8 +248,9 @@ class OnlineEvaluation(AbstractCapability[AgentDepsT]):
             metadata=metadata,
             target=agent_name or 'agent',
             span_reference=_parse_traceparent(logfire_api.get_context().get('traceparent')),
-            # `trace_include_content` is also `False` when the run isn't instrumented, which leaves nothing to follow.
-            include_content=None if isinstance(ctx.tracer, NoOpTracer) else ctx.trace_include_content,
+            # A run that isn't instrumented has no setting to follow. Its tracer can't tell it apart: a tracer
+            # provider that records nothing still carries the run's `include_content`.
+            include_content=None if (settings := run_instrumentation(ctx)) is None else settings.include_content,
         )
 
     def _dispatcher(self, ctx: RunContext[AgentDepsT], run: _StartedRun, output: Any, *, failed: bool) -> _Dispatch:
@@ -332,10 +334,11 @@ class OnlineEvaluation(AbstractCapability[AgentDepsT]):
             metrics=dispatch.metrics,
         )
         # The evaluators' telemetry goes to this worker, so content the run's instrumentation allows also needs this
-        # worker's to allow it. Here `trace_include_content` is the run's and the worker's together, and an
-        # uninstrumented run's `False` would withhold content the run left alone.
+        # worker's to allow it. A run that isn't instrumented keeps its content on every worker. The worker's own
+        # settings come from its agent: a worker whose tracer provider records nothing still has an `include_content`.
+        worker = agent_instrumentation_settings(ctx.agent) if ctx.agent is not None else None
         include_content = dispatch.include_content is None or (
-            dispatch.include_content and (ctx.trace_include_content or isinstance(ctx.tracer, NoOpTracer))
+            dispatch.include_content and (worker is None or worker.include_content)
         )
         _online_internal.dispatch_async(
             _online_internal.dispatch_evaluators(
