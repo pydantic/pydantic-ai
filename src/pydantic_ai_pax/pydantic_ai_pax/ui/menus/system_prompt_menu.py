@@ -88,12 +88,12 @@ def _compacts(part: object) -> bool:
 
 def _standing_prompt(request: ModelRequest) -> list[SystemPromptPart]:
     """The conversation-scoped system prompt parts `request` opens with."""
-    standing: list[SystemPromptPart] = []
-    for part in request.parts:
-        if not isinstance(part, SystemPromptPart) or part.scope == 'request':
-            break
-        standing.append(part)
-    return standing
+    parts = request.parts
+    end = next(
+        (i for i, part in enumerate(parts) if not isinstance(part, SystemPromptPart) or part.scope == 'request'),
+        len(parts),
+    )
+    return [part for part in parts[:end] if isinstance(part, SystemPromptPart)]
 
 
 def _appended_changes(messages: Sequence[ModelMessage]) -> list[InstructionDeltaPart]:
