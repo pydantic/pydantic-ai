@@ -125,6 +125,8 @@ def test_warming_failure_is_logged_not_raised(caplog: pytest.LogCaptureFixture) 
 
 
 def test_stopped_warming_imports_no_further_module(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Not a VCR test: warming makes no model request, so there is nothing to record."""
+
     imported: list[str] = []
 
     def import_module(name: str) -> None:
