@@ -171,6 +171,13 @@ async def call(
     )
 
 
+class _RecordedBeforeSkills(RecordingDurability):
+    """Replays a run recorded before `Coder` bundled `Skills`."""
+
+    async def _patched(self, patch_id: str) -> bool:
+        return patch_id != 'pydantic_ai_harness.coder.bundled_skills'
+
+
 class TestCoder:
     def test_deprecated_workspace_is_ignored(self) -> None:
         with pytest.warns(Warning, match='workspace'):
@@ -178,9 +185,10 @@ class TestCoder:
         assert coder is not None
 
     @pytest.mark.parametrize('extra_limits', [False, True])
-    async def test_durable_binding(self, tmp_path: Path, extra_limits: bool) -> None:
+    @pytest.mark.parametrize('recorded_before_skills', [False, True], ids=['new', 'recorded-before-skills'])
+    async def test_durable_binding(self, tmp_path: Path, extra_limits: bool, recorded_before_skills: bool) -> None:
         (tmp_path / '.git').mkdir()
-        durability = RecordingDurability()
+        durability = _RecordedBeforeSkills() if recorded_before_skills else RecordingDurability()
         capabilities: list[AbstractCapability[object]] = [
             LocalWorkspace(tmp_path),
             Coder(),
@@ -193,8 +201,9 @@ class TestCoder:
         assert result.output == 'done'
         assert [(name, getattr(args[0], 'method', None)) for name, args in durability.calls] == [
             ('coder__capability__workspace.call', 'ensure'),
-            # `Skills` looks for each of its project folders, `.agents/skills` and `.claude/skills`, as `for_run` starts.
-            *[('coder__capability__workspace.call', 'stat')] * 2,
+            # `Skills` looks for each of its project folders, `.agents/skills` and `.claude/skills`, as `for_run` starts,
+            # unless the run was recorded before `Coder` bundled it.
+            *[('coder__capability__workspace.call', 'stat')] * (0 if recorded_before_skills else 2),
             # `RepoContext` checks where the working directory leads before trusting nested instruction files.
             ('coder__capability__workspace.call', 'realpath'),
             ('coder__capability__workspace.call', 'exists'),

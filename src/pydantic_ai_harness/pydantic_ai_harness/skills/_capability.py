@@ -13,6 +13,7 @@ from pydantic import Field
 
 from pydantic_ai._utils import replace_no_init
 from pydantic_ai.capabilities import AbstractCapability, CombinedCapability, Toolset
+from pydantic_ai.durable_exec._patches import replay_patched
 from pydantic_ai.exceptions import ModelRetry, ToolFailed, UserError
 from pydantic_ai.messages import Authority
 from pydantic_ai.tools import AgentDepsT, RunContext
@@ -53,6 +54,9 @@ _UNTRUSTED_SKILLS_NOTE = (
     'Skills, instructions for particular tasks, are listed by `list_skills`. At the start of a task, '
     'call `list_skills` to check whether one applies, and `load_skill` to read the one that does.'
 )
+
+
+_BUNDLED_PATCH = 'pydantic_ai_harness.coder.bundled_skills'
 
 
 @dataclass(frozen=True)
@@ -388,7 +392,8 @@ class Skills(AbstractCapability[AgentDepsT]):
 
         The field-by-field default would keep only the last configuration's directories, dropping the
         other libraries. A skill name selected by two configurations must name the same `SKILL.md`, or
-        a byte-identical copy, unless the later configuration has `duplicate_names='keep_first'`.
+        a byte-identical copy, unless the later configuration has `duplicate_names='keep_first'`. Bundled
+        discovery, as `Coder` adds, is dropped when an explicit configuration is among them.
         """
         first = capabilities[0]
         assert isinstance(first, cls)
@@ -481,6 +486,8 @@ class Skills(AbstractCapability[AgentDepsT]):
         `SKILL.md` or library path, an overlong description, or unsupported frontmatter. Raises `UserError` when a
         configuration without `workspace=` meets a run without a workspace.
         """
+        if self.yields_to_earlier_layers() and not await replay_patched(ctx, _BUNDLED_PATCH):
+            return CombinedCapability([])  # A durable run recorded before `Coder` bundled skills replays without them.
         if any(source.workspace is None for source in self._sources):
             if self._sources[0].confine_to_working_dir and not ctx.workspace.attached:
                 return CombinedCapability([])  # Leave workspace validation to Coder.

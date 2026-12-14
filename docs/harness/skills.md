@@ -320,6 +320,11 @@ copies of its `SKILL.md` files, as in many repositories, each skill is listed
 once. Only `SKILL.md` is compared: the first directory's bundled files are the
 ones the model is pointed at.
 
+[`Coder`](coder.md) bundles `Skills('.agents/skills', '.claude/skills')`. A
+`Skills` you bind yourself, on the agent or the run, replaces that discovery
+rather than adding to it, even when it reads other folders: list the project
+folders in yours, or pass `Coder(skills=False)` and keep only yours.
+
 ## Bundled files
 
 Agent Skill packages can contain directories such as `references/`, `assets/`,
