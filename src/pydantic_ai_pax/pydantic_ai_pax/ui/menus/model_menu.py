@@ -18,7 +18,7 @@ from pydantic_ai_pax.cli.command_context import CommandContext
 from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.api_keys import load_keys
 from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.models import github_copilot, openrouter, vllm
+from pydantic_ai_pax.models import COMPATIBLE, compatible, github_copilot, openrouter
 from pydantic_ai_pax.models.chains import chain_name
 from pydantic_ai_pax.models.context_window import saved_context_window
 from pydantic_ai_pax.models.key_profiles import key_variables
@@ -41,7 +41,7 @@ from pydantic_ai_pax.ui.rendering.rendering import markdown_style
 
 _HINT = 'type to filter - Enter add and use model - Tab settings - Esc close'
 _JSON: TypeAdapter[JsonValue] = TypeAdapter(JsonValue)
-_CONNECTS = ('github-copilot', 'openrouter', 'vllm')
+_CONNECTS = ('github-copilot', 'openrouter', *COMPATIBLE)
 """Providers `/model add` connects to first: a sign-in, or an address to discover models at."""
 
 
@@ -429,7 +429,7 @@ async def _connect(
     if provider == 'openrouter':
         result = await openrouter.connect(context, [], console=console)
     else:
-        result = await vllm.connect(context, [])
+        result = await compatible.connect(context, provider)
     if result == 'Connection cancelled.':
         return None
     return '\n'.join([*messages, result])
@@ -466,7 +466,7 @@ class _OpenSettings(Exception):
 async def add_model(context: CommandContext, dialogs: Dialogs) -> list[str]:
     """`/model add` through `Dialogs`: a provider, one of its catalog models, and its account, then select it.
 
-    Providers that connect first (GitHub Copilot, OpenRouter, vLLM) sign in or ask for an address in the
+    Providers that connect first (GitHub Copilot, OpenRouter, OpenAI- and Anthropic-compatible servers) sign in or ask for an address in the
     terminal, so they are left to `/model add` there.
     """
     from pydantic_ai_pax.ui.menus.accounts_menu import account_options
@@ -479,7 +479,7 @@ async def add_model(context: CommandContext, dialogs: Dialogs) -> list[str]:
             title='Add a model: provider',
             options=[Option(value=name, label=name) for name in providers],
             current=provider if provider in providers else None,
-            description='Connect GitHub Copilot, OpenRouter, or vLLM with /model add in the terminal.',
+            description='Connect GitHub Copilot, OpenRouter, or a compatible server with /model add in the terminal.',
         )
         if picked is None:
             return []

@@ -68,7 +68,7 @@ async def login_command(
     """`/login NAME[@PROFILE]` signs in to Pax's subscriptions or one a plugin adds; bare `/login` asks which.
 
     `@PROFILE` signs in another account, used by models named `PROVIDER@PROFILE:MODEL`. Providers that
-    take an API key or a connection (`openrouter`, `vllm`, `openai`, ...) sign in to a profile too.
+    take an API key or a connection (`openrouter`, `openai-compatible`, `openai`, ...) sign in to a profile too.
     A plugin sign-in that succeeds saves its `models` to `store`. So does a GitHub Copilot sign-in, with every
     model the account serves, and `select_default` decides whether its preferred one becomes current.
     A Codex sign-in saves every model its catalog lists, or `CODEX_MODELS` when the catalog cannot be read.
