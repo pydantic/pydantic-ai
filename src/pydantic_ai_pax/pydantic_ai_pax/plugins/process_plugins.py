@@ -391,7 +391,7 @@ def handling(session: LiveRuntime) -> Generator[None]:
 class JoinedSessions:
     """`LiveSessions` over a list of sessions, by default those joined to one `ProcessPlugins`.
 
-    It opens and closes none: a `ClaiProcess` replaces it with its `LiveRuntimes`, which do.
+    It opens and closes none: a `PaxProcess` replaces it with its `LiveRuntimes`, which do.
     """
 
     def __init__(self, sessions: Callable[[], list[LiveRuntime]]) -> None:
@@ -494,7 +494,7 @@ class ProcessPlugins(Generic[DepsT]):
         # host binding, and its pending turns, by `id`. Holding the plugin keeps its `id` from being reused meanwhile.
         self._ending: dict[int, tuple[str, LoadedPlugin[DepsT], HostBinding[DepsT], int]] = {}
         self.live: JoinedSessions = JoinedSessions(lambda: [session.live_session for session in self._sessions])
-        """The live sessions, as process-scoped plugins see them through `host.live`; `ClaiProcess` sets its own."""
+        """The live sessions, as process-scoped plugins see them through `host.live`; `PaxProcess` sets its own."""
 
     @property
     def plugins_dir(self) -> Path:

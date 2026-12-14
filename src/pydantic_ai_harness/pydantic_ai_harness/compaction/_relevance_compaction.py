@@ -22,10 +22,10 @@ import anyio
 from pydantic import BaseModel, Field
 
 from pydantic_ai import Agent
-from pydantic_ai._framing import neutralize_tags, second_model_prompt
 from pydantic_ai._utils import is_str_dict
 from pydantic_ai.capabilities import AbstractCapability, CompactionRequest, CompactionResult, durable_operation
 from pydantic_ai.exceptions import FallbackExceptionGroup, ModelAPIError, UnexpectedModelBehavior
+from pydantic_ai.framing import neutralize_tags, second_model_prompt
 from pydantic_ai.messages import (
     CompactionPart,
     ModelMessage,
@@ -116,7 +116,7 @@ _JUDGE_INSTRUCTIONS = (
 _PROMPT_TAG_OPENER = re.compile(r'<(?=\s*(?:/\s*)?(?:current_task|recent_context|earlier_step)(?=[\s/>]|$))', re.I)
 """The `<` of a tag of the judge prompt's own markup, in any spelling, so a step cannot close its element.
 
-Matched the way `pydantic_ai._framing` matches the framework's tags, which `_escape` neutralizes too.
+Matched the way `pydantic_ai.framing.neutralize_tags` matches the framework's tags, which `_escape` neutralizes too.
 """
 
 _TRUNCATION_NOTE = (

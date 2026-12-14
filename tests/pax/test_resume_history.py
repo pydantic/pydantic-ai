@@ -34,6 +34,7 @@ from pydantic_ai_harness.step_persistence.conversations import SqliteSessionStor
 from pydantic_ai_pax import chat
 from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.settings_store import SettingsStore
+from pydantic_ai_pax.runtime.monty_cells import MontyCell, MontyCellPart
 from pydantic_ai_pax.runtime.session import Session
 from pydantic_ai_pax.runtime.shell_parts import ShellOutputPart
 from pydantic_ai_pax.ui.prompt.prompt_surface import LEAVE, PromptSurface
@@ -162,6 +163,26 @@ def saved_prior(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Session[None
         conversations=SqliteSessionStore(database=tmp_path / 'sessions.db'),
         workspace=tmp_path,
     )
+
+
+async def test_saved_monty_cell_resumes_as_its_part(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A cell sent with a prompt loads back as a `MontyCellPart` and is shown ahead of it; no provider is involved."""
+    prior = saved_prior(tmp_path, monkeypatch)
+    cell = MontyCell(code='x = 1', returned='{"result": 1}').part()
+    prior._monty_notes.append((prior.summary.id, cell))  # pyright: ignore[reportPrivateUsage]
+    await prior.prompt('what is x?')
+    resumed = saved_prior(tmp_path, monkeypatch)
+    await resumed.resume(prior.conversation_id)
+    [loaded] = [
+        part
+        for message in resumed.messages
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, MontyCellPart)
+    ]
+    assert (loaded.code, loaded.content, loaded.source) == (cell.code, cell.content, cell.source)
+    text = await rendered(list(resumed.messages))
+    assert text.index('x = 1') < text.index('-> 1') < text.index('what is x?')
 
 
 async def test_resume_replaces_the_live_panel_with_the_restored_conversation(
