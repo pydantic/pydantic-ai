@@ -17,6 +17,7 @@ from pydantic_ai import Agent, AgentRunResult, RunContext
 from pydantic_ai.capabilities import (
     AbstractCapability,
     CombinedCapability,
+    DynamicCapability,
     Hooks,
     WrapperCapability,
 )
@@ -774,6 +775,44 @@ async def test_wrappers_and_hooks_receive_the_pair() -> None:
         'hooks: deactivate',
         'audit: deactivate',
     ]
+
+
+async def test_a_capability_loaded_from_a_per_step_dynamic_capability_activates_at_the_load() -> None:
+    log: list[str] = []
+    billing = _recorder('billing', log, deferred=True)
+    agent = Agent(
+        FunctionModel(_loads(log, 'billing')),
+        capabilities=[DynamicCapability[None](lambda ctx: billing, per_run_step=True)],
+    )
+
+    result = await agent.run('hi')
+
+    # The per-step wrapper is activated at the first request, before `billing` is loaded: the load still activates it.
+    assert log == snapshot(
+        [
+            'model request',
+            'billing: toolset enter',
+            'billing: activate (active=True)',
+            'model request',
+            'billing: deactivate',
+            'billing: toolset exit',
+        ]
+    )
+    assert "Capability 'billing' loaded" in str(result.output)
+
+
+async def test_a_failing_on_activate_refuses_the_load_from_a_per_step_dynamic_capability() -> None:
+    log: list[str] = []
+    billing = _recorder('billing', log, deferred=True, fail_activate=1)
+    agent = Agent(
+        FunctionModel(_loads(log, 'billing')),
+        capabilities=[DynamicCapability[None](lambda ctx: billing, per_run_step=True)],
+    )
+
+    result = await agent.run('hi')
+
+    assert "Couldn't load capability 'billing'" in str(result.output)
+    assert 'billing: deactivate' not in log
 
 
 async def test_a_single_capability_without_a_combination_is_activated() -> None:
