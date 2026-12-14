@@ -48,6 +48,7 @@ from pydantic_ai.messages import (
     TextPart,
 )
 from pydantic_ai.models import Model, infer_model_profile
+from pydantic_ai.models._transport_errors import redact_echoed_header_value
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai_harness.ask_user import AskUserRequest, AskUserResponse
@@ -2493,7 +2494,12 @@ async def _execute_command(commands: Commands, text: str, *, console: Console) -
             console.print()
     except Exception as exc:  # noqa: BLE001 -- command failures must not exit the interactive shell.
         ended.error = exc
-        console.print(terminal_plain_text(str(exc)), style=theme.color(theme.ERROR), markup=False, highlight=False)
+        console.print(
+            terminal_plain_text(redact_echoed_header_value(str(exc))),
+            style=theme.color(theme.ERROR),
+            markup=False,
+            highlight=False,
+        )
         console.print()
     return ended
 

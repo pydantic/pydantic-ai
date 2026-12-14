@@ -45,6 +45,7 @@ from pydantic_ai_pax.mcp import (
 from pydantic_ai_pax.plugins import LoadedPlugin, PluginHost, SessionEnd, SessionStart, collect
 from pydantic_ai_pax.plugins.loader import PluginLoader
 from pydantic_ai_pax.runtime.processes import program_executable
+from pydantic_ai_pax.runtime.session_runtime import _execute_command  # pyright: ignore[reportPrivateUsage]
 from tests._ports import reserve_loopback_port
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.pax.planted_programs import plant_programs
@@ -531,6 +532,23 @@ async def test_rejected_header_value_stays_out_of_a_failed_start_and_its_log(tmp
     assert started.startswith('Could not start web: RuntimeError: Client failed to connect')
     assert 'malformedVALUE9f3a2b' not in started + logs
     assert "Illegal header value '[redacted]'" in logs
+
+
+async def test_rejected_header_value_stays_out_of_the_terminal_after_mcp_tools(tmp_path: Path) -> None:
+    """`/mcp tools` raises the transport's rejection; the slash-command boundary prints it without the echoed value."""
+    with socket.socket() as listener:
+        listener.bind(('127.0.0.1', 0))
+        listener.listen()
+        url = HttpUrl(f'http://127.0.0.1:{listener.getsockname()[1]}/mcp')
+        store = MCPStore(tmp_path / 'config', workspace=tmp_path)
+        store.put('web', HTTPServer(type='http', url=url, headers={'Authorization': 'Bearer malformedVALUE9f3a2b\n'}))
+        terminal = io.StringIO()
+        ended = await _execute_command(
+            make_plugin({}, store).commands, '/mcp tools web', console=Console(file=terminal, width=200)
+        )
+    assert ended.error is not None
+    assert 'malformedVALUE9f3a2b' not in terminal.getvalue()
+    assert "Illegal header value '[redacted]'" in terminal.getvalue()
 
 
 def test_remote_options_build_the_right_transport(tmp_path: Path) -> None:
