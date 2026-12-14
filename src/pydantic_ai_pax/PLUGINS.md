@@ -1228,10 +1228,9 @@ sign in, runs have no Logfire tools, and the session start says how to sign in.
 #### Saved keys
 
 A saved key's value is read at the start of each run, like a model connection's.
-Replacing it in `/keys` applies from the next turn. `/keys` does not stop you
-deleting or renaming a key that plugin settings name; the plugin's runs then fail
-with the old name and `/plugins configure logfire_mcp` as the fix, until you pick
-a key again.
+Replacing it in `/keys` applies from the next turn. `/keys` refuses to rename a
+key that plugin settings name. Deleting one makes the plugin's runs fail with the
+old name and `/plugins configure logfire_mcp` as the fix, until you pick a key again.
 
 When the key the plugin depends on is missing from `/keys`, the plugin still
 loads, so the menu stays reachable. It prints a warning when the session starts,
@@ -2411,8 +2410,8 @@ The token is looked up on every run. If none is available when the plugin loads
 (no `gh` login for the host, or the named key is missing), the plugin still
 loads, prints a warning, and keeps its settings menu available. Until you sign
 in or save a key, each run fails with an error saying how to fix it, so the agent
-never runs as the wrong account. `/keys` does not stop you renaming or deleting a
-key that a plugin uses. Neither sign-in uses your `/login github-copilot` login,
+never runs as the wrong account. `/keys` refuses to rename the key the plugin's
+`token` names, but does not stop you deleting it. Neither sign-in uses your `/login github-copilot` login,
 and Copilot does not read the `GITHUB_TOKEN` key. The plugin emits no telemetry
 of its own; tool calls appear in core's spans.
 
@@ -3235,8 +3234,9 @@ the secret on the command line.
 
 Consumers store a key's name, not its value, and look it up each time they
 connect, so replacing a value in `/keys` updates every consumer and a deleted key
-makes them fail with an error. Renaming a key that a compatible server, OpenRouter, or a
-plugin uses is refused until they are pointed at another key. Several
+makes them fail with an error. Renaming a key that a compatible server, OpenRouter, a hosted
+endpoint login (`/login deepinfra` and the like), a model's `api_key`, or a plugin uses is refused
+until they are pointed at another key. Several
 consumers can share one entry: name keys with the conventional variable name for
 the service, such as `LINEAR_API_KEY` or `GITHUB_TOKEN`, and every plugin for that
 service can pick the same entry. The names are labels only; Pax does not export
