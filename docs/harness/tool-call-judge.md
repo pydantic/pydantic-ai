@@ -95,13 +95,15 @@ Native tools that the provider executes server-side (hosted web search, code exe
 
 ## Uncertainty and failure
 
-`on_uncertain` covers every case where the judge did not produce a usable `yes` or `no`: the model answered `unsure`, it raised, it exceeded the run's usage limits, or its output failed validation.
+`on_uncertain` covers every case where the judge did not produce a usable `yes` or `no`: the model answered `unsure`, it raised, it passed `timeout`, it exceeded the run's usage limits, or its output failed validation.
 
 | `on_uncertain` | What happens |
 |---|---|
 | `'block'` (default) | the call does not run; the model sees `denial_message` |
 | `'allow'` | the call runs |
 | `'ask'` | the call becomes a human approval request |
+
+`timeout` is the number of seconds the whole judgement may take, the judge's own retries included. It is `None` by default, which sets no deadline. A request timeout in the judge model's settings bounds each request instead, so retries multiply it. A judgement that passes `timeout` counts as a failed model call: the span records `model_result='error'` with `error.type='TimeoutError'`, and `on_uncertain` decides the call.
 
 `'block'` is the default because a judge that is down or overloaded should not be a way to get a call through. Use `'ask'` when a person is available: an uncertain judge escalates instead of guessing, and the call reaches the caller in the run's [`DeferredToolRequests`](../deferred-tools.md) output. Include `DeferredToolRequests` in the agent's output type when you use it.
 
@@ -161,7 +163,7 @@ judge = ToolCallJudge(
 
 The judge then also receives a `<conversation>` block: user messages, assistant messages, tool calls, and tool results rendered as a transcript and clamped to the most recent `conversation_window` tokens (estimated at ~4 characters per token). System prompts and thinking parts are left out, so the judge is shown observable behavior rather than the agent's configuration or private reasoning.
 
-Turning it on widens the judge's own prompt-injection surface, because that transcript includes third-party content. The judge instructions label both blocks as untrusted data, and the `<` of every opening or closing framework tag inside either block is escaped (`<tool_call>`, `<conversation>`, and Pydantic AI framing tags such as `<system>`), so content cannot end its block or forge another. Everything else is embedded as written. That reduces the risk but does not remove it, so the judge is one filter among the controls a sensitive tool needs.
+Turning it on widens the judge's own prompt-injection surface, because that transcript includes third-party content. The judge instructions label both blocks as untrusted data, and the `<` of every opening or closing framework tag inside either block is escaped (`<tool_call>`, `<conversation>`, and Pydantic AI framing tags such as `<system>`), so content cannot end its block or forge another. Everything else is embedded as written. Each transcript entry starts at column 0 with its role, a line break inside an entry's content is followed by a two-space indent so that content can't start a new entry, and a line the window cuts has its first characters blanked for the same reason. That reduces the risk but does not remove it, so the judge is one filter among the controls a sensitive tool needs.
 
 Either way, what the judge is shown leaves the process. The whole validated argument dict goes to the judging model's provider before the verdict comes back, so a call is disclosed even when it is then blocked. Where a tool's arguments can carry credentials or customer data, scope `tools` away from it, or route the judge to a provider you already trust with that data.
 
@@ -205,9 +207,13 @@ Each judge's model usage is added to the outer run's usage and respects its usag
 
 Judging adds a model request in the path of every selected tool call, before the tool runs. Scope `tools` to the calls where the answer can change what happens.
 
+With `defer_loading=True` on its own, `ToolCallJudge` does nothing until the model loads it, and it warns about that. Keep it always on, or defer it inside the `CombinedCapability` of the tools it guards.
+
 ## Durable execution
 
 Inside a durable workflow or flow (Temporal, DBOS, Prefect) the judgement is a durable operation. It is checkpointed under the name `<agent>__capability__<id>.judge`, so a replay reuses the recorded verdict instead of asking the model again: the same call is allowed or blocked the same way every time, and the judge is billed once.
+
+A judgement that passes `timeout` is recorded the same way. The durable operation returns the timeout instead of raising it, so the engine does not retry the judgement with a fresh deadline, and a replay reuses the recorded timeout instead of asking the model again.
 
 The judgement is made from `before_tool_execute`, which runs in orchestration context rather than inside a checkpointed unit. Without the checkpoint, the model call would be re-made and billed on every replay, and could answer differently, allowing the same call on one replay and blocking it on the next.
 
@@ -244,7 +250,7 @@ Every judged call opens a `judge tool call` span on the run's tracer:
 
 The internal judge agent is not instrumented, so its prompt (which contains the call's arguments) is not recorded even when global instrumentation is on. Its usage is still added to the outer run's usage.
 
-A blocked call's `ToolReturnPart` carries the answer, the confidence, and the question under a `tool_call_judge` key in its `metadata`, which the application can read and the model cannot see.
+A blocked call's `ToolReturnPart` carries the answer, the confidence, and the question under a `tool_call_judge` key in its `metadata`, which the application can read and the model cannot see. An `on_uncertain='ask'` escalation records the same three under the same key in `DeferredToolRequests.metadata`, keyed by the call's `tool_call_id`, so an approval UI or handler can tell a judge escalation from a routine approval and show the question. `answer` is `None` when the judge failed.
 
 Pass `on_verdict` to observe the same decisions from application code:
 
@@ -268,7 +274,7 @@ Unlike [`OutputGuardrail`](guardrails.md), this capability does not inspect the 
 
 ## Agent specs
 
-`ToolCallJudge` publishes an agent-spec schema for a string model identifier, the question, the serializable `tools` forms (`'all'`, a name list, a metadata match), `include_conversation`, `conversation_window`, `on_uncertain`, `denial_message`, and the standard capability fields. A live `Model`, a predicate selector, and the `on_verdict` callback are code-only.
+`ToolCallJudge` publishes an agent-spec schema for a string model identifier, the question, the serializable `tools` forms (`'all'`, a name list, a metadata match), `include_conversation`, `conversation_window`, `on_uncertain`, `denial_message`, `timeout`, and the standard capability fields. A live `Model`, a predicate selector, and the `on_verdict` callback are code-only.
 
 ## API reference
 

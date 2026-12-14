@@ -3,6 +3,7 @@
 import os
 from collections.abc import Callable, Collection, Sequence
 from pathlib import Path
+from typing import cast
 
 from anyio import CancelScope, create_task_group, get_cancelled_exc_class, to_thread
 from rich.console import Console
@@ -10,10 +11,11 @@ from rich.console import Console
 from pydantic_ai.agent import AbstractAgent
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai_harness.step_persistence.conversations import SqliteSessionStore
-from pydantic_ai_pax.app import DEFAULT_PLUGINS, STOCK_PLUGINS, create_stock_agent
+from pydantic_ai_pax.app import create_stock_agent
 from pydantic_ai_pax.builtin_plugins.web import WebPlugin
 from pydantic_ai_pax.cli.self_update import WebHandoff
 from pydantic_ai_pax.config import Settings
+from pydantic_ai_pax.config.builtins import DEFAULT_PLUGINS, STOCK_PLUGINS
 from pydantic_ai_pax.config.project_settings import ProjectSettings, load_project_settings, with_current_approvals
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import DepsT, SessionEndReason
@@ -23,6 +25,7 @@ from pydantic_ai_pax.runtime.process import ClaiProcess
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from pydantic_ai_pax.runtime.session_workspace import SessionWorkspace, workspace_directory
 from pydantic_ai_pax.runtime.workspace_trust import undecided_notice
+from pydantic_ai_pax.ui.rendering.rendering import linkify_text
 
 WEB = 'web'
 LAUNCHER_HOST = '127.0.0.1'
@@ -35,7 +38,8 @@ async def run_web(
     store: SettingsStore,
     project: ProjectSettings,
     console: Console,
-    agent: AbstractAgent[None, object] | None = None,
+    agent: AbstractAgent[object, object] | None = None,
+    deps: object = None,
     resume: str | None = None,
     resume_from: ImportSource | None = None,
     session_id: str | None = None,
@@ -53,13 +57,13 @@ async def run_web(
     `launch_plugins`, in every session.
     `agent`, from `--agent`, replaces the stock agent in every session, which then loads no plugin but `web`
     unless `only_plugins` is passed (pass `only_plugins=('web',)` with `launch_plugins` to load `web` and the
-    launched ones, as `pax --web --agent ... -x NAME` does).
+    launched ones, as `pax --web --agent ... -x NAME` does); it runs with `deps`.
     `resume`, `session_id`, and `fork_session` work as for `chat`, except that `resume` needs an ID.
     `only_plugins` loads only those plugins, as for `chat`; name `web` among them.
 
     `project` is the launch directory's project file and `settings_for` the settings Pax starts with
     beside a project file. Each session runs in its own directory: `resume` starts there, `/resume ID`
-    moves there, and `/workspace DIRECTORY` starts a new session in another one (see `SessionWorkspace`).
+    moves there, and `/cd DIRECTORY` starts a new session in another one (see `SessionWorkspace`).
 
     `port` replaces the saved port for this launch. `token` replaces the token `web` makes, for a launcher
     that keeps it, such as the `workspaces` plugin: Pax then listens on 127.0.0.1 whatever the saved
@@ -83,6 +87,7 @@ async def run_web(
         console=console,
         workspace=workspace,
         agent=agent,
+        deps=deps,
         store=store,
         only_plugins=only_plugins,
         launch_plugins=launch_plugins,
@@ -102,6 +107,7 @@ async def run_web(
             console=Console(file=sink, force_terminal=False),
             workspace=directory or launched_in,
             agent=agent,
+            deps=deps,
             process=shell.process,
             agent_folder=agent_folder,
         )
@@ -125,13 +131,14 @@ def _web_session(
     project: ProjectSettings,
     console: Console,
     workspace: Path | None,
-    agent: AbstractAgent[None, object] | None,
+    agent: AbstractAgent[object, object] | None,
+    deps: object = None,
     store: SettingsStore | None = None,
-    process: ClaiProcess[None] | None = None,
+    process: ClaiProcess[object] | None = None,
     only_plugins: Collection[str] | None = None,
     launch_plugins: Sequence[str] = (),
     agent_folder: Path | None = None,
-) -> SessionRuntime[None, object]:
+) -> SessionRuntime[object, object]:
     """A session of `pax --web` in `workspace`: over a new process with `store`, or joining `process`.
 
     With `agent`, the session runs it with `web` (and, when `only_plugins` is set, the allowed and launched
@@ -142,8 +149,9 @@ def _web_session(
         process.plugins.only is not None if process is not None else only_plugins is not None
     )
     shell = create_shell(
-        create_stock_agent() if agent is None else agent,
-        deps=None,
+        # The stock agent runs with `deps=None`, as `--agent` is what passes deps.
+        cast('AbstractAgent[object, object]', create_stock_agent()) if agent is None else agent,
+        deps=deps,
         plugins=(),
         usage_limits=UsageLimits(request_limit=settings.request_limit),
         console=console,
@@ -153,6 +161,8 @@ def _web_session(
         project=project,
         headless=True,
         load_plugins=load_plugins,
+        # The browser reaches the session through `web`, so it loads even where every other plugin is off.
+        kept_plugins=frozenset({WEB}),
         workspace=workspace,
         agent_folder=agent_folder,
         process=process,
@@ -162,8 +172,6 @@ def _web_session(
         only_plugins=only_plugins,
         launch_plugins=launch_plugins,
     )
-    # The browser reaches the session through `web`, so it loads even where every other plugin is off.
-    shell.loader.kept = frozenset({WEB})
     SessionWorkspace(
         session=shell.session,
         context=shell.context,
@@ -176,7 +184,7 @@ def _web_session(
 
 
 async def _serve_web(
-    shell: SessionRuntime[None, object],
+    shell: SessionRuntime[object, object],
     *,
     console: Console,
     resume: str | None,
@@ -191,7 +199,7 @@ async def _serve_web(
     """Run `shell`, the session Pax started with, serving the web UI until it ends; other live sessions end first."""
     reason: SessionEndReason = 'error'
     served: WebHandoff | None = None
-    async with shell.agent, create_task_group() as workers:
+    async with shell.process, shell.agent, create_task_group() as workers:
         workers.start_soon(shell.process.namer.run)
         try:
             notice = ''
@@ -205,7 +213,7 @@ async def _serve_web(
                 )
             await shell.loader.load_all()
             if _loaded_web(shell.loader) is None:
-                await shell.loader.load(WEB)
+                await shell.loader.load(WEB, reason='startup')
             web = _loaded_web(shell.loader)
             assert web is not None, 'a failed load raises'
             # An agent of your own gets its approvals answered in the browser, but no tool it didn't define.
@@ -223,11 +231,14 @@ async def _serve_web(
                     # A launcher talks to it on this machine alone, whatever address the saved settings name.
                     web.token, web.listen = token, LAUNCHER_HOST
                 if token is None and restart is None:
-                    console.print(await shell.commands.execute_async(f'/{WEB}'), markup=False)
+                    console.print(linkify_text(await shell.commands.execute_async(f'/{WEB}')), highlight=False)
                 else:
                     url = await web.start()
                     # A launcher keeps its token, so the address it reads leaves the token out.
-                    console.print(f'Web UI running at {url if token is None else url.partition("?")[0]}', markup=False)
+                    console.print(
+                        linkify_text(f'Web UI running at {url if token is None else url.partition("?")[0]}'),
+                        highlight=False,
+                    )
                 console.print('Prompts entered in the browser run here. Press Ctrl+C to quit.', markup=False)
                 reason = await shell.run()
         except get_cancelled_exc_class():

@@ -8,6 +8,7 @@ from typing import Any
 import pytest
 
 from pydantic_ai import Agent
+from pydantic_ai.capabilities import CompactionThreshold
 from pydantic_ai.messages import (
     CompactionPart,
     ModelMessage,
@@ -74,7 +75,8 @@ async def test_flow_retry_replays_the_summary_and_runs_nothing_again(prefect_tes
         name='summary_retry_agent',
         tools=[record_side_effect],
         capabilities=[
-            SummarizingCompaction(max_messages=1, keep_messages=1, preserve_first_user_message=False),
+            CompactionThreshold(tokens=1),
+            SummarizingCompaction(keep_messages=1),
             PrefectDurability(),
         ],
     )

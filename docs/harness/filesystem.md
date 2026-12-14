@@ -76,6 +76,8 @@ a sandbox. A run without a workspace fails at its start.
 `env`, `read_only` or `authority`, or to use a sandbox: a run that has another workspace as well fails at its
 start rather than picking one.
 
+[Why the workspace is a separate capability](../workspace.md#why-the-workspace-is-a-separate-capability) explains why none is picked for you.
+
 With a read-only workspace (`LocalWorkspace(..., read_only=True)`), only the
 read tools are offered. `list_files` and `grep` run `rg` inside the workspace;
 where it can't run commands, they walk its files instead, as `find_files` and
@@ -87,16 +89,16 @@ where it can't run commands, they walk its files instead, as `find_files` and
 
 | Tool | Purpose |
 |---|---|
-| `read_file` | Read a text file with line numbers and a content hash. `offset` (the 1-indexed line to start from) and `limit` page through it, up to `max_read_lines` lines and `max_read_chars` characters per call, and the continuation hint names the next line to read. Images, PDFs, and videos up to `max_media_bytes` (5 MB by default) are returned as files (see [Security model](#security-model)); other binary files are described. A file over 64 MiB is described by its size, not read. |
+| `read_file` | Read a text file with line numbers and a content hash. `offset` (the 1-indexed line to start from) and `limit` page through it, up to `max_read_lines` lines and `max_read_chars` characters per call, and the continuation hint names the next line to read. Images, PDFs, and videos up to `max_media_bytes` (5 MB by default) are returned as files (see [Security model](#security-model)); other binary files are described. A file over 64 MiB is described by its size, not read. A line longer than `max_line_chars` is cut ([Long lines and match counts](#long-lines-and-match-counts)). |
 | `write_file` | Create or overwrite a file. Optional `expected_hash` rejects stale writes (optimistic concurrency). |
 | `edit_file` | Exact-string replacement: one `old_text`/`new_text` pair, or a `replacements` batch applied in order. Each `old_text` must match exactly once; a batch is checked in memory and written only if every replacement matches. Optional `expected_hash`. |
 | `list_directory` | List a directory's entries with type indicators and sizes. |
-| `search_files` | Regex search over file contents, optionally narrowed by an `include_glob`; skips files over 10 MiB or unreadable files and reports skipped paths. |
+| `search_files` | Regex search over file contents, optionally narrowed by an `include_glob`; skips files over 10 MiB or unreadable files and reports skipped paths. Starts with a count of matching lines and files. |
 | `find_files` | Glob search over file names (e.g. `*.py`, `**/*.json`). The pattern is relative to `path`; absolute patterns are rejected. |
 | `create_directory` | Create a directory and any missing parents. |
 | `file_info` | Metadata for a file or directory: size, type, whether a file is binary, a text file's line count and hash, and symlink target, where the workspace provides them. A file over 64 MiB reports its size only. |
 | `list_files` | Opt-in, ripgrep-backed: files under a directory, recursively, sorted by path, with an optional `glob`. |
-| `grep` | Opt-in, ripgrep-backed: content search with `glob`, `file_type`, `ignore_case`, `literal`, and `context` (0 to 20) options; a `path` may name a file or a directory. |
+| `grep` | Opt-in, ripgrep-backed: content search with `glob`, `file_type`, `ignore_case`, `literal`, and `context` (0 to 20) options; a `path` may name a file or a directory. Starts with a count of matching lines and files. |
 
 An explicitly unavailable run workspace fails at run start with its configured reason, rather than advice to attach a local workspace.
 
@@ -117,7 +119,7 @@ Recursive file walks visit each real directory once, so aliases to a directory d
 ### Tool selection and the ripgrep tools
 
 `tools` names the tools to register, from `FILE_SYSTEM_TOOL_NAMES`. The default,
-`DEFAULT_TOOL_NAMES`, is the eight tools that need only the workspace's
+`DEFAULT_TOOL_NAMES` (`FILE_SYSTEM_DEFAULT_TOOL_NAMES` at the root), is the eight tools that need only the workspace's
 filesystem. `list_files` and `grep` run the `rg` executable inside the
 workspace when it is on its `PATH`, so they are opt-in by name. The
 `coder` extra installs `rg` for a local workspace. Without `rg`, both use an in-workspace POSIX command. The fallback lacks ripgrep `file_type` support and some ignore-file rules. On a read-only or filesystem-only workspace, both walk the files instead, without ignore files or `file_type`.
@@ -140,6 +142,43 @@ ripgrep prints goes through the same containment and pattern checks as the other
 walkers before it is shown. Ripgrep output over 8 MiB is cut, and the search
 is reported as truncated. `read_only=True` keeps only the tools in
 `READ_ONLY_TOOL_NAMES` from whatever `tools` selects.
+
+### Long lines and match counts
+
+A line longer than `max_line_chars` (2,000 characters by default) is cut, with an inline note giving
+its full length. `read_file` keeps the start of the line, and the note names the search the toolset
+offers for the rest:
+
+```text
+    12  <the first 2,000 characters>… [line 12 is 16,384 chars; first 2,000 shown; search_files with a pattern shows the text around each match]
+```
+
+`search_files` and `grep` keep a window of `max_line_chars` characters centred on the start of the
+line's first match, with `…` on each side that was cut, so a match deep inside a minified file is
+shown; a `grep` context line keeps its start. `rg` reports where the match is. Without it, or on a line
+that isn't valid UTF-8, the match is looked for again in the line's first 16,384 characters, or eight times `max_line_chars` if that is
+more; a match past that, or a window around it that doesn't match on its own, keeps the line's start
+instead. `rg` itself brings back at most the first 128 KiB of a line, and a note
+says when a match lies past that. Lines at or under the cap come back unchanged, and
+`max_line_chars=None` shows every line whole.
+
+`search_files` and `grep` results start with a count of the matching lines, not counting context
+lines, and of the files they are in:
+
+```text
+[3 matching lines in 2 files]
+src/app.py:1:import os
+src/app.py:5:    return os.name
+tests/test_app.py:2:import os
+```
+
+When a search stops early, at `max_search_results` lines or because its output or walk was cut, the
+counts are lower bounds, as in `[at least 1000 matching lines in at least 41 files, showing the first
+1000 lines]`. A search that finds nothing still returns `No matches found.`.
+
+These options bound each line and the number of lines. A whole tool result that is still too large
+is left to [`ToolOutputLimits`](tool-output-limits.md), which can spill it to the run's workspace and give the model a preview and the
+path to read or search the rest.
 
 ### Content hashes
 
@@ -185,7 +224,7 @@ namespace, named after the tool: `read_file` has the kind
 `FIND_FILES_KIND`, `CREATE_DIRECTORY_KIND`, `FILE_INFO_KIND`, `LIST_FILES_KIND`,
 and `GREP_KIND`. The kind is part of the tool's definition rather than its name,
 so another capability or a history processor can recognize these tools by kind
-instead of comparing tool names. Each kind declares the shape of its tool's
+instead of comparing tool names. The ACP editor's `write_file` carries `WRITE_FILE_KIND` too. Each kind declares the shape of its tool's
 arguments (`ReadFileArgs`, `WriteFileArgs`, and so on), and a call whose
 arguments fit it is promoted to a typed part (`ReadFileCallPart`,
 `WriteFileCallPart`, and so on) in a run's messages and in a loaded history,
@@ -239,7 +278,11 @@ and `read_file` refuses the files. To keep the dedicated reader, give `ToolOutpu
 own, and for `RepoContext` keep the asset roots readable or use an asset root outside the working
 directory.
 
-## Events
+## Telemetry
+
+`FileSystem` emits no spans of its own. Each operation is a tool call, and core's tool span records it and its result. The typed events below carry what a trace would not, such as the diff of a change, and `FileChangeRequestedEvent` lets a listener veto a change before it is applied. Reads, searches, and writes run through the run's workspace, so they are not traced separately.
+
+### Events
 
 `FileSystem` emits typed capability events in the `file_system` namespace so a
 host can show what the agent did to the workspace, or veto a change before it
@@ -328,10 +371,6 @@ Other capabilities subscribe with `@on_event` on a method, the way
 by importing them from `pydantic_ai_harness.file_system`, which lets subscribers
 react without depending on tool names or raw model arguments.
 
-`FileSystem` emits no OpenTelemetry spans of its own: the core tool-call span
-already records each operation and its result, and the events above carry the
-diff a trace would not.
-
 Tool errors the model can correct are returned as
 [`ModelRetry`](../agent.md#reflection-and-self-correction), so the agent gets
 the error message back and can adjust rather than aborting the run. These
@@ -340,6 +379,10 @@ with an existing file, an invalid glob pattern, a path name rejected by Windows
 or that the filesystem cannot encode, an over-long path name, a symlink loop,
 and a FIFO or other special file. Failures the model can do nothing about, such
 as a full disk or a workspace that is gone, still abort.
+
+Each tool's retries count until that tool next succeeds, so misses add up across
+calls to other tools. Raise `max_retries` for long runs, or use [Coder](coder.md), which
+reports a tool's last error to the model once its retries run out.
 
 When an OS error supplies a filename, `FileSystem` reports it relative to
 `root_dir`; paths outside `root_dir` become `<outside-workspace>`. `file_info`
@@ -499,7 +542,7 @@ reject them.
 ## Configuration
 
 ```python {names="defined"}
-from pydantic_ai_harness.file_system import DEFAULT_TOOL_NAMES, FileSystem
+from pydantic_ai_harness import FILE_SYSTEM_DEFAULT_TOOL_NAMES, FileSystem
 
 FileSystem(
     root_dir=None,                 # str | Path: containment boundary (None = the working directory; '/' = no checks)
@@ -508,6 +551,7 @@ FileSystem(
     read_only_patterns=[...],      # read-only globs (defaults to secrets/.git)
     max_read_lines=2000,           # most lines one read_file returns, and its default limit
     max_read_chars=50_000,         # cap on a whole read_file result, ending on a complete line
+    max_line_chars=2000,           # longest line read_file, search_files and grep show whole (None = no cap)
     max_image_side=None,           # downscale images read_file returns to this longest side (needs Pillow; Coder sets 1024)
     max_media_bytes=5_000_000,     # largest image, PDF or video read_file returns as the file itself
     max_list_results=1000,         # cap for list_directory
@@ -515,7 +559,7 @@ FileSystem(
     max_find_results=1000,         # cap for find_files and list_files
     read_only=False,               # keep only READ_ONLY_TOOL_NAMES
     content_hashes=True,           # report hashes and accept expected_hash
-    tools=DEFAULT_TOOL_NAMES,      # which tools to register (add 'list_files', 'grep')
+    tools=FILE_SYSTEM_DEFAULT_TOOL_NAMES,  # which tools to register (add 'list_files', 'grep')
     max_retries=None,              # consecutive retries per tool before the run fails (None = the agent's budget)
 )
 ```

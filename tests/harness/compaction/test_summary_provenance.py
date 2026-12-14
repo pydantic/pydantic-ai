@@ -23,13 +23,15 @@ class TestSummarizingCompaction:
             ModelResponse(parts=[TextPart('last answer')], run_id='later'),
         ]
         result = await compact_now(
-            SummarizingCompaction(max_messages=1, keep_tokens=0),
+            SummarizingCompaction(keep_tokens=0),
             messages,
             model=TestModel(custom_output_text='summary of both prompts'),
         )
 
-        # The first prompt precedes the summary of everything after it.
-        preserved_prompt, summary, last_response = result
+        # Only the standing system prompt goes ahead of a summary: it summarizes both prompts and the first answer.
+        # Compacting between turns keeps the last response, as the run that continues the history would.
+        summary, kept = result
+        assert isinstance(kept, ModelResponse) and kept.parts == [TextPart('last answer')]
         assert isinstance(summary, ModelRequest) and summary.run_id is None
         assert summary.timestamp is not None
         assert summary.parts == [
@@ -39,7 +41,6 @@ class TestSummarizingCompaction:
             )
         ]
         assert summary.timestamp > max(first_prompt.timestamp, later_prompt.timestamp)
-        assert preserved_prompt == messages[0] and last_response == messages[-1]
 
 
 WRITTEN = datetime(2026, 10, 21, 12, 0, tzinfo=UTC)
@@ -82,6 +83,7 @@ class _RecordedBeforeTheTimeWasKept(SummarizingCompaction[None]):
         *,
         previous_summary: str | None = None,
         inherited_settings: Mapping[str, object] | None = None,
+        focus: str | None = None,
     ) -> str:
         return 'recorded summary'
 
@@ -94,7 +96,7 @@ async def test_a_summary_recorded_without_its_time_still_replays() -> None:
         ModelResponse(parts=[TextPart('later answer')]),
     ]
     result = await compact_now(
-        _RecordedBeforeTheTimeWasKept(max_messages=1, keep_messages=1, preserve_first_user_message=False),
+        _RecordedBeforeTheTimeWasKept(keep_messages=1),
         messages,
         model=TestModel(),
     )

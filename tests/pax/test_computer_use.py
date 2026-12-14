@@ -64,7 +64,7 @@ from pydantic_ai_pax.config import PERMISSIONS_SETTING
 from pydantic_ai_pax.plugins import ConversationChanged, SessionEnd, SessionStart, Transcript, TurnStart
 from pydantic_ai_pax.ui.rendering.status import StatusLink
 
-# `checkout`, `isolated_git_config`, `provider`, and `upstream` are fixtures shared with `/sandbox`'s tests.
+# `checkout`, `isolated_git_config`, `provider`, and `upstream` are fixtures shared with `/workspace`'s tests.
 from tests.pax.test_sandbox import (
     FakeDisplay,
     FakeProvider,
@@ -180,7 +180,7 @@ def test_action_formatting_and_rendering() -> None:
 
 
 # ---------------------------------------------------------------------------
-# End-to-end `/computer-use` toggle, resume & `/sandbox delete`
+# End-to-end `/computer-use` toggle, resume & `/workspace delete`
 # ---------------------------------------------------------------------------
 
 
@@ -212,7 +212,7 @@ async def test_computer_use_end_to_end_toggle_and_resume(
     await session.prompt('local turn')
     assert 'computer' not in seen_tools[-1]
 
-    # Arm `/computer-use`, then start `/sandbox fake`: `/sandbox` creates it with `desktop=True`.
+    # Arm `/computer-use`, then start `/workspace fake`: `/workspace` creates it with `desktop=True`.
     session.replace_messages([])
     armed = await plugin.computer_use_command([])
     assert 'Computer use is on' in armed
@@ -277,7 +277,7 @@ async def test_computer_use_end_to_end_toggle_and_resume(
     unrelated = plugin_of(load(work, Transcript(messages=[])))
     assert unrelated.sandbox(ref, session.messages).desktop is True
 
-    # `/sandbox delete` is the single delete command, and closes cleanly.
+    # `/workspace delete` is the single delete command, and closes cleanly.
     deleted = await plugin.command(['delete'])
     assert 'Deleted Fake sandbox sbx-1' in deleted
     assert provider.deleted == [ref]
@@ -340,14 +340,17 @@ async def test_computer_use_toggle_upgrade_and_errors(
         await plugin.computer_use_command([])
 
     # A provider that gives a desktop only at create never replaces a sandbox to add one, even an unused one: a fork
-    # or copy of the conversation may work in it, and only `/sandbox delete` deletes a sandbox.
+    # or copy of the conversation may work in it, and only `/workspace delete` deletes a sandbox.
     provider.desktop_at_create = True
     refused_plugin = plugin_of(load(work))
     await refused_plugin.command(['fake'])
     deleted = list(provider.deleted)
     with pytest.raises(
         ValueError,
-        match=r'gives a desktop only to a new sandbox\. Run /sandbox delete, /new, /computer-use, then /sandbox fake',
+        match=(
+            r'gives a desktop only to a new sandbox\. '
+            r'Run /workspace delete, /new, /computer-use, then /workspace fake'
+        ),
     ):
         await refused_plugin.computer_use_command(['on'])
     assert provider.deleted == deleted

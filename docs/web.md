@@ -1,5 +1,5 @@
 ---
-description: "Chat with your Pydantic AI agents in a browser using the built-in web chat UI, launched from the clai CLI or served from your own Python application."
+description: "Chat with your Pydantic AI agents in a browser using the built-in web chat UI, served from your own Python application or the deprecated clai CLI."
 ---
 
 # Web Chat UI
@@ -43,8 +43,8 @@ uvicorn my_module:app --host 127.0.0.1 --port 7932
 
 ## From the CLI with `clai web` {#clai-web}
 
-The legacy [`clai`](cli.md) CLI serves this same UI, with no Python file to write. It needs `clai`
-installed; see [its installation](cli.md#installation).
+The deprecated [`clai`](cli.md) CLI serves this same UI, with no Python file to write. It needs `clai`
+installed; see [its installation](cli.md#installation). [Pax](harness/pax.md) replaces it: `pax --agent my_module:agent --web`.
 
 ```bash
 clai web -m {{ openai:medium }}

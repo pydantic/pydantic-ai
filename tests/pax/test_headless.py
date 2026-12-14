@@ -2,25 +2,35 @@
 
 import io
 import json
+import sys
 from collections.abc import AsyncIterator
 from pathlib import Path
+from types import ModuleType
+from typing import cast
 
 import anyio
 import pytest
 from pydantic import BaseModel
+from rich.console import Console
 
 from pydantic_ai import Agent, TextOutput
 from pydantic_ai.agent import AbstractAgent
 from pydantic_ai.messages import ModelMessage, ModelRequest, UserPromptPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.providers.openai_codex import OpenAICodexProvider
 from pydantic_ai_harness.step_persistence.conversations import SqliteSessionStore
 from pydantic_ai_pax.app import create_stock_agent
+from pydantic_ai_pax.auth import CodexAuth
 from pydantic_ai_pax.cli import agent_import, cli, headless
 from pydantic_ai_pax.config import PluginSettings, Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
+from pydantic_ai_pax.plugins import Plugin, SessionStart
+from pydantic_ai_pax.plugins.process_plugins import handled_session
+from pydantic_ai_pax.runtime.process import ClaiProcess
 from pydantic_ai_pax.runtime.workspace_trust import WorkspaceTrust, undecided_notice
+from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
 
 
 def untrusted_notice(store: SettingsStore) -> str:
@@ -207,6 +217,47 @@ def test_cli_alias_and_override(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     assert store.load().model == 'test'
 
 
+async def test_plugins_load_in_registration_order_and_the_run_sees_its_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Shipped plugins load in declaration order and the agent run sees its session.
+
+    Offline: it checks local plugin loading and session binding, with no provider request to record.
+    """
+    log: list[object] = []
+    for name in ('zeta', 'alpha'):
+        module = ModuleType(f'order_probe_{name}')
+
+        class Probe(Plugin):
+            async def on_session_start(self, event: SessionStart, name: str = name) -> None:
+                log.append(name)
+
+        Probe.__module__ = module.__name__
+        module.__dict__['Probe'] = Probe
+        monkeypatch.setitem(sys.modules, module.__name__, module)
+    monkeypatch.setattr(
+        headless,
+        'STOCK_PLUGINS',
+        tuple(PluginSettings(id=name, factory=f'order_probe_{name}') for name in ('zeta', 'alpha')),
+    )
+
+    async def request(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        log.append(handled_session() is not None)
+        yield 'done'
+
+    monkeypatch.setattr(headless, 'create_agent', lambda: create_stock_agent(FunctionModel(stream_function=request)))
+    assert (
+        await headless.run_headless(
+            text='hello',
+            settings=Settings(model=None),
+            store=SettingsStore(tmp_path / 'config.db'),
+            project=ProjectSettings(),
+        )
+        == 0
+    )
+    assert log == ['zeta', 'alpha', True]
+
+
 async def test_cancel_saves_history_and_closes_plugins(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -297,8 +348,8 @@ _AGENTS: dict[str, Agent[None, object]] = {
 }
 
 
-def _import_agent(name: str) -> tuple[AbstractAgent[None, object], str | None]:
-    return _AGENTS[name], None
+def _import_agent(name: str) -> agent_import.ImportedAgent:
+    return agent_import.ImportedAgent(agent=cast('AbstractAgent[object, object]', _AGENTS[name]))
 
 
 def run_cli(
@@ -497,3 +548,113 @@ def test_pax_model_env_prefers_pax_and_falls_back_to_clai(tmp_path: Path, monkey
     assert second.value.code == 0
 
     assert seen == ['legacy:model', 'pax:model']
+
+
+async def test_run_headless_closes_process_codex_providers_on_exit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`run_headless` closes its process's cached Codex providers on shutdown.
+
+    Not a VCR test: tests process-exit cleanup of local HTTP clients without sending model requests.
+    """
+    store = SettingsStore(tmp_path / 'config.db')
+    captured: list[OpenAICodexProvider] = []
+    real_open = ClaiProcess.open
+
+    @classmethod
+    def capturing_open(cls: type[ClaiProcess[None]], *args: object, **kwargs: object) -> ClaiProcess[None]:
+        process = real_open(*args, **kwargs)  # pyright: ignore[reportArgumentType]
+        captured.append(
+            CodexAuth(Console(file=io.StringIO()), providers=process.codex_providers).account_provider('openai-codex')
+        )
+        return process
+
+    monkeypatch.setattr(ClaiProcess, 'open', capturing_open)
+    code = await headless.run_headless(
+        text='hi',
+        settings=Settings(model='test'),
+        store=store,
+        project=ProjectSettings(),
+        agent=Agent(TestModel()),
+    )
+    assert code == 0
+    assert len(captured) == 1 and captured[0].client.is_closed()
+
+
+@pytest.mark.parametrize('tty', [False, True])
+async def test_headless_sanitizes_stdout_only_on_tty(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tty: bool
+) -> None:
+    payload = (
+        '10\u202fkm\xa0👨\u200d👩 \x9b \x1b]52;c;cHJvYmU=\x1b\\ \x1b]0;title\x07 \x1b[31mred\x1b[0m \x07 \x1b\n\tkept'
+    )
+    model = TestModel(call_tools=[], custom_output_text=payload)
+    monkeypatch.setattr(sys.stdout, 'isatty', lambda: tty)
+    code = await headless.run_headless(
+        text='go',
+        settings=Settings(model=None),
+        store=SettingsStore(tmp_path / 'config.db'),
+        project=ProjectSettings(),
+        agent=Agent(model, deps_type=type(None)),
+    )
+    assert code == 0
+    captured = capsys.readouterr()
+    if tty:
+        assert '\x1b' not in captured.out
+        assert '\x07' not in captured.out
+        assert captured.out == '10\u202fkm\xa0👨\u200d👩 ' + terminal_text(payload.split(' ', 1)[1]) + '\n'
+    else:
+        assert captured.out == payload + '\n'
+
+
+@pytest.mark.parametrize('tty', [False, True])
+async def test_headless_sanitizes_stderr_error_only_on_tty(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tty: bool
+) -> None:
+    payload = 'boom \x1b]52;c;a\x1b\\ \x1b[31m \x07 \x1b'
+
+    async def fail(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        raise RuntimeError(payload)
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(sys.stderr, 'isatty', lambda: tty)
+    code = await headless.run_headless(
+        text='go',
+        settings=Settings(model=None),
+        store=SettingsStore(tmp_path / 'config.db'),
+        project=ProjectSettings(),
+        agent=Agent(FunctionModel(stream_function=fail), deps_type=type(None)),
+    )
+    assert code == 1
+    captured = capsys.readouterr()
+    assert captured.out == ''
+    if tty:
+        assert '\x1b' not in captured.err
+        assert '\x07' not in captured.err
+        assert terminal_text(payload) in captured.err
+    else:
+        assert '\x1b]52;c;a\x1b\\' in captured.err
+        assert '\x1b[31m' in captured.err
+
+
+@pytest.mark.parametrize('tty', [False, True])
+async def test_headless_json_preserves_unicode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tty: bool
+) -> None:
+    payload = '10\u202fkm\xa0👨\u200d👩 \x9b'
+    monkeypatch.setattr(sys.stdout, 'isatty', lambda: tty)
+    code = await headless.run_headless(
+        text='go',
+        settings=Settings(model=None),
+        store=SettingsStore(tmp_path / 'config.db'),
+        project=ProjectSettings(),
+        agent=Agent(TestModel(call_tools=[], custom_output_text=payload), deps_type=type(None)),
+        output_format='json',
+    )
+    assert code == 0
+    out = capsys.readouterr().out
+    if tty:
+        assert '\x9b' not in out
+    else:
+        assert '\x9b' in out
+    assert json.loads(out) == {'output': payload}
