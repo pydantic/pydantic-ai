@@ -86,7 +86,14 @@ def no_credentials(monkeypatch: pytest.MonkeyPatch) -> None:
         'pydantic_ai.capabilities.model_from_credentials.infer_provider_class', _declared_provider_class
     )
     gateway_env_vars = ('PYDANTIC_AI_GATEWAY_API_KEY', 'PAIG_API_KEY')
-    test_env_vars = ('ALPHA_API_KEY', 'BETA_API_KEY', 'BETA_TOKEN', 'FAILING_API_KEY', 'MY_ANTHROPIC_KEY')
+    test_env_vars = (
+        'ALPHA_API_KEY',
+        'BETA_API_KEY',
+        'BETA_TOKEN',
+        'FAILING_API_KEY',
+        'LIMITED_API_KEY',
+        'MY_ANTHROPIC_KEY',
+    )
     for names in (*_DECLARED_ENV_VARS.values(), gateway_env_vars, test_env_vars):
         for name in names:
             monkeypatch.delenv(name, raising=False)
@@ -187,6 +194,8 @@ async def test_explicit_run_model_without_credentials():
     assert answered_by(await agent.run('x', model=FunctionModel(_answer, model_name='run'))) == ['run']
     with agent.override(model=TestModel(custom_output_text='overridden')):
         assert (await agent.run('x')).output == 'overridden'
+        async with agent:
+            assert (await agent.run('x')).output == 'overridden'
 
 
 async def test_explicit_run_model_falls_back_to_usable_candidates(monkeypatch: pytest.MonkeyPatch):
@@ -234,6 +243,20 @@ async def test_fallback_on_is_passed_to_the_chain(monkeypatch: pytest.MonkeyPatc
     )
     with pytest.raises(ModelAPIError, match='boom'):
         await agent.run('x')
+
+    monkeypatch.setenv('LIMITED_API_KEY', 'secret')
+    agent = Agent(
+        capabilities=[
+            ModelFromCredentials(
+                'limited:model',
+                'alpha:model',
+                credentials={**_CREDENTIALS, 'limited': 'LIMITED_API_KEY'},
+                fallback_on=(ModelRateLimitError,),
+            ),
+            resolve_models(),
+        ]
+    )
+    assert answered_by(await agent.run('x')) == ['limited', 'alpha']
 
 
 async def test_gateway_model_ids_use_the_gateway_credentials(monkeypatch: pytest.MonkeyPatch):
@@ -362,32 +385,63 @@ def test_agent_with_a_model_gets_no_model_from_the_capability(monkeypatch: pytes
 
 
 @pytest.mark.parametrize(
-    'spec',
+    'spec, answered, env_var',
     [
-        pytest.param('ModelFromCredentials', id='name'),
-        pytest.param({'ModelFromCredentials': ['openai:gpt-6.1-sol', 'anthropic:claude-sonnet-5-5']}, id='list'),
-        pytest.param({'ModelFromCredentials': 'anthropic:claude-sonnet-5-5'}, id='single'),
+        pytest.param('ModelFromCredentials', 'anthropic', 'ANTHROPIC_API_KEY', id='name'),
+        pytest.param(
+            {'ModelFromCredentials': ['anthropic:claude-sonnet-5-5', 'openai:gpt-6.1-sol']},
+            'openai',
+            'OPENAI_API_KEY',
+            id='list',
+        ),
+        pytest.param({'ModelFromCredentials': 'openai:gpt-6.1-sol'}, 'openai', 'OPENAI_API_KEY', id='single'),
         pytest.param(
             {
                 'ModelFromCredentials': {
                     'models': ['openai:gpt-6.1-sol', 'anthropic:claude-sonnet-5-5'],
                     'credentials': {'anthropic': ['MY_ANTHROPIC_KEY']},
-                    'fallback_on': ['ModelAPIError'],
+                    'fallback_on': ['ModelRateLimitError'],
                     'sticky': True,
+                    'passes': 2,
                 }
             },
+            'anthropic',
+            'MY_ANTHROPIC_KEY',
             id='mapping',
         ),
     ],
 )
-async def test_spec(spec: str | dict[str, Any], monkeypatch: pytest.MonkeyPatch):
+async def test_spec(spec: str | dict[str, Any], answered: str, env_var: str, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(ModelFromCredentials, 'default_models', ('anthropic:claude-sonnet-5-5',))
-    monkeypatch.setenv('ANTHROPIC_API_KEY', 'secret')
-    monkeypatch.setenv('MY_ANTHROPIC_KEY', 'secret')
-    anthropic = FunctionModel(_answer, model_name='anthropic')
-    agent = Agent.from_spec({'capabilities': [spec]}, capabilities=[ResolveModelId(lambda ctx, model_id: anthropic)])
-    assert answered_by(await agent.run('x')) == ['anthropic']
+    monkeypatch.setenv(env_var, 'secret')
+    by_provider = {
+        'anthropic': FunctionModel(_answer, model_name='anthropic'),
+        'openai': FunctionModel(_answer, model_name='openai'),
+    }
+    resolve = ResolveModelId(lambda ctx, model_id: by_provider[model_id.split(':')[0]])
+    agent = Agent.from_spec({'capabilities': [spec]}, capabilities=[resolve])
+    assert answered_by(await agent.run('x'))[-1] == answered
     assert CAPABILITY_TYPES['ModelFromCredentials'] is ModelFromCredentials
+
+
+def test_spec_arguments():
+    capability = ModelFromCredentials.from_spec(
+        ['ollama:qwen3'],
+        credentials={'ollama': 'OLLAMA_BASE_URL'},
+        fallback_on='ModelRateLimitError',
+        sticky=True,
+        passes=2,
+        initial_delay=0.5,
+        max_delay=5.0,
+    )
+    assert capability.models == ['ollama:qwen3']
+    assert capability.credentials == {'ollama': ('OLLAMA_BASE_URL',)}
+    assert (capability.sticky, capability.passes, capability.initial_delay, capability.max_delay) == (
+        True,
+        2,
+        0.5,
+        5.0,
+    )
 
 
 def test_spec_rejects_model_instances():
