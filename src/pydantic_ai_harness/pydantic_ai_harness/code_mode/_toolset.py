@@ -250,10 +250,16 @@ def _replaying_engine(ctx: RunContext[object]) -> tuple[str, str] | None:
         return name, container
     if _in_temporal_agent_workflow(ctx):
         # The deprecated `TemporalAgent` attaches no durability capability, but the limit is dropped all the same.
-        from pydantic_ai.durable_exec.temporal._spec import TEMPORAL_ENGINE_SPEC
-
-        return TEMPORAL_ENGINE_SPEC.engine_name, TEMPORAL_ENGINE_SPEC.durable_container_noun
+        return _TEMPORAL_AGENT_ENGINE
     return None
+
+
+_TEMPORAL_AGENT_ENGINE: tuple[str, str] = ('Temporal', 'workflow')
+"""`TEMPORAL_ENGINE_SPEC`'s engine name and container noun, for the deprecated `TemporalAgent`.
+
+Spelled out so this module doesn't import Temporal's package, which needs `temporalio`; a Temporal test checks they
+match the spec.
+"""
 
 
 warned_duration_ignored: set[str] = set()

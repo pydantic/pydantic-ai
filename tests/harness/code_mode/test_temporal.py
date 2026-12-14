@@ -523,6 +523,16 @@ def _is_object_list(value: object) -> TypeGuard[list[object]]:
     return isinstance(value, list)
 
 
+def test_temporal_agent_engine_matches_the_temporal_spec() -> None:
+    """The engine `CodeMode` names under the deprecated `TemporalAgent` is the one Temporal's spec declares."""
+    from pydantic_ai.durable_exec.temporal._spec import TEMPORAL_ENGINE_SPEC
+    from pydantic_ai_harness.code_mode._toolset import (
+        _TEMPORAL_AGENT_ENGINE,  # pyright: ignore[reportPrivateUsage]
+    )
+
+    assert _TEMPORAL_AGENT_ENGINE == (TEMPORAL_ENGINE_SPEC.engine_name, TEMPORAL_ENGINE_SPEC.durable_container_noun)
+
+
 def test_turn_values_keep_what_temporal_json_cannot() -> None:
     """Deep nesting, huge integers and shared values come back as they went in, as one short string.
 
