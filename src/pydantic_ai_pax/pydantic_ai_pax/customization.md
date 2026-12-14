@@ -678,9 +678,8 @@ without checking that it exists; a wrong name fails on the next prompt with the
 provider's error. Bare `/model` picks from previously added models, and its Tab
 suggestions are the `add` and `settings` subcommands plus saved models.
 In `/model`, Ctrl+D or Delete removes a saved model and its per-model settings
-after confirmation. The current model, the saved default, and models `sessions.naming_model`
-or `run.decision_model` names are protected; select another model or change the
-setting with `/set KEY VALUE` first. Provider
+after confirmation, except the current model and those `model`,
+`sessions.naming_model` or `run.decision_model` saves; change those first. Provider
 credentials and plugins are left alone.
 Adding a model also selects it and saves it for later sessions. Install optional provider dependencies in the same environment as Pax
 and supply credentials via the provider's supported environment variables.
