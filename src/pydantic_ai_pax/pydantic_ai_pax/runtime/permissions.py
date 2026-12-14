@@ -138,19 +138,6 @@ ASK_COMMANDS = (*DEFAULT_ASK_COMMANDS, r'\bplaywright\s+install\b')
 """The harness's `'auto'` asks, plus the Chromium installer the `browser` plugin suggests."""
 
 
-_DATABASE_SIBLINGS = (
-    'sessions.db*',
-    'plan.db*',
-    'sessions.repl',
-    'work-logs',
-    'input-history',
-    'telemetry.log',
-    'asyncio.log',
-)
-"""What Pax keeps by name beside the settings database: the saved conversations, plans, code mode's state, work
-logs, prompt history and logs. Named one by one: the folder `--database` names can be the project's own."""
-
-
 def protected_paths(store: SettingsStore | None = None) -> tuple[str, ...]:
     """Globs for Pax's own settings, which the agent may not change without asking outside `full`.
 
@@ -174,7 +161,18 @@ def protected_paths(store: SettingsStore | None = None) -> tuple[str, ...]:
     if store is not None:
         # The database's `-wal`, `-shm`, and `-journal` files too.
         patterns += [f'{form}*' for form in _spellings(store.path)]
-        patterns += [f'{folder}/{name}' for folder in _spellings(store.path.parent) for name in _DATABASE_SIBLINGS]
+        # What Pax keeps by name beside the database: named one by one, since the folder `--database` names can be the
+        # project's own.
+        siblings = (
+            'sessions.db*',
+            'plan.db*',
+            'sessions.repl',
+            'work-logs',
+            'input-history',
+            'telemetry.log',
+            'asyncio.log',
+        )
+        patterns += [f'{directory}/{name}' for directory in _spellings(store.path.parent) for name in siblings]
     patterns += [*(file.parent.name for file in PROJECT_FILES), '.git/hooks']
     # `core.hooksPath` in a repository's config can point its hooks at any folder, around `.git/hooks/`; a linked
     # worktree's own config, with `extensions.worktreeConfig`, is in `.git/worktrees/<name>/`.

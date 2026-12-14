@@ -708,10 +708,10 @@ async def test_auto_runs_a_write_to_other_files_beside_a_database_elsewhere(tmp_
     assert person.asked == []
 
 
-@pytest.mark.parametrize('name', ['config.db', 'sessions.db', 'plan.db', 'input-history', 'work-logs/abc'])
-async def test_auto_asks_before_a_write_to_the_default_folder(tmp_path: Path, config_home: Path, name: str) -> None:
+async def test_auto_asks_before_a_write_to_the_default_folder(tmp_path: Path, config_home: Path) -> None:
+    """Control: the default Pax folder is protected whole, so moving the database is the only change."""
     config_home.mkdir(parents=True)
-    path = f'xdg/pydantic-ai-pax/{name}'
+    path = 'xdg/pydantic-ai-pax/sessions.db'
     (tmp_path / path).parent.mkdir(parents=True, exist_ok=True)
     person = await run(tmp_path, write(path), store=SettingsStore(config_home / 'config.db'))
     [asked] = person.asked
