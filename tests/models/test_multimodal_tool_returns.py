@@ -28,7 +28,7 @@ from _pytest.fixtures import SubRequest
 
 from pydantic_ai import Agent, BinaryContent, BinaryImage
 from pydantic_ai.capabilities import FileUnderstanding
-from pydantic_ai.exceptions import ModelHTTPError, UserError
+from pydantic_ai.exceptions import ModelFeatureUnsupportedError, ModelHTTPError, UserError
 from pydantic_ai.messages import (
     AudioUrl,
     DocumentUrl,
@@ -138,6 +138,8 @@ class ExpectError:
 
     error_type: type[Exception] = NotImplementedError
     match: str | None = None
+    feature: str | None = None
+    """The `ModelFeatureUnsupportedError.feature` the error carries, for a file input the adapter refuses."""
 
 
 SUPPORT_MATRIX: dict[tuple[ProviderName, FileType], Expectation | ExpectError] = {
@@ -152,20 +154,28 @@ SUPPORT_MATRIX: dict[tuple[ProviderName, FileType], Expectation | ExpectError] =
     # Anthropic: images and documents in_tool_result, audio/video unsupported
     ('anthropic', 'image'): 'in_tool_result',
     ('anthropic', 'document'): 'in_tool_result',
-    ('anthropic', 'audio'): ExpectError(NotImplementedError, r'(?i)audio.*anthropic|anthropic.*audio'),
-    ('anthropic', 'video'): ExpectError(NotImplementedError, r'(?i)video.*anthropic|anthropic.*video'),
+    ('anthropic', 'audio'): ExpectError(
+        NotImplementedError, r'(?i)audio.*anthropic|anthropic.*audio', feature='audio_input'
+    ),
+    ('anthropic', 'video'): ExpectError(
+        NotImplementedError, r'(?i)video.*anthropic|anthropic.*video', feature='video_input'
+    ),
     # Bedrock Nova: images, documents, video in_tool_result; audio unsupported
     ('bedrock_nova', 'image'): 'in_tool_result',
     ('bedrock_nova', 'document'): 'in_tool_result',
     ('bedrock_nova', 'audio'): ExpectError(
-        NotImplementedError, r'(?i)audio.*(?:bedrock|not supported)|bedrock.*audio|Unsupported.*Bedrock'
+        NotImplementedError,
+        r'(?i)audio.*(?:bedrock|not supported)|bedrock.*audio|Unsupported.*Bedrock',
+        feature='audio_input',
     ),
     ('bedrock_nova', 'video'): 'in_tool_result',
     # Bedrock Claude: images and documents in_tool_result; audio/video unsupported
     ('bedrock_claude', 'image'): 'in_tool_result',
     ('bedrock_claude', 'document'): 'in_tool_result',
     ('bedrock_claude', 'audio'): ExpectError(
-        NotImplementedError, r'(?i)audio.*(?:bedrock|not supported)|bedrock.*audio|Unsupported.*Bedrock'
+        NotImplementedError,
+        r'(?i)audio.*(?:bedrock|not supported)|bedrock.*audio|Unsupported.*Bedrock',
+        feature='audio_input',
     ),
     ('bedrock_claude', 'video'): ExpectError(ModelHTTPError, r"doesn't support the video content block"),
     # Google GLA (gemini-2.5): all types as_user_content (no inline tool return support)
@@ -188,31 +198,41 @@ SUPPORT_MATRIX: dict[tuple[ProviderName, FileType], Expectation | ExpectError] =
     ('openai_chat', 'document'): 'as_user_content',
     ('openai_chat', 'audio'): ExpectError(ModelHTTPError, r'expected to be either text or image_url'),
     ('openai_chat', 'video'): ExpectError(
-        NotImplementedError, r'VideoUrl is not supported in OpenAI Chat Completions user prompts'
+        NotImplementedError, r'VideoUrl is not supported in OpenAI Chat Completions user prompts', feature='video_input'
     ),
     # OpenAI Responses: images and documents in_tool_result, audio/video unsupported
     ('openai_responses', 'image'): 'in_tool_result',
     ('openai_responses', 'document'): 'in_tool_result',
     ('openai_responses', 'audio'): ExpectError(ModelHTTPError, r'unsupported'),
-    ('openai_responses', 'video'): ExpectError(NotImplementedError, r'(?i)video.*not supported in OpenAI Responses'),
+    ('openai_responses', 'video'): ExpectError(
+        NotImplementedError, r'(?i)video.*not supported in OpenAI Responses', feature='video_input'
+    ),
     # xAI: images and documents as_user_content, audio/video unsupported
     ('xai', 'image'): 'as_user_content',
     ('xai', 'document'): 'as_user_content',
-    ('xai', 'audio'): ExpectError(NotImplementedError, r'(?i)not supported in xAI'),
-    ('xai', 'video'): ExpectError(NotImplementedError, r'(?i)not supported in xAI'),
+    ('xai', 'audio'): ExpectError(NotImplementedError, r'(?i)not supported in xAI', feature='audio_input'),
+    ('xai', 'video'): ExpectError(NotImplementedError, r'(?i)not supported in xAI', feature='video_input'),
     # Groq: images as_user_content, everything else unsupported
     ('groq', 'image'): 'as_user_content',
-    ('groq', 'document'): ExpectError(match=r'(?:DocumentUrl|images are supported).*Groq user prompts'),
-    ('groq', 'audio'): ExpectError(match=r'(?:AudioUrl|images are supported).*Groq user prompts'),
-    ('groq', 'video'): ExpectError(match=r'(?:VideoUrl|images are supported).*Groq user prompts'),
+    ('groq', 'document'): ExpectError(
+        match=r'(?:DocumentUrl|images are supported).*Groq user prompts', feature='document_input'
+    ),
+    ('groq', 'audio'): ExpectError(
+        match=r'(?:AudioUrl|images are supported).*Groq user prompts', feature='audio_input'
+    ),
+    ('groq', 'video'): ExpectError(
+        match=r'(?:VideoUrl|images are supported).*Groq user prompts', feature='video_input'
+    ),
     # Mistral: images and documents as_user_content, audio/video unsupported
     ('mistral', 'image'): 'as_user_content',
     ('mistral', 'document'): 'as_user_content',
     ('mistral', 'audio'): ExpectError(
-        match=r'(?:AudioUrl|BinaryContent other than text-like, image, or PDF) is not supported in Mistral user prompts'
+        match=r'(?:AudioUrl|BinaryContent other than text-like, image, or PDF) is not supported in Mistral user prompts',
+        feature='audio_input',
     ),
     ('mistral', 'video'): ExpectError(
-        match=r'(?:VideoUrl|BinaryContent other than text-like, image, or PDF) is not supported in Mistral user prompts'
+        match=r'(?:VideoUrl|BinaryContent other than text-like, image, or PDF) is not supported in Mistral user prompts',
+        feature='video_input',
     ),
 }
 
@@ -247,7 +267,7 @@ the user channel as the developer wrote it, and to an `UploadedFile`, which only
 # values of that dimension.
 ERROR_OVERRIDES: dict[tuple[ProviderName, FileType, ContentSource | None, ReturnStyle | None], ExpectError] = {
     ('openai_responses', 'audio', 'binary', None): ExpectError(
-        NotImplementedError, r'(?i)audio.*openai responses|unsupported binary'
+        NotImplementedError, r'(?i)audio.*openai responses|unsupported binary', feature='audio_input'
     ),
     # Vertex AI can't crawl certain URLs blocked by robots.txt (gstatic.com, test-videos.co.uk).
     # force_download variants work since the client downloads locally before sending to Vertex.
@@ -764,8 +784,11 @@ async def test_multimodal_tool_return_matrix(
         # The history keeps the file, for a model that can read it.
         assert_file_in_tool_return(result.all_messages(), file_type)
     elif error_info:
-        with pytest.raises(error_info.error_type, match=error_info.match):
+        with pytest.raises(error_info.error_type, match=error_info.match) as exc_info:
             await agent.run(prompt, usage_limits=UsageLimits(output_tokens_limit=100000))
+        if error_info.feature is not None:
+            assert isinstance(exc_info.value, ModelFeatureUnsupportedError)
+            assert exc_info.value.feature == error_info.feature
     else:
         result = await agent.run(prompt, usage_limits=UsageLimits(output_tokens_limit=100000))
         assert result.output, 'Expected non-empty response from model'
@@ -1008,7 +1031,7 @@ async def test_s3_document_url_bedrock():
     document = DocumentUrl(
         url='s3://my-bucket/path/to/document.pdf?bucketOwner=123456789012', media_type='application/pdf'
     )
-    result = await BedrockConverseModel._map_file_to_content_block(document, count(1))  # pyright: ignore[reportPrivateUsage]
+    result = await BedrockConverseModel._map_file_to_content_block(document, count(1), model_name='nova')  # pyright: ignore[reportPrivateUsage]
 
     assert result is not None
     assert 'document' in result
@@ -1020,7 +1043,7 @@ async def test_s3_document_url_bedrock():
 async def test_s3_image_url_bedrock():
     """Test that S3 URLs are correctly parsed for Bedrock images."""
     image = ImageUrl(url='s3://my-bucket/images/photo.png', media_type='image/png')
-    result = await BedrockConverseModel._map_file_to_content_block(image, count(1))  # pyright: ignore[reportPrivateUsage]
+    result = await BedrockConverseModel._map_file_to_content_block(image, count(1), model_name='nova')  # pyright: ignore[reportPrivateUsage]
 
     assert result is not None
     assert 'image' in result
@@ -1032,7 +1055,7 @@ async def test_s3_image_url_bedrock():
 async def test_s3_video_url_bedrock():
     """Test that S3 URLs are correctly parsed for Bedrock videos."""
     video = VideoUrl(url='s3://my-bucket/videos/clip.mp4', media_type='video/mp4')
-    result = await BedrockConverseModel._map_file_to_content_block(video, count(1))  # pyright: ignore[reportPrivateUsage]
+    result = await BedrockConverseModel._map_file_to_content_block(video, count(1), model_name='nova')  # pyright: ignore[reportPrivateUsage]
 
     assert result is not None
     assert 'video' in result
