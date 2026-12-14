@@ -17,7 +17,7 @@ import anyio
 from pydantic import BaseModel, Field, ValidationInfo, field_validator
 
 from pydantic_ai import Agent
-from pydantic_ai.models import Model
+from pydantic_ai.models import KnownModelName, Model
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai_harness._warn import HarnessDeprecationWarning
 
@@ -65,7 +65,7 @@ class NamingResult:
     tokens: int = 0
 
 
-async def generate_name(*, model: Model | str, prompt: str) -> NamingResult:
+async def generate_name(*, model: Model | KnownModelName | str, prompt: str) -> NamingResult:
     """One bounded tool-free request; the caller owns the timeout and model resolution."""
     agent = Agent(
         model,

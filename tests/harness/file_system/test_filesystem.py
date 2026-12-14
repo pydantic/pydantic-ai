@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import errno
+import gc
 import hashlib
 import os
 import posixpath
@@ -11,6 +12,7 @@ import socket
 import stat
 import sys
 from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from functools import partial
 from io import BytesIO
@@ -97,6 +99,49 @@ class CountingWorkspace(LocalWorkspaceBackend):
     async def realpath(self, path: str) -> str:
         self.realpath_calls += 1
         return await super().realpath(path)
+
+
+class SlottedWorkspace:
+    """A structural backend that cannot be weakly referenced, delegating to `inner` the members a read uses.
+
+    It doesn't subclass the protocols, since a class without `__slots__` among its bases would give it `__weakref__`.
+    """
+
+    __slots__ = ('_inner',)
+
+    def __init__(self, inner: LocalWorkspaceBackend) -> None:
+        self._inner = inner
+
+    @property
+    def ref(self) -> WorkspaceRef | None:
+        raise NotImplementedError  # pragma: no cover
+
+    async def working_dir(self) -> str:
+        return await self._inner.working_dir()
+
+    async def read_bytes(self, path: str) -> bytes:
+        return await self._inner.read_bytes(path)
+
+    async def write_bytes(self, path: str, data: bytes) -> None:
+        raise NotImplementedError  # pragma: no cover
+
+    async def stat(self, path: str) -> FileEntry:
+        return await self._inner.stat(path)
+
+    async def list_dir(self, path: str) -> Sequence[FileEntry]:
+        raise NotImplementedError  # pragma: no cover
+
+    async def make_dir(self, path: str) -> None:
+        raise NotImplementedError  # pragma: no cover
+
+    async def remove(self, path: str) -> None:
+        raise NotImplementedError  # pragma: no cover
+
+    async def exists(self, path: str) -> bool:
+        raise NotImplementedError  # pragma: no cover
+
+    async def realpath(self, path: str) -> str:
+        return await self._inner.realpath(path)
 
 
 class SymlinkedWorkingDir(LocalWorkspaceBackend):
@@ -426,9 +471,10 @@ class TestPathSecurity:
         toolset = FileSystem[None](root_dir='/').get_toolset()
         assert isinstance(toolset, FileSystemToolset)
         assert 'escaped!' in await toolset.read_file('escape/secret.txt', workspace=ws)
-        assert (await toolset.search_files('escaped', workspace=FilesystemOnlyWorkspace(fs_root))).splitlines()[
-            0
-        ] == 'escape/secret.txt:1:escaped!'
+        assert (await toolset.search_files('escaped', workspace=FilesystemOnlyWorkspace(fs_root))).splitlines()[:2] == [
+            '[1 matching line in 1 file]',
+            'escape/secret.txt:1:escaped!',
+        ]
 
     async def test_root_at_the_filesystem_root_still_matches_patterns_through_symlinks(
         self, fs_root: Path, ws: LocalWorkspaceBackend
@@ -447,7 +493,10 @@ class TestPathSecurity:
         workspace = CountingWorkspace(fs_root)
         await toolset.write_file('new.txt', 'x\n', workspace=workspace)
         assert 'x' in await toolset.read_file('new.txt', workspace=workspace)
-        assert (await toolset.search_files('^x$', workspace=workspace)).splitlines()[0] == 'new.txt:1:x'
+        assert (await toolset.search_files('^x$', workspace=workspace)).splitlines()[:2] == [
+            '[1 matching line in 1 file]',
+            'new.txt:1:x',
+        ]
         assert (
             workspace.realpath_calls == 0
         )  # command-backed search needs no per-result realpath under an unrestricted root
@@ -462,7 +511,7 @@ class TestPathSecurity:
         workspace = CountingWorkspace(tmp_path)
         # A read-only workspace runs no commands, so the search walks the files itself.
         result = await toolset.search_files('^x$', workspace=ReadOnlyWorkspace(Workspace(workspace)))
-        assert result == 'a.txt:1:x\nb.txt:1:x'
+        assert result == '[2 matching lines in 2 files]\na.txt:1:x\nb.txt:1:x'
         assert workspace.realpath_calls == 1  # the walk's start directory, and no file it reads
 
     async def test_symlinked_working_directory_is_the_default_root(self, tmp_path: Path) -> None:
@@ -547,6 +596,45 @@ class TestRootDir:
         await call_tools([FileSystem[None]()], [read, read], workspace=workspace)
         # One ask for the boundary and one for the instructions naming the directory, however many requests follow.
         assert workspace.working_dir_calls == 2
+
+    async def test_direct_calls_resolve_the_boundary_once_per_backend(self, tmp_path: Path) -> None:
+        for name in ('first', 'second'):
+            (tmp_path / name).mkdir()
+            (tmp_path / name / 'a.txt').write_text(f'{name}\n')
+        toolset = FileSystem[None]().get_toolset()
+        assert isinstance(toolset, FileSystemToolset)
+        # An executor joined on exit, so no worker thread still holds the last call when the backends are collected below.
+        with ThreadPoolExecutor() as executor, Agent.using_thread_executor(executor):
+            first = CountingWorkspace(tmp_path / 'first')
+            assert 'first' in await toolset.read_file('a.txt', workspace=first)
+            assert 'first' in await toolset.read_file('a.txt', workspace=first)
+            # The second call reuses the bounds, resolving only the file it reads.
+            assert (first.working_dir_calls, first.realpath_calls) == (1, 3)
+            # A second backend, while the first is still alive, resolves its own bounds.
+            second = CountingWorkspace(tmp_path / 'second')
+            assert 'second' in await toolset.read_file('a.txt', workspace=second)
+            assert (second.working_dir_calls, first.working_dir_calls) == (1, 1)
+        # The toolset holds no bounds for a backend that is gone.
+        del first, second
+        gc.collect()
+        assert toolset._bounds == {}  # pyright: ignore[reportPrivateUsage]
+
+    async def test_direct_calls_on_a_backend_without_weak_references_resolve_each_time(self, tmp_path: Path) -> None:
+        (tmp_path / 'a.txt').write_text('slotted\n')
+        toolset = FileSystem[None]().get_toolset()
+        assert isinstance(toolset, FileSystemToolset)
+        inner = CountingWorkspace(tmp_path)
+        workspace = SlottedWorkspace(inner)
+        assert (
+            await toolset.read_file('a.txt', workspace=workspace)
+            == '[a.txt | 1 lines | hash:8139b29ab235]\n     1\tslotted\n'
+        )
+        assert (
+            await toolset.read_file('a.txt', workspace=workspace)
+            == '[a.txt | 1 lines | hash:8139b29ab235]\n     1\tslotted\n'
+        )
+        # Without a weak reference to key a cache, each call resolves the bounds again.
+        assert (inner.working_dir_calls, inner.realpath_calls) == (2, 4)
 
     async def test_each_run_resolves_the_boundary_in_its_own_workspace(self, tmp_path: Path) -> None:
         # One toolset serves every run, so durable execution sees the toolset it registered.
@@ -890,6 +978,22 @@ class TestReadFile:
         result = await toolset.read_file('big.png', workspace=LocalWorkspaceBackend(tmp_path))
         assert result == '[big.png | image/png | 5000008 bytes]\nToo large to view: the limit is 5000000 bytes.\n'
 
+    async def test_max_media_bytes_sets_the_limit(self, tmp_path: Path) -> None:
+        """Local byte sniffing with no model request, so a unit test: a recording would add nothing."""
+        png = b'\x89PNG\r\n\x1a\n' + bytes(8)
+        (tmp_path / 'fits.png').write_bytes(png)
+        (tmp_path / 'over.png').write_bytes(png + b'\x00')
+        toolset = FileSystem(max_media_bytes=16, content_hashes=False).get_toolset()
+        assert isinstance(toolset, FileSystemToolset)
+        workspace = LocalWorkspaceBackend(tmp_path)
+        assert await toolset.read_file('fits.png', workspace=workspace) == [
+            '[fits.png | image/png | 16 bytes]\n',
+            BinaryContent(data=png, media_type='image/png'),
+        ]
+        assert await toolset.read_file('over.png', workspace=workspace) == (
+            '[over.png | image/png | 17 bytes]\nToo large to view: the limit is 16 bytes.\n'
+        )
+
     @pytest.mark.parametrize(
         ('image_format', 'media_type', 'size', 'shown'),
         [
@@ -1072,7 +1176,7 @@ class TestReadFile:
         ws = LocalWorkspaceBackend(tmp_path)
         assert await toolset.read_file('feed.c', offset=3, workspace=ws) == '[feed.c | 3 lines]\n     3\tneedle = 3;\n'
         walked = await toolset.search_files('needle', workspace=ReadOnlyWorkspace(Workspace(ws)))
-        assert walked == 'feed.c:3:needle = 3;'
+        assert walked == '[1 matching line in 1 file]\nfeed.c:3:needle = 3;'
         assert 'lines: 3' in await toolset.file_info('feed.c', workspace=ws)
 
     async def test_window_deep_into_a_file(self, tmp_path: Path) -> None:
@@ -1091,7 +1195,7 @@ class TestReadFile:
         walked = await _unhashed_toolset().search_files(
             'needle$', workspace=ReadOnlyWorkspace(Workspace(LocalWorkspaceBackend(tmp_path)))
         )
-        assert walked == 'dos.txt:2:needle'
+        assert walked == '[1 matching line in 1 file]\ndos.txt:2:needle'
 
     async def test_oversized_file_is_described_without_reading_it(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -1765,7 +1869,7 @@ class TestSearchFiles:
         workspace = LocalWorkspaceBackend(fs_root)
         assert await toolset.find_files('**/*.txt', path='.github', workspace=workspace) == '.github/workflows/ci.txt'
         assert await toolset.search_files('needle', path='.github', workspace=workspace) == (
-            '.github/workflows/ci.txt:1:needle'
+            '[1 matching line in 1 file]\n.github/workflows/ci.txt:1:needle'
         )
         assert await toolset.list_directory('.github', workspace=workspace) == '.github/workflows/'
 
@@ -1777,7 +1881,7 @@ class TestSearchFiles:
         workspace = FilesystemOnlyWorkspace(fs_root)
         assert await toolset.find_files('.github/**/*.yml', workspace=workspace) == '.github/workflows/ci.yml'
         assert await toolset.search_files('needle', include_glob='.github/**/*.yml', workspace=workspace) == (
-            '.github/workflows/ci.yml:1:needle'
+            '[1 matching line in 1 file]\n.github/workflows/ci.yml:1:needle'
         )
 
     async def test_many_globstars_match_without_blowup(self, tmp_path: Path) -> None:
@@ -1812,6 +1916,7 @@ class TestSearchFiles:
         # A read-only workspace runs no commands, so the search walks, with the file sizes its listings report.
         workspace = ReadOnlyWorkspace(Workspace(backend))
         assert (await toolset.search_files('needle', workspace=workspace)).splitlines() == [
+            '[1 matching line in 1 file]',
             'good.txt:1:needle',
             '[2 files skipped (too large or unreadable): large.txt, unreadable.txt]',
             '[3 hidden entries omitted; name a hidden path explicitly to include it]',
@@ -1997,8 +2102,8 @@ class TestSearchFiles:
         )
         result = await ts.search_files('findme', workspace=FilesystemOnlyWorkspace(fs_root))
         lines = result.splitlines()
-        assert len(lines) >= 6
-        assert lines[5] == '[... truncated at 5 matches]'
+        assert lines[0] == '[at least 5 matching lines in at least 1 file, showing the first 5 lines]'
+        assert lines[6] == '[... truncated at 5 matches]'
 
     async def test_search_at_cap_is_not_marked_truncated(self, fs_root: Path, ws: LocalWorkspaceBackend) -> None:
         (fs_root / 'exact.txt').write_text('capmarker\ncapmarker\n')
@@ -2013,7 +2118,7 @@ class TestSearchFiles:
             max_find_results=1000,
         )
         result = await ts.search_files('capmarker', workspace=ws)
-        assert result.splitlines() == ['exact.txt:1:capmarker', 'exact.txt:2:capmarker']
+        assert result.splitlines() == ['[2 matching lines in 1 file]', 'exact.txt:1:capmarker', 'exact.txt:2:capmarker']
 
     async def test_search_at_cap_across_files_is_not_marked_truncated(
         self, fs_root: Path, ws: LocalWorkspaceBackend
@@ -2031,7 +2136,7 @@ class TestSearchFiles:
             max_find_results=1000,
         )
         result = await ts.search_files('capmarker', workspace=ws)
-        assert result.splitlines() == ['one.txt:1:capmarker', 'two.txt:1:capmarker']
+        assert result.splitlines() == ['[2 matching lines in 2 files]', 'one.txt:1:capmarker', 'two.txt:1:capmarker']
 
     async def test_search_with_zero_cap_returns_no_matches(self, fs_root: Path, ws: LocalWorkspaceBackend) -> None:
         # FileSystemToolset is public, so it can be built without the capability's
@@ -2359,7 +2464,9 @@ class TestWalkerEntryResolution:
         with pytest.raises(ModelRetry, match='does not match any allowed pattern'):
             await ts.read_file('src/link', workspace=workspace)
         assert await ts.search_files('needle', path='src/link', workspace=workspace) == 'No matches found.'
-        assert await ts.search_files('needle', path='src/alias', workspace=workspace) == 'src/alias:1:needle'
+        assert await ts.search_files('needle', path='src/alias', workspace=workspace) == (
+            '[1 matching line in 1 file]\nsrc/alias:1:needle'
+        )
         in_directory = await ts.search_files('needle', path='src', workspace=workspace)
         assert 'src/ok.txt:1:needle' in in_directory
         assert 'src/link' not in in_directory
@@ -2770,7 +2877,7 @@ class TestFileSystemCapability:
         assert {'search_files', 'find_files', *RIPGREP_TOOL_NAMES} <= names
         assert await call_tool(
             [capability], 'grep', {'pattern': 'NEEDLE', 'ignore_case': True}, workspace=workspace
-        ) == ('notes.txt:1:needle')
+        ) == ('[1 matching line in 1 file]\nnotes.txt:1:needle')
         assert await call_tool([capability], 'list_files', {'glob': '*.txt'}, workspace=workspace) == 'notes.txt'
         assert '`file_type` needs ripgrep' in await call_tool(
             [capability], 'grep', {'pattern': 'needle', 'file_type': 'py'}, workspace=workspace
@@ -2809,7 +2916,8 @@ class TestFileSystemCapability:
         assert description == (
             '<summary>Search file contents using a regular expression.</summary>\n'
             '<returns>\n'
-            '<description>Matching lines formatted as file:line_number:text, with paths relative to the working directory.</description>\n'
+            '<description>A count of matching lines and files, then the matching lines formatted as file:line_number:text,\n'
+            'with paths relative to the working directory. A long line is cut to a window around its match.</description>\n'
             '</returns>'
         )
 
@@ -2867,6 +2975,12 @@ class TestFileSystemCapability:
         assert FileSystem(max_image_side=1024).max_image_side == 1024
         with pytest.raises(ValueError, match='max_image_side must be a positive integer'):
             FileSystem(max_image_side=0)
+
+    @pytest.mark.parametrize('value', [0, True, '1000'])
+    def test_invalid_max_media_bytes_rejected(self, value: object) -> None:
+        assert FileSystem().max_media_bytes == 5_000_000
+        with pytest.raises(ValueError, match=f'max_media_bytes must be a positive integer, got {value!r}'):
+            FileSystem(max_media_bytes=value)  # pyright: ignore[reportArgumentType]
 
     def test_boolean_limits_rejected(self) -> None:
         # `bool` is an `int` subclass, so `True` would otherwise pass as a limit of 1.
@@ -3191,7 +3305,8 @@ class TestWalkBounds:
         assert found.splitlines()[0] == 'a.txt'
         assert found.splitlines()[-1].startswith('[... walk cut short after ')
         searched = await toolset.search_files('needle', workspace=FilesystemOnlyWorkspace(loop_root))
-        assert searched.splitlines()[0] == 'a.txt:1:needle'
+        assert searched.startswith('[at least ')
+        assert searched.splitlines()[1] == 'a.txt:1:needle'
         assert searched.splitlines()[-1].startswith('[... walk cut short after ')
 
     async def test_default_caps_finish_a_symlink_loop(self, loop_root: Path, ws: LocalWorkspaceBackend) -> None:

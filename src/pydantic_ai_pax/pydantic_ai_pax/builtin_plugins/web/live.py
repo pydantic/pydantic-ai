@@ -6,14 +6,16 @@ ones. One that never says which watches the default session, as every browser di
 
 import asyncio
 from collections.abc import Awaitable, Callable, Generator, Iterable, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from functools import partial
 
 import anyio
 
+from pydantic_ai.messages import ToolCallPart
 from pydantic_ai_harness.ask_user import Answerer, AskUserAnswer, AskUserRequest, AskUserResponse, check_response
 from pydantic_ai_harness.permissions import PermissionDecision, PermissionRequest
+from pydantic_ai_harness.plan_mode import PlanApprovalDecision, PlanApprovalRequest
 from pydantic_ai_harness.sub_agents import DelegationTasks
 from pydantic_ai_pax.builtin_plugins.web.protocol import (
     ApprovalInfo,
@@ -28,7 +30,18 @@ from pydantic_ai_pax.builtin_plugins.web.protocol import (
     dump_session,
     questions_info,
 )
-from pydantic_ai_pax.runtime.permissions import approval_question, decision, proposed_diff
+from pydantic_ai_pax.runtime.permissions import (
+    PLAN_APPROVAL_WAIT,
+    TOOL_APPROVAL_WAIT,
+    approval_action,
+    approval_question,
+    approval_reason,
+    call_approval_question,
+    decision,
+    proposed_diff,
+    wait_for_approval,
+)
+from pydantic_ai_pax.runtime.plan_mode import plan_approval_decision, plan_approval_question
 
 QUEUE_LIMIT = 10_000
 """Messages a browser may fall behind by before it is told to reconnect, so a stalled tab cannot hold a whole session."""
@@ -136,14 +149,16 @@ class BrowserAnswerer:
         terminal: Answerer | None,
         session: Callable[[], str | None] = lambda: None,
         terminal_approval: Callable[[PermissionRequest], Awaitable[AskUserResponse]] | None = None,
+        terminal_plan_approval: Callable[[PlanApprovalRequest], Awaitable[AskUserResponse]] | None = None,
     ) -> None:
         """`publish` takes each message with the conversation ID of the session asking, from `session`.
 
-        `terminal_approval` races the browser's approval card in the terminal, as `terminal` races its questions.
+        `terminal_approval` and `terminal_plan_approval` race the browser in the terminal, as `terminal` does.
         """
         self._publish = publish
         self._terminal = terminal
         self._terminal_approval = terminal_approval
+        self._terminal_plan_approval = terminal_plan_approval
         self._session = session
         self._open: dict[str, _Open] = {}
 
@@ -187,13 +202,28 @@ class BrowserAnswerer:
         """Ask whether a call `/permissions` holds may run, as an approval card here and a question in the terminal."""
         approval = ApprovalInfo(
             tool=request.call.tool_name,
-            action=request.action,
+            action=approval_action(request),
             subject=request.subject,
-            reason=request.reason,
+            reason=approval_reason(request),
             diff=None if (diff := proposed_diff(request)) is None else Diff(path=request.subject, diff=diff),
         )
         terminal = None if self._terminal_approval is None else partial(self._terminal_approval, request)
-        return decision(await self._ask(approval_question(request), approval=approval, terminal=terminal))
+        response = await self._ask(
+            approval_question(request), approval=approval, approval_wait=TOOL_APPROVAL_WAIT, terminal=terminal
+        )
+        return decision(response)
+
+    async def approve_plan(self, request: PlanApprovalRequest) -> PlanApprovalDecision:
+        """Ask whether a proposed plan is approved, in the browser and racing the terminal when present."""
+        terminal = None if self._terminal_plan_approval is None else partial(self._terminal_plan_approval, request)
+        response = await self._ask(plan_approval_question(request), approval_wait=PLAN_APPROVAL_WAIT, terminal=terminal)
+        return plan_approval_decision(response)
+
+    async def approve_call(self, call: ToolCallPart) -> PermissionDecision:
+        """Ask whether a held call `/permissions` does not hold may run, such as a `requires_approval=True` tool's."""
+        request = call_approval_question(call)
+        terminal = None if self._terminal is None else partial(self._terminal, request)
+        return decision(await self._ask(request, approval_wait=TOOL_APPROVAL_WAIT, terminal=terminal))
 
     async def _ask(
         self,
@@ -201,19 +231,26 @@ class BrowserAnswerer:
         *,
         terminal: Callable[[], Awaitable[AskUserResponse]] | None,
         approval: ApprovalInfo | None = None,
+        approval_wait: str | None = None,
     ) -> AskUserResponse:
         child = DelegationTasks.child_id()
-        questions = questions_info(request, asker=None if child is None else f'Task [{child[:8]}]', approval=approval)
+        questions = questions_info(
+            request,
+            asker=None if child is None else f'Task [{child[:8]}]',
+            approval=approval,
+            needs_user_approval=approval_wait is not None,
+        )
         session = self._session()
         entry = _Open(
             questions=questions, request=request, answered=asyncio.get_running_loop().create_future(), session=session
         )
         self._open[request.id] = entry
-        self._publish(QuestionAsked(questions=questions), session)
         try:
-            if terminal is None:
-                return await entry.answered
-            return await self._race(entry.answered, terminal)
+            with wait_for_approval(approval_wait) if approval_wait is not None else nullcontext():
+                self._publish(QuestionAsked(questions=questions), session)
+                if terminal is None:
+                    return await entry.answered
+                return await self._race(entry.answered, terminal)
         finally:
             del self._open[request.id]
             self._publish(QuestionClosed(id=request.id), session)

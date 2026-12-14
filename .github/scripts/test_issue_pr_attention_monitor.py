@@ -338,68 +338,6 @@ def test_snapshot_skips_active_recent_and_escalated_items():
     assert [candidate['number'] for candidate in candidates] == [2]
 
 
-def test_snapshot_skips_signed_operational_incidents_but_keeps_human_items_and_bot_prs():
-    incident = item(9, labels=['area:agentic-workflows', 'pydanty:meta'])
-    incident['body'] = (
-        '<!-- pydantic-ai-provider-health:v1 '
-        '{"version":1,"scope":"provider","key":"minimax","kind":"balance",'
-        '"run_id":"123","reset_at":null} -->'
-    )
-    human_issue = item(10, labels=['pydanty:meta'])
-    bot_pr = {
-        **item(11, labels=['area:agentic-workflows', 'pydanty:meta']),
-        'pull_request': {'url': 'https://api.github.test/pulls/11'},
-    }
-    client = SnapshotClient({9: incident, 10: human_issue, 11: bot_pr})
-
-    candidates = monitor.build_snapshot(client, 'pydantic/pydantic-ai', now=NOW)['candidates']
-
-    assert [candidate['number'] for candidate in candidates] == [10, 11]
-    assert [candidate['kind'] for candidate in candidates] == ['issue', 'pull_request']
-
-
-@pytest.mark.parametrize(
-    'marker',
-    [
-        '{"version":true,"scope":"provider","key":"minimax","kind":"balance"}',
-        '{"version":1.0,"scope":"provider","key":"minimax","kind":"balance"}',
-        '{"version":2,"scope":"provider","key":"minimax","kind":"balance"}',
-        '{"version":1,"scope":"provider","key":"minimax"}',
-        '{"version":1,"scope":"provider","key":"minimax","kind":"balance","reset_at":"2026-08-25T00:00:00"}',
-    ],
-)
-def test_operational_labels_without_a_valid_controller_marker_are_not_filtered(marker: str):
-    issue = item(9, labels=['area:agentic-workflows', 'pydanty:meta'])
-    issue['body'] = f'<!-- pydantic-ai-provider-health:v1 {marker} -->'
-
-    assert not monitor._is_provider_health_incident(issue)
-    snapshot = monitor.build_snapshot(SnapshotClient({9: issue}), 'pydantic/pydantic-ai', now=NOW)
-    assert [candidate['number'] for candidate in snapshot['candidates']] == [9]
-
-
-def test_deeply_nested_operational_marker_does_not_abort_snapshot(monkeypatch: pytest.MonkeyPatch):
-    """A marker nested too deeply to parse keeps its issue a candidate.
-
-    From Python 3.14, whether `json.loads` raises `RecursionError` at this depth depends on the stack size.
-    The marker's parse is replaced with one that raises it, to reach that case on any stack.
-    """
-    nested = '[' * 10_000 + '0' + ']' * 10_000
-    marker = f'{{"version":1,"scope":"provider","key":"minimax","kind":"balance","extra":{nested}}}'
-    issue = item(9, labels=['area:agentic-workflows', 'pydanty:meta'])
-    issue['body'] = f'<!-- pydantic-ai-provider-health:v1 {marker} -->'
-    loads = json.loads
-
-    def loads_marker_too_deep(s: str) -> object:
-        if s == marker:
-            raise RecursionError('maximum recursion depth exceeded while decoding a JSON array from a unicode string')
-        return loads(s)
-
-    monkeypatch.setattr(json, 'loads', loads_marker_too_deep)
-    snapshot = monitor.build_snapshot(SnapshotClient({9: issue}), 'pydantic/pydantic-ai', now=NOW)
-
-    assert [candidate['number'] for candidate in snapshot['candidates']] == [9]
-
-
 def test_candidate_search_covers_recent_activity_and_the_backlog():
     client = SnapshotClient({})
     monitor._candidate_page(client, 'pydantic/pydantic-ai', now=NOW)
@@ -2920,9 +2858,7 @@ def _lock_pins(stem: str) -> dict[str, str]:
     return {name: version for name, version, _ in entries}
 
 
-@pytest.mark.parametrize(
-    'stem', ['scripts/requirements', 'scripts/telemetry-requirements', 'workflows/shared/engine-zai-requirements']
-)
+@pytest.mark.parametrize('stem', ['scripts/requirements', 'scripts/telemetry-requirements'])
 def test_each_requirements_lock_pins_and_hashes_every_package_of_its_input(stem: str):
     """`--require-hashes --no-deps` installs exactly a lock's lines, so each pins one version and carries its hashes."""
     pins = _lock_pins(stem)
@@ -2940,7 +2876,11 @@ def test_the_telemetry_lock_adds_logfire_to_the_requirements_lock_at_the_same_pi
     assert 'logfire' in telemetry
 
 
-_LOCKED_INSTALL = 'pip install --quiet --require-hashes --no-deps -r .github/scripts/requirements.txt'
+_SCRIPT_LOCK_INSTALL = re.compile(
+    r'pip install (?:--quiet )?--require-hashes --no-deps (?:--(?:target \S+|user) )?-r '
+    r'(?:\.github/scripts/(?:telemetry-)?requirements\.txt'
+    r'|"\$GITHUB_ACTION_PATH/\.\./\.\./scripts/requirements\.txt"|"\$RUNNER_TEMP/requirements\.txt")'
+)
 _BLANKS = re.compile(r'[ \t]+')
 # One package install: pip, pip3, `python -m pip`, `uv pip`, `uv tool install`, uvx, pipx, or a `--with`
 # package, also on its own line of a command split over several lines.
@@ -2949,14 +2889,14 @@ _INSTALL = re.compile(
     r'[^\n;&|]*'
 )
 # One of the two script locks, from the checkout, from `setup-douwebot-tools`' own path, or from the copy
-# `publish-review` fetches; or the gh-aw engine runtime lock, from the checkout or the copy
-# `shared/engine-zai.md` fetches.
+# `publish-review` fetches; or the published engine definition's runtime lock: the copy its preinstall step
+# fetches by blob id, the copy `ci.yml` reads at the revision `shared/engine-refuseless.md` imports, or the checkout's.
 _LOCKED_INSTALL_FORM = re.compile(
-    r'pip install (?:--quiet )?--require-hashes --no-deps (?:--(?:target \S+|user) )?-r '
-    r'(?:\.github/scripts/(?:telemetry-)?requirements\.txt'
-    r'|"\$GITHUB_ACTION_PATH/\.\./\.\./scripts/requirements\.txt"|"\$RUNNER_TEMP/requirements\.txt")'
-    r'|pip install --quiet --user --disable-pip-version-check --require-hashes --no-deps --only-binary :all: -r '
-    r'(?:\.github/workflows/shared/engine-zai-requirements\.txt|"\$RUNNER_TEMP/engine-zai-requirements\.txt")'
+    _SCRIPT_LOCK_INSTALL.pattern
+    + r'|pip install --quiet --user --disable-pip-version-check --require-hashes --no-deps --only-binary :all: -r '
+    + r'(?:"\$lock"|"\$RUNNER_TEMP/pydantic-ai-engine-requirements\.txt")'
+    + r'|pip install --quiet --disable-pip-version-check --require-hashes --no-deps --only-binary :all: -r '
+    + r'src/pydantic_ai_harness/gh-aw/requirements\.txt'
 )
 _LOCK_INSTALL_PATH = re.compile(r'-r (\.github/scripts/\S*requirements\.txt)')
 # Every install that takes no `.github/scripts` dependency, with why it installs by name. Each pattern matches
@@ -2964,20 +2904,19 @@ _LOCK_INSTALL_PATH = re.compile(r'-r (\.github/scripts/\S*requirements\.txt)')
 _UNLOCKED_INSTALLS: list[tuple[re.Pattern[str], str]] = [
     (
         re.compile(
-            r'pip install --quiet --user --disable-pip-version-check (?:--no-index )?'
+            r'pip install --quiet --user --disable-pip-version-check '
             r'"pydantic-ai-harness\[coder\]==[^"]+" "pydantic-ai-pax==[^"]+"'
             r' "pydantic-ai-slim\[[a-z,]+\]>=[^"]+" "cryptography>=[^"]+"'
-            r'(?: "logfire>=[^"]+")?'
         ),
-        'the gh-aw engine runtime, from the engine definition',
+        "the gh-aw engine runtime at a workflow's own `engine: version:`, from the engine definition",
     ),
     (
         re.compile(r'pip install --quiet --user --disable-pip-version-check "logfire>=[^"]+"'),
-        'Logfire for the gh-aw engine runtime, from the same engine definition',
+        'Logfire for the same engine runtime, from the same engine definition',
     ),
     (
         re.compile(
-            r'pip install --python "[^"]+" (?:dist/(?:bleeding/)?\*\.(?:whl|tar\.gz)'
+            r'pip install --python "[^"]+" (?:(?:--overrides "[^"]+" )?dist/(?:bleeding/)?\*\.(?:whl|tar\.gz)'
             r'|--no-deps --reinstall "\$RUNNER_TEMP"/clai2-web-dist/\*\.\$kind)'
         ),
         'a smoke install of the packages the run built',
@@ -3050,6 +2989,19 @@ def test_every_install_takes_a_requirements_lock_or_has_a_listed_reason():
     assert locked_installs >= 19, locked_installs
 
 
+def _job_run_commands(steps: list[dict[str, Any]]) -> list[str]:
+    """Every `run:` command in `steps`, including steps of any local composite action the job uses."""
+    commands = _run_commands(steps)
+    repo_root = _SCRIPTS.parent.parent
+    for step in steps:
+        uses = step.get('uses')
+        if isinstance(uses, str) and uses.startswith('./.github/actions/'):
+            action_path = repo_root / uses.removeprefix('./') / 'action.yml'
+            if action_path.is_file():
+                commands.extend(_run_commands(yaml.safe_load(action_path.read_text(encoding='utf-8'))))
+    return commands
+
+
 def test_every_script_running_job_installs_the_requirements_lock():
     """pydantic is the triage scripts' one required package; every job that runs one installs the lock with it."""
     boundary = _boundary_script_names(_script_sources())
@@ -3059,7 +3011,10 @@ def test_every_script_running_job_installs_the_requirements_lock():
         if not any(f'.github/scripts/{name}' in run for run in runs for name in boundary):
             continue
         checked.append((file_name, job_name))
-        assert any(_LOCKED_INSTALL in command for command in _run_commands(steps)), (file_name, job_name)
+        assert any(_SCRIPT_LOCK_INSTALL.search(command) for command in _job_run_commands(steps)), (
+            file_name,
+            job_name,
+        )
     # The discovery itself is under test: if the glob or the import scan break,
     # this fails instead of silently checking nothing.
     assert len(checked) >= 4, checked

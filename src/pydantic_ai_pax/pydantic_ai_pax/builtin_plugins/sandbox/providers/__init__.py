@@ -1,6 +1,6 @@
-"""The sandboxes `/sandbox` can move a conversation into: a VM on this machine (`local smol`, `local boxlite`), or a cloud one.
+"""The sandboxes `/workspace` can move a conversation into: a VM on this machine (`local smol`, `local boxlite`), or a cloud one.
 
-`/sandbox` signs `git` and `gh` in to GitHub as the user in one of two ways. Where the provider's network
+`/workspace` signs `git` and `gh` in to GitHub as the user in one of two ways. Where the provider's network
 proxy can add the token to requests for GitHub (E2B, boxd, Daytona, OpenSandbox), the token stays outside the
 sandbox, which holds a stand-in. Elsewhere (SmolVM, BoxLite, Modal, Render, Sprites, Kubernetes) the token is written into the
 sandbox, where anything run there can read it (`SandboxProvider.token_in_sandbox`). Adding one is a `SandboxProvider` in
@@ -37,4 +37,4 @@ PROVIDERS: Mapping[str, SandboxProvider] = {
         KubernetesProvider(),
     )
 }
-"""The providers `/sandbox` offers, by name."""
+"""The providers `/workspace` offers, by name."""

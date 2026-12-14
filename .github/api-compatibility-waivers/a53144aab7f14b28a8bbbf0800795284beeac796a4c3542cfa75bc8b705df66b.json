@@ -1,0 +1,5 @@
+{
+  "against": "v2.80.0",
+  "reason": "Loaded capabilities are kept through compaction by core's capability-load handling for every handler, so the per-strategy `preserve_loaded_capabilities` option is removed (#16582).",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/16582"
+}
