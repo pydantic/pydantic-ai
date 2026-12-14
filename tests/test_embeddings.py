@@ -2403,6 +2403,7 @@ class TestSentenceTransformers:
         skip.assert_called_once_with('sentence-transformers test model unavailable (HF Hub): offline')
 
     def test_model_load_failure_is_not_a_skip(self, monkeypatch: pytest.MonkeyPatch):
+        """The model load is local, so there is no provider request to record: patching `SentenceTransformer` is the only way to reach the re-raise branch."""
         monkeypatch.setattr(
             'sentence_transformers.SentenceTransformer', MagicMock(side_effect=OSError('Unable to load weights'))
         )
