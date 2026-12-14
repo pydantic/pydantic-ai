@@ -45,27 +45,40 @@ def tool_args_fingerprint(operation_id: DurableOperationId, cache_key: tuple[obj
     assert isinstance(tool_args, dict), 'a tool call cache key is `(name, tool_args, ctx, tool)`'
     tool_def = tool.tool_def if isinstance(tool, ToolsetTool) else tool
     schema = tool_def.parameters_json_schema if isinstance(tool_def, ToolDefinition) else {}
-    args = _normalized(to_jsonable_python(tool_args, serialize_unknown=True), schema, schema.get('$defs', {}))
-    return hashlib.sha256(_canonical(args).encode()).hexdigest()
+    args: dict[str, Any] = to_jsonable_python(tool_args, by_alias=True, serialize_unknown=True)
+    defs: dict[str, Any] = schema.get('$defs', {})
+    if len(args) == 1 and next(iter(args)) not in schema.get('properties', {}):
+        # A function whose one parameter is model-like has that model's schema as its own.
+        [(name, value)] = args.items()
+        normalized = {name: _normalized(value, schema, defs)}
+    else:
+        normalized = _normalized(args, schema, defs)
+    return hashlib.sha256(_canonical(normalized).encode()).hexdigest()
 
 
-def _normalized(value: Any, schema: dict[str, Any], defs: dict[str, Any]) -> Any:
+def _normalized(value: object, schema: dict[str, Any], defs: dict[str, Any]) -> object:
     """`value` without the fields at their default, and with the items of a set sorted, by its JSON `schema`."""
-    kind = 'properties' if isinstance(value, dict) else 'items'
-    # An optional or union type's value is normalized by the first variant shaped like it.
-    variants = [_resolved(s, defs) for s in [schema, *schema.get('anyOf', [])]]
-    schema = next((s for s in variants if kind in s), variants[0])
     if isinstance(value, dict):
-        fields: dict[str, dict[str, Any]] = schema.get('properties', {})
+        [object_schema, *_] = _variants('object', schema, defs)
+        fields: dict[str, dict[str, Any]] = object_schema.get('properties', {})
+        extra: Any = object_schema.get('additionalProperties')
+        extra_schema = cast(dict[str, Any], extra) if isinstance(extra, dict) else {}
         return {
-            key: _normalized(item, fields.get(key, {}), defs)
-            for key, item in cast(dict[str, Any], value).items()
+            key: _normalized(item, fields.get(key, extra_schema), defs)
+            for key, item in cast(dict[str, object], value).items()
             if 'default' not in fields.get(key, {}) or _canonical(fields[key]['default']) != _canonical(item)
         }
     if isinstance(value, list):
-        items = [_normalized(item, schema.get('items', {}), defs) for item in cast(list[Any], value)]
-        return sorted(items, key=_canonical) if schema.get('uniqueItems') else items
+        variants = _variants('array', schema, defs)
+        items = [_normalized(item, variants[0].get('items', {}), defs) for item in cast(list[object], value)]
+        return sorted(items, key=_canonical) if all(s.get('uniqueItems') for s in variants) else items
     return value
+
+
+def _variants(kind: str, schema: dict[str, Any], defs: dict[str, Any]) -> list[dict[str, Any]]:
+    """The schemas of `kind` that `schema`, or one of its union's variants, allows; a value is normalized by them."""
+    variants = [_resolved(s, defs) for s in [schema, *schema.get('anyOf', [])]]
+    return [s for s in variants if s.get('type') == kind] or [{}]
 
 
 def _resolved(schema: dict[str, Any], defs: dict[str, Any]) -> dict[str, Any]:

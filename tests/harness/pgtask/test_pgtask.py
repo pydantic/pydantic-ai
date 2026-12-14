@@ -9,12 +9,12 @@ from __future__ import annotations
 
 import gc
 import weakref
-from collections.abc import AsyncIterable, AsyncIterator
+from collections.abc import AsyncIterable, AsyncIterator, Callable
 from typing import Literal, Self
 
 import anyio
 import pytest
-from pydantic import ValidationError
+from pydantic import BaseModel, Field, ValidationError
 
 pytest.importorskip('pgtask')
 pytest.importorskip('fastmcp')
@@ -139,6 +139,89 @@ def _lookup_agents(name: str, durability: AbstractCapability[object]) -> tuple[A
         Agent(model, name=name, toolsets=[after], capabilities=[durability]),
         calls,
     )
+
+
+class _Query(BaseModel):
+    term: str
+
+
+class _QueryWithDefaults(BaseModel):
+    term: str
+    limit: int = Field(10, alias='maxResults')
+
+
+def _with_query(query: _Query | None, flag: bool = False) -> str:
+    return 'ok'
+
+
+def _with_query_with_defaults(query: _QueryWithDefaults | None, flag: bool = False) -> str:  # pragma: no cover
+    return 'ok'
+
+
+def _with_one_model(query: _Query) -> str:
+    return 'ok'
+
+
+def _with_one_model_with_defaults(query: _QueryWithDefaults) -> str:  # pragma: no cover
+    return 'ok'
+
+
+def _with_queries(queries: dict[str, _Query]) -> str:
+    return 'ok'
+
+
+def _with_queries_with_defaults(queries: dict[str, _QueryWithDefaults]) -> str:  # pragma: no cover
+    return 'ok'
+
+
+def _with_number_or_flag(value: int | bool = False) -> str:
+    return 'ok'
+
+
+def _with_set(tags: set[str]) -> str:
+    return 'ok'
+
+
+def _with_list(tags: list[str]) -> str:
+    return 'ok'
+
+
+def _with_set_or_list(tags: set[int] | list[str]) -> str:
+    return 'ok'
+
+
+# A tool as one deploy and the next define it, the arguments each deploy's model calls it with, and whether the
+# replay diverges from the recorded call.
+_REPLAYS: dict[
+    str, tuple[Callable[..., str], dict[str, object], Callable[..., str], dict[str, object] | None, bool]
+] = {
+    'nested-default-added': (_with_query, {'query': {'term': 'a'}}, _with_query_with_defaults, None, False),
+    'nested-value-changed': (
+        _with_query,
+        {'query': {'term': 'a'}},
+        _with_query_with_defaults,
+        {'query': {'term': 'a', 'maxResults': 5}},
+        True,
+    ),
+    'zero-for-false-default': (_with_number_or_flag, {}, _with_number_or_flag, {'value': 0}, True),
+    'one-model-default-added': (_with_one_model, {'term': 'a'}, _with_one_model_with_defaults, None, False),
+    'dict-value-default-added': (
+        _with_queries,
+        {'queries': {'x': {'term': 'a'}}},
+        _with_queries_with_defaults,
+        None,
+        False,
+    ),
+    'set-reordered': (_with_set, {'tags': ['a', 'b']}, _with_set, {'tags': ['b', 'a']}, False),
+    'list-reordered': (_with_list, {'tags': ['a', 'b']}, _with_list, {'tags': ['b', 'a']}, True),
+    'union-list-reordered': (
+        _with_set_or_list,
+        {'tags': ['a', 'b']},
+        _with_set_or_list,
+        {'tags': ['b', 'a']},
+        True,
+    ),
+}
 
 
 def _late_toolset(calls: dict[str, int]) -> FunctionToolset[object]:
@@ -545,6 +628,35 @@ class TestReplay:
         await run_in_task(pgtask_db, body, attempts=2)
         assert outputs == ['done', 'done']
         assert calls == ['a']
+
+    @pytest.mark.parametrize('case', _REPLAYS)
+    async def test_replay_compares_arguments_by_the_tools_schema(self, pgtask_db: PGTaskDatabase, case: str) -> None:
+        """A replay diverges only when the arguments differ beyond defaults left out and the order of a set's items."""
+        before, before_args, after, after_args, diverges = _REPLAYS[case]
+        tools = [FunctionToolset[object](id='tools'), FunctionToolset[object](id='tools')]
+        for toolset, function in zip(tools, (before, after)):
+            toolset.add_function(function, name='lookup')
+        replayed = _tool_calling_model(ToolCallPart('lookup', after_args or before_args, 'c'))
+        agents = [
+            Agent(
+                _tool_calling_model(ToolCallPart('lookup', before_args, 'c')),
+                name='schema',
+                toolsets=[toolset],
+                capabilities=[PGTaskDurability(models={'v2': replayed})],
+            )
+            for toolset in tools
+        ]
+
+        async def body(attempt: int) -> None:
+            if attempt == 1:
+                await agents[0].run('go')
+            elif diverges:
+                with pytest.raises(ReplayDivergenceError):
+                    await agents[1].run('go', model='v2')
+            else:
+                await agents[1].run('go', model='v2')
+
+        await run_in_task(pgtask_db, body, attempts=2)
 
     async def test_string_default_model_gets_unsuffixed_step_name(self, pgtask_db: PGTaskDatabase) -> None:
         agent = Agent('test', name='strdef', capabilities=[PGTaskDurability()])
