@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 from collections.abc import AsyncIterator, Sequence
 from pathlib import Path
 
@@ -1456,6 +1457,62 @@ class TestWorkLogStores:
         assert await cold.append(_CONVERSATION, _record(entries[1]['key'])) == 2
         assert len(list(directory.iterdir())) == 2
         assert cold.locate(_CONVERSATION) == store.locate(_CONVERSATION)
+
+    @pytest.mark.skipif(not hasattr(os, 'geteuid'), reason='POSIX permissions')
+    async def test_workspace_store_keeps_a_local_directory_owner_only(self, tmp_path: Path) -> None:
+        old_umask = os.umask(0o022)
+        try:
+            # Already there and open to others, so the store tightens it.
+            (tmp_path / '.pydantic-ai-harness').mkdir()
+            await WorkspaceWorkLogStore().append(Workspace(LocalWorkspaceBackend(tmp_path)), 'log', _record('k1'))
+        finally:
+            os.umask(old_umask)
+        assert oct((tmp_path / '.pydantic-ai-harness').stat().st_mode & 0o777) == '0o700'
+
+    @pytest.mark.skipif(not hasattr(os, 'geteuid'), reason='POSIX permissions')
+    async def test_workspace_store_creates_entry_files_owner_only(self, tmp_path: Path) -> None:
+        old_umask = os.umask(0o022)
+        try:
+            store = WorkspaceWorkLogStore()
+            workspace = Workspace(LocalWorkspaceBackend(tmp_path))
+            await store.append(workspace, 'log', _record('k1'))
+            await store.append(workspace, 'log', _record('k2'))
+        finally:
+            os.umask(old_umask)
+        files = sorted((tmp_path / '.pydantic-ai-harness' / 'work-log').rglob('*.json'))
+        assert len(files) == 2
+        assert {oct(file.stat().st_mode & 0o777) for file in files} == {'0o600'}
+
+    @pytest.mark.skipif(not hasattr(os, 'geteuid'), reason='POSIX ownership check')
+    async def test_workspace_store_refuses_a_local_directory_another_user_owns(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        other_uid = tmp_path.stat().st_uid + 1
+        monkeypatch.setattr(os, 'geteuid', lambda: other_uid)
+
+        with pytest.raises(PermissionError, match='not owned by the current user'):
+            await WorkspaceWorkLogStore().append(Workspace(LocalWorkspaceBackend(tmp_path)), 'log', _record('k1'))
+        assert list((tmp_path / '.pydantic-ai-harness' / 'work-log').iterdir()) == []
+        with pytest.raises(PermissionError, match='not owned by the current user'):
+            await WorkspaceWorkLogStore().read(Workspace(LocalWorkspaceBackend(tmp_path)), 'log')
+
+    @pytest.mark.skipif(not hasattr(os, 'geteuid'), reason='POSIX permissions')
+    async def test_workspace_store_restricts_a_cached_log_again(self, tmp_path: Path) -> None:
+        store, workspace = WorkspaceWorkLogStore(), Workspace(LocalWorkspaceBackend(tmp_path))
+        directory = tmp_path / '.pydantic-ai-harness'
+        await store.append(workspace, 'log', _record('k1'))
+
+        directory.chmod(0o755)
+        await store.append(workspace, 'log', _record('k2'))
+        assert oct(directory.stat().st_mode & 0o777) == '0o700'
+
+        directory.chmod(0o755)
+        await store.read(workspace, 'log')
+        assert oct(directory.stat().st_mode & 0o777) == '0o700'
+
+        shutil.rmtree(directory)
+        await store.append(workspace, 'log', _record('k3'))
+        assert oct(directory.stat().st_mode & 0o777) == '0o700'
 
     async def test_workspace_store_names_entries_by_seq_and_key(self, tmp_path: Path) -> None:
         store = WorkspaceWorkLogStore()

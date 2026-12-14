@@ -8,9 +8,7 @@ from dataclasses import KW_ONLY, dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeVar, get_args
 
-import anyio.lowlevel
-
-from pydantic_ai.capabilities import AbstractCapability, CombinedCapability, ValidatedToolArgs, WrapperCapability
+from pydantic_ai.capabilities import AbstractCapability, CombinedCapability, ValidatedToolArgs
 from pydantic_ai.exceptions import ModelRetry, ToolFailed, UnexpectedModelBehavior
 from pydantic_ai.messages import InstructionPart, ToolCallPart
 from pydantic_ai.models.fallback import FallbackModel
@@ -25,17 +23,17 @@ from pydantic_ai_harness.coder._instructions import (
     model_specific_instructions,
 )
 from pydantic_ai_harness.compaction import ClearToolResults
+from pydantic_ai_harness.compaction._fallback_window import FallbackWindowThreshold
 from pydantic_ai_harness.detect_loops import DetectLoops
 from pydantic_ai_harness.file_system import FileSystem
 from pydantic_ai_harness.repair_tool_arguments import RepairToolArguments
 from pydantic_ai_harness.repo_context import RepoContext
 from pydantic_ai_harness.shell import MAX_FOREGROUND_WAIT, Shell
 from pydantic_ai_harness.skills import Skills
-from pydantic_ai_harness.skills._capability import has_other_for_run_skills
 from pydantic_ai_harness.sub_agents import SubAgents, TaskControl
 from pydantic_ai_harness.sub_agents._tasks import ASK_PARENT_TOOL_NAME
 from pydantic_ai_harness.sub_agents._toolset import CONTROL_TOOL_NAMES, CREATE_AGENT_TOOL_NAME, delegation_depth
-from pydantic_ai_harness.tool_output_limits import Band, ToolOutputLimits, Truncate
+from pydantic_ai_harness.tool_output_limits import Band, Spill, ToolOutputLimits, Truncate
 from pydantic_ai_harness.wrap_up_at_limits import WrapUpAtLimits
 
 if TYPE_CHECKING:
@@ -54,7 +52,7 @@ class _BoundToolOutputs(ToolOutputLimits[AgentDepsT]):
     id: str | None = None
 
     def get_toolset(self) -> None:
-        """Coder uses bounded truncation, so no spill-retrieval tool is needed."""
+        """No spill-query tools: spills are files in the run's workspace, which `Coder`'s `read_file` and `grep` read."""
         return None
 
 
@@ -129,7 +127,7 @@ after the full-size upload.
 """
 
 MAX_OUTPUT_CHARS = 64000
-"""Characters kept from any tool result."""
+"""Characters of a tool result over which it is spilled to the workspace, and kept if the spill can't be written."""
 
 MAX_FILE_TOOL_RETRIES = 5
 """Consecutive retries each file tool allows before its execution errors come back as plain failures.
@@ -224,73 +222,6 @@ The first skill with a name wins, so `.agents` precedes `.claude`.
 """
 
 
-@dataclass
-class _SkillsInWorkspace(WrapperCapability[AgentDepsT]):
-    """`Skills` that wait for the run to have a workspace, so a run without one fails naming `Coder`.
-
-    `Skills` reads its catalog in `for_run`, before `RequireWorkspace` fails the run in `before_run`,
-    so without this the error would name `Skills`, a capability the user never bound.
-
-    `yield_to_bound` is set on the bundled default: when the run binds another `Skills`, which offers the
-    same skills under the same ids, the default offers nothing, so an agent that already binds its own
-    `Skills` next to `Coder` keeps working.
-    """
-
-    _: KW_ONLY
-    yield_to_bound: bool = False
-
-    async def for_run(self, ctx: RunContext[AgentDepsT]) -> AbstractCapability[AgentDepsT]:
-        if not ctx.workspace.attached or (self.yield_to_bound and await self._run_binds_other_skills(ctx)):
-            return CombinedCapability([])
-        return await super().for_run(ctx)
-
-    async def _run_binds_other_skills(self, ctx: RunContext[AgentDepsT]) -> bool:
-        """Whether the run binds a `Skills` that isn't one of the `Skills` this wraps."""
-        own: list[AbstractCapability[AgentDepsT]] = []
-        self.wrapped.apply(own.append)
-        own_ids = frozenset(id(capability) for capability in own)
-        # Inspect wrappers' wrapped trees too: `apply` on a wrapper visits the wrapper first and
-        # skips its `wrapped` subtree when the wrapper registers itself, so a `Skills` inside a
-        # `PrefixTools` is not yielded and would be missed here.
-        wrapped_trees: list[AbstractCapability[AgentDepsT]] = []
-        _collect_wrapped(self.wrapped, wrapped_trees)
-        own_ids |= frozenset(id(capability) for capability in wrapped_trees)
-        if ctx.root_capability is not None:
-            bound: list[AbstractCapability[AgentDepsT]] = []
-            ctx.root_capability.apply(bound.append)
-            _collect_wrapped(ctx.root_capability, bound)
-            return any(isinstance(capability, Skills) and id(capability) not in own_ids for capability in bound)
-        # Core leaves `ctx.root_capability` unset when no static workspace was selected before `for_run`
-        # (e.g. a capability function supplied it). Yield so sibling `Skills.for_run` tasks in the same
-        # gather register before deciding whether to step aside.
-        await anyio.lowlevel.checkpoint()
-        return has_other_for_run_skills(ctx, own_ids)
-
-
-def _collect_wrapped(
-    capability: AbstractCapability[AgentDepsT], collected: list[AbstractCapability[AgentDepsT]]
-) -> None:
-    """Add, once each, the capabilities an `apply` walk skips because their wrapper registers itself.
-
-    A wrapper visits itself, then its `wrapped` subtree only when that subtree registers more than
-    itself; a wrapper over a single capability therefore hides it. Walk each skipped subtree once,
-    deduplicating by identity across the whole collection, so wrappers nested over a group stay linear
-    instead of revisiting descendants `apply` already yielded.
-    """
-    seen = {id(node) for node in collected}
-    queue: list[AbstractCapability[AgentDepsT]] = [capability]
-    while queue:
-        visited: list[AbstractCapability[AgentDepsT]] = []
-        queue.pop().apply(visited.append)
-        for node in visited:
-            if id(node) not in seen:
-                seen.add(id(node))
-                collected.append(node)
-            wrapped = getattr(node, 'wrapped', None)
-            if wrapped is not None:
-                queue.append(wrapped)
-
-
 _MAX_BUNDLED_SKILL_BYTES = 1024 * 1024
 """Maximum size in bytes of an auto-discovered `SKILL.md` read by `Coder`'s bundled `Skills`."""
 
@@ -368,9 +299,7 @@ class Coder(CombinedCapability[AgentDepsT]):
             is offered as data through `list_skills` and `load_skill`, not in the catalog the model reads
             as the operator's instructions. Personal folders such as `~/.agents/skills` are not read; pass
             a `Skills` naming them to use it in place of the bundled one, or `False` to leave skills out.
-            With `True`, the bundled `Skills` steps aside when the run binds another `Skills`, such as one
-            next to `Coder`, since both would offer the same skills under the same ids; a `Skills` passed here
-            is always used.
+            An explicit `Skills` with the same capability ID takes precedence over automatic discovery.
         sub_agents: Add `delegate_task`, which hands a self-contained sub-task to a
             fresh run of the same agent `Coder` is bound to, including capabilities
             bound next to `Coder`. This requires binding `Coder` with
@@ -476,10 +405,7 @@ class Coder(CombinedCapability[AgentDepsT]):
         ]
         if bundled_repo_context is not None:
             capabilities.append(bundled_repo_context)
-        capabilities += [
-            _SkillsInWorkspace[AgentDepsT](CombinedCapability([skill]), yield_to_bound=isinstance(skills, bool))
-            for skill in _bundled(skills, _workspace_skills)
-        ]
+        capabilities.extend(_bundled(skills, _workspace_skills))
         tool_names = {*FILE_TOOL_NAMES, 'shell'}
         if delegation is not None:
             capabilities.append(delegation)
@@ -489,11 +415,17 @@ class Coder(CombinedCapability[AgentDepsT]):
                 tool_names |= {*CONTROL_TOOL_NAMES, ASK_PARENT_TOOL_NAME}
             if delegation.dynamic_agents is not None:
                 tool_names.add(CREATE_AGENT_TOOL_NAME)
+        clear_tool_results = ClearToolResults[AgentDepsT]()
         capabilities += [
-            ClearToolResults[AgentDepsT](max_fraction=0.7),
+            # 200k stands in for the window of a model that doesn't know its own, so Coder still compacts there.
+            # Only its own `ClearToolResults` compacts at 70%: a summarizer next to `Coder` keeps its own threshold.
+            FallbackWindowThreshold(fraction=0.7, capability=clear_tool_results),
+            clear_tool_results,
             _BoundToolOutputs[AgentDepsT](
                 id='coder_tool_output_limits',
-                bands=[Band(over=MAX_OUTPUT_CHARS, action=Truncate(max_chars=MAX_OUTPUT_CHARS))],
+                bands=[
+                    Band(over=MAX_OUTPUT_CHARS, action=Spill(then=Truncate(max_chars=MAX_OUTPUT_CHARS))),
+                ],
             ),
             RepairToolArguments[AgentDepsT](),
             _ReportExhaustedRetries[AgentDepsT](),

@@ -138,7 +138,7 @@ When a result is rejected, the replacement `ToolReturn` also carries a diagnosti
 summary in metadata under `prompt_injection`. Metadata is available to the
 application and is not sent to the model.
 
-### Telemetry
+## Telemetry
 
 With [instrumentation](https://pydantic.dev/docs/ai/integrations/logfire/) enabled, each flagged verdict emits a
 zero-duration `prompt_injection flagged` span, with or without `on_detection` and

@@ -6,6 +6,7 @@ import pytest
 
 from pydantic_ai import Agent
 from pydantic_ai.messages import (
+    CompactionPart,
     ModelMessage,
     ModelRequest,
     ModelResponse,
@@ -19,6 +20,7 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai_harness.compaction import ResetCompaction, SlidingWindowCompaction, compact_now
 from pydantic_ai_harness.work_log import InMemoryWorkLogStore, WorkLog
 from tests.function_model_prefix import COMPACTION_REWRITES_HISTORY
+from tests.harness.compaction._compact import CompactPastMessages
 
 pytestmark = pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
 
@@ -55,13 +57,13 @@ def _agent(model: FunctionModel, strategy: str, preserve_first_user_message: boo
         work_log = WorkLog(InMemoryWorkLogStore())
         capabilities = [
             work_log,
-            ResetCompaction(work_log, max_messages=5, keep_messages=2),
+            CompactPastMessages(5),
+            ResetCompaction(work_log, keep_messages=2),
         ]
     else:
         capabilities = [
-            SlidingWindowCompaction(
-                max_messages=5, keep_messages=2, preserve_first_user_message=preserve_first_user_message
-            )
+            CompactPastMessages(5),
+            SlidingWindowCompaction(keep_messages=2, preserve_first_user_message=preserve_first_user_message),
         ]
     agent = Agent(model, system_prompt=SYSTEM_PROMPT, capabilities=capabilities)
 
@@ -94,7 +96,7 @@ async def test_a_later_first_user_message_carries_the_system_prompt(strategy: st
     """A conversation whose first run had no prompt opens with a system-prompt-only request.
 
     Its first user prompt comes in a later request, and a compaction that drops both keeps the system prompt ahead of
-    the kept first user message, in the same request.
+    its part, with the kept first user message after them.
     """
     seen: list[bool] = []
     agent = _agent(_stepping_model(seen), strategy, preserve_first_user_message=True)
@@ -108,8 +110,11 @@ async def test_a_later_first_user_message_carries_the_system_prompt(strategy: st
     assert isinstance(opening, ModelRequest)
     assert isinstance(opening.parts[0], SystemPromptPart)
     assert opening.parts[0].content == SYSTEM_PROMPT
-    # The kept first user message is in that same request, right after the system prompt.
-    assert any(isinstance(part, UserPromptPart) and part.content == 'now do the task' for part in opening.parts[1:])
+    assert isinstance(opening.parts[1], CompactionPart)
+    # The kept first user message follows the compaction's part.
+    kept = result.all_messages()[1]
+    assert isinstance(kept, ModelRequest)
+    assert any(isinstance(part, UserPromptPart) and part.content == 'now do the task' for part in kept.parts)
     assert (
         sum(
             isinstance(part, SystemPromptPart)
@@ -123,7 +128,7 @@ async def test_a_later_first_user_message_carries_the_system_prompt(strategy: st
 
 @pytest.mark.parametrize('prompt', ['do the task', None], ids=['with a prompt', 'without a prompt'])
 async def test_a_window_that_drops_the_first_user_message_keeps_the_system_prompt(prompt: str | None):
-    """Without `preserve_first_user_message`, the system prompt goes in a request of its own ahead of the window."""
+    """Without `preserve_first_user_message`, the system prompt opens the history, ahead of the note and the window."""
     seen: list[bool] = []
     agent = _agent(_stepping_model(seen), 'sliding_window', preserve_first_user_message=False)
 
@@ -131,11 +136,12 @@ async def test_a_window_that_drops_the_first_user_message_keeps_the_system_promp
 
     assert result.output == 'done'
     assert all(seen), seen
-    # The system prompt is in a request of its own, and nowhere in the kept window after it.
+    # The system prompt is in the request with the note, and nowhere in the kept window after it.
     opening, first_kept, *_ = result.all_messages()
     assert isinstance(opening, ModelRequest)
-    assert len(opening.parts) == 1
+    assert len(opening.parts) == 2
     assert isinstance(opening.parts[0], SystemPromptPart)
+    assert isinstance(opening.parts[1], CompactionPart)
     assert opening.parts[0].content == SYSTEM_PROMPT
     assert isinstance(first_kept, ModelResponse)
     system_prompts = [
@@ -163,7 +169,8 @@ async def _restored(opening: list[SystemPromptPart], later: list[ModelMessage] |
     history: list[ModelMessage] = [
         ModelRequest(parts=[*opening, UserPromptPart('first')]),
         ModelResponse(parts=[TextPart('ok')]),
-        *(later or []),
+        # Answered, so the later requests aren't merged into the last one, which the compaction keeps.
+        *([*later, ModelResponse(parts=[TextPart('ok')])] if later else []),
         ModelRequest(parts=[UserPromptPart('latest')]),
     ]
     return _system_prompts((await _compact(history))[0])
@@ -174,10 +181,11 @@ async def test_a_prompt_for_one_request_isnt_restored():
     assert await _restored([standing, SystemPromptPart('Only for this request.', scope='request')]) == [standing]
 
 
-async def test_a_summary_an_earlier_release_stored_as_a_system_prompt_isnt_restored():
+async def test_a_summary_an_earlier_release_stored_as_a_system_prompt_stays_in_the_standing_prompt():
+    """Core keeps every opening `SystemPromptPart` ahead of a compaction's part, a legacy summary among them."""
     standing = SystemPromptPart(SYSTEM_PROMPT)
     legacy = SystemPromptPart('Summary of previous conversation:\n\nThe user asked about X.')
-    assert await _restored([standing, legacy]) == [standing]
+    assert await _restored([standing, legacy]) == [standing, legacy]
     dynamic = SystemPromptPart('Summary of previous conversation:\n\nKept up to date.', dynamic_ref='summary')
     assert await _restored([standing, dynamic]) == [standing, dynamic]
 
@@ -225,7 +233,10 @@ async def test_an_appended_prompt_that_opened_empty_still_reaches_the_model_afte
 
 
 async def test_a_kept_opening_request_has_its_appended_prompt_swapped_for_the_latest_statement():
-    """The kept first request holds one statement per appended prompt, its latest, and a second compaction keeps it."""
+    """Each appended prompt reads as its latest statement once, and a second compaction keeps it.
+
+    Core keeps as many standing system prompt parts as there were, so a second opening statement is an empty one.
+    """
     standing = SystemPromptPart(SYSTEM_PROMPT)
     opening = SystemPromptPart('Use the staging database.', context_id='system_prompt:db')
     restated = SystemPromptPart('Use the test database.', context_id='system_prompt:db')
@@ -243,8 +254,8 @@ async def test_a_kept_opening_request_has_its_appended_prompt_swapped_for_the_la
         [*compacted, ModelResponse(parts=[TextPart('ok')]), ModelRequest(parts=[UserPromptPart('next')])], first=True
     )
 
-    assert _system_prompts(compacted[0]) == [standing, changed]
-    assert _system_prompts(again[0]) == [standing, changed]
+    assert [part.content for part in _system_prompts(compacted[0])] == [SYSTEM_PROMPT, changed.content, '']
+    assert [part.content for part in _system_prompts(again[0])] == [SYSTEM_PROMPT, changed.content, '']
 
 
 async def test_an_appended_prompt_whose_latest_statement_is_kept_keeps_an_empty_opening():
@@ -273,7 +284,7 @@ async def test_an_appended_prompt_whose_latest_statement_is_kept_keeps_an_empty_
 
 
 async def test_a_kept_first_user_request_holding_the_latest_statement_keeps_it():
-    """The latest statement in the kept first user request stays as it is, not replaced by an empty opening."""
+    """The latest statement in the kept first user request stays there, so the opening is an empty statement."""
     opening = SystemPromptPart('Use the staging database.', dynamic_ref='db', context_id='system_prompt:db')
     changed = SystemPromptPart('Use the production database.', dynamic_ref='db', context_id='system_prompt:db')
     history: list[ModelMessage] = [
@@ -288,4 +299,5 @@ async def test_a_kept_first_user_request_holding_the_latest_statement_keeps_it()
 
     compacted = await _compact(history, first=True)
 
-    assert _system_prompts(compacted[0]) == [changed]
+    assert [(part.content, part.dynamic_ref) for part in _system_prompts(compacted[0])] == [('', 'db')]
+    assert _system_prompts(compacted[1]) == [changed]

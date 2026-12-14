@@ -1,0 +1,5 @@
+{
+  "against": "v2.80.0",
+  "reason": "`CompactionThreshold`'s default `id` is now a private `str` subclass equal to `'compaction_threshold'` (same value, same hash), so a threshold can tell an explicit `id='compaction_threshold'` from the default and keep it when scoped to a capability (#16582). Callers, comparisons, combining by id and durable op names see no change.",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/16582"
+}

@@ -7,7 +7,7 @@ from collections.abc import Collection, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Annotated, Any, Self, get_args, overload
-from weakref import WeakValueDictionary, finalize
+from weakref import WeakValueDictionary
 
 from pydantic import Field
 
@@ -53,36 +53,6 @@ _UNTRUSTED_SKILLS_NOTE = (
     'Skills, instructions for particular tasks, are listed by `list_skills`. At the start of a task, '
     'call `list_skills` to check whether one applies, and `load_skill` to read the one that does.'
 )
-
-
-_ACTIVE_FOR_RUN_SKILLS: dict[tuple[int, str | int], set[int]] = {}
-"""Per-run `Skills` instances that entered `for_run` without `ctx.root_capability`, cleaned up with `ctx.usage`.
-
-Lets `Coder`'s bundled `Skills` detect another `Skills` on the same run when core leaves `ctx.root_capability`
-unset during `for_run`, such as when a capability function supplies the workspace.
-"""
-
-
-def _for_run_skill_key(ctx: RunContext[Any]) -> tuple[int, str | int]:
-    return (id(ctx.usage), ctx.run_id if ctx.run_id is not None else id(ctx))
-
-
-def _record_for_run_skill(ctx: RunContext[Any], skill: Skills[Any]) -> None:
-    if ctx.root_capability is not None:
-        return
-    key = _for_run_skill_key(ctx)
-    seen = _ACTIVE_FOR_RUN_SKILLS.get(key)
-    if seen is None:
-        seen = set[int]()
-        _ACTIVE_FOR_RUN_SKILLS[key] = seen
-        finalize(ctx.usage, _ACTIVE_FOR_RUN_SKILLS.pop, key, None)
-    seen.add(id(skill))
-
-
-def has_other_for_run_skills(ctx: RunContext[Any], own_ids: frozenset[int]) -> bool:
-    """Whether another `Skills` (not in `own_ids`) has entered `for_run` for this run."""
-    seen = _ACTIVE_FOR_RUN_SKILLS.get(_for_run_skill_key(ctx))
-    return bool(seen and not seen.issubset(own_ids))
 
 
 @dataclass(frozen=True)
@@ -426,8 +396,10 @@ class Skills(AbstractCapability[AgentDepsT]):
         for capability in capabilities:
             assert isinstance(capability, cls)
             sources.extend(source for source in capability._sources if source not in sources)
+        # Automatic discovery must not bypass an explicit selection or scanner.
+        explicit = [source for source in sources if not source.confine_to_working_dir]
         merged = replace_no_init(first)
-        merged._sources = tuple(sources)
+        merged._sources = tuple(explicit or sources)
         merged._toolset = merged._build_toolset()
         merged._untrusted_toolset = None
         return merged
@@ -505,8 +477,9 @@ class Skills(AbstractCapability[AgentDepsT]):
         `SKILL.md` or library path, an overlong description, or unsupported frontmatter. Raises `UserError` when a
         configuration without `workspace=` meets a run without a workspace.
         """
-        _record_for_run_skill(ctx, self)
         if any(source.workspace is None for source in self._sources):
+            if self._sources[0].confine_to_working_dir and not ctx.workspace.attached:
+                return CombinedCapability([])  # Leave workspace validation to Coder.
             require_workspace(ctx.workspace, 'Skills', ctx.messages)
         entries, skipped = await self._read(ctx.workspace)
         self._report_skipped(ctx, entries, skipped)

@@ -51,7 +51,6 @@ from pydantic_ai_harness.code_mode._toolset import (
     as_os_handler,
     check_external_modules,
     downgrade_read_write_mounts,
-    in_durable_execution,
     monty_sandbox_from_url,
 )
 from pydantic_ai_harness.tool_bridge import ToolBridge
@@ -518,7 +517,7 @@ class CodeMode(AbstractCapability[AgentDepsT]):
         execution, where overlapping non-deterministic work with the stream has no place in a
         replayed workflow.
         """
-        toolset = None if in_durable_execution(ctx) else CodeModeToolset.from_run_context(ctx)
+        toolset = None if ctx.durability.active else CodeModeToolset.from_run_context(ctx)
         async for event in stream:
             yield event
             if toolset is not None:
