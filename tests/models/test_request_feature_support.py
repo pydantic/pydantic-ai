@@ -199,10 +199,6 @@ SENT_DESPITE_FLAG: dict[tuple[str, str], str] = {
     ('CloudflareChatModel', 'document_input'): 'tracked gap: https://github.com/pydantic/pydantic-ai/issues/15904',
     ('OpenAIChatModel', 'audio_input'): PROMPT_FILE_SENT_AS_IS,
     ('OpenRouterModel', 'audio_input'): PROMPT_FILE_SENT_AS_IS,
-    ('SnowflakeModel', 'function_tools'): (
-        'tracked gap: only `GoogleModel` checks `supports_tools` for function tools, '
-        'https://github.com/pydantic/pydantic-ai/issues/14027 (F5)'
-    ),
 }
 """Why each feature that's sent although its profile flag is off is allowed to be sent."""
 
@@ -216,6 +212,7 @@ MCP_GAP = 'tracked gap: https://github.com/pydantic/pydantic-ai/issues/14774'
 DROPPED_BECAUSE: dict[tuple[str, str], str] = {
     ('GitHubCopilotModel', 'allow_image_output'): CHAT_IMAGE_OUTPUT_GAP,
     ('OpenRouterModel', 'allow_image_output'): CHAT_IMAGE_OUTPUT_GAP,
+    ('SnowflakeModel', 'allow_image_output'): CHAT_IMAGE_OUTPUT_GAP,
     ('GoogleInteractionsModel', 'cache_point'): CACHE_POINT_HINT,
     ('GoogleModel', 'cache_point'): CACHE_POINT_HINT,
     ('MCPSamplingModel', 'cache_point'): CACHE_POINT_HINT,
