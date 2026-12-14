@@ -14,7 +14,6 @@ import os
 import tempfile
 import time
 from collections.abc import Callable, Sequence
-from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -25,6 +24,7 @@ from pydantic import ValidationError
 from pydantic_ai import Agent, AgentStreamEvent
 from pydantic_ai.capabilities import Capability
 from pydantic_ai.messages import ModelMessage, ModelMessagesTypeAdapter, repair_messages
+from pydantic_ai.models import infer_model
 from pydantic_ai.usage import RunUsage
 from pydantic_ai_harness.ask_user import AskUser, AskUserAnswer
 from pydantic_ai_pax.builtin_plugins.web.live import BrowserAnswerer
@@ -234,7 +234,7 @@ class Orchestrator:
             if model is None:
                 raise RuntimeError('Choose a model with /model first.')
             async with (
-                nullcontext() if isinstance(model, str) else model,
+                infer_model(model) as model,
                 self.agent().iter(prompt, message_history=messages, model=model) as run,
             ):
                 try:
