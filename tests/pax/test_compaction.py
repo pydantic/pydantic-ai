@@ -2154,6 +2154,7 @@ async def test_a_decision_model_puts_relevance_compaction_ahead_of_the_strategy(
 
 
 async def test_the_decision_models_client_closes_at_session_end() -> None:
+    """Not a VCR test: a cassette records requests, not whether the decision model's client is closed."""
     judge = http_judge()
     loaded = await load_prepared(CompactionPlugin, decision_host('compaction', decision_model=NAME, judge=judge))
     assert not judge.client.is_closed

@@ -122,6 +122,7 @@ async def test_a_model_without_an_endpoint_fails_the_plugin_and_says_where_to_se
 
 
 async def test_the_decision_models_client_closes_at_session_end() -> None:
+    """Not a VCR test: a cassette records requests, not whether the decision model's client is closed."""
     judge = http_judge()
     loaded = await load_prepared(SystemOnePlugin, decision_host('system_one', decision_model=NAME, judge=judge))
     assert not judge.client.is_closed

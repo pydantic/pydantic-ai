@@ -4,10 +4,11 @@ import os
 import shutil
 import subprocess
 import sys
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from functools import partial
 from pathlib import Path
-from typing import Any
+from types import TracebackType
+from typing import Any, Self
 
 import anyio
 import pytest
@@ -37,7 +38,6 @@ from pydantic_ai_pax.runtime.git_actions import (
     push,
     summary,
 )
-from tests.model_lifecycle_utils import LifecycleTrackingModel
 from tests.pax.test_web_sessions import MakeFleet, make_fleet
 
 __all__ = ['make_fleet']
@@ -649,15 +649,37 @@ class AgentsOwn:
         return self.own
 
 
+class TrackedModel(FunctionModel):
+    """A drafter's model that records being entered and exited."""
+
+    def __init__(self, drafter: Drafter) -> None:
+        super().__init__(drafter.respond)
+        self.events: list[str] = []
+
+    async def __aenter__(self) -> Self:
+        self.events.append('enter')
+        return await super().__aenter__()
+
+    async def __aexit__(
+        self, exc_type: type[BaseException] | None, exc_val: BaseException | None, exc_tb: TracebackType | None
+    ) -> bool | None:
+        self.events.append('exit')
+        return await super().__aexit__(exc_type, exc_val, exc_tb)
+
+
+@pytest.mark.parametrize('draft', [draft_commit_message, draft_pull_request])
 @pytest.mark.parametrize('chosen', [True, False])
-async def test_a_draft_closes_a_chosen_model_and_leaves_the_agents_own_open(repo: Path, chosen: bool) -> None:
-    """The agent's own model may be in use by a run or task, so only a chosen one is entered and closed."""
-    events: list[str] = []
-    model = LifecycleTrackingModel(events, custom_output_text='Edit the notes')
-    source = Transcript(model=model) if chosen else AgentsOwn(model)
+async def test_a_draft_closes_a_chosen_model_and_leaves_the_agents_own_open(
+    repo: Path, chosen: bool, draft: Callable[..., Awaitable[object]]
+) -> None:
+    """The agent's own model may be in use by a run or task, so only a chosen one is entered and closed.
+
+    Not a VCR test: a cassette records the request sent, not whether the model was entered and closed.
+    """
+    model = TrackedModel(Drafter())
     (repo / 'notes.txt').write_text('one\ntwo\n')
-    await draft_commit_message(repo, model=source)
-    assert events == (['enter', 'request', 'exit:none'] if chosen else ['request'])
+    await draft(repo, model=Transcript(model=model) if chosen else AgentsOwn(model))
+    assert model.events == (['enter', 'exit'] if chosen else [])
 
 
 async def test_draft_a_commit_message_from_the_changes(repo: Path) -> None:
