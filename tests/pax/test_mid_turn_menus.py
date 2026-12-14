@@ -940,7 +940,7 @@ async def test_auto_compact_menu_reloads_mid_turn_and_args_queue(
     """Bare `/auto-compact` reloads compaction mid-turn with deferred teardown while `/auto-compact VALUE` queues."""
     working, finish, menu_saved, queued, done = (anyio.Event() for _ in range(5))
     written: list[str] = []
-    closed_chains: list[str] = []
+    ended_plugins: list[str] = []
 
     class Surface(PromptSurface):
         def write(self, text: str) -> int:
@@ -987,7 +987,7 @@ async def test_auto_compact_menu_reloads_mid_turn_and_args_queue(
         original_end = loaded.plugin.on_session_end
 
         async def track_close(event: SessionEnd) -> None:
-            closed_chains.append('closed')
+            ended_plugins.append('ended')
             await original_end(event)
 
         monkeypatch.setattr(loaded.plugin, 'on_session_end', track_close)
@@ -1006,18 +1006,18 @@ async def test_auto_compact_menu_reloads_mid_turn_and_args_queue(
             await working.wait()
             pipe.send_text('/auto-compact\r')
             await menu_saved.wait()
-            # Reload happened immediately, but the old chain stays alive until the running turn finishes.
+            # Reload happened immediately, but the old plugin ends only once the running turn finishes.
             assert store.plugins()[0].settings == {'threshold': 0.7}
-            assert closed_chains == []
+            assert ended_plugins == []
             # `/auto-compact VALUE` stays queued behind the running turn until it finishes.
             pipe.send_text('/auto-compact 60%\r')
             await queued.wait()
             assert store.plugins()[0].settings == {'threshold': 0.7}
-            assert closed_chains == []
+            assert ended_plugins == []
             finish.set()
             pipe.send_text('/exit\r')
             await done.wait()
-    assert closed_chains == ['closed']
+    assert ended_plugins == ['ended']
     assert store.plugins()[0].settings == {'threshold': 0.6}
 
 
