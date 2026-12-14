@@ -292,9 +292,12 @@ def _names_key(value: JsonValue, *, name: str) -> bool:
     return isinstance(value, list) and any(_names_key(item, name=name) for item in value)
 
 
-def key_users(*, name: str, store: SettingsStore) -> list[str]:
-    """Find saved provider and plugin references, and model and plugin settings in `store`, without exposing secrets."""
-    return [user.label for user in _key_users_with_setup(name=name, store=store)]
+def key_users(*, name: str, store: SettingsStore | None = None) -> list[str]:
+    """Find saved provider and plugin references, and model and plugin settings in `store`, without exposing secrets.
+
+    `store` defaults to the user's settings database; pass the session's own when it has one.
+    """
+    return [user.label for user in _key_users_with_setup(name=name, store=store or SettingsStore())]
 
 
 def _rename_refusal(users: list[_KeyUser]) -> str:
@@ -308,8 +311,11 @@ def _rename_refusal(users: list[_KeyUser]) -> str:
     return ' '.join(parts)
 
 
-def rename_key(*, name: str, new_name: str, store: SettingsStore) -> str:
-    """Rename unused keys; do not strand saved connections, settings in `store`, or overwrite another key."""
+def rename_key(*, name: str, new_name: str, store: SettingsStore | None = None) -> str:
+    """Rename unused keys; do not strand saved connections, settings in `store`, or overwrite another key.
+
+    `store` defaults to the user's settings database; pass the session's own when it has one.
+    """
     new_name = normalize_name(name=new_name)
     with key_transaction():
         keys = _load_keys()
@@ -319,7 +325,7 @@ def rename_key(*, name: str, new_name: str, store: SettingsStore) -> str:
             return 'API key unchanged.'
         if new_name in keys:
             raise ValueError('That key name already exists.')
-        users = _key_users_with_setup(name=name, store=store)
+        users = _key_users_with_setup(name=name, store=store or SettingsStore())
         if users:
             raise ValueError(_rename_refusal(users))
         keys[new_name] = keys.pop(name)

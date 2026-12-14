@@ -207,6 +207,14 @@ def test_rename_refuses_other_key_users(
     assert api_keys.rename_key(name='OTHER', new_name='RENAMED', store=store) == 'Renamed OTHER to RENAMED.'
 
 
+def test_key_users_default_to_the_user_settings_database() -> None:
+    api_keys.save_key(name='KEY', value='secret')
+    _model_setting(SettingsStore())
+    assert api_keys.key_users(name='KEY') == ['model openai:gpt-6']
+    with pytest.raises(ValueError, match='used by model openai:gpt-6'):
+        api_keys.rename_key(name='KEY', new_name='NEW')
+
+
 def test_rename_preserves_other_keys(store: SettingsStore) -> None:
     api_keys.save_key(name='KEY', value='secret')
     api_keys.save_key(name='OTHER', value='other-secret')
