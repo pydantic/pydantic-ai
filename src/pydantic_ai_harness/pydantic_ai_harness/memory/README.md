@@ -161,7 +161,7 @@ Every `read` call passes a finite `max_chars` and every `list_paths` call a fini
 | Store | Persistence and concurrency boundary |
 | --- | --- |
 | `InMemoryMemoryStore()` | Process lifetime; atomic across tasks using that store instance. Receipts for the 1,024 most recent mutations are kept. |
-| `FileMemoryStore(directory)` | Markdown files in the run's workspace, or in `workspace=`. Versions are content hashes, and receipts for recent mutations are kept beside the files. One writer per directory. |
+| `FileMemoryStore(directory)` | Markdown files in the run's workspace, or in `workspace=`. An absolute `directory` is a path inside that workspace too; pass `workspace=LocalWorkspaceBackend(...)` to keep the files on this machine. Versions are content hashes, and receipts for recent mutations are kept beside the files. One writer per directory. |
 | `SqliteMemoryStore(database=...)` | Durable single-host storage; compare-and-swap and idempotency are enforced in database transactions. Receipts accumulate in the `memory_operations` table until you delete old rows. |
 | `PostgresMemoryStore(pool)` | Durable shared storage; compare-and-swap and idempotency are enforced in database transactions. Receipts accumulate in the `{table}_operations` table until you delete old rows. The caller owns the pool lifecycle. |
 | `PixeltableMemoryStore(table_name=...)` | Durable shared storage in a Pixeltable catalog; receipts and table history are retained. Install `[pixeltable]` on Python 3.11 to 3.14. See the [Pixeltable guide](../pixeltable/). |
@@ -448,7 +448,7 @@ Files that `FileSystem`'s `read_file` reads in place of `read_memory`, or that o
 
 Every span has `memory.backend` (the store class name), `memory.scope_hash` (a hash of the resolved scope), and `memory.outcome`; a failure adds `memory.exception_type`. Injection also records counts and flags such as `memory.files`, `memory.injected_chars`, and `memory.appended`, and the tool spans record sizes such as `memory.chars` and whether a call was a `memory.replayed` replay.
 
-With an `ArtifactScanner`, each flagged artifact adds a zero-duration `artifact_scan flagged` span, and `memory.inject` gains `memory.main_withheld` (see [Security and provenance](#security-and-provenance)). `Memory` emits no events or callbacks and makes no model or network calls of its own. Store problems such as an invalid operation journal are logged through `logging`, and `FileMemoryStore` warns with a `HarnessDeprecationWarning` when given an absolute path.
+With an `ArtifactScanner`, each flagged artifact adds a zero-duration `artifact_scan flagged` span, and `memory.inject` gains `memory.main_withheld` (see [Security and provenance](#security-and-provenance)). `Memory` emits no events or callbacks and makes no model or network calls of its own. Store problems such as an invalid operation journal are logged through `logging`.
 
 ## API reference
 
