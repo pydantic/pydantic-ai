@@ -2237,3 +2237,89 @@ async def test_repo_context_loads_user_global_files_before_repo_and_supports_opt
     assert text_default.count('Global claude rule.') == 1
     assert text_default.index('Global claude rule.') < text_default.index('Global agents rule.')
     assert text_default.index('Global agents rule.') < text_default.index('Repo rule.')
+
+
+@pytest.mark.parametrize('action', ['disable', 'remove'])
+async def test_a_plugin_another_session_turns_off_while_its_menu_saves_stays_off(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, action: str
+) -> None:
+    (tmp_path / 'site').mkdir()
+    (tmp_path / 'site' / 'clai_levels.py').write_text(DECLARED)
+    monkeypatch.syspath_prepend(str(tmp_path / 'site'))  # pyright: ignore[reportUnknownMemberType]
+    a, b = two_sessions(tmp_path)
+    a.store.save_plugin(PluginSettings(id='levels', factory='clai_levels'))
+    await a.loader.load_all()
+    await b.loader.load_all()
+
+    async def edit(menu: SettingsMenu) -> str:
+        [row] = menu.source.rows()
+        saved = menu.source.apply(row, '7')
+        await (b.loader.disable('levels') if action == 'disable' else b.loader.remove('levels'))
+        return saved
+
+    assert await a.loader.edit_settings('levels', edit) == 'Saved level.'
+    assert [entry.loaded for entry in (*a.loader.entries(), *b.loader.entries())] == [None] * len(
+        a.loader.entries() + b.loader.entries()
+    )
+    assert 'levels started' not in a.text + b.text
+
+
+async def test_a_process_plugin_that_stops_including_a_plugin_releases_it_in_every_session(tmp_path: Path) -> None:
+    builtin = (
+        PluginSettings(id='ask_user', factory='pydantic_ai_pax.builtin_plugins.ask_user_menu'),
+        PluginSettings(id='web', factory='pydantic_ai_pax.builtin_plugins.web', enabled=False),
+    )
+    a, b = two_sessions(tmp_path, builtin=builtin)
+    await a.loader.load_all()
+    await b.loader.load_all()
+    await a.loader.enable('web')
+    web = a.loader.entries()[1].loaded
+    assert web is not None
+    await a.loader.save_settings('web', web.plugin.settings.model_copy(update={'ask_user': False}))
+    assert (
+        [entry.status for entry in a.loader.entries()]
+        == [entry.status for entry in b.loader.entries()]
+        == [
+            'on',
+            'on',
+        ]
+    )
+    await a.loader.close('exit')
+    await b.loader.close('exit')
+
+
+async def test_a_process_plugin_whose_command_a_session_has_fails_only_there(tmp_path: Path) -> None:
+    a, b = two_sessions(tmp_path)
+    await a.loader.load_all()
+    await b.loader.load_all()
+    b.commands.register(Command(name='shared', description='Taken', handler=lambda _: 'taken'))
+    (a.store.plugins_dir / 'shared.py').write_text(SHARED)
+    await a.loader.enable('shared')
+    [in_a], [in_b] = a.loader.entries(), b.loader.entries()
+    assert in_a.status == 'on' and 'shared' in a.commands
+    assert (in_b.status, in_b.error) == ('failed', 'ValueError: Invalid or duplicate command: shared')
+    assert b.text.count('Invalid or duplicate command: shared') == 1
+    later = Harness(tmp_path, process=a.loader.process, name='later')
+    later.commands.register(Command(name='shared', description='Taken', handler=lambda _: 'taken'))
+    await later.loader.load_all()
+    assert [entry.status for entry in later.loader.entries()] == ['failed']
+    assert later.text.count('Invalid or duplicate command: shared') == 1
+    await a.loader.close('exit')
+    await b.loader.close('exit')
+    await later.loader.close('exit')
+
+
+async def test_an_add_whose_unload_fails_stages_nothing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    harness = Harness(
+        tmp_path, builtin=(PluginSettings(id='ask_user', factory='pydantic_ai_pax.builtin_plugins.ask_user_menu'),)
+    )
+    await harness.loader.load_all()
+
+    async def unload(name: str, *, reason: str = 'exit') -> None:
+        raise RuntimeError('unload failed')
+
+    monkeypatch.setattr(harness.loader, 'unload', unload)
+    with pytest.raises(RuntimeError, match='unload failed'):
+        await harness.loader.command(['add', 'ask_user', 'pydantic_ai_pax.builtin_plugins.ask_user_menu'])
+    assert harness.loader.process.staged == {}
+    assert harness.store.plugins() == []
