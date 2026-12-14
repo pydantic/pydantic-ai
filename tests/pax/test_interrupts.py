@@ -2,13 +2,14 @@
 
 import asyncio
 import signal
+import socket
 import sys
 import threading
 
 import anyio
 import pytest
 
-from pydantic_ai_pax.ui.prompt.interrupts import Interrupts
+from pydantic_ai_pax.ui.prompt.interrupts import Interrupts, _drain  # pyright: ignore[reportPrivateUsage]
 
 
 def wakeup_fd() -> int:
@@ -243,6 +244,13 @@ async def test_a_wakeup_reader_that_cannot_be_added_restores_the_wakeup_fd(monke
     with pytest.raises(RuntimeError, match='no reader'):
         await Interrupts().run(operation())
     assert wakeup_fd() == original
+
+
+def test_a_spurious_wakeup_finds_the_wakeup_socket_empty() -> None:
+    reader, writer = socket.socketpair()
+    reader.setblocking(False)
+    with reader, writer:
+        _drain(reader)
 
 
 def test_double_press_window() -> None:
