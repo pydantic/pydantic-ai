@@ -31,6 +31,7 @@ from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import (
     ConversationChanged,
+    ConversationDeleted,
     LoadedPlugin,
     PluginHost,
     SessionEnd,
@@ -903,3 +904,12 @@ def test_the_module_imports_without_posix_open_flags(monkeypatch: pytest.MonkeyP
     spec = importlib.util.spec_from_file_location('aoe_without_posix_flags', aoe.__file__)
     assert spec is not None and spec.loader is not None
     spec.loader.exec_module(importlib.util.module_from_spec(spec))
+
+
+async def test_deleting_a_conversation_forgets_its_mapping(env: Fixture, tmp_path: Path) -> None:
+    env.state.mkdir(parents=True)
+    (env.state / INSTANCE).write_text('deleted\n')
+    (env.state / 'other').write_text('kept\n')
+    loaded = await load(terminal=False)
+    await loaded.dispatch(ConversationDeleted(conversation_id='deleted', reason='deleted'))
+    assert [path.name for path in env.state.iterdir()] == ['other'], 'other instances keep theirs'

@@ -83,6 +83,10 @@ class MCPStore:
         """The session's directory: project files are found from it, and stdio servers start in it."""
         return self._workspace or Path.cwd()
 
+    def log_path(self, name: str) -> Path:
+        """Where the server's stderr and lifecycle lines go."""
+        return self.logs / f'{name}.log'
+
     def load(self) -> UserFile:
         """The saved file, or an empty one. A malformed file fails loudly with its path."""
         try:
@@ -102,11 +106,12 @@ class MCPStore:
         self.save(data.model_copy(update={'servers': {**data.servers, name: server}}))
 
     def delete(self, name: str) -> bool:
-        """Forget one user server; `False` when there was none."""
+        """Forget one user server and its log; `False` when there was none."""
         data = self.load()
         if name not in data.servers:
             return False
         self.save(data.model_copy(update={'servers': {k: v for k, v in data.servers.items() if k != name}}))
+        self.log_path(name).unlink(missing_ok=True)
         return True
 
     def project_files(self) -> list[Path]:

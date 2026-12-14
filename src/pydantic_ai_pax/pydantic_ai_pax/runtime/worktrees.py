@@ -3,10 +3,12 @@
 import asyncio
 import os
 import re
+import shutil
 import sqlite3
 import subprocess
 import sys
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from uuid import uuid4
@@ -182,15 +184,26 @@ def commit_of(*, repo: Path, ref: str, remote: bool) -> str:
     raise ValueError(f'{ref or "HEAD"} is not a branch, tag, or commit in {repo}.')
 
 
-def remove_worktree(*, path: Path) -> None:
-    """Remove the linked worktree at `path` and its uncommitted changes, keeping its branch; `ValueError` if Git refuses."""
+def remove_worktree(*, path: Path, branch: str | None = None) -> None:
+    """Remove the linked worktree at `path` and its uncommitted changes, then `branch` if given; `ValueError` if Git refuses."""
     try:
         common = _common_directory(path=path)
         _git('-C', str(common), 'worktree', 'remove', '--force', '--', str(path))
+        if branch is not None:
+            _git('-C', str(common), 'branch', '-D', '--', branch)
     except subprocess.CalledProcessError as exc:
         raise ValueError(f'Cannot remove worktree {path}: {exc.stderr.strip()}') from exc
     except OSError as exc:
         raise ValueError(f'Cannot remove worktree {path}: {exc}') from exc
+
+
+def remove_unused_clone(path: Path) -> None:
+    """Delete the clone at `path` once no linked worktree is checked out from it; a failure leaves it in place."""
+    with suppress(OSError, subprocess.CalledProcessError):
+        _git('-C', str(path), 'worktree', 'prune')
+        listing = _git('-C', str(path), 'worktree', 'list', '--porcelain').splitlines()
+        if sum(line.startswith('worktree ') for line in listing) == 1:
+            shutil.rmtree(path)
 
 
 def _check_out(*, path: Path, name: str) -> Worktree:

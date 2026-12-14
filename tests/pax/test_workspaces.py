@@ -25,6 +25,7 @@ from pydantic_ai_pax.builtin_plugins.workspaces import (
 from pydantic_ai_pax.builtin_plugins.workspaces.backend import is_url, repo_slug
 from pydantic_ai_pax.builtin_plugins.workspaces.registry import (
     Registry,
+    Workspace,
     check_id,
     workspaces_dir,
 )
@@ -421,3 +422,29 @@ def test_branch_prefixes_git_refuses() -> None:
         with pytest.raises(ValueError, match='Git refuses branch names'):
             WorktreeKind(branch_prefix=prefix)
     assert WorktreeKind(branch_prefix='agent/').branch_prefix == 'agent/'
+
+
+async def test_a_failed_save_removes_the_new_checkout_and_branch(
+    directory: Path, repository: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    workspaces = workspaces_in(directory)
+
+    def broken(workspace: Workspace) -> None:
+        raise OSError('disk full')
+
+    monkeypatch.setattr(workspaces.registry, 'save', broken)
+    with pytest.raises(OSError, match='disk full'):
+        await workspaces.create(kind='local-worktree', repo=str(repository))
+    assert list((repository / '.worktrees').iterdir()) == []
+    assert git(repository, 'branch', '--list', 'clai-*') == ''
+
+
+async def test_a_clone_goes_with_its_last_checkout(directory: Path, repository: Path, tmp_path: Path) -> None:
+    workspaces = workspaces_in(directory, clones=WorktreeKind(repo=repository.as_uri(), root=str(tmp_path / 'out')))
+    first = await workspaces.create(kind='clones')
+    second = await workspaces.create(kind='clones')
+    [clone] = (directory / 'clones').iterdir()
+    await workspaces.destroy(first.id)
+    assert clone.exists(), 'another checkout still uses it'
+    await workspaces.destroy(second.id)
+    assert not clone.exists()

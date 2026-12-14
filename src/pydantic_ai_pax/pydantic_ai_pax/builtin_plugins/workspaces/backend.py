@@ -11,7 +11,14 @@ from anyio import to_thread
 
 from pydantic_ai_pax.builtin_plugins.workspaces.kinds import WorktreeKind
 from pydantic_ai_pax.builtin_plugins.workspaces.registry import Workspace
-from pydantic_ai_pax.runtime.worktrees import add_worktree, clone_or_fetch, commit_of, remove_worktree, repository_root
+from pydantic_ai_pax.runtime.worktrees import (
+    add_worktree,
+    clone_or_fetch,
+    commit_of,
+    remove_unused_clone,
+    remove_worktree,
+    repository_root,
+)
 
 _SCP_URL = re.compile(r'[\w.-]+@[\w.-]+:')
 """Git's scp-like syntax, `git@github.com:owner/repo.git`."""
@@ -48,8 +55,8 @@ class Backend(Protocol):
         """Make the workspace's files: `repo` checked out from `ref` on a new branch; `ValueError` when that fails."""
         ...
 
-    async def destroy(self, workspace: Workspace) -> None:
-        """Remove the workspace's files; `ValueError` when they are not where a workspace's files go."""
+    async def destroy(self, workspace: Workspace, *, branch: bool = False) -> None:
+        """Remove the workspace's files, and its branch with `branch`; `ValueError` when they are not where they go."""
         ...
 
 
@@ -62,8 +69,7 @@ class LocalWorktrees:
     async def create(self, *, workspace_id: str, kind: WorktreeKind, repo: str, ref: str) -> Checkout:
         remote = is_url(repo)
         if remote:
-            digest = hashlib.sha256(repo.encode()).hexdigest()[:10]
-            source = self.clones / f'{repo_slug(repo)}-{digest}'
+            source = self._clone(repo)
             await to_thread.run_sync(lambda: clone_or_fetch(url=repo, path=source))
         else:
             source = await to_thread.run_sync(repository_root, Path(repo).expanduser().resolve())
@@ -81,9 +87,14 @@ class LocalWorktrees:
         await to_thread.run_sync(check_out)
         return Checkout(path=path.resolve(), root=root.resolve(), branch=branch)
 
-    async def destroy(self, workspace: Workspace) -> None:
+    async def destroy(self, workspace: Workspace, *, branch: bool = False) -> None:
         path, root = workspace.path.resolve(), workspace.root.resolve()
         if path.parent != root or path.name != workspace.id:
             raise ValueError(f'Refusing to remove {path}: it is not the folder of workspace {workspace.id} in {root}.')
         if await to_thread.run_sync(path.exists):
-            await to_thread.run_sync(lambda: remove_worktree(path=path))
+            await to_thread.run_sync(lambda: remove_worktree(path=path, branch=workspace.branch if branch else None))
+        if is_url(workspace.repo):
+            await to_thread.run_sync(remove_unused_clone, self._clone(workspace.repo))
+
+    def _clone(self, repo: str) -> Path:
+        return self.clones / f'{repo_slug(repo)}-{hashlib.sha256(repo.encode()).hexdigest()[:10]}'

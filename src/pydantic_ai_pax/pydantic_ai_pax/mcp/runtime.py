@@ -235,9 +235,15 @@ class MCPServers:
                 del self._connections[name]
 
     async def close(self) -> None:
-        """Release every held connection."""
+        """Release every held connection, then raise the first failure."""
+        failure: Exception | None = None
         for name in list(self._connections):
-            await self._release(name)
+            try:
+                await self._release(name)
+            except Exception as exc:  # noqa: BLE001 -- one server failing to stop must not keep the rest open.
+                failure = failure or exc
+        if failure is not None:
+            raise failure
 
     async def toolset(self, ctx: RunContext[None]) -> AbstractToolset[None] | None:
         """The enabled eager servers for this run, each prefixed with its name."""
@@ -303,12 +309,12 @@ class MCPServers:
     def log(self, name: str, message: str) -> None:
         """Append a lifecycle line to the server's log, next to its captured stderr."""
         self.store.logs.mkdir(parents=True, exist_ok=True)
-        with self.log_path(name).open('a') as file:
+        with self.log_path(name).open('a', encoding='utf-8') as file:
             file.write(f'{datetime.now().isoformat(timespec="seconds")} [clai] {message}\n')
 
     def log_path(self, name: str) -> Path:
         """Where the server's stderr and lifecycle lines go."""
-        return self.store.logs / f'{name}.log'
+        return self.store.log_path(name)
 
     def _set_enabled(self, entry: ServerEntry, *, enabled: bool) -> None:
         if entry.source == 'user':
