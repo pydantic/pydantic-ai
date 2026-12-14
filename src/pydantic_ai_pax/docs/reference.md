@@ -4023,9 +4023,9 @@ pax -w
 
 A Git worktree is another checkout of the same repository with its own branch
 and working files. Run these commands inside a repository with at least one
-commit. `--worktree NAME` creates a `clai-NAME` branch from the current `HEAD`
+commit. `--worktree NAME` creates a `pax-NAME` branch from the current `HEAD`
 and starts Pax at `<repository-root>/.worktrees/NAME`. If that worktree already
-exists, Pax reopens it; if only the `clai-NAME` branch exists, Pax checks it out.
+exists, Pax reopens it; if only the `pax-NAME` branch (or a `clai-NAME` one from before) exists, Pax checks it out.
 `-w` is the short form; omit the name to generate one. Names start with a letter
 or digit and contain only ASCII letters, digits, hyphens, and underscores.
 
@@ -4047,7 +4047,7 @@ names the retained branch or checkout for recovery.
 On normal interactive exit, Pax checks the linked worktree for changes:
 uncommitted or untracked files, or a different commit checked out than at launch.
 Ignored files do not count. If nothing changed in a worktree this launch created,
-Pax removes it without asking, and deletes its `clai-NAME` branch too when this
+Pax removes it without asking, and deletes its `pax-NAME` branch too when this
 launch created that branch and Git agrees it is merged (`git branch -d`).
 
 Pax also removes, without asking, a worktree opened with `--worktree`, created or
@@ -4133,7 +4133,7 @@ original repository root. Without `--force`, Git refuses to remove a dirty workt
 
 ```bash
 git worktree remove .worktrees/my-task
-git branch -d clai-my-task
+git branch -d pax-my-task
 ```
 
 A worktree separates working files, not permissions. Pax's default tools can
@@ -4426,7 +4426,7 @@ worktrees shown. **New worktree…**, on a row or below the list for the row the
 select, checks out a new branch of that folder's repository
 first, from the base you name (by default its `HEAD`), in `.worktrees/` as
 [`--worktree`](#git-worktrees) does, and starts the session there; without a branch
-name, it makes `clai-NAME` with a generated NAME. The worktree stays when the
+name, it makes `pax-NAME` with a generated NAME. The worktree stays when the
 session closes. With `/web`, New session starts in the folder of the session you are
 looking at.
 Pax never changes its own working directory to do this. There is no limit on how

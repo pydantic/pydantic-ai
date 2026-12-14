@@ -204,9 +204,9 @@ class HooksPlugin(Plugin[HooksSettings, DepsT]):
         # Filled placeholders and stderr can carry conversation content, which tracing may be told to leave out.
         content = instrumentation is not None and instrumentation.include_content
         traced = shown if content else configured if isinstance(configured, str) else ' '.join(configured)
-        attributes = {'clai.hook.event': event, 'clai.hook.command': traced, 'clai.hook.tool': tool or ''}
+        attributes = {'pax.hook.event': event, 'pax.hook.command': traced, 'pax.hook.tool': tool or ''}
         span_context = (
-            instrumentation.tracer.start_as_current_span(f'clai hook {event}', attributes=attributes)
+            instrumentation.tracer.start_as_current_span(f'pax hook {event}', attributes=attributes)
             if instrumentation is not None
             else nullcontext(INVALID_SPAN)
         )
@@ -299,7 +299,7 @@ class HooksPlugin(Plugin[HooksSettings, DepsT]):
         content: bool,
     ) -> None:
         """Record the outcome on the span, and print anything but success."""
-        span.set_attribute('clai.hook.outcome', done.outcome)
+        span.set_attribute('pax.hook.outcome', done.outcome)
         if done.outcome == 'ok':
             return
         if done.outcome == 'blocked':

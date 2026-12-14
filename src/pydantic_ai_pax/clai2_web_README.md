@@ -337,7 +337,7 @@ sessions of their own. Turn it on with `/plugins enable workspaces`, then:
 ```
 
 `create KIND [REPO [REF]]` checks out REPO (a local path, or a URL that Pax clones once and
-fetches afterwards) at REF on a new branch, the kind's `branch_prefix` (`clai-` by default) and
+fetches afterwards) at REF on a new branch, the kind's `branch_prefix` (`pax-` by default) and
 the ID. The sidebar lists the checkout under its repository, grouped by that branch as any other
 worktree, so **New session** there starts a session in it, in this same Pax. `destroy ID` closes
 the sessions open in it and removes the checkout, unless the kind's `teardown` is `keep`, keeping

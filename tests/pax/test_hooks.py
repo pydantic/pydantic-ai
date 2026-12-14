@@ -427,10 +427,10 @@ async def test_hook_runs_are_traced(tmp_path: Path) -> None:
     finally:
         Agent.instrument_all(False)
     ok, failed = exporter.get_finished_spans()
-    assert ok.name == failed.name == 'clai hook turn_end'
-    assert ok.attributes is not None and ok.attributes['clai.hook.outcome'] == 'ok'
-    assert failed.attributes is not None and failed.attributes['clai.hook.outcome'] == 'failed'
-    assert failed.attributes['clai.hook.command'] == 'exit 3' and failed.status.status_code == StatusCode.ERROR
+    assert ok.name == failed.name == 'pax hook turn_end'
+    assert ok.attributes is not None and ok.attributes['pax.hook.outcome'] == 'ok'
+    assert failed.attributes is not None and failed.attributes['pax.hook.outcome'] == 'failed'
+    assert failed.attributes['pax.hook.command'] == 'exit 3' and failed.status.status_code == StatusCode.ERROR
     assert failed.status.description == 'turn_end hook failed: exit 3: exit code 3'
 
 
@@ -448,10 +448,10 @@ async def test_traces_leave_out_content_when_told_to(tmp_path: Path) -> None:
         await note_agent(plugin, []).run('write')
     finally:
         Agent.instrument_all(False)
-    [span] = [span for span in exporter.get_finished_spans() if span.name == 'clai hook after_tool']
+    [span] = [span for span in exporter.get_finished_spans() if span.name == 'pax hook after_tool']
     assert (
         span.attributes is not None
-        and span.attributes['clai.hook.command'] == 'sh -c echo "secret $0" >&2; exit 1 {text}'
+        and span.attributes['pax.hook.command'] == 'sh -c echo "secret $0" >&2; exit 1 {text}'
     )
     assert span.status.description == 'after_tool hook failed'
     assert 'after_tool hook failed: sh -c echo "secret $0" >&2; exit 1 a: secret a' in output.getvalue()

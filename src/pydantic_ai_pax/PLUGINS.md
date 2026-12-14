@@ -737,7 +737,7 @@ command line, so pass any other value through the JSON payload on stdin, whose
 discarded. Each command runs in a process group of its own: a timeout or an
 interrupted turn stops the whole group, while anything a command that exits on
 its own leaves running in the background carries on. Every run is a
-`clai hook EVENT` span, with the command, the tool, and the outcome (`ok`,
+`pax hook EVENT` span, with the command, the tool, and the outcome (`ok`,
 `blocked`, `failed`, or `timeout`); a failed, blocked, or timed-out run marks
 its span as an error. When tracing leaves out content, the span keeps
 the command as configured, without filled placeholders, and leaves out stderr.
@@ -2219,7 +2219,7 @@ machine. The default settings have one kind of that name:
 | `repo` | empty | the repository when `create` names none: a local path, or a URL |
 | `ref` | empty | the branch, tag, or commit to start from when `create` names none; empty is the repository's `HEAD` |
 | `root` | empty | the folder checkouts go in, an absolute path; empty is `.worktrees/` in the repository, as for `pax --worktree` |
-| `branch_prefix` | `clai-` | each workspace's branch is this prefix and its ID |
+| `branch_prefix` | `pax-` | each workspace's branch is this prefix and its ID |
 | `teardown` | `remove` | `destroy` removes the checkout, uncommitted changes included, or `keep`s it |
 
 A session in a workspace runs on the model any new session starts with. Settings saved by an older
