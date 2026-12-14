@@ -292,7 +292,7 @@ class IPythonExecution(AbstractCapability[AgentDepsT]):
     """Fold `FOLDED_CODE_TOOLS` into `IPythonCodeMode` and provide IPython code-mode instructions."""
 
     session_kernel: SessionIPythonKernel | None = None
-    id: str | None = 'ipython_execution'
+    id: str | None = field(default='ipython_execution', kw_only=True)
     _prior_call_ids: frozenset[str] = field(default=frozenset(), init=False, repr=False, compare=False)
 
     async def for_run(self, ctx: RunContext[AgentDepsT]) -> AbstractCapability[AgentDepsT]:

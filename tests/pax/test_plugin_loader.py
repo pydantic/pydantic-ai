@@ -1929,15 +1929,23 @@ async def test_trusting_the_folder_mid_conversation_appends_the_instruction_file
 
     first = await run_at('user').run('untrusted')
     second = await run_at('operator').run('trusted', message_history=first.all_messages())
+    third = await run_at('user').run('untrusted again', message_history=second.all_messages())
 
-    requests = [m for m in (*first.new_messages(), *second.new_messages()) if isinstance(m, ModelRequest)]
-    assert requests[0].instructions == requests[1].instructions
-    sentences = [
-        part.content
-        for part in requests[1].parts
-        if isinstance(part, InstructionDeltaPart) and str(part.id).startswith('capability:instruction_file_sentences')
+    requests = [
+        m for m in (*first.new_messages(), *second.new_messages(), *third.new_messages()) if isinstance(m, ModelRequest)
     ]
-    assert len(sentences) == 1 and sentences[0]
+    assert requests[0].instructions == requests[1].instructions == requests[2].instructions
+    sentences = [
+        [
+            part.content
+            for part in request.parts
+            if isinstance(part, InstructionDeltaPart)
+            and str(part.id) == 'capability:instruction_file_sentences:sentences'
+        ]
+        for request in requests[1:]
+    ]
+    assert len(sentences[0]) == 1 and sentences[0][0]
+    assert sentences[1] == [None]
 
 
 @pytest.mark.parametrize('walk_up', [False, True])

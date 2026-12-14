@@ -158,21 +158,26 @@ async def test_commands_run_in_bubblewrap_around_the_folder(folder: Path, bwrap_
     assert BUBBLEWRAP_INSTRUCTIONS in (request.instructions or '')
 
 
-async def test_turning_bubblewrap_on_mid_conversation_appends_its_instructions(
+async def test_toggling_bubblewrap_mid_conversation_appends_its_instructions(
     folder: Path, bwrap_log: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The instructions the conversation started with stay put; the bubblewrap sentence is appended."""
+    """The instructions the conversation started with stay put; the bubblewrap sentence is appended, then withdrawn."""
     loaded = load(folder)
     session, _ = session_over(loaded, folder)
     first = await session.prompt('go')
-    monkeypatch.setattr(plugin_of(loaded), 'bubblewrap', lambda: True)
+    plugin = plugin_of(loaded)
+    monkeypatch.setattr(plugin, 'bubblewrap', lambda: True)
     second = await session.prompt('again')
+    monkeypatch.setattr(plugin, 'bubblewrap', lambda: False)
+    third = await session.prompt('once more')
 
-    requests = [m for m in (*first.new_messages(), *second.new_messages()) if isinstance(m, ModelRequest)]
-    assert requests[0].instructions == requests[1].instructions
-    assert [part.content for part in requests[1].parts if isinstance(part, InstructionDeltaPart)] == [
-        BUBBLEWRAP_INSTRUCTIONS
+    results = (first, second, third)
+    requests = [m for result in results for m in result.new_messages() if isinstance(m, ModelRequest)]
+    assert requests[0].instructions == requests[1].instructions == requests[2].instructions
+    deltas = [
+        [part.content for part in request.parts if isinstance(part, InstructionDeltaPart)] for request in requests[1:]
     ]
+    assert deltas == [[BUBBLEWRAP_INSTRUCTIONS], [None]]
 
 
 async def test_a_capability_function_beside_it_keeps_the_folder_wrapped(folder: Path, bwrap_log: Path) -> None:
