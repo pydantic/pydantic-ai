@@ -1434,7 +1434,7 @@ steer: decide\
     async def test_a_refused_delegation_retries_as_the_bare_tool_does(self) -> None:
         """A refusal the delegate tool raises reaches the run as the tool's own `ModelRetry`, despite the charge.
 
-        Each refusal counts against `tool_retries` and isn't a tool call in the run's usage, and the one that runs out
+        Each refusal counts against `max_retries` and isn't a tool call in the run's usage, and the one that runs out
         reaches every capability's `on_tool_execute_error`, as when the toolset is registered without `SubAgents`.
         """
 
@@ -1463,7 +1463,7 @@ steer: decide\
         with_capability: Agent[object, str] = Agent(
             FunctionModel(parent_fn),
             capabilities=[
-                SubAgents(agents=[SubAgent(worker, max_calls=1)], tool_retries=2, agent_folders=None),
+                SubAgents(agents=[SubAgent(worker, max_calls=1)], max_retries=2, agent_folders=None),
                 ReportExhausted(),
             ],
         )
