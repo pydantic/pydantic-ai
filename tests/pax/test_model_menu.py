@@ -577,6 +577,8 @@ async def test_cannot_delete_saved_default_model(
     store = SettingsStore(tmp_path / 'config.db')
     store.set('model', 'saved:default')
     store.save_model_settings('saved:default', {'max_tokens': 5})
+    store.add_model(name='saved:namer')
+    store.set('sessions.naming_model', 'saved:namer')
     context = CommandContext(
         settings=Settings(model=current),
         store=store,
@@ -587,6 +589,7 @@ async def test_cannot_delete_saved_default_model(
     assert await model_command(context, [], console=QUIET) == 'No changes.'
     output = capsys.readouterr().out
     assert 'saved:default (saved default)' in output
+    assert 'saved:namer (in use)' in output
     assert 'This is your saved default model.' in output
     assert '/set model' in output
     assert 'Delete saved:default?' not in output
