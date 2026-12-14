@@ -2676,7 +2676,7 @@ and why. A saved name that no longer exists, such as a removed plugin's, shows
 
 `/system_prompt` shows what the model is told and lets you add instructions of
 your own. Pax builds the system prompt from its built-in coding instructions,
-the repository's `AGENTS.md` or `CLAUDE.md`, and the instructions of the plugins
+the repository's instruction files, and the instructions of the plugins
 you turned on. The menu shows those parts but cannot change them; turn a plugin
 off or configure it in `/plugins` instead. Your instructions are sent after them
 and replace none of them.
