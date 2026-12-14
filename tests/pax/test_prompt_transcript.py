@@ -998,8 +998,7 @@ def test_line_rows_share_the_row_cache_budget() -> None:
     buffer.write(('x' * 100 + '\n') * 10)
     for item in buffer.ids()[:-1]:
         assert len(buffer.rows(item, width=10)) == 10
-    cached = [item for item in buffer._items if item._rows[1]]  # pyright: ignore[reportPrivateUsage]
-    assert len(cached) == 1
+    assert _cached_rows(buffer) == 10
 
 
 def test_colon_sgr_keeps_the_streaming_line_visible() -> None:
@@ -1012,4 +1011,6 @@ def test_wrap_never_splits_a_grapheme_cluster() -> None:
     family = '\U0001f468\u200d\U0001f469\u200d\U0001f467'
     buffer = TranscriptBuffer()
     buffer.write(f'a{family}b\n')
-    assert plain(buffer, width=4)[:-1] == [f'a{family}', 'b']
+    rows = plain(buffer, width=6)[:-1]
+    assert rows == ['a', family, 'b']
+    assert all(sum(map(visible_length, row)) <= 6 for row in rows)

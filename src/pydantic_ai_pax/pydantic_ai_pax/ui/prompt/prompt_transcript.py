@@ -106,17 +106,22 @@ def _encode(text: Text) -> str:
 def wrap(line: Text, *, width: int) -> tuple[str, ...]:
     """Split a styled line into rows of at most `width` cells, counting wide characters as two.
 
-    Rows break only between grapheme clusters, never after a zero-width joiner or before a zero-width character.
+    Rows break only between grapheme clusters, never after a zero-width joiner or before a zero-width character:
+    a cluster that does not fit moves to the next row whole. Cells count per code point, as termflow paints them.
     """
     text = _clean(line)
     plain = text.plain
     offsets: list[int] = []
-    cells = 0
+    cells = cluster = start = 0
     for index, char in enumerate(plain):
         size = visible_length(char)
-        if cells and size and cells + size > width and plain[index - 1] != _ZWJ:
-            offsets.append(index)
-            cells = 0
+        if index and (not size or plain[index - 1] == _ZWJ):
+            cluster += size
+        else:
+            start, cluster = index, size
+        if cells + size > width and cells > cluster - size:
+            offsets.append(start)
+            cells = cluster - size
         cells += size
     rows: list[str] = []
     for piece in text.divide(offsets):
