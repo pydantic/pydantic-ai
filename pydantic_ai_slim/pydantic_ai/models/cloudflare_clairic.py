@@ -14,6 +14,7 @@ from pydantic_core import core_schema
 
 from .._http import to_httpx2_timeout
 from .._json_schema import InlineDefsJsonSchemaTransformer
+from .._ssrf import DownloadTooLargeError
 from ..exceptions import UnexpectedModelBehavior, UserError
 from ..messages import (
     BinaryContent,
@@ -476,6 +477,12 @@ def _base64_size(size: int) -> int:
     return 4 * ((size + 2) // 3)
 
 
+def _media_limit_message(*, per_body: bool) -> str:
+    if per_body:
+        return f'Cloudflare Clairic images and PDFs together must not exceed {_MAX_REQUEST_BODY_BYTES} bytes.'
+    return f'Cloudflare Clairic images and PDFs must not exceed {_MAX_MEDIA_BYTES} bytes each.'
+
+
 async def _clairic_media(item: BinaryContent | ImageUrl | DocumentUrl, *, used_bytes: int) -> BinaryContent:
     """The image or PDF to send, downloaded within the per-file limit and what the request body has left.
 
@@ -486,16 +493,19 @@ async def _clairic_media(item: BinaryContent | ImageUrl | DocumentUrl, *, used_b
     if isinstance(item, BinaryContent):
         media = item
     else:
-        downloaded = await _download_item(
-            item, data_format='bytes', max_bytes=min(_MAX_MEDIA_BYTES, max(remaining, 0) * 3 // 4)
-        )
+        # The largest file whose base64 form still fits in what the body has left.
+        body_cap = 3 * (max(remaining, 0) // 4)
+        try:
+            downloaded = await _download_item(item, data_format='bytes', max_bytes=min(_MAX_MEDIA_BYTES, body_cap))
+        except DownloadTooLargeError as e:
+            raise UserError(_media_limit_message(per_body=body_cap < _MAX_MEDIA_BYTES)) from e
         media = BinaryContent(data=downloaded['data'], media_type=downloaded['data_type'])
     if media.media_type not in (*_IMAGE_MEDIA_TYPES, _PDF_MEDIA_TYPE):
         raise UserError('Cloudflare Clairic supports only PNG, JPEG, and WebP images and PDF documents.')
     if len(media.data) > _MAX_MEDIA_BYTES:
-        raise UserError(f'Cloudflare Clairic images and PDFs must not exceed {_MAX_MEDIA_BYTES} bytes each.')
+        raise UserError(_media_limit_message(per_body=False))
     if _base64_size(len(media.data)) > remaining:
-        raise UserError(f'Cloudflare Clairic images and PDFs together must not exceed {_MAX_REQUEST_BODY_BYTES} bytes.')
+        raise UserError(_media_limit_message(per_body=True))
     return media
 
 

@@ -45,6 +45,8 @@ from pydantic_ai.providers.cloudflare import CloudflareProvider
 from pydantic_ai.providers.system_one import SystemOneProvider
 from pydantic_ai.tools import ToolDefinition
 
+from .conftest import mock_downloads
+
 # MockTransport fixtures verify the wire contract; these are not HTTP recordings.
 pytestmark = pytest.mark.usefixtures('allow_model_requests')
 ACCOUNT_URL = 'https://api.cloudflare.com/client/v4/accounts/test-account'
@@ -294,29 +296,43 @@ async def test_nullable_field_keeps_outer_and_branch_descriptions():
     assert 'Outer text' in fields['both']['instructions'] and 'Branch text' in fields['both']['instructions']
 
 
-async def test_media_total_is_bounded_by_the_encoded_request_body(monkeypatch: pytest.MonkeyPatch):
-    """The body carries files base64-encoded: the download cap leaves room for the encoded size, which is enforced."""
+async def test_url_media_total_is_bounded_by_the_encoded_request_body(monkeypatch: pytest.MonkeyPatch):
+    """The body carries files base64-encoded: the download cap leaves room for the encoded size, through the real download."""
     monkeypatch.setattr('pydantic_ai.models.cloudflare_clairic._MAX_MEDIA_BYTES', 4)
     monkeypatch.setattr('pydantic_ai.models.cloudflare_clairic._MAX_REQUEST_BODY_BYTES', 10)
+    served: list[str] = []
+
+    def handle_request(request: httpx2.Request) -> httpx2.Response:
+        served.append(request.url.path)
+        return httpx2.Response(200, content=b'1234', headers={'content-type': 'image/png'}, request=request)
+
+    mock_downloads(monkeypatch, handle_request)
     captured = mock_model({})
-    first, second, third = (ImageUrl(f'https://example.com/{name}.png') for name in 'abc')
+    urls = [ImageUrl(f'https://93.184.215.14/{name}.png') for name in 'abc']
+    # The first file encodes to 8 of the 10 bytes, which leaves no whole raw byte for the second; the third is never fetched.
+    with pytest.raises(UserError, match='together must not exceed 10 bytes'):
+        await captured.model.request(
+            [ModelRequest(parts=[UserPromptPart(urls)])],
+            None,
+            params({'type': 'object', 'properties': {'x': {'type': 'string'}}}),
+        )
+    assert served == ['/a.png', '/b.png']
+    assert captured.requests == []
 
-    async def download(item: ImageUrl, *, data_format: str, max_bytes: int) -> dict[str, object]:
-        """Like `download_item`, which refuses a file over its `max_bytes`."""
-        data = b'1234'
-        if len(data) > max_bytes:
-            raise ValueError(f'Download exceeds the maximum size of {max_bytes} bytes.')
-        return {'data': data, 'data_type': 'image/png'}
 
-    with patch(DOWNLOAD, new=AsyncMock(side_effect=download)) as mocked:
-        with pytest.raises(ValueError, match='maximum size of 1 bytes'):
-            await captured.model.request(
-                [ModelRequest(parts=[UserPromptPart([first, second, third])])],
-                None,
-                params({'type': 'object', 'properties': {'x': {'type': 'string'}}}),
-            )
-    # The first file encodes to 8 of the 10 bytes, so the second may be at most 1 raw byte, and the third is never fetched.
-    assert [call.kwargs['max_bytes'] for call in mocked.await_args_list] == [4, 1]
+async def test_url_media_over_the_per_file_limit_is_a_user_error(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr('pydantic_ai.models.cloudflare_clairic._MAX_MEDIA_BYTES', 4)
+    mock_downloads(
+        monkeypatch,
+        lambda request: httpx2.Response(200, content=b'12345', headers={'content-type': 'image/png'}, request=request),
+    )
+    captured = mock_model({})
+    with pytest.raises(UserError, match='must not exceed 4 bytes each'):
+        await captured.model.request(
+            [ModelRequest(parts=[UserPromptPart([ImageUrl('https://93.184.215.14/large.png')])])],
+            None,
+            params({'type': 'object', 'properties': {'x': {'type': 'string'}}}),
+        )
     assert captured.requests == []
 
 
