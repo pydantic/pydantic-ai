@@ -54,7 +54,7 @@ overrides only what it needs, and the agent asks for each contribution.
 | `get_toolset()`, `get_instructions()`, ... | `get_capabilities()`, `get_commands()`, `get_status_segments()`, `get_spinners()`, `get_model_providers()`, `get_logins()` |
 | `before_run`, `after_tool_execute`, ... | `on_session_start`, `on_session_end`, `on_turn_start`, `on_turn_end`, `on_conversation_changed`, `on_conversation_deleted`, `on_command_end`, `on_plugin_load_failed`, `on_task_progress`, `on_fork_end`, `on_install_progress`, `on_transcript_selection` |
 | `@on_event(EventClass)` | `render(event)` for display; `@on_event` / `Hooks` inside `get_capabilities` for observing |
-| `RunContext` | `self.host`, a `PluginHost` holding the console, conversation, status, full screen, and saved settings, the prompt (`send_input`/`interrupt`/`complete`), the saved `sessions`, the session's `workspace`, and, for a process-scoped plugin, the `live` sessions |
+| `RunContext` | `self.host`, a `PluginHost` holding the console, conversation, status, full screen, and saved settings, the prompt (`send_input`/`interrupt`/`complete`), the saved `sessions`, the session's `directory`, and, for a process-scoped plugin, the `live` sessions |
 
 ```python
 class MyPlugin(Plugin[Settings]):
@@ -143,7 +143,7 @@ a plugin once, by the first session that loads it, and joins it to every live se
   learns which session through `host.live.current()`, a context variable set around
   each dispatch, command, and run. A task started there inherits it.
 - **The host follows the handled session where that is the only sensible answer.**
-  `session_id`, `workspace`, `tasks`, `plugins`, `setting`, `send_input`,
+  `session_id`, `directory`, `tasks`, `plugins`, `setting`, `send_input`,
   `submit_prompt`, and `interrupt` resolve to `host.live.current()`, else to the
   loading session. `conversation`, `status`, and `console` are the loading session's. Once it closes, both
   move to the oldest live session holding the plugin; while none does, `console`,

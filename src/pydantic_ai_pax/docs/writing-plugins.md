@@ -101,7 +101,7 @@ contributes nothing:
 The class says what settings it takes, and `self.host` is what it can reach at
 runtime: the console, the conversation, the status row, the full screen, its
 saved settings, the prompt through `send_input`/`interrupt`/`complete`, the
-saved `sessions`, and the session's folder, `workspace`. Set up state in `__init__`;
+saved `sessions`, and the session's folder, `directory`. Set up state in `__init__`;
 call `super().__init__(host, settings)` first. Each live session gets its own
 instance unless the class sets `scope = 'process'`; see
 [Several live sessions](#several-live-sessions).
@@ -117,7 +117,7 @@ Twelve `async` methods fire outside the agent run, in the shell:
 | `on_turn_start` | you pressed Enter on a prompt, a plugin sent one with `send_input`, or a background task woke the session | `text`, `automated` | yes: edit `event.text`, or `event.cancel()`; after the hook, any `$MODEL[+EFFORT]`/`+EFFORT` word left in `text` applies for that turn and is removed before the model sees the prompt |
 | `on_turn_end` | the turn finished, failed, or was interrupted | `text`, `outcome`, `result`, `error` | no |
 | `on_conversation_changed` | the shell switched conversations, or the current one got a new title | `conversation_id`, `title` | no |
-| `on_conversation_deleted` | a saved conversation was deleted, or a new conversation claimed an explicit unused ID | `conversation_id`, `reason`: `deleted` or `reused`, `workspace` | no |
+| `on_conversation_deleted` | a saved conversation was deleted, or a new conversation claimed an explicit unused ID | `conversation_id`, `reason`: `deleted` or `reused`, `directory` | no |
 | `on_command_end` | a `/command` finished | `text`, `output`, `error` | no |
 | `on_plugin_load_failed` | startup loading finished, once per reported plugin failure | `plugin`, `error` | no |
 | `on_task_progress` | a delegated task of the current conversation started, streamed an event, or finished | `task`, `event` | no |
@@ -156,7 +156,7 @@ never for a background `/fork`, and a name from background naming waits until no
 command is running.
 
 `on_conversation_deleted` receives a `ConversationDeleted` event with `conversation_id`,
-`reason`, and `workspace`. The workspace is the deleted conversation's `Path` for `'deleted'`,
+`reason`, and `directory`. The directory is the deleted conversation's `Path` for `'deleted'`,
 the claiming session's for `'reused'`, or `None` if unknown. Pax sends `'deleted'`
 after a saved conversation is deleted in `/resume` (once the browser closes) or through
 `host.sessions.delete`, and `'reused'` when `--session-id`, `Session.clear(id)`, or a fork with an
@@ -1748,7 +1748,7 @@ What changes for a process-scoped plugin:
 - **Other moments come once per session.** `on_turn_start`, `on_turn_end`,
   `on_conversation_changed`, `on_command_end`, `on_task_progress`, and the rest reach it
   each time any session fires them. `self.host.live.current()` names that session.
-- **The host follows the session being handled.** `self.host.session_id`, `workspace`,
+- **The host follows the session being handled.** `self.host.session_id`, `directory`,
   `tasks`, `plugins`, `setting`, `send_input`, `submit_prompt`, `append_to_draft`, `transcript_blocks`, `wake`, `can_wake`,
   `idle`, `interrupt`, `full_screen`, and `ask_in_composer` act on
   `host.live.current()`: the session whose moment, command, or agent run is being
@@ -1773,7 +1773,7 @@ What changes for a process-scoped plugin:
 | `get(live_id)` | the live session with that `LiveSession.id`; raises `LookupError` when none is live |
 | `current()` | the session being handled now, or `None` outside a moment, command, or run |
 | `await open(conversation_id)` | the live session holding that saved conversation; when none does, resumes it in a new live session in the folder it was saved in. Concurrent calls for one conversation get the same session. A conversation another process runs continues in a fork of it, reusing one saved before, so the session's `conversation.conversation_id` differs from the one passed. Raises `LookupError` for an unknown conversation, `ValueError` when its folder is gone, and `RuntimeError` where Pax opens no other sessions |
-| `await new(directory=None)` | a new live session with a new conversation, in `directory`, by default the folder Pax started in. Raises `ValueError` unless `workspace` is an existing absolute folder, and `RuntimeError` where Pax opens no other sessions |
+| `await new(directory=None)` | a new live session with a new conversation, in `directory`, by default the folder Pax started in. Raises `ValueError` unless `directory` is an existing absolute folder, and `RuntimeError` where Pax opens no other sessions |
 | `await close(live_id)` | close a live session, cancelling its turn; its plugins end with `'exit'`. Raises `LookupError` when none is live, and `ValueError` for a session its own driver runs: the one the terminal shows, or the one `pax --web` or `pax -p` started with. A host built outside Pax's shell raises `RuntimeError` |
 | `subscribe(listener)` | call `listener()` whenever a session opens or closes, or its running, queued (including an edit of its queue), waiting-for-user, or watched state may change; returns a function that unsubscribes. It is called synchronously, from the session's own loop, so it must be quick and must not raise |
 

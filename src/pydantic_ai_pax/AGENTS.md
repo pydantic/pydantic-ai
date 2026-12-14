@@ -148,7 +148,7 @@ Plugins load and unload while Pax runs. The rules that make that safe:
   each moment, dispatched per session with `host.live.current()` naming it). It ends
   once, when unloaded (after every running turn that bound it) or when the last
   session closes; sessions load a name one at a time, so it is built once.
-  Its host's `session_id`, `workspace`, `tasks`, `plugins`, `setting`, `send_input`,
+  Its host's `session_id`, `directory`, `tasks`, `plugins`, `setting`, `send_input`,
   `submit_prompt`, `append_to_draft`, `transcript_blocks`, `interrupt`, `full_screen`, and `ask_in_composer` follow the session being handled (moments,
   commands, and runs set it); its other attributes are the loading session's,
   then, once it closes, the oldest live session's that holds the plugin (`ProcessPlugins.leave`); while none does, `console`, `conversation`,
