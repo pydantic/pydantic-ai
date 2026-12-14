@@ -492,7 +492,7 @@ arguments](../durable_execution/overview.md#secrets-in-tool-arguments).
 - **Execution attempts:** The Render SDK doesn't tell a running task which attempt it is, so the
   [`execution_attempt`][pydantic_ai.messages.ModelResponseOrigin.execution_attempt] on the
   [`origin`](../agent.md#replaced-responses) of a retried model request's events stays `1`.
-- **Approvals and answers mid-run:** waiting inside a run for an approval or an answer, through a
+- **Approvals and answers mid-run:** Waiting inside a run for an approval or an answer, through a
   [`HandleDeferredToolCalls`](../capabilities/handle-deferred-tool-calls.md#a-handler-that-takes-a-token) handler
   that takes a token or [`AskUser`](ask-user.md), isn't supported, and the run raises a
   [`UserError`][pydantic_ai.exceptions.UserError]. Render Workflows has no wait, signal or checkpoint a task could
