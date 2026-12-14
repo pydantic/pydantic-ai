@@ -21,7 +21,7 @@ from pydantic import JsonValue
 
 import pydantic_ai_pax.mcp.client as mcp_client
 from pydantic_ai_pax import logfire_oauth
-from pydantic_ai_pax.config.credential_store import credentials_path, save_codex_credentials
+from pydantic_ai_pax.config.credential_store import save_codex_credentials
 from pydantic_ai_pax.logfire_oauth import (
     DeviceAuth,
     LogfireSignIn,
@@ -160,18 +160,16 @@ def remember(tokens: Tokens) -> None:
 
 
 def lock_attempts(monkeypatch: pytest.MonkeyPatch, count: int) -> threading.Event:
-    """Set once `count` connections have tried the Logfire sign-in lock; each is a separate lock holder, like a process."""
+    """Set once `count` connections have tried a credential lock; each is a separate lock holder, like a process."""
     original = sqlite3.connect
-    lock = credentials_path(account=logfire_oauth.ACCOUNT).with_suffix('.lock')
     attempts: list[Path] = []
     reached = threading.Event()
 
     def connect(path: Path, *, timeout: float) -> sqlite3.Connection:
         connection = original(path, timeout=timeout)
-        if Path(path) == lock:
-            attempts.append(path)
-            if len(attempts) >= count:
-                reached.set()
+        attempts.append(path)
+        if len(attempts) >= count:
+            reached.set()
         return connection
 
     monkeypatch.setattr(sqlite3, 'connect', connect)
@@ -503,7 +501,7 @@ class TestDeviceAuth:
         logfire.valid = {'access-2'}
         logfire.refreshes = [granted('access-2')]
         handle = logfire.handle
-        locking = lock_attempts(monkeypatch, 1)
+        locking = lock_attempts(monkeypatch, 2)  # The refresh holds the first; signing out tries the second.
 
         with ThreadPoolExecutor(max_workers=1) as pool:
 
@@ -531,8 +529,8 @@ class TestDeviceAuth:
 
         async def refresh_once_both_ask(request: httpx.Request) -> httpx.Response:
             if b'grant_type=refresh_token' in request.content:
-                if refreshing.is_set():
-                    both_locking.set()  # A second refresh: the race this test catches.
+                if refreshing.is_set():  # pragma: no cover - a second refresh, the race this test catches
+                    both_locking.set()
                 refreshing.set()
                 assert await to_thread.run_sync(both_locking.wait, READINESS_WAIT_TIMEOUT)
             return handle(request)
