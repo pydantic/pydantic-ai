@@ -1344,7 +1344,10 @@ def drop_in_modules(before: set[str]) -> set[str]:
 
 
 async def test_sessions_loading_one_drop_in_keep_their_own_modules(tmp_path: Path) -> None:
-    """A second session importing a drop-in leaves the first's module graph in `sys.modules`, until both unload."""
+    """A second session importing a drop-in leaves the first's module graph in `sys.modules`, until both unload.
+
+    Not a VCR test: loading and unloading drop-in plugins makes no model request.
+    """
     before = set(sys.modules)
     a, b = two_sessions(tmp_path)
     package = a.store.plugins_dir / 'shared'
@@ -1364,19 +1367,30 @@ async def test_sessions_loading_one_drop_in_keep_their_own_modules(tmp_path: Pat
     assert not drop_in_modules(before)
 
 
-async def test_a_drop_in_failing_to_import_leaves_no_modules(tmp_path: Path) -> None:
+async def test_a_drop_in_failing_to_load_leaves_no_modules(tmp_path: Path) -> None:
+    """Neither a package failing mid-import nor a drop-in failing to start leaves modules behind.
+
+    Not a VCR test: loading drop-in plugins makes no model request.
+    """
     before = set(sys.modules)
     harness = Harness(tmp_path)
     package = harness.store.plugins_dir / 'broken'
     package.mkdir()
     (package / '__init__.py').write_text('from . import helper\nraise RuntimeError("boom")\n')
     (package / 'helper.py').write_text('')
+    (harness.store.plugins_dir / 'late.py').write_text(
+        'from pydantic_ai_pax.plugins import Plugin\n'
+        'class Late(Plugin):\n'
+        '    async def on_session_start(self, event):\n'
+        '        raise RuntimeError("no start")\n'
+    )
     await harness.loader.load_all()
-    assert 'boom' in harness.text
+    assert 'boom' in harness.text and 'no start' in harness.text
     assert not drop_in_modules(before)
 
 
 async def test_reloading_and_removing_a_drop_in_prunes_its_modules(tmp_path: Path) -> None:
+    """Not a VCR test: reloading and removing a drop-in plugin makes no model request."""
     before = set(sys.modules)
     harness = Harness(tmp_path)
     harness.write('alpha')
