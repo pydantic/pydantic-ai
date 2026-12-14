@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import builtins
 import warnings
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -24,7 +24,7 @@ from pydantic_ai.messages import (
     is_multi_modal_content,
 )
 from pydantic_ai.tool_manager import ToolManager
-from pydantic_ai.tools import AgentDepsT, RunContext, ToolDenied
+from pydantic_ai.tools import AgentDepsT, RunContext, ToolDenied, ToolUIVisibility
 from pydantic_ai.toolsets.abstract import ToolsetTool
 from pydantic_ai_harness._plan_mode_kinds import EXIT_PLAN_MODE_KIND
 from pydantic_ai_harness.guardrails._capability import input_guardrails_allow
@@ -47,6 +47,15 @@ kernel puts the tool in the namespace ahead of the builtin, so the model's own `
 tool. All of CPython's builtins, not just the current sandbox's set, so a builtin added later
 cannot take over a tool that works today.
 """
+
+
+def strictest_ui_visibility(tool_defs: Iterable[ToolDefinition]) -> ToolUIVisibility | None:
+    """The strictest non-public `ui_visibility` of `tool_defs`, for a tool that returns their results as its own.
+
+    `None` when none is stricter than `'public'`, so the outer tool keeps the adapter's default.
+    """
+    visibilities = {tool_def.ui_visibility for tool_def in tool_defs}
+    return next((v for v in ('private', 'redacted') if v in visibilities), None)
 
 
 def can_be_sandboxed(tool_def: ToolDefinition) -> bool:
