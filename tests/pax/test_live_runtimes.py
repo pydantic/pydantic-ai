@@ -18,12 +18,16 @@ import httpx
 import pytest
 from rich.console import Console
 
-from pydantic_ai import Agent
+from pydantic_ai import Agent, DeferredToolRequests, DeferredToolResults, RunContext, Tool, ToolApproved
+from pydantic_ai.capabilities import HandleDeferredToolCalls
 from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart, UserPromptPart
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
-from pydantic_ai_harness.ask_user import AskUser, AskUserRequest, AskUserResponse
+from pydantic_ai.providers.openai_codex import OpenAICodexProvider
+from pydantic_ai_harness.ask_user import AskUser, AskUserAnswer, AskUserRequest, AskUserResponse
 from pydantic_ai_harness.step_persistence.conversations import ConversationSummary
+from pydantic_ai_pax.auth import CodexAuth
+from pydantic_ai_pax.builtin_plugins.web import WebPlugin
 from pydantic_ai_pax.builtin_plugins.web.app import HEADER
 from pydantic_ai_pax.cli import cli, web as web_module
 from pydantic_ai_pax.cli.web import run_web
@@ -39,10 +43,12 @@ from pydantic_ai_pax.runtime.live_registry import (
     listing as live_listing,
 )
 from pydantic_ai_pax.runtime.live_runtimes import LiveRuntimes
+from pydantic_ai_pax.runtime.permissions import TOOL_APPROVAL_WAIT
 from pydantic_ai_pax.runtime.process import ClaiProcess
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from pydantic_ai_pax.runtime.workspace_trust import WorkspaceTrust
 from tests._timeouts import READINESS_WAIT_TIMEOUT
+from tests.pax.test_permissions import COMMAND, removing_agent
 from tests.pax.test_plugin_flag import PROBE
 
 
@@ -298,6 +304,8 @@ async def test_no_unix_sockets_serves_silently(
     monkeypatch.setattr(os, 'name', 'nt')
     async with fleet.live.serving():
         assert fleet.live.registry.socket_path is None
+        assert not (fleet.live.registry.directory / f'{os.getpid()}.json').exists()
+        assert await live_listing(directory=fleet.live.registry.directory) == []
     monkeypatch.undo()
     assert caplog.records == []
     assert capsys.readouterr() == ('', '')
@@ -339,6 +347,77 @@ async def test_question_status_follows_answer_and_turn_end(tmp_path: Path, cance
             await until(fleet.live, lambda: not home.running)
             assert home.waiting_for is None
             assert fleet.live.registry.snapshot().sessions[0].status == 'idle'
+
+
+async def test_programmatic_approval_does_not_report_a_user_wait(tmp_path: Path) -> None:
+    """A programmatic deferred-tool handler does not report a user wait through `waiting_for`."""
+    started = anyio.Event()
+    release = anyio.Event()
+
+    async def approve(ctx: RunContext[None], requests: DeferredToolRequests) -> DeferredToolResults:
+        del ctx
+        started.set()
+        await release.wait()
+        return DeferredToolResults(approvals={call.tool_call_id: ToolApproved() for call in requests.approvals})
+
+    async def respond(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        if len(messages) == 1:
+            yield {0: DeltaToolCall(name='run_command', json_args=json.dumps({'command': 'rm -rf doomed'}))}
+        else:
+            yield 'done'
+
+    fleet = Fleet(tmp_path)
+    tool = Tool[None](lambda command: command, name='run_command', requires_approval=True)
+    fleet.agents['home'] = Agent(
+        FunctionModel(stream_function=respond),
+        deps_type=type(None),
+        tools=[tool],
+        capabilities=[HandleDeferredToolCalls(approve)],
+    )
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        async with fleet.live.serving():
+            home = await fleet.live.new(workspace=fleet.folder('home'))
+            home.send_input('go')
+            await until(fleet.live, lambda: home.running)
+            await started.wait()
+            assert home.waiting_for is None
+            assert fleet.live.registry.snapshot().sessions[0].status == 'running'
+            release.set()
+            await until(fleet.live, lambda: not home.running)
+            assert home.waiting_for is None
+            assert fleet.live.registry.snapshot().sessions[0].status == 'idle'
+
+
+@pytest.mark.parametrize('cancel', [False, True])
+async def test_asked_approval_status_follows_decision_and_turn_end(tmp_path: Path, cancel: bool) -> None:
+    """A Pax-asked tool approval reports `waiting_for` and clears it on answer or cancellation."""
+    ran: list[str] = []
+    web_plugin = PluginSettings(id='web', factory='pydantic_ai_pax.builtin_plugins.web')
+    fleet = Fleet(tmp_path, builtin=(RECORDER, web_plugin))
+    fleet.agents['home'] = removing_agent(tmp_path, ran)
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        async with fleet.live.serving():
+            home = await fleet.live.new(workspace=fleet.folder('home'))
+            runtime = fleet.runtimes[home.id]
+            (web,) = [entry.loaded.plugin for entry in runtime.loader.entries() if entry.loaded and entry.name == 'web']
+            assert isinstance(web, WebPlugin)
+            answerer = web.service.answerer
+            home.send_input('/permissions auto')
+            await until(fleet.live, lambda: runtime.idle)
+            home.send_input('clean up')
+            await until(fleet.live, lambda: bool(answerer.questions))
+            assert home.waiting_for == TOOL_APPROVAL_WAIT
+            assert fleet.live.registry.snapshot().sessions[0].status == 'waiting'
+            if cancel:
+                assert home.interrupt()
+            else:
+                (card,) = answerer.questions
+                question = answerer.request(card.id).questions[0]
+                answerer.reply(card.id, [AskUserAnswer(header=question.header, selected=(question.options[0].label,))])
+            await until(fleet.live, lambda: not home.running)
+            assert home.waiting_for is None
+            assert fleet.live.registry.snapshot().sessions[0].status == 'idle'
+            assert ran == ([] if cancel else [COMMAND])
 
 
 async def test_sessions_stream_at_once_and_an_interrupt_stops_only_its_own(tmp_path: Path) -> None:
@@ -962,3 +1041,51 @@ def test_session_listeners_follow_user_waits_and_a_failing_one_is_logged(caplog:
     finished()
     assert seen == ['a sign-in']
     assert 'A live session listener failed' in caplog.text
+
+
+async def test_run_web_closes_process_codex_providers_on_exit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """`run_web` closes its process's cached Codex providers when the web session fails to start.
+
+    Not a VCR test: tests process-exit cleanup of local HTTP clients without sending model requests.
+    """
+    monkeypatch.setattr('pydantic_ai_pax.builtin_plugins.web.open_browser', lambda url: None)  # pyright: ignore[reportUnknownArgumentType, reportUnknownLambdaType]
+    monkeypatch.chdir(tmp_path)
+    shells: list[SessionRuntime[object, object]] = []
+    providers: list[OpenAICodexProvider] = []
+    serve = web_module._serve_web  # pyright: ignore[reportPrivateUsage]
+
+    async def recorded(shell: SessionRuntime[object, object], **kwargs: object) -> None:
+        shells.append(shell)
+        providers.append(
+            CodexAuth(Console(file=io.StringIO()), providers=shell.process.codex_providers).account_provider(
+                'openai-codex'
+            )
+        )
+
+        async def fail_load(name: str, **kwargs: object) -> None:
+            raise RuntimeError('stop before server')
+
+        monkeypatch.setattr(shell.loader, 'load', fail_load)
+        await serve(shell, **kwargs)  # pyright: ignore[reportArgumentType]
+
+    monkeypatch.setattr(web_module, '_serve_web', recorded)
+    created: list[SessionRuntime[object, object]] = []
+    build = web_module._web_session  # pyright: ignore[reportPrivateUsage]
+
+    def seeded(**kwargs: object) -> SessionRuntime[object, object]:
+        shell = build(**kwargs)  # pyright: ignore[reportArgumentType]
+        created.append(shell)
+        return shell
+
+    monkeypatch.setattr(web_module, '_web_session', seeded)
+    with pytest.RaisesGroup(pytest.raises(RuntimeError, match='stop before server')):
+        await run_web(
+            settings_for=lambda project: Settings(model='test'),
+            store=SettingsStore(tmp_path / 'config.db'),
+            project=ProjectSettings(),
+            console=Console(file=io.StringIO(), force_terminal=False, width=500),
+            token='secret',
+            port=0,
+        )
+    assert len(providers) == 1 and providers[0].client.is_closed()
+    assert len(shells) == 1 and shells == created, 'run_web builds the session it then serves'

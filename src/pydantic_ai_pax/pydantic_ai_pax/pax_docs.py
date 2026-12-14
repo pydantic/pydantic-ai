@@ -63,11 +63,13 @@ _HARNESS_DOCS = (
     'google_workspace',
     'grain',
     'guardrails',
+    'ipython_code_mode',
     'keenable',
     'kubernetes_sandbox',
     'label_cross_model_history',
     'linear',
     'logfire_mcp',
+    'macroscope',
     'modal_sandbox',
     'notion',
     'opensandbox_sandbox',
@@ -97,6 +99,7 @@ _HARNESS_DOCS = (
     'tool_call_judge',
     'tool_output_limits',
     'warn_on_cache_busts',
+    'work_log',
     'wrap_up_at_limits',
 )
 """The harness capabilities Pax uses, `Coder`'s included, whose READMEs ship in the `pydantic-ai-harness` package."""

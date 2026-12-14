@@ -43,6 +43,7 @@ CATALOG_LINE = f'- {CAPABILITY_ID}: Use when asked to customize Pax itself'
 async def test_workspace_defaults_follow_platform_support(supported: bool, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr('pydantic_ai_pax.runtime.session.sys.platform', 'linux' if supported else 'win32')
     monkeypatch.setenv('OPENAI_API_KEY', 'held-back')
+    monkeypatch.setenv('DEEPINFRA_API_KEY', 'held-back')
     monkeypatch.setenv('CLAI_USER_VARIABLE', 'forwarded')
     agent = Agent(TestModel(custom_output_text='hello'), deps_type=type(None))
     session = Session(agent, deps=None)
@@ -61,6 +62,7 @@ async def test_workspace_defaults_follow_platform_support(supported: bool, monke
     assert workspace.env is not None
     assert workspace.env['CLAI_USER_VARIABLE'] == 'forwarded'
     assert 'OPENAI_API_KEY' not in workspace.env
+    assert 'DEEPINFRA_API_KEY' not in workspace.env
 
     loaded = load_plugin(RepoContextPlugin, PluginHost[None](name='repo_context', console=Console(), settings={}))
     if not supported:

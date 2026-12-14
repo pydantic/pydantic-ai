@@ -18,14 +18,17 @@ from pydantic_ai.messages import (
     BaseToolCallPart,
     BaseToolReturnPart,
     CapabilityInstructionSource,
+    CapabilityLoadDeltaPart,
     CapabilityPart,
     CapabilitySource,
     InstructionDeltaPart,
     ModelRequestAttempt,
     ModelResponse,
     RunInstructionSource,
+    ToolReturnPart,
     ToolsetInstructionSource,
 )
+from pydantic_ai.models import ModelRequestParameters
 from pydantic_ai.tools import RunContext, ToolDefinition
 
 if TYPE_CHECKING:
@@ -191,6 +194,9 @@ def _project_run_context(value: RunContext[object]) -> dict[str, Any]:
         # the same `timeout=` has the same deadline and still hits. Projected only when set, so the
         # keys of runs without a deadline are unchanged.
         **({'deadline': value.deadline} if value.deadline is not None else {}),
+        # A tool reading `user_id` must not replay a result computed for another user. Projected only
+        # when set, so the keys of runs without one are unchanged.
+        **({'user_id': value.user_id} if value.user_id is not None else {}),
     }
 
 
@@ -219,8 +225,8 @@ _INSTRUCTION_SOURCE_TYPES = (
     RunInstructionSource,
 )
 
-_OPERATOR_AUTHORITY_EXCLUDED_FIELDS = frozenset({'authority'})
-"""An instruction change's `authority` at its default, left out so the keys of changes recorded before it was added hold."""
+_OPERATOR_SOURCE_EXCLUDED_FIELDS = frozenset({'source'})
+"""An instruction change's `source` at its default, the operator's, left out so the keys of operator changes hold."""
 
 _SYNTHETIC_CAPABILITY_ID = re.compile(r'<[a-z0-9_]+:[0-9a-f]{6}>')
 """The key a run gives a capability with no `id`, which differs every run (`_synthetic_capability_id`)."""
@@ -280,22 +286,36 @@ def _excluded_fields(obj: object, *, framework_fields: frozenset[str]) -> frozen
     elif isinstance(obj, _INSTRUCTION_SOURCE_TYPES):
         excluded_fields |= _INSTRUCTION_SOURCE_EXCLUDED_FIELDS
     elif isinstance(obj, InstructionDeltaPart) and obj.authority == 'operator':
-        # A lowered authority changes how the block is rendered, so it stays in the key.
-        excluded_fields |= _OPERATOR_AUTHORITY_EXCLUDED_FIELDS
-    elif isinstance(obj, ToolDefinition | BaseToolCallPart | BaseToolReturnPart) and obj.ui_visibility is None:
-        # Left out while unset, so keys stay what they were before the field was added; a set stamp stays in the key,
-        # since the model task's cached response carries it.
-        excluded_fields |= {'ui_visibility'}
-    elif isinstance(obj, WorkspaceCall) and not obj.destination:
-        # Only `move` and `copy` set it, so every other workspace call keeps the key it had before the field existed.
-        excluded_fields |= {'destination'}
+        # A lowered source changes how the block is rendered, so it stays in the key.
+        excluded_fields |= _OPERATOR_SOURCE_EXCLUDED_FIELDS
+    elif isinstance(obj, ModelRequestParameters):
+        # Derived from `deferred_capability_ids`, which stays in the key: a run that gains a deferred capability still
+        # forks it. Left out so the keys of runs that already had one stay what they were before the field was added.
+        excluded_fields |= {'may_add_deferred_tools'}
+    return excluded_fields | _unset_newer_fields(obj)
+
+
+def _unset_newer_fields(obj: object) -> frozenset[str]:
+    """Fields added after keys were first computed, left out while unset so keys stay what they were before them.
+
+    One independent check per field: an object can have several of them unset at once.
+    """
+    unset: set[str] = set()
+    if isinstance(obj, ToolDefinition | BaseToolCallPart | BaseToolReturnPart) and obj.ui_visibility is None:
+        # A set stamp stays in the key, since the model task's cached response carries it.
+        unset.add('ui_visibility')
+    if isinstance(obj, CapabilityLoadDeltaPart) and not obj.unloaded:
+        unset.add('unloaded')
+    if isinstance(obj, WorkspaceCall) and not obj.destination:
+        # Only `move` and `copy` set it.
+        unset.add('destination')
     if isinstance(obj, ModelResponse) and obj.pricing_provider is None:
-        # Left out while unset, for the same reason: keys stay what they were before the field was added.
-        excluded_fields |= {'pricing_provider'}
+        unset.add('pricing_provider')
     if isinstance(obj, ToolDefinition) and obj.annotations is None:
-        # Left out while unset, so keys stay what they were before the field was added.
-        excluded_fields |= {'annotations'}
-    return excluded_fields
+        unset.add('annotations')
+    if isinstance(obj, ToolReturnPart) and obj.answered_by is None:
+        unset.add('answered_by')
+    return frozenset(unset)
 
 
 def _strip_cache_excluded_fields(

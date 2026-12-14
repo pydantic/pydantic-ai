@@ -173,6 +173,12 @@ Postgres, and the reason not to rename an agent or toolset while its tasks are s
 - Inside a task, passing function, MCP, or dynamic toolsets to a single run with
   `run(toolsets=...)` raises a `UserError`. Add them to the agent instead. `ExternalToolset` is
   fine, and so is a `FunctionToolset` whose tools are all async and set `durable=False`.
+- Inside a task, a capability passed to `run(capabilities=[...])` or added by
+  `override(capabilities=...)` whose
+  [`@durable_operation`][pydantic_ai.capabilities.durable_operation] methods the agent didn't bind
+  raises a `UserError`. Attach it to the agent instead; a replacement that keeps the `id` of one of
+  the agent's own capabilities and its implementation of each operation dispatches through that
+  capability's operations. See the [wrapper rules](../capabilities/custom.md#durable-capability-operations).
 - Streaming inside a task isn't live: the whole model response is received and saved first, and
   then its events are sent to you.
 - The waits between checks of a background response or a [`BatchModelRequests`](../batch.md#durable-execution) batch are
@@ -255,7 +261,7 @@ suspension ends the run, which would cancel background tasks and lose their resu
 With [Code Mode](code-mode.md), each tool call made from `run_code` is saved as its own step. After a
 crash the code in `run_code` runs again, but its tool calls return their saved results.
 
-## Tracing
+## Telemetry
 
 `PGTaskDurability` adds no spans of its own: the usual agent run, model request, and tool spans
 cover the work. pgtask carries the OpenTelemetry trace from the code that added the task to the

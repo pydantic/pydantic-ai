@@ -20,7 +20,7 @@ from pydantic import JsonValue
 from rich.console import Console
 
 import pydantic_ai_pax.builtin_plugins.hooks as hooks_module
-from pydantic_ai import Agent, ModelMessage, ModelRequest, ToolReturnPart
+from pydantic_ai import Agent, ModelMessage, ModelRequest, ToolReturn, ToolReturnPart
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.test import TestModel
 from pydantic_ai_pax import DEFAULT_PLUGINS
@@ -246,7 +246,7 @@ async def test_a_command_that_cannot_start_is_reported(tmp_path: Path) -> None:
     assert written == ['a'] and 'after_tool hook failed: ./missing-hook: ' in output.getvalue()
 
 
-@pytest.mark.parametrize('program', ['tool', 'tool.exe'])
+@pytest.mark.parametrize('program', ['tool', 'tool.exe', 'C:tool.exe'])
 async def test_a_bare_list_program_on_windows_comes_from_path_never_the_working_directory(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, program: str
 ) -> None:
@@ -470,6 +470,22 @@ def test_fill_and_summary() -> None:
     assert fill('{path}:{line}:{flag}:{none}:{nested}', args) == 'a.py:3:True:{none}:{nested}'
     assert summary({'ok': True}) == '{"ok":true}'
     assert summary('x' * (RESULT_CHARS + 5)) == 'x' * RESULT_CHARS + '...'
+    assert summary(ToolReturn('plain text', metadata={'exit_code': 3})) == 'plain text'
+    assert summary(ToolReturn({'ok': True}, metadata={'exit_code': 0})) == '{"ok":true}'
+    assert summary(ToolReturn('x' * (RESULT_CHARS + 5), metadata={'exit_code': 0})) == 'x' * RESULT_CHARS + '...'
+
+
+async def test_after_tool_unwraps_tool_return_text(tmp_path: Path) -> None:
+    """An `after_tool` hook receives the unwrapped `ToolReturn.return_value` text, not the wrapper JSON."""
+    plugin = hooks_plugin(tmp_path, {'after_tool': [{'command': ['sh', '-c', 'cat > after.json']}]}, io.StringIO())
+    agent = Agent(TestModel(call_tools=['run']), deps_type=type(None), capabilities=list(plugin.capabilities))
+
+    @agent.tool_plain
+    def run() -> ToolReturn[str]:
+        return ToolReturn('hello\n{"pid": 1, "exit_code": 3}', metadata={'exit_code': 3})
+
+    await agent.run('run it')
+    assert json.loads((tmp_path / 'after.json').read_text())['result'] == 'hello\n{"pid": 1, "exit_code": 3}'
 
 
 def test_hooks_is_a_builtin_that_runs_nothing_until_configured() -> None:

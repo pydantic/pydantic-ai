@@ -52,6 +52,7 @@ from pydantic_ai_harness._workspace_provider import (
     check_timeout,
     command_argv,
     command_deadline,
+    new_create_name,
     require_asyncio,
     safe_credential_reason,
     stop_shielded,
@@ -508,7 +509,7 @@ class ModalSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsFilesystem
         sandbox: modal.Sandbox | None = None
         create_attempted = False
         if self._create_name is None:
-            self._create_name = f'pydantic-ai-{uuid4().hex}'
+            self._create_name = new_create_name()
         name = self._create_name
         try:
             # Shielded so that a caller cancelled mid-create still gets the sandbox Modal made:
@@ -997,6 +998,13 @@ async def _failure(sandbox: modal.Sandbox, error: Exception, context: str, path:
 
 def _create_failure(error: Exception) -> WorkspaceUnavailableError | None:
     """Translate a failed sandbox create, or `None` to let it propagate."""
+    import modal
+
+    if isinstance(error, modal.exception.AlreadyExistsError):
+        # A durable `ensure` names its sandbox from its create token, which every attempt shares, so an
+        # earlier attempt holds the name, and the lookup that would reattach to it failed or timed out.
+        # Left unmapped, so a durable engine retries instead of ending the run.
+        return None
     message = f'Could not start Modal sandbox: {error}'
     mapped = _translate(error, context=message, unavailable=message)
     # SDK releases disagree on whether image build errors live in modal.exception.

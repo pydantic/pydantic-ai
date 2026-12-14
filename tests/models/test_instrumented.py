@@ -45,7 +45,7 @@ from pydantic_ai import (
 from pydantic_ai._instrumentation import MessageJsonCache, has_stale_message_json
 from pydantic_ai._run_context import RunContext
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
-from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai.capabilities import AbstractCapability, Capability
 from pydantic_ai.capabilities.instrumentation import Instrumentation
 from pydantic_ai.exceptions import ModelAPIError, ModelHTTPError
 from pydantic_ai.messages import (
@@ -80,6 +80,7 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai.models.wrapper import WrapperModel
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import ToolDefinition
+from pydantic_ai.toolsets import FunctionToolset
 from pydantic_ai.usage import RequestUsage
 from tests.function_model_prefix import REQUEST_SCOPED_PROMPT_DROPPED
 
@@ -268,6 +269,7 @@ async def test_instrumented_model(capfire: CaptureLogfire):
                             'gen_ai.input.messages': {'type': 'array'},
                             'gen_ai.output.messages': {'type': 'array'},
                             'gen_ai.system_instructions': {'type': 'array'},
+                            'pydantic_ai.instructions': {'type': 'array'},
                             'model_request_parameters': {'type': 'object'},
                         },
                     },
@@ -319,6 +321,7 @@ Fix the errors and try again.\
                             ],
                         }
                     ],
+                    'pydantic_ai.instructions': [{'source': None, 'name': None, 'dynamic': False}],
                     'logfire.span_type': 'span',
                     'gen_ai.response.model': 'gpt-4o-2024-11-20',
                     'gen_ai.response.id': 'response_id',
@@ -341,6 +344,67 @@ Fix the errors and try again.\
     )
 
     assert capfire.log_exporter.exported_logs_as_dicts() == snapshot([])
+
+
+@pytest.mark.parametrize('include_content', [True, False])
+async def test_system_instructions_one_part_per_source(capfire: CaptureLogfire, include_content: bool):
+    agent = Agent(
+        TestModel(),
+        instructions='Be brief.',
+        capabilities=[
+            Instrumentation(settings=InstrumentationSettings(include_content=include_content)),
+            Capability(id='planning', instructions='Plan first.'),
+        ],
+    )
+    await agent.run('hi')
+
+    spans = capfire.exporter.exported_spans_as_dict(parse_json_attributes=True)
+    [chat] = [span for span in spans if span['name'].startswith('chat ')]
+    [run] = [span for span in spans if 'pydantic_ai.all_messages' in span['attributes']]
+    identities = [
+        {'source': {'kind': 'agent'}, 'name': None, 'dynamic': False},
+        {'source': {'kind': 'capability', 'id': 'planning'}, 'name': None, 'dynamic': False},
+    ]
+    for span in (chat, run):
+        attributes = span['attributes']
+        assert attributes['pydantic_ai.instructions'] == identities
+        if include_content:
+            assert attributes['gen_ai.system_instructions'] == [
+                {'type': 'text', 'content': 'Be brief.'},
+                {'type': 'text', 'content': 'Plan first.'},
+            ]
+        else:
+            assert 'gen_ai.system_instructions' not in attributes
+    assert chat['attributes']['logfire.json_schema']['properties']['pydantic_ai.instructions'] == {'type': 'array'}
+
+
+async def test_system_instructions_skip_blank_parts(capfire: CaptureLogfire):
+    agent = Agent(TestModel(), instructions='Be brief.', capabilities=[Instrumentation()])
+
+    @agent.instructions
+    def nothing_to_add() -> str:
+        return '  \n'
+
+    @agent.instructions(name='plan')
+    def plan() -> str:
+        return 'Plan first.'
+
+    await agent.run('hi')
+
+    spans = capfire.exporter.exported_spans_as_dict(parse_json_attributes=True)
+    [chat] = [span for span in spans if span['name'].startswith('chat ')]
+    [run] = [span for span in spans if 'pydantic_ai.all_messages' in span['attributes']]
+    for span in (chat, run):
+        attributes = span['attributes']
+        # The blank part is left out of both attributes, so their indexes stay aligned.
+        assert attributes['gen_ai.system_instructions'] == [
+            {'type': 'text', 'content': 'Be brief.'},
+            {'type': 'text', 'content': 'Plan first.'},
+        ]
+        assert attributes['pydantic_ai.instructions'] == [
+            {'source': {'kind': 'agent'}, 'name': None, 'dynamic': False},
+            {'source': {'kind': 'agent'}, 'name': 'plan', 'dynamic': True},
+        ]
 
 
 async def test_instrumented_model_not_recording():
@@ -895,6 +959,7 @@ Fix the errors and try again.\
                             ],
                         }
                     ],
+                    'pydantic_ai.instructions': [{'source': None, 'name': None, 'dynamic': False}],
                     'gen_ai.response.model': 'gpt-4o-2024-11-20',
                     'gen_ai.system_instructions': [{'type': 'text', 'content': 'instructions'}],
                     'gen_ai.usage.input_tokens': 100,
@@ -914,6 +979,7 @@ Fix the errors and try again.\
                             'gen_ai.input.messages': {'type': 'array'},
                             'gen_ai.output.messages': {'type': 'array'},
                             'gen_ai.system_instructions': {'type': 'array'},
+                            'pydantic_ai.instructions': {'type': 'array'},
                             'model_request_parameters': {'type': 'object'},
                         },
                     },
@@ -1038,9 +1104,59 @@ def test_messages_to_otel_message_parts_tool_availability_delta(include_content:
     [system_message, user_message] = settings.messages_to_otel_messages(messages)
     assert system_message['role'] == 'system'
     assert system_message['parts'] == snapshot(
-        [{'type': 'text', 'content': 'Tool availability changed: +lookup_exchange_rate'}]
+        [
+            {
+                'type': 'text',
+                'content': 'Tool availability changed: +lookup_exchange_rate',
+                'kind': 'tool-availability-delta',
+            }
+        ]
     )
     assert user_message['role'] == 'user'
+
+
+async def test_tool_availability_announcement_on_a_model_without_tool_addition_is_not_marked(capfire: CaptureLogfire):
+    """A model with no native tool addition reads the reveal as a system prompt, which the request span records unmarked.
+
+    The span records the history `prepare_messages` produced, so the `ToolAvailabilityDeltaPart` is already the
+    announcement the model saw and carries no `kind`. Only the stored history's rendering of the delta does.
+    """
+    announcement = 'The following tool(s) are now available: `later`'
+
+    def later() -> str:
+        return 'later ran'  # pragma: no cover
+
+    toolset = FunctionToolset()
+
+    @toolset.tool_plain
+    def unlock() -> str:
+        toolset.add_function(later, name='later')
+        return 'unlocked'
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('unlock', {}, tool_call_id='c1')])
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(
+        FunctionModel(respond, profile={'supports_inline_system_prompts': True}),
+        toolsets=[toolset],
+        capabilities=[Instrumentation(settings=InstrumentationSettings(version=5))],
+    )
+    result = await agent.run('go')
+
+    stored = InstrumentationSettings(version=5).messages_to_otel_messages(result.all_messages())
+    assert [part for message in stored for part in message['parts'] if 'kind' in part] == snapshot(
+        [{'type': 'text', 'content': 'Tool availability changed: +later', 'kind': 'tool-availability-delta'}]
+    )
+
+    spans = capfire.exporter.exported_spans_as_dict(parse_json_attributes=True)
+    request_inputs = [
+        span['attributes']['gen_ai.input.messages'] for span in spans if 'gen_ai.input.messages' in span['attributes']
+    ]
+    sent = [part for message in request_inputs[-1] for part in message['parts'] if part.get('content') == announcement]
+    assert sent == [{'type': 'text', 'content': announcement}]
+    assert not [part for inputs in request_inputs for message in inputs for part in message['parts'] if 'kind' in part]
 
 
 def test_messages_to_otel_messages_leave_out_instruction_baselines():

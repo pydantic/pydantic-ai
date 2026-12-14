@@ -73,8 +73,9 @@ class ClampOversizedMessages(AbstractCapability[AgentDepsT]):
     A part is clamped only when it is oversized *and* the clamp actually shrinks it, so set
     `keep_head_chars` + `keep_tail_chars` well below your per-part threshold.
 
-    Composes as the first tier of a `TieredCompaction` (run it before `ClearToolResults`):
-    it is the only zero-LLM way to keep a run alive after a runaway generation.
+    Register it on the agent next to the compaction strategies: it clamps before each request on its own
+    per-part trigger, not as a `TieredCompaction` tier, and it is the only zero-LLM way to keep a run alive
+    after a runaway generation.
 
     Example:
         ```python

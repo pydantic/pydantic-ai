@@ -35,7 +35,7 @@ from pydantic_ai_pax.config.credential_store import (
     save_codex_credentials,
 )
 from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.models import github_copilot, key_profiles, openrouter, vllm
+from pydantic_ai_pax.models import SignInCancelled, github_copilot, key_profiles, openrouter, vllm
 from pydantic_ai_pax.models.chains import settings_model
 from pydantic_ai_pax.models.model_catalog import check_installed
 from pydantic_ai_pax.models.model_options import model_options, validate_model_options
@@ -113,11 +113,12 @@ async def test_codex_profiles_sign_in_and_run_on_separate_accounts(monkeypatch: 
     with pytest.raises(UserError, match='Run /login openai-codex@home'):
         await CodexCredentials(account='openai-codex@home').load()
 
-    default, work = auth.model('openai-codex:gpt-6'), auth.model('openai-codex@work:gpt-6')
+    default = await auth.model('openai-codex:gpt-6')
+    work = await auth.model('openai-codex@work:gpt-6')
     assert default.model_name == work.model_name == 'gpt-6'
     assert default.provider is auth.provider
     assert work.provider is not default.provider
-    assert auth.model('openai-codex@work:gpt-5').provider is work.provider
+    assert (await auth.model('openai-codex@work:gpt-5')).provider is work.provider
     for args in (['openai-codex', 'extra'], ['github-copilot@work']):
         with pytest.raises(ValueError, match=r'Usage: /login openai-codex\[@PROFILE\]'):
             await auth.login(args)
@@ -181,6 +182,7 @@ async def test_a_core_provider_profile_saves_a_key(
     assert labels == ['openai API key for openai@work: ']
     if answer == 'cancel':
         assert message == 'Sign-in cancelled.'
+        assert isinstance(message, SignInCancelled)
         assert load_codex_credentials(account='openai@work') is None
         return
     assert message == 'openai@work connected, saved in the OS credential store. Use openai@work:MODEL.'
@@ -263,6 +265,7 @@ async def test_connection_profiles_reuse_the_connection_prompt(
     message = await login_command([f'{provider}@lab'], codex=CodexAuth(shell))
     if cancel:
         assert message == 'Sign-in cancelled.'
+        assert isinstance(message, SignInCancelled)
         return
     assert message.startswith(f'{provider}@lab connected')
     assert load_codex_credentials(account=provider) is None
@@ -546,7 +549,7 @@ async def test_shell_runs_a_chain_of_codex_accounts(tmp_path: Path, monkeypatch:
     )
     resolved: list[str] = []
 
-    def model(self: CodexAuth, name: str) -> OpenAICodexModel | TestModel:
+    async def model(self: CodexAuth, name: str) -> OpenAICodexModel | TestModel:
         resolved.append(name)
         return TestModel(custom_output_text=f'{name} answered')
 
@@ -578,7 +581,7 @@ async def test_shell_chain_falls_back_with_its_settings(
     inputs(monkeypatch, ['/model chain:pool', '/fast on', 'hello', '/exit'])
     tiers: list[tuple[str, object]] = []
 
-    def model(self: CodexAuth, name: str) -> FunctionModel:
+    async def model(self: CodexAuth, name: str) -> FunctionModel:
         async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
             tiers.append((name, (info.model_settings or {}).get('openai_service_tier')))
             if name == 'openai-codex:test':
