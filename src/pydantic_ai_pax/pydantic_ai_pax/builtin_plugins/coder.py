@@ -23,7 +23,6 @@ from pydantic import (
     field_validator,
     model_serializer,
 )
-from pydantic_core import to_jsonable_python
 from rich.console import RenderableType
 
 from pydantic_ai import Agent, AgentStreamEvent
@@ -360,7 +359,7 @@ class CoderSource(ModelFieldSource[CoderSettings], Generic[DepsT]):
         value = (
             shipped[key] if key in shipped else CoderSettings.model_fields[key].get_default(call_default_factory=True)
         )
-        return json.dumps(to_jsonable_python(value))
+        return json.dumps(value)
 
     def _toggle(self, key: str, label: str, description: str | None = None) -> FieldRow:
         return FieldRow(

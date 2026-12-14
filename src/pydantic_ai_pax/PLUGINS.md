@@ -1470,7 +1470,10 @@ compatibility. Set `"sub_agents": true` in `/plugins configure coder` to opt in;
 explicit `false` remains an opt-out. **Unrestricted filesystem** in
 `/plugins configure coder` decides whether the file tools reach any path on this
 machine (`true`, the stock default) or only the launch directory (`false`). It
-saves `unrestricted_filesystem` in the `coder` declaration. Supplied agents are not rebuilt: their plugins
+saves `unrestricted_filesystem` in the `coder` declaration. Resetting a row (`R`) in that menu restores
+the launch's built-in value (`unrestricted_filesystem: true`, `agent_folders: ["agents"]`, and `sub_agents`
+as `STOCK_PLUGINS` or `DEFAULT_PLUGINS` sets it), not the model's default; the menu also has **Task control**
+(`task_control`) and **Instructions** (`instructions`) rows. Supplied agents are not rebuilt: their plugins
 are still run-level capabilities, so self-delegation requires binding `Coder` and
 the capabilities it should carry when constructing that agent.
 
