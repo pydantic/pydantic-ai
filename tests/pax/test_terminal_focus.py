@@ -1540,3 +1540,41 @@ async def test_a_failed_reload_from_a_shown_session_keeps_its_conversation(
     shown = '\n'.join([*screen.history, *screen.lines()])
     assert f'Reload failed: {type(error).__name__}: broken source' in shown
     assert ('Harness is not refreshed by /reload.' in shown) is hinted
+
+
+async def test_showing_another_session_leaves_none_of_the_hidden_sessions_editor_state(tmp_path: Path) -> None:
+    """A live switch hands the hidden session its queue and wakeup, and the one shown a clean composer."""
+    started, release, calls = {'home': anyio.Event()}, {'home': anyio.Event()}, {'home': 0}
+    desk = Desk(tmp_path, agent=blocked('home', started, release, calls))
+    home, terminal = desk.home, desk.terminal
+
+    async def body() -> None:
+        b = await desk.live.new(workspace=desk.folder('b'))
+        other = desk.runtimes[b.id]
+        await settle(lambda: home.editor is not None)
+        home.send_input('go')
+        await started['home'].wait()
+        editor = terminal.editor
+        assert editor is not None
+        editor.buffer.replace('draft')
+        editor.submit('queued')
+        (entry,) = editor.queued_prompts()
+        editor.edit_queue_entry(entry)
+        editor.buffer.replace('edited')
+        editor.submit(KeyboardInterrupt())
+        editor.wake()
+        editor.feed('ctrl-x')
+        editor.queue_panel.open, editor.delivery.active, editor.notice = True, True, 'notice'
+        editor.calibration.start()
+        terminal.attach(other)
+        assert editor.drafts == ('',)
+        assert not (editor.queue_panel.open or editor.delivery.active or editor.calibration.test or editor.notice)
+        assert not (editor._chord_prefix or editor._submissions)  # pyright: ignore[reportPrivateUsage]
+        assert home.queued == 1 and home._inbox.take_wake()  # pyright: ignore[reportPrivateUsage]
+        editor.accept()
+        assert editor.buffer.text == '', 'no hidden draft comes back'
+        release['home'].set()
+        b.send_input('/exit')
+
+    assert await desk.run(body) == 'exit'
+    await home.close('exit')
