@@ -3912,7 +3912,12 @@ class TestDurableReplayPatch:
     async def test_run_recorded_before_the_patch_rechecks_a_directory_after_reading_it(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """A parallel traversal can surface the same directory while this one reads its file."""
+        """A parallel traversal can surface the same directory while this one reads its file.
+
+        Not through `Agent.run`: the second traversal has to run entirely while the first waits on its read, and only
+        calling `_enqueue_context` directly orders the two. Through `Agent.run` the interleaving of two parallel
+        `read_file` calls isn't deterministic.
+        """
         _write(tmp_path / 'sub' / 'AGENTS.md', 'Sub.')
         reading, release = anyio.Event(), anyio.Event()
 
