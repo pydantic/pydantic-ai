@@ -3618,6 +3618,11 @@ data to list, it reports an error instead of omitting that process silently; clo
 sessions and try again. On Windows, it reports that Unix sockets are required and exits
 unsuccessfully.
 
+The listing is a convenience for one user, not a monitor. Outside `/permissions full`, a change
+to the files it reads asks first, like a change to Pax's own settings, but an agent running as
+you can still remove its own process from the listing with a command that builds their path
+when it runs.
+
 Saved conversations that are not open remain available through `/resume`.
 
 ### Saved sessions and `/resume`
