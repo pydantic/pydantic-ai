@@ -220,6 +220,10 @@ def test_cli_alias_and_override(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 async def test_plugins_load_in_registration_order_and_the_run_sees_its_session(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Shipped plugins load in declaration order and the agent run sees its session.
+
+    Offline: it checks local plugin loading and session binding, with no provider request to record.
+    """
     log: list[object] = []
     for name in ('zeta', 'alpha'):
         module = ModuleType(f'order_probe_{name}')
