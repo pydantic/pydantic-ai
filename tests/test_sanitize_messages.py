@@ -579,7 +579,9 @@ def _prepared_request(
     return [(type(p).__name__, getattr(p, 'content', None)) for p in request.parts]
 
 
-def _sanitize_at(messages: list[ModelMessage], max_authority: Authority) -> list[ModelMessage]:
+def _sanitize_at(
+    messages: list[ModelMessage], max_authority: Authority, *, strip_provider_part_state: bool = False
+) -> list[ModelMessage]:
     """`sanitize_messages` at a ceiling, including `'none'`, which the public function doesn't offer yet."""
     sanitized, _ = _sanitize_messages(
         messages,
@@ -590,6 +592,7 @@ def _sanitize_at(messages: list[ModelMessage], max_authority: Authority) -> list
         allowed_file_url_force_download=(),
         allow_uploaded_files=False,
         strip_workspace_refs=True,
+        strip_provider_part_state=strip_provider_part_state,
         resolved_tool_call_ids=(),
     )
     return sanitized
@@ -636,10 +639,11 @@ def test_sanitize_messages_fact_strips_do_not_depend_on_the_ceiling(max_authorit
         for sentinel in sentinels:
             with warnings.catch_warnings():
                 warnings.simplefilter('ignore')
+                strip_state = sentinel.options.get('strip_provider_part_state', False)
                 sanitized = (
-                    sanitize_messages(sentinel.before, max_authority='user')
+                    sanitize_messages(sentinel.before, max_authority='user', strip_provider_part_state=strip_state)
                     if max_authority == 'user'
-                    else _sanitize_at(sentinel.before, max_authority)
+                    else _sanitize_at(sentinel.before, max_authority, strip_provider_part_state=strip_state)
                 )
             assert sanitized == sentinel.after, row
 
@@ -2205,6 +2209,7 @@ def test_client_capability_unload_is_reset_at_every_ceiling(
         allowed_file_url_force_download=(),
         allow_uploaded_files=False,
         strip_workspace_refs=True,
+        strip_provider_part_state=False,
         resolved_tool_call_ids=(),
     )
     assert sanitized == [
