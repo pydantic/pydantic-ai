@@ -36,6 +36,7 @@ from pydantic_ai import (
     ModelRequest,
     ModelRequestRejectedError,
     ModelResponse,
+    ModelResponsePart,
     ModelRetry,
     ModelServerError,
     PartDeltaEvent,
@@ -62,6 +63,7 @@ from pydantic_ai.direct import model_request as direct_model_request
 from pydantic_ai.exceptions import (
     ContentFilterError,
     ModelEmptyResponseError,
+    ModelFeatureUnsupportedError,
     ModelInvalidResponseError,
     OutputTokenLimitExceeded,
 )
@@ -2182,8 +2184,12 @@ async def test_parameterized_structured_suffix_media_type_inlined(allow_model_re
 async def test_video_url_not_supported(allow_model_requests: None):
     m = OpenAIChatModel('gpt-4o', provider=OpenAIProvider(api_key='test'))
     agent = Agent(m)
-    with pytest.raises(NotImplementedError, match='VideoUrl is not supported in OpenAI Chat Completions user prompts'):
+    with pytest.raises(
+        NotImplementedError, match='VideoUrl is not supported in OpenAI Chat Completions user prompts'
+    ) as exc_info:
         await agent.run(['Describe this video', VideoUrl(url='https://example.com/video.mp4')])
+    assert isinstance(exc_info.value, ModelFeatureUnsupportedError)
+    assert exc_info.value.feature == 'video_input'
 
 
 @pytest.mark.parametrize(
@@ -7245,6 +7251,95 @@ response\
 """,
         }
     )
+
+
+@pytest.mark.parametrize(
+    'content, expected_output, expected_parts',
+    [
+        pytest.param(
+            'Reasoning</think>Answer',
+            'Answer',
+            snapshot(
+                [
+                    ThinkingPart(content='Reasoning', id='content', provider_name='openai'),
+                    TextPart(content='Answer'),
+                ]
+            ),
+            id='with-close-tag',
+        ),
+        pytest.param(
+            'Direct answer',
+            'Direct answer',
+            snapshot([TextPart(content='Direct answer')]),
+            id='without-close-tag',
+        ),
+    ],
+)
+async def test_empty_start_thinking_tag_non_streaming(
+    allow_model_requests: None, content: str, expected_output: str, expected_parts: list[ModelResponsePart]
+):
+    model = OpenAIChatModel(
+        'test',
+        provider=OpenAIProvider(
+            openai_client=MockOpenAI.create_mock(
+                completion_message(ChatCompletionMessage(role='assistant', content=content))
+            )
+        ),
+        profile=OpenAIModelProfile(thinking_tags=('', '</think>')),
+    )
+    result = await Agent(model).run('Question')
+    assert result.output == expected_output
+    assert result.all_messages()[1].parts == expected_parts
+
+
+@pytest.mark.parametrize(
+    'chunks',
+    [
+        pytest.param(['Reason', 'ing</th', 'ink>Answer'], id='without-initial-empty-delta'),
+        pytest.param(['', 'Reason', 'ing</th', 'ink>Answer'], id='with-initial-empty-delta'),
+    ],
+)
+async def test_empty_start_thinking_tag_streaming(allow_model_requests: None, chunks: list[str]):
+    model = OpenAIChatModel(
+        'test',
+        provider=OpenAIProvider(
+            openai_client=MockOpenAI.create_mock_stream(
+                [*(text_chunk(text) for text in chunks[:-1]), text_chunk(chunks[-1], finish_reason='stop')]
+            )
+        ),
+        profile=OpenAIModelProfile(thinking_tags=('', '</think>')),
+    )
+    async with Agent(model).run_stream('Question') as result:
+        assert await result.get_output() == 'Answer'
+        assert result.all_messages()[1].parts == snapshot(
+            [
+                ThinkingPart(content='Reasoning', id='content', provider_name='openai'),
+                TextPart(content='Answer'),
+            ]
+        )
+
+
+async def test_empty_start_thinking_tag_streaming_without_close_tag(allow_model_requests: None):
+    """Streaming without `</think>` keeps the already-started `ThinkingPart`, raising under default `str` output."""
+    model = OpenAIChatModel(
+        'test',
+        provider=OpenAIProvider(
+            openai_client=MockOpenAI.create_mock_stream(
+                [text_chunk('Direct'), text_chunk(' answer', finish_reason='stop')]
+            )
+        ),
+        profile=OpenAIModelProfile(thinking_tags=('', '</think>')),
+    )
+    with pytest.raises(UnexpectedModelBehavior, match=r'Exceeded maximum output retries \(1\)'):
+        async with Agent(model).run_stream('Question'):
+            pass
+    async with Agent(model).run_stream('Question', output_type=str | None) as result:
+        assert await result.get_output() is None
+        assert result.all_messages()[1].parts == snapshot(
+            [
+                ThinkingPart(content='Direct answer', id='content', provider_name='openai'),
+            ]
+        )
 
 
 async def test_openai_auto_mode_reasoning_field_sends_back_in_field(allow_model_requests: None):

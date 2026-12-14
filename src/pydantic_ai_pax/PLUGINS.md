@@ -15,6 +15,8 @@ import plugin types and helpers (including `Plugin`, `PluginHost`, `Command`,
 `SettingsMenu`, `StatusSegment`, `Spinner`, `KeyReference`, `SavedKey`,
 `OAuthSignIn`, `PKCESignIn`, and sign-in helpers) from `pydantic_ai_pax.plugins`.
 `Command` also remains importable from `pydantic_ai_pax.commands`.
+The terminal shows command results and errors as plain text, escaping control characters
+except newlines and tabs. `CommandEnd.output` and `CommandEnd.error` retain the original values.
 
 ## Startup
 
@@ -88,7 +90,9 @@ separately.
 - **URL** (for `http` and `sse`) or **Command** (for `stdio`, the program and its
   arguments, split like a shell would but run without one) is typed straight
   into the form and written into the JSON.
-- **JSON Configuration** opens `$VISUAL` or `$EDITOR` (default `vi`) on the
+- **JSON Configuration** opens `$VISUAL` or `$EDITOR` (default `vi`; on Windows
+  a backslash in a path is kept, a path with spaces needs quotes, and a UNC
+  path works only in single quotes) on the
   server's JSON, with a one-line input as a fallback when no editor runs. The
   preview says whether it is valid and why not. In the web UI it is a multi-line
   field in the page.
@@ -97,18 +101,18 @@ separately.
   `Authorization` header. After saving, `/mcp auth NAME` signs in: FastMCP runs
   discovery, dynamic client registration, PKCE, and a browser sign-in through a
   loopback callback, behind a waiting screen that Esc cancels. On Windows, the
-  sign-in stops when the first browser is a program named without a folder, as
-  `BROWSER` can name one, and its file is in the folder Pax runs in: move it
-  out, or start Pax from another folder. Connecting never opens the browser. A
-  server that is not signed in shows as `error` with `Not signed in to NAME. Run
-  /mcp auth NAME to sign in.`, and the prompt goes on without it. The access and
-  refresh tokens and the registered client are saved encrypted in
-  `credentials-mcp-NAME.enc`, whose key Pax keeps in your OS keyring (service
-  `pydantic-ai-pax`), or in a private `credentials-mcp-NAME.json` when no
-  keyring exists, so restarting Pax reuses
-  or refreshes them instead of signing in again. Tokens belong to the URL they
-  were issued for: after changing the URL, sign in again. OAuth needs `https`,
-  except for loopback servers.
+  sign-in stops when any browser Python's `webbrowser` could try is a program
+  named without a folder, such as `firefox` or `C:firefox`, as `BROWSER` can
+  name one, and its file is in the folder Pax runs in: move it out, or start Pax
+  from another folder. Connecting
+  never opens the browser. A server that is not signed in shows as `error` with
+  `Not signed in to NAME. Run /mcp auth NAME to sign in.`, and the prompt goes on
+  without it. The access and refresh tokens and the registered client are saved
+  encrypted in `credentials-mcp-NAME.enc`, whose key Pax keeps in your OS keyring
+  (service `pydantic-ai-pax`), or in a private `credentials-mcp-NAME.json` when
+  no keyring exists, so restarting Pax reuses or refreshes them instead of
+  signing in again. Tokens belong to the URL they were issued for: after changing
+  the URL, sign in again. OAuth needs `https`, except for loopback servers.
 - **On demand** is on by default, with a **Description** row for the line the
   agent reads about the server. Switching it off sets `"defer_loading": false`
   and puts the server's tools in every prompt; see
@@ -320,7 +324,7 @@ it out, so an exception ends the run there.
 
 ## Credentials
 
-Pax's `/login openai-codex`, `/login github-copilot`, and the vllm and openrouter connections store tokens
+Pax's `/login openai-codex`, `/login github-copilot`, and the openai-compatible, anthropic-compatible, and openrouter connections store tokens
 in the configured keyring backend, not plugin settings. Plugins that need an API key, such as
 [`posthog`](#posthog-posthog-analytics-signed-in-for-pax), keep it in `/keys` and save only its name. Large token bundles use
 multiple entries to fit Windows Credential Manager's size limit. When no keyring
@@ -694,7 +698,7 @@ Each entry takes:
   `["sh", "-c", "ruff format -- \"$1\"", "sh", "{path}"]`, not `{path}`
   inside the script, and put `--` before a placeholder where the program takes
   it, so a value starting with `-` is not read as an option. On Windows, a
-  list's program without a folder, such as `ruff`, is looked for only in
+  list's program named without a folder, such as `ruff` or `C:ruff`, is looked for only in
   absolute `PATH` directories other than Pax's working directory, as
   `ruff.exe` unless it names an extension. A string command runs through
   `cmd.exe` there, which looks for its program in the session's folder before
@@ -843,7 +847,7 @@ also leave content out), `httpx` (default `false`), and `send_to_logfire` (defau
 over `LOGFIRE_SEND_TO_LOGFIRE`. Traces carry Pax's own version as
 `service.version`, which `LOGFIRE_SERVICE_VERSION` and `OTEL_SERVICE_VERSION` do
 not change. Tokens are not accepted in plugin settings;
-`token` takes only the name of a `/keys` entry (`{"name": "CLAI2_LOGFIRE_TOKEN"}`),
+`token` takes only the name of a `/keys` entry (`{"name": "PAX_LOGFIRE_TOKEN"}`),
 whose write token then replaces `LOGFIRE_TOKEN` and the credential file, so its
 project receives the telemetry. If that key is missing, the plugin warns and
 exports nothing rather than falling back to another project.
@@ -1358,7 +1362,7 @@ The coding tools are a plugin too, and so are asking you multiple-choice
 questions mid-run, reading the repository's instruction file, and keeping the
 conversation inside the context window. These plugins are marked
 `(built-in)`, and the ones below not marked off are enabled unless you say otherwise. Built-ins load first, in
-the order listed below, so `coder`'s guidance leads the system prompt; saved,
+the order listed below; `compaction` adds no instructions by default (its opt-in `search_history`, which runs only while `coder`'s `session_recall` is off, adds one ahead of `coder`'s), so `coder`'s guidance leads the system prompt; saved,
 drop-in, and project plugins follow in name order. Registration order is also the
 order plugin instructions, renderers, and status segments are consulted in.
 `/plugins` and `/plugins list` stay alphabetical for scanning. Pax's plugin
@@ -1367,13 +1371,14 @@ settings using the former import paths are redirected to the new modules.
 
 | Id | Backed by | Settings | Does |
 |---|---|---|---|
+| `compaction` | `pydantic_ai_pax.builtin_plugins.compaction` | `{}` | automatic summarisation with a truncation fallback, `/compact`, `/auto-compact`, and the context warning |
 | `coder` | `pydantic_ai_pax.builtin_plugins.coder` | `{"unrestricted_filesystem": true, "repo_context": false, "sub_agents": true, "agent_folders": ["agents"]}` | the file and shell tools, task delegation and disk agents, Agent Skills with a `/command` each, and repo-scoped `search_conversation_history` recall over saved sessions |
 | `ask_user` | `pydantic_ai_pax.builtin_plugins.ask_user_menu` | `{}` | the `ask_user_question` tool: multiple-choice questions answered from the terminal |
 | `cdp_browser` (off until enabled) | `pydantic_ai_pax.builtin_plugins.cdp_browser` | `{}` | deferred harness `CDPBrowser` (`browser_cdp` tool): drives a local Chrome or Chromium tab with raw DevTools Protocol commands; starts no browser until loaded and used, then keeps one for the session (delegated tasks share its tab, one command at a time); uploads files from the workspace, and asks first, in any mode, for a file outside it; reports a clear error on load if Chrome is missing; enable with `/plugins enable cdp_browser` or configure with `/plugins configure cdp_browser` |
 | `browser` (off until enabled) | `pydantic_ai_pax.builtin_plugins.browser` | `{}` | deferred harness `PlaywrightBrowser`: high-level Playwright tools (`navigate`, `snapshot`, `click`, `type_text`, `screenshot`) driving a Playwright-managed Chromium, refusing private and loopback addresses by default and holding calls outside `full` or in plan mode; needs the `playwright` extra; see [below](#browser-a-headless-chromium-the-model-drives) |
 | `repo_context` | `pydantic_ai_pax.builtin_plugins.repo_context` | `{}` | reads the instruction files (`AGENTS.md`, else `CLAUDE.md`) of the launch directory and its ancestors into the instructions, and a subdirectory's as the agent works there |
 | `persistence` | `pydantic_ai_pax.runtime.sessions` | `{}` | Harness step checkpoints for interrupted session recovery |
-| `compaction` | `pydantic_ai_pax.builtin_plugins.compaction` | `{}` | automatic summarisation with a truncation fallback, `/compact`, `/auto-compact`, and the context warning |
+| `current_time` | `pydantic_ai_pax.builtin_plugins.current_time` | `{}` | harness `AnnounceCurrentTime` in this machine's time zone: today's date, appended to the history when it changes |
 | `label_cross_model_history` | `pydantic_ai_pax.builtin_plugins.label_cross_model_history` | `{}` | harness [`LabelCrossModelHistory`](../../docs/harness/label-cross-model-history.md): once the conversation has answers from another model, as after `/model` or importing a Claude Code or Codex session, tells the model they are not its own; the same model on another account counts as the same |
 | `refinement` | `pydantic_ai_pax.builtin_plugins.refinement` | `{}` | `/refine` (review and revise the last answer) and `/reflect` (propose `AGENTS.md`, skill, hook, or plugin edits from session and repo-history friction) |
 | `system_one` | `pydantic_ai_pax.builtin_plugins.system_one` | `{}` | while the `run.decision_model` setting names a decision model, the `system_one` tool and `smart_search` judged by it; nothing while unset; `compaction` reads the same setting on its own; see [A decision model](docs/reference.md#a-decision-model) |
@@ -1573,7 +1578,19 @@ earlier of two skills with one name wins. It reads the folders once when it
 loads, in `prepare`, from the launch directory, for the `/skill-name` commands
 and the startup notices, and harness reads them again at the start of every turn for the model's catalog. A
 `/skill-name` command reads them again when it runs, so it sends the current
-`SKILL.md`, and fails with a message when the skill is gone.
+`SKILL.md`, and fails with a message when the skill is gone. It submits the command
+line as the prompt; the next turn you start, whatever an `on_turn_start` makes of its text, reads
+the skill once more when its run starts, with the line's arguments as the shell left them (`+high`
+and image markers out), or the command's own if a plugin rewrote the line. A skill that is yours
+takes the line's place in the prompt, as before. One whose `SKILL.md` has less than `'operator'`
+authority leaves the line and follows it as a `SkillCommandPart` with its `WorkspaceSource`, as
+data. A skill outside the repository (the git root above the launch directory), such as a personal
+one, is yours unless a `workspace.untrusted_paths` entry covers it. A run in another workspace, such
+as a sandbox's, judges the `SKILL.md` in the launch directory with the folder's trust
+(`run_folder_authority`) and lowered paths. A cancelled turn sends nothing later.
+`TurnStart.text` is the command line (`/review app.py`), not the rendered `SKILL.md`, so `on_turn_start`
+hooks see what you typed. Text a plugin adds after the line stays after the skill. Only the turn's own run
+sends the skill, never another run of the agent already going, such as a background delegate's.
 Only skills with `user_invocable` (no `user-invocable: false`) get a command;
 harness leaves skills with `disable-model-invocation: true` out of the model's
 catalog. Frontmatter fields harness ignores, such as `allowed-tools`, belong to
@@ -1672,7 +1689,8 @@ Some plugins already include others. `coder` includes task delegation, so while
 `coder` has `sub_agents` turned off: `/plugins` shows it greyed out with
 `in coder`, `/plugins list` says `included in coder`, and enabling it says to
 disable `coder` first. Turning `coder` off loads any of them you had enabled.
-`coder` only clears old tool results, so `compaction` runs beside it. Were `coder`
+`coder` only clears old tool results, so `compaction` runs beside it, listed first: the first
+compaction handler to answer a request wins, and `coder`'s tool-result clearing answers whenever it has old tool results to clear, which in a tool loop is almost every time. Were `coder`
 to bind its own history compaction, `compaction` would be greyed out the same way,
 so two compaction chains never run together.
 
@@ -1704,14 +1722,19 @@ instance `ResetCompaction` names in its notice, over a `SessionWorkLogStore` (`b
 each conversation's log in a `FileWorkLogStore` in `work-logs/` beside the settings database (in memory on a
 host that saves no conversations, such as `pax acp`), and a delegated task's, an ID `host.tasks` lists or
 `on_task_progress` reported running, in a folder beside the log of the conversation shown as it started, which
-`on_conversation_deleted` deletes with that conversation's log, keeping in memory what a task this session still
+the session deletes with that conversation's log once `on_conversation_deleted` stops writing them, keeping in memory what a task this session still
 runs logs after that. With another strategy, a capability function binds that `WorkLog` for each run whose history
 holds a `ResetNoticePart`, since an earlier reset's notice still names its tools. A fork's log starts with the entries its source logged up to the last one
 whose run the fork kept, copied when the session shows the fork (`on_session_start`, `on_conversation_changed`), or
 at its first run in a `before_run` hook for a fork that runs unshown. The source is read from the conversation ID
-the fork's copied messages carry, since no plugin moment reports a fork. `on_conversation_deleted` deletes a
-conversation's log whatever the strategy. A saved `reset` is tagged `compaction-reset` (only that value, so a
-build without it keeps a saved `truncation`). With the experimental `background_compaction` on, the chain also
+the fork's copied messages carry, since no plugin moment reports a fork. The session deletes a
+conversation's log whatever the strategy, also with `compaction` off. A saved `reset` is tagged `compaction-reset` (only that value, so a
+build without it keeps a saved `truncation`). With `summarization` and `native` on (the default, tagged
+`compaction-native`), core `NativeCompaction` leads the chain, and `/compact` without a focus first runs it
+through `host.conversation.compact_history`, so the provider's compaction request reads the conversation's
+prompt cache; it declines on a model without `supports_compaction_on_demand`, a `FallbackModel`, or a focus,
+and a provider error falls back to the summary. With the experimental `background_compaction` on, which
+leaves `NativeCompaction` out since the background summary is the chain's first strategy, the chain also
 gets harness's `background_start`: it writes the summary in the background ahead of the threshold and swaps it in
 when compaction is due; `/compact` without a focus uses a held summary, with a focus drops it, and
 unloading the plugin cancels one still running. With `search_history` on and saved sessions, it also binds harness
@@ -1726,7 +1749,7 @@ terminal through `host.plugins.edit_settings`, and `/auto-compact 150k` saves `t
 `/auto-compact 70%` saves `threshold` and clears `threshold_tokens`, through `host.plugins.save_settings`,
 so the plugin reloads for the next turn. `/plugins configure compaction` edits its settings (`threshold`
 and `threshold_tokens` as **Compact at**, `strategy`, `protected_tokens`, `context_window`,
-`summarization_model`, `search_history`, and the experimental `background_compaction` and
+`summarization_model`, `search_history`, `native`, and the experimental `background_compaction` and
 `background_start`; see the [reference](docs/reference.md#compacting-the-conversation)) and reloads it
 for the next turn. A declaration under the same name changes them too:
 
@@ -1964,6 +1987,10 @@ service, a command that opens a terminal menu or prompt, such as `/model add`, f
 notice instead of closing as cancelled; `/login openai-codex` and a plugin's `read_line` ask in the
 page instead.
 
+In a restored transcript, a captured `!command` shows its saved output without running again.
+Pax saves the command as user text and the output as a separate, untrusted `ShellOutputPart`.
+See [reading the conversation](docs/writing-plugins.md#reach-the-conversation-and-the-status-row-hostconversation-hoststatus).
+
 The sidebar's **Workers** tree, under the current session, is what `/tasks` shows, from
 `host.tasks` and `on_task_progress`: each delegated task under the one that started it, with its
 agent, model, elapsed time, and last action, and a link from the tool call that started it.
@@ -2057,7 +2084,7 @@ status, origin, and description, and a switch that turns it on or off as `/plugi
 - Any other plugin with settings shows a form built from its settings model's JSON Schema: a
   switch for each boolean, a list for each choice, fields for text and numbers, one line per item
   for a list of strings, and JSON for anything else. Each change is validated by the model and
-  saved at once, then the plugin is loaded again with it. A menu of its own (`configure`) opens
+  saved at once, then the plugin is loaded again with it. A deprecated `configure()` override opens
   in the terminal from the panel's **Open its menu**; `pax --web` has no terminal to open it in.
 
 Plugins' [side panels](docs/writing-plugins.md#show-a-page-beside-the-conversation-get_side_panels) each get a button
@@ -2281,9 +2308,9 @@ orchestrator's conversation picked the option `Destroy ID` for that workspace; t
 ask that way. Its questions show only in the orchestrator chat and only you answer them there,
 never the terminal, so the model cannot give the answer itself.
 `session_start` and `session_send` send prompts only: a `/command` would run in the workspace's
-session with no one there to confirm it (`/workspaces destroy` there, for one), so the tools refuse
-it and the model asks you to type it yourself. A settings dialog you open in the page never
-shows to the orchestrator.
+session with no one there to confirm it (`/workspaces destroy` there, for one), and a `!` shell line
+runs only in the terminal, so the tools refuse both before starting a session, and the model asks you
+to run it yourself. A settings dialog you open in the page never shows to the orchestrator.
 
 **Approving is yours.** An approval a workspace's session asks for waits for you in that
 session's page or the terminal: a tool call `/permissions` holds, a `requires_approval=True` tool's
@@ -2512,7 +2539,7 @@ masked token; an empty one changes nothing. Pax saves that token in `/keys` as
 exists, Pax asks before replacing it, since other connections may use it. The
 name is only a label: Pax does not read an exported `PYLON_ACCESS_TOKEN`.
 
-Only the key's name is saved, in the credential store beside the vLLM and
+Only the key's name is saved, in the credential store beside the compatible-server and
 OpenRouter connections. Each run looks up the key's current value, so replacing
 it in `/keys` takes effect on the next run. A key Pylon uses cannot be renamed
 in `/keys`. Deleting it makes Pylon runs fail with an error naming the key until
@@ -2781,7 +2808,7 @@ key typed in the menu is saved in `/keys` as `POSTHOG_PERSONAL_API_KEY`, the nam
 harness `PostHog` documents. It is a label only: Pax does not read or export the
 environment variable. If a key of that name exists, the menu asks before
 replacing it. Pax remembers only the key's name, in the credential store beside
-the vllm and openrouter connections. Create the key with PostHog's "MCP Server"
+the openai-compatible and openrouter connections. Create the key with PostHog's "MCP Server"
 preset.
 
 One named key can serve several plugins and connections: pick the same `/keys`
@@ -2855,7 +2882,7 @@ the first of these that applies:
    the key up on every run, so replacing it in `/keys` takes effect on the next
    prompt, deleting it makes Grain fail rather than connect without it, and
    `/keys` refuses to rename it while Grain uses it. Several plugins can share one
-   named key, the way `vllm` and `openrouter` connections can. Choose "No API
+   named key, the way `openai-compatible` and `openrouter` connections can. Choose "No API
    key" to go back to the browser sign-in, which starts then unless you are signed in.
 3. A browser sign-in, made with `/grain login` or "No API key", behind a waiting screen that
    shows the sign-in URL in case the browser does not open (over SSH, for
@@ -2998,9 +3025,8 @@ sandbox is out of the browser's reach. Chromium's own renderer sandbox stays on
 unless you set `chromium_sandbox: false`.
 
 Besides `allowed_domains`, the built-in accepts `headless` (for a visible window;
-note that a visible window lets the model paste from your desktop clipboard,
-lets `mailto:` and other app links open desktop apps, and lets Chromium send
-Reporting API reports outside `allowed_domains`, see
+note that a visible window lets the model paste from your desktop clipboard
+and lets `mailto:` and other app links open desktop apps, see
 [#16822](https://github.com/pydantic/pydantic-ai/issues/16822)),
 `block_private_addresses` (set `false` to reach a local dev server; that lifts
 the check for every private address, cloud metadata included, so pair it with
@@ -3113,7 +3139,7 @@ available only inside a Pax session, since the agent can run `pax` from its shel
 | `/plugins add GIT_URL` | clone a trusted repository and load its plugin (in a Pax session only); see [where plugins live](#where-plugins-live) |
 | `/plugins remove NAME` | forget an installed declaration, keeping any Git checkout on disk; persistently disable a drop-in (delete its file yourself to remove it); reset a built-in or project-declared plugin to its declaration |
 | `/plugins enable NAME` / `disable NAME` | load or unload, remembered across restarts; enabling (like `add`) opens the plugin's settings menu if it has one |
-| `/plugins configure NAME` | open a loaded plugin's settings menu, if it overrides `configure` (in a Pax session only); `enable` and `add` open it too |
+| `/plugins configure NAME` | open a loaded plugin's settings menu, if it has one (in a Pax session only); `enable` and `add` open it too |
 | `/plugins reload NAME` | re-import the file and load it again (in a Pax session only; does not fetch Git updates) |
 | `/reload` | reload Pax's own Python modules for development and rebuild the shell without restarting the process |
 
@@ -3150,7 +3176,8 @@ What "load" and "unload" mean for your plugin:
 
 - Load builds the plugin class, calls its `get_*` methods once, and then runs
   `on_session_start`, so a plugin loaded mid-session sees the same first event as
-  one loaded at start.
+  one loaded at start; its `reason` (`startup`, `enabled`, `reloaded`, or
+  `requested`) says which.
 - Unload runs `on_session_end`, then drops everything the plugin declared:
   commands, capabilities, renderers, status segments, spinners, and model
   providers. Nothing else is touched.
@@ -3162,7 +3189,7 @@ What "load" and "unload" mean for your plugin:
   declared. A reload mid-turn can therefore start the new instance before the
   old one ends, which is one more reason to keep state on the instance.
 - A plugin's code that `/plugins` runs mid-turn (`on_session_start`,
-  `configure`) can use `host.full_screen()`; the command already owns the
+  a deprecated `configure()` override) can use `host.full_screen()`; the command already owns the
   screen, so the block does not wait for it.
 - Drop-in entry modules load from current source. Installed entry modules use
   `importlib.reload`, which retains globals absent from the new source. Keep
@@ -3173,11 +3200,13 @@ What "load" and "unload" mean for your plugin:
 How to write a plugin, everything it can declare, and how to test it: see
 [Writing Pax plugins](docs/writing-plugins.md).
 
-## vllm connection
+## OpenAI- and Anthropic-compatible servers
 
-Open `/model add`, choose `vllm`, then enter a trusted HTTP(S) server root or `/v1` URL, and optionally a token. Pax queries `/v1/models` and opens a searchable model picker. HTTP sends tokens unencrypted; use HTTPS outside trusted local networks.
+Open `/model add`, choose `openai-compatible` for a server with OpenAI's Chat Completions API, such as vLLM, SGLang, or LiteLLM, or `anthropic-compatible` for one with Anthropic's Messages API, then enter a trusted HTTP(S) server root or `/v1` URL, and optionally a token. Pax queries `/v1/models` and opens a searchable model picker. HTTP sends tokens unencrypted; use HTTPS outside trusted local networks.
 
-A `vllm` model retries each failed request up to 5 times, with exponential backoff and jitter. Besides the usual transient errors (408, 409, 429, 5xx, and connection errors), it retries 403, which a gateway in front of the server, such as Cloudflare, can return under load even for a valid key. A 401 fails at once, and a key that keeps getting 403 fails after the last retry.
+An `openai-compatible` model retries each failed request up to 5 times, with exponential backoff and jitter. Besides the usual transient errors (408, 409, 429, 5xx, and connection errors), it retries 403, which a gateway in front of the server, such as Cloudflare, can return under load even for a valid key. A 401 fails at once, and a key that keeps getting 403 fails after the last retry. An `anthropic-compatible` model uses the Anthropic SDK's default retries, which do not retry 403, and refuses to run while `ANTHROPIC_CUSTOM_HEADERS` is set, since the SDK would send those headers, which may hold another service's token, to this server.
+
+`vllm` is the deprecated earlier name of `openai-compatible`: saved `vllm` connections, `/login vllm@PROFILE`, and `vllm:` models keep working, and `/model add` offers a saved `vllm` connection to reuse for `openai-compatible`.
 
 ## openrouter connection
 
@@ -3200,28 +3229,28 @@ confirmation. Values are masked and are not shown in previews. Changes save
 immediately; Esc or Ctrl+C closes the menu. Errors appear inside the menu.
 
 The compatibility command `/set api_key` prompts for a name and masked API key. Names are trimmed
-and uppercased automatically, so `my_vllm_key` becomes `MY_VLLM_KEY`. Use letters,
+and uppercased automatically, so `my_lab_key` becomes `MY_LAB_KEY`. Use letters,
 numbers, and underscores, starting with a letter or underscore. Saving an existing
 name asks before replacing it. Ctrl+C or Ctrl+D cancels without saving. Do not put
 the secret on the command line.
 
 Consumers store a key's name, not its value, and look it up each time they
 connect, so replacing a value in `/keys` updates every consumer and a deleted key
-makes them fail with an error. Renaming a key that vLLM, OpenRouter, or a
+makes them fail with an error. Renaming a key that a compatible server, OpenRouter, or a
 plugin uses is refused until they are pointed at another key. Several
 consumers can share one entry: name keys with the conventional variable name for
 the service, such as `LINEAR_API_KEY` or `GITHUB_TOKEN`, and every plugin for that
 service can pick the same entry. The names are labels only; Pax does not export
 them as environment variables.
 
-When saved keys exist, vLLM's token prompt, OpenRouter's **Enter API key** flow,
+When saved keys exist, a compatible server's token prompt, OpenRouter's **Enter API key** flow,
 and plugins such as [`google_workspace`](#google_workspace-gmail-calendar-and-drive-tools),
 [`grain`](#grain-meetings-with-a-saved-sign-in), [`linear`](#linear-issues-and-projects),
 [`logfire_mcp`](#logfire-query-your-telemetry), [`notion`](#notion-workspace-tools),
 [`pylon`](#pylon-support-issues-and-accounts-in-pylon), and
 [`slack`](#slack-your-slack-workspace-as-you) show a
 searchable list of names. Choose one, enter a different key privately, or
-choose **No API key** for vLLM. Esc closes the picker without connecting. Browser
+choose **No API key** for a compatible server. Esc closes the picker without connecting. Browser
 login flows are unchanged. Select keys only for endpoints you trust.
 
 Named keys use the existing credential backend, separate from provider logins and
@@ -3373,7 +3402,7 @@ context, mode, and summary, and Claude classic/adaptive thinking and effort.
 The editor hides generic request fields such as timeouts and penalties.
 Reasoning GPT models do not show sampling controls. Previously saved overrides
 remain visible so they can be reset. Choices depend on the model and API: Chat Completions does not get Responses
-controls. OpenRouter and vLLM GPT routes expose Chat Completions reasoning effort,
+controls. OpenRouter and `openai-compatible` GPT routes expose Chat Completions reasoning effort,
 verbosity, and service tier, not Responses-only controls. `all_turns` appears only on compatible models, and adaptive Claude
 models do not get a token budget. Classic thinking budgets must be at least
 1024 and below an explicit `max_tokens`. Without one, Pydantic AI
@@ -3383,14 +3412,23 @@ Explicit native thinking settings take precedence over generic `thinking`.
 GPT-6 and GPT-5.6 families, including provider-qualified and namespaced names,
 default to `thinking=true`, `service_tier=default`, reasoning effort `medium`,
 context `all_turns`, mode `standard`, summary `detailed`, and verbosity `low`.
+Claude models that support adaptive thinking default to `thinking=true` on the Anthropic API,
+the Pydantic AI Gateway, and Claude Code, under any profile. Pydantic AI sends that as adaptive
+thinking at Anthropic's default effort; **Extended Thinking** or **Effort** set for the model take
+precedence over it.
 Explicit per-model values win; reset restores the family default without saving
 it as an override. Other models keep their existing defaults. Family defaults
 follow the model each request uses and sit beneath the settings of
-capabilities, a plugin's or your agent's, so a capability can change them; an
-agent's own `model_settings` stay beneath the defaults. The values you saved for
+capabilities, a plugin's or your agent's, so a capability can change them. The values you saved for
 the session's model (the one you chose, or Pax's default) are passed to each run
 and win over everything else on requests to that model; a request on a model a
-capability selected instead gets only that model's family defaults. Provider-specific
+capability selected instead gets only that model's family defaults. An agent you
+supply (`pax --agent`, `Agent.to_cli()`) keeps its own `model_settings`: the family
+defaults and saved values only fill what it leaves unset, including provider-specific settings
+that would override its unified `thinking`, `thinking_summary`, `cache` or `service_tier`.
+Saved custom parameters keep only the request-body fields the agent's own settings don't
+set, such as provider routing. `/model settings` and `/fast` then change only what the
+agent leaves unset. Provider-specific
 fields are consumed only by APIs that support them; this does not add Responses
 controls to Chat Completions or other protocols.
 
@@ -3500,6 +3538,29 @@ The resume transcript preview displays at most 24,000 characters of the newest-f
 text, with a truncation notice for longer histories. Search is Unicode
 case-insensitive and includes text instructions in multimodal prompts.
 
+### Acting on selected text
+
+Override `on_transcript_selection` to hear when the user selects part of an answer with the mouse.
+`event.block.response` and `event.block.part_index` name the message part, and `event.start` and
+`event.end` give the selected range of its Markdown source, snapped to whole words; `event.text` is
+that source. A selection over several parts calls the method once per part.
+
+```python
+from pydantic_ai_pax.plugins import Plugin, TranscriptSelection
+
+
+class QuoteSelection(Plugin):
+    async def on_transcript_selection(self, event: TranscriptSelection) -> None:
+        self.host.append_to_draft(f'> {event.text}\n')
+```
+
+`host.transcript_blocks()` lists the answers of this conversation that the transcript shows, each
+with its response, part index, and part. Both cover finished assistant text only: not thinking,
+tool output, or a part still streaming (a part counts once it ends, even while its response and the turn go on), and not text the compact view folded into its summary.
+`Session.locate_part(part)` finds the response and part index of a `TextPart`: the response holding that very part, else the latest holding an equal one (after a resume or compaction copy).
+A handler still running when the session closes is cancelled. Unloading a plugin while its handler runs ends the plugin after the handler finishes. Mouse selection exists only on the alternate screen, and a selection whose words Pax cannot find in
+the Markdown source is not reported, nor is one made while a question or a line prompt is open. The selection is copied to the clipboard either way.
+
 ## Image input
 
 Clipboard and image-path paste are part of the shell's prompt editor, not a plugin
@@ -3565,7 +3626,7 @@ What does not apply under `pax acp`:
 - `get_commands()`, `render()`, `get_status_segments()`, `get_spinners()`, `get_side_panels()`,
   and `configure()`
 - Shell-owned moments (`on_turn_start`, `on_turn_end`, `on_conversation_changed`,
-  `on_command_end`, `on_task_progress`, `on_fork_end`, `on_install_progress`), so plugins
+  `on_command_end`, `on_task_progress`, `on_fork_end`, `on_install_progress`, `on_transcript_selection`), so plugins
   that rely on them (such as `hooks`'s turn hooks, `persistence`, and `notifications`) are inert
 - Project `.pax/settings.json` declarations and overrides, including previously approved `project_hooks`
   (skipped before loading and rejected via `-x project_hooks`)

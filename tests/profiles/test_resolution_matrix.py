@@ -20,7 +20,7 @@ The `_normalize` helper strips canonical default values (everything in `DEFAULT_
 plus the subclass defaults), so each snapshot shows only the deltas the provider/gateway
 is opinionating about. Snapshots stay scannable — a real diff stands out.
 
-To regenerate after an intentional change: `pytest tests/profiles/test_resolution_lockin.py --inline-snapshot=fix`.
+To regenerate after an intentional change: `pytest tests/profiles/test_resolution_matrix.py --inline-snapshot=fix`.
 """
 
 from __future__ import annotations
@@ -793,6 +793,19 @@ def test_openai_gpt_6_2(model_name: str):
 
 
 @pytest.mark.skipif(not openai_imports(), reason='openai not installed')
+def test_openai_gpt_6_3_astra():
+    """GPT-6.3 Astra resolves GPT-6.2 Astra's profile except `reasoning.mode`, which it rejects."""
+
+    profile = OpenAIProvider.model_profile('gpt-6.3-astra')
+    assert profile is not None
+    assert profile.get('openai_responses_stable_instructions_as_input') is True
+    assert profile.get('openai_responses_supports_reasoning_mode') is False
+    assert _normalize(profile) == _normalize(
+        {**(OpenAIProvider.model_profile('gpt-6.2-astra') or {}), 'openai_responses_supports_reasoning_mode': False}
+    )
+
+
+@pytest.mark.skipif(not openai_imports(), reason='openai not installed')
 @pytest.mark.parametrize(
     ('model_name', 'expected'),
     [
@@ -1084,6 +1097,7 @@ def test_google_gemini_3_pro():
                     'image/heif',
                     'image/jpeg',
                     'image/png',
+                    'image/tiff',
                     'image/webp',
                 }
             ),
@@ -1212,6 +1226,7 @@ def test_google_gemini_3_7_flash_thinking_levels():
                     'image/heif',
                     'image/jpeg',
                     'image/png',
+                    'image/tiff',
                     'image/webp',
                 }
             ),
@@ -3795,8 +3810,7 @@ def test_fireworks_gemma():
 def test_gemma_4_thinking_across_routes():
     """Gemma 4's thinking flags on the Gemini API, the hosts issue #12067 names, Together and Fireworks.
 
-    The routes that map the Google family take its flags; Cerebras, Vercel and SambaNova don't map it and stay
-    unchanged.
+    The routes that map the Google family take its flags; Cerebras and SambaNova don't map it and stay unchanged.
     """
     profiles = {
         'google': GoogleProvider.model_profile('gemma-4-31b-it'),
@@ -3888,7 +3902,13 @@ def test_gemma_4_thinking_across_routes():
                 'google_supports_strict_tool_definition': False,
             },
             'cerebras': {'supports_thinking': False, 'thinking_always_enabled': False},
-            'vercel': {},
+            'vercel': {
+                'supports_thinking': True,
+                'thinking_always_enabled': False,
+                'google_supports_thinking_level': True,
+                'google_thinking_levels': frozenset({'HIGH', 'MINIMAL'}),
+                'google_supports_strict_tool_definition': False,
+            },
             'sambanova': {},
         }
     )
