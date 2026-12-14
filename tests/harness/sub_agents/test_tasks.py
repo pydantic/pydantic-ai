@@ -2278,6 +2278,10 @@ async def test_a_resume_accepted_while_its_last_result_is_delivered_can_be_backg
 
 
 async def test_delete_cancels_and_forgets_a_conversations_tasks() -> None:
+    """Deleting a conversation cancels its running task, drops its queued report and keeps other conversations' tasks.
+
+    Not a VCR test: task-owner persistence and cancellation, with no model request to record.
+    """
     owner = DelegationTasks()
 
     async def wait(record: DelegationTask) -> str:
@@ -2305,6 +2309,10 @@ async def test_delete_cancels_and_forgets_a_conversations_tasks() -> None:
 
 @pytest.mark.parametrize('indexed', [True, False])
 async def test_delete_removes_saved_tasks_an_owner_did_not_load(tmp_path: Path, indexed: bool) -> None:
+    """Saved tasks of the conversation are deleted without an open owner, with or without an index.
+
+    Not a VCR test: task-owner persistence and cancellation, with no model request to record.
+    """
     async with DelegationTasks(directory=tmp_path).opened() as owner:
         await delegate(owner, conversation_id='gone')
         await delegate(owner, conversation_id='kept')
@@ -2331,6 +2339,10 @@ async def test_delete_removes_saved_tasks_an_owner_did_not_load(tmp_path: Path, 
 
 
 async def test_a_deleted_task_settling_late_is_not_saved_again(tmp_path: Path) -> None:
+    """A deleted task saved late writes nothing, until `restore` adds it again.
+
+    Not a VCR test: task-owner persistence and cancellation, with no model request to record.
+    """
     async with DelegationTasks(directory=tmp_path).opened() as owner:
         await delegate(owner, conversation_id='gone')
         (record,) = owner.records.values()
@@ -2343,6 +2355,10 @@ async def test_a_deleted_task_settling_late_is_not_saved_again(tmp_path: Path) -
 
 
 async def test_delete_keeps_the_file_of_a_loaded_task_another_process_now_runs(tmp_path: Path) -> None:
+    """A loaded task another live process has resumed since keeps its file.
+
+    Not a VCR test: task-owner persistence and cancellation, with no model request to record.
+    """
     async with DelegationTasks(directory=tmp_path).opened() as owner:
         await delegate(owner, conversation_id='gone')
         (record,) = owner.records.values()
@@ -2360,6 +2376,10 @@ async def test_delete_keeps_the_file_of_a_loaded_task_another_process_now_runs(t
 
 
 async def test_delete_waits_for_a_save_already_writing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A save already writing the task finishes before `delete` removes its file.
+
+    Not a VCR test: task-owner persistence and cancellation, with no model request to record.
+    """
     writing, release = asyncio.Event(), asyncio.Event()
     write_bytes = anyio.Path.write_bytes
 

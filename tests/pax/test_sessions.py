@@ -1457,7 +1457,10 @@ async def test_fork_copies_the_write_diffs_its_history_keeps(tmp_path: Path) -> 
 
 
 async def test_deleting_a_conversation_deletes_its_delegated_tasks(tmp_path: Path) -> None:
-    """Its tasks and their descendants leave the task directory, its index and the router; others' stay."""
+    """Its tasks and their descendants leave the task directory, its index and the router; others' stay.
+
+    Not a VCR test: local session, SQLite and task-directory state, with no provider request to record.
+    """
     store = SqliteSessionStore(database=tmp_path / 'sessions.db')
     for conversation in ('gone', 'kept'):
         await store.save(
