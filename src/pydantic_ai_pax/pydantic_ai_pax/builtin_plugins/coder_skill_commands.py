@@ -127,14 +127,14 @@ class SkillCommands(AbstractCapability[DepsT]):
     async def _yours(self, path: str) -> bool:
         """Whether the `SKILL.md` at `path` is outside the repository and no `workspace.untrusted_paths` entry covers it.
 
-        Judged where the skill was found, not where a link there points, as `Skills` gives a link target no more than
-        the link's location: a repository's skill linking outside it stays the repository's.
+        Judged where the skill was found and where a link there points: a link never lifts what it leads to, so a
+        repository's skill linking outside it, or a personal one linking into it, stays the repository's.
         """
         found = Path(path)
-        if found.is_relative_to(self.repository):
-            return False
-        # An entry covers it as written or through links, on both sides: a link never lifts what it leads to.
         resolved = Path(await anyio.Path(path).resolve())
+        if found.is_relative_to(self.repository) or resolved.is_relative_to(self.repository):
+            return False
+        # An entry covers it as written or through links, on both sides.
         for entry in folder_lowered_paths():
             if found.is_relative_to(entry) or resolved.is_relative_to(await anyio.Path(entry).resolve()):
                 return False

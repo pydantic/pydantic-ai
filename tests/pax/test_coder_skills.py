@@ -1053,6 +1053,7 @@ Review src/app.py "quoted" carefully.\
             ('personal-lowered-linked', 'none'),
             ('personal-lowered-target', 'none'),
             ('personal-lowered-sandbox', 'none'),
+            ('personal-linked-into-repository', 'none'),
             ('linked', 'none'),
         ],
     )
@@ -1074,6 +1075,11 @@ Review src/app.py "quoted" carefully.\
             skill = write_skill(tmp_path / 'dotfiles' / 'skills', 'review', body='Old steps.')
             (home / '.agents').mkdir()
             (home / '.agents' / 'skills').symlink_to(tmp_path / 'dotfiles' / 'skills')
+        elif case == 'personal-linked-into-repository':
+            # A personal skill linking into the repository is the repository's.
+            skill = write_skill(project / 'vendor', 'review', body='Old steps.')
+            (home / '.agents' / 'skills').mkdir(parents=True)
+            (home / '.agents' / 'skills' / 'review').symlink_to(skill)
         else:
             skill = write_skill(
                 home / '.agents' / 'skills' if personal else project / library, 'review', body='Old steps.'
@@ -1083,6 +1089,7 @@ Review src/app.py "quoted" carefully.\
             'linked': project.resolve() / library / 'review',
             'personal-lowered-linked': home / '.agents' / 'skills' / 'review',
             'personal-lowered-target': home / '.agents' / 'skills' / 'review',
+            'personal-linked-into-repository': home / '.agents' / 'skills' / 'review',
         }.get(case, skill.resolve())
         submitted: list[str] = []
         loaded, _ = await load_coder({'skill_folders': [library]}, submitted=submitted)
@@ -1108,7 +1115,14 @@ Review src/app.py "quoted" carefully.\
                 tmp_path / 'dotfiles' / 'skills' if case == 'personal-lowered-target' else home / '.agents' / 'skills'
             )
             session.untrusted_paths = lambda: [str(lowered)]
-        if case not in ('untrusted', 'personal', 'sandbox-untrusted', 'linked', 'images-untrusted'):
+        if case not in (
+            'untrusted',
+            'personal',
+            'sandbox-untrusted',
+            'linked',
+            'images-untrusted',
+            'personal-linked-into-repository',
+        ):
             trust.decide(SettingsStore(tmp_path / 'config.db'), trusted=True)
         session.trust = trust
         # An automated turn first, such as a task report, leaves the skill for its command's.
