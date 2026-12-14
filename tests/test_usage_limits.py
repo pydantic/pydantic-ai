@@ -1648,7 +1648,11 @@ def _delegating_agent(*, delegations: int, child_tool_calls: int) -> Agent[objec
 async def test_tool_calls_limit_is_exact_across_runs_sharing_usage(
     delegations: int, child_tool_calls: int, tool_calls_limit: int
 ) -> None:
-    """Delegate runs sharing the parent's usage count the delegating calls and each other's calls in flight."""
+    """Delegate runs sharing the parent's usage count the delegating calls and each other's calls in flight.
+
+    Not a VCR test: it pins the framework's own reservation bookkeeping across runs sharing a `RunUsage`, which is
+    deterministic and provider-independent, and needs calls held in flight at chosen points a recording can't order.
+    """
     agent = _delegating_agent(delegations=delegations, child_tool_calls=child_tool_calls)
     usage = RunUsage()
     result = await agent.run('Delegate', usage=usage, usage_limits=UsageLimits(tool_calls_limit=tool_calls_limit))
@@ -1672,7 +1676,11 @@ async def test_tool_calls_limit_is_exact_across_runs_sharing_usage(
 
 
 async def test_tool_call_counted_inside_another_keeps_its_reservation() -> None:
-    """A delegate's own counted call releases only its own reservation, not the delegating call's."""
+    """A delegate's own counted call releases only its own reservation, not the delegating call's.
+
+    Not a VCR test: it pins the framework's own reservation bookkeeping across runs sharing a `RunUsage`, which is
+    deterministic and provider-independent, and needs calls held in flight at chosen points a recording can't order.
+    """
 
     def child_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         if len(messages) == 1:
@@ -1708,7 +1716,11 @@ async def test_tool_call_counted_inside_another_keeps_its_reservation() -> None:
 
 
 async def test_tool_call_approved_with_override_args_is_released_once_counted() -> None:
-    """An approval's `override_args` replace the call part, but its reservation is still released when it's counted."""
+    """An approval's `override_args` replace the call part, but its reservation is still released when it's counted.
+
+    Not a VCR test: it pins the framework's own reservation bookkeeping across runs sharing a `RunUsage`, which is
+    deterministic and provider-independent, and needs calls held in flight at chosen points a recording can't order.
+    """
 
     def child_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         if len(messages) == 1:
@@ -1763,7 +1775,11 @@ async def test_tool_call_approved_with_override_args_is_released_once_counted() 
 
 
 async def test_tool_calls_limit_counts_call_approved_inline() -> None:
-    """A call that defers is released from the batch, and counted once it's approved inline and runs."""
+    """A call that defers is released from the batch, and counted once it's approved inline and runs.
+
+    Not a VCR test: it pins the framework's own reservation bookkeeping across runs sharing a `RunUsage`, which is
+    deterministic and provider-independent, and needs calls held in flight at chosen points a recording can't order.
+    """
 
     def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         if len(messages) == 1:
