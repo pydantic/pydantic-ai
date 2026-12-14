@@ -1103,7 +1103,7 @@ class TestStopReason:
         prompts = [
             part.content for message in follow_up_messages for part in message.parts if isinstance(part, UserPromptPart)
         ]
-        assert prompts == [['go'], ['three']] if after_tool_call else [['one'], ['two'], ['three']]
+        assert prompts == ([['go'], ['three']] if after_tool_call else [['one'], ['two'], ['three']])
 
     async def test_refusal_raised_before_the_request_keeps_the_earlier_response(self) -> None:
         """A `ContentFilterError` raised before the turn's request is built drops no earlier response."""
