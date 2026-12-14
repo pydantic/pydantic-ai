@@ -413,17 +413,11 @@ def _update_index(directory: Path, entry: _IndexEntry) -> None:
     _write_index(directory, entries)
 
 
-def _delete_saved(directory: Path, conversation_id: str, task_ids: Collection[str]) -> None:
-    """Delete the saved files and index entries of `task_ids` and of the indexed tasks of `conversation_id`."""
-    entries = _read_index(directory)
-    deleted = {
-        *task_ids,
-        *(task_id for task_id, entry in entries.items() if entry.task.conversation_id == conversation_id),
-    }
-    for task_id in deleted:
+def _unlink_saved(directory: Path, task_ids: Collection[str], entries: dict[str, _IndexEntry]) -> None:
+    """Delete the saved files of `task_ids`, then save `entries` as the index."""
+    for task_id in task_ids:
         (directory / f'{task_id}.json').unlink(missing_ok=True)
-    if deleted & entries.keys():
-        _write_index(directory, {task_id: entry for task_id, entry in entries.items() if task_id not in deleted})
+    _write_index(directory, entries)
 
 
 @dataclass(kw_only=True)
@@ -1201,19 +1195,43 @@ class DelegationTasks:
             raise RuntimeError(f'Task {task_id} did not finish cancellation cleanup')
 
     async def delete(self, conversation_id: str) -> list[str]:
-        """Cancel and forget the tasks of a deleted conversation, deleting their saved files; returns their IDs."""
+        """Cancel, drain and forget a deleted conversation's tasks, deleting their saved files; returns their IDs.
+
+        Its saved tasks this owner hasn't loaded are deleted too, except one another process is running.
+        """
         records = [record for record in self.records.values() if record.conversation_id == conversation_id]
         for record in records:
             if record.status == 'running':
                 await self.cancel(record.id, user=False)
-        task_ids = [record.id for record in records]
+        # A worker still settling its record would save it again.
+        await asyncio.gather(
+            *(worker for record in records if (worker := self._workers.get(record.id)) is not None),
+            return_exceptions=True,
+        )
+        task_ids = {record.id for record in records}
         for task_id in task_ids:
             del self.records[task_id]
             self._history_on_disk.pop(task_id, None)
+        self._queued = {enqueue_id: queued for enqueue_id, queued in self._queued.items() if queued[0] not in task_ids}
         if self.directory is not None:
             async with self._index_lock:
-                await to_thread.run_sync(_delete_saved, self.directory, conversation_id, task_ids)
-        return task_ids
+                task_ids |= await self._delete_saved(self.directory, conversation_id, task_ids)
+        return sorted(task_ids)
+
+    @staticmethod
+    async def _delete_saved(directory: Path, conversation_id: str, task_ids: set[str]) -> set[str]:
+        """Delete the saved files of `task_ids` and of `conversation_id`'s settled saved tasks, returning the latter."""
+        reader = _IndexedReader(index=await to_thread.run_sync(_read_index, directory))
+        saved = await _discover(directory, read=reader)
+        found = {
+            task_id
+            for task_id, record in saved.tasks.items()
+            if record.conversation_id == conversation_id and record.status != 'running'
+        }
+        deleted = task_ids | found
+        entries = {task_id: entry for task_id, entry in reader.entries.items() if task_id not in deleted}
+        await to_thread.run_sync(_unlink_saved, directory, deleted, entries)
+        return found
 
     def reports(self, *, conversation_id: str, parent_id: str | None = None) -> list[DelegationTask]:
         """Settled background reports awaiting delivery to their own parent only."""

@@ -2284,23 +2284,36 @@ async def test_delete_cancels_and_forgets_a_conversations_tasks() -> None:
         return 'unreachable'  # pragma: no cover
 
     async with owner.opened():
+        await delegate(owner, conversation_id='gone')
+        (reported,) = owner.records.values()
+        reported.background, reported.delivered = True, False
         await owner.delegate(
             agent_name='worker', prompt='go', conversation_id='gone', model=None, background=True, resume=None, run=wait
         )
-        (running,) = owner.records.values()
+        (running,) = [record for record in owner.records.values() if record is not reported]
         await delegate(owner, conversation_id='kept')
-        assert await owner.delete('gone') == [running.id]
+        with owner.receiving(conversation_id='gone', parent_id=None, enqueue=lambda part: 'late'):
+            owner.queue_reports(conversation_id='gone', parent_id=None)
+            assert await owner.delete('gone') == sorted([reported.id, running.id])
+            # The deleted task's report, acknowledged late, is no longer known.
+            await owner.acknowledge('late')
         assert running.outcome == 'cancelled'
         assert [record.conversation_id for record in owner.records.values()] == ['kept']
         assert await owner.delete('gone') == []
 
 
-async def test_delete_removes_saved_tasks_an_owner_did_not_load(tmp_path: Path) -> None:
+@pytest.mark.parametrize('indexed', [True, False])
+async def test_delete_removes_saved_tasks_an_owner_did_not_load(tmp_path: Path, indexed: bool) -> None:
     async with DelegationTasks(directory=tmp_path).opened() as owner:
         await delegate(owner, conversation_id='gone')
         await delegate(owner, conversation_id='kept')
-        kept = next(record.id for record in owner.records.values() if record.conversation_id == 'kept')
-    assert await DelegationTasks(directory=tmp_path).delete('gone') == []
+        gone, kept = (
+            next(record.id for record in owner.records.values() if record.conversation_id == conversation)
+            for conversation in ('gone', 'kept')
+        )
+    if not indexed:
+        (tmp_path / '.index').unlink()
+    assert await DelegationTasks(directory=tmp_path).delete('gone') == [gone]
     assert [path.name for path in tmp_path.glob('*.json')] == [f'{kept}.json']
     assert list(json.loads((tmp_path / '.index').read_bytes())['tasks']) == [kept]
     async with DelegationTasks(directory=tmp_path).opened() as reopened:
