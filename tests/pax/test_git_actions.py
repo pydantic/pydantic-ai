@@ -693,6 +693,12 @@ async def test_a_draft_closes_a_chosen_model_and_leaves_the_agents_own_open(
     assert model.events == (['enter', 'exit'] if chosen else [])
 
 
+async def test_a_draft_leaves_a_model_named_by_a_string_to_the_agent(repo: Path) -> None:
+    """A chosen model the session resolves to a name isn't entered: the agent builds it."""
+    (repo / 'notes.txt').write_text('one\ntwo\n')
+    assert await draft_commit_message(repo, conversation=Transcript(model='test'))
+
+
 async def test_draft_a_commit_message_from_the_changes(repo: Path) -> None:
     drafter = Drafter()
     with pytest.raises(ValueError, match='nothing to commit'):

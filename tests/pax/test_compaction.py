@@ -2176,7 +2176,7 @@ async def test_the_decision_models_client_closes_at_session_end() -> None:
 
     compaction.chain.aclose = fail
     with pytest.raises(RuntimeError, match='chain close failed'):
-        await compaction.on_session_end(SessionEnd(reason='exit'))
+        await loaded.dispatch(SessionEnd(reason='exit'))
     assert judge.client.is_closed
 
 
