@@ -471,22 +471,30 @@ _IMAGE_MEDIA_TYPES = ('image/png', 'image/jpeg', 'image/webp')
 _PDF_MEDIA_TYPE = 'application/pdf'
 
 
+def _base64_size(size: int) -> int:
+    """The length of `size` bytes once base64-encoded, which is how the request body carries them."""
+    return 4 * ((size + 2) // 3)
+
+
 async def _clairic_media(item: BinaryContent | ImageUrl | DocumentUrl, *, used_bytes: int) -> BinaryContent:
     """The image or PDF to send, downloaded within the per-file limit and what the request body has left.
 
-    The body limit bounds the files together, so a request over it fails before it downloads and encodes more.
+    `used_bytes` is the encoded size of the files so far. The body limit bounds the files together, so a request over
+    it fails before it downloads and encodes more.
     """
     remaining = _MAX_REQUEST_BODY_BYTES - used_bytes
     if isinstance(item, BinaryContent):
         media = item
     else:
-        downloaded = await _download_item(item, data_format='bytes', max_bytes=min(_MAX_MEDIA_BYTES, max(remaining, 0)))
+        downloaded = await _download_item(
+            item, data_format='bytes', max_bytes=min(_MAX_MEDIA_BYTES, max(remaining, 0) * 3 // 4)
+        )
         media = BinaryContent(data=downloaded['data'], media_type=downloaded['data_type'])
     if media.media_type not in (*_IMAGE_MEDIA_TYPES, _PDF_MEDIA_TYPE):
         raise UserError('Cloudflare Clairic supports only PNG, JPEG, and WebP images and PDF documents.')
     if len(media.data) > _MAX_MEDIA_BYTES:
         raise UserError(f'Cloudflare Clairic images and PDFs must not exceed {_MAX_MEDIA_BYTES} bytes each.')
-    if len(media.data) > remaining:
+    if _base64_size(len(media.data)) > remaining:
         raise UserError(f'Cloudflare Clairic images and PDFs together must not exceed {_MAX_REQUEST_BODY_BYTES} bytes.')
     return media
 
@@ -527,7 +535,7 @@ async def _add_user_content(state: _ClairicState, item: UserContent) -> None:
         _add_text(state, 'user', item)
     elif isinstance(item, (BinaryContent, ImageUrl, DocumentUrl)):
         media = await _clairic_media(item, used_bytes=state.media_bytes)
-        state.media_bytes += len(media.data)
+        state.media_bytes += _base64_size(len(media.data))
         if media.media_type == _PDF_MEDIA_TYPE:
             state.documents.append(media.data_uri)
             state.history.append({'role': 'user', 'content': f'<document {len(state.documents)}>'})
