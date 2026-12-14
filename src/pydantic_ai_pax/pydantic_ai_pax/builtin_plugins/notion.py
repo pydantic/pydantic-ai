@@ -181,8 +181,8 @@ _ROWS = (
         label='Tools',
         description='Read-only keeps only the tools the Notion server marks as read-only, so the agent cannot '
         'change pages.',
-        default='false',
-        choices=('false', 'true'),
+        default='true',
+        choices=('true', 'false'),
         choice_labels={'true': 'read-only', 'false': 'read and write'},
         allow_custom=False,
     ),

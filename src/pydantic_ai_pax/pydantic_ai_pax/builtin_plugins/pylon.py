@@ -111,7 +111,7 @@ class PylonSource:
                 key='read_only',
                 label='Read-only tools',
                 description="Keep only the tools Pylon's server labels read-only.",
-                default='false',
+                default='true',
                 choices=('true', 'false'),
                 allow_custom=False,
             ),

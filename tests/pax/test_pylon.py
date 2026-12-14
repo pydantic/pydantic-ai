@@ -496,4 +496,6 @@ class TestShellIntegration:
 
 
 def test_tools_default_to_read_only() -> None:
+    """Not a VCR test: it pins a local settings default and the menu row that shows it."""
     assert pylon.PylonSettings().read_only
+    assert [row.default for row in config().rows() if row.key == 'read_only'] == ['true']
