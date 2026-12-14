@@ -244,8 +244,9 @@ class Permissions(AbstractCapability[AgentDepsT]):
     """In `'auto'`, decides the calls no rule or mode decides, which otherwise run: `True` runs the call, and
     `False` holds it for the person like any other ask.
 
-    These are the commands no rule allows and no `ask_commands` pattern matches. Calls approved or remembered before
-    are not reviewed again, and a call whose arguments validation or a hook changed is held for the person unreviewed.
+    These are the shell commands no rule allows and no `ask_commands` pattern matches; IPython cells and other tools
+    aren't reviewed. Calls approved or remembered before are not reviewed again, and a call whose arguments
+    validation or a hook changed is held for the person unreviewed.
     """
 
     protected_paths: Sequence[str] = ()

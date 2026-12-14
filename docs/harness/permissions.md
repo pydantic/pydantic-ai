@@ -107,7 +107,7 @@ In a [durable](../durable_execution/overview.md) run, `approval_ask` takes a res
 
 ## Reviewing what `'auto'` lets through
 
-`review` is an async function that decides, in `'auto'`, the commands no rule allows and no `ask_commands` pattern matches, which otherwise run. It gets the run context and the call, and returns `True` to run the call or `False` to hold it for the person like any other ask. To have a second model decide, use [`ApprovalReviewer.review`](approval-reviewer.md):
+`review` is an async function that decides, in `'auto'`, the shell commands no rule allows and no `ask_commands` pattern matches, which otherwise run. IPython cells and other tools aren't reviewed. It gets the run context and the call, and returns `True` to run the call or `False` to hold it for the person like any other ask. To have a second model decide, use [`ApprovalReviewer.review`](approval-reviewer.md):
 
 ```python
 from pydantic_ai import Agent, RunContext
