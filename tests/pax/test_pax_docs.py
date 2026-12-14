@@ -16,6 +16,7 @@ from pydantic_ai import Agent
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai_pax import pax_docs
+from pydantic_ai_pax.config import SETTING_FIELDS
 from pydantic_ai_pax.pax_docs import (
     _DOC_IDS,  # pyright: ignore[reportPrivateUsage]
     _HARNESS_DOCS,  # pyright: ignore[reportPrivateUsage]
@@ -384,3 +385,10 @@ async def test_agent_searches_then_reads_a_section() -> None:
     assert len(returns) == 2
     assert isinstance(returns[0], str) and '- reference#saved-api-keys: Saved API keys' in returns[0]
     assert isinstance(returns[1], str) and returns[1].startswith('### Saved API keys\n')
+
+
+def test_reference_lists_every_field_name_that_is_not_its_set_key() -> None:
+    reference = (PROJECT / 'docs' / 'reference.md').read_text(encoding='utf-8')
+    for key, field in SETTING_FIELDS.items():
+        if field not in (key.rpartition('.')[2], key.replace('.', '_')):
+            assert f'| `{key}` | `{field}` |' in reference

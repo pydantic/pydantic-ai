@@ -33,7 +33,7 @@ from pydantic_ai_pax.builtin_plugins.web.protocol import (
     SettingsChanged,
 )
 from pydantic_ai_pax.config import PluginSettings, api_keys
-from pydantic_ai_pax.config.credential_store import has_credentials, load_codex_credentials, save_codex_credentials
+from pydantic_ai_pax.config.credential_store import has_credentials, load_credentials, save_credentials
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.models import github_copilot, key_profiles
 from pydantic_ai_pax.models.accounts import Account, accounts, remember
@@ -85,7 +85,7 @@ def test_bare_keys_login_and_accounts_open_the_page_menu(make_web: MakeWeb) -> N
 
 def test_the_keys_menu_adds_renames_and_deletes_without_sending_secrets(make_web: MakeWeb) -> None:
     api_keys.save_key(name='USED', value='sk-used-secret')
-    save_codex_credentials(account='vllm', value='{"token":{"name":"USED"}}')
+    save_credentials(account='vllm', value='{"token":{"name":"USED"}}')
     web_ = make_web(Agent(TestModel()))
     rows = fields(web_, 'keys')
     assert list(rows) == ['USED', ADD]
@@ -142,7 +142,7 @@ async def test_key_operations_ask_through_dialogs(monkeypatch: pytest.MonkeyPatc
     with pytest.raises(ValueError, match='Check your credential backend'):
         await keys_menu().actions['OTHER'](ScriptedDialogs([Pick(value='replace'), Type(text='x')]))
     # A connection that cannot be read is named instead of where the key is used.
-    save_codex_credentials(account='vllm', value='not json')
+    save_credentials(account='vllm', value='not json')
     assert 'Reconfigure the invalid vllm connection' in source.rows()[0].description
 
 
@@ -152,9 +152,9 @@ def store_at(tmp_path: Path) -> SettingsStore:
 
 async def test_the_accounts_menu_signs_in_renames_reorders_and_signs_out(tmp_path: Path) -> None:
     store = store_at(tmp_path)
-    save_codex_credentials(account='openai-codex', value=CODEX)
-    save_codex_credentials(account='openai-codex@work', value=CODEX)
-    save_codex_credentials(account='gateway/openai@team', value='{}')
+    save_credentials(account='openai-codex', value=CODEX)
+    save_credentials(account='openai-codex@work', value=CODEX)
+    save_credentials(account='gateway/openai@team', value='{}')
     claude = PluginLogin(name='claude', handler=lambda: asyncio.sleep(0, 'unused'), models=('claude-code:opus',))
     remember(store, login='claude', profile='work', plugin=claude)
     signed: list[tuple[str, Dialogs]] = []
@@ -218,7 +218,7 @@ async def test_the_accounts_menu_signs_in_renames_reorders_and_signs_out(tmp_pat
     # Adding one picks a provider and a free name, then signs in to it.
     # No default account any more: it is the one to sign in to, with no name to type.
     assert await action(ADD)(ScriptedDialogs([Pick(value='openai-codex')])) == ['Signed in as openai-codex.']
-    save_codex_credentials(account='openai-codex', value=CODEX)
+    save_credentials(account='openai-codex', value=CODEX)
     with pytest.raises(ValueError, match='Codex login timed out'):
         await action(ADD)(ScriptedDialogs([Pick(value='openai-codex'), Type(text='broken')]))
     assert await action(ADD)(ScriptedDialogs([Back()])) == []
@@ -273,7 +273,7 @@ async def test_codex_sign_in_cancelled_failed_or_timed_out(monkeypatch: pytest.M
     monkeypatch.setattr(OpenAICodexOAuthFlow, 'exchange_code_from_callback', port_in_use)
     with pytest.raises(UserError, match='in the terminal to paste the URL instead'):
         await auth.login([], dialogs=ScriptedDialogs([Finish()]))
-    assert load_codex_credentials() is None
+    assert load_credentials() is None
 
 
 async def test_copilot_shows_its_code_on_the_waiting_screen(device_flow: None, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -302,7 +302,7 @@ async def test_login_with_dialogs_saves_api_keys_in_keys_and_sends_the_rest_to_t
     message = await login_command(['openai@work'], codex=auth, dialogs=dialogs)
     assert message.startswith('openai@work connected')
     assert api_keys.load_keys()['OPENAI_WORK'].get_secret_value() == 'sk-typed', 'kept in /keys'
-    assert json.loads(load_codex_credentials(account='openai@work') or '') == {'token': {'name': 'OPENAI_WORK'}}
+    assert json.loads(load_credentials(account='openai@work') or '') == {'token': {'name': 'OPENAI_WORK'}}
     picked = await login_command(['openai@side'], codex=auth, dialogs=ScriptedDialogs([Pick(value='OPENAI_WORK')]))
     assert picked.startswith('openai@side connected')
     cancelled = await key_profiles.login(

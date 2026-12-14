@@ -284,7 +284,7 @@ class _ConversationSandbox(ConversationWorkspace[None]):
         """
         if re.fullmatch(KEY_NAME, name) is None:
             return f'{name!r} is not an environment variable name: use capitals, digits, and underscores.'
-        if name in _SET_BY_CLAI:
+        if name in _SET_BY_PAX:
             return f'Pax sets {name} in the sandbox itself, so it cannot be replaced.'
         ref = _owned(ctx.workspace.ref)
         assert ref is not None  # `_in_sandbox` offers the tool only there.
@@ -815,7 +815,7 @@ def _saved_bubblewrap(database: Path, name: str, current: bool) -> bool:
         return current
 
 
-_SET_BY_CLAI = frozenset({'GH_TOKEN', *SANDBOX_ENV})
+_SET_BY_PAX = frozenset({'GH_TOKEN', *SANDBOX_ENV})
 """What `request_env` refuses: `GH_TOKEN` is Pax's GitHub login (a proxy's stand-in, or unset so the saved token is used)."""
 
 

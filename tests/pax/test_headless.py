@@ -25,7 +25,7 @@ from pydantic_ai_pax.cli import agent_import, cli, headless
 from pydantic_ai_pax.config import PluginSettings, Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.runtime.process import ClaiProcess
+from pydantic_ai_pax.runtime.process import PaxProcess
 from pydantic_ai_pax.runtime.workspace_trust import WorkspaceTrust, undecided_notice
 from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
 
@@ -515,17 +515,17 @@ async def test_run_headless_closes_process_codex_providers_on_exit(
     """
     store = SettingsStore(tmp_path / 'config.db')
     captured: list[OpenAICodexProvider] = []
-    real_open = ClaiProcess.open
+    real_open = PaxProcess.open
 
     @classmethod
-    def capturing_open(cls: type[ClaiProcess[None]], *args: object, **kwargs: object) -> ClaiProcess[None]:
+    def capturing_open(cls: type[PaxProcess[None]], *args: object, **kwargs: object) -> PaxProcess[None]:
         process = real_open(*args, **kwargs)  # pyright: ignore[reportArgumentType]
         captured.append(
             CodexAuth(Console(file=io.StringIO()), providers=process.codex_providers).account_provider('openai-codex')
         )
         return process
 
-    monkeypatch.setattr(ClaiProcess, 'open', capturing_open)
+    monkeypatch.setattr(PaxProcess, 'open', capturing_open)
     code = await headless.run_headless(
         text='hi',
         settings=Settings(model='test'),

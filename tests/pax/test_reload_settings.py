@@ -23,7 +23,7 @@ from pydantic_ai_pax.cli import cli
 from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings, load_project_settings
 from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.runtime.process import ClaiProcess
+from pydantic_ai_pax.runtime.process import PaxProcess
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime
 from tests.pax.test_app_edges import inputs
 
@@ -130,7 +130,7 @@ def rebuilt(monkeypatch: pytest.MonkeyPatch) -> list[SessionRuntime[None, str]]:
         shells.append(build())
         return shells[-1]
 
-    monkeypatch.setattr(app, 'reload_clai', rebuild)
+    monkeypatch.setattr(app, 'reload_pax', rebuild)
     return shells
 
 
@@ -219,14 +219,14 @@ async def test_exit_stops_import_warming_and_reload_does_not(
 
     monkeypatch.setattr(warm_imports, 'start', recorded)
     stopped_at_reload: list[bool] = []
-    rebuild = app.reload_clai
+    rebuild = app.reload_pax
 
     def reload(build: Callable[[], SessionRuntime[None, str]]) -> SessionRuntime[None, str]:
         [warming] = warmings
         stopped_at_reload.append(warming.stopped.is_set())
         return rebuild(build)
 
-    monkeypatch.setattr(app, 'reload_clai', reload)
+    monkeypatch.setattr(app, 'reload_pax', reload)
     inputs(monkeypatch, ['/reload', '/exit'])
     await app.chat(
         Agent(TestModel()),
@@ -252,17 +252,17 @@ async def test_chat_closes_codex_providers_on_reload_and_exit(tmp_path: Path, mo
     monkeypatch.setattr('pydantic_ai.providers._oauth_provider.create_async_httpx2_client', httpx2.AsyncClient)
     store = SettingsStore(tmp_path / 'config.db')
     providers: list[OpenAICodexProvider] = []
-    real_open = ClaiProcess.open
+    real_open = PaxProcess.open
 
     @classmethod
-    def capturing_open(cls: type[ClaiProcess[None]], *args: object, **kwargs: object) -> ClaiProcess[None]:
+    def capturing_open(cls: type[PaxProcess[None]], *args: object, **kwargs: object) -> PaxProcess[None]:
         process = real_open(*args, **kwargs)  # pyright: ignore[reportArgumentType]
         providers.append(
             CodexAuth(Console(file=io.StringIO()), providers=process.codex_providers).account_provider('openai-codex')
         )
         return process
 
-    monkeypatch.setattr(ClaiProcess, 'open', capturing_open)
+    monkeypatch.setattr(PaxProcess, 'open', capturing_open)
     attempts = 0
     closed_after_failed_reload: list[bool] = []
     closed_after_good_reload: list[bool] = []
@@ -275,7 +275,7 @@ async def test_chat_closes_codex_providers_on_reload_and_exit(tmp_path: Path, mo
         closed_after_failed_reload.append(providers[0].client.is_closed())
         return build()
 
-    monkeypatch.setattr(app, 'reload_clai', reload_once_after_failure)
+    monkeypatch.setattr(app, 'reload_pax', reload_once_after_failure)
     real_start = app._start_session  # pyright: ignore[reportPrivateUsage]
 
     async def observe_start(shell: SessionRuntime[object, object], **kwargs: object) -> None:
