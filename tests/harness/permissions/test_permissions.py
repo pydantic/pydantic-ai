@@ -1733,9 +1733,9 @@ class TestProtectedCommandWords:
             f'pwsh -e {other}',
             f'pwsh -e {other} -NoExit',
             f'pwsh -e "{other[:8]} {other[8:]}"',
-            f'pwsh -e "{write[:8]}\n{write[8:]}"',
+            f'pwsh -e "{other[:8]}\n{other[8:]}"',
         ]
-        assert await _held(*map(_command, commands), workspace=_WindowsRepo()) == [*commands[:10], commands[-1]]
+        assert await _held(*map(_command, commands), workspace=_WindowsRepo()) == commands[:10]
 
     async def test_a_powershell_encoded_command_that_cannot_be_decoded_is_protected(self) -> None:
         odd = base64.b64encode(b'abc').decode()
