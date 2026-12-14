@@ -680,6 +680,8 @@ private. Payloads journaled by earlier versions stay loadable.
 
 
 async def wrap_tool_call_result(coro: Awaitable[Any]) -> CallToolResult:
+    # Records exactly the exceptions in `TOOL_CALL_OUTCOMES`, whose capability state changes a tool call outside
+    # durable execution writes back too.
     try:
         result = await coro
         if isinstance(result, ToolReturn):

@@ -4803,6 +4803,66 @@ async def test_dbos_snapshot_capability_state_crosses_into_steps(
     assert await run_workflow() == 'counted 2'
 
 
+@dataclass
+class _RecoverToolErrors(AbstractCapability[object]):
+    """Turns a tool's unexpected error into its result, so the run goes on after it."""
+
+    async def on_tool_execute_error(
+        self, ctx: RunContext[object], *, call: Any, tool_def: Any, args: Any, error: Exception
+    ) -> Any:
+        return f'recovered from {error}'
+
+
+@pytest.mark.parametrize('error', ['model_retry', 'unexpected'])
+@pytest.mark.parametrize('where', ['workflow_code', 'step', 'child_workflow'])
+async def test_dbos_snapshot_capability_state_of_a_tool_that_raises(
+    dbos: DBOS, where: Literal['workflow_code', 'step', 'child_workflow'], error: Literal['model_retry', 'unexpected']
+) -> None:
+    """A change a tool made before raising `ModelRetry` is kept, and one before an unexpected error is dropped.
+
+    Wherever DBOS runs the tool, as without durable execution: a step or child workflow that fails records no result
+    to carry the change back in.
+    """
+    counter = _SnapshotCalls()
+    tool_runs: list[None] = []
+
+    async def count_call(ctx: RunContext[object]) -> int:
+        counts = counter.counts(ctx)
+        counts.calls += 1
+        tool_runs.append(None)
+        if len(tool_runs) == 1:
+            if error == 'model_retry':
+                raise ModelRetry('Count again.')
+            raise RuntimeError('boom')
+        return counts.calls
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) < 5:
+            return ModelResponse(parts=[ToolCallPart('count_call', {})])
+        last_return = messages[-1].parts[-1]
+        assert isinstance(last_return, ToolReturnPart)
+        return ModelResponse(parts=[TextPart(f'counted {last_return.content}')])
+
+    tool = Tool(count_call, metadata={'dbos': {'child_workflow': {}}} if where == 'child_workflow' else None)
+    toolset: AbstractToolset[object] = FunctionToolset([tool], id=f'snapshot_raises_{where}')
+    if where == 'step':
+        toolset = DynamicToolset(lambda ctx: FunctionToolset([count_call]), id='snapshot_raises_dynamic')
+    capabilities: list[AbstractCapability[object]] = [counter, _RecoverToolErrors(), DBOSDurability()]
+    agent = Agent(
+        FunctionModel(model_fn),
+        deps_type=object,
+        name=f'dbos_snapshot_raises_{where}_{error}',
+        toolsets=[toolset],
+        capabilities=capabilities,
+    )
+
+    @DBOS.workflow()
+    async def run_workflow() -> str:
+        return (await agent.run('run')).output
+
+    assert await run_workflow() == ('counted 2' if error == 'model_retry' else 'counted 1')
+
+
 @dataclass(kw_only=True)
 class DBOSCheckpointEvent(CapabilityEvent, namespace='dbos_test', name='checkpoint'):
     label: str

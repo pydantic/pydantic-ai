@@ -9,11 +9,11 @@ from dataclasses import dataclass
 from functools import cache, partial
 from typing import TYPE_CHECKING, Any, Generic, Literal, Self, TypeAlias, get_origin, get_type_hints, overload
 
-from pydantic import PydanticSchemaGenerationError, PydanticUndefinedAnnotation, TypeAdapter
+from pydantic import PydanticSchemaGenerationError, PydanticUndefinedAnnotation, TypeAdapter, ValidationError
 from typing_extensions import TypeVar
 
 from ._utils import own_annotations
-from .exceptions import UserError
+from .exceptions import ApprovalRequired, CallDeferred, ModelRetry, RunCancelled, ToolFailed, UserError
 
 if TYPE_CHECKING:
     from .capabilities.abstract import AbstractCapability
@@ -44,10 +44,13 @@ mode. The mode decides what code inside a durable unit, such as a tool, gets:
 - `'refuse'`: reading the state inside a durable unit raises a [`UserError`][pydantic_ai.exceptions.UserError],
   because a change made there would be lost when the engine replays the unit's recorded result. Outside durable
   execution, a tool reads and changes the run's value.
-- `'snapshot'`: each tool call, durable or not, works on its own copy of the value, taken when the call starts, and
-  what it changes is written back when the call returns or raises. Under durable execution the copy crosses into
-  the durable unit and the change comes back in the unit's recorded result, so a replay or recovery writes back the
-  same change. The value must be serializable by Pydantic. Two calls running at the same time that change the same
+- `'snapshot'`: each tool call, durable or not, works on its own copy of the value, taken when the call starts.
+  What it changes is written back when the call returns or raises an outcome the run goes on from:
+  [`ModelRetry`][pydantic_ai.exceptions.ModelRetry], [`ToolFailed`][pydantic_ai.exceptions.ToolFailed],
+  [`CallDeferred`][pydantic_ai.exceptions.CallDeferred], [`ApprovalRequired`][pydantic_ai.exceptions.ApprovalRequired],
+  a cancellation or a validation error. A call that raises any other exception drops what it changed. Under durable
+  execution the copy crosses into the durable unit and the change comes back in the unit's recorded result, so a
+  replay or recovery writes back the same change; a unit that fails has no result to carry one, hence the rule. The value must be serializable by Pydantic. Two calls running at the same time that change the same
   state raise: see [`CapabilityState`][pydantic_ai.capabilities.CapabilityState].
 """
 
@@ -309,6 +312,22 @@ class StateCopies:
         return copy
 
 
+TOOL_CALL_OUTCOMES: tuple[type[Exception], ...] = (
+    ApprovalRequired,
+    CallDeferred,
+    ModelRetry,
+    ToolFailed,
+    RunCancelled,
+    ValidationError,
+)
+"""The exceptions a tool call ends with as an outcome the run goes on from, whose state changes are written back.
+
+A durable unit records these in its result rather than failing (see `wrap_tool_call_result`), so the change it made
+comes back with them. Any other exception fails the unit, which leaves no result to carry a change, so a call outside
+durable execution drops its changes on one too.
+"""
+
+
 @dataclass
 class _ToolCallScope:
     store: CapabilityStateStore
@@ -366,8 +385,9 @@ class CapabilityStateStore:
     def tool_call_scope(self) -> Generator[None]:
         """Give the tool call that runs inside this scope its own copies of `durable='snapshot'` state.
 
-        What the call changed is written back when it returns or raises, or `UserError` is raised if another call
-        changed the same state since this one started.
+        What the call changed is written back when it returns or raises one of `TOOL_CALL_OUTCOMES`, such as
+        `ModelRetry`, or `UserError` is raised if another call changed the same state since this one started. A call
+        that raises any other exception drops its changes, as a durable unit that fails does.
         """
         copies = StateCopies(self.snapshot(), one_capability_per_key=True)
         # Restored with `set` rather than `reset`, as `recording_unit_side_effects` does: a Temporal workflow torn
@@ -376,7 +396,7 @@ class CapabilityStateStore:
         _TOOL_CALL_SCOPE.set(_ToolCallScope(self, copies))
         try:
             yield
-        except Exception:
+        except TOOL_CALL_OUTCOMES:
             _TOOL_CALL_SCOPE.set(previous)
             self._merge_copies(copies)
             raise
