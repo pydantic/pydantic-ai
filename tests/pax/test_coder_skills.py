@@ -202,6 +202,15 @@ async def turn(
     return result.new_messages()
 
 
+def first_prompt(messages: Sequence[ModelMessage]) -> str:
+    """The text prompt on the first request in `messages`."""
+    request = messages[0]
+    assert isinstance(request, ModelRequest)
+    [prompt] = [part.content for part in request.parts if isinstance(part, UserPromptPart)]
+    assert isinstance(prompt, str)
+    return prompt
+
+
 def first_instructions(messages: Sequence[ModelMessage]) -> str:
     """The instructions on the first request in `messages`."""
     request = messages[0]
@@ -724,19 +733,22 @@ class TestSkillCatalog:
         )
         result = await session.prompt('/review app.py')
         assert '- review: Help with the task.' in first_instructions(result.all_messages())
-        request = result.new_messages()[0]
-        assert isinstance(request, ModelRequest)
-        [prompt] = [part.content for part in request.parts if isinstance(part, UserPromptPart)]
-        assert isinstance(prompt, str) and prompt.endswith('Review app.py.')
+        assert first_prompt(result.new_messages()).endswith('Review app.py.')
 
-        # A run in another folder, such as an ACP session's, reads that folder's skills up to its git root.
+        # A run in another folder, such as an ACP session's, reads that folder's skills up to its git root, and a
+        # command's skill is judged in the project directory.
         elsewhere = tmp_path / 'elsewhere'
         (elsewhere / '.git').mkdir(parents=True)
         write_skill(elsewhere / '.agents' / 'skills', 'deploy', description='Elsewhere deploy.')
         (elsewhere / 'app').mkdir()
+        await commands_of(loaded).execute_async('/review app.py')
+        await loaded.dispatch(TurnStart(text='/review app.py'))
         agent = Agent(TestModel(call_tools=[], custom_output_text='done'), deps_type=type(None))
-        there = await agent.run('go', capabilities=[*loaded.capabilities, WindowsWorkspace[None](elsewhere / 'app')])
+        there = await agent.run(
+            '/review app.py', capabilities=[*loaded.capabilities, WindowsWorkspace[None](elsewhere / 'app')]
+        )
         assert '- deploy: Elsewhere deploy.' in first_instructions(there.all_messages())
+        assert first_prompt(there.all_messages()).endswith('Review app.py.')
 
     @pytest.mark.parametrize('supplies_workspace', [False, True], ids=['no-workspace', 'sandbox'])
     async def test_skills_load_beside_a_plugin_capability_function(
