@@ -1,5 +1,0 @@
-{
-  "against": "v2.78.0",
-  "reason": "Additive: `CompactionPlugin.__init__` passes `summarization_capabilities=self._recorder` to `build_chain(settings)` to record compaction summary usage; the attribute type and public behavior are backwards-compatible.",
-  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/15908"
-}

@@ -41,7 +41,6 @@ from pydantic_ai.messages import (
     ToolReturnPart,
 )
 from pydantic_ai.tools import AgentDepsT, RunContext
-from pydantic_ai_harness._durable import in_durable_context
 from pydantic_ai_harness.detect_loops._detectors import (
     LoopDetector,
     Repetition,
@@ -440,7 +439,7 @@ class DetectLoops(AbstractCapability[AgentDepsT]):
         check = _ResponseCheck()
         # Under durable execution the response streams inside an activity or step, and the workflow
         # only replays it, so it's checked whole here, in workflow code.
-        if request_context.streaming and not in_durable_context(ctx):
+        if request_context.streaming and not ctx.durability.active:
             self._streaming = check
             try:
                 response = await self._watch_stream(ctx, check, request_context, handler)

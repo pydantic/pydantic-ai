@@ -22,6 +22,7 @@ from pydantic_ai.run import AgentRunResult
 from pydantic_ai.tools import AgentDepsT, RunContext
 
 from ._context import ENGINE_NAME, TaskSuspended, current_task_steps
+from ._external_events import PGTaskExternalEventWaiter
 from ._operation_backend import PGTaskCodec, PGTaskOperationBackend
 
 PGTaskParallelExecutionMode = Literal['sequential', 'parallel_ordered_events']
@@ -67,6 +68,13 @@ class PGTaskDurability(BaseDurabilityCapability[AgentDepsT]):
         toolset_lifecycles={'function': 'enter-always', 'mcp': 'enter-in-durable-unit', 'dynamic': 'enter-never'},
         unsupported_runtime_toolset_kinds=frozenset({'function', 'mcp', 'dynamic'}),
         control_flow_error_types=(TaskSuspended,),
+        # A retried run re-runs the task, and `TaskSteps` maps its steps to checkpoints in order.
+        replays_orchestrator_code=True,
+        # Steps are numbered as they start, and a durable sleep, like a model error's `retry_after` wait,
+        # suspends the task by ending the run.
+        _steps_identified_by_start_order=True,
+        # A signal wait or a durable sleep raises `TaskSuspended`, which ends the run until pgtask wakes the task.
+        _suspends_by_ending_run=True,
     )
     # pgtask has no non-retryable error type, so a serialization failure retries until `max_attempts` runs out.
 
@@ -122,8 +130,12 @@ class PGTaskDurability(BaseDurabilityCapability[AgentDepsT]):
         return PGTaskOperationBackend(agent_name=self.name, default_model_id=self.default_model_id)
 
     async def wrap_run(self, ctx: RunContext[AgentDepsT], *, handler: WrapRunHandler) -> AgentRunResult[Any]:
-        """Apply the configured parallel-execution mode to every run, inside a task or not."""
+        """Apply the configured parallel-execution mode to every run."""
         agent = self.agent
         assert agent is not None
         with agent.parallel_tool_call_execution_mode(self._parallel_execution_mode):
             return await super().wrap_run(ctx, handler=handler)
+
+    def external_event_waiter(self) -> PGTaskExternalEventWaiter:
+        """Wait for external events durably in a task, with a pgtask signal that suspends it until it arrives."""
+        return PGTaskExternalEventWaiter(self.name)

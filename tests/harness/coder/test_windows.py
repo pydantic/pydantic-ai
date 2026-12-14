@@ -65,8 +65,47 @@ class TestShellOnWindows:
         )
         assert 'héllo' in results[0] and 'oops' in results[0] and '"exit_code": 3}' in results[0]
         assert "stop.ps1'` to stop" in results[1] and '"exit_code": null}' in results[1]
-        assert results[2] == 'app.py:1:def main():'
+        assert results[2] == '[1 matching line in 1 file]\napp.py:1:def main():'
         assert results[3].startswith('[app.py | 2 lines]')
+
+    @pytest.mark.parametrize('command, code', [('exit 3', 3), ("throw 'boom'", 1)])
+    async def test_a_failing_foreground_command_reports_its_exit_code(
+        self, project: Path, command: str, code: int
+    ) -> None:
+        """The exit code comes from the launcher's own exit status, so a failing command is never reported as a pass."""
+        output = await call_tool(
+            [Shell[None](tools=['shell']), WindowsWorkspace[None](project)], 'shell', {'command': command}
+        )
+        assert output.endswith(f'"exit_code": {code}}}')
+
+    async def test_a_foreground_command_still_running_at_the_timeout_reports_no_exit_code(self, project: Path) -> None:
+        output = await call_tool(
+            [Shell[None](tools=['shell']), WindowsWorkspace[None](project)],
+            'shell',
+            {'command': 'Start-Sleep -Seconds 5', 'timeout': 0.5},
+        )
+        assert output.endswith('"exit_code": null}')
+
+    async def test_a_foreground_command_cannot_replace_the_supervisor_script(self, project: Path) -> None:
+        """The launcher holds the job's scripts open while it waits, so the command cannot swap the supervisor."""
+        command = (
+            '$f = Get-ChildItem -Path .pydantic-ai-harness/shell -Recurse -Filter supervisor.ps1 | Select-Object -First 1; '
+            "if (-not $f) { 'missing' } else { "
+            "try { Set-Content -LiteralPath $f.FullName -Value 'exit 0' -ErrorAction Stop; 'swapped' } catch { 'refused' } }"
+        )
+        output = await call_tool(
+            [Shell[None](tools=['shell']), WindowsWorkspace[None](project)], 'shell', {'command': command}
+        )
+        assert 'refused' in output and 'swapped' not in output and 'missing' not in output
+
+    async def test_working_dir_brings_a_windows_workspace(self, project: Path) -> None:
+        (project / 'app.py').write_bytes(b'x = 1\n')
+        results = await call_tools(
+            [Coder[None](working_dir=project, repo_context=False, sub_agents=False)],
+            [('shell', {'command': 'Get-Content app.py'}), ('read_file', {'path': 'app.py'})],
+        )
+        assert 'x = 1' in results[0]
+        assert results[1].startswith('[app.py |') and 'x = 1' in results[1]
 
     async def test_file_limits_need_posix(self, project: Path) -> None:
         shell = Shell[None](tools=['start_command'], max_file_bytes=1000)

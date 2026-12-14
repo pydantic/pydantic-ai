@@ -24,6 +24,7 @@ from ._instrumentation import (
     record_exception,
     response_attributes,
     set_error_status,
+    set_provider_request_id,
     span_include_content,
 )
 from .exceptions import FallbackExceptionGroup, ModelAPIError
@@ -68,31 +69,38 @@ class AttemptStart:
 
 @dataclass(frozen=True)
 class AttemptTiming:
-    """When a durable unit's model request started, and how long it ran until it raised."""
+    """When a durable unit's model request started, and how long it ran until it raised or returned."""
 
     timestamp: datetime
     duration: timedelta
+
+    @classmethod
+    def since(cls, start: AttemptStart) -> AttemptTiming:
+        """The timing of a request that started at `start` and ends now."""
+        return cls(start.timestamp, start.elapsed())
 
 
 _ATTEMPT_TIMING = '_pydantic_ai_attempt_timing'
 
 
-def mark_attempt_timing(error: BaseException, timing: AttemptStart | AttemptTiming) -> None:
-    """Mark `error` with the timing of the durable unit it ended: one that started at `timing`, or `timing` itself.
+def mark_attempt_timing(target: object, timing: AttemptStart | AttemptTiming) -> None:
+    """Mark `target` with the timing of the durable unit that produced it: one that started at `timing`, or `timing`.
 
-    The run records a failed attempt in workflow code, around the unit rather than inside it, so a replay, which
-    raises the unit's recorded error without running it, would time the attempt again. The mark rides on the error
-    the engine records, so the attempt keeps the timing it had when it ran (see `failed_attempt`). A model that
-    raises the same error object again is marked again, so the mark is that of the latest unit it ended.
+    `target` is the error the unit ended with, or the stream that replays the response it returned (see
+    `DurableModel.request_stream`). The run records a failed attempt in workflow code, around the unit rather than
+    inside it, so a replay, which hands over the unit's recorded result without running it, would time the attempt
+    again. The mark rides on what the engine records, so the attempt keeps the timing it had when it ran (see
+    `failed_attempt`). A model that raises the same error object again is marked again, so the mark is that of the
+    latest unit it ended.
     """
     if isinstance(timing, AttemptStart):
-        timing = AttemptTiming(timing.timestamp, timing.elapsed())
-    setattr(error, _ATTEMPT_TIMING, timing)
+        timing = AttemptTiming.since(timing)
+    setattr(target, _ATTEMPT_TIMING, timing)
 
 
-def attempt_timing(error: BaseException) -> AttemptTiming | None:
-    """The timing `mark_attempt_timing` put on `error`, if any."""
-    timing = getattr(error, _ATTEMPT_TIMING, None)
+def attempt_timing(target: object) -> AttemptTiming | None:
+    """The timing `mark_attempt_timing` put on `target`, if any."""
+    timing = getattr(target, _ATTEMPT_TIMING, None)
     return timing if isinstance(timing, AttemptTiming) else None
 
 
@@ -145,19 +153,23 @@ def failed_attempt(
     start: AttemptStart,
     duration: timedelta,
     kind: Literal['retry', 'fallback'] = 'fallback',
+    timing: AttemptTiming | None = None,
 ) -> ModelRequestAttempt:
     """Describe an attempt at a request to `model` that raised `failure`, or returned the rejected response `failure`.
 
     `kind` says whether the request moved on from it to the same model or another one. A rejected response's cost is
     filled in first, so the attempt carries it, as is that of a stream the error ended after the provider billed for
     it (see `carry_partial_response`). An error timed inside the durable unit that raised it (see `mark_attempt_timing`)
-    keeps that timing instead of `start` and `duration`, so a replay records the attempt as it ran.
+    keeps that timing instead of `start` and `duration`, so a replay records the attempt as it ran, as does a response
+    given the `timing` of the durable units that streamed it.
     """
     timestamp = start.timestamp
+    if timing is not None:
+        timestamp, duration = timing.timestamp, timing.duration
     if isinstance(failure, Exception):
-        if (timing := attempt_timing(failure)) is not None:
+        if (marked := attempt_timing(failure)) is not None:
             # Timed inside the durable unit that raised it, so a replay of the unit keeps what it recorded.
-            timestamp, duration = timing.timestamp, timing.duration
+            timestamp, duration = marked.timestamp, marked.duration
         if (partial := carried_partial_response(failure)) is not None:
             fill_response_cost(partial)
         return ModelRequestAttempt(
@@ -226,6 +238,7 @@ def record_attempt_span(
                 include_content = span_include_content(parent)
                 record_exception(span, failure, include_content=include_content)
                 set_error_status(span, failure, include_content=include_content)
+                set_provider_request_id(span, failure)
             else:
                 span.set_status(Status(StatusCode.ERROR, rejected_status))
         finally:
