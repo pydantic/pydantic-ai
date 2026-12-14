@@ -50,10 +50,11 @@ from pydantic_ai.messages import (
 from pydantic_ai.models import Model, infer_model_profile
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.usage import UsageLimits
+from pydantic_ai_harness._capability_tree import capabilities_of_type
 from pydantic_ai_harness.ask_user import AskUserRequest, AskUserResponse
 from pydantic_ai_harness.plan_mode import plan_approval_ask
 from pydantic_ai_harness.step_persistence.conversations import ConversationSummary
-from pydantic_ai_harness.sub_agents import DelegationTask, TaskQuestionAskedEvent
+from pydantic_ai_harness.sub_agents import DelegationTask, SubAgents, TaskQuestionAskedEvent
 from pydantic_ai_pax.builtin_plugins.ask_user_menu import TerminalAnswerer, terminal_plan_approver
 from pydantic_ai_pax.builtin_plugins.planning import PLAN_DATABASE
 from pydantic_ai_pax.builtin_plugins.repo_context import active_global_file_paths
@@ -122,6 +123,7 @@ from pydantic_ai_pax.runtime.imported_sessions import IMPORT_SOURCES
 from pydantic_ai_pax.runtime.live_runtimes import Served
 from pydantic_ai_pax.runtime.permissions import (
     has_approval_handler,
+    is_capability,
     permissions_command,
     session_permissions,
     unattended_only,
@@ -215,6 +217,12 @@ OutputT = TypeVar('OutputT')
 _PLUGIN_ACTIONS = ('list', 'add', 'enable', 'disable', 'remove', 'reload', 'configure')
 _PLUGINS_OFF = 'Plugins are off for this session; saved plugin settings are unchanged.'
 _PLUGINS_WAIT = 'Plugin changes wait for delegated tasks. Stop them in /tasks or wait for completion.'
+
+
+def _delegate_tool(capabilities: Sequence[AgentCapability[DepsT]]) -> str:
+    """The delegate tool name of the first `SubAgents` in `capabilities`, else the default."""
+    found = capabilities_of_type((cap for cap in capabilities if is_capability(cap)), SubAgents)
+    return found[0].tool_name if found else SubAgents.tool_name
 
 
 async def _default_model(
@@ -1369,6 +1377,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             prompt_task=self.prompt_task,
             show_task_models=lambda: self.context.settings.task_models,
             task_renderers=self.loader.task_renderers,
+            delegate_tool=lambda: _delegate_tool(self._existing_capabilities()),
         )
         self.status.subagent = self.tasks.focused
         self.session.runs_task = self.tasks.runs
@@ -1575,8 +1584,8 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             return f'Task {record.id[:8]} moved to background.'
         await self.tasks.owner.allow_resume(record.id)
         if self.editor is None:
-            return f'Task {record.id} may now be resumed with delegate_task(resume={record.id!r}).'
-        self.editor.submit(resume_prompt(record))
+            return f'Task {record.id} may now be resumed with {self.tasks.delegate_tool()}(resume={record.id!r}).'
+        self.editor.submit(resume_prompt(record, tool=self.tasks.delegate_tool()))
         return f'Resume requested for task {record.id[:8]}.'
 
     async def prompt_task(self, record: DelegationTask, text: str) -> None:
