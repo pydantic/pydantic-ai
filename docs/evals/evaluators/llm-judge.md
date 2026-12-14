@@ -224,6 +224,8 @@ LLMJudge(
 # }
 ```
 
+A score outside 0.0 to 1.0 makes the whole evaluator fail, so it is recorded as an [`EvaluatorFailure`][pydantic_evals.evaluators.EvaluatorFailure] and the pass/fail verdict is dropped too. With `score=False`, the score is not checked and the verdict is kept.
+
 ### Custom Names
 
 ```python
