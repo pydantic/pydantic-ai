@@ -6,7 +6,6 @@ import glob
 import importlib.util
 import ntpath
 import re
-import time
 from collections import UserList
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
@@ -1654,11 +1653,21 @@ class TestProtectedCommandWords:
         ]
         assert await _held(*map(_command, commands), workspace=_WindowsRepo()) == commands[:8]
 
-    async def test_a_windows_shell_word_repeated_is_checked_in_linear_time(self) -> None:
-        started = time.perf_counter()
+    async def test_a_windows_shell_word_repeated_is_checked_in_linear_time(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Each word is compared with a shell's switches about once, not once per shell word before it."""
+        looked: list[str] = []
+
+        def no_switch(program: str, word: str) -> bool:
+            looked.append(word)
+            return False
+
+        monkeypatch.setattr('pydantic_ai_harness.permissions._protected._is_script_switch', no_switch)
         for program in ('sh', 'cmd', 'pwsh', 'iex'):
-            assert await _held(_command(f'{program} ' * (60000 // (len(program) + 1))), workspace=_WindowsRepo()) == []
-        assert time.perf_counter() - started < 10
+            looked.clear()
+            assert await _held(_command(f'{program} ' * 400), workspace=_WindowsRepo()) == []
+            assert len(looked) <= 3 * 400
 
     async def test_a_powershell_command_without_a_switch_is_checked(self) -> None:
         """Windows PowerShell 5.1 runs the first positional argument as its `-Command`."""
@@ -1715,7 +1724,7 @@ class TestProtectedCommandWords:
         )
         assert held == commands[:2]
 
-    async def test_invoke_expression_evaluates_one_string(self) -> None:
+    async def test_invoke_expression_checks_each_word(self) -> None:
         commands = [
             'iex "Set-Content .pax\\settings.json x"',
             'Invoke-Expression -Command "Set-Content .pax\\settings.json x"',

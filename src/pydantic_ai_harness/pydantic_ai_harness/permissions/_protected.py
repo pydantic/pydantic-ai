@@ -789,9 +789,9 @@ def _is_script_switch(program: str, word: str) -> bool:
 def _windows_scripts(words: list[str], raw: list[str]) -> list[str]:
     """The scripts `eval`, `Invoke-Expression`, a shell, `cmd` or PowerShell runs among `words`, read from `raw`.
 
-    `raw` holds the same words with their quotes. A PowerShell with no `-Command` runs its first positional word as one in Windows PowerShell, so the words
-    that are no switch count, up to a `-File`. A single pass: a program with no switch among the words after it
-    is not searched again, as no later one has it either.
+    `raw` holds the same words with their quotes. Windows PowerShell runs its first positional word as its
+    `-Command`, so a PowerShell with no `-Command` counts the words that are no switch, up to a `-File`. A single
+    pass: a program with no switch among the words after it is not searched again, as no later one has it either.
     """
     unswitched: set[str] = set()
     for i, word in enumerate(words):
@@ -816,10 +816,10 @@ def _after_script_switch(program: str, words: list[str], raw: list[str], start: 
     return None if flag is None else list(dict.fromkeys(map(_script_text, raw[flag + 1 :])))
 
 
-def _positional_scripts(words: list[str], raw: list[str], program: int) -> list[str]:
-    """The words after the PowerShell at index `program` that are no switch, up to a `-File`."""
+def _positional_scripts(words: list[str], raw: list[str], start: int) -> list[str]:
+    """The words after the PowerShell at index `start` that are no switch, up to a `-File`."""
     scripts: list[str] = []
-    for j in range(program + 1, len(words)):
+    for j in range(start + 1, len(words)):
         name = _powershell_switch(words[j])
         if name is None:
             scripts.append(_script_text(raw[j]))
