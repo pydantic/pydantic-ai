@@ -929,7 +929,8 @@ def relaunch_argv(
     if relaunch_only:
         argv.append('--relaunch-only')
     if args.database is not None:
-        argv += ['--database', str(args.database)]
+        # As typed, so the restarted process still protects the folder under the spelling a command can name.
+        argv += ['--database', str(args.database_as_typed or args.database)]
     if session_id is not None:
         argv += ['--resume', session_id]
     elif new_session_id is not None:
