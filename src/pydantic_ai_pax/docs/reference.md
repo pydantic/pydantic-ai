@@ -3536,7 +3536,8 @@ Each skill is also a command: `/code-review src/app.py` sends the
 `$ARGUMENTS`. Where its `SKILL.md` has no authority, such as in an untrusted
 folder (a sandbox included), your prompt is the command line and the skill follows it as the
 repository's data. A skill outside the repository, such as a personal one, stays
-yours unless `workspace.untrusted_paths` covers it. The command
+yours unless `workspace.untrusted_paths` covers it; one linking into the repository
+has the authority its target has there. The command
 reads the skill's `SKILL.md` again each time, so it sends your latest edits, and
 says so if the skill is gone. A skill named like a
 Pax or plugin command, such as `model`, leaves that command alone and stays
