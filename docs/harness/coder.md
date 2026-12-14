@@ -441,9 +441,9 @@ the model should plan around its budget.
 | `agent_folders` | `None` | `agents`, in the project's and your home's `.agents`, `.claude` and `.codex` | Delegates a repository defines load only when you opt in. |
 | `task_control` | `None` | `TaskControl()` | Background tasks add tools and need a host to steer them. |
 | `DetectLoops` | `DetectLoops(repeated_call_threshold=None)` | `Coder(detect_loops=False)`, plus `DetectLoops(action='nudge', stream_channels=('thinking',))` from its `detect_loops` plugin | Rerunning tests after an edit repeats a call without looping, so `Coder` flags only calls whose results don't change. |
-| Strict mode | off for `Coder`'s tools | off for every tool and output tool | `Coder` leaves tools bound next to it alone. |
+| Strict mode | off for `Coder`'s tools | off for every tool and output tool that leaves it unset | `Coder` leaves tools bound next to it alone. |
 
-To compact like Pax, bind the chain next to `Coder`:
+To compact like Pax, bind the chain before `Coder`. The first compaction handler to answer a request wins, and `Coder`'s own `ClearToolResults` answers whenever it has old tool results to clear, so a chain listed after it runs only where it declines:
 
 ```python
 from pydantic_ai import Agent
@@ -461,7 +461,6 @@ agent = Agent(
     '{{ anthropic:large }}',
     capabilities=[
         LocalWorkspace('.'),
-        Coder(),
         CompactionThreshold(fraction=0.85),
         FallbackCompaction(
             fallback_chain=[
@@ -470,9 +469,35 @@ agent = Agent(
             ],
             fallback_on=(ModelAPIError, FallbackExceptionGroup, UsageLimitExceeded, UnexpectedModelBehavior),
         ),
+        Coder(),
     ],
 )
 ```
+
+## Agent spec (YAML/JSON)
+
+`Coder` works with Pydantic AI's
+[agent spec](../agent-spec.md). List a workspace capability next to it, as `Coder` needs one:
+
+```yaml
+# agent.yaml
+model: {{ anthropic:large }}
+capabilities:
+  - LocalWorkspace: .
+  - Coder:
+      autonomy: high
+      sub_agents: false
+```
+
+```python
+from pydantic_ai import Agent
+
+from pydantic_ai_harness import Coder
+
+agent = Agent.from_file('agent.yaml', custom_capability_types=[Coder])
+```
+
+A spec sets the same options as the constructor, but turns each bundled part (`repo_context`, `sub_agents`, `detect_loops`, `wrap_up_at_limits`) only on or off: a configured part, or a `task_control`, needs the constructor.
 
 ## Durable execution
 

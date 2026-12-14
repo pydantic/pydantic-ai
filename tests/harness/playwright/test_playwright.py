@@ -22,6 +22,7 @@ from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
 from functools import partial
+from pathlib import Path
 from typing import Literal, Protocol, get_args
 from unittest.mock import Mock
 
@@ -100,6 +101,17 @@ _STORAGE_STATE: StorageState = {'cookies': [{'name': 'session', 'value': 'abc', 
 
 _HISTORY_RESPONSE = object()
 
+_BLINK_SWITCH = '--disable-blink-features=FedCm,SharedWorker,WebSocketStream'
+
+_BUNDLE = """disabledFeatures = [
+      // A comment
+      "First",
+      "Second"
+    ].filter(Boolean);
+    enabledFeatures = () => [
+      "Enabled"
+    ].filter(Boolean);
+"""
 
 # --- Doubles for the Playwright API surface ---------------------------------
 
@@ -4949,22 +4961,53 @@ class TestEnforcedPolicyPageApis:
 
     @pytest.mark.parametrize('block_private_addresses', [True, False], ids=['enforced', 'nothing-enforced'])
     async def test_launch_switches_follow_the_policy(
-        self, monkeypatch: pytest.MonkeyPatch, block_private_addresses: bool
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, block_private_addresses: bool
     ) -> None:
+        _use_bundle(monkeypatch, tmp_path, _BUNDLE)
         cm = _install_fake_driver(monkeypatch, _FakePage())
         agent = Agent(
             TestModel(call_tools=['screenshot']),
             capabilities=[PlaywrightBrowser(block_private_addresses=block_private_addresses)],
         )
         await agent.run('screenshot the page')
-        switches: list[str] = (
-            ['--disable-blink-features=FedCm,SharedWorker,WebSocketStream'] if block_private_addresses else []
+        switches = [_BLINK_SWITCH, '--disable-features=First,Second,Reporting,NetworkErrorLogging']
+        assert cm.driver.chromium.launch_args == [switches if block_private_addresses else []]
+
+    async def test_the_installed_bundle_lists_playwrights_features(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        cm = _install_fake_driver(monkeypatch, _FakePage())
+        agent = Agent(TestModel(call_tools=['screenshot']), capabilities=[PlaywrightBrowser()])
+        await agent.run('screenshot the page')
+        features = IsStr(
+            regex=r'--disable-features=AvoidUnnecessaryBeforeUnloadCheckSync,(\w+,)+Reporting,NetworkErrorLogging'
         )
-        assert cm.driver.chromium.launch_args == [switches]
+        assert cm.driver.chromium.launch_args == [[_BLINK_SWITCH, features]]
+
+    @pytest.mark.parametrize(
+        'bundle',
+        [
+            pytest.param('', id='empty'),
+            pytest.param('disabledFeatures = [].filter(Boolean)', id='no-list'),
+            pytest.param(_BUNDLE.replace('].filter', ']', 1), id='unbounded'),
+            pytest.param(_BUNDLE.replace('"Second"', 'process.env.X ? "Second" : ""'), id='expression'),
+            pytest.param(None, id='missing'),
+        ],
+    )
+    async def test_an_unreadable_bundle_keeps_playwrights_features(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, bundle: str | None
+    ) -> None:
+        _use_bundle(monkeypatch, tmp_path, bundle)
+        cm = _install_fake_driver(monkeypatch, _FakePage())
+        agent = Agent(TestModel(call_tools=['screenshot']), capabilities=[PlaywrightBrowser()])
+        with pytest.warns(UserWarning, match="Playwright's disabled features could not be read") as record:
+            await agent.run('screenshot the page')
+            await agent.run('screenshot the page')
+        assert len(record) == 1
+        assert cm.driver.chromium.launch_args == [[_BLINK_SWITCH], [_BLINK_SWITCH]]
 
     async def test_a_browser_installed_on_demand_gets_the_launch_switches(
-        self, monkeypatch: pytest.MonkeyPatch
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
     ) -> None:
+        _use_bundle(monkeypatch, tmp_path, _BUNDLE)
         cm = _install_fake_driver(monkeypatch, _FakePage(), executable_missing=True)
 
         async def installed() -> None:
@@ -4975,9 +5018,19 @@ class TestEnforcedPolicyPageApis:
             TestModel(call_tools=['screenshot']), capabilities=[PlaywrightBrowser(auto_install_chromium=True)]
         )
         await agent.run('screenshot the page')
-        assert cm.driver.chromium.launch_args == [['--disable-blink-features=FedCm,SharedWorker,WebSocketStream']]
+        assert cm.driver.chromium.launch_args == [
+            [_BLINK_SWITCH, '--disable-features=First,Second,Reporting,NetworkErrorLogging']
+        ]
         proxy = {'server': IsStr(regex=r'socks5://127\.0\.0\.1:\d+'), 'bypass': '<-loopback>'}
         assert cm.driver.chromium.proxies == [proxy]
+
+
+def _use_bundle(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, bundle: str | None) -> None:
+    """Point the session at a Playwright driver bundle holding `bundle`, or at none."""
+    path = tmp_path / 'coreBundle.js'
+    if bundle is not None:
+        path.write_text(bundle)
+    monkeypatch.setattr(toolset_module, '_PLAYWRIGHT_BUNDLE', anyio.Path(path))
 
 
 class _AdmitsEverything(EgressPolicy):

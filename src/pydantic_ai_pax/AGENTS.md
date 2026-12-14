@@ -31,7 +31,7 @@ needs. `get_capabilities` for tools, instructions, and agent-run hooks (a `Hooks
 capability, or `@on_event` on your own capability); `get_commands` for
 `/commands`; `render` and `render_task` for custom output; `get_status_segments`, `get_spinners`,
 `get_model_providers`, and `get_side_panels` (pages the web UI shows beside the
-chat); `configure` for a settings menu; `on_session_start`,
+chat); `settings_menu` for a settings menu; `on_session_start`,
 `on_session_end`, `on_turn_start`, `on_turn_end`, `on_conversation_changed`, `on_conversation_deleted`, `on_command_end`, `on_plugin_load_failed`, `on_task_progress`, `on_fork_end`, `on_install_progress`, and `on_transcript_selection` for Pax's own moments;
 `prepare` for async reads the `get_*` methods depend on. The
 settings model is the class's type parameter (`Plugin[Settings]`), validated into
@@ -199,8 +199,8 @@ Plugins load and unload while Pax runs. The rules that make that safe:
   `pax --web` keeps its terminal on the session it started with. With one live
   session nothing changes, and the toolbar adds `N live` only for more (with `M waiting` when other live sessions wait on the user).
 - **Load runs `on_session_start` for that plugin; unload runs `on_session_end`.** A
-  plugin cannot tell whether it was loaded at startup or later, and must not
-  need to.
+  plugin tells why from `SessionStart.reason` (`startup`, `enabled`, `reloaded`,
+  `requested`); one-time work checks `startup`.
 - **`reload` is unload, re-import, load.** Drop-in entry modules use fresh source.
   Installed modules use `importlib.reload`, which retains globals absent from the
   new source. Plugins keep their state on the instance, set up in `__init__`.
@@ -215,8 +215,10 @@ Plugins load and unload while Pax runs. The rules that make that safe:
   and are never rebuilt.
 - **Shipped plugins register first, in declared order.** The menu's alphabetical
   order is for scanning only. Registration order is the order instructions,
-  renderers, and status segments are consulted in, so `coder`'s guidance leads
-  the prompt.
+  renderers, and status segments are consulted in. `compaction` is listed first so its
+  chain answers before `coder`'s tool-result clearing; it adds no instructions by default (its opt-in
+  `search_history`, which runs only while `coder`'s `session_recall` is off, adds one ahead of `coder`'s), so
+  `coder`'s guidance leads the prompt.
 - **Integrations are deferred.** Only the coding loop and run plumbing are eager.
   The agent docs capability (`pax_customization`) and every hosted integration
   plugin pass `defer_loading=True` on the capability they build (on the one a
@@ -325,7 +327,12 @@ plugin overrides `prepare`, `load_plugin(CompactionPlugin, ...)` raises `TypeErr
 skipping `prepare`. Harness owns the trigger; do not add
 threshold math or an orchestrator in Pax. Register the usage gauge after the
 chain so yellow means the compacted request still exceeds the threshold.
-`/compact` drives the chain without the judge, regardless of threshold, keeps the result only
+With `native` on, `summarization` and no background compaction, `NativeFirst` (core `NativeCompaction`) leads the
+automatic chain. `/compact` without a focus first runs it through `host.conversation.compact_history`, not
+`compact_now`, so the provider's request carries the conversation's tools and prompt cache. That agent also holds
+the automatic chain, so `_NATIVE_ONLY` makes `NativeFirst` raise `_NotNative` when it declines, fails, or saves
+nothing, ending that compaction before the automatic chain runs; `/compact` then runs its explicit chain.
+Otherwise `/compact` drives the chain without the judge, regardless of threshold, keeps the result only
 when harness `estimate_message_tokens` (provider-reported usage) says it shrank,
 reports the saving out of the status row's `estimate_context_tokens` figure (capped at the per-message sum), and passes `runtime/agent_instrumentation.tracer()` so it is traced. Only `ModelAPIError`,
 `FallbackExceptionGroup`, and `UsageLimitExceeded` select truncation after a

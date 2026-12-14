@@ -120,7 +120,7 @@ async def run_headless(
         # Nobody is asked in a headless run, so a folder you never decided about stays untrusted.
         if (notice := undecided_notice(shell.session.trust)) is not None:
             print(notice, file=sys.stderr)
-        async with agent:
+        async with shell.process, agent:
             with shell.screen.bound(no_screen):  # pragma: no branch -- bound never suppresses exceptions.
                 try:
                     # Restore first, so plugins start with the conversation the user asked for.
@@ -186,6 +186,6 @@ async def _load_plugins(loader: SessionPlugins[DepsT]) -> None:
         # Read afresh: a plugin loaded earlier in this loop may include this one.
         current = next(other for other in loader.entries() if other.name == entry.name)
         if current.included_in is None:
-            await loader.load(entry.name)
+            await loader.load(entry.name, reason='startup')
         elif current.included_in == AGENT_OWNER:
             print(agent_skip_notice(entry.name), file=sys.stderr)

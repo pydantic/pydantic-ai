@@ -63,6 +63,41 @@ class RunDurability:
         return (spec := self._spec) is not None and bool(spec.control_flow_error_types)
 
     @property
+    def waits_for_external_events(self) -> bool:
+        """Whether a run can wait here for an external event, such as an approval or an answer, without ending.
+
+        Such a wait is [`wait_for_external_event`][pydantic_ai.external_events.wait_for_external_event], which
+        [`HandleDeferredToolCalls`][pydantic_ai.capabilities.HandleDeferredToolCalls] uses for a handler that takes a
+        resume token. In a durable workflow or flow, it's `True` when the engine records the wait, because its
+        durability capability's
+        [`external_event_waiter()`][pydantic_ai.durable_exec.BaseDurabilityCapability.external_event_waiter] returns
+        a waiter, and `False` when the engine refuses the wait with a [`UserError`][pydantic_ai.exceptions.UserError].
+        An engine that installs its waiter around the run itself instead, with
+        [`external_event_scope`][pydantic_ai.external_events.external_event_scope], still waits through it, but reads
+        `False` here.
+
+        Outside a durable workflow or flow it's `True`: a run that isn't durable waits in process, until code in the
+        same process resolves the token. Inside a durable unit, such as a tool call in a Temporal activity, it's `True`
+        as well, though `wait_for_external_event` refuses a wait started there: the run itself has to record it.
+        """
+        capability = self._capability
+        if capability is None or not capability.in_durable_context:
+            return True
+        return capability.external_event_waiter() is not None
+
+    @property
+    def keeps_tasks_across_waits(self) -> bool:
+        """Whether a task the run has running, such as [`ctx.in_flight`][pydantic_ai.tools.RunContext.in_flight] work, keeps running while the run waits.
+
+        `False` where the engine parks a run by ending it, for a durable sleep or a wait for an external event, as AWS
+        Lambda, Absurd and pgtask do: ending the run cancels its tasks. Outside a durable workflow or flow it's `True`:
+        a run that isn't durable waits in process, and its tasks run on meanwhile. It doesn't say whether
+        `ctx.in_flight` is available, which some engines refuse.
+        """
+        spec = self._spec
+        return spec is None or not spec._suspends_by_ending_run  # pyright: ignore[reportPrivateUsage]
+
+    @property
     def runs_function_tools_inline(self) -> bool:
         """Whether the engine runs function tools in this code rather than in durable units of their own.
 

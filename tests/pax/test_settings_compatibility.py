@@ -1546,37 +1546,40 @@ async def test_a_strategy_chosen_in_the_menu_loads_in_builds_without_reset(
 
 
 @pytest.mark.parametrize(
-    ('stored', 'supported', 'expected'),
-    [
-        ('{"threshold": 0.7}', True, False),
-        ('{"threshold": 0.7, "search_history": true}', True, True),
-        ('{"threshold": 0.7, "search_history": true}', False, False),
-    ],
-    ids=['saved-before-search-history', 'this-build', 'build-without-search-history'],
+    ('setting', 'feature', 'chosen'),
+    [('search_history', 'compaction-search-history', True), ('native', 'compaction-native', False)],
 )
-async def test_saved_search_history_loads_in_builds_with_and_without_the_feature(
+@pytest.mark.parametrize(
+    ('saved_it', 'supported'),
+    [(False, True), (True, True), (True, False)],
+    ids=['saved-before-the-setting', 'this-build', 'build-without-the-feature'],
+)
+async def test_saved_feature_settings_load_in_builds_with_and_without_the_feature(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    stored: str,
+    setting: str,
+    feature: str,
+    chosen: bool,
+    saved_it: bool,
     supported: bool,
-    expected: bool,
 ) -> None:
-    """A build lacking the feature drops a saved `search_history` and keeps the saved row intact."""
+    """A build lacking the feature drops the saved setting and keeps the saved row intact."""
     store = SettingsStore(tmp_path / 'settings.db')
+    stored = {'threshold': 0.7, **({setting: chosen} if saved_it else {})}
     with closing(sqlite3.connect(store.path)) as connection, connection:
         connection.execute(
             'INSERT INTO plugins VALUES (?, ?)',
             (
                 'compaction',
                 '{"id": "compaction", "factory": "pydantic_clai2.builtin_plugins.compaction", "enabled": true, '
-                f'"settings": {stored}}}',
+                f'"settings": {json.dumps(stored)}}}',
             ),
         )
-    if 'search_history' in stored:
-        store.save_plugin(store.plugins()[0], requires={'search_history': frozenset({'compaction-search-history'})})
+    if saved_it:
+        store.save_plugin(store.plugins()[0], requires={setting: frozenset({feature})})
     saved = store.plugins()
     if not supported:
-        monkeypatch.setattr(features, 'SUPPORTED_FEATURES', features.SUPPORTED_FEATURES - {'compaction-search-history'})
+        monkeypatch.setattr(features, 'SUPPORTED_FEATURES', features.SUPPORTED_FEATURES - {feature})
     loader: PluginLoader[None] = PluginLoader(
         store=store,
         console=Console(file=io.StringIO(), width=200),
@@ -1588,11 +1591,9 @@ async def test_saved_search_history_loads_in_builds_with_and_without_the_feature
 
     [entry] = [entry for entry in loader.entries() if entry.name == 'compaction']
     assert entry.loaded is not None and isinstance(entry.loaded.plugin, CompactionPlugin)
-    assert entry.loaded.plugin.settings.search_history is expected
+    assert getattr(entry.loaded.plugin.settings, setting) is (chosen if saved_it and supported else not chosen)
     assert entry.ignored == (
-        None
-        if supported
-        else 'compaction: ignored saved search_history (needs compaction-search-history); using defaults.'
+        None if supported else f'compaction: ignored saved {setting} (needs {feature}); using defaults.'
     )
     assert store.plugins() == saved
     await loader.close('exit')

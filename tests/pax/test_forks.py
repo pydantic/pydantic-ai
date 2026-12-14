@@ -2,6 +2,7 @@
 
 import asyncio
 import io
+import json
 import signal
 import sqlite3
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
@@ -21,10 +22,22 @@ from rich.console import Console
 from rich.text import Text
 from termflow.tui.menu import MenuResult
 
-from pydantic_ai import Agent
-from pydantic_ai.messages import CompactionPart, ModelMessage, ModelRequest, ModelResponse, TextPart, UserPromptPart
-from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai import Agent, RunContext
+from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai.messages import (
+    AgentStreamEvent,
+    CompactionPart,
+    FunctionToolResultEvent,
+    ModelMessage,
+    ModelRequest,
+    ModelResponse,
+    TextPart,
+    ToolReturnPart,
+    UserPromptPart,
+)
+from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
+from pydantic_ai_harness.file_system import FileSystem
 from pydantic_ai_harness.step_persistence import conversations as conversations_store
 from pydantic_ai_harness.step_persistence.conversations import ConversationSummary
 from pydantic_ai_pax import chat
@@ -528,6 +541,79 @@ class Script:
         monkeypatch.setattr('pydantic_ai_pax.ui.prompt.terminal.PromptSession', Prompt)
 
 
+async def test_a_background_fork_save_cannot_prune_the_foreground_pending_write_diff(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A fork saving mid-turn must not prune the foreground's pending write: its reloaded turn still carries the diff.
+
+    Not a VCR test: `FunctionModel` drives the turn, with no provider request to record.
+    """
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / 'a.py').write_text('b\n', encoding='utf-8')
+    output = io.StringIO()
+
+    async def turns(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        if any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
+            yield 'Done.'
+        else:
+            yield {
+                0: DeltaToolCall(
+                    name='write_file', json_args=json.dumps({'path': 'a.py', 'content': 'z\n'}), tool_call_id='w1'
+                )
+            }
+
+    class ForkSave(AbstractCapability[None]):
+        async def on_event(self, ctx: RunContext[None], *, event: AgentStreamEvent) -> None:
+            # The fork's save lands once the foreground has recorded the write, before it commits it.
+            if isinstance(event, FunctionToolResultEvent) and self.child and self.child.write_diffs:
+                self.child.write_diffs.commit(self.child.messages)
+
+        child: Session[None, str] | None = None
+
+    listener = ForkSave()
+    shell = create_shell(
+        Agent(
+            FunctionModel(stream_function=turns),
+            deps_type=type(None),
+            capabilities=[FileSystem(root_dir=tmp_path), listener],
+        ),
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=Console(file=output, width=200),
+        settings=None,
+        store=SettingsStore(tmp_path / 'config.db'),
+        builtin_plugins=(),
+        project=ProjectSettings(),
+        headless=True,
+    )
+    listener.child = await shell.fork_session(None, [])
+    shell.session.plugins = shell.run_plugins()
+    result = await shell.session.prompt('overwrite a.py')
+    # Forking after the write turn: a full fork keeps the committed diff, a truncated one drops the write.
+    assert shell.session.write_diffs is not None
+    committed = shell.session.write_diffs.committed_entries()
+    assert 'w1' in committed
+    full = await shell.fork_session(None, list(shell.session.messages))
+    assert full.write_diffs is not None
+    assert full.write_diffs.committed_entries() == committed, 'a full fork keeps the committed write diffs'
+    truncated = await shell.fork_session(None, list(shell.session.messages)[:2])
+    assert truncated.write_diffs is not None
+    assert truncated.write_diffs.committed_entries() == {}, 'a fork without the write drops its diff'
+    [return_part] = [
+        part
+        for message in result.all_messages()
+        for part in message.parts
+        if isinstance(part, ToolReturnPart) and part.tool_call_id == 'w1'
+    ]
+    # The live result carries no diff; the committed entries hold it for transcripts.
+    assert return_part.metadata is None
+    assert shell.session.write_diffs is not None
+    assert 'w1' in shell.session.write_diffs.committed_entries()
+    assert listener.child.write_diffs is not None
+    assert listener.child.write_diffs.committed_entries() == {}
+
+
 async def test_cancelled_turn_takes_forks_down(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     model, output = Model(), io.StringIO()
 
@@ -555,14 +641,16 @@ async def test_shell_passthrough_holds_fork_output(tmp_path: Path, monkeypatch: 
         await model.started.wait()
         return '!make test'
 
-    async def run_shell_command(command: str, *, console: Console, interrupts: object, cwd: Path) -> str:
+    async def run_shell_command(
+        command: str, *, console: Console, interrupts: object, cwd: Path
+    ) -> list[UserPromptPart]:
         # The fork finishes while the command owns the terminal; its output must wait.
         model.release.set()
         for _ in range(20):
             await asyncio.sleep(0.01)
         assert 'FORK #1' not in output.getvalue()
         console.print(f'ran {command}')
-        return f'ran {command}'
+        return [UserPromptPart(f'ran {command}')]
 
     monkeypatch.setattr('pydantic_ai_pax.runtime.session_runtime.run_shell_command', run_shell_command)
 

@@ -53,7 +53,7 @@ except UserError as e:
   model's commands). Under `uv run`, `python`/`pytest` resolve from the agent's venv via `PATH`.
 - For a token the sandbox's commands can use but not read (such as `GH_TOKEN` for `git push`/`gh`), use the
   provider's proxy option, which only shapes a new sandbox. Each provider's docs page has a section on it:
-  - E2B: `E2BSandbox(network={'rules': {host: [{'transform': {'headers': {...}}}]}})`; HTTPS only.
+  - E2B: `E2BSandbox(network_options={'rules': {host: [{'transform': {'headers': {...}}}]}})`; HTTPS only.
   - boxd: `BoxdSandbox(secrets=['GH_TOKEN'])`, naming a secret made beforehand with
     `secrets.set(name, value, scope='private-unattached', domains=[...], replace_in=['headers'])`; without
     `domains` the real value is set. Without `replace_in`, boxd also substitutes the URL and body, so a command
@@ -126,6 +126,8 @@ is passed to `SubAgents(task_control=...)`; it requires `sub_agents=True`, and b
 are passed on the `SubAgents` instance instead when supplying one), `caching=True`,
 `strict=False`, `max_image_side=1024`, `detect_loops=True`, `wrap_up_at_limits=True`.
 
+- **From a spec:** `Agent.from_file(..., custom_capability_types=[Coder])` sets the same options, lists a workspace capability next to `Coder`, and only turns `repo_context`, `sub_agents`, `detect_loops` and `wrap_up_at_limits` on or off. A configured part or a `task_control` needs Python.
+
 - **Bind `Coder` on the `Agent`**: passing it to `run(capabilities=...)` raises `UserError` unless
   `sub_agents=False`. Delegates re-run the bound agent (same model, workspace, and neighbouring
   capabilities such as approval gates), up to 3 levels deep.
@@ -173,8 +175,8 @@ are passed on the `SubAgents` instance instead when supplying one), `caching=Tru
   the larger `timeout_margin`). `ReportRemainingBudget` is not bundled, since it adds a status to every request.
 - Your own `CompactionThreshold` / `WarnNearLimits` next to `Coder` run as well (no id clash), each at its
   own threshold. Compaction handlers are asked in capability order and the first to compact wins, so
-  `Coder`'s `ClearToolResults` goes first; list a `TieredCompaction` or `SummarizingCompaction` of your own to
-  take over when it declines. `WrapUpAtLimits` runs inside compactions that make model requests (such as
+  `Coder`'s `ClearToolResults` answers whenever it has old tool results to clear. List a `TieredCompaction` or
+  `SummarizingCompaction` of your own before `Coder`, or it runs only where `ClearToolResults` declines. `WrapUpAtLimits` runs inside compactions that make model requests (such as
   `SummarizingCompaction`) wherever they are listed, so it counts what they spent. List your
   `ToolOutputLimits` **after** `Coder` so it sees raw returns; listed before, it sees Coder's spill
   marker for a result over 64,000 chars. For `shell`, bands must sit under ~16,000 chars.
@@ -333,7 +335,7 @@ Shell(
 Shell(tools=['shell'], default_timeout=270)  # persistent commands
 ```
 
-Tool arguments: `run_command(command, timeout_seconds=None)`, `start_command(command)`,
+Tool arguments: `run_command(command, timeout=None)`, `start_command(command)`,
 `check_command(command_id)`, `stop_command(command_id)`; `shell(command, mode='foreground', timeout=None)`.
 
 Parameters: `denied_commands` (default `rm`, `rmdir`, `mkfs`, `dd`, `format`, `shutdown`, `reboot`,
@@ -381,7 +383,7 @@ agent = Agent('test', capabilities=[LocalWorkspace('.'), AnnounceWorkingDirector
 | Lifetime | `sandbox_timeout=86_400` (10 to 86,400), optional `idle_timeout`; then terminated | `sandbox_timeout=3_600` (Pro: up to 86,400), optional `idle_timeout`; then **paused**, resumed on attach | `sandbox_timeout=86_400` (1 to 86,400); then terminated | Unlimited: sleeps when idle, persists until deleted | Unlimited: stopped after `idle_timeout` idle seconds (default 15 minutes), started again on attach; archived after 7 days stopped, never deleted | Unlimited: suspended, then hibernated, when idle (organization defaults; `idle_timeout` seconds), woken by the next command; a stopped machine is started on attach; no delete timer unless the organization sets one | `session_timeout=900` (up to 28,800) from the start, not idle time; then ended with its files, never resumed |
 | Default cwd / user | `/root`, `root` | `/home/user`, `user` | home directory, `root` | `/home/sprite`, `sprite` | `/home/daytona`, `daytona` | `/home/boxd`, `boxd` | `/opt/amazon/genesis1p-tools/var`, `genesis1ptools` |
 | `rg` preinstalled | Yes | No | Not documented | No | Yes | Yes | Yes (no git; S3 but no internet on `aws.codeinterpreter.v1`) |
-| New-sandbox options | `image`, `app_name`, `create_app_if_missing`, `allow_internet_access`, `client` | `template`, `allow_internet_access`, `network`, `client` | `allow_internet_access`, `client` | `runtime`, `client` | `snapshot`, `idle_timeout`, `allow_internet_access`, `secrets`, `client` | `org`, `snapshot`, `vcpu`, `idle_timeout`, `secrets`, `client` | `code_interpreter`, `session_timeout`; also `region_name` |
+| New-sandbox options | `image`, `app_name`, `create_app_if_missing`, `allow_internet_access`, `client` | `template`, `allow_internet_access`, `network`, `client` | `allow_internet_access`, `client` | `runtime`, `client` | `snapshot`, `idle_timeout`, `allow_internet_access`, `secrets`, `client` | `org`, `snapshot`, `vcpu`, `idle_timeout`, `secrets`, `client` | `code_interpreter`, `session_timeout`; also `region_name`, `session` |
 
 `idle_timeout=None` means no idle limit on Modal and E2B (both reject `0`), but the provider default on Daytona
 (15 minutes) and boxd (the organization's), where `0` turns the limit off.
@@ -669,7 +671,7 @@ so keys, ports and jump hosts come from `~/.ssh/config` and `ssh-agent`. No extr
 
 ### BubblewrappedWorkspace
 
-`BubblewrappedWorkspace(wrapped_capability, *, network=False, bwrap_args=())` runs the wrapped workspace
+`BubblewrappedWorkspace(wrapped_capability, *, allow_internet_access=False, bwrap_args=())` runs the wrapped workspace
 capability's commands in a Linux `bwrap` wrapper on that workspace's host:
 `BubblewrappedWorkspace(SSHWorkspace('dev@box', working_dir='/srv/app'))` or
 `BubblewrappedWorkspace(LocalWorkspace('.'))`. The host needs `bwrap` and user namespaces.
@@ -680,10 +682,10 @@ capability's commands in a Linux `bwrap` wrapper on that workspace's host:
   microVM-backed sandbox).
 - Read-only host, writable working dir, private `/tmp`, empty `/run` (no daemon sockets), required user
   namespace, no capabilities. `bwrap_args` come after the defaults (`['--bind', p, p]`, `['--tmpfs', p]`).
-- `network=False` (default): no network, plus a Codex-style seccomp filter: no socket connect/bind/listen
+- `allow_internet_access=False` (default): no network, plus a Codex-style seccomp filter: no socket connect/bind/listen
   (host Unix sockets and the wrapper's own loopback included), no Unix datagram sockets, no
   `ptrace`/`io_uring`. Tests that start a local server, and Python 3.14's default `forkserver`
-  multiprocessing (use `get_context('spawn')`), need `network=True`: host network and ports, no filter.
+  multiprocessing (use `get_context('spawn')`), need `allow_internet_access=True`: host network and ports, no filter.
 - File methods (and the `FileSystem`/`Coder` file tools) run in the wrapper as shell commands, so a
   swapped-in symlink can't lead a write outside the working dir.
 - Do **not** set `working_dir` to `~` (or a directory containing it): only the default startup locations
@@ -721,7 +723,7 @@ every activity reattaches to that environment.
 
 Loads one instruction file per directory (the first of `filenames`, `AGENTS.md` then `CLAUDE.md`) into
 instructions at run start (stable within a run; a change between runs of a conversation is appended
-rather than rewritten). With `expose_inventory_tool=True` it exposes `inventory_agent_context()`
+rather than rewritten). With `tools=['inventory_agent_context']` it exposes `inventory_agent_context()`
 (locates `.claude`/`.agents`/`.codex`/`.grok` skills, agents, hooks), which is left out when
 `FileSystem` is on the agent and its asset roots are inside the working directory (the defaults are;
 `unless_tool_kind=READ_FILE_KIND`).
@@ -729,13 +731,12 @@ rather than rewritten). With `expose_inventory_tool=True` it exposes `inventory_
 ```python
 from pydantic_ai_harness import RepoContext
 
-RepoContext(walk_up='repo_root')  # also load the ancestors up to the nearest `.git`
+RepoContext()  # loads the ancestors up to the nearest `.git` too
 ```
 
-`walk_up=None` (the default) scans only the working directory; `'repo_root'` walks up to the nearest
-directory holding one of `root_markers` (`('.git',)`; `Coder` uses this); `'all'` walks every ancestor.
-`home_dir` walks up to that ancestor (and stops `'all'` there); it cannot be combined with
-`walk_up='repo_root'`. It is a workspace path (on E2B, `/home/user`, not `Path.home()`); `~` raises
+`walk_up='repo_root'` (the default) walks up to the nearest directory holding one of `root_markers`
+(`('.git',)`); `None` scans only the working directory; `'all'` walks every ancestor.
+`home_dir` walks up to that ancestor, in place of `walk_up`'s stopping point. It is a workspace path (on E2B, `/home/user`, not `Path.home()`); `~` raises
 `UserError`.
 Use keyword-only `autoload_symlink_roots=()` to authorize shared instruction
 targets for autoload only; the default is empty. Authorize only a directory of
@@ -827,7 +828,7 @@ and write host files (`file://`, `s3 cp`), but gets its own empty AWS config and
 - https://pydantic.dev/docs/ai/harness/shell/
 - https://pydantic.dev/docs/ai/harness/modal-sandbox/
 - https://pydantic.dev/docs/ai/harness/e2b-sandbox/
-- https://pydantic.dev/docs/ai/harness/render-sandbox/
+- https://pydantic.dev/docs/ai/harness/render-sandboxes/
 - https://pydantic.dev/docs/ai/harness/sprites-sandbox/
 - https://pydantic.dev/docs/ai/harness/daytona-sandbox/
 - https://pydantic.dev/docs/ai/harness/boxd-sandbox/

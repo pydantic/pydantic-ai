@@ -70,4 +70,7 @@ class DiffsPlugin(Plugin[NoSettings, DepsT]):
 
     async def on_conversation_deleted(self, event: ConversationDeleted) -> None:
         self._checkpoints.pop(event.conversation_id, None)
-        await delete_checkpoint(self.host.workspace, event.conversation_id)
+        workspace = event.workspace or self.host.workspace
+        await delete_checkpoint(workspace, event.conversation_id)
+        if workspace != self.host.workspace:
+            await delete_checkpoint(self.host.workspace, event.conversation_id)
