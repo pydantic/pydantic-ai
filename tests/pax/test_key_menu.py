@@ -3,6 +3,7 @@
 import keyring
 import pytest
 from keyring.errors import KeyringError, NoKeyringError
+from termflow.tui import MenuItem
 from termflow.tui.menu import Menu, MenuResult
 from termflow.tui.textinput import TextInputResult
 
@@ -213,3 +214,7 @@ async def test_status_rows_are_single_lines_and_save_and_close_previews_its_deta
         ['KEY', 'Add API key...', 'Saved KEY in the OS keyring.', storage(), close.label],
     ]
     assert {preview(menu, close) for menu in menus} == {SAVE_AND_CLOSE_DETAILS}
+    first_row = preview(menus[0], MenuItem('No saved API keys'))
+    assert first_row.startswith('No saved API keys\n\nOnly names are displayed.')
+    assert first_row.endswith(f'cannot be renamed. Existing inline credentials are unchanged.\n\n{storage()}')
+    assert labels(build_keys_menu(names=[], message='first\n\nsecond'))[2:4] == ['first', 'second']
