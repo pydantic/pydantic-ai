@@ -638,7 +638,7 @@ async def test_repo_context_global_files_setting_is_tagged_for_older_builds(
         commands=Commands(),
         session_start=lambda: SessionStart(agent=Agent(TestModel())),
     )
-    await older.load('repo_context')
+    await older.load('repo_context', reason='enabled')
     entry = next(entry for entry in older.entries() if entry.name == 'repo_context')
     assert entry.loaded is not None
     assert (

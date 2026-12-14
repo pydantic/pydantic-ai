@@ -627,7 +627,7 @@ class SessionPlugins(Generic[DepsT]):
         if ignored is not None:
             _LOGGER.debug('%s', ignored)
 
-    async def load(self, name: str, *, fresh: bool = False, reason: SessionStartReason = 'enabled') -> None:
+    async def load(self, name: str, *, reason: SessionStartReason, fresh: bool = False) -> None:
         """Import, build the plugin, collect its contributions, and fire `session_start` with `reason`.
 
         A failure leaves nothing registered. Loading a plugin unloads the plugins it includes. A
@@ -1014,12 +1014,13 @@ class SessionPlugins(Generic[DepsT]):
         entry = next((entry for entry in self.entries() if entry.name == name), None)
         if entry is None or self._is_shared(name):
             return
+        was_loaded = entry.loaded is not None
         try:
-            if entry.loaded is not None and (again or not self.wanted(entry)):
+            if was_loaded and (again or not self.wanted(entry)):
                 await self.unload(name)
             now = next((entry for entry in self.entries() if entry.name == name), None)
             if now is not None and self.wanted(now) and now.loaded is None and now.included_in is None:
-                await self.load(name, reason='reloaded' if again else 'enabled')
+                await self.load(name, reason='reloaded' if again and was_loaded else 'enabled')
         except PluginError as exc:
             self._console.print(str(exc), style=theme.color(theme.ERROR), markup=False)
         await self._load_released(entry)
@@ -1051,7 +1052,7 @@ class SessionPlugins(Generic[DepsT]):
 
     async def _load_enabled(self, entry: PluginEntry[DepsT]) -> None:
         """Load an enabled declaration and remember requirements learned from its plugin."""
-        await self.load(entry.name)
+        await self.load(entry.name, reason='enabled')
         # `load` refreshed the entries; only a loaded plugin can say what its settings need.
         loaded = self._entries[entry.name].loaded
         host = loaded.plugin.host if loaded is not None else None
@@ -1081,6 +1082,7 @@ class SessionPlugins(Generic[DepsT]):
         entry = self._entry(name)
         _requested('remove', name)
         requires = self._requirements(entry)
+        was_loaded = entry.loaded is not None
         await self.unload(name)
         # Removed on purpose, like a disable: a session started later in this launch doesn't load it again.
         self._process.launch -= {name}
@@ -1104,7 +1106,7 @@ class SessionPlugins(Generic[DepsT]):
         shipped = self._project.get(name) or self._process.builtin.get(name)
         # Read the restored entry, not `shipped`: a `--minimal` launch shows it disabled until `/plugins enable`.
         if shipped is not None and (restored := self._entry(name)).declaration.enabled and restored.included_in is None:
-            await self.load(name, reason='reloaded')
+            await self.load(name, reason='reloaded' if was_loaded else 'enabled')
         else:
             await self._load_released(entry)
         if shipped is None:
@@ -1123,13 +1125,13 @@ class SessionPlugins(Generic[DepsT]):
             if entry.declaration.factory in included and self.wanted(entry) and entry.included_in is None:
                 # Like `load_all`: one that fails is reported and keeps its error, and the rest still load.
                 try:
-                    await self.load(entry.name)
+                    await self.load(entry.name, reason='enabled')
                 except PluginError as exc:
                     self._console.print(str(exc), style=theme.color(theme.ERROR), markup=False)
 
     async def reload(self, name: str) -> None:
         """Unload, re-import the module, and load again, in every live session."""
-        await self._process.change(name, lambda: self._reload(name), origin=self, again=True)
+        await self._process.change(name, lambda: self._reload(name, reason='reloaded'), origin=self, again=True)
 
     async def reload_here(
         self,
@@ -1162,13 +1164,13 @@ class SessionPlugins(Generic[DepsT]):
             finally:
                 self._session_only = None
 
-    async def _reload(self, name: str, *, reason: SessionStartReason = 'reloaded') -> None:
+    async def _reload(self, name: str, *, reason: SessionStartReason) -> None:
         if not self.wanted(self._entry(name)):
             raise ValueError(f'Plugin {name} is disabled; enable it before reloading.')
         _requested('reload', name)
         await self._load_again(name, fresh=True, reason=reason)
 
-    async def _load_again(self, name: str, *, fresh: bool = False, reason: SessionStartReason = 'reloaded') -> None:
+    async def _load_again(self, name: str, *, reason: SessionStartReason, fresh: bool = False) -> None:
         """Unload and load again, then load what it no longer includes, also when loading fails."""
         await self.unload(name)
         try:
@@ -1204,7 +1206,7 @@ class SessionPlugins(Generic[DepsT]):
             editing.discard(name)
             # Also when the menu fails after saving, so the running plugin matches what is saved.
             if self._entry(name).declaration.settings != before:
-                await self._load_again(name)
+                await self._load_again(name, reason='reloaded')
                 await self._process.follow(name, origin=self, again=True)
 
     def listing(self) -> list[PluginInfo]:
@@ -1281,7 +1283,7 @@ class SessionPlugins(Generic[DepsT]):
         if existing is not None:
             await self.unload(name)
         try:
-            await self.load(name)
+            await self.load(name, reason='reloaded' if loaded else 'enabled')
         except PluginSettingsError:
             del staged[name]
             if loaded:

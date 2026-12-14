@@ -752,7 +752,7 @@ async def test_headless_agent_loads_the_launched_plugin_only(
     real_load = loader.SessionPlugins.load
 
     async def record_load(
-        self: loader.SessionPlugins[None], name: str, *, fresh: bool = False, reason: SessionStartReason = 'enabled'
+        self: loader.SessionPlugins[None], name: str, *, reason: SessionStartReason, fresh: bool = False
     ) -> None:
         loaded_names.append(name)
         await real_load(self, name, fresh=fresh, reason=reason)

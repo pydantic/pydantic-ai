@@ -125,9 +125,10 @@ Twelve `async` methods fire outside the agent run, in the shell:
 | `on_install_progress` | `/update now` started installing a newer Pax, uv printed a line, or the install ended | `stage`, `target`, `text` | no |
 | `on_transcript_selection` | the user selected assistant text with the mouse; a handler still running when the session closes is cancelled | `block`, `start`, `end`, `text` | no |
 
-`SessionStart.reason` says why the plugin loaded: `startup` with the session, `enabled` by
-`/plugins enable` or `add`, `reloaded` by `/plugins reload` or after its settings changed, or
-`requested` when the model loaded it. Work that must happen once, such as a greeting or
+`SessionStart.reason` says why the plugin loaded: `startup` with the session; `enabled` by
+`/plugins enable` or `add`, another session's change, or a plugin that included it being unloaded;
+`reloaded` when it was loaded here just before, as with `/plugins reload` or after its settings
+changed; or `requested` when the model loaded it. Work that must happen once, such as a greeting or
 restoring a conversation, checks `event.reason == 'startup'`.
 
 Use these hooks for Pax's side: the terminal, settings, and conversations. Anything that

@@ -841,7 +841,9 @@ class SessionStart:
     reason: SessionStartReason = 'startup'
     """Why the plugin loaded: with the session, `/plugins enable` or `add`, a reload, or a load the model asked for.
 
-    A reload includes the one after its saved settings change. One-time work checks `reason == 'startup'`.
+    `enabled` also covers a load that follows another session's change, or a plugin that includes it being
+    unloaded. `reloaded` means it was loaded here just before, as when its saved settings change.
+    One-time work checks `reason == 'startup'`.
     """
     conversation_chosen: bool = False
     """Whether launch options (`--resume`, `--continue`, `--session-id`, `--fork-session`) picked `host.conversation`.
