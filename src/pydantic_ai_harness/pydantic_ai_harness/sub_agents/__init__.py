@@ -66,6 +66,7 @@ from pydantic_ai_harness.sub_agents._tasks import (
 from pydantic_ai_harness.sub_agents._toolset import (
     SELF_AGENT_NAME,
     DelegationWorkspaceRequest,
+    SelfDelegate,
     SubAgent,
     SubAgentToolset,
     WorkspaceResolver,
@@ -108,6 +109,7 @@ __all__ = [
     'RemoteSubAgent',
     'SavedTaskProblem',
     'SavedTasks',
+    'SelfDelegate',
     'SubAgent',
     'SubAgentMessageEvent',
     'SubAgentToolset',

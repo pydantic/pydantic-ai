@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Any, Literal
 
@@ -45,7 +45,8 @@ from pydantic_ai.workspaces import (
 )
 from pydantic_ai_harness import DenyUnanswered, HarnessDeprecationWarning
 from pydantic_ai_harness.deny_unanswered import DEFAULT_QUESTION_MESSAGE
-from pydantic_ai_harness.sub_agents import ModelOption, SubAgent, SubAgents, SubAgentToolset
+from pydantic_ai_harness.sub_agents import ModelOption, SelfDelegate, SubAgent, SubAgents, SubAgentToolset
+from pydantic_ai_harness.sub_agents._toolset import _self_sub_agent  # pyright: ignore[reportPrivateUsage]
 
 from ...batch_utils import FAST_BATCH_SETTINGS, SlowBatchTestModel
 from .._deferred_tools import asking_agent, deferring_agent, pending_agent
@@ -386,6 +387,24 @@ class TestDelegation:
         assert result.output == 'all done'
         assert captured['deps'] == 'PARENT'  # deps always forwarded
         assert captured['usage_is_parent'] is True  # usage shared by default
+
+    async def test_deps_factory_builds_the_child_deps(self) -> None:
+        captured: list[str] = []
+
+        worker = Agent(TestModel(custom_output_text='W'), name='worker', deps_type=str)
+
+        @worker.instructions
+        def _capture(ctx: RunContext[str]) -> str:
+            captured.append(ctx.deps)
+            return ''
+
+        parent: Agent[str, str] = Agent(
+            _delegate_then_finish('worker'),
+            deps_type=str,
+            capabilities=[SubAgents(agents=[SubAgent(worker, deps_factory=lambda ctx: ctx.deps.lower())])],
+        )
+        await parent.run('go', deps='PARENT')
+        assert captured == ['parent']
 
     async def test_inherit_tools_exposes_parent_tools_but_not_delegate(self) -> None:
         offered: list[str] = []
@@ -1488,3 +1507,106 @@ class TestIncludeSelf:
         assert isinstance(merged, SubAgents)
         assert merged.include_self
         assert '- self: ' in str(merged.get_instructions())
+
+
+@dataclass(frozen=True)
+class _Job:
+    name: str
+    drafting: bool
+
+
+class TestSelfDelegate:
+    def test_listing_uses_its_description_and_models(self) -> None:
+        capability = SubAgents[None](
+            include_self=SelfDelegate(description='A copy that researches.', models=['fast']),
+            models={'fast': TestModel()},
+        )
+        assert '- self: A copy that researches. (models: fast)' in str(capability.get_instructions())
+
+    def test_listing_keeps_the_default_description(self) -> None:
+        capability = SubAgents[None](include_self=SelfDelegate(read_only=True))
+        assert '- self: A fresh run of this same agent' in str(capability.get_instructions())
+
+    def test_unknown_model_restriction_is_an_error(self) -> None:
+        with pytest.raises(ValueError, match="Sub-agent 'self' restricts `models` to unknown option"):
+            SubAgents[None](include_self=SelfDelegate(models=['deep']), models={'fast': TestModel()})
+
+    def test_has_every_run_control_of_a_sub_agent(self) -> None:
+        """Every field of `SelfDelegate` reaches the delegate, and only `agent` and `name` are left out."""
+        own = {f.name for f in fields(SelfDelegate)}
+        assert own == {f.name for f in fields(SubAgent)} - {'agent', 'name', 'timeout_seconds'}
+
+        def build(ctx: RunContext[None]) -> None:
+            return None
+
+        options = SelfDelegate[None](
+            description='d',
+            models=['fast'],
+            usage_limits=UsageLimits(request_limit=3),
+            timeout=5,
+            max_calls=2,
+            on_failure='f',
+            contain_errors=True,
+            on_model_error='return',
+            read_only=True,
+            resumable=False,
+            can_ask_questions=False,
+            keep_partial_output=True,
+            deps_factory=build,
+        )
+        sub_agent = _self_sub_agent(Agent(TestModel()), options)
+        assert sub_agent.resolved_name == 'self'
+        assert {name: getattr(sub_agent, name) for name in own} == {name: getattr(options, name) for name in own}
+
+    async def test_runs_with_its_own_deps_workspace_and_budget(self, tmp_path: Path) -> None:
+        """The copy gets a job of its own, a read-only workspace, and usage counted apart from the parent's."""
+        seen: dict[str, tuple[bool, bool, bool]] = {}
+        parent_usage: list[RunUsage] = []
+
+        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if _prompt(messages) == 'go' and len(messages) == 1:
+                return _delegate_to_self('research')
+            return ModelResponse(parts=[TextPart(f'{_prompt(messages)} done')])
+
+        agent: Agent[_Job, str] = Agent(
+            FunctionModel(model_fn),
+            deps_type=_Job,
+            capabilities=[
+                SubAgents(
+                    include_self=SelfDelegate(
+                        usage_limits=UsageLimits(request_limit=5),
+                        read_only=True,
+                        deps_factory=lambda ctx: _Job(f'{ctx.deps.name} research', drafting=False),
+                    ),
+                    agent_folders=None,
+                )
+            ],
+        )
+
+        @agent.instructions
+        def _capture(ctx: RunContext[_Job]) -> str:
+            if not parent_usage:
+                parent_usage.append(ctx.usage)
+            job = ctx.deps
+            seen[job.name] = (job.drafting, ctx.workspace.read_only, ctx.usage is parent_usage[0])
+            return ''
+
+        result = await agent.run('go', deps=_Job('report', drafting=True), workspace=LocalWorkspaceBackend(tmp_path))
+        assert _delegate_returns(result) == ['research done']
+        assert seen == {'report': (True, False, True), 'report research': (False, True, False)}
+
+    def test_combining_keeps_its_run_controls(self) -> None:
+        options = SelfDelegate[None](read_only=True)
+        for first, second in [(True, options), (options, True), (options, SelfDelegate[None](read_only=True))]:
+            merged = SubAgents[None].combine([SubAgents(include_self=first), SubAgents(include_self=second)])
+            assert isinstance(merged, SubAgents)
+            assert merged.include_self == options
+
+    def test_combining_different_run_controls_is_an_error(self) -> None:
+        with pytest.raises(UserError, match='set different `include_self` run controls'):
+            SubAgents[None].combine(
+                [
+                    SubAgents(include_self=SelfDelegate(read_only=True)),
+                    SubAgents(include_self=SelfDelegate(max_calls=1)),
+                ]
+            )

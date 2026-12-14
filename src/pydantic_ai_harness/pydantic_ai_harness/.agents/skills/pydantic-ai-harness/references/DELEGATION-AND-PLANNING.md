@@ -174,7 +174,8 @@ orchestrator = Agent(
 ```
 
 `SubAgent(agent, name=None, description=None, models=None, usage_limits=None, timeout=None,
-max_calls=None, on_failure=None, contain_errors=None, on_model_error=None)` sets per-delegate controls.
+max_calls=None, on_failure=None, contain_errors=None, on_model_error=None, deps_factory=None)` sets
+per-delegate controls. `deps_factory=lambda ctx: ...` builds the child's deps from the parent run's context.
 
 `SubAgents` parameters that change behaviour:
 
@@ -203,7 +204,9 @@ max_calls=None, on_failure=None, contain_errors=None, on_model_error=None)` sets
   `path_authority` entry contains it; supply trusted read-only tools too. Managed tasks save the resolved directory and reject
   directory changes on resume. Remote and durable delegations reject this argument.
 - `include_self=False`: `True` lists the running agent as delegate `self` (fresh run with all bound
-  capabilities). `max_depth=3` caps nesting, counting the top-level run.
+  capabilities). `SelfDelegate(...)` (from `pydantic_ai_harness.sub_agents`) does the same with the
+  `SubAgent` run controls minus `agent` and `name`, e.g. `usage_limits`, `read_only=True`, and a
+  `deps_factory` so the copy doesn't carry the parent's job. `max_depth=3` caps nesting, counting the top-level run.
 - `max_retries=2`, `contain_errors=False`, `event_stream_handler=None`, `tool_name='delegate_task'`.
 - Disk agents: `agent_overrides={'name': AgentOverride(model=..., effort='high')}` and
   `tool_resolver` (maps frontmatter `tools` names to toolsets); from `pydantic_ai_harness.sub_agents`.
@@ -213,7 +216,8 @@ Gotchas:
 - Every delegate needs a name (the agent's `name` or `SubAgent(name=...)`), else `ValueError` at
   construction. Duplicate names raise; with `include_self=True`, so does a delegate named `self` (a disk agent named
   `self` is skipped with a warning).
-- Children receive the parent's `deps` (same `AgentDepsT`) and inherit its workspace unless a directory is selected.
+- Children receive the parent's `deps` (same `AgentDepsT`) unless `deps_factory` builds them, and inherit its
+  workspace unless a directory is selected.
 - In tests, override a child's model by nesting overrides:
   `with parent.override(model=m1), child.override(model=m2):` (`SubAgent` runs the same `Agent`).
 - Timeout, own-budget exhaustion, `max_calls` exhaustion, and a child run that ends with

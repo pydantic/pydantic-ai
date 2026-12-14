@@ -62,7 +62,7 @@ A delegate's name, used by the parent model and in the prompt listing, is the ag
 
 ## Deps, usage, tools, and capabilities
 
-- **Deps are forwarded.** Each sub-agent gets the parent run's `deps`, so it shares the parent's `AgentDepsT` (every sub-agent is an `AbstractAgent[AgentDepsT, Any]`).
+- **Deps are forwarded.** Each sub-agent gets the parent run's `deps`, so it shares the parent's `AgentDepsT` (every sub-agent is an `AbstractAgent[AgentDepsT, Any]`). A delegate's `deps_factory` builds its deps from the parent run's context instead.
 - **The workspace is inherited**, unless `workspace_resolver` selects another directory. Parent read-only restrictions still apply.
 - **Usage is shared by default.** Each sub-agent run gets the parent's `usage`, so token usage aggregates and a parent `usage_limits` applies across the whole agent tree. Set `forward_usage=False` to give each sub-agent run its own accounting.
 - **The parent's tools are not passed on.** A sub-agent runs with its own tools. To delegate to an agent with all of the parent's tools and capabilities, use `include_self=True` (see below).
@@ -91,9 +91,45 @@ agent = Agent(
 - The deprecated `inherit_tools` does not apply to `self`, whose tools are already the parent's. The name `self` is reserved: an explicit delegate with that name is an error, and a disk definition with that name is skipped with a warning.
 - **On Temporal, `agent_folders` is not supported.** Disk-loaded sub-agents add a toolset at run time, which Temporal refuses, so leave `agent_folders` unset. With `include_self=True`, `delegate_task` runs in the workflow so delegations to `self` record the child's model requests and tools as activities (register any `Model` instance from `models` with `TemporalDurability(models=...)`), and delegations to other agents run in the `delegate` capability activity (which carries the parent run's model across). Without `include_self`, delegations run in a tool activity, or in a child workflow when you opt in (see [Delegates as child workflows](#delegates-as-child-workflows)); neither has the parent run's model, so a delegate needs a model of its own (or, in an activity, a `models` option); see [delegation on Temporal](https://pydantic.dev/docs/ai/capabilities/durable_execution/temporal/#harness-workspace-capabilities).
 
+### Run controls for `self`
+
+Pass a `SelfDelegate` instead of `True` to give `self` the [per-delegate run controls](#per-delegate-run-controls) an explicit `SubAgent` takes, and a `description` that replaces its listing. The delegate is the same agent with the same deps, so it also has whatever job the parent's deps give it. When that job is the parent's and not the delegate's, such as a draft only the parent should write, `deps_factory` builds the delegate's deps from the parent run's context:
+
+```python
+from dataclasses import dataclass, replace
+
+from pydantic_ai import Agent
+from pydantic_ai.usage import UsageLimits
+from pydantic_ai_harness import SubAgents
+from pydantic_ai_harness.sub_agents import SelfDelegate
+
+
+@dataclass
+class Deps:
+    draft_id: int | None
+
+
+agent = Agent(
+    'anthropic:claude-opus-5-5',
+    deps_type=Deps,
+    capabilities=[
+        SubAgents(
+            include_self=SelfDelegate(
+                description='A fresh copy of this agent for a self-contained research question. It does not draft.',
+                usage_limits=UsageLimits(request_limit=20),
+                read_only=True,
+                deps_factory=lambda ctx: replace(ctx.deps, draft_id=None),
+            )
+        )
+    ],
+)
+```
+
+With `usage_limits` set, the copy counts its own requests and tokens against that budget rather than sharing the parent's limits, as for any `SubAgent`.
+
 ## Per-delegate run controls
 
-Each `SubAgent` carries its own budgets; one with none set runs with the `SubAgents` defaults.
+Each `SubAgent` carries its own budgets; one with none set runs with the `SubAgents` defaults. A `SelfDelegate` takes the same fields for `self` (see [Run controls for `self`](#run-controls-for-self)).
 
 ```python
 from pydantic_ai import Agent
@@ -127,6 +163,7 @@ orchestrator = Agent(
 | `contain_errors` | Whether an unexpected crash in this delegate returns to the parent as a bounded `ModelRetry` instead of aborting the parent run. Unset inherits `SubAgents(contain_errors=...)` (off). |
 | `keep_partial_output` | Whether a child stopped by `timeout` or its own `usage_limits` passes its last text response to the parent. Off by default. |
 | `read_only` | Wrap the child's workspace in `ReadOnlyWorkspace`, which refuses commands and file changes through the workspace API. Off by default. |
+| `deps_factory` | Build the child run's `deps` from the parent run's context, in place of the parent's `deps`. Called once per delegation, and again when a task is resumed. |
 
 ## Per-delegation model selection
 

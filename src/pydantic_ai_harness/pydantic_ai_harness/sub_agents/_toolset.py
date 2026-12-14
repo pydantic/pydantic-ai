@@ -348,6 +348,13 @@ class SubAgent(Generic[AgentDepsT]):
     output validation and can be text the child rejected, so leave this off for a child whose guardrails keep content
     from its parent."""
 
+    deps_factory: Callable[[RunContext[AgentDepsT]], AgentDepsT] | None = dataclass_field(default=None, kw_only=True)
+    """Builds the child run's `deps` from the delegating run's context. Unset passes on the parent run's `deps`.
+
+    Called at the start of each delegation, and again when a task is resumed. Use it to give a delegate deps that
+    differ from the parent's, such as a copy of the running agent (`SelfDelegate`) that should not see the job the
+    parent is doing."""
+
     def __post_init__(self) -> None:
         if self.timeout_seconds is not None:
             if self.timeout is not None:
@@ -360,6 +367,83 @@ class SubAgent(Generic[AgentDepsT]):
     def resolved_name(self) -> str | None:
         """The delegate's name: `name` if set, else the agent's own `name`."""
         return self.name or self.agent.name
+
+
+@dataclass(frozen=True, kw_only=True)
+class SelfDelegate(Generic[AgentDepsT]):
+    """The run controls of a delegation to the running agent, passed as `SubAgents(include_self=...)`.
+
+    `include_self=True` lists the running agent as `self` with the `SubAgents` defaults. A `SelfDelegate` lists it the
+    same way, with the per-delegate controls an explicit `SubAgent` takes. Each field means what the `SubAgent` field
+    of the same name does. There is no `agent` or `name`: the delegate is the running agent, named `self`.
+
+    ```python
+    from pydantic_ai.usage import UsageLimits
+    from pydantic_ai_harness.sub_agents import SelfDelegate, SubAgents
+
+    SubAgents(include_self=SelfDelegate(usage_limits=UsageLimits(request_limit=20), read_only=True))
+    ```
+    """
+
+    description: str | None = None
+    """Description for the system-prompt listing, in place of the built-in description of `self`."""
+
+    models: Sequence[str] | None = None
+    """See `SubAgent.models`."""
+
+    usage_limits: UsageLimits | None = None
+    """See `SubAgent.usage_limits`."""
+
+    timeout: float | None = None
+    """See `SubAgent.timeout`."""
+
+    max_calls: int | None = None
+    """See `SubAgent.max_calls`."""
+
+    on_failure: str | None = None
+    """See `SubAgent.on_failure`."""
+
+    contain_errors: bool | None = None
+    """See `SubAgent.contain_errors`."""
+
+    on_model_error: Literal['retry', 'return'] | None = None
+    """See `SubAgent.on_model_error`."""
+
+    read_only: bool = False
+    """See `SubAgent.read_only`."""
+
+    resumable: bool = True
+    """See `SubAgent.resumable`."""
+
+    can_ask_questions: bool = True
+    """See `SubAgent.can_ask_questions`."""
+
+    keep_partial_output: bool = False
+    """See `SubAgent.keep_partial_output`."""
+
+    deps_factory: Callable[[RunContext[AgentDepsT]], AgentDepsT] | None = None
+    """See `SubAgent.deps_factory`."""
+
+
+def _self_sub_agent(agent: AbstractAgent[AgentDepsT, Any], options: SelfDelegate[AgentDepsT]) -> SubAgent[AgentDepsT]:
+    """The running agent as a delegate named `self`, with the run controls of `options`."""
+    return SubAgent(
+        agent,
+        name=SELF_AGENT_NAME,
+        description=options.description,
+        models=options.models,
+        usage_limits=options.usage_limits,
+        timeout=options.timeout,
+        max_calls=options.max_calls,
+        on_failure=options.on_failure,
+        contain_errors=options.contain_errors,
+        on_model_error=options.on_model_error,
+        read_only=options.read_only,
+        resumable=options.resumable,
+        can_ask_questions=options.can_ask_questions,
+        keep_partial_output=options.keep_partial_output,
+        deps_factory=options.deps_factory,
+    )
 
 
 @dataclass
@@ -620,7 +704,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
 
     Each delegation runs the child agent in a fresh run with its own message
     history, so the sub-agent never sees the parent conversation. The parent's
-    `deps` are forwarded; its `usage` is shared when enabled; its tools are
+    `deps` are forwarded unless a delegate's `deps_factory` builds its own; its `usage` is shared when enabled; its tools are
     inherited when enabled; any `shared_capabilities` are applied to every
     sub-agent run; and sub-agent events are streamed to `event_stream_handler`
     when one is set. Per-delegate run controls come from each `SubAgent`.
@@ -643,7 +727,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         contain_errors: bool,
         call_counts: dict[str, dict[str, int]],
         models: Mapping[str, ModelOption] | None = None,
-        include_self: bool = False,
+        include_self: bool | SelfDelegate[AgentDepsT] = False,
         max_depth: int = DEFAULT_MAX_DEPTH,
         id: str | None = None,
         task_control: TaskControl | None = None,
@@ -689,10 +773,15 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         )
         self._workspace_resolver = workspace_resolver
         self._models: dict[str, ModelOption] = dict(models or {})
-        self._include_self = include_self
+        self._include_self = include_self is not False
+        self._self_options: SelfDelegate[AgentDepsT] = (
+            include_self if isinstance(include_self, SelfDelegate) else SelfDelegate()
+        )
         self._max_depth = max_depth
         for name, sub_agent in self._agents.items():
             validate_restriction(name, sub_agent.models, self._models)
+        if self._include_self:
+            validate_restriction(SELF_AGENT_NAME, self._self_options.models, self._models)
         # Run-scoped delegation counts, keyed by run_id then sub-agent name.
         # Shared with the capability, which clears each run's entry in wrap_run.
         self._call_counts = call_counts
@@ -705,7 +794,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         # `task_control`, `delegate_task` itself stays in a unit so other delegates don't make model requests in
         # workflow code. With `dynamic_agents` or `task_control`, the roster, tasks, and the tools that read them
         # stay in the workflow too.
-        in_workflow = include_self or dynamic_agents is not None or task_control is not None
+        in_workflow = self._include_self or dynamic_agents is not None or task_control is not None
         self.add_function(
             self.delegate_task,
             name=tool_name,
@@ -1099,7 +1188,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
             agent = ctx.agent
             if agent is None:  # pragma: no cover - the running agent is always set during a run
                 raise UserError('Delegating to the running agent requires `RunContext.agent`.')
-            return SubAgent(agent, name=SELF_AGENT_NAME)
+            return _self_sub_agent(agent, self._self_options)
         owner = DelegationTasks.current()
         if owner is not None and agent_name in owner.agents:
             return owner.agents[agent_name]
@@ -1799,18 +1888,22 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
     ) -> Coroutine[Any, Any, AgentRunResult[Any]]:
         """The child run, dropping token counting inherited from the parent if the child's model can't count.
 
+        The child gets the deps `SubAgent.deps_factory` builds, or the parent's.
         Token counting the delegate asks for in its own `usage_limits` is kept, as on a top-level run.
         `messages` receives the messages the run that counts added, also when it raises or is cancelled.
         `resume` continues the child from its history with answers to the deferred calls it stopped on.
         """
         prompt, message_history, deferred_tool_results = _child_inputs(task, record, resume)
         attempted = False
+        deps = ctx.deps
 
         async def start(limits: UsageLimits | None) -> AgentRunResult[Any]:
             # `run_with_count_tokens_fallback` may start the child a second time. That is a new run:
             # `StepPersistence` rejects a reused run id, and the record keeps the messages of the run
-            # that counts rather than `DelegationTasks` capturing the first run's.
-            nonlocal attempted
+            # that counts rather than `DelegationTasks` capturing the first run's. Both runs get the same deps.
+            nonlocal attempted, deps
+            if not attempted and sub_agent.deps_factory is not None:
+                deps = sub_agent.deps_factory(ctx)
             if attempted and record is not None:
                 record.run_id = uuid4().hex
             attempted = True
@@ -1818,7 +1911,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
                 try:
                     return await sub_agent.agent.run(
                         prompt,
-                        deps=ctx.deps,
+                        deps=deps,
                         model=model,
                         model_settings=settings,
                         usage=usage,

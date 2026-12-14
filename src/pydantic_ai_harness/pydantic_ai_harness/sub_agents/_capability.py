@@ -52,6 +52,7 @@ from pydantic_ai_harness.sub_agents._toolset import (
     DEFAULT_MAX_DEPTH,
     SELF_AGENT_NAME,
     RecordedDelegation,
+    SelfDelegate,
     SubAgent,
     SubAgentToolset,
     WorkspaceResolver,
@@ -73,6 +74,31 @@ _TASK_CONTROL_INSTRUCTIONS = (
 ToolResolver = Callable[[str], 'Sequence[AgentToolset[object]] | None']
 """Maps one tool name from a disk definition's `tools` list to the toolsets that
 provide it, or `None` when the name is unknown (the loader warns and skips it)."""
+
+
+def _listing_line(name: str, description: str | None, models: Sequence[str] | None) -> str:
+    """One delegate's line in the prompt listing: its name, description, and any model restriction."""
+    restriction = f' (models: {", ".join(models)})' if models else ''
+    return f'- {name}: {description}{restriction}' if description else f'- {name}{restriction}'
+
+
+def _merged_include_self(
+    first: bool | SelfDelegate[AgentDepsT], other: bool | SelfDelegate[AgentDepsT], capability_id: str | None
+) -> bool | SelfDelegate[AgentDepsT]:
+    """`include_self` of two merged capabilities: on if either has it, with the run controls one of them sets.
+
+    Raises:
+        UserError: both set different run controls for `self`.
+    """
+    if not isinstance(other, SelfDelegate):
+        return first or other
+    if isinstance(first, SelfDelegate) and first != other:
+        raise UserError(
+            f'Capability id {capability_id!r} is used by multiple SubAgents capabilities that set different '
+            f'`include_self` run controls ({first!r} and {other!r}). Give them distinct `id`s to keep both, or '
+            'make them agree.'
+        )
+    return other
 
 
 def _folder_path(folder: str | Path) -> str:
@@ -115,7 +141,7 @@ def _durably_unsupported(capability: SubAgents[Any], spec: DurabilityEngineSpec)
     control = capability.task_control
     assert control is not None
     found = {
-        'include_self': capability.include_self,
+        'include_self': capability.include_self is not False,
         'remote_agents': bool(control.remote_agents),
         # A durable unit has no live link back to stream its run's events through.
         'forward_events': control.forward_events,
@@ -154,9 +180,9 @@ class SubAgents(AbstractCapability[AgentDepsT]):
     appended rather than rewritten.
 
     Delegates come from `agents`, from Markdown or TOML definitions under `agent_folders`, and,
-    with `include_self=True`, from the running agent itself. With a `models` menu, `delegate_task`
+    with `include_self`, from the running agent itself. With a `models` menu, `delegate_task`
     also takes a `model` argument naming one of its keys. The parent's `deps` are forwarded to
-    each sub-agent, and delegations nest at most `max_depth` levels.
+    each sub-agent unless its `deps_factory` builds others, and delegations nest at most `max_depth` levels.
 
     ```python
     from pydantic_ai import Agent
@@ -323,8 +349,12 @@ class SubAgents(AbstractCapability[AgentDepsT]):
     that resumes must use the same instance, in the same process. Pass the same `DeferredStateStore` to every
     process that may resume a run another one started."""
 
-    include_self: bool = False
-    """If `True`, the roster also lists the running agent itself, as `self`.
+    include_self: bool | SelfDelegate[AgentDepsT] = False
+    """If `True` or a `SelfDelegate`, the roster also lists the running agent itself, as `self`.
+
+    A `SelfDelegate` gives that delegate the per-delegate run controls an explicit `SubAgent` takes, such as its
+    own `usage_limits`, `read_only`, and a `deps_factory` that builds its deps from the parent's. With `True`, it runs
+    with the `SubAgents` defaults and the parent's `deps`.
 
     A delegation to `self` starts a fresh run of `RunContext.agent` on the parent run's model
     (or the `models` option the parent picks), so the delegate has every capability, toolset, and instruction bound to that `Agent` --
@@ -473,6 +503,8 @@ class SubAgents(AbstractCapability[AgentDepsT]):
         self._menu = {key: as_option(value) for key, value in self.models.items()}
         for name, sub_agent in by_name.items():
             validate_restriction(name, sub_agent.models, self._menu)
+        if isinstance(self.include_self, SelfDelegate):
+            validate_restriction(SELF_AGENT_NAME, self.include_self.models, self._menu)
         self._validate_task_control()
 
     def _explicit_agents_by_name(self) -> dict[str, SubAgent[AgentDepsT]]:
@@ -766,11 +798,13 @@ class SubAgents(AbstractCapability[AgentDepsT]):
         return bool(self._by_name or self.include_self or self._remote_agents or self.dynamic_agents)
 
     def _agent_listing(self) -> str:
-        lines: list[str] = [f'- {SELF_AGENT_NAME}: {_SELF_DESCRIPTION}'] if self.include_self else []
+        lines: list[str] = []
+        if self.include_self is not False:
+            options = self.include_self if isinstance(self.include_self, SelfDelegate) else SelfDelegate[AgentDepsT]()
+            lines.append(_listing_line(SELF_AGENT_NAME, options.description or _SELF_DESCRIPTION, options.models))
         for name, sub_agent in self._by_name.items():
             description = sub_agent.description or sub_agent.agent.description
-            restriction = f' (models: {", ".join(sub_agent.models)})' if sub_agent.models else ''
-            lines.append(f'- {name}: {description}{restriction}' if description else f'- {name}{restriction}')
+            lines.append(_listing_line(name, description, sub_agent.models))
         lines.extend(
             f'- {remote.name}: {remote.description}' if remote.description else f'- {remote.name}'
             for remote in self._remote_agents
@@ -916,7 +950,7 @@ class SubAgents(AbstractCapability[AgentDepsT]):
                     )
             merged_agents.extend(other.agents)
             merged_models.update(other.models)
-            include_self = include_self or other.include_self
+            include_self = _merged_include_self(include_self, other.include_self, first.id)
 
         merged = replace_no_init(first, agents=merged_agents, models=merged_models, include_self=include_self)
         merged._build_roster([])
