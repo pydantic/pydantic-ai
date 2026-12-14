@@ -427,7 +427,8 @@ class SpecPolicy:
 
     A Pydantic model validates them, and all of its fields, dumped to JSON-compatible values and defaults
     included, are what the capability gets, so a field defaulting to `None` passes `None` explicitly: set
-    `extra='forbid'` on it to refuse arguments it doesn't list. A function gets them
+    `extra='forbid'` on it to refuse arguments it doesn't list. Type a secret field, like an `MCP` token, as
+    `str` rather than `SecretStr`: the JSON dump masks a `SecretStr`, and the capability would get the mask. A function gets them
     as a dict of keyword arguments and returns the ones to use, or raises a `ValueError` or `TypeError` to
     refuse them. Arguments given positionally are passed by the names of the capability's `from_spec`
     parameters. A checked capability's arguments can't be `{{ ... }}` templates, which render per run,
