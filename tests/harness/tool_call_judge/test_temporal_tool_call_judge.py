@@ -91,16 +91,21 @@ class ReplayedHungJudgeAgent:
 
 def _activities(history: WorkflowHistory) -> tuple[list[str], list[str]]:
     """The scheduled names of the activities the history recorded as completed, and as failed."""
-    scheduled: dict[int, str] = {}
-    completed: list[str] = []
-    failed: list[str] = []
-    for event in history.events:
-        if event.HasField('activity_task_scheduled_event_attributes'):
-            scheduled[event.event_id] = event.activity_task_scheduled_event_attributes.activity_type.name
-        elif event.HasField('activity_task_completed_event_attributes'):
-            completed.append(scheduled[event.activity_task_completed_event_attributes.scheduled_event_id])
-        elif event.HasField('activity_task_failed_event_attributes'):
-            failed.append(scheduled[event.activity_task_failed_event_attributes.scheduled_event_id])
+    scheduled = {
+        event.event_id: event.activity_task_scheduled_event_attributes.activity_type.name
+        for event in history.events
+        if event.HasField('activity_task_scheduled_event_attributes')
+    }
+    completed = [
+        scheduled[event.activity_task_completed_event_attributes.scheduled_event_id]
+        for event in history.events
+        if event.HasField('activity_task_completed_event_attributes')
+    ]
+    failed = [
+        scheduled[event.activity_task_failed_event_attributes.scheduled_event_id]
+        for event in history.events
+        if event.HasField('activity_task_failed_event_attributes')
+    ]
     return completed, failed
 
 
