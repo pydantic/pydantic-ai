@@ -178,7 +178,7 @@ defines it:
   pull request's copy. `ci.yml`, `pax-web.yml`, `pax-web-bundle.yml` and `live-service-images-daily.yml`
   call `setup-uv` and `build-pax-web-ui` this way.
 - **A privileged job** checks out the default branch and calls `./.github/actions/<name>` for a
-  shell-only action: `setup-douwebot-tools`, `fetch-dynamic-prompt` and `install-subprocess-isolation-deps`.
+  shell-only action (any job may call one with `./`): `setup-douwebot-tools`, `fetch-dynamic-prompt` and `install-subprocess-isolation-deps`.
   When it needs a remote action, it calls that action itself: the disabled `harness-localstack-integration` job
   calls `astral-sh/setup-uv`. Never call `$/` from such a job, and never add a `uses:` of a remote action
   to a shell-only action or an `if: false` step that restates one.

@@ -727,7 +727,9 @@ def test_setup_douwebot_tools_installs_opencode_from_its_lockfile():
     assert 'npm ci --prefix "$tools/opencode" --ignore-scripts' in install
     assert 'ln -f "$opencode/cli-linux-x64/bin/opencode" "$opencode/cli/bin/opencode.exe"' in install
     for caller in ('ci.yml', 'community-demand.yml', 'feature-digest.yml', 'shared/engine-refuseless.md'):
-        assert "actions/setup-douwebot-tools/package-lock.json'" in (WORKFLOW.parent / caller).read_text(encoding='utf-8')
+        text = (WORKFLOW.parent / caller).read_text(encoding='utf-8')
+        assert "actions/setup-douwebot-tools/package-lock.json'" in text
+        assert "github.ref == 'refs/heads/main'" in text or caller == 'ci.yml'
 
     manifest = json.loads((SETUP_TOOLS / 'package.json').read_text())
     lock = json.loads((SETUP_TOOLS / 'package-lock.json').read_text())

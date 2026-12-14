@@ -80,17 +80,3 @@ rules:
   # (see `.github/workflows/AGENTS.md`). The audit's `$/` suggestion applies to the second kind only.
   self-repository:
     disable: true
-
-  # The docs deploy tokens are limited to `repositories: unified-docs`. zizmor 1.33 started
-  # flagging an app token that names no `permission-<name>` input.
-  github-app:
-    ignore:
-      - ci.yml
-      - manually-deploy-docs.yml
-
-  # `at-claude.yml` reacts only to a thread that a user with `write` or `admin` permission wrote, as
-  # the `at-claude-maintainer-threads` check of the policy guard enforces. zizmor 1.33 started
-  # flagging `issue_comment`.
-  dangerous-triggers:
-    ignore:
-      - at-claude.yml

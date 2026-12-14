@@ -2449,11 +2449,12 @@ jobs:
         with:
           persist-credentials: false
 
-      # Holds a secret, so it runs no local action from the PR checkout, and calls `setup-uv` itself.
+      # Holds a secret, so it runs no local action from the PR checkout, and restores no cache on a pull
+      # request event. It calls `setup-uv` itself, without the local action's retry.
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           python-version: "3.14"
-          enable-cache: true
+          enable-cache: ${{ github.event_name != 'pull_request' }}
           cache-suffix: harness-localstack
           save-cache: ${{ github.ref == 'refs/heads/main' }}
           download-from-astral-mirror: false
@@ -3060,7 +3061,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Generate app token
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0 # zizmor: ignore[github-app] -- limited to `repositories: unified-docs`
         id: app-token
         with:
           client-id: ${{ vars.DOCS_CLIENT_ID }}

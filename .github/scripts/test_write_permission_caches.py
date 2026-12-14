@@ -4,6 +4,7 @@ no cache.
 
 from __future__ import annotations
 
+import re
 import sys
 from collections.abc import Iterator
 from pathlib import Path
@@ -38,6 +39,26 @@ def test_jobs_with_write_permissions_build_from_clean_caches():
         job_id: list(_caches(job.steps)) for job_id, job in _jobs_with_write_permissions() if job_id not in EXEMPT
     }
     assert {job_id: found for job_id, found in caches.items() if found} == {}
+
+
+def _privileged_jobs() -> Iterator[tuple[tuple[str, str], Job]]:
+    """Jobs with a write permission, and jobs that hold a secret other than `GITHUB_TOKEN`."""
+    for path in sorted((GITHUB / 'workflows').glob('*.yml')):
+        raw = load(path)
+        assert isinstance(raw, dict)
+        workflow = Workflow.model_validate(raw)
+        for name, job in workflow.jobs.items():
+            holds_secret = re.search(r'secrets\.(?!GITHUB_TOKEN\b)', str(raw['jobs'][name]))
+            if holds_secret or _has_write(workflow.permissions if job.permissions is None else job.permissions):
+                yield (path.name, name), job
+
+
+def test_privileged_jobs_run_no_local_action_with_a_dollar_slash_reference():
+    """`$/` is the running workflow's commit, the pull request's merge commit on a pull request event."""
+    calls = {
+        job_id: [step.uses for step in job.steps if step.uses.startswith('$/')] for job_id, job in _privileged_jobs()
+    }
+    assert {job_id: uses for job_id, uses in calls.items() if uses} == {}
 
 
 def test_jobs_with_write_permissions_call_only_local_workflows():
