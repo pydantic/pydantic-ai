@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+
 try:
     import absurd_sdk  # noqa: F401  # pyright: ignore[reportUnusedImport]
 except ImportError as _import_error:
@@ -12,7 +14,9 @@ except ImportError as _import_error:
 
 from collections import Counter
 from collections.abc import Mapping
+from contextlib import ExitStack
 from dataclasses import dataclass
+from functools import partial
 from typing import Any, ClassVar, Literal
 from weakref import WeakKeyDictionary
 
@@ -26,11 +30,13 @@ from pydantic_ai.durable_exec import (
     DurabilityEngineSpec,
     conversation_id_from_run_id,
 )
+from pydantic_ai.external_events import external_event_scope
 from pydantic_ai.models import Model
 from pydantic_ai.run import AgentRunResult
 from pydantic_ai.tools import AgentDepsT, RunContext
 
 from ._context import ENGINE_NAME, current_async_task_context
+from ._external_events import AbsurdExternalEventWaiter
 from ._operation_backend import AbsurdOperationBackend
 
 AbsurdParallelExecutionMode = Literal['sequential', 'parallel_ordered_events']
@@ -41,14 +47,74 @@ _default_run_counts: WeakKeyDictionary[AsyncTaskContext, Counter[str]] = WeakKey
 """Agent runs that drew a default `run_id`, per agent name, in each attempt of a task."""
 
 
+class _RecordingFailed:
+    """Stands in for a replay patch answer whose recording failed in this attempt."""
+
+
+_patch_answers: WeakKeyDictionary[AsyncTaskContext, dict[str, asyncio.Task[bool] | bool | _RecordingFailed]] = (
+    WeakKeyDictionary()
+)
+"""Each replay patch's answer, per patch ID, in each attempt of a task, shared by the agent runs in it.
+
+While it's being recorded, the recording task stands in for it, so a run that asks meanwhile waits for it rather than
+recording a second marker. The task keeps the context it runs in, and with it the attempt's task context, alive, so
+once done it's replaced by its answer, or by a `_RecordingFailed`.
+"""
+
+
+def _has_unreached_checkpoints(task: AsyncTaskContext) -> bool:
+    """Whether the task recorded a checkpoint that this attempt hasn't reached yet.
+
+    Absurd loads every checkpoint the task recorded when an attempt starts, and names the `n`th step of a name
+    `name#n` (the first just `name`), counting the steps this attempt has started per name. A step whose own name
+    ends in `#<n>`, with `n` from 2, can't be told apart from the `n`th step of the rest, so it counts as reached
+    when either is.
+    """
+    reached = task._step_name_counter  # pyright: ignore[reportPrivateUsage]
+    for checkpoint_name in task._checkpoint_cache:  # pyright: ignore[reportPrivateUsage]
+        if checkpoint_name in reached:
+            continue
+        name, separator, occurrence = checkpoint_name.rpartition('#')
+        if not (separator and occurrence.isdigit() and 2 <= int(occurrence) <= reached.get(name, 0)):
+            return True
+    return False
+
+
+async def _record_patch_answer(task: AsyncTaskContext, patch_id: str) -> bool:
+    """Answer whether this task takes the patch, and record the answer, or read the one an earlier attempt recorded.
+
+    Steps are found by name and occurrence, so a step the patch adds can take a recorded step's place. A task recorded
+    past this point without the patch has checkpoints ahead of this attempt, and keeps its old path; a task with none
+    ahead takes the new one. The answer is recorded under a name only this patch uses, which shifts no other step.
+    """
+
+    async def decide() -> bool:
+        return not _has_unreached_checkpoints(task)
+
+    return await task.step(f'pydantic_ai:patch:{patch_id}', decide)
+
+
+def _settle_patch_answer(
+    answers: dict[str, asyncio.Task[bool] | bool | _RecordingFailed], patch_id: str, recording: asyncio.Task[bool]
+) -> None:
+    # A failed recording may have taken the marker's occurrence already, so recording again in this attempt would
+    # record it as `#2`, which a later attempt finds ahead of its own marker. The attempt fails instead, and the task's
+    # next attempt records it in the marker's place.
+    if recording.cancelled() or recording.exception() is not None:
+        answers[patch_id] = _RecordingFailed()
+    else:
+        answers[patch_id] = recording.result()
+
+
 @dataclass(init=False)
 class AbsurdDurability(BaseDurabilityCapability[AgentDepsT]):
     """Capability that makes an agent durable by checkpointing its I/O into Absurd steps.
 
     Run the agent inside an async Absurd task handler: every model request, MCP call, and function
-    tool call becomes a step, so a retried task resumes from the last completed step. The waits
-    between polls of a background response or a `BatchModelRequests` batch are Absurd sleeps, which
-    suspend the task until they're over. Outside a task the capability is transparent.
+    or dynamic toolset tool call becomes a step, so a retried task resumes from the last completed
+    step. The waits between polls of a background response or a `BatchModelRequests` batch are
+    Absurd sleeps, which suspend the task until they're over. Outside a task the capability is
+    transparent.
 
     Example:
         ```python {test="skip"}
@@ -73,10 +139,15 @@ class AbsurdDurability(BaseDurabilityCapability[AgentDepsT]):
         durable_unit_noun='step',
         durable_container_noun='task',
         codec=JSON_CODEC,
-        wrapped_toolset_kinds=frozenset({'function', 'mcp'}),
-        toolset_lifecycles={'function': 'enter-never', 'mcp': 'enter-never'},
+        wrapped_toolset_kinds=frozenset({'function', 'mcp', 'dynamic'}),
+        toolset_lifecycles={'function': 'enter-never', 'mcp': 'enter-never', 'dynamic': 'enter-never'},
         unsupported_runtime_toolset_kinds=frozenset({'function', 'mcp', 'dynamic'}),
         control_flow_error_types=(SuspendTask,),
+        # A retried run re-runs the task handler, which finds each step's checkpoint by name and occurrence count.
+        replays_orchestrator_code=True,
+        # Steps are numbered as they start, and a durable sleep, like a model error's `retry_after` wait,
+        # suspends the task by ending the run.
+        _steps_identified_by_start_order=True,
     )
     # Absurd has no non-retryable error type, so a serialization failure retries under the task's `RetryStrategy`.
 
@@ -127,6 +198,24 @@ class AbsurdDurability(BaseDurabilityCapability[AgentDepsT]):
         counts[self.name] += 1
         return f'{task.task_id}:{self.name}:{index}'
 
+    async def _patched(self, patch_id: str) -> bool:
+        task = current_async_task_context()
+        # Only asked in the durable context, which guarantees a task.
+        assert task is not None
+        answers = _patch_answers.setdefault(task, {})
+        answer = answers.get(patch_id)
+        if isinstance(answer, bool):
+            return answer
+        if isinstance(answer, _RecordingFailed):
+            raise RuntimeError(
+                f'Recording the answer for replay patch {patch_id!r} failed earlier in this attempt of the task, '
+                'so it can only be asked again when the task is retried.'
+            )
+        if answer is None:
+            answer = answers[patch_id] = asyncio.ensure_future(_record_patch_answer(task, patch_id))
+            answer.add_done_callback(partial(_settle_patch_answer, answers, patch_id))
+        return await asyncio.shield(answer)
+
     def get_default_conversation_id(self, run_id: str) -> str | None:
         return conversation_id_from_run_id(run_id) if self.in_durable_context else None
 
@@ -134,8 +223,11 @@ class AbsurdDurability(BaseDurabilityCapability[AgentDepsT]):
         return AbsurdOperationBackend(agent_name=self.name, default_model_id=self.default_model_id)
 
     async def wrap_run(self, ctx: RunContext[AgentDepsT], *, handler: WrapRunHandler) -> AgentRunResult[Any]:
-        """Apply the configured parallel-execution mode to every run, inside a task or not."""
+        """Apply the configured parallel-execution mode to every run, and wait for external events durably in a task."""
         agent = self.agent
         assert agent is not None
-        with agent.parallel_tool_call_execution_mode(self._parallel_execution_mode):
+        with ExitStack() as stack:
+            stack.enter_context(agent.parallel_tool_call_execution_mode(self._parallel_execution_mode))
+            if self.in_durable_context:
+                stack.enter_context(external_event_scope(AbsurdExternalEventWaiter(self.name)))
             return await super().wrap_run(ctx, handler=handler)

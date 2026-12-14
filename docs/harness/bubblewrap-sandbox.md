@@ -52,7 +52,7 @@ The host the commands run on must run Linux, with the `bubblewrap` package insta
 
 `BubblewrappedWorkspace` wraps another workspace capability and runs its commands in `bwrap` on that workspace's host. Wrap [`SSHWorkspace`](ssh-workspace.md) to confine commands on a remote host, or `LocalWorkspace` to confine them on this one:
 
-```python {test="skip"}
+```python {test="skip - runs commands over SSH on a build box"}
 from pydantic_ai import Agent
 from pydantic_ai_harness import BubblewrappedWorkspace, Coder, SSHWorkspace
 
@@ -119,7 +119,7 @@ For an agent you don't trust, give it its own user on the host, or use a VM-back
 
 The capability builds a `BubblewrapWorkspace` around the wrapped workspace. You can also use it directly, around any workspace. It is a [`WrapperWorkspace`](../workspace-custom.md#wrapping-a-workspace):
 
-```python {test="skip"}
+```python
 from pydantic_ai.workspaces import CommandResult, Workspace
 from pydantic_ai_harness import BubblewrapWorkspace, SSHWorkspaceBackend
 

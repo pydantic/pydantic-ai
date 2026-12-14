@@ -29,27 +29,48 @@ If you're using a web framework not based on Starlette (e.g. Django or Flask) or
 
 Besides the request, [`UIAdapter.dispatch_request()`][pydantic_ai.ui.UIAdapter.dispatch_request] takes the agent, the same optional arguments as [`Agent.run_stream_events()`](../agent.md#running-agents), an optional `on_complete` callback for successful runs, and an optional `on_cancel` callback that receives [`RunCancelled`][pydantic_ai.exceptions.RunCancelled] for [first-party cancelled](../agent.md#cancelling-a-run) runs (a client disconnect is an external cancellation and does not trigger it). Both callbacks can optionally yield additional protocol-specific events.
 
-`on_complete` runs once the agent run has finished and the response is already streaming, so an exception it raises, such as a failure to save the conversation, doesn't reach your request handler. It goes to the event stream's [`on_error()`][pydantic_ai.ui.UIEventStream.on_error] like any other error during streaming, which sends the client the protocol's error event. It's also recorded, as its exception type only, on the OpenTelemetry span that's current when it's raised, which is your HTTP request's span if your server is instrumented. To log the exception or raise it yourself, override `on_error` in a subclass of the adapter's event stream, and return that subclass from your adapter's [`build_event_stream()`][pydantic_ai.ui.UIAdapter.build_event_stream].
+`on_complete` and `on_cancel` run once the agent run has ended and the response is already streaming, so an exception either one raises, such as a failure to save the conversation, doesn't reach your request handler. It goes to the event stream's [`on_error()`][pydantic_ai.ui.UIEventStream.on_error] like any other error during streaming, which sends the client the protocol's error event; for `on_cancel`, that error event takes the place of the cancellation one. It's also recorded, as its exception type only, on the OpenTelemetry span that's current when it's raised, which is your HTTP request's span if your server is instrumented. To log the exception or raise it yourself, override `on_error` in a subclass of the adapter's event stream, and return that subclass from your adapter's [`build_event_stream()`][pydantic_ai.ui.UIAdapter.build_event_stream].
 
 !!! note
     These examples use the `VercelAIAdapter`, but the same patterns apply to all `UIAdapter` subclasses.
 
 ```py {title="dispatch_request.py"}
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from starlette.requests import Request
 from starlette.responses import Response
 
 from pydantic_ai import Agent
+from pydantic_ai.conversation_store import InMemoryConversationStore
 from pydantic_ai.ui.vercel_ai import VercelAIAdapter
 
 agent = Agent('{{ openai:medium }}')
 
 app = FastAPI()
 
+store = InMemoryConversationStore()  # (1)!
+
+
+def authenticated_user_id(request: Request) -> str:
+    """Replace with your own authentication: return the signed-in user's stable ID, or reject the request."""
+    raise HTTPException(status_code=401)
+
+
 @app.post('/chat')
 async def chat(request: Request) -> Response:
-    return await VercelAIAdapter.dispatch_request(request, agent=agent)
+    user_id = authenticated_user_id(request)  # (2)!
+    return await VercelAIAdapter.dispatch_request(
+        request,
+        agent=agent,
+        conversation_store=store,  # (3)!
+        conversation_scope=user_id,
+    )
 ```
+
+1. Use a database-backed store in production; see [Persistence](../persistence.md).
+2. The signed-in user's stable ID from your own authentication, never an ID the client sends: the scope is what keeps one user from reading or appending to another's conversation.
+3. The default `request_limit` of 50 counts model requests across the whole conversation, not each turn, and a failed run isn't saved, so a conversation that reaches it can't continue. Pass `usage_limits` sized for a whole chat; see [Usage limits](#saving-to-a-conversation-store). Whether the default should cap a whole stored conversation is an open question: [#16915](https://github.com/pydantic/pydantic-ai/issues/16915).
+
+Passing a `conversation_store` [keeps the history on the server](#keeping-the-history-on-the-server), which is how we recommend serving a frontend. Without one, the adapter takes the conversation from the client.
 
 ### Advanced Usage
 
@@ -62,6 +83,15 @@ If you're using a web framework not based on Starlette (e.g. Django or Flask) or
     - A request the adapter rejects as malformed — an AG-UI [resume payload](ag-ui.md#tool-approval-interrupts) that doesn't match the schema it advertised, for instance — raises on the first iteration of the stream rather than when the run method is called, so that pairing it with `transform_stream()` turns it into a protocol error event. Consuming the native stream without that pairing means catching it around your `async for`.
 3. The [`UIAdapter.encode_stream()`][pydantic_ai.ui.UIAdapter.encode_stream] method encodes the stream of protocol-specific events as SSE (HTTP Server-Sent Events) strings, which you can then return as a streaming response.
     - You can also use [`UIAdapter.streaming_response()`][pydantic_ai.ui.UIAdapter.streaming_response] to generate a Starlette/FastAPI streaming response directly from the protocol-specific event stream returned by `run_stream()`.
+    - While the run is quiet, for example during a long tool call, the SSE stream sends a `: keepalive` comment every 15 seconds so proxies and load balancers don't close the connection. Clients that follow the SSE spec, including the Vercel AI SDK and `@ag-ui/client`, ignore comments. Set [`keepalive_interval`][pydantic_ai.ui.UIAdapter.keepalive_interval] on the adapter to change the interval, or to `None` to turn it off; `dispatch_request()` and `from_request()` accept it as a keyword argument. Keepalives need asyncio; on Trio the stream is sent without them.
+
+!!! warning "Limits of keepalives"
+    With keepalives on, a separate task iterates the stream you pass to `encode_stream()`:
+
+    - If you stop iterating the encoded stream early, `aclose()` it, so your stream and the keepalive task shut down.
+    - If you've already started iterating your stream and it holds a cancel scope across its `yield`s, set `keepalive_interval=None`. Otherwise it fails with `RuntimeError: Attempted to exit cancel scope in a different task than it was entered in`.
+
+To keep the history on the server here too, pass the same `conversation_store` and `conversation_scope` to the `UIAdapter()` constructor, or to [`UIAdapter.from_request()`][pydantic_ai.ui.UIAdapter.from_request]. The example below leaves them out, so it takes the history from the client.
 
 !!! note
     This example uses FastAPI, but can be modified to work with any web framework.
@@ -112,13 +142,137 @@ async def chat(request: Request) -> Response:
    [the trust model](#trust-model-for-client-submitted-messages) for what it's for. Do it in your own
    framework's idiom, as here, whenever you read the body yourself.
 
+### Handling a client disconnect {#handling-a-client-disconnect}
+
+When the client disconnects, by closing the tab, losing its connection, or aborting the request as `useChat`'s `stop()` does, the server cancels the request and the run inside it. That's an external cancellation (see [the two kinds of cancellation](../agent.md#cancelling-a-run)), so neither `on_complete` nor `on_cancel` runs, and the partial turn the user saw is lost.
+
+To have `on_cancel` receive that partial run, as a server that stores each turn needs, detach the run from the request: run the adapter's event stream on a task of its own, relay its events to the response through a queue, and fire a [`CancellationToken`][pydantic_ai.CancellationToken] when the response finishes or disconnects. The disconnect then no longer reaches the run, and the token ends it as a first-party cancellation (handling the `ValidationError` of a malformed body, as in the example above, is elided here):
+
+```py {title="detached_run.py"}
+import asyncio
+import logging
+from collections.abc import AsyncIterator, Callable, Mapping
+from typing import TypeVar
+
+from fastapi import FastAPI
+from starlette.requests import Request
+from starlette.responses import Response, StreamingResponse
+from starlette.types import Receive, Scope, Send
+
+from pydantic_ai import Agent, CancellationToken, RunCancelled
+from pydantic_ai.ui.vercel_ai import VercelAIAdapter
+
+EventT = TypeVar('EventT')
+logger = logging.getLogger(__name__)
+
+agent = Agent('{{ openai:medium }}')
+
+app = FastAPI()
+
+runs: dict[asyncio.Task[None], CancellationToken] = {}
+
+
+async def on_cancel(cancelled: RunCancelled) -> None:
+    messages = cancelled.all_messages()  # the partial turn to persist
+    print(f'cancelled after {len(messages)} messages')
+
+
+class DetachedResponse(StreamingResponse):
+    def __init__(
+        self,
+        content: AsyncIterator[str],
+        on_close: Callable[[], None],
+        *,
+        headers: Mapping[str, str] | None = None,
+        media_type: str | None = None,
+    ) -> None:
+        super().__init__(content, headers=headers, media_type=media_type)
+        self._on_close = on_close
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            self._on_close()  # (3)!
+
+
+async def run(
+    events: AsyncIterator[EventT],
+    queue: asyncio.Queue[EventT | Exception | None],
+    closed: asyncio.Event,
+) -> None:
+    sentinel: Exception | None = None
+    try:
+        async for event in events:
+            if not closed.is_set():
+                await queue.put(event)  # (1)!
+    except Exception as exc:
+        if closed.is_set():
+            logger.exception('Detached run failed after disconnect')
+            return
+        sentinel = exc
+    if not closed.is_set():
+        await queue.put(sentinel)
+        if sentinel is not None and closed.is_set():
+            logger.error('Detached run failed after disconnect', exc_info=sentinel)
+
+
+def detach(
+    events: AsyncIterator[EventT],
+    cancellation_token: CancellationToken,
+) -> tuple[AsyncIterator[EventT], Callable[[], None]]:
+    queue: asyncio.Queue[EventT | Exception | None] = asyncio.Queue(maxsize=64)
+    closed = asyncio.Event()
+    task = asyncio.create_task(run(events, queue, closed))
+    runs[task] = cancellation_token  # (2)!
+    task.add_done_callback(lambda done: runs.pop(done, None))
+
+    def close() -> None:
+        closed.set()
+        cancellation_token.cancel()
+        while not queue.empty():
+            queue.get_nowait()
+
+    async def stream() -> AsyncIterator[EventT]:
+        try:
+            while (item := await queue.get()) is not None:
+                if isinstance(item, Exception):
+                    raise item
+                yield item
+        finally:
+            close()
+
+    return stream(), close
+
+
+@app.post('/chat')
+async def chat(request: Request) -> Response:
+    adapter = await VercelAIAdapter.from_request(request, agent=agent)
+    cancellation_token = CancellationToken()
+    events = adapter.run_stream(cancellation_token=cancellation_token, on_cancel=on_cancel)
+    event_stream = adapter.build_event_stream()
+    stream, close = detach(events, cancellation_token)
+    return DetachedResponse(
+        event_stream.encode_stream(stream),
+        close,
+        headers=event_stream.response_headers,
+        media_type=event_stream.content_type,
+    )
+```
+
+1. The queue is bounded (`maxsize=64`), so a slow client applies backpressure while connected, and `closed` stops `run` from blocking on it after `close()` runs. Draining the queue wakes any blocked `put()` so `run` can finish draining `events` and run `on_cancel`; any events still emitted afterwards, including any that `on_cancel` yields, are discarded, and any exception escaping `events` after disconnect is logged instead of forwarded to the client.
+2. The event loop only keeps a weak reference to a task, so hold one of your own until the task is done. Don't await the task from the request instead: cancelling the request would then cancel the run with it, as an external cancellation again. Keeping each run's token in `runs` lets your app's lifespan shutdown cancel active tokens and await `runs` so `on_cancel` also persists in-flight turns when the server stops.
+3. Wrapping the response's ASGI `__call__` runs `on_close()` deterministically whenever the response finishes or the request disconnects — even if the disconnect lands mid-`send()`, where Starlette's `StreamingResponse` doesn't `aclose()` its body iterator (and without keepalives, [`encode_stream`][pydantic_ai.ui.UIEventStream.encode_stream] doesn't forward `aclose()` to `stream` either, [#7115](https://github.com/pydantic/pydantic-ai/issues/7115)). Cancelling the token does nothing after a completed run.
+
+`on_cancel` sees a disconnect the same way as any other cancellation through the token, such as a [cancel endpoint](./vercel-ai.md#cancellation) firing it, and `run` and `detach` work unchanged with [`AGUIAdapter`][pydantic_ai.ui.ag_ui.AGUIAdapter].
+
 ### Running the agent elsewhere
 
 The adapter assumes the agent runs inside the request that serves the frontend. It doesn't have to. If the agent runs on a [durable execution](../durable_execution/overview.md) worker, a background job, or another service, the adapter's two jobs simply split across that boundary: the request side builds the run input and transforms the events it receives back into protocol events, and whatever runs the agent builds the run arguments from the same request body.
 
 The request side never calls `run_stream()`. It hands [`UIAdapter.transform_stream()`][pydantic_ai.ui.UIAdapter.transform_stream] the agent's events as they arrive over your transport (the media-type and validation handling from the example above still applies, and is elided here):
 
-```py {title="remote_run_handler.py" test="skip" lint="skip"}
+```py {title="remote_run_handler.py" test="skip - fragment: Request, agent and start_the_run_somewhere_else come from your web app" lint="skip"}
 async def chat(request: Request) -> Response:
     body = await request.body()
     events = start_the_run_somewhere_else(body)  # an async iterator of Pydantic AI events
@@ -148,6 +302,8 @@ async def encode_events(events: AsyncIterator[NativeEvent]) -> AsyncIterator[str
         yield sse_event
 ```
 
+The strings `encode_stream()` yields include a `: keepalive\n\n` SSE comment whenever no event arrived for 15 seconds. Forward them as they are when you write an SSE response, or set the event stream's [`keepalive_interval`][pydantic_ai.ui.UIEventStream.keepalive_interval] to `None` if you only want the encoded events.
+
 An event stream instance carries the state of one run as it goes (the current message ID, the part it's streaming, the tool calls it's waiting on), so build a new one per run.
 
 The AG-UI protocol identifies every run to the frontend: its `RUN_STARTED` and `RUN_FINISHED` events carry a thread ID and a run ID, which [`AGUIEventStream`][pydantic_ai.ui.ag_ui.AGUIEventStream] reads off the run input when it has one, warning you if you pass IDs it then overrides. Without a run input, pass the IDs your own transport already assigns to the conversation and the run:
@@ -158,11 +314,11 @@ from pydantic_ai.ui.ag_ui import AGUIEventStream
 event_stream = AGUIEventStream(thread_id='conversation-123', run_id='workflow-456')
 ```
 
-Each defaults to a new UUID, minted every time the stream is constructed: a conversation that spans more than one run — a run resumed after a [tool approval](./ag-ui.md#tool-approval-interrupts) above all — has to pass its own `thread_id` for the frontend to correlate the runs. Constructing the stream inside replay-able [durable execution](../durable_execution/overview.md) workflow code makes that a determinism hazard too, as the defaults are re-minted on every replay, so pass an explicit `thread_id` and `run_id` there. Passing the [`conversation_id` and `run_id`](../message-history.md#correlating-runs-with-run_id-and-conversation_id) of the agent run itself lines the protocol's identity up with the run's traces. On the request path, [`AGUIAdapter`][pydantic_ai.ui.ag_ui.AGUIAdapter] lines up the thread ID only: it maps the run input's thread ID onto the agent's `conversation_id`, while the protocol's run ID stays the one the client sent and is never wired to the agent run's `run_id`, so the two differ.
+Each defaults to a new UUID, minted every time the stream is constructed: a conversation that spans more than one run — a run resumed after a [tool approval](./ag-ui.md#tool-approval-interrupts) above all — has to pass its own `thread_id` for the frontend to correlate the runs. Constructing the stream inside replay-able [durable execution](../durable_execution/overview.md) workflow code makes that a determinism hazard too, as the defaults are re-minted on every replay, so pass an explicit `thread_id` and `run_id` there. Passing the [`conversation_id` and `run_id`](../message-history.md#correlating-runs-with-run_id-and-conversation_id) of the agent run itself lines the protocol's identity up with the run's traces. On the request path, [`AGUIAdapter`][pydantic_ai.ui.ag_ui.AGUIAdapter] lines up the thread ID only: it maps the run input's thread ID onto the agent's `conversation_id`, while the protocol's run ID stays the one the client sent and is never wired to the agent run's `run_id`, so the two differ unless you pass `run_id=adapter.run_input.run_id` (see [Correlating runs](../message-history.md#correlating-runs-with-run_id-and-conversation_id) for why that trusts the client).
 
 ## Trust model for client-submitted messages
 
-UI adapter endpoints aren't authentication boundaries. Both the AG-UI and Vercel AI protocols are designed around the client transmitting the full conversation history on each request, so anything in `message_history` from the protocol — assistant messages, tool calls, file URLs, tool results — is under the caller's control. An AG-UI client also declares its own frontend tools, and their names, descriptions and argument schemas reach the model as the client sent them; see the [AG-UI trust model](./ag-ui.md#trust-model) for how to limit them. Treat the adapter endpoint as an internal backend service, running it inside your own authenticated route handler. See the [AG-UI security considerations](https://learn.microsoft.com/en-us/agent-framework/integrations/ag-ui/security-considerations) page for more on the deployment model both protocols assume.
+UI adapter endpoints aren't authentication boundaries. Both the AG-UI and Vercel AI protocols are designed around the client transmitting the full conversation history on each request, which is why we recommend [keeping the history on the server](#keeping-the-history-on-the-server) instead. When the client holds it, anything in `message_history` from the protocol — assistant messages, tool calls, file URLs, tool results — is under the caller's control. An AG-UI client also declares its own frontend tools, and their names, descriptions and argument schemas reach the model as the client sent them; see the [AG-UI trust model](./ag-ui.md#trust-model) for how to limit them. Treat the adapter endpoint as an internal backend service, running it inside your own authenticated route handler. See the [AG-UI security considerations](https://learn.microsoft.com/en-us/agent-framework/integrations/ag-ui/security-considerations) page for more on the deployment model both protocols assume.
 
 Authenticating the endpoint settles *who* may call it, not *what caused the call*. Where that authentication is a cookie or any other credential the browser attaches on its own, a page your user has open elsewhere can post to your route on their behalf: the run starts and its tools execute, and the attacker never needs to read the response. To keep a request a browser can forge without a preflight from reaching the agent, the adapters accept only `application/json` request bodies, answering anything else with a `415` before the body is read. Both protocols' SDK transports send that content type, so a frontend on another origin is preflighted and admitted by your own CORS policy exactly as before. Widen the set, or skip the check on a route that carries CSRF protection of its own, with the `allowed_content_types` argument to [`UIAdapter.from_request()`][pydantic_ai.ui.UIAdapter.from_request] and [`UIAdapter.dispatch_request()`][pydantic_ai.ui.UIAdapter.dispatch_request]. It's one control rather than a CSRF strategy: on a route that carries ambient credentials, pair it with whatever your framework offers.
 
@@ -172,9 +328,11 @@ The adapters apply a few defaults so that the authoritative state stays on your 
 - **Dangling tool calls** — if the client-submitted history ends in a [`ModelResponse`][pydantic_ai.messages.ModelResponse] with unresolved [`ToolCallPart`][pydantic_ai.messages.ToolCallPart]s and no matching `deferred_tool_results`, the tool calls are dropped with a warning, as a best-effort default so the agent doesn't execute an unresolved tool call the model never emitted. For human-in-the-loop resumption, pass explicit `deferred_tool_results` to the run method — tool calls resolved by those results are kept (see the warning below).
 - **File URL schemes** — only `http` and `https` are accepted by default for [`FileUrl`][pydantic_ai.messages.FileUrl] parts in client-submitted messages. Non-HTTP schemes like `s3://` or `gs://` are dropped, since they cause the provider to fetch the object using your server's IAM role or service account. See [`UIAdapter.allowed_file_url_schemes`][pydantic_ai.ui.UIAdapter.allowed_file_url_schemes].
 - **File URL download mode** — [`FileUrl.force_download`][pydantic_ai.messages.FileUrl.force_download] values other than `False` are reset to `False` by default on client-submitted messages. This prevents clients from forcing the server to fetch a URL, or using `'allow-local'` to opt out of the SSRF private-IP block. After auditing your frontend, opt into additional values with [`UIAdapter.allowed_file_url_force_download`][pydantic_ai.ui.UIAdapter.allowed_file_url_force_download].
-- **Uploaded files** — client-submitted [`UploadedFile`][pydantic_ai.messages.UploadedFile] parts are dropped by default, just like non-HTTP `FileUrl`s, since the server resolves them against the provider's file storage API using its own credentials. After auditing your frontend, honor them by setting [`UIAdapter.allow_uploaded_files`][pydantic_ai.ui.UIAdapter.allow_uploaded_files] to `True`. This is a purely inbound security setting: file content the agent produces is always serialized on the way back out to the client.
+- **Uploaded files** — client-submitted [`UploadedFile`][pydantic_ai.messages.UploadedFile] parts are dropped by default, just like non-HTTP `FileUrl`s, since the server resolves them against the provider's file storage API using its own credentials. So are `FileUrl`s that name such a file, which some models pass on for the provider to resolve: Gemini Files API URLs in any form, including a bare `files/<id>` name, Cloud Storage URLs on `storage.googleapis.com`, YouTube URLs (which `GoogleModel` sends for Google to fetch, on Google Cloud with your credentials), and any URL without a scheme. Other public `http(s)` URLs are kept. After auditing your frontend, honor them by setting [`UIAdapter.allow_uploaded_files`][pydantic_ai.ui.UIAdapter.allow_uploaded_files] to `True`. This is a purely inbound security setting: file content the agent produces is always serialized on the way back out to the client.
+- **User ID** — [`dispatch_request`][pydantic_ai.ui.UIAdapter.dispatch_request], [`run_stream`][pydantic_ai.ui.UIAdapter.run_stream] and [`run_stream_native`][pydantic_ai.ui.UIAdapter.run_stream_native] take a server-side `user_id`, which the run reads as [`RunContext.user_id`][pydantic_ai.tools.RunContext.user_id]. Set it from your own authentication: a `user_id` in the request body, AG-UI `forwarded_props` or message metadata is client input, and is never used. It names the user and doesn't isolate anything: use [`conversation_scope`][pydantic_ai.ui.UIAdapter.conversation_scope], the isolation key for stored conversations, for that.
 - **Workspace references** — [`ModelResponse.workspace_ref`][pydantic_ai.messages.ModelResponse.workspace_ref] is reset to `None` on client-submitted messages by default, so a client can't point your agent at another conversation's [workspace](../workspace.md) through your server's provider credentials. As a result, a sandbox capability starts a new sandbox on every request. To keep one per conversation, save `result.workspace.ref` in `on_complete` and pass it back as `workspace=` on the next request; see [Continuing in the same workspace](../workspace.md#continuing-in-the-same-workspace). The Vercel AI and AG-UI protocols do not carry workspace references, so `strip_workspace_refs=False` only affects `sanitize_messages` and custom adapters; it cannot round-trip a ref through those protocols. Keep the saved ref server-side and authorize it before passing `workspace=`.
 - **Tool visibility stamps** — [`ui_visibility`][pydantic_ai.messages.BaseToolCallPart.ui_visibility] is reset to `None` on client-submitted tool call and return parts, so a client can't change what it's sent of a tool's result: a call the run executes from that history, such as one the user approved, is stamped again from its tool's definition. The Vercel AI and AG-UI protocols don't carry the stamp, so this only affects `sanitize_messages` and custom adapters. See [Tool visibility](#tool-visibility).
+- **Deferred-call answerers** — [`ToolReturnPart.answered_by`][pydantic_ai.messages.ToolReturnPart.answered_by] is reset to `None` on client-submitted tool returns, so a client can't name an approver. The Vercel AI and AG-UI protocols don't carry it, so this only affects `sanitize_messages` and custom adapters; [keep the history on the server](#keeping-the-history-on-the-server) to keep it.
 - **Framework-reserved metadata** — the `__pydantic_ai__` key in [`ModelRequest.metadata`][pydantic_ai.messages.ModelRequest.metadata] and [`ModelResponse.metadata`][pydantic_ai.messages.ModelResponse.metadata] holds state Pydantic AI and its capabilities act on in later runs, such as the file descriptions [`FileUnderstanding`][pydantic_ai.capabilities.FileUnderstanding] records, so it's dropped from client-submitted messages with a warning, and that state is computed again where it's needed. Your own metadata keys are kept. The UI message id the adapter keeps there is the client's own, so it survives, and `dump_messages` gives each message back under the id it was sent with.
 
 !!! warning "Tool approvals and results are submitted by the client"
@@ -188,7 +346,14 @@ These defaults narrow what a fabricated history can reach, but a client that can
 
 ### Keeping the history on the server
 
-The AI SDK's `useChat` and `@ag-ui/client` both send the whole conversation on every request. To make your own stored history the conversation instead, persist the agent's messages when a run completes, pass them back as `message_history` on the next request, and set [`manage_message_history='server'`][pydantic_ai.ui.UIAdapter.manage_message_history], which [`UIAdapter.from_request()`][pydantic_ai.ui.UIAdapter.from_request] and [`UIAdapter.dispatch_request()`][pydantic_ai.ui.UIAdapter.dispatch_request] also accept:
+The AI SDK's `useChat` and `@ag-ui/client` both send the whole conversation on every request. We recommend against letting the client's copy be the conversation, and holding it on the server instead. Client-held history is supported, and is the default, but:
+
+- The client can edit, drop or forge any part of it. The [sanitization above](#trust-model-for-client-submitted-messages) narrows what a forged history can reach, but doesn't make it authentic.
+- State that needs trusted history doesn't survive the round trip. [`sanitize_messages`][pydantic_ai.messages.sanitize_messages] drops the framework-reserved `__pydantic_ai__` metadata from client messages, so what Pydantic AI and its capabilities record there is computed again rather than honored. The AG-UI client also doesn't send back the [activity records](./ag-ui.md#activity-records) that hold tool availability, capability loads, compactions and enqueued messages, so the model sees a different conversation and the prompt cache misses.
+- Every request carries the whole conversation, so the payload grows with each turn.
+- Whatever the server sends the client to hold is held by the client. A tool's [`ui_visibility`](#tool-visibility) keeps its result from the client, but the client then sends back the placeholder as the result, and the model loses the real one.
+
+To make your own stored history the conversation instead, persist the agent's messages when a run completes, pass them back as `message_history` on the next request, and set [`manage_message_history='server'`][pydantic_ai.ui.UIAdapter.manage_message_history], which [`UIAdapter.from_request()`][pydantic_ai.ui.UIAdapter.from_request] and [`UIAdapter.dispatch_request()`][pydantic_ai.ui.UIAdapter.dispatch_request] also accept:
 
 ```py {title="server_side_history.py"}
 from fastapi import FastAPI
@@ -227,13 +392,13 @@ From the client's messages, the adapter then uses only the new turn: the message
 - **Regenerating and editing.** When the new turn starts with a user message whose UI message id is already in `message_history`, the stored history is cut just before that message, so the run replaces that turn and everything after it. Tool results the server recorded alongside that message stay, so the client can't answer those calls again. That's what the AI SDK's `regenerate()` and `sendMessage({ messageId })` send, and what a retried submit looks like. A client can roll its own conversation back to any of its earlier user messages this way, as those features require, but not to any other message. When the id isn't in `message_history`, the new turn is appended, except for a regenerate, which is rejected with a protocol error event (Vercel AI's `error` chunk, AG-UI's `RUN_ERROR`) instead of answering a turn the server doesn't have: either the server never stored that message, as after a run that didn't complete (see below), or the client holds a different conversation than the server, as a client in a stale tab does.
 - **Saving the stored record.** Saving `result.all_messages()` over the stored history drops the turns a cut replaced, the client's own messages included, so a client can remove them before moderation or review reads them. If you need an append-only record, keep the earlier version too, for example by [saving to a conversation store](#saving-to-a-conversation-store), which keeps the turn a cut replaced as a branch, or, if your app doesn't offer edit or regenerate, reject a request whose first message resubmits a stored user message id before calling the adapter.
 - **Histories without UI message ids.** Matching a resubmitted message relies on the UI message ids the adapter keeps on the requests it loads, so `message_history` must be the history an adapter run produced, such as `result.all_messages()` saved in `on_complete`. A history persisted another way, such as from `agent.run()` or rebuilt from your own tables, carries no UI message ids, so every Vercel AI regenerate is rejected as stale and an edit is appended instead of replacing the turn.
-- **Tool results.** A tool result from the client is kept only if it answers a tool call that is still unanswered at the end of `message_history`. Others are dropped with a warning.
+- **Tool results.** A tool result from the client is kept only if it answers a tool call that is still unanswered at the end of `message_history`. Others are dropped with a warning. A kept result is rebuilt from the stored call it answers, so it takes that call's tool name, whatever tool the client's own messages name.
 - **Capability loads.** A [`CapabilityLoadDeltaPart`][pydantic_ai.messages.CapabilityLoadDeltaPart] in the new turn is dropped, like a compaction part, since `message_history` holds the loads the server recorded.
 - **Tool approvals.** A run that resumes after an approval has no new turn: `message_history` ends with the calls awaiting approval, and the approvals and denials come from the request. Each one has to answer one of those calls. A request with an approval for a call that isn't pending, such as a tool call the model didn't make or one that was already answered, is rejected with a protocol error event, and no tool runs. Who may approve a call is still up to your application, as described in the warning above.
 - **Sanitization.** The new turn is still client input, so the defaults above apply to it.
-- **Runs that don't complete.** `on_complete` only runs for a run that completes, so a turn whose run fails or is stopped isn't in the stored history. Once the client holds an assistant response after it, such as the partial one of a stopped stream, the client's copy of the turn isn't used either, since only the messages after the client's last assistant response are: the model doesn't see that turn again, though the frontend may still show it. A `regenerate()` of that turn, which is how the AI SDK's usual retry after an error or a stop works, is rejected as described above, since the server has no copy of the message to regenerate: have the frontend send the user's message again as a new one (`sendMessage`) instead. To keep a [cancelled](../agent.md#cancelling-a-run) run, also save [`RunCancelled.all_messages()`][pydantic_ai.exceptions.RunCancelled.all_messages] in `on_cancel`. A client disconnect, as when the user stops `useChat`, is an external cancellation that triggers neither callback. A saved history that ends with a request no response answered, as a run cancelled before its first response leaves, gets that request again from the client, so the model sees it twice: until that's handled ([#11031](https://github.com/pydantic/pydantic-ai/issues/11031)), drop such a trailing request before saving, or don't save a cancelled run that produced no response.
+- **Runs that don't complete.** `on_complete` only runs for a run that completes, so a turn whose run fails or is stopped isn't in the stored history. Once the client holds an assistant response after it, such as the partial one of a stopped stream, the client's copy of the turn isn't used either, since only the messages after the client's last assistant response are: the model doesn't see that turn again, though the frontend may still show it. A `regenerate()` of that turn, which is how the AI SDK's usual retry after an error or a stop works, is rejected as described above, since the server has no copy of the message to regenerate: have the frontend send the user's message again as a new one (`sendMessage`) instead. To keep a [cancelled](../agent.md#cancelling-a-run) run, also save [`RunCancelled.all_messages()`][pydantic_ai.exceptions.RunCancelled.all_messages] in `on_cancel`. A client disconnect, as when the user stops `useChat`, is an external cancellation that triggers neither callback, unless you [detach the run from the request](#handling-a-client-disconnect). A saved history that ends with a request no response answered, as a run cancelled before its first response leaves, gets that request again from the client, so the model sees it twice: until that's handled ([#11031](https://github.com/pydantic/pydantic-ai/issues/11031)), drop such a trailing request before saving, or don't save a cancelled run that produced no response.
 
-The default, `manage_message_history='client'`, treats the client's messages as the conversation and puts any `message_history` you pass in front of them, which suits server-only context such as a pinned preamble. If a client message's UI message id already appears in `message_history`, the adapter warns, because the model sees that message twice. Only a history that went through an adapter carries those ids, so for one built any other way, such as by hand or from `agent.run()`, the adapter can't tell: passing it as `message_history` while the client sends its whole conversation sends that conversation to the model twice, without a warning.
+The default, `manage_message_history='client'`, treats the client's messages as the conversation and puts any `message_history` you pass in front of them, which suits server-only context such as a pinned preamble. We recommend it only for that, or where you fully control the frontend and can't store the history on the server. If a client message's UI message id already appears in `message_history`, the adapter warns, because the model sees that message twice. Only a history that went through an adapter carries those ids, so for one built any other way, such as by hand or from `agent.run()`, the adapter can't tell: passing it as `message_history` while the client sends its whole conversation sends that conversation to the model twice, without a warning.
 
 The client needs no changes, but it can save bandwidth by sending only its new messages; see the [Vercel AI](./vercel-ai.md#keeping-the-history-on-the-server) and [AG-UI](./ag-ui.md#keeping-the-history-on-the-server) pages.
 
@@ -244,7 +409,7 @@ Instead of loading and saving the history yourself, you can give the adapter a [
 A store keys conversations by ID alone, and the ID comes from the client, so in a multi-tenant app conversation IDs must be unguessable or prefixed per scope, which you can do by passing your own `conversation_id`. Otherwise, a tenant who creates an ID first holds it, and its owner gets that `404`. A client can also tell from the `404` that an ID it holds exists under another scope, but no tenant reaches another's messages. A [`delete`][pydantic_ai.conversation_store.ConversationStore.delete] that names the owner's scope leaves the conversation as it is, so freeing the ID takes one from your app without a scope.
 
 ```py {title="conversation_store_ui.py"}
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from starlette.requests import Request
 from starlette.responses import Response
 
@@ -259,25 +424,31 @@ app = FastAPI()
 store = InMemoryConversationStore()  # (1)!
 
 
+def authenticated_user_id(request: Request) -> str:
+    """Replace with your own authentication: return the signed-in user's stable ID, or reject the request."""
+    raise HTTPException(status_code=401)
+
+
 @app.post('/chat')
 async def chat(request: Request) -> Response:
-    user_id = 'user-123'  # (2)!
+    user_id = authenticated_user_id(request)  # (2)!
     return await VercelAIAdapter.dispatch_request(
         request,
         agent=agent,
         conversation_store=store,
         conversation_scope=user_id,
+        user_id=user_id,
     )
 ```
 
 1. Use a database-backed store in production; see [Persistence](../persistence.md).
-2. The user your own authentication identified.
+2. The signed-in user's stable ID from your own authentication, never an ID the client sends. `user_id` names the run's user, and `conversation_scope` is what keeps one user from reading or appending to another's conversation.
 
 With a store, the adapter also uses what the store knows that the messages don't:
 
 - **Tool approvals and results.** The stored conversation's [`deferred_tool_requests`][pydantic_ai.conversation.Conversation.deferred_tool_requests] say what each pending call is waiting for, so an approval or denial has to answer a call waiting on one, and a tool result a call waiting on a result. A result for a call that's waiting on an approval is dropped with a warning.
 - **Regenerating and editing.** The turn a resubmitted message replaces stays stored as a branch of the conversation, rather than being dropped from the record. The stored conversation only changes once the new run completes, so a regenerate whose run fails leaves it as it was.
-- **Usage limits.** A run counts on from the stored conversation's usage, so [`usage_limits`][pydantic_ai.usage.UsageLimits], including the default `request_limit` of 50, cover the whole conversation rather than each request. A conversation that reaches a limit fails every later turn, since a failed run isn't saved, so pass limits sized for a whole chat, or `UsageLimits(request_limit=None)`.
+- **Usage limits.** A run counts on from the stored conversation's usage, so [`usage_limits`][pydantic_ai.usage.UsageLimits], including the default `request_limit` of 50, cover the whole conversation rather than each request. A conversation that reaches a limit fails every later turn, since a failed run isn't saved, so pass limits sized for a whole chat.
 - **Concurrent requests.** If another request saved the conversation while this one ran, this run's turn isn't saved, and the stream ends with a protocol error event asking the client to reload the conversation.
 - **Store failures.** If the store itself raises while loading or saving, the client's protocol error event, or the `500` that `dispatch_request` answers if the store fails before the run starts, says only that the conversation could not be loaded or saved, since a database error can hold queries or hostnames. The original exception's type and text go to a `UserWarning` on the server, and its type is recorded on the current OpenTelemetry span, if one is recording. A [`UserError`][pydantic_ai.exceptions.UserError] the store raises itself is the exception: it's sent to the client as is, so keep queries, hostnames and credentials out of it.
 
@@ -298,7 +469,7 @@ By default, the adapters stream every tool call to the client, with its argument
 Set it on a tool with the tool decorators, [`Tool`][pydantic_ai.tools.Tool] or a [`FunctionToolset`][pydantic_ai.toolsets.FunctionToolset], and for every tool without a setting with the adapter's [`default_ui_visibility`][pydantic_ai.ui.UIAdapter.default_ui_visibility], which [`UIAdapter.from_request()`][pydantic_ai.ui.UIAdapter.from_request] and [`UIAdapter.dispatch_request()`][pydantic_ai.ui.UIAdapter.dispatch_request] also accept. A public chat widget can then redact every tool and open up the ones the user may see:
 
 ```py {title="tool_visibility.py"}
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from starlette.requests import Request
 from starlette.responses import Response
 
@@ -325,13 +496,18 @@ app = FastAPI()
 store = InMemoryConversationStore()
 
 
+def authenticated_user_id(request: Request) -> str:
+    """Replace with your own authentication: return the signed-in user's stable ID, or reject the request."""
+    raise HTTPException(status_code=401)
+
+
 @app.post('/chat')
 async def chat(request: Request) -> Response:
     return await VercelAIAdapter.dispatch_request(
         request,
         agent=agent,
         conversation_store=store,
-        conversation_scope='user-123',
+        conversation_scope=authenticated_user_id(request),
         default_ui_visibility='redacted',
     )
 ```

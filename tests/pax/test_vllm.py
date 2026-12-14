@@ -244,13 +244,29 @@ async def test_discovery_keeps_the_served_context_length() -> None:
         return httpx.Response(
             200,
             json={
-                'data': [{'id': 'base', 'max_model_len': 131072}, {'id': 'lora'}, {'id': 'odd', 'max_model_len': '32k'}]
+                'data': [
+                    {'id': 'base', 'max_model_len': 131072},
+                    {'id': 'proxy', 'context_length': 262144},
+                    {'id': 'both', 'max_model_len': 65536, 'context_length': 262144},
+                    {'id': 'fallback', 'max_model_len': 0, 'context_length': 195000},
+                    {'id': 'bool', 'max_model_len': True, 'context_length': False},
+                    {'id': 'lora'},
+                    {'id': 'odd', 'max_model_len': '32k', 'context_length': '64k'},
+                ]
             },
         )
 
     assert await vllm.discover(
         vllm.Connection(url='http://localhost:8000'), transport=httpx.MockTransport(response)
-    ) == {'base': 131072, 'lora': None, 'odd': None}
+    ) == {
+        'base': 131072,
+        'bool': None,
+        'both': 65536,
+        'fallback': 195000,
+        'lora': None,
+        'odd': None,
+        'proxy': 262144,
+    }
 
 
 @pytest.mark.parametrize(

@@ -38,19 +38,20 @@ flowchart TB
 ## Usage
 
 `KeenableSearch` is a [capability](../capabilities/overview.md) that adds
-`web_search` and `get_page`, caps what each returns, and puts short research
-guidance in the system prompt. Keenable's endpoints are keyless by default, and
-the capability talks to them over `httpx2` (already a dependency of
-`pydantic-ai-harness`), so nothing extra needs to be installed or configured.
-The examples use an Anthropic model, so set `ANTHROPIC_API_KEY` for them.
+`web_search` and `get_page`, caps what each returns, and adds short research
+guidance to the system prompt. Keenable's endpoints are keyless by default, and
+the capability uses `httpx2` (already a `pydantic-ai-harness` dependency), so
+nothing extra needs to be installed or configured. The examples use an Anthropic
+model, so set `ANTHROPIC_API_KEY`.
 
-```python {title="keenable_search.py" test="skip" lint="skip"}
+```python {title="keenable_search.py" lint="skip"}
 from pydantic_ai import Agent
 from pydantic_ai_harness import KeenableSearch
 
 agent = Agent('{{ anthropic:medium }}', capabilities=[KeenableSearch()])
 result = agent.run_sync('What changed in the EU AI Act this year? Cite your sources.')
 print(result.output)
+#> General-purpose AI obligations took effect in August (artificialintelligenceact.eu).
 ```
 
 The capability adds two tools:
@@ -68,7 +69,7 @@ parsing the text.
 
 ## Configuration
 
-```python {title="keenable_search_configured.py" test="skip" lint="skip"}
+```python {title="keenable_search_configured.py" lint="skip"}
 from pydantic_ai import Agent
 from pydantic_ai_harness import KeenableSearch
 
@@ -76,7 +77,7 @@ agent = Agent(
     '{{ anthropic:medium }}',
     capabilities=[
         KeenableSearch(
-            num_results=10,
+            max_results=10,
             max_snippet_chars=800,
             max_page_chars=20_000,
         )
@@ -86,11 +87,13 @@ agent = Agent(
 
 | Field | Default | What it does |
 |---|---|---|
-| `num_results` | `5` | How many results `web_search` returns, from 1 to 50. |
+| `max_results` | `5` | How many results `web_search` returns, from 1 to 50. |
 | `max_snippet_chars` | `500` | Excerpt budget per search result. |
 | `max_page_chars` | `10_000` | Page budget for `get_page`; longer pages are truncated and marked, with the marker counted against the budget. A budget too small to hold the marker ends the page with `…` instead. |
 | `guidance` | `None` | Replaces the default research instructions, including their untrusted-content rule; `''` contributes none. |
 | `client` | `None` | A `KeenableClient` to use instead of the default HTTP client. |
+
+`num_results` is the deprecated name of `max_results` and still works, with a warning.
 
 `max_snippet_chars` exists because Keenable's snippets run to thousands of
 characters, far more than the excerpt a typical search API returns. Left
@@ -115,7 +118,7 @@ fragment: the endpoint path is appended to it.
 To configure either explicitly rather than through the environment, pass a
 client:
 
-```python {title="keenable_client.py" test="skip" lint="skip"}
+```python {title="keenable_client.py" lint="skip"}
 from pydantic_ai_harness.keenable import HttpKeenableClient, KeenableSearch
 
 KeenableSearch(client=HttpKeenableClient(api_key='keen_...'))
@@ -136,7 +139,7 @@ For a proxy, a self-hosted deployment, or a `KeenableClient` of your own, this
 is what the default client sends. `search` posts a JSON body
 `{"query": ..., "max_results": ...}` to `/v1/search`, or to
 `/v1/search/public` when there is no key, and returns the response's `results`
-list; the toolset passes `num_results` as `max_results`. `fetch` sends
+list. `fetch` sends
 `GET /v1/fetch`, or `/v1/fetch/public` when keyless, with the page address in
 the `url` query parameter, and returns the response object; the toolset reads
 its `content`, `title`, and `url`. Every request carries an `X-Keenable-Title: Pydantic AI
@@ -174,7 +177,7 @@ elsewhere, pass its tool to core `WebSearch` instead of adding the capability.
 This adds only `web_search`, not `get_page`, so the agent needs another tool to
 read the pages it finds.
 
-```python {title="keenable_fallback.py" test="skip" lint="skip"}
+```python {title="keenable_fallback.py" lint="skip"}
 from pydantic_ai.capabilities import WebSearch
 from pydantic_ai_harness import KeenableSearch
 
@@ -203,10 +206,10 @@ file instead of Python:
 model: {{ anthropic:medium }}
 capabilities:
   - KeenableSearch:
-      num_results: 10
+      max_results: 10
 ```
 
-```python
+```python {test="skip - loads agent.yaml from disk"}
 from pydantic_ai import Agent
 from pydantic_ai_harness import KeenableSearch
 

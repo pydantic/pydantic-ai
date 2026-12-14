@@ -1,5 +1,0 @@
-{
-  "against": "v2.77.0",
-  "reason": "Additive: `AWSLambdaDurability.engine_spec` gains `control_flow_error_types`, the error its new `durable_sleep` suspends the container with. Every other field, including `nondeterminism_error_types` from #13527, keeps its value.",
-  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/13274"
-}
