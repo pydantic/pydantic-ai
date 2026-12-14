@@ -315,7 +315,8 @@ async def test_a_capability_that_writes_a_response_into_the_history_breaks_sink(
         return 'fetched'
 
     case = CapabilityCase(
-        Anonymous('built only here'), calls=Calls((('fetch', {}),), lambda _: [Toolset(FunctionToolset[None]([fetch]))])
+        Anonymous('built only here'),
+        calls=Calls((('fetch', {}),), build=lambda _: [Toolset(FunctionToolset[None]([fetch]))]),
     )
     assert await _sink_breaks(case, tmp_path / 'run') == [f'a response the model never returned: {approval!r}']
 
