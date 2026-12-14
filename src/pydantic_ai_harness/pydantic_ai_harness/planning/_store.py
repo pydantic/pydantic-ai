@@ -15,6 +15,8 @@ import re
 import sqlite3
 import threading
 import warnings
+from collections.abc import Callable
+from dataclasses import dataclass, field
 from typing import Protocol, runtime_checkable
 
 import anyio.to_thread
@@ -230,6 +232,79 @@ class InMemoryPlanStore:
             if item.id == item_id:
                 removed = self._items.pop(index)
                 await emit_deleted(self._emitter, removed)
+                return True
+        return False
+
+
+@dataclass
+class RunPlan:
+    """A run's plan, as `Planning` keeps it in its capability state when no `store` is configured."""
+
+    items: list[PlanItem] = field(default_factory=list[PlanItem])
+
+
+class RunStatePlanStore:
+    """The default store of a `Planning` run: the plan lives in the run, not in this object.
+
+    `plan` returns the run's `RunPlan` for the run context the store was resolved with. Reading it through the
+    capability state on every call, rather than holding the list, is what lets a durable unit that runs a plan tool
+    work on its own copy and carry the change back to the run in its recorded result.
+    """
+
+    def __init__(self, plan: Callable[[], RunPlan]) -> None:
+        self._plan = plan
+
+    async def get_items(self) -> list[PlanItem]:
+        """Return every step in insertion order."""
+        return [_snapshot(item) for item in self._plan().items]
+
+    async def set_items(self, items: list[PlanItem]) -> None:
+        """Replace the whole list with `items`."""
+        self._plan().items = [_snapshot(item) for item in items]
+
+    async def get_item(self, item_id: str) -> PlanItem | None:
+        """Return the step with `item_id`, or `None`."""
+        item = next((item for item in self._plan().items if item.id == item_id), None)
+        return None if item is None else _snapshot(item)
+
+    async def add_item(self, item: PlanItem) -> PlanItem:
+        """Append `item` and return it."""
+        items = self._plan().items
+        if any(existing.id == item.id for existing in items):
+            raise ValueError(f'A step with id {item.id!r} is already in this plan.')
+        items.append(_snapshot(item))
+        return _snapshot(item)
+
+    async def update_item(
+        self,
+        item_id: str,
+        *,
+        content: str | None = None,
+        status: TaskStatus | None = None,
+        active_form: str | None = None,
+        parent_id: str | None = None,
+        depends_on: list[str] | None = None,
+    ) -> PlanItem | None:
+        """Apply the non-`None` fields to `item_id`; return the updated step or `None`."""
+        item = next((item for item in self._plan().items if item.id == item_id), None)
+        if item is None:
+            return None
+        apply_updates(
+            item,
+            content=content,
+            status=status,
+            active_form=active_form,
+            parent_id=parent_id,
+            depends_on=depends_on,
+        )
+        return _snapshot(item)
+
+    async def remove_item(self, item_id: str) -> bool:
+        """Delete `item_id`; return whether it existed."""
+        items = self._plan().items
+        for index, item in enumerate(items):
+            if item.id == item_id:
+                del items[index]
                 return True
         return False
 

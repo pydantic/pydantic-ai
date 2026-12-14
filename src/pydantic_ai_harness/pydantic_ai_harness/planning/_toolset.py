@@ -459,19 +459,31 @@ class _RecordedPlanStore(Generic[AgentDepsT]):
         return await self.operations.remove_item(self.ctx, item_id)
 
 
+def run_durability(ctx: RunContext[AgentDepsT]) -> BaseDurabilityCapability[AgentDepsT] | None:
+    """The durability capability of this run's agent, under which its tool calls may run in durable units."""
+    # A durable unit's context may hold no run tree, but its agent is the worker's, built with the same capabilities.
+    root = ctx.root_capability
+    if root is None and ctx.agent is not None:
+        root = ctx.agent.root_capability
+    if root is None:
+        return None
+    found: BaseDurabilityCapability[AgentDepsT] | None = None
+
+    def check(capability: AbstractCapability[AgentDepsT]) -> None:
+        nonlocal found
+        if isinstance(capability, BaseDurabilityCapability):
+            found = capability
+
+    root.apply(check)
+    return found
+
+
 def _runs_function_tools_in_workflow_code(ctx: RunContext[AgentDepsT]) -> bool:
     """Whether this run is in durable workflow code under an engine that doesn't wrap function tools in units."""
     if not ctx.in_durable_context or ctx.root_capability is None:
         return False
-    in_workflow_code = False
-
-    def check(capability: AbstractCapability[AgentDepsT]) -> None:
-        nonlocal in_workflow_code
-        if isinstance(capability, BaseDurabilityCapability):
-            in_workflow_code = 'function' not in capability.engine_spec.wrapped_toolset_kinds
-
-    ctx.root_capability.apply(check)
-    return in_workflow_code
+    durability = run_durability(ctx)
+    return durability is not None and 'function' not in durability.engine_spec.wrapped_toolset_kinds
 
 
 class PlanningToolset(FunctionToolset[AgentDepsT]):
@@ -520,15 +532,23 @@ class PlanningToolset(FunctionToolset[AgentDepsT]):
         register('get_available_tasks', self.get_available_tasks, GET_AVAILABLE_TASKS_DESCRIPTION)
 
     async def get_tools(self, ctx: RunContext[AgentDepsT]) -> dict[str, ToolsetTool[AgentDepsT]]:
-        """Run each plan tool call alone when the engine runs function tools in workflow code, as DBOS does.
+        """Run each plan tool call alone when a durable run keeps the plan, or the engine runs function tools in workflow code.
 
-        There a plan tool's store calls are recorded steps in the workflow, and a plan tool makes several
+        Without a configured store, a durable agent's run keeps the plan in capability state, which is copied into each
+        tool call when it starts and written back when it ends. Two plan tool calls running at once would each start
+        from the plan before the other's change, and the second to finish would raise rather than lose it, so they run
+        one at a time, each starting from the plan the last one left.
+
+        Under an engine that runs function tools in workflow code, as DBOS does, a plan tool's store calls are recorded steps in the workflow, and a plan tool makes several
         with awaits between them, so one running alongside other tool calls would interleave its steps by
         timing, and a replay could find them in a different order. Engines that run each tool in its own
         unit, like Temporal and Prefect, record no such steps, so tools keep running alongside each other.
         """
         tools = await super().get_tools(ctx)
-        if self._operations is None or not _runs_function_tools_in_workflow_code(ctx):
+        keeps_run_plan = self._capability.store is None and self._capability.store_resolver is None
+        if not (keeps_run_plan and run_durability(ctx) is not None) and (
+            self._operations is None or not _runs_function_tools_in_workflow_code(ctx)
+        ):
             return tools
         return {name: replace(tool, tool_def=replace(tool.tool_def, sequential=True)) for name, tool in tools.items()}
 

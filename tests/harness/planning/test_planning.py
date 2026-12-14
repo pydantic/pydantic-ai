@@ -141,24 +141,31 @@ class FunctionToolWrappingDurability(RecordingDurability):
 
 
 @pytest.mark.parametrize(
-    ('durability', 'expected'),
+    ('durability', 'custom_store', 'expected'),
     [
-        pytest.param(None, False, id='no-durability'),
-        pytest.param(RecordingDurability, True, id='tools-in-workflow-code'),
-        pytest.param(FunctionToolWrappingDurability, False, id='tools-in-their-own-units'),
+        pytest.param(None, False, False, id='no-durability'),
+        pytest.param(RecordingDurability, True, True, id='tools-in-workflow-code'),
+        pytest.param(FunctionToolWrappingDurability, True, False, id='tools-in-their-own-units'),
+        pytest.param(FunctionToolWrappingDurability, False, True, id='tools-in-their-own-units-run-plan'),
     ],
 )
-async def test_plan_tool_calls_run_alone_only_where_tools_run_in_workflow_code(
-    durability: type[RecordingDurability] | None, expected: bool
+async def test_plan_tool_calls_run_alone_where_tools_run_in_workflow_code_or_the_run_keeps_the_plan(
+    durability: type[RecordingDurability] | None, custom_store: bool, expected: bool
 ) -> None:
-    """Concurrent plan tools in workflow code would interleave their recorded store steps by timing."""
+    """Concurrent plan tools in workflow code would interleave their recorded store steps by timing.
+
+    Without a store, a durable run keeps the plan in capability state, of which each tool call gets a copy, so
+    concurrent plan tools would each change a copy of the same plan.
+    """
     sequential: dict[str, bool] = {}
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         sequential.update({tool.name: tool.sequential for tool in info.function_tools})
         return ModelResponse(parts=[TextPart('done')])
 
-    capabilities: list[AbstractCapability[None]] = [Planning[None]()]
+    capabilities: list[AbstractCapability[None]] = [
+        Planning[None](store=InMemoryPlanStore()) if custom_store else Planning[None]()
+    ]
     if durability is not None:
         capabilities.append(durability())
     agent = Agent(FunctionModel(respond), name='sequential_plan', deps_type=type(None), capabilities=capabilities)
