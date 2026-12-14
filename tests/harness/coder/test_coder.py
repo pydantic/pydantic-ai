@@ -445,6 +445,43 @@ def test_coder_loads_from_agent_spec() -> None:
     assert 'FileSystem' in names and not names & {'SubAgents', 'DetectLoops'}
 
 
+def test_coder_spec_forwards_every_option(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: dict[str, object] = {}
+
+    def record(self: Coder[None], **kwargs: object) -> None:
+        seen.update(kwargs)
+
+    monkeypatch.setattr(Coder, '__init__', record)
+    Coder[None].from_spec(
+        working_dir='repo',
+        instructions='Be brief.',
+        autonomy='max',
+        unrestricted_filesystem=True,
+        repo_context=False,
+        sub_agents=False,
+        agent_folders=['agents'],
+        caching=False,
+        strict=None,
+        max_image_side=512,
+        detect_loops=False,
+        wrap_up_at_limits=False,
+    )
+    assert seen == {
+        'working_dir': 'repo',
+        'instructions': 'Be brief.',
+        'autonomy': 'max',
+        'unrestricted_filesystem': True,
+        'repo_context': False,
+        'sub_agents': False,
+        'agent_folders': ['agents'],
+        'caching': False,
+        'strict': None,
+        'max_image_side': 512,
+        'detect_loops': False,
+        'wrap_up_at_limits': False,
+    }
+
+
 def test_coder_spec_still_takes_the_deprecated_workspace_and_a_task_control() -> None:
     with pytest.warns(HarnessDeprecationWarning, match='workspace'):
         assert isinstance(Coder[None].from_spec('./project'), Coder)
@@ -453,7 +490,10 @@ def test_coder_spec_still_takes_the_deprecated_workspace_and_a_task_control() ->
     assert next(c for c in coder.capabilities if isinstance(c, SubAgents)).task_control is control
 
 
-@pytest.mark.parametrize('flag', ['unrestricted_filesystem', 'caching', 'strict'])
+@pytest.mark.parametrize(
+    'flag',
+    ['unrestricted_filesystem', 'repo_context', 'sub_agents', 'caching', 'detect_loops', 'wrap_up_at_limits', 'strict'],
+)
 def test_spec_refuses_a_non_bool_flag(flag: str) -> None:
     with pytest.raises(TypeError, match=f"`{flag}` must be a bool, got 'false'"):
         Coder[None].from_spec(**{flag: 'false'})  # pyright: ignore[reportArgumentType]

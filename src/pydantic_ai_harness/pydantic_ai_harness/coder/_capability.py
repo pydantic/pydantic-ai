@@ -417,8 +417,9 @@ class Coder(CombinedCapability[AgentDepsT]):
 
     # Core reads this signature for the spec's JSON schema: a spec can turn the bundled parts on or off, but has no
     # form for a configured part or a `TaskControl`, whose transport is a live object. `*args`/`**kwargs`, which the
-    # schema leaves out, still pass the deprecated `workspace` and a Python spec's `task_control` on. A subclass
-    # loads through the default `from_spec`.
+    # schema leaves out, still pass the deprecated `workspace` and a Python spec's `task_control` on. A configured
+    # part passed here from Python still loads, but is typed only on the constructor, so build `Coder(...)` for that.
+    # A subclass loads through the default `from_spec`.
     @classmethod
     def from_spec(
         cls,
