@@ -1325,6 +1325,68 @@ async def test_a_change_in_one_session_reaches_every_live_one(tmp_path: Path) ->
     assert [entry.status for entry in a.loader.entries()] == ['off']
 
 
+SHARED_PACKAGE = """
+from pydantic_ai_pax.plugins import Plugin, SessionEnd
+
+from . import helper
+
+
+class Shared(Plugin):
+    async def on_session_end(self, event: SessionEnd) -> None:
+        from .helper import Marker
+
+        self.host.console.print('same helper' if Marker is helper.Marker else 'other helper')
+"""
+
+
+def drop_in_modules(before: set[str]) -> set[str]:
+    return {name for name in set(sys.modules) - before if name.startswith('pax_plugins_')}
+
+
+async def test_sessions_loading_one_drop_in_keep_their_own_modules(tmp_path: Path) -> None:
+    """A second session importing a drop-in leaves the first's module graph in `sys.modules`, until both unload."""
+    before = set(sys.modules)
+    a, b = two_sessions(tmp_path)
+    package = a.store.plugins_dir / 'shared'
+    package.mkdir()
+    (package / '__init__.py').write_text(SHARED_PACKAGE)
+    (package / 'helper.py').write_text('class Marker:\n    pass\n')
+    await a.loader.load_all()
+    first = sys.modules[type(next(entry.loaded for entry in a.loader.entries() if entry.loaded).plugin).__module__]
+    await b.loader.load_all()
+    assert sys.modules[first.__name__] is first
+    assert sys.modules[f'{first.__name__}.helper'] is first.helper
+    await a.loader.unload('shared')
+    assert 'same helper' in a.text
+    assert drop_in_modules(before)
+    await b.loader.unload('shared')
+    assert 'same helper' in b.text
+    assert not drop_in_modules(before)
+
+
+async def test_a_drop_in_failing_to_import_leaves_no_modules(tmp_path: Path) -> None:
+    before = set(sys.modules)
+    harness = Harness(tmp_path)
+    package = harness.store.plugins_dir / 'broken'
+    package.mkdir()
+    (package / '__init__.py').write_text('from . import helper\nraise RuntimeError("boom")\n')
+    (package / 'helper.py').write_text('')
+    await harness.loader.load_all()
+    assert 'boom' in harness.text
+    assert not drop_in_modules(before)
+
+
+async def test_reloading_and_removing_a_drop_in_prunes_its_modules(tmp_path: Path) -> None:
+    before = set(sys.modules)
+    harness = Harness(tmp_path)
+    harness.write('alpha')
+    await harness.loader.load_all()
+    await harness.loader.reload('alpha')
+    assert len({name.partition('.')[0] for name in drop_in_modules(before)}) == 1
+    await harness.loader.remove('alpha')
+    assert not drop_in_modules(before)
+
+
 async def test_a_change_that_fails_in_its_session_still_reaches_the_others(tmp_path: Path) -> None:
     a, b = two_sessions(tmp_path)
     (a.store.plugins_dir / 'picky.py').write_text(
