@@ -1275,7 +1275,10 @@ async def test_a_task_saved_without_usage_has_its_history_parsed_once_off_the_lo
 async def test_a_session_leaving_cancels_every_task_of_its_own_before_the_last_closes_the_owner(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """One task failing to drain leaves the others cancelled, and the last session waits for the cancelling (#17925)."""
+    """One task failing to drain leaves the others cancelled, and the last session waits for the cancelling (#17925).
+
+    Not a VCR test: it checks the lock and cancellation order of local task teardown, with no model request.
+    """
     router = TaskRouter(directory=None)
     first, last = (
         Tasks(console=Console(file=io.StringIO()), conversation_id=lambda name=name: name, router=router)

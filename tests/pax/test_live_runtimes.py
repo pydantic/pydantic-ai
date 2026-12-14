@@ -1096,7 +1096,10 @@ async def test_run_web_closes_process_codex_providers_on_exit(tmp_path: Path, mo
 async def test_a_session_that_fails_to_build_leaves_nothing_registered(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A session failing before `create_shell` returns stays out of the process's live sessions, naming and tasks (#17925)."""
+    """A session failing before `create_shell` returns stays out of the process's live sessions, naming and tasks (#17925).
+
+    Not a VCR test: it fails in local session construction, before any model request.
+    """
     fleet = Fleet(tmp_path, builtin=(), load_plugins=False)
 
     def fail(*args: object, **kwargs: object) -> None:
@@ -1124,7 +1127,10 @@ async def test_a_session_that_fails_to_build_leaves_nothing_registered(
 
 
 async def test_a_closing_session_forgets_its_naming_and_closes_once_torn_down(tmp_path: Path) -> None:
-    """Closing drops the naming a session queued, and still leaves the live sessions after its parts closed (#17925)."""
+    """Closing drops the naming a session queued, and still leaves the live sessions after its parts closed (#17925).
+
+    Not a VCR test: it checks local teardown bookkeeping, which sends no model request.
+    """
     fleet = Fleet(tmp_path, builtin=(), load_plugins=False)
     namer = fleet.process.namer
     with anyio.fail_after(READINESS_WAIT_TIMEOUT):
@@ -1144,7 +1150,10 @@ async def test_a_closing_session_forgets_its_naming_and_closes_once_torn_down(tm
 async def test_run_web_closes_its_session_once_naming_has_stopped(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """`pax --web` closes the session it started with only after the naming worker has stopped (#17925)."""
+    """`pax --web` closes the session it started with only after the naming worker has stopped (#17925).
+
+    Not a VCR test: it checks the order of local shutdown, which fails before any model request.
+    """
     monkeypatch.setattr('pydantic_ai_pax.builtin_plugins.web.open_browser', lambda url: None)  # pyright: ignore[reportUnknownArgumentType, reportUnknownLambdaType]
     monkeypatch.chdir(tmp_path)
     naming: list[str] = []
