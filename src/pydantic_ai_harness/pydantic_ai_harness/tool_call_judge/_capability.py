@@ -37,7 +37,10 @@ _DEFAULT_DENIAL_MESSAGE = (
 )
 
 _METADATA_KEY = 'tool_call_judge'
-"""Diagnostics key on a blocked call's `ToolReturn.metadata` and an escalated call's `DeferredToolRequests.metadata`. Not visible to the model."""
+"""Diagnostics key on a blocked call's `ToolReturn.metadata` and an escalated call's approval metadata.
+
+Not visible to the model.
+"""
 
 
 @dataclass(frozen=True, kw_only=True)
