@@ -607,15 +607,22 @@ async def test_enable_and_add_commands_open_the_settings_menu(tmp_path: Path, mo
     assert await loader.command(['add', 'added', 'tuned_module']) == 'Added and loaded added.\nConfigured added.'
 
 
-def test_a_long_plugin_name_leaves_the_details_room(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_long_plugin_name_leaves_the_details_room(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
     """On 80 columns the list takes at most half; the details pane wraps its fields rather than clipping them."""
     monkeypatch.setattr('pydantic_ai_pax.ui.menus.plugin_menu.terminal_size', lambda: (80, 24))
+    monkeypatch.setenv('COLUMNS', '80')
+    monkeypatch.setenv('LINES', '24')
     loader = make_loader(tmp_path, 'a_plugin_with_a_rather_long_and_very_descriptive_name')
     menu = PluginMenu(loader, apply=run_now)
-    list_width = menu._list_width()  # pyright: ignore[reportPrivateUsage]
-    assert list_width <= 40
+    result, frames = run_keys(menu, [Key.ESCAPE], monkeypatch=monkeypatch, capsys=capsys)
+    assert result.cancelled
+    rows = [line for line in frames[0].replace('\r\n', '\n').splitlines() if '│' in line]
+    divider = max(line.index('│') for line in rows)
+    assert divider <= 40
     lines = unstyled(menu.details(menu.items()[0])).splitlines()
-    assert all(len(line) <= 80 - 1 - list_width - 3 for line in lines)
+    assert all(len(line) <= 80 - 1 - divider - 2 for line in lines)
     start = next(index for index, line in enumerate(lines) if line.startswith('source   '))
     end = next(index for index, line in enumerate(lines) if line.startswith('provides '))
     path = loader.plugins_dir / 'a_plugin_with_a_rather_long_and_very_descriptive_name.py'

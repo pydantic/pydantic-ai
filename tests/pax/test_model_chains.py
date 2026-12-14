@@ -326,6 +326,8 @@ def test_picker_footer_fits_the_terminal_and_keeps_esc(
     keys(monkeypatch, 'model_picker', ['escape'])
     assert build_model_picker(chain_context(tmp_path)).run().cancelled
     footer = next(
-        line for line in Text.from_ansi(capsys.readouterr().out).plain.splitlines() if 'Enter select -' in line
+        line
+        for line in Text.from_ansi(capsys.readouterr().out.replace('\r\n', '\n')).plain.splitlines()
+        if 'Enter select -' in line
     )
     assert len(footer.rstrip()) <= 79 and footer.rstrip().endswith('Esc close')

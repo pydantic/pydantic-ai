@@ -76,6 +76,7 @@ def test_menu_selects_run_boundaries_and_sanitizes_preview(monkeypatch: pytest.M
     # https://github.com/Textualize/rich/issues/4090
     text = ' '.join(Text.from_ansi(output.getvalue().replace('\r\n', '\n')).plain.split())
     assert 'Rewind conversation' in text and '/ search - Enter rewind - Esc cancel' in text
+    assert 'Files and tool side effects' in text and 'are NOT undone.' in text
     assert 'Replaces your current draft' in text and 'and its attachments.' in text
     assert 'steering' not in text and 'not a boundary' not in text
     assert '\x1b]52;' not in output.getvalue() and '\x07' not in output.getvalue()
