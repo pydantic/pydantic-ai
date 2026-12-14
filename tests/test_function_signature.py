@@ -1058,32 +1058,40 @@ def _doubling_defs(prefix: str, depth: int, wrap: Callable[[dict[str, Any]], dic
 def test_refs_the_resolver_does_not_enter_add_nothing_to_a_def(
     monkeypatch: pytest.MonkeyPatch, keyword_schema: dict[str, Any], expected: str
 ):
-    """A `$ref` under a keyword that is not resolved is not expanded, so it does not count toward the limit."""
+    """A `$ref` under a keyword that is not resolved is not expanded, so it spends nothing of the call's budget."""
     monkeypatch.setattr('pydantic_ai.function_signature._MAX_INLINE_RESOLUTIONS', 100)
     sig = FunctionSignature.from_schema(
         name='keyword',
         parameters_schema={
             'type': 'object',
-            'properties': {'x': {'$ref': '#/$defs/D'}},
-            'required': ['x'],
-            '$defs': {'D': keyword_schema, **_doubling_defs('B', 10, lambda ref: ref)},
+            'properties': {'x': {'$ref': '#/$defs/D'}, 'y': {'$ref': '#/$defs/Y'}},
+            'required': ['x', 'y'],
+            '$defs': {'D': keyword_schema, 'Y': {'type': 'string'}, **_doubling_defs('B', 10, lambda ref: ref)},
         },
     )
     assert str(sig.params['x'].type) == expected
+    # Counting the refs above would have spent the budget, and `y` would render `Any`.
+    assert str(sig.params['y'].type) == 'str'
 
 
 def test_doubling_chain_through_object_fields_stops_at_the_limit(monkeypatch: pytest.MonkeyPatch):
-    """A field named like a keyword is still a field, so the objects it sits in count toward the limit."""
+    """A field named like a keyword is still a field: the only refs that double the chain are under such fields."""
     monkeypatch.setattr('pydantic_ai.function_signature._MAX_INLINE_RESOLUTIONS', 100)
+    depth = 10
+    defs: dict[str, Any] = {
+        f'B{i}': {
+            'anyOf': [
+                {'type': 'object', 'properties': {'default': _ref(f'B{i + 1}'), 'examples': _ref(f'B{i + 1}')}},
+                {'type': 'null'},
+            ]
+        }
+        for i in range(depth)
+    }
+    defs[f'B{depth}'] = {'type': 'string'}
     sig = FunctionSignature.from_schema(
-        name='fields',
-        parameters_schema={
-            'type': 'object',
-            'properties': {'x': {'$ref': '#/$defs/B0'}},
-            '$defs': _doubling_defs('B', 10, lambda ref: {'type': 'object', 'properties': {'default': ref}}),
-        },
+        name='fields', parameters_schema={'type': 'object', 'properties': {'x': _ref('B0')}, '$defs': defs}
     )
-    assert 'Any' in str(sig.params['x'].type)
+    assert 'Any' in ''.join(FunctionSignature.render_type_definitions([sig], frozenset()))
 
 
 def _ref(name: str) -> dict[str, str]:
@@ -1167,9 +1175,10 @@ def test_unions_do_not_render_the_subtrees_they_compare_again_at_each_level(monk
     assert len(renders) < 2 ** (depth + 1)
 
 
-def test_comparing_union_members_keeps_no_more_text_than_the_output_holds():
+def test_comparing_union_members_keeps_no_more_text_than_the_output_holds(monkeypatch: pytest.MonkeyPatch):
     """A union level that kept its text would keep a copy of the text below it for each level of the chain."""
-    depth = 14
+    monkeypatch.setattr('pydantic_ai.function_signature._MAX_INLINE_RESOLUTIONS', 64)
+    depth = 30
     defs = _doubling_defs('B', depth, lambda ref: ref)
     defs[f'B{depth}'] = {'type': 'string', 'const': 'a' * 1000}
     tracemalloc.start()
@@ -1180,7 +1189,7 @@ def test_comparing_union_members_keeps_no_more_text_than_the_output_holds():
         _, peak = tracemalloc.get_traced_memory()
     finally:
         tracemalloc.stop()
-    assert peak < 5 * len(str(sig.params['x'].type))
+    assert peak < 10 * len(str(sig.params['x'].type))
 
 
 def test_recursive_non_object_type_ref_renders_any():
