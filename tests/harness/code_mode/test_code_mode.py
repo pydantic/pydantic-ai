@@ -53,7 +53,14 @@ from pydantic_ai import (
     capture_run_messages,
 )
 from pydantic_ai.agent.spec import AgentSpec
-from pydantic_ai.capabilities import AbstractCapability, Capability, Instrumentation, ToolSearch, Toolset
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    Capability,
+    Instrumentation,
+    PrefixTools,
+    ToolSearch,
+    Toolset,
+)
 from pydantic_ai.computer_use import COMPUTER_KIND
 from pydantic_ai.exceptions import ApprovalRequired as _ApprovalRequired, ModelRetry, UsageLimitExceeded, UserError
 from pydantic_ai.messages import (
@@ -102,6 +109,7 @@ from pydantic_ai_harness._monty_exec import MontyExecutor
 from pydantic_ai_harness._plan_mode_kinds import EXIT_PLAN_MODE_KIND
 from pydantic_ai_harness.code_mode import (
     FOLD_INTO_CODE_MODE,
+    NATIVE_IN_CODE_MODE,
     CodeModeResourceLimits,
     CodeModeReturnSchemaWarning,
     CodeModeToolset,
@@ -2354,6 +2362,54 @@ class TestCodeMode:
         assert description is not None
         assert 'async def shell' in description
         assert 'shell' not in tools
+
+    @pytest.mark.parametrize(
+        ('metadata', 'sandboxed'),
+        [({NATIVE_IN_CODE_MODE: True}, False), ({NATIVE_IN_CODE_MODE: True, FOLD_INTO_CODE_MODE: True}, True)],
+        ids=['native', 'fold-wins'],
+    )
+    async def test_native_in_code_mode_metadata(self, metadata: dict[str, Any], sandboxed: bool) -> None:
+        """`NATIVE_IN_CODE_MODE` keeps a tool native under any selector, unless `FOLD_INTO_CODE_MODE` folds it."""
+        td = dc_replace(_make_address_tool_def('check_job', 'Check a job.', 'street'), metadata=metadata)
+        wrapper = CodeMode[object](['check_job'], dynamic_catalog=False).get_wrapper_toolset(_StaticToolset([td]))
+        assert isinstance(wrapper, CodeModeToolset)
+
+        tools = await wrapper.get_tools(build_run_context(None))
+
+        assert ('check_job' not in tools) is sandboxed
+
+    async def test_native_capabilities_keep_their_tools_native(self) -> None:
+        """Tools of a listed capability class stay native, also behind a wrapper such as `PrefixTools`."""
+
+        class Native(Toolset[object]):
+            pass
+
+        def toolset(name: str) -> FunctionToolset[object]:
+            def tool(q: str) -> str:
+                return q  # pragma: no cover
+
+            return FunctionToolset[object]([Tool(tool, name=name)])
+
+        offered: list[str] = []
+
+        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            offered.extend(sorted(tool.name for tool in info.function_tools))
+            return ModelResponse(parts=[TextPart('done')])
+
+        capabilities: list[AbstractCapability[object]] = [
+            Native(toolset('lookup')),
+            PrefixTools(Native(toolset('fetch')), prefix='web'),
+            Toolset(toolset('get_user')),
+            CodeMode(native_capabilities=[Native]),
+        ]
+        agent: Agent[None, str] = Agent(FunctionModel(model_fn), capabilities=capabilities)
+        await agent.run('go')
+
+        assert offered == ['lookup', 'run_code', 'web_fetch']
+
+    def test_native_capabilities_takes_classes(self) -> None:
+        with pytest.raises(UserError, match='`native_capabilities` takes capability classes such as `FileSystem`'):
+            CodeMode[object](native_capabilities=[Toolset(FunctionToolset[object]())])  # pyright: ignore[reportArgumentType]
 
     async def test_unless_native_tool_not_sandboxed(self) -> None:
         """Tools annotated with `unless_native` stay native so `Model.prepare_request` can filter them."""

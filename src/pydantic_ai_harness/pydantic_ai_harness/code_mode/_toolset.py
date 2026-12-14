@@ -56,6 +56,7 @@ except ImportError as _import_error:  # pragma: no cover
     raise ImportError(
         'pydantic-monty is required for CodeMode. Install it with: pip install "pydantic-ai-harness[code-mode]"'
     ) from _import_error
+from pydantic_ai_harness._capability_tree import capabilities_of_type
 from pydantic_ai_harness._code_tools import (
     NestedCallOutcome,
     can_be_sandboxed,
@@ -1128,6 +1129,9 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
     max_retries: int = 3
     """Maximum number of retries for the `run_code` tool (syntax errors count as retries)."""
 
+    native_capabilities: Sequence[type[AbstractCapability[Any]]] = field(default=(), kw_only=True)
+    """Capability classes whose tools stay native, matched against each tool's contributing capability."""
+
     # Keyword-only: `os_access`, `mount`, and `dynamic_catalog` shipped as positional parameters,
     # so inserting these into the positional sequence would silently rebind existing callers'
     # arguments (an `OSAccess` passed fourth would land in `max_tool_calls`).
@@ -1530,6 +1534,9 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
     async def _selects(self, ctx: RunContext[AgentDepsT], tool_def: ToolDefinition) -> bool:
         """Whether `tools` sandboxes `tool_def`; `'all'` leaves `ToolDefinition.defer` tools native."""
         if self.tools == 'all' and tool_def.defer:
+            return False
+        owner = ctx.capabilities.get(tool_def.capability_id or '')
+        if owner is not None and any(capabilities_of_type((owner,), kind) for kind in self.native_capabilities):
             return False
         return await matches_tool_selector(self.tools, ctx, tool_def)
 

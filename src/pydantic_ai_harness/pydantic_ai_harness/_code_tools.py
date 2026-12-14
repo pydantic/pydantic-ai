@@ -33,6 +33,10 @@ FOLD_INTO_CODE_MODE = 'fold_into_code_mode'
 """Tool metadata key that, set to `True`, lets `CodeMode` and `IPythonCodeMode` fold a code-execution tool into
 the sandbox anyway, keeping its `code_arg_name` for whatever else reads it."""
 
+NATIVE_IN_CODE_MODE = 'native_in_code_mode'
+"""Tool metadata key that, set to `True`, keeps a tool out of `CodeMode`'s and `IPythonCodeMode`'s sandbox whatever
+their `tools` selector picks, as `Shell` does for `check_command` and `stop_command`. `FOLD_INTO_CODE_MODE` overrides it."""
+
 _MODEL_FACING_TOOL_KINDS = frozenset({'tool-search', 'capability-load', COMPUTER_KIND.id})
 """Kinds of tools that stay native when they leave `ToolAnnotations.model_facing` unset: the framework's control tools,
 which drive tool search and capability loading, and `ComputerUse`'s `computer` tool. Those tools set
@@ -58,16 +62,20 @@ def can_be_sandboxed(tool_def: ToolDefinition) -> bool:
     always stays native, so the approval gate stays directly callable even when code execution is blocked or
     restricted. A local fallback (`unless_native`) has to stay native so `Model.prepare_request`
     can drop it when the provider supports the native tool; and a tool that is itself a code-execution sandbox (e.g.
-    DynamicWorkflow's `run_workflow`) is a peer of `run_code`, not something to fold inside it, unless its metadata sets
-    `FOLD_INTO_CODE_MODE`.
+    DynamicWorkflow's `run_workflow`) is a peer of `run_code`, not something to fold inside it, and neither is a tool
+    whose metadata sets `NATIVE_IN_CODE_MODE`, unless it also sets `FOLD_INTO_CODE_MODE`.
     """
-    folds = bool(tool_def.metadata and tool_def.metadata.get(FOLD_INTO_CODE_MODE) is True)
+    metadata = tool_def.metadata or {}
     model_facing = tool_def.annotations.model_facing if tool_def.annotations is not None else None
     if model_facing is None:
         model_facing = tool_def.tool_kind in _MODEL_FACING_TOOL_KINDS
     if model_facing or tool_def.tool_kind == EXIT_PLAN_MODE_KIND.id:
         return False
-    return not tool_def.unless_native and (folds or not is_code_execution_tool(tool_def))
+    if tool_def.unless_native:
+        return False
+    if metadata.get(FOLD_INTO_CODE_MODE) is True:
+        return True
+    return metadata.get(NATIVE_IN_CODE_MODE) is not True and not is_code_execution_tool(tool_def)
 
 
 def is_code_execution_tool(tool_def: ToolDefinition) -> bool:
