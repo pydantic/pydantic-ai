@@ -1210,6 +1210,8 @@ def test_doubling_chain_through_object_fields_stops_at_the_limit(monkeypatch: py
         },
     )
     assert str(sig.params['x'].type) == 'Any | None'
+    # The objects the abandoned `$ref` built are not rendered.
+    assert FunctionSignature.render_type_definitions([sig], frozenset()) == []
 
 
 @pytest.mark.parametrize('order', [['x', 'y'], ['y', 'x'], ['x'], ['y']])
@@ -1241,7 +1243,7 @@ def test_mutually_recursive_defs_near_the_limit_render_as_without_one(
 
 
 def test_over_budget_refs_do_not_rebuild_the_types_built_once_beside_them(monkeypatch: pytest.MonkeyPatch):
-    """A `$ref` past the limit keeps the titled types it did not count, so each is built once, as without a limit."""
+    """A `$ref` past the limit keeps the titled types it did not count, so a second reference reuses them."""
     monkeypatch.setattr('pydantic_ai._json_schema.MAX_INLINED_SCHEMA_VALUES', 1_000)
     builds: Counter[str] = Counter()
     build = function_signature._build_type_signature  # pyright: ignore[reportPrivateUsage]
@@ -1259,9 +1261,14 @@ def test_over_budget_refs_do_not_rebuild_the_types_built_once_beside_them(monkey
     defs[f'E{depth}'] = {'type': 'string'}
     sig = FunctionSignature.from_schema(
         name='rebuild',
-        parameters_schema={'type': 'object', 'properties': {'x': {'$ref': '#/$defs/E0'}}, '$defs': defs},
+        parameters_schema={
+            'type': 'object',
+            'properties': {'x': {'$ref': '#/$defs/E0'}, 'y': {'$ref': '#/$defs/E0'}},
+            '$defs': defs,
+        },
     )
     assert str(sig.params['x'].type) == snapshot('Any | None')
+    assert str(sig.params['y'].type) == snapshot('Any | None')
     assert builds == {f'T{i}': 1 for i in range(depth)}
 
 
@@ -1353,6 +1360,33 @@ class T(TypedDict):
         {'L': {'type': 'array', 'items': {'type': 'object', 'properties': {'t': keep, 'u': _ref('Big')}}}},
         ['x'],
     ) == snapshot(('def tool(*, x: Any) -> Any:\n    ...', []))
+
+
+def test_a_return_schema_ref_past_the_limit_keeps_the_signature_valid(monkeypatch: pytest.MonkeyPatch):
+    """The return schema is resolved on its own, so its abandoned types are dropped from it and not from the parameters."""
+    monkeypatch.setattr('pydantic_ai._json_schema.MAX_INLINED_SCHEMA_VALUES', 100)
+    orphan = {'type': 'object', 'title': 'Orphan', 'properties': {'n': {'type': 'integer'}}}
+    kept = {'type': 'object', 'title': 'Kept', 'properties': {'n': {'type': 'integer'}}}
+    sig = FunctionSignature.from_schema(
+        name='tool',
+        parameters_schema={'type': 'object', 'properties': {'p': kept}, 'required': ['p']},
+        return_schema={
+            '$ref': '#/$defs/L',
+            '$defs': {
+                'L': {'type': 'array', 'items': {'anyOf': [orphan, _ref('Big')]}},
+                'Big': {'enum': list(range(300))},
+            },
+        },
+    )
+    assert str(sig.return_type) == 'Any'
+    assert FunctionSignature.render_type_definitions([sig], frozenset()) == snapshot(
+        [
+            """\
+class Kept(TypedDict):
+    n: NotRequired[int]\
+"""
+        ]
+    )
 
 
 def test_recursive_non_object_type_ref_renders_any():
