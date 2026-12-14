@@ -81,7 +81,7 @@ print(result.output)
 |---|---|
 | `web_search` | Search the web and return the top `max_results` pages, each with title, URL, and its most relevant excerpts. |
 | `get_page` | Retrieve the full text of one specific URL, such as a promising `web_search` hit or a URL the user provided. |
-| `deep_search` | Run Exa's multi-step deep search and return a synthesized, cited answer. Opt-in via `include_deep_search=True`. |
+| `deep_search` | Run Exa's multi-step deep search and return a synthesized, cited answer. Opt-in: name it in `tools`. `include_deep_search=True` is its deprecated form and still works, with a warning. |
 | `exa_agent` | Delegate a research task to an asynchronous Exa agent run. Provided by the separate `ExaAgent` capability. |
 
 `web_search` returns short excerpts (Exa highlights) rather than full page
@@ -130,7 +130,7 @@ off by default:
 ```python
 from pydantic_ai_harness import ExaSearch
 
-ExaSearch(include_deep_search=True)
+ExaSearch(tools=['web_search', 'get_page', 'deep_search'])
 ```
 
 When enabled, the capability's instructions tell the model to treat it as an
@@ -184,7 +184,7 @@ for message in result.all_messages():
 `ExaSearch` contributes short research guidance to the system prompt: search
 wide with `web_search` first, read the most promising pages in full with
 `get_page` before drawing conclusions, prefer primary sources, and cite the
-URLs relied on. With `include_deep_search=True`, the guidance also covers when
+URLs relied on. With `deep_search` in `tools`, the guidance also covers when
 to escalate to `deep_search`. Set `guidance` to replace the default text, or
 to `''` to contribute no instructions at all.
 
@@ -199,7 +199,7 @@ ExaSearch(
     max_results=5,              # results per web_search call (1 to 100)
     max_text_chars=10_000,      # get_page text cap, in characters (1 to 10,000)
     text_summary=False,         # web_search also returns a synthesized text summary
-    include_deep_search=False,  # also expose the deep_search tool
+    tools=['web_search', 'get_page'],  # add 'deep_search' for the deep search tool
     include_domains=[],         # search only these domains (not get_page)
     exclude_domains=[],         # never search these domains (not get_page)
     native=False,               # prefer the model's native web search, Exa as fallback
@@ -486,7 +486,7 @@ model: anthropic:claude-sonnet-4-6
 capabilities:
   - ExaSearch:
       max_results: 3
-      include_deep_search: true
+      tools: [web_search, get_page, deep_search]
   - ExaAgent:
       effort: low
 ```

@@ -721,7 +721,7 @@ every activity reattaches to that environment.
 
 Loads one instruction file per directory (the first of `filenames`, `AGENTS.md` then `CLAUDE.md`) into
 instructions at run start (stable within a run; a change between runs of a conversation is appended
-rather than rewritten). With `expose_inventory_tool=True` it exposes `inventory_agent_context()`
+rather than rewritten). With `tools=['inventory_agent_context']` it exposes `inventory_agent_context()`
 (locates `.claude`/`.agents`/`.codex`/`.grok` skills, agents, hooks), which is left out when
 `FileSystem` is on the agent and its asset roots are inside the working directory (the defaults are;
 `unless_tool_kind=READ_FILE_KIND`).
