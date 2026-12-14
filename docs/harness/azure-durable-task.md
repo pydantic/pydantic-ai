@@ -360,7 +360,7 @@ is an SDK external event, so the history records it and a person can take days t
   `HandleDeferredToolCalls` denies the pending calls. Without a `timeout`, the orchestration waits until the event
   arrives.
 
-```python {test="skip" title="azure_durable_task_wait.py"}
+```python {test="skip - needs a running Durable Task Scheduler and a client for its task hub" title="azure_durable_task_wait.py"}
 from durabletask.client import AsyncTaskHubGrpcClient
 
 from pydantic_ai import Agent, RunContext

@@ -43,14 +43,22 @@ with try_import() as imports_successful:
 pytestmark = pytest.mark.skipif(not imports_successful(), reason='durabletask not installed')
 
 
-class _WorkerClient(AsyncTaskHubGrpcClient):
-    """A client that raises its events on the in-memory worker instead of over gRPC."""
+def _worker_client(worker: InMemoryWorker) -> AsyncTaskHubGrpcClient:
+    """A client that raises its events on the in-memory worker instead of over gRPC.
 
-    def __init__(self, worker: InMemoryWorker) -> None:  # pyright: ignore[reportMissingSuperCall]
-        self.worker = worker
+    Defined on call, as the SDK it subclasses may not be installed when the module is collected.
+    """
 
-    async def raise_orchestration_event(self, instance_id: str, event_name: str, *, data: object | None = None) -> None:
-        self.worker.raise_event(instance_id, event_name, data=data)
+    class WorkerClient(AsyncTaskHubGrpcClient):
+        def __init__(self) -> None:
+            pass
+
+        async def raise_orchestration_event(
+            self, instance_id: str, event_name: str, *, data: object | None = None
+        ) -> None:
+            worker.raise_event(instance_id, event_name, data=data)
+
+    return WorkerClient()
 
 
 @dataclass
@@ -128,7 +136,7 @@ def test_an_approval_resumes_the_orchestration_without_asking_again(
 
         asyncio.run(
             resolve_external_event(
-                _WorkerClient(durable_worker), token, DeferredToolResults(approvals={'call-1': True})
+                _worker_client(durable_worker), token, DeferredToolResults(approvals={'call-1': True})
             )
         )
         assert completed(durable_worker, instance_id) == 'success: deleted a.txt'
@@ -151,7 +159,7 @@ def test_a_failure_denies_the_calls(durable_worker: InMemoryWorker) -> None:
     agent = _agent(records)
     with registered_agent(durable_worker, agent):
         instance_id = _start(durable_worker, agent)
-        asyncio.run(fail_external_event(_WorkerClient(durable_worker), records.tokens[0], 'nobody is around'))
+        asyncio.run(fail_external_event(_worker_client(durable_worker), records.tokens[0], 'nobody is around'))
         assert (
             completed(durable_worker, instance_id) == 'denied: No decision on this tool call arrived: nobody is around'
         )
@@ -161,7 +169,7 @@ def test_a_failure_denies_the_calls(durable_worker: InMemoryWorker) -> None:
 def test_an_event_raised_before_the_orchestration_waits_is_still_received(durable_worker: InMemoryWorker) -> None:
     """The handler resolves its own token before returning, so the event is buffered before the wait starts."""
     records = _Records()
-    client = _WorkerClient(durable_worker)
+    client = _worker_client(durable_worker)
 
     def resolve_from_ask(token: str) -> None:
         asyncio.run(resolve_external_event(client, token, {'approvals': {'call-1': True}}))
@@ -192,7 +200,7 @@ def test_an_answer_before_the_timeout_wins(durable_worker: InMemoryWorker) -> No
     agent = _agent(records, timeout=timedelta(minutes=5))
     with registered_agent(durable_worker, agent):
         instance_id = _start(durable_worker, agent)
-        asyncio.run(resolve_external_event(_WorkerClient(durable_worker), records.tokens[0], _APPROVED))
+        asyncio.run(resolve_external_event(_worker_client(durable_worker), records.tokens[0], _APPROVED))
         durable_worker.run_until_idle()
         # The timer is still pending in the service: firing it later changes nothing.
         durable_worker.fire_timers()
@@ -243,7 +251,7 @@ def test_ask_user_waits_for_the_answer(durable_worker: InMemoryWorker) -> None:
         durable_worker.run_until_idle()
         [token] = tokens
         response = AskUserResponse(answers=(AskUserAnswer(header='Scope', selected=('All',)),))
-        asyncio.run(resolve_external_event(_WorkerClient(durable_worker), token, response))
+        asyncio.run(resolve_external_event(_worker_client(durable_worker), token, response))
         output = completed(durable_worker, instance_id)
     assert isinstance(output, str)
     assert json.loads(output) == {'Scope': ['All']}
@@ -262,7 +270,7 @@ def _ask_then_answer(messages: list[ModelMessage], info: AgentInfo) -> ModelResp
 
 @pytest.mark.parametrize('token', ['', 'no-key', 'run:not-a-key', ':' + 'a' * 32, 'run:' + 'A' * 32])
 def test_a_token_from_elsewhere_is_rejected(token: str) -> None:
-    client = _WorkerClient(InMemoryWorker())
+    client = _worker_client(InMemoryWorker())
     with pytest.raises(UserError, match='not handed out by a wait for an external event in an Azure Durable Task'):
         asyncio.run(resolve_external_event(client, token, None))
     with pytest.raises(UserError, match='not handed out by a wait for an external event in an Azure Durable Task'):
@@ -272,4 +280,4 @@ def test_a_token_from_elsewhere_is_rejected(token: str) -> None:
 def test_a_payload_that_is_not_json_is_rejected_without_raising_an_event() -> None:
     worker = InMemoryWorker()
     with pytest.raises(UserError):
-        asyncio.run(resolve_external_event(_WorkerClient(worker), 'run:' + 'a' * 32, object()))
+        asyncio.run(resolve_external_event(_worker_client(worker), 'run:' + 'a' * 32, object()))
