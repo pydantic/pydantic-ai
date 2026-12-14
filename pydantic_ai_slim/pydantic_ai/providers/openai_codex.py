@@ -548,6 +548,8 @@ class OpenAICodexProvider(OAuthCredentialsProvider[OpenAICodexCredentials]):
         """
         return cls()
 
+    _extra_auth_header_names = ('chatgpt-account-id', 'originator')
+
     def _auth_headers(self, credentials: OpenAICodexCredentials) -> dict[str, str]:
         return {
             'Authorization': f'Bearer {credentials.access_token}',

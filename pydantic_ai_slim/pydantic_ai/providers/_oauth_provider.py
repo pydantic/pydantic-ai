@@ -17,7 +17,7 @@ from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Mapp
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from functools import cached_property
-from typing import Any, Generic, Protocol, TypeVar
+from typing import Any, ClassVar, Generic, Protocol, TypeVar
 
 import anyio
 import httpx2
@@ -173,15 +173,19 @@ async def post_token_request(
     """POST a form-urlencoded OAuth token request and validate the JSON response with `response`.
 
     When `http_client` is given the request goes through it (so custom transports and proxies apply
-    to refreshes too); otherwise an ephemeral client is used. Failures raise
+    to refreshes too); otherwise an ephemeral client is used. Redirects are not followed. Failures raise
     [`CredentialsRefreshError`][pydantic_ai.providers.openai_codex.CredentialsRefreshError], whose
     message says the grant was rejected when the error code is one of `rejected_grant_errors`.
     """
     if http_client is None:
         async with httpx2.AsyncClient(timeout=httpx2.Timeout(timeout=30, connect=5)) as client:
-            result = await client.post(url, data=dict(form), headers={'Accept': 'application/json'})
+            result = await client.post(
+                url, data=dict(form), headers={'Accept': 'application/json'}, follow_redirects=False
+            )
     else:
-        result = await http_client.post(url, data=dict(form), headers={'Accept': 'application/json'})
+        result = await http_client.post(
+            url, data=dict(form), headers={'Accept': 'application/json'}, follow_redirects=False
+        )
     if result.status_code != 200:
         try:
             body = _token_error_response_ta.validate_python(result.json())
@@ -216,6 +220,17 @@ class OAuthCredentialsAuth(httpx2.Auth):
     def sync_auth_flow(self, request: httpx2.Request) -> Generator[httpx2.Request, httpx2.Response, None]:
         # `httpx.Auth`'s default would send the request unauthenticated; refresh-and-replay is async.
         raise UserError(f'`{type(self._provider).__name__}` requires an async HTTP client to inject credentials.')
+
+    async def drop_extra_headers_for_other_hosts(self, request: httpx2.Request) -> None:
+        """Request event hook: remove the provider's extra headers from a request to another host.
+
+        httpx runs `auth` once per call and not for the requests a redirect follows. Those copy the headers
+        of the request before them, except `Authorization`, so this hook runs for every request instead.
+        """
+        provider = self._provider
+        if request.url.scheme != 'https' or (request.url.host, request.url.port) != provider._origin:  # pyright: ignore[reportPrivateUsage]
+            for name in provider._extra_auth_header_names:  # pyright: ignore[reportPrivateUsage]
+                request.headers.pop(name, None)
 
     async def async_auth_flow(self, request: httpx2.Request) -> AsyncGenerator[httpx2.Request, httpx2.Response]:
         provider = self._provider
@@ -321,7 +336,7 @@ class OAuthCredentialsProvider(_OpenAISDKProvider, ABC, Generic[CredentialsT]):
                     'The `http_client` already has auth configured (it may belong to another provider); '
                     'pass a dedicated client so credentials cannot mix between providers.'
                 )
-        http_client.auth = self._auth
+        self._bind_auth(http_client)
         self._http_client = http_client
         self._client = AsyncOpenAI(
             base_url=self.base_url,
@@ -329,6 +344,9 @@ class OAuthCredentialsProvider(_OpenAISDKProvider, ABC, Generic[CredentialsT]):
             api_key='oauth-credentials',
             http_client=http_client,
         )
+
+    _extra_auth_header_names: ClassVar[tuple[str, ...]] = ()
+    """Names of the headers `_auth_headers` returns besides `Authorization`, which httpx drops itself on a redirect to another host."""
 
     @abstractmethod
     def _auth_headers(self, credentials: CredentialsT) -> dict[str, str]:
@@ -346,12 +364,16 @@ class OAuthCredentialsProvider(_OpenAISDKProvider, ABC, Generic[CredentialsT]):
     def _create_http_client(self) -> httpx2.AsyncClient:
         """Factory used when a closed provider-owned client is reopened."""
         client = create_async_httpx2_client()
-        client.auth = self._auth
+        self._bind_auth(client)
         self._http_client = client
         return client
 
+    def _bind_auth(self, http_client: httpx2.AsyncClient) -> None:
+        http_client.auth = self._auth
+        http_client.event_hooks['request'].append(self._auth.drop_extra_headers_for_other_hosts)
+
     def _set_http_client(self, http_client: AsyncHTTPClient) -> None:
-        http_client.auth = self._auth  # pyright: ignore[reportAttributeAccessIssue]
+        self._bind_auth(http_client)  # pyright: ignore[reportArgumentType]
         self._client._client = http_client  # pyright: ignore[reportPrivateUsage, reportAttributeAccessIssue]
 
     async def _prepare_request_credentials(self) -> tuple[CredentialsT, Callable[[], Awaitable[CredentialsT]]]:
