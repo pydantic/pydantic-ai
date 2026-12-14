@@ -636,7 +636,10 @@ def test_session_import_is_on_for_databases_from_before_the_setting(tmp_path: Pa
 
 
 def test_sessions_accept_messages_is_on_for_databases_from_before_the_setting(tmp_path: Path) -> None:
-    """Older databases have no `sessions.accept_messages` row, so live sessions take messages; a saved `false` holds."""
+    """Older databases have no `sessions.accept_messages` row, so live sessions take messages; a saved `false` holds.
+
+    Not a VCR test: settings persistence and validation make no model request.
+    """
     path = tmp_path / 'config.db'
     store = SettingsStore(path)
     store.set('sessions.naming', False)

@@ -1198,7 +1198,10 @@ async def test_a_new_conversation_forgets_steering_dropped_from_the_last(tmp_pat
 
 
 async def test_closing_names_unread_peer_messages(tmp_path: Path) -> None:
-    """A peer message no run read is listed with its sender, its terminal controls inert, when the session closes."""
+    """A peer message no run read is listed with its sender, its terminal controls inert, when the session closes.
+
+    Not a VCR test: it asserts local console output when a session closes and makes no model request.
+    """
     transcript = StringIO()
     shell = _headless_shell(Agent(TestModel()), tmp_path, transcript, width=200)
     shell.session.peer_input.put(peer_message('please look', sender='bob', recipient='x'), steer=False)
