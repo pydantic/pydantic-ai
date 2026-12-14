@@ -17,7 +17,8 @@ from pydantic import BaseModel, JsonValue
 from rich.console import Console
 
 from pydantic_ai import Agent
-from pydantic_ai.messages import Authority, ModelRequest, ToolReturnPart
+from pydantic_ai.capabilities import LocalWorkspace
+from pydantic_ai.messages import Authority, InstructionDeltaPart, ModelRequest, ToolReturnPart
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.workspaces import AuthorityWorkspace, LocalWorkspaceBackend, Workspace
@@ -730,6 +731,26 @@ class Declared(Plugin[LevelSettings]):
 """
 
 
+MAYBE_DECLARED = """
+from pydantic_ai_pax.plugins import Plugin
+
+
+class MaybeDeclared(Plugin):
+    def settings_menu(self):
+        return None
+"""
+
+
+async def test_a_settings_menu_that_returns_none_is_no_menu(tmp_path: Path) -> None:
+    harness = Harness(tmp_path)
+    (harness.store.plugins_dir / 'maybe.py').write_text(MAYBE_DECLARED)
+    await harness.loader.load('maybe', reason='enabled')
+    [info] = harness.loader.listing()
+    assert (info.has_menu, info.settings_menu, harness.loader.configurable('maybe')) == (False, False, False)
+    with pytest.raises(ValueError, match='Plugin maybe has no settings menu'):
+        await harness.loader.configure('maybe')
+
+
 async def test_plugins_catalog_edits_only_a_declared_menu_one_edit_at_a_time(tmp_path: Path) -> None:
     """`edit_settings` runs one edit on a declared menu and reloads after a change; other edits wait their turn."""
     harness = Harness(tmp_path)
@@ -1325,6 +1346,103 @@ async def test_a_change_in_one_session_reaches_every_live_one(tmp_path: Path) ->
     assert [entry.status for entry in a.loader.entries()] == ['off']
 
 
+SHARED_PACKAGE = """
+from pydantic_ai_pax.plugins import Plugin, SessionEnd
+
+from . import helper
+
+
+class Shared(Plugin):
+    async def on_session_end(self, event: SessionEnd) -> None:
+        from .helper import Marker
+
+        self.host.console.print('same helper' if Marker is helper.Marker else 'other helper')
+"""
+
+
+def drop_in_modules(before: set[str]) -> set[str]:
+    return {name for name in set(sys.modules) - before if name.startswith('pax_plugins_')}
+
+
+async def test_sessions_loading_one_drop_in_keep_their_own_modules(tmp_path: Path) -> None:
+    """A second session importing a drop-in leaves the first's module graph in `sys.modules`, until both unload.
+
+    Not a VCR test: loading and unloading drop-in plugins makes no model request.
+    """
+    before = set(sys.modules)
+    a, b = two_sessions(tmp_path)
+    package = a.store.plugins_dir / 'shared'
+    package.mkdir()
+    (package / '__init__.py').write_text(SHARED_PACKAGE)
+    (package / 'helper.py').write_text('class Marker:\n    pass\n')
+    await a.loader.load_all()
+    first = sys.modules[type(next(entry.loaded for entry in a.loader.entries() if entry.loaded).plugin).__module__]
+    await b.loader.load_all()
+    assert sys.modules[first.__name__] is first
+    assert sys.modules[f'{first.__name__}.helper'] is first.helper
+    await a.loader.unload('shared')
+    assert 'same helper' in a.text
+    assert drop_in_modules(before)
+    await b.loader.unload('shared')
+    assert 'same helper' in b.text
+    assert not drop_in_modules(before)
+
+
+async def test_a_process_scoped_drop_in_keeps_its_modules_until_its_last_session_closes(tmp_path: Path) -> None:
+    """Not a VCR test: loading drop-in plugins and closing sessions makes no model request."""
+    before = set(sys.modules)
+    a, b = two_sessions(tmp_path)
+    package = a.store.plugins_dir / 'shared'
+    package.mkdir()
+    (package / '__init__.py').write_text(
+        SHARED_PACKAGE.replace('class Shared(Plugin):', "class Shared(Plugin):\n    scope = 'process'\n")
+    )
+    (package / 'helper.py').write_text('class Marker:\n    pass\n')
+    await a.loader.load_all()
+    await b.loader.load_all()
+    modules = drop_in_modules(before)
+    assert len({name.partition('.')[0] for name in modules}) == 1, 'built once, so imported once'
+    await a.loader.close('exit')
+    assert drop_in_modules(before) == modules
+    await b.loader.close('eof')
+    assert 'same helper' in b.text
+    assert not drop_in_modules(before)
+
+
+async def test_a_drop_in_failing_to_load_leaves_no_modules(tmp_path: Path) -> None:
+    """Neither a package failing mid-import nor a drop-in failing to start leaves modules behind.
+
+    Not a VCR test: loading drop-in plugins makes no model request.
+    """
+    before = set(sys.modules)
+    harness = Harness(tmp_path)
+    package = harness.store.plugins_dir / 'broken'
+    package.mkdir()
+    (package / '__init__.py').write_text('from . import helper\nraise RuntimeError("boom")\n')
+    (package / 'helper.py').write_text('')
+    (harness.store.plugins_dir / 'late.py').write_text(
+        'from pydantic_ai_pax.plugins import Plugin\n'
+        'class Late(Plugin):\n'
+        '    async def on_session_start(self, event):\n'
+        '        raise RuntimeError("no start")\n'
+    )
+    await harness.loader.load_all()
+    assert 'boom' in harness.text and 'no start' in harness.text
+    assert not drop_in_modules(before)
+
+
+async def test_reloading_and_removing_a_drop_in_prunes_its_modules(tmp_path: Path) -> None:
+    """Not a VCR test: reloading and removing a drop-in plugin makes no model request."""
+    before = set(sys.modules)
+    harness = Harness(tmp_path)
+    harness.write('alpha')
+    await harness.loader.load_all()
+    await harness.loader.reload('alpha')
+    assert len({name.partition('.')[0] for name in drop_in_modules(before)}) == 1
+    await harness.loader.remove('alpha')
+    assert not drop_in_modules(before)
+
+
 async def test_a_change_that_fails_in_its_session_still_reaches_the_others(tmp_path: Path) -> None:
     a, b = two_sessions(tmp_path)
     (a.store.plugins_dir / 'picky.py').write_text(
@@ -1422,6 +1540,26 @@ async def test_a_process_plugin_lets_go_of_the_session_that_loaded_it_once_that_
     assert host.session_id == 'conversation-b' and b.text == 'turn in b for conversation-b\n'
     await b.loader.close('eof')
     assert b.text.count('shared stopped') == 1 and b.text.endswith('shared stopped eof\n')
+
+
+async def test_a_retiring_process_plugin_hands_its_host_on_when_its_session_closes(tmp_path: Path) -> None:
+    """Unloaded while another session's turn runs, it still leaves the session that closes before it ends."""
+    process = ProcessPlugins[None](store=SettingsStore(tmp_path / 'config.db'))
+    a, b, c = (Harness(tmp_path, process=process, name=name) for name in 'abc')
+    (a.store.plugins_dir / 'shared.py').write_text(SHARED)
+    for session in (a, b, c):
+        await session.loader.load_all()
+    [in_a] = a.loader.entries()
+    assert in_a.loaded is not None
+    host = in_a.loaded.plugin.host
+    async with b.loader.turn():
+        await a.loader.unload('shared')
+        await c.loader.close('exit')
+        assert host.conversation is a.conversation, 'c never had its host'
+        await a.loader.close('exit')
+        assert host.conversation is not a.conversation and host.sessions is None
+    assert 'shared stopped' not in a.text + b.text + c.text, 'no session holds it: none lends it a console'
+    await b.loader.close('eof')
 
 
 async def test_a_process_plugin_host_goes_to_the_oldest_session_holding_it(tmp_path: Path) -> None:
@@ -1904,6 +2042,47 @@ async def test_repo_context_uses_live_user_settings_on_the_next_run(
         assert model.last_model_request_parameters is not None
         text = '\n'.join(part.content for part in model.last_model_request_parameters.instruction_parts or [])
         assert ('Live parent sentinel.' in text) is expected
+
+
+async def test_trusting_the_folder_mid_conversation_appends_the_instruction_file_sentences(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`/trust yes` after the first turn appends what `RepoContext` loads rather than rewriting the instructions."""
+    workspace = tmp_path / 'workspace'
+    workspace.mkdir()
+    (workspace / 'AGENTS.md').write_text('Trusted policy sentinel.')
+    monkeypatch.setenv('HOME', str(tmp_path / 'home'))
+    monkeypatch.chdir(workspace)
+    host = PluginHost[None](name='repo_context', console=Console(file=io.StringIO()), settings={})
+    capabilities = load_plugin(RepoContextPlugin, host).capabilities
+    model = TestModel(call_tools=[])
+
+    def run_at(authority: Authority) -> Agent[None, str]:
+        return Agent(
+            model,
+            deps_type=type(None),
+            capabilities=[*capabilities, LocalWorkspace[None](workspace, authority=authority)],
+        )
+
+    first = await run_at('user').run('untrusted')
+    second = await run_at('operator').run('trusted', message_history=first.all_messages())
+    third = await run_at('user').run('untrusted again', message_history=second.all_messages())
+
+    requests = [
+        m for m in (*first.new_messages(), *second.new_messages(), *third.new_messages()) if isinstance(m, ModelRequest)
+    ]
+    assert requests[0].instructions == requests[1].instructions == requests[2].instructions
+    sentences = [
+        [
+            part.content
+            for part in request.parts
+            if isinstance(part, InstructionDeltaPart)
+            and str(part.id) == 'capability:instruction_file_sentences:sentences'
+        ]
+        for request in requests[1:]
+    ]
+    assert len(sentences[0]) == 1 and sentences[0][0]
+    assert sentences[1] == [None]
 
 
 @pytest.mark.parametrize('walk_up', [False, True])

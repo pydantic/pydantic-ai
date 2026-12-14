@@ -25,7 +25,7 @@ judge model, and have the agent revise its answer before the run ends. All are
 | Detect indirect prompt injection in emails/web pages returned by tools | `PromptInjectionDefender` |
 | Keep injected instructions, exfiltration commands, hidden text out of memory and skills | `Memory(scanner=ArtifactScanner())`, `Skills(..., scanner=ArtifactScanner())` |
 | Ask a second model whether each selected tool call should run | `ToolCallJudge(model, question=..., tools=...)` |
-| Let a second model approve low-risk calls that need approval, and ask a person about the rest | `ApprovalReviewer(model, question=..., tools=...)` |
+| Let a second model approve low-risk calls that need approval, and ask a person about the rest | `ApprovalReviewer(question=..., tools=...)` |
 | Ask a person before file writes and commands, by permission mode (full, auto, read-only) | `Permissions(mode)` with core `HandleDeferredToolCalls(approval_ask(approver))` |
 | Allow, ask about, or deny tool calls and shell commands by rule | `Permissions(rules=[PermissionRule(...)])` |
 | Always ask a person before changes to the agent's own settings | `Permissions(protected_paths=[...], protected_commands=[...])` |
@@ -213,6 +213,8 @@ where a redactor would redact: `guard=lambda text: redact_secrets(text).action !
 - `redact_secrets` = `secret_data()`: vendor API keys (Anthropic, OpenAI, AWS access key id,
   GitHub, Slack, Stripe, Google), JWTs, private-key blocks. Placeholder `[redacted:{name}]`.
 - `redact_personal_data` = `personal_data()`: `email`, `credit_card` (Luhn), `iban` (mod-97), `us_ssn`.
+- Matching covers the text as written and its NFKC fold with default-ignorable characters removed;
+  overlapping redactions merge into one placeholder named for the earliest match.
 - Factories: `secret_data(only=[...], extra={'name': regex}, placeholder=...)`, same for
   `personal_data`; `blocked_keywords(keywords, case_sensitive=False, whole_words=False, message=None)`.
 - Adapters: `for_text(detector, on_other='raise')` for outputs that may not be `str`;
@@ -391,6 +393,11 @@ Answers approval requests before a person sees them. For each call to a selected
 approval (`requires_approval=True` or a raised `ApprovalRequired`), a second model answers one yes/no
 risk question: `no` approves the call and it runs in the same run step; `yes`, `unsure`, a model
 failure, or a budget that cannot fit the review leaves the call for the person.
+
+Without a `model`, the reviewer runs on a small model of the run's provider (Anthropic Haiku, OpenAI
+`gpt-6-luna`, Google `gemini-3.1-flash-lite`), on the same provider instance and gateway route, keeping the run's data-handling settings only;
+other providers and servers, a `FallbackModel` and wrappers other than `InstrumentedModel` review on the run's own model. A durable run or a realtime session needs an explicit `model`. The table is `pydantic_ai_harness.cheap_model.CHEAP_MODELS`
+and `cheap_model(ctx)` builds the sibling for any capability.
 
 ```python {test="skip"}
 from pydantic_ai import Agent, DeferredToolRequests

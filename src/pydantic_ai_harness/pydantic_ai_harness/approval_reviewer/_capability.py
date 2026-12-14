@@ -7,7 +7,6 @@ from dataclasses import KW_ONLY, dataclass, field
 from typing import Literal
 
 from pydantic_ai import Agent
-from pydantic_ai._framing import second_model_prompt
 from pydantic_ai.capabilities import (
     AbstractCapability,
     CapabilityOrdering,
@@ -15,6 +14,7 @@ from pydantic_ai.capabilities import (
     durable_operation,
 )
 from pydantic_ai.exceptions import UserError
+from pydantic_ai.framing import second_model_prompt
 from pydantic_ai.messages import ToolCallPart
 from pydantic_ai.models import KnownModelName, Model
 from pydantic_ai.tools import (
@@ -28,6 +28,7 @@ from pydantic_ai.tools import (
     matches_tool_selector,
 )
 
+from .._inherited_settings import inherited_run_settings
 from .._judge import (
     TRANSCRIPT_FORMAT_NOTE,
     JudgeAnswer,
@@ -38,6 +39,8 @@ from .._judge import (
     run_within,
     tool_call_prompt,
 )
+from .._models import is_request_response_model
+from ..cheap_model import cheap_model
 from ..permissions._capability import marks_reviewer_approvals, person_only_request, reviewed_approval_metadata
 
 _REVIEWER_INSTRUCTIONS = """{question}
@@ -100,7 +103,7 @@ class ApprovalReviewer(AbstractCapability[AgentDepsT]):
 
     Inside a durable workflow or flow (Temporal, DBOS, Prefect) each review is a durable
     operation, addressed by the capability's `id`, so a reviewer on a durable-capable agent needs
-    an explicit one: `ApprovalReviewer(..., id='shell-reviewer')`.
+    an explicit one, and an explicit `model`: `ApprovalReviewer(model, ..., id='shell-reviewer')`.
 
     ```python
     from pydantic_ai import Agent, DeferredToolRequests
@@ -119,8 +122,14 @@ class ApprovalReviewer(AbstractCapability[AgentDepsT]):
     ```
     """
 
-    model: Model | KnownModelName | str
-    """The model that answers the risk question."""
+    model: Model | KnownModelName | str | None = None
+    """The model that answers the risk question.
+
+    `None` uses a small model of the run's provider, picked by `cheap_model`
+    when each review runs; the run's own model when its provider has no small model in that table.
+    The review keeps the run's data-handling settings, such as `openai_store=False`, as compaction does.
+    Under durable execution or on a realtime model, `cheap_model` can't pick one, so a model is required there.
+    """
 
     _: KW_ONLY
 
@@ -192,7 +201,7 @@ class ApprovalReviewer(AbstractCapability[AgentDepsT]):
     def from_spec(
         cls,
         *,
-        model: KnownModelName | str,
+        model: KnownModelName | str | None = None,
         question: str,
         tools: SerializableToolSelector = 'all',
         include_conversation: bool = False,
@@ -250,6 +259,15 @@ class ApprovalReviewer(AbstractCapability[AgentDepsT]):
         tool_def = ctx.tool_manager.get_tool_def(call.tool_name) if ctx.tool_manager is not None else None
         return tool_def is not None and await matches_tool_selector(self.tools, ctx, tool_def)
 
+    async def before_run(self, ctx: RunContext[AgentDepsT]) -> None:
+        """Reject a model-less reviewer where the run's model can't pick one, before any budget is spent."""
+        if self.model is None and ctx.durability.active:
+            raise UserError('Under durable execution, `ApprovalReviewer` needs an explicit `model`.')
+        if self.model is None and not is_request_response_model(ctx.model):
+            raise UserError(
+                'On a realtime or other non-request-response model, `ApprovalReviewer` needs an explicit `model`.'
+            )
+
     async def _review_call(self, ctx: RunContext[AgentDepsT], call: ToolCallPart) -> ApprovalReview:
         """Ask the reviewer one typed question and map its answer to a decision.
 
@@ -296,6 +314,8 @@ class ApprovalReviewer(AbstractCapability[AgentDepsT]):
                 self.timeout,
                 lambda: self._reviewer.run(
                     prompt,
+                    model=cheap_model(ctx) if self.model is None else None,
+                    model_settings=inherited_run_settings(ctx.model_settings) if self.model is None else None,
                     usage=ctx.usage,
                     usage_limits=claim_offset_limits(ctx.usage_limits),
                 ),
