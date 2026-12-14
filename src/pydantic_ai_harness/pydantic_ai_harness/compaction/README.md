@@ -151,6 +151,7 @@ agent = Agent(
 > instead: `ClearToolResults(max_fraction=0.7)` becomes `clear = ClearToolResults()` with
 > `CompactionThreshold(fraction=0.7, capability=clear)`, so only it compacts there, as before, and `max_tokens=N` becomes `CompactionThreshold(tokens=N)`. Pydantic AI has
 > no message-count trigger, so replace `max_messages` with a token or fraction threshold.
+> `FallbackCompaction` no longer takes `background_start`: call `agent.compact_history()` between runs to have a summary ready before the next one.
 > `DeduplicateFileReads`, which ran on every request without a trigger, now runs when compaction is
 > requested. `SummarizingCompaction` no longer takes `preserve_first_user_message`: [its
 > summary](#model-inheritance) carries the user's original request. The `CompactionStrategy` and
