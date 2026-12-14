@@ -576,6 +576,10 @@ async def test_git_is_asked_only_for_what_a_session_scope_can_show(repo: Path, m
     history.turn('just talk')
     assert (await session_changes(history.messages, repo, scope='session')).files == []
     assert asked == ['ls-files', 'diff']
+    asked.clear()
+    history.turn('write', write('a.py', 'def a():\n    return 1\n'))
+    await session_changes(history.messages, repo, scope='session')
+    assert asked == ['rev-parse', 'cat-file', 'ls-files', 'diff']
 
 
 def test_windows_paths_are_shown_relative_to_their_workspace() -> None:
