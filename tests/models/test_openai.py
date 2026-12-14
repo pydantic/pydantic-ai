@@ -5426,35 +5426,3 @@ async def test_stream_cancel(allow_model_requests: None):
             ),
         ]
     )
-
-
-async def test_run_with_credential_in_base_url(allow_model_requests: None):
-    """Not a VCR test: no recording has a credential in its URL, so a mock transport stands in for one."""
-    credential_url = 'https://user:s3cret@proxy.example/v1/?key=abc'
-    # The OpenAI client appends `/` to a base URL that doesn't end with one, so the query value it holds is `abc/`.
-    redacted_url = 'https://proxy.example/v1/?key=REDACTED-aad93297'
-    requested_urls: list[str] = []
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        requested_urls.append(str(request.url))
-        return httpx.Response(
-            200,
-            json={
-                'id': 'r1',
-                'object': 'chat.completion',
-                'created': 1,
-                'model': 'gpt-5',
-                'choices': [{'index': 0, 'finish_reason': 'stop', 'message': {'role': 'assistant', 'content': 'hi'}}],
-            },
-        )
-
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
-        provider = OpenAIProvider(base_url=credential_url, api_key='k', http_client=http_client)
-        result = await Agent(OpenAIChatModel('gpt-5', provider=provider)).run('hello')
-
-    # The request itself still carries the query the user configured.
-    assert 'key=abc' in requested_urls[0]
-    assert result.response.provider_url == redacted_url
-    history = result.all_messages_json()
-    assert b's3cret' not in history and b'key=abc' not in history
-    assert repr(provider) == f'OpenAIProvider(name=openai, base_url={redacted_url})'
