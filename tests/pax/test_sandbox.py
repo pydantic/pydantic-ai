@@ -113,6 +113,7 @@ from pydantic_ai_pax.plugins import (
     SessionEnd,
     SessionStart,
     Transcript,
+    TurnStart,
     collect,
     load_plugin,
 )
@@ -234,6 +235,7 @@ class FakeProvider:
     creating: anyio.Event | None = None
     """When set, `create` waits for it after starting, as a slow provider would."""
     delete_error: Exception | None = None
+    close_error: Exception | None = None
 
     def missing(self, *, desktop: bool = False) -> str | None:
         del desktop
@@ -267,6 +269,8 @@ class FakeProvider:
 
     async def close(self, backend: FakeSandboxBackend) -> None:
         self.closed.append(backend.ref)
+        if self.close_error is not None:
+            raise self.close_error
 
     def folder(self, ref: WorkspaceRef) -> Path:
         return self.root / ref.id
@@ -853,6 +857,52 @@ class TestLifecycle:
             UserError, match=r"^This conversation's Fake sandbox was deleted\. Run /new to start another\.$"
         ):
             current.open()
+
+    async def test_a_failed_close_still_closes_the_rest(self, checkout: Path, provider: FakeProvider) -> None:
+        loaded = load(checkout)
+        plugin = plugin_of(loaded)
+        first, second = WorkspaceRef(provider='fake', id='sbx-8'), WorkspaceRef(provider='fake', id='sbx-9')
+        for ref in (first, second):
+            provider.folder(ref).mkdir()
+        held = plugin.sandbox(first)
+        held.open()
+        held.add_desktop()
+        held.open()
+        plugin.sandbox(second).open()
+        provider.close_error = OSError('the provider is down')
+        await loaded.dispatch(SessionEnd(reason='exit'))
+        assert provider.closed == [first, first, second]
+
+    async def test_delete_forgets_the_sandbox_s_keys_and_trust(
+        self, checkout: Path, provider: FakeProvider, tmp_path: Path
+    ) -> None:
+        loaded = load(checkout, database=tmp_path / 'settings.db')
+        plugin = plugin_of(loaded)
+        await plugin.command(['fake'])
+        held = plugin.current()
+        assert held is not None
+        held.env['API_KEY'] = 'sk-1'
+        await plugin.sync_trust(held.ref, 'user')
+        store = SandboxTrustStore(tmp_path / 'sessions.db')
+        assert await store.lower(held.ref, 'operator') == 'user'
+        provider.close_error = OSError('the provider is down')
+        assert await plugin.command(['delete']) == 'Deleted Fake sandbox sbx-1. Run /new to start another conversation.'
+        assert held.env == {}
+        # The history still names the sandbox, but a turn saves no trust for it again.
+        await loaded.dispatch(TurnStart(text='go'))
+        assert await store.lower(held.ref, 'operator') == 'operator'
+
+    async def test_a_trust_that_cannot_be_deleted_still_deletes_the_sandbox(
+        self, checkout: Path, provider: FakeProvider, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        async def forget(self: SandboxTrustStore, ref: WorkspaceRef) -> None:
+            raise UserError('sessions.db is locked')
+
+        monkeypatch.setattr(SandboxTrustStore, 'forget', forget)
+        plugin = plugin_of(load(checkout, database=tmp_path / 'settings.db'))
+        await plugin.command(['fake'])
+        assert await plugin.command(['delete']) == 'Deleted Fake sandbox sbx-1. Run /new to start another conversation.'
+        assert provider.deleted == [WorkspaceRef(provider='fake', id='sbx-1')]
 
     @pytest.mark.parametrize('leave', ['change', 'end'])
     async def test_leaving_keeps_an_unused_sandbox(self, checkout: Path, provider: FakeProvider, leave: str) -> None:
@@ -1666,6 +1716,28 @@ class TestBoxd:
         assert all(machine.status == 'destroyed' for machine in fake.machines.values())
         assert all(client.closed for client in account.clients)
 
+    async def test_a_failed_create_whose_machine_delete_fails_still_deletes_the_secret(
+        self, fake_boxd: 'tuple[FakeBoxd, FakeBoxdAccount]', monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        from pydantic_ai_harness.boxd_sandbox import BoxdSandbox
+
+        fake, account = fake_boxd
+        fake.host_root = tmp_path.resolve()
+        monkeypatch.setattr(uuid, 'uuid4', lambda: uuid.UUID(int=0))
+        # boxd put the token itself in the machine, so `create` fails after making the machine and secret.
+        monkeypatch.setenv('CLAI_GITHUB_' + '0' * 32, 'gho_x')
+
+        async def destroy(self: object, ref: WorkspaceRef) -> None:
+            raise OSError('boxd is down')
+
+        monkeypatch.setattr(BoxdSandbox, 'destroy', destroy)
+        provider = boxd_provider.BoxdProvider(working_dir=str(tmp_path / 'workspace'))
+        with pytest.raises(OSError, match='boxd is down'):
+            await provider.create(github=GitHubCredential(login='Ada', token='gho_x'))
+        # The token does not outlive the failed create, even though the machine does.
+        assert account.secrets == {}
+        assert all(client.closed for client in account.clients)
+
     async def test_a_refused_machine_without_github_closes_its_client(
         self, fake_boxd: 'tuple[FakeBoxd, FakeBoxdAccount]', tmp_path: Path
     ) -> None:
@@ -1870,6 +1942,14 @@ class FakeDaytonaSecrets:
         if self.secrets.pop(secret_id, None) is None:
             raise NotFoundException(status=404, reason='Not Found')
 
+    async def list(self, cursor: str | None = None, name: str | None = None) -> object:
+        # One secret a page, so a sweep follows the cursor.
+        items = [SimpleNamespace(id=id, name=n) for id, (n, _, _) in self.secrets.items() if name is None or name in n]
+        start = int(cursor or 0)
+        return SimpleNamespace(
+            items=items[start : start + 1], next_cursor=str(start + 1) if start + 1 < len(items) else None
+        )
+
 
 @pytest.fixture
 def fake_daytona(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> 'Iterator[tuple[FakeDaytona, FakeDaytonaSecrets]]':
@@ -1903,6 +1983,12 @@ def fake_daytona(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> 'Iterator[t
             return sandbox
 
         made.create = create_with_labels  # type: ignore[method-assign]
+
+        async def list_sandboxes() -> 'AsyncIterator[FakeDaytonaSandbox]':
+            for made_sandbox in fake.sandboxes:
+                yield made_sandbox
+
+        made.list = list_sandboxes  # type: ignore[attr-defined]
         return made
 
     monkeypatch.setattr('pydantic_ai_harness.daytona_sandbox._backend.daytona', daytona)
@@ -2000,6 +2086,27 @@ class TestDaytona:
         await provider.close(backend)
         account.secrets.clear()
         await provider.delete(ref)
+
+    async def test_a_secret_whose_sandbox_daytona_deleted_goes_too(
+        self,
+        fake_daytona: 'tuple[FakeDaytona, FakeDaytonaSecrets]',
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+    ) -> None:
+        fake, account = fake_daytona
+        monkeypatch.setenv('GH_TOKEN', 'dtn_secret_1')
+        provider = daytona_provider.DaytonaProvider(working_dir=str(tmp_path / 'workspace'))
+        gone, backend = await provider.create(github=GITHUB)
+        await provider.close(backend)
+        kept, backend = await provider.create(github=GITHUB)
+        await provider.close(backend)
+        account.secrets['sec-own'] = ('USER_OWN', 'x', [])
+        # Daytona deleted the first sandbox itself, as on an auto-delete timer, so only its secret is left.
+        fake.purge(fake.sandboxes[0])
+        await provider.delete(gone)
+        assert set(account.secrets) == {'sec-2', 'sec-own'}
+        await provider.delete(kept)
+        assert set(account.secrets) == {'sec-own'}
 
     async def test_a_failed_secret_delete_keeps_the_sandbox_for_a_retry(
         self,
@@ -3630,3 +3737,17 @@ def test_a_shell_line_runs_locally_while_the_history_names_no_sandbox(tmp_path: 
     plugin = plugin_of(load(tmp_path))
     [workspace] = [c for c in plugin.get_capabilities() if isinstance(c, ConversationWorkspace)]
     assert workspace.shell_line_workspace([]) is None
+
+
+async def test_forgetting_a_trust_never_saved_makes_no_database(tmp_path: Path) -> None:
+    ref = WorkspaceRef(provider='fake', id='sbx-1')
+    database = tmp_path / 'sessions.db'
+    await SandboxTrustStore(database).forget(ref)
+    assert not database.exists()
+    with closing(sqlite3.connect(database)):
+        pass
+    await SandboxTrustStore(database).forget(ref)
+    folder = tmp_path / 'folder.db'
+    folder.mkdir()
+    with pytest.raises(UserError, match=r"^Could not delete this sandbox's trust in "):
+        await SandboxTrustStore(folder).forget(ref)

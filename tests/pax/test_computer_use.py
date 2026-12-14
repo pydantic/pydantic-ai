@@ -551,6 +551,18 @@ async def test_the_status_row_links_to_the_desktop_while_it_is_on(
     await plugin_of(resumed_loaded).on_session_end(SessionEnd(reason='exit'))
 
 
+async def test_delete_stops_a_link_still_coming(checkout: Path, linked: LinkedProvider) -> None:
+    plugin = plugin_of(load(checkout))
+    await plugin.command(['fake'])
+    linked.booted = anyio.Event()
+    await plugin.computer_use_command(['on'])
+    await anyio.wait_all_tasks_blocked()
+    await plugin.command(['delete'])
+    linked.booted.set()
+    await anyio.wait_all_tasks_blocked()
+    assert linked.links == [] and row(plugin)[1] == ''
+
+
 async def test_a_link_still_coming_for_one_sandbox_does_not_hold_up_another(
     checkout: Path, linked: LinkedProvider
 ) -> None:

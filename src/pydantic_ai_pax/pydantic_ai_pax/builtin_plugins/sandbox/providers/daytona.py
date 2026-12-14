@@ -31,6 +31,9 @@ if TYPE_CHECKING:
 
 KEY_NAME = 'DAYTONA_API_KEY'
 
+SECRET_PREFIX = 'CLAI_GITHUB_'
+"""How a sweep tells Pax's GitHub secrets from the organization's others."""
+
 SECRET_LABEL = 'clai-github-secret'
 """The sandbox label naming its GitHub secret, so `delete` deletes the secret too."""
 
@@ -90,7 +93,7 @@ class DaytonaProvider:
                 # Daytona refuses a sandbox naming a secret that does not exist yet, so the secret comes first.
                 secret = await client.secret.create(
                     daytona.CreateSecretParams(
-                        name=f'CLAI_GITHUB_{uuid.uuid4().hex.upper()}', value=github.token, hosts=list(GITHUB_HOSTS)
+                        name=f'{SECRET_PREFIX}{uuid.uuid4().hex.upper()}', value=github.token, hosts=list(GITHUB_HOSTS)
                     )
                 )
             backend = DaytonaSandboxBackend(
@@ -163,6 +166,7 @@ class DaytonaProvider:
                 secret = (await client.get(ref.id)).labels.get(SECRET_LABEL)
             except daytona.DaytonaNotFoundError:
                 secret = None
+                await _delete_unnamed_secrets(client)
             # The secret goes first: its id is only in the sandbox's label, so a failure here leaves the sandbox
             # for a retry to find it by, rather than the token in the organization with nothing pointing to it.
             if secret is not None:
@@ -175,6 +179,25 @@ class DaytonaProvider:
         from pydantic_ai_harness.daytona_sandbox import DaytonaSandbox
 
         await DaytonaSandbox[None](client=client).destroy(ref)
+
+
+async def _delete_unnamed_secrets(client: 'daytona.AsyncDaytona') -> None:
+    """Delete every GitHub secret of Pax's that no sandbox's label names, as one Daytona deleted itself leaves behind.
+
+    A `/workspace daytona` caught between making its secret and labelling its sandbox loses the secret.
+    """
+    named = {sandbox.labels.get(SECRET_LABEL) async for sandbox in client.list()}
+    unnamed: list[str] = []
+    cursor: str | None = None
+    while True:
+        page = await client.secret.list(cursor=cursor, name=SECRET_PREFIX)
+        unnamed += [
+            secret.id for secret in page.items if secret.name.startswith(SECRET_PREFIX) and secret.id not in named
+        ]
+        if (cursor := page.next_cursor) is None:
+            break
+    for secret_id in unnamed:
+        await _delete_secret(client, secret_id)
 
 
 async def _delete_secret(client: 'daytona.AsyncDaytona', secret_id: str) -> None:
