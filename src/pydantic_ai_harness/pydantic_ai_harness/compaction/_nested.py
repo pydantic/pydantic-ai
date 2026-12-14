@@ -40,7 +40,6 @@ from pydantic_ai_harness.compaction._handler import (
     context_for_compaction,
     current_spent_earlier,
     is_manual,
-    latest_compaction,
     spent_earlier_only,
     sum_usage,
     untraced,
@@ -177,14 +176,14 @@ def _is_model(model: object) -> TypeIs[Model[Any]]:
 
 
 def _restore_result(result: CompactionResult, given: Sequence[ModelMessage]) -> CompactionResult:
-    """Re-attach live kept messages from *given* and point `result.part` at its object in `result.messages`."""
+    """Re-attach live kept messages from *given* and point `result.part` at its object in `result.messages`.
+
+    `CompactionResult`'s contract has the kept tail end *given* and `part` sit in the messages before it.
+    """
     messages = list(result.messages)
-    if result.kept_from is not None:
-        kept = len(messages) - result.kept_from
-        if 0 < kept <= len(given):
-            messages[result.kept_from :] = given[-kept:]
-    latest = latest_compaction(messages)
-    part = latest[1] if latest is not None and latest[1] == result.part else result.part
+    if result.kept_from is not None and (kept := len(messages) - result.kept_from):
+        messages[result.kept_from :] = given[-kept:]
+    part = next(part for message in messages for part in message.parts if part == result.part)
     return replace(result, messages=messages, part=part)
 
 

@@ -129,7 +129,6 @@ from pydantic_ai_harness.compaction._clamp_oversized_messages import (
     _CLAMP_ARGS_KEY,  # pyright: ignore[reportPrivateUsage]
     _CLAMP_MARKER,  # pyright: ignore[reportPrivateUsage]
 )
-from pydantic_ai_harness.compaction._nested import _restore_result  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai_harness.compaction._shared import (
     _history_changed,  # pyright: ignore[reportPrivateUsage]
     _is_safe_cutoff,  # pyright: ignore[reportPrivateUsage]
@@ -7454,33 +7453,3 @@ async def test_sliding_window_keeps_older_messages_out_of_new_messages_when_it_r
         if isinstance(message, ModelRequest)
         for part in message.parts
     )
-
-
-@pytest.mark.parametrize(
-    ('tail', 'kept_from', 'with_part', 'reattached'),
-    [
-        (1, 1, True, True),
-        (0, None, True, False),
-        (0, 1, True, False),
-        (3, 1, True, False),
-        (1, 1, False, True),
-    ],
-    ids=['tail', 'no_tail', 'nothing_kept', 'more_than_given', 'part_not_in_messages'],
-)
-def test_restore_result_reattaches_only_a_tail_the_given_messages_hold(
-    tail: int, kept_from: int | None, with_part: bool, reattached: bool
-) -> None:
-    """A durable operation returns copies: the live kept tail and the result's part are pointed back at."""
-    given: list[ModelMessage] = [
-        ModelRequest(parts=[UserPromptPart('old')]),
-        ModelRequest(parts=[UserPromptPart('tail')]),
-    ]
-    part = CompactionPart(content='summary')
-    head = ModelRequest(parts=[CompactionPart(content='summary') if with_part else UserPromptPart('no part')])
-    copies: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart('tail')]) for _ in range(tail)]
-    result = CompactionResult(messages=[head, *copies], part=part, handler='test', kept_from=kept_from)
-
-    restored = _restore_result(result, given)
-
-    assert (restored.messages[-1] is given[-1]) is reattached
-    assert restored.part is (head.parts[0] if with_part else part)

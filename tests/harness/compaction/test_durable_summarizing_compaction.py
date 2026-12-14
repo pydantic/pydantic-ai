@@ -362,6 +362,8 @@ class _CustomDurableStrategy(AbstractCapability[None]):
     label: str
     fail: bool = False
     decline: bool = False
+    keep_tail: bool = True
+    kept_from: int | None = 1
     id: str | None = 'custom_durable'
 
     async def compact_history(self, ctx: RunContext[None], request: CompactionRequest) -> CompactionResult | None:
@@ -376,10 +378,10 @@ class _CustomDurableStrategy(AbstractCapability[None]):
             return None
         part = CompactionPart(content=f'{self.label} custom')
         return CompactionResult(
-            messages=[ModelRequest(parts=[part]), messages[-1]],
+            messages=[ModelRequest(parts=[part]), *(messages[-1:] if self.keep_tail else [])],
             part=part,
             handler='custom',
-            kept_from=1,
+            kept_from=self.kept_from,
         )
 
 
@@ -529,6 +531,22 @@ _custom_durable_fallback = _nested_workflow(
             ],
             id='chain',
         ),
+    ),
+)
+_custom_kept_unset = _nested_workflow(
+    'custom_kept_unset',
+    _nested_agent(
+        'custom_kept_unset',
+        TieredCompaction(
+            tiers=[_CustomDurableStrategy(label='unset', keep_tail=False, kept_from=None)], target_tokens=1, id='tiers'
+        ),
+    ),
+)
+_custom_nothing_kept = _nested_workflow(
+    'custom_nothing_kept',
+    _nested_agent(
+        'custom_nothing_kept',
+        TieredCompaction(tiers=[_CustomDurableStrategy(label='none', keep_tail=False)], target_tokens=1, id='tiers'),
     ),
 )
 _anonymous_tiered = _nested_workflow(
@@ -994,6 +1012,24 @@ async def test_nested_relevance_and_reset_run_as_compact_strategy(
         assert await workflow() == [written]
     steps = [step['function_name'] for step in await dbos.list_workflow_steps_async(workflow_id)]
     assert [step for step in steps if '__capability__' in step and 'work_log' not in step] == [operation]
+
+
+@pytest.mark.parametrize(
+    ('workflow', 'summary', 'operation'),
+    [
+        (_custom_kept_unset, 'unset custom', 'custom_kept_unset__capability__tiers.compact_strategy'),
+        (_custom_nothing_kept, 'none custom', 'custom_nothing_kept__capability__tiers.compact_strategy'),
+    ],
+    ids=['kept_from_unset', 'nothing_kept'],
+)
+async def test_a_nested_strategy_that_keeps_no_tail_returns_its_messages_as_recorded(
+    dbos: DBOS, workflow: Callable[[], Coroutine[object, object, list[str]]], summary: str, operation: str
+) -> None:
+    """Without a kept tail there's nothing to re-attach from the live history: the recorded messages stand."""
+    summaries, operations = await _run_twice(dbos, workflow)
+
+    assert summaries == [summary]
+    assert operations == [operation]
 
 
 async def test_nested_summarizer_inherits_allowlisted_run_settings(dbos: DBOS) -> None:
