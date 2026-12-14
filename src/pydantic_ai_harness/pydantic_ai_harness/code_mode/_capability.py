@@ -51,7 +51,6 @@ from pydantic_ai_harness.code_mode._toolset import (
     as_os_handler,
     check_external_modules,
     downgrade_read_write_mounts,
-    in_durable_execution,
     monty_sandbox_from_url,
 )
 from pydantic_ai_harness.tool_bridge import ToolBridge
@@ -224,8 +223,8 @@ class CodeMode(AbstractCapability[AgentDepsT]):
 
     `None` applies a 30-second execution and 256 MiB heap backstop. `max_duration_seconds` is per
     snippet: no single `run_code` snippet runs longer than it, and it is not a run-wide budget.
-    `'unlimited'` removes the time and memory caps, but Monty's finite suspension budget still
-    applies. Set `max_suspensions` to bound cumulative host interactions across consecutive snippets.
+    `'unlimited'` removes the time and memory caps, but Monty's finite suspension and recursion
+    caps still apply. Set `max_suspensions` to bound cumulative host interactions across consecutive snippets.
     """
 
     allow_final_output: bool = False
@@ -518,7 +517,7 @@ class CodeMode(AbstractCapability[AgentDepsT]):
         execution, where overlapping non-deterministic work with the stream has no place in a
         replayed workflow.
         """
-        toolset = None if in_durable_execution(ctx) else CodeModeToolset.from_run_context(ctx)
+        toolset = None if ctx.durability.active else CodeModeToolset.from_run_context(ctx)
         async for event in stream:
             yield event
             if toolset is not None:

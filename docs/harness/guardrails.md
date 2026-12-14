@@ -48,7 +48,7 @@ flowchart TB
 
 ## Usage
 
-`pydantic_ai_harness` exports the four capabilities, `GuardrailResult`, the `InputGuardrailFunc`, `OutputGuardrailFunc` and `StreamGuardrailFunc` aliases, and the `GuardrailError`, `InputBlocked`, and `OutputBlocked` exceptions. Import `ToolCallInfo`, `ToolResultInfo`, `ToolBlocked`, `StreamGuardrailPart`, the tool guard aliases, and `detectors` from `pydantic_ai_harness.guardrails`:
+`pydantic_ai_harness` exports everything in `pydantic_ai_harness.guardrails` except `detectors`: the four capabilities, `GuardrailResult`, the guard aliases, the types they take, and the exceptions. Import `detectors` from `pydantic_ai_harness.guardrails`:
 
 ```python
 from pydantic_ai import Agent
@@ -74,7 +74,7 @@ agent = Agent(
 )
 ```
 
-A guard returns `True` (allow), `False` (block), or a `GuardrailResult`, and may be async, for example to call a moderation API. Any other return value is read for truthiness with a `HarnessDeprecationWarning`, so a classifier label such as `'unsafe'` lets the value through; a future release will raise `UserError`. Wrap NumPy or tensor score comparisons in `bool(...)`.
+A guard returns `True` (allow), `False` (block), or a `GuardrailResult`, and may be async, for example to call a moderation API. Any other return value raises `UserError`, since a classifier label such as `'unsafe'` read for truthiness would let the value through. Wrap NumPy or tensor score comparisons in `bool(...)`.
 
 `OutputGuardrail` receives the output unchanged, not stringified. A typed output arrives as the Pydantic model instance, so read a field or call `output.model_dump_json()`; `str(MyModel(...))` gives a repr that hides field contents from regex checks.
 
@@ -249,7 +249,7 @@ OutputGuardrail(guard=must_cite_sources)
 A guard may take a [`RunContext`][pydantic_ai.tools.RunContext] first for run state, such as `deps` for tenant- or role-aware policy or message history. It is detected from the signature:
 
 - A required second positional parameter, or `*args` alongside another parameter, means `RunContext` comes first.
-- If the second parameter has a default, the first one's annotation decides: `RunContext` (also in a union or `Annotated`) means the run context, any other type the guarded value. No annotation, `Any`, `object`, or an unresolvable type still gets `RunContext`, with a `HarnessDeprecationWarning` unless the unresolved annotation names `RunContext`.
+- If the second parameter has a default, the first one's annotation decides: `RunContext` (also in a union or `Annotated`) means the run context, any other type the guarded value. No annotation, `Any`, `object`, or an unresolvable type raises `UserError`, unless the unresolved annotation names `RunContext`: annotate the first parameter.
 - Keyword-only parameters are left to the guard. A guard that needs only the prompt declares no `RunContext`.
 
 ```python
@@ -323,8 +323,8 @@ from pathlib import Path
 
 import httpx2
 from pydantic_ai import Agent
-from pydantic_ai_harness import GuardrailResult, ToolGuardrail
-from pydantic_ai_harness.guardrails import ToolCallInfo, ToolResultInfo
+from pydantic_ai_harness import GuardrailResult, ToolCallInfo, ToolGuardrail
+from pydantic_ai_harness.guardrails.detectors import for_tool_result_text
 
 WORKSPACE = Path('/workspace')
 SECRET_RE = re.compile(r'\bsk-[A-Za-z0-9_-]{20,}')
@@ -339,17 +339,20 @@ def stay_in_the_workspace(call: ToolCallInfo) -> GuardrailResult:
     return GuardrailResult.allow()
 
 
-def scrub_secrets(info: ToolResultInfo) -> GuardrailResult:
-    # Text only: replacing a structured result or `ToolReturn` with a string changes its type.
-    if not isinstance(info.result, str):
-        return GuardrailResult.allow()
-    cleaned = SECRET_RE.sub('[redacted]', info.result)
-    return GuardrailResult.replace(cleaned) if cleaned != info.result else GuardrailResult.allow()
+def scrub_secrets(text: str) -> GuardrailResult:
+    cleaned = SECRET_RE.sub('[redacted]', text)
+    return GuardrailResult.replace(cleaned) if cleaned != text else GuardrailResult.allow()
 
 
 agent = Agent(
     '{{ openai:medium }}',
-    capabilities=[ToolGuardrail(guard=stay_in_the_workspace, result_guard=scrub_secrets)],
+    capabilities=[
+        ToolGuardrail(
+            guard=stay_in_the_workspace,
+            # Scrubs plain strings and `ToolReturn[str]` (such as `shell`), keeping `metadata`.
+            result_guard=for_tool_result_text(scrub_secrets, on_other='allow'),
+        )
+    ],
 )
 
 
@@ -363,6 +366,8 @@ def write_file(path: str, content: str) -> str:
 def fetch_page(url: str) -> str:
     return httpx2.get(url).text
 ```
+
+`for_tool_result_text` scrubs plain strings and the text channels of a [`ToolReturn`][pydantic_ai.messages.ToolReturn] (such as [`Shell`](shell.md)'s `shell` tool), keeping `metadata` like `exit_code`. A custom `result_guard` that inspects `ToolResultInfo` directly should handle `ToolReturn` alongside `str` and rebuild it with `dataclasses.replace(result, return_value=...)` rather than returning a bare string.
 
 The outcomes map onto Pydantic AI control flow:
 
@@ -385,8 +390,7 @@ Both guards get `args` as a read-only `MappingProxyType` over a deep copy made p
 ```python
 from pydantic_ai import Agent, DeferredToolRequests, DeferredToolResults, ToolDenied
 from pydantic_ai.messages import ToolCallPart
-from pydantic_ai_harness import GuardrailResult, ToolGuardrail
-from pydantic_ai_harness.guardrails import ToolCallInfo
+from pydantic_ai_harness import GuardrailResult, ToolCallInfo, ToolGuardrail
 
 
 def operator_says_yes(call: ToolCallPart) -> bool:
@@ -439,8 +443,7 @@ import asyncio
 from collections.abc import Mapping
 from typing import Any
 
-from pydantic_ai_harness import GuardrailResult, ToolGuardrail
-from pydantic_ai_harness.guardrails import ToolCallInfo
+from pydantic_ai_harness import GuardrailResult, ToolCallInfo, ToolGuardrail
 
 
 async def operator_approves(name: str, args: Mapping[str, Any]) -> bool:
@@ -464,8 +467,7 @@ Two fields narrow what a guard sees:
 ```python
 from pathlib import Path
 
-from pydantic_ai_harness import ToolGuardrail
-from pydantic_ai_harness.guardrails import ToolCallInfo
+from pydantic_ai_harness import ToolCallInfo, ToolGuardrail
 
 
 def stay_in_the_workspace(call: ToolCallInfo) -> bool:
@@ -506,8 +508,7 @@ from dataclasses import replace
 
 from pydantic_ai import Agent
 from pydantic_ai.messages import TextPart
-from pydantic_ai_harness import GuardrailResult, StreamGuardrail
-from pydantic_ai_harness.guardrails import StreamGuardrailPart
+from pydantic_ai_harness import GuardrailResult, StreamGuardrail, StreamGuardrailPart
 
 
 def no_ssn(part: StreamGuardrailPart) -> GuardrailResult:

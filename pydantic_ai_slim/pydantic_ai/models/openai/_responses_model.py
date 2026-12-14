@@ -76,6 +76,7 @@ from ...exceptions import (
     SuspendedResponseExpired,
     UnsupportedSettingWarning,
     UserError,
+    _FeatureUnsupportedNotImplementedError,  # pyright: ignore[reportPrivateUsage]
     _TokenCountingUnavailableError,  # pyright: ignore[reportPrivateUsage]
 )
 from ...messages import (
@@ -379,8 +380,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
     # surface, and the Responses API bills replayed pre-boundary items, so the trim is what makes
     # compaction actually compact here.
     #
-    # The compaction item is an opaque blob the API decrypts; without it there is nothing to send in
-    # place of the history the boundary would hide.
+    # Deprecated and no longer read; kept so its value doesn't change before v3.
     compaction_requires_encrypted_content = True
     # `SystemPromptPart`s render as `system` input items *inside* the compacted window, and the item
     # keeps serving them: a latent directive that never fired before the boundary still governs
@@ -2716,12 +2716,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             return bool(response.provider_details and response.provider_details.get('compaction'))
         return any(
             isinstance(part, CompactionPart)
-            and _compaction_part_is_wire_boundary(
-                response,
-                part,
-                self.accepts_stateless_artifacts,
-                requires_encrypted_content=self.compaction_requires_encrypted_content,
-            )
+            and _compaction_part_is_wire_boundary(response, part, self.accepts_stateless_artifacts)
             for part in response.parts
         )
 
@@ -3785,18 +3780,17 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         context: _ResponsesMapMessagesContext,
     ) -> None:
         # The same predicate `_trim_before_compaction` drops history before a compaction part by.
-        if (
-            self.accepts_stateless_artifacts(response_context.message, item)
-            and item.provider_details
-            and 'encrypted_content' in item.provider_details
-        ):
-            context.openai_messages.append(
-                ResponseCompactionItemParamParam(
-                    id=item.id,
-                    encrypted_content=item.provider_details['encrypted_content'],
-                    type='compaction',
-                )
+        if not _compaction_part_is_wire_boundary(response_context.message, item, self.accepts_stateless_artifacts):
+            return
+        if not item.encrypted_content:
+            # The trim cut the history at this part, so skipping it would send nothing in place of that history.
+            raise UserError(
+                'A `CompactionPart` has a summary but no `encrypted_content`, '
+                'which is all the OpenAI Responses API can take in place of the history it compacted.'
             )
+        context.openai_messages.append(
+            ResponseCompactionItemParamParam(id=item.id, encrypted_content=item.encrypted_content, type='compaction')
+        )
 
     def _map_additional_tools(
         self, tool_names: list[str], model_request_parameters: ModelRequestParameters, *, rendered: set[str]
@@ -3862,7 +3856,13 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             elif isinstance(item, CachePoint):
                 self._map_user_prompt_cache_point(content)
             elif is_multi_modal_content(item):
-                content.append(await OpenAIResponsesModel._map_file_to_response_content(item, 'user prompts'))  # pyright: ignore[reportArgumentType]
+                content.append(
+                    await OpenAIResponsesModel._map_file_to_response_content(
+                        item,  # pyright: ignore[reportArgumentType]
+                        'user prompts',
+                        model_name=self.model_name,
+                    )
+                )
             else:
                 raise RuntimeError(f'Unsupported content type: {type(item)}')  # pragma: no cover
         return responses.EasyInputMessageParam(role='user', content=content)
@@ -3893,10 +3893,12 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
     async def _map_file_to_response_content(
         item: BinaryContent | ImageUrl | DocumentUrl | AudioUrl | VideoUrl,
         context: str,
+        *,
+        model_name: str,
     ) -> ResponseInputImageContentParam | ResponseInputFileContentParam:
         """Map a multimodal file item to its OpenAI Responses API content param."""
         if isinstance(item, BinaryContent):
-            return binary_content_to_response_content(item, context)
+            return binary_content_to_response_content(item, context, model_name=model_name)
         elif isinstance(item, ImageUrl):
             detail: Literal['auto', 'low', 'high'] = 'auto'
             image_url = item.url
@@ -3923,7 +3925,9 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
                 file_url=item.url,
             )
         else:
-            raise NotImplementedError(f'VideoUrl is not supported in OpenAI Responses {context}')
+            raise _FeatureUnsupportedNotImplementedError(
+                model_name, 'video_input', f'VideoUrl is not supported in OpenAI Responses {context}'
+            )
 
     async def _map_tool_return_output(
         self,
@@ -3944,7 +3948,13 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             if isinstance(item, UploadedFile):
                 output.append(self._map_uploaded_file_to_response_content(item))
             elif is_multi_modal_content(item):
-                output.append(await OpenAIResponsesModel._map_file_to_response_content(item, 'tool returns'))  # pyright: ignore[reportArgumentType]
+                output.append(
+                    await OpenAIResponsesModel._map_file_to_response_content(
+                        item,  # pyright: ignore[reportArgumentType]
+                        'tool returns',
+                        model_name=self.model_name,
+                    )
+                )
             elif isinstance(item, str):  # pragma: no branch
                 output.append(ResponseInputTextContentParam(type='input_text', text=item))
         return output
@@ -4116,7 +4126,7 @@ def uploaded_file_to_response_content(
 
 
 def binary_content_to_response_content(
-    item: BinaryContent, context: str
+    item: BinaryContent, context: str, *, model_name: str
 ) -> ResponseInputImageContentParam | ResponseInputFileContentParam:
     """Map a `BinaryContent` to its OpenAI Responses API content param."""
     if item.is_image:
@@ -4135,8 +4145,12 @@ def binary_content_to_response_content(
             filename=f'filename.{item.format}',
         )
     elif item.is_audio:
-        raise NotImplementedError(f'BinaryContent with audio is not supported in OpenAI Responses {context}')
+        raise _FeatureUnsupportedNotImplementedError(
+            model_name, 'audio_input', f'BinaryContent with audio is not supported in OpenAI Responses {context}'
+        )
     elif item.is_video:
-        raise NotImplementedError(f'BinaryContent with video is not supported in OpenAI Responses {context}')
+        raise _FeatureUnsupportedNotImplementedError(
+            model_name, 'video_input', f'BinaryContent with video is not supported in OpenAI Responses {context}'
+        )
     else:  # pragma: no cover
         raise RuntimeError(f'Unsupported binary content type: {item.media_type}')

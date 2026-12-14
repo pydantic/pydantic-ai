@@ -64,13 +64,16 @@ When an external [TimerRegistry][pydantic_ai_harness.timers.TimerRegistry] is pa
 
 Fired timers are delivered as [TimerFiredPart][pydantic_ai_harness.timers.TimerFiredPart], a [capability part](../capabilities/custom.md#capability-parts) on the user channel wrapped in `<scheduled_wakeup timer_id="..." fire_count="..." schedule="...">...</scheduled_wakeup>` with `ModelSource('timers')`. Because the model authored the prompt text, it carries no user or application authority and cannot grant tool approval.
 
-## Limits, telemetry, and scope
+## Limits and scope
 
 - `max_timers` (default `10`), `max_recurring_fires` (default `10`, or `None` for uncapped), `min_delay_seconds` (default `1.0`), and `max_delay_seconds` (default `86400.0`) bound what the model can schedule.
 - Undelivered wake-ups for the same timer coalesce in the pending queue so an inactive conversation cannot accumulate an unbounded backlog.
 - `clock` and `sleep` can be injected on `Timers` or `TimerRegistry` for deterministic testing without real waits.
-- `Timers` adds no extra OpenTelemetry spans: core's instrumentation already spans every tool call (`schedule_timer`, `list_timers`, `cancel_timer`) and every model request, and delivery is observable via [EnqueuedMessagesEvent][pydantic_ai.messages.EnqueuedMessagesEvent].
 - `Timers` does not support durable execution because in-process timers are not recorded across replay or process boundaries. Combining it with any [durable execution](../durable_execution/overview.md) capability raises [UserError][pydantic_ai.exceptions.UserError] at agent construction.
+
+## Telemetry
+
+`Timers` adds no spans of its own. Core's tool-call spans record each `schedule_timer`, `list_timers` and `cancel_timer` call, and core's model request spans cover the requests a fired timer leads to. Each delivered wake-up is an [`EnqueuedMessagesEvent`][pydantic_ai.messages.EnqueuedMessagesEvent] on the run's event stream.
 
 ## API reference
 

@@ -13,7 +13,7 @@ precedence, `ReadOnlyWorkspace`, continuing from message history) are in the
 | --- | --- |
 | General coding agent: investigate, edit, test, delegate | `Coder()` + a workspace |
 | Narrower agent: file tools and/or commands with policy (allowlists, patterns, read-only) | `FileSystem()` and/or `Shell()` + a workspace |
-| Files and commands start in a specific directory | `LocalWorkspace('./repo')`, or `working_dir=` on a sandbox |
+| Files and commands start in a specific directory | `FileSystem` / `Shell` / `Coder(working_dir='./repo')`, `LocalWorkspace('./repo')` (for `env`, `read_only`, `authority`), or `working_dir=` on a sandbox |
 | Untrusted model or repo, or no access to this machine | Swap `LocalWorkspace` for `ModalSandbox()` / `E2BSandbox()` / `RenderSandbox()` / `SpritesSandbox()` / `DaytonaSandbox()` / `BoxdSandbox()` / `BedrockAgentCoreSandbox()`; tool capabilities stay the same. For a repo the operator didn't write, add `authority='none'` (every sandbox and `SSHWorkspace` takes `authority` and `path_authority`, like `LocalWorkspace`) |
 | Isolation without a cloud account | `SmolSandbox()`: a smolvm microVM on this machine (macOS Apple silicon, Linux x86_64/aarch64 with KVM) |
 | Local microVM with an egress allow-list, or host mounts/ports/secrets | `BoxLiteSandbox(allow_internet_access=True, allowed_hosts=[...])`: a BoxLite micro-VM; `box_options` passes other `boxlite.BoxOptions` |
@@ -42,9 +42,10 @@ except UserError as e:
     #> `Shell` needs a workspace, but none is attached to this run
 ```
 
-- Add `LocalWorkspace('.')` (from `pydantic_ai.capabilities`; `- LocalWorkspace: .` in an agent spec)
-  or a sandbox capability, or pass `workspace=` to `run()`.
-- Set the directory **on the workspace**: `LocalWorkspace('./repo')`. `Coder('dir')`, `Shell(cwd=)`,
+- Pass `working_dir='.'` to `FileSystem`, `Shell` or `Coder`, add `LocalWorkspace('.')` (from
+  `pydantic_ai.capabilities`; `- LocalWorkspace: .` in an agent spec) or a sandbox capability, or pass
+  `workspace=` to `run()`. `working_dir=` with any other workspace fails the run at its start, whatever the order.
+- Set the directory with `working_dir=` or **on the workspace**: `LocalWorkspace('./repo')`. `Coder('dir')`, `Shell(cwd=)`,
   `FileSystem(cwd=)`, `Macroscope(cwd=)`, `RepoContext(workspace_dir=)` warn and are **ignored**.
 - `LocalWorkspace` needs a POSIX host and is not a sandbox.
   Commands inherit only `PATH`, `HOME`, `LANG`, `LC_ALL`, `LC_CTYPE`; pass the rest with
@@ -52,7 +53,7 @@ except UserError as e:
   model's commands). Under `uv run`, `python`/`pytest` resolve from the agent's venv via `PATH`.
 - For a token the sandbox's commands can use but not read (such as `GH_TOKEN` for `git push`/`gh`), use the
   provider's proxy option, which only shapes a new sandbox. Each provider's docs page has a section on it:
-  - E2B: `E2BSandbox(network={'rules': {host: [{'transform': {'headers': {...}}}]}})`; HTTPS only.
+  - E2B: `E2BSandbox(network_options={'rules': {host: [{'transform': {'headers': {...}}}]}})`; HTTPS only.
   - boxd: `BoxdSandbox(secrets=['GH_TOKEN'])`, naming a secret made beforehand with
     `secrets.set(name, value, scope='private-unattached', domains=[...], replace_in=['headers'])`; without
     `domains` the real value is set. Without `replace_in`, boxd also substitutes the URL and body, so a command
@@ -72,8 +73,11 @@ except UserError as e:
 ## Coder
 
 Combined capability: default instructions + `FileSystem` + `Shell` + `RepoContext` + `SubAgents` +
-`ClearToolResults(max_fraction=0.7)`, a `ToolOutputLimits`
-that truncates any tool result to 64,000 chars (no `read_tool_result`), `RepairToolArguments`, and
+`ClearToolResults()` behind a private compaction threshold at 70% of the model's context window (of
+200,000 tokens when the window is unknown), a `ToolOutputLimits`
+that spills any tool result over 64,000 chars to `.pydantic-ai-harness/tool-output/` in the workspace, for the model to
+read with `read_file` and `grep` (no `read_tool_result`; truncated to 64,000 chars, with a warning, when the workspace
+can't take the file), `RepairToolArguments`, and
 prompt caching (unified `cache=True`).
 
 ```bash
@@ -167,11 +171,13 @@ are passed on the `SubAgents` instance instead when supplying one), `caching=Tru
   (`detect_loops=DetectLoops(action='error')`) to configure it (`DetectLoops` has no default `id`, so a second copy next
   to `Coder` runs twice; a second `WrapUpAtLimits` combines at the later position, taking the later custom `prompt` and
   the larger `timeout_margin`). `ReportRemainingBudget` is not bundled, since it adds a status to every request.
-- Your own `ClearToolResults` / `TieredCompaction` / `WarnNearLimits` next to `Coder` run as well (no id
-  clash), each at its own trigger. `WrapUpAtLimits` runs inside compactions that make model requests (such as
+- Your own `CompactionThreshold` / `WarnNearLimits` next to `Coder` run as well (no id clash), each at its
+  own threshold. Compaction handlers are asked in capability order and the first to compact wins, so
+  `Coder`'s `ClearToolResults` answers whenever it has old tool results to clear. List a `TieredCompaction` or
+  `SummarizingCompaction` of your own before `Coder`, or it runs only where `ClearToolResults` declines. `WrapUpAtLimits` runs inside compactions that make model requests (such as
   `SummarizingCompaction`) wherever they are listed, so it counts what they spent. List your
-  `ToolOutputLimits` **after** `Coder` so it sees raw returns; listed before, it sees Coder's 64,000-char
-  result. For `shell`, bands must sit under ~16,000 chars.
+  `ToolOutputLimits` **after** `Coder` so it sees raw returns; listed before, it sees Coder's spill
+  marker for a result over 64,000 chars. For `shell`, bands must sit under ~16,000 chars.
 
 `pydantic_ai_harness.coder:coder_agent` is a model-less `Agent(name='coder')` with
 `LocalWorkspace('.')` (cwd at import) and `Coder()`:
@@ -256,6 +262,7 @@ of it, so `FileSystem(root_dir='data')` under `LocalWorkspace('.')` raises `User
 `denied_patterns` / `read_only_patterns` (`fnmatch`: `*` spans `/`; a directory pattern covers
 descendants; denied and read-only patterns ignore case), `read_only=False` (`True` registers only read tools), `content_hashes=True`
 (`expected_hash` concurrency check), `max_read_lines=2000` (also caps a model's `limit`), `max_read_chars=50_000`, `max_*_results=1000`,
+`max_line_chars=2000` (cuts a longer line: `read_file` keeps its start, `search_files`/`grep` a window around the match; `None` turns it off; search results start with a `[N matching lines in M files]` count),
 `max_image_side=None` and `max_media_bytes=5_000_000` (keyword-only).
 
 - Passing `read_only_patterns` **replaces** the defaults (`**/.git`, `**/.env`, `**/.env.*`, `*.pem`,
@@ -265,7 +272,7 @@ descendants; denied and read-only patterns ignore case), `read_only=False` (`Tru
 - Veto writes with `@agent.on_event(FileChangeRequestedEvent)` (not `FileChangeRequestEvent`) +
   `event.cancel(reason)` (from `pydantic_ai_harness.file_system`); the event carries a unified `diff`.
 - Recognize the file tools by kind, never by name: each declares `tool_kind` `file_system.<tool>`
-  (`READ_FILE_KIND`, `WRITE_FILE_KIND`, ... from `pydantic_ai_harness.file_system`), and its calls
+  (`READ_FILE_KIND`, `WRITE_FILE_KIND`, ... from `pydantic_ai_harness.file_system`; the ACP editor's `write_file` carries `WRITE_FILE_KIND` too), and its calls
   become typed parts (`isinstance(part, ReadFileCallPart)`; `part.typed_args` is `None` until the
   arguments validate). Only `read_file` has a typed return part (`ReadFileReturnPart`, successful
   returns only).
@@ -326,7 +333,7 @@ Shell(
 Shell(tools=['shell'], default_timeout=270)  # persistent commands
 ```
 
-Tool arguments: `run_command(command, timeout_seconds=None)`, `start_command(command)`,
+Tool arguments: `run_command(command, timeout=None)`, `start_command(command)`,
 `check_command(command_id)`, `stop_command(command_id)`; `shell(command, mode='foreground', timeout=None)`.
 
 Parameters: `denied_commands` (default `rm`, `rmdir`, `mkfs`, `dd`, `format`, `shutdown`, `reboot`,
@@ -347,7 +354,7 @@ model reads with file tools; short values are masked everywhere).
 - `denied_env_patterns` does **not** filter `LocalWorkspace(env=)`.
 - For output pushed to the model when a command ends, add `BackgroundTools(tools=['run_command'])`.
   Commands get stdin at EOF; there is no tool to send input.
-- Background commands **outlive the run**; a later run on the same workspace can check or stop them.
+- Background commands **outlive the run**; a later run on the same workspace can check or stop them. Each job is listed on `ctx.in_flight` as `'detach'` work of kind `'shell_job'` until it's seen to exit or is stopped.
   Clean up with `stop_command` or your own code. They need `mv` and `base64` in the workspace, and
   `setsid` for process-group stops.
 - `persist_cwd` does not apply to `shell`. A read-only workspace gets no Shell tools.
@@ -371,10 +378,13 @@ agent = Agent('test', capabilities=[LocalWorkspace('.'), AnnounceWorkingDirector
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | Extra | `[modal]` | `[e2b]` | `[render]` | `[sprites]` | `[daytona]` | `[boxd]` | `[bedrock-agentcore]` |
 | Credentials | `modal token new`, or `MODAL_TOKEN_ID` + `MODAL_TOKEN_SECRET` | `E2B_API_KEY` | `RENDER_API_KEY` + `RENDER_WORKSPACE_ID` | `SPRITE_TOKEN` | `DAYTONA_API_KEY` | `BOXD_API_KEY` | AWS credentials and region, as boto3 finds them |
-| Lifetime | `sandbox_timeout=86_400` (10 to 86,400), optional `idle_timeout`; then terminated | `sandbox_timeout=3_600` (Pro: up to 86,400), optional `idle_timeout`; then **paused**, resumed on attach | `sandbox_timeout=3_600` (up to 86,400); then terminated | Unlimited: sleeps when idle, persists until deleted | Unlimited: stopped after `auto_stop_interval` idle minutes (default 15), started again on attach; archived after 7 days stopped, never deleted | Unlimited: suspended, then hibernated, when idle (organization defaults; `auto_suspend_timeout` seconds), woken by the next command; a stopped machine is started on attach; no delete timer unless the organization sets one | `session_timeout=900` (up to 28,800) from the start, not idle time; then ended with its files, never resumed |
+| Lifetime | `sandbox_timeout=86_400` (10 to 86,400), optional `idle_timeout`; then terminated | `sandbox_timeout=3_600` (Pro: up to 86,400), optional `idle_timeout`; then **paused**, resumed on attach | `sandbox_timeout=86_400` (1 to 86,400); then terminated | Unlimited: sleeps when idle, persists until deleted | Unlimited: stopped after `idle_timeout` idle seconds (default 15 minutes), started again on attach; archived after 7 days stopped, never deleted | Unlimited: suspended, then hibernated, when idle (organization defaults; `idle_timeout` seconds), woken by the next command; a stopped machine is started on attach; no delete timer unless the organization sets one | `session_timeout=900` (up to 28,800) from the start, not idle time; then ended with its files, never resumed |
 | Default cwd / user | `/root`, `root` | `/home/user`, `user` | home directory, `root` | `/home/sprite`, `sprite` | `/home/daytona`, `daytona` | `/home/boxd`, `boxd` | `/opt/amazon/genesis1p-tools/var`, `genesis1ptools` |
 | `rg` preinstalled | Yes | No | Not documented | No | Yes | Yes | Yes (no git; S3 but no internet on `aws.codeinterpreter.v1`) |
-| New-sandbox options | `image`, `app_name`, `create_app_if_missing`, `client` | `template`, `allow_internet_access`, `network`, `client` | `allow_internet_access`, `client` | `runtime`, `client` | `snapshot`, `auto_stop_interval`, `allow_internet_access`, `secrets`, `client` | `org`, `snapshot`, `vcpu`, `auto_suspend_timeout`, `secrets`, `client` | `code_interpreter`, `session_timeout`; also `region_name` |
+| New-sandbox options | `image`, `app_name`, `create_app_if_missing`, `allow_internet_access`, `client` | `template`, `allow_internet_access`, `network`, `client` | `allow_internet_access`, `client` | `runtime`, `client` | `snapshot`, `idle_timeout`, `allow_internet_access`, `secrets`, `client` | `org`, `snapshot`, `vcpu`, `idle_timeout`, `secrets`, `client` | `code_interpreter`, `session_timeout`; also `region_name`, `session` |
+
+`idle_timeout=None` means no idle limit on Modal and E2B (both reject `0`), but the provider default on Daytona
+(15 minutes) and boxd (the organization's), where `0` turns the limit off.
 
 All take `working_dir` (absolute; created on a new sandbox, must exist on an attached one) and `env`
 (nothing from your machine is passed through). All reject `defer_loading=True`, and all but `BedrockAgentCoreSandbox`
@@ -659,7 +669,7 @@ so keys, ports and jump hosts come from `~/.ssh/config` and `ssh-agent`. No extr
 
 ### BubblewrappedWorkspace
 
-`BubblewrappedWorkspace(wrapped_capability, *, network=False, bwrap_args=())` runs the wrapped workspace
+`BubblewrappedWorkspace(wrapped_capability, *, allow_internet_access=False, bwrap_args=())` runs the wrapped workspace
 capability's commands in a Linux `bwrap` wrapper on that workspace's host:
 `BubblewrappedWorkspace(SSHWorkspace('dev@box', working_dir='/srv/app'))` or
 `BubblewrappedWorkspace(LocalWorkspace('.'))`. The host needs `bwrap` and user namespaces.
@@ -670,10 +680,10 @@ capability's commands in a Linux `bwrap` wrapper on that workspace's host:
   microVM-backed sandbox).
 - Read-only host, writable working dir, private `/tmp`, empty `/run` (no daemon sockets), required user
   namespace, no capabilities. `bwrap_args` come after the defaults (`['--bind', p, p]`, `['--tmpfs', p]`).
-- `network=False` (default): no network, plus a Codex-style seccomp filter: no socket connect/bind/listen
+- `allow_internet_access=False` (default): no network, plus a Codex-style seccomp filter: no socket connect/bind/listen
   (host Unix sockets and the wrapper's own loopback included), no Unix datagram sockets, no
   `ptrace`/`io_uring`. Tests that start a local server, and Python 3.14's default `forkserver`
-  multiprocessing (use `get_context('spawn')`), need `network=True`: host network and ports, no filter.
+  multiprocessing (use `get_context('spawn')`), need `allow_internet_access=True`: host network and ports, no filter.
 - File methods (and the `FileSystem`/`Coder` file tools) run in the wrapper as shell commands, so a
   swapped-in symlink can't lead a write outside the working dir.
 - Do **not** set `working_dir` to `~` (or a directory containing it): only the default startup locations
@@ -719,13 +729,12 @@ rather than rewritten). With `expose_inventory_tool=True` it exposes `inventory_
 ```python
 from pydantic_ai_harness import RepoContext
 
-RepoContext(walk_up='repo_root')  # also load the ancestors up to the nearest `.git`
+RepoContext()  # loads the ancestors up to the nearest `.git` too
 ```
 
-`walk_up=None` (the default) scans only the working directory; `'repo_root'` walks up to the nearest
-directory holding one of `root_markers` (`('.git',)`; `Coder` uses this); `'all'` walks every ancestor.
-`home_dir` walks up to that ancestor (and stops `'all'` there); it cannot be combined with
-`walk_up='repo_root'`. It is a workspace path (on E2B, `/home/user`, not `Path.home()`); `~` raises
+`walk_up='repo_root'` (the default) walks up to the nearest directory holding one of `root_markers`
+(`('.git',)`); `None` scans only the working directory; `'all'` walks every ancestor.
+`home_dir` walks up to that ancestor, in place of `walk_up`'s stopping point. It is a workspace path (on E2B, `/home/user`, not `Path.home()`); `~` raises
 `UserError`.
 Use keyword-only `autoload_symlink_roots=()` to authorize shared instruction
 targets for autoload only; the default is empty. Authorize only a directory of

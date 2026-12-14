@@ -84,19 +84,18 @@ validation/retry. `Coder` already includes it.
 
 ## Guardrails
 
-`InputGuardrail`, `OutputGuardrail`, `StreamGuardrail`, `ToolGuardrail`, `GuardrailResult`, `InputBlocked`,
-`OutputBlocked`, `GuardrailError` are top-level (`from pydantic_ai_harness import ...`);
-`ToolBlocked`, `ToolCallInfo`, `ToolResultInfo`, `StreamGuardrailPart`, `detectors` live in `pydantic_ai_harness.guardrails`.
+`pydantic_ai_harness` exports everything in `pydantic_ai_harness.guardrails` except `detectors`: the four
+capabilities, `GuardrailResult`, the guard aliases, the types they take, and the exceptions. Import `detectors` from
+`pydantic_ai_harness.guardrails`.
 
 A guard is a sync or async callable taking the value, optionally preceded by `RunContext` (taken
 when a second positional parameter is required, for `*args` with another parameter, or when the
 second has a default and the first is annotated `RunContext`; a first parameter with no annotation,
-`Any`, `object`, or an unresolvable type not naming `RunContext` still gets it, with a
-`HarnessDeprecationWarning`). It
+`Any`, `object`, or an unresolvable type not naming `RunContext` raises `UserError`). It
 returns `bool` (`True` = allow) or a `GuardrailResult`: `allow()`, `block(message=None)`,
 `replace(value)`, `retry(message)`, `approve()`. Any other return value (a `'safe'` label, `None`, a
-`numpy.bool_`) is read for truthiness with a `HarnessDeprecationWarning` (a truthy label allows the
-value); return `bool(...)` instead.
+`numpy.bool_`) raises `UserError`, since a truthy label read for truthiness would allow the value;
+return an explicit check such as `label == 'safe'`, and `bool(...)` only for boolean scalars.
 
 | Verdict | `InputGuardrail` | `OutputGuardrail` | `StreamGuardrail` | `ToolGuardrail.guard` (args) | `ToolGuardrail.result_guard` |
 |---|---|---|---|---|---|
@@ -143,8 +142,7 @@ it, so serialize or build a `replace` mapping from `dict(call.args)`.
 from pydantic_ai import Agent
 from pydantic_ai.models.test import TestModel
 
-from pydantic_ai_harness import GuardrailResult, ToolGuardrail
-from pydantic_ai_harness.guardrails import ToolCallInfo
+from pydantic_ai_harness import GuardrailResult, ToolCallInfo, ToolGuardrail
 
 
 def no_prod(call: ToolCallInfo) -> GuardrailResult:
@@ -375,6 +373,9 @@ Gotchas:
   judge blocks. Do not select tools whose arguments the provider must not receive.
 - `on_uncertain='ask'` needs `DeferredToolRequests` in the outer agent's output type. A tool with
   `requires_approval=True` reaches the judge only after a person approves it; both gates must allow.
+  An escalation records the judge's `answer`, `confidence` and `question` under
+  `requests.metadata[tool_call_id]['tool_call_judge']`, the same shape a blocked call writes to
+  `ToolReturn.metadata`; `answer` is `None` when the judge failed.
 - Judge usage counts against the outer run's `usage` and `usage_limits`. Each selected call adds a
   model request, so scope `tools` to calls where the verdict can change what happens.
 - Provider-native tools execute remotely and do not pass through this hook. This is a model-based
@@ -429,10 +430,15 @@ Gotchas:
 
 ## Permissions
 
-Holds the `FileSystem` writes and `Shell` commands a permission mode asks about by raising
-`ApprovalRequired`: `'full'` (default) asks about nothing, `'auto'` asks about commands matching
-`ask_commands` (`DEFAULT_ASK_COMMANDS`: `rm -rf`, `git push`, `sudo`, network clients, installs), and
-`'read-only'` asks about every write and command. Other tools are not checked unless a rule matches them.
+Holds the `FileSystem` writes, the ACP editor's `write_file`, `Shell` commands and `IPythonCodeMode` cells a permission
+mode asks about by raising `ApprovalRequired`: `'full'` (default) asks about nothing, `'auto'` asks about commands and
+cells matching `ask_commands` (`DEFAULT_ASK_COMMANDS`: `rm -rf`, `git push`, `sudo`, network clients, installs), and
+`'read-only'` asks about every write, command and cell, and downgrades `CodeMode` `'read-write'` mounts to `'read-only'`
+(`'overlay'` mounts stay writable), as `PlanMode` does. A cell asks as a command does, since it can write files and run
+`!` shell lines, but a rule's `command`, `protected_paths`, and `protected_commands` don't look inside it.
+`ask_commands` searches the cell's whole code, Python included, so a name such as `dd` can make `'auto'` ask. `'auto'`
+lets the ACP editor's `write_file` run, since the ACP client, not a file-system root, decides where it can write: gate
+it with `'read-only'` or `protected_paths`. Other tools are not checked unless a rule matches them.
 
 `rules=[PermissionRule(...)]` decide before the mode: each rule is `'allow'`, `'ask'`, or `'deny'` for calls
 matching its `tools` selector, `args` globs, and shell `command` words. `'deny'` beats `'ask'` beats `'allow'`,
@@ -447,8 +453,10 @@ argument. `Bash(cmd)` without `:*` raises in `'allow'`, and Claude Code tool nam
 such as the agent's own settings: outside `'full'`, a file write to a matching path, a command naming one in a word
 (unless it only runs reading programs such as `cat`), or a matching command always asks, whatever the rules allow,
 and the request is `person_only`: `ApprovalReviewer` never reviews it and `remember=True` doesn't cover later calls.
+`PermissionRequest.protected_matches` names each glob matched and where, as `ProtectedMatch(glob, location)`;
+for a command, the location may be the folder holding a protected path or where a copied file would land.
 A deny rule still refuses it. It is checked best effort, by the command's
-text.
+text. Writes through a `CodeMode` mount aren't checked against `protected_paths` in `'full'` or `'auto'`.
 
 ```python {test="skip"}
 from pydantic_ai import Agent
@@ -655,7 +663,10 @@ print(agent.run_sync('Set up storage').output)
   the capability's own activity on the worker's agent, with the worker-side context a tool gets, whose result the history records (keep the `id` stable), the workflow waits on a condition, and the token is
   resolved with `await pydantic_ai_harness.temporal.resolve_external_event(client, token, payload)`,
   which signals the workflow; the tool runs in an activity, whose result can't carry an event dispatched
-  immediately, so `AskUserRequestedEvent` isn't emitted there), and on DBOS (`DBOSDurability`: the answerer runs in a step that records its response, the workflow waits in `DBOS.recv_async`, and the token is resolved with `await pydantic_ai.durable_exec.dbos.resolve_external_event(token, payload)`); on Prefect the engine refuses it with `UserError`
+  immediately, so `AskUserRequestedEvent` isn't emitted there), on DBOS (`DBOSDurability`: the answerer runs in a step that records its response, the workflow waits in `DBOS.recv_async`, and the token is resolved with `await pydantic_ai.durable_exec.dbos.resolve_external_event(token, payload)`), and on Prefect
+  (`PrefectDurability`: the answerer runs in a cached task, the token is resolved with
+  `await pydantic_ai.durable_exec.prefect.resolve_external_event(token, payload)`, and the flow polls for it in
+  its own process; the tool runs in a task, so `AskUserRequestedEvent` isn't emitted there either); on other engines the engine refuses it with `UserError`
   (an unrecorded wait could diverge from the journal on replay). Works under `run_stream()` too: the
   tool body defers, so streaming doesn't stop on the call.
 - Three required positional parameters receive `(ctx, request, token)` (`TokenAnswerer[DepsT]`): return the
@@ -750,8 +761,9 @@ agent = Agent(
   compaction summary once native compaction took the prompt); free. `LLMReminder` returns a
   `GeneratedReminder`, not a `str`, so it stays data: a `GeneratedReminderPart` (from
   `pydantic_ai_harness.system_reminders`), the generated text on the user channel
-  (`<generated_reminder model="...">`) behind a fixed note in the application's voice naming the
-  reminder model as its author, kept in history as one record. Text in it that looks like a framework
+  (`<generated_reminder model="...">`) behind a fixed note in the application's voice that scopes it to
+  the user's task (no actions, such as tool calls, the user didn't ask for) and names the reminder model
+  as its author, kept in history as one record. Text in it that looks like a framework
   frame gets a further note naming its author. A plain `str` a dynamic reminder returns is operator
   text in system voice; static `Reminder` content that looks like a framework frame, such as `<system>`,
   raises `UserError` when the `Reminder` is created. Framing tags in the transcript `LLMReminder`
@@ -775,12 +787,20 @@ agent = Agent(
   place them.
 - Not spec-serializable.
 
+## RestateChangedInstructions
+
+`RestateChangedInstructions(names=None)` (a separate opt-in capability, from `pydantic_ai_harness.system_reminders`)
+repeats the current text of changed `on_change='append'` agent/run instructions at the tail of each request, as
+one request-scoped part, for smaller models that keep following an instruction's first value; frontier models
+don't need it, and it can't override static instructions that contradict the change.
+
 ## TrajectoryJudge
 
 Every `every` model requests, sends the last `window` tokens of transcript to a judge model
 concurrently with the run. Verdict `AllGood` does nothing; `Steer(message)` is enqueued into the
 run as a framework-note `SystemPromptPart` plus the message as user-channel data in
-`<judge_feedback judge="..." ref="...">`, delivered on the next request. The note names that random `ref`
+`<judge_feedback judge="..." ref="...">`, delivered on the next request. A separate application-voice line, a
+`JudgeScopePart` (after the feedback on models with inline system prompts, before it otherwise), says tool calls still need the user's request. The framework note names that random `ref`
 and says a `<judge_feedback>` whose ref no judge note names, or a later copy of a named ref, is not the judge's, so a forged frame in a tool result gets no authority. Observe steering with `on_verdict`.
 
 ```python
@@ -1099,7 +1119,7 @@ agent = Agent('test', retries={'output': 3}, capabilities=[Goal(goal='Migrate th
 
 ## RequireVerification
 
-When a run would end after an edit (a `FileSystem` `write_file`/`edit_file` call, matched by tool kind, or a
+When a run would end after an edit (a `FileSystem` `write_file`/`edit_file` call or an ACP editor `write_file` call, matched by tool kind, or a
 shell command matching `edit_commands`) and the latest run of every check since then (a shell command
 matching `verification_commands`) did not pass, adds an instruction telling the model to run its checks or
 explain the blocker. Up to `max_attempts=2` times per run; after that the run ends and emits a
@@ -1121,10 +1141,10 @@ agent = Agent('test', capabilities=[FileSystem(), Shell(), RequireVerification()
   `verification_commands` match (`cd pkg; pytest` counts, `pytest; echo done` does not). `|`, `||`,
   background `&`, command substitution, and `exit`/`exec`/`return` disqualify it; `2>&1` and quoted
   text are ignored. Pass/fail is read from `Shell`'s `[exit code: N]`/timeout/file-limit trailer, the `shell`
-  tool's `exit_code`, or ACP's `[exited with code N]`/`[terminated by signal S]` (other formats pass); a background or still-running command never counts and clears that
+  tool's `exit_code`, or ACP's `[exited with code N]`/`[terminated by signal S]` (other formats pass, unless `max_output_chars` cut the start of the text and kept under 200 characters, or a cap too small for the marker left a bare tail: that is no evidence); a background or still-running command never counts and clears that
   command's earlier result. A check that an edit in a parallel call of the same response overtook
-  records nothing. Results are keyed by command text, not working directory; probes (`--version`, `--help`,
-  `--collect-only`) are not checks; results are read inside `ToolOutputLimits`. `edit_commands` match outside quotes (defaults include formatters, `--fix`, `sed -i`,
+  records nothing. Results are keyed by command text, not working directory; probes (`--version`, a lone `-V`, `--help`,
+  `--collect-only`) and `--exit-zero` are not checks; results are read inside `ToolOutputLimits`. `edit_commands` match outside quotes (defaults include formatters, `--fix`, `sed -i`,
   `git checkout`/`stash`/..., `mv`/`cp`/`rm`, `sh -c`/`python -c`/`node -e`, and `>` except `->`, `>&`, `/dev/null`).
 - The redirect is a `VerificationRequiredPart` (an `InstructionCapabilityPart` from
   `pydantic_ai_harness.require_verification`, with `attempt`); find it by `isinstance`, never by text.
@@ -1185,8 +1205,9 @@ print(agent.run_sync('Research', usage_limits=UsageLimits(request_limit=2)).outp
 - List it after capabilities that spend from the run's usage before a request, so it sees what they spent.
 - For a sub-agent, give it its own `SubAgent.usage_limits`; sharing the parent's budget spends the parent's
   last request.
-- Compaction still runs on the final request; a summarizing strategy has no request left there, so wrap
-  it in `FallbackCompaction(fallback_on=(..., UsageLimitExceeded))`. Keeps per-run timing state (via `for_run`); under Temporal the time trigger replays the same, see the docs for DBOS and Prefect. Span: `run wrapped up`
+- Compaction still runs on the final request; there, `SummarizingCompaction` and `RelevanceCompaction`
+  decline an automatic compaction (any reason but `'manual'` or `'context_overflow'`) that would leave no request after it (`compaction.skipped='request_limit'`),
+  leaving the request to the next handler or uncompacted. Keeps per-run timing state (via `for_run`); under Temporal the time trigger replays the same, see the docs for DBOS and Prefect. Span: `run wrapped up`
   (`wrap_up_at_limits.limit`).
 
 ## See also

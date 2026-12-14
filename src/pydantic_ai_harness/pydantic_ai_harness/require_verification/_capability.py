@@ -25,9 +25,16 @@ from pydantic_ai.messages import (
     UserPromptPart,
 )
 from pydantic_ai.tools import AgentDepsT, ToolDefinition
-from pydantic_ai_harness._shell_command import shell_command, shell_command_arg
+from pydantic_ai_harness._output import TRUNCATED_METADATA_KEY, TRUNCATION_MARKER_START
+from pydantic_ai_harness._shell_command import (
+    shell_command,
+    shell_command_arg,
+    starts_background_command,
+)
+from pydantic_ai_harness._typeguards import is_mapping, is_tool_return
 from pydantic_ai_harness.file_system._tool_kinds import EDIT_FILE_KIND, WRITE_FILE_KIND
 from pydantic_ai_harness.require_verification._events import CompletionUnverifiedEvent
+from pydantic_ai_harness.shell._jobs import EXIT_CODE_METADATA_KEY, metadata_exit_code
 from pydantic_ai_harness.tool_output_limits import ToolOutputLimits
 from pydantic_ai_harness.wrap_up_at_limits import WrapUpPart
 from pydantic_graph import End
@@ -78,7 +85,11 @@ DEFAULT_EDIT_COMMANDS: tuple[str, ...] = (
 _ASSIGNMENTS = re.compile(r'^(?:env\s+)?(?:\w+=\S*\s+)*')
 _MASKING = re.compile(r'[|&]')
 _STATEMENT_SEPARATOR = re.compile(r'[;\n]')
-_PROBE = re.compile(r'(?<!\S)(?:--version|--help|-h|--collect-only|--co)(?!\S)')
+_PROBE = re.compile(r'(?<!\S)(?:--version|--help|-h|--collect-only|--co|--exit-zero)(?!\S)')
+_RUN_TOOLS = frozenset({'uv', 'poetry', 'pipenv', 'hatch', 'pdm'})
+_PYTHON_PROGRAM = re.compile(r'(?:\S*/)?python3?')
+_PYTEST_PROGRAM = re.compile(r'(?:\S*/)?(?:pytest|py\.test)')
+_SHORT_FLAGS = re.compile(r'-[A-Za-z]+')
 _SHORT_CIRCUIT = re.compile(r'(?<![\w/.-])(?:exit|exec|return)\b')
 _FD_DUPLICATION = re.compile(r'(?<!\d)\d*[<>]&(?:\d+|-)')
 _QUOTED = re.compile(r"'[^']*'|\"[^\"]*\"")
@@ -91,6 +102,9 @@ _FAILED = (
     '[terminated by signal',
 )
 """The last line of a failed command's result from `Shell`'s tools and ACP's `run_command`."""
+_CUT_TAIL = re.compile(re.escape(TRUNCATION_MARKER_START) + r', showing last (\d+) chars')
+_TRAILER_ROOM = 200
+"""Characters a failure trailer needs at the end of a result: a tail cut shorter than this may have lost one."""
 _FILE_EDIT_KINDS = (WRITE_FILE_KIND.id, EDIT_FILE_KIND.id)
 _SUPERVISOR = re.compile(r'PID: \d+ \(supervisor\b')
 """The handles header of the `shell` tool's result, before its output, log, and status lines."""
@@ -114,8 +128,8 @@ class VerificationRequiredPart(
 class RequireVerification(AbstractCapability[AgentDepsT]):
     """Send the agent back to verify its code edits before the run ends.
 
-    A successful `FileSystem` `write_file` or `edit_file` call, or a shell command matching
-    `edit_commands`, is an edit and makes earlier verification results stale. A shell command matching
+    A successful `FileSystem` `write_file` or `edit_file` call, an ACP editor `write_file` call, or a shell
+    command matching `edit_commands`, is an edit and makes earlier verification results stale. A shell command matching
     `verification_commands` records whether it passed. When the run would end after an edit and the
     latest run of every verification command since then did not pass, a
     [`VerificationRequiredPart`][pydantic_ai_harness.require_verification.VerificationRequiredPart] carrying
@@ -215,7 +229,7 @@ class RequireVerification(AbstractCapability[AgentDepsT]):
             if not self._exempt(args.get('path')):
                 self._mark_edit()
         elif (command := shell_command(tool_def, args)) is not None:
-            self._record_command(command, edits_before, result)
+            self._record_command(command, edits_before, result, background=starts_background_command(tool_def))
         return result
 
     def _exempt(self, path: object) -> bool:
@@ -246,7 +260,7 @@ class RequireVerification(AbstractCapability[AgentDepsT]):
         )
 
     def _is_edit(self, call: ToolCallPart) -> bool:
-        """Whether a call from history was an edit: a `FileSystem` write, or a shell command matching `edit_commands`."""
+        """Whether a call from history was an edit: a `FileSystem` or ACP editor write, or a shell command matching `edit_commands`."""
         args = call.args_as_dict()
         if call.tool_kind in _FILE_EDIT_KINDS:
             return not self._exempt(args.get('path'))
@@ -258,14 +272,15 @@ class RequireVerification(AbstractCapability[AgentDepsT]):
         unquoted = _QUOTED.sub('', command)
         return any(pattern.search(unquoted) for pattern in self._edit)
 
-    def _record_command(self, command: str, edits_before: int | None, result: object) -> None:
+    def _record_command(self, command: str, edits_before: int | None, result: object, *, background: bool) -> None:
         if self._is_edit_command(command):
             self._mark_edit()
             return
         # A verification that an edit in a parallel call may have raced, or no verification at all, records nothing.
         if edits_before != self._edits:
             return
-        if (passed := _passed(result)) is None:
+        # A tool that only starts its command has no result to read, whatever its text says.
+        if (passed := None if background else _passed(result)) is None:
             self._results.pop(command, None)
         else:
             self._results[command] = passed
@@ -337,7 +352,45 @@ class RequireVerification(AbstractCapability[AgentDepsT]):
         steps = [_ASSIGNMENTS.sub('', step.strip(), count=1) for step in statements[-1].split('&&')]
         if any(_MASKING.search(step) for step in steps):
             return False
-        return any(not _PROBE.search(step) and pattern.match(step) for step in steps for pattern in self._verification)
+        return any(
+            not _PROBE.search(step) and not _version_only(step) and pattern.match(step)
+            for step in steps
+            for pattern in self._verification
+        )
+
+
+def _after_runner(words: Sequence[str]) -> Sequence[str]:
+    """`words` without a leading `<tool> run [options]`, then `npx` or `python -m`."""
+    start = 0
+    if len(words) > 1 and words[0] in _RUN_TOOLS and words[1] == 'run':
+        start = 2
+        while start < len(words) and words[start].startswith('-'):
+            start += 1
+    if words[start : start + 1] == ['npx']:
+        return words[start + 1 :]
+    if len(words) > start + 1 and _PYTHON_PROGRAM.fullmatch(words[start]) and words[start + 1] == '-m':
+        return words[start + 2 :]
+    return words[start:]
+
+
+def _version_only(step: str) -> bool:
+    """Whether `step` only asks a program for its version, so it runs nothing: `pytest -V`, not `mvn -V verify`.
+
+    pytest prints its version, before it collects anything, when exactly one argument is `-V` or `--version`, or when
+    the `V`s in its short flags (`-qVV`) plus its `--version` arguments number two or more. `pytest -qV tests` runs the
+    tests. This is a heuristic nudge: a probe that is quoted, escaped or set through the environment is not recognized.
+    """
+    words = _after_runner(step.split())
+    if not words:
+        return False
+    program, args = words[0], words[1:]
+    if '-V' in args and all(_SHORT_FLAGS.fullmatch(arg) for arg in args):
+        return True
+    if not _PYTEST_PROGRAM.fullmatch(program):
+        return False
+    flags = [arg for arg in args if arg in ('-V', '--version')]
+    versions = args.count('--version') + sum(arg.count('V') for arg in args if _SHORT_FLAGS.fullmatch(arg))
+    return len(flags) == 1 or versions >= 2
 
 
 def _wrapped_up(messages: Sequence[ModelMessage]) -> bool:
@@ -348,27 +401,45 @@ def _wrapped_up(messages: Sequence[ModelMessage]) -> bool:
     return any(isinstance(part, WrapUpPart) for message in messages[start:end] for part in message.parts)
 
 
-def _passed(result: object) -> bool | None:
-    """Whether a shell tool's result reports a command that passed; `None` while it is still running.
+def _tail_too_short_for_a_trailer(result: str) -> bool:
+    """Whether `max_output_chars` cut the start of `result` and kept too little for a failure trailer to survive."""
+    cut = _CUT_TAIL.match(result)
+    return cut is not None and int(cut[1]) < _TRAILER_ROOM
 
-    The `shell` tool's result ends with its handles and, once the command finished, its JSON status;
-    `start_command` only reports that it started. Any other result is read by its last line, in the formats
-    of `run_command` and ACP's `run_command`: a failure trailer, or a pass.
-    """
-    if not isinstance(result, str):
-        return None
+
+def _passed_from_text(result: str, *, cut: bool = False) -> bool | None:
+    """Whether plain shell output reports a command that passed; `None` while it is still running."""
     # The last four lines, each one whole: the command's own output comes before the `shell` tool's handles.
     lines = result.rstrip().rsplit('\n', 4)[-4:]
     if len(lines) == 4 and _SUPERVISOR.match(lines[0]):
         try:
-            status = json.loads(lines[3])
+            status: object = json.loads(lines[3])
         except ValueError:
             return None
-        match status:
-            case {'exit_code': int(exit_code)}:
-                return exit_code == 0
-            case _:
-                return None
+        exit_code = metadata_exit_code(status)
+        return exit_code == 0 if exit_code is not None else None
     if len(lines) >= 3 and _SUPERVISOR.match(lines[-3]) or result.startswith('Started background command:'):
         return None
-    return not lines[-1].startswith(_FAILED)
+    if lines[-1].startswith(_FAILED):
+        return False
+    # A cut can take the failure trailer with it, so the rest is no evidence of a pass.
+    return None if cut or _tail_too_short_for_a_trailer(result) else True
+
+
+def _passed(result: object) -> bool | None:
+    """Whether a shell tool's result reports a command that passed; `None` while it is still running.
+
+    A `ToolReturn` carrying an `exit_code` key in its `metadata` (as the `shell` tool returns) is
+    decided from that value without parsing text. Otherwise a `ToolReturn` unwraps to its
+    `return_value` and falls back to `_passed_from_text`.
+    """
+    if is_tool_return(result):
+        metadata: object = result.metadata
+        if is_mapping(metadata) and EXIT_CODE_METADATA_KEY in metadata:
+            exit_code = metadata_exit_code(metadata)
+            return exit_code == 0 if exit_code is not None else None
+        cut = is_mapping(metadata) and metadata.get(TRUNCATED_METADATA_KEY) is True
+        result = result.return_value
+    else:
+        cut = False
+    return _passed_from_text(result, cut=cut) if isinstance(result, str) else None

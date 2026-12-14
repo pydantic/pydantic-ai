@@ -143,8 +143,18 @@ class SettingsStore:
 
     def __init__(self, path: Path | None = None) -> None:
         """Open or initialize a settings database at an explicit or user path."""
-        self.path = path or config_dir() / 'config.db'
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.path: Path = path or config_dir() / 'config.db'
+        if os.name == 'nt':
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+        else:
+            self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            if path is None:
+                self.path.parent.chmod(0o700)
+            try:
+                os.close(os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+            except FileExistsError:
+                if path is None:
+                    self.path.chmod(0o600)
         with self._connect() as connection:
             version = connection.execute('PRAGMA user_version').fetchone()[0]
             if version not in (0, 1):

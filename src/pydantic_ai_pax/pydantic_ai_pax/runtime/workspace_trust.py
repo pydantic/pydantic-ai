@@ -3,7 +3,8 @@
 Every folder starts untrusted. The interactive shell asks the first time it starts in one (`ui/menus/trust_prompt.py`),
 and `/trust` changes the answer later. The answer sets the `authority` of the session's `LocalWorkspace`: trusted, the
 folder's files are `'operator'`, as yours; untrusted, they are `'none'`, the repository's. Either way the agent reads,
-edits and runs code there as before: trust decides only the voice the folder's own files reach the model in.
+edits and runs code there as before: trust decides the voice the folder's own files reach the model in, and whether
+its agent definitions load at all.
 
 The answer is kept in the user's settings database, never in the repository, so a repository cannot trust itself;
 and nothing the repository holds is read to decide whether to ask. Inside a Git repository it is kept for the
@@ -12,9 +13,9 @@ submodule, a clone) gets its own. Outside a repository it is kept for the folder
 home folder, or the filesystem root, it holds for the session only, so Pax asks again next time.
 
 Harness `RepoContext` and `Skills` read `Workspace.authority`: an untrusted folder's instruction files and skills
-reach the model as the repository's, not in the instructions. TODO(#11839): disk sub-agents don't read it yet, so an
-untrusted folder's agents still load as before. A `/sandbox` conversation's workspace takes the same decision, never
-higher than any earlier run of that conversation had, so the copy of the folder is never more trusted than the folder it came from.
+reach the model as the repository's, not in the instructions, and `SubAgents` doesn't load an untrusted folder's agent
+definitions at all. A `/workspace` conversation's workspace takes the same decision, never higher than any earlier run
+of that conversation had, so the copy of the folder is never more trusted than the folder it came from.
 """
 
 import contextlib
@@ -53,41 +54,69 @@ DepsT = TypeVar('DepsT')
 def folder_pax_picked(session_folder: Path, *, agent_folder: Path | None) -> Path:
     """The folder a `LocalWorkspace` must have for Pax to have picked it: where `--agent` was imported, else the session's.
 
-    `LocalWorkspace('.')` pins its root when the agent is imported, before `--worktree` or `--resume` moves Pax to
+    `LocalWorkspace('.')` pins its root when the agent is imported, before `--resume` moves Pax to
     another folder, so the session's folder is the wrong one to compare it with. `agent_folder` is where the launch
     imported the agent, `None` for the stock agent or a launcher that passes its own to `chat`.
     """
     return session_folder if agent_folder is None else agent_folder
 
 
-def _local_workspaces(capabilities: Sequence[AgentCapability[DepsT]]) -> list[LocalWorkspace[DepsT]]:
-    """Each `LocalWorkspace` a run with `capabilities` keeps, read through plain wrappers: the last one per `id`, as in core."""
+def registered_capabilities(capabilities: Sequence[AgentCapability[DepsT]]) -> list[AbstractCapability[DepsT]]:
+    """What a run with `capabilities` keeps: the leaves `apply` visits, in order; capability functions add none.
+
+    A leaf whose `id` a later one shares is dropped, as core keeps the last in its place.
+    """
     registered: list[AbstractCapability[DepsT]] = []
     for capability in capabilities:
         if isinstance(capability, AbstractCapability):
             capability.apply(registered.append)  # pyright: ignore[reportUnknownMemberType]
-    found: dict[object, LocalWorkspace[DepsT]] = {}
-    for outer in registered:
+    last = {leaf.id: index for index, leaf in enumerate(registered) if leaf.id is not None}
+    return [leaf for index, leaf in enumerate(registered) if leaf.id is None or last[leaf.id] == index]
+
+
+def registered_local_workspaces(
+    capabilities: Sequence[AgentCapability[DepsT]],
+) -> list[tuple[AbstractCapability[DepsT], LocalWorkspace[DepsT]]]:
+    """Each `LocalWorkspace` a run with `capabilities` keeps, with what is registered for it: itself or a wrapper.
+
+    Read through plain wrappers: the last one per `id`, as in core.
+    """
+    found: dict[object, tuple[AbstractCapability[DepsT], LocalWorkspace[DepsT]]] = {}
+    for outer in registered_capabilities(capabilities):
         inner = outer
         while isinstance(inner, WrapperCapability):
             inner = inner.wrapped
         if isinstance(inner, LocalWorkspace) and not inner.defer_loading:
             # Keyed by the registered capability's `id`, which a wrapper may set apart from its workspace's.
-            found[id(outer) if outer.id is None else outer.id] = inner
+            found[id(outer) if outer.id is None else outer.id] = (outer, inner)
     return list(found.values())
 
 
+def _local_workspaces(capabilities: Sequence[AgentCapability[DepsT]]) -> list[LocalWorkspace[DepsT]]:
+    return [workspace for _, workspace in registered_local_workspaces(capabilities)]
+
+
+def local_workspace_roots(capabilities: Sequence[AgentCapability[DepsT]]) -> set[str]:
+    """The `working_dir` of each `LocalWorkspace` a run with `capabilities` keeps."""
+    return {str(workspace.working_dir) for workspace in _local_workspaces(capabilities)}
+
+
 def _is_pax_pick(workspace: LocalWorkspace[DepsT], launch_directory: Path) -> bool:
-    """Whether `workspace`, at the default `'operator'` authority, is the launch directory, or reached through a link into it.
+    """Whether `workspace`, at the default `'operator'` authority, works in the launch directory."""
+    return workspace.authority == 'operator' and works_in(workspace, launch_directory)
+
+
+def works_in(workspace: LocalWorkspace[DepsT], launch_directory: Path) -> bool:
+    """Whether `workspace`'s root is the launch directory, or reached through a link into it.
 
     A root through a link into the checkout is looked at where it leads now, so retargeting the link to a folder in
     the checkout doesn't skip the question, nor does a link in the checkout that leads out of it. Links wholly
     outside it, such as a symlinked ancestor of the checkout, don't count. A root named directly, other than the
     launch directory, is the agent code's choice.
     """
-    if workspace.authority != 'operator':
-        return False
     root = Path(os.path.normpath(workspace.working_dir))
+    if root == launch_directory:
+        return True
     launch, target = launch_directory.resolve(), root.resolve()
     if target == launch:
         return True
@@ -98,19 +127,24 @@ def _is_pax_pick(workspace: LocalWorkspace[DepsT], launch_directory: Path) -> bo
     )
 
 
-def needs_folder_trust(capabilities: Sequence[AgentCapability[DepsT]], launch_directory: Path) -> bool:
+def needs_folder_trust(
+    capabilities: Sequence[AgentCapability[DepsT]], launch_directory: Path, *, workspaceless: bool = False
+) -> bool:
     """Whether a run with these agent `capabilities` gets the "Trust this folder?" question for `launch_directory`.
 
     Authority follows whoever chose the path. Pax asks only when it picked the folder: a `LocalWorkspace` whose
     root is the launch directory (`'.'`, or a link into it) and that leaves its `authority` at `'operator'`, or no
     `LocalWorkspace` at all, as with the stock agent (today's question, also when another capability supplies the
-    workspace). A `LocalWorkspace` with any other root, or one whose `authority` is lower than `'operator'`, is
-    the agent code's choice, so it keeps the authority it declares, with no question and no banner. For V1, a root
-    other than the launch directory is what makes a path "explicit", as an explicit `authority='operator'` can't be
-    told from the default. With several `LocalWorkspace`s Pax asks if any of them needs it.
+    workspace), unless the run has no workspace at all (`workspaceless`: an `--agent` agent with none, which Pax adds
+    none to). A `LocalWorkspace` with any other root, or one whose `authority` is lower than `'operator'`, is the agent
+    code's choice, so it keeps the authority it declares, with no question and no banner. For V1, a root other than
+    the launch directory is what makes a path "explicit", as an explicit `authority='operator'` can't be told from the
+    default. With several `LocalWorkspace`s Pax asks if any of them needs it.
     """
     local = _local_workspaces(capabilities)
-    return not local or any(_is_pax_pick(workspace, launch_directory) for workspace in local)
+    if not local:
+        return not workspaceless
+    return any(_is_pax_pick(workspace, launch_directory) for workspace in local)
 
 
 def trust_folder(
@@ -118,7 +152,7 @@ def trust_folder(
 ) -> Path:
     """The folder the trust decision is about: the one Pax picked for the agent's workspace, else the session's.
 
-    `LocalWorkspace('.')` stays where `--agent` was imported when `--worktree` or `--resume` moves the session, so the
+    `LocalWorkspace('.')` stays where `--agent` was imported when `--resume` moves the session, so the
     question is about the folder it works in.
     """
     picked = folder_pax_picked(session_folder, agent_folder=agent_folder)
@@ -374,7 +408,7 @@ class RepositoryFiles:
     approved_separately: tuple[tuple[str, str], ...] = ()
     """Each file that waits for its own approval, trusted or not, with the command that approves it."""
     agent_folders: bool = False
-    """Whether `trusted` holds an agent folder, which still reaches the model as yours either way."""
+    """Whether `trusted` holds an agent folder, which is not loaded while the folder is untrusted."""
 
 
 def _scan_repository_files(directory: Path) -> tuple[RepositoryFiles, tuple[str, ...], tuple[str, ...]]:
@@ -469,7 +503,7 @@ def describe(trust: WorkspaceTrust, directory: Path) -> str:
         lines.append('This is your home folder or the filesystem root, so the answer holds for this session only.')
     files = repository_files(directory)
     if files.trusted:
-        note = ' (agent folders still reach the model as yours either way, for now)' if files.agent_folders else ''
+        note = ' (agent folders are not loaded until you trust the folder)' if files.agent_folders else ''
         lines.append(f'Found here: {_names(files.trusted)}{note}.')
     lines.append(
         'Untrusted, the agent can still read, edit and run code here, '

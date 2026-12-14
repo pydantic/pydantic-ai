@@ -307,7 +307,7 @@ ExaAgent(
     output_schema=None,     # BaseModel class or dict schema for structured output
     system_prompt=None,     # forwarded to the Exa agent run
     poll_interval=1000,     # ms between polls when resolving inline (positive)
-    timeout_ms=3_600_000,   # ms to wait for each run when resolving inline (positive)
+    timeout=3600,           # seconds to wait for each run when resolving inline (positive)
     guidance=None,          # None = default instructions, '' = none, str = custom
     runs=None,              # ExaAgentRuns; None wraps exa_py.AsyncExa from EXA_API_KEY
 )
@@ -323,8 +323,8 @@ to proceed. Each result includes the run ID, which the model can pass back as
 
 With inline execution:
 
-- Runs are polled sequentially and `timeout_ms` applies to each run, so a turn
-  starting several runs can wait up to `timeout_ms` per run.
+- Runs are polled sequentially and `timeout` applies to each run, so a turn
+  starting several runs can wait up to `timeout` per run.
 - A timed-out run keeps running on Exa, and the retry prompt gives the model its
   run ID to follow up on.
 - If the agent run is cancelled while polling, or polling fails with an
@@ -388,7 +388,7 @@ exceed. Give the tool calls longer with
 keyed by the capability's `id`,
 as in [Temporal timeouts](../durable_execution/temporal.md#harness-command-timeouts). `ExaAgent` polls its run in a capability
 activity, which takes the base `activity_config`, so set its
-`start_to_close_timeout` above `timeout_ms`.
+`start_to_close_timeout` above `timeout`.
 
 The records are named after the capability's `id`, which defaults to
 `exa_search` for `ExaSearch` and `exa_agent` for `ExaAgent`, so durable

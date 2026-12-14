@@ -203,11 +203,10 @@ def checked_latest(*, transport: 'httpx.BaseTransport | None' = None) -> str | N
 
     if (checked_at := _version_check.claim_due_check()) is None:
         return None
-    product = f'{DISTRIBUTION}/{running().version}'
     try:
         with httpx.Client(transport=transport, timeout=TIMEOUT, follow_redirects=True) as client:
             response = client.get(
-                _version_check.VERSION_CHECK_URL, headers={'User-Agent': _version_check.user_agent(product)}
+                _version_check.VERSION_CHECK_URL, headers={'User-Agent': _version_check.user_agent()}
             ).raise_for_status()
         body = response.json()
         _version_check.record_response(checked_at, body)
