@@ -93,6 +93,7 @@ from pydantic_ai_harness.experimental.acp._serialize import (
 from pydantic_ai_harness.experimental.acp._session import SessionState
 from pydantic_ai_harness.file_system import FILE_SYSTEM_TOOL_NAMES, FileSystemToolset, FileWrittenEvent
 from pydantic_ai_harness.shell import SHELL_TOOL_NAMES, CommandFinishedEvent, CommandOutputEvent
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.harness.experimental.acp._acp_clients import (
     RecordingClient,
     RecordingClientBase,
@@ -215,7 +216,7 @@ class _CompletedFunctionModel(FunctionModel):
         messages: list[ModelMessage],
         model_settings: ModelSettings | None,
         model_request_parameters: ModelRequestParameters,
-        run_context: RunContext[Any] | None = None,
+        run_context: RunContext[object] | None = None,
     ) -> AsyncGenerator[CompletedStreamedResponse]:
         del run_context
         response = await self.request(messages, model_settings, model_request_parameters)
@@ -1729,9 +1730,9 @@ class TestCancellation:
         session_id = await _start(adapter, BlockedUsageClient())
 
         turn = asyncio.ensure_future(adapter.prompt(prompt=[acp.text_block('go')], session_id=session_id))
-        await asyncio.wait_for(usage_started.wait(), timeout=5)
+        await asyncio.wait_for(usage_started.wait(), timeout=READINESS_WAIT_TIMEOUT)
         await adapter.cancel(session_id=session_id)
-        response = await asyncio.wait_for(turn, timeout=5)
+        response = await asyncio.wait_for(turn, timeout=READINESS_WAIT_TIMEOUT)
 
         assert response.stop_reason == 'cancelled'
 
