@@ -77,6 +77,14 @@ def _delete_then_report(messages: list[ModelMessage], info: AgentInfo) -> ModelR
     return ModelResponse(parts=[TextPart(f'{returned.outcome}: {returned.content}')])
 
 
+def _delete_twice_then_report(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    returns = [part for message in messages for part in message.parts if isinstance(part, ToolReturnPart)]
+    if len(returns) < 2:
+        n = len(returns) + 1
+        return ModelResponse(parts=[ToolCallPart('delete', {'path': f'{n}.txt'}, tool_call_id=f'call-{n}')])
+    return ModelResponse(parts=[TextPart(', '.join(f'{part.outcome}: {part.content}' for part in returns))])
+
+
 def _agent(
     records: _Records,
     *,
@@ -84,6 +92,7 @@ def _agent(
     timeout: timedelta | None = None,
     on_ask: Callable[[str], None] | None = None,
     answer: bool = False,
+    model: Callable[[list[ModelMessage], AgentInfo], ModelResponse] = _delete_then_report,
 ) -> Agent[None, str]:
     def ask(ctx: RunContext[None], requests: DeferredToolRequests, token: str) -> DeferredToolResults | None:
         records.asked_about.append([call.tool_call_id for call in requests.approvals])
@@ -99,7 +108,7 @@ def _agent(
         return f'deleted {path}'
 
     agent = Agent(
-        FunctionModel(_delete_then_report),
+        FunctionModel(model),
         name='approvals',
         deps_type=type(None),
         capabilities=[AzureDurableTaskDurability(), HandleDeferredToolCalls[None](ask, timeout=timeout, id=id)],
@@ -195,6 +204,39 @@ def test_the_timeout_ends_the_wait_with_a_durable_timer(durable_worker: InMemory
     assert records.deleted == []
 
 
+def test_a_resolution_after_the_timeout_changes_nothing(durable_worker: InMemoryWorker) -> None:
+    """The timer fires first, so the wait has ended by the time the orchestration sees the approval behind it."""
+    records = _Records()
+    agent = _agent(records, timeout=timedelta(minutes=5))
+    with registered_agent(durable_worker, agent):
+        instance_id = _start(durable_worker, agent)
+        durable_worker.fire_timers()
+        asyncio.run(resolve_external_event(_worker_client(durable_worker), records.tokens[0], _APPROVED))
+        output = completed(durable_worker, instance_id)
+        assert isinstance(output, str)
+        assert output.startswith('denied: No decision on this tool call arrived: No resolution arrived within 0:05:00')
+    assert records.deleted == []
+
+
+def test_each_wait_has_its_own_token(durable_worker: InMemoryWorker) -> None:
+    records = _Records()
+    agent = _agent(records, model=_delete_twice_then_report)
+    client = _worker_client(durable_worker)
+    with registered_agent(durable_worker, agent):
+        instance_id = _start(durable_worker, agent)
+        asyncio.run(resolve_external_event(client, records.tokens[0], {'approvals': {'call-1': True}}))
+        durable_worker.run_until_idle()
+        first, second = records.tokens
+        assert first != second
+        # The first wait's token names an event the second wait doesn't take.
+        asyncio.run(resolve_external_event(client, first, {'approvals': {'call-2': True}}))
+        durable_worker.run_until_idle()
+        assert durable_worker.state(instance_id).runtime_status.name == 'RUNNING'
+        asyncio.run(resolve_external_event(client, second, {'approvals': {'call-2': True}}))
+        assert completed(durable_worker, instance_id) == 'success: deleted 1.txt, success: deleted 2.txt'
+    assert records.asked_about == [['call-1'], ['call-2']]
+
+
 def test_an_answer_before_the_timeout_wins(durable_worker: InMemoryWorker) -> None:
     records = _Records()
     agent = _agent(records, timeout=timedelta(minutes=5))
@@ -277,7 +319,14 @@ def test_a_token_from_elsewhere_is_rejected(token: str) -> None:
         asyncio.run(fail_external_event(client, token, 'no'))
 
 
-def test_a_payload_that_is_not_json_is_rejected_without_raising_an_event() -> None:
-    worker = InMemoryWorker()
-    with pytest.raises(UserError):
-        asyncio.run(resolve_external_event(_worker_client(worker), 'run:' + 'a' * 32, object()))
+def test_a_payload_that_is_not_json_is_rejected_without_raising_an_event(durable_worker: InMemoryWorker) -> None:
+    records = _Records()
+    agent = _agent(records)
+    with registered_agent(durable_worker, agent):
+        instance_id = _start(durable_worker, agent)
+        with pytest.raises(UserError, match='must be JSON-serializable'):
+            asyncio.run(resolve_external_event(_worker_client(durable_worker), records.tokens[0], object()))
+        durable_worker.run_until_idle()
+        assert durable_worker.state(instance_id).runtime_status.name == 'RUNNING'
+        assert durable_worker.instances[instance_id].new_events == []
+    assert records.deleted == []
