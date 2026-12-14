@@ -52,6 +52,7 @@ from pydantic_ai.exceptions import (
     ModelAPIError,
     ModelConnectionError,
     ModelEmptyResponseError,
+    ModelFeatureUnsupportedError,
     ModelHTTPError,
     ModelRateLimitError,
     ModelRetry,
@@ -3091,7 +3092,7 @@ async def test_txt_url_input(allow_model_requests: None):
         media_type='text/plain',
     )
 
-    with patch('pydantic_ai.models.mistral.download_item', new_callable=AsyncMock) as mock_download:
+    with patch('pydantic_ai.models.mistral._download_item', new_callable=AsyncMock) as mock_download:
         mock_download.return_value = {'data': 'Dummy TXT file', 'data_type': 'text/plain'}
         result = await agent.run(['hello', document_url])
 
@@ -3157,8 +3158,10 @@ async def test_audio_as_binary_content_input(allow_model_requests: None):
     with pytest.raises(
         NotImplementedError,
         match='BinaryContent other than text-like, image, or PDF is not supported in Mistral user prompts',
-    ):
+    ) as exc_info:
         await agent.run(['hello', BinaryContent(data=base64_content, media_type='audio/wav')])
+    assert isinstance(exc_info.value, ModelFeatureUnsupportedError)
+    assert exc_info.value.feature == 'audio_input'
 
 
 async def test_video_url_input(allow_model_requests: None):
@@ -3167,8 +3170,10 @@ async def test_video_url_input(allow_model_requests: None):
     m = MistralModel('mistral-large-latest', provider=MistralProvider(mistral_client=mock_client))
     agent = Agent(m)
 
-    with pytest.raises(NotImplementedError, match='VideoUrl is not supported in Mistral user prompts'):
+    with pytest.raises(NotImplementedError, match='VideoUrl is not supported in Mistral user prompts') as exc_info:
         await agent.run(['hello', VideoUrl(url='https://www.google.com')])
+    assert isinstance(exc_info.value, ModelFeatureUnsupportedError)
+    assert exc_info.value.feature == 'video_input'
 
 
 async def test_uploaded_file_input(allow_model_requests: None):
@@ -3177,8 +3182,10 @@ async def test_uploaded_file_input(allow_model_requests: None):
     m = MistralModel('mistral-large-latest', provider=MistralProvider(mistral_client=mock_client))
     agent = Agent(m)
 
-    with pytest.raises(NotImplementedError, match='UploadedFile is not supported in Mistral user prompts'):
+    with pytest.raises(NotImplementedError, match='UploadedFile is not supported in Mistral user prompts') as exc_info:
         await agent.run(['hello', UploadedFile(file_id='file-123', provider_name='anthropic')])
+    assert isinstance(exc_info.value, ModelFeatureUnsupportedError)
+    assert exc_info.value.feature == 'uploaded_file_input'
 
 
 class _StreamBreakingOff(httpx2.AsyncByteStream):
@@ -3702,10 +3709,10 @@ By following these steps, you can ensure a safe crossing.\
 
 
 async def test_image_url_force_download() -> None:
-    """Test that force_download=True calls download_item for ImageUrl in MistralModel."""
+    """Test that force_download=True calls _download_item for ImageUrl in MistralModel."""
     m = MistralModel('mistral-large-2512', provider=MistralProvider(api_key='test-key'))
 
-    with patch('pydantic_ai.models.mistral.download_item', new_callable=AsyncMock) as mock_download:
+    with patch('pydantic_ai.models.mistral._download_item', new_callable=AsyncMock) as mock_download:
         mock_download.return_value = {
             'data': 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==',
             'data_type': 'image/png',
@@ -3736,10 +3743,10 @@ async def test_image_url_force_download() -> None:
 
 
 async def test_image_url_no_force_download() -> None:
-    """Test that force_download=False does not call download_item for ImageUrl in MistralModel."""
+    """Test that force_download=False does not call _download_item for ImageUrl in MistralModel."""
     m = MistralModel('mistral-large-2512', provider=MistralProvider(api_key='test-key'))
 
-    with patch('pydantic_ai.models.mistral.download_item', new_callable=AsyncMock) as mock_download:
+    with patch('pydantic_ai.models.mistral._download_item', new_callable=AsyncMock) as mock_download:
         messages = [
             ModelRequest(
                 parts=[
@@ -3839,10 +3846,10 @@ async def test_parameterized_media_type_text_file_inlined() -> None:
 
 
 async def test_document_url_force_download() -> None:
-    """Test that force_download=True calls download_item for DocumentUrl PDF in MistralModel."""
+    """Test that force_download=True calls _download_item for DocumentUrl PDF in MistralModel."""
     m = MistralModel('mistral-large-2512', provider=MistralProvider(api_key='test-key'))
 
-    with patch('pydantic_ai.models.mistral.download_item', new_callable=AsyncMock) as mock_download:
+    with patch('pydantic_ai.models.mistral._download_item', new_callable=AsyncMock) as mock_download:
         mock_download.return_value = {
             'data': 'data:application/pdf;base64,JVBERi0xLjQKJdPr6eEKMSAwIG9iago8PC9UeXBlL',
             'data_type': 'application/pdf',
@@ -3873,10 +3880,10 @@ async def test_document_url_force_download() -> None:
 
 
 async def test_document_url_no_force_download() -> None:
-    """Test that force_download=False does not call download_item for DocumentUrl PDF in MistralModel."""
+    """Test that force_download=False does not call _download_item for DocumentUrl PDF in MistralModel."""
     m = MistralModel('mistral-large-2512', provider=MistralProvider(api_key='test-key'))
 
-    with patch('pydantic_ai.models.mistral.download_item', new_callable=AsyncMock) as mock_download:
+    with patch('pydantic_ai.models.mistral._download_item', new_callable=AsyncMock) as mock_download:
         messages = [
             ModelRequest(
                 parts=[
@@ -4725,7 +4732,6 @@ async def test_mistral_text_only_model_gets_a_note_for_a_tool_image(
                 'role': 'tool',
                 'tool_call_id': 'aB3dE5gH9',
             },
-            {'role': 'assistant', 'content': [{'text': 'OK', 'type': 'text'}], 'prefix': False},
             {'content': 'Could you see the image? Answer in one sentence.', 'role': 'user'},
         ]
     )

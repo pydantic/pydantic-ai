@@ -146,7 +146,9 @@ def test_space_toggles_scrolled_setting_and_save_close_persists(
 
 
 @pytest.mark.parametrize('searchable', [True, False])
-@pytest.mark.parametrize('key', ['model', 'display.theme', 'display.spinner', 'display.tool_calls', 'updates.channel'])
+@pytest.mark.parametrize(
+    'key', ['model', 'display.theme', 'display.spinner', 'display.transcript', 'display.tool_calls', 'updates.channel']
+)
 def test_space_cycles_declared_choices_and_wraps(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, searchable: bool, key: str
 ) -> None:
@@ -299,7 +301,9 @@ def test_space_hint_requires_multiple_choices(
     fields = FieldMenu(SettingsSource(context, keys=[key]), searchable=searchable)
     monkeypatch.setattr(field_menu, 'menu_key', lambda: 'escape')
     fields.build().run()
-    assert ('Space cycle' in capsys.readouterr().out) is cycling
+    output = capsys.readouterr().out
+    assert ('Space cycle' in output) is cycling
+    assert '(changes are saved)' in output, 'Esc leaves the list; it does not undo a cycled value'
 
 
 def test_choice_free_search_keeps_type_to_filter_and_literal_space(

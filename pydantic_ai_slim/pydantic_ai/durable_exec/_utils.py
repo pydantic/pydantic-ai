@@ -17,6 +17,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
 from typing import Any, Literal, TypeAlias, TypeVar
 
+from pydantic_ai._model_request_attempts import AttemptTiming, mark_attempt_timing
 from pydantic_ai._run_context import get_current_request_attempt
 from pydantic_ai._unsupported_settings import suppress_warnings as suppress_unsupported_setting_warnings
 from pydantic_ai._utils import disable_threads
@@ -46,6 +47,7 @@ __all__ = [
     'SegmentExecutor',
     'StreamedActivityResult',
     'StreamedModelRequestResult',
+    'TimedStreamResult',
     'agent_instrumentation_settings',
     'disable_threads',
     'consume_event_stream',
@@ -137,9 +139,31 @@ class ResolvedOutputModeResult:
     output_mode: StructuredOutputMode
 
 
-StreamedModelRequestResult: TypeAlias = ModelResponse | ResolvedOutputModeResult | StreamedActivityResult
+@dataclass(kw_only=True)
+class TimedStreamResult:
+    """A streamed model request's final response, with when its durable unit started the request and how long it ran.
+
+    Returned by the unit of an engine that checks what the run hands its durable units on a replay, like Hatchet,
+    whose run times an attempt a hook cut short by the stream the unit ran (see
+    `_ContinuationStreamedResponse.durable_timing`). Measured in workflow code instead, the timing would differ on a
+    replay, and with it the `ModelResponseRejectedEvent` handed to the event stream handler's unit.
+
+    Attributes:
+        response: The final response.
+        timing: When the unit started the request, and how long it ran until the stream ended.
+        output_mode: The output mode the model that answered resolved `'auto'` to, as on a `ResolvedOutputModeResult`.
+    """
+
+    response: ModelResponse
+    timing: AttemptTiming
+    output_mode: StructuredOutputMode | None = None
+
+
+StreamedModelRequestResult: TypeAlias = (
+    ModelResponse | ResolvedOutputModeResult | TimedStreamResult | StreamedActivityResult
+)
 """What a streamed model request's durable unit returns: the final response, alone or with the output mode it resolved
-`'auto'` to, or a recorded `StreamedActivityResult`."""
+`'auto'` to and the unit's timing, or a recorded `StreamedActivityResult`."""
 
 
 @dataclass(kw_only=True)
@@ -186,20 +210,26 @@ def _completed_stream(
 ) -> CompletedStreamedResponse:
     """The stream the run consumes for what a durable unit's streamed model request returned."""
     output_mode: StructuredOutputMode | None = None
+    timing: AttemptTiming | None = None
     replay_events: bool | list[ModelResponseStreamEvent] = True
     if isinstance(result, StreamedActivityResult):
         response, replay_events = result.response, result.events
     elif isinstance(result, ResolvedOutputModeResult):
         response, output_mode = result.response, result.output_mode
+    elif isinstance(result, TimedStreamResult):
+        response, output_mode, timing = result.response, result.output_mode, result.timing
     else:
         # The durable unit consumed the live stream, delivering it to any in-boundary handler;
         # workflow-side, each part replays as one event carrying its full content.
         response = result
-    return CompletedStreamedResponse(
+    stream = CompletedStreamedResponse(
         response,
         model_request_parameters=replay_request_parameters(output_mode),
         replay_events=replay_events,
     )
+    if timing is not None:
+        mark_attempt_timing(stream, timing)
+    return stream
 
 
 class _StreamedThenFailed(CompletedStreamedResponse):

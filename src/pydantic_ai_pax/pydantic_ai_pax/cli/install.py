@@ -8,6 +8,8 @@ from typing import Required
 from pydantic import TypeAdapter, ValidationError
 from typing_extensions import TypedDict
 
+from pydantic_ai_pax.paths import config_dir
+
 DISTRIBUTION = 'pydantic-ai-pax'
 COMMAND = 'pax'
 """The command `DISTRIBUTION` provides: what `/update` installs, from any environment."""
@@ -47,6 +49,20 @@ def tool_distribution(prefix: Path | None = None) -> str:
 def command_name() -> str:
     """The command this install provides: `clai2` from a `pydantic-clai2` environment, otherwise `pax`."""
     return _COMMANDS[tool_distribution()]
+
+
+def resume_argv(conversation_id: str | None, *, database: Path, saved: bool = True) -> list[str]:
+    """The command that reopens `conversation_id`, kept beside the settings `database`; without an ID, the browser.
+
+    `saved=False` names a conversation no prompt has saved yet, which `--resume` cannot open, so the command
+    starts it under its ID with `--session-id`.
+    """
+    argv = [command_name(), '--resume' if saved else '--session-id']
+    if conversation_id is not None:
+        argv.append(conversation_id)
+    if database.resolve() != (config_dir() / 'config.db').resolve():
+        argv += ['--database', str(database.resolve())]
+    return argv
 
 
 def agent_name() -> str:

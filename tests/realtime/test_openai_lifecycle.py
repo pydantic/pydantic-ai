@@ -15,6 +15,7 @@ import pytest
 from inline_snapshot import snapshot
 
 from pydantic_ai.realtime._lifecycle import (
+    AnswersRevised,
     InputAdded,
     InputLost,
     LifecycleEvent,
@@ -35,6 +36,7 @@ with try_import() as imports_successful:
     from pydantic_ai.realtime._openai_lifecycle import OpenAILifecycle
     from pydantic_ai.realtime._openai_protocol import (
         ACTIVE_RESPONSE_RETRIES,
+        ProtocolRealtimeResponse,
         response_metadata_answers,
         response_request_metadata,
     )
@@ -1059,6 +1061,17 @@ def test_giving_up_on_a_request_already_settled_refuses_nothing() -> None:
     lifecycle.requests_dropped([0])
     lifecycle.requests_refused([0])
     assert lifecycle.take_pending() == snapshot([InputLost(input_ids=(0,))])
+
+
+def test_a_response_under_way_claims_the_inputs_of_a_request_nobody_will_make() -> None:
+    """Inputs claimed ahead of the response's end are answered by it; a response not under way claims none."""
+    lifecycle = OpenAILifecycle()
+    assert lifecycle.answers_claimed('resp-1', [0]) is False
+    assert lifecycle.take_pending() == []
+    lifecycle.response_created(ProtocolRealtimeResponse.model_validate(created('resp-1')['response']), outstanding=None)
+    assert lifecycle.answers_claimed('resp-1', [0, 1]) is True
+    assert lifecycle.answers_claimed('resp-1', [1]) is True  # claimed already: nothing to report again
+    assert lifecycle.take_pending() == snapshot([AnswersRevised(response_id='resp-1', claimed=(0, 1))])
 
 
 async def test_a_request_a_provider_response_overtook_and_then_refused_for_good_is_not_asked_again() -> None:
