@@ -512,7 +512,7 @@ async def test_a_file_name_that_is_not_utf8_is_shown_and_committed(repo: Path) -
     assert status is not None
     assert sorted(file.path for file in status.files) == ['latin\\xe9.txt', 'notes.txt']
     drafter = Drafter()
-    await draft_commit_message(repo, model=drafter, files=['latin\\xe9.txt'])
+    await draft_commit_message(repo, conversation=drafter, files=['latin\\xe9.txt'])
     assert drafter.prompts[-1] == 'New file latin\\xe9.txt:\nlatin-1 name\n'
     await commit(repo, message='Add the file', files=['latin\\xe9.txt'])
     assert git(repo, 'show', '--name-only', '--format=', 'HEAD').strip() == '"latin\\351.txt"'
@@ -591,10 +591,10 @@ async def test_git_status_and_drafts_ignore_config_helpers(repo: Path, tmp_path:
     assert not marker.exists(), f'git_status ran a config helper: {marker.read_text()}'
 
     drafter = Drafter()
-    await draft_commit_message(repo, model=drafter)
+    await draft_commit_message(repo, conversation=drafter)
     assert not marker.exists(), f'draft_commit_message ran a config helper: {marker.read_text()}'
 
-    await draft_pull_request(repo, model=drafter)
+    await draft_pull_request(repo, conversation=drafter)
     assert not marker.exists(), f'draft_pull_request ran a config helper: {marker.read_text()}'
 
 
@@ -678,23 +678,23 @@ async def test_a_draft_closes_a_chosen_model_and_leaves_the_agents_own_open(
     """
     model = TrackedModel(Drafter())
     (repo / 'notes.txt').write_text('one\ntwo\n')
-    await draft(repo, model=Transcript(model=model) if chosen else AgentsOwn(model))
+    await draft(repo, conversation=Transcript(model=model) if chosen else AgentsOwn(model))
     assert model.events == (['enter', 'exit'] if chosen else [])
 
 
 async def test_draft_a_commit_message_from_the_changes(repo: Path) -> None:
     drafter = Drafter()
     with pytest.raises(ValueError, match='nothing to commit'):
-        await draft_commit_message(repo, model=drafter)
+        await draft_commit_message(repo, conversation=drafter)
     (repo / 'notes.txt').write_text('one\ntwo\n')
     (repo / 'new.txt').write_text('fresh content\n')
     (repo / 'big.txt').write_text('x' * (git_actions.NEW_FILE_LIMIT + 10))
     (repo / 'image.bin').write_bytes(b'\x89PNG\0\0')
     (repo / 'dangling').symlink_to(repo / 'nowhere')
     with pytest.raises(RuntimeError, match='Choose a model with /model'):
-        await draft_commit_message(repo, model=Transcript())
+        await draft_commit_message(repo, conversation=Transcript())
 
-    assert await draft_commit_message(repo, model=drafter) == 'Edit the notes\n\nAnd add one.'
+    assert await draft_commit_message(repo, conversation=drafter) == 'Edit the notes\n\nAnd add one.'
     [shown] = drafter.prompts
     assert '+two' in shown
     assert 'New file new.txt:\nfresh content' in shown
@@ -702,7 +702,7 @@ async def test_draft_a_commit_message_from_the_changes(repo: Path) -> None:
     assert 'New file image.bin:\n(binary)' in shown
     assert f'New file dangling:\n(symbolic link to {repo / "nowhere"})' in shown
 
-    await draft_commit_message(repo, model=drafter, files=['new.txt'])
+    await draft_commit_message(repo, conversation=drafter, files=['new.txt'])
     assert drafter.prompts[-1] == 'New file new.txt:\nfresh content\n'
 
 
@@ -714,7 +714,7 @@ async def test_draft_a_commit_message_before_the_first_commit(tmp_path: Path, gh
     # Edited after staging: the commit takes this, so the draft shows it.
     (fresh / 'first.txt').write_text('first\nlater\n')
     drafter = Drafter(fenced=False)
-    assert await draft_commit_message(fresh, model=drafter) == 'Edit the notes\n\nAnd add one.'
+    assert await draft_commit_message(fresh, conversation=drafter) == 'Edit the notes\n\nAnd add one.'
     assert '+later' in drafter.prompts[-1]
 
 
@@ -723,17 +723,17 @@ async def test_draft_a_pull_request_from_the_branch(repo: Path, tmp_path: Path) 
     git(repo, 'checkout', '-b', 'feature')
     (repo / 'notes.txt').write_text('feature\n')
     await commit(repo, message='Add a feature')
-    draft = await draft_pull_request(repo, model=drafter)
+    draft = await draft_pull_request(repo, conversation=drafter)
     assert (draft.title, draft.body) == ('Add a feature', 'It adds one.')
     assert drafter.prompts[-1].startswith('Commits:\nAdd a feature\n')
     assert '+feature' in drafter.prompts[-1]
 
     # Without the remote's branch, the commits alone.
     git(repo, 'remote', 'remove', 'origin')
-    await draft_pull_request(repo, model=drafter)
+    await draft_pull_request(repo, conversation=drafter)
     assert 'init' in drafter.prompts[-1] and drafter.prompts[-1].endswith('Diff:\n')
     with pytest.raises(LookupError):
-        await draft_pull_request(tmp_path / 'missing', model=drafter)
+        await draft_pull_request(tmp_path / 'missing', conversation=drafter)
 
 
 def test_summary_counts_commits_behind() -> None:
@@ -752,7 +752,7 @@ def test_summary_counts_commits_behind() -> None:
 
 async def test_commands(repo: Path, gh_state: Path) -> None:
     drafter = Drafter()
-    commands = {command.name: command for command in git_commands(workspace=lambda: repo, model=drafter)}
+    commands = {command.name: command for command in git_commands(workspace=lambda: repo, conversation=drafter)}
     assert commands['push'].complete([]) == ('confirm',)
     assert commands['push'].complete(['confirm', 'x']) == ()
     assert commands['pr'].complete([]) == ('confirm',)
@@ -803,7 +803,7 @@ async def test_commands(repo: Path, gh_state: Path) -> None:
 
 def test_a_plugins_own_git_command_takes_over() -> None:
     commands = Commands()
-    built_in = git_commands(workspace=Path.cwd, model=Transcript())
+    built_in = git_commands(workspace=Path.cwd, conversation=Transcript())
     commands.register_many(built_in)
     own = Command(name='pr', description='Open a pull request my way', handler=lambda args: 'mine')
     assert commands.register_many([own]) == [built_in[2]]

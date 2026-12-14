@@ -744,7 +744,7 @@ def _git(app: FastAPI, service: WebService) -> None:
     def workspace(conversation_id: str) -> Path:
         return _run(lambda: service.session(conversation_id)).session.workspace
 
-    def model(conversation_id: str) -> git_actions.ModelSource:
+    def conversation(conversation_id: str) -> git_actions.DraftingConversation:
         return _run(lambda: service.session(conversation_id)).session.conversation
 
     @app.get('/api/sessions/{conversation_id}/git')
@@ -754,7 +754,7 @@ def _git(app: FastAPI, service: WebService) -> None:
     @app.post('/api/sessions/{conversation_id}/git/commit/draft')
     async def draft_commit(conversation_id: str, body: CommitFiles) -> CommitDraft:
         drafted = git_actions.draft_commit_message(
-            workspace(conversation_id), model=model(conversation_id), files=body.files
+            workspace(conversation_id), conversation=conversation(conversation_id), files=body.files
         )
         return CommitDraft(message=await _wait(drafted))
 
@@ -772,7 +772,9 @@ def _git(app: FastAPI, service: WebService) -> None:
 
     @app.post('/api/sessions/{conversation_id}/git/pr/draft')
     async def draft_pull_request(conversation_id: str) -> PullRequestDraft:
-        return await _wait(git_actions.draft_pull_request(workspace(conversation_id), model=model(conversation_id)))
+        return await _wait(
+            git_actions.draft_pull_request(workspace(conversation_id), conversation=conversation(conversation_id))
+        )
 
     @app.post('/api/sessions/{conversation_id}/git/pr')
     async def pull_request(conversation_id: str, body: PullRequestRequest) -> PullRequestOpened:
