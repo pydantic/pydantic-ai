@@ -39,7 +39,7 @@ async def test_reload_keeps_saved_conversation(tmp_path: Path, monkeypatch: pyte
     def rebuild(factory: Callable[[], object]) -> object:
         return factory()
 
-    monkeypatch.setattr('pydantic_ai_pax.app.reload_clai', rebuild)
+    monkeypatch.setattr('pydantic_ai_pax.app.reload_pax', rebuild)
     with create_pipe_input() as pipe, create_app_session(input=pipe, output=DummyOutput()):
         pipe.send_text('first\r/reload\rsecond\r/exit\r')
         await chat(

@@ -24,7 +24,7 @@ from pydantic_ai_pax.app import create_stock_agent
 from pydantic_ai_pax.config import PluginSettings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.runtime.process import ClaiProcess
+from pydantic_ai_pax.runtime.process import PaxProcess
 from pydantic_ai_pax.runtime.session import Session
 from pydantic_ai_pax.runtime.session_runtime import create_shell
 
@@ -90,7 +90,7 @@ def _session(build: _Builder) -> Session[None, str]:
     return session
 
 
-def _shell(tmp_path: Path, build: _Builder, process: ClaiProcess[None] | None = None):
+def _shell(tmp_path: Path, build: _Builder, process: PaxProcess[None] | None = None):
     shell = create_shell(
         Agent(TestModel()),
         deps=None,

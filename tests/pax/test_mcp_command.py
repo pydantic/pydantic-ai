@@ -152,7 +152,7 @@ def test_form_rows_preview_and_examples(tmp_path: Path) -> None:
         'Server Type: stdio',
         'Command: npx -y @modelcontextprotocol/server-filesystem /path/to/dir',
         'On demand: on',
-        'Description: (from the server)',
+        'Description: (server name)',
         'JSON Configuration (valid)',
         'Load example for stdio',
         'Save & Install',

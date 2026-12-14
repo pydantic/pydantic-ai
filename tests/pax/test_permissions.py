@@ -101,7 +101,7 @@ from pydantic_ai_pax.runtime.permissions import (
     wait_for_approval,
     without_interactive_handlers,
 )
-from pydantic_ai_pax.runtime.process import ClaiProcess
+from pydantic_ai_pax.runtime.process import PaxProcess
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from pydantic_ai_pax.runtime.speculation import SpeculationCounters
 from pydantic_ai_pax.runtime.speculative_mode import speculative_capabilities
@@ -169,7 +169,7 @@ def runtime(
         project=ProjectSettings(),
         headless=True,
         workspace=tmp_path,
-        process=ClaiProcess.open(SettingsStore(tmp_path / 'config.db')),
+        process=PaxProcess.open(SettingsStore(tmp_path / 'config.db')),
         signals=False,
     )
     return shell, output
@@ -1533,7 +1533,7 @@ async def test_tool_guardrail_plugin_blocks_stock_shell_alongside_permissions(
         project=ProjectSettings(),
         headless=True,
         workspace=workspace,
-        process=ClaiProcess.open(store, builtin_plugins=coder_only),
+        process=PaxProcess.open(store, builtin_plugins=coder_only),
         signals=False,
     )
     with warnings.catch_warnings(record=True) as caught:
