@@ -165,7 +165,7 @@ _CAPABILITY_PAGE_META = {
     'opensandbox-sandbox.md': ('opensandbox_sandbox', 'OpenSandbox'),
     'e2b-sandbox.md': ('e2b_sandbox', 'E2B Sandbox'),
     'kubernetes-sandbox.md': ('kubernetes_sandbox', 'Kubernetes Sandbox'),
-    'render-sandbox.md': ('render_sandbox', 'Render Sandbox'),
+    'render-sandboxes.md': ('render_sandbox', 'Render Sandboxes'),
     'sprites-sandbox.md': ('sprites_sandbox', 'Sprites Sandbox'),
     'model-router.md': ('model_router', 'Model Router'),
     'daytona-sandbox.md': ('daytona_sandbox', 'Daytona Sandbox'),
