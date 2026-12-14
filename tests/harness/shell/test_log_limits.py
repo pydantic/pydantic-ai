@@ -17,7 +17,7 @@ from pydantic_ai.workspaces import CommandResult, FileEntry, LocalWorkspaceBacke
 from pydantic_ai_harness.shell import Shell
 
 from .._tool_calls import call_tool
-from ._context import run_context
+from ._context import bounded_until, run_context
 from .test_persistent import Recorder, shell
 
 pytestmark = [pytest.mark.skipif(os.name == 'nt', reason='POSIX shell commands and process groups')]
@@ -45,6 +45,9 @@ async def _wait_for_notice(log: Path) -> None:
 def _script(command: WorkspaceCommand) -> str:
     """The shell script `command` runs: a job log is read with one, and a job is launched with `sh -c <script> ...`."""
     return command if isinstance(command, str) else command[2]
+
+
+LOG_CLEARED = '[ "$(cat .pydantic-ai-harness/shell/*/log_clears 2> /dev/null | wc -c)" -ge 2 ]'
 
 
 class _FirstReadMarked(LocalWorkspaceBackend):
@@ -311,8 +314,8 @@ class TestShellLogLimits:
     async def test_events_report_a_cleared_log(self, tmp_path: Path) -> None:
         # The first write is streamed before the second pushes the log past the limit and it is emptied.
         command = (
-            "printf '%01500d\\n' 0; until [ -e read ]; do sleep 0.01; done; printf '%01500d\\n' 0; "
-            'until [ "$(cat .pydantic-ai-harness/shell/*/log_clears 2> /dev/null | wc -c)" -ge 2 ]; do sleep 0.01; done; '
+            f"printf '%01500d\\n' 0; {bounded_until('[ -e read ]')}; printf '%01500d\\n' 0; "
+            f'{bounded_until(LOG_CLEARED)}; '
             'echo after'
         )
         recorder = Recorder()
@@ -333,8 +336,8 @@ class TestShellLogLimits:
         # once the log has been emptied; the read after the first is held until then, so it lands in the
         # regrown log, and the events must start again from the notice.
         command = (
-            "printf '%01500d\\n' 0; until [ -e read ]; do sleep 0.01; done; printf '%01500d\\n' 0; "
-            'until [ "$(cat .pydantic-ai-harness/shell/*/log_clears 2> /dev/null | wc -c)" -ge 2 ]; do sleep 0.01; done; '
+            f"printf '%01500d\\n' 0; {bounded_until('[ -e read ]')}; printf '%01500d\\n' 0; "
+            f'{bounded_until(LOG_CLEARED)}; '
             "printf '%01800d\\n' 0; echo after; : > written"
         )
         recorder = Recorder()
@@ -355,7 +358,7 @@ class TestShellLogLimits:
         output = await call_tool(
             [Shell[None](denied_commands=[], tools=['shell'], max_log_bytes=2000), recorder],
             'shell',
-            {'command': 'echo first; until [ -e cleared ]; do sleep 0.01; done; echo after', 'timeout': 30},
+            {'command': f'echo first; {bounded_until("[ -e cleared ]")}; echo after', 'timeout': 30},
             workspace=_ClearsAroundReads(tmp_path),
         )
         assert '"exit_code": 0' in output
@@ -367,7 +370,7 @@ class TestShellLogLimits:
         output = await call_tool(
             [Shell[None](denied_commands=[], tools=['shell'], max_log_bytes=2000), recorder],
             'shell',
-            {'command': 'echo first; until [ -e cleared ]; do sleep 0.01; done; echo after', 'timeout': 30},
+            {'command': f'echo first; {bounded_until("[ -e cleared ]")}; echo after', 'timeout': 30},
             workspace=_ClearedAgainDuringTheReread(tmp_path),
         )
         assert '"exit_code": 0' in output
@@ -407,7 +410,7 @@ class TestShellLogLimits:
         output = await call_tool(
             [Shell[None](denied_commands=[], tools=['shell'], max_log_bytes=2000), recorder],
             'shell',
-            {'command': 'echo first; until [ -e read ]; do sleep 0.01; done', 'timeout': 30},
+            {'command': f'echo first; {bounded_until("[ -e read ]")}', 'timeout': 30},
             workspace=_ClearedWhileCounted(tmp_path),
         )
         assert '"exit_code": 0' in output

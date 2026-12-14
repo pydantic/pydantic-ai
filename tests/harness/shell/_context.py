@@ -25,12 +25,28 @@ def run_context(working_dir: Path) -> RunContext[None]:
     )
 
 
+HELD_DEADLINE = 120
+"""Seconds a held job waits for its file before it ends on its own. A test sets the file within a few seconds."""
+
+
+def bounded_until(condition: str, *, sleep: str = '0.01') -> str:
+    """Shell that waits until `condition` holds, or `HELD_DEADLINE` seconds have passed.
+
+    A job runs under `setsid`, so one that outlives a killed pytest waits on a file in a removed test directory
+    unless its wait ends on its own.
+    """
+    return (
+        f'end=$(($(date +%s)+{HELD_DEADLINE})); until {condition} || [ $(date +%s) -ge $end ]; do sleep {sleep}; done'
+    )
+
+
 def kill_jobs(working_dir: Path) -> None:
     """Signal the process group of every job a test started under `working_dir`.
 
-    A job runs under `setsid`, so a pytest that dies first leaves it behind; a command that waits on a file in the
-    test's temporary directory then never sees it. The first field of a job's `handle` is its group.
+    A handle holds `<pid> <process group or ->`, as the launcher records it.
     """
     for handle in working_dir.glob('.pydantic-ai-harness/shell/*/handle'):
-        with contextlib.suppress(OSError, ValueError, IndexError):
-            os.killpg(int(handle.read_text().split()[0]), signal.SIGKILL)
+        with contextlib.suppress(OSError):
+            fields = handle.read_text().split()
+            if len(fields) > 1 and fields[1].isdigit():
+                os.killpg(int(fields[1]), signal.SIGKILL)

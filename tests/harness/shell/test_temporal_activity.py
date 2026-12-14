@@ -9,7 +9,7 @@ from __future__ import annotations
 import asyncio
 import os
 import signal
-from collections.abc import Iterator, Mapping
+from collections.abc import Mapping
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -23,7 +23,7 @@ from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.conftest import try_import
 
 from .._tool_calls import call_tool
-from ._context import kill_jobs
+from ._context import bounded_until
 
 with try_import() as imports_successful:
     from temporalio.activity import ActivityCancellationDetails
@@ -38,24 +38,7 @@ pytestmark = [
 ]
 
 
-@pytest.fixture(autouse=True)
-def _stop_jobs(tmp_path: Path) -> Iterator[None]:
-    # Several tests leave a job waiting on `release` for a retry to attach to; a failure before they touch it would
-    # leave the job running.
-    yield
-    kill_jobs(tmp_path)
-
-
-# A held job ends on its own after this many seconds, so one that outlives a killed pytest does not wait on `release`
-# forever. A test touches `release` within a few seconds of the job starting.
-_HELD_DEADLINE = 120
-
-
-_HELD = (
-    'echo launch >> launches.txt; '
-    f'end=$(($(date +%s)+{_HELD_DEADLINE})); while [ ! -e release ] && [ $(date +%s) -lt $end ]; do sleep 0.05; done; '
-    'echo finished'
-)
+_HELD = f'echo launch >> launches.txt; {bounded_until("[ -e release ]", sleep="0.05")}; echo finished'
 
 
 class LaunchWatch(LocalWorkspaceBackend):
