@@ -1527,6 +1527,7 @@ class Session(Generic[DepsT, OutputT]):
         *,
         reason: ConversationDeletedReason = 'deleted',
         workspace: str | Path | None = None,
+        repository: str | Path | None = None,
     ) -> None:
         """Tell `on_delete` that `conversation_id` was deleted or claimed fresh, so plugins can drop its state."""
         if self.on_delete is not None:
@@ -1536,6 +1537,7 @@ class Session(Generic[DepsT, OutputT]):
                     conversation_id=conversation_id,
                     reason=reason,
                     workspace=Path(target) if target else None,
+                    repository=Path(repository) if repository else None,
                 )
             )
 
