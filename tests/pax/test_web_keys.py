@@ -146,6 +146,16 @@ async def test_key_operations_ask_through_dialogs(monkeypatch: pytest.MonkeyPatc
     assert 'Reconfigure the invalid vllm connection' in source.rows()[0].description
 
 
+async def test_the_keys_menu_checks_the_session_store(tmp_path: Path) -> None:
+    store = SettingsStore(tmp_path / 'other.db')
+    api_keys.save_key(name='KEY', value='secret')
+    store.save_model_settings('openai:gpt-6', {'api_key': 'KEY'})
+    assert api_keys.key_users(name='KEY') == []
+    assert KeysSource(store).rows()[0].description == 'Used by model openai:gpt-6.'
+    with pytest.raises(ValueError, match='used by model openai:gpt-6'):
+        await keys_menu(store).actions['KEY'](ScriptedDialogs([Pick(value='rename'), Type(text='NEW')]))
+
+
 def store_at(tmp_path: Path) -> SettingsStore:
     return SettingsStore(tmp_path / 'config.db')
 

@@ -3259,9 +3259,8 @@ Key values never appear in the picker or confirmation. Names are labels, not
 exported environment variables. Selecting a saved key stores a reference, not a copy. Discovery and each new
 turn resolve its current value. Replacing a key updates connections that reference
 it. Deleting it makes those connections fail until you restore the same name or
-reconfigure them. Keys referenced by saved connections, including Pylon's, cannot be renamed;
-a key named in plugin settings, such as `logfire_mcp`'s, can, and that plugin's runs then fail
-with the missing name until you pick it again. One named key can serve several connections and
+reconfigure them. Keys referenced by saved connections, `/model settings`, or plugin settings,
+such as Pylon's or `logfire_mcp`'s, cannot be renamed. One named key can serve several connections and
 plugins, so built-in plugins look for conventional labels, such as `LOGFIRE_API_KEY`, that other
 tools can share. A cross-process lock
 serializes key changes and connection saves so concurrent Pax sessions do not

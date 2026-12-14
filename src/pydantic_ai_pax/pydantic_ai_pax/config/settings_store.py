@@ -624,12 +624,6 @@ class SettingsStore:
         return self.path.parent / 'plugins'
 
 
-def existing_store() -> SettingsStore | None:
-    """The user's settings database, or `None` before Pax has created one."""
-    path = config_dir() / 'config.db'
-    return SettingsStore(path) if path.is_file() else None
-
-
 def _migrate_logfire_service_name(connection: sqlite3.Connection) -> None:
     """Move a saved Logfire `service_name` off `pydantic-clai2`, the default before the rename.
 
