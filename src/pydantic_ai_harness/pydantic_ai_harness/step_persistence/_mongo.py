@@ -20,8 +20,11 @@ Collections (created lazily on first write):
   `messages` holds `{"message_refs": [sha256, ...]}`; documents written before
   messages were stored once hold the history's JSON list, and still read.
 - `snapshot_messages` -- `_id = sha256`, each message's JSON once. Like
-  externalized media, a message stays when the snapshots referencing it are
+  externalized media, documents stay when the snapshots referencing them are
   pruned.
+- `snapshot_instructions` -- `_id = sha256`, each distinct long
+  `ModelRequest.instructions` string once. Documents stay after pruning
+  alongside `snapshot_messages`.
 - `snapshot_idempotency_keys` -- replay suppression retained after pruning.
 - `tool_effects` -- upsert per `(run_id, tool_call_id)`.
 - `counters` -- one document per sequence name, incremented atomically with
@@ -41,15 +44,17 @@ from pymongo.asynchronous.database import AsyncDatabase
 from pymongo.errors import BulkWriteError, DuplicateKeyError
 
 from pydantic_ai.messages import ModelMessage, ModelMessagesTypeAdapter
-from pydantic_ai_harness._history import STORED_HISTORY_CONTEXT
 from pydantic_ai_harness._mongo_driver_info import harness_driver_info
 from pydantic_ai_harness.media import MediaStore, externalize_media, restore_media
 from pydantic_ai_harness.media._mongo import MongoMediaStore
 from pydantic_ai_harness.step_persistence._messages import (
-    MessageRefs,
+    collect_snapshot_refs,
+    dump_message_refs,
+    extract_instructions,
     keyed_messages,
-    message_refs,
     referenced_history_json,
+    restore_instructions,
+    snapshot_refs,
 )
 from pydantic_ai_harness.step_persistence._store import (
     _DEFAULT_MEDIA_THRESHOLD_BYTES,  # pyright: ignore[reportPrivateUsage]
@@ -94,14 +99,16 @@ async def find_message_docs(
             yield doc
 
 
-async def insert_missing_messages(collection: AsyncCollection[_MongoDocument], messages: dict[str, str]) -> None:
-    """Insert the messages, keyed by SHA-256, that `collection` lacks.
+async def insert_missing_messages(
+    collection: AsyncCollection[_MongoDocument], messages: dict[str, str], *, field: str = 'message'
+) -> None:
+    """Insert the documents, keyed by SHA-256, that `collection` lacks.
 
-    A concurrent save storing the same message makes its insert a duplicate, which is fine.
+    A concurrent save storing the same key makes its insert a duplicate, which is fine.
     """
     stored = {doc['_id'] async for doc in find_message_docs(collection, set(messages), {'_id': 1})}
     missing: list[_MongoDocument] = [
-        {'_id': sha256, 'message': message} for sha256, message in messages.items() if sha256 not in stored
+        {'_id': sha256, field: value} for sha256, value in messages.items() if sha256 not in stored
     ]
     if not missing:
         return
@@ -259,14 +266,15 @@ class MongoStepStore:
 
     async def save_snapshot(self, snapshot: ContinuableSnapshot) -> None:
         await self._ensure_indexes()
-        messages_json: object = json.loads(ModelMessagesTypeAdapter.dump_json(snapshot.messages).decode('utf-8'))
+        messages_json: object = ModelMessagesTypeAdapter.dump_python(snapshot.messages, mode='json')
         if self._media_store is not None:
             messages_json = await externalize_media(
                 messages_json,
                 media_store=self._media_store,
                 threshold_bytes=self._media_threshold_bytes,
             )
-        keyed = keyed_messages(_OBJECT_LIST_ADAPTER.validate_python(messages_json))
+        extracted, instructions = extract_instructions(_OBJECT_LIST_ADAPTER.validate_python(messages_json))
+        keyed = keyed_messages(extracted)
         doc: _MongoDocument = {
             'run_id': snapshot.run_id,
             'step_index': snapshot.step_index,
@@ -275,12 +283,12 @@ class MongoStepStore:
             'agent_name': snapshot.agent_name,
             'timestamp': snapshot.timestamp.isoformat(),
             'state': snapshot.state,
-            'messages': json.dumps(MessageRefs(message_refs=[sha256 for sha256, _ in keyed])),
+            'messages': dump_message_refs([sha256 for sha256, _ in keyed], instructions),
             'idempotency_key': snapshot.idempotency_key,
         }
         if snapshot.idempotency_key is None:
             del doc['idempotency_key']
-            await self._store_messages(dict(keyed))
+            await self._store_messages(dict(keyed), instructions)
             doc['seq'] = await self._next_seq('snapshots')
             await self._db['snapshots'].insert_one(doc)
         else:
@@ -288,7 +296,7 @@ class MongoStepStore:
             if await self._db['snapshot_idempotency_keys'].find_one({'_id': key_id}) is not None:
                 return
             # Before the snapshot, so a reader never sees it without its messages.
-            await self._store_messages(dict(keyed))
+            await self._store_messages(dict(keyed), instructions)
             doc['seq'] = await self._next_seq('snapshots')
             try:
                 await self._db['snapshots'].insert_one(doc)
@@ -304,14 +312,16 @@ class MongoStepStore:
             )
         await self._prune_snapshots(snapshot.run_id)
 
-    async def _store_messages(self, messages: dict[str, str]) -> None:
-        """Insert the messages `snapshot_messages` lacks.
+    async def _store_messages(self, messages: dict[str, str], instructions: dict[str, str]) -> None:
+        """Insert the messages and instructions `snapshot_messages` / `snapshot_instructions` lack.
 
         Every snapshot repeats the history before it, so most are already
         stored: `insert_missing_messages` looks those up rather than sending
         them again.
         """
         await insert_missing_messages(self._db['snapshot_messages'], messages)
+        if instructions:
+            await insert_missing_messages(self._db['snapshot_instructions'], instructions, field='instructions')
 
     def _find_message_docs(
         self, keys: set[str], projection: _MongoDocument | None = None
@@ -319,20 +329,20 @@ class MongoStepStore:
         """The `snapshot_messages` documents with these keys, looked up in batches."""
         return find_message_docs(self._db['snapshot_messages'], keys, projection)
 
-    async def _load_messages(self, docs: list[_MongoDocument]) -> dict[str, str]:
-        """The stored messages the snapshot documents reference, by key."""
-        refs = {
-            ref
-            for doc in docs
-            if isinstance(messages_text := doc.get('messages'), str)
-            for ref in (message_refs(messages_text) or ())
-        }
-        stored: dict[str, str] = {}
-        async for doc in self._find_message_docs(refs):
+    async def _load_messages(self, docs: list[_MongoDocument]) -> tuple[dict[str, str], dict[str, str]]:
+        """The stored messages and instructions the snapshot documents reference, each by SHA-256."""
+        msg_refs, inst_refs = collect_snapshot_refs(doc.get('messages') for doc in docs)
+        stored_messages: dict[str, str] = {}
+        async for doc in self._find_message_docs(msg_refs):
             # A message that isn't text is left out, so reading its snapshot fails as a missing message.
             if isinstance(message := doc.get('message'), str):
-                stored[str(doc['_id'])] = message
-        return stored
+                stored_messages[str(doc['_id'])] = message
+        stored_instructions: dict[str, str] = {}
+        if inst_refs:
+            async for doc in find_message_docs(self._db['snapshot_instructions'], inst_refs):
+                if isinstance(instructions := doc.get('instructions'), str):
+                    stored_instructions[str(doc['_id'])] = instructions
+        return stored_messages, stored_instructions
 
     async def _prune_snapshots(self, run_id: str) -> None:
         """Delete this run's snapshot documents outside the retain set when bounded.
@@ -357,22 +367,26 @@ class MongoStepStore:
         retained = _retained_seqs(entries, self._max_snapshots_per_run)
         await self._db['snapshots'].delete_many({'run_id': run_id, 'seq': {'$nin': sorted(retained)}})
 
-    async def _snapshot_from_doc(self, run_id: str, doc: _MongoDocument, stored: dict[str, str]) -> ContinuableSnapshot:
+    async def _snapshot_from_doc(
+        self,
+        run_id: str,
+        doc: _MongoDocument,
+        stored_messages: dict[str, str],
+        stored_instructions: dict[str, str],
+    ) -> ContinuableSnapshot:
         messages_text = doc['messages']
         step_index = doc['step_index']
         timestamp_raw = doc['timestamp']
         if not (isinstance(messages_text, str) and isinstance(step_index, int) and isinstance(timestamp_raw, str)):
             raise ValueError('snapshot document has wrong types')
-        refs = message_refs(messages_text)
-        if refs is not None:
-            messages_text = referenced_history_json(refs, stored)
+        parsed = snapshot_refs(messages_text)
+        if parsed is not None:
+            messages_text = referenced_history_json(parsed['message_refs'], stored_messages)
 
-        messages_json: object = json.loads(messages_text)
+        messages_json: object = restore_instructions(json.loads(messages_text), stored_instructions)
         if self._media_store is not None:
             messages_json = await restore_media(messages_json, media_store=self._media_store)
-        messages: list[ModelMessage] = ModelMessagesTypeAdapter.validate_python(
-            messages_json, context=STORED_HISTORY_CONTEXT
-        )
+        messages: list[ModelMessage] = ModelMessagesTypeAdapter.validate_python(messages_json)
         return ContinuableSnapshot(
             run_id=run_id,
             step_index=step_index,
@@ -392,7 +406,8 @@ class MongoStepStore:
         doc = await self._db['snapshots'].find_one(query, sort=[('seq', -1)])
         if doc is None:
             return None
-        return await self._snapshot_from_doc(run_id, doc, await self._load_messages([doc]))
+        stored_messages, stored_instructions = await self._load_messages([doc])
+        return await self._snapshot_from_doc(run_id, doc, stored_messages, stored_instructions)
 
     async def list_snapshots(self, *, run_id: str, include_interrupted: bool = False) -> list[ContinuableSnapshot]:
         """Return retained snapshots for `run_id` in write order.
@@ -408,11 +423,11 @@ class MongoStepStore:
         if not include_interrupted:
             query['state'] = 'complete'
         docs = [doc async for doc in self._db['snapshots'].find(query).sort('seq', 1)]
-        stored = await self._load_messages(docs)
+        stored_messages, stored_instructions = await self._load_messages(docs)
         snapshots: list[ContinuableSnapshot] = []
         for doc in docs:
             try:
-                snapshots.append(await self._snapshot_from_doc(run_id, doc, stored))
+                snapshots.append(await self._snapshot_from_doc(run_id, doc, stored_messages, stored_instructions))
             except Exception:
                 _logger.warning('Skipping unparsable snapshot document for run %s', run_id, exc_info=True)
         return snapshots

@@ -12,7 +12,7 @@ from termflow.tui.terminal import terminal_size
 
 from pydantic_ai_pax.plugins import DepsT
 from pydantic_ai_pax.plugins.describe import describe
-from pydantic_ai_pax.plugins.loader import TURN_NOTICE, PluginEntry, PluginError, SessionPlugins
+from pydantic_ai_pax.plugins.loader import TURN_NOTICE, PluginEntry, PluginError, SessionPlugins, plugin_summary
 from pydantic_ai_pax.ui.menus.field_menu import SAVE_AND_CLOSE_DETAILS, is_save_and_close, save_and_close_item
 from pydantic_ai_pax.ui.menus.menu_worker import menu_key, run_worker
 from pydantic_ai_pax.ui.menus.slash_search import slash_search
@@ -107,7 +107,7 @@ class PluginMenu(Generic[DepsT]):
             '',
             *self._description(entry),
             self._field('source', entry.declaration.factory if entry.path is None else str(entry.path)),
-            self._field('provides', entry.loaded.summary() if entry.loaded else 'nothing while off'),
+            self._field('provides', plugin_summary(entry.loaded) if entry.loaded else 'nothing while off'),
             self._field('settings', self._settings_hint(entry)),
         ]
         if entry.ignored:

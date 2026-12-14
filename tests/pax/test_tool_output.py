@@ -31,7 +31,7 @@ from pydantic_ai_pax import StreamRenderer
 from pydantic_ai_pax.runtime.sandbox_calls import DelegationToolCallEvent
 from pydantic_ai_pax.ui.prompt.prompt_surface import PromptSurface
 from pydantic_ai_pax.ui.rendering import theme
-from tests.pax.test_speculative_mode import streamed
+from tests.pax.function_models import streamed
 
 
 async def test_shell_header_includes_argument_once() -> None:

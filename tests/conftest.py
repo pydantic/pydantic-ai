@@ -5,17 +5,19 @@ import asyncio
 import dataclasses
 import importlib.util
 import json
+import mimetypes
 import os
 import re
 import secrets
 import sys
 import warnings
-from collections.abc import AsyncIterator, Callable, Coroutine, Generator, Iterator, Sequence
+from collections.abc import AsyncIterator, Callable, Coroutine, Generator, Iterator, Mapping, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from decimal import Decimal
 from functools import cache
+from importlib.metadata import version
 from pathlib import Path
 from time import monotonic
 from types import ModuleType
@@ -29,6 +31,7 @@ from _pytest.assertion.rewrite import AssertionRewritingHook
 from cassetter import Cassette, RecordMode
 from coverage import Coverage
 from genai_prices.types import ModelInfo, ModelPrice, PriceContext
+from packaging.version import Version
 from pydantic import JsonValue, TypeAdapter
 from pytest_mock import MockerFixture
 
@@ -44,7 +47,7 @@ from pydantic_ai import (
     ImageGenerator,
 )
 from pydantic_ai._cache_health import ConversationCacheMarkStore
-from pydantic_ai.capabilities import instrumentation as instrumentation_capability
+from pydantic_ai.capabilities import Instrumentation, instrumentation as instrumentation_capability
 from pydantic_ai.exceptions import PydanticAIDeprecationWarning
 from pydantic_ai.messages import (
     DocumentUrl,
@@ -67,6 +70,7 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models import Model
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
+from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.native_tools import NATIVE_TOOL_TYPES, AbstractNativeTool
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.toolsets import AbstractToolset
@@ -88,6 +92,13 @@ from .function_model_prefix import RequestRecorder, check_function_model_prefix_
 # BlockBuster reports: https://github.com/pydantic/pydantic-ai/issues/7446.
 with suppress(ImportError):
     import pandas  # pyright: ignore[reportUnusedImport] # noqa: F401
+
+# `httpx` guesses the content type of each multipart upload through `mimetypes`, whose first use reads
+# `/etc/mime.types` from disk. When that first use happens inside an async test with the detector armed, the
+# read is reported as blocking, and the failed `mimetypes.init()` leaves `mimetypes` uninitialized, so each later
+# upload fails the same way. Initializing it here keeps the read off the event loop:
+# https://github.com/pydantic/pydantic-ai/issues/17383.
+mimetypes.init()
 
 # `openai` reads `aiohttp` package metadata at import (`openai/_vendor/httpx_aiohttp/transport.py`), a disk
 # read the detector reports when the first import happens inside an async test:
@@ -123,6 +134,7 @@ __all__ = (
     'try_import',
     'SNAPSHOT_BYTES_COLLAPSE_THRESHOLD',
     'strip_logfire_metrics',
+    'approval_decision_events',
     'remove_schema_descriptions',
     'message',
     'message_part',
@@ -141,6 +153,10 @@ def pytest_runtest_setup() -> None:
 
 
 os.environ.setdefault('HF_HUB_DISABLE_PROGRESS_BARS', '1')
+# The built-in engines' conformance suites skip a case whose optional dependency isn't installed before the suite
+# would (the case's `requires`), and the CI jobs that run them install every extra, so a case the suite itself skips
+# for a missing module is a broken install: fail it instead.
+os.environ.setdefault('PYDANTIC_AI_REQUIRE_CONFORMANCE_EXTRAS', '1')
 
 
 def pytest_configure(config: pytest.Config) -> None:
@@ -179,6 +195,8 @@ def pytest_sessionfinish(session: pytest.Session) -> None:
 
 if TYPE_CHECKING:
     from blockbuster import BlockBuster
+    from opentelemetry.sdk.trace import ReadableSpan
+    from opentelemetry.util.types import AttributeValue
     from pluggy import Result
 
     from pydantic_ai.providers.bedrock import BedrockProvider
@@ -272,6 +290,19 @@ def remove_schema_descriptions(schema: JsonSchemaValue) -> JsonSchemaValue:
     return schema
 
 
+def approval_decision_events(
+    spans: Sequence[ReadableSpan], operation_name: str
+) -> list[tuple[str, dict[str, AttributeValue]]]:
+    """The approval decision events on spans of one `gen_ai.operation.name`: `(span name, event attributes)`."""
+    return [
+        (span.name, dict(event.attributes or {}))
+        for span in spans
+        if (span.attributes or {}).get('gen_ai.operation.name') == operation_name
+        for event in span.events
+        if event.name == 'pydantic_ai.approval.decision'
+    ]
+
+
 def strip_logfire_metrics(spans: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Drop the version-dependent `logfire.metrics` span attribute before snapshotting.
 
@@ -295,6 +326,24 @@ def google_user_agents(request: httpx2.Request) -> list[str]:
         )
         for value in request.headers.get_list('user-agent')
     ]
+
+
+def google_genai_merges_user_agent_spellings() -> bool:
+    """Whether google-genai folds a client's `User-Agent`, in any spelling, into its own lowercase `user-agent`.
+
+    From 3.4. Earlier releases keep the caller's spelling as a second key, so the request sends two user-agent lines.
+    """
+    return Version(version('google-genai')) >= Version('3.4.0')
+
+
+def caller_client_api_version() -> str:
+    """The Gemini API version requests reach through a client the caller built without setting one.
+
+    `v1beta`, google-genai 2's default, which Pydantic AI also sends per request from google-genai 3.7, the first
+    release that reports whether the caller set a version. 3.0 to 3.6 leave the client on their default, `v1`.
+    """
+    sdk_version = Version(version('google-genai'))
+    return 'v1' if Version('3') <= sdk_version < Version('3.7') else 'v1beta'
 
 
 SNAPSHOT_BYTES_COLLAPSE_THRESHOLD = 50
@@ -492,6 +541,9 @@ BLOCKBUSTER_EXEMPTIONS: list[tuple[str, str, str | tuple[str, ...]]] = [
     ('os.listdir', 'pydantic_ai/_display.py', '_version_line'),
     ('io.TextIOWrapper.read', 'pydantic_ai/_display.py', '_version_line'),
     ('io.BufferedReader.read', 'pydantic_ai/_display.py', '_version_line'),
+    # The same banner reads the version check's small cache file to say whether an update is out:
+    # once per process, and only where a banner is actually shown.
+    ('io.BufferedReader.read', 'pydantic_ai/_version_check.py', 'read_cache'),
     # `load_mcp_toolsets` is a sync config-file loader; reading the file is its documented job.
     ('os.stat', 'pydantic_ai/mcp.py', 'load_mcp_toolsets'),
     ('io.BufferedReader.read', 'pydantic_ai/mcp.py', 'load_mcp_toolsets'),
@@ -569,9 +621,12 @@ BLOCKBUSTER_EXEMPTIONS: list[tuple[str, str, str | tuple[str, ...]]] = [
         'pydantic_ai_harness/_monty_exec.py',
         ('get_session', 'call_monty', '_enter_monty', '_release_monty'),
     ),
-    # `/sandbox local smol` looks for the `smolvm` CLI in the `PATH` directories, a few stats, to say what to install when
-    # the user runs `/sandbox local` or `/sandbox local smol`, or a run reopens its VM.
+    # `/workspace local smol` looks for the `smolvm` CLI in the `PATH` directories, a few stats, to say what to install when
+    # the user runs `/workspace local` or `/workspace local smol`, or a run reopens its VM.
     *((func, 'pydantic_ai_harness/_smolvm_cli.py', 'find_cli') for func in ('os.stat', 'os.access')),
+    # `/workspace kubernetes` on Windows stats one file, `kubectl.exe` in Pax's working directory, when it asks whether
+    # the provider can start, including from the sync open of a resumed conversation's sandbox.
+    ('os.stat', 'pydantic_ai_pax/runtime/processes.py', 'working_directory_program'),
     # Capabilities resolve their executables, and clients their package versions, once when they're built.
     *(
         (func, f'pydantic_ai_harness/docker_container/{module}', constructor)
@@ -722,6 +777,8 @@ BLOCKBUSTER_LOCAL_FILES: list[tuple[str, str | tuple[str, ...]]] = [
     # A session's trust in its folder is looked up as the shell is built: where the folder's repository is, and
     # the decision saved for it.
     ('pydantic_ai_pax/runtime/workspace_trust.py', ('saved', 'from_scope', 'trust_scope')),
+    # The paths of Pax's own settings, which `/permissions` protects, are resolved once as the shell is built.
+    ('pydantic_ai_pax/runtime/permissions.py', '_spellings'),
     ('pydantic_ai_pax/ui/menus/key_menu.py', 'storage'),
     ('pydantic_ai_pax/builtin_plugins/coder_folders.py', ('_directory_problem', '_same_directory', 'path')),
     ('pydantic_ai_pax/builtin_plugins/logfire.py', 'credentials'),
@@ -744,6 +801,8 @@ BLOCKBUSTER_LOCAL_FILES: list[tuple[str, str | tuple[str, ...]]] = [
     ('pydantic_ai_pax/builtin_plugins/logfire.py', '__init__'),
     ('pydantic_ai_pax/ui/telemetry.py', 'log_error'),
     ('pydantic_ai_pax/ui/rendering/branding.py', 'print_banner'),
+    # The welcome banner's first launch records that it announced the version check, in the check's small cache file.
+    ('pydantic_ai/_version_check.py', 'announce'),
     # Tests' stand-ins, and the plugins tests write, set up or record what happened in small files.
     ('tests/pax/test_live_runtimes.py', 'folder'),
     ('tests/pax/test_shell_passthrough.py', 'hold'),
@@ -757,6 +816,7 @@ BLOCKBUSTER_LOCAL_FILES: list[tuple[str, str | tuple[str, ...]]] = [
 # made in one of their functions is the stand-in's own work; the harness code calling them stays checked.
 BLOCKBUSTER_TEST_DOUBLES: tuple[str, ...] = (
     'tests/harness/_postgres_sqlite.py',
+    'tests/harness/bedrock_agentcore_sandbox/fake_agentcore.py',
     'tests/harness/boxd_sandbox/fake_boxd.py',
     'tests/harness/boxlite_sandbox/fake_boxlite.py',
     'tests/harness/daytona_sandbox/fake_daytona.py',
@@ -777,12 +837,15 @@ BLOCKBUSTER_LIBRARY_SETUP: tuple[tuple[str, str], ...] = (
     # files synchronously (its exec credential plugins run as asyncio subprocesses and stay covered).
     ('k8s_agent_sandbox/async_k8s_helper.py', '_ensure_initialized'),
     # Render's SDK reads its own package metadata for the User-Agent of each client it builds. Pax's
-    # `/sandbox render` builds one in its synchronous `reopen`, which cannot offload it, so that the key
+    # `/workspace render` builds one in its synchronous `reopen`, which cannot offload it, so that the key
     # can come from `/keys`.
     ('render/version.py', 'get_version'),
     # MCP SDK v2 imports `jsonschema` on its first tool-result validation, which happens inside a call
     # on the event loop; the import loads `jsonschema_specifications`' bundled schema files from disk once.
     ('jsonschema_specifications/_core.py', '_schemas'),
+    # `stackone-defender` reads the model's calibration file once per process, in `PromptDefense()`'s
+    # synchronous constructor.
+    ('stackone_defender/classifiers/tier2_classifier.py', '_read_calibration_defaults'),
 )
 
 
@@ -950,6 +1013,28 @@ def try_import() -> Generator[Callable[[], bool]]:
         pass
     else:
         import_success = True
+
+
+with try_import():
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+Instrumented: TypeAlias = 'Callable[[bool], tuple[Instrumentation, InMemorySpanExporter]]'
+"""The `instrumented` fixture: builds an `Instrumentation` and the exporter its spans go to, by `include_content`."""
+
+
+@pytest.fixture
+def instrumented() -> Instrumented:
+    def factory(include_content: bool) -> tuple[Instrumentation, InMemorySpanExporter]:
+        exporter = InMemorySpanExporter()
+        tracer_provider = TracerProvider()
+        tracer_provider.add_span_processor(SimpleSpanProcessor(exporter))
+        return Instrumentation(
+            settings=InstrumentationSettings(tracer_provider=tracer_provider, include_content=include_content)
+        ), exporter
+
+    return factory
 
 
 @pytest.fixture(scope='session', autouse=True)
@@ -1454,18 +1539,25 @@ class RequestCapture:
     hooks run inside `AsyncClient.send`, above the transport VCR patches, so they fire on replay too
     and see what is actually going out. Pass `capture.client` as a provider's `http_client` and
     snapshot a projection of `capture.body(...)` to pin the fields a test's claim rests on.
-    A provider that needs a longer deadline than httpx's default takes `capture.http_client(...)`.
+    A provider that needs a longer deadline than httpx's default takes `capture.http_client(...)`, as does a
+    test that answers the requests itself rather than from a cassette.
     """
 
     paths: list[str] = field(default_factory=list[str])
     raw_bodies: list[bytes] = field(default_factory=list[bytes])
     headers: list[httpx2.Headers] = field(default_factory=list[httpx2.Headers])
+    extensions: list[Mapping[str, object]] = field(default_factory=list[Mapping[str, object]])
     client: httpx2.AsyncClient = field(init=False)
 
     def __post_init__(self) -> None:
-        self.client = httpx2.AsyncClient(event_hooks={'request': [self._record]})
+        self.client = self._new_client()
 
-    def http_client(self, *, timeout: float = _HTTPX_DEFAULT_TIMEOUT) -> httpx2.AsyncClient:
+    def _new_client(self, transport: httpx2.AsyncBaseTransport | None = None) -> httpx2.AsyncClient:
+        return httpx2.AsyncClient(transport=transport, event_hooks={'request': [self._record]})
+
+    def http_client(
+        self, *, timeout: float = _HTTPX_DEFAULT_TIMEOUT, transport: httpx2.AsyncBaseTransport | None = None
+    ) -> httpx2.AsyncClient:
         """`client`, with `timeout` as the read timeout, for a provider that reads it back out.
 
         `GoogleProvider` reads the injected client's read timeout into google-genai's
@@ -1473,7 +1565,12 @@ class RequestCapture:
         `X-Server-Timeout` deadline the API enforces. Gemini rejects a deadline under 10 seconds, and
         httpx defaults to 5. The default here is httpx's own, so it leaves the client as `client` has
         it; only a caller that needs a longer deadline passes a `timeout`.
+
+        A `transport`, such as an `httpx2.MockTransport`, replaces `client` with one that sends through it,
+        so pass it before handing the client to a provider.
         """
+        if transport is not None:
+            self.client = self._new_client(transport)
         self.client.timeout = timeout
         return self.client
 
@@ -1485,6 +1582,7 @@ class RequestCapture:
         # The cassette serializer strips `anthropic-*` headers, so the wire is the only place a test
         # can see beta gating.
         self.headers.append(request.headers)
+        self.extensions.append(request.extensions)
 
     def bodies(self, path_suffix: str = '') -> list[dict[str, JsonValue]]:
         """Every captured body whose URL path ends with `path_suffix`, parsed on demand."""

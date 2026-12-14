@@ -79,12 +79,14 @@ from .. import (
     get_user_agent,
 )
 from .._tool_choice import resolve_tool_choice
+from .._transport_errors import redact_echoed_header_value
 
 try:
     from google.genai import Client, __version__ as _genai_version, interactions as gi
 
     # Interactions uses separate compatibility errors that the public google.genai.errors does not export.
     from google.genai._gaos.lib.compat_errors import APIConnectionError, APIError, APIStatusError, APITimeoutError
+    from google.genai._gaos.models import CreateInteractionRequestParam
     from google.genai.errors import ContinuationInterruptedError
     from google.genai.types import MediaResolution
 except ImportError as _import_error:
@@ -350,7 +352,7 @@ class GoogleInteractionsModel(Model[Client]):
         with self._map_api_errors():
             await self._prepare_client()
             response = await self.client.aio.interactions.create(
-                request={'body': request}, **self._http_options(model_settings or {}, steps)
+                request=self._create_request(request), **self._http_options(model_settings or {}, steps)
             )
         if not isinstance(response, gi.Interaction):
             raise UnexpectedModelBehavior('Expected a non-streaming Google interaction.')
@@ -378,7 +380,7 @@ class GoogleInteractionsModel(Model[Client]):
         with self._map_api_errors():
             await self._prepare_client()
             response = await self.client.aio.interactions.create(
-                request={'body': request}, **self._http_options(model_settings or {}, steps)
+                request=self._create_request(request), **self._http_options(model_settings or {}, steps)
             )
             if isinstance(response, gi.Interaction):
                 raise UnexpectedModelBehavior('Expected a streaming Google interaction.')
@@ -411,13 +413,17 @@ class GoogleInteractionsModel(Model[Client]):
             # with the request's own error as its cause.
             error = exc.__cause__ if isinstance(exc, ContinuationInterruptedError) else exc
             if isinstance(error, APITimeoutError):
-                raise _model_errors.connection_error(self.model_name, str(error), error, timeout=True) from exc
+                raise _model_errors.connection_error(
+                    self.model_name, redact_echoed_header_value(str(error)), error, timeout=True
+                ) from exc
             elif isinstance(error, APIConnectionError):
                 if isinstance(error.__cause__, httpx.HTTPStatusError | httpx2.HTTPStatusError):
                     response = error.__cause__.response
                     body, _, text = _model_errors.transport_error_body(response)
                     raise self._status_error(response.status_code, body, dict(response.headers), text) from exc
-                raise _model_errors.connection_error(self.model_name, str(error), error, timeout=False) from exc
+                raise _model_errors.connection_error(
+                    self.model_name, redact_echoed_header_value(str(error)), error, timeout=False
+                ) from exc
             elif isinstance(error, APIStatusError):
                 headers = dict(error.response.headers)
                 raise self._status_error(error.response.status_code, error.body, headers, str(error)) from exc
@@ -449,6 +455,17 @@ class GoogleInteractionsModel(Model[Client]):
             body=body,
             headers=headers,
         )
+
+    def _create_request(self, body: gi.CreateModelInteractionParam) -> CreateInteractionRequestParam:
+        """The `request` for `interactions.create`, the one place it reads a per-request API version from.
+
+        A client the caller built on the SDK's default API version is sent to `v1beta`, as `GoogleModel` sends it, and
+        the SDK keeps the version on the requests that continue a long decode.
+        """
+        request: CreateInteractionRequestParam = {'body': body}
+        if (api_version := _google_common.caller_api_version(self.client)) is not None:
+            request['api_version'] = api_version
+        return request
 
     def _http_options(self, settings: ModelSettings, steps: list[dict[str, JsonValue]]) -> _HttpOptions:
         headers = dict(settings.get('extra_headers', {}))
