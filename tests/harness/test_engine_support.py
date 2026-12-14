@@ -35,6 +35,7 @@ from ..capability_cases import (
     ENGINES,
     PENDING_ENGINES,
     SCENARIOS,
+    TEST_SCENARIO_RUNS,
     UNTESTED_ISSUE,
     Contract,
     Engine,
@@ -176,8 +177,8 @@ def test_measured_cells_only_go_up() -> None:
     }
     assert counts == snapshot(
         {
-            'dbos': 63,
-            'temporal': 63,
+            'dbos': 68,
+            'temporal': 68,
             'prefect': 1,
             'aws_lambda': 1,
             'absurd': 1,
@@ -200,15 +201,20 @@ def test_pending_engines_keep_their_measured_scenarios() -> None:
     listed = {
         engine: sorted(name for name in SCENARIOS if name in _table(engine).support) for engine in PENDING_ENGINES
     }
+    every = [
+        'BackgroundTools.runs_in_background',
+        'BackgroundTools.survives_approval_wait',
+        'FunctionToolset.returns_file_shaped_data',
+    ]
     assert listed == snapshot(
         {
-            'prefect': ['BackgroundTools.runs_in_background', 'BackgroundTools.survives_approval_wait'],
-            'aws_lambda': ['BackgroundTools.runs_in_background', 'BackgroundTools.survives_approval_wait'],
-            'absurd': ['BackgroundTools.runs_in_background', 'BackgroundTools.survives_approval_wait'],
-            'pgtask': ['BackgroundTools.runs_in_background', 'BackgroundTools.survives_approval_wait'],
-            'azure_durable_task': ['BackgroundTools.runs_in_background', 'BackgroundTools.survives_approval_wait'],
-            'render': ['BackgroundTools.runs_in_background', 'BackgroundTools.survives_approval_wait'],
-            'hatchet': [],
+            'prefect': every,
+            'aws_lambda': every,
+            'absurd': every,
+            'pgtask': every,
+            'azure_durable_task': every,
+            'render': every,
+            'hatchet': ['FunctionToolset.returns_file_shaped_data'],
         }
     )
 
@@ -310,22 +316,24 @@ def test_every_scenario_names_its_owner() -> None:
 
     It reads test tables, docs or source, with no provider exchange to record, so it isn't a VCR test.
     """
-    # What owns a scenario that no capability does: `RunContext`'s `emit` and `enqueue`.
-    owners_besides_capabilities = ('RunContext',)
+    # What owns a scenario that no capability does: `RunContext`'s `emit` and `enqueue`, and a function tool's result.
+    owners_besides_capabilities = ('RunContext', 'FunctionToolset')
     for scenario in SCENARIOS:
         owner, _, name = scenario.partition('.')
         assert (owner in PUBLIC or owner in owners_besides_capabilities) and name, scenario
         assert scenario not in CASES, scenario
 
 
-def test_the_suites_run_every_run_context_scenario() -> None:
-    """No capability's tests run a `RunContext` scenario, so the engine suites must, through `SCENARIO_RUNS`.
+def test_the_suites_run_every_scenario_no_capability_owns() -> None:
+    """No capability's tests run a `RunContext` or `FunctionToolset` scenario, so the engine suites must, through
+    `SCENARIO_RUNS` and `TEST_SCENARIO_RUNS`.
 
     It reads test tables, docs or source, with no provider exchange to record, so it isn't a VCR test.
     """
-    run_context = {scenario for scenario in SCENARIOS if scenario.startswith('RunContext.')}
-    assert run_context == {scenario for scenario in SCENARIO_RUNS if scenario.startswith('RunContext.')}
-    assert set(SCENARIO_RUNS) <= set(SCENARIOS)
+    scripted = {*SCENARIO_RUNS, *TEST_SCENARIO_RUNS}
+    unowned = {scenario for scenario in SCENARIOS if scenario.partition('.')[0] not in PUBLIC}
+    assert unowned == {scenario for scenario in scripted if scenario.partition('.')[0] not in PUBLIC}
+    assert scripted <= set(SCENARIOS)
     assert not any(scenario.startswith('BackgroundTools.') for scenario in SCENARIO_RUNS), sorted(SCENARIO_RUNS)
 
 

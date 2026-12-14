@@ -8,6 +8,9 @@ failed or over-budget summary degrades to truncation. `compact_now` drives the c
 which raises a summary the model got wrong instead, so the user sees the summarizer's error. While the
 `run.decision_model` setting names a model, `RelevanceCompaction` judged by it leads the automatic chain.
 The `reset` strategy runs `ResetCompaction` alone instead, with a `WorkLog` the plugin also registers.
+With `summarization` and no background compaction, core `NativeCompaction` leads the chain, and `/compact`
+runs it through the conversation first: on a model that compacts on demand, the provider compacts; elsewhere,
+or with a focus, it declines to the chain.
 """
 
 import hashlib
@@ -15,7 +18,8 @@ import re
 import shutil
 from collections.abc import Mapping, Sequence
 from contextlib import nullcontext
-from dataclasses import dataclass
+from contextvars import ContextVar
+from dataclasses import dataclass, field
 from decimal import Decimal
 from functools import partial
 from pathlib import Path
@@ -37,8 +41,11 @@ from pydantic_ai.capabilities import (
     AgentCapability,
     CapabilityFunc,
     CombinedCapability,
+    CompactionRequest,
+    CompactionResult,
     CompactionThreshold,
     Hooks,
+    NativeCompaction,
     on_event,
 )
 from pydantic_ai.exceptions import (
@@ -138,6 +145,12 @@ class CompactionSettings(BaseModel):
         description='Experimental: with background compaction on, start the summary at this fraction of the threshold, '
         'or of threshold_tokens when set.',
     )
+    native: bool = Field(
+        default=True,
+        description='With `summarization`, have a model that compacts on demand (OpenAI Responses, Azure OpenAI, '
+        "Anthropic) compact the history itself first, into the provider's opaque compaction instead of a visible "
+        'summary. Off while background compaction is on; `/compact` with a focus still summarizes.',
+    )
     search_history: bool = Field(
         default=False,
         description="Search this conversation's saved history for what compaction dropped. Needs saved sessions; "
@@ -162,6 +175,9 @@ COMPACT_AT = 'compact_at'
 
 SEARCH_HISTORY_FEATURE = 'compaction-search-history'
 """Builds without it would reject a saved `search_history`, so they drop it."""
+
+NATIVE_COMPACTION_FEATURE = 'compaction-native'
+"""Builds without it would reject a saved `native`, so they drop it."""
 
 RESET_STRATEGY_FEATURE = 'compaction-reset'
 """Builds without it would reject a saved `strategy` of `reset`, so they drop it and summarize."""
@@ -217,6 +233,7 @@ class CompactionSource(ModelFieldSource[CompactionSettings]):
             row('background_compaction', 'Background compaction', ('true', 'false')),
             row('background_start', 'Background start'),
             row('search_history', 'Search history', ('true', 'false'), note=recall_note),
+            row('native', 'Native compaction', ('true', 'false')),
         )
 
     def _yielded_to(self) -> str | None:
@@ -378,6 +395,9 @@ def build_chain(
     didn't summarize. `/compact` passes no `judge`: `RelevanceCompaction` keeps a history that already
     fits its target, which would leave `/compact` nothing to do below the threshold.
 
+    With `native` on, `summarization` and no background compaction, `NativeCompaction` leads, except for
+    `/compact`, which asks the conversation for it first.
+
     The `reset` strategy is `ResetCompaction` alone, pointing at `work_log`, the `WorkLog` registered on
     the agent: it calls no model, so no `judge` leads it and no failure of its own falls back to truncation.
     """
@@ -412,6 +432,8 @@ def build_chain(
                 judge_capabilities=judge_capabilities,
             )
             chain = [relevance, *chain]
+    if _native(config) and not explicit:
+        chain = [NativeFirst(), *chain]
     background = config.background_compaction and summarizer is not None
     return FallbackCompaction(
         fallback_chain=chain,
@@ -422,6 +444,43 @@ def build_chain(
         fallback_on=fallback_on,
         background_start=config.background_start if background else None,
     )
+
+
+_NATIVE_ONLY = ContextVar('_NATIVE_ONLY', default=False)
+"""Set while `/compact` asks the conversation's agent for the provider's compaction alone."""
+
+
+class _NotNative(Exception):
+    """`/compact`'s provider compaction declined, failed or saved nothing: its explicit chain compacts instead."""
+
+
+@dataclass
+class NativeFirst(AbstractCapability[object]):
+    """Core `NativeCompaction` leading the automatic chain, which ends the compaction instead under `_NATIVE_ONLY`.
+
+    The conversation's agent holds the automatic chain, so `/compact` would otherwise fall through to it rather than
+    to its own explicit chain.
+    """
+
+    native: NativeCompaction = field(default_factory=NativeCompaction)
+
+    async def compact_history(self, ctx: RunContext[object], request: CompactionRequest) -> CompactionResult | None:
+        if not _NATIVE_ONLY.get():
+            return await self.native.compact_history(ctx, request)
+        try:
+            result = await self.native.compact_history(ctx, request)
+        except (ModelAPIError, UnexpectedModelBehavior) as exc:
+            raise _NotNative from exc
+        if result is None or sum(estimate_message_tokens(result.messages)) >= sum(
+            estimate_message_tokens(request.messages)
+        ):
+            raise _NotNative
+        return result
+
+
+def _native(config: CompactionSettings) -> bool:
+    """Whether the provider's compaction comes first: in place of a summary, unless one is written in the background."""
+    return config.native and config.strategy == 'summarization' and not config.background_compaction
 
 
 def build_threshold(config: CompactionSettings) -> CompactionThreshold | FallbackWindowThreshold:
@@ -485,6 +544,7 @@ class CompactionPlugin(Plugin[CompactionSettings]):
         'background_start': [BACKGROUND_COMPACTION_FEATURE],
         'threshold_tokens': [THRESHOLD_TOKENS_FEATURE],
         'search_history': [SEARCH_HISTORY_FEATURE],
+        'native': [NATIVE_COMPACTION_FEATURE],
     }
 
     @classmethod
@@ -706,6 +766,24 @@ class CompactionPlugin(Plugin[CompactionSettings]):
         self.host.status.context_alert = False
         await self.chain.aclose()
 
+    async def _compact_natively(self, before: list[ModelMessage], model: Model | str) -> str | None:
+        """`/compact` with the provider's compaction, or `None` to leave it to the chain.
+
+        It runs through the conversation's agent, so the request reads the prompt cache its last turn wrote.
+        """
+        if not (_native(self.settings) and _compacts_natively(model)):
+            return None
+        conversation = self.host.conversation
+        token = _NATIVE_ONLY.set(True)
+        try:
+            # An agent without this plugin's chain, such as a `Transcript`'s, gets it from `capabilities`.
+            await conversation.compact_history(capabilities=[NativeFirst()])
+        except _NotNative:
+            return None
+        finally:
+            _NATIVE_ONLY.reset(token)
+        return _compacted(before, conversation.messages)
+
     async def _compact(self, args: list[str]) -> str:
         conversation = self.host.conversation
         before = conversation.messages
@@ -726,6 +804,8 @@ class CompactionPlugin(Plugin[CompactionSettings]):
                 after = await self.chain.take_background_compaction(
                     before, model=model, conversation_id=conversation_id, tracer=tracer
                 )
+                if after is None and (notice := await self._compact_natively(before, model)) is not None:
+                    return notice
             else:
                 # A summary written in the background has no focus, and the history is about to change.
                 await self.chain.discard_background_compaction(conversation_id)
@@ -747,10 +827,27 @@ class CompactionPlugin(Plugin[CompactionSettings]):
         if remaining >= tokens:
             return 'Nothing to compact: compacting would not make the conversation smaller.'
         await conversation.commit_messages(after)
-        # The status row's figure, which the per-message counts exceed when requests sent less than the history
-        # holds (tool results cleared per request), but which still measures the old history after a compaction.
-        context = min(estimate_context_tokens(before), tokens)
-        compacted = f'Compacted {len(before)} messages down to {len(after)}'
-        if remaining >= context:
-            return f'{compacted}.'
-        return f'{compacted}; about {context - remaining:,} of {context:,} tokens saved.'
+        return _compacted(before, after)
+
+
+def _compacts_natively(model: Model | str) -> bool:
+    """Whether `NativeCompaction` would compact on `model`, so `/compact` asks the conversation's agent for it."""
+    if not isinstance(model, Model):
+        return False
+    try:
+        return model.profile.get('supports_compaction_on_demand', False)
+    except NotImplementedError:  # A `FallbackModel` has no profile of its own.
+        return False
+
+
+def _compacted(before: Sequence[ModelMessage], after: Sequence[ModelMessage]) -> str:
+    """`/compact`'s report, with the saving measured against the status row's figure."""
+    tokens = sum(estimate_message_tokens(before))
+    remaining = sum(estimate_message_tokens(after))
+    # The status row's figure, which the per-message counts exceed when requests sent less than the history
+    # holds (tool results cleared per request), but which still measures the old history after a compaction.
+    context = min(estimate_context_tokens(before), tokens)
+    compacted = f'Compacted {len(before)} messages down to {len(after)}'
+    if remaining >= context:
+        return f'{compacted}.'
+    return f'{compacted}; about {context - remaining:,} of {context:,} tokens saved.'

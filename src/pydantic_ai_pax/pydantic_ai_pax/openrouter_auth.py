@@ -18,6 +18,8 @@ import httpx
 from anyio import fail_after
 from pydantic import BaseModel, Field, SecretStr, ValidationError
 from rich.console import Console
+from rich.style import Style
+from rich.text import Text
 
 from pydantic_ai.exceptions import UserError
 from pydantic_ai_pax.auth import ReadLine
@@ -101,7 +103,7 @@ class OpenRouterAuth:
                         'Sign in to OpenRouter in your browser. Waiting up to five minutes.',
                         style=theme.color(theme.INFO),
                     )
-                    self.console.print(url, markup=False, highlight=False)
+                    self.console.print(Text(url, style=Style(link=url)), highlight=False)
                     try:
                         opened = await anyio.to_thread.run_sync(self.open_browser, url, abandon_on_cancel=True)
                     except webbrowser.Error:

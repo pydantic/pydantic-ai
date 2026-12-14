@@ -141,6 +141,34 @@ KNOWN: dict[tuple[str, Route], tuple[str, type[Exception]]] = {
 """A route on which a case's calls reach the model differently than natively, with what fixes it and the error the
 check fails with, or that refuses the case, with why."""
 
+_RESCRIPTS_AFTER_COMPACTION = (
+    'the scripted model counts its responses in the request, so once the compaction drops them it makes the calls again'
+)
+_UI_COMPACTS = (
+    'the second run compacts the conversation the client sends back, so the server-held history no longer holds the '
+    f'first run to compare, and {_RESCRIPTS_AFTER_COMPACTION}'
+)
+
+_FALLBACK_IN_SANDBOX = (
+    "`ModelFallback`'s stand-in fallback model makes the call itself, to the one function tool it's offered, which on "
+    'this route is `run_code` rather than `echo`'
+)
+
+INAPPLICABLE: dict[tuple[str, Route], str] = {
+    ('ModelFallback', 'tool_bridge'): (
+        "`ModelFallback`'s stand-in fallback model makes the call itself, to the `echo` tool it's offered, so it can't "
+        'make it through the bridge, which offers only its dispatchers'
+    ),
+    ('ModelFallback', 'code_mode'): _FALLBACK_IN_SANDBOX,
+    ('ModelFallback', 'ipython_code_mode'): _FALLBACK_IN_SANDBOX,
+    ('SummarizingCompaction', 'background_tools'): (
+        f"the background result's extra request, past the calls, is compacted too, and {_RESCRIPTS_AFTER_COMPACTION}"
+    ),
+    ('SummarizingCompaction', 'vercel_ai'): _UI_COMPACTS,
+    ('SummarizingCompaction', 'ag_ui'): _UI_COMPACTS,
+}
+"""A route that a case's calls can't be compared on, with why."""
+
 _BRIDGED_BY_CODE_MODE = {('CodeMode', 'tool_bridge'), ('ToolBridge', 'code_mode')}
 """Code Mode over `ToolBridge`, whose dispatcher tools declare no return schema, which Code Mode warns about."""
 _BRIDGE_RETURN_SCHEMAS = 'ignore::pydantic_ai_harness.code_mode.CodeModeReturnSchemaWarning'
@@ -238,6 +266,8 @@ def _matrix(routes: Sequence[Route]) -> Iterator[ParameterSet]:
             if (known := KNOWN.get((name, route))) is not None:
                 reason, raises = known
                 marks.append(pytest.mark.xfail(strict=True, raises=raises, reason=reason))
+            if (inapplicable := INAPPLICABLE.get((name, route))) is not None:
+                marks.append(pytest.mark.skip(reason=inapplicable))
             if route in ('vercel_ai', 'ag_ui') and not ui_imports_successful():
                 marks.append(pytest.mark.skip(reason='the UI adapters are not installed'))
             if route == 'ag_ui':
@@ -294,7 +324,7 @@ async def test_calls_reach_the_model_the_same_through_ipython_code_mode(
 
 def test_every_known_entry_names_a_case_and_route() -> None:
     """An entry for a case that no longer has calls, or a route that's gone, would hide the next finding there."""
-    assert [key for key in KNOWN if key[0] not in SUBJECTS or key[1] not in ROUTES] == []
+    assert [key for key in [*KNOWN, *INAPPLICABLE] if key[0] not in SUBJECTS or key[1] not in ROUTES] == []
 
 
 async def test_the_native_route_attributes_the_probes(tmp_path: Path) -> None:
