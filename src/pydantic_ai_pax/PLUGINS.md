@@ -2000,7 +2000,7 @@ notice instead of closing as cancelled; `/login openai-codex` and a plugin's `re
 page instead.
 
 In a restored transcript, a captured `!command` shows its saved output without running again.
-Pax saves the command as user text and the output as a separate, untrusted `ShellOutputPart`.
+Pax saves the command and its output as one untrusted `ShellOutputPart`.
 See [reading the conversation](docs/writing-plugins.md#reach-the-conversation-and-the-status-row-hostconversation-hoststatus).
 
 The sidebar's **Workers** tree, under the current session, is what `/tasks` shows, from

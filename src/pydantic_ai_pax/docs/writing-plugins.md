@@ -1215,14 +1215,14 @@ Resuming the conversation already held only shows its history again. An in-memor
 `Transcript` has nothing saved, so its `resume` raises `LookupError`.
 
 A captured `!command` runs locally or in the conversation's `/workspace` sandbox. It appends a
-`ModelRequest` with two parts: a `UserPromptPart` with the header and `$ command`, and a
-`ShellOutputPart` (`pax.shell_output`) with the completion status, stdout and stderr. Match
+`ModelRequest` with one `ShellOutputPart` (`pax.shell_output`) holding the completion status,
+stdout and stderr. Match
 `ShellOutputPart` from `pydantic_ai_pax.runtime.shell_parts` to read the output from `host.conversation`. Its `command` and `exit_code`
 fields identify the run, and its source is `ToolResultSource(tool_name='user_shell')`.
 On the next prompt the model receives the output as framed, untrusted data, not user text.
 
 Commands that take over the terminal (`!!command` or a full-screen program such as `!vim`)
-save only the command and completion status in a single `UserPromptPart`. Neither kind of shell
+save the same part with only the completion status. Neither kind of shell
 line starts an agent turn or fires turn hooks.
 
 `host.session_id` is the current saved conversation ID, following `/clear` and
