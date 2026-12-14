@@ -4,7 +4,7 @@ Not VCR tests: `/config`, `/set` and `/reload` are commands that make no model r
 """
 
 import io
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TypeVar
@@ -17,7 +17,7 @@ from pydantic_ai import Agent
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.providers.openai_codex import OpenAICodexProvider
 from pydantic_ai.usage import UsageLimits
-from pydantic_ai_pax import app
+from pydantic_ai_pax import app, warm_imports
 from pydantic_ai_pax.auth import CodexAuth
 from pydantic_ai_pax.cli import cli
 from pydantic_ai_pax.config import Settings
@@ -204,6 +204,41 @@ async def test_reload_checks_project_permissions_against_the_saved_mode(
     # As at a restart: the project's `full` is wider than the saved `auto`, so the saved mode applies.
     assert shell.context.settings.permissions == 'auto'
     assert shell.context.project.pending == {'run.permissions': 'full'}
+
+
+async def test_exit_stops_import_warming_and_reload_does_not(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rebuilt: list[SessionRuntime[None, str]]
+) -> None:
+    """`/exit` stops warming between modules instead of waiting; `/reload` leaves it to finish."""
+    warmings: list[warm_imports.Warming] = []
+    start = warm_imports.start
+
+    def recorded(modules: Sequence[str] = ()) -> warm_imports.Warming:
+        warmings.append(warming := start(()))
+        return warming
+
+    monkeypatch.setattr(warm_imports, 'start', recorded)
+    stopped_at_reload: list[bool] = []
+    rebuild = app.reload_clai
+
+    def reload(build: Callable[[], SessionRuntime[None, str]]) -> SessionRuntime[None, str]:
+        [warming] = warmings
+        stopped_at_reload.append(warming.stopped.is_set())
+        return rebuild(build)
+
+    monkeypatch.setattr(app, 'reload_clai', reload)
+    inputs(monkeypatch, ['/reload', '/exit'])
+    await app.chat(
+        Agent(TestModel()),
+        deps=None,
+        settings=Settings(model='test'),
+        console=Console(file=io.StringIO()),
+        store=SettingsStore(tmp_path / 'config.db'),
+        builtin_plugins=[],
+    )
+    assert stopped_at_reload == [False]
+    [warming] = warmings
+    assert warming.stopped.is_set()
 
 
 _ReloadT = TypeVar('_ReloadT')
