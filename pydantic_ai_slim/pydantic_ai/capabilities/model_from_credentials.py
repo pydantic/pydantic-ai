@@ -5,7 +5,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, ClassVar
 
-from pydantic_ai._fallback import FallbackOn, spec_exception_types, spec_list
+from pydantic_ai._fallback import SPEC_FALLBACK_ERRORS, FallbackOn, SpecFallbackError, spec_exception_types, spec_list
 from pydantic_ai._utils import replace_no_init
 from pydantic_ai.exceptions import (
     ContentFilterError,
@@ -20,7 +20,7 @@ from pydantic_ai.tools import AgentDepsT, RunContext
 
 from .abstract import AbstractCapability, AgentModel
 from .combined import CombinedCapability
-from .model_fallback import _SPEC_FALLBACK_ERRORS, ModelFallback, _SpecFallbackError  # pyright: ignore[reportPrivateUsage]
+from .model_fallback import ModelFallback
 
 __all__ = ('ModelFromCredentials',)
 
@@ -171,7 +171,7 @@ class ModelFromCredentials(ModelFallback[AgentDepsT]):
         # The run's first model is picked before `for_run`, so the environment is read here too.
         return self._usable_models()[0]
 
-    async def for_run(self, ctx: RunContext[AgentDepsT]) -> AbstractCapability[AgentDepsT]:  # pyright: ignore[reportIncompatibleMethodOverride]
+    async def for_run(self, ctx: RunContext[AgentDepsT]) -> AbstractCapability[AgentDepsT]:
         """Return a copy for the run whose models are the candidates usable now."""
         usable = self._usable()
         if not usable:
@@ -198,9 +198,10 @@ class ModelFromCredentials(ModelFallback[AgentDepsT]):
         provider, _ = parse_model_id(model_id)
         if provider is None:
             return (), _unusable
-        if (env_vars := self.credentials.get(_credential_key(provider))) is not None:
+        declared = _provider_credentials(provider)
+        if declared[0] is not None and (env_vars := self.credentials.get(_credential_key(provider))) is not None:
             return env_vars, lambda: any(os.environ.get(env_var) for env_var in env_vars)
-        return _provider_credentials(provider)
+        return declared
 
     def _is_usable(self, model: Model | str) -> bool:
         return isinstance(model, Model) or bool(self._credentials(model)[1]())
@@ -234,7 +235,7 @@ class ModelFromCredentials(ModelFallback[AgentDepsT]):
         models: KnownModelName | str | Sequence[KnownModelName | str] | None = None,
         *,
         credentials: Mapping[str, str | Sequence[str]] | None = None,
-        fallback_on: _SpecFallbackError | Sequence[_SpecFallbackError] = (
+        fallback_on: SpecFallbackError | Sequence[SpecFallbackError] = (
             'ModelAPIError',
             'ModelEmptyResponseError',
             'ContentFilterError',
@@ -262,7 +263,7 @@ class ModelFromCredentials(ModelFallback[AgentDepsT]):
             invalid = [model for model in given_models if not isinstance(model, str)]
             raise UserError(f'`ModelFromCredentials` in an agent spec takes model names, got {invalid!r}.')
         error_types = spec_exception_types(
-            fallback_on, _SPEC_FALLBACK_ERRORS, owner='ModelFromCredentials', param='fallback_on'
+            fallback_on, SPEC_FALLBACK_ERRORS, owner='ModelFromCredentials', param='fallback_on'
         )
         return cls(
             *model_names,

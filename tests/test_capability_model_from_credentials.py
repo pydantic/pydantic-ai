@@ -340,6 +340,16 @@ async def test_uninstalled_provider_is_unusable(monkeypatch: pytest.MonkeyPatch)
     )
 
 
+async def test_credentials_do_not_make_an_uninstalled_provider_usable(monkeypatch: pytest.MonkeyPatch):
+    def not_installed(provider: str):
+        raise ImportError(provider)
+
+    monkeypatch.setattr('pydantic_ai.capabilities.model_from_credentials.infer_provider_class', not_installed)
+    monkeypatch.setenv('OLLAMA_BASE_URL', 'http://localhost:11434')
+    capability = ModelFromCredentials('ollama:qwen3', TestModel(), credentials={'ollama': 'OLLAMA_BASE_URL'})
+    assert capability._usable() == [capability.models[1]]  # pyright: ignore[reportPrivateUsage]
+
+
 def test_credentials_cannot_name_a_declaring_provider():
     with pytest.raises(UserError) as exc_info:
         ModelFromCredentials(
