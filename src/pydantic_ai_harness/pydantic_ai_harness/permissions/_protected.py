@@ -6,6 +6,7 @@ import base64
 import os
 import re
 import shlex
+from bisect import bisect_left
 from collections.abc import Sequence
 from fnmatch import fnmatchcase
 from functools import cache
@@ -881,11 +882,31 @@ def _encoded_value(lexed: list[str], switch: int) -> int | None:
     while at < len(lexed):
         if _is_redirection(lexed[at]):
             at += 2
-        elif lexed[at].isdigit() and at + 1 < len(lexed) and _is_redirection(lexed[at + 1]):
+        elif len(lexed[at]) == 1 and lexed[at].isdigit() and at + 1 < len(lexed) and _is_redirection(lexed[at + 1]):
             at += 3
         else:
             break
     return at if at < len(lexed) and not _is_operator(lexed[at]) else None
+
+
+def _comment_closers(quoted: list[str]) -> list[int]:
+    """The indices of the `>` tokens that follow a token ending in `#`, as the `#>` of a block comment lexes."""
+    return [k for k in range(1, len(quoted)) if quoted[k] == '>' and quoted[k - 1].endswith('#')]
+
+
+def _block_comment_end(quoted: list[str], start: int, closers: list[int]) -> int | None:
+    """The index of the `>` that ends the `<#` block comment opened at `start`; `None` if none opens or ends one."""
+    if quoted[start] != '<' or start + 1 >= len(quoted) or not quoted[start + 1].startswith('#'):
+        return None
+    first = bisect_left(closers, start + 2)
+    return next((end for end in closers[first : first + 2] if end > start + 2 or len(quoted[start + 1]) > 1), None)
+
+
+def _skipped_to(quoted: list[str], at: int, closers: list[int]) -> int | None:
+    """The index of the last token the block comment or redirection at `at` takes with it; `None` for another token."""
+    if (end := _block_comment_end(quoted, at, closers)) is not None:
+        return end
+    return at + 1 if _is_redirection(quoted[at]) else None
 
 
 def _encoded_scripts(lexed: list[str], raw: list[str]) -> list[str]:
@@ -893,9 +914,11 @@ def _encoded_scripts(lexed: list[str], raw: list[str]) -> list[str]:
 
     A value belongs to the nearest PowerShell before its switch, up to that PowerShell's `-Command` or `-File`, or an
     operator that ends its command. A redirection and its target are skipped. PowerShell trims a switch's padding.
-    `raw` holds the same tokens with their quotes, which tell an operator from a quoted word.
+    `raw` holds the same tokens with their quotes, so a quoted operator character is read as a word. A block comment,
+    `<# ... #>`, is skipped.
     """
     quoted = raw if len(raw) == len(lexed) else lexed
+    closers = _comment_closers(quoted)
     scripts: list[str] = []
     reading = False
     resume = -1
@@ -903,8 +926,8 @@ def _encoded_scripts(lexed: list[str], raw: list[str]) -> list[str]:
         if j <= resume:
             continue
         name = _powershell_switch(word.strip())
-        if _is_redirection(quoted[j]):
-            resume = j + 1
+        if (skipped := _skipped_to(quoted, j, closers)) is not None:
+            resume = skipped
         elif _is_operator(quoted[j]):
             reading = False
         elif _program(word) in _POWERSHELLS:

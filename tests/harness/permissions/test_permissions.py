@@ -1771,7 +1771,7 @@ class TestProtectedCommandWords:
         ]
         assert await _held(*map(_command, commands), workspace=_WindowsRepo()) == commands[:7]
 
-    async def test_a_quoted_operator_or_a_descriptor_before_a_redirection_does_not_stop_the_encoded_decode(
+    async def test_a_powershell_encoded_command_value_after_quoted_operator_characters_and_descriptors_is_decoded(
         self,
     ) -> None:
         write, other = _encoded('Set-Content .pax\\settings.json x'), _encoded('echo hi')
@@ -1782,6 +1782,19 @@ class TestProtectedCommandWords:
             f'pwsh -e >nul 2>&1 {write}',
             f'pwsh "&" -e {other}',
             f'pwsh -e 2>&1 {other}',
+            'pwsh -e 1234 > f',
+        ]
+        assert await _held(*map(_command, commands), workspace=_WindowsRepo()) == [*commands[:4], commands[-1]]
+
+    async def test_a_powershell_block_comment_before_an_encoded_command_does_not_stop_the_decode(self) -> None:
+        write, other = _encoded('Set-Content .pax\\settings.json x'), _encoded('echo hi')
+        commands = [
+            f'pwsh <# quiet #> -e {write}',
+            f'pwsh -e <# quiet #> {write}',
+            f'pwsh <##> -e {write}',
+            f'pwsh <# a #> <# b #> -e {write}',
+            f'pwsh <# quiet #> -e {other}',
+            f'pwsh <# open -e {other}',
         ]
         assert await _held(*map(_command, commands), workspace=_WindowsRepo()) == commands[:4]
 
