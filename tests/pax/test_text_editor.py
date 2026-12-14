@@ -4,6 +4,7 @@ import shlex
 import sys
 import threading
 import time
+from asyncio import Future
 from collections.abc import Callable
 from functools import partial
 from pathlib import Path
@@ -16,7 +17,7 @@ from prompt_toolkit.output import DummyOutput
 
 from pydantic_ai_pax.ui.menus import text_editor
 from pydantic_ai_pax.ui.menus.menu_worker import run_worker
-from pydantic_ai_pax.ui.menus.text_editor import edit_text, launch_editor
+from pydantic_ai_pax.ui.menus.text_editor import build_text_area, cancel_on_stop, edit_text, launch_editor
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 
 
@@ -69,3 +70,13 @@ async def test_cancelling_the_worker_closes_the_built_in_editor(monkeypatch: pyt
             assert not release.finished.is_set(), 'the fallback Esc, not cancellation, closed the editor'
         finally:
             release.cancel()
+
+
+async def test_stopping_leaves_a_built_in_editor_the_user_already_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(text_editor, 'worker_stopping', lambda: True)
+    with create_pipe_input() as pipe, create_app_session(input=pipe, output=DummyOutput()):
+        app = build_text_area(title='Edit', text='text')
+        app.future = Future()
+        app.future.set_result('saved')
+        await cancel_on_stop(app)
+        assert app.future.result() == 'saved'

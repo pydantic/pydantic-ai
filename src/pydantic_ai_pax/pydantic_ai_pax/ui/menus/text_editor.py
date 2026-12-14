@@ -129,16 +129,19 @@ def build_text_area(*, title: str, text: str) -> EditorApp:
     )
 
 
+async def cancel_on_stop(app: EditorApp) -> None:
+    """Cancel `app` once the menu worker is stopping, unless the user has already closed it."""
+    while not worker_stopping():
+        await anyio.sleep(0.05)
+    if not app.is_done:
+        app.exit(result=None)
+
+
 def run_text_area(app: EditorApp) -> str | None:
     """Show the built-in editor on the terminal, cancelling it when the menu worker is stopping."""
 
-    async def cancel_on_stop() -> None:
-        while not worker_stopping():
-            await anyio.sleep(0.05)
-        app.exit(result=None)
-
     def watch() -> None:
-        app.create_background_task(cancel_on_stop())
+        app.create_background_task(cancel_on_stop(app))
 
     return app.run(pre_run=watch)
 
