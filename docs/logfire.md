@@ -33,7 +33,7 @@ Here's an example showing details of running the [Weather Agent](examples/weathe
 
 ![Weather Agent Logfire](img/logfire-weather-agent.png)
 
-A trace is generated for the agent run, and spans are emitted for each model request and tool call.
+A trace is generated for the agent run, and spans are emitted for each model request and tool call. When a model request ends with an error, streamed or not, its span records an exception event and its status is set to ERROR. A failure that an [`on_model_request_error`][pydantic_ai.capabilities.AbstractCapability.on_model_request_error] hook recovers from isn't recorded there, and neither is an error your own code raises while it consumes a stream.
 
 ## Using Logfire
 
@@ -111,7 +111,7 @@ You can use Logfire while you develop, whatever your company runs in production.
 
 Pydantic AI's instrumentation is plain OpenTelemetry, so the same spans can go to your company's backend in production and to Logfire on your laptop. Tell Logfire to send only when it has a token:
 
-```python {test="skip"}
+```python {test="skip - sends to Logfire whenever the environment has a Logfire token"}
 import logfire
 
 logfire.configure(send_to_logfire='if-token-present')
@@ -187,7 +187,7 @@ docker run --rm -it -p 4318:4318 --name otel-tui ymtdzzz/otel-tui:latest
 
 then run,
 
-```python {title="otel_tui.py" hl_lines="7 8" test="skip"}
+```python {title="otel_tui.py" hl_lines="7 8" test="skip - exports spans to an OTLP collector on localhost and sets process-wide instrumentation"}
 import os
 
 import logfire
@@ -233,7 +233,7 @@ uv run \
   raw_otel.py
 ```
 
-```python {title="raw_otel.py" test="skip"}
+```python {title="raw_otel.py" test="skip - exports spans to an OTLP collector on localhost and sets process-wide instrumentation"}
 import os
 
 from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
@@ -317,18 +317,28 @@ In addition to spans, the instrumentation records the following [OpenTelemetry m
 |--------|------|-------------|
 | `gen_ai.client.token.usage` | `{token}` | Number of tokens used per model or embedding request, split by the `gen_ai.token.type` attribute (`input` or `output`). Defined by the GenAI semantic conventions. |
 | `operation.cost` | `{USD}` | Estimated monetary cost of each model or embedding request, recorded when a price is known for the model. |
-| `gen_ai.client.operation.time_to_first_chunk` | `s` | Time from issuing a streaming request to the first chunk being surfaced to the consumer. Only recorded for streaming requests; the same value is also set as an attribute of the same name on the model request span. |
+| `gen_ai.client.operation.time_to_first_chunk` | `s` | Time from issuing a streaming request to the first chunk being surfaced to the consumer. Only recorded for streaming requests; the same value is also set as the `gen_ai.response.time_to_first_chunk` attribute on the model request span. The span also still carries it under the metric's name, `gen_ai.client.operation.time_to_first_chunk`, which is deprecated there and will be removed in a future major version. |
 
 Each metric point carries the `gen_ai.provider.name` (and legacy `gen_ai.system`), `gen_ai.operation.name`, `gen_ai.request.model`, and `gen_ai.response.model` attributes, so histograms can be broken down by provider and model.
 
 !!! note "Stability and histogram buckets"
     `gen_ai.client.operation.time_to_first_chunk` is currently at **Development** stability in the [GenAI semantic conventions](https://github.com/open-telemetry/semantic-conventions-genai/blob/main/docs/gen-ai/gen-ai-metrics.md#metric-gen_aiclientoperationtime_to_first_chunk), so its name or shape may change before stabilization. Both `gen_ai.client.token.usage` and `gen_ai.client.operation.time_to_first_chunk` advise the explicit bucket boundaries specified by the conventions. These are only advisories: you can override them by configuring a [View](https://opentelemetry.io/docs/specs/otel/metrics/sdk/#view) on your `MeterProvider`, and SDKs configured for exponential histogram aggregation (such as Logfire) ignore them entirely.
 
+### Approval decisions
+
+An instrumented run records each [deferred tool call](deferred-tools.md)'s approval decision as a `pydantic_ai.approval.decision` event when the decision is applied, with `gen_ai.tool.call.id`, `gen_ai.tool.name` and `pydantic_ai.approval.approved` attributes:
+
+- An approved call has the event on its `execute_tool` span.
+- A denied call has no span of its own, so the event goes on the run span, or on the calling tool's span when the call goes through [`ToolManager`][pydantic_ai.tool_manager.ToolManager]'s `handle_call`.
+- A call that [`end_strategy='early'`](output.md#parallel-output-tool-calls) skips gets no event, and neither does a denial in a [realtime session](realtime/observability.md#logfire-instrumentation).
+
 ### Aggregated usage attribute names
 
 By default, model request spans use the standard `gen_ai.usage.input_tokens` and `gen_ai.usage.output_tokens` attributes, while agent run spans use `gen_ai.aggregated_usage.input_tokens`, `gen_ai.aggregated_usage.output_tokens`, and `gen_ai.aggregated_usage.details.*`.
 
 This avoids double-counting in observability backends that aggregate usage attributes across parent and child spans, since an agent run span reports the sum of its own model request spans' usage.
+
+The token counts under `gen_ai.usage.details.*` and `gen_ai.aggregated_usage.details.*`, such as `cache_read_tokens`, `reasoning_tokens`, or a provider's per-modality counts, break the input and output totals down and are already included in them. Some also overlap each other: `cache_audio_read_tokens` is part of both `cache_read_tokens` and `input_audio_tokens`. Don't add them to the totals or to each other. Providers can also report counts that aren't tokens there, such as `web_search_requests`.
 
 An agent run span reports what that run spent. A run that [delegates to another agent](multi-agent-applications.md#agent-delegation) does not include the delegate's tokens, whether or not the delegate is instrumented: if it is, its own run span reports them. So the agent run spans in a trace can be added up as they are — the total matches the sum of the `gen_ai.usage.*` attributes on the model request spans underneath them.
 
@@ -358,13 +368,22 @@ Version 6 is opt-in: it changes the role of messages you already receive, so pas
 
 Agent run spans carry the agent name under both `agent_name` and `gen_ai.agent.name` at every version, so a dashboard keyed on either name keeps working when you change versions.
 
-An agent run span records the run's conversation under `pydantic_ai.all_messages`, and `pydantic_ai.new_message_index` marks where the run's own messages start in it: for a run that completes, `all_messages[new_message_index:]` is its [`new_messages()`][pydantic_ai.agent.AgentRunResult.new_messages] in the same format. The index counts `pydantic_ai.all_messages` entries, not [`ModelMessage`][pydantic_ai.messages.ModelMessage]s: a request becomes one entry per role, so a system prompt and a user prompt are two. The attribute is left out when the index would be 0. For a run that fails, the index can be off; this existing limitation is tracked in [#14963](https://github.com/pydantic/pydantic-ai/issues/14963).
+Instructions are recorded under `gen_ai.system_instructions` as one text part per instruction, in the order the model sees them, when `include_content` is enabled. Join the parts' `content` with `\n\n` for the full instructions. `pydantic_ai.instructions` lists the same instructions, by index, with the identity of each: its `source` (`kind` of `agent`, `toolset`, `capability` or `run`, plus the `id` of a toolset or capability), its `name` and whether it is `dynamic`. An instruction gets a source only when it has an id: the agent's literal instructions, a named instruction function, or an instruction from a toolset or capability with an `id`. An unnamed instruction function, a toolset without an `id`, or instructions given directly to a model's `request` have a `null` source, as in `{"source": null, "name": null, "dynamic": true}` for an `@agent.instructions` function. It holds ids rather than text, so it is recorded whether or not `include_content` is enabled; the id of an MCP server derived from its URL is replaced with `[REDACTED]`, as in `model_request_parameters`. Agent run spans record the same two attributes as the model request spans.
+
+```json
+[
+  {"source": {"kind": "agent"}, "name": null, "dynamic": false},
+  {"source": {"kind": "capability", "id": "planning"}, "name": "plan", "dynamic": true}
+]
+```
+
+An agent run span records the run's conversation under `pydantic_ai.all_messages`, and `pydantic_ai.new_message_index` marks where the run's own messages start in it: for a run that completes, `all_messages[new_message_index:]` is its [`new_messages()`][pydantic_ai.agent.AgentRunResult.new_messages] in the same format. The index counts `pydantic_ai.all_messages` entries, not [`ModelMessage`][pydantic_ai.messages.ModelMessage]s: a request becomes one entry per role, so a system prompt and a user prompt are two. The attribute is left out when the index would be 0. A run that fails records the last request it sent as `pydantic_ai.all_messages`, or the history it was given if it failed before its first request, and the index marks where the run's own messages start in it. For a run that fails, the index can miss where the run's own messages start when a [history processor](message-history.md#processing-message-history) both changes how many messages come before the run's own and drops or replaces some of the run's messages.
 
 #### Version 2 (deprecated)
 
 Uses the newer OpenTelemetry GenAI spec and stores messages in the following attributes:
 
-- `gen_ai.system_instructions` for instructions passed to the agent
+- `gen_ai.system_instructions` for instructions passed to the agent, one text part per instruction
 - `gen_ai.input.messages` and `gen_ai.output.messages` on model request spans
 - `pydantic_ai.all_messages` on agent run spans
 
@@ -448,9 +467,11 @@ Agent.instrument_all(instrumentation_settings)
 
 When `include_binary_content=False`, Pydantic AI excludes binary file data, including images, audio, and documents, from telemetry for user prompts, model responses, tool returns, the agent's output, output-function arguments, and run and tool deferral metadata. The media type remains recorded everywhere. When a value is recorded as a file rather than a message part, its vendor metadata and identifier are recorded too; Pydantic AI derives the identifier from the content when you do not set one.
 
-Media in what a tool or output function returns ([`BinaryContent`][pydantic_ai.messages.BinaryContent], media URLs and [`UploadedFile`][pydantic_ai.messages.UploadedFile]s) is recorded as the same `blob`, `uri` or `file` message part as in a user prompt, so a backend that renders media in messages renders it in tool results too. Like a prompt's, such a part keeps only its media type and modality when binary content is excluded.
+An agent run that a capability runs on the run's behalf, such as a [`TrajectoryJudge`](harness/trajectory-judge.md) evaluation or an [`LLMReminder`](harness/system-reminders.md) generation, records no content at all when binary content is excluded: its prompt can carry the run's transcript as text, where binary data a tool returned inside a structure can't be told apart from the rest. For the same reason it records no content when the run uses an MCP server whose URL-derived identity its traces mask, or the run's messages name an MCP server, since the transcript holds those names as text. Where a [durable engine](durable_execution/overview.md) runs code on a restored run context, such as in a Temporal activity, the internal agent uses the worker agent's own instrumentation, including its `include_binary_content`, and records content only if the run allowed it. The MCP rule doesn't apply there, as that context doesn't have the run's capabilities and messages.
 
-Binary content is found inside dictionaries, lists and [`ToolReturn`][pydantic_ai.messages.ToolReturn]s, but not inside your own types: a [`BinaryContent`][pydantic_ai.messages.BinaryContent] held as a field of a model or dataclass you define is still recorded in full.
+Media in what a tool or output function returns ([`BinaryContent`][pydantic_ai.messages.BinaryContent], media URLs and [`UploadedFile`][pydantic_ai.messages.UploadedFile]s) is recorded as the same `blob`, `uri` or `file` message part as in a user prompt, so a backend that renders media in messages renders it in tool results too. Like a prompt's, such a part keeps only its media type and modality when binary content is excluded. Media inside a tool return part is the exception: it keeps the part's own serialization.
+
+Binary content is found inside dictionaries, lists, [`ToolReturn`][pydantic_ai.messages.ToolReturn]s and tool return parts, like the [`ToolReturnPart`][pydantic_ai.messages.ToolReturnPart]s [Code Mode](harness/code-mode.md) records for the tools its code called, but not inside your own types: a [`BinaryContent`][pydantic_ai.messages.BinaryContent] held as a field of a model or dataclass you define is still recorded in full.
 
 ```python {title="excluding_binary_content.py"}
 from pydantic_ai import Agent, InstrumentationSettings
@@ -467,7 +488,7 @@ Agent.instrument_all(instrumentation_settings)
 
 For privacy and security reasons, you may want to monitor your agent's behavior and performance without exposing sensitive user data or proprietary prompts in your observability platform. Pydantic AI allows you to exclude the actual content from telemetry while preserving the structural information needed for debugging and monitoring.
 
-When `include_content=False` is set, Pydantic AI will exclude sensitive content from telemetry, including user prompts and model completions, tool call arguments and responses, and any other message content. Exceptions recorded on agent run, model request, model request attempt and tool spans keep only their type, since their message and stack trace can quote that content. It doesn't apply to [run metadata](agent.md#run-metadata), spans of your own, or request and response bodies captured by [`instrument_httpx(capture_all=True)`](#monitoring-http-requests).
+When `include_content=False` is set, Pydantic AI will exclude sensitive content from telemetry, including user prompts and model completions, tool call arguments and responses, and any other message content. Exceptions recorded on agent run, model request, model request attempt and tool spans keep only their type, since their message and stack trace can quote that content. A failed model request's span, and the `model request attempt` span of each failed attempt a fallback or retry moved past, also records the provider's request ID as `pydantic_ai.provider.request_id` (from the `x-request-id` or `request-id` response header) with or without content: it's an opaque ID the provider's server assigned, not content, and you need it to cite a failure to the provider after the fact. Model request and agent run spans also record [`pydantic_ai.instructions`](#configuring-data-format) with or without content: it names where each instruction came from, such as an instruction function's name or a toolset or capability `id`, not its text. The setting doesn't apply to [run metadata](agent.md#run-metadata), the [`pydantic_ai.approval.answered_by`](capabilities/handle-deferred-tool-calls.md) attribute that records who approved a resumed tool call (an identity, recorded as given), spans of your own, or request and response bodies captured by [`instrument_httpx(capture_all=True)`](#monitoring-http-requests).
 
 ```python {title="excluding_sensitive_content.py"}
 from pydantic_ai import Agent
@@ -482,6 +503,26 @@ Agent.instrument_all(instrumentation_settings)
 ```
 
 This setting is particularly useful in production environments where compliance requirements or data sensitivity concerns make it necessary to limit what content is sent to your observability platform.
+
+### Run metadata on model and tool spans
+
+[Run metadata](agent.md#run-metadata) is recorded on the agent run span only, so finding the model requests and tool calls of, say, one tenant means joining on the run. Name the metadata keys to record on the run span and its model request and tool execution spans with `span_metadata_keys`: each is set as a `pydantic_ai.run.metadata.<key>` attribute when one of those spans starts, so it is there even while the run is still going or paused. Only top-level metadata keys are read, a key the run's metadata doesn't have or has as `None` is left out, and values that aren't strings, numbers or booleans are recorded as JSON. Other spans of the run, such as a model request's `model request attempt` spans, don't get them: group those by their parent span.
+
+You choose the keys, so pick ones that are safe to record on these spans: they are recorded regardless of [`include_content`](#excluding-prompts-and-completions). A sub-agent run records its own metadata under its own instrumentation settings.
+
+```python {title="span_metadata_keys.py"}
+from pydantic_ai import Agent
+from pydantic_ai.capabilities import Instrumentation
+from pydantic_ai.models.instrumented import InstrumentationSettings
+
+instrumentation_settings = InstrumentationSettings(span_metadata_keys=['tenant'])
+
+agent = Agent(
+    '{{ openai:medium }}',
+    capabilities=[Instrumentation(settings=instrumentation_settings)],
+    metadata={'tenant': 'tenant-123'},
+)
+```
 
 ### Excluding model request parameters
 
@@ -500,6 +541,22 @@ Agent.instrument_all(instrumentation_settings)
 ```
 
 The `gen_ai.tool.definitions` attribute (tool name, description, and parameters) is emitted regardless of this setting, so observability platforms that read the available tools from it are unaffected.
+
+### Excluding message history from model request spans
+
+By default, each model request span's `gen_ai.input.messages` holds the whole message history, so a long conversation repeats it on every span. Set `include_message_history=False` to record only the current request, the messages sent since the previous response. The agent run span's `pydantic_ai.all_messages` still holds the run's stored history, but when history processors or capabilities rewrite earlier messages before sending them, the history as sent is no longer recorded; keep the default when you need to see exactly what the model received:
+
+```python {title="excluding_message_history.py"}
+from pydantic_ai import Agent
+from pydantic_ai.capabilities import Instrumentation
+from pydantic_ai.models.instrumented import InstrumentationSettings
+
+instrumentation_settings = InstrumentationSettings(include_message_history=False)
+
+agent = Agent('{{ openai:medium }}', capabilities=[Instrumentation(settings=instrumentation_settings)])
+# or to instrument all agents:
+Agent.instrument_all(instrumentation_settings)
+```
 
 ### Decision model spans
 
@@ -550,6 +607,6 @@ See the [usage and metadata example in the agents guide](agent.md#run-metadata) 
 
 ### The first-run banner
 
-Until instrumentation is configured, the first agent run in a process prints a short banner to `stderr` describing the run and pointing here. It's shown only where someone is there to read it: when `stderr` is a terminal, or when a coding agent is running the process and reads back what it writes. It's never shown when instrumentation is configured, under `pytest`, or when `CI` is set to any value. It's also not shown for a run that an installed package (code in `site-packages`) starts by calling the agent itself, so a library or platform built on Pydantic AI doesn't show it to its own users. The next run your own code starts still gets it, as does a run that a [UI adapter](ui/overview.md) streams to your web app. To turn it off entirely, set `PYDANTIC_AI_NO_BANNER` to any value in the environment, or set `pydantic_ai.BANNER_ENABLED = False` before the first agent run.
+Until instrumentation is configured, the first agent run in a process prints a short banner to `stderr` describing the run and pointing here. It's shown only where someone is there to read it: when `stderr` is a terminal, or when a coding agent is running the process and reads back what it writes. It's never shown when instrumentation is configured, under `pytest`, or when `CI` is set to any value. It's also not shown for a run that an installed package (code in `site-packages`) starts by calling the agent itself, so a library or platform built on Pydantic AI doesn't show it to its own users. The next run your own code starts still gets it, as does a run that a [UI adapter](ui/overview.md) streams to your web app. The banner also announces, and from the next banner on performs, a daily [version check](network-requests.md#the-version-check) for newer releases. To turn the banner off entirely, set `PYDANTIC_AI_NO_BANNER` to any value in the environment, or set `pydantic_ai.BANNER_ENABLED = False` before the first agent run.
 
 Coding agents are recognized by the environment variables they set for the purpose. That list is best-effort and will always be behind, so a harness it doesn't recognize — including one built on Pydantic AI — can set `AI_AGENT` (or `AGENT`) to be treated the same way, naming itself in the value.

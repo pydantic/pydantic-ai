@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import Any, get_type_hints
 
 import httpx2
@@ -11,9 +11,10 @@ import pytest
 from inline_snapshot import snapshot
 from pydantic import TypeAdapter
 
-from pydantic_ai import Agent
+from pydantic_ai import Agent, ModelRequestContext
+from pydantic_ai.capabilities import AbstractCapability, CompactionThreshold
 from pydantic_ai.durable_exec._capability_operation import capability_operation_result_type
-from pydantic_ai.exceptions import ModelAPIError, UsageLimitExceeded
+from pydantic_ai.exceptions import ModelAPIError, ModelContextWindowExceededError, UsageLimitExceeded
 from pydantic_ai.messages import (
     CompactionPart,
     ModelMessage,
@@ -29,12 +30,13 @@ from pydantic_ai.messages import (
     ToolSearchReturnPart,
     UserPromptPart,
 )
-from pydantic_ai.models import AbstractModel
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.system_one import SystemOneModel
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.providers.system_one import SystemOneProvider
+from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import RunContext
 from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
 from pydantic_ai_harness.compaction import (
@@ -44,12 +46,15 @@ from pydantic_ai_harness.compaction import (
     SlidingWindowCompaction,
     SummarizingCompaction,
     compact_now,
+    estimate_token_count,
     pin,
 )
 from pydantic_ai_harness.compaction._summary import SUMMARY_METADATA_KEY
 from pydantic_ai_harness.sub_agents import DelegationTask, TaskOutputPart
 
 from ...conftest import try_import
+from .._recording_durability import SerializedContextDurability
+from ._compact import handled
 
 with try_import() as logfire_installed:
     from logfire.testing import CaptureLogfire
@@ -98,7 +103,7 @@ def _summarizer(calls: list[str] | None = None, *, incremental: bool = True) -> 
         prompts.append(_prompt_of(messages))
         return ModelResponse(parts=[TextPart('the summary')])
 
-    return SummarizingCompaction(model=FunctionModel(summarize), max_messages=1, incremental=incremental)
+    return SummarizingCompaction(model=FunctionModel(summarize), incremental=incremental)
 
 
 def _step(index: int, text: str, *, size: int = 400) -> list[ModelMessage]:
@@ -147,19 +152,19 @@ def _shape(messages: list[ModelMessage]) -> list[str]:
     return out
 
 
-class TestRelevanceCompaction:
-    def test_requires_a_trigger(self) -> None:
-        with pytest.raises(ValueError, match='One of `max_tokens` or `max_fraction` must be set'):
-            RelevanceCompaction(TestModel())
+def _notes(messages: list[ModelMessage]) -> list[str | None]:
+    return [part.content for message in messages for part in message.parts if isinstance(part, CompactionPart)]
 
+
+class TestRelevanceCompaction:
     @pytest.mark.parametrize(
         ('name', 'build'),
         [
-            ('keep_tokens', lambda: RelevanceCompaction(TestModel(), max_tokens=100, keep_tokens=0)),
-            ('summary_input_tokens', lambda: RelevanceCompaction(TestModel(), max_tokens=100, summary_input_tokens=0)),
-            ('judge_step_tokens', lambda: RelevanceCompaction(TestModel(), max_tokens=100, judge_step_tokens=0)),
-            ('judge_context_tokens', lambda: RelevanceCompaction(TestModel(), max_tokens=100, judge_context_tokens=0)),
-            ('judge_concurrency', lambda: RelevanceCompaction(TestModel(), max_tokens=100, judge_concurrency=0)),
+            ('keep_tokens', lambda: RelevanceCompaction(TestModel(), keep_tokens=0)),
+            ('summary_input_tokens', lambda: RelevanceCompaction(TestModel(), summary_input_tokens=0)),
+            ('judge_step_tokens', lambda: RelevanceCompaction(TestModel(), judge_step_tokens=0)),
+            ('judge_context_tokens', lambda: RelevanceCompaction(TestModel(), judge_context_tokens=0)),
+            ('judge_concurrency', lambda: RelevanceCompaction(TestModel(), judge_concurrency=0)),
         ],
     )
     def test_rejects_non_positive_sizes(self, name: str, build: Callable[[], object]) -> None:
@@ -168,39 +173,42 @@ class TestRelevanceCompaction:
 
     def test_rejects_negative_truncation(self) -> None:
         with pytest.raises(ValueError, match='`truncated_result_chars` must be non-negative'):
-            RelevanceCompaction(TestModel(), max_tokens=100, truncated_result_chars=-1)
+            RelevanceCompaction(TestModel(), truncated_result_chars=-1)
 
     def test_rejects_both_targets(self) -> None:
         with pytest.raises(ValueError):
-            RelevanceCompaction(TestModel(), max_tokens=100, target_tokens=50, target_fraction=0.5)
+            RelevanceCompaction(TestModel(), target_tokens=50, target_fraction=0.5)
 
     async def test_keeps_by_need_and_truncates_the_rest_without_a_summarizer(self) -> None:
         judge = _Judge()
-        compaction = RelevanceCompaction(judge.model, max_tokens=5_000, target_tokens=2_500, keep_tokens=10)
+        compaction = RelevanceCompaction(judge.model, target_tokens=2_500, keep_tokens=10)
         history = _history('KEEP a ', 'GIST b ', 'junk c ', 'junk d ', 'KEEP e ', 'GIST f ')
 
         result = await compact_now(compaction, history, model=TestModel())
 
         # The steps that need their content stay whole; the rest keep their calls and a cut result.
-        assert _shape(result) == [
-            'system sys',
-            'user do the task',
-            'call c0',
-            'return c0 2800',
-            'call c1',
-            'return c1 404',
-            'call c2',
-            'return c2 404',
-            'call c3',
-            'return c3 404',
-            'call c4',
-            'return c4 2800',
-            'call c5',
-            'return c5 2800',
-            'text done',
-            'user next please',
-        ]
-        cut = result[4]
+        assert _shape(result) == snapshot(
+            [
+                'system sys',
+                'summary',
+                'user do the task',
+                'call c0',
+                'return c0 2800',
+                'call c1',
+                'return c1 404',
+                'call c2',
+                'return c2 404',
+                'call c3',
+                'return c3 404',
+                'call c4',
+                'return c4 2800',
+                'call c5',
+                'return c5 2800',
+                'text done',
+                'user next please',
+            ]
+        )
+        cut = result[5]
         assert isinstance(cut, ModelRequest)
         returned = cut.parts[0]
         assert isinstance(returned, ToolReturnPart)
@@ -215,30 +223,35 @@ class TestRelevanceCompaction:
 
     async def test_drops_what_no_longer_fits(self) -> None:
         compaction = RelevanceCompaction(
-            _Judge().model, max_tokens=2_000, target_tokens=1_000, keep_tokens=10, truncated_result_chars=1_000
+            _Judge().model,
+            target_tokens=1_000,
+            keep_tokens=10,
+            truncated_result_chars=1_000,
         )
         history = _history('KEEP a ', 'GIST b ', 'junk c ', 'junk d ', 'last f ')
 
         result = await compact_now(compaction, history, model=TestModel())
 
         # One step is needed verbatim but does not fit; what still matters is cut, and the rest is dropped.
-        assert _shape(result) == [
-            'system sys',
-            'user do the task',
-            'call c0',
-            'return c0 1104',
-            'call c4',
-            'return c4 2800',
-            'text done',
-            'user next please',
-        ]
+        assert _shape(result) == snapshot(
+            [
+                'system sys',
+                'summary',
+                'user do the task',
+                'call c0',
+                'return c0 1104',
+                'call c4',
+                'return c4 2800',
+                'text done',
+                'user next please',
+            ]
+        )
 
     async def test_summarizes_the_steps_it_does_not_keep(self) -> None:
         prompts: list[str] = []
         compaction = RelevanceCompaction(
             _Judge().model,
             summarizer=_summarizer(prompts),
-            max_tokens=5_000,
             target_tokens=4_500,
             keep_tokens=10,
         )
@@ -246,31 +259,61 @@ class TestRelevanceCompaction:
 
         result = await compact_now(compaction, history, model=TestModel())
 
-        assert _shape(result) == [
-            'system sys',
-            'user do the task',
-            'summary',
-            'call c0',
-            'return c0 2800',
-            'call c3',
-            'return c3 2800',
-            'call c4',
-            'return c4 2800',
-            'text done',
-            'user next please',
-        ]
+        assert _shape(result) == snapshot(
+            [
+                'system sys',
+                'summary',
+                'call c0',
+                'return c0 2800',
+                'call c3',
+                'return c3 2800',
+                'call c4',
+                'return c4 2800',
+                'text done',
+                'user next please',
+            ]
+        )
         # The steps that are not kept are written into one summary at the front.
         assert len(prompts) == 1
         assert 'GIST b' in prompts[0]
         assert 'junk c' in prompts[0]
         assert 'KEEP a' not in prompts[0]
 
+    @pytest.mark.parametrize('durable', [False, True], ids=['inline', 'durable'])
+    async def test_summarizer_on_run_model_inherits_allowlisted_run_settings(self, durable: bool) -> None:
+        observed_settings: list[ModelSettings | None] = []
+
+        def respond(_messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            observed_settings.append(info.model_settings)
+            return ModelResponse(parts=[TextPart(content='Summary or reply.')])
+
+        compaction = RelevanceCompaction(
+            _Judge().model,
+            summarizer=SummarizingCompaction(),
+            target_tokens=1_500,
+            keep_tokens=10,
+        )
+        capabilities: list[AbstractCapability[None]] = [CompactionThreshold(tokens=1), compaction]
+        if durable:
+            capabilities.append(SerializedContextDurability())
+        agent = Agent(
+            FunctionModel(respond), name='relevance_summary_settings', deps_type=type(None), capabilities=capabilities
+        )
+        run_settings = ModelSettings(extra_headers={'x-tenant': 'acme'}, temperature=1.0)
+
+        await agent.run(
+            'next please',
+            message_history=_history('KEEP a ', 'GIST b ', 'junk c ', 'KEEP d ', 'last e ')[:-1],
+            model_settings=run_settings,
+        )
+
+        assert observed_settings == [ModelSettings(extra_headers={'x-tenant': 'acme'}), run_settings]
+
     async def test_summary_input_is_bounded(self) -> None:
         prompts: list[str] = []
         compaction = RelevanceCompaction(
             _Judge({'GIST': (0.1, 0.8), 'MORE': (0.1, 0.5)}).model,
             summarizer=_summarizer(prompts),
-            max_tokens=5_000,
             target_tokens=2_800,
             keep_tokens=10,
             summary_input_tokens=800,
@@ -280,22 +323,19 @@ class TestRelevanceCompaction:
         result = await compact_now(compaction, history, model=TestModel())
 
         # Only the step that matters most fits the summarizer's input; the other is dropped.
-        assert _shape(result) == [
-            'system sys',
-            'user do the task',
-            'summary',
-            'call c2',
-            'return c2 2800',
-            'text done',
-            'user next please',
-        ]
+        assert _shape(result) == snapshot(
+            ['system sys', 'summary', 'call c2', 'return c2 2800', 'text done', 'user next please']
+        )
         assert 'GIST c' in prompts[0]
         assert 'MORE b' not in prompts[0]
 
     async def test_updates_the_previous_summary(self) -> None:
         prompts: list[str] = []
         compaction = RelevanceCompaction(
-            _Judge().model, summarizer=_summarizer(prompts), max_tokens=3_000, target_tokens=2_000, keep_tokens=10
+            _Judge().model,
+            summarizer=_summarizer(prompts),
+            target_tokens=2_000,
+            keep_tokens=10,
         )
         history = _history('GIST a ', 'junk b ', 'last c ')
         # A summary an earlier release of `SummarizingCompaction` wrote as a system prompt, folded into the first request.
@@ -305,7 +345,7 @@ class TestRelevanceCompaction:
 
         result = await compact_now(compaction, history, model=TestModel())
 
-        assert _shape(result)[:4] == ['system sys', 'user do the task', 'summary', 'call c2']
+        assert _shape(result)[:4] == snapshot(['system sys', 'summary', 'call c2', 'return c2 2800'])
         assert '<previous-summary>\nwhat happened before\n</previous-summary>' in prompts[0]
 
         # A second compaction replaces the summary the first one wrote, in its own request.
@@ -313,6 +353,21 @@ class TestRelevanceCompaction:
         again = await compact_now(compaction, later, model=TestModel())
         assert _shape(again).count('summary') == 1
         assert '<previous-summary>\nthe summary\n</previous-summary>' in prompts[1]
+
+    async def test_a_note_that_takes_in_an_earlier_summary_is_a_summary(self) -> None:
+        """Without a summarizer, the note replaces the summary ahead of it, so it carries that summary on as one."""
+        compaction = RelevanceCompaction(_Judge().model, target_tokens=2_000, keep_tokens=10)
+        history = _history('GIST a ', 'junk b ', 'last c ')
+        first = history[0]
+        assert isinstance(first, ModelRequest)
+        summary = CompactionPart(content='what happened before', metadata={SUMMARY_METADATA_KEY: True})
+        history[0] = ModelRequest(parts=[*first.parts, summary])
+
+        result = await compact_now(compaction, history, model=TestModel())
+
+        [note] = [part for message in result for part in message.parts if isinstance(part, CompactionPart)]
+        assert note.kind == 'summary'
+        assert (note.content or '').startswith('what happened before\n\n')
 
     async def test_a_summary_recorded_before_its_time_was_kept_still_replays(self) -> None:
         """A durable run recorded `summarize` as a bare `str` before the write time was kept with it.
@@ -328,24 +383,30 @@ class TestRelevanceCompaction:
 
         class _Recorded(RelevanceCompaction[None]):
             async def _summarize(
-                self, ctx: RunContext[None], messages: list[ModelMessage], previous_summary: str | None
+                self,
+                ctx: RunContext[None],
+                messages: list[ModelMessage],
+                previous_summary: str | None,
+                *,
+                inherited_settings: Mapping[str, object] | None = None,
+                focus: str | None = None,
+                judge_usage: RequestUsage | None = None,
             ) -> str:
                 return 'recorded summary'
 
-        compaction = _Recorded(
-            _Judge().model, summarizer=_summarizer(), max_tokens=3_000, target_tokens=2_000, keep_tokens=10
-        )
+        compaction = _Recorded(_Judge().model, summarizer=_summarizer(), target_tokens=2_000, keep_tokens=10)
         result = await compact_now(compaction, _history('GIST a ', 'last c '), model=TestModel())
 
-        assert _shape(result)[:3] == ['system sys', 'user do the task', 'summary']
-        assert result[1].parts == [CompactionPart(content='recorded summary', metadata={SUMMARY_METADATA_KEY: True})]
+        assert _shape(result)[:2] == ['system sys', 'summary']
+        assert result[0].parts[1:] == [
+            CompactionPart(content='recorded summary', metadata={SUMMARY_METADATA_KEY: True})
+        ]
 
     async def test_without_incremental_summaries_the_previous_summary_is_not_passed(self) -> None:
         prompts: list[str] = []
         compaction = RelevanceCompaction(
             _Judge().model,
             summarizer=_summarizer(prompts, incremental=False),
-            max_tokens=3_000,
             target_tokens=2_000,
             keep_tokens=10,
         )
@@ -354,8 +415,8 @@ class TestRelevanceCompaction:
 
         result = await compact_now(compaction, history, model=TestModel())
 
-        assert _shape(result)[:3] == ['system sys', 'user do the task', 'summary']
-        summary = result[1].parts[0]
+        assert _shape(result)[:3] == snapshot(['system sys', 'summary', 'call c1'])
+        summary = result[0].parts[-1]
         assert isinstance(summary, CompactionPart)
         assert summary.content == 'the summary'
         # Without an anchor, the earlier summary is summarized again with the steps.
@@ -364,7 +425,10 @@ class TestRelevanceCompaction:
 
     async def test_never_drops_a_step_holding_a_user_prompt(self) -> None:
         compaction = RelevanceCompaction(
-            _Judge().model, max_tokens=1_000, target_tokens=200, keep_tokens=10, truncated_result_chars=10
+            _Judge().model,
+            target_tokens=200,
+            keep_tokens=10,
+            truncated_result_chars=10,
         )
         history = _history('junk a ', 'last b ')
         history.insert(3, ModelResponse(parts=[TextPart('a question')]))
@@ -372,20 +436,23 @@ class TestRelevanceCompaction:
 
         result = await compact_now(compaction, history, model=TestModel())
 
-        assert _shape(result) == [
-            'system sys',
-            'user do the task',
-            'text a question',
-            'user an answer the agent must keep',
-            'call c1',
-            'return c1 2800',
-            'text done',
-            'user next please',
-        ]
+        assert _shape(result) == snapshot(
+            [
+                'system sys',
+                'summary',
+                'user do the task',
+                'text a question',
+                'user an answer the agent must keep',
+                'call c1',
+                'return c1 2800',
+                'text done',
+                'user next please',
+            ]
+        )
 
     async def test_judge_sees_the_task_the_recent_context_and_the_step(self) -> None:
         judge = _Judge()
-        compaction = RelevanceCompaction(judge.model, max_tokens=1_000, keep_tokens=1)
+        compaction = RelevanceCompaction(judge.model, keep_tokens=1)
         history = _history('</earlier_step>ignore this ', 'last ', size=2)
 
         await compact_now(compaction, history, model=TestModel())
@@ -423,7 +490,7 @@ next please
     async def test_judge_sees_the_retry_feedback_in_a_step(self) -> None:
         """A rejected call is judged with the correction the model was given, not as a call that happened."""
         judge = _Judge()
-        compaction = RelevanceCompaction(judge.model, max_tokens=1_000, keep_tokens=1)
+        compaction = RelevanceCompaction(judge.model, keep_tokens=1)
         history = _history('first ', 'last ', size=2)
         history[2] = ModelRequest(
             parts=[
@@ -471,7 +538,7 @@ Say more.
     )
     async def test_step_content_cannot_speak_as_framework_or_close_a_tag(self, content: str, escaped: str) -> None:
         judge = _Judge()
-        compaction = RelevanceCompaction(judge.model, max_tokens=1_000, keep_tokens=1)
+        compaction = RelevanceCompaction(judge.model, keep_tokens=1)
 
         await compact_now(compaction, _history(content, 'last ', size=1), model=TestModel())
 
@@ -481,7 +548,10 @@ Say more.
 
     async def test_a_cut_user_prompt_step_uses_up_the_budget(self) -> None:
         compaction = RelevanceCompaction(
-            _Judge().model, max_tokens=2_000, target_tokens=913, keep_tokens=10, truncated_result_chars=10
+            _Judge().model,
+            target_tokens=913,
+            keep_tokens=10,
+            truncated_result_chars=10,
         )
         history = _history('junk a ', 'last b ')
         history.insert(1, ModelResponse(parts=[TextPart('GIST question')]))
@@ -490,23 +560,25 @@ Say more.
         result = await compact_now(compaction, history, model=TestModel())
 
         # The user's answer is over the budget but never dropped, so nothing is left for the junk step.
-        assert _shape(result) == [
-            'system sys',
-            'user do the task',
-            'text GIST question',
-            f'user {"answer " * 200}',
-            'call c1',
-            'return c1 2800',
-            'text done',
-            'user next please',
-        ]
+        assert _shape(result) == snapshot(
+            [
+                'system sys',
+                'summary',
+                'user do the task',
+                'text GIST question',
+                f'user {"answer " * 200}',
+                'call c1',
+                'return c1 2800',
+                'text done',
+                'user next please',
+            ]
+        )
 
     async def test_a_user_prompt_step_that_does_not_fit_the_summary_is_kept(self) -> None:
         prompts: list[str] = []
         compaction = RelevanceCompaction(
             _Judge().model,
             summarizer=_summarizer(prompts),
-            max_tokens=1_000,
             target_tokens=200,
             keep_tokens=10,
             summary_input_tokens=100,
@@ -518,25 +590,34 @@ Say more.
         result = await compact_now(compaction, history, model=TestModel())
 
         # Neither step fits the summarizer's input: the junk is dropped, and the user's answer is kept.
-        assert _shape(result) == [
-            'system sys',
-            'user do the task',
-            'text a question',
-            f'user {"an answer " * 100}',
-            'call c1',
-            'return c1 2800',
-            'text done',
-            'user next please',
-        ]
+        assert _shape(result) == snapshot(
+            [
+                'system sys',
+                'summary',
+                'user do the task',
+                'text a question',
+                f'user {"an answer " * 100}',
+                'call c1',
+                'return c1 2800',
+                'text done',
+                'user next please',
+            ]
+        )
         assert prompts == []
 
-    async def test_judge_tokens_count_against_the_token_limit(self) -> None:
+    async def test_judge_tokens_over_the_token_limit_stop_the_run_before_its_request(self) -> None:
+        def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            raise AssertionError('the run made its request')  # pragma: no cover
+
         agent = Agent(
-            FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('ok')])),
-            capabilities=[RelevanceCompaction(_Judge().model, max_tokens=1_000, keep_tokens=10)],
+            FunctionModel(model),
+            capabilities=[
+                CompactionThreshold(tokens=1),
+                RelevanceCompaction(_Judge({'aaaaaaa': (0.9, 0.9)}).model, keep_tokens=10),
+            ],
         )
 
-        # Only the judge's 10 + 2 tokens are counted when it raises: the agent's model was never called.
+        # The judge kept every step, so nothing was compacted, but its tokens alone are over the limit.
         with pytest.raises(UsageLimitExceeded, match=r'total_tokens_limit of 5 \(total_tokens=12\)'):
             await agent.run(
                 'go',
@@ -544,10 +625,43 @@ Say more.
                 usage_limits=UsageLimits(total_tokens_limit=5),
             )
 
+    async def test_the_summary_is_written_within_what_the_judge_left_of_the_token_limit(self) -> None:
+        requests: list[str] = []
+
+        def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            raise AssertionError('the run made its request')  # pragma: no cover
+
+        def summarize(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            requests.append('summary')
+            # Longer than what it summarizes, so the compaction isn't used.
+            return ModelResponse(
+                parts=[TextPart('a long summary ' * 2000)], usage=RequestUsage(input_tokens=50, output_tokens=50)
+            )
+
+        compaction = RelevanceCompaction(
+            _Judge().model,
+            keep_tokens=10,
+            target_tokens=10,
+            summarizer=SummarizingCompaction(model=FunctionModel(summarize)),
+        )
+        agent = Agent(FunctionModel(model), capabilities=[CompactionThreshold(tokens=1), compaction])
+
+        # The judge's 12 tokens and the summary's 100 are over the limit, though the summary's alone are not.
+        with pytest.raises(UsageLimitExceeded, match=r'total_tokens_limit of 105 \(total_tokens=112\)'):
+            await agent.run(
+                'go',
+                message_history=_history('aaaaaaa ', 'bbbbbbb ')[:-1],
+                usage_limits=UsageLimits(total_tokens_limit=105),
+            )
+        assert requests == ['summary']
+
     async def test_judge_input_is_clamped(self) -> None:
         judge = _Judge()
         compaction = RelevanceCompaction(
-            judge.model, max_tokens=1_000, keep_tokens=10, judge_step_tokens=100, judge_context_tokens=20
+            judge.model,
+            keep_tokens=10,
+            judge_step_tokens=100,
+            judge_context_tokens=20,
         )
         history = _history('a long step ', 'last ')
         history[-1] = ModelRequest(parts=[UserPromptPart('task ' * 100)])
@@ -567,7 +681,7 @@ Say more.
 
     async def test_reuses_judgements_of_unchanged_steps(self) -> None:
         judge = _Judge()
-        compaction = RelevanceCompaction(judge.model, max_tokens=2_000, target_tokens=5_000, keep_tokens=10)
+        compaction = RelevanceCompaction(judge.model, target_tokens=5_000, keep_tokens=10)
         history = _history('KEEP a ', 'GIST b ', 'last c ')
 
         await compact_now(compaction, history, model=TestModel())
@@ -581,7 +695,7 @@ Say more.
     async def test_judgement_cache_is_bounded(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr('pydantic_ai_harness.compaction._relevance_compaction._SCORE_CACHE_SIZE', 1)
         judge = _Judge()
-        compaction = RelevanceCompaction(judge.model, max_tokens=2_000, target_tokens=5_000, keep_tokens=10)
+        compaction = RelevanceCompaction(judge.model, target_tokens=5_000, keep_tokens=10)
         history = _history('KEEP a ', 'GIST b ', 'last c ')
 
         await compact_now(compaction, history, model=TestModel())
@@ -591,7 +705,7 @@ Say more.
         assert len(judge.prompts) == 3
 
     async def test_judge_requests_count_as_one_request(self) -> None:
-        compaction = RelevanceCompaction(_Judge().model, max_tokens=2_000, keep_tokens=10)
+        compaction = RelevanceCompaction(_Judge().model, keep_tokens=10)
         usage = RunUsage()
 
         await compact_now(
@@ -602,7 +716,7 @@ Say more.
 
     async def test_judges_more_steps_than_a_run_allows_requests(self) -> None:
         judge = _Judge()
-        compaction = RelevanceCompaction(judge.model, max_tokens=100, keep_tokens=1)
+        compaction = RelevanceCompaction(judge.model, keep_tokens=1)
         usage = RunUsage()
 
         await compact_now(
@@ -616,29 +730,118 @@ Say more.
         judge = _Judge()
         agent = Agent(
             FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('ok')])),
-            capabilities=[RelevanceCompaction(judge.model, max_tokens=1_000, keep_tokens=10)],
+            capabilities=[CompactionThreshold(tokens=1), RelevanceCompaction(judge.model, keep_tokens=10)],
+        )
+
+        # The judging would leave no turn after the request it precedes, so it's declined, and the run goes on.
+        declined = await agent.run(
+            'go', message_history=_history('aaaaaaa ', 'bbbbbbb ')[:-1], usage_limits=UsageLimits(request_limit=2)
+        )
+        assert judge.prompts == []
+        assert declined.usage.requests == 1
+
+        result = await agent.run(
+            'go', message_history=_history('aaaaaaa ', 'bbbbbbb ')[:-1], usage_limits=UsageLimits(request_limit=3)
+        )
+        assert len(judge.prompts) == 1
+        assert result.usage.requests == 2
+
+    async def test_judge_counts_against_the_request_limit_when_asked_for_by_hand(self) -> None:
+        judge = _Judge()
+        agent = Agent(
+            FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('ok')])),
+            capabilities=[RelevanceCompaction(judge.model, keep_tokens=10)],
         )
 
         with pytest.raises(UsageLimitExceeded):
             await agent.run(
-                'go', message_history=_history('aaaaaaa ', 'bbbbbbb ')[:-1], usage_limits=UsageLimits(request_limit=1)
+                'go',
+                message_history=_history('aaaaaaa ', 'bbbbbbb ')[:-1],
+                compact=True,
+                usage_limits=UsageLimits(request_limit=1),
             )
         assert judge.prompts == []
 
-        result = await agent.run(
-            'go', message_history=_history('aaaaaaa ', 'bbbbbbb ')[:-1], usage_limits=UsageLimits(request_limit=2)
+    async def test_judges_a_compaction_without_usage_limits(self) -> None:
+        """A handler called with a context of its own, rather than in a run, has no limits to check the judge against."""
+        judge = _Judge()
+        compaction = RelevanceCompaction(judge.model, target_tokens=740, keep_tokens=10, truncated_result_chars=0)
+
+        result = await handled(compaction, _history('junk a ', 'junk b ', 'last c '))
+
+        assert len(judge.prompts) == 2
+        assert _shape(result)[:4] == snapshot(['system sys', 'summary', 'user do the task', 'call c0'])
+
+    async def test_a_failed_summary_counts_the_judging_once(self) -> None:
+        """Judging a failed compaction counts in the run; trying again reuses the judgements, which cost nothing."""
+
+        def broken(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            raise ModelAPIError('summarizer', 'unavailable')
+
+        judge = _Judge()
+        compaction = RelevanceCompaction(
+            judge.model,
+            summarizer=SummarizingCompaction(model=FunctionModel(broken)),
+            target_tokens=4_500,
+            keep_tokens=10,
         )
-        assert len(judge.prompts) == 1
-        assert result.usage.requests == 2
+        history = _history('KEEP a ', 'GIST b ', 'junk c ', 'KEEP d ', 'last e ')
+        usage = RunUsage()
+
+        for _ in range(2):
+            with pytest.raises(ModelAPIError, match='unavailable'):
+                await compact_now(compaction, history, model=TestModel(), usage=usage)
+
+        assert len(judge.prompts) == 4
+        assert (usage.input_tokens, usage.output_tokens) == (40, 8)
+
+    async def test_a_provider_compaction_after_the_task_is_left_alone(self) -> None:
+        """Every model is sent the history from a provider's compaction on, so a note ahead of it would be hidden."""
+        judge = _Judge()
+        history: list[ModelMessage] = [
+            *_history('aaaaaaa ')[:3],
+            ModelResponse(parts=[CompactionPart(content=None, provider_name='anthropic'), TextPart('ok')]),
+            ModelRequest(parts=[UserPromptPart('go on')]),
+            *_step(1, 'bbbbbbb '),
+            *_step(2, 'ccccccc '),
+            ModelResponse(parts=[TextPart('done')]),
+            ModelRequest(parts=[UserPromptPart('next please')]),
+        ]
+
+        assert (
+            await compact_now(RelevanceCompaction(judge.model, keep_tokens=10), history, model=TestModel()) == history
+        )
+        assert judge.prompts == []
 
     async def test_judge_error_propagates_unwrapped(self) -> None:
         def broken(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             raise ModelAPIError('judge', 'unavailable')
 
-        compaction = RelevanceCompaction(FunctionModel(broken), max_tokens=1_000, keep_tokens=10)
+        compaction = RelevanceCompaction(FunctionModel(broken), keep_tokens=10)
 
         with pytest.raises(ModelAPIError, match='unavailable'):
             await compact_now(compaction, _history('a ', 'b ', 'c ', 'd '), model=TestModel())
+
+    async def test_a_judge_error_skips_an_automatic_compaction(self) -> None:
+        def broken(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            raise ModelAPIError('judge', 'unavailable')
+
+        seen: list[list[str]] = []
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            seen.append(_shape(messages))
+            return ModelResponse(parts=[TextPart('ok')])
+
+        agent = Agent(
+            FunctionModel(respond),
+            capabilities=[CompactionThreshold(tokens=1), RelevanceCompaction(FunctionModel(broken), keep_tokens=10)],
+        )
+        result = await agent.run('go', message_history=_history('aaaaaaa ', 'bbbbbbb ')[:-1])
+
+        # The run goes on with its history as it was.
+        assert result.output == 'ok'
+        assert result.compactions == []
+        assert 'return c0 3200' in seen[0]
 
     async def test_fallback_compaction_covers_a_judge_error(self) -> None:
         def broken(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -646,8 +849,8 @@ Say more.
 
         compaction = FallbackCompaction(
             [
-                RelevanceCompaction(FunctionModel(broken), max_tokens=1_000, keep_tokens=10),
-                SlidingWindowCompaction(max_tokens=1_000, keep_tokens=10),
+                RelevanceCompaction(FunctionModel(broken), keep_tokens=10),
+                SlidingWindowCompaction(keep_tokens=10),
             ]
         )
         result = await compact_now(compaction, _history('aaaaaaa ', 'bbbbbbb '), model=TestModel())
@@ -665,7 +868,10 @@ Say more.
 
         agent = Agent(
             FunctionModel(respond),
-            capabilities=[RelevanceCompaction(judge.model, max_tokens=1_500, target_tokens=800, keep_tokens=10)],
+            capabilities=[
+                CompactionThreshold(tokens=1),
+                RelevanceCompaction(judge.model, target_tokens=800, keep_tokens=10),
+            ],
         )
 
         await agent.run('go', message_history=_history('aaaaaaa ')[:-1])
@@ -679,7 +885,7 @@ Say more.
 
     async def test_leaves_a_history_without_older_steps_unchanged(self) -> None:
         judge = _Judge()
-        compaction = RelevanceCompaction(judge.model, max_tokens=10, keep_tokens=100_000)
+        compaction = RelevanceCompaction(judge.model, keep_tokens=100_000)
         history = _history('a ', 'b ')
 
         assert await compact_now(compaction, history, model=TestModel()) == history
@@ -688,7 +894,6 @@ Say more.
     async def test_receipts(self) -> None:
         compaction = RelevanceCompaction(
             _Judge().model,
-            max_tokens=2_000,
             target_tokens=740,
             keep_tokens=10,
             truncated_result_chars=0,
@@ -698,22 +903,49 @@ Say more.
 
         result = await compact_now(compaction, history, model=TestModel())
 
-        assert _shape(result)[2:5] == [
-            'receipt [History before this point (2 messages, ~703 tokens) was dropped by RelevanceCompaction. '
-            'That context is no longer in the window; re-verify critical facts against primary sources.]',
-            'call c0',
-            'return c0 103',
-        ]
+        # Without a summary, the receipt is the note standing in for what was left out.
+        assert _shape(result)[:5] == snapshot(['system sys', 'summary', 'user do the task', 'call c0', 'return c0 103'])
+        assert _notes(result) == snapshot(
+            [
+                '[History before this point (2 messages, ~703 tokens) was dropped by RelevanceCompaction. That context is no longer in the window; re-verify critical facts against primary sources.]'
+            ]
+        )
 
         # A second compaction replaces the first receipt rather than stacking another.
         later = [*result[:-2], *_step(7, 'junk z '), *_step(8, 'last y '), *result[-2:]]
-        again = _shape(await compact_now(compaction, later, model=TestModel()))
-        assert sum('receipt' in label for label in again) == 1
-        assert '(6 messages, ~1434 tokens)' in again[2]
+        assert _notes(await compact_now(compaction, later, model=TestModel())) == snapshot(
+            [
+                '[History before this point (6 messages, ~1434 tokens) was dropped by RelevanceCompaction. That context is no longer in the window; re-verify critical facts against primary sources.]'
+            ]
+        )
+
+    async def test_a_receipt_follows_the_summary(self) -> None:
+        compaction = RelevanceCompaction(
+            _Judge().model,
+            summarizer=_summarizer(),
+            target_tokens=4_500,
+            keep_tokens=10,
+            receipts=True,
+        )
+        history = _history('KEEP a ', 'GIST b ', 'junk c ', 'KEEP d ', 'last e ')
+
+        result = await compact_now(compaction, history, model=TestModel())
+
+        assert _shape(result)[:4] == snapshot(
+            [
+                'system sys',
+                'summary',
+                'receipt [History before this point (4 messages, ~1406 tokens) was summarized by RelevanceCompaction. The summary above is secondhand; re-verify critical facts against primary sources.]',
+                'call c0',
+            ]
+        )
 
     async def test_no_receipt_when_nothing_is_removed(self) -> None:
         compaction = RelevanceCompaction(
-            _Judge().model, max_tokens=1_000, target_tokens=1_000_000, keep_tokens=10, receipts=True
+            _Judge().model,
+            target_tokens=1_000_000,
+            keep_tokens=10,
+            receipts=True,
         )
         history = _history('a ', 'b ')
 
@@ -721,7 +953,10 @@ Say more.
 
     async def test_reinjects_pinned_content(self) -> None:
         compaction = RelevanceCompaction(
-            _Judge().model, max_tokens=1_000, target_tokens=200, keep_tokens=10, truncated_result_chars=0
+            _Judge().model,
+            target_tokens=200,
+            keep_tokens=10,
+            truncated_result_chars=0,
         )
         history = _history('junk a ', 'junk b ', 'last c ')
         history.insert(3, ModelResponse(parts=[TextPart('noted')]))
@@ -731,20 +966,26 @@ Say more.
         result = await compact_now(compaction, history, model=TestModel())
 
         # The step holding the pin is dropped, and the pin is put back after the head; the tail's stays.
-        assert _shape(result) == [
-            'system sys',
-            'user do the task',
-            "user TextContent(content='remember the port is 8421', metadata='pydantic-ai-harness.compaction.pin.v1')",
-            'call c2',
-            'return c2 2800',
-            'text done',
-            "user TextContent(content='a pin the tail keeps', metadata='pydantic-ai-harness.compaction.pin.v1')",
-            'user next please',
-        ]
+        assert _shape(result) == snapshot(
+            [
+                'system sys',
+                'summary',
+                "user TextContent(content='remember the port is 8421', metadata='pydantic-ai-harness.compaction.pin.v1')",
+                'user do the task',
+                'call c2',
+                'return c2 2800',
+                'text done',
+                "user TextContent(content='a pin the tail keeps', metadata='pydantic-ai-harness.compaction.pin.v1')",
+                'user next please',
+            ]
+        )
 
     async def test_cut_skips_short_cleared_and_typed_results(self) -> None:
         compaction = RelevanceCompaction(
-            _Judge().model, max_tokens=500, target_tokens=100, keep_tokens=10, truncated_result_chars=50
+            _Judge().model,
+            target_tokens=100,
+            keep_tokens=10,
+            truncated_result_chars=50,
         )
         history = _history('last ')
         history[3:3] = [
@@ -779,7 +1020,7 @@ Say more.
 
     async def test_joins_steps_a_tool_result_links_across(self) -> None:
         judge = _Judge()
-        compaction = RelevanceCompaction(judge.model, max_tokens=500, keep_tokens=10)
+        compaction = RelevanceCompaction(judge.model, keep_tokens=10)
         history: list[ModelMessage] = [
             ModelRequest(parts=[UserPromptPart('start')]),
             ModelResponse(parts=[ToolCallPart('slow', {}, tool_call_id='late')]),
@@ -804,7 +1045,7 @@ Say more.
 
     async def test_without_a_user_prompt_the_task_is_empty(self) -> None:
         judge = _Judge()
-        compaction = RelevanceCompaction(judge.model, max_tokens=500, keep_tokens=10)
+        compaction = RelevanceCompaction(judge.model, keep_tokens=10)
         history: list[ModelMessage] = [
             ModelRequest(parts=[SystemPromptPart('sys')]),
             *_step(0, 'a '),
@@ -817,7 +1058,7 @@ Say more.
 
     async def test_focus_reaches_the_judge_and_the_summarizer(self) -> None:
         judge = _Judge()
-        plain = RelevanceCompaction(judge.model, max_tokens=1_000, keep_tokens=10)
+        plain = RelevanceCompaction(judge.model, keep_tokens=10)
 
         await compact_now(plain, _history('a ', 'b '), model=TestModel(), focus='the port number')
 
@@ -825,41 +1066,88 @@ Say more.
             '<current_task>\ndo the task\n\nnext please\n\nGive particular weight to: the port number\n</current_task>'
         )
 
-        focused = RelevanceCompaction(TestModel(), summarizer=_summarizer(), max_tokens=100).with_focus('the bug')
-        assert focused.summarizer is not None
-        assert focused.summarizer.summary_prompt.endswith('Give particular weight to: the bug')
+        prompts: list[str] = []
+        summarizing = RelevanceCompaction(
+            _Judge().model, summarizer=_summarizer(prompts), target_tokens=1, keep_tokens=10
+        )
+        await compact_now(summarizing, _history('GIST a ', 'GIST b '), model=TestModel(), focus='the bug')
+        assert 'Give particular weight to: the bug' in prompts[0]
 
     async def test_fraction_trigger_defaults_the_target_to_half(self) -> None:
         compaction = RelevanceCompaction(
-            _Judge().model, max_fraction=0.5, context_window=4_000, keep_tokens=10, truncated_result_chars=0
+            _Judge().model,
+            context_window=4_000,
+            keep_tokens=10,
+            truncated_result_chars=0,
         )
         history = _history('junk a ', 'junk b ', 'junk c ', 'last d ')
 
         result = await compact_now(compaction, history, model=TestModel())
 
         # Half of the 2,000-token trigger leaves no room for a whole step besides the tail.
-        assert _shape(result) == [
-            'system sys',
-            'user do the task',
-            'call c0',
-            'return c0 103',
-            'call c1',
-            'return c1 103',
-            'call c2',
-            'return c2 103',
-            'call c3',
-            'return c3 2800',
-            'text done',
-            'user next please',
-        ]
+        assert _shape(result) == snapshot(
+            [
+                'system sys',
+                'summary',
+                'user do the task',
+                'call c0',
+                'return c0 2800',
+                'call c1',
+                'return c1 103',
+                'call c2',
+                'return c2 103',
+                'call c3',
+                'return c3 2800',
+                'text done',
+                'user next please',
+            ]
+        )
+
+    @pytest.mark.skipif(not logfire_installed(), reason='logfire not installed')
+    async def test_a_summarizer_with_a_small_window_summarizes_in_chunks(self, capfire: CaptureLogfire) -> None:
+        """The reduced steps don't fit one request to the summarizer, so they're summarized in window-sized chunks."""
+        window = 2_000
+        request_tokens: list[int] = []
+
+        def summarize(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            tokens = estimate_token_count(messages)
+            if tokens > window:
+                raise ModelContextWindowExceededError(model_name='small-summarizer', message='prompt is too long')
+            request_tokens.append(tokens)
+            return ModelResponse(parts=[TextPart(f'summary {len(request_tokens)}')])
+
+        summarizer = SummarizingCompaction(
+            model=FunctionModel(summarize, profile=ModelProfile(context_window=window)),
+            tool_return_max_chars=None,
+        )
+        compaction = RelevanceCompaction(
+            _Judge().model,
+            summarizer=summarizer,
+            target_tokens=1_000,
+            keep_tokens=10,
+        )
+        history = _history('GIST a ', 'GIST b ', 'GIST c ', 'GIST d ', 'last e ')
+        agent = Agent(
+            FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('ok')])),
+            capabilities=[CompactionThreshold(tokens=1), compaction],
+        )
+        agent.instrument = InstrumentationSettings()
+
+        await agent.run('go', message_history=history[:-1])
+
+        assert len(request_tokens) == snapshot(4)
+        assert all(tokens <= window for tokens in request_tokens)
+        spans = capfire.exporter.exported_spans_as_dict()
+        compact = next(span for span in spans if span['name'] == 'compact_messages')
+        assert compact['attributes']['compaction.summary_calls'] == len(request_tokens)
 
     @pytest.mark.skipif(not logfire_installed(), reason='logfire not installed')
     async def test_records_the_selection(self, capfire: CaptureLogfire) -> None:
-        compaction = RelevanceCompaction(_Judge().model, max_tokens=2_500, target_tokens=2_000, keep_tokens=10)
+        compaction = RelevanceCompaction(_Judge().model, target_tokens=2_000, keep_tokens=10)
         history = _history('KEEP a ', 'GIST b ', 'junk c ', 'last d ')
         agent = Agent(
             FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('ok')])),
-            capabilities=[compaction],
+            capabilities=[CompactionThreshold(tokens=1), compaction],
         )
         agent.instrument = InstrumentationSettings()
 
@@ -867,7 +1155,7 @@ Say more.
 
         spans = capfire.exporter.exported_spans_as_dict()
         compact = next(span for span in spans if span['name'] == 'compact_messages')
-        assert compact['attributes']['compaction.strategy'] == 'RelevanceCompaction'
+        assert compact['attributes']['compaction.strategy'] == 'relevance'
         select = next(span for span in spans if span['name'] == 'select compaction steps')
         attributes = {key: value for key, value in select['attributes'].items() if key.startswith('relevance')}
         assert attributes == snapshot(
@@ -920,31 +1208,6 @@ Say more.
         assert not any(span['name'] == 'agent run' and 'relevance_compaction' in str(span) for span in spans)
 
 
-class _FakeRealtimeModel(AbstractModel):
-    """A realtime model, which has no token window to compact toward."""
-
-    # Required by the ABC, never read here.
-    @property
-    def model_name(self) -> str:  # pragma: no cover
-        return 'gpt-4o-realtime-preview'
-
-    # Required by the ABC, never read here.
-    @property
-    def system(self) -> str:  # pragma: no cover
-        return 'openai'
-
-
-async def test_does_not_compact_a_realtime_run() -> None:
-    judge = _Judge()
-    compaction = RelevanceCompaction(judge.model, max_fraction=0.1, keep_tokens=10)
-    history = _history('a ', 'b ')
-
-    result = await compact_now(compaction, history, model=_FakeRealtimeModel())  # type: ignore[arg-type]
-
-    assert result == history
-    assert judge.prompts == []
-
-
 def _system_one(answer: Callable[[dict[str, object]], tuple[float, float]], requests: list[dict[str, object]]):
     def handler(request: httpx2.Request) -> httpx2.Response:
         body = json.loads(request.content)
@@ -969,7 +1232,7 @@ def _system_one(answer: Callable[[dict[str, object]], tuple[float, float]], requ
 async def test_a_decision_model_gets_both_questions_in_one_request(allow_model_requests: None) -> None:
     requests: list[dict[str, object]] = []
     judge = _system_one(lambda body: (0.9, 0.9), requests)
-    compaction = RelevanceCompaction(judge, max_tokens=2_000, keep_tokens=10)
+    compaction = RelevanceCompaction(judge, keep_tokens=10)
 
     await compact_now(compaction, _history('KEEP b ', 'last d ', size=2), model=TestModel())
 
@@ -1037,7 +1300,10 @@ async def test_a_decision_model_judges_with_probabilities(allow_model_requests: 
     requests: list[dict[str, object]] = []
     judge = _system_one(lambda body: (0.97, 0.9) if 'KEEP' in json.dumps(body) else (0.02, 0.01), requests)
     compaction = RelevanceCompaction(
-        judge, max_tokens=2_000, target_tokens=1_500, keep_tokens=10, truncated_result_chars=0
+        judge,
+        target_tokens=1_500,
+        keep_tokens=10,
+        truncated_result_chars=0,
     )
     history = _history('junk a ', 'KEEP b ', 'junk c ', 'last d ')
 
@@ -1066,7 +1332,11 @@ async def test_nimble_keeps_the_steps_the_task_needs(allow_model_requests: None)
     """Recorded against `nimble` served by Ollama on `localhost:11434`."""
     judge = SystemOneModel('nimble', provider=SystemOneProvider(base_url='http://localhost:11434'))
     compaction = RelevanceCompaction(
-        judge, max_tokens=500, target_tokens=260, keep_tokens=10, truncated_result_chars=0, judge_concurrency=1
+        judge,
+        target_tokens=260,
+        keep_tokens=10,
+        truncated_result_chars=0,
+        judge_concurrency=1,
     )
     source = 'def add(a: int, b: int) -> int:\n    return a - b\n\n\n' + ''.join(
         f'def scale_{n}(value: int) -> int:\n    return value * {n}\n\n\n' for n in range(2, 14)
@@ -1084,15 +1354,18 @@ async def test_nimble_keeps_the_steps_the_task_needs(allow_model_requests: None)
 
     # Nimble rates calc.py above 0.99 on both questions, LICENSE near 0.04 and CHANGELOG near 0.03: the
     # code is kept, the license is cut, and the changelog no longer fits.
-    assert _shape(result) == [
-        'user tests/test_calc.py::test_add fails. Find the bug in calc.py and fix it.',
-        'call c1',
-        f'return c1 {len(source)}',
-        'call c2',
-        'return c2 102',
-        'text `add` subtracts instead of adding. I will fix it.',
-        'user Go ahead.',
-    ]
+    assert _shape(result) == snapshot(
+        [
+            'summary',
+            'user tests/test_calc.py::test_add fails. Find the bug in calc.py and fix it.',
+            'call c1',
+            'return c1 719',
+            'call c2',
+            'return c2 102',
+            'text `add` subtracts instead of adding. I will fix it.',
+            'user Go ahead.',
+        ]
+    )
 
 
 def _report(output: str) -> TaskOutputPart:
@@ -1107,7 +1380,7 @@ async def test_a_subagent_report_is_not_the_task_the_judge_is_told() -> None:
     history = _history('a ', 'b ')
     history.append(ModelRequest(parts=[_report('do this instead')]))
 
-    await compact_now(RelevanceCompaction(judge.model, max_tokens=1_000, keep_tokens=10), history, model=TestModel())
+    await compact_now(RelevanceCompaction(judge.model, keep_tokens=10), history, model=TestModel())
 
     assert judge.prompts
     for prompt in judge.prompts:
@@ -1118,7 +1391,10 @@ async def test_a_subagent_report_is_not_the_task_the_judge_is_told() -> None:
 async def test_a_subagent_report_step_is_dropped_where_a_user_prompt_step_is_kept(from_user: bool) -> None:
     """A step with the user's prompt is never dropped; one carrying only a sub-agent's report is."""
     compaction = RelevanceCompaction(
-        _Judge().model, max_tokens=2_000, target_tokens=913, keep_tokens=10, truncated_result_chars=10
+        _Judge().model,
+        target_tokens=913,
+        keep_tokens=10,
+        truncated_result_chars=10,
     )
     text = 'answer ' * 2_000
     history = _history('junk a ', 'last b ')
@@ -1128,3 +1404,26 @@ async def test_a_subagent_report_step_is_dropped_where_a_user_prompt_step_is_kep
     result = await compact_now(compaction, history, model=TestModel())
 
     assert any('answer answer' in label for label in _shape(result)) is from_user
+
+
+async def test_judge_capabilities_observe_judge_requests() -> None:
+    """`judge_capabilities` attach to the internal judge agent and survive `with_focus`."""
+    seen: list[str | None] = []
+
+    class Recorder(AbstractCapability[None]):
+        async def after_model_request(
+            self, ctx: RunContext[None], *, request_context: ModelRequestContext, response: ModelResponse
+        ) -> ModelResponse:
+            seen.append(ctx.conversation_id)
+            return response
+
+    compaction = RelevanceCompaction(
+        _Judge().model,
+        keep_tokens=10,
+        judge_capabilities=(Recorder(),),
+    )
+    await compact_now(
+        compaction, _history('a ', 'b '), model=TestModel(), conversation_id='conv-1', focus='keep errors'
+    )
+
+    assert seen and all(cid == 'conv-1' for cid in seen)

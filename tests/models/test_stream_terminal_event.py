@@ -31,6 +31,10 @@ with try_import() as google_available:
     from pydantic_ai.models.google import GoogleModel
     from pydantic_ai.providers.google import GoogleProvider
 
+with try_import() as mistral_available:
+    from pydantic_ai.models.mistral import MistralModel
+    from pydantic_ai.providers.mistral import MistralProvider
+
 with try_import() as openai_available:
     from pydantic_ai.models.openai import OpenAIResponsesModel
     from pydantic_ai.providers.openai import OpenAIProvider
@@ -49,6 +53,23 @@ def _google(http_client: httpx2.AsyncClient) -> Model:
         'gemini-2.5-flash',
         provider=GoogleProvider(api_key='test', http_client=http_client, base_url='http://localhost'),
     )
+
+
+def _mistral(http_client: httpx2.AsyncClient) -> Model:
+    return MistralModel('mistral-small-latest', provider=MistralProvider(api_key='test', http_client=http_client))
+
+
+def _mistral_chunk(delta: dict[str, str], finish_reason: str | None = None, usage: dict[str, int] | None = None) -> str:
+    chunk: dict[str, object] = {
+        'id': 'chunk_1',
+        'object': 'chat.completion.chunk',
+        'created': 1,
+        'model': 'mistral-small-latest',
+        'choices': [{'index': 0, 'delta': delta, 'finish_reason': finish_reason}],
+    }
+    if usage is not None:
+        chunk['usage'] = usage
+    return f'data: {json.dumps(chunk)}\n\n'
 
 
 def _openai_responses(http_client: httpx2.AsyncClient) -> Model:
@@ -157,6 +178,24 @@ CASES = [
             + '\r\n\r\n',
         ),
         marks=(pytest.mark.skipif(not google_available(), reason='google-genai not installed'),),
+    ),
+    Case(
+        id='mistral',
+        model=_mistral,
+        # Mistral opens with the role and empty content, and reports usage on the chunk with the finish reason.
+        events=(
+            _mistral_chunk({'role': 'assistant', 'content': ''}),
+            _mistral_chunk({'content': 'Hello, th'}),
+        ),
+        terminal_events=(
+            _mistral_chunk(
+                {'content': ''},
+                finish_reason='stop',
+                usage={'prompt_tokens': 9, 'completion_tokens': 4, 'total_tokens': 13},
+            ),
+            'data: [DONE]\n\n',
+        ),
+        marks=(pytest.mark.skipif(not mistral_available(), reason='mistral not installed'),),
     ),
     Case(
         id='openai-responses',

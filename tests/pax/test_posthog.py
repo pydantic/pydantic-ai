@@ -47,7 +47,6 @@ from pydantic_ai_pax.mcp import OAuthSignIn, SignIn as MCPSignIn, TokenStore
 from pydantic_ai_pax.plugins import PluginHost, SessionStart
 from pydantic_ai_pax.plugins.loader import PluginError, PluginLoader, PluginSettingsError
 from pydantic_ai_pax.plugins.menus import Option, SettingsMenu
-from pydantic_ai_pax.runtime.session import WorkspacelessCapability
 from pydantic_ai_pax.ui.menus import dialogs
 from pydantic_ai_pax.ui.menus.field_menu import CUSTOM
 from pydantic_ai_pax.ui.menus.plugin_menu import PluginMenu, open_plugins_menu
@@ -107,7 +106,7 @@ class Shell:
             store=self.store,
             console=Console(file=self.output, width=200, force_terminal=terminal),
             commands=self.commands,
-            session_start=lambda: SessionStart(agent=Agent(TestModel()), settings=self.store.load()),
+            session_start=lambda: SessionStart(agent=Agent(TestModel())),
             builtin=(declaration,),
         )
 
@@ -127,7 +126,7 @@ class Shell:
         assert entry.loaded is not None
         plugin = entry.loaded.plugin
         assert isinstance(plugin, posthog.PostHogPlugin)
-        assert self.loader.capabilities() == [WorkspacelessCapability(plugin.for_run)]
+        assert self.loader.capabilities() == [plugin.for_run]
         capability = await plugin.for_run(RunContext[None](deps=None, model=TestModel(), usage=RunUsage()))
         assert capability is None or capability.defer_loading
         return capability
@@ -414,7 +413,7 @@ async def test_saved_key_auth_fails_closed() -> None:
     with pytest.raises(UserError, match=f'{KEY} is missing'):
         bearer()
     save_codex_credentials(account='posthog', value='{"token": "inline-secret"}')
-    with pytest.raises(UserError, match='reference is invalid'):
+    with pytest.raises(UserError, match='key choice is invalid'):
         bearer()
 
 
@@ -500,7 +499,7 @@ async def test_a_corrupt_key_reference_still_loads_so_the_menu_can_fix_it(
     shell = Shell(tmp_path)
     script(monkeypatch, lists=[])
     await shell.loader.enable('posthog')
-    assert 'The saved PostHog key reference is invalid.' in shell.output.getvalue()
+    assert 'The saved PostHog key choice is invalid.' in shell.output.getvalue()
     source = PostHogSource(PluginHost[None](name='posthog', console=Console(), settings={}))
     [key, *_] = source.rows()
     assert key.note == 'needs a key' and source.current(key) == '(invalid)'

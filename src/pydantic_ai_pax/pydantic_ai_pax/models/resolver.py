@@ -1,16 +1,19 @@
 """Model names to models: provider integrations loaded on demand, accounts, profiles, and `chain:` fallbacks."""
 
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
+from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
 from functools import partial
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Self
 
-from anyio import to_thread
+from anyio import CancelScope, Lock, to_thread
 from rich.console import Console
 
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.models import Model
+from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.settings_store import SettingsStore
+from pydantic_ai_pax.models import CONNECTIONS, hosted
 from pydantic_ai_pax.models.profiles import ALL, DEFAULT, ModelRef, base_model, parse_model, with_profile
 from pydantic_ai_pax.plugins import (
     ModelProvider,
@@ -55,6 +58,43 @@ def _check_built(provider: str, built: Mapping[str, str], *, plugin: bool) -> No
             raise _no_api_key(provider)
 
 
+class CodexProviderHold:
+    """Hold one entry on each cached Codex provider until closed, so turns exiting a model leave it open."""
+
+    def __init__(self, providers: 'dict[str, OpenAICodexProvider]') -> None:
+        self.providers = providers
+        self._stack = AsyncExitStack()
+        self._held: set[OpenAICodexProvider] = set()
+        self._lock = Lock()
+
+    async def hold(self, provider: 'OpenAICodexProvider') -> 'OpenAICodexProvider':
+        """Enter `provider` once on this stack, leaving it open until `aclose`."""
+        async with self._lock:
+            if provider not in self._held:
+                await self._stack.enter_async_context(provider)
+                self._held.add(provider)
+        return provider
+
+    async def aclose(self) -> None:
+        """Close every held provider and any cached provider created synchronously without being entered."""
+        with CancelScope(shield=True):
+            async with self._lock:
+                try:
+                    for provider in self.providers.values():
+                        if provider not in self._held:
+                            await self._stack.enter_async_context(provider)
+                finally:
+                    self.providers.clear()
+                    self._held.clear()
+                    await self._stack.aclose()
+
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(self, *args: object) -> None:
+        await self.aclose()
+
+
 @dataclass(kw_only=True)
 class ModelResolver:
     """Load provider integrations on demand, retaining Codex authentication per conversation."""
@@ -66,19 +106,21 @@ class ModelResolver:
     """Sign-ins registered by loaded plugins, read per `/login` like `plugins`."""
     store: SettingsStore | None = None
     """Where a plugin sign-in saves its models."""
-    pool_accounts: Callable[[], bool] = lambda: False
-    """The `accounts.pool` setting, read per resolution so `/set` applies to the next run."""
+    settings: Callable[[], Settings] = Settings
+    """The session's settings, such as `accounts.pool`, read per resolution so `/set` applies to the next run."""
     select_default: Callable[[str], bool] = lambda model: False
     """Select a model a sign-in prefers when the session has none chosen; whether it did."""
     codex_providers: 'dict[str, OpenAICodexProvider]' = field(default_factory=dict[str, 'OpenAICodexProvider'])
     """The native Codex provider per account, which the process's sessions share; sign-ins prompt on `console`."""
+    hold_codex_provider: 'Callable[[OpenAICodexProvider], Awaitable[OpenAICodexProvider]] | None' = None
+    """Hold one entry on a cached Codex provider for the owning process's lifetime."""
     _auth: 'CodexAuth | None' = None
 
     def codex_auth(self) -> 'CodexAuth':
         if self._auth is None:
             from pydantic_ai_pax.auth import CodexAuth
 
-            self._auth = CodexAuth(self.console, providers=self.codex_providers)
+            self._auth = CodexAuth(self.console, providers=self.codex_providers, hold=self.hold_codex_provider)
         return self._auth
 
     async def login(self, args: list[str], dialogs: Dialogs | None = None) -> str:
@@ -104,6 +146,7 @@ class ModelResolver:
             self.store,
             sign_in=lambda target, dialogs: self.login([target], dialogs),
             plugins=self.logins,
+            listed=self.settings().accounts,
             # Read when an account signs out, on the loop: the menu itself is built in a worker thread.
             forget=lambda account: self.codex_auth().forget(account),
         )
@@ -141,21 +184,27 @@ class ModelResolver:
         return [member.pinned(ref.name) for member in members] if members else [name]
 
     def _chain(self, chain: str) -> list[str]:
-        """The models of a saved chain, in order."""
-        models = self.store.chains().get(chain) if self.store is not None else None
-        if not models:
+        """The models of a saved or configured chain, in order."""
+        from pydantic_ai_pax.models.chains import chains
+
+        if not (models := chains(self.store, self.settings()).get(chain)):
             raise UserError(f'No chain named {chain}. Create one with /model chains.')
         return models
 
     async def _accounts(self, ref: ModelRef) -> 'list[Account]':
-        """The accounts `@*`, or a pooled name without a profile, runs on; none for a name on one account."""
-        if ref.profile == ALL:
-            if not (members := await self._pool(ref)):
+        """The accounts `@*`, or a pooled name without a profile, runs on; none for a name on one account.
+
+        A pooled name whose provider `accounts.list` lists runs on those accounts alone, as `@*` does.
+        """
+        settings = self.settings()
+        listed = any(item.provider == ref.provider for item in settings.accounts)
+        if ref.profile == ALL or (ref.profile is None and listed and settings.pool_accounts):
+            if not (members := await self._usable(ref, await self._pool(ref.provider))):
                 raise UserError(f'No {ref.provider} account is signed in. Add one with /accounts.')
             return members
-        if ref.profile is None and ref.provider and self.pool_accounts():
-            members = await self._pool(ref)
-            return members if len(members) > 1 else []
+        if ref.profile is None and ref.provider and settings.pool_accounts:
+            members = await self._pool(ref.provider)
+            return await self._usable(ref, members) if len(members) > 1 else []
         return []
 
     async def _one_account(self, name: str) -> Model | str:
@@ -168,13 +217,16 @@ class ModelResolver:
             ref = _parse(name)
         provider = self.plugins().get(ref.provider)
         _check_built(ref.provider, built, plugin=provider is not None)
-        if ref.provider in ('openrouter', 'vllm', 'github-copilot'):
-            from pydantic_ai_pax.models import github_copilot, openrouter, vllm
+        if ref.provider in (*CONNECTIONS, 'github-copilot'):
+            from pydantic_ai_pax.models import compatible, github_copilot, openrouter
 
-            build = {'openrouter': openrouter.model, 'vllm': vllm.model, 'github-copilot': github_copilot.model}
-            return await to_thread.run_sync(partial(build[ref.provider], name, **endpoint), abandon_on_cancel=True)
+            build = {'openrouter': openrouter.model, 'github-copilot': github_copilot.model}.get(
+                ref.provider, compatible.model
+            )
+            return await to_thread.run_sync(partial(build, name, **endpoint), abandon_on_cancel=True)
         if ref.provider == 'openai-codex':
-            return self.codex_auth().model(name, **endpoint)
+            auth = self.codex_auth()
+            return await auth.model(name, **endpoint)
         if provider is not None:
             if ref.profile is None:
                 resolve = partial(provider.resolve, ref.name)
@@ -188,7 +240,7 @@ class ModelResolver:
 
                 limit_retry_after(model=model)
             return model
-        if ref.profile is not None or built:
+        if ref.profile is not None or built or ref.provider in hosted.ENDPOINTS:
             from pydantic_ai_pax.models import key_profiles
 
             return await to_thread.run_sync(partial(key_profiles.model, name, **built), abandon_on_cancel=True)
@@ -220,16 +272,19 @@ class ModelResolver:
         value = await to_thread.run_sync(lambda: store.model_settings(name).get(setting), abandon_on_cancel=True)
         return value if isinstance(value, str) else None
 
-    async def _pool(self, ref: ModelRef) -> 'list[Account]':
-        """The provider's signed-in accounts that can run `ref`, in `/accounts` order; none without a settings store.
+    async def _pool(self, provider: str) -> 'list[Account]':
+        """The provider's signed-in accounts, in `/accounts` order; none without a settings store."""
+        from pydantic_ai_pax.models.accounts import pool
+
+        store, listed = self.store, self.settings().accounts
+        return await to_thread.run_sync(lambda: pool(store, provider, listed), abandon_on_cancel=True) if store else []
+
+    async def _usable(self, ref: ModelRef, members: 'list[Account]') -> 'list[Account]':
+        """The `members` that can run `ref`.
 
         A plugin keeps its own tokens, so `/accounts` still lists a plugin account once they are gone. Building
         the model on it is what tells: the plugin raises `UserError` asking to sign in, and the pool skips it.
         """
-        from pydantic_ai_pax.models.accounts import pool
-
-        store = self.store
-        members = await to_thread.run_sync(lambda: pool(store, ref.provider), abandon_on_cancel=True) if store else []
         return [item for item in members if item.plugin_login is None or await self._builds(item.pinned(ref.name))]
 
     async def _builds(self, name: str) -> bool:
@@ -254,5 +309,8 @@ class ModelResolver:
             login=self.login,
             plugins=self.logins,
             forget=auth.forget,
-            usage=lambda item: usage_fetcher(item, codex=auth.account_provider, plugins=self.logins()),
+            listed=self.settings().accounts,
+            usage=lambda item: usage_fetcher(
+                item, codex=lambda login: auth.hold_provider(auth.account_provider(login)), plugins=self.logins()
+            ),
         )

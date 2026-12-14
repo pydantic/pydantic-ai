@@ -35,6 +35,7 @@ from .._fallback import (
     stamp_continuation_pin,
 )
 from .._unsupported_settings import suppress_warnings as suppress_unsupported_setting_warnings
+from .._utils import acquire_shielded
 from ..exceptions import ModelAPIError, UserError
 from ..messages import (
     _PYDANTIC_AI_METADATA_KEY,  # pyright: ignore[reportPrivateUsage]
@@ -129,7 +130,11 @@ class FallbackModel(Model):
                 refusal: any response with `finish_reason='content_filter'`, empty or with partial text. Naming
                 [`OutputTokenLimitExceeded`][pydantic_ai.exceptions.OutputTokenLimitExceeded] also rejects any
                 response the output token limit cut off, with `finish_reason='length'`. The agent only raises these
-                errors after a response is accepted, so in `fallback_on` each stands for that response.
+                errors after a response is accepted, so in `fallback_on` each stands for that response. Likewise,
+                naming [`ModelEmptyResponseError`][pydantic_ai.exceptions.ModelEmptyResponseError] also rejects an
+                empty response the provider ended with `finish_reason='error'`, which the agent would otherwise send
+                the retry prompt, or, when the output type allows `None`, accept as `None`; the default
+                `(ModelAPIError,)` doesn't.
 
                 Naming [`UnsupportedSettingWarning`][pydantic_ai.exceptions.UnsupportedSettingWarning] moves on
                 from a model that would ignore a setting the request relies on, like `stop_sequences`: the model
@@ -138,8 +143,8 @@ class FallbackModel(Model):
                 Response handlers only apply to non-streamed requests. A streamed request accepts
                 the response as is and emits a `UserWarning`. A request is streamed whenever
                 something consumes the run's events, including `run()` with an
-                `event_stream_handler` or an event listener. A streamed refusal or cut-off response is accepted
-                too, without a warning, as a stream's finish reason is only known once it was streamed.
+                `event_stream_handler` or an event listener. A streamed refusal, cut-off or empty error response
+                is accepted too, without a warning, as a stream's finish reason is only known once it was streamed.
         """
         super().__init__()
         self.models = [infer_model(default_model), *[infer_model(m) for m in fallback_models]]
@@ -167,7 +172,10 @@ class FallbackModel(Model):
         exc_tb: TracebackType | None,
     ) -> bool | None:
         """Exit all sub-models, closing their providers' HTTP clients."""
-        async with self._enter_lock:
+        if self._entered_count == 0:
+            # No matching `__aenter__` - keep this a no-op so the model can be entered cleanly.
+            return None
+        async with acquire_shielded(self._enter_lock):
             self._entered_count -= 1
             if self._entered_count == 0:
                 await self._exit_stack.aclose()
@@ -185,7 +193,7 @@ class FallbackModel(Model):
 
     @property
     def provider(self) -> None:
-        return None  # pragma: no cover
+        return None
 
     @property
     def model_name(self) -> str:
@@ -577,6 +585,15 @@ class FallbackModel(Model):
         merged = merge_model_settings(self.settings, model_settings)
         efforts: set[ThinkingEffort | None] = {model._unified_effort(merged) for model in self.models}
         return efforts.pop() if len(efforts) == 1 else None
+
+    def _durable_unit_messages(
+        self, messages: list[ModelMessage], model_settings: ModelSettings | None
+    ) -> list[ModelMessage]:
+        # Any candidate may serve the request, so the history is only trimmed as every one of them would trim it: one
+        # from another provider can't send the compaction part, and needs the history before it. (Approach from #14012.)
+        merged = merge_model_settings(self.settings, model_settings)
+        first, *rest = (model._durable_unit_messages(messages, merged) for model in self.models)
+        return first if all(trimmed == first for trimmed in rest) else messages
 
     def prepare_messages(
         self,

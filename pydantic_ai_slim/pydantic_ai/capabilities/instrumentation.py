@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import warnings
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import KW_ONLY, dataclass, field, replace
+from types import MethodType
 from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
 from opentelemetry.baggage import set_baggage as _otel_set_baggage
@@ -23,23 +24,28 @@ from pydantic_ai._instrumentation import (
     InstrumentationNames,
     MessageJsonCache,
     get_agent_run_baggage_attributes,
+    get_instruction_parts,
     get_instructions,
     has_stale_message_json,
     mcp_telemetry_history_ids,
     mcp_telemetry_url_ids,
+    mcp_telemetry_url_toolset_ids,
     model_request_telemetry_url_ids,
     model_response_span_capture,
     open_model_request_span,
+    record_approval_decision,
     record_exception as _record_exception,
     record_uncaught_errors as _record_uncaught_errors,
     redact_binary_content,
     root_conversation_attributes,
+    run_metadata_span_attributes,
     safe_to_json,
     serialize_any,
     tool_result_otel_value,
     track_top_level_conversation,
 )
 from pydantic_ai._output import build_retried_tool_return
+from pydantic_ai._telemetry import bind_run_span, bind_tool_call_span
 from pydantic_ai._utils import UNSET, Unset
 from pydantic_ai.exceptions import (
     ApprovalRequired,
@@ -127,6 +133,31 @@ def _default_settings() -> InstrumentationSettings:
     return InstrumentationSettings()
 
 
+def _run_otel_messages(
+    settings: InstrumentationSettings,
+    message_history: list[ModelMessage],
+    new_messages: list[ModelMessage],
+    mcp_url_ids: frozenset[str],
+) -> tuple[str, int]:
+    """The run's history as OTel messages JSON, and the index of the first entry from `new_messages`, which end it.
+
+    The index counts OTel entries, not `ModelMessage`s: a request makes one entry per role.
+    """
+    from pydantic_ai.models.instrumented import (
+        _DEFAULT_MESSAGES_TO_OTEL_MESSAGES,  # pyright: ignore[reportPrivateUsage]
+    )
+
+    convert = settings.messages_to_otel_messages
+    if isinstance(convert, MethodType) and convert.__func__ is _DEFAULT_MESSAGES_TO_OTEL_MESSAGES:
+        # The built-in conversion converts each message on its own, so the history can be converted in two
+        # pieces, converting each message once.
+        old = convert(message_history[: len(message_history) - len(new_messages)], mcp_url_ids=mcp_url_ids)
+        return safe_to_json([*old, *convert(list(new_messages), mcp_url_ids=mcp_url_ids)]).decode(), len(old)
+    otel_messages = convert(list(message_history), mcp_url_ids=mcp_url_ids)
+    all_messages = safe_to_json(otel_messages).decode()
+    return all_messages, len(otel_messages) - len(convert(list(new_messages), mcp_url_ids=mcp_url_ids))
+
+
 @dataclass
 class Instrumentation(AbstractCapability[Any]):
     """Capability that instruments agent runs with OpenTelemetry/Logfire tracing.
@@ -171,7 +202,8 @@ class Instrumentation(AbstractCapability[Any]):
     # a run — if the agent loop ever issues concurrent model requests, accesses to
     # these fields would race.
     _agent_name: str = field(default='agent', repr=False, init=False)
-    _new_message_index: int = field(default=0, repr=False, init=False)
+    _run_start: int = field(default=0, repr=False, init=False)
+    """How many messages the run's history held when it started."""
     _run_usage: RunUsage = field(default_factory=RunUsage, repr=False, init=False)
     """Usage this run recorded while its span was open, credited by `_usage_attribution`.
 
@@ -179,6 +211,8 @@ class Instrumentation(AbstractCapability[Any]):
     what a delegate records is the delegate's; this holds only what this run recorded itself.
     """
     _last_messages: list[ModelMessage] | None = field(default=None, repr=False, init=False)
+    _last_added_messages: list[ModelMessage] = field(default_factory=list[ModelMessage], repr=False, init=False)
+    """The messages this run had added when it sent `_last_messages`, including any a capability left out of it."""
     _last_model_request_parameters: ModelRequestParameters | None = field(default=None, repr=False, init=False)
     _last_formatted_instructions: str | None | Unset = field(default=UNSET, repr=False, init=False)
     """Last formatted instructions sent to the model, or `UNSET` before the first request."""
@@ -231,8 +265,10 @@ class Instrumentation(AbstractCapability[Any]):
         include_binary_content: bool = True,
         include_content: bool = True,
         include_model_request_parameters: bool = True,
+        include_message_history: bool = True,
         version: Literal[2, 3, 4, 5, 6] = DEFAULT_INSTRUMENTATION_VERSION,
         use_aggregated_usage_attribute_names: bool = True,
+        span_metadata_keys: Sequence[str] = (),
     ) -> Instrumentation:
         """Build an `Instrumentation` capability from a YAML/JSON spec.
 
@@ -260,8 +296,10 @@ class Instrumentation(AbstractCapability[Any]):
                 include_binary_content=include_binary_content,
                 include_content=include_content,
                 include_model_request_parameters=include_model_request_parameters,
+                include_message_history=include_message_history,
                 version=version,
                 use_aggregated_usage_attribute_names=use_aggregated_usage_attribute_names,
+                span_metadata_keys=span_metadata_keys,
             ),
         )
 
@@ -269,7 +307,7 @@ class Instrumentation(AbstractCapability[Any]):
         """Return a fresh copy for per-run state isolation."""
         inst = replace(self)
         inst._agent_name = (ctx.agent.name if ctx.agent else None) or 'agent'
-        inst._new_message_index = len(ctx.messages)
+        inst._run_start = len(ctx.messages)
         # Usage this run's span is accountable for, credited by `_usage_attribution` for as long as
         # the span is open in `wrap_run`; see `_run_span_end_attributes`.
         inst._run_usage = RunUsage()
@@ -308,6 +346,7 @@ class Instrumentation(AbstractCapability[Any]):
             'logfire.msg': f'{agent_name} run',
         }
         span_attributes.update(root_conversation_attributes(ctx.conversation_id))
+        span_attributes.update(run_metadata_span_attributes(settings, ctx.metadata))
 
         if (workspace_ref := ctx.workspace.ref) is not None:
             span_attributes['pydantic_ai.workspace.provider'] = workspace_ref.provider
@@ -332,6 +371,8 @@ class Instrumentation(AbstractCapability[Any]):
             # Entered with the span and exited with it, so `_run_usage` ends up holding exactly
             # the usage this run recorded — nested runs report their own on their own spans.
             _usage_attribution.accumulate(self._run_usage),
+            # The contexts the run builds from here on store the span, so it travels with them.
+            bind_run_span(span, run_id=ctx.run_id),
         ):
             token = _otel_attach(_agent_run_baggage(agent_name, ctx))
             result: AgentRunResult[Any] | None = None
@@ -408,7 +449,6 @@ class Instrumentation(AbstractCapability[Any]):
         """
         settings = self.settings
 
-        last_instructions = get_instructions(message_history, self._last_model_request_parameters)
         mcp_url_ids = (
             frozenset(model_request_telemetry_url_ids(self._last_model_request_parameters))
             if self._last_model_request_parameters is not None
@@ -418,23 +458,44 @@ class Instrumentation(AbstractCapability[Any]):
                 )
             )
         )
+        last_parameters = self._last_model_request_parameters
+        instruction_parts = get_instruction_parts(
+            message_history,
+            last_parameters,
+            url_ids=set(mcp_url_ids),
+            toolset_ids=(
+                last_parameters._telemetry_mcp_url_toolset_ids  # pyright: ignore[reportPrivateUsage]
+                if last_parameters is not None
+                else mcp_telemetry_url_toolset_ids(ctx.tool_manager.toolset)
+                if ctx.tool_manager is not None
+                else None
+            ),
+        )
         history_ids = mcp_telemetry_history_ids(message_history, mcp_url_ids)
-        otel_messages = settings.messages_to_otel_messages(list(message_history), mcp_url_ids=history_ids)
-        attrs: dict[str, Any] = {
-            'pydantic_ai.all_messages': safe_to_json(otel_messages).decode(),
-            **settings.system_instructions_attributes(last_instructions),
-        }
 
         if new_messages is None:
-            # A failed run keeps the boundary counted when it started, in `ModelMessage`s rather than
-            # `pydantic_ai.all_messages` entries, so it can be off: https://github.com/pydantic/pydantic-ai/issues/14963
-            new_message_index = self._new_message_index
-        else:
-            # Counted in `pydantic_ai.all_messages` entries, not `ModelMessage`s: a request makes one entry
-            # per role, so a system prompt and a user prompt make two.
-            new_message_index = len(otel_messages) - len(
-                settings.messages_to_otel_messages(list(new_messages), mcp_url_ids=history_ids)
+            # A failed run records the last request it sent, which ends with the run's own messages. They start at the
+            # first message carrying this run's `run_id` or a part the run added, like a request that merged the run's
+            # first request into an earlier one, or at the length of the history the run started with if that comes
+            # first, as when a history processor rebuilt the run's first message without either. There are never more
+            # of them than the run added, and that wins: a processor can put messages ahead of the history, and a
+            # request the run resumed without a prompt carries its `run_id` too.
+            added = self._last_added_messages
+            added_parts = {id(part) for message in added for part in message.parts}
+            first = next(
+                (
+                    index
+                    for index, message in enumerate(message_history)
+                    if message.run_id == ctx.run_id or any(id(part) in added_parts for part in message.parts)
+                ),
+                len(message_history),
             )
+            new_messages = message_history[max(min(first, self._run_start), len(message_history) - len(added)) :]
+        all_messages, new_message_index = _run_otel_messages(settings, message_history, new_messages, history_ids)
+        attrs: dict[str, Any] = {
+            'pydantic_ai.all_messages': all_messages,
+            **settings.system_instructions_attributes(instruction_parts),
+        }
         if new_message_index > 0:
             attrs['pydantic_ai.new_message_index'] = new_message_index
 
@@ -478,6 +539,8 @@ class Instrumentation(AbstractCapability[Any]):
     ) -> ModelResponse:
         def track_request(context: ModelRequestContext) -> None:
             self._last_messages = context.messages
+            added = ctx._appended_messages  # pyright: ignore[reportPrivateUsage]
+            self._last_added_messages = (added.messages or [])[added.new_message_index :]
             self._last_model_request_parameters = context.model_request_parameters
             current_instructions = get_instructions(context.messages, context.model_request_parameters)
             if not isinstance(self._last_formatted_instructions, Unset):
@@ -490,6 +553,7 @@ class Instrumentation(AbstractCapability[Any]):
             request_context,
             message_json_cache=self._message_json_cache,
             defer_request_attributes=True,
+            run_metadata=ctx.metadata,
         ) as (finish, _):
             captured_response: ModelResponse | None = None
             captured_time_to_first_chunk: float | None = None
@@ -621,7 +685,7 @@ class Instrumentation(AbstractCapability[Any]):
         of the failure.
         """
         names = self._instrumentation_names
-        attributes = self._tool_span_attributes(call)
+        attributes = self._tool_span_attributes(ctx, call)
         # The tool never ran: keep the `execute_tool` operation name so backends find the
         # span, but say so in the message and mark the failure stage for querying.
         attributes['logfire.msg'] = f'invalid tool call: {call.tool_name}'
@@ -633,6 +697,9 @@ class Instrumentation(AbstractCapability[Any]):
             record_exception=False,
             set_status_on_exception=False,
         ) as span:
+            if ctx.tool_call_approved:
+                # The approval was granted even though the arguments it approved don't validate.
+                record_approval_decision(span, tool_name=call.tool_name, tool_call_id=call.tool_call_id, approved=True)
             # Like any retry, recorded whether or not content is captured: why and which attempt, never what.
             _record_retry(span, names, error, ctx)
             if self.settings.include_content and span.is_recording():
@@ -644,7 +711,7 @@ class Instrumentation(AbstractCapability[Any]):
             span.set_status(StatusCode.ERROR)
         raise error
 
-    def _tool_span_attributes(self, call: ToolCallPart) -> dict[str, Any]:
+    def _tool_span_attributes(self, ctx: RunContext[Any], call: ToolCallPart) -> dict[str, Any]:
         """Build the span attributes shared by `wrap_tool_execute` and `wrap_output_process`.
 
         Both spans use `gen_ai.operation.name='execute_tool'` and the same `gen_ai.tool.*`
@@ -659,6 +726,7 @@ class Instrumentation(AbstractCapability[Any]):
             'gen_ai.tool.call.id': call.tool_call_id,
             **({names.tool_arguments_attr: call.args_as_json_str()} if include_content else {}),
             **get_agent_run_baggage_attributes(),
+            **run_metadata_span_attributes(self.settings, ctx.metadata),
             'logfire.msg': f'running tool: {call.tool_name}',
             'logfire.json_schema': to_json(
                 {
@@ -684,7 +752,7 @@ class Instrumentation(AbstractCapability[Any]):
         *,
         span_name: str,
         attributes: dict[str, Any],
-        action: Callable[[], Awaitable[Any]],
+        action: Callable[[Span], Awaitable[Any]],
         serialize_result: Callable[[Any], str],
         run_context: RunContext[Any],
         handle_tool_control_flow: bool = False,
@@ -717,7 +785,7 @@ class Instrumentation(AbstractCapability[Any]):
             set_status_on_exception=False,
         ) as span:
             try:
-                result = await action()
+                result = await action(span)
             except (CallDeferred, ApprovalRequired) as exc:
                 self._record_deferral(span, exc, handle_tool_control_flow=handle_tool_control_flow)
                 raise
@@ -798,16 +866,32 @@ class Instrumentation(AbstractCapability[Any]):
         args: ValidatedToolArgs,
         handler: WrapToolExecuteHandler,
     ) -> Any:
-        attributes = self._tool_span_attributes(call)
+        attributes = self._tool_span_attributes(ctx, call)
         if ctx.realtime:
             # Realtime spans all carry this marker (see `docs/realtime/observability.md`) so
             # backends can recognize the session tree; the tool span is shared with classic runs,
             # which stay unmarked.
             attributes['pydantic_ai.realtime'] = True
+        if (answered_by := ctx._answered_by) is not None:  # pyright: ignore[reportPrivateUsage]
+            # Identity, not content, so it's recorded whatever `include_content` says.
+            attributes['pydantic_ai.approval.answered_by'] = answered_by
+
+        async def call_with_bound_span(span: Span) -> Any:
+            if ctx.tool_call_approved:
+                # The call runs because a deferred approval was granted, so the span
+                # `_run_tool_span` opened is where the decision is applied: record it as an
+                # event on that span. (A denied call never reaches this hook; its decision
+                # is recorded by the tool-execution path when the batch's results are applied.)
+                record_approval_decision(span, tool_name=call.tool_name, tool_call_id=call.tool_call_id, approved=True)
+            # The span `_run_tool_span` opened, not the current span: a no-op tracer on some
+            # `opentelemetry-api` versions leaves an enclosing run's span current.
+            with bind_tool_call_span(span, run_id=ctx.run_id, tool_call_id=ctx.tool_call_id):
+                return await handler(args)
+
         return await self._run_tool_span(
             span_name=self._instrumentation_names.get_tool_span_name(call.tool_name),
             attributes=attributes,
-            action=lambda: handler(args),
+            action=call_with_bound_span,
             serialize_result=lambda value: tool_return_ta.dump_json(
                 tool_result_otel_value(value, self.settings)
             ).decode(),
@@ -850,6 +934,7 @@ class Instrumentation(AbstractCapability[Any]):
             'gen_ai.operation.name': 'execute_tool',
             'gen_ai.tool.name': span_target,
             **get_agent_run_baggage_attributes(),
+            **run_metadata_span_attributes(self.settings, ctx.metadata),
             'logfire.msg': f'running output function: {span_target}',
         }
         if tool_call is not None and tool_call.tool_call_id:
@@ -878,7 +963,7 @@ class Instrumentation(AbstractCapability[Any]):
         return await self._run_tool_span(
             span_name=names.get_output_tool_span_name(span_target),
             attributes=attributes,
-            action=lambda: handler(output),
+            action=lambda _span: handler(output),
             serialize_result=lambda value: safe_to_json(
                 serialize_any(tool_result_otel_value(value, self.settings))
             ).decode(),

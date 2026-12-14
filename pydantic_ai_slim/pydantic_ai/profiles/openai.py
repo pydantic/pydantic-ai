@@ -135,6 +135,11 @@ _GPT_5_PRO_EFFORTS: frozenset[OpenAIReasoningEffort] = frozenset(('medium', 'hig
 
 _GPT_6_2_MODEL_PREFIXES = ('gpt-6.2-sol', 'gpt-6.2-astra')
 
+_GPT_6_3_MODEL_PREFIXES = ('gpt-6.3-astra',)
+
+_INSTRUCTIONS_AFTER_INPUT_MODEL_PREFIXES = (*_GPT_6_2_MODEL_PREFIXES, *_GPT_6_3_MODEL_PREFIXES)
+"""The models that put the top-level `instructions` after `input`, outside the cached prefix."""
+
 _GPT_6_MODEL_PREFIXES = (
     'gpt-6-astra',
     'gpt-6-sol',
@@ -142,6 +147,7 @@ _GPT_6_MODEL_PREFIXES = (
     'gpt-6.1-sol',
     'gpt-6.1-terra',
     *_GPT_6_2_MODEL_PREFIXES,
+    *_GPT_6_3_MODEL_PREFIXES,
 )
 
 _GPT_6_ALWAYS_ON_REASONING = _ReasoningSupport(
@@ -152,6 +158,15 @@ _GPT_6_ALWAYS_ON_REASONING = _ReasoningSupport(
     efforts=frozenset(('low', 'medium', 'high', 'xhigh', 'max')),
 )
 """The GPT-6 models that always reason, at efforts `low` through `max`: they reject `effort='none'` and `'minimal'`."""
+
+_GPT_6_3_ASTRA_REASONING = _ReasoningSupport(
+    enabled_by_default=True,
+    can_be_disabled=False,
+    supports_mode=False,
+    supports_context=True,
+    efforts=frozenset(('low', 'medium', 'high', 'xhigh', 'max')),
+)
+"""GPT-6.3 Astra reasons like GPT-6.2 Astra but rejects `reasoning.mode` (live-verified 2026-12-11)."""
 
 _REASONING_SUPPORT_BY_PREFIX: dict[str, _ReasoningSupport] = {
     # GPT-6 Astra reasons by default and does not accept `effort='none'` (its guide migrates
@@ -165,6 +180,9 @@ _REASONING_SUPPORT_BY_PREFIX: dict[str, _ReasoningSupport] = {
     # https://developers.openai.com/api/docs/guides/latest-model
     'gpt-6.2-sol': _GPT_6_ALWAYS_ON_REASONING,
     'gpt-6.2-astra': _GPT_6_ALWAYS_ON_REASONING,
+    # GPT-6.3 Astra drops `reasoning.mode` ("doesn't support Pro mode"); the rest follows GPT-6.2 Astra.
+    # https://developers.openai.com/api/docs/guides/latest-model/gpt-6.3-astra
+    'gpt-6.3-astra': _GPT_6_3_ASTRA_REASONING,
     # GPT-6.1 Terra, GPT-6 Sol and Luna retain GPT-5.6's default medium reasoning and accept `effort='none'`.
     # https://developers.openai.com/api/docs/guides/latest-model
     'gpt-6.1-terra': _ReasoningSupport(
@@ -352,7 +370,8 @@ class OpenAIModelProfile(ModelProfile, total=False):
     """Whether a streamed Chat Completions response must include a non-null `finish_reason`. Default: `False`.
 
     When enabled, reaching clean EOF before any chunk supplies a `finish_reason` raises
-    [`ModelAPIError`][pydantic_ai.exceptions.ModelAPIError], instead of treating the response as a `'stop'`.
+    [`ModelConnectionError`][pydantic_ai.exceptions.ModelConnectionError] with `phase='read'`, as a stream that was
+    cut off, instead of treating the response as a `'stop'`.
     This defaults to `False` because OpenAI-compatible APIs do not consistently guarantee the field."""
 
     openai_chat_streaming_repeats_usage_totals: bool
@@ -364,7 +383,10 @@ class OpenAIModelProfile(ModelProfile, total=False):
 
     [`OpenAIProvider`][pydantic_ai.providers.openai.OpenAIProvider] enables it for `gemini*` model names, including
     through a custom `base_url`. A server that serves these names and reports per-chunk deltas instead would have its
-    usage under-reported, so turn this off in the model's profile."""
+    usage under-reported, so turn this off in the model's profile.
+
+    [`CloudflareProvider`][pydantic_ai.providers.cloudflare.CloudflareProvider] enables it because Workers AI ends a
+    stream with the totals of the per-chunk counts before them. A stream that stops early reports only its last count."""
 
     openai_chat_completion_tokens_omit_reasoning: bool
     """Whether Chat Completions `usage` leaves reasoning tokens out of `completion_tokens` and counts them only in `total_tokens`. Default: `False`.
@@ -378,6 +400,13 @@ class OpenAIModelProfile(ModelProfile, total=False):
 
     openai_chat_supports_web_search: bool
     """Whether the model supports web search in Chat Completions API. Default: `False`."""
+
+    openai_chat_url_citation_content_offsets: bool
+    """Whether a Chat Completions `url_citation` annotation's offsets span the cited text. Default: `False`.
+
+    The Chat Completions counterpart of
+    [`openai_responses_url_citation_content_offsets`][pydantic_ai.profiles.openai.OpenAIModelProfile.openai_responses_url_citation_content_offsets].
+    """
 
     openai_chat_audio_input_encoding: Literal['base64', 'uri']
     """The encoding to use for audio input in Chat Completions requests. Default: `'base64'`.
@@ -471,7 +500,8 @@ class OpenAIModelProfile(ModelProfile, total=False):
     included, with reasoning on, before anything is sent: the API rejects the combination with a 400 pointing at
     `/v1/responses` or `reasoning_effort='none'`. `OpenAIProvider` enables it for the GPT-5.4, GPT-5.6 and GPT-6
     families (verified live on gpt-5.4, gpt-5.4-mini, gpt-5.4-nano, gpt-5.6, gpt-5.6-sol, gpt-5.6-luna,
-    gpt-5.6-terra, gpt-6-luna, gpt-6-sol, gpt-6.1-terra, gpt-6-astra, gpt-6.1-sol, gpt-6.2-sol and gpt-6.2-astra).
+    gpt-5.6-terra, gpt-6-luna, gpt-6-sol, gpt-6.1-terra, gpt-6-astra, gpt-6.1-sol, gpt-6.2-sol, gpt-6.2-astra and
+    gpt-6.3-astra).
     GPT-5.4 reasons only when asked, so its tool requests are rejected only with reasoning turned on.
     `openai_model_profile` leaves it off, because the restriction is unverified on the OpenAI-compatible endpoints
     that share that profile.
@@ -509,7 +539,7 @@ class OpenAIModelProfile(ModelProfile, total=False):
     openai_responses_supports_reasoning_mode: bool
     """Whether the Responses API supports `reasoning.mode` (`'standard' | 'pro'`) for this model. Default: `False`.
 
-    Currently only supported by the GPT-5.6 family."""
+    Supported by the GPT-5.6 and GPT-6 families, except `gpt-6.3-astra`."""
 
     openai_responses_supports_reasoning_context: bool
     """Whether the Responses API accepts `reasoning.context='all_turns'` for this model. Default: `False`.
@@ -625,7 +655,8 @@ class OpenAIModelProfile(ModelProfile, total=False):
     lead the input when the chain starts or resends the history, and are left out while it continues: each response's
     history digest records them, so a request with different ones resends the history.
 
-    Set by `OpenAIProvider` for `gpt-6.2-sol` and `gpt-6.2-astra`, which put the top-level `instructions` after
+    Set by `OpenAIProvider` for `gpt-6.2-sol`, `gpt-6.2-astra` and `gpt-6.3-astra`, and by `AzureProvider` for the
+    first two (matched against the deployment name), which put the top-level `instructions` after
     `input` and bill them at the uncached rate on every request:
     https://developers.openai.com/api/docs/guides/prompt-caching#how-prefix-matching-works.
     """
@@ -693,6 +724,20 @@ class OpenAIModelProfile(ModelProfile, total=False):
     omitted), and an explicit `openai_store=True` setting is silently overridden, consistent with how
     other backend-rejected settings are dropped.
     """
+
+    openai_responses_rejects_cut_off_reasoning: bool
+    """Whether the Responses API rejects a reasoning item whose stream was cut off before the item finished.
+    Default: `False`.
+
+    When enabled, `OpenAIResponsesModel` sends the part of the reasoning summary it received as text in the model's
+    thinking tags instead of as a reasoning item, unless storage is off for the request, or the response was created
+    in background mode or over a WebSocket. In testing, OpenAI answered a request that sent such an item from a
+    response that was created with storage on (the default) with a 404 (`Item with id 'rs_…' not found`), and accepted
+    it from a response created with `openai_store=False`. `OpenAIProvider` enables it, and `OpenAIResponsesModel` turns
+    it off for an Azure OpenAI client. `openai_model_profile` leaves it off, because the behavior is unverified on the
+    OpenAI-compatible endpoints that share that profile. `OpenAIProvider(base_url=...)` keeps the flag, as a proxy to
+    OpenAI should; for another server that accepts the item, pass
+    `profile=OpenAIModelProfile(openai_responses_rejects_cut_off_reasoning=False)`."""
 
     openai_supports_input_token_counting: bool
     """Whether the provider exposes server-side input-token counting (`responses/input_tokens`). Default: `True`.
@@ -797,9 +842,15 @@ def openai_model_profile(model_name: str) -> ModelProfile:
     if reasoning.efforts is not None:
         profile['openai_reasoning_efforts'] = reasoning.efforts
     if model_name.startswith('gpt-oss'):
-        # Hosts that serve gpt-oss without a mid-conversation system role, such as OpenRouter and Bedrock Converse,
-        # render `<system>` blocks, and gpt-oss keeps to its system prompt more reliably once told what they mean, so
-        # it gets the announcement from the first request (see the field's docstring). Here rather than in
+        # gpt-oss gives a mid-conversation `system` message little more weight than the user's own words: on hosts
+        # that pass one through as a native system turn, a user message written to look like an application frame
+        # can override the application's rule, while `<system>` blocks in a user turn hold on every host measured.
+        # That's a fact about the model, not OpenAI's API (which the `True` above describes), so gpt-oss gets the
+        # blocks whatever the host offers. A provider whose route measures otherwise sets the flag in its own
+        # `model_profile`, which merges after this one.
+        profile['supports_inline_system_prompts'] = False
+        # gpt-oss keeps to its system prompt more reliably once told what the `<system>` blocks mean, so it gets the
+        # announcement from the first request (see the field's docstring). Here rather than in
         # `harmony_model_profile`, which builds on this one, because not every host of gpt-oss uses that.
         profile['default_framing_announcement'] = 'always'
     elif model_name.startswith('gpt-'):
@@ -808,6 +859,12 @@ def openai_model_profile(model_name: str) -> ModelProfile:
         profile['reinterprets_malformed_inputs'] = True
         profile['omits_handoff_evidence'] = True
         profile['ignores_stated_runtime_constraints'] = True
+        if model_name.startswith('gpt-6.1-sol'):
+            # With its native mid-conversation system role, GPT-6.1 Sol lost a request-scoped reminder once it called
+            # a tool. With sealed `<system>` blocks it kept it, and measured the same on every other cell (see
+            # `needs_sealed_system_blocks`).
+            profile['supports_inline_system_prompts'] = False
+            profile['needs_sealed_system_blocks'] = True
     return profile
 
 

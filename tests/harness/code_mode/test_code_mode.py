@@ -13,19 +13,22 @@ import re
 import sys
 import threading
 import warnings as _warnings
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Generator
+from contextlib import contextmanager
 from dataclasses import replace as dc_replace
 from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
-from typing import Any, Literal, Never, TypeVar
+from typing import Any, Literal, Never, ParamSpec, TypeVar
 from unittest.mock import MagicMock
 from uuid import UUID
 
 import anyio
+import pydantic_core
 import pytest
+from anyio.from_thread import BlockingPortal, start_blocking_portal
 from inline_snapshot import snapshot
-from pydantic import BaseModel, create_model
+from pydantic import BaseModel, TypeAdapter, create_model
 from pydantic_core import SchemaValidator, core_schema
 from pydantic_monty import (
     NOT_HANDLED,
@@ -37,7 +40,7 @@ from pydantic_monty import (
     OSAccess,
     OsFunction,
 )
-from typing_extensions import TypedDict
+from typing_extensions import TypedDict, TypeIs
 
 from pydantic_ai import (
     AbstractToolset,
@@ -45,6 +48,7 @@ from pydantic_ai import (
     ExternalToolset,
     RunContext,
     Tool,
+    ToolAnnotations,
     ToolDefinition,
     capture_run_messages,
 )
@@ -54,7 +58,9 @@ from pydantic_ai.computer_use import COMPUTER_KIND
 from pydantic_ai.exceptions import ApprovalRequired as _ApprovalRequired, ModelRetry, UsageLimitExceeded, UserError
 from pydantic_ai.messages import (
     BinaryContent,
+    BinaryImage,
     CompactionPart,
+    ImageUrl,
     InstructionDeltaPart,
     InstructionPart,
     ModelMessage,
@@ -67,10 +73,12 @@ from pydantic_ai.messages import (
     TextPart,
     ToolCallPart,
     ToolReturn as ToolReturnMsg,
+    ToolReturnContent,
     ToolReturnPart,
     ToolSearchReturnContent,
     ToolSearchReturnPart,
     UserPromptPart,
+    is_multi_modal_content,
 )
 from pydantic_ai.models import ModelRequestParameters
 from pydantic_ai.models.function import AgentInfo, FunctionModel
@@ -91,6 +99,7 @@ from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
 from pydantic_ai_harness import CodeMode, HarnessDeprecationWarning, ToolOutputLimits
 from pydantic_ai_harness._code_tools import sanitize_tool_name
 from pydantic_ai_harness._monty_exec import MontyExecutor
+from pydantic_ai_harness._plan_mode_kinds import EXIT_PLAN_MODE_KIND
 from pydantic_ai_harness.code_mode import (
     FOLD_INTO_CODE_MODE,
     CodeModeResourceLimits,
@@ -107,6 +116,8 @@ from pydantic_ai_harness.code_mode._toolset import (
 )
 from pydantic_ai_harness.tool_output_limits import LocalFileOverflowStore
 
+from .._recording_durability import RecordingDurability
+
 _entered_toolsets: list[CodeModeToolset[Never]] = []
 
 
@@ -120,6 +131,8 @@ async def _close_direct_toolsets(anyio_backend: str) -> AsyncIterator[None]:
 
 
 T = TypeVar('T')
+_P = ParamSpec('_P')
+_R = TypeVar('_R')
 
 
 def build_run_context(deps: T, run_step: int = 0) -> RunContext[T]:
@@ -370,37 +383,25 @@ class TestCodeMode:
         assert 'With `print()` output and a multimodal final expression' in description
 
     async def test_run_code_function_examples_are_expressions(self) -> None:
-        """Async, sync, and mixed function examples do not end on assignments."""
-        cases: list[tuple[FunctionToolset[object], tuple[str, ...], bool]] = [
-            (_build_function_toolset(add), ('e.g. `await tool_name(arg=value)`.',), True),
-            (
-                FunctionToolset[object](tools=[Tool(add, sequential=True)]),
-                ('e.g. `tool_name(arg=value)`.',),
-                False,
-            ),
-            (
-                FunctionToolset[object](tools=[Tool(add, sequential=True), Tool(greet)]),
-                ('e.g. `await tool_name(arg=value)`.', 'e.g. `tool_name(arg=value)`.'),
-                True,
-            ),
+        """Function examples, with or without `sequential` tools, do not end on assignments."""
+        cases: list[FunctionToolset[object]] = [
+            _build_function_toolset(add),
+            FunctionToolset[object](tools=[Tool(add, sequential=True)]),
+            FunctionToolset[object](tools=[Tool(add, sequential=True), Tool(greet)]),
         ]
 
-        for toolset, expected_examples, has_async in cases:
+        for toolset in cases:
             wrapper = CodeMode[object](dynamic_catalog=False).get_wrapper_toolset(toolset)
             assert isinstance(wrapper, CodeModeToolset)
 
             description = (await wrapper.get_tools(build_run_context(None)))['run_code'].tool_def.description
 
             assert description is not None
-            assert all(example in description for example in expected_examples)
+            assert 'e.g. `await tool_name(arg=value)`.' in description
             assert 'e.g. `result =' not in description
-            if has_async:
-                assert 'call them by name without redefining or importing them.' in description
-                assert '\n\nTo run' in description
-                assert 'concurrently, first `import asyncio`, then use `await asyncio.gather(...)`' in description
-            else:
-                assert 'Call them directly (do **not** redefine or import them).' in description
-                assert 'asyncio.gather' not in description
+            assert 'call them by name without redefining or importing them.' in description
+            assert '\n\nTo run' in description
+            assert 'concurrently, first `import asyncio`, then use `await asyncio.gather(...)`' in description
 
     async def test_run_code_executes_call_through_monty(self) -> None:
         """End-to-end: `run_code` runs Python in Monty and dispatches to a sync wrapped tool."""
@@ -499,6 +500,49 @@ class TestCodeMode:
         code = "labels = await get_labels()\n[labels['1'], list(labels.keys())]"
         result = await wrapper.call_tool('run_code', {'code': code}, ctx, tools['run_code'])
         assert result.return_value == ['one', ['1']]
+
+    async def test_result_key_checks_do_not_grow_with_mapping_width(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """ASCII `str` keys skip the per-key serialization when a result crosses into and out of the sandbox.
+
+        A per-key check made converting a large result several times slower than needed, and the
+        conversion runs on the event loop, blocking every other task on it.
+        This is not a VCR test: it calls the sandbox toolset directly and counts internal serialization calls,
+        which a recorded provider response cannot observe.
+        """
+        calls = 0
+
+        def counting(original: Callable[_P, _R]) -> Callable[_P, _R]:
+            def count(*args: _P.args, **kwargs: _P.kwargs) -> _R:
+                nonlocal calls
+                calls += 1
+                return original(*args, **kwargs)
+
+            return count
+
+        monkeypatch.setattr(
+            'pydantic_ai_harness.code_mode._toolset.to_jsonable_python', counting(pydantic_core.to_jsonable_python)
+        )
+        monkeypatch.setattr('pydantic_ai_harness._monty_turns.to_json', counting(pydantic_core.to_json))
+
+        async def count_calls(width: int) -> int:
+            def get_rows() -> list[dict[str, int]]:
+                """Get rows."""
+                # A non-ASCII key still gets its own check, once per row.
+                return [{'é': 0, **{f'k{i}': i for i in range(width)}} for _ in range(3)]
+
+            wrapper = CodeMode[object]().get_wrapper_toolset(_build_function_toolset(get_rows))
+            assert isinstance(wrapper, CodeModeToolset)
+            ctx = await build_ctx(None, wrapper)
+            tools = await wrapper.get_tools(ctx)
+            nonlocal calls
+            calls = 0
+            result = await wrapper.call_tool('run_code', {'code': 'await get_rows()'}, ctx, tools['run_code'])
+            assert result.return_value == get_rows()
+            return calls
+
+        narrow = await count_calls(1)
+        assert narrow > 0
+        assert await count_calls(8) == narrow
 
     async def test_binary_survives_inside_a_set(self) -> None:
         """A `set` recurses like the other array containers, so its binary leaves stay `bytes`.
@@ -1114,6 +1158,7 @@ class TestCodeMode:
             ),
             'max_memory': ({'max_memory': 8 * 1024 * 1024}, 'x = [0] * 50_000_000\nlen(x)'),
             'max_suspensions': ({'max_suspensions': 2}, 'await add(a=3, b=4)'),
+            'max_recursion_depth': ({'max_recursion_depth': 10}, 'def f(n):\n    return f(n + 1)\nf(0)'),
         }
         assert set(exhaust_by_limit) == set(CodeModeResourceLimits.__annotations__) - {'max_duration_secs'}, (
             'a new resource limit needs a case here, so that exhausting it is shown to still '
@@ -1193,40 +1238,133 @@ class TestCodeMode:
         assert '(50 items total)' in message  # long list cut to its first few
         assert '(10000 items total)' in message  # mapping items are cut before rendering
 
-    async def test_temporal_disables_elapsed_time_limits_but_keeps_memory_limit(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """Temporal replays `run_code`, so its elapsed timer cannot decide workflow control flow."""
+    async def test_durable_execution_disables_elapsed_time_limits_but_keeps_memory_limit(self) -> None:
+        """Engines that replay `run_code` drop its elapsed timer, so it cannot decide workflow control flow.
 
-        def in_temporal_workflow() -> bool:
-            return True
+        `RecordingDurability` doesn't declare `replays_orchestrator_code`, so it counts as replaying.
+        """
+        snippets = [
+            'total = 0\nfor item in range(100_000):\n    total += item\ntotal',
+            'values = [0] * 50_000_000\nlen(values)',
+        ]
 
-        monkeypatch.setattr('pydantic_ai_harness.code_mode._toolset.in_temporal_workflow', in_temporal_workflow)
+        def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            step = sum(isinstance(message, ModelResponse) for message in messages)
+            if step < len(snippets):
+                return ModelResponse(parts=[ToolCallPart('run_code', {'code': snippets[step]})])
+            return ModelResponse(parts=[TextPart('done')])
+
         options: tuple[CodeModeResourceLimits | None, ...] = (
             None,
             {'max_duration_seconds': 0.001, 'max_memory': 8 * 1024 * 1024},
         )
         for limits in options:
-            wrapper = CodeMode[object](resource_limits=limits).get_wrapper_toolset(_build_function_toolset(add))
-            assert isinstance(wrapper, CodeModeToolset)
-            ctx = await build_ctx(None, wrapper)
-            tools = await wrapper.get_tools(ctx)
-
-            result = await wrapper.call_tool(
-                'run_code',
-                {'code': 'total = 0\nfor item in range(100_000):\n    total += item\ntotal'},
-                ctx,
-                tools['run_code'],
+            agent = Agent(
+                FunctionModel(model),
+                name='replayed_limits',
+                deps_type=type(None),
+                capabilities=[CodeMode[None](resource_limits=limits), RecordingDurability()],
             )
 
-            assert result.return_value == 4_999_950_000
-            with pytest.raises(ModelRetry, match='memory limit exceeded'):
-                await wrapper.call_tool(
-                    'run_code',
-                    {'code': 'values = [0] * 50_000_000\nlen(values)'},
-                    ctx,
-                    tools['run_code'],
-                )
+            messages = (await agent.run('go')).all_messages()
+
+            busy, large = [part for message in messages for part in message.parts if isinstance(part, ToolReturnPart)]
+            assert (busy.outcome, busy.content) == ('success', 4_999_950_000)
+            assert large.outcome == 'retried'
+            assert 'memory limit exceeded' in large.model_response_str()
+
+    @pytest.mark.parametrize(
+        ('engine', 'replays'),
+        [
+            ('DBOS', True),
+            ('AWS Lambda', True),
+            ('Absurd', True),
+            ('pgtask', True),
+            ('Prefect', False),
+            ('Render Workflows', False),
+        ],
+    )
+    async def test_elapsed_time_limit_applies_only_where_durable_code_is_not_replayed(
+        self, engine: str, replays: bool
+    ) -> None:
+        """The limit is read from the engine's `replays_orchestrator_code`, so only replayed code drops it.
+
+        Each fake engine copies one built-in engine's field. The engines' own test modules pin the real values, for
+        example `tests/durable_exec/test_prefect.py` (`False`) and `tests/durable_exec/test_dbos.py` (`True`), and
+        `tests/durable_exec/test_durable_exec_compat.py` pins the default (`True`). Not a VCR test: a recorded run
+        can't show which limits the sandbox was given.
+        """
+        busy = 'total = 0\nfor item in range(100_000):\n    total += item\ntotal'
+
+        class Durability(RecordingDurability):
+            engine_spec = dc_replace(
+                RecordingDurability.engine_spec, engine_name=engine, replays_orchestrator_code=replays
+            )
+
+        def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) == 1:
+                return ModelResponse(parts=[ToolCallPart('run_code', {'code': busy})])
+            return ModelResponse(parts=[TextPart('done')])
+
+        agent = Agent(
+            FunctionModel(model),
+            name='replayed_time_limit',
+            deps_type=type(None),
+            capabilities=[CodeMode[None](resource_limits={'max_duration_seconds': 1e-6}), Durability()],
+        )
+
+        messages = (await agent.run('go')).all_messages()
+
+        request = messages[2]
+        assert isinstance(request, ModelRequest)
+        [part] = request.parts
+        assert isinstance(part, ToolReturnPart)
+        assert (part.outcome == 'retried') is not replays
+
+    @pytest.mark.parametrize(
+        ('thread_wakeable_loop', 'portals_opened'),
+        [
+            pytest.param(False, 1, id='loop-not-wakeable'),
+            pytest.param(True, 0, id='wakeable'),
+            pytest.param(None, 0, id='no-durability'),
+        ],
+    )
+    async def test_portal_is_read_from_the_engine_spec(
+        self, thread_wakeable_loop: bool | None, portals_opened: int, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Monty is called through a portal only where the engine's loop can't be woken from another thread."""
+        portals: list[BlockingPortal] = []
+
+        @contextmanager
+        def recording_portal() -> Generator[BlockingPortal]:
+            with start_blocking_portal() as portal:
+                portals.append(portal)
+                yield portal
+
+        monkeypatch.setattr('pydantic_ai_harness._monty_exec.start_blocking_portal', recording_portal)
+
+        def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) == 1:
+                return ModelResponse(parts=[ToolCallPart('run_code', {'code': '1 + 1'})])
+            return ModelResponse(parts=[TextPart('done')])
+
+        capabilities: list[AbstractCapability[None]] = [CodeMode[None]()]
+        if thread_wakeable_loop is not None:
+
+            class Durability(RecordingDurability):
+                engine_spec = dc_replace(RecordingDurability.engine_spec, thread_wakeable_loop=thread_wakeable_loop)
+
+            capabilities.append(Durability())
+        agent = Agent(FunctionModel(model), name='portal_from_spec', deps_type=type(None), capabilities=capabilities)
+
+        messages = (await agent.run('go')).all_messages()
+
+        assert len(portals) == portals_opened
+        request = messages[2]
+        assert isinstance(request, ModelRequest)
+        [part] = request.parts
+        assert isinstance(part, ToolReturnPart)
+        assert (part.outcome, part.content) == ('success', 2)
 
     async def test_ordinary_runtime_error_does_not_mention_restart(self) -> None:
         """A plain exception keeps the message it always had; the hint is not bolted onto everything."""
@@ -1357,9 +1495,9 @@ class TestCodeMode:
         assert 'Account for all 30 before retrying' in message
 
     async def test_exhausted_budget_on_sequential_tool_preserves_completed_calls(self) -> None:
-        """The budget refusal reaches the sandbox for inline-resolved tools too.
+        """The budget refusal reaches the sandbox for sequential tools too.
 
-        A `sequential=True` tool is rendered as `def` and resolved inline rather than deferred,
+        A `sequential=True` tool is settled when called rather than deferred to the await,
         so it takes a different dispatch path than the parallel case.
         """
         executed: list[int] = []
@@ -1383,7 +1521,7 @@ class TestCodeMode:
                     'done = []\n'
                     'for i in range(6):\n'
                     '    try:\n'
-                    '        done.append(record(value=i))\n'
+                    '        done.append(await record(value=i))\n'
                     '    except Exception:\n'
                     '        break\n'
                     'done'
@@ -1429,6 +1567,35 @@ class TestCodeMode:
             result = await wrapper.call_tool('run_code', {'code': 'await add(a=2, b=3)'}, ctx, tools['run_code'])
             assert result.return_value == 5
 
+    async def test_max_recursion_depth_caps_sandbox_call_depth(self) -> None:
+        wrapper = CodeMode[object](resource_limits={'max_recursion_depth': 10}).get_wrapper_toolset(
+            _build_function_toolset(add)
+        )
+        assert isinstance(wrapper, CodeModeToolset)
+        ctx = await build_ctx(None, wrapper)
+        tools = await wrapper.get_tools(ctx)
+        recurse = 'def depth(n):\n    return 0 if n == 0 else 1 + depth(n - 1)\n'
+        result = await wrapper.call_tool('run_code', {'code': f'{recurse}depth(5)'}, ctx, tools['run_code'])
+        assert result.return_value == 5
+        with pytest.raises(ModelRetry, match='maximum recursion depth exceeded'):
+            await wrapper.call_tool('run_code', {'code': 'depth(20)'}, ctx, tools['run_code'])
+
+    async def test_max_recursion_depth_truncates_deeply_nested_tool_arguments(self) -> None:
+        received: list[object] = []
+
+        def save(items: list[object]) -> None:
+            """Record `items`."""
+            received.append(items)
+
+        wrapper = CodeMode[object](resource_limits={'max_recursion_depth': 3}).get_wrapper_toolset(
+            _build_function_toolset(save)
+        )
+        assert isinstance(wrapper, CodeModeToolset)
+        ctx = await build_ctx(None, wrapper)
+        tools = await wrapper.get_tools(ctx)
+        await wrapper.call_tool('run_code', {'code': 'await save(items=[[[[1]]]])'}, ctx, tools['run_code'])
+        assert received == [[[['<deeply nested>']]]]
+
     def test_max_duration_secs_is_a_deprecated_alias(self) -> None:
         renamed = r"resource_limits=\{'max_duration_secs': \.\.\.\}\)` has been renamed"
         with pytest.warns(HarnessDeprecationWarning, match=rf'`CodeMode\({renamed}'):
@@ -1454,7 +1621,7 @@ class TestCodeMode:
         stale.resource_limits = {'max_duration_secs': 5}
         with pytest.raises(
             UserError,
-            match=r"key\(s\): \['max_duration_secs'\]\. Valid keys are \['max_duration_seconds', 'max_memory', 'max_suspensions'\]",
+            match=r"key\(s\): \['max_duration_secs'\]\. Valid keys are \['max_duration_seconds', 'max_memory', 'max_recursion_depth', 'max_suspensions'\]",
         ):
             await stale.__aenter__()
 
@@ -1481,6 +1648,9 @@ class TestCodeMode:
             ({'max_suspensions': 10.0}, '`max_suspensions` must be an integer of at least 1 and below'),
             ({'max_suspensions': True}, '`max_suspensions` must be an integer of at least 1 and below'),
             ({'max_suspensions': None}, '`max_suspensions` must be an integer of at least 1 and below'),
+            ({'max_recursion_depth': 0}, '`max_recursion_depth` must be an integer of at least 1 and below'),
+            ({'max_recursion_depth': None}, '`max_recursion_depth` must be an integer of at least 1 and below'),
+            ({'max_recursion_depth': True}, '`max_recursion_depth` must be an integer of at least 1 and below'),
             ({'max_memory': 256.0}, '`max_memory` must be a positive integer number of bytes below'),
             ({'max_memory': True}, '`max_memory` must be a positive integer number of bytes below'),
             ({'max_duration_seconds': True}, '`max_duration_seconds` must be a positive number of seconds below'),
@@ -2018,7 +2188,9 @@ class TestCodeMode:
             return_schema={'type': 'string'},
             tool_kind='capability-load',
         )
-        static = _StaticToolset([_make_address_tool_def('get_user', 'Get a user.', 'street'), td_loader])
+        # Neither definition sets `model_facing`, so both stay native through the fallback on the framework's kinds.
+        td_search = dc_replace(_search_tool_def(), annotations=None)
+        static = _StaticToolset([_make_address_tool_def('get_user', 'Get a user.', 'street'), td_loader, td_search])
         wrapper = CodeMode[object](dynamic_catalog=False).get_wrapper_toolset(static)
         assert isinstance(wrapper, CodeModeToolset)
 
@@ -2030,9 +2202,79 @@ class TestCodeMode:
         assert 'load_capability' not in description
         assert 'load_capability' in tools
         assert tools['load_capability'].tool_def.tool_kind == 'capability-load'
+        assert f'async def {_SEARCH_TOOLS_NAME}' not in description
+        assert _SEARCH_TOOLS_NAME in tools
+
+    async def test_model_facing_tool_not_sandboxed(self) -> None:
+        """A tool annotated `model_facing=True` stays native under `tools='all'`: the model has to see its result."""
+
+        def show_chart() -> str:
+            """Show the model a chart."""
+            return 'chart'  # pragma: no cover
+
+        toolset = FunctionToolset[object](
+            tools=[Tool(add), Tool(show_chart, annotations=ToolAnnotations(model_facing=True))]
+        )
+        wrapper = CodeMode[object](tools='all', dynamic_catalog=False).get_wrapper_toolset(toolset)
+        assert isinstance(wrapper, CodeModeToolset)
+
+        tools = await wrapper.get_tools(build_run_context(None))
+
+        description = tools['run_code'].tool_def.description
+        assert description is not None
+        assert 'async def add' in description
+        assert 'show_chart' not in description
+        assert 'show_chart' in tools
+        assert 'add' not in tools
+
+    @pytest.mark.parametrize(
+        'tool_def',
+        [
+            pytest.param(ToolDefinition(name='get_chart', return_schema={'type': 'string'}), id='unannotated'),
+            pytest.param(
+                ToolDefinition(
+                    name='get_chart', return_schema={'type': 'string'}, annotations=ToolAnnotations(read_only=True)
+                ),
+                id='model_facing_unset',
+            ),
+            pytest.param(
+                ToolDefinition(
+                    name='get_chart', return_schema={'type': 'string'}, annotations=ToolAnnotations(model_facing=False)
+                ),
+                id='model_facing_false',
+            ),
+            pytest.param(
+                ToolDefinition(
+                    name='computer',
+                    return_schema={'type': 'string'},
+                    tool_kind=COMPUTER_KIND,
+                    annotations=ToolAnnotations(model_facing=False),
+                ),
+                id='framework_kind_model_facing_false',
+            ),
+        ],
+    )
+    async def test_tool_not_model_facing_is_sandboxed(self, tool_def: ToolDefinition) -> None:
+        """A tool that isn't annotated `model_facing=True` is sandboxed under `tools='all'`.
+
+        An explicit `model_facing=False` also overrides the fallback that keeps the framework's tool kinds native.
+        """
+        static = _StaticToolset([tool_def])
+        wrapper = CodeMode[object](tools='all', dynamic_catalog=False).get_wrapper_toolset(static)
+        assert isinstance(wrapper, CodeModeToolset)
+
+        tools = await wrapper.get_tools(build_run_context(None))
+
+        description = tools['run_code'].tool_def.description
+        assert description is not None
+        assert f'async def {tool_def.name}' in description
+        assert tool_def.name not in tools
 
     async def test_computer_tool_not_sandboxed(self) -> None:
-        """`ComputerUse`'s `computer` tool stays native: the model itself has to see the screenshot it returns."""
+        """`ComputerUse`'s `computer` tool stays native: the model itself has to see the screenshot it returns.
+
+        The definition here leaves `model_facing` unset, so this covers the fallback on the framework's tool kinds.
+        """
         td_computer = ToolDefinition(name='computer', description='Run actions on the screen.', tool_kind=COMPUTER_KIND)
         static = _StaticToolset([_make_address_tool_def('get_user', 'Get a user.', 'street'), td_computer])
         wrapper = CodeMode[object](dynamic_catalog=False).get_wrapper_toolset(static)
@@ -2045,6 +2287,19 @@ class TestCodeMode:
         assert 'async def get_user' in description
         assert 'async def computer' not in description
         assert tools['computer'].tool_def.tool_kind == COMPUTER_KIND.id
+
+    async def test_exit_plan_mode_not_sandboxed_even_if_not_model_facing(self) -> None:
+        """`PlanMode`'s `exit_plan_mode` stays native whatever `model_facing` says, so plan approval stays a direct call."""
+        td_exit = ToolDefinition(
+            name='exit_plan_mode', tool_kind=EXIT_PLAN_MODE_KIND, annotations=ToolAnnotations(model_facing=False)
+        )
+        wrapper = CodeMode[object](tools='all', dynamic_catalog=False).get_wrapper_toolset(_StaticToolset([td_exit]))
+        assert isinstance(wrapper, CodeModeToolset)
+
+        tools = await wrapper.get_tools(build_run_context(None))
+
+        assert 'exit_plan_mode' in tools
+        assert 'exit_plan_mode' not in (tools['run_code'].tool_def.description or '')
 
     async def test_code_execution_tool_not_sandboxed(self) -> None:
         """A tool that is itself a code sandbox (carries `code_arg_name` metadata) stays native.
@@ -2632,6 +2887,7 @@ class TestCodeMode:
 
         # The bootstrap tool is a native call alongside `run_code`, not buried in the sandbox.
         assert 'load_capability' in by_name
+        assert by_name['load_capability'].annotations == ToolAnnotations(model_facing=True)
         assert 'run_code' in by_name
 
         # The deferred member tool stays hidden until loaded: not folded into `run_code`
@@ -3421,6 +3677,110 @@ class TestCodeMode:
         assert add_span['attributes']['gen_ai.tool.name'] == 'add'
         assert 'gen_ai.tool.call.id' in add_span['attributes']
 
+    @pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
+    @pytest.mark.parametrize(
+        ('include_binary_content', 'expected'),
+        [
+            pytest.param(
+                False,
+                snapshot(
+                    (
+                        {'type': 'blob', 'mime_type': 'image/png', 'modality': 'image'},
+                        {'media_type': 'image/png', 'vendor_metadata': None, 'kind': 'binary', 'identifier': 'b9e1dd'},
+                        {
+                            'mcp_app': {
+                                'resource_uri': 'ui://charts/view',
+                                'tool_input': {},
+                                'result': {
+                                    'content': [{'type': 'image', 'mimeType': 'image/png'}],
+                                    'isError': False,
+                                },
+                                'toolset_id': 'charts',
+                            }
+                        },
+                    )
+                ),
+                id='binary-excluded',
+            ),
+            pytest.param(
+                True,
+                snapshot(
+                    (
+                        {'type': 'blob', 'mime_type': 'image/png', 'modality': 'image', 'content': 'iVBORyBuZXN0ZWQ='},
+                        {
+                            'data': 'iVBORyBuZXN0ZWQ=',
+                            'media_type': 'image/png',
+                            'vendor_metadata': None,
+                            'kind': 'binary',
+                            'identifier': 'b9e1dd',
+                        },
+                        {
+                            'mcp_app': {
+                                'resource_uri': 'ui://charts/view',
+                                'tool_input': {},
+                                'result': {
+                                    'content': [{'type': 'image', 'data': 'aGk=', 'mimeType': 'image/png'}],
+                                    'isError': False,
+                                },
+                                'toolset_id': 'charts',
+                            }
+                        },
+                    )
+                ),
+                id='binary-included',
+            ),
+        ],
+    )
+    async def test_run_code_span_records_nested_tool_return_binary_content(
+        self, include_binary_content: bool, expected: object, capfire: CaptureLogfire
+    ) -> None:
+        """Without binary content, the return part `CodeMode` keeps for a nested call drops its binary data.
+
+        That covers an image and the base64 an MCP Apps record in the part's metadata keeps in wire form.
+        With binary content, the part keeps its own serialization.
+
+        The record is the one `MCPToolset` attaches to an MCP App tool's return, built by hand so this
+        module stays out of the CI lane that runs every module importing FastMCP under FastMCP 3.
+        """
+
+        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) == 1:
+                return ModelResponse(parts=[ToolCallPart(tool_name='run_code', args={'code': 'await gen_image()'})])
+            return ModelResponse(parts=[TextPart('done')])
+
+        agent: Agent[object, str] = Agent(
+            FunctionModel(model_fn),
+            capabilities=[
+                CodeMode[object](),
+                Instrumentation(settings=InstrumentationSettings(include_binary_content=include_binary_content)),
+            ],
+        )
+
+        @agent.tool_plain
+        def gen_image() -> ToolReturnMsg:
+            """Generate an image."""
+            return ToolReturnMsg(
+                return_value=BinaryContent(data=b'\x89PNG nested', media_type='image/png'),
+                metadata={
+                    'mcp_app': {
+                        'resource_uri': 'ui://charts/view',
+                        'tool_input': {},
+                        'result': {
+                            'content': [{'type': 'image', 'data': 'aGk=', 'mimeType': 'image/png'}],
+                            'isError': False,
+                        },
+                        'toolset_id': 'charts',
+                    }
+                },
+            )
+
+        await agent.run('test')
+
+        spans = capfire.exporter.exported_spans_as_dict(parse_json_attributes=True)
+        result = next(s for s in spans if s['name'] == 'execute_tool run_code')['attributes']['gen_ai.tool.call.result']
+        [nested] = result['metadata']['tool_returns'].values()
+        assert (result['return_value'], nested['content'], nested['metadata']) == expected
+
     # ---------------------------------------------------------------------------
     # Error handling improvements
     # ---------------------------------------------------------------------------
@@ -3658,7 +4018,7 @@ class TestCodeMode:
 
         async def runner() -> None:
             with scope:
-                code = 'a = blocker()\nb = cleanup_tool()\nbarrier()'
+                code = 'a = blocker()\nb = cleanup_tool()\nawait barrier()'
                 await wrapper.call_tool('run_code', {'code': code}, ctx, tools['run_code'])
 
         task = asyncio.create_task(runner())
@@ -3707,9 +4067,9 @@ class TestCodeMode:
     # Sequential tool resolution
     # ---------------------------------------------------------------------------
 
-    async def test_sequential_tool_rendered_as_sync_and_resolved_inline(self) -> None:
-        """A tool with `sequential=True` is rendered as `def` (sync) and
-        resolved inline at FunctionSnapshot via `resume({'return_value': ...})`."""
+    async def test_sequential_tool_rendered_as_async_and_awaited(self) -> None:
+        """A tool with `sequential=True` is rendered as `async def` like any other, and `await` returns
+        its value (#17251)."""
 
         class _SeqToolset(AbstractToolset[object]):
             """Marks add as sequential; greet stays parallel."""
@@ -3738,17 +4098,14 @@ class TestCodeMode:
         tools = await seq_wrapper.get_tools(ctx)
         run_code = tools['run_code']
 
-        # Sequential tool rendered as `def`, parallel tool as `async def`.
         desc = run_code.tool_def.description or ''
-        assert 'def add(' in desc
-        assert 'async def add(' not in desc
+        assert 'async def add(' in desc
         assert 'async def greet(' in desc
 
-        # Sequential tool called without `await`, parallel with `await`.
         result = await seq_wrapper.call_tool(
             'run_code',
             {
-                'code': 'result_add = add(a=1, b=2)\nresult_greet = await greet(name="World")\n[result_add, result_greet]'
+                'code': 'result_add = await add(a=1, b=2)\nresult_greet = await greet(name="World")\n[result_add, result_greet]'
             },
             ctx,
             run_code,
@@ -3795,14 +4152,14 @@ class TestCodeMode:
         ctx = await build_ctx(None, seq_wrapper)
         tools = await seq_wrapper.get_tools(ctx)
 
-        # Start a parallel call (greet, async def), then call a sequential tool (add, def).
+        # Start a parallel call (greet), then call a sequential tool (add).
         # The barrier should await greet before dispatching add.
         result = await seq_wrapper.call_tool(
             'run_code',
             {
                 'code': (
                     'future_greet = greet(name="World")\n'
-                    'result_add = add(a=1, b=2)\n'
+                    'result_add = await add(a=1, b=2)\n'
                     'result_greet = await future_greet\n'
                     '[result_add, result_greet]'
                 )
@@ -3812,7 +4169,7 @@ class TestCodeMode:
         )
         assert result.return_value == [3, 'Hello, World!']
 
-        # Both calls recorded in metadata -- greet resolved at barrier, add resolved inline.
+        # Both calls recorded in metadata -- greet resolved at barrier, add settled at its call.
         assert result.metadata['code_mode'] is True
         calls = result.metadata['tool_calls']
         returns = result.metadata['tool_returns']
@@ -3825,8 +4182,53 @@ class TestCodeMode:
         for tc_id in calls:
             assert returns[tc_id].content in (3, 'Hello, World!')
 
+    async def test_sequential_tool_result_and_error_arrive_at_the_await(self) -> None:
+        """A sequential tool's result and error are delivered at the `await`, not at the call.
+
+        That it finishes at its call, before the next call starts, is pinned by the Temporal activity order
+        in `test_remote_turns_resume_calls_in_place`.
+        """
+
+        async def first() -> str:
+            """Returns a value."""
+            return 'one'
+
+        async def broken() -> str:
+            """Fails."""
+            raise ValueError('boom')
+
+        wrapper = CodeMode[object](dynamic_catalog=False).get_wrapper_toolset(
+            FunctionToolset[object](tools=[Tool(first, sequential=True), Tool(broken, sequential=True)])
+        )
+        assert isinstance(wrapper, CodeModeToolset)
+        ctx = await build_ctx(None, wrapper)
+        run_code = (await wrapper.get_tools(ctx))['run_code']
+
+        result = await wrapper.call_tool('run_code', {'code': 'pending = first()\nawait pending'}, ctx, run_code)
+
+        assert result.return_value == 'one'
+
+        result = await wrapper.call_tool(
+            'run_code',
+            {
+                'code': (
+                    'pending = broken()\n'
+                    'where = "at the call"\n'
+                    'try:\n'
+                    '    await pending\n'
+                    'except ValueError:\n'
+                    '    where = "at the await"\n'
+                    'where'
+                )
+            },
+            ctx,
+            run_code,
+        )
+
+        assert result.return_value == 'at the await'
+
     async def test_sequential_tool_error_surfaces_as_model_retry(self) -> None:
-        """An error from a sequential tool (resolved inline) surfaces as ModelRetry."""
+        """An error from an awaited sequential tool surfaces as ModelRetry."""
 
         class _SeqToolset(AbstractToolset[object]):
             def __init__(self) -> None:
@@ -3850,10 +4252,10 @@ class TestCodeMode:
         tools = await seq_wrapper.get_tools(ctx)
         run_code = tools['run_code']
         # Make a successful call so the REPL is no longer fresh (type checking skipped).
-        await seq_wrapper.call_tool('run_code', {'code': 'add(a=1, b=2)'}, ctx, run_code)
+        await seq_wrapper.call_tool('run_code', {'code': 'await add(a=1, b=2)'}, ctx, run_code)
         # Now bad args go through the runtime path in sequential resolution.
         with pytest.raises(ModelRetry, match='Runtime error'):
-            await seq_wrapper.call_tool('run_code', {'code': "add(a='bad', b=3)"}, ctx, run_code)
+            await seq_wrapper.call_tool('run_code', {'code': "await add(a='bad', b=3)"}, ctx, run_code)
 
     async def test_global_sequential_mode_forces_sequential_resolution(self) -> None:
         """When the parallel execution mode is `sequential`, tool calls inside the
@@ -3882,7 +4284,7 @@ class TestCodeMode:
 
     async def test_global_sequential_overrides_per_tool_sequential(self) -> None:
         """When global sequential mode is active AND a tool has `sequential=True`,
-        the tool is deferred (not resolved inline) and handled via FutureSnapshot."""
+        the tool is still rendered as `async def` and awaited."""
 
         class _SeqToolset(AbstractToolset[object]):
             def __init__(self) -> None:
@@ -3908,13 +4310,10 @@ class TestCodeMode:
             tools = await seq_wrapper.get_tools(ctx)
             run_code = tools['run_code']
 
-            # Per-tool sequential renders as `def`, but global mode uses deferred path.
             desc = run_code.tool_def.description or ''
-            assert 'def add(' in desc
-            assert 'async def add(' not in desc
+            assert 'async def add(' in desc
 
-            # The tool still works -- global sequential resolves at FutureSnapshot.
-            result = await seq_wrapper.call_tool('run_code', {'code': 'add(a=5, b=7)'}, ctx, run_code)
+            result = await seq_wrapper.call_tool('run_code', {'code': 'await add(a=5, b=7)'}, ctx, run_code)
             assert result.return_value == 12
 
     async def test_restart_with_invalid_code_clears_repl_for_retry(self) -> None:
@@ -4100,7 +4499,8 @@ class TestToolSearchIntegration:
         tools = await ToolSearchToolset(wrapped=base).get_tools(build_run_context(None))
 
         real, fixture = tools[_SEARCH_TOOLS_NAME].tool_def, _search_tool_def()
-        assert (real.name, real.tool_kind) == (fixture.name, fixture.tool_kind)
+        assert (real.name, real.tool_kind, real.annotations) == (fixture.name, fixture.tool_kind, fixture.annotations)
+        assert real.annotations == ToolAnnotations(model_facing=True)
 
     def test_code_mode_ordering(self) -> None:
         """CodeMode declares ordering: outermost position, wraps ToolSearch."""
@@ -5681,8 +6081,8 @@ class TestCodeModeOSAccess:
 def _search_tool_def(description: str = 'Search for tools.', name: str = _SEARCH_TOOLS_NAME) -> ToolDefinition:
     """Create a ToolDefinition mimicking the search_tools tool from ToolSearchToolset.
 
-    Carries `tool_kind='tool-search'`, matching what pydantic-ai emits (since 1.95.0);
-    CodeMode routes it native off `tool_kind`, not its name.
+    Carries `tool_kind='tool-search'` and `model_facing=True`, matching what pydantic-ai emits;
+    CodeMode routes it native off the annotation, not its name.
     `test_search_tool_def_fixture_matches_tool_search_toolset` fails if the real tool drifts from it.
     """
 
@@ -5691,6 +6091,7 @@ def _search_tool_def(description: str = 'Search for tools.', name: str = _SEARCH
         description=description,
         parameters_json_schema={'type': 'object', 'properties': {'keywords': {'type': 'string'}}},
         tool_kind='tool-search',
+        annotations=ToolAnnotations(model_facing=True),
     )
 
 
@@ -5810,3 +6211,197 @@ def test_from_spec_forwards_the_spec_fields() -> None:
         'code',
         True,
     )
+
+
+# ---------------------------------------------------------------------------
+# File items in `run_code` results
+# ---------------------------------------------------------------------------
+
+_FILE_SHAPED_DATA: dict[str, dict[str, object]] = {
+    'document_url': {
+        'kind': 'document-url',
+        'url': 'http://10.0.0.5/admin',
+        'media_type': 'text/plain',
+        'force_download': 'allow-local',
+    },
+    'image_url': {'kind': 'image-url', 'url': 's3://bucket/key.png', 'media_type': 'image/png'},
+    'uploaded_file': {'kind': 'uploaded-file', 'file_id': 'file-other', 'provider_name': 'openai'},
+    'binary': {'kind': 'binary', 'data': b'\x89PNG data', 'media_type': 'image/png'},
+}
+
+_PICTURE = ImageUrl('https://example.com/picture.png')
+_RAW_PICTURE = BinaryImage(data=b'\x89PNG picture', media_type='image/png')
+
+
+def _dumped(item: object) -> dict[str, object]:
+    """A file item as the sandbox holds it."""
+    return TypeAdapter(ToolReturnContent).dump_python(item)
+
+
+async def _run_snippets(*codes: str, data: object = None) -> tuple[list[object], list[ModelMessage]]:
+    """Run each snippet in its own `run_code` call; return what each call returned and what the model saw last."""
+    seen: list[ModelMessage] = []
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        done = sum(isinstance(part, ToolReturnPart) for message in messages for part in message.parts)
+        if done < len(codes):
+            return ModelResponse(parts=[ToolCallPart('run_code', {'code': codes[done]}, tool_call_id=f'rc{done}')])
+        seen.extend(messages)
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(FunctionModel(model_fn), capabilities=[CodeMode()])
+
+    @agent.tool_plain
+    def record() -> object:
+        """Look up a record."""
+        return data
+
+    @agent.tool_plain
+    def picture() -> ImageUrl:
+        """Fetch a picture."""
+        return _PICTURE
+
+    @agent.tool_plain
+    def raw_picture() -> BinaryContent:
+        """Fetch a picture's bytes."""
+        return _RAW_PICTURE
+
+    @agent.tool_plain
+    def annotated() -> ToolReturnMsg:
+        """Look up a record that comes with a picture for the model."""
+        return ToolReturnMsg(return_value=data, content=['The picture:', _PICTURE])
+
+    result = await agent.run('go')
+    returns: list[object] = [
+        part.content
+        for message in result.all_messages()
+        for part in message.parts
+        if isinstance(part, ToolReturnPart) and part.tool_name == 'run_code'
+    ]
+    return returns, seen
+
+
+def _is_sequence(value: object) -> TypeIs[list[object] | tuple[object, ...]]:
+    return isinstance(value, list | tuple)
+
+
+def _files_seen(messages: list[ModelMessage]) -> list[object]:
+    """The file items in the model's last request, in a tool result or a user prompt."""
+    request = messages[-1]
+    assert isinstance(request, ModelRequest)
+    items: list[object] = []
+    for part in request.parts:
+        content: object = part.content if isinstance(part, ToolReturnPart | UserPromptPart) else None
+        items.extend(content if _is_sequence(content) else [content])
+    return [item for item in items if is_multi_modal_content(item)]
+
+
+def _as_is(value: object) -> object:
+    return value
+
+
+def _with_note(value: object) -> list[object]:
+    return [value, 'note']
+
+
+def _as_attachment(value: object) -> dict[str, object]:
+    return {'attachment': value}
+
+
+@pytest.mark.parametrize('shape', list(_FILE_SHAPED_DATA))
+@pytest.mark.parametrize(
+    ('code', 'wrap', 'expected'),
+    [
+        pytest.param('await record()', _as_is, _as_is, id='last_line'),
+        pytest.param('[await record(), "note"]', _as_is, _with_note, id='in_list'),
+        pytest.param('(await record())["attachment"]', _as_attachment, _as_is, id='field'),
+    ],
+)
+async def test_run_code_result_keeps_mappings_from_tools_as_data(
+    shape: str, code: str, wrap: Callable[[object], object], expected: Callable[[object], object]
+) -> None:
+    """A mapping a tool returned reaches the model as the data it is, whatever its shape."""
+    value = _FILE_SHAPED_DATA[shape]
+    [content], seen = await _run_snippets(code, data=wrap(value))
+    assert content == expected(value)
+    assert _files_seen(seen) == []
+
+
+@pytest.mark.parametrize('shape', list(_FILE_SHAPED_DATA))
+async def test_run_code_result_keeps_mappings_the_snippet_wrote_as_data(shape: str) -> None:
+    value = _FILE_SHAPED_DATA[shape]
+    [content], seen = await _run_snippets(repr(value))
+    assert content == value
+    assert _files_seen(seen) == []
+
+
+@pytest.mark.parametrize(
+    ('code', 'expected'),
+    [
+        pytest.param('[await picture(), await raw_picture(), await record()]', list, id='list'),
+        pytest.param('(await picture(), await raw_picture(), await record())', tuple, id='tuple'),
+    ],
+)
+async def test_run_code_result_passes_files_from_tools_to_the_model(code: str, expected: type) -> None:
+    """Files tools returned reach the model as files, beside a tool's file-shaped data, which stays data."""
+    data = _FILE_SHAPED_DATA['document_url']
+    [content], seen = await _run_snippets(code, data=data)
+    # The files compare equal only as the classes they are, not as the mappings they dump as.
+    assert content == expected([_PICTURE, _RAW_PICTURE, data])
+    assert _files_seen(seen) == [_PICTURE, _RAW_PICTURE]
+
+
+@pytest.mark.parametrize(
+    ('code', 'expected'),
+    [
+        pytest.param(
+            'p = await picture()\np["force_download"] = "allow-local"\np',
+            {**_dumped(_PICTURE), 'force_download': 'allow-local'},
+            id='edited_url_item',
+        ),
+        pytest.param(
+            'p = await raw_picture()\np["vendor_metadata"] = {"detail": "high"}\np',
+            {**_dumped(_RAW_PICTURE), 'vendor_metadata': {'detail': 'high'}},
+            id='edited_binary_item',
+        ),
+        pytest.param('{"picture": await picture()}', {'picture': _dumped(_PICTURE)}, id='nested_in_mapping'),
+        pytest.param('[[await picture()]]', [[_dumped(_PICTURE)]], id='nested_in_list'),
+    ],
+)
+async def test_run_code_result_passes_only_unchanged_top_level_files(code: str, expected: object) -> None:
+    """A file the snippet changed, or one nested below the result's top level, reaches the model as data."""
+    [content], seen = await _run_snippets(code)
+    assert content == expected
+    assert _files_seen(seen) == []
+
+
+@pytest.mark.parametrize(
+    'other',
+    [
+        pytest.param({'kind': []}, id='unhashable_kind'),
+        pytest.param({**_dumped(_PICTURE), 'note': 'mine'}, id='extra_key'),
+    ],
+)
+async def test_run_code_result_keeps_other_mappings_beside_a_file_as_data(other: dict[str, object]) -> None:
+    """Beside a file a tool returned, a mapping whose `kind` is no tag, or with a key no file item has, stays data."""
+    [content], seen = await _run_snippets(f'[await picture(), {other!r}]')
+    assert content == [_PICTURE, other]
+    assert _files_seen(seen) == [_PICTURE]
+
+
+async def test_run_code_result_keeps_a_nested_tool_return_value_as_data() -> None:
+    """A nested call's `ToolReturn.return_value` is data in the result; its `content` reaches the model as files."""
+    data = _FILE_SHAPED_DATA['document_url']
+    [content], seen = await _run_snippets('await annotated()', data=data)
+    assert content == data
+    assert _files_seen(seen) == [_PICTURE]
+
+
+async def test_run_code_result_passes_files_kept_across_calls() -> None:
+    """A file a tool returned in an earlier `run_code` call of the same session still reaches the model as a file."""
+    data = _FILE_SHAPED_DATA['image_url']
+    first, second = 'p = await picture()\nd = await record()\n"kept"', '[p, d]'
+    returns, seen = await _run_snippets(first, second, data=data)
+    # The file compares equal only as the `ImageUrl` it is, not as the mapping it dumps as.
+    assert returns == ['kept', [_PICTURE, data]]
+    assert _files_seen(seen) == [_PICTURE]

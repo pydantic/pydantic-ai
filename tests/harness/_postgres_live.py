@@ -93,6 +93,7 @@ def derived_tables(prefix: str) -> list[str]:
         f'{prefix}_snapshots',
         f'{prefix}_snapshot_keys',
         f'{prefix}_messages',
+        f'{prefix}_instructions',
         f'{prefix}_tool_effects',
         f'{prefix}_media',
         f'{prefix}_operations',

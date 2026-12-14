@@ -9,6 +9,24 @@ Tell the model when earlier assistant turns in its conversation came from anothe
 
 > While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](index.md#version-policy).
 
+```mermaid
+flowchart TB
+    accTitle: Label Cross Model History: tell the model when earlier turns came from another model
+    accDescr: Before each model request, LabelCrossModelHistory compares the model_id of every ModelResponse in the history with the model the request goes to. When a turn came from another model, it appends a notice to treat those turns as inherited context. Fresh or single-model history, and responses without a model_id, get no notice.
+    history["message history<br/>model_id of each<br/>ModelResponse"]
+    label["LabelCrossModelHistory()<br/>compares with the model<br/>the request goes to"]:::capability
+    notice["appended notice: earlier<br/>turns came from another<br/>model, check them"]
+    model(["model"])
+    none["same model, fresh history<br/>or no model_id:<br/>no notice"]:::blocked
+    history --> label
+    label -->|"another model wrote a turn"| notice
+    notice --> model
+    label -.-x none
+    classDef capability stroke:#E520E9,stroke-width:2px
+    classDef external stroke:#0E9C86,stroke-width:2px
+    classDef blocked stroke:#E5533D,stroke-width:2px,stroke-dasharray:4 3
+```
+
 ## Minimal usage
 
 ```python
@@ -47,8 +65,12 @@ The notice is an instruction block named `notice` with `on_change='append'`, ret
 ## Composition
 
 - The notice and its withdrawal are appended where they apply instead of rewriting the instructions, so the cached prompt prefix doesn't move, including when a conversation returns to an earlier model. Models also follow an appended change more reliably than one rewritten into a prompt they continue their own history under. The message history you pass in is not changed; the run's new messages carry the appended change.
-- It adds no tools, model settings, or spans. The appended change is part of the recorded message history, which core's spans include when content is included in traces.
+- It adds no tools or model settings.
 - Its default `id` is `'label_cross_model_history'`, which qualifies the block's id as `capability:label_cross_model_history:notice`. Two instances merge into one, so the notice is stated once.
+
+## Telemetry
+
+`LabelCrossModelHistory` emits no spans, events, or callbacks. The notice is an instruction block appended to the message history when it starts to apply and withdrawn when it stops, so the `chat` span's messages show when a request carried it, with the content behind the usual instrumentation settings.
 
 ## API reference
 

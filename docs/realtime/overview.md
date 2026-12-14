@@ -154,7 +154,7 @@ and quirks:
 | --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | [OpenAI](openai.md) | ✓ | ✓ (GPT-Live: [backend only](openai.md#images-go-to-the-backend)) | ✓ (GPT-Live: ✗) | ✓ | ✓ | `gpt-realtime-2*` models; GPT-Live's [backend](openai.md#reasoning) | Replays local history (GPT-Live: as text, forks a stored session, or re-attaches a WebRTC sideband) |
 | [Azure OpenAI](azure.md) | ✓ | ✓ | ✓ | ✓ (not on [Voice Live](azure.md#azure-ai-voice-live)) | ✓ | `gpt-realtime-2*`, and `gpt-5`-class models on Voice Live | Replays local history |
-| [Google Gemini](gemini.md) | ✓ | ✓ | Vertex `gemini-live-2.5-flash` only | ✗ | [Opt-in](tools.md#concurrent-tool-execution) on native-audio and `gemini-3.8-live`; always on for extended thinking | Native-audio and most 3.x models | ✓, with a `reconnect` policy |
+| [Google Gemini](gemini.md) | ✓ | ✓ | Vertex `gemini-live-2.5-flash` only | ✗ | [Opt-in](tools.md#concurrent-tool-execution) on native-audio, `gemini-3.8-live`, and `gemini-4-live`; always on for extended thinking | Native-audio and most 3.x models | ✓, with a `reconnect` policy |
 | [xAI](xai.md) | ✓ | ✗ | ✗ | ✗ | ✓ | `grok-voice-latest` and `-think-` models | Replays local history |
 | [ElevenLabs](elevenlabs.md) | ✓ | ✗ | Agents only (toggle-gated) | ✗ | ✗ | ✗ | Eleven Realtime: replays local history (Agents: ✗) |
 
@@ -168,7 +168,7 @@ then the provider's knowledge of the model name, then your `profile=` argument o
 `profile=` when the model name doesn't identify the model and the inferred facts are wrong, most
 often with an Azure deployment named something other than its model:
 
-```python {test="skip"}
+```python
 from pydantic_ai.realtime.azure import AzureRealtimeModel
 
 # The deployment serves a reasoning model, but nothing in its name says so.
@@ -226,7 +226,7 @@ provider's cases. One applies everywhere:
 [`run()`][pydantic_ai.agent.AbstractAgent.run] and
 [`iter()`][pydantic_ai.agent.AbstractAgent.iter], and its parameters mirror theirs:
 
-```python {test="skip" lint="skip"}
+```python {test="skip - lists the parameters with ... placeholders" lint="skip"}
 agent.realtime(
     model,                # '{{ openai:realtime }}', or a RealtimeModel instance
     deps=...,             # dependencies, as in run()/iter()
@@ -255,7 +255,7 @@ instead of a single `user_prompt`:
 | [Event stream](events.md) | ✓ — iterate the session, or attach [`ProcessEventStream`][pydantic_ai.capabilities.ProcessEventStream] |
 | `output_type` and output validators | ✗ — [delegate to a text agent](tools.md#delegating-work-during-a-call) |
 | Graph node and model-request hooks (e.g. `before_model_request`) | ✗ — no agent graph |
-| History processors at seeding | ✗ — [preprocess before opening](capabilities.md#seeded-history-is-not-processed) |
+| History processors at seeding | ✓ — [once, before connecting](capabilities.md#processing-seeded-history) |
 | `event_stream_handler` parameter | ✗ — use [`ProcessEventStream`][pydantic_ai.capabilities.ProcessEventStream] |
 
 See [Capabilities and hooks](capabilities.md) for the full mapping, and
@@ -286,9 +286,9 @@ fit for a product, two alternatives sit outside it:
 | Realtime-specific exchange hooks are not yet available; use [run and tool hooks](capabilities.md) and [session events](events.md). | [#7190](https://github.com/pydantic/pydantic-ai/issues/7190) |
 | Provider resumption handles cannot be persisted and resumed in another process. | [#7302](https://github.com/pydantic/pydantic-ai/issues/7302) |
 | Dynamic native-tool functions are resolved once at connect, and a dynamic toolset or `prepare_tools` hook that changes the function tools between turns doesn't change what the model is offered. | [#7251](https://github.com/pydantic/pydantic-ai/issues/7251) |
-| History processors do not transform `message_history` before realtime seeding; [preprocess it](capabilities.md#seeded-history-is-not-processed) before opening the session when filtering or redaction is required. | [#7299](https://github.com/pydantic/pydantic-ai/issues/7299) |
 | A session can't pause for tool approval: a [`HandleDeferredToolCalls`][pydantic_ai.capabilities.HandleDeferredToolCalls] handler resolves each request [during the call](tools.md#deferred-and-approval-required-tools), which can include awaiting a person's answer. | [#7301](https://github.com/pydantic/pydantic-ai/issues/7301) |
 | Realtime [`enqueue()`](tools.md#enqueuing-prompts) accepts text (a `str` or [`TextContent`][pydantic_ai.messages.TextContent]) and system prompt parts, which are joined into one live-input turn; multimodal content and model responses are unsupported. | [#7300](https://github.com/pydantic/pydantic-ai/issues/7300) |
 | GPT-Live sends no end-of-turn frame, so `RealtimeTurnCompleteEvent` is inferred from silence rather than read off the wire. | [GPT-Live turn boundary](openai.md#the-turn-boundary-is-inferred) |
 | GPT-Live bills audio duration rather than tokens, and no `UsageLimits` field caps a session by duration; a `cost_limit` bounds it once the duration is priced. | [#8371](https://github.com/pydantic/pydantic-ai/issues/8371) |
 | GPT-Live speaks only while it receives audio: a session with no microphone needs `openai_live_idle_audio=True`, or a typed turn runs the backend and its tools with nothing said. | [GPT-Live text input](openai.md#typed-text-runs-the-backend) |
+| A realtime session can't run inside a durable workflow: a live provider connection can't be recorded or replayed, so the [durable execution](../durable_execution/overview.md) engines in Pydantic AI and Pydantic AI Harness refuse it with a `UserError`. Open the session outside the workflow and start durable work from its tools. | [Durable execution](deployment.md#durable-execution) |

@@ -11,7 +11,7 @@ from pydantic_ai.exceptions import UserError
 from pydantic_ai_pax.commands import set_completions
 from pydantic_ai_pax.config import api_keys
 from pydantic_ai_pax.config.credential_store import credentials_path, save_codex_credentials
-from pydantic_ai_pax.models import openrouter, vllm
+from pydantic_ai_pax.models import compatible, openrouter
 from pydantic_ai_pax.ui.menus import set_menu
 from tests.pax.menu_script import QUIET, make_context
 
@@ -139,16 +139,16 @@ async def test_empty_menu_result(monkeypatch: pytest.MonkeyPatch) -> None:
     assert await api_keys.prompt_api_key(prompt=Prompt(values=[]), label='Key: ') is None
 
 
-@pytest.mark.parametrize('provider', ['vllm', 'openrouter'])
+@pytest.mark.parametrize('provider', ['openai-compatible', 'openrouter'])
 @pytest.mark.parametrize('cancel', [False, True])
 async def test_provider_saved_key(monkeypatch: pytest.MonkeyPatch, provider: str, cancel: bool) -> None:
     api_keys.save_key(name='MY_KEY', value='saved-secret')
     pressed = iter(['escape' if cancel else 'enter'])
     monkeypatch.setattr(api_keys, 'menu_key', lambda: next(pressed))
-    if provider == 'vllm':
+    if provider == 'openai-compatible':
         prompt = Prompt(values=['http://localhost:8000'])
-        monkeypatch.setattr(vllm, 'PromptSession', lambda: prompt)
-        connection = await vllm.prompt_connection()
+        monkeypatch.setattr(compatible, 'PromptSession', lambda: prompt)
+        connection = await compatible.prompt_connection()
     else:
         method = iter(['down', 'enter'])
         monkeypatch.setattr(openrouter, 'menu_key', lambda: next(method))

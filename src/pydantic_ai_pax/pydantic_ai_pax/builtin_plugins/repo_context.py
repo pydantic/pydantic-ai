@@ -5,21 +5,27 @@ The built-in `repo_context` plugin: the workspace's instruction files, through h
 
 from collections.abc import Sequence
 from contextlib import suppress
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Literal
 
 import anyio
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 
-from pydantic_ai.capabilities import AgentCapability
+from pydantic_ai.capabilities import AbstractCapability, AgentCapability
 from pydantic_ai.messages import CapabilityInstructionSource, InstructionDeltaPart, InstructionId
 from pydantic_ai.tools import RunContext
-from pydantic_ai_harness.repo_context import ContextFilePart, RepoContext
+from pydantic_ai_harness.coder._instructions import repo_context_sentences
+from pydantic_ai_harness.repo_context import ContextFilePart, ContextSource, RepoContext
+from pydantic_ai_pax.config import DEFAULT_GLOBAL_INSTRUCTION_FILES
 from pydantic_ai_pax.plugins import ConversationChanged, DepsT, Plugin, PluginHost, TurnEnd, TurnStart
-from pydantic_ai_pax.runtime.session import WorkspacelessCapability, supports_local_workspace
+from pydantic_ai_pax.runtime.session import supports_local_workspace
 from pydantic_ai_pax.ui.rendering.status import StatusSegment
 
 _PATHS = TypeAdapter(list[str])
+
+GLOBAL_FILES_FEATURE = 'repo-context-global-files'
+"""Builds without it would reject a saved `global_files`, so they drop the setting instead."""
 
 
 class RepoContextSettings(BaseModel):
@@ -47,10 +53,38 @@ class RepoContextSettings(BaseModel):
     nested_inject: Literal['pointer', 'contents'] = Field(
         default='contents', description='What nested traversal adds: the file contents or a one-line pointer.'
     )
+    global_files: bool = Field(
+        default=True,
+        description=(
+            'Also load user-global instruction files from `repo_context.global_file_paths` '
+            '(`~/.claude/CLAUDE.md`, `~/.agents/AGENTS.md`, `~/.codex/AGENTS.md` by default) before repository '
+            'instructions.'
+        ),
+    )
+
+
+@dataclass
+class _InstructionFileSentences(AbstractCapability[DepsT]):
+    """Tells the model what `RepoContext` loads, as `Coder` does for the `RepoContext` it bundles.
+
+    `coder` is declared with `repo_context: false` so instruction files load once, which also drops these sentences.
+    """
+
+    text: str
+    """Static, so it stays in the cached prompt prefix."""
+
+    async def for_run(self, ctx: RunContext[DepsT]) -> AbstractCapability[DepsT]:
+        # Below `'operator'` authority, `RepoContext` withholds the working directory's file or sends files as data.
+        return self if ctx.workspace.authority == 'operator' else _InstructionFileSentences[DepsT]('')
+
+    def get_instructions(self) -> str | None:
+        return self.text or None
 
 
 class RepoContextPlugin(Plugin[RepoContextSettings, DepsT]):
     """`RepoContext`, anchored at the run workspace's working directory like the `coder` plugin."""
+
+    requires = {'global_files': [GLOBAL_FILES_FEATURE]}
 
     def __init__(self, host: PluginHost[DepsT], settings: RepoContextSettings) -> None:
         super().__init__(host, settings)
@@ -60,7 +94,8 @@ class RepoContextPlugin(Plugin[RepoContextSettings, DepsT]):
     def get_capabilities(self) -> Sequence[AgentCapability[DepsT]]:
         if not supports_local_workspace():
             return ()
-        return (WorkspacelessCapability(self._for_run),)
+        sentences = repo_context_sentences(self._repo_context())
+        return (self._for_run, _InstructionFileSentences[DepsT]('\n'.join(sentences)))
 
     def get_status_segments(self) -> Sequence[StatusSegment]:
         return (lambda: 'AGENTS.md updated' if self._reloaded_in is not None else '',)
@@ -81,7 +116,7 @@ class RepoContextPlugin(Plugin[RepoContextSettings, DepsT]):
         new = event.result.new_messages()
         block = InstructionId(CapabilityInstructionSource('repo_context'))
         sent = {
-            part.directory: part.content
+            (part.directory, part.path): part.content
             for message in messages[: len(messages) - len(new)]
             for part in message.parts
             if isinstance(part, ContextFilePart)
@@ -91,15 +126,24 @@ class RepoContextPlugin(Plugin[RepoContextSettings, DepsT]):
                 self._reloaded_in = self.host.conversation.conversation_id
                 return
             if isinstance(part, ContextFilePart):
-                if sent.get(part.directory, part.content) != part.content:
+                key = (part.directory, part.path)
+                if sent.get(key, part.content) != part.content:
                     self._reloaded_in = self.host.conversation.conversation_id
                     return
-                sent[part.directory] = part.content
+                sent[key] = part.content
 
     async def on_conversation_changed(self, event: ConversationChanged) -> None:
         # A retitle keeps the conversation, and its notice with it.
         if event.conversation_id != self._reloaded_in:
             self._reloaded_in = None
+
+    def global_file_paths(self) -> tuple[str, ...]:
+        """Configured user-global instruction paths when `global_files` is on, or empty when off."""
+        if not self.settings.global_files:
+            return ()
+        with suppress(KeyError):
+            return tuple(_PATHS.validate_python(self.host.setting('repo_context.global_file_paths'), strict=True))
+        return DEFAULT_GLOBAL_INSTRUCTION_FILES
 
     async def _for_run(self, _ctx: RunContext[DepsT]) -> RepoContext[DepsT]:
         # Read once per run: settings edits apply to the next run, not its cached instructions.
@@ -114,14 +158,22 @@ class RepoContextPlugin(Plugin[RepoContextSettings, DepsT]):
             )
         settings = self.settings
         home_dir = await self._nearest_root(walk_up_roots) if settings.walk_up else None
-        return RepoContext[DepsT](
+        home = Path.home()
+        extra_sources = tuple(_global_source(path, home) for path in self.global_file_paths())
+        return replace(
+            self._repo_context(),
             home_dir=home_dir,
             # Outside every listed root, still load the repository's own instruction files, without reading above it.
             walk_up='repo_root' if settings.walk_up and home_dir is None else None,
             autoload_symlink_roots=[Path(root).expanduser() for root in symlink_roots],
+            extra_sources=extra_sources,
             expose_inventory_tool=settings.inventory_tool,
-            nested_traversal=settings.nested_traversal,
-            nested_inject=settings.nested_inject,
+        )
+
+    def _repo_context(self) -> RepoContext[DepsT]:
+        """The `RepoContext` base for these settings, shared with the instruction-file sentences so they match it."""
+        return RepoContext[DepsT](
+            nested_traversal=self.settings.nested_traversal, nested_inject=self.settings.nested_inject
         )
 
     async def _nearest_root(self, walk_up_roots: Sequence[str]) -> Path | None:
@@ -138,3 +190,20 @@ class RepoContextPlugin(Plugin[RepoContextSettings, DepsT]):
             key=lambda root: len(root.parts),
             default=None,
         )
+
+
+def _global_source(raw: str, home: Path) -> ContextSource:
+    expanded = Path(raw).expanduser()
+    if not expanded.is_relative_to(home):
+        return ContextSource(expanded)
+    rel = expanded.relative_to(home).as_posix()
+    return ContextSource(expanded, label='~' if rel == '.' else f'~/{rel}')
+
+
+def active_global_file_paths(plugins: Sequence[Plugin[BaseModel, DepsT]]) -> tuple[str, ...]:
+    """Configured user-global instruction paths across every loaded `RepoContextPlugin` with `global_files` on."""
+    return tuple(
+        dict.fromkeys(
+            path for plugin in plugins if isinstance(plugin, RepoContextPlugin) for path in plugin.global_file_paths()
+        )
+    )

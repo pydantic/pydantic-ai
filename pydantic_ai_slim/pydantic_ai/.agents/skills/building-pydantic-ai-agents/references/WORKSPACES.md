@@ -61,6 +61,15 @@ workspace access for a run on purpose, pass `workspace=UnavailableWorkspace(reas
 `run(..., cwd=path)` starts one command in another existing directory (relative to the working directory)
 on any backend, by changing into it through `sh`; a missing one raises `FileNotFoundError`.
 
+`move(src, dst)` and `copy(src, dst)` take `dst` as the new path (never a directory to put `src` in), replace a file
+there and raise `IsADirectoryError` for a directory there (`NotADirectoryError` for a file there when `src` is a directory).
+They use the backend's optional `SupportsMove` / `SupportsCopy` (the local backend's `os.replace` is atomic within one
+filesystem, and its copy is renamed into place; a backend with only `SupportsCopy` moves by copying and removing `src`),
+else read/write/remove through its file methods (never a shell command), which isn't atomic, copies what a symlink leads to,
+and refuses a directory symlink inside a tree before writing anything. A `WrapperWorkspace` subclass that overrides
+`read_bytes`, `write_bytes`, `make_dir`, `remove` or `resolve` gets `move` and `copy` built from those overrides, so its
+policy holds; if a wrapper inside it overrides only `move` or `copy`, the built one raises `UserError` instead of bypassing it.
+
 Pydantic AI Harness's `ComputerUse` gives the model a `computer` tool that drives the screen of the run's workspace.
 The workspace's backend must have a screen, as the harness's sandbox desktops do. The protocols a screen implements
 are in `pydantic_ai_harness.computer_use`. `LocalWorkspace` has no screen.
@@ -84,7 +93,8 @@ while old ones continue where they started. A history ref that no capability rec
 `UserError` (pass `workspace='new'` to start fresh), unless the agent has no workspace capability at
 all (a summarizer given the history), which ignores it. With no ref and no supplier the run gets an
 `UnavailableWorkspace` whose operations raise `WorkspaceUnavailableError` explaining how to attach one.
-`get_workspace` runs before `for_run` (a capability that only a `for_run` contributes is asked
+`get_workspace` runs before `for_run` (when nothing else supplies one, the run calls its capability
+functions first and asks what they return; a capability that only a `for_run` contributes is asked
 afterwards, and `for_run` may not change a selection made before it), is synchronous, and must have
 no side effects or I/O. A capability must return `None` for references it does not own. A
 workspace capability can't be deferred: `defer_loading=True` on one raises `UserError`.
