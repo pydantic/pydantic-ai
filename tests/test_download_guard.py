@@ -71,6 +71,10 @@ REVIEWED_HTTP_CLIENT_SITES: dict[str, str] = {
     ),
     'pydantic_ai/providers/_openai_compatible.py': 'Model provider client; the caller supplies `http_client=`.',
     'pydantic_ai/providers/anthropic.py': 'Model provider client; the caller supplies `http_client=`.',
+    'pydantic_ai/providers/claude_agent.py': (
+        'The Anthropic SDK client over an in-process transport that hands each request to a local Claude Code '
+        'process; it opens no network connection of its own.'
+    ),
     'pydantic_ai/providers/cloudflare.py': 'Model provider client; the caller supplies `http_client=`.',
     'pydantic_ai/providers/cohere.py': 'Legacy `httpx` model provider client; caller configures `http_client=`.',
     'pydantic_ai/providers/elevenlabs.py': 'Model provider client; the caller supplies `http_client=`.',

@@ -173,6 +173,10 @@ ROLE_SITES: dict[Site, str] = {
     (CORE + 'realtime/_openai_protocol.py', '_message_item', ROLE_LITERAL): (
         "`role` is typed `Literal['user', 'assistant']`: never a system or developer message"
     ),
+    (CORE + 'providers/_claude_agent_sessions.py', '_frame', ROLE_LITERAL): (
+        "`role` is typed `Literal['user', 'assistant']`: it relays the user and assistant messages of the request "
+        '`AnthropicModel` built, never a system or developer message'
+    ),
     (CORE + 'realtime/google.py', '_seed_turns', ROLE_LITERAL): (
         "`'user'` for a request and `'model'` for a response: seeded system prompts are wrapped as framed user text "
         '(`wrap_seeded_system_prompts`)'
