@@ -70,7 +70,7 @@ def _system_prompts(messages: Sequence[ModelMessage]) -> list[str]:
     """
     standing = _standing_prompt(next(message for message in messages if isinstance(message, ModelRequest)))
     parts = [(part, message) for message in messages for part in message.parts]
-    compacted = max((i for i, (part, _) in enumerate(parts) if isinstance(part, CompactionPart)), default=-1)
+    compacted = max((i for i, (part, _) in enumerate(parts) if _compacts(part)), default=-1)
     later = [
         part
         for part, message in parts[compacted + 1 :]
@@ -79,6 +79,11 @@ def _system_prompts(messages: Sequence[ModelMessage]) -> list[str]:
         and not any(part is kept for kept in standing)
     ]
     return [part.content for part in [*standing, *later]]
+
+
+def _compacts(part: object) -> bool:
+    """Whether `part` is a compaction that took effect; one without a summary or encrypted content is a no-op."""
+    return isinstance(part, CompactionPart) and (bool(part.encrypted_content) or part.has_content())
 
 
 def _standing_prompt(request: ModelRequest) -> list[SystemPromptPart]:
@@ -101,7 +106,7 @@ def _appended_changes(messages: Sequence[ModelMessage]) -> list[InstructionDelta
     loaded = {InstructionId(CapabilityInstructionSource(name)) for name in parse_loaded_capabilities(messages)}
     changes: list[InstructionDeltaPart] = []
     for part in (part for message in messages for part in message.parts):
-        if isinstance(part, CompactionPart):
+        if _compacts(part):
             changes = []
         elif isinstance(part, InstructionBaselinePart):
             changes = [change for change in changes if change.id in loaded]

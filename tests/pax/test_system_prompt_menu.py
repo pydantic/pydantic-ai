@@ -227,13 +227,19 @@ def test_the_full_prompt_keeps_only_the_system_prompts_the_latest_request_receiv
         done,
         ModelRequest(parts=[UserPromptPart('second'), SystemPromptPart('Budget 2.', scope='request')]),
         ModelResponse(parts=[CompactionPart(content='Summary.'), TextPart('done')]),
+        ModelRequest(parts=[UserPromptPart('kept'), SystemPromptPart('Kept.')]),
+        # A compaction without a summary is a no-op.
+        ModelResponse(parts=[CompactionPart(content=''), TextPart('done')]),
         ModelRequest(
             parts=[UserPromptPart('third'), SystemPromptPart('Later.'), SystemPromptPart('Budget 1.', scope='request')]
         ),
         done,
         ModelRequest(parts=[SystemPromptPart('Unsent.')]),
     ]
-    assert SystemPromptSource(context, history=lambda: history).full_prompt() == 'Standing.\n\nLater.\n\nBudget 1.'
+    assert (
+        SystemPromptSource(context, history=lambda: history).full_prompt()
+        == 'Standing.\n\nKept.\n\nLater.\n\nBudget 1.'
+    )
 
 
 def test_the_full_prompt_adds_the_instruction_changes_sent_since(tmp_path: Path) -> None:
