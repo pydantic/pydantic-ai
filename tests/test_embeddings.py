@@ -2402,6 +2402,14 @@ class TestSentenceTransformers:
             _load_stsb_bert_tiny_model()
         skip.assert_called_once_with('sentence-transformers test model unavailable (HF Hub): offline')
 
+    def test_model_load_failure_is_not_a_skip(self, monkeypatch: pytest.MonkeyPatch):
+        monkeypatch.setattr(
+            'sentence_transformers.SentenceTransformer', MagicMock(side_effect=OSError('Unable to load weights'))
+        )
+
+        with pytest.raises(OSError, match='Unable to load weights'):
+            _load_stsb_bert_tiny_model()
+
     @pytest.fixture
     def embedder(self, stsb_bert_tiny_model: Any) -> Embedder:
         from pydantic_ai.embeddings.sentence_transformers import SentenceTransformerEmbeddingModel
