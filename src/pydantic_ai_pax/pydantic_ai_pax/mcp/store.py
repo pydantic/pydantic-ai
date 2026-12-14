@@ -207,12 +207,13 @@ class MCPStore:
         interpreter runs, whichever launcher runs it; `command_files` cannot tell a script from a file it writes.
         """
         root = _root(path)
-        return [
+        files = (
             file
             for server in servers.values()
             if isinstance(server, StdioServer)
             for file in command_files([server.command, *server.args], root, self.workspace / (server.cwd or ''))
-        ]
+        )
+        return list(dict.fromkeys(files))
 
 
 def _root(path: Path) -> Path:

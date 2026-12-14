@@ -391,6 +391,7 @@ async def test_project_stdio_relative_command_anchors_to_project_root(tmp_path: 
 def test_trust_covers_the_repository_program_a_project_server_runs(
     tmp_path: Path, server: dict[str, JsonValue]
 ) -> None:
+    """Not a VCR test: local trust hashing, no model request."""
     repo = tmp_path / 'repo'
     (repo / '.git').mkdir(parents=True)
     script = repo / 'scripts' / 'mcp-server'
@@ -408,7 +409,10 @@ def test_trust_covers_the_repository_program_a_project_server_runs(
 
 
 def test_trust_leaves_out_a_data_file_given_in_one_word(tmp_path: Path) -> None:
-    """A file given as `--option=path` names no file, so a database the server writes there keeps it loaded."""
+    """A file given as `--option=path` names no file, so a database the server writes there keeps it loaded.
+
+    Not a VCR test: local trust hashing, no model request.
+    """
     repo = tmp_path / 'repo'
     (repo / '.git').mkdir(parents=True)
     (repo / 'server.py').write_text('first')
@@ -425,7 +429,10 @@ def test_trust_leaves_out_a_data_file_given_in_one_word(tmp_path: Path) -> None:
 
 
 def test_a_file_a_project_server_runs_is_never_trusted_as_a_project_file(tmp_path: Path) -> None:
-    """Trust in a file a stdio server names covers it only as that server's, so a shadowed fallback stays untrusted."""
+    """Trust in a file a stdio server names covers it only as that server's, so a shadowed fallback stays untrusted.
+
+    Not a VCR test: local trust hashing, no model request.
+    """
     repo = tmp_path / 'repo'
     (repo / '.git').mkdir(parents=True)
     pax, clai = (repo.resolve() / folder / 'mcp_servers.json' for folder in ('.pax', '.clai'))

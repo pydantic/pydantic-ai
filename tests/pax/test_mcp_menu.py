@@ -269,6 +269,16 @@ async def test_trust_covers_only_what_the_user_reviewed(tmp_path: Path, before: 
     assert store.trust_state(project.resolve()) == 'untrusted'
 
 
+def test_trust_records_the_reviewed_bytes_not_the_file_on_disk(tmp_path: Path) -> None:
+    """Not a VCR test: local trust hashing, no model request."""
+    _, store, _ = make(tmp_path)
+    project = tmp_path / 'repo' / PROJECT_MCP_FILE
+    project.parent.mkdir()
+    project.write_text('{"servers": {}}')
+    store.trust(project, reviewed={project: b'{"servers": {"old": {}}}'})
+    assert store.trust_state(project) == 'changed', 'the digest is of the reviewed bytes'
+
+
 def test_read_reads_only_regular_files(tmp_path: Path) -> None:
     store = MCPStore(tmp_path / 'config', workspace=tmp_path)
     elsewhere = tmp_path / 'elsewhere.json'

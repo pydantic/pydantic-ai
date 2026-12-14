@@ -308,7 +308,7 @@ class MCPCommand:
             return 'No .pax/mcp_servers.json or .mcp.json between here and the repository root.'
         listed = ', '.join(map(str, paths))
         if action == 'accept':
-            return self.accept()
+            return await to_thread.run_sync(self.accept)
         if action == 'revoke':
             revoked = store.revoke_project_files()
             await self.servers.sync()
