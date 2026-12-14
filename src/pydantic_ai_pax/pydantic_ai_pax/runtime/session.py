@@ -995,13 +995,14 @@ def local_workspace(
     *,
     authority: Authority = 'operator',
     path_authority: Mapping[str, Authority] | None = None,
+    defer: bool = False,
 ) -> AgentCapability[DepsT] | None:
     """The workspace at `directory` that Pax adds beside `configured`; `None` when it adds none.
 
     That is a `LocalWorkspace`, or a `WindowsWorkspace` on Windows, whose files have `authority`, in what each
     `ConversationWorkspace.local_wrapper` wraps it in. None is added when a capability loaded up front supplies
     the workspace of a run continuing `messages`, such as a sandbox. When only a capability function might,
-    the local one defers to it.
+    or with `defer` a run's own one might, as a `pax acp` session's does, the local one defers to it.
     """
     if supplies_workspace(configured, include_dynamic=False, messages=messages):
         return None
@@ -1017,7 +1018,7 @@ def local_workspace(
             capability = wrapper(capability)
         return capability
 
-    if supplies_workspace(configured):
+    if defer or supplies_workspace(configured):
         # No id: a function's `LocalWorkspace` shares the default id and would replace this whole.
         fallback = wrapped(
             fallback_type(directory, env=command_env(), id=None, authority=authority, path_authority=path_authority)
