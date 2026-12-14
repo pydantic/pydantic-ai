@@ -425,14 +425,13 @@ class FunctionSignature:
         types (e.g. both define a `User` `$def` with different structures) are handled
         by `get_conflicting_type_names` at a later stage.
         """
-        token = _abandoned_types.set(_AbandonedTypes())
+        token = _inline_resolutions.set(_InlineResolutions())
         try:
             # Process parameter schema with its own $defs
             param_defs = parameters_schema.get('$defs', {})
             param_referenced: dict[str, TypeSignature] = {}
             _process_schema_defs(param_defs, param_referenced, name)
             params = _build_params_from_schema(parameters_schema, param_defs, param_referenced, name)
-            _drop_unreferenced_abandoned_types(param_referenced, [param.type for param in params.values()])
 
             # Process return schema independently (its own $defs)
             resolved_return_type: TypeExpr = _ANY
@@ -443,9 +442,8 @@ class FunctionSignature:
                 resolved_return_type = _schema_to_type_expr(
                     return_schema, return_defs, return_referenced, name, path='Return'
                 )
-                _drop_unreferenced_abandoned_types(return_referenced, [resolved_return_type])
         finally:
-            _abandoned_types.reset(token)
+            _inline_resolutions.reset(token)
 
         # Merge referenced types, deduplicating structurally identical types within this signature.
         # Cross-signature collisions are handled later by get_conflicting_type_names.
@@ -621,54 +619,27 @@ _JSON_TYPE_TO_PYTHON: dict[str, str] = {
 # registering a placeholder before it walks the fields.
 _resolving_refs: ContextVar[frozenset[str]] = ContextVar('_resolving_refs', default=frozenset())
 
-
-# The most inline `$ref` resolutions that resolving one `$ref` to a non-object def may take, counting the defs it
-# refers to. A chain of defs that each refer to the next twice takes 2**(n + 1) - 1 of them for n levels, so this lets
-# 16 levels resolve and sets 17 or more to `Any`.
-_MAX_INLINE_RESOLUTIONS = 131_072
-
-
-class _InlineResolutionsExceeded(Exception):
-    """Resolving a `$ref` took more than `_MAX_INLINE_RESOLUTIONS` inline resolutions."""
-
-
-_InlineRef: TypeAlias = tuple[int, str, frozenset[str]]
-"""A `$ref` to a non-object def, by the `referenced_types` it is in, the def and the defs being resolved."""
+# The most inline `$ref` resolutions one `from_schema` call takes. A chain of defs that each refer to the next twice
+# takes 2**(n + 1) - 1 of them for n levels, and the work and the rendered text grow with their number, so a `$ref`
+# past the budget resolves to `Any` where it is.
+_MAX_INLINE_RESOLUTIONS = 8_192
 
 
 @dataclass
 class _InlineResolutions:
-    """The inline `$ref` resolutions taken so far by resolving one `$ref` to a non-object def."""
+    """The inline `$ref` resolutions taken so far by one `from_schema` call."""
 
     count: int = 0
 
-    def add(self, ref: _InlineRef) -> None:
-        """Count the resolution of `ref`, which takes too many when it did as the outermost one before."""
-        self.count += 1
-        if self.count > _MAX_INLINE_RESOLUTIONS or ref in _abandoned_types.get().aborted:
-            raise _InlineResolutionsExceeded
+
+_inline_resolutions: ContextVar[_InlineResolutions] = ContextVar('_inline_resolutions')
 
 
-# `None` outside such a resolution. `_ref_to_expr` sets it for the outermost `$ref`, and resolves that one to `Any`
-# once it takes more than `_MAX_INLINE_RESOLUTIONS`: the count follows the resolution itself, so a `$ref` the
-# resolution skips or cuts short counts nothing, and the values in a def that the resolution does not render count
-# nothing either.
-_inline_resolutions: ContextVar[_InlineResolutions | None] = ContextVar('_inline_resolutions', default=None)
-
-
-@dataclass
-class _AbandonedTypes:
-    """The types that `$ref`s which passed the limit registered or left unfinished, in one `from_schema` call."""
-
-    aborted: set[_InlineRef] = field(default_factory=set[_InlineRef])
-    """The `$ref`s that took too many resolutions as the outermost one."""
-    registered: dict[int, set[str]] = field(default_factory=dict[int, set[str]])
-    """The types registered meanwhile, by the `referenced_types` they are in."""
-    unfinished: list[TypeSignature] = field(default_factory=list[TypeSignature])
-    """The types left without their fields, which a type built meanwhile may still name."""
-
-
-_abandoned_types: ContextVar[_AbandonedTypes] = ContextVar('_abandoned_types')
+def _spend_inline_resolution() -> bool:
+    """Count one inline resolution in the `from_schema` call, and say whether it is within `_MAX_INLINE_RESOLUTIONS`."""
+    resolutions = _inline_resolutions.get()
+    resolutions.count += 1
+    return resolutions.count <= _MAX_INLINE_RESOLUTIONS
 
 
 def _json_type_to_python(json_type: str) -> SimpleTypeExpr:
@@ -849,57 +820,6 @@ def _schema_to_type_expr(
     return _type_to_expr(schema_type, schema, defs, referenced_types, tool_name, path)
 
 
-def _over_budget_ref_to_expr(
-    outer: _InlineResolutions | None, referenced_types: dict[str, TypeSignature], registered: int, ref: _InlineRef
-) -> TypeExpr:
-    """Resolve a `$ref` whose resolution took more than `_MAX_INLINE_RESOLUTIONS`, while handling that error.
-
-    A `$ref` inside another one's resolution re-raises, so the outermost one resolves to `Any`: that keeps one
-    oversized tool from failing the listing of every tool. The types the abandoned resolution registered stay, so a
-    later reference reuses them instead of building them again, and `from_schema` drops the ones nothing refers to.
-    """
-    if outer is not None:
-        raise
-    abandoned = _abandoned_types.get()
-    abandoned.aborted.add(ref)
-    abandoned.registered.setdefault(id(referenced_types), set()).update(list(referenced_types)[registered:])
-    return _ANY
-
-
-def _without_types(expr: TypeExpr, types: set[int]) -> TypeExpr:
-    """`expr`, with `Any` in place of each of the given types, by `id`."""
-    if isinstance(expr, TypeSignature):
-        return _ANY if id(expr) in types else expr
-    if isinstance(expr, GenericTypeExpr):
-        expr.args = [_without_types(arg, types) for arg in expr.args]
-    elif isinstance(expr, UnionTypeExpr):
-        expr.members = [_without_types(member, types) for member in expr.members]
-    return expr
-
-
-def _drop_unreferenced_abandoned_types(referenced_types: dict[str, TypeSignature], roots: list[TypeExpr]) -> None:
-    """Drop the types that `$ref`s past the limit registered and that the signature does not render.
-
-    A type is rendered when a root, or a type that no such `$ref` registered, reaches it. Every type registered
-    outside such a `$ref` is kept. A rendered type that names a type the `$ref`s left
-    unfinished names `Any` instead, since that one is not rendered.
-    """
-    abandoned = _abandoned_types.get()
-    if id(referenced_types) not in abandoned.registered and not abandoned.unfinished:
-        return
-    registered = {name for name in abandoned.registered.get(id(referenced_types), ()) if name in referenced_types}
-    kept = [type_sig for name, type_sig in referenced_types.items() if name not in registered]
-    reachable = _with_nested_types([*kept, *(t for root in roots for t in _types_in(root))])
-    unfinished = {id(type_sig) for type_sig in abandoned.unfinished}
-    for type_sig in reachable:
-        for type_field in type_sig.fields.values():
-            type_field.type = _without_types(type_field.type, unfinished)
-    reachable_ids = {id(type_sig) for type_sig in reachable}
-    for name in registered:
-        if id(referenced_types[name]) not in reachable_ids:
-            del referenced_types[name]
-
-
 def _ref_to_expr(
     ref: str,
     defs: dict[str, dict[str, Any]],
@@ -924,19 +844,12 @@ def _ref_to_expr(
                 # A self-referential non-object def has no finite inline expression and no
                 # TypedDict to name, so `Any` keeps the rendered signature self-contained.
                 return _ANY
-            outer = _inline_resolutions.get()
-            registered = len(referenced_types)
+            if not _spend_inline_resolution():
+                return _ANY
             token = _resolving_refs.set(resolving | {ref_name})
-            resolutions = outer or _InlineResolutions()
-            resolutions_token = _inline_resolutions.set(resolutions)
-            inline_ref = (id(referenced_types), ref_name, resolving)
             try:
-                resolutions.add(inline_ref)
                 return _schema_to_type_expr(ref_schema, defs, referenced_types, tool_name, path)
-            except _InlineResolutionsExceeded:
-                return _over_budget_ref_to_expr(outer, referenced_types, registered, inline_ref)
             finally:
-                _inline_resolutions.reset(resolutions_token)
                 _resolving_refs.reset(token)
     # Return the TypeSignature object if available, otherwise the name
     if ref_name in referenced_types:
@@ -1009,9 +922,7 @@ def _object_to_expr(
         title = schema.get('title')
         td_name = title if title and title.isidentifier() else _path_to_typename(tool_name, path)
         if td_name not in referenced_types:
-            # An object named after its path is another type at each path, so it counts toward the `$ref` it is in.
-            counted = td_name != title
-            _build_and_register_type(td_name, schema, defs, referenced_types, tool_name, path, counted=counted)
+            _build_and_register_type(td_name, schema, defs, referenced_types, tool_name, path)
         return referenced_types[td_name]
     if 'additionalProperties' in schema:
         additional = schema['additionalProperties']
@@ -1092,7 +1003,6 @@ def _build_and_register_type(
     referenced_types: dict[str, TypeSignature],
     tool_name: str,
     path: str,
-    counted: bool = False,
 ) -> TypeSignature:
     """Build a TypeSignature, registering a placeholder first to prevent infinite recursion.
 
@@ -1103,17 +1013,7 @@ def _build_and_register_type(
     """
     placeholder = TypeSignature(name=name)
     referenced_types[name] = placeholder
-    # A type built once under its own name adds nothing to the `$ref` it is first reached from, unless `counted`.
-    token = _inline_resolutions.set(_inline_resolutions.get() if counted else None)
-    try:
-        built = _build_type_signature(name, schema, defs, referenced_types, tool_name, path)
-    except _InlineResolutionsExceeded:
-        # The `$ref` this type is counted in passed the limit, so the type is left without its fields. Another
-        # reference to it would find it as it is, so it goes, and is built again where it is next referred to.
-        _abandoned_types.get().unfinished.append(referenced_types.pop(name))
-        raise
-    finally:
-        _inline_resolutions.reset(token)
+    built = _build_type_signature(name, schema, defs, referenced_types, tool_name, path)
     placeholder.fields = built.fields
     placeholder.description = built.description
     return placeholder
