@@ -189,7 +189,7 @@ In reports:
 
 ### Score Only
 
-Returns a numeric score (0.0 to 1.0):
+Returns a numeric score (0.0 to 1.0). A score outside that range is recorded as an evaluator failure, not as a score:
 
 ```python
 from pydantic_evals.evaluators import LLMJudge
