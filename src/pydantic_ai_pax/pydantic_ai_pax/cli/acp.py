@@ -51,6 +51,7 @@ from pydantic_ai_pax.commands import Commands
 from pydantic_ai_pax.config import SETTING_FIELDS, Settings, resolve_settings
 from pydantic_ai_pax.config.builtins import STOCK_PLUGINS
 from pydantic_ai_pax.config.hooks import PROJECT_HOOKS
+from pydantic_ai_pax.config.managed import LoadedManaged, load_managed_settings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.models.accounts import account_settings
 from pydantic_ai_pax.models.chains import chain_name
@@ -60,7 +61,7 @@ from pydantic_ai_pax.models.resolver import CodexProviderHold, ModelResolver
 from pydantic_ai_pax.plugins import SessionEndReason, SessionStart
 from pydantic_ai_pax.plugins.loader import SessionPlugins
 from pydantic_ai_pax.plugins.process_plugins import LiveRuntime, ProcessPlugins, handling
-from pydantic_ai_pax.runtime.permissions import KeepDelegatesChecked, without_interactive_handlers
+from pydantic_ai_pax.runtime.permissions import KeepDelegatesChecked, managed_layer, without_interactive_handlers
 from pydantic_ai_pax.runtime.session import (
     ModelDefaults,
     SavedContextWindows,
@@ -386,6 +387,7 @@ async def _open_session_agent(
     session_settings: Settings,
     template: StockAgent[None, str],
     model_name: str | None,
+    managed: LoadedManaged | None,
 ) -> tuple[StockAgent[None, str], _SessionResources, ACPSessionConfig[None], _PreviewTarget | None]:
     """Load per-session plugins rooted at `session.cwd`, bind them onto a `StockAgent`, and return its ACP config."""
     folder = Path(session.cwd).resolve()
@@ -415,7 +417,7 @@ async def _open_session_agent(
         settings_overrides=None if effective.acp_sub_agents else {'coder': {'sub_agents': False}},
     )
     models.plugins = loader.model_providers
-    permissions = Permissions[None]('read-only', rules=_ACP_PERMISSION_RULES)
+    permissions = Permissions[None]('read-only', rules=_ACP_PERMISSION_RULES, **managed_layer(managed))
     resources = _SessionResources(loader, AsyncExitStack(), codex)
     try:
         await loader.load_all(exclude=tuple(_EXCLUDED_PLUGINS))
@@ -515,13 +517,14 @@ async def _open_stock_acp_agent(
     name: str,
     version: str,
     advertised: tuple[str, ...] | None,
+    managed: LoadedManaged | None,
 ) -> AsyncGenerator[PaxACPAgent]:
     global_file_paths = await to_thread.run_sync(_saved_global_file_paths, store)
     acp_settings: dict[str, JsonValue] = {'repo_context.global_file_paths': [*global_file_paths]}
     async with open_configured_stock_agent(
         workspace=workspace,
         model=model,
-        capabilities=[Permissions[None]('read-only')],
+        capabilities=[Permissions[None]('read-only', **managed_layer(managed))],
         plugin_settings={'coder': {'sub_agents': False}, 'repo_context': {'global_files': bool(global_file_paths)}},
         setting=acp_settings.__getitem__,
     ) as agent:
@@ -559,11 +562,12 @@ async def open_acp_agent(
     File writes, shell commands (tools declaring a write `tool_kind` or recognized by `shell_command()`), and
     `IPythonCodeMode` `run_code` calls are held for the client's approval; other tools from loaded plugins run
     without prompting, as in the shell. `KeepDelegatesChecked` refuses any delegate that would run without
-    `Permissions('read-only')`.
+    `Permissions('read-only')`. The managed settings file's `max_mode` and `managed_rules` apply as in the shell.
     """
     # The agent's identity, which a distribution of Pax replaces; the command that opens it may differ.
     name, version = agent_name(), installed().version
     advertised = await _advertised_models(model, store=store)
+    managed = await to_thread.run_sync(load_managed_settings)
     if stock:
         if launch_plugins:
             raise ValueError('--stock cannot be combined with launch_plugins')
@@ -575,6 +579,7 @@ async def open_acp_agent(
             name=name,
             version=version,
             advertised=advertised,
+            managed=managed,
         ) as adapter:
             yield adapter
         return
@@ -620,6 +625,7 @@ async def open_acp_agent(
             session_settings=session_settings,
             template=template,
             model_name=model_name,
+            managed=managed,
         )
         sessions[session.session_id] = (session_agent, resources, preview_target)
         return config

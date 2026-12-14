@@ -758,6 +758,17 @@ class TestPermissionRules:
 
         assert result.output == 'A permission rule denied this tool call, so it did not run. Do not retry it.'
 
+    async def test_a_windows_glob_with_backslashes_matches_as_with_slashes(self) -> None:
+        def save(path: str) -> str:
+            raise NotImplementedError
+
+        rules = [PermissionRule('deny', tools=['save'], args={'path': 'Secrets\\*'})]
+        agent = _rules_agent(_calls(('save', {'path': 'C:\\p\\secrets\\k'})), rules, 'full', Tool(save))
+
+        result = await agent.run('go', workspace=Workspace(_WindowsBackend()))
+
+        assert result.output == 'A permission rule denied this tool call, so it did not run. Do not retry it.'
+
     @pytest.mark.parametrize(('path', 'runs'), [('Notes\\a.txt', True), ('notes\\..\\secrets\\k', False)])
     async def test_windows_allow_path_globs_need_every_spelling_to_match(self, path: str, runs: bool) -> None:
         def save(path: str, content: str) -> str:

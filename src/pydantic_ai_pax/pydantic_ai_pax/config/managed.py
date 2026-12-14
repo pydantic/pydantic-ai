@@ -90,8 +90,18 @@ def managed_settings_path() -> Path:
     if sys.platform == 'darwin':
         return Path('/Library/Application Support/Pax') / FILE_NAME
     if sys.platform == 'win32':
-        return Path(os.environ.get('ProgramData') or 'C:\\ProgramData') / 'Pax' / FILE_NAME
+        return _program_data() / 'Pax' / FILE_NAME
     return Path('/etc/pax') / FILE_NAME
+
+
+def _program_data() -> Path:  # pragma: no cover -- Windows only
+    """Windows' machine-wide `ProgramData` folder, read from the system rather than the launch environment."""
+    import ctypes
+
+    path = ctypes.create_unicode_buffer(260)
+    # `CSIDL_COMMON_APPDATA`: the folder the system records, which setting `%ProgramData%` doesn't move.
+    getattr(ctypes, 'windll').shell32.SHGetFolderPathW(None, 0x23, None, 0, path)
+    return Path(path.value or 'C:\\ProgramData')
 
 
 @dataclass(frozen=True, kw_only=True)

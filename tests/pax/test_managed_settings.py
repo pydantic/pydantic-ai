@@ -4,9 +4,10 @@ import json
 import os
 import sys
 import warnings
-from collections.abc import Callable, Mapping
+from collections.abc import AsyncIterator, Callable, Mapping
 from pathlib import Path
 
+import acp
 import anyio
 import logfire
 import pytest
@@ -16,14 +17,17 @@ from pydantic import JsonValue
 
 from pydantic_ai import Agent, Tool
 from pydantic_ai.capabilities import AbstractCapability, Instrumentation, LocalWorkspace
-from pydantic_ai.messages import ModelMessage, ModelResponse
-from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.messages import ModelMessage, ModelResponse, ToolCallPart, ToolReturnPart
+from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.usage import UsageLimits
+from pydantic_ai_harness.approval_reviewer import ApprovalReviewer
 from pydantic_ai_harness.permissions import PermissionDecision, PermissionMode, PermissionRequest
 from pydantic_ai_harness.sub_agents import SubAgents
 from pydantic_ai_pax.builtin_plugins.logfire_session import SessionTracing
 from pydantic_ai_pax.cli import cli
+from pydantic_ai_pax.cli.acp import open_acp_agent
 from pydantic_ai_pax.cli.command_context import CommandContext
 from pydantic_ai_pax.commands import config_command, refuse_locked
 from pydantic_ai_pax.config import Settings, managed as managed_module
@@ -52,6 +56,8 @@ from pydantic_ai_pax.runtime.permissions import (
     session_permissions,
 )
 from pydantic_ai_pax.ui.rendering.status import Status
+from tests.harness.experimental.acp._wire import wire_agent
+from tests.pax.test_acp import ApprovingClient, _answered as acp_answered  # pyright: ignore[reportPrivateUsage]
 from tests.pax.test_permissions import COMMAND, RAN, Person, calling, run, run_command
 
 LOCKED_BY = "Locked by your organization's managed settings"
@@ -130,16 +136,11 @@ def context(store: SettingsStore, managed: LoadedManaged | None, **settings: Jso
     ],
 )
 def test_the_file_is_where_the_platform_keeps_it(platform: str, expected: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """On Windows, `ProgramData` comes from the system, so the launch environment can't point Pax elsewhere."""
     monkeypatch.setattr(sys, 'platform', platform)
-    monkeypatch.setenv('ProgramData', '/programs')
+    monkeypatch.setattr(managed_module, '_program_data', lambda: Path('/programs'))
+    monkeypatch.setenv('ProgramData', '/elsewhere')
     assert str(managed_settings_path()) == expected
-
-
-def test_windows_falls_back_to_the_default_program_data(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(sys, 'platform', 'win32')
-    monkeypatch.delenv('ProgramData', raising=False)
-    assert managed_settings_path().parts[-2:] == ('Pax', 'managed-settings.json')
-    assert 'ProgramData' in str(managed_settings_path())
 
 
 def test_no_file_means_nothing_applies(tmp_path: Path, store: SettingsStore) -> None:
@@ -570,6 +571,81 @@ async def test_a_managed_ask_on_another_tool_offers_only_approve_and_deny_and_as
         assert [option.label for option in question.options] == [APPROVE, DENY]
         assert question.question.startswith(f'{MANAGED_ASK} Run lookup?')
         assert 'term' in question.question
+
+
+async def test_a_reviewer_leaves_a_plain_managed_ask_to_the_person(tmp_path: Path) -> None:
+    managed = await anyio.to_thread.run_sync(
+        loaded, tmp_path, {'requirements': {'permission_rules': {'ask': ['lookup']}}}
+    )
+    seen: list[str] = []
+
+    def lookup(term: str) -> str:
+        seen.append(term)
+        return term
+
+    def safe(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:  # pragma: no cover
+        return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {'response': 'no'})])
+
+    person = Approving()
+    agent = Agent(
+        calling(('lookup', {'term': 'a'})),
+        deps_type=type(None),
+        tools=[Tool(lookup)],
+        capabilities=[
+            *session_permissions(lambda: 'full', managed=managed),
+            ApprovalReviewer[None](FunctionModel(safe), question='Could this call do harm?'),
+            approval_handler(person),
+        ],
+    )
+    await agent.run('go')
+    assert seen == ['a']
+    assert [type(asked) for asked in person.asked] == [PlainRequest]
+
+
+async def test_a_plain_managed_ask_is_denied_where_no_one_can_be_asked(tmp_path: Path) -> None:
+    managed = await anyio.to_thread.run_sync(
+        loaded, tmp_path, {'requirements': {'permission_rules': {'ask': ['lookup']}}}
+    )
+
+    def lookup(term: str) -> str:  # pragma: no cover
+        raise AssertionError('a held call must not run')
+
+    agent = Agent(
+        calling(('lookup', {'term': 'a'})),
+        deps_type=type(None),
+        tools=[Tool(lookup)],
+        capabilities=[*session_permissions(lambda: 'full', managed=managed)],
+    )
+    result = await agent.run('go')
+    [denied] = [part for message in result.all_messages() for part in message.parts if isinstance(part, ToolReturnPart)]
+    assert denied.outcome == 'denied'
+
+
+async def test_a_managed_deny_reaches_acp_sessions(tmp_path: Path, point_at: PointAt) -> None:
+    point_at({'requirements': {'permission_rules': {'deny': ['read_file(.env)']}}})
+    workspace = tmp_path / 'work'
+    workspace.mkdir()
+    (workspace / '.env').write_text('SECRET=1')
+    store = SettingsStore(tmp_path / 'config.db')
+    store.set_workspace_trust(workspace, trusted=True)
+    returned: list[str] = []
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        if (answer := acp_answered(messages)) is not None:
+            returned.append(answer)
+            yield 'done'
+            return
+        yield {0: DeltaToolCall(name='read_file', json_args=json.dumps({'path': '.env'}), tool_call_id='r1')}
+
+    async with open_acp_agent(
+        workspace=workspace, model=FunctionModel(stream_function=stream), store=store, usage_limits=UsageLimits()
+    ) as adapter:
+        async with wire_agent(adapter, ApprovingClient()) as (conn, _client):
+            await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
+            session = await conn.new_session(cwd=str(workspace), mcp_servers=[])
+            await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('read it')])
+    [answer] = returned
+    assert 'SECRET' not in answer
 
 
 async def test_a_denied_plain_ask_tells_the_model_and_a_rule_reason_is_shown(tmp_path: Path) -> None:

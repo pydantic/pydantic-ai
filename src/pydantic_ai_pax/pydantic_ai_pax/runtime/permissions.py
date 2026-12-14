@@ -197,6 +197,13 @@ def _spellings(path: Path) -> list[str]:
     return list(dict.fromkeys(glob.escape(str(form)) for form in (path.absolute(), path.resolve())))
 
 
+def managed_layer(managed: LoadedManaged | None) -> dict[str, Any]:
+    """The `max_mode` and `managed_rules` of a `Permissions` under the managed settings file, if any."""
+    if managed is None:
+        return {}
+    return {'max_mode': managed.max_permission_mode or 'full', 'managed_rules': managed.managed_rules}
+
+
 def session_permissions(
     mode: Callable[[], PermissionMode], *, store: SettingsStore | None = None, managed: LoadedManaged | None = None
 ) -> 'tuple[Permissions[AgentDepsT], DenyUnanswered[AgentDepsT], KeepDelegatesChecked[AgentDepsT]]':
@@ -215,8 +222,7 @@ def session_permissions(
         ask_commands=ASK_COMMANDS,
         protected_paths=protected_paths(store, managed),
         protected_commands=PROTECTED_COMMANDS,
-        max_mode=(managed.max_permission_mode if managed is not None else None) or 'full',
-        managed_rules=() if managed is None else managed.managed_rules,
+        **managed_layer(managed),
     )
     return (
         permissions,
