@@ -1874,6 +1874,8 @@ async def test_expanded_diffs_render_again_when_diff_blocks_or_the_background_ch
         lines = frame()
         blocks = True
         assert frame() != lines
+        blocks = False
+        assert frame() == lines
     with theme.use(lambda: 'default', background='#FFFFFF'):
         assert frame() != lines
 
