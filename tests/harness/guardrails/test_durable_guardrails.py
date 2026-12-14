@@ -363,7 +363,7 @@ async def test_a_carried_guard_error_does_not_outlive_its_run() -> None:
 class _StartOrderDurability(RecordingDurability):
     """Identifies units by start order and can't scope them, as AWS Lambda."""
 
-    engine_spec = replace(RecordingDurability.engine_spec, _steps_identified_by_start_order=True)
+    engine_spec = replace(RecordingDurability.engine_spec, steps_identified_by_start_order=True)
 
 
 @pytest.mark.parametrize('durability', [RecordingDurability, _StartOrderDurability])

@@ -1783,7 +1783,7 @@ class RunContext(Generic[RunContextAgentDepsT]):
         if isinstance(queue, EnqueueGuard):
             raise queue.in_flight_error()
         if (durability := self._run_durability) is not None and durability.in_durable_context:
-            if durability.engine_spec._steps_identified_by_start_order:  # pyright: ignore[reportPrivateUsage]
+            if durability.engine_spec.steps_identified_by_start_order:
                 engine, unit = durability.engine_name, durability.durable_unit_noun
                 raise UserError(
                     f'`ctx.in_flight` is not supported in {engine} runs yet: {engine} identifies each recorded {unit} '

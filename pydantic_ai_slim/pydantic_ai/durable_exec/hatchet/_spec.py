@@ -44,6 +44,6 @@ HATCHET_ENGINE_SPEC = DurabilityEngineSpec(
     replays_orchestrator_code=True,
     # A replay returns each recorded child task's result as soon as it's spawned, without reproducing when it
     # completed, so `ctx.in_flight` work could spawn its tasks in another order than on the original run (see #16537).
-    _steps_identified_by_start_order=True,
+    steps_identified_by_start_order=True,
     nondeterminism_error_types=(NonDeterminismError,),
 )

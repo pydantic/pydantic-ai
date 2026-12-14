@@ -79,7 +79,7 @@ class PGTaskDurability(BaseDurabilityCapability[AgentDepsT]):
         replays_orchestrator_code=True,
         # Steps are numbered as they start, and a durable sleep, like a model error's `retry_after` wait,
         # suspends the task by ending the run.
-        _steps_identified_by_start_order=True,
+        steps_identified_by_start_order=True,
         # A signal wait or a durable sleep raises `TaskSuspended`, which ends the run until pgtask wakes the task.
         _suspends_by_ending_run=True,
     )

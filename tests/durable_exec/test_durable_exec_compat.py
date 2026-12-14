@@ -1397,7 +1397,7 @@ class _StartOrderJournalDurability(JournalDurability):
         durable_unit_noun='unit',
         durable_container_noun='journal',
         codec=JSON_CODEC,
-        _steps_identified_by_start_order=True,
+        steps_identified_by_start_order=True,
     )
 
 

@@ -464,7 +464,7 @@ def test_prefect_wraps_every_toolset_temporal_does(name: str, tmp_path: Path) ->
 class _IsolatingDurability(RecordingDurability):
     """Isolates concurrent tool calls as a start-order engine does, but gives them no unit (the base `dispatch_concurrent_unit`)."""
 
-    engine_spec = replace(RecordingDurability.engine_spec, _steps_identified_by_start_order=True)
+    engine_spec = replace(RecordingDurability.engine_spec, steps_identified_by_start_order=True)
 
     def isolates_tool_calls(self, ctx: RunContext[object]) -> bool:
         return self.in_durable_context
@@ -526,3 +526,24 @@ async def test_isolated_calls_run_as_usual_where_the_engine_gives_no_unit() -> N
         return await meet('second', 'first')
 
     assert (await agent.run('go')).output == 'done'
+
+
+class _UndeclaredDBOSDurability(DBOSDurability[None]):
+    """`DBOSDurability`, whose spec doesn't say DBOS identifies steps by the order they start in."""
+
+    engine_spec = replace(DBOSDurability.engine_spec, steps_identified_by_start_order=False)
+
+
+class _UndeclaredDBOSEngine(DBOSEngine):
+    def durability(self) -> DBOSDurability[None]:
+        return _UndeclaredDBOSDurability()
+
+
+async def test_the_suite_fails_a_start_order_engine_that_does_not_say_so(dbos: DBOS) -> None:
+    """Concurrent calls swap their recorded results on DBOS, so the suite fails it unless its spec declares it."""
+    with pytest.raises(
+        AssertionError, match=r'returned another unit.s recorded result.*set `steps_identified_by_start_order`'
+    ):
+        await TestDBOS().test_concurrent_units_keep_their_results(_UndeclaredDBOSEngine())
+    with pytest.raises(pytest.skip.Exception, match='sets `steps_identified_by_start_order`'):
+        await TestDBOS().test_concurrent_units_keep_their_results(DBOSEngine())
