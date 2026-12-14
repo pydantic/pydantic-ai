@@ -807,6 +807,10 @@ class SlowForkEnd(Plugin):
 async def test_cancelled_loop_lets_forks_finish_their_cleanup(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, prompt: str, fork_ends: list[str]
 ) -> None:
+    """A cancelled `SessionRuntime.loop` lets forks run `fork_end` and `terminal.ended`, bounded by `_CLOSE_TIMEOUT`.
+
+    Not VCR: in-process cancellation of a `FunctionModel` fork, with no provider request to record.
+    """
     if not fork_ends:
         monkeypatch.setattr('pydantic_ai_pax.runtime.forks._CLOSE_TIMEOUT', 0)
     monkeypatch.setattr(SlowForkEnd, 'ends', [])
