@@ -1362,7 +1362,7 @@ The coding tools are a plugin too, and so are asking you multiple-choice
 questions mid-run, reading the repository's instruction file, and keeping the
 conversation inside the context window. These plugins are marked
 `(built-in)`, and the ones below not marked off are enabled unless you say otherwise. Built-ins load first, in
-the order listed below; `compaction` adds no instructions by default (its opt-in `search_history`, which runs only while `coder`'s `session_recall` is off, adds one ahead of `coder`'s), so `coder`'s guidance leads the system prompt; saved,
+the order listed below; `compaction` adds no instructions by default (its opt-in `search_history`, which runs only while `coder`'s `conversation_search` is off, adds one ahead of `coder`'s), so `coder`'s guidance leads the system prompt; saved,
 drop-in, and project plugins follow in name order. Registration order is also the
 order plugin instructions, renderers, and status segments are consulted in.
 `/plugins` and `/plugins list` stay alphabetical for scanning. Pax's plugin
@@ -1488,7 +1488,8 @@ coder` to keep a plain `delegate_task`. `open_stock_agent` turns it off; pass
 tagged `coder-task-control`, so a Pax build without it ignores a saved value
 instead of failing to load `coder`.
 
-`delegate_models` is an optional mapping from tool-facing keys to objects with `model`, optional
+`sub_agent_models` (saved as `delegate_models` before #16764, which still loads, as `session_recall` does for
+`conversation_search`) is an optional mapping from tool-facing keys to objects with `model`, optional
 `description`, and optional `settings` (the fields of `ModelSettingsForm`, except `base_url` and `api_key`, which are
 set in `/model settings`). For example,
 `{"custom": {"model": "chain:my-chain"}}` offers a user-defined `custom` menu option.
@@ -1515,14 +1516,14 @@ the requests are unchanged. The setting is tagged `coder-require-verification`, 
 ignore it without deleting it. The [reference](docs/reference.md#verifying-edits) covers what
 counts as an edit and a check, and the instruction the model gets.
 
-`session_recall=true` (the default) adds repo-scoped harness `ConversationSearch`
+`conversation_search=true` (the default) adds repo-scoped harness `ConversationSearch`
 (`search_conversation_history`) beside `Coder` in interactive sessions with persistence configured,
 covering this conversation (including messages dropped by compaction) and earlier unarchived saved
 sessions in the same repository and its verified worktrees (or the exact directory outside Git).
 While it is on only by default, earlier sessions are restricted to those held with the current model
 (excluding imported sessions with no recorded model), matching background naming's privacy default;
-saving `session_recall=true` in `/plugins configure coder` opts in to searching across all models in
-the repository, and `session_recall=false` omits the tool and its instructions. The setting is
+saving `conversation_search=true` in `/plugins configure coder` opts in to searching across all models in
+the repository, and `conversation_search=false` omits the tool and its instructions. The setting is
 tagged `coder-session-recall`, so older builds ignore a saved setting without deleting it.
 `open_stock_agent` has no session catalog or step store and leaves the tool out.
 
@@ -1739,7 +1740,7 @@ gets harness's `background_start`: it writes the summary in the background ahead
 when compaction is due; `/compact` without a focus uses a held summary, with a focus drops it, and
 unloading the plugin cancels one still running. With `search_history` on and saved sessions, it also binds harness
 `ConversationSearch(SnapshotHistorySource(<session step store>), scope='conversation')`, so the model
-can search what compaction dropped from the current conversation only; while `coder`'s `session_recall`
+can search what compaction dropped from the current conversation only; while `coder`'s `conversation_search`
 (on by default), another plugin, or a supplied agent already binds `ConversationSearch`, `compaction`
 yields to it via `plugins/compatibility.py` (`YIELDS`), so this setting only takes effect when none of
 those provides it, whatever the strategy. `/plugins disable compaction` turns automatic compaction, `/compact`,

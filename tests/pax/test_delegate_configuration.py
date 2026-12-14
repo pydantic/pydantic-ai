@@ -279,16 +279,16 @@ async def test_model_menu_and_review_are_independent(
 def test_delegate_menu_settings_validate_save_and_reset() -> None:
     host = PluginHost[object](name='coder', console=Console(file=io.StringIO()), settings={})
     source = CoderSource(host)
-    row = next(row for row in source.rows() if row.key == 'delegate_models')
+    row = next(row for row in source.rows() if row.key == 'sub_agent_models')
     assert source.current(row) == '{}'
     assert source.problem(row, '{"review-light":{"model":"chain:review-light","settings":{"thinking":"high"}}}') is None
     source.apply(row, '{"review-light":{"model":"chain:review-light","settings":{"thinking":"high"}}}')
-    assert host.settings(CoderSettings).delegate_models['review-light'].model == 'chain:review-light'
+    assert host.settings(CoderSettings).sub_agent_models['review-light'].model == 'chain:review-light'
     review = next(row for row in source.rows() if row.key == 'review_agent')
     assert source.current(review) == 'false'
     source.apply(review, 'true')
     source.reset(row)
-    assert host.settings(CoderSettings).delegate_models == {}
+    assert host.settings(CoderSettings).sub_agent_models == {}
     assert host.settings(CoderSettings).review_agent is True
     source.reset(review)
     assert host.settings(CoderSettings).review_agent is False
@@ -307,6 +307,17 @@ def test_delegate_menu_settings_validate_save_and_reset() -> None:
     assert 'Set api_key and base_url in /model settings' in (source.problem(row, both) or '')
     with pytest.raises(ValidationError):
         CoderSettings.model_validate({'delegate_models': {'light': {'model': 'fixture:light', 'unexpected': True}}})
+
+
+def test_settings_saved_under_the_old_names_still_load() -> None:
+    """`delegate_models` and `session_recall`, saved before #16764, load as `sub_agent_models` and `conversation_search`."""
+    settings = CoderSettings.model_validate(
+        {'delegate_models': {'light': {'model': 'fixture:light'}}, 'session_recall': False}
+    )
+    assert settings.sub_agent_models['light'].model == 'fixture:light'
+    assert settings.conversation_search is False
+    assert {'sub_agent_models', 'conversation_search'} <= settings.model_fields_set
+    assert set(settings.model_dump()) >= {'sub_agent_models', 'conversation_search'}
 
 
 async def test_plugin_host_model_defaults_without_session() -> None:

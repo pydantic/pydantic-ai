@@ -154,7 +154,7 @@ class CompactionSettings(BaseModel):
     search_history: bool = Field(
         default=False,
         description="Search this conversation's saved history for what compaction dropped. Needs saved sessions; "
-        "only takes effect when `coder`'s `session_recall` is off.",
+        "only takes effect when `coder`'s `conversation_search` is off.",
     )
 
     @model_serializer(mode='wrap')

@@ -217,7 +217,7 @@ Plugins load and unload while Pax runs. The rules that make that safe:
   order is for scanning only. Registration order is the order instructions,
   renderers, and status segments are consulted in. `compaction` is listed first so its
   chain answers before `coder`'s tool-result clearing; it adds no instructions by default (its opt-in
-  `search_history`, which runs only while `coder`'s `session_recall` is off, adds one ahead of `coder`'s), so
+  `search_history`, which runs only while `coder`'s `conversation_search` is off, adds one ahead of `coder`'s), so
   `coder`'s guidance leads the prompt.
 - **Integrations are deferred.** Only the coding loop and run plumbing are eager.
   The agent docs capability (`pax_customization`) and every hosted integration
@@ -305,7 +305,7 @@ agent binds the capability: a factory listed in `YIELDS` drops those standalone
 capability classes whenever another loaded plugin factory or the supplied agent
 (`the agent`, passed via `SessionPlugins(agent_yields=...)`) already binds them
 (`compaction`'s `search_history` yields `ConversationSearch` to `coder`'s
-`session_recall` or an agent's own `ConversationSearch`), and `yielded_to` surfaces
+`conversation_search` or an agent's own `ConversationSearch`), and `yielded_to` surfaces
 that owner on `PluginInfo.yielded_to` so settings menus can report when the option
 is inactive.
 

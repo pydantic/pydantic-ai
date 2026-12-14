@@ -1518,7 +1518,7 @@ machine, set `accounts.list` and `models.chains`, with `/set` or in [project set
 - A chain here runs as `chain:NAME`, is listed in `/model`, and replaces a saved chain of the same name.
   Change or delete it in the setting, not the picker. Its models name accounts as any model does, so
   `openai-codex@work:gpt-6-astra` and `openai-codex@*:gpt-6-astra` pick one account or the pool.
-- A sub-agent picks its account the same way: a **Delegate models** entry names a model on an account, a
+- A sub-agent picks its account the same way: a **Sub-agent models** entry names a model on an account, a
   pool, or a chain from either place ([Delegate models](#delegate-models-and-review-directory)).
 
 ### Long subscription retry waits
@@ -3149,13 +3149,13 @@ Compaction replaces older messages with a summary, or drops them, so an exact de
 path, a value, or a decision can leave the conversation. Saved sessions still hold the originals:
 each turn's steps are recorded before the next compaction.
 
-In Pax's default setup, the built-in `coder` plugin's `session_recall` (on by default) already
+In Pax's default setup, the built-in `coder` plugin's `conversation_search` (on by default) already
 searches both the current conversation's saved steps and earlier sessions in the same repository.
-When `coder` or its `session_recall` is off (for example, when you want current-conversation-only
+When `coder` or its `conversation_search` is off (for example, when you want current-conversation-only
 search without cross-session recall), setting `search_history` to `true` (in
 `/plugins configure compaction`) gives the model harness
 [`ConversationSearch`](../../../docs/harness/conversation-search.md)'s `search_conversation_history`
-tool and its instruction line over this conversation's records only. While `coder`'s `session_recall`,
+tool and its instruction line over this conversation's records only. While `coder`'s `conversation_search`,
 another plugin, or a supplied agent already binds `ConversationSearch`, `compaction` yields to it and
 `search_history` has no effect.
 
@@ -3169,7 +3169,7 @@ before.
 
 When active, the tool and its instruction line are part of every request, whether or not the
 conversation has compacted yet, so turning `search_history` on or off changes the requests that
-follow (while `coder`'s `session_recall` is on, toggling `search_history` leaves requests unchanged).
+follow (while `coder`'s `conversation_search` is on, toggling `search_history` leaves requests unchanged).
 It is off by default. A turn that runs more than eight steps keeps only its latest eight checkpoints,
 so what that turn said in earlier steps and then compacted within the same turn may not be found.
 
@@ -3323,9 +3323,9 @@ and the model can pick any model `/model` lists, by its `/model` name (`anthropi
 setting for this. Omitting `model` keeps the delegate's existing default, and with no other saved model nothing changes. A
 sub-agent sends its task and any files it reads to the provider of the model it runs on. The
 list is read when Pax starts or the plugin reloads, in name order, so it changes only when your saved models
-do: `/reload` after `/model add` offers a new one. It carries no descriptions; use **Delegate models** for those.
+do: `/reload` after `/model add` offers a new one. It carries no descriptions; use **Sub-agent models** for those.
 
-To offer named choices of your own instead, or to restrict which models delegation can use, configure **Delegate models**
+To offer named choices of your own instead, or to restrict which models delegation can use, configure **Sub-agent models**
 in `/plugins configure coder`. A configured mapping replaces the `/model` list. An empty mapping uses the saved
 `/model` list, or keeps model inheritance unchanged when no other model is saved. Each entry names a model
 (`PROVIDER[@ACCOUNT]:MODEL`) or saved chain, with an optional description and model settings:
@@ -4683,8 +4683,8 @@ in PowerShell; Pax does not provide repository context or skills there yet.
 [Conversation Search](../../../docs/harness/conversation-search.md) (`search_conversation_history`)
 scoped to the current conversation and earlier unarchived saved sessions in the same repository
 (including verified linked and removed worktrees) or directory outside Git, so the model can recall
-turns compaction dropped or prior decisions without reaching other repositories. While **Session
-recall** (`session_recall`, on by default) is unsaved, earlier sessions are restricted to those held
+turns compaction dropped or prior decisions without reaching other repositories. While **Conversation
+search** (`conversation_search`, on by default) is unsaved, earlier sessions are restricted to those held
 with the current model (excluding imported sessions whose model is unknown); saving `true` in
 `/plugins configure coder` searches across all models in the repository, and `false` turns recall off.
 Pax sends every tool, MCP tool, and output tool that leaves `strict` unset with strict mode off,

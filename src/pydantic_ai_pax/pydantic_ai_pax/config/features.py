@@ -25,6 +25,8 @@ SUPPORTED_FEATURES: frozenset[str] = frozenset(
         'coder-session-recall',
         'coder-cache-notices',
         'coder-report-stale-files',
+        'coder-sub-agent-models',
+        'coder-conversation-search',
         'logfire-variables-key',
         'compaction-background',
         'compaction-threshold-tokens',
