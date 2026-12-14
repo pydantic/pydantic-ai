@@ -1,4 +1,7 @@
-"""Tests for `cheap_model`."""
+"""Tests for `cheap_model`.
+
+Not VCR tests: `cheap_model` only picks a model object and sends no request, so there is no exchange to record.
+"""
 
 from __future__ import annotations
 
@@ -37,6 +40,8 @@ def _ctx(model: AbstractModel) -> RunContext[None]:
 
 
 class TestCheapModel:
+    """Not VCR tests: each builds a model and checks which one `cheap_model` picks, without a request."""
+
     def test_anthropic_gets_haiku_on_the_same_provider(self) -> None:
         provider = AnthropicProvider(api_key='key')
         run_model = AnthropicModel('claude-opus-5-5', provider=provider)
@@ -141,6 +146,7 @@ class TestCheapModel:
 
 
 def test_table_matches_the_small_model_aliases() -> None:
+    """Not a VCR test: it compares `CHEAP_MODELS` with `aliases.json`, with no provider exchange."""
     aliases = json.loads((Path(__file__).parents[2] / 'docs' / 'model_aliases' / 'aliases.json').read_text())
     for provider, model_name in CHEAP_MODELS.items():
         assert aliases[f'{provider}:small'] == f'{provider}:{model_name}'
