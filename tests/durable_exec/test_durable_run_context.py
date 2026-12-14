@@ -27,6 +27,7 @@ from pydantic import (
     SecretBytes,
     SecretStr,
     SerializerFunctionWrapHandler,
+    Tag,
     TypeAdapter,
     ValidationError,
     computed_field,
@@ -1074,6 +1075,14 @@ class Utf8Keys(BaseModel):
     key: SecretBytes
 
 
+class Utf8Item(BaseModel):
+    key: SecretBytes
+
+
+class Utf8Note(BaseModel):
+    key: SecretBytes
+
+
 class HexRoot(RootModel[SecretBytes]):
     model_config = ConfigDict(ser_json_bytes='hex', val_json_bytes='hex')
 
@@ -1103,11 +1112,11 @@ class Base64Tree(BaseModel):
     many: tuple[SecretBytes, ...]
     by_name: dict[str, SecretBytes]
     by_number: dict[int, SecretBytes]
-    either: Utf8Keys | SecretBytes | None = None
+    either: Utf8Item | SecretBytes | None = None
     nested: HexRoot
     checked: Annotated[SecretBytes, AfterValidator(lambda v: v)]
     sized: tuple[SecretBytes] | tuple[SecretBytes, SecretBytes]
-    notes: list[Utf8Keys | Base64Label]
+    notes: list[Utf8Note | Base64Label]
     inherited: tuple[PlainNote, PlainVault, KeyPair]
 
 
@@ -1164,7 +1173,7 @@ async def test_dump_json_function_args_encodes_secret_bytes_as_their_position_do
                 'nested': b'\xff\x07',
                 'checked': b'\xff\x08',
                 'sized': (b'\xff\x0c', b'\xff\x0d'),
-                'notes': [{'label': b'\xff\x0e'}, Utf8Keys(key=SecretBytes(b'text'))],
+                'notes': [{'label': b'\xff\x0e'}, Utf8Note(key=SecretBytes(b'text'))],
                 'inherited': ({'key': b'\xff\x0f'}, {'key': b'\xff\x10'}, (b'\xff\x11',)),
                 'extra_key': b'\xff\x09',
             },
@@ -1320,6 +1329,68 @@ async def test_dump_json_function_args_sends_secret_bytes_in_a_definition_as_the
     )
 
 
+@with_config(ConfigDict(val_json_bytes='base64'))
+class Upload(TypedDict):
+    kind: Literal['upload']
+    key: SecretBytes
+
+
+class Stored(TypedDict):
+    kind: Literal['stored']
+    key: SecretBytes
+
+
+@with_config(ConfigDict(val_json_bytes='base64'))
+class Direct(TypedDict):
+    key: SecretBytes
+
+
+def save_item(
+    item: Upload | Stored,
+    backup: Stored,
+    direct: Direct,
+    tagged: Annotated[Upload | Stored, Field(discriminator='kind')],
+    # Left unset: a secret under labelled choices is masked whatever its mode. The parameter covers the choices' labels.
+    labeled: Annotated[Upload, Tag('upload')] | Annotated[Stored, Tag('stored')] | None = None,
+    **extra: Upload | Stored,
+) -> str:
+    return 'ok'  # pragma: no cover
+
+
+async def test_dump_json_function_args_sends_secret_bytes_as_they_are_where_a_union_has_a_definition():
+    """A parameter whose schema has a union with a shared choice is sent as it is, however its other choices are configured.
+
+    The choice that validated a value can't be told from the others without following the definition, and a choice
+    that reads `base64` would give its mode to a value that a shared `TypedDict` validated. Another parameter of the
+    same tool is still encoded. Not a VCR test: no model request is involved.
+    """
+    toolset = FunctionToolset[None]([save_item])
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+    tool = (await toolset.get_tools(ctx))['save_item']
+    validated = tool.args_validator.validate_python(
+        {
+            'item': {'kind': 'stored', 'key': b'text'},
+            'backup': {'kind': 'stored', 'key': b'text'},
+            'direct': {'key': b'\xff\x00'},
+            'tagged': {'kind': 'stored', 'key': b'text'},
+            'spare': {'kind': 'stored', 'key': b'text'},
+        }
+    )
+
+    dumped = dump_json_function_args(toolset, tool, validated, by_alias=True)
+
+    assert dumped == snapshot(
+        {
+            'item': {'kind': 'stored', 'key': b'text'},
+            'backup': {'kind': 'stored', 'key': b'text'},
+            'direct': {'key': '_wA='},
+            'tagged': {'kind': 'stored', 'key': b'text'},
+            'labeled': None,
+            'spare': {'kind': 'stored', 'key': b'text'},
+        }
+    )
+
+
 class Lit(TypedDict):
     kind: Literal['lit']
     value: SecretStr
@@ -1336,14 +1407,13 @@ Expr = Annotated[Lit | Call, Field(discriminator='kind')]
 @with_config(ConfigDict(val_json_bytes='base64'))
 class Base64Program(TypedDict):
     key: SecretBytes
-    body: Expr
 
 
 def run_expr(expr: Expr) -> str:
     return 'ok'  # pragma: no cover
 
 
-def run_program(program: Base64Program) -> str:
+def run_program(program: Base64Program, expr: Expr) -> str:
     return 'ok'  # pragma: no cover
 
 
@@ -1351,7 +1421,7 @@ def run_program(program: Base64Program) -> str:
     'tool_function,walks',
     [
         pytest.param(run_expr, False, id='no-base64-or-hex'),
-        pytest.param(run_program, True, id='base64-beside-a-recursive-union'),
+        pytest.param(run_program, True, id='base64-beside-a-recursive-union-parameter'),
     ],
 )
 async def test_dump_json_function_args_walks_only_where_a_position_sets_base64_or_hex(
@@ -1359,7 +1429,8 @@ async def test_dump_json_function_args_walks_only_where_a_position_sets_base64_o
 ):
     """Arguments are walked for their secret bytes' modes only if a position outside a definition sets base64 or hex.
 
-    Where one does, the walk stops at a definition, so a recursive union costs its schema, not its depth. Counting
+    Where one does, a parameter whose schema has a union with a definition is not walked, so a recursive union costs
+    nothing, whatever its depth. Counting
     calls rather than timing them, so the test doesn't depend on the runner. Not a VCR test: no model request is
     involved.
     """
@@ -1377,7 +1448,7 @@ async def test_dump_json_function_args_walks_only_where_a_position_sets_base64_o
     expr: dict[str, Any] = {'kind': 'lit', 'value': 'leaf'}
     for _ in range(40):
         expr = {'kind': 'call', 'args': [expr]}
-    arguments = {'expr': expr} if tool_function is run_expr else {'program': {'key': b'\xff\x00', 'body': expr}}
+    arguments = {'expr': expr} if tool_function is run_expr else {'program': {'key': b'\xff\x00'}, 'expr': expr}
     validated = tool.args_validator.validate_python(arguments)
 
     dumped = dump_json_function_args(toolset, tool, validated, by_alias=True)
@@ -1388,6 +1459,7 @@ async def test_dump_json_function_args_walks_only_where_a_position_sets_base64_o
 
 
 @dataclass
+@with_config(ConfigDict(val_json_bytes='base64'))
 class SaltedKey:
     key: SecretBytes
     salt: InitVar[str]
@@ -1405,9 +1477,9 @@ async def test_dump_json_function_args_sends_a_secret_beside_an_init_var():
     toolset = FunctionToolset[None]([sign_in])
     ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
     tool = (await toolset.get_tools(ctx))['sign_in']
-    validated = tool.args_validator.validate_python({'login': {'key': b'k3y', 'salt': 'x'}})
+    validated = tool.args_validator.validate_python({'login': {'key': b'\xff\x00', 'salt': 'x'}})
 
-    assert dump_json_function_args(toolset, tool, validated, by_alias=True) == {'login': {'key': b'k3y'}}
+    assert dump_json_function_args(toolset, tool, validated, by_alias=True) == {'login': {'key': '_wA='}}
 
 
 async def test_dump_json_function_args_leaves_arguments_without_secrets_as_they_are():

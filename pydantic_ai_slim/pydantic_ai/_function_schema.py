@@ -7,7 +7,7 @@ from __future__ import annotations as _annotations
 
 import warnings
 from collections.abc import Awaitable, Callable, Collection, Iterator, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import cached_property, partial
 from inspect import Parameter, Signature, signature
 from typing import TYPE_CHECKING, Any, Concatenate, Literal, Self, cast, get_args, get_origin
@@ -105,7 +105,8 @@ class FunctionSchema:
     """The parameters' schemas, to find the `val_json_bytes` that applies to a secret's bytes.
 
     Set only where a model, dataclass or `TypedDict` outside the definitions sets `base64` or `hex`: elsewhere every
-    secret's bytes are UTF-8, and nothing is walked.
+    secret's bytes are UTF-8, and nothing is walked. It leaves out a parameter whose schema has a union with a
+    definition as a choice, which is sent as UTF-8 too.
     """
     computed_parameter_serializers: dict[str, SchemaSerializer] = field(default_factory=dict[str, SchemaSerializer])
     """A serializer for each parameter whose schema has computed fields, for a `round_trip` `dump_json_parameters`."""
@@ -458,7 +459,7 @@ def function_schema(
         secret_kwargs_serializer=secret_kwargs_serializer,
         secret_moving_parameters=secret_moving_parameters,
         secret_moving_kwargs=secret_moving_kwargs,
-        argument_schemas=arguments if arguments.contains_inline(_sets_bytes_mode) else None,
+        argument_schemas=arguments.without_definition_unions() if arguments.contains_inline(_sets_bytes_mode) else None,
         computed_parameter_serializers=computed_parameter_serializers,
         computed_kwargs_serializer=computed_kwargs_serializer,
     )
@@ -653,8 +654,8 @@ def _schema_children(value: Any, schema: core_schema.CoreSchema) -> Iterator[tup
     """Each part of `value` that a schema under `schema` may describe, with that schema.
 
     Every choice of a union is tried: one that doesn't fit `value` yields nothing, or the walk stops at its class.
-    A reference to a definition is not followed: pydantic-core reads a definition under a config that depends on where
-    it is used, so its secrets are written as UTF-8, as they are without this walk.
+    A reference to a definition is not followed: pydantic-core reads a definition with the config it is compiled under,
+    which may not be its position's, so its secrets are written as UTF-8, as they are without this walk.
     """
     match schema:
         case {'type': 'model', 'root_model': True, 'schema': inner}:
@@ -772,6 +773,34 @@ class _ArgumentSchemas:
         }
         return cls(parameters, kwargs, definitions, definitions_by_ref)
 
+    def without_definition_unions(self) -> _ArgumentSchemas:
+        """These schemas without each parameter, and `**kwargs`, with a union that has a definition as a choice.
+
+        The choice that validated a value can't be told from the others without following the definition, and a choice
+        outside it may read another mode.
+        """
+
+        def has_definition_choice(node: dict[str, Any]) -> bool:
+            match node:
+                case {'type': 'union', 'choices': choices}:
+                    # A choice is a schema, or a schema with its label.
+                    schemas: list[Any] = [choice[0] if isinstance(choice, tuple) else choice for choice in choices]
+                case {'type': 'tagged-union', 'choices': choices}:
+                    schemas = list(choices.values())
+                case _:
+                    return False
+            return any(_contains_schema(schema, _is_definition_ref, {}, set()) for schema in schemas)
+
+        parameters = {
+            name: schema
+            for name, schema in self.parameters.items()
+            if not _contains_schema(schema, has_definition_choice, {}, set())
+        }
+        kwargs = self.kwargs
+        if kwargs is not None and _contains_schema(kwargs, has_definition_choice, {}, set()):
+            kwargs = None
+        return replace(self, parameters=parameters, kwargs=kwargs)
+
     def contains_inline(self, matches: Callable[[dict[str, Any]], bool]) -> bool:
         """Whether a parameter's or `**kwargs`' schema has a node that `matches`, outside the definitions."""
         schemas = [*self.parameters.values(), self.kwargs]
@@ -779,6 +808,10 @@ class _ArgumentSchemas:
 
     def contains(self, schema: Any, matches: Callable[[dict[str, Any]], bool]) -> bool:
         return _contains_schema(schema, matches, self.definitions_by_ref, set())
+
+
+def _is_definition_ref(node: dict[str, Any]) -> bool:
+    return node.get('type') == 'definition-ref'
 
 
 def _sets_bytes_mode(node: dict[str, Any]) -> bool:
