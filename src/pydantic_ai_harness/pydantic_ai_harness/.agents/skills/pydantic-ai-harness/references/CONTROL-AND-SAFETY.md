@@ -363,8 +363,9 @@ agent = Agent(
 
 Parameters: the judge `model` is positional; `question` is required; `tools='all'` accepts the
 standard `ToolSelector` forms; `include_conversation=False`; `conversation_window=4_000`;
-`on_uncertain='block' | 'allow' | 'ask'`; `denial_message`; `on_verdict` receives a
-`ToolCallVerdict`. The verdict type is in `pydantic_ai_harness.tool_call_judge`.
+`on_uncertain='block' | 'allow' | 'ask'`; `denial_message`; `timeout=None` (seconds for the whole
+judgement, retries included; a passed timeout follows `on_uncertain`, and a model-settings request
+timeout bounds each request instead); `on_verdict` receives a `ToolCallVerdict`. The verdict type is in `pydantic_ai_harness.tool_call_judge`.
 
 Gotchas:
 
@@ -407,8 +408,10 @@ agent = Agent(
 ```
 
 Parameters: the reviewer `model` is positional; `question` is required; `tools='all'` accepts the
-standard `ToolSelector` forms; `include_conversation=False`; `conversation_window=4_000`; `on_review`
-receives an `ApprovalReview`. The review type is in `pydantic_ai_harness.approval_reviewer`.
+standard `ToolSelector` forms; `include_conversation=False`; `conversation_window=4_000`;
+`timeout=None` (seconds for the whole review, retries included; a passed timeout leaves the call for the
+person, and a model-settings request timeout bounds each request instead); `on_review` receives an
+`ApprovalReview`. The review type is in `pydantic_ai_harness.approval_reviewer`.
 
 Gotchas:
 

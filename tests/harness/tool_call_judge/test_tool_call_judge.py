@@ -14,6 +14,7 @@ from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from opentelemetry.trace import NoOpTracer, Tracer
+from pydantic import JsonValue, TypeAdapter
 
 from pydantic_ai import Agent, AgentSpec, DeferredToolRequests
 from pydantic_ai.exceptions import ApprovalRequired, SkipToolExecution, UsageLimitExceeded, UserError
@@ -703,7 +704,8 @@ class TestTimeout:
         await build(_judge(_hanging_model(calls=[]), id='gate', timeout=0), first, first_ran).run('go')
         recorded = {name: result for name, result in first.results if name.endswith('.judge')}
         assert list(recorded) == ['judged__capability__gate.judge']
-        assert "'value': [None, None]" in str(recorded)
+        [result] = recorded.values()
+        assert TypeAdapter(dict[str, JsonValue]).validate_python(result)['value'] == [None, None]
         assert first_ran == []
 
         replay_ran: list[str] = []

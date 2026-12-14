@@ -12,7 +12,7 @@ import pytest
 from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
-from pydantic import JsonValue
+from pydantic import JsonValue, TypeAdapter
 
 from pydantic_ai import Agent, AgentSpec, DeferredToolRequests
 from pydantic_ai.capabilities import AbstractCapability, HandleDeferredToolCalls
@@ -717,7 +717,8 @@ class TestTimeout:
         )
         recorded = {name: result for name, result in first.results if name.endswith('.review')}
         assert list(recorded) == ['reviewed__capability__gate.review']
-        assert "'value': [None, None]" in str(recorded)
+        [result] = recorded.values()
+        assert TypeAdapter(dict[str, JsonValue]).validate_python(result)['value'] == [None, None]
 
         replay_ran: list[str] = []
         replay = build(_reviewer(_reviewer_model('no'), id='gate'), RecordingDurability(journal=recorded), replay_ran)
