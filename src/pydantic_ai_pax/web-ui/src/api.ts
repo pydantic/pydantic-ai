@@ -84,14 +84,18 @@ export async function call<T>(method: string, path: string, body?: unknown): Pro
   return response.status === 204 ? (undefined as T) : ((await response.json()) as T)
 }
 
-// Fetched images as `data:` URLs, by ID. An ID is the digest of the bytes, so every session shares them.
+// Fetched images as `data:` URLs, by ID, least recently shown first. An ID is the digest of the bytes, so every
+// session shares them.
 const images = new Map<string, Promise<string>>()
+/** The fetched images kept; each can be a `data:` URL of up to about 13 MiB. */
+const MAX_IMAGES = 32
 
 /** An image of a prompt as a `data:` URL, which the page's policy allows where it allows no `blob:` one. */
 function image(base: string, id: string): Promise<string> {
   let found = images.get(id)
-  if (!found) {
-    found = fetch(`${base}/images/${encodeURIComponent(id)}`, { headers: { 'x-clai-token': token } })
+  if (found) images.delete(id)
+  else {
+    const fetched: Promise<string> = fetch(`${base}/images/${encodeURIComponent(id)}`, { headers: { 'x-clai-token': token } })
       .then(async (response) => {
         if (!response.ok) throw new ApiError(response.statusText, response.status)
         const blob = await response.blob()
@@ -104,11 +108,13 @@ function image(base: string, id: string): Promise<string> {
       })
       // A failure is not kept, so another session, or a later try, can still find the image.
       .catch((error: unknown) => {
-        images.delete(id)
+        if (images.get(id) === fetched) images.delete(id)
         throw error
       })
-    images.set(id, found)
+    found = fetched
   }
+  images.set(id, found)
+  if (images.size > MAX_IMAGES) images.delete(images.keys().next().value!)
   return found
 }
 
