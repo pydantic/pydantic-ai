@@ -825,8 +825,9 @@ async def safe_download(
         per_request_headers: A sync or async function that returns headers to add to one request,
                 for headers that must be computed per request, such as an HTTP message signature.
                 It is called before each request, redirects included, once the request's host has
-                passed the checks above, with an `OutgoingRequest` whose URL names that host. The
-                headers it returns are added to that request only, replacing any of the same name.
+                passed the checks above, with an
+                [`OutgoingRequest`][pydantic_ai.models.OutgoingRequest] whose URL names that host.
+                The headers it returns are added to that request only, replacing any of the same name.
                 It cannot set `Host`: returning one raises `UserError`, `request.headers | {...}`
                 included, so return only the headers to add. From the first redirect that
                 leaves the origin on, other than an `http` to `https` upgrade on the same host and

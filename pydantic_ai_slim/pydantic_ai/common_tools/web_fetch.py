@@ -861,7 +861,7 @@ def web_fetch_tool(
             the tool sends, for headers that must be computed per request, such as an HTTP message
             signature. It is called before each request, redirects included, once the request's
             host has passed the domain filters and address checks, with an
-            [`OutgoingRequest`][pydantic_ai.common_tools.web_fetch.OutgoingRequest] whose URL names
+            [`OutgoingRequest`][pydantic_ai.models.OutgoingRequest] whose URL names
             that host. The headers it returns are added to that request only. It cannot set `Host`.
             From the first redirect that leaves the origin on, other than an `http` to `https`
             upgrade on the same host and default ports, the `Authorization`, `Cookie` and

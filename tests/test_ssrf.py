@@ -35,6 +35,7 @@ from pydantic_ai._ssrf import (
     DEFAULT_MAX_DOWNLOAD_BYTES,
     DownloadTooLargeError,
     OutgoingRequest,
+    PerRequestHeadersFunc,
     ResolvedUrl,
     _domain_key,  # pyright: ignore[reportPrivateUsage]
     build_url_with_ip,
@@ -910,6 +911,8 @@ class TestSafeDownload:
     def test_public_from_models(self) -> None:
         """`pydantic_ai.models.safe_download` is the function `download_item` and `web_fetch_tool` use."""
         assert models.safe_download is safe_download
+        assert models.OutgoingRequest is OutgoingRequest
+        assert models.PerRequestHeadersFunc is PerRequestHeadersFunc
 
     def test_parameters_after_url_are_keyword_only(self) -> None:
         url, *options = inspect.signature(models.safe_download).parameters.values()

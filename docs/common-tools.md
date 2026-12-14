@@ -144,7 +144,7 @@ JSON is indented in a worker thread, only as far as the returned text needs. Wit
 
 Some sites ask automated clients to sign their requests. [Web Bot Auth](https://datatracker.ietf.org/doc/draft-ietf-webbotauth-httpsig-protocol/), for example, has the client sign each request's host with an [HTTP message signature](https://www.rfc-editor.org/rfc/rfc9421), which the site checks against the client's published key. A signature like that has to be computed for each request, including each redirect, so it can't go in `headers`.
 
-Pass a function as `per_request_headers` instead. The tool calls it before each request it sends, redirects included, with an [`OutgoingRequest`][pydantic_ai.common_tools.web_fetch.OutgoingRequest] whose URL names the request's host, and adds the headers it returns to that request only. The function can be sync or async.
+Pass a function as `per_request_headers` instead. The tool calls it before each request it sends, redirects included, with an [`OutgoingRequest`][pydantic_ai.models.OutgoingRequest] whose URL names the request's host, and adds the headers it returns to that request only. The function can be sync or async.
 
 This one signs each request with Web Bot Auth, using an Ed25519 key whose public half you serve in a key directory:
 
