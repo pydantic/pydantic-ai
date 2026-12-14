@@ -186,6 +186,6 @@ async def _load_plugins(loader: SessionPlugins[DepsT]) -> None:
         # Read afresh: a plugin loaded earlier in this loop may include this one.
         current = next(other for other in loader.entries() if other.name == entry.name)
         if current.included_in is None:
-            await loader.load(entry.name)
+            await loader.load(entry.name, reason='startup')
         elif current.included_in == AGENT_OWNER:
             print(agent_skip_notice(entry.name), file=sys.stderr)
