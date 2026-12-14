@@ -45,6 +45,7 @@ from pydantic_ai.tools import DeferredToolResults, RunContext, ToolDefinition, T
 from pydantic_ai.usage import RunUsage, UsageLimits
 from pydantic_ai_harness.tool_call_judge import ToolCallJudge, ToolCallVerdict
 from tests.conftest import legacy_retry_prompt_part
+from tests.function_model_prefix import TOOLS_CHANGE_MID_RUN
 from tests.harness._judge_forgery import assert_entries_are_real, calls_danger_once, forged_history
 from tests.harness._recording_durability import RecordingDurability
 
@@ -562,6 +563,7 @@ class TestToolSelection:
         assert len([w for w in caught if 'run_danger' in str(w.message)]) == 1
         assert [s.name for s in exporter.get_finished_spans()].count('tool_call_judge coverage') == 1
 
+    @pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
     async def test_a_tool_offered_only_on_a_later_step_does_not_warn(self) -> None:
         def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             if len(messages) == 1:
