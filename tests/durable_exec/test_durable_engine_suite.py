@@ -742,3 +742,14 @@ async def test_each_nested_request_on_the_suite_model_is_counted_under_its_own_k
     script = _works(ask)
     pinned = {'expected_requests': expected_requests}
     assert await _breaks(engine, {}, {}, {}, directory=tmp_path, script=script, overrides=pinned) == []
+
+
+async def test_concurrent_units_cell_fails_a_recovery_that_answers_differently() -> None:
+    """The concurrent-units cell also breaks when the recovered run doesn't return what the run did.
+
+    It judges synthetic runs from a stand-in engine, with no provider exchange to record, so it isn't a VCR test.
+    """
+    engine = _Engine([EngineRun('', ANSWER), EngineRun('', 'other')])
+    with pytest.raises(AssertionError, match="recovery returned 'other', not 'done'"):
+        await _suite().test_concurrent_units_keep_their_results(engine)
+    await _suite().test_concurrent_units_keep_their_results(_Engine([EngineRun('', ANSWER), EngineRun('', ANSWER)]))
