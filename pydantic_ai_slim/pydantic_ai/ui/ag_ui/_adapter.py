@@ -1443,7 +1443,8 @@ def _flush_assistant_content(context: _DumpResponseContext) -> None:
     # agrees on them. Combining different ones would send one part's data as another's: a `'commentary'` phase on a
     # final answer, or two Gemini signatures merged into one, which Google says not to do (see
     # `_thought_signature_details` in `models/google.py`). Parts without fields don't count, so a signature Gemini
-    # put on the last part of a text still comes back.
+    # put on the last part of a text still comes back. Google also says not to merge a signed part with an unsigned
+    # one; the text reloads as one part anyway, and keeping the signature is the chosen trade-off.
     providers = context.text_providers
     text_provider: PartProviderMetadata = (
         providers[0] if providers and all(provider == providers[0] for provider in providers) else {}

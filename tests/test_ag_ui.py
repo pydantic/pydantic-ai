@@ -4083,7 +4083,8 @@ async def test_reload_sends_what_main_sends_besides_provider_data(
 
     The carrier decorates the parts the load builds anyway: it adds a part's provider fields, such as Gemini's
     signatures, and never adds, drops or reshapes a part, so a history that moves to another provider, as with a
-    `FallbackModel` from Google to Bedrock, is sent as before. A reload at 0.1.10 carries nothing, which is what the
+    `FallbackModel` from Google to Bedrock, is sent as before. The restored `canonical_system` also decides which of
+    that response's stateless parts go back to a provider, as it does for the original history. A reload at 0.1.10 carries nothing, which is what the
     request is compared with. The same mocked clients take both, as the claim is that two renderings match.
     """
     history = RELOAD_CASES[case]
