@@ -25,7 +25,6 @@ __all__ = ('ReplayDivergenceError', 'checked_replay', 'fingerprinted', 'step_che
 
 _ARGS_KEY = '__pydantic_ai_harness_tool_args__'
 _CHECKPOINT_KEY = 'checkpoint'
-_MISSING = object()
 
 
 class ReplayDivergenceError(RuntimeError):
@@ -46,9 +45,17 @@ def tool_args_fingerprint(operation_id: DurableOperationId, cache_key: tuple[obj
     tool_def = tool.tool_def if isinstance(tool, ToolsetTool) else tool
     schema = tool_def.parameters_json_schema if isinstance(tool_def, ToolDefinition) else {}
     properties: dict[str, dict[str, Any]] = schema.get('properties', {})
-    args = {key: value for key, value in args.items() if properties.get(key, {}).get('default', _MISSING) != value}
-    data = json.dumps(args, sort_keys=True, separators=(',', ':'))
-    return hashlib.sha256(data.encode()).hexdigest()
+    args = {
+        key: value
+        for key, value in args.items()
+        if 'default' not in (schema := properties.get(key, {})) or _canonical(schema['default']) != _canonical(value)
+    }
+    return hashlib.sha256(_canonical(args).encode()).hexdigest()
+
+
+def _canonical(value: object) -> str:
+    # JSON keeps `False` and `0` apart, which Python equality doesn't.
+    return json.dumps(value, sort_keys=True, separators=(',', ':'))
 
 
 def fingerprinted(fingerprint: str, checkpoint: object) -> dict[str, object]:
