@@ -383,7 +383,9 @@ Clairic accepts PNG, JPEG and WebP images, and PDFs, inline. Pass
 at most 32 images and rendered PDF pages combined, 4 MiB per image or PDF, and a 16 MiB request body. The
 client rejects a request with more than 32 images and PDFs before downloading anything, rejects a file over
 4 MiB (URLs are downloaded with that limit), and rejects a serialized body over 16 MiB before sending. It
-cannot count a PDF's pages, so Cloudflare enforces the page total. Image- and PDF-only prompts use an empty
+cannot count a PDF's pages, so Cloudflare enforces the page total. Each of these rejections raises
+[`ModelRequestRejectedError`][pydantic_ai.exceptions.ModelRequestRejectedError] before the request is sent, so a
+[`FallbackModel`](overview.md#fallback-model) can take over. Image- and PDF-only prompts use an empty
 state; mixed text and history include numbered `<image N>` and `<document N>` markers.
 
 [`CloudflareClairicModelSettings`][pydantic_ai.models.cloudflare_clairic.CloudflareClairicModelSettings]

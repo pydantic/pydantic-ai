@@ -349,7 +349,7 @@ async def test_url_media_total_is_bounded_by_the_encoded_request_body(monkeypatc
     assert captured.requests == []
 
 
-async def test_url_media_over_the_per_file_limit_is_a_user_error(monkeypatch: pytest.MonkeyPatch):
+async def test_url_media_over_the_per_file_limit_is_a_rejected_request(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr('pydantic_ai.models.cloudflare_clairic._MAX_MEDIA_BYTES', 4)
     mock_downloads(
         monkeypatch,
