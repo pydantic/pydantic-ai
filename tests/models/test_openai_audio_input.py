@@ -75,12 +75,17 @@ async def test_openai_responses_audio_input_refused_before_download(allow_model_
     mock_client = MockOpenAIResponses.create_mock(response_message([]))
     model = OpenAIResponsesModel('gpt-6.3-astra', provider=OpenAIProvider(openai_client=mock_client))
 
-    with pytest.raises(UserError, match=r"OpenAI Responses model 'gpt-6\.3-astra' cannot read audio/flac files\."):
+    with (
+        patch('pydantic_ai.models.openai._responses_model._download_item', new_callable=AsyncMock) as download,
+        pytest.raises(UserError, match=r"OpenAI Responses model 'gpt-6\.3-astra' cannot read audio/flac files\."),
+    ):
         await model.request(
             [ModelRequest(parts=[UserPromptPart(['Listen', AudioUrl('https://example.com/a.flac')])])],
             None,
             ModelRequestParameters(),
         )
+    download.assert_not_called()
+    assert get_mock_responses_kwargs(mock_client) == []
 
 
 async def test_openai_responses_audio_url_checked_after_download(allow_model_requests: None):
