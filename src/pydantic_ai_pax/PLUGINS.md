@@ -2258,7 +2258,7 @@ there, so **New session** in that group starts one in the checkout. A search lis
 The web UI (`/web`, or `pax --web`) has an **Orchestrator** button in the sidebar, right below
 **New session**. It opens the orchestrator chat in the main pane; clicking a session goes back. The
 orchestrator is an agent of its own, separate from the session's: its own conversation, its own
-instructions (manage workspaces, give their agents tasks, watch, steer, report back, ask before
+instructions (manage workspaces, give their agents tasks, watch, follow up, report back, ask before
 destroying one, clean up saved sessions by archiving them), and only the tools below plus
 `ask_user_question`. It has no shell, file, code mode, or other Pax tools, and the session's agent,
 in the terminal or the browser, gets none of these.
@@ -2267,7 +2267,8 @@ It works over the `workspaces` plugin's registry and kinds, so it needs that plu
 off, the chat says so and **Enable workspaces** turns it on. It works for the whole Pax, not one
 session, so it runs on the model a new session starts with (`host.default_model()`: the saved
 default, which `/set model NAME` changes, else the agent's own). One turn runs at a time, with a small
-dot on the sidebar entry meanwhile; the stop button or Esc stops it, keeping what ran so far. **New
+dot on the sidebar entry meanwhile, when the chat takes no message; the stop button or Esc stops it,
+keeping what ran so far. **New
 chat** starts over; the workspaces stay.
 
 Each workspace gets one session, a live session of this Pax started in its checkout, which the
@@ -2288,9 +2289,9 @@ neither waits for nor cancels it; a later run that prompts the same workspace ta
 | `workspace_create(kind, repo='', ref='')` | a new workspace; nothing runs in it yet |
 | `workspace_destroy(workspace)` | stop following its session and remove it, closing its sessions when the checkout goes, only once the user confirmed (below) |
 | `session_start(workspace, prompt)` | open its session, starting one in the checkout if it has none, and send `prompt` |
-| `session_send(workspace, text)` | another prompt, queued behind a running turn |
+| `session_send(workspace, text)` | another prompt, queued behind a running turn, never steering it |
 | `session_read(workspace, last=5)` | in short: whether a turn runs, how the last one ended, what is asked, and the last items, each cut to 600 characters |
-| `session_wait(workspace, timeout=300)` | wait, up to an hour, until the turn ends (then its final answer), the session asks something, or an approval first waits for you; also names the other workspaces this run prompted that are still busy |
+| `session_wait(workspace, timeout=300)` | wait, up to an hour, until the turn ends (then its final answer, or its error), the session asks something, or an approval first waits for you; also names the other workspaces this run prompted that are still busy |
 | `session_interrupt(workspace)` | stop the running turn |
 | `session_answer(workspace, request, answers=None)` | answer a question request, not an approval (below); no `answers` declines |
 | `sessions_find(query='', project='', older_than_days=None, include_archived=False, limit=50)` | saved sessions of every project, from `host.sessions`, as a table: ID, title (with `(from Claude Code)` or `(from Codex)` for an imported one), project, worktree, last active, archived |
@@ -2303,7 +2304,7 @@ session, and archiving removes no folder or worktree; only `workspace_destroy` r
 that of a workspace the orchestrator made. Each change refreshes the sidebar.
 
 **Destroying asks you.** `workspace_destroy` refuses until an `ask_user_question` answer in the
-orchestrator's conversation picked the option `Destroy ID` for that workspace; the model is told to
+orchestrator's current turn picked the option `Destroy ID`, without `Keep ID`, for that workspace; the model is told to
 ask that way. Its questions show only in the orchestrator chat and only you answer them there,
 never the terminal, so the model cannot give the answer itself.
 `session_start` and `session_send` send prompts only: a `/command` would run in the workspace's
@@ -2314,7 +2315,7 @@ shows to the orchestrator.
 **Approving is yours.** An approval a workspace's session asks for waits for you in that
 session's page or the terminal: a tool call `/permissions` holds, a `requires_approval=True` tool's
 call, or a plan to leave plan mode with. `session_read` and `session_wait` report it as waiting for
-your approval, not as a question; `session_wait` returns for it once, then keeps waiting until you
+your approval, not as a question, with the tool, action, and command or plan it would allow; `session_wait` returns for it once, then keeps waiting until you
 have answered and the session moves on. `session_answer` checks whether a request is such an approval
 and, when it is, returns a message saying only you can give it. The model is told to pass that on to
 you. It still sends the session prompts and reads its output, which can steer that session's model.

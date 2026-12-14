@@ -29,6 +29,8 @@ from pydantic_ai_pax.builtin_plugins.web.protocol import (
     QuestionClosed,
     QuestionInfo,
     Questions,
+    QueueChanged,
+    QueuedItem,
     Snapshot,
     TitleChanged,
     TurnEnded,
@@ -292,6 +294,37 @@ async def test_a_command_that_starts_ahead_of_an_earlier_prompt(monkeypatch: pyt
     view.apply(TurnStarted(item=None))
     view.apply(TurnEnded(outcome='completed'))
     assert await view.wait(timeout=0) == 'idle'
+
+
+async def test_queued_input_that_leaves_the_queue_without_a_turn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A prompt removed from the queue, steered into the running turn, or dropped by a switch no longer counts.
+
+    Input another page queued counts as the server lists it.
+    """
+    async with serving(Agent(TestModel()), tmp_path) as served:
+        view = served.view
+        snapshot = await served.client.state()
+        queued = QueuedItem(id='q', text='later', kind='prompt')
+
+        async def send(text: str) -> None:
+            pass
+
+        monkeypatch.setattr(view.client, 'send', send)
+        for gone in [QueueChanged(queue=[]), replace(snapshot, running=True, queue=[])]:
+            view.apply(TurnStarted(item=None))
+            await view.send('later')
+            view.apply(QueueChanged(queue=[queued]))
+            view.apply(gone)  # Removed, steered, or a conversation switch.
+            view.apply(TurnEnded(outcome='completed'))
+            assert await view.wait(timeout=1) == 'idle'
+
+        view.apply(replace(snapshot, queue=[queued]))
+        view.apply(QueueChanged(queue=[queued, replace(queued, id='other')]))
+        assert await view.wait(timeout=0) == 'timeout', 'queued by another page'
+        view.apply(QueueChanged(queue=[]))
+        assert await view.wait(timeout=0) == 'idle'
 
 
 async def test_messages_without_a_snapshot_or_a_prompt() -> None:
