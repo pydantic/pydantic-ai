@@ -1891,7 +1891,7 @@ async def test_vercel_interrupted_output_call_reloads_with_its_metadata(js_drive
     `resultProviderMetadata`, so the request has to accept it and loading has to read the outcome claim from it. A
     unit test of the stream: no model in the test suite streams a tool call with an `id`, so the events are built by
     hand, as the base class sends them for an output tool call the cancellation cut off before its call event. The
-    call's provider `id` comes back too, and the adapter's sanitizing drops it before the model is sent the history.
+    adapter's sanitizing drops the call's provider `id` before the model is sent the history.
     """
     call = ToolCallPart('final_result', {'response': 'done'}, tool_call_id='out_1', id='fc_1', provider_name='openai')
 

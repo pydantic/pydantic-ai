@@ -8275,11 +8275,10 @@ def _without_provider_part_state(parts: Sequence[ModelResponsePart]) -> list[Mod
     # A tool search's call and return are kept as a pair, so the tools it revealed stay available on the next run.
     search_call_ids = {part.tool_call_id for part in parts if isinstance(part, NativeToolSearchCallPart)}
     search_return_ids = {part.tool_call_id for part in parts if isinstance(part, NativeToolSearchReturnPart)}
+    paired = search_call_ids & search_return_ids
     kept: list[ModelResponsePart] = []
     for part in parts:
-        if isinstance(part, NativeToolSearchCallPart | NativeToolSearchReturnPart) and (
-            part.tool_call_id in search_call_ids & search_return_ids
-        ):
+        if isinstance(part, NativeToolSearchCallPart | NativeToolSearchReturnPart) and part.tool_call_id in paired:
             kept.append(_tool_search_part_without_provider_state(part))
         elif isinstance(part, NativeToolCallPart | NativeToolReturnPart):
             # A native call and its return are both response parts, so dropping both leaves no call unanswered.
