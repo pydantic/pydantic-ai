@@ -808,7 +808,7 @@ async def test_cancelled_loop_lets_forks_finish_their_cleanup(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, prompt: str, fork_ends: list[str]
 ) -> None:
     if not fork_ends:
-        monkeypatch.setattr('pydantic_ai_pax.runtime.session_runtime._FORKS_CLOSE_TIMEOUT', 0.01)
+        monkeypatch.setattr('pydantic_ai_pax.runtime.forks._CLOSE_TIMEOUT', 0)
     monkeypatch.setattr(SlowForkEnd, 'ends', [])
     model, output = Model(), io.StringIO()
     shell = create_shell(
