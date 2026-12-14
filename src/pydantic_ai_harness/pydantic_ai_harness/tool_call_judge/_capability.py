@@ -37,7 +37,10 @@ _DEFAULT_DENIAL_MESSAGE = (
 )
 
 _METADATA_KEY = 'tool_call_judge'
-"""Diagnostics key on a blocked call's `ToolReturn.metadata`. Not visible to the model."""
+"""Diagnostics key on a blocked call's `ToolReturn.metadata` and an escalated call's approval metadata.
+
+Not visible to the model.
+"""
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -234,19 +237,17 @@ class ToolCallJudge(AbstractCapability[AgentDepsT]):
             self.on_verdict(verdict)
         if verdict.verdict == 'allow':
             return args
+        metadata = {
+            _METADATA_KEY: {
+                'answer': verdict.answer,
+                'confidence': verdict.confidence,
+                'question': self.question,
+            }
+        }
         if verdict.verdict == 'ask':
-            raise ApprovalRequired()
+            raise ApprovalRequired(metadata=metadata)
         raise SkipToolExecution(
-            ToolReturn(
-                return_value=self.denial_message.format(tool_name=call.tool_name),
-                metadata={
-                    _METADATA_KEY: {
-                        'answer': verdict.answer,
-                        'confidence': verdict.confidence,
-                        'question': self.question,
-                    }
-                },
-            )
+            ToolReturn(return_value=self.denial_message.format(tool_name=call.tool_name), metadata=metadata)
         )
 
     async def _judge_call(

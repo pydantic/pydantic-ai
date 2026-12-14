@@ -4,7 +4,7 @@ Durable execution integrations are first-class compatibility targets. The built-
 Prefect and Hatchet in this package, and Absurd, AWS Lambda, Azure Durable Task, pgtask and Render Workflows in
 Pydantic AI Harness.
 
-last checked: 2026-12-11 @ 90d2a728040dd7467cafc408ae116d13589c6f29
+last checked: 2026-12-14 @ 99fd8198e11524e34b3213088a173ed5ffc8f09d
 
 - Treat these engines, and third-party ones like Restate, as compatibility checks for core agent semantics, not peripheral adapters.
 - Preserve run context, dependencies, message history, retries, model/profile selection, and toolset lifecycle across durable boundaries.
@@ -76,13 +76,15 @@ engine stands:
 
 - Temporal answers with `workflow.patched`, and DBOS with `DBOS.patch_async` (`dbos/_function_toolset.py`'s
   `patch_taken`).
+- Absurd records the answer in a step named for the patch: a task with checkpoints ahead of the attempt was
+  recorded past this point without the patch (`pydantic_ai_harness.absurd`'s `_has_unreached_checkpoints`).
 - Render needs no gate: a retried run starts over with no recorded progress.
 - Prefect answers `True`, a known limit: it can't tell a flow started before a change from a new one yet.
   It doesn't replay flow code, but it keys each recorded task on its inputs plus a sequence counter, and all
   workspace calls in a run share one counter. So when a flow in flight retries on code that adds or removes
   workspace calls, every later workspace call's ordinal shifts: the call runs again, or, if its parameters
   match those of the call recorded at its new ordinal, reuses that call's result.
-- Absurd, AWS Lambda, Azure Durable Task, Hatchet and pgtask replay container code but answer `True` for
+- AWS Lambda, Azure Durable Task, Hatchet and pgtask replay container code but answer `True` for
   now: a run they recorded before a gated change replays along the new path.
 
 [#17467](https://github.com/pydantic/pydantic-ai/issues/17467) tracks answering the hook on the engines that
