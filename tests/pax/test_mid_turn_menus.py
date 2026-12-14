@@ -45,7 +45,7 @@ from pydantic_ai_pax.config import PluginSettings, Settings
 from pydantic_ai_pax.config.builtins import DEFAULT_PLUGINS
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.plugins import Plugin, PluginHost, collect, load_plugin
+from pydantic_ai_pax.plugins import Plugin, PluginHost, SessionEnd, collect, load_plugin
 from pydantic_ai_pax.plugins.loader import TURN_NOTICE
 from pydantic_ai_pax.runtime.session_runtime import create_shell
 from pydantic_ai_pax.runtime.session_settings import SessionSettings
@@ -984,13 +984,13 @@ async def test_auto_compact_menu_reloads_mid_turn_and_args_queue(
         await shell.loader.load_all()
         loaded = shell.loader.entries()[0].loaded
         assert loaded is not None and isinstance(loaded.plugin, CompactionPlugin)
-        original_aclose = loaded.plugin.chain.aclose
+        original_end = loaded.plugin.on_session_end
 
-        async def track_close() -> None:
+        async def track_close(event: SessionEnd) -> None:
             closed_chains.append('closed')
-            await original_aclose()
+            await original_end(event)
 
-        monkeypatch.setattr(loaded.plugin.chain, 'aclose', track_close)
+        monkeypatch.setattr(loaded.plugin, 'on_session_end', track_close)
         assert await shell.run() == 'exit'
         await shell.loader.close('exit')
         done.set()
