@@ -875,7 +875,7 @@ class TestLifecycle:
         assert provider.closed == [first, first, second]
 
     async def test_delete_forgets_the_sandbox_s_keys_and_trust(
-        self, checkout: Path, provider: FakeProvider, tmp_path: Path
+        self, checkout: Path, provider: FakeProvider, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         loaded = load(checkout, database=tmp_path / 'settings.db')
         plugin = plugin_of(loaded)
@@ -887,7 +887,17 @@ class TestLifecycle:
         store = SandboxTrustStore(tmp_path / 'sessions.db')
         assert await store.lower(held.ref, 'operator') == 'user'
         provider.close_error = OSError('the provider is down')
+        close = provider.close
+        deleted_while_closing: list[bool] = []
+
+        async def closing(backend: FakeSandboxBackend) -> None:
+            deleted_while_closing.append(held.deleted)
+            await close(backend)
+
+        monkeypatch.setattr(provider, 'close', closing)
         assert await plugin.command(['delete']) == 'Deleted Fake sandbox sbx-1. Run /new to start another conversation.'
+        # Marked deleted before it closes, so nothing reopens it meanwhile.
+        assert deleted_while_closing == [True]
         assert held.env == {}
         # The history still names the sandbox, but a turn saves no trust for it again.
         await loaded.dispatch(TurnStart(text='go'))
@@ -2104,19 +2114,20 @@ class TestDaytona:
         fake, account = fake_daytona
         monkeypatch.setenv('GH_TOKEN', 'dtn_secret_1')
         provider = daytona_provider.DaytonaProvider(working_dir=str(tmp_path / 'workspace'))
-        gone, backend = await provider.create(github=GITHUB)
-        await provider.close(backend)
         kept, backend = await provider.create(github=GITHUB)
+        await provider.close(backend)
+        gone, backend = await provider.create(github=GITHUB)
         await provider.close(backend)
         account.secrets['sec-own'] = ('USER_OWN', 'x', [])
         # Another `/workspace daytona` has made its secret but not yet labelled its sandbox.
         account.secrets['sec-new'] = ('CLAI_GITHUB_NEW', 'gho_y', [])
         account.created['sec-new'] = datetime.now(UTC)
-        # Daytona deleted the first sandbox itself, as on an auto-delete timer, so only its secret is left.
-        account.created['sec-1'] -= daytona_provider.SWEEP_AFTER
-        fake.purge(fake.sandboxes[0])
+        # Daytona deleted the second sandbox itself, as on an auto-delete timer, so only its secret is left,
+        # on a later page than the first's.
+        account.created['sec-2'] -= daytona_provider.SWEEP_AFTER
+        fake.purge(fake.sandboxes[1])
         await provider.delete(gone)
-        assert set(account.secrets) == {'sec-2', 'sec-own', 'sec-new'}
+        assert set(account.secrets) == {'sec-1', 'sec-own', 'sec-new'}
         await provider.delete(kept)
         assert set(account.secrets) == {'sec-own', 'sec-new'}
 
