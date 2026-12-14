@@ -286,14 +286,13 @@ def _require_text(value: object) -> str:
     return value
 
 
-def _redact(
+def _spans(
     text: str,
     fold: tuple[str, Sequence[int], Sequence[int]],
     pattern: re.Pattern[str],
     valid: Callable[[str], bool] | None,
-    out: str,
-) -> str:
-    """`text` with every valid match, on it or on its `fold`, replaced by `out`.
+) -> list[tuple[int, int]]:
+    """The spans of `text` that `pattern` validly matches, on `text` itself or on its `fold`.
 
     Both are searched: folding can remove a boundary a pattern needs, as a zero-width space before a key does.
     """
@@ -305,28 +304,33 @@ def _redact(
     spans = [m.span() for m in found(text)]
     if folded != text:
         spans += [(starts[m.start()], ends[m.end() - 1]) for m in found(folded)]
-    parts: list[str] = []
-    kept = 0
-    for start, end in sorted(spans):
-        if start >= kept:
-            parts += [text[kept:start], out]
-        kept = max(kept, end)
-    return ''.join(parts) + text[kept:] if parts else text
+    return spans
 
 
 def _redactor(
     compiled: tuple[tuple[str, re.Pattern[str], Callable[[str], bool] | None], ...], placeholder: str
 ) -> TextDetector:
-    """A detector that rewrites every match and allows text with none."""
+    """A detector that rewrites every match and allows text with none.
+
+    Every pattern matches the unchanged text, so one redaction cannot hide part of another match. Overlapping
+    matches become one placeholder, named for the earliest, and on a tie for the pattern listed first.
+    """
 
     def detect(text: object) -> GuardrailResult:
         text = _require_text(text)
-        cleaned = text
-        fold = fold_spans(cleaned)
-        for name, pattern, valid in compiled:
-            redacted = _redact(cleaned, fold, pattern, valid, placeholder.replace('{name}', name))
-            if redacted is not cleaned:
-                cleaned, fold = redacted, fold_spans(redacted)
+        fold = fold_spans(text)
+        matches = sorted(
+            (start, rank, end, name)
+            for rank, (name, pattern, valid) in enumerate(compiled)
+            for start, end in _spans(text, fold, pattern, valid)
+        )
+        parts: list[str] = []
+        kept = 0
+        for start, _, end, name in matches:
+            if start >= kept:
+                parts += [text[kept:start], placeholder.replace('{name}', name)]
+            kept = max(kept, end)
+        cleaned = ''.join(parts) + text[kept:]
         return GuardrailResult.replace(cleaned) if cleaned != text else GuardrailResult.allow()
 
     return detect

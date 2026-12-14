@@ -615,6 +615,11 @@ class TestUnicodeEvasion:
         """U+2100 folds to `a/c`, so the second address starts inside the first redaction."""
         assert redact_personal_data('a@b.co\u2100alice@example.com').replacement == '[redacted:email]'
 
+    def test_a_folded_match_cannot_hide_the_next_secret(self):
+        """The folded GitHub match runs into `xoxb`; the Slack token must still go."""
+        text = 'ghp_' + 'A' * 20 + '\u200b' + 'xoxb-' + 'B' * 32
+        assert redact_secrets(text).replacement == '[redacted:github_token]'
+
     def test_an_empty_match_is_not_redacted(self):
         assert secret_data(only=[], extra={'empty': 'q*'})('abc').action == 'allow'
 
