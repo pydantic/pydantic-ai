@@ -326,18 +326,22 @@ async def test_day_ai_login_signs_in_and_the_next_run_connects_without_a_reload(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(
-        'pydantic_ai_pax.plugins.sign_in.RUNNERS', Script(lists=[], choices=[UNTIL_CLOSED], texts=[]).runners
+        'pydantic_ai_pax.plugins.sign_in.RUNNERS',
+        Script(lists=[], choices=[UNTIL_CLOSED, UNTIL_CLOSED], texts=[]).runners,
     )
     shell = Shell(tmp_path, settings={'auth': 'oauth'})
     await shell.loader.enable('day_ai')
     assert await shell.run_capability() is None
     commands = shell.commands
-    assert await commands.execute_async('/day-ai') == 'Not signed in to Day AI. Run /day-ai login to sign in.'
-    assert await commands.execute_async('/day_ai') == 'Not signed in to Day AI. Run /day-ai login to sign in.'
-    assert await commands.execute_async('/day-ai login') == 'Signed in to Day AI.'
-    assert isinstance(await shell.client(), Client), 'no reload needed'
-    assert await commands.execute_async('/day-ai logout') == 'Signed out of Day AI. Run /day-ai login to sign in again.'
-    assert await shell.run_capability() is None
+    for name in ('/day-ai', '/day_ai'):  # the second, deprecated, still works
+        assert await commands.execute_async(name) == 'Not signed in to Day AI. Run /day-ai login to sign in.'
+        assert await commands.execute_async(f'{name} login') == 'Signed in to Day AI.'
+        assert isinstance(await shell.client(), Client), 'no reload needed'
+        assert (
+            await commands.execute_async(f'{name} logout')
+            == 'Signed out of Day AI. Run /day-ai login to sign in again.'
+        )
+        assert await shell.run_capability() is None
     await shell.loader.close('exit')
 
 

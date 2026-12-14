@@ -236,10 +236,10 @@ async def test_key_cancel_and_empty_entry_leave_no_key(answer: Back | Type) -> N
     assert script.asked == [TOKEN_DIALOG]
     assert api_keys.load_keys() == {}
     assert load_codex_credentials(account='google-workspace') is None
-    with pytest.raises(ValueError, match='Usage'):
-        await load_plugin(google_workspace.GoogleWorkspacePlugin, plugin).commands.execute_async(
-            '/google-workspace secret'
-        )
+    commands = load_plugin(google_workspace.GoogleWorkspacePlugin, plugin).commands
+    for name in ('/google-workspace', '/google_workspace'):  # the second, deprecated, still works
+        with pytest.raises(ValueError, match='Usage'):
+            await commands.execute_async(f'{name} secret')
 
 
 class DeletingDialogs(ScriptedDialogs):
@@ -404,8 +404,8 @@ def test_declared_as_a_disabled_builtin_that_enables_from_the_menu(tmp_path: Pat
 async def test_plugins_configure_opens_the_google_workspace_menu(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """`/plugins configure google_workspace` and `/google-workspace` open the same declared menu."""
-    script = Script(lists=[MenuResult(cancelled=True)] * 2, choices=[], texts=[])
+    """`/plugins configure google_workspace`, `/google-workspace` and its deprecated `/google_workspace` open the same menu."""
+    script = Script(lists=[MenuResult(cancelled=True)] * 3, choices=[], texts=[])
     monkeypatch.setattr(dialogs, 'RUNNERS', script.runners)
     [declaration] = [plugin for plugin in DEFAULT_PLUGINS if plugin.id == 'google_workspace']
     store = SettingsStore(tmp_path / 'settings.db')
@@ -423,8 +423,9 @@ async def test_plugins_configure_opens_the_google_workspace_menu(
         assert await plugins.command(['configure', 'google_workspace']) == 'Google Workspace: nothing changed.'
         [entry] = plugins.entries()
         assert entry.loaded is not None
-        assert await entry.loaded.commands.execute_async('/google-workspace') == 'Google Workspace: nothing changed.'
-        assert script.opened == ['list', 'list']
+        for name in ('/google-workspace', '/google_workspace'):  # the second, deprecated, still works
+            assert await entry.loaded.commands.execute_async(name) == 'Google Workspace: nothing changed.'
+        assert script.opened == ['list', 'list', 'list']
     finally:
         await plugins.close('exit')
 
