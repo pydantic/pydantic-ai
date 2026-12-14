@@ -3483,7 +3483,7 @@ def union_any_to_str(value: Any) -> str:
 )
 def test_output_type_union_function_member_any_arg(
     output_type_factory: Callable[[Any], Any],
-    members: list[Any],
+    members: list[object],
     picked: str,
     data: dict[str, object],
     hook_value: object,
@@ -3491,6 +3491,9 @@ def test_output_type_union_function_member_any_arg(
 ):
     """A union output function whose argument is `Any` runs when the model picks it, also after a hook replaced the
     value with one no member's type matches. A value another member's type matches still reaches that member.
+
+    Not a VCR test: the dispatch happens in-memory after validation, and a hook's replacement value is not something a
+    provider can be made to produce.
     """
 
     def replace_output(ctx: RunContext[Any], /, *, output_context: OutputContext, output: Any) -> object:
@@ -3509,7 +3512,10 @@ def test_output_type_union_function_member_any_arg(
 
 
 def test_output_type_union_function_member_any_arg_not_picked_after_validation_error():
-    """A value that `on_output_validate_error` returns comes with no picked member, so an `Any` argument matches nothing."""
+    """A value that `on_output_validate_error` returns comes with no picked member, so an `Any` argument matches nothing.
+
+    Not a VCR test: no provider can be made to send output that fails validation on demand.
+    """
 
     def recover(ctx: RunContext[Any], /, *, output_context: OutputContext, output: Any, error: Exception) -> object:
         return 'recovered'
