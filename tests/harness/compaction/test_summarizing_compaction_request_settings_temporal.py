@@ -8,9 +8,8 @@ the summary request is sent with, which the scripted summarizer reports, and abo
 from __future__ import annotations
 
 import base64
-import json
+import re
 from dataclasses import dataclass
-from typing import cast
 from uuid import uuid4
 
 import pytest
@@ -92,20 +91,8 @@ class SummaryRequestSettingsWorkflow:
 
 def _recorded_payloads(history: WorkflowHistory) -> str:
     """Every payload the history records, decoded: the inputs and results of the workflow and its activities."""
-    decoded: list[str] = []
-
-    def collect(value: object) -> None:
-        if isinstance(value, dict):
-            for key, item in cast(dict[str, object], value).items():
-                if key == 'data' and isinstance(item, str):
-                    decoded.append(base64.b64decode(item).decode(errors='replace'))
-                else:
-                    collect(item)
-        elif isinstance(value, list):
-            for item in cast(list[object], value):
-                collect(item)
-
-    collect(json.loads(history.to_json()))
+    payloads = re.findall(r'"data":\s*"([A-Za-z0-9+/=]*)"', history.to_json())
+    decoded = [base64.b64decode(payload).decode(errors='replace') for payload in payloads]
     return '\n'.join(decoded)
 
 
