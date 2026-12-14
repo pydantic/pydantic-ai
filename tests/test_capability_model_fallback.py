@@ -23,7 +23,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
-from typing import Any, cast, get_args
+from typing import Any, Literal, cast, get_args
 
 import anyio
 import pytest
@@ -1365,13 +1365,14 @@ async def test_response_handlers_judge_a_streamed_response(text: str, output: st
     assert [attempt.model_name for attempt in result.result.response.failed_attempts or []] == failed
 
 
-async def test_a_streamed_refusal_is_accepted():
-    """A streamed refusal doesn't fall back, though `ContentFilterError` is in the default `fallback_on`.
+@pytest.mark.parametrize('finish_reason', ['content_filter', 'length'])
+async def test_a_streamed_refusal_or_cut_off_response_is_accepted(finish_reason: Literal['content_filter', 'length']):
+    """A streamed refusal or cut-off response doesn't fall back, though both are in the default `fallback_on`.
 
-    Only the response handlers judge a streamed response, so falling back on a streamed refusal stays a separate
-    decision (#13175). It reads the stream with `run_stream_events()`, which takes another attempt after a rejected
-    response, so the refusal is accepted because `ContentFilterError` isn't consulted, not because the stream couldn't
-    be re-attempted.
+    Only the response handlers judge a streamed response, so falling back on a streamed refusal or cut-off response
+    stays a separate decision (#13175). It reads the stream with `run_stream_events()`, which takes another attempt
+    after a rejected response, so the response is accepted because `ContentFilterError` and
+    `OutputTokenLimitExceeded` aren't consulted, not because the stream couldn't be re-attempted.
     """
     asked: list[str] = []
 
@@ -1380,7 +1381,7 @@ async def test_a_streamed_refusal_is_accepted():
         yield 'hello'  # pragma: no cover
 
     refusal = ModelResponse(
-        parts=[TextPart('I cannot help with that.')], finish_reason='content_filter', model_name='refusing'
+        parts=[TextPart('I cannot help with that.')], finish_reason=finish_reason, model_name='refusing'
     )
     agent = Agent(
         CompletedStreamModel(refusal),
@@ -1391,7 +1392,7 @@ async def test_a_streamed_refusal_is_accepted():
     result = events[-1]
     assert isinstance(result, AgentRunResultEvent)
     assert result.result.output == 'I cannot help with that.'
-    assert result.result.response.finish_reason == 'content_filter'
+    assert result.result.response.finish_reason == finish_reason
     assert result.result.response.failed_attempts is None
     assert asked == []
 
@@ -3259,7 +3260,9 @@ class _StreamEndsWithError(WrapperModel):
 async def test_a_streamed_empty_error_response_is_not_fallen_back_from():
     """A stream's finish reason is only known once it was streamed, so an empty error response gets the retry prompt.
 
-    There's no warning, as for a streamed refusal: there's no response handler to warn about.
+    There's no warning, as for a streamed refusal: there's no response handler to warn about. It reads the stream with
+    `run_stream_events()`, which takes another attempt after a rejected response, so the response is accepted because
+    `ModelEmptyResponseError` isn't consulted, not because the stream couldn't be re-attempted.
     """
     calls: list[str] = []
 
@@ -3276,8 +3279,11 @@ async def test_a_streamed_empty_error_response_is_not_fallen_back_from():
     )
     with warnings.catch_warnings():
         warnings.simplefilter('error')
-        async with agent.run_stream('x') as result:
-            assert await result.get_output() == 'primary answered'
+        async with agent.run_stream_events('x') as run_events:
+            events = [event async for event in run_events]
+    run_result = events[-1]
+    assert isinstance(run_result, AgentRunResultEvent)
+    assert run_result.result.output == 'primary answered'
     assert calls == ['primary', 'primary']
 
 
