@@ -743,7 +743,7 @@ class LiveEntry:
     title: str | None
     workspace: str
     kept: bool = False
-    """The terminal's, the launch, or the default session: archiving or deleting it is refused even while it is idle."""
+    """The terminal's, the launch, the default, or one a page shows: archiving or deleting it is refused while idle."""
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -758,7 +758,7 @@ class LiveChanged:
 class Watch:
     """From the browser: the live sessions it shows, replacing the ones it watched; each new one gets a `Snapshot`.
 
-    A connection that never sends one watches the default session, as before Pax ran several.
+    The first is the one the page shows, which archiving and deleting refuse. A connection that never sends one watches the default session, as before Pax ran several.
     """
 
     type: Literal['watch'] = 'watch'

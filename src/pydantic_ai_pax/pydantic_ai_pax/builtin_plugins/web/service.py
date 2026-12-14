@@ -226,8 +226,12 @@ class WebService:
         return self.live.focused if isinstance(self.live, LiveRuntimes) else None
 
     def _kept(self, channel: SessionChannel) -> bool:
-        """Whether archiving or deleting its conversation is refused even while idle: the terminal's, launch, or default."""
-        return channel.session.id == self._focused() or channel.id in (self.host.session_id, self._default_id())
+        """Whether archiving or deleting it is refused even while idle: the terminal's, launch, default, or a page's shown."""
+        return (
+            channel.session.id == self._focused()
+            or channel.id in (self.host.session_id, self._default_id())
+            or any(client.shown == channel.id for client in self.hub.connected())
+        )
 
     def _state(self, channel: SessionChannel) -> LiveState:
         session = channel.session
@@ -261,7 +265,9 @@ class WebService:
         that one sends no second snapshot.
         """
         client.watching = set(conversation_ids)
-        self.follow(client)
+        client.shown = next(iter(conversation_ids), None)
+        # Every page hears which sessions it may archive now, though no watcher count may have changed.
+        self.live_changed()
 
     def follow(self, client: Client, *, snapshots: bool = True) -> None:
         """Count `client` as a watcher of exactly the live sessions it shows, sending each new one's snapshot.
@@ -295,7 +301,8 @@ class WebService:
         return {held[name].session.id: held[name] for name in client.watching if name in held}
 
     def unwatch(self, client: Client) -> None:
-        """`client` left: it no longer keeps any session from closing for being idle."""
+        """`client` left: it no longer keeps any session from closing for being idle, or from being archived."""
+        client.shown = None
         for unwatch in client.unwatch.values():
             unwatch()
         client.unwatch.clear()

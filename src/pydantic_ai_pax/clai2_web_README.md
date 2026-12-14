@@ -52,7 +52,7 @@ and a project's menu to archive all its chats; these skip the sessions that cann
 off during a search, which lists only some of them. Archiving hides a session from the sidebar and
 `/resume` without deleting anything; **Archived** lists archived sessions, each with **Unarchive**
 in its menu. Archiving or deleting an idle live session closes it first, even while a page keeps it;
-the shown, the terminal's, the launch, and the last-opened session, and running ones, cannot be archived
+one any page shows, the terminal's, the launch, and the last-opened session, and running ones, cannot be archived
 or deleted (`kept` in `live`). Resuming an archived one, or a new turn in it, unarchives it. A session whose directory
 is gone, such as a removed worktree, opens read-only; so does, with `/web` from a terminal, a
 session saved in another directory, since the terminal works where it started. Keyboard: Enter
@@ -384,7 +384,7 @@ Sessions are named by their conversation ID, the `id` the sidebar lists.
   carry no `session`; every `snapshot` lists the open dialogs.
 - `live` lists the live sessions, sent on connect and whenever one opens, closes, switches
   conversation, or changes state:
-  `{"type": "live", "sessions": [{"id": "…", "state": "running" | "queued" | "asking" | "idle", "busy": true | false, "title": "…" | null, "workspace": "/abs/path", "kept": true | false}]}`. `kept` marks the terminal's, the launch, and the default session, which archiving and deleting refuse even while idle.
+  `{"type": "live", "sessions": [{"id": "…", "state": "running" | "queued" | "asking" | "idle", "busy": true | false, "title": "…" | null, "workspace": "/abs/path", "kept": true | false}]}`. `kept` marks the terminal's, the launch, and the default session, and one a page shows (the first of its `watch`), which archiving and deleting refuse even while idle.
   `queued` means input waits while that session's turn runs; `asking` means a question its turn
   asked waits for the user. `busy` is `LiveSession.busy`, true past the turn while its `TurnEnd`
   hooks run: the page offers Edit and Retry only once it is false.

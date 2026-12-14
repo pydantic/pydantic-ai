@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 from anyio.from_thread import start_blocking_portal
-from playwright.async_api import Dialog, Error as PlaywrightError, Page, Route, expect
+from playwright.async_api import Browser, Dialog, Error as PlaywrightError, Page, Route, expect
 
 from pydantic_ai import Agent, ModelRetry, models
 from pydantic_ai.messages import (
@@ -642,6 +642,41 @@ async def test_removed_worktrees_fold_after_live_ones_and_archive_as_a_group(pag
     await gone.hover()
     await gone.get_by_role('button', name='Session actions').click()
     await expect(sidebar.get_by_role('button', name='Archive all in gone')).to_be_disabled()
+
+
+async def test_archive_and_delete_follow_what_pax_keeps_open(page: Page, chromium: Browser, web_ui: WebUI) -> None:
+    """An idle live session can be archived or deleted; the open one, and one another page shows, cannot."""
+    await page.goto(f'{web_ui.url}/?token={TOKEN}')
+    sidebar = page.locator('.sidebar')
+    await sidebar.get_by_text('Browser Beta', exact=True).click()
+    await expect(page.locator('.session.current .session-title')).to_have_text('Browser Beta')
+    archive = sidebar.get_by_role('button', name='Archive', exact=True)
+    delete = sidebar.get_by_role('button', name='Delete', exact=True)
+
+    async def actions(title: str) -> None:
+        await page.keyboard.press('Escape')
+        row = sidebar.locator('.session').filter(has_text=title).first
+        await row.hover()
+        await row.get_by_role('button', name='Session actions').click()
+
+    await actions('Browser Lines')
+    await expect(archive).to_be_enabled()
+    await expect(delete).to_be_enabled()
+    await actions('Browser Beta')
+    await expect(archive).to_be_disabled()
+    await expect(archive).to_have_attribute('title', 'The open session cannot be archived')
+    await expect(delete).to_have_attribute('title', 'The open session cannot be deleted')
+    async with await chromium.new_context() as context:
+        other = await context.new_page()
+        await other.goto(f'{web_ui.url}/?token={TOKEN}')
+        await other.locator('.sidebar').get_by_text('Browser Lines', exact=True).click()
+        await expect(other.locator('.session.current .session-title')).to_have_text('Browser Lines')
+        await actions('Browser Lines')
+        await expect(archive).to_be_disabled()
+        await expect(delete).to_be_disabled()
+        await expect(delete).to_have_attribute(
+            'title', re.compile(r'^Pax keeps this session open .* cannot be deleted$')
+        )
 
 
 async def test_row_menus_open_from_the_keyboard_and_by_right_click(page: Page, web_ui: WebUI) -> None:

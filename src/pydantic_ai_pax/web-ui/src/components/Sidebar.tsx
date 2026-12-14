@@ -346,7 +346,7 @@ export const Sidebar = forwardRef<SidebarHandle, Props>(function Sidebar(
     row.id === shown
       ? `The open session cannot be ${verb}`
       : live[row.id]?.kept
-        ? `The terminal's, the launch, or the last-opened session cannot be ${verb}`
+        ? `Pax keeps this session open (the terminal's, the launch, the last-opened, or one another page shows), so it cannot be ${verb}`
         : WORKING.includes(states[row.id] ?? null)
           ? `A running session cannot be ${verb}`
           : null

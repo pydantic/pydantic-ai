@@ -289,7 +289,7 @@ export interface LiveEntry {
   busy: boolean
   title: string | null
   workspace: string
-  /** The terminal's, the launch, or the default session: archiving or deleting it is refused even while it is idle. */
+  /** The terminal's, the launch, the default, or one a page shows: archiving or deleting it is refused while idle. */
   kept: boolean
 }
 
