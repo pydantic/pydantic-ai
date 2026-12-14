@@ -70,7 +70,7 @@ MODES: dict[PermissionMode, str] = {
     'full': 'Full access: everything runs without asking.',
     'auto': (
         'Auto: file edits and commands run; commands that delete, push, install, or reach the network ask first, '
-        "changes to Pax's own settings always ask, and run_code gets the workspace read-only."
+        "changes to Pax's own settings or the web orchestrator's state always ask, and run_code gets the workspace read-only."
     ),
     'read-only': 'Read only: every file write and command asks first.',
 }

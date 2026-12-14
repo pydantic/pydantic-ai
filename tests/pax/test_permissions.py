@@ -209,7 +209,7 @@ async def test_permissions_command_shows_and_sets_the_mode(tmp_path: Path) -> No
     text = output.getvalue()
     auto = (
         'Permissions: Auto: file edits and commands run; commands that delete, push, install, or reach the network ask '
-        "first, changes to Pax's own settings always ask, and run_code gets the workspace read-only."
+        "first, changes to Pax's own settings or the web orchestrator's state always ask, and run_code gets the workspace read-only."
     )
     assert auto in ' '.join(text.split())
     assert '/permissions auto' in text
