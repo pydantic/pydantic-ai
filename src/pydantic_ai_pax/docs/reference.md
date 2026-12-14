@@ -241,6 +241,11 @@ file tools inside the launch directory, set **Unrestricted filesystem** to
 way. `R` on a row of that menu restores the launch's built-in value (here `true`), not the
 setting's own default.
 
+**Instructions** in the same menu adds your own guidance after Pax's coding
+instructions (`instructions`). Enter opens a multi-line editor (your `$EDITOR` in
+the terminal, a text area in the web UI); the row shows the first line followed by
+` …`, and saving empty text removes them.
+
 ### Verifying edits
 
 To have the agent check its work before it finishes, set **Require verification** to `true`
