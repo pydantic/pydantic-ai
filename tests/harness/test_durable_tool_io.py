@@ -462,7 +462,7 @@ def test_prefect_wraps_every_toolset_temporal_does(name: str, tmp_path: Path) ->
 
 
 class _IsolatingDurability(RecordingDurability):
-    """Gives concurrent tool calls units of their own, as an engine that identifies units by start order does."""
+    """Isolates concurrent tool calls as a start-order engine does, but gives them no unit (the base `dispatch_concurrent_unit`)."""
 
     engine_spec = replace(RecordingDurability.engine_spec, _steps_identified_by_start_order=True)
 
@@ -504,20 +504,25 @@ async def test_nested_calls_run_one_at_a_time_but_not_another_run_s_calls() -> N
 
 async def test_isolated_calls_run_as_usual_where_the_engine_gives_no_unit() -> None:
     """An engine whose `dispatch_concurrent_unit` returns `None` runs a response's concurrent calls as it would anyway."""
-    ran: list[str] = []
+    started = {'first': anyio.Event(), 'second': anyio.Event()}
+
+    async def meet(name: str, other: str) -> str:
+        started[name].set()
+        # Only returns if the other call starts while this one is running.
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            await started[other].wait()
+        return name
+
     agent: Agent[object, str] = Agent(
         _calling('first', 'second'), name='isolated', capabilities=[_IsolatingDurability()]
     )
 
     @agent.tool_plain
-    def first() -> str:
-        ran.append('first')
-        return 'first'
+    async def first() -> str:
+        return await meet('first', 'second')
 
     @agent.tool_plain
-    def second() -> str:
-        ran.append('second')
-        return 'second'
+    async def second() -> str:
+        return await meet('second', 'first')
 
     assert (await agent.run('go')).output == 'done'
-    assert sorted(ran) == ['first', 'second']

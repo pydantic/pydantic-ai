@@ -283,7 +283,7 @@ async def in_flight_workflow() -> str:
 
 
 async def test_dbos_with_a_workspace_rejects_in_flight(dbos: DBOS) -> None:
-    """A workspace makes the run execute tool calls sequentially, and DBOS still refuses `ctx.in_flight` for its start order."""
+    """DBOS refuses `ctx.in_flight` in a workspace run, as it identifies steps by the order they start in."""
     in_flight_errors.clear()
     provider.reset()
     await in_flight_workflow()
@@ -337,13 +337,18 @@ async def test_dbos_non_durable_workspace_tool_runs_alone(dbos: DBOS) -> None:
 
 seen_by_model: list[list[str]] = []
 body_runs: list[str] = []
+body_spans: list[str] = []
+"""Each body's start (`a>`) and end (`<a`), in the order they happen."""
 
 
 async def noter(ctx: RunContext[None], label: str) -> str:
     body_runs.append(label)
+    body_spans.append(f'{label}>')
     await ctx.workspace.write_text(f'{label}.txt', label)
     ctx.enqueue(f'note from {label}')
-    return await ctx.workspace.read_text(f'{label}.txt')
+    content = await ctx.workspace.read_text(f'{label}.txt')
+    body_spans.append(f'<{label}')
+    return content
 
 
 def _unit_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -534,19 +539,23 @@ async def test_dbos_workflow_recorded_before_units_runs_tools_as_it_did(
         return False
 
     monkeypatch.setattr(dbos_durability, 'units_patched', unpatched)
-    body_runs.clear()
+    body_spans.clear()
     seen_by_model.clear()
     provider.reset()
     workflow_id = str(uuid.uuid4())
     with SetWorkflowID(workflow_id):
         assert await unit_workflow() == 'done'
-    assert sorted(body_runs) == ['a', 'b', 'c']
+    # One at a time, in call order, as before units.
+    assert body_spans == ['a>', '<a', 'b>', '<b', 'c>', '<c']
 
+    # Child-workflow tools still run alongside each other: `left` only returns once `right` has run.
     right_done, crash_left = anyio.Event(), False
+    plain_calls.clear()
     provider.reset()
     parallel_id = str(uuid.uuid4())
     with SetWorkflowID(parallel_id):
-        await parallel_workflow()
+        assert await parallel_workflow() == ['left', 'right', 'plain', 'Final result processed.']
+    assert plain_calls == ['plain']
     units = [
         w
         for w in await DBOS.list_workflows_async()
