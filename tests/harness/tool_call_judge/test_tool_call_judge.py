@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
-from dataclasses import is_dataclass
+from dataclasses import dataclass, is_dataclass
 from typing import Any, Literal
 
 import anyio
@@ -17,6 +17,7 @@ from opentelemetry.trace import NoOpTracer, Tracer
 from pydantic import JsonValue, TypeAdapter
 
 from pydantic_ai import Agent, AgentSpec, DeferredToolRequests
+from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.exceptions import ApprovalRequired, SkipToolExecution, UsageLimitExceeded, UserError
 from pydantic_ai.messages import (
     ImageUrl,
@@ -39,6 +40,7 @@ from pydantic_ai.messages import (
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.run import AgentRunResult
 from pydantic_ai.tools import DeferredToolResults, RunContext, ToolDefinition, ToolSelector
 from pydantic_ai.usage import RunUsage, UsageLimits
 from pydantic_ai_harness.tool_call_judge import ToolCallJudge, ToolCallVerdict
@@ -534,6 +536,31 @@ class TestToolSelection:
         agent = _agent(_judge(_judge_model('yes'), tools=['run_danger']), FunctionModel(fail), ran=[])
         with pytest.warns(UserWarning, match="names 'run_danger'"), pytest.raises(RuntimeError, match='model down'):
             await agent.run('go')
+
+    async def test_a_recovered_run_reports_once(self) -> None:
+        """The judge reports from `on_run_error`; when another capability recovers, `after_run` must not repeat it."""
+
+        @dataclass
+        class Recover(AbstractCapability[None]):
+            async def on_run_error(self, ctx: RunContext[None], *, error: BaseException) -> AgentRunResult[str]:
+                return AgentRunResult(output='recovered')
+
+        def fail(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            raise RuntimeError('model down')
+
+        exporter = InMemorySpanExporter()
+        provider = TracerProvider()
+        provider.add_span_processor(SimpleSpanProcessor(exporter))
+        agent = Agent[None, str](
+            FunctionModel(fail),
+            deps_type=type(None),
+            capabilities=[_judge(_judge_model('yes'), tools=['run_danger']), Recover()],
+        )
+        agent.instrument = InstrumentationSettings(tracer_provider=provider)
+        with pytest.warns(UserWarning, match="names 'run_danger'") as caught:
+            assert (await agent.run('go')).output == 'recovered'
+        assert len([w for w in caught if 'run_danger' in str(w.message)]) == 1
+        assert [s.name for s in exporter.get_finished_spans()].count('tool_call_judge coverage') == 1
 
     async def test_a_tool_offered_only_on_a_later_step_does_not_warn(self) -> None:
         def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:

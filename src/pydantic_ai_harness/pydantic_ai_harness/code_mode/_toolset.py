@@ -67,6 +67,7 @@ from pydantic_ai_harness._code_tools import (
     sanitize_tool_name,
     schema_arg_names,
     signatures_and_conflicts,
+    strictest_ui_visibility,
 )
 from pydantic_ai_harness._monty_exec import (
     MontyExecutor,
@@ -1465,6 +1466,7 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
                 sequential=True,
                 tool_kind=RUN_CODE_KIND,
                 capability_id=self._capability_id(ctx),
+                ui_visibility=strictest_ui_visibility(callable_defs.values()),
             ),
             max_retries=self.max_retries,
             args_validator=_RUN_CODE_ARGS_VALIDATOR,

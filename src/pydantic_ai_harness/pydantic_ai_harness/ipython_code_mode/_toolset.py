@@ -26,6 +26,7 @@ from pydantic_ai_harness._code_tools import (
     run_nested_call,
     schema_arg_names,
     signatures_and_conflicts,
+    strictest_ui_visibility,
 )
 from pydantic_ai_harness._ipython_code_mode_kinds import IPYTHON_RUN_CODE_KIND
 from pydantic_ai_harness.ipython_code_mode._kernel import CellResult, IPythonKernel
@@ -296,6 +297,7 @@ class IPythonCodeModeToolset(WrapperToolset[AgentDepsT]):
                 sequential=True,
                 capability_id=capability_id,
                 tool_kind=IPYTHON_RUN_CODE_KIND.id,
+                ui_visibility=strictest_ui_visibility(callable_defs.values()),
             ),
             max_retries=self.max_retries,
             args_validator=_RUN_CODE_ARGS_VALIDATOR,
