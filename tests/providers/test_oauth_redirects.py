@@ -79,9 +79,9 @@ def make_provider(kind: str, client: httpx2.AsyncClient) -> OpenAICodexProvider 
 @pytest.mark.parametrize(
     'location',
     [
-        'https://other.example.net/collect',
-        'http://api.example.com/collect',
-        'https://api.example.com:8443/collect',
+        'https://other.example.net/moved',
+        'http://api.example.com/moved',
+        'https://api.example.com:8443/moved',
     ],
 )
 @pytest.mark.parametrize('kind', ['codex', 'chatgpt'])
@@ -109,7 +109,7 @@ async def test_redirect_to_another_host_carries_no_provider_headers(kind: str, l
 async def test_redirect_within_the_provider_host_keeps_provider_headers(kind: str, expected: dict[str, str]):
     """No recorded OpenAI exchange redirects, so the redirect comes from a `MockTransport`."""
     seen: list[httpx2.Request] = []
-    transport = httpx2.MockTransport(redirecting_handler(seen, 'https://api.example.com/collect'))
+    transport = httpx2.MockTransport(redirecting_handler(seen, 'https://api.example.com/moved'))
     async with httpx2.AsyncClient(transport=transport, follow_redirects=True) as client:
         make_provider(kind, client)
         await client.post('https://api.example.com/redirect', json={})
@@ -126,7 +126,7 @@ async def test_headers_set_by_the_caller_are_kept_on_a_request_to_another_host()
     claim is about the client-side hook, with the redirect coming from a `MockTransport`.
     """
     seen: list[httpx2.Request] = []
-    transport = httpx2.MockTransport(redirecting_handler(seen, 'https://other.example.net/collect'))
+    transport = httpx2.MockTransport(redirecting_handler(seen, 'https://other.example.net/moved'))
     async with httpx2.AsyncClient(transport=transport, follow_redirects=True) as client:
         make_provider('codex', client)
         await client.get('https://other.example.net/redirect', headers={'originator': 'my-app'})
