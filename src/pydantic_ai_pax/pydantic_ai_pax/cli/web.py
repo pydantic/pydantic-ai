@@ -161,6 +161,8 @@ def _web_session(
         project=project,
         headless=True,
         load_plugins=load_plugins,
+        # The browser reaches the session through `web`, so it loads even where every other plugin is off.
+        kept_plugins=frozenset({WEB}),
         workspace=workspace,
         agent_folder=agent_folder,
         process=process,
@@ -170,8 +172,6 @@ def _web_session(
         only_plugins=only_plugins,
         launch_plugins=launch_plugins,
     )
-    # The browser reaches the session through `web`, so it loads even where every other plugin is off.
-    shell.loader.kept = frozenset({WEB})
     SessionWorkspace(
         session=shell.session,
         context=shell.context,
