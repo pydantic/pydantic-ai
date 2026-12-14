@@ -190,6 +190,9 @@ class CommandContext:
         updated = self.settings.model_dump(exclude_unset=True)
         updated[SETTING_FIELDS[key]] = value
         settings = Settings.model_validate(updated)
+        if key == 'sessions.naming_model' and settings.session_namer_model == '':
+            # Not a `Settings` constraint, so an empty name saved by an older build still loads.
+            raise ValueError('sessions.naming_model takes a model name, or null for the current model.')
         if key in _MODEL_KEYS and (checked := getattr(settings, SETTING_FIELDS[key])):
             from pydantic_ai_pax.models.model_catalog import check_installed
 

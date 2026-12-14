@@ -420,7 +420,7 @@ def test_session_naming_model_is_checked_like_the_other_model_settings(
         raise ImportError('Please install the SDK for groq.')
 
     context, _ = make_context(tmp_path)
-    with pytest.raises(ValueError, match='at least 1 character'):
+    with pytest.raises(ValueError, match='takes a model name'):
         context.validate('sessions.naming_model', '""')
     monkeypatch.setattr(model_catalog, 'infer_provider_class', missing)
     with pytest.raises(ValueError, match='Cannot use groq:llama'):
