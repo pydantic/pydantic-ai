@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import glob
 import importlib.util
 import ntpath
@@ -1417,6 +1418,11 @@ def _write_file(path: str, content: str) -> str:
 _WRITE_TOOL = Tool(_write_file, name='write_file', tool_kind=WRITE_FILE_KIND)
 
 
+def _encoded(script: str) -> str:
+    """`script` as PowerShell's `-EncodedCommand` takes it: UTF-16LE in base64."""
+    return base64.b64encode(script.encode('utf-16-le')).decode()
+
+
 def _command(command: str) -> tuple[str, Mapping[str, object]]:
     return ('run_command', {'command': command})
 
@@ -1709,6 +1715,52 @@ class TestProtectedCommandWords:
             'pwsh -cwa "echo hi"',
         ]
         assert await _held(*map(_command, commands), workspace=_WindowsRepo()) == commands[:6]
+
+    async def test_a_powershell_encoded_command_is_decoded_and_checked(self) -> None:
+        """`-EncodedCommand` takes a base64 UTF-16LE script, which PowerShell runs as its `-Command`."""
+        write, other = _encoded('Set-Content .pax\\settings.json x'), _encoded('echo hi')
+        commands = [
+            f'pwsh -EncodedCommand {write}',
+            f'pwsh -e {write}',
+            f'powershell -ec {write}',
+            f'pwsh.exe -NoProfile -enc {write}',
+            f'pwsh -en {write}',
+            f'pwsh /E {write}',
+            f'pwsh --encodedcommand "{write}"',
+            f'pwsh -NoLogo -e {write} -NoExit',
+            f'pwsh -e {write} -c "echo hi"',
+            f'pwsh -e {other} -c "Set-Content .pax\\settings.json x"',
+            f'pwsh -e {other}',
+            f'pwsh -e {other} -NoExit',
+        ]
+        assert await _held(*map(_command, commands), workspace=_WindowsRepo()) == commands[:10]
+
+    async def test_a_powershell_encoded_command_that_cannot_be_decoded_is_protected(self) -> None:
+        odd = base64.b64encode(b'abc').decode()
+        surrogate = base64.b64encode('\ud800'.encode('utf-16-le', 'surrogatepass')).decode()
+        commands = [
+            'pwsh -e not-base64!',
+            'pwsh -EncodedCommand "@@@@"',
+            f'pwsh -ec {odd}',
+            f'pwsh -ec {surrogate}',
+            'pwsh -e',
+        ]
+        assert await _held(*map(_command, commands), workspace=_WindowsRepo()) == commands[:4]
+
+    async def test_a_powershell_encoded_command_switch_is_read_as_powershell_reads_it(self) -> None:
+        """Only `-e` and what PowerShell takes for `-EncodedCommand` in a PowerShell's own arguments decode."""
+        write = _encoded('Set-Content .pax\\settings.json x')
+        commands = [
+            f'pwsh -ea {write}',
+            f'pwsh -ExecutionPolicy {write}',
+            f'pwsh -File build.ps1 -e {write}',
+            f'pwsh -c "grep" -e {write}',
+            'pwsh -c "grep" -e foo',
+            f'grep -e {write} notes.txt',
+            f'pwsh -e {write}',
+        ]
+        assert await _held(*map(_command, commands), workspace=_WindowsRepo()) == commands[-1:]
+        assert await _held(*map(_command, commands)) == []
 
     async def test_a_windows_script_with_a_quoted_path_holding_a_space_is_checked(self) -> None:
         commands = [

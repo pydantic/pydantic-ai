@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import os
 import re
 import shlex
@@ -679,8 +680,9 @@ def _words(command: str, *, posix: bool, depth: int = 0) -> list[str] | None:
 
     The words of a script a shell runs with `-c`, or `eval` runs, count too, as the command runs them, and on Windows
     those of a script PowerShell, `cmd` or `Invoke-Expression` runs; `None` when
-    such scripts nest deeper than `_SCRIPT_DEPTH_LIMIT`, or a word holds more short options than
-    `_SHORT_OPTION_LIMIT`, as the paths they name aren't looked for.
+    such scripts nest deeper than `_SCRIPT_DEPTH_LIMIT`, a word holds more short options than
+    `_SHORT_OPTION_LIMIT`, or a PowerShell's `-EncodedCommand` value can't be decoded, as the paths they name
+    aren't looked for.
     """
     lexed = _tokens(command, posix=posix)
     tokens = _operands(lexed)
@@ -692,18 +694,32 @@ def _words(command: str, *, posix: bool, depth: int = 0) -> list[str] | None:
         if parts is None:
             return None
         words += parts
-    scripts = _scripts(tokens)
-    if not posix:
-        # What Windows reads is added to what the POSIX reading finds, never instead of it. A Windows script is read
-        # with only its enclosing quotes removed, so a quoted path holding a space stays whole.
-        raw = _operands(_tokens(command, posix=posix, keep_quotes=True), of=lexed)
-        scripts = list(dict.fromkeys([*scripts, *_windows_scripts(tokens, raw)]))
+    scripts = _command_scripts(command, lexed, tokens, posix=posix)
+    if scripts is None:
+        return None
     for script in scripts:
         inner = None if depth >= _SCRIPT_DEPTH_LIMIT else _words(script, posix=posix, depth=depth + 1)
         if inner is None:
             return None
         words += inner
     return list(dict.fromkeys(word for word in words if word))
+
+
+def _command_scripts(command: str, lexed: list[str], tokens: list[str], *, posix: bool) -> list[str] | None:
+    """The scripts `command`'s `tokens` hand a shell, `eval` or, on Windows, PowerShell, `cmd` or `Invoke-Expression`.
+
+    What Windows reads is added to what the POSIX reading finds, never instead of it. A Windows script is read with
+    only its enclosing quotes removed, so a quoted path holding a space stays whole. `None` when a PowerShell's
+    `-EncodedCommand` value can't be decoded.
+    """
+    scripts = _scripts(tokens)
+    if posix:
+        return scripts
+    raw = _operands(_tokens(command, posix=posix, keep_quotes=True), of=lexed)
+    try:
+        return list(dict.fromkeys([*scripts, *_windows_scripts(tokens, raw)]))
+    except _UndecodableScript:
+        return None
 
 
 def _operands(tokens: list[str], of: list[str] | None = None) -> list[str]:
@@ -780,6 +796,27 @@ def _powershell_switch(word: str) -> str | None:
     return name.removeprefix(word[0] if word[0] != '/' else '').lower()
 
 
+class _UndecodableScript(Exception):
+    """A PowerShell's `-EncodedCommand` value is no base64 UTF-16LE text, so the script it runs can't be read."""
+
+
+def _is_encoded_command_switch(name: str) -> bool:
+    """Whether the PowerShell switch `name` is `-EncodedCommand`, as `pwsh` reads it: `e` up to the whole name, or `ec`.
+
+    Source: `MatchSwitch` and its `-EncodedCommand` branch in PowerShell's `CommandLineParameterParser.cs`, where
+    a switch matches when it is a prefix of the name at least as long as the shortest spelling given.
+    """
+    return bool(name) and ('encodedcommand'.startswith(name) or name == 'ec')
+
+
+def _decoded_script(value: str) -> str:
+    """The script a PowerShell `-EncodedCommand` `value` holds, base64 of UTF-16LE text."""
+    try:
+        return base64.b64decode(value, validate=True).decode('utf-16-le')
+    except ValueError as error:
+        raise _UndecodableScript from error
+
+
 def _script_text(word: str) -> str:
     """A Windows word with its enclosing quotes removed, and no others, so a quoted path with a space stays whole."""
     return word[1:-1] if len(word) > 1 and word[0] in '\'"' and word[-1] == word[0] else word
@@ -852,7 +889,8 @@ def _after_script_switch(program: str, words: list[str], raw: list[str], start: 
 def _positional_scripts(words: list[str], raw: list[str], start: int) -> tuple[list[str], int]:
     """The words after the PowerShell at index `start` that are no switch, up to a `-File`, and where that ends.
 
-    With no such word, every word up to the end holds no other PowerShell's positional words either.
+    The script a `-EncodedCommand` value holds counts too, decoded, up to a `-Command`, whose words all count
+    elsewhere. With no such word, every word up to the end holds no other PowerShell's positional words either.
     """
     scripts: list[str] = []
     end = len(words)
@@ -863,6 +901,10 @@ def _positional_scripts(words: list[str], raw: list[str], start: int) -> tuple[l
         elif name and 'file'.startswith(name):
             end = j
             break
+        elif _is_script_switch('pwsh', words[j]):
+            break
+        elif _is_encoded_command_switch(name) and j + 1 < len(words):
+            scripts.append(_decoded_script(_script_text(raw[j + 1])))
     return list(dict.fromkeys(scripts)), end
 
 
