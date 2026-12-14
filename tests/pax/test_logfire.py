@@ -416,6 +416,7 @@ async def test_httpx_span_keeps_a_rejected_header_value_only_with_content(
     """A failed request keeps the message the transport echoed, in its event and status, only with content on.
 
     The instrumentor opens a sync and an async client's span on separate paths; the model SDKs and MCP use the async one.
+    Not a VCR test: the transport failure is injected locally and no provider request is made.
     """
 
     def reject(transport: httpx.HTTPTransport, request: httpx.Request) -> httpx.Response:
@@ -448,7 +449,10 @@ async def test_httpx_span_keeps_a_rejected_header_value_only_with_content(
 
 
 def test_content_free_tracer_starts_a_plain_span_unchanged() -> None:
-    """Only a context-managed span takes over exception recording; `start_span` goes straight to the wrapped tracer."""
+    """Only a context-managed span takes over exception recording; `start_span` goes straight to the wrapped tracer.
+
+    Not a VCR test: it exercises the tracer wrapper directly and makes no model request.
+    """
     exporter = InMemorySpanExporter()
     provider = TracerProvider()
     provider.add_span_processor(SimpleSpanProcessor(exporter))

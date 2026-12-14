@@ -96,7 +96,10 @@ async def test_install_stdio_through_the_form(tmp_path: Path) -> None:
 
 
 async def test_a_failed_oauth_sign_in_hides_a_rejected_header_value(tmp_path: Path) -> None:
-    """The transport echoes the header value it rejects; `/mcp auth` and the menu's sign-in report without it."""
+    """The transport echoes the header value it rejects; `/mcp auth` and the menu's sign-in report without it.
+
+    Not a VCR test: the transport fails locally, before any model request.
+    """
     command, store = make(tmp_path)
     with socket.socket() as listener:
         listener.bind(('127.0.0.1', 0))

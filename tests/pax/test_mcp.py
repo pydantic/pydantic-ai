@@ -521,7 +521,10 @@ async def test_real_remote_server(tmp_path: Path, kind: str, path: str) -> None:
 
 
 async def test_rejected_header_value_stays_out_of_a_failed_start_and_its_log(tmp_path: Path) -> None:
-    """The transport echoes a header value it rejects; neither the start message nor the server's log keeps it."""
+    """The transport echoes a header value it rejects; neither the start message nor the server's log keeps it.
+
+    Not a VCR test: the rejection happens locally, before any model request.
+    """
     with socket.socket() as listener:
         listener.bind(('127.0.0.1', 0))
         listener.listen()

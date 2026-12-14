@@ -809,6 +809,10 @@ async def test_forks_that_failed_or_were_cancelled() -> None:
 
 
 async def test_a_failed_command_shows_a_rejected_header_value_redacted() -> None:
+    """The browser's notice for a failed command hides a rejected header value, as the terminal's line does.
+
+    Not a VCR test: it fires `on_command_end` on a local web plugin and makes no model request.
+    """
     host = PluginHost[None](name='web', console=Console(file=io.StringIO()), settings={}, conversation=Transcript())
     plugin = WebPlugin.from_host(host)
     error = RuntimeError("Client failed to connect: Illegal header value b'Bearer malformedVALUE9f3a2b'")

@@ -132,7 +132,10 @@ async def test_command_results_and_errors_are_shown_as_returned(tmp_path: Path) 
 
 
 async def test_a_failed_command_shows_a_rejected_header_value_redacted(tmp_path: Path) -> None:
-    """A command whose error echoes a rejected header value, as a transport's `Illegal header value` does, prints it redacted."""
+    """A command whose error echoes a rejected header value, as a transport's `Illegal header value` does, prints it redacted.
+
+    Not a VCR test: the failing command is local and sends no model request.
+    """
     process = PaxProcess.open(SettingsStore(tmp_path / 'config.db'))
     runtime, output = runtime_over(process, tmp_path / 'project')
 
