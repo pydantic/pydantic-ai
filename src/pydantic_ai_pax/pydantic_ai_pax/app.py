@@ -2,10 +2,9 @@
 
 import sys
 from collections.abc import AsyncGenerator, Awaitable, Callable, Collection, Mapping, Sequence
-from contextlib import asynccontextmanager, nullcontext
+from contextlib import AsyncExitStack, asynccontextmanager, nullcontext
 from dataclasses import replace
 from pathlib import Path
-from threading import Thread
 from typing import TypeVar
 
 from anyio import create_task_group, to_thread
@@ -228,7 +227,8 @@ async def chat(
     ):
         await _decide_trust(shell, console=console)
     fresh = False
-    warming: Thread | None = None
+    before: frozenset[str] | None = None
+    warming: warm_imports.Warming | None = None
     served: WebHandoff | None = None
     with (
         telemetry_log(shell.context.store.path.with_name('telemetry.log'), console=console),
@@ -240,7 +240,9 @@ async def chat(
         ),
         relay_stderr() if console.is_terminal else nullcontext(),
     ):
-        async with agent:
+        async with AsyncExitStack() as stack:
+            stack.push_async_callback(lambda: shell.process.aclose())
+            await stack.enter_async_context(agent)
             while True:
                 reason: SessionEndReason = 'error'
                 completed = False
@@ -280,6 +282,7 @@ async def chat(
                                         session_id=session_id,
                                         fork=fork_session,
                                         fresh=fresh,
+                                        before=before,
                                         web=web,
                                         console=console,
                                     )
@@ -297,6 +300,7 @@ async def chat(
                         raise
                     finally:
                         served = terminal.served
+                        before = _loaded_names(shell, terminal)
                         last = await _close_home_shell(
                             shell,
                             terminal,
@@ -306,13 +310,14 @@ async def chat(
                             console=console,
                             on_resumable_exit=on_resumable_exit,
                         )
+                assert warming is not None, 'a finished run started warming'
                 if not last.reload_requested:
+                    warming.stop()
                     break
                 last.reload_requested = False
-                assert warming is not None, 'a reload follows a run, which started warming'
                 warming.join()
                 try:
-                    shell = _reload_shell(
+                    reloaded = _reload_shell(
                         last,
                         agent=agent,
                         rebuild_stock=rebuild_stock,
@@ -332,6 +337,8 @@ async def chat(
                     fresh = False
                     resume = _continued_conversation(last, home=shell)
                 else:
+                    old_process, shell = shell.process, reloaded
+                    await old_process.aclose()
                     with transcript.capture(console):
                         console.print('Pax reloaded. Conversation preserved.', style=theme.color(theme.INFO))
                     fresh = True
@@ -449,6 +456,12 @@ async def _decide_trust(
         console.print(f'Untrusted{held}. /trust changes it.', style=theme.color(theme.INFO), markup=False)
 
 
+def _loaded_names(shell: SessionRuntime[DepsT, OutputT], terminal: Terminal[DepsT, OutputT]) -> frozenset[str]:
+    """The plugins loaded in the session `/reload` rebuilds, the one the terminal ended in, to tell a load again."""
+    last = terminal.ended_in or shell
+    return frozenset(entry.name for entry in last.loader.entries() if entry.loaded is not None)
+
+
 async def _start_session(
     shell: SessionRuntime[DepsT, OutputT],
     *,
@@ -457,10 +470,14 @@ async def _start_session(
     session_id: str | None,
     fork: bool,
     fresh: bool,
+    before: Collection[str] | None,
     web: WebHandoff | None,
     console: Console,
 ) -> None:
-    """Apply the launch options to `shell`, then load its plugins and serve `web` again."""
+    """Apply the launch options to `shell`, then load its plugins and serve `web` again.
+
+    `before` names the plugins the previous shell had loaded, after `/reload`; `None` at launch.
+    """
     # Apply launch options first, so plugins start with the conversation they name. The browser waits for
     # plugins, whose models may name its sessions, and until it picks one, telemetry has no session to assign.
     browse = resume == ''
@@ -471,7 +488,7 @@ async def _start_session(
             resume=resume, resume_from=resume_from, session_id=session_id, fork=fork, defer_notify=True
         )
     with shell.defer_identity() if browse else nullcontext():
-        await shell.loader.load_all(fresh=fresh)
+        await shell.loader.load_all(fresh=fresh, before=before)
         _report_project_plugins(shell.loader, console)
         _report_own_plugins(shell.loader, console)
         await _serve_again(shell.loader, web, console=console)
@@ -604,8 +621,9 @@ async def _serve_again(loader: SessionPlugins[DepsT], web: WebHandoff | None, *,
     """Serve `web` again, the web UI Pax served before `/update` restarted it; nothing without one."""
     if web is not None:
         from pydantic_ai_pax.cli.web import serve_again
+        from pydantic_ai_pax.ui.rendering.rendering import linkify_text
 
-        console.print(await serve_again(loader, web), markup=False)
+        console.print(linkify_text(await serve_again(loader, web)), highlight=False)
 
 
 def _opener(

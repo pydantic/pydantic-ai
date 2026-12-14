@@ -63,6 +63,7 @@ from pydantic_ai_pax.config.project_settings import PROJECT_FILES
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.paths import DIRECTORY_NAME, LEGACY_DIRECTORY_NAME, config_dir
 from pydantic_ai_pax.plugins.process_plugins import handled_session
+from pydantic_ai_pax.runtime.live_registry import discovery_directories
 from pydantic_ai_pax.runtime.task_prompts import is_delegate_tool
 
 MODES: dict[PermissionMode, str] = {
@@ -79,7 +80,7 @@ APPROVE = 'Approve'
 APPROVE_SESSION = 'Approve for this session'
 DENY = 'Deny'
 UNANSWERED = 'No one could be asked to approve it here; /permissions full lets such calls run.'
-PROTECTED = "This may change Pax's own settings, which only you can approve."
+PROTECTED = "This may change Pax's own settings or session records, which only you can approve."
 """The reason a call `Permissions` holds for `protected_paths` or `PROTECTED_COMMANDS` gives in its question."""
 
 _PROGRAMS = ('pax', 'pydantic-ai-pax', 'clai2', 'pydantic-clai2', 'pydantic_ai_pax', 'pydantic_clai2')
@@ -142,8 +143,9 @@ def protected_paths(store: SettingsStore | None = None) -> tuple[str, ...]:
 
     The user's Pax folder (its settings database, credential files, and plugins folder) under its name and its
     name before the rename, the `store`'s settings database and plugins folder when they are elsewhere, every
-    project's `.pax/` and `.clai/` folders, the user's Git config files, and every repository's `.git/hooks/` and
-    Git config files, including a submodule's, each as written and resolved.
+    project's `.pax/` and `.clai/` folders, the user's Git config files, every repository's `.git/hooks/` and
+    Git config files, including a submodule's, and the folders `pax sessions` finds live processes through, each as
+    written and resolved.
     """
     # Both names whichever `config_dir` returns, as a folder under the other one would be used on the next start.
     folder = config_dir()
@@ -152,6 +154,8 @@ def protected_paths(store: SettingsStore | None = None) -> tuple[str, ...]:
         directories.append(store.plugins_dir)
     # Git reads these too: `core.hooksPath` set in one points every repository's hooks at any folder.
     directories += [Path.home() / '.gitconfig', folder.parent / 'git' / 'config']
+    # So an agent can't hide its own process from `pax sessions` with a plain `rm`.
+    directories += discovery_directories() or ()
     patterns = [form for directory in directories for form in _spellings(directory)]
     if store is not None:
         # The database's `-wal`, `-shm`, and `-journal` files too.
@@ -303,7 +307,7 @@ def host_permission_mode(read_setting: Callable[[str], object]) -> str:
 class ToolHoldGuard(AbstractCapability[AgentDepsT]):
     """Hold a capability's tools for approval outside `full` or while planning, optionally checking availability when it loads.
 
-    A call uploading a file from outside the workspace is held in every mode.
+    A call `upload_hold` gives a reason for is held in every mode.
 
     Internal to built-ins (`cdp_browser`, `browser`, `macroscope`).
     """
@@ -314,8 +318,8 @@ class ToolHoldGuard(AbstractCapability[AgentDepsT]):
     """Why a held call needs approval, shown on the approval card."""
     check_available: Callable[[], Awaitable[str | None]] | None = None
     """Availability check run on capability load; `None` skips the check."""
-    outside_uploads: Callable[[ValidatedToolArgs], Awaitable[Sequence[str]]] | None = None
-    """The files a call uploads from outside the workspace, which are held for approval in every mode."""
+    upload_hold: Callable[[RunContext[AgentDepsT], ValidatedToolArgs], Awaitable[str | None]] | None = None
+    """Why a call's uploads are held for approval in every mode, or `None` when they aren't."""
 
     async def before_tool_execute(
         self,
@@ -329,11 +333,8 @@ class ToolHoldGuard(AbstractCapability[AgentDepsT]):
             if self.check_available is not None and (error := await self.check_available()) is not None:
                 raise ModelRetry(error)
         elif tool_def.capability_id == self.capability_id and not ctx.tool_call_approved:
-            if self.outside_uploads is not None and (outside := await self.outside_uploads(args)):
-                raise require_tool_approval(
-                    'Uploads files from outside the workspace, which the page can send to any site it may reach: '
-                    + ', '.join(outside)
-                )
+            if self.upload_hold is not None and (held := await self.upload_hold(ctx, args)) is not None:
+                raise require_tool_approval(held)
             if self._holds(ctx):
                 raise require_tool_approval(self.reason)
         return args

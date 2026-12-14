@@ -6,7 +6,7 @@ everything it does, in detail. For an overview with screenshots, start with the
 
 - [Quick reference](#quick-reference): [commands](#commands), [command-line options](#command-line-options), [settings](#settings), [environment variables](#environment-variables-at-a-glance), [files](#files)
 - [Getting started](#getting-started): [Start chatting](#start-chatting), [File access and safety](#file-access-and-safety), [Startup](#startup), [Updating](#updating), [Environment variables](#environment-variables), [Settings and commands](#settings-and-commands), [Project settings](#project-settings)
-- [Models and accounts](#models-and-accounts): [Models and their settings](#models-and-their-settings), [Codex authentication](#codex-authentication), [GitHub Copilot subscriptions](#github-copilot-subscriptions), [vllm connection](#vllm-connection), [openrouter connection](#openrouter-connection), [Saved API keys](#saved-api-keys), [Usage and cost](#usage-and-cost)
+- [Models and accounts](#models-and-accounts): [Models and their settings](#models-and-their-settings), [Codex authentication](#codex-authentication), [GitHub Copilot subscriptions](#github-copilot-subscriptions), [OpenAI- and Anthropic-compatible servers](#openai-and-anthropic-compatible-servers), [openrouter connection](#openrouter-connection), [Saved API keys](#saved-api-keys), [Usage and cost](#usage-and-cost)
 - [The prompt](#the-prompt): [Prompt area](#prompt-area), [Pasting images](#pasting-images), [Input history](#input-history), [Word deletion](#word-deletion), [Undo and redo](#undo-and-redo), [Option keys on macOS](#option-keys-on-macos), [Interrupting a turn](#interrupting-a-turn), [Rewinding a conversation](#rewinding-a-conversation), [Shell commands with !](#shell-commands-with-)
 - [Output](#output): [How tool calls look](#how-tool-calls-look), [Streaming](#streaming), [Code highlighting](#code-highlighting), [Grep previews](#grep-previews), [Shell preview limit](#shell-preview-limit), [Tool details](#tool-details), [Status line](#status-line), [Themes](#themes), [Spinners](#spinners)
 - [The agent](#the-agent): [Your instructions: /system_prompt](#your-instructions-system_prompt), [Code mode and speculative execution](#code-mode-and-speculative-execution), [Questions from the model](#questions-from-the-model), [Compacting the conversation](#compacting-the-conversation), [Task delegation](#task-delegation), [Ask Pax about itself](#ask-pax-about-itself)
@@ -161,8 +161,8 @@ Change these with `/set KEY VALUE`, or open `/set` to browse them. See
 | `PAX_BLEEDING_URL` | Where the `main` update channel looks for builds; see [Updating](#updating) (falls back to `CLAI_BLEEDING_URL`) |
 | `PYTHON_DOTENV_DISABLED` | `1` turns off `.env` loading; see [Environment variables](#environment-variables) |
 | `XDG_CONFIG_HOME` | Moves Pax's folder to `$XDG_CONFIG_HOME/pydantic-ai-pax/` (default `~/.config/pydantic-ai-pax/`) |
-| `VISUAL`, `EDITOR` | The editor `/system_prompt` and other text fields open |
-| `BROWSER` | The command sign-ins open their page with, instead of the system's browser, as Python's [`webbrowser`](https://docs.python.org/3/library/webbrowser.html) reads it. On Windows, sign-ins Pax opens itself, such as Logfire's, take its program from absolute `PATH` directories other than Pax's working directory. An MCP server or plugin sign-in through FastMCP starts it without that lookup, and stops when the first browser is a program named without a folder and its file is in the folder Pax runs in |
+| `VISUAL`, `EDITOR` | The editor `/system_prompt` and other text fields open. On Windows only `/mcp` **JSON Configuration** reads them. Write the value as in a POSIX shell, except that a backslash in a path is kept (`C:\Tools\ed.exe --wait`). Quote a path with spaces. A UNC path (`\\server\share\ed.exe`) works only in single quotes |
+| `BROWSER` | The command sign-ins open their page with, instead of the system's browser, as Python's [`webbrowser`](https://docs.python.org/3/library/webbrowser.html) reads it. On Windows, sign-ins Pax opens itself, such as Logfire's, take a program named without a folder, such as `firefox` or `C:firefox`, from absolute `PATH` directories other than Pax's working directory, and try only the first browser: Pax shows the link if that fails. An MCP server or plugin sign-in through FastMCP starts it without that lookup, and stops when any browser `webbrowser` could try is a program named without a folder, such as `firefox` or `C:firefox`, and its file is in the folder Pax runs in |
 | `LOGFIRE_TOKEN` | A Logfire write token for the `observability` plugin; see [Telemetry](#telemetry-and-references) |
 | `GITHUB_COPILOT_API_KEY`, `GITHUB_COPILOT_API_TOKEN`, `COPILOT_GITHUB_TOKEN` | A Copilot token when you have not run `/login github-copilot` |
 | `GITHUB_COPILOT_CLIENT_ID` | Your own OAuth app for Copilot sign-in |
@@ -327,8 +327,9 @@ servers), from the folder up to the repository root. Only names are checked, nev
 - **No** (the default):
   the agent still reads, edits, and runs code there, as before. Pax gives the folder's files
   no authority (`authority='none'` on its `LocalWorkspace`), so capabilities that check it send
-  their text as the repository's data, not as yours, and prints a one-line notice. Use it to
-  look at a repository someone else wrote. Dismissing the prompt with <kbd>Esc</kbd> or
+  their text as the repository's data, not as yours. `SubAgents` doesn't load the folder's agent
+  definitions at all, and Pax prints a one-line notice.
+  Use it to look at a repository someone else wrote. Dismissing the prompt with <kbd>Esc</kbd> or
   <kbd>Ctrl</kbd>+<kbd>C</kbd> keeps the folder untrusted for this session without saving the
   answer, so Pax asks again next time.
 
@@ -394,7 +395,8 @@ instructions: it names the folder's own file there for the model to read with it
 sends the ones above it as the repository's data, and marks the ones it surfaces as the agent
 works in a subfolder. Agent Skills, your own skill
 folders included, stay out of the skill catalog: the model lists them with `list_skills` and
-reads one with `load_skill`, as tool output. The read-only Review specialist keeps the authority
+reads one with `load_skill`, as tool output, and a skill's `/command` sends it after your command
+line as the repository's data. The read-only Review specialist keeps the authority
 for the directory it is sent to. Agent folders do not check it yet, and load as before in both
 cases. A `/workspace` conversation works in the sandbox's own workspace, which does not take the
 decision yet.
@@ -894,8 +896,9 @@ then move through the suggestions. Editing recalled text keeps the walk when it
 protects a nonempty original draft; otherwise editing ends the walk (see
 [Input history](#input-history)). Esc closes the suggestions, and Tab brings them back.
 Enter submits a prompt when idle and queues a separate follow-up turn when busy.
-To steer the active run instead, press Alt+Enter (Option+Enter; Ctrl+Enter on
-Windows, see [Windows Terminal](#windows-terminal)). With a typed
+To steer the active run instead, press Alt+M (Option+M if your terminal
+[sends Option as Alt](#option-keys-on-macos)) or
+Alt+Enter (Option+Enter; Ctrl+Enter on [Windows](#windows-terminal)). With a typed
 draft, this immediately shows the message in the transcript and enqueues it for
 the run's next model request. It does not interrupt the current response or
 cancel in-flight tools. Messages already queued stay queued. With an empty
@@ -907,7 +910,7 @@ skipped over. Ctrl+N sends the oldest queued follow-up the same way, one per
 press, and leaves the draft untouched, so you can keep typing. While running
 with a draft or a queued message, the input box shows the queue and steer
 shortcuts, plus Ctrl+N when a message is queued and the terminal is wide enough.
-If Option+Enter queues like Enter, see
+If Option+Enter queues like Enter, try Option+M after setting up
 [Option keys on macOS](#option-keys-on-macos).
 Shift+Enter inserts a newline when the terminal reports it separately from Enter.
 Ctrl+J inserts a newline in the editor (it steers on Windows, see
@@ -1120,7 +1123,7 @@ context, mode, and summary, and Claude classic/adaptive thinking and effort.
 The editor hides generic request fields such as timeouts and penalties.
 Reasoning GPT models do not show sampling controls. Previously saved overrides
 remain visible so they can be reset. Choices depend on the model and API: Chat Completions does not get Responses
-controls. OpenRouter and vLLM GPT routes, and Azure GPT-6 and GPT-5.6 models, expose Chat Completions reasoning effort,
+controls. OpenRouter and `openai-compatible` GPT routes, and Azure GPT-6 and GPT-5.6 models, expose Chat Completions reasoning effort,
 verbosity, and service tier, not Responses-only controls. `all_turns` appears only on compatible models, and adaptive Claude
 models do not get a token budget. Classic thinking budgets must be at least
 1024 and below an explicit `max_tokens`. Without one, Pydantic AI
@@ -1133,11 +1136,16 @@ context `all_turns`, mode `standard`, summary `detailed`, and verbosity `low`.
 Explicit per-model values win; reset restores the family default without saving
 it as an override. Other models keep their existing defaults. Family defaults
 follow the model each request uses and sit beneath the settings of
-capabilities, a plugin's or your agent's, so a capability can change them; an
-agent's own `model_settings` stay beneath the defaults. The values you saved for
+capabilities, a plugin's or your agent's, so a capability can change them. The values you saved for
 the session's model (the one you chose, or Pax's default) are passed to each run
 and win over everything else on requests to that model; a request on a model a
-capability selected instead gets only that model's family defaults. Provider-specific
+capability selected instead gets only that model's family defaults. An agent you
+supply (`pax --agent`, `Agent.to_cli()`) keeps its own `model_settings`: the family
+defaults and saved values only fill what it leaves unset, including provider-specific settings
+that would override its unified `thinking`, `thinking_summary`, `cache` or `service_tier`.
+Saved custom parameters keep only the request-body fields the agent's own settings don't
+set, such as provider routing. `/model settings` and `/fast` then change only what the
+agent leaves unset. Provider-specific
 fields are consumed only by APIs that support them; this does not add Responses
 controls to Chat Completions or other protocols.
 
@@ -1219,7 +1227,7 @@ The plain model's `api_key` also applies to its `@default` account, which uses t
 environment's key; a profile such as `openai@work` keeps its own sign-in unless its
 own model sets `api_key`. When `accounts.pool` runs a plain model on every signed-in
 account, each keeps its own key, so its `api_key` reaches only the `@default` account,
-if that is one of them. OpenRouter, vLLM, GitHub Copilot, Codex, chains, `@*` pools,
+if that is one of them. OpenRouter, compatible servers, GitHub Copilot, Codex, chains, `@*` pools,
 and plugin models take their keys elsewhere and have no API Key row. Pax versions
 before this setting ignore it and use the environment's key, sending it to any saved
 `base_url`, so don't downgrade while a model relies on both.
@@ -1294,7 +1302,7 @@ in an interactive session, then retry your message. This replaces the generic
 connection error that can hide an expired login. Headless runs show the same
 advice on stderr and exit with code 1. Pax does not retry the turn automatically.
 
-Other connection failures (with an OpenAI key, a vllm server, a gateway, or any
+Other connection failures (with an OpenAI key, a compatible server, a gateway, or any
 other provider) name the model, the transport phase when known, and the
 underlying transport cause in the terminal and stderr message, without changing
 `TurnEnd.error`. The Codex refresh advice above takes precedence over this format.
@@ -1305,7 +1313,7 @@ Service's default collection stays locked (`Failed to unlock the collection!`), 
 does not retain the key, typical on a headless Linux box, over SSH or WSL, or on KDE / Steam Deck
 with KWallet disabled or unconfigured), credentials go to a `0600` file in
 `$XDG_CONFIG_HOME/pydantic-ai-pax/` (`~/.config/pydantic-ai-pax/` by default) instead, named for
-the account: Codex uses `credentials-openai-codex.json`, and the GitHub Copilot, vllm and
+the account: Codex uses `credentials-openai-codex.json`, and the GitHub Copilot, compatible-server, and
 openrouter connections use their own files. Like keyring entries, these files are per user, so
 `--database PATH` does not move them; `/login` says so in its confirmation. Reading or writing
 one logs a single warning per process, ending with the keyring's error when it raised one.
@@ -1415,7 +1423,8 @@ Pax asks which account runs it, or **all accounts**. All accounts saves the mode
 as `PROVIDER@*:MODEL`: it runs on the first signed-in account and moves to the next
 when a request fails with a model API error, such as a rate or usage limit. Signing
 in to another account adds it to the rotation, with nothing else to change. If
-every account fails, Pax lists why each one did.
+every account fails, Pax lists why each one did. An account a plugin signs in to
+that needs signing in again is left out until you do, so it doesn't stop the others.
 
 A model that names no account, such as `claude-code:claude-opus-5-5`, runs on the
 default account. `/set accounts.pool true` makes it work like `@*` instead: once its
@@ -1430,7 +1439,7 @@ Under the menus, an account other than the default is a profile, written
 /login openai-codex@work         # a second ChatGPT/Codex account
 /login github-copilot@work       # a second GitHub login
 /login openrouter@team           # an OpenRouter browser sign-in or key
-/login vllm@lab                  # another vLLM server
+/login openai-compatible@lab     # another OpenAI-compatible server
 /login openai@work               # any provider that takes an API key: a /keys entry or a typed key
 /model openai-codex@work:gpt-6-astra
 /model openai-codex@*:gpt-6-astra  # every signed-in Codex account, in /accounts order
@@ -1438,7 +1447,7 @@ Under the menus, an account other than the default is a profile, written
 ```
 
 The default account is the one without `@PROFILE`. For Codex, Copilot,
-OpenRouter, and vLLM that is the existing login. Providers such as
+OpenRouter, and compatible servers that is the existing login. Providers such as
 `openai` and `anthropic` still read their usual environment variables by default;
 a profile uses the key saved at `/login`. Anything else a provider needs, such as an
 Azure endpoint or an Ollama URL, still comes from the environment, and `/login`
@@ -1517,11 +1526,13 @@ to wait. Try again later, or pick another model or a chain with `/model`.
 
 For response-header details, see the [plugin contract](writing-plugins.md#run-models-under-your-own-prefix-get_model_providers).
 
-### vllm connection
+### OpenAI- and Anthropic-compatible servers
 
-Open `/model add`, choose `vllm`, then enter a trusted HTTP(S) server root or `/v1` URL, and optionally a token. Pax queries `/v1/models` and opens a searchable model picker. When the server lists the picked model's `max_model_len` (vLLM) or `context_length` (OpenAI-compatible gateways), Pax saves it as that model's **Context Window** in `/model settings`, unless one is saved already; reset the row there to clear it. HTTP sends tokens unencrypted; use HTTPS outside trusted local networks. The connection is saved like Codex's, see [Codex authentication](#codex-authentication).
+Open `/model add`, choose `openai-compatible` for a server with OpenAI's Chat Completions API, such as vLLM, SGLang, or LiteLLM, or `anthropic-compatible` for one with Anthropic's Messages API, then enter a trusted HTTP(S) server root or `/v1` URL, and optionally a token. Pax queries `/v1/models` and opens a searchable model picker. When the server lists the picked model's `max_model_len` (vLLM) or `context_length` (OpenAI-compatible gateways), Pax saves it as that model's **Context Window** in `/model settings`, unless one is saved already; reset the row there to clear it. HTTP sends tokens unencrypted; use HTTPS outside trusted local networks. The connection is saved like Codex's, see [Codex authentication](#codex-authentication).
 
-A `vllm` model retries each failed request up to 5 times, with exponential backoff and jitter. Besides the usual transient errors (408, 409, 429, 5xx, and connection errors), it retries 403, which a gateway in front of the server, such as Cloudflare, can return under load even for a valid key. A 401 fails at once, and a key that keeps getting 403 fails after the last retry.
+An `openai-compatible` model retries each failed request up to 5 times, with exponential backoff and jitter. Besides the usual transient errors (408, 409, 429, 5xx, and connection errors), it retries 403, which a gateway in front of the server, such as Cloudflare, can return under load even for a valid key. A 401 fails at once, and a key that keeps getting 403 fails after the last retry. An `anthropic-compatible` model uses the Anthropic SDK's default retries, which do not retry 403, and refuses to run while `ANTHROPIC_CUSTOM_HEADERS` is set, since the SDK would send those headers, which may hold another service's token, to this server.
+
+`vllm` is the deprecated earlier name of `openai-compatible`: saved `vllm` connections, `/login vllm@PROFILE`, and `vllm:` models keep working, and `/model add` offers a saved `vllm` connection to reuse for `openai-compatible`.
 
 ### openrouter connection
 
@@ -1567,14 +1578,14 @@ which lists the names, says what uses each, and asks the same steps as dialogs; 
 value goes from the page to Pax, never back.
 
 The compatibility command `/set api_key` prompts for a name and masked API key. Names are trimmed
-and uppercased automatically, so `my_vllm_key` becomes `MY_VLLM_KEY`. Use letters,
+and uppercased automatically, so `my_lab_key` becomes `MY_LAB_KEY`. Use letters,
 numbers, and underscores, starting with a letter or underscore. Saving an existing
 name asks before replacing it. Ctrl+C or Ctrl+D cancels without saving. Do not put
 the secret on the command line.
 
 Consumers store a key's name, not its value, and look it up each time they
 connect, so replacing a value in `/keys` updates every consumer and a deleted key
-makes them fail with an error. Renaming a key that vLLM, OpenRouter, or a
+makes them fail with an error. Renaming a key that a compatible server, OpenRouter, or a
 plugin uses is refused until they are pointed at another key; if a third-party
 plugin was removed, run `/keys forget SLOT` to clear its orphaned key slot. Several
 consumers can share one entry: name keys with the conventional variable name for
@@ -1582,9 +1593,9 @@ the service, such as `LINEAR_API_KEY` or `GITHUB_TOKEN`, and every plugin for th
 service can pick the same entry. The names are labels only; Pax does not export
 them as environment variables.
 
-When saved keys exist, vLLM's token prompt and OpenRouter's **Enter API key** flow
+When saved keys exist, a compatible server's token prompt and OpenRouter's **Enter API key** flow
 show a searchable list of names. Choose one, enter a different key privately, or
-choose **No API key** for vLLM. Esc closes the picker without connecting. Browser
+choose **No API key** for a compatible server. Esc closes the picker without connecting. Browser
 login flows are unchanged. Select keys only for endpoints you trust.
 
 Named keys use the existing credential backend, separate from provider logins and
@@ -1620,7 +1631,7 @@ Conversations named by an earlier Pax version have no `naming` cost breakdown;
 spending totals or a billing ledger.
 
 Prices come from core's genai-prices data for the response's model and provider.
-When there is no price data (a local model, `openrouter` and `vllm` models it
+When there is no price data (a local model, `openrouter` and compatible-server models it
 does not list, or an unreleased model), the cost cell reads `unknown` rather
 than zero, the line under the table names the model, and only the cost total
 excludes those responses. Their requests and tokens remain in the usage totals. Cost is shown to four decimal places; a nonzero amount below that
@@ -1647,7 +1658,7 @@ has omitted usage information.
 
 Run `/input` to choose Mac, PC, or neutral key labels and configure **Send**,
 **Steer**, **Newline**, **Question**, and **Queue**. The launch hints name `/input`.
-The defaults stay Enter to send or queue, Alt/Option+Enter to steer, a
+The defaults are Enter to send or queue, Alt+Enter to steer, a
 distinctly reported Shift+Enter to insert a newline, F2 to focus waiting
 composer questions or approvals, and F4 to open queue actions and delivery
 controls. On macOS laptops with default function-key settings, F2 and F4
@@ -1656,7 +1667,7 @@ require holding Fn (`Fn+F2` / `Fn+F4`), so you can remap them in `/input`
 Option as Alt; see [Option keys on macOS](#option-keys-on-macos)). Ctrl+J inserts a
 newline, including in custom question answers, except on
 [Windows](#windows-terminal), where Ctrl+Enter and Ctrl+J steer with whatever
-key you bind to **Steer**.
+key you bind to **Steer**. Alt+M always steers, even if you remap **Steer**.
 
 Mac labels use Return, Option, and Cmd, including modified Return bindings.
 PC labels name the Super key Win; neutral labels call it Super.
@@ -1669,7 +1680,7 @@ Text typed or pasted during testing stays in the draft; control keys are tested,
 not executed. No probe runs without this explicit action.
 
 If Shift+Enter or Option+Enter reports Enter, it is indistinguishable from Enter
-on that connection. Test Ctrl+J for newline or another offered binding before
+on that connection. Test Ctrl+J for newline or Alt+M for steering before
 remapping. Ctrl+M, Ctrl+Enter and Ctrl+Shift+Enter act as Enter (Ctrl+Enter
 steers on Windows), so they cannot be bound separately; `/set` rejects bindings that collide. In `/input`, choosing a
 key another action holds swaps the two, so Enter can become the newline and Alt+Enter send; resetting one action
@@ -1964,10 +1975,10 @@ Pax asks the terminal to report modified keys, so Option+Enter (steer) works in
 Herdr, and in iTerm2 even with its default Option key setting because Enter has
 no composed character.
 
-Alt/Option letter bindings offered in `/input` (`alt-a`, `alt-q`, `alt-s`,
-`alt-n`, and word editing such as Option+B / Option+F / Option+Backspace) need
+Option+M (steer), the letter bindings in `/input` (`alt-a`, `alt-q`, `alt-s`,
+`alt-n`) and word editing such as Option+B / Option+F / Option+Backspace need
 the terminal to send Option as Meta/Alt. Without that setting, macOS composes a
-character such as `å` or `œ` instead of sending the shortcut to Pax:
+character such as `µ`, `å` or `œ` instead of sending the shortcut to Pax:
 
 - Terminal.app: turn on Settings > Profiles > Keyboard > Use Option as Meta key.
 - iTerm2: set Settings > Profiles > Keys > Left Option key to *Esc+*.
@@ -1993,8 +2004,8 @@ reports it separately from Enter, such as Windows Terminal 1.25 or later.
 Older terminals send Shift+Enter as Enter, so there a newline needs a paste or
 a terminal that reports modified keys.
 SSH does not forward `WT_SESSION`, so a remote session started from Windows
-Terminal has no working steer chord. Set `WT_SESSION` on the remote host, for
-example with `export WT_SESSION=1` in the shell you start Pax from.
+Terminal can use Alt+M to steer. To use Ctrl+Enter instead, set `WT_SESSION`
+on the remote host with `export WT_SESSION=1` before starting Pax.
 
 ### Interrupting a turn
 
@@ -2157,6 +2168,12 @@ nothing. The command, output, and status are saved for the next prompt as on thi
 
 With [bubblewrap](#bubblewrap-workspace-bubblewrap) on, a `!` line runs the same way in the bubblewrap wrapper,
 in the folder the agent's commands run in and with their environment, which holds back LLM API keys.
+
+When your own agent (`pax -a`) registers a workspace capability that isn't on this machine, such as
+`SSHWorkspace` or `DaytonaSandbox`, Pax can't run a `!` line there, so it refuses it and saves nothing,
+rather than run it here, where the agent's commands don't. A workspace that only a capability function
+returns isn't known until a run starts, so Pax doesn't check it: a `!` line runs on this machine unless
+another workspace capability is registered after the function.
 
 A bare `!` or `!!` is sent to the agent as an ordinary prompt. Queued `!` lines
 run in order with other queued input. `/help` lists the syntax.
@@ -2675,8 +2692,11 @@ Editing opens `$VISUAL`, or `$EDITOR` when `$VISUAL` is unset, on a temporary
 Markdown file. Save and quit the editor to keep your changes. Unchanged text
 changes nothing, and an editor that exits with an error, such as Vim's `:cq`,
 cancels. A graphical editor must wait for its window to close, for example
-`code --wait`. On Windows, when neither variable is set, or when the editor
-cannot start, a built-in editor opens instead: Ctrl+S saves, Esc cancels.
+`code --wait`. When neither variable is set, or when the editor cannot start,
+a built-in editor opens instead: Ctrl+S saves, Esc cancels. On Windows the
+built-in editor always opens here; `$VISUAL` and `$EDITOR` apply only to
+`/mcp` **JSON Configuration**, where a backslash in a path is kept, a path with
+spaces needs quotes, and a UNC path works only in single quotes.
 
 Your instructions are the `run.instructions` setting, saved with your other
 preferences, so later sessions and `/fork` use them too. They apply from your
@@ -2995,10 +3015,18 @@ It uses harness's `FallbackCompaction` with
 (the `reset` strategy works differently: [below](#resetting-the-conversation)).
 It protects the most recent 50,000 tokens (`protected_tokens`) from summarising and
 truncation, counted as the provider reported them, thinking included. `coder`'s own tool-result clearing is separate: above 70% of the window it
-still empties tool results older than its last three tool calls. `ModelAPIError`,
+empties tool results older than its last three tool calls; past the `compaction` threshold the `compaction` chain (native compaction first, where the model has it), listed
+before `coder`, answers first, and clearing runs there only where the chain declines. `ModelAPIError`,
 `FallbackExceptionGroup`, and `UsageLimitExceeded` during summarisation fall
 back to truncation; other exceptions propagate. The summary request is billed
 to the current model unless `summarization_model` selects another.
+
+On a model that compacts on demand (the OpenAI Responses API on OpenAI and Azure OpenAI, and Anthropic's Claude
+models that do), core's [`NativeCompaction`](../../../docs/capabilities/compaction.md) comes first: the provider
+compacts the history in one request sent with the conversation's own settings, tools and instructions, so it reads
+the prompt cache, and replaces it with an opaque compaction, keeping only the turn being answered rather than
+`protected_tokens`. Anywhere else, on a provider error, with `/compact` and a focus, with background compaction, or
+with `native` set to `false`, the chain above runs instead.
 
 The chain runs automatically before requests above `threshold` (85% of the context
 window by default). To change when, run `/auto-compact`, or `/plugins configure compaction`: both
@@ -3066,6 +3094,7 @@ You can also redeclare the plugin with your own settings;
 | `background_compaction` | `false` | experimental: write the summary in the background before it is due ([below](#background-compaction-experimental)) |
 | `background_start` | `0.85` | experimental: with `background_compaction`, the fraction of the trigger (`threshold`, or `threshold_tokens` when set) at which the background summary starts |
 | `search_history` | `false` | give the model a tool that searches what compaction dropped from this conversation ([below](#searching-what-compaction-dropped)) |
+| `native` | `true` | with `summarization`, a model that compacts on demand (OpenAI Responses, Azure OpenAI, Anthropic) compacts the history itself first, into the provider's opaque compaction instead of a visible summary; off while `background_compaction` is on, and `/compact` with a focus still summarizes |
 
 The status row shows compact used/max context tokens, such as `128k/1m`.
 The maximum comes from the request's model or the `context_window` override.
@@ -3484,8 +3513,12 @@ any skills, nothing is added to the prompt and the model gets no extra tool.
 Each skill is also a command: `/code-review src/app.py` sends the
 `code-review` skill as your next prompt, with `src/app.py` in place of
 `$ARGUMENTS`, or appended as `ARGUMENTS: src/app.py` when the skill has no
-`$ARGUMENTS`. The command reads the skill's `SKILL.md` again each time, so it
-sends your latest edits, and says so if the skill is gone. A skill named like a
+`$ARGUMENTS`. Where its `SKILL.md` has no authority, such as in an untrusted
+folder (a sandbox included), your prompt is the command line and the skill follows it as the
+repository's data. A skill outside the repository, such as a personal one, stays
+yours unless `workspace.untrusted_paths` covers it. The command
+reads the skill's `SKILL.md` again each time, so it sends your latest edits, and
+says so if the skill is gone. A skill named like a
 Pax or plugin command, such as `model`, leaves that command alone and stays
 available to the model.
 
@@ -3585,6 +3618,11 @@ It prints `No live sessions.` when none are reachable. If a process has too much
 data to list, it reports an error instead of omitting that process silently; close some idle
 sessions and try again. On Windows, it reports that Unix sockets are required and exits
 unsuccessfully.
+
+The listing is a convenience for one user, not a monitor. Outside `/permissions full`, a change
+to the files it reads asks first, like a change to Pax's own settings, but an agent running as
+you can still remove its own process from the listing with a command that builds their path
+when it runs.
 
 Saved conversations that are not open remain available through `/resume`.
 
@@ -3780,7 +3818,10 @@ Pax's own tools handle what comes next.
 
 Pax also keeps what the other agent's harness added to the conversation. From
 Claude Code: attached files, reminders, skill bodies, task notifications, and
-slash commands and `!` lines with their output. From Codex: its developer
+slash commands and `!` lines with their output. Claude Code's listings of its
+own skills, sub-agents, tools, MCP server instructions, environment, model and
+session context become a one-line note, since they don't apply in Pax; your
+`CLAUDE.md` instructions are kept in full. From Codex: its developer
 instructions, environment, `AGENTS.md` and other context, and messages between
 its agents. Each reaches the model as data from Claude Code or Codex, with no
 authority: the model is told which harness added it, and it isn't sent as
@@ -3917,6 +3958,11 @@ transaction. Shared content-addressed media is retained; deletion is not secure
 erasure. Snapshot retention keeps eight recent checkpoints per run, plus the
 latest settled recovery point when needed. There is no whole-session TTL or media
 garbage collection.
+
+Deleting sessions frees space inside `sessions.db` but does not shrink the file. To return
+it to the disk, close every Pax, then run `sqlite3 sessions.db 'VACUUM'` in the folder
+that holds it. `VACUUM` locks the database until it finishes, minutes for a large file,
+and can need free disk of up to twice the file's size.
 
 ### Forking a conversation: `/fork`
 
@@ -4105,20 +4151,32 @@ views inside the browser with **Ctrl+V** (or `v`):
 - **All**: every change against the branch's merge-base with `origin/HEAD`, `main`, or `master`
   (or against `HEAD` on the base branch, or the empty tree before the first commit). Files with
   uncommitted edits are marked `●`.
-- **Uncommitted**: the working tree, including untracked non-ignored files, against `HEAD`. Staged
-  content that differs from the file on disk is not shown separately.
+- **Uncommitted**: the working tree, including untracked non-ignored files, against `HEAD`. Paths
+  whose staged index differs from both `HEAD` and the working tree are flagged so **Ctrl+A** asks
+  again.
 - **Since review**: changes since you last pressed **Ctrl+A** (mark reviewed). When a review
   checkpoint exists and has new changes, `/diffs` opens here directly so you read only new work.
   Committing reviewed files without editing them does not count as new.
 
+Tabs appear as `→`. Reverse video marks escapes such as `\xa0` (a non-breaking space) and
+`\u{200b}` (a zero-width space), so you can distinguish them from literal text. When two lines
+differ only by a trailing carriage return, the line with it ends in a reversed `␍`.
+Long lines wrap with a blank line-number gutter. Mode changes show `old mode` and `new mode`;
+added or deleted executables and symlinks show `new file mode` or `deleted file mode`.
+
+To rule out timestamp-only changes, `/diffs` compares up to 20 MB of tracked files. If a file
+exceeds both the remaining comparison budget and the snapshot limits, its content change is unknown.
+
 Loading or refreshing `/diffs` hashes tracked changes and untracked non-ignored files up to 2 MB
-into an immutable Git tree in `.git/objects` via a temporary index (untracked files above 2 MB are
-listed as `Too large to diff.` without hashing their contents), and diffs all three views against
-that snapshot so concurrent edits never sneak into what you reviewed. Pressing **Ctrl+A** records
-that exact reviewed tree as the checkpoint and reloads, so any edits made while `/diffs` was open
-appear immediately under **Since review**. Outside **Since review** (or **All** before the first checkpoint), or when the view leaves out files
-or content (cut-short, binary, filtered, or too-large files, or a file filter hides some), **Ctrl+A** asks you
-to press it again. For saved sessions, Pax anchors the tree under
+per file (and 20 MB total per snapshot) into an immutable Git tree in `.git/objects` via a
+temporary index (files past either limit are listed as `Too large to diff.`, and untracked nested
+repositories as `Nested repository, not diffed.`, without hashing their contents), and diffs all
+three views against that snapshot so concurrent edits never sneak into what you reviewed. Pressing
+**Ctrl+A** records that exact reviewed tree as the checkpoint and reloads, so any edits made while
+`/diffs` was open appear immediately under **Since review**. Outside **Since review** (or **All**
+before the first checkpoint), or when the view leaves out files or content (cut-short, binary,
+filtered, converted, staged-divergent, nested-repo, or too-large files, or a file filter hides
+some), **Ctrl+A** asks you to press it again. For saved sessions, Pax anchors the tree under
 `refs/pax/reviews/<session-id>`, so it survives restarts and `git gc` keeps those blobs reachable
 until the saved session is deleted (or you remove the ref manually with
 `git update-ref -d refs/pax/reviews/<session-id>`). Unignored files up to 2 MB such as a local
@@ -4131,7 +4189,8 @@ Move to any diff line and press **Ctrl+N** (or `n`) to attach a note; press **En
 file-level note; saving an empty note (press **Enter** on an inline note row, clear it, and press
 **Enter**) removes it. When you close `/diffs` with **Esc**, **Ctrl+C**, or `q`, Pax appends your
 notes to the prompt draft with each `path:line` anchor and surrounding diff context, ready to edit
-or send.
+or send; when the draft starts with `!` or `/` (a shell or slash command line), or when no prompt
+editor is active, Pax prints the notes instead of appending them.
 
 Additional keys: **Tab** switches between the file list and diff pane, **Up**/**Down** (or
 `k`/`j`), **PageUp**/**PageDown**, and **Ctrl+U**/**Ctrl+D** scroll, `[`/`]` jump between files,
@@ -4605,7 +4664,9 @@ when the session ends or the plugin unloads), requires a local Chrome or Chromiu
 load if unavailable), and can be configured with `/plugins configure cdp_browser`.
 It can upload files (`DOM.setFileInputFiles`, the file chooser, drag and drop) by absolute
 path: a file inside the workspace goes through, and one outside it asks first in every
-permission mode, since a page can send an uploaded file to any site it may reach.
+permission mode, since a page can send an uploaded file to any site it may reach. In a
+`/workspace` sandbox conversation every upload asks first, since Chrome reads this machine's
+files, not the sandbox's.
 Settings saved for it before it was opt-in keep it on; `/plugins disable cdp_browser`
 turns it off. The built-in
 `repo_context` plugin reads the instruction files (`AGENTS.md`, else `CLAUDE.md`)
@@ -4622,9 +4683,9 @@ turns compaction dropped or prior decisions without reaching other repositories.
 recall** (`session_recall`, on by default) is unsaved, earlier sessions are restricted to those held
 with the current model (excluding imported sessions whose model is unknown); saving `true` in
 `/plugins configure coder` searches across all models in the repository, and `false` turns recall off.
-Pax sends every tool, MCP tool, and output tool with strict mode off, whatever the
-provider, and relies on argument repair and retries instead. A `NativeOutput` schema keeps
-the provider's mode, as Anthropic and Bedrock only offer native output in strict mode. The built-in `compaction`
+Pax sends every tool, MCP tool, and output tool that leaves `strict` unset with strict mode off,
+whatever the provider, and relies on argument repair and retries instead. A tool that sets `strict`
+keeps it (on Gemini, whose mode is request-wide, only while no tool is non-strict), and a `NativeOutput` schema keeps the provider's mode, as Anthropic and Bedrock only offer native output in strict mode. The built-in `compaction`
 plugin, [described in Compacting the conversation](#compacting-the-conversation), is on by default beside it:
 it summarises older messages before the context runs out and adds `/compact` and `/auto-compact`.
 The built-in `label_cross_model_history` plugin, harness
@@ -4664,8 +4725,8 @@ when a task needs them; see [the built-in plugins](../PLUGINS.md#the-built-in-pl
 status dashboard. `/mcp install` opens a form where you name the server, pick
 `stdio`, `http`, or `sse`, type its URL or command, edit the rest of its JSON
 configuration in your editor, and switch on OAuth sign-in for remote servers.
-On Windows, a stdio server's command and the editor's program come from absolute
-`PATH` directories other than Pax's working directory, as for
+On Windows, a stdio server's command and the editor's program, when named without a
+folder, such as `npx` or `C:npx`, come from absolute `PATH` directories other than Pax's working directory, as for
 [hooks](../PLUGINS.md#lifecycle-hooks-commands-from-settings). A server's command
 is looked up with each `PATHEXT` extension, which keeps `npx` and other `.cmd`
 servers working. A `.cmd` server runs through `cmd.exe`, which looks for the
@@ -5160,10 +5221,12 @@ after one of them needs `--` or `-p`: `pax -w "fix the bug"` takes `fix the bug`
 worktree name and opens the interactive shell. `-p` with no text, or the prompt `-`
 before any `--`, reads the prompt from stdin instead, and fails if stdin is a terminal. Only the final answer is printed
 to stdout, without Markdown rendering, wrapping, banners, thinking, or tool output.
-A string output prints as it is; any other output, such as an agent's
+A string prints as text; any other output, such as an agent's
 `output_type=City` model, prints as JSON. `--output-format json` prints a JSON object
 with an `output` key for any output, string or not.
 Errors go to stderr with a nonzero exit status; Ctrl+C exits with status 130.
+On a terminal, Pax escapes control characters in answers and errors (for example, `\x1b` for Esc),
+except for newlines and tabs. Redirect either stream to a pipe or file to keep its original text.
 The turn is saved and can be resumed. With a prompt, `--resume` requires an explicit
 session ID; the browser cannot open. When the resumed session was interrupted, or Pax resumed a fork of it,
 the warning goes to stderr; stdout still holds only the answer. `--continue`, `--session-id`, and `--fork-session` work as

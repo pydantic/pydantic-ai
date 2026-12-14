@@ -2,6 +2,7 @@
 settings that always ask outside `full`."""
 
 import io
+import os
 import re
 import warnings
 from collections.abc import Mapping, Sequence
@@ -53,6 +54,7 @@ from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import PluginHost, bare_screen
 from pydantic_ai_pax.plugins.process_plugins import LiveRuntime, handling
 from pydantic_ai_pax.runtime.capability_guard import PluginGuard
+from pydantic_ai_pax.runtime.live_registry import discovery_directories
 from pydantic_ai_pax.runtime.permissions import (
     APPROVE,
     APPROVE_SESSION,
@@ -676,6 +678,19 @@ async def test_auto_asks_before_a_command_that_changes_paxs_settings(
     [asked] = person.asked
     assert asked.person_only and asked.subject == command
     assert approval_question(asked).questions[0].question == f'{PROTECTED} Run this command?\n{command}'
+    assert RAN == []
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='`pax sessions` discovers processes on Unix only')
+@pytest.mark.parametrize('which,name', [(0, '1.json'), (1, '1.sock')], ids=['record', 'socket'])
+async def test_auto_asks_before_hiding_a_live_session(tmp_path: Path, config_home: Path, which: int, name: str) -> None:
+    """A plain `rm` of its discovery record or control socket would hide the process from `pax sessions`."""
+    directories = discovery_directories()
+    assert directories is not None
+    command = f'rm {directories[which] / name}'
+    person = await run(tmp_path, ('run_command', {'command': command}))
+    [asked] = person.asked
+    assert asked.person_only and asked.subject == command
     assert RAN == []
 
 
