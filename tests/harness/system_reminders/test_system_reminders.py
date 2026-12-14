@@ -2147,6 +2147,18 @@ class TestRestateChangedInstructions:
         agent.run_sync('three', message_history=history)
         assert _request_scoped_texts(seen[-1][-1:]) == []
 
+    @pytest.mark.parametrize('withdrawn', [None, ''])
+    def test_stops_restating_a_withdrawn_instruction_once_the_instructions_are_reopened(self, withdrawn: str | None):
+        rules: dict[str, str | None] = {'rule': 'Reply only in English.', 'other': 'Be brief.'}
+        agent, seen = self._agent(rules)
+        history = agent.run_sync('one').all_messages()
+
+        rules['rule'] = withdrawn
+        history = agent.run_sync('two', message_history=history).all_messages()
+        history = agent.run_sync('three', message_history=history[-2:]).all_messages()
+        agent.run_sync('four', message_history=history)
+        assert _request_scoped_texts(seen[-1][-1:]) == []
+
     def test_restates_a_run_instruction_a_later_run_leaves_out(self):
         agent, seen = self._agent({})
         units = InstructionPart(content='Use metric units.', name='units', on_change='append')
