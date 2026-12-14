@@ -1431,7 +1431,8 @@ since the last run applies. Pax enters the model it returns and closes it when
 the run ends, or, while tasks the run delegated still run, after a later run or
 when the session ends; one built for `/compact` or session naming closes when
 that request ends. Raise `UserError` naming the setup step when it cannot build
-the model; the run fails with that message.
+the model; the run fails with that message, unless a pool runs on other accounts
+(see below).
 
 The prefix starts with a lowercase letter, followed by lowercase letters, digits,
 and hyphens. It cannot be one Pydantic AI or Pax already runs, aliases included
@@ -1587,7 +1588,9 @@ are listed, if the user turns `accounts.pool` on; `PREFIX@default:MODEL`
 reaches your `resolve`, never `resolve_profile`. Pax cannot see your tokens, so it
 lists an account from the time it signed in until the user removes it there;
 removing one does not sign it out of your plugin, and the menu says so. Offer your
-own logout for that. The user's `accounts.list` setting can also name your accounts:
+own logout for that. A `@*` or pooled run builds each of your accounts' models first:
+a `UserError` from `resolve` or `resolve_profile` leaves that account out, and the
+first such error is raised when none is left. The user's `accounts.list` setting can also name your accounts:
 they are then listed, in its order, before their first sign-in (Enter signs in through
 your `/login`), they stay until the setting drops them, and `PREFIX@*:MODEL` and a pooled
 `PREFIX:MODEL` try only those, even one, failing when none is signed in.

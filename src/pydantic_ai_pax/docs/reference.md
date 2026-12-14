@@ -1423,7 +1423,8 @@ Pax asks which account runs it, or **all accounts**. All accounts saves the mode
 as `PROVIDER@*:MODEL`: it runs on the first signed-in account and moves to the next
 when a request fails with a model API error, such as a rate or usage limit. Signing
 in to another account adds it to the rotation, with nothing else to change. If
-every account fails, Pax lists why each one did.
+every account fails, Pax lists why each one did. An account a plugin signs in to
+that needs signing in again is left out until you do, so it doesn't stop the others.
 
 A model that names no account, such as `claude-code:claude-opus-5-5`, runs on the
 default account. `/set accounts.pool true` makes it work like `@*` instead: once its
@@ -3617,6 +3618,11 @@ It prints `No live sessions.` when none are reachable. If a process has too much
 data to list, it reports an error instead of omitting that process silently; close some idle
 sessions and try again. On Windows, it reports that Unix sockets are required and exits
 unsuccessfully.
+
+The listing is a convenience for one user, not a monitor. Outside `/permissions full`, a change
+to the files it reads asks first, like a change to Pax's own settings, but an agent running as
+you can still remove its own process from the listing with a command that builds their path
+when it runs.
 
 Saved conversations that are not open remain available through `/resume`.
 
