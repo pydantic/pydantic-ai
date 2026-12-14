@@ -1429,7 +1429,7 @@ async def test_a_run_has_its_workspace_before_the_first_request() -> None:
     agent = Agent(_tool_call_model(), capabilities=[capability])
 
     @agent.tool
-    async def probe(ctx: RunContext[Any]) -> str:
+    async def probe(ctx: RunContext[object]) -> str:
         observed.append(ctx.workspace)
         return (await ctx.workspace.run(['true'])).stdout
 
