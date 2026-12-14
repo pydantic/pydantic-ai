@@ -11,10 +11,15 @@ import pytest
 from typing_extensions import TypedDict
 
 DOUWEBOT_SCRIPT = Path(__file__).with_name('gather-review-context.sh')
-# Answers the gatherer's GitHub calls for a PR with no comments, threads or linked issues,
-# listing its changed files from `$PR_FILES` and serving its diff from `$PR_DIFF`.
+# Answers the gatherer's GitHub calls for a PR with no comments or threads, listing its changed files
+# from `$PR_FILES`, serving its diff from `$PR_DIFF` and its body from `$PR_BODY`. Issue 404 doesn't
+# resolve, issue 429 hits a rate limit, and any other issue resolves.
 FAKE_GH = """#!/usr/bin/env bash
 case "$*" in
+  *'--json body'*) printf '%s\\n' "$PR_BODY" ;;
+  'issue view 404 '*) echo 'GraphQL: Could not resolve to an issue or pull request with the number of 404. (repository.issue)' >&2; exit 1 ;;
+  'issue view 429 '*) echo 'GraphQL: API rate limit exceeded' >&2; exit 1 ;;
+  'issue view '*) echo "## Issue $3" ;;
   *graphql*) echo '{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[],"pageInfo":{"hasNextPage":false}}}}}}' ;;
   */files*--jq*) jq -r "${@: -1}" "$PR_FILES" ;;
   */files*) cat "$PR_FILES" ;;
@@ -69,6 +74,8 @@ def _gather(
     pr: Mapping[str, str | bytes | Symlink | None],
     in_ci: bool,
     api_diff: bool = False,
+    pr_body: str = '',
+    succeeds: bool = True,
 ) -> tuple[Path, Path]:
     """Gather review context for a PR that writes `pr` over a `main` branch holding `base`.
 
@@ -87,6 +94,7 @@ def _gather(
         'PATH': f'{bin_dir}{os.pathsep}{os.environ["PATH"]}',
         'PR_FILES': str(files_json),
         'PR_DIFF': str(pr_diff),
+        'PR_BODY': pr_body,
         'GIT_CONFIG_GLOBAL': os.devnull,
         'GIT_CONFIG_NOSYSTEM': '1',
         'GIT_AUTHOR_NAME': 'test',
@@ -132,7 +140,7 @@ def _gather(
         capture_output=True,
         text=True,
     )
-    assert result.returncode == 0, result.stderr
+    assert (result.returncode == 0) is succeeds, result.stderr
     return head, context
 
 
@@ -319,3 +327,25 @@ def test_a_typechange_keeps_both_halves_of_its_diff(tmp_path: Path):
 
     assert 'OL:1 -regular file' in diff
     assert 'NL:1 +target.txt' in diff
+
+
+def test_an_issue_reference_that_does_not_resolve_is_noted_not_fatal(tmp_path: Path):
+    """A deleted or transferred issue is noted in the context, and the PR still gets its review."""
+    _, context = _gather(
+        tmp_path, script=DOUWEBOT_SCRIPT, base={'a.py': 'a\n'}, pr={'a.py': 'b\n'}, in_ci=True,
+        pr_body='Closes #404, fixes #7',
+    )  # fmt: skip
+    assert (context / 'related-issues.txt').read_text(encoding='utf-8') == (
+        '=== Issue #404 ===\n'
+        '(#404 does not resolve to an issue in owner/repo, so it was left out)\n'
+        '=== Issue #7 ===\n'
+        '## Issue 7\n'
+    )
+
+
+def test_any_other_failure_to_read_an_issue_still_stops_the_gather(tmp_path: Path):
+    """A rate limit or outage is not mistaken for a missing issue: the review would lack its context."""
+    _gather(
+        tmp_path, script=DOUWEBOT_SCRIPT, base={'a.py': 'a\n'}, pr={'a.py': 'b\n'}, in_ci=True,
+        pr_body='Closes #429', succeeds=False,
+    )  # fmt: skip

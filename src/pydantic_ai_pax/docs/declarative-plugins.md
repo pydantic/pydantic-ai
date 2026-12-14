@@ -52,7 +52,7 @@ overrides only what it needs, and the agent asks for each contribution.
 |---|---|
 | constructor arguments | `Plugin[Settings]`, validated from the saved JSON into `self.settings` |
 | `get_toolset()`, `get_instructions()`, ... | `get_capabilities()`, `get_commands()`, `get_status_segments()`, `get_spinners()`, `get_model_providers()`, `get_logins()` |
-| `before_run`, `after_tool_execute`, ... | `on_session_start`, `on_session_end`, `on_turn_start`, `on_turn_end`, `on_conversation_changed`, `on_conversation_deleted`, `on_command_end`, `on_plugin_load_failed`, `on_task_progress`, `on_fork_end`, `on_install_progress` |
+| `before_run`, `after_tool_execute`, ... | `on_session_start`, `on_session_end`, `on_turn_start`, `on_turn_end`, `on_conversation_changed`, `on_conversation_deleted`, `on_command_end`, `on_plugin_load_failed`, `on_task_progress`, `on_fork_end`, `on_install_progress`, `on_transcript_selection` |
 | `@on_event(EventClass)` | `render(event)` for display; `@on_event` / `Hooks` inside `get_capabilities` for observing |
 | `RunContext` | `self.host`, a `PluginHost` holding the console, conversation, status, full screen, and saved settings, the prompt (`send_input`/`interrupt`/`complete`), the saved `sessions`, the session's `workspace`, and, for a process-scoped plugin, the `live` sessions |
 
@@ -66,7 +66,7 @@ class MyPlugin(Plugin[Settings]):
 
     async def on_session_start(self, event: SessionStart) -> None: ...
 
-    async def configure(self) -> str: ...
+    def settings_menu(self) -> SettingsMenu: ...
 ```
 
 The consequences:
@@ -108,6 +108,9 @@ terminal, such as the web UI, can show the same.
 reach the agent, and `on_command_end` fires once uv has finished, so `on_install_progress`
 tells plugins as it goes, such as the web UI, whose page has no terminal to watch.
 
+A mouse selection in the transcript is terminal input that no run sees, so
+`on_transcript_selection` is a Pax moment.
+
 Deleting a saved conversation in `/resume` or through `host.sessions.delete`, or claiming an
 explicit unused ID with `--session-id`, happens outside any agent run, so no core hook sees it.
 `on_conversation_deleted` lets a plugin that keeps state per conversation, such as `planning`,
@@ -130,7 +133,8 @@ and `workspaces` keeps one registry. Building those per session would open a sec
 server or reconfigure tracing under running sessions. `scope = 'process'` builds such
 a plugin once, by the first session that loads it, and joins it to every live session:
 
-- **`on_session_start` and `on_session_end` stay "load" and "unload".** They fire once
+- **`on_session_start` and `on_session_end` stay "load" and "unload".** `SessionStart.reason`
+  says why it loaded (`startup`, `enabled`, `reloaded`, `requested`). They fire once
   per instance, so for a process plugin once per process. Closing one session only
   detaches it there. It ends when unloaded, after every running turn that bound it, or
   when the last session closes.

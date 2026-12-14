@@ -797,6 +797,7 @@ BLOCKBUSTER_LOCAL_FILES: list[tuple[str, str | tuple[str, ...]]] = [
     # Installed packages' metadata, logfire's configuration, and the banner's font are read once per process or session,
     # and logfire records a plugin that fails to load with its traceback, which reads the source files it quotes.
     ('pydantic_ai_pax/cli/self_update.py', 'installed'),
+    ('pydantic_ai_pax/cli/install.py', 'tool_extras'),
     ('pydantic_ai_pax/models/model_catalog.py', 'check_installed'),
     ('pydantic_ai_pax/builtin_plugins/logfire.py', '__init__'),
     ('pydantic_ai_pax/ui/telemetry.py', 'log_error'),
