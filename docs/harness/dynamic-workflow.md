@@ -319,6 +319,10 @@ branches of one Lambda `parallel` operation, so they still run concurrently and 
 checkpoints. Recovery returns each finished branch's recorded output and resumes an unfinished one
 from its checkpoints.
 
+Hatchet also identifies a durable task's child tasks by the order they start, and has no units, so
+inside a Hatchet durable task, calls to sub-agents that carry `HatchetDurability` run one at a time,
+and the `call_scheduler` factory isn't called.
+
 Under other engines, sub-agents run concurrently.
 
 ### Scheduling sub-agent calls
