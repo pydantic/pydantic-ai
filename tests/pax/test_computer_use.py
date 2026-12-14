@@ -63,6 +63,7 @@ from pydantic_ai_pax.builtin_plugins.sandbox.providers import (
 from pydantic_ai_pax.builtin_plugins.sandbox.seed import SandboxBackend
 from pydantic_ai_pax.config import PERMISSIONS_SETTING
 from pydantic_ai_pax.plugins import ConversationChanged, SessionEnd, SessionStart, Transcript, TurnStart
+from pydantic_ai_pax.runtime.imported_history import imported_kind
 from pydantic_ai_pax.ui.rendering.status import StatusLink
 
 # `checkout`, `isolated_git_config`, `provider`, and `upstream` are fixtures shared with `/workspace`'s tests.
@@ -72,6 +73,7 @@ from tests.pax.test_sandbox import (
     checkout,
     isolated_git_config,
     load,
+    note_source,
     on_screen,
     plugin_of,
     provider,
@@ -253,6 +255,14 @@ async def test_computer_use_end_to_end_toggle_and_resume(
     # Toggling `/computer-use` off disables the `computer` tool while keeping the sandbox running, and survives resume and compaction.
     disabled = await plugin.computer_use_command([])
     assert 'Computer use is off' in disabled
+    [toggle] = [
+        part
+        for message in session.messages
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if imported_kind(part) == 'computer-use-off'
+    ]
+    assert note_source(toggle) == 'pax'
     assert [segment() for segment in plugin.get_status_segments()] == ['fake sandbox', '']
     await session.prompt('without desktop')
     assert 'computer' not in seen_tools[-1]

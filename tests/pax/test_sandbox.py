@@ -44,6 +44,7 @@ from pydantic_ai.messages import (
     ModelMessage,
     ModelRequest,
     ModelResponse,
+    TextContent,
     TextPart,
     ToolCallPart,
     ToolReturnPart,
@@ -186,6 +187,14 @@ class FakeDisplay:
 
     async def cursor_position(self) -> Point:
         return Point(x=100, y=200)
+
+
+def note_source(part: object) -> object:
+    """The `source` Pax wrote on one of its own notes in the history, such as `/workspace` recording the sandbox."""
+    assert isinstance(part, UserPromptPart) and not isinstance(part.content, str)
+    [text] = part.content
+    assert isinstance(text, TextContent)
+    return text.metadata['source']
 
 
 def git(directory: Path, *args: str) -> str:
@@ -579,7 +588,7 @@ class TestCommand:
         assert isinstance(request, ModelRequest)
         [part] = request.parts
         # Pax's note, not a typed prompt, so `/rewind` never cuts the history back past the sandbox.
-        assert imported_kind(part) == 'sandbox'
+        assert (imported_kind(part), note_source(part)) == ('sandbox', 'pax')
         # The response only names the sandbox: with no parts, the model is not made to have said anything.
         assert isinstance(response, ModelResponse)
         assert (response.parts, response.workspace_ref) == ([], WorkspaceRef(provider='fake', id='sbx-1'))
