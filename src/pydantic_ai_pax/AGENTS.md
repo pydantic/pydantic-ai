@@ -30,7 +30,7 @@ with a default that contributes nothing, and a plugin overrides only what it
 needs. `get_capabilities` for tools, instructions, and agent-run hooks (a `Hooks`
 capability, or `@on_event` on your own capability); `get_commands` for
 `/commands`; `render` and `render_task` for custom output; `get_status_segments`, `get_spinners`,
-`get_model_providers`, and `get_side_panels` (pages the web UI shows beside the
+`get_model_providers`, `get_logins`, and `get_side_panels` (pages the web UI shows beside the
 chat); `settings_menu` for a settings menu; `on_session_start`,
 `on_session_end`, `on_turn_start`, `on_turn_end`, `on_conversation_changed`, `on_conversation_deleted`, `on_command_end`, `on_plugin_load_failed`, `on_task_progress`, `on_fork_end`, `on_install_progress`, and `on_transcript_selection` for Pax's own moments;
 `prepare` for async reads the `get_*` methods depend on. The
@@ -148,12 +148,12 @@ Plugins load and unload while Pax runs. The rules that make that safe:
   each moment, dispatched per session with `host.live.current()` naming it). It ends
   once, when unloaded (after every running turn that bound it) or when the last
   session closes; sessions load a name one at a time, so it is built once.
-  Its host's `session_id`, `workspace`, `tasks`, `plugins`, `setting`, `send_input`,
-  `submit_prompt`, `append_to_draft`, `transcript_blocks`, `interrupt`, `full_screen`, and `ask_in_composer` follow the session being handled (moments,
-  commands, and runs set it); its other attributes are the loading session's,
-  then, once it closes, the oldest live session's that holds the plugin (`ProcessPlugins.leave`); while none does, `console`, `conversation`,
-  `status`, `sessions`, and commands are detached (dropped output, empty `Transcript`, no catalog or commands) and the
-  rest act on the oldest live session, until a session loads it (`ProcessPlugins.claim`).
+  Its host follows the session being handled (moments, commands, and runs set it) for the
+  attributes `SessionPlugins._host` routes through `here()`; its other attributes are the loading
+  session's, then, once it closes, the oldest live session's that holds the plugin (`ProcessPlugins.leave`);
+  while none does, its console, conversation, status, sessions, and commands are detached and the rest
+  act on the oldest live session, until a session loads it (`ProcessPlugins.claim`). The
+  `PluginHost.live` docstring and `docs/writing-plugins.md` list each attribute; keep them in step.
   `restart` keeps it. A process plugin that includes a session plugin (`web` and
   `ask_user`) keeps it off in every session. `Plugin.scope`, `host.live`, and the
   `LiveSession`/`LiveSessions` protocols are public: `docs/writing-plugins.md`'s "Several live
@@ -227,8 +227,8 @@ Plugins load and unload while Pax runs. The rules that make that safe:
 - **Built-ins are declarations, not code paths.** `DEFAULT_PLUGINS` in
   `config/builtins.py` lists the library's built-ins (re-exported by `app.py`,
   kept apart so `pax plugins` can toggle one without importing the shell); `STOCK_PLUGINS` opts the CLI-owned
-  agent into delegation without changing supplied-agent defaults. Pax ships enabled (`coder`, `ask_user`, `repo_context`,
-  `compaction`, `persistence`, `observability`, `hooks`, `plugin_loading`). The loader treats them like drop-ins with the lowest
+  agent into delegation without changing supplied-agent defaults. Every declaration without
+  `enabled=False` ships enabled. The loader treats them like drop-ins with the lowest
   precedence: a store declaration with the same id replaces one, `disable`
   persists an override, `remove` resets it. Do not special-case `Coder`
   anywhere else; the agent from `create_agent()` has no coding tools of its

@@ -16,6 +16,7 @@ from pydantic_ai import Agent
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai_pax import pax_docs
+from pydantic_ai_pax.config.builtins import DEFAULT_PLUGINS
 from pydantic_ai_pax.pax_docs import (
     _DOC_IDS,  # pyright: ignore[reportPrivateUsage]
     _HARNESS_DOCS,  # pyright: ignore[reportPrivateUsage]
@@ -340,6 +341,13 @@ def test_every_clai_user_doc_is_cataloged() -> None:
     user_docs.update({'README.md', 'PLUGINS.md'})
     sources = {source for source, _ in _PAX_DOCS.values()}
     assert user_docs <= sources
+
+
+def test_builtin_plugin_table_lists_default_plugins_in_load_order() -> None:
+    section = (PROJECT / 'PLUGINS.md').read_text(encoding='utf-8').split('\n## The built-in plugins\n')[1]
+    table = section.split('\n\n| Id |')[1].split('\n\n')[0]
+    ids = [row.split('`')[1] for row in table.splitlines() if row.startswith('| `')]
+    assert ids == [plugin.id for plugin in DEFAULT_PLUGINS]
 
 
 def test_every_harness_capability_clai_imports_has_its_readme_listed() -> None:

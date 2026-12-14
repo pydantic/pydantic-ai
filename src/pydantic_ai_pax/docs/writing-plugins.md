@@ -359,7 +359,8 @@ builds the handler, Tab completion, and usage error from a mapping of subcommand
 names to zero-argument sync or async callables. Pass `default='status'` to run
 that subcommand on a bare `/NAME`, a callable to run it on bare `/NAME` (such as
 `self.configure`), or `None` to show the usage line. Other `Command` options such
-as `during_turn`, `args_during_turn`, `ahead`, `available`, `live`, `overridable`, and
+as `during_turn`, `args_during_turn`, `during_turn_subcommands` (subcommands whose bare form also runs
+mid-turn), `ahead`, `available`, `live`, `overridable`, and
 `menu` pass through as keyword arguments. Call `await command.run(args)` to invoke
 any `Command`'s handler uniformly whether it returns `str` or `Awaitable[str]`.
 
@@ -473,7 +474,7 @@ prompt the keyboard does:
   editor, they are computed in a worker thread, at most 100 of them, and none when a completer
   fails.
 - `self.host.sessions` is the saved conversations `/resume` lists, or `None` without session
-  persistence: `listing(query=..., archived=False)`, `saved(ID)` for one with its history,
+  persistence: `listing(query='', limit=200, archived=False, order_by='updated_at', backfill_names=True)`, `saved(ID)` for one with its history,
   `rename(ID, TITLE)`, `fork(ID)` to save a copy under a new ID, and `delete(ID)`, which refuses
   the current conversation and one running in another Pax. `archive(ID)` hides a session from
   `listing` and `/resume` without deleting anything, refusing the same two, and returns its
@@ -483,7 +484,8 @@ prompt the keyboard does:
   recently created instead of the most recently active, as the web sidebar does. As in `/resume`,
   a fork gets its own copy of the session's Monty state, and a deleted session's state is deleted
   with it. Like opening `/resume`, `listing` queues the newest untitled sessions for background
-  naming, which calls the naming model when `sessions.naming` is on (the default). Without
+  naming, which calls the naming model when `sessions.naming` is on (the default); pass
+  `backfill_names=False` for a background read that shows no titles. Without
   `sessions.naming_model` or a saved `sessions.naming true`, only sessions held with the current model are named
   or listed in a naming prompt. Renaming the current
   conversation fires `on_conversation_changed` at once, even while a turn runs, unlike background
@@ -492,13 +494,16 @@ prompt the keyboard does:
   in (its `host.workspace`; the process's working directory never changes), as under
   `pax --web`, rather than refusing a session saved elsewhere.
 - `self.host.plugins` is what `/plugins` manages, or `None` on a host built outside the loader:
-  `listing()` returns a `PluginInfo` per plugin (name, description, origin, source, status, error,
-  what it provides, whether it has its own settings menu, and, while it is on, its settings model and
-  saved settings); `enable(NAME)`, `disable(NAME)`, and `reload(NAME)` act as the `/plugins`
+  `listing()` returns a `PluginInfo` per plugin (name, description, origin, source, status,
+  `included_in` the plugin that includes it, `yielded_to` the one it yields a capability to, error,
+  `notice` about saved settings this build ignored, what it provides, whether it has a settings menu
+  (`has_menu`) and whether it declares one (`settings_menu`), and, while it is on, its settings model
+  and saved settings); `enable(NAME)`, `disable(NAME)`, and `reload(NAME)` act as the `/plugins`
   subcommands do, saved at once, but `enable` opens no settings menu; and
   `save_settings(NAME, SETTINGS)` saves a loaded plugin's settings, an instance of its own settings
   model, as its menu would with `host.save_settings`, then loads it again if they changed.
-  `settings_menu(NAME)` is a loaded plugin's declared `SettingsMenu`, or `None`, and
+  `settings_menu(NAME)` is a loaded plugin's declared `SettingsMenu`, or `None`; `side_panels()`
+  maps each loaded plugin that declares side panels to them, in load order; and
   `await edit_settings(NAME, edit)` runs `edit(menu)` (apply or reset a row through its
   `source`, or run one of its `actions` with your own `Dialogs`), then loads the plugin again if
   its settings changed; it refuses while that plugin's menu is open elsewhere. Adding and removing
@@ -995,7 +1000,7 @@ answer. Backing out returns `None` or `False`, never raises:
 
 | Method | Asks for |
 |---|---|
-| `choose(title=..., options=[Option(value=..., label=..., description=...)], current=...)` | one of the options; returns its `value` |
+| `choose(title=..., options=[Option(value=..., label=..., description=...)], current=..., description=...)` | one of the options; returns its `value` |
 | `text(title=..., label=..., placeholder=..., initial=..., secret=..., check=..., description=..., multiline=...)` | typed text, masked when `secret`; `check` says why non-empty text is not acceptable, and `description` says more above the input, such as where to find the value. `multiline=True` takes text with line breaks, never masked: `$VISUAL`, `$EDITOR`, or a built-in editor in the terminal (reopened with `check`'s reason until it accepts the text), a text area in the web UI |
 | `confirm(title=..., yes=..., no=..., description=...)` | `yes` or `no`, with `no` selected first |
 | `wait(title=..., description=..., task=...)` | nothing: it runs `task(show)` behind a screen the user can cancel, showing the latest text passed to `show` (a sign-in link, a code), and returns whether it finished |
@@ -1189,7 +1194,7 @@ when a capability compacts (`result.compactions` is non-empty) (`capabilities` i
 depend on deps, such as an inline `NativeCompaction()`, or construct a deps-typed one, such as
 one stored from `get_capabilities`, so it infers as `object` here),
 `model` is the model chosen for this conversation or `None` for Pax's unchosen default (the value
-recorded as `ConversationSummary.model`, for comparing against saved summaries), and `resolved_model()`
+recorded as `ConversationSummary.model`, for comparing against saved summaries), and `await resolved_model()`
 is what the next prompt actually runs on. A capability that selects a model, such as
 Logfire's `AgentControl`, can replace Pax's default per request; `resolved_model()` and the
 status row still name the selected one, and `/compact` and session naming (without a
@@ -1644,7 +1649,7 @@ panel shows a bar and reset time for each.
   fails the agent run, not only that tool. Use core's documented tool-denial
   mechanisms when the model should recover instead of ending the run, such as
   `pydantic_ai.exceptions.SkipToolExecution` for skipping an individual tool.
-- Startup plugins load in alphabetical ID order. Pax's `on_*` handlers run in
+- Startup plugins load built-ins first, in `DEFAULT_PLUGINS` order, then the rest by ID. Pax's `on_*` handlers run in
   load order, while `/plugins list` remains alphabetical. Core hook ordering
   follows core composition, including reverse order for `after_*` hooks. The first renderer that returns something wins. A
   plugin loaded later goes to the end of the line.
@@ -1748,17 +1753,17 @@ What changes for a process-scoped plugin:
   each time any session fires them. `self.host.live.current()` names that session.
 - **The host follows the session being handled.** `self.host.session_id`, `workspace`,
   `tasks`, `plugins`, `setting`, `send_input`, `submit_prompt`, `append_to_draft`, `transcript_blocks`, `wake`, `can_wake`,
-  `idle`, `interrupt`, `full_screen`, and `ask_in_composer` act on
+  `idle`, `interrupt`, `full_screen`, `ask_in_composer`, `resolve_model`, and `model_settings` act on
   `host.live.current()`: the session whose moment, command, or agent run is being
   handled. A task started meanwhile, such as a server started from a command, keeps
   that session. Outside one, they act on the session that loaded the plugin; a status
-  segment, painted outside any moment, sees that session too. Its other attributes, such as
-  `conversation`, `status`, and `console`, belong to the session that loaded it. Once that one
-  closes, both move to the oldest live session holding the plugin, so a closed session is not kept.
-  While no live session holds it, `console`, `conversation`, `status`, `sessions`, and command
-  completion are detached: output to `console` is dropped, `conversation` is an empty `Transcript`,
-  and `sessions` is `None`. The routed attributes above and `default_model` then act on the oldest
-  live session outside a handled one. The next session to load the plugin takes them all back.
+  segment, painted outside any moment, sees that session too. `console`, `conversation`, `status`,
+  `sessions`, `complete`, `command_menu`, `default_model`, `default_model_name`, and `process_idle`
+  belong to the session that loaded it. Once that one closes, both move to the oldest live session
+  holding the plugin, so a closed session is not kept. While no live session holds it, `console`,
+  `conversation`, `status`, `sessions`, `complete`, and `command_menu` are detached: output to
+  `console` is dropped, `conversation` is an empty `Transcript`, `sessions` is `None`, and there
+  are no commands. The rest then act on the oldest live session outside a handled one. The next session to load the plugin takes them all back.
   (`TerminalAnswerer` follows the asking session's console automatically when given
   `composer=self.host.ask_in_composer`).
   Reach any other session through `host.live`.
@@ -1796,6 +1801,7 @@ A `LiveSession` is one live session:
 | `waiting_for` | the most recent open user wait's reason, or `None` when none is open; Pax tracks `ask_user` questions and its built-in approval prompts automatically |
 | `wait_for_user(reason)` | mark a user wait, such as an approval dialog, until you call the idempotent function it returns; pair the call with `finally` so cancellation cannot leave a stale wait |
 | `setting(key)` | a Pax setting's value in it, as its `host.setting` reads it, with its own `model` and `run.*` |
+| `command_menu(name)` | the menu bare `/NAME` opens in it, built now, as its `host.command_menu` builds it |
 | `queued` | how many inputs wait for its running turn or command to end |
 | `queue` | those inputs, oldest first, each a `QueuedInput` with an `id` (stable while it waits, also when the terminal starts or stops showing the session) and its `text`; the same queue the terminal lists above its prompt. An input the terminal is editing (recalled with Up) keeps its place in the list but does not run until the edit ends, so the run takes the inputs around it; if nothing else is queued when the session goes idle, it leaves the queue and becomes the terminal's unsent draft |
 | `edit_queued(input_id, text)` | rewrite a waiting input in place, as Enter on a recalled one at the prompt does; raises `LookupError` once it has run, was removed, or became the terminal's draft, and `ValueError` for blank text |
