@@ -602,7 +602,11 @@ xai_probe = xai_sdk_probe(lambda client: XaiModel('grok-4.20-non-reasoning', pro
 
 
 async def mcp_sampling_probe(settings: ModelSettings, shape: RequestShape = PLAIN_REQUEST) -> ProbeResult:
-    """Probe MCP sampling at the session call — the payload is an MCP message, not an HTTP request."""
+    """Probe MCP sampling at the session call — the payload is an MCP message, not an HTTP request.
+
+    `MCPSamplingModel` raises on function tools before it sends anything, so the payload comes from a request without
+    tools, and the warnings from the request with one, since `parallel_tool_calls` only warns when there are function tools.
+    """
     recorder = Recorder()
 
     class _Session:
@@ -611,6 +615,15 @@ async def mcp_sampling_probe(settings: ModelSettings, shape: RequestShape = PLAI
             raise ProbeAborted
 
     model = MCPSamplingModel(session=cast(ServerSession, _Session()))
+    await _observe(
+        model,
+        model_request(
+            model,
+            [*shape.history(model), ModelRequest(parts=[UserPromptPart(shape.prompt)])],
+            model_settings=settings,
+            model_request_parameters=shape.parameters,
+        ),
+    )
     observed = await run_probe_request(model, settings, shape)
     return ProbeResult(recorder.first, observed)
 

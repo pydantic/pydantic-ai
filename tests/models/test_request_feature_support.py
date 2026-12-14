@@ -216,7 +216,7 @@ RAISES_WITHOUT_FLAG: dict[tuple[str, str], str] = {}
 
 CHAT_IMAGE_OUTPUT_GAP = 'tracked gap: https://github.com/pydantic/pydantic-ai/issues/14790'
 CACHE_POINT_HINT = 'documented: "Models that don\'t support caching will filter these out" (`CachePoint`)'
-MCP_GAP = 'tracked gap: https://github.com/pydantic/pydantic-ai/issues/14774'
+MCP_GAP = 'tracked gap: https://github.com/pydantic/pydantic-ai/issues/8768'
 
 CACHE_POINT_FILTERED = frozenset(
     {
@@ -255,8 +255,6 @@ DROPPED_BECAUSE: dict[tuple[str, str], str] = {
     ('OpenRouterModel', 'allow_image_output'): CHAT_IMAGE_OUTPUT_GAP,
     ('SnowflakeModel', 'allow_image_output'): CHAT_IMAGE_OUTPUT_GAP,
     ('HuggingFaceModel', 'native_output'): 'tracked gap: https://github.com/pydantic/pydantic-ai/issues/14789',
-    ('MCPSamplingModel', 'function_tools'): MCP_GAP,
-    ('MCPSamplingModel', 'output_tools'): MCP_GAP,
     ('MCPSamplingModel', 'prompted_output'): f'{MCP_GAP} (rides on `instruction_parts`)',
     ('MCPSamplingModel', 'instruction_parts'): MCP_GAP,
     (

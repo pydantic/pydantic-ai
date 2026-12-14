@@ -711,6 +711,21 @@ and the problem; a key Pax does not know is reported once at startup and
 ignored, so a newer file still works with an older Pax. Precedence, lowest
 first: defaults, your user settings, the project file, `PAX_MODEL`, CLI flags.
 
+A field name is usually the last part of its `/set` key (`display.thinking` is `thinking`,
+`models.chains` is `chains`) or the key with `_` for `.` (`repo_context.walk_up_roots` is
+`repo_context_walk_up_roots`). These differ:
+
+| `/set` key | Field name |
+| --- | --- |
+| `accounts.pool` | `pool_accounts` |
+| `accounts.list` | `accounts` |
+| `sessions.naming` | `session_namer` |
+| `sessions.naming_model` | `session_namer_model` |
+| `sessions.import_external` | `session_import_external` |
+| `updates.channel` | `update_channel` |
+| `worktrees.remove_commands` | `worktree_remove_commands` |
+| `input.questions` | `question_placement` |
+
 Display settings (the `display.*` keys: `thinking`, `task_models`, `theme`, `spinner`, `diff_blocks`,
 `footer_fields`, `splash`, `full_screen`, `transcript`, `tool_calls`, `tool_output`, `shell_lines`, `grep_lines`, `tool_arg_chars`,
 `smooth_seconds`) apply as soon as Pax finds the file. Every other key asks you
@@ -785,7 +800,8 @@ origin. Pax prints the file it found when it starts.
 
 The built-in `repo_context` plugin (harness `RepoContext`), which is separate
 from the project file, reads instruction files automatically: one per directory,
-`AGENTS.md` else `CLAUDE.md`, from the launch directory and the directories above
+the first of `AGENTS.override.md`, `AGENTS.md`, and `CLAUDE.md`
+(what Codex and Claude Code read), from the launch directory and the directories above
 it. Under your home the walk-up stops at `~`;
 elsewhere it stops at the repository root (see
 [Repository instructions](#repository-instructions)). A subdirectory's file is added the first time
@@ -825,6 +841,8 @@ it to a JSON list of directories if your instruction files are symlinks into a
 shared directory.
 
 `repo_context.global_file_paths` defaults to `["~/.claude/CLAUDE.md", "~/.agents/AGENTS.md", "~/.codex/AGENTS.md"]`.
+As in Codex, `~/.codex/AGENTS.override.md` loads in place of `~/.codex/AGENTS.md` when it exists, also in a
+list you save.
 Missing files are skipped, identical targets or contents load once, and `self`
 delegates carry the same global instructions with `repo_context`. While the
 `repo_context` plugin is loaded with `global_files` on, these files receive
@@ -1623,7 +1641,8 @@ alter an already running request or revoke credentials at the provider.
 `/usage` prints a table of the current conversation: one row per turn with the
 request count, input tokens, cache read and write tokens when a turn used them,
 output tokens, and cost, followed by rows for recorded auxiliary sources (such as
-`compaction` summaries and relevance judgements, and background `naming`) and a totals row. `/cost` prints
+`compaction` summaries and relevance judgements, background `naming`, and the `commit_message` and
+`pull_request` drafts of `/commit` and `/pr`) and a totals row. `/cost` prints
 the combined total on one line, naming each auxiliary source with its request
 count and cost. Turns are derived from retained messages and auxiliary usage is
 stored per conversation beside the saved history (so the model's history stays
@@ -2678,7 +2697,7 @@ and why. A saved name that no longer exists, such as a removed plugin's, shows
 
 `/system_prompt` shows what the model is told and lets you add instructions of
 your own. Pax builds the system prompt from its built-in coding instructions,
-the repository's `AGENTS.md` or `CLAUDE.md`, and the instructions of the plugins
+the repository's instruction files, and the instructions of the plugins
 you turned on. The menu shows those parts but cannot change them; turn a plugin
 off or configure it in `/plugins` instead. Your instructions are sent after them
 and replace none of them.
@@ -3134,7 +3153,7 @@ Each conversation has its own log, a file in `work-logs/` beside `sessions.db` n
 conversation's ID, so `/resume` finds it again. A fork's log starts with what the conversation it was forked from
 logged up to the fork. A delegated task's log is a file in a folder beside the log of the conversation that started
 it, so a task resumed after Pax restarts finds it too. Deleting a conversation deletes its log and its tasks' logs
-while `compaction` is on, whatever its strategy; a task this session is still running logs in memory from then on.
+whether or not `compaction` is on; a task this session is still running logs in memory from then on.
 Logs hold full tool results, so the folder is owner-only. `pax acp` saves no conversations, so it keeps their logs
 in memory.
 `/compact` resets too, whatever the threshold; words after it are ignored, since there is no summary to focus.
@@ -3520,7 +3539,8 @@ Each skill is also a command: `/code-review src/app.py` sends the
 `$ARGUMENTS`. Where its `SKILL.md` has no authority, such as in an untrusted
 folder (a sandbox included), your prompt is the command line and the skill follows it as the
 repository's data. A skill outside the repository, such as a personal one, stays
-yours unless `workspace.untrusted_paths` covers it. The command
+yours unless `workspace.untrusted_paths` covers it; one linking into the repository
+has the authority its target has there. The command
 reads the skill's `SKILL.md` again each time, so it sends your latest edits, and
 says so if the skill is gone. A skill named like a
 Pax or plugin command, such as `model`, leaves that command alone and stays
@@ -4279,8 +4299,10 @@ which Docker deployments reject, so on a server whose ingress is reachable, anyt
 sandbox answers without a token.
 
 `daytona` keeps the token in a `CLAI_GITHUB_...` secret of your Daytona organization, which
-`/workspace delete` deletes with the sandbox. A sandbox deleted outside Pax, in Daytona's dashboard or CLI
-or by Daytona's auto-delete, leaves its secret behind: delete it on Daytona's Secrets page.
+`/workspace delete` deletes with the sandbox. If the sandbox was deleted outside Pax, in Daytona's dashboard
+or CLI or by Daytona's auto-delete, run `/workspace delete` in its conversation to delete the secret left
+behind. A sandbox made by an older Pax can't be matched to its secret that way: delete that secret on
+Daytona's Secrets page.
 
 **In the sandbox** (`local smol`, `local boxlite`, `modal`, `render`, `sprites`, `kubernetes`): these have no proxy that can add it, so
 Pax saves the token in the sandbox's home folder for `git` and `gh`. Anything run there, the agent
@@ -4385,6 +4407,7 @@ build that predates it ignores it.
   keeps running until `/workspace delete`.
 - **Permissions**: the model gets the `computer` tool only under `/permissions full`, since the screen can
   change anything. Under another mode it is told the desktop needs `/permissions full`, and `/computer-use` says so too.
+  Leaving `full` while a turn runs keeps the tool declared for that turn but refuses its calls.
 - `local smol` needs `smolmachines` for a desktop (`pydantic-ai-pax[local]`, on macOS Apple silicon
   or Linux), so not on Windows. `opensandbox` has no desktop.
 
@@ -4673,7 +4696,7 @@ permission mode, since a page can send an uploaded file to any site it may reach
 files, not the sandbox's.
 Settings saved for it before it was opt-in keep it on; `/plugins disable cdp_browser`
 turns it off. The built-in
-`repo_context` plugin reads the instruction files (`AGENTS.md`, else `CLAUDE.md`)
+`repo_context` plugin reads the instruction files (`AGENTS.override.md`, else `AGENTS.md`, else `CLAUDE.md`)
 of the launch directory and its ancestors into the agent's
 instructions, and a subdirectory's as the agent works there; `/plugins disable
 repo_context` turns that off.
@@ -4692,6 +4715,11 @@ whatever the provider, and relies on argument repair and retries instead. A tool
 keeps it (on Gemini, whose mode is request-wide, only while no tool is non-strict), and a `NativeOutput` schema keeps the provider's mode, as Anthropic and Bedrock only offer native output in strict mode. The built-in `compaction`
 plugin, [described in Compacting the conversation](#compacting-the-conversation), is on by default beside it:
 it summarises older messages before the context runs out and adds `/compact` and `/auto-compact`.
+The built-in `current_time` plugin tells the model today's date in your time zone, from `TZ` or
+the system's zone, as harness [Announce Current Time](../../../docs/harness/announce-current-time.md)
+does. When the date changes during a conversation, the new date is added to the conversation
+instead of rewriting the instructions, so the cached prompt stays as it was. Turn it off with
+`/plugins disable current_time`.
 The built-in `label_cross_model_history` plugin, harness
 [Label Cross Model History](../../../docs/harness/label-cross-model-history.md), tells the model when
 earlier answers in the conversation came from another model: after `/model` switches models mid-session,
@@ -4908,9 +4936,11 @@ applies; disable the plugin to stop its instrumentation altogether.
 Agent runs and recorded UI interactions nest under a `Pax session` root span.
 Its `agent_session_id` attribute is the saved conversation ID.
 `/clear` selects a new root; `/resume` returns to that conversation's root if it
-was already opened by this plugin instance. Unloading the plugin ends its roots;
-reloading starts new traces with the same saved conversation IDs. A span is only
-exported when it ends, which a root does at exit, so each root also gets a
+was already opened by this plugin instance. Closing a live session ends its
+conversation's root, unless another live session holds it. Unloading the plugin
+ends its roots; reloading starts new traces with the same saved conversation
+IDs. A span is only exported when it ends, which for a root may be only at exit,
+so each root also gets a
 `Pax session opened` log right away, carrying the same `agent_session_id` and
 email: query that to find a session that is still running. With `--resume`, the
 log is repeated with the saved ID as soon as startup picks the conversation.
@@ -4927,9 +4957,11 @@ carries it. `user_tag` picks where it comes from. The default,
 the tag reveals nothing new to it. With a token from `LOGFIRE_TOKEN`, the
 credentials file, a token changed since setup, a setup made before this setting
 existed, or a server that does not report your email, roots are not tagged until
-you run the setup again. `git-email` uses `git config user.email` instead (Git
-is only queried with this choice; a missing email leaves the tag out), and
-`false` turns the tag off. Choose **User tag** in
+you run the setup again. `git-email` uses `git config user.email` instead, in
+each live session's workspace, so sessions in different repositories get their
+own email (Git is only queried with this choice; a missing email leaves the tag
+out, and a root that opened before Git answered is tagged then, with a second
+`Pax session opened` log), and `false` turns the tag off. Choose **User tag** in
 `/plugins configure observability`, or set `user_tag` in the plugin settings.
 Everything Pax records itself (session roots, UI records, and plugin load
 failures) uses the `pax` instrumentation scope (`clai2` before this release).
@@ -5272,7 +5304,7 @@ The agent has the `coder`, `repo_context`, and `compaction` built-ins,
 configured as in `pax`, except that `coder`'s `task_control` is off: pass
 `plugin_settings={'coder': {'task_control': True}}` to give the model the task
 tools and background delegation. The file and shell tools work in `workspace`,
-and the instruction files (`AGENTS.md`, else `CLAUDE.md`) of `workspace` and its
+and the instruction files (`AGENTS.override.md`, else `AGENTS.md`, else `CLAUDE.md`) of `workspace` and its
 ancestors are read, plus a subdirectory's as the agent works there. A capability you pass that
 supplies a workspace, such as a sandbox, takes its place, and a run's own
 `workspace=` replaces it for that run. Commands get this process's environment
