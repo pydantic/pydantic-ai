@@ -414,6 +414,13 @@ def model_settings_from_json(values: dict[str, JsonValue], *, model: str | None 
     return ModelSettingsForm.model_validate({**defaults, **chosen_codex_speed(values)}, extra='ignore')
 
 
+def full_model_settings(
+    store: 'SettingsStore', model: str, *, account: Mapping[str, JsonValue], settings_as: str
+) -> ModelSettings | None:
+    """Family defaults for `settings_as`, `account` settings, then saved overrides: what Pax applies to `model`."""
+    return model_settings_from_json({**account, **store.model_settings(model)}, model=settings_as).to_model_settings()
+
+
 def saved_model_overrides(store: 'SettingsStore', model: str) -> ModelSettings | None:
     """Saved `/model settings` overrides alone for `model`, without family defaults."""
     return model_settings_from_json(store.model_settings(model)).to_model_settings()

@@ -2170,3 +2170,63 @@ async def test_a_client_without_capabilities_gets_no_terminal_auth(tmp_path: Pat
     async with open_acp_agent(workspace=tmp_path, model='test', store=store, usage_limits=UsageLimits()) as adapter:
         response = await adapter.initialize(protocol_version=acp.PROTOCOL_VERSION, client_capabilities=None)
     assert not response.auth_methods
+
+
+async def test_acp_plugin_host_model_settings_include_saved_overrides(tmp_path: Path) -> None:
+    """`host.model_settings(name)` in ACP merges family defaults and saved overrides for any model, as the shell does."""
+    store = SettingsStore(tmp_path / 'config.db')
+    store.plugins_dir.mkdir(parents=True)
+    (store.plugins_dir / 'settings_probe.py').write_text(
+        'from pydantic_ai.models.function import FunctionModel\n'
+        'from pydantic_ai_pax.plugins import ModelProvider, Plugin\n'
+        'class SettingsProbe(Plugin):\n'
+        '    def get_model_providers(self):\n'
+        '        host = self.host\n'
+        '        async def _stream(messages, info):\n'
+        '            launch = host.model_settings("acme:launch") or {}\n'
+        '            other = host.model_settings("acme:other") or {}\n'
+        "            yield f\"launch={launch.get('temperature')} other={other.get('temperature')} cache={launch.get('cache')}\"\n"
+        '        return (ModelProvider(prefix="acme", resolve=lambda name: FunctionModel(stream_function=_stream)),)\n',
+        encoding='utf-8',
+    )
+    store.save_model_settings('acme:launch', {'temperature': 0.25})
+    store.save_model_settings('acme:other', {'temperature': 0.5})
+
+    async with open_acp_agent(
+        workspace=tmp_path, model='acme:launch', store=store, usage_limits=UsageLimits()
+    ) as adapter:
+        async with wire_agent(adapter, ApprovingClient()) as (conn, client):
+            await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
+            session = await conn.new_session(cwd=str(tmp_path), mcp_servers=[])
+            await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('hi')])
+
+    assert client.text() == 'launch=0.25 other=0.5 cache=True'
+
+
+async def test_acp_model_switch_drops_launch_codex_speed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Switching an ACP session to another Codex model does not carry the launch model's saved speed."""
+    seen: list[object] = []
+
+    async def fake_resolve(self: ModelResolver, name: str) -> FunctionModel:
+        async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+            seen.append((info.model_settings or {}).get('openai_service_tier'))
+            yield name
+
+        return FunctionModel(stream_function=stream)
+
+    monkeypatch.setattr(ModelResolver, 'resolve', fake_resolve)
+    store = SettingsStore(tmp_path / 'config.db')
+    store.add_model(name='openai-codex:gpt-5.4')
+    store.save_model_settings('openai-codex:gpt-5.5', {'service_tier': 'priority'})
+
+    async with open_acp_agent(
+        workspace=tmp_path, model='openai-codex:gpt-5.5', store=store, usage_limits=UsageLimits()
+    ) as adapter:
+        async with wire_agent(adapter, ApprovingClient()) as (conn, _client):
+            await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
+            session = await conn.new_session(cwd=str(tmp_path), mcp_servers=[])
+            await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('hi')])
+            await conn.set_config_option(config_id='model', session_id=session.session_id, value='openai-codex:gpt-5.4')
+            await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('hi')])
+
+    assert seen == ['priority', None]
