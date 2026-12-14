@@ -1380,7 +1380,7 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
     def _validate_override_capabilities(self, capabilities: Sequence[AbstractCapability[AgentDepsT]]) -> None:
         """Validate what `override(capabilities=...)` keeps of the agent's own capabilities.
 
-        `capabilities` are the leaves of the list's items taken unchanged from `root_capability.capabilities`.
+        `capabilities` are the leaves of the list's items taken unchanged from `effective_root_capability.capabilities`.
         A durability capability refuses a list that doesn't pass its bound copy through: dropping it would run
         the agent without durability, and reaching it any other way, as a copy you constructed or inside
         another capability, would bind it again and register this engine's durable units a second time.
@@ -1395,10 +1395,10 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         name = type(self).__name__
         raise UserError(
             "`override(capabilities=...)` replaces the agent's capabilities, so the list must keep, unchanged, "
-            f'the item of `agent.root_capability.capabilities` that holds the bound `{name}` the agent registered '
+            f'the item of `agent.effective_root_capability.capabilities` that holds the bound `{name}` the agent registered '
             f'its durable {self.durable_unit_plural} with. A `{name}` you construct, or the bound one inside '
-            'another capability, would be bound again. Build the list from `agent.root_capability.capabilities`, '
-            'for example `agent.override(capabilities=[*agent.root_capability.capabilities, extra])`.'
+            'another capability, would be bound again. Build the list from `agent.effective_root_capability.capabilities`, '
+            'for example `agent.override(capabilities=[*agent.effective_root_capability.capabilities, extra])`.'
         )
 
     async def before_run(self, ctx: RunContext[AgentDepsT]) -> None:

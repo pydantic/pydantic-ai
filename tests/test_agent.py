@@ -18189,16 +18189,24 @@ def test_effective_root_capability_follows_nested_overrides():
     class Inner(AbstractCapability[object]):
         pass
 
+    class Counted(AbstractCapability[object]):
+        binds = 0
+
+        def for_agent(self, agent: AbstractAgent[Any, Any]) -> AbstractCapability[object]:
+            self.binds += 1
+            return self
+
     agent = Agent('test')
     wrapper = WrapperAgent(agent)
     root = agent.root_capability
     assert agent.effective_root_capability is root
     assert wrapper.effective_root_capability is root
 
-    outer, inner = Outer(), Inner()
-    with agent.override(capabilities=[outer]):
+    outer, inner, counted = Outer(), Inner(), Counted()
+    with agent.override(capabilities=[outer, counted]):
         outer_tree = agent.effective_root_capability
         assert outer in outer_tree.capabilities
+        outer_added = agent._override_added_capabilities()  # pyright: ignore[reportPrivateUsage]
         assert agent.root_capability is root
         assert wrapper.effective_root_capability is outer_tree
 
@@ -18211,6 +18219,12 @@ def test_effective_root_capability_follows_nested_overrides():
             assert wrapper.effective_root_capability is inner_tree
 
         assert agent.effective_root_capability is outer_tree
+
+        # A list that adds nothing to the outer tree rebinds nothing and reports the same additions.
+        with agent.override(capabilities=[*agent.effective_root_capability.capabilities]):
+            assert agent._override_added_capabilities() == outer_added  # pyright: ignore[reportPrivateUsage]
+
+        assert counted.binds == 1
 
     assert agent.effective_root_capability is root
     assert wrapper.effective_root_capability is root

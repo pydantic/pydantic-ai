@@ -4066,18 +4066,23 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
     ) -> tuple[CombinedCapability[AgentDepsT], frozenset[int]]:
         """Build the root capability `override(capabilities=...)` installs, binding only what the agent hasn't bound.
 
-        Items taken from `root_capability.capabilities` are bound to this agent already, so they pass through;
-        every other item goes through `for_agent`, and so does anything it holds. The agent's own capabilities
-        validate the leaves that pass through, before anything is bound: a durability capability reached any
-        other way would be bound again and register its durable units a second time.
+        Items taken from `root_capability.capabilities`, or from the `capabilities` of an enclosing override's
+        `effective_root_capability`, are bound to this agent already, so they pass through; every other item goes
+        through `for_agent`, and so does anything it holds. The agent's own capabilities validate the leaves that
+        pass through, before anything is bound: a durability capability reached any other way would be bound
+        again and register its durable units a second time.
 
-        Also returns the ids of the infrastructure capabilities injected for what the list leaves out.
+        Also returns the ids of the infrastructure capabilities injected for what the list leaves out, including
+        those the enclosing override injected, which a nested list built from its tree passes through.
         """
         override_caps = wrap_capability_funcs(capabilities)
         supplied = len(override_caps)
         _inject_auto_capabilities(override_caps)
         _reject_second_of_a_kind(override_caps)
+        outer = self._override_root_capability.get()
         configured = {id(capability) for capability in self._root_capability.capabilities}
+        if outer is not None:
+            configured.update(id(capability) for capability in outer.value[0].capabilities)
         _reject_under_a_new_engine(
             override_caps, unbound=[capability for capability in override_caps if id(capability) not in configured]
         )
@@ -4096,6 +4101,8 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         ]
         # `_inject_auto_capabilities` appends, so the injected items are the tail.
         injected = frozenset(id(leaf) for capability in bound[supplied:] for leaf in leaf_capabilities(capability))
+        if outer is not None:
+            injected |= outer.value[1]
         return CombinedCapability(bound), injected
 
     def _override_added_capabilities(self) -> list[AbstractCapability[AgentDepsT]]:
@@ -4559,6 +4566,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
 
     @property
     def effective_root_capability(self) -> CombinedCapability[AgentDepsT]:
+        """The root capability in force now: the innermost active `override(capabilities=...)` tree, else `root_capability`."""
         return self._effective_root_capability()
 
     def _overridden(self) -> bool:
