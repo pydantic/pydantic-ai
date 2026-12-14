@@ -42,7 +42,7 @@ If you've set up [application default credentials](https://cloud.google.com/docs
 ```python {test="ci_only"}
 from pydantic_ai import Agent
 
-agent = Agent('google-cloud:gemini-3.7-flash')
+agent = Agent('google-cloud:{{ google:medium.name }}')
 ...
 ```
 
@@ -57,7 +57,7 @@ from pydantic_ai.models.google import GoogleModel
 from pydantic_ai.providers.google_cloud import GoogleCloudProvider
 
 provider = GoogleCloudProvider()
-model = GoogleModel('gemini-3.7-flash', provider=provider)
+model = GoogleModel('{{ google:medium.name }}', provider=provider)
 agent = Agent(model)
 ...
 ```
@@ -66,7 +66,7 @@ agent = Agent(model)
 
 To use a service account JSON file, explicitly create the provider and model:
 
-```python {title="google_model_service_account.py" test="skip"}
+```python {title="google_model_service_account.py" test="skip - reads a service account file"}
 from google.oauth2 import service_account
 
 from pydantic_ai import Agent
@@ -75,7 +75,7 @@ from pydantic_ai.providers.google_cloud import GoogleCloudProvider
 
 credentials = service_account.Credentials.from_service_account_file('path/to/service-account.json')
 provider = GoogleCloudProvider(credentials=credentials, project='your-project-id')
-model = GoogleModel('gemini-3.7-flash', provider=provider)
+model = GoogleModel('{{ google:medium.name }}', provider=provider)
 agent = Agent(model)
 ...
 ```
@@ -97,19 +97,19 @@ You can then use `GoogleModel` via [`GoogleCloudProvider`][pydantic_ai.providers
 ```python {test="ci_only"}
 from pydantic_ai import Agent
 
-agent = Agent('google-cloud:gemini-3.7-flash')
+agent = Agent('google-cloud:{{ google:medium.name }}')
 ...
 ```
 
 Or you can explicitly create the provider and model:
 
-```python {test="skip"}
+```python
 from pydantic_ai import Agent
 from pydantic_ai.models.google import GoogleModel
 from pydantic_ai.providers.google_cloud import GoogleCloudProvider
 
 provider = GoogleCloudProvider(api_key='your-api-key')
-model = GoogleModel('gemini-3.7-flash', provider=provider)
+model = GoogleModel('{{ google:medium.name }}', provider=provider)
 agent = Agent(model)
 ...
 ```
@@ -126,13 +126,13 @@ agent = Agent(model)
 
 You can specify the location and/or project when using Google Cloud:
 
-```python {title="google_model_location.py" test="skip"}
+```python {title="google_model_location.py"}
 from pydantic_ai import Agent
 from pydantic_ai.models.google import GoogleModel
 from pydantic_ai.providers.google_cloud import GoogleCloudProvider
 
 provider = GoogleCloudProvider(location='global', project='your-google-cloud-project-id')
-model = GoogleModel('gemini-3.7-flash', provider=provider)
+model = GoogleModel('{{ google:medium.name }}', provider=provider)
 agent = Agent(model)
 ...
 ```
@@ -146,13 +146,13 @@ multi-regions rather than a single region. Model availability differs between si
 and `global`; see the
 [Vertex AI locations docs](https://cloud.google.com/vertex-ai/generative-ai/docs/learn/locations#available-regions).
 
-```python {title="google_model_multi_region.py" test="skip"}
+```python {title="google_model_multi_region.py"}
 from pydantic_ai import Agent
 from pydantic_ai.models.google import GoogleModel
 from pydantic_ai.providers.google_cloud import GoogleCloudProvider
 
 provider = GoogleCloudProvider(location='us', project='your-google-cloud-project-id')
-model = GoogleModel('gemini-3.7-flash', provider=provider)
+model = GoogleModel('{{ google:medium.name }}', provider=provider)
 agent = Agent(model)
 ...
 ```
@@ -166,7 +166,7 @@ You can access models from the [Model Garden](https://cloud.google.com/model-gar
 - `publishers/{publisher}/models/{model_id}`
 - `projects/{project}/locations/{location}/publishers/{publisher}/models/{model_id}`
 
-```python {test="skip"}
+```python
 from pydantic_ai import Agent
 from pydantic_ai.models.google import GoogleModel
 from pydantic_ai.providers.google_cloud import GoogleCloudProvider

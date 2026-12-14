@@ -2,7 +2,9 @@
 emoji: "🐛"
 name: "Pydantic AI Bug Hunter"
 description: "Find a reproducible, user-impacting bug in pydantic-ai and file a report issue. Runs on the Pydantic AI gh-aw shim; the task prompt is iterable from a Logfire managed variable."
-on: weekly on thursday
+on:
+  schedule: weekly on thursday
+  workflow_dispatch:
 permissions:
   contents: read
   issues: read
@@ -18,6 +20,7 @@ safe-outputs:
   footer: false
   activation-comments: false
   report-failure-as-issue: false
+  report-failed-jobs: false
   noop:
     report-as-issue: false
   missing-tool:
@@ -40,7 +43,10 @@ env:
   # never reaches the agent container, hence this duplicate; `agentic_workflow_guard.py`
   # fails the build if the two ever diverge.
   PYDANTIC_AI_JOB_TIMEOUT_MINUTES: "30"
-if: ${{ needs.provider_health.outputs.ready == 'true' }}
+engine:
+  model: openai/${{ vars.GH_AW_REFUSELESS_MODEL || 'deepseek-v4.1-flash-fast' }}
+# Keep in this file, not an import: see `daily-aic-guardrail` in `.github/workflows/AGENTS.md`.
+max-daily-ai-credits: -1
 imports:
   - shared/network-vendor-domains.md
   - shared/otel-logfire.md
@@ -49,9 +55,7 @@ imports:
   - shared/rigor.md
   - shared/adversarial-review.md
   - shared/checkout.md
-  - shared/engine-zai.md
-  - shared/provider-health.md
-  - shared/pre-steps.md
+  - shared/engine-refuseless.md
   - shared/pre-agent-steps.md
   - shared/issue-filing-context.md
   - shared/security-findings.md
@@ -82,7 +86,4 @@ jobs:
           logfire-read-key: ${{ secrets.LOGFIRE_READ_EXTERNAL_VARIABLES }}
           logfire-base-url: ${{ secrets.LOGFIRE_URL || vars.LOGFIRE_URL || 'https://logfire-api.pydantic.dev' }}
 ---
-<!-- provider_health must run before activation: ${{ needs.provider_health.outputs.ready }} -->
-
-
 ${{ needs.fetch_dynamic_prompt.outputs.dynamic_prompt }}

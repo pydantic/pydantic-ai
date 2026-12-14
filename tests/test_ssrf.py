@@ -2,24 +2,37 @@
 
 from __future__ import annotations
 
+import csv
 import gzip
+import inspect
+import ipaddress
+import re
+import ssl
 import zlib
 from collections.abc import AsyncIterator, Callable
+from importlib.metadata import version
+from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
+import anyio
 import httpx2
 import pytest
+from anyio.abc import SocketAttribute, SocketStream
+from anyio.streams.buffered import BufferedByteReceiveStream
+from packaging.version import Version
 
 try:
     import httpx
 except ImportError:  # pragma: no cover
     httpx = None
 
-from pydantic_ai import _ssrf
+from pydantic_ai import _ssrf, models
 from pydantic_ai._ssrf import (
     _DEFAULT_TIMEOUT,  # pyright: ignore[reportPrivateUsage]
     _MAX_REDIRECTS,  # pyright: ignore[reportPrivateUsage]
+    DEFAULT_MAX_DOWNLOAD_BYTES,
+    DownloadTooLargeError,
     ResolvedUrl,
     _domain_key,  # pyright: ignore[reportPrivateUsage]
     build_url_with_ip,
@@ -69,8 +82,20 @@ def mock_ssrf_client(monkeypatch: pytest.MonkeyPatch) -> MagicMock:
             assert stream is True
             url, request_kwargs = request
             response = await client.get(url, follow_redirects=follow_redirects, **request_kwargs)
-            if not isinstance(response.headers, (dict, httpx2.Headers)):
-                response.headers = httpx2.Headers()
+            if isinstance(response, httpx2.Response):
+                return response
+            # A mock response stands for one whose body is already read. `safe_download` builds
+            # the `httpx2.Response` it returns from these attributes when it applies `max_bytes`.
+            # A test may hand out the same mock for every hop, so headers set on an earlier one are kept.
+            configured = isinstance(response.headers, (dict, httpx2.Headers))
+            response.headers = httpx2.Headers(response.headers if configured else None)
+            response.status_code = 200
+            response.is_stream_consumed = True
+            response.request = httpx2.Request('GET', url)
+            response.history = []
+            response.extensions = {}
+            if not isinstance(response.content, bytes):
+                response.content = b''
             return response
 
         client.build_request = build_request
@@ -79,6 +104,48 @@ def mock_ssrf_client(monkeypatch: pytest.MonkeyPatch) -> MagicMock:
 
     monkeypatch.setattr('pydantic_ai._ssrf.create_async_httpx2_client', factory_wrapper)
     return mock
+
+
+_IanaNetwork = ipaddress.IPv4Network | ipaddress.IPv6Network
+_IANA_FOOTNOTE = re.compile(r'\s*\[\d+\]')
+# Snapshots of IANA's special-purpose address registries, fetched on 2026-11-23 from
+# https://www.iana.org/assignments/iana-ipv4-special-registry/iana-ipv4-special-registry-1.csv and
+# https://www.iana.org/assignments/iana-ipv6-special-registry/iana-ipv6-special-registry-1.csv.
+_IANA_REGISTRIES = (
+    Path(__file__).parent / 'assets' / 'iana-ipv4-special-registry-1.csv',
+    Path(__file__).parent / 'assets' / 'iana-ipv6-special-registry-1.csv',
+)
+# Each registry address block, mapped to its `Globally Reachable` value, or `None` when that is `N/A` or empty.
+_IANA_ROWS: dict[_IanaNetwork, bool | None] = {
+    ipaddress.ip_network(block): {'True': True, 'False': False}.get(
+        _IANA_FOOTNOTE.sub('', record['Globally Reachable'])
+    )
+    for path in _IANA_REGISTRIES
+    for record in csv.DictReader(path.read_text().splitlines())
+    for block in _IANA_FOOTNOTE.sub('', record['Address Block']).split(', ')
+}
+# Rows that `is_private_ip` does not judge by their `Globally Reachable` value, mapped to whether it blocks them.
+_IANA_ROW_OVERRIDES: dict[_IanaNetwork, bool] = {
+    # `N/A`: the table lists Teredo whole.
+    ipaddress.IPv6Network('2001::/32'): True,
+    # Globally reachable anycast addresses inside `192.0.0.0/24`, which the table lists whole.
+    ipaddress.IPv4Network('192.0.0.9/32'): True,
+    ipaddress.IPv4Network('192.0.0.10/32'): True,
+    # Deprecated, with no value: the 6to4 relay anycast prefix is not listed, and the former ORCHID
+    # prefix falls back to `2001::/23`.
+    ipaddress.IPv4Network('192.88.99.0/24'): False,
+    ipaddress.IPv6Network('2001:10::/28'): True,
+}
+# Rows that `is_private_ip` decodes to the IPv4 they embed and judges by that IPv4, as the 6to4, NAT64 and
+# IPv4-mapped cases in `TestIsPrivateIp` check.
+_IANA_ROWS_DECODED: frozenset[_IanaNetwork] = frozenset(
+    {
+        ipaddress.IPv6Network('::ffff:0:0/96'),  # IPv4-mapped
+        ipaddress.IPv6Network('64:ff9b::/96'),  # NAT64 well-known prefix
+        ipaddress.IPv6Network('64:ff9b:1::/48'),  # NAT64 local-use prefix
+        ipaddress.IPv6Network('2002::/16'),  # 6to4, `N/A`
+    }
+)
 
 
 class TestIsPrivateIp:
@@ -114,10 +181,13 @@ class TestIsPrivateIp:
             '192.0.0.1',  # IETF Protocol Assignments (RFC 6890)
             '192.0.0.170',  # NAT64 well-known address
             '192.0.2.1',  # TEST-NET-1
+            '192.0.2.255',
             '198.18.0.1',  # Network benchmarking (RFC 2544)
             '198.19.255.255',
             '198.51.100.1',  # TEST-NET-2
+            '198.51.100.255',
             '203.0.113.1',  # TEST-NET-3
+            '203.0.113.255',
             '224.0.0.1',  # Multicast (RFC 5771)
             '239.255.255.255',
             '240.0.0.1',  # Reserved for future use
@@ -127,19 +197,38 @@ class TestIsPrivateIp:
             # IPv6 link-local
             'fe80::1',
             'fe80::ffff:ffff:ffff:ffff',
+            'febf:ffff:ffff:ffff:ffff:ffff:ffff:ffff',  # the next address, fec0::, is site-local
             # IPv6 unique local
             'fc00::1',
             'fdff:ffff:ffff:ffff:ffff:ffff:ffff:ffff',
+            # IPv6 site-local (deprecated by RFC 3879)
+            'fec0::1',
+            'feff:ffff:ffff:ffff:ffff:ffff:ffff:ffff',
             # IPv6 6to4 (can embed private IPv4)
             '2002::1',
             '2002:c0a8:0101::1',  # Embeds 192.168.1.1
             '2002:0a00:0001::1',  # Embeds 10.0.0.1
             # IPv6 IANA-reserved / special-purpose ranges
             '::',  # Unspecified
+            '::ffff:0:10.0.0.1',  # IPv4-translated (RFC 2765)
+            '::ffff:0:127.0.0.1',
+            '::ffff:0:255.255.255.255',
             '100::1',  # Discard prefix (RFC 6666)
+            '100::ffff:ffff:ffff:ffff',  # the next address opens the dummy prefix
+            '100:0:0:1::1',  # Dummy prefix (RFC 9780)
+            '100:0:0:1:ffff:ffff:ffff:ffff',
             '2001::1',  # Teredo tunneling (RFC 4380)
+            '2001:0:ffff:ffff:ffff:ffff:ffff:ffff',
+            '2001:2::1',  # Benchmarking (RFC 5180)
+            '2001:2:0:ffff:ffff:ffff:ffff:ffff',
             '2001:db8::1',  # Documentation (RFC 3849)
+            '2001:db8:ffff:ffff:ffff:ffff:ffff:ffff',
+            '3fff::1',  # Documentation (RFC 9637)
+            '3fff:fff:ffff:ffff:ffff:ffff:ffff:ffff',
+            '5f00::1',  # Segment Routing (SRv6) SIDs (RFC 9602)
+            '5f00:ffff:ffff:ffff:ffff:ffff:ffff:ffff',
             'ff02::1',  # Multicast (RFC 4291)
+            'ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff',  # the last IPv6 address
             # NAT64 well-known prefix (RFC 6052) wrapping a private IPv4
             '64:ff9b::192.168.1.1',
             '64:ff9b::a9fe:a9fe',  # Wraps 169.254.169.254
@@ -153,6 +242,8 @@ class TestIsPrivateIp:
             # ISATAP (RFC 5214) with a public prefix, embedding a private/link-local IPv4
             '2606:4700::5efe:192.168.1.1',
             '2606:4700::200:5efe:169.254.169.254',
+            # ISATAP in a globally reachable row of 2001::/23 (AMT), embedding a private IPv4
+            '2001:3::5efe:192.168.1.1',
         ],
     )
     def test_private_ips_detected(self, ip: str) -> None:
@@ -169,6 +260,16 @@ class TestIsPrivateIp:
             # Public IPv6
             '2001:4860:4860::8888',
             '2606:4700:4700::1111',
+            # The first address past a special-purpose range
+            '192.0.3.0',  # TEST-NET-1
+            '198.51.101.0',  # TEST-NET-2
+            '203.0.114.0',  # TEST-NET-3
+            '::ffff:1:0:0',  # IPv4-translated
+            '100:0:0:2::',  # Dummy prefix
+            '2001:200::',  # IETF Protocol Assignments
+            '2001:db9::',  # Documentation (RFC 3849)
+            '3fff:1000::',  # Documentation (RFC 9637)
+            '5f01::',  # Segment Routing (SRv6) SIDs
         ],
     )
     def test_public_ips_allowed(self, ip: str) -> None:
@@ -225,9 +326,8 @@ class TestIsPrivateIp:
     def test_domain_key_folds_unicode_and_punycode(self, host: str, entry: str) -> None:
         """The two spellings of an internationalized name key the same.
 
-        Asserted on `_domain_key` rather than through `safe_download`, because a raw unicode
-        `Host` header cannot be sent at all (`httpx2.Request` raises `UnicodeEncodeError` on
-        it), so such a URL is unreachable for reasons that have nothing to do with matching.
+        Pins the key function itself. `test_domain_lists_use_the_browser_encoding_of_deviation_characters`
+        drives the same matching through `safe_download`.
         """
         assert _domain_key(host) == _domain_key(entry)
 
@@ -262,6 +362,35 @@ class TestIsPrivateIp:
         assert is_private_ip('not-an-ip') is True
         assert is_private_ip('') is True
 
+    @pytest.mark.parametrize(
+        'address',
+        dict.fromkeys(
+            address
+            for row in _IANA_ROWS
+            if row not in _IANA_ROWS_DECODED
+            for address in (row[0], row[row.num_addresses // 2], row[-1])
+        ),
+        ids=str,
+    )
+    def test_matches_iana_special_purpose_registries(
+        self, address: ipaddress.IPv4Address | ipaddress.IPv6Address
+    ) -> None:
+        """An address is blocked exactly when the most specific IANA row holding it is not globally reachable.
+
+        A row in `_IANA_ROW_OVERRIDES` is judged by its override instead, and the rows in `_IANA_ROWS_DECODED`
+        are left to the embedded-IPv4 cases. The first, middle and last address of every row outside
+        `_IANA_ROWS_DECODED` are checked, so a wrong prefix length fails.
+        """
+        row = max((row for row in _IANA_ROWS if address in row), key=lambda row: row.prefixlen)
+        blocked = _IANA_ROW_OVERRIDES.get(row, not _IANA_ROWS[row])
+        assert is_private_ip(str(address)) is blocked, f'IANA row {row}'
+
+    def test_iana_rows_without_a_verdict_are_explicit(self) -> None:
+        """Every IANA row with no `Globally Reachable` value is judged explicitly, and every explicit row is in IANA's registries."""
+        explicit = _IANA_ROW_OVERRIDES.keys() | _IANA_ROWS_DECODED
+        assert {row for row, reachable in _IANA_ROWS.items() if reachable is None} <= explicit
+        assert explicit <= _IANA_ROWS.keys()
+
 
 class TestIsCloudMetadataIp:
     """Tests for is_cloud_metadata_ip function."""
@@ -276,6 +405,8 @@ class TestIsCloudMetadataIp:
             '100.100.100.200',  # Alibaba Cloud
             '192.0.0.192',  # Oracle Cloud (Classic)
             '169.254.42.42',  # Scaleway
+            '169.254.0.23',  # Tencent Cloud
+            '::ffff:169.254.0.23',  # IPv4-mapped form of Tencent Cloud metadata
             'fd00:ec2::254',  # AWS EC2 IMDS IPv6
             'fd00:ec2::23',  # AWS EKS Pod Identity Agent IPv6
             'fd20:ce::254',  # GCP IPv6 (IPv6-only instances)
@@ -493,6 +624,14 @@ class TestExtractHostAndPort:
         assert port == 443
         assert is_https is True
 
+    def test_semicolon_parameters_preserved(self) -> None:
+        """A `;params` segment is part of the path, so it has to survive the rebuild of the request path."""
+        hostname, path, port, is_https = extract_host_and_port('https://example.com/path;param?x=1#frag')
+        assert hostname == 'example.com'
+        assert path == '/path;param?x=1#frag'
+        assert port == 443
+        assert is_https is True
+
     def test_empty_path(self) -> None:
         hostname, path, port, is_https = extract_host_and_port('https://example.com')
         assert hostname == 'example.com'
@@ -625,6 +764,11 @@ class TestValidateAndResolveUrl:
         with pytest.raises(ValueError, match='Access to cloud metadata service'):
             await validate_and_resolve_url('http://metadata.aliyun.internal/path', allow_local=True)
 
+    async def test_tencent_cloud_metadata_always_blocked(self, mock_dns: AsyncMock) -> None:
+        mock_dns.return_value = [(2, 1, 6, '', ('169.254.0.23', 0))]
+        with pytest.raises(ValueError, match='Access to cloud metadata service'):
+            await validate_and_resolve_url('http://metadata.tencentyun.com/latest/meta-data/', allow_local=True)
+
     @pytest.mark.parametrize(
         'url',
         [
@@ -676,10 +820,15 @@ class TestValidateAndResolveUrl:
             await validate_and_resolve_url('http://attacker.example.com/path', allow_local=True)
 
     async def test_zone_scoped_link_local_still_reachable_with_allow_local(self) -> None:
-        """A zone is dropped for classification only; the connection still carries it."""
+        """A zone is dropped for classification only, and reaches the socket layer in the spelling it reads.
+
+        A URL writes the zone identifier's `%` as `%25` (RFC 6874), and `socket` reads the digits after a bare
+        `%` as the zone number, so `%251` names zone 1: the connect URL has to say `%1` or the request goes out
+        of interface 251.
+        """
         resolved = await validate_and_resolve_url('http://[fe80::1%251]/status', allow_local=True)
-        assert resolved.resolved_ip == 'fe80::1%251'
-        assert build_url_with_ip(resolved) == 'http://[fe80::1%251]/status'
+        assert resolved.resolved_ip == 'fe80::1%1'
+        assert build_url_with_ip(resolved) == 'http://[fe80::1%1]/status'
 
     async def test_zone_scoped_private_ip_blocked_by_default(self) -> None:
         with pytest.raises(ValueError, match='Access to private/internal IP address'):
@@ -755,6 +904,28 @@ def chunked_stream_response(chunks: list[bytes], *, content_encoding: str | None
 class TestSafeDownload:
     """Tests for safe_download function."""
 
+    def test_public_from_models(self) -> None:
+        """`pydantic_ai.models.safe_download` is the function `download_item` and `web_fetch_tool` use."""
+        assert models.safe_download is safe_download
+
+    def test_parameters_after_url_are_keyword_only(self) -> None:
+        url, *options = inspect.signature(models.safe_download).parameters.values()
+        assert url.kind is inspect.Parameter.POSITIONAL_OR_KEYWORD
+        assert options
+        assert all(option.kind is inspect.Parameter.KEYWORD_ONLY for option in options)
+
+    async def test_private_ip_error_names_allow_local(self, mock_dns: AsyncMock, mock_ssrf_client: MagicMock) -> None:
+        """A direct caller is pointed at `allow_local`, and a file URL user at `force_download`."""
+        mock_dns.return_value = [(2, 1, 6, '', ('192.168.1.1', 0))]
+
+        with pytest.raises(ValueError) as exc_info:
+            await models.safe_download('http://internal.local/file.txt')
+        assert str(exc_info.value) == (
+            'Access to private/internal IP address (192.168.1.1) is blocked. '
+            "Pass `allow_local=True` to allow local network access, or set `force_download='allow-local'` on a file URL."
+        )
+        mock_ssrf_client.return_value.get.assert_not_called()
+
     async def test_negative_max_bytes_rejected(self) -> None:
         with pytest.raises(ValueError, match='max_bytes must be non-negative'):
             await safe_download('https://example.com/file.txt', max_bytes=-1)
@@ -780,6 +951,49 @@ class TestSafeDownload:
         assert call_args[1]['headers']['Host'] == 'example.com'
         assert call_args[1]['extensions'] == {'sni_hostname': 'example.com'}
 
+    @pytest.mark.skipif(
+        Version(version('httpx2')) < Version('2.13.1'),
+        reason='`httpcore2` before 2.13.1 ignores `sni_hostname` in a proxy tunnel',
+    )
+    async def test_proxy_tunnel_tls_names_original_hostname(
+        self, mock_dns: AsyncMock, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Through a proxy, the TLS handshake in the `CONNECT` tunnel names the original host, not the resolved IP.
+
+        The server picks its certificate by that name. This can't be a VCR test: the handshake happens below
+        HTTPX. The local proxy captures the client's first TLS record and closes, so nothing leaves the machine.
+        """
+        mock_dns.return_value = [(2, 1, 6, '', ('93.184.215.14', 0))]
+        for var in ('http_proxy', 'https_proxy', 'all_proxy', 'no_proxy', 'ssl_cert_file', 'ssl_cert_dir'):
+            monkeypatch.delenv(var, raising=False)
+            monkeypatch.delenv(var.upper(), raising=False)
+
+        tunnels: list[tuple[bytes, bytes]] = []
+
+        async def capture_tunnel(stream: SocketStream) -> None:
+            async with stream:
+                received = BufferedByteReceiveStream(stream)
+                request = await received.receive_until(b'\r\n\r\n', max_bytes=4096)
+                await stream.send(b'HTTP/1.1 200 Connection established\r\n\r\n')
+                # A TLS record header is 5 bytes, and its last two are the record's length.
+                record_header = await received.receive_exactly(5)
+                client_hello = await received.receive_exactly(int.from_bytes(record_header[3:], 'big'))
+                tunnels.append((request.partition(b'\r\n')[0], client_hello))
+
+        async with await anyio.create_tcp_listener(local_host='127.0.0.1') as listener:
+            monkeypatch.setenv('HTTPS_PROXY', f'http://127.0.0.1:{listener.extra(SocketAttribute.local_port)}')
+            async with anyio.create_task_group() as proxy:
+                proxy.start_soon(listener.serve, capture_tunnel)
+                with pytest.raises(httpx2.RequestError):
+                    await safe_download('https://example.com/file.txt')
+                proxy.cancel_scope.cancel()
+
+        ((connect, client_hello),) = tunnels
+        assert connect == b'CONNECT 93.184.215.14:443 HTTP/1.1'
+        hostname = b'example.com'
+        # Server Name Indication (RFC 6066): the `host_name` type, the name's length, then the name.
+        assert b'\x00' + len(hostname).to_bytes(2, 'big') + hostname in client_hello
+
     @pytest.mark.skipif(httpx is None, reason='legacy httpx is not installed')
     async def test_request_errors_remain_compatible_with_legacy_httpx(
         self, mock_dns: AsyncMock, mock_ssrf_client: MagicMock
@@ -799,22 +1013,33 @@ class TestSafeDownload:
         assert exc_info.value.request is request
 
     @pytest.mark.skipif(httpx is None, reason='legacy httpx is not installed')
+    @pytest.mark.parametrize('max_bytes', [None, 64])
     async def test_status_errors_remain_compatible_with_legacy_httpx(
-        self, mock_dns: AsyncMock, mock_ssrf_client: MagicMock
+        self, mock_dns: AsyncMock, mock_ssrf_client: MagicMock, max_bytes: int | None
     ) -> None:
-        """Public download errors keep matching legacy httpx status handlers when available."""
+        """Public download errors keep matching legacy httpx status handlers when available.
+
+        The status is checked before the body is read: this body fails to stream, so reading it
+        first would raise a request error instead.
+        """
         assert httpx is not None
         request = httpx2.Request('GET', 'https://93.184.215.14/file.txt')
-        response = httpx2.Response(404, request=request)
+
+        async def unreadable_body() -> AsyncIterator[bytes]:  # pragma: no cover
+            yield b'partial'
+            raise httpx2.ReadError('connection lost mid-body', request=request)
+
+        response = httpx2.Response(404, content=unreadable_body(), request=request)
         client = AsyncMock()
         client.get.return_value = response
         mock_ssrf_client.return_value = client
         mock_dns.return_value = [(2, 1, 6, '', ('93.184.215.14', 0))]
 
         with pytest.raises(httpx.HTTPStatusError) as exc_info:
-            await safe_download('https://example.com/file.txt')
+            await safe_download('https://example.com/file.txt', max_bytes=max_bytes)
 
         assert isinstance(exc_info.value, httpx2.HTTPStatusError)
+        assert str(exc_info.value) == str(exc_info.value.__cause__)
         assert exc_info.value.request is request
         assert exc_info.value.response is response
 
@@ -863,20 +1088,38 @@ class TestSafeDownload:
         assert exc_info.value.request.url.path == '/file.txt'
 
     @pytest.mark.parametrize(
-        ('url', 'expected_host'),
+        ('url', 'expected_url', 'expected_host'),
         [
-            ('https://example.com/file.txt', 'example.com'),
-            ('https://example.com:8443/file.txt', 'example.com:8443'),
-            ('http://example.com/file.txt', 'example.com'),
-            ('http://example.com:8080/file.txt', 'example.com:8080'),
-            ('https://[2606:4700:4700::1111]:8443/file.txt', '[2606:4700:4700::1111]:8443'),
-            ('http://93.184.215.14:8080/file.txt', '93.184.215.14:8080'),
+            ('https://example.com/file.txt', 'https://93.184.215.14/file.txt', 'example.com'),
+            ('https://example.com:8443/file.txt', 'https://93.184.215.14:8443/file.txt', 'example.com:8443'),
+            ('http://example.com/file.txt', 'http://93.184.215.14/file.txt', 'example.com'),
+            ('http://example.com:8080/file.txt', 'http://93.184.215.14:8080/file.txt', 'example.com:8080'),
+            (
+                'https://[2606:4700:4700::1111]:8443/file.txt',
+                'https://[2606:4700:4700::1111]:8443/file.txt',
+                '[2606:4700:4700::1111]:8443',
+            ),
+            (
+                'https://[2606:4700:4700::1111]/file.txt',
+                'https://[2606:4700:4700::1111]/file.txt',
+                '[2606:4700:4700::1111]',
+            ),
+            (
+                'http://[2606:4700:4700::1111]/file.txt',
+                'http://[2606:4700:4700::1111]/file.txt',
+                '[2606:4700:4700::1111]',
+            ),
+            ('http://93.184.215.14:8080/file.txt', 'http://93.184.215.14:8080/file.txt', '93.184.215.14:8080'),
         ],
     )
-    async def test_host_header_includes_non_default_port(
-        self, url: str, expected_host: str, mock_dns: AsyncMock, mock_ssrf_client: MagicMock
+    async def test_request_url_and_host_header(
+        self, url: str, expected_url: str, expected_host: str, mock_dns: AsyncMock, mock_ssrf_client: MagicMock
     ) -> None:
-        """The Host header includes the non-default port, matching the connect URL and RFC 9110 §7.2."""
+        """The request goes to the resolved IP, with the URL's host and non-default port as the Host header.
+
+        The Host header matches the connect URL and RFC 9110 §7.2, and replaces any the caller
+        passes, in any case.
+        """
         mock_response = AsyncMock()
         mock_response.is_redirect = False
         mock_response.raise_for_status = lambda: None
@@ -887,10 +1130,14 @@ class TestSafeDownload:
         mock_client.get.return_value = mock_response
         mock_ssrf_client.return_value = mock_client
 
-        await safe_download(url)
+        await safe_download(
+            url, headers={'Host': 'attacker.example', 'host': 'attacker.example', 'HOST': 'attacker.example'}
+        )
 
         call_args = mock_client.get.call_args
-        assert call_args[1]['headers']['Host'] == expected_host
+        assert call_args[0][0] == expected_url
+        sent_host = {name: value for name, value in call_args[1]['headers'].items() if name.lower() == 'host'}
+        assert sent_host == {'Host': expected_host}
 
     @pytest.fixture
     def serve_requests(self, mock_dns: AsyncMock, monkeypatch: pytest.MonkeyPatch) -> Callable[[RequestHandler], None]:
@@ -938,13 +1185,39 @@ class TestSafeDownload:
         with pytest.raises(ValueError, match='maximum size of 100000 bytes'):
             await safe_download('https://example.com/file.txt', max_bytes=100_000)
 
+    @pytest.fixture
+    def decoded_sizes(self, monkeypatch: pytest.MonkeyPatch) -> list[int]:
+        """Records how many bytes each real zlib `decompress` call hands back to the gzip reader.
+
+        Their sum is the most decoded data the reader ever buffers, which its result alone
+        cannot show: a reader that decoded everything before checking the cap raises the same error.
+        """
+        sizes: list[int] = []
+        decompressobj = zlib.decompressobj
+
+        class CountingDecompressor:
+            def __init__(self, wbits: int) -> None:
+                self._decompressor = decompressobj(wbits)
+
+            def decompress(self, data: bytes, max_length: int = 0) -> bytes:
+                decoded = self._decompressor.decompress(data, max_length)
+                sizes.append(len(decoded))
+                return decoded
+
+            def __getattr__(self, name: str) -> object:
+                return getattr(self._decompressor, name)
+
+        monkeypatch.setattr(_ssrf.zlib, 'decompressobj', CountingDecompressor)
+        return sizes
+
     async def test_max_bytes_rejects_gzip_bomb_without_materializing_full_decoded_body(
-        self, serve_requests: Callable[[RequestHandler], None]
+        self, serve_requests: Callable[[RequestHandler], None], decoded_sizes: list[int]
     ) -> None:
         """A single highly compressible raw chunk is rejected without buffering the full expansion.
 
         `aiter_bytes` would materialize the entire decoded bomb before any size check; the capped
         path must use `max_length` decompression so peak decoded buffering stays near the limit.
+        It decodes exactly one byte past the limit, which tells an oversized body from one that fills it.
         """
         # ~1 MiB of zeros compresses to a tiny gzip payload delivered as one network chunk.
         encoded = gzip.compress(bytes(1_000_000))
@@ -952,19 +1225,27 @@ class TestSafeDownload:
         serve_requests(stream_response(encoded, content_encoding='gzip'))
 
         assert len(encoded) < max_bytes
-        with pytest.raises(ValueError, match=f'maximum size of {max_bytes} bytes'):
+        with pytest.raises(DownloadTooLargeError, match=f'maximum size of {max_bytes} bytes'):
             await safe_download('https://example.com/file.txt', max_bytes=max_bytes)
+        assert sum(decoded_sizes) == max_bytes + 1
 
+    @pytest.mark.parametrize('split', [False, True], ids=['one-chunk', 'two-chunks'])
     async def test_max_bytes_rejects_oversized_encoded_body(
-        self, serve_requests: Callable[[RequestHandler], None]
+        self, serve_requests: Callable[[RequestHandler], None], split: bool
     ) -> None:
-        """The limit bounds the encoded stream too, so a body that decodes small can't stream on unchecked."""
+        """The limit bounds the encoded stream too, so a body that decodes small can't stream on unchecked.
+
+        The encoded size is counted across chunks, each of which fits the limit on its own.
+        """
         payload = bytes(range(256))
         encoded = gzip.compress(payload)
-        max_bytes = (len(payload) + len(encoded)) // 2
-        serve_requests(stream_response(encoded, content_encoding='gzip'))
+        max_bytes = len(encoded) - 1
+        half = len(encoded) // 2
+        chunks = [encoded[:half], encoded[half:]] if split else [encoded]
+        serve_requests(chunked_stream_response(chunks, content_encoding='gzip'))
 
-        with pytest.raises(ValueError, match=f'maximum size of {max_bytes} bytes'):
+        assert len(payload) < max_bytes
+        with pytest.raises(DownloadTooLargeError, match=f'maximum size of {max_bytes} bytes'):
             await safe_download('https://example.com/file.txt', max_bytes=max_bytes)
 
     async def test_max_bytes_decodes_compressed_body_once(
@@ -988,6 +1269,8 @@ class TestSafeDownload:
 
         assert response.content == b'streamed content'
         assert 'content-encoding' not in response.headers
+        # The encoded body's length no longer applies.
+        assert response.headers['content-length'] == str(len(b'streamed content'))
 
     async def test_max_bytes_follows_redirect(self, serve_requests: Callable[[RequestHandler], None]) -> None:
         """A bounded download closes each streamed redirect hop before re-requesting."""
@@ -1012,13 +1295,28 @@ class TestSafeDownload:
         response = await safe_download('https://example.com/file.txt', max_bytes=64)
         assert response.content == b'streamed content'
 
+    @pytest.mark.parametrize('max_bytes', [0, 16])
     async def test_max_bytes_rejects_oversized_streamed_identity_body(
-        self, serve_requests: Callable[[RequestHandler], None]
+        self, serve_requests: Callable[[RequestHandler], None], max_bytes: int
     ) -> None:
+        """`max_bytes=0` is a limit like any other, not a missing one."""
         serve_requests(stream_response(b'content longer than the limit'))
 
-        with pytest.raises(ValueError, match='maximum size of 16 bytes'):
-            await safe_download('https://example.com/file.txt', max_bytes=16)
+        with pytest.raises(DownloadTooLargeError, match=f'maximum size of {max_bytes} bytes'):
+            await safe_download('https://example.com/file.txt', max_bytes=max_bytes)
+
+    async def test_default_max_bytes_rejects_oversized_body(
+        self, serve_requests: Callable[[RequestHandler], None], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Without `max_bytes`, a body over the default 50 MiB limit is refused."""
+        assert DEFAULT_MAX_DOWNLOAD_BYTES == models._MAX_FILE_URL_DOWNLOAD_BYTES == 50 * 1024 * 1024  # pyright: ignore[reportPrivateUsage]
+        assert inspect.signature(safe_download).parameters['max_bytes'].default is DEFAULT_MAX_DOWNLOAD_BYTES
+        assert safe_download.__kwdefaults__ is not None
+        monkeypatch.setitem(safe_download.__kwdefaults__, 'max_bytes', 1024)
+        serve_requests(stream_response(bytes(1025)))
+
+        with pytest.raises(DownloadTooLargeError, match='maximum size of 1024 bytes'):
+            await safe_download('https://example.com/file.txt')
 
     @pytest.mark.parametrize('max_bytes', [None, 64])
     async def test_x_gzip_alias(self, serve_requests: Callable[[RequestHandler], None], max_bytes: int | None) -> None:
@@ -1076,17 +1374,19 @@ class TestSafeDownload:
     async def test_rejects_corrupt_gzip_member(
         self, serve_requests: Callable[[RequestHandler], None], max_bytes: int | None
     ) -> None:
-        """CRC failures consistently use HTTPX's content-decoding error type."""
+        """CRC failures consistently use HTTPX's content-decoding error type, carrying zlib's reason."""
         encoded = bytearray(gzip.compress(b'corrupt gzip body'))
         encoded[-8] ^= 0xFF
         serve_requests(stream_response(bytes(encoded), content_encoding='gzip'))
 
-        with pytest.raises(httpx2.DecodingError) as exc_info:
+        with pytest.raises(
+            httpx2.DecodingError, match=r'^Invalid gzip response body: Error -3 while decompressing data: '
+        ) as exc_info:
             await safe_download('https://example.com/file.txt', max_bytes=max_bytes)
 
         assert exc_info.value.request.url.path == '/file.txt'
 
-    @pytest.mark.parametrize('max_bytes', [None, 512])
+    @pytest.mark.parametrize('max_bytes', [None, 0, 512])
     async def test_accepts_empty_gzip_body(
         self, serve_requests: Callable[[RequestHandler], None], max_bytes: int | None
     ) -> None:
@@ -1110,15 +1410,20 @@ class TestSafeDownload:
         assert response.content == b'firstsecond'
 
     async def test_max_bytes_applies_across_gzip_members(
-        self, serve_requests: Callable[[RequestHandler], None]
+        self, serve_requests: Callable[[RequestHandler], None], decoded_sizes: list[int]
     ) -> None:
-        """The decoded-size limit is cumulative across concatenated gzip members."""
+        """The decoded-size limit is cumulative across concatenated gzip members.
+
+        The later member is decoded only up to what is left of the limit, plus the one byte that
+        shows the body is oversized.
+        """
         encoded = gzip.compress(b'a' * 40) + gzip.compress(b'b' * 40)
         assert len(encoded) < 64
         serve_requests(stream_response(encoded, content_encoding='gzip'))
 
-        with pytest.raises(ValueError, match='maximum size of 64 bytes'):
+        with pytest.raises(DownloadTooLargeError, match='maximum size of 64 bytes'):
             await safe_download('https://example.com/file.txt', max_bytes=64)
+        assert sum(decoded_sizes) == 64 + 1
 
     async def test_max_bytes_strips_identity_from_content_encoding(
         self, serve_requests: Callable[[RequestHandler], None]
@@ -1129,39 +1434,84 @@ class TestSafeDownload:
         response = await safe_download('https://example.com/file.txt', max_bytes=64)
         assert response.content == payload
 
-    @pytest.mark.parametrize('coding', ['br', 'zstd', 'deflate', 'gzip, deflate', 'not-a-real-coding'])
+    # Content codings the bounded gzip reader does not handle, each with a body encoded in it.
+    _NON_GZIP_CODINGS = [
+        # `brotli.compress(b'decoded by httpx2')`
+        pytest.param('br', bytes.fromhex('0b08806465636f6465642062792068747470783203'), id='br'),
+        # `compression.zstd.compress(b'decoded by httpx2')`
+        pytest.param('zstd', bytes.fromhex('28b52ffd20118900006465636f64656420627920687474707832'), id='zstd'),
+        pytest.param('deflate', zlib.compress(b'decoded by httpx2'), id='deflate'),
+        pytest.param('gzip, deflate', zlib.compress(gzip.compress(b'decoded by httpx2')), id='gzip, deflate'),
+        pytest.param('not-a-real-coding', b'decoded by httpx2', id='not-a-real-coding'),
+    ]
+
+    @pytest.mark.parametrize(('coding', 'encoded'), _NON_GZIP_CODINGS)
     async def test_max_bytes_rejects_unsupported_content_encoding(
-        self, serve_requests: Callable[[RequestHandler], None], coding: str
+        self, serve_requests: Callable[[RequestHandler], None], coding: str, encoded: bytes
     ) -> None:
         """Brotli/zstd/deflate/stacked/unknown codings are rejected rather than decoded unsafely."""
-
-        def handle_request(request: httpx2.Request) -> httpx2.Response:
-            # Body is never read: unsupported content-coding is rejected before streaming.
-            async def stream() -> AsyncIterator[bytes]:  # pragma: no cover
-                yield b'x'
-
-            return httpx2.Response(200, content=stream(), headers={'content-encoding': coding}, request=request)
-
-        serve_requests(handle_request)
+        serve_requests(stream_response(encoded, content_encoding=coding))
 
         with pytest.raises(ValueError, match='Unsupported content-encoding for bounded download'):
             await safe_download('https://example.com/file.txt', max_bytes=64)
 
-    async def test_max_bytes_sets_bounded_accept_encoding(
-        self, serve_requests: Callable[[RequestHandler], None]
+    @pytest.mark.parametrize(('coding', 'encoded'), _NON_GZIP_CODINGS)
+    async def test_unbounded_download_leaves_content_encoding_to_httpx2(
+        self, serve_requests: Callable[[RequestHandler], None], coding: str, encoded: bytes
     ) -> None:
-        """Bounded downloads negotiate only encodings that can be size-limited while streaming."""
-        seen: dict[str, str] = {}
+        """With `max_bytes=None` (the unbounded opt-in), codings other than a single gzip are httpx2's to decode.
+
+        httpx2 decodes what it supports on this install and passes the rest through, so the
+        download matches what httpx2 makes of the same response on its own.
+        """
+        serve_requests(stream_response(encoded, content_encoding=coding))
+
+        response = await safe_download('https://example.com/file.txt', max_bytes=None)
+
+        assert response.content == httpx2.Response(200, content=encoded, headers={'content-encoding': coding}).content
+
+    @pytest.mark.parametrize(
+        ('headers', 'expected'),
+        [
+            pytest.param(None, 'identity, gzip', id='bounded'),
+            pytest.param({'accept-encoding': 'identity'}, 'identity', id='caller-lowercase'),
+            pytest.param({'ACCEPT-ENCODING': 'gzip'}, 'gzip', id='caller-uppercase'),
+        ],
+    )
+    async def test_max_bytes_sets_bounded_accept_encoding(
+        self, serve_requests: Callable[[RequestHandler], None], headers: dict[str, str] | None, expected: str
+    ) -> None:
+        """Bounded downloads negotiate only encodings that can be size-limited while streaming.
+
+        A caller's own `Accept-Encoding`, in any case, is sent instead.
+        """
+        seen: list[str] = []
 
         def handle_request(request: httpx2.Request) -> httpx2.Response:
-            seen['accept-encoding'] = request.headers.get('accept-encoding', '')
+            seen.extend(request.headers.get_list('accept-encoding'))
             return stream_response(b'ok')(request)
 
         serve_requests(handle_request)
 
-        response = await safe_download('https://example.com/file.txt', max_bytes=64)
+        response = await safe_download('https://example.com/file.txt', headers=headers, max_bytes=64)
         assert response.content == b'ok'
-        assert seen['accept-encoding'] == 'identity, gzip'
+        assert seen == [expected]
+
+    async def test_unbounded_download_sends_the_client_default_accept_encoding(
+        self, serve_requests: Callable[[RequestHandler], None]
+    ) -> None:
+        """With `max_bytes=None`, the client's default `Accept-Encoding` goes out unchanged."""
+        seen: list[str] = []
+
+        def handle_request(request: httpx2.Request) -> httpx2.Response:
+            seen.extend(request.headers.get_list('accept-encoding'))
+            return stream_response(b'ok')(request)
+
+        serve_requests(handle_request)
+
+        response = await safe_download('https://example.com/file.txt', max_bytes=None)
+        assert response.content == b'ok'
+        assert seen == [httpx2.AsyncClient().headers['accept-encoding']]
 
     async def test_max_bytes_rejects_oversized_preloaded_body(
         self, serve_requests: Callable[[RequestHandler], None]
@@ -1184,12 +1534,22 @@ class TestSafeDownload:
         with pytest.raises(ValueError, match='maximum size of 64 bytes'):
             await safe_download('https://example.com/file.txt', max_bytes=64)
 
+    @pytest.mark.parametrize(
+        ('payload', 'max_bytes'),
+        [
+            pytest.param(b'x' * 100, 100, id='decoded-size-at-cap'),
+            pytest.param(bytes(range(256)), len(gzip.compress(bytes(range(256)))), id='encoded-size-at-cap'),
+        ],
+    )
     async def test_max_bytes_accepts_gzip_body_exactly_at_cap_with_split_trailer(
-        self, serve_requests: Callable[[RequestHandler], None]
+        self, serve_requests: Callable[[RequestHandler], None], payload: bytes, max_bytes: int
     ) -> None:
-        """A valid gzip body whose size equals the cap must not fail when the trailer is a separate chunk."""
-        payload = b'x' * 100
+        """A valid gzip body whose size equals the cap must not fail when the trailer is a separate chunk.
+
+        Either size can be the one at the cap: the decoded body, or the encoded stream.
+        """
         encoded = gzip.compress(payload)
+        assert max(len(payload), len(encoded)) == max_bytes
 
         def handle_request(request: httpx2.Request) -> httpx2.Response:
             async def stream() -> AsyncIterator[bytes]:
@@ -1200,7 +1560,7 @@ class TestSafeDownload:
 
         serve_requests(handle_request)
 
-        response = await safe_download('https://example.com/file.txt', max_bytes=100)
+        response = await safe_download('https://example.com/file.txt', max_bytes=max_bytes)
         assert response.content == payload
 
     async def test_max_bytes_rejects_gzip_flush_overflow(
@@ -1213,7 +1573,9 @@ class TestSafeDownload:
             unused_data = b''
 
             def decompress(self, data: bytes, max_length: int = 0) -> bytes:
-                return b'abcd'
+                # No output for no input, like zlib: a decoder that drains until the output
+                # runs dry, as httpx2's does, would otherwise loop forever on this fake.
+                return b'abcd' if data else b''
 
             @property
             def unconsumed_tail(self) -> bytes:
@@ -1258,7 +1620,18 @@ class TestSafeDownload:
 
         assert exc_info.value.request.url.path == '/file.txt'
 
-    async def test_redirect_followed(self, mock_dns: AsyncMock, mock_ssrf_client: MagicMock) -> None:
+    @pytest.mark.parametrize(
+        ('redirect_ip', 'allow_local'),
+        [('140.82.114.4', False), ('192.168.1.1', True)],
+        ids=['public', 'private-with-allow-local'],
+    )
+    async def test_redirect_followed(
+        self, mock_dns: AsyncMock, mock_ssrf_client: MagicMock, redirect_ip: str, allow_local: bool
+    ) -> None:
+        """Each hop goes to its own resolved IP and TLS name, and `allow_local` applies to every hop.
+
+        Both responses are closed.
+        """
         redirect_response = AsyncMock()
         redirect_response.is_redirect = True
         redirect_response.headers = {'location': 'https://cdn.example.com/file.txt'}
@@ -1270,35 +1643,61 @@ class TestSafeDownload:
 
         mock_dns.side_effect = [
             [(2, 1, 6, '', ('93.184.215.14', 0))],
-            [(2, 1, 6, '', ('140.82.114.4', 0))],
+            [(2, 1, 6, '', (redirect_ip, 0))],
         ]
 
         mock_client = AsyncMock()
         mock_client.get.side_effect = [redirect_response, final_response]
         mock_ssrf_client.return_value = mock_client
 
-        response = await safe_download('https://example.com/file.txt')
+        response = await safe_download('https://example.com/file.txt', allow_local=allow_local)
         assert response.content == b'final content'
         assert mock_client.get.call_count == 2
 
-    async def test_redirect_to_private_ip_blocked(self, mock_dns: AsyncMock, mock_ssrf_client: MagicMock) -> None:
+        second_call = mock_client.get.call_args_list[1]
+        assert second_call[0][0] == f'https://{redirect_ip}/file.txt'
+        assert second_call[1]['headers']['Host'] == 'cdn.example.com'
+        assert second_call[1]['extensions'] == {'sni_hostname': 'cdn.example.com'}
+        redirect_response.aclose.assert_awaited_once()
+        final_response.aclose.assert_awaited_once()
+
+    @pytest.mark.parametrize(
+        ('redirect_ip', 'allow_local', 'error'),
+        [
+            ('192.168.1.1', False, 'Access to private/internal IP address (192.168.1.1) is blocked.'),
+            ('169.254.169.254', False, 'Access to cloud metadata service (169.254.169.254) is blocked'),
+            ('169.254.169.254', True, 'Access to cloud metadata service (169.254.169.254) is blocked'),
+        ],
+    )
+    async def test_redirect_to_private_ip_blocked(
+        self, mock_dns: AsyncMock, mock_ssrf_client: MagicMock, redirect_ip: str, allow_local: bool, error: str
+    ) -> None:
+        """A redirect hop is validated like the first one, before it is requested.
+
+        A metadata IP is blocked even with `allow_local=True`.
+        """
         redirect_response = AsyncMock()
         redirect_response.is_redirect = True
         redirect_response.headers = {'location': 'http://internal.local/file.txt'}
 
         mock_dns.side_effect = [
             [(2, 1, 6, '', ('93.184.215.14', 0))],
-            [(2, 1, 6, '', ('192.168.1.1', 0))],
+            [(2, 1, 6, '', (redirect_ip, 0))],
         ]
 
         mock_client = AsyncMock()
         mock_client.get.return_value = redirect_response
         mock_ssrf_client.return_value = mock_client
 
-        with pytest.raises(ValueError, match='Access to private/internal IP address'):
-            await safe_download('https://example.com/file.txt')
+        with pytest.raises(ValueError, match=re.escape(error)):
+            await safe_download('https://example.com/file.txt', allow_local=allow_local)
+        assert mock_client.get.call_count == 1
 
-    async def test_max_redirects_exceeded(self, mock_dns: AsyncMock, mock_ssrf_client: MagicMock) -> None:
+    @pytest.mark.parametrize('max_redirects', [None, 0, 3])
+    async def test_max_redirects_exceeded(
+        self, mock_dns: AsyncMock, mock_ssrf_client: MagicMock, max_redirects: int | None
+    ) -> None:
+        """The redirect past the limit raises without being requested; `None` leaves the default limit."""
         redirect_response = AsyncMock()
         redirect_response.is_redirect = True
         redirect_response.headers = {'location': 'https://example.com/redirect'}
@@ -1309,13 +1708,34 @@ class TestSafeDownload:
         mock_client.get.return_value = redirect_response
         mock_ssrf_client.return_value = mock_client
 
-        with pytest.raises(ValueError, match=f'Too many redirects \\({_MAX_REDIRECTS + 1}\\)'):
-            await safe_download('https://example.com/file.txt')
+        limit = _MAX_REDIRECTS if max_redirects is None else max_redirects
+        with pytest.raises(ValueError, match=rf'^Too many redirects \({limit + 1}\)\. Maximum allowed: {limit}$'):
+            if max_redirects is None:
+                await safe_download('https://example.com/file.txt')
+            else:
+                await safe_download('https://example.com/file.txt', max_redirects=max_redirects)
+        assert mock_client.get.call_count == limit + 1
 
-    async def test_relative_redirect_resolved(self, mock_dns: AsyncMock, mock_ssrf_client: MagicMock) -> None:
+    @pytest.mark.parametrize(
+        ('location', 'expected_url'),
+        [
+            ('/new-path/file.txt', 'https://93.184.215.14/new-path/file.txt'),
+            ('file2.txt', 'https://93.184.215.14/old-path/file2.txt'),
+            # A query-only or fragment-only reference keeps the current path, rather than resolving to the
+            # directory index (RFC 3986 §5.3).
+            ('?page=2', 'https://93.184.215.14/old-path/file.txt?page=2'),
+            ('#section', 'https://93.184.215.14/old-path/file.txt?old=1#section'),
+            # A network-path reference keeps the scheme and its `;params` segment.
+            ('//other.example/path;param?x=1', 'https://93.184.215.14/path;param?x=1'),
+        ],
+        ids=['absolute-path', 'relative-path', 'query-only', 'fragment-only', 'network-path-with-params'],
+    )
+    async def test_relative_redirect_resolved(
+        self, mock_dns: AsyncMock, mock_ssrf_client: MagicMock, location: str, expected_url: str
+    ) -> None:
         redirect_response = AsyncMock()
         redirect_response.is_redirect = True
-        redirect_response.headers = {'location': '/new-path/file.txt'}
+        redirect_response.headers = {'location': location}
 
         final_response = AsyncMock()
         final_response.is_redirect = False
@@ -1328,11 +1748,11 @@ class TestSafeDownload:
         mock_client.get.side_effect = [redirect_response, final_response]
         mock_ssrf_client.return_value = mock_client
 
-        response = await safe_download('https://example.com/old-path/file.txt')
+        response = await safe_download('https://example.com/old-path/file.txt?old=1')
         assert response.content == b'final content'
 
         second_call = mock_client.get.call_args_list[1]
-        assert '/new-path/file.txt' in second_call[0][0]
+        assert second_call[0][0] == expected_url
 
     async def test_missing_location_header(self, mock_dns: AsyncMock, mock_ssrf_client: MagicMock) -> None:
         redirect_response = AsyncMock()
@@ -1447,12 +1867,13 @@ class TestSafeDownload:
         assert sent_cookies == [None, 'sid=a']
 
     @pytest.mark.parametrize(
-        ('start_url', 'redirect_url', 'set_cookie', 'expected_cookie'),
+        ('start_url', 'redirect_url', 'set_cookie', 'headers', 'expected_cookie'),
         [
             pytest.param(
                 'https://a.example/start',
                 'https://a.example/download',
                 'sid=secret; Path=/',
+                None,
                 'sid=secret',
                 id='same-host',
             ),
@@ -1461,12 +1882,14 @@ class TestSafeDownload:
                 'https://cdn.example.com/download',
                 'sid=secret; Domain=example.com; Path=/',
                 None,
+                None,
                 id='domain-cookie-not-shared-between-hosts',
             ),
             pytest.param(
                 'https://attacker.co.uk/start',
                 'https://bank.co.uk/download',
                 'sid=secret; Domain=co.uk; Path=/',
+                None,
                 None,
                 id='public-suffix-cookie-not-shared-between-hosts',
             ),
@@ -1475,12 +1898,14 @@ class TestSafeDownload:
                 'https://52.184.216.34/download',
                 'sid=secret; Domain=184.216.34; Path=/',
                 None,
+                None,
                 id='ip-suffix-cookie-not-shared-between-hosts',
             ),
             pytest.param(
                 'https://evil.example.com/start',
                 'https://victim.example.com/download',
                 '__Host-sid=secret; Domain=example.com; Path=/; Secure',
+                None,
                 None,
                 id='protected-cookie-not-shared-between-hosts',
             ),
@@ -1489,6 +1914,7 @@ class TestSafeDownload:
                 'https://a.example/public/download',
                 'sid=secret; Path=/private',
                 None,
+                None,
                 id='path-mismatch',
             ),
             pytest.param(
@@ -1496,14 +1922,24 @@ class TestSafeDownload:
                 'http://a.example/download',
                 'sid=secret; Secure; Path=/',
                 None,
+                None,
                 id='secure-cookie-downgrade',
             ),
             pytest.param(
                 'https://a.example:8443/start',
                 'https://a.example:9443/download',
                 'sid=secret; Path=/',
+                None,
                 'sid=secret',
                 id='cookies-ignore-port',
+            ),
+            pytest.param(
+                'https://a.example/start',
+                'https://a.example/download',
+                'sid=secret; Path=/',
+                {'cookie': 'caller=1'},
+                'caller=1',
+                id='caller-cookie-replaces-the-jar',
             ),
         ],
     )
@@ -1513,6 +1949,7 @@ class TestSafeDownload:
         start_url: str,
         redirect_url: str,
         set_cookie: str,
+        headers: dict[str, str] | None,
         expected_cookie: str | None,
     ) -> None:
         sent_cookies: list[str | None] = []
@@ -1531,7 +1968,7 @@ class TestSafeDownload:
             return httpx2.Response(200, content=b'final', request=request)
 
         serve_requests(handler)
-        await safe_download(start_url)
+        await safe_download(start_url, headers=headers)
 
         assert sent_cookies == [expected_cookie]
 
@@ -1617,7 +2054,6 @@ class TestSafeDownload:
 
     async def test_allowed_domains_blocks(self, mock_dns: AsyncMock) -> None:
         """Test that non-allowed domain is rejected."""
-        mock_dns.return_value = [(2, 1, 6, '', ('93.184.215.14', 0))]
         with pytest.raises(ValueError, match='not in the allowed domains'):
             await safe_download('https://evil.com/page', allowed_domains=['example.com'])
 
@@ -1655,14 +2091,12 @@ class TestSafeDownload:
 
     async def test_blocked_domains_blocks(self, mock_dns: AsyncMock) -> None:
         """Test that blocked domain is rejected."""
-        mock_dns.return_value = [(2, 1, 6, '', ('93.184.215.14', 0))]
         with pytest.raises(ValueError, match='is blocked'):
             await safe_download('https://evil.com/page', blocked_domains=['evil.com'])
 
     @pytest.mark.parametrize('url', ['https://evil.com./page', 'https://EVIL.com/page', 'https://Evil.Com./page'])
     async def test_blocked_domains_normalizes_host(self, url: str, mock_dns: AsyncMock) -> None:
         """A trailing FQDN dot or uppercasing must not bypass the blocked-domains list."""
-        mock_dns.return_value = [(2, 1, 6, '', ('93.184.215.14', 0))]
         with pytest.raises(ValueError, match='is blocked'):
             await safe_download(url, blocked_domains=['evil.com'])
 
@@ -1673,7 +2107,6 @@ class TestSafeDownload:
         The host side was already normalized, so an entry spelled this way silently never
         matched and the blocklist quietly did nothing.
         """
-        mock_dns.return_value = [(2, 1, 6, '', ('93.184.215.14', 0))]
         with pytest.raises(ValueError, match='is blocked'):
             await safe_download('https://evil.com/page', blocked_domains=[entry])
 
@@ -1702,7 +2135,6 @@ class TestSafeDownload:
         raw string would let the model past a correctly configured blocklist while the
         request still arrived at the blocked host.
         """
-        mock_dns.return_value = [(2, 1, 6, '', ('93.184.215.14', 0))]
         with pytest.raises(ValueError, match='is blocked'):
             await safe_download(url, blocked_domains=['evil.com'])
 
@@ -1718,9 +2150,90 @@ class TestSafeDownload:
 
         await safe_download('https://xn--bcher-kva.example/page', allowed_domains=['b\u00fccher.example'])
 
+    @pytest.mark.parametrize(
+        ('entry', 'blocked_url', 'other_url'),
+        [
+            ('fa\u00df.de', 'http://xn--fa-hia.de/', 'http://fass.de/'),
+            ('fa\u00df.de', 'http://fa\u00df.de/', 'http://fass.de/'),
+            ('fass.de', 'http://fass.de/', 'http://fa\u00df.de/'),
+            ('fass.de', 'http://fass.de/', 'http://xn--fa-hia.de/'),
+            ('\u03b1\u03c2.gr', 'http://xn--mxa8a.gr/', 'http://xn--mxa0b.gr/'),  # final sigma
+            ('\u03b1\u03c2.gr', 'http://\u03b1\u03c2.gr/', 'http://\u03b1\u03c3.gr/'),
+            ('\u03b1\u03c3.gr', 'http://xn--mxa0b.gr/', 'http://\u03b1\u03c2.gr/'),
+        ],
+    )
+    async def test_domain_lists_use_the_browser_encoding_of_deviation_characters(
+        self,
+        entry: str,
+        blocked_url: str,
+        other_url: str,
+        mock_dns: AsyncMock,
+        mock_ssrf_client: MagicMock,
+    ) -> None:
+        """`ß` and a final `\u03c2` are different from `ss` and `\u03c3`, as in a browser, and the list and the dial agree.
+
+        The stdlib `idna` codec keyed `faß.de` as `fass.de`, so a blocklist entry missed the punycode
+        spelling and an allowlist entry admitted a different domain.
+        """
+        mock_dns.return_value = [(2, 1, 6, '', ('93.184.215.14', 0))]
+        mock_client = AsyncMock()
+        mock_client.get.return_value = AsyncMock(is_redirect=False, raise_for_status=lambda: None)
+        mock_ssrf_client.return_value = mock_client
+
+        with pytest.raises(ValueError, match='is blocked'):
+            await safe_download(blocked_url, blocked_domains=[entry])
+        await safe_download(other_url, blocked_domains=[entry])
+
+        await safe_download(blocked_url, allowed_domains=[entry])
+        with pytest.raises(ValueError, match='is not in the allowed domains list'):
+            await safe_download(other_url, allowed_domains=[entry])
+
+    @pytest.mark.parametrize(
+        ('url', 'dialed'),
+        [
+            ('http://fa\u00df.de/', 'xn--fa-hia.de'),
+            ('http://\u03b1\u03c2.gr/', 'xn--mxa8a.gr'),
+            ('http://xn--fa-hia.de/', 'xn--fa-hia.de'),
+            ('http://\uff45xample.com/', 'example.com'),  # a fullwidth "e"
+        ],
+    )
+    async def test_unicode_host_is_dialed_in_the_encoding_the_lists_compare(
+        self, url: str, dialed: str, mock_dns: AsyncMock, mock_ssrf_client: MagicMock
+    ) -> None:
+        """A Unicode host is resolved and sent as `Host` in its ASCII form instead of raising `UnicodeEncodeError`."""
+        mock_dns.return_value = [(2, 1, 6, '', ('93.184.215.14', 0))]
+        mock_client = AsyncMock()
+        mock_client.get.return_value = AsyncMock(is_redirect=False, raise_for_status=lambda: None)
+        mock_ssrf_client.return_value = mock_client
+
+        await safe_download(url)
+
+        assert mock_dns.call_args.args[1] == dialed
+        assert mock_client.get.call_args.kwargs['headers']['Host'] == dialed
+
+    async def test_unencodable_unicode_host_is_a_value_error(self, mock_dns: AsyncMock) -> None:
+        """`extract_host_and_port` refuses the host before any request is built, so no recording can reach it."""
+        with pytest.raises(ValueError, match='not a valid internationalized domain name'):
+            await safe_download('http://' + '\u00df' * 64 + '.example/')
+
+    @pytest.mark.parametrize('entry', ['\u2603.net', '\u2603.NET.'])
+    async def test_blocked_entry_uts46_refuses_keys_like_its_punycode_spelling(
+        self, entry: str, mock_dns: AsyncMock
+    ) -> None:
+        """UTS 46 rejects a symbol label, which the stdlib codec encodes: its punycode URL must stay blocked."""
+        with pytest.raises(ValueError, match='is blocked'):
+            await safe_download('http://xn--n3h.net/', blocked_domains=[entry])
+
+    async def test_host_longer_than_a_dns_name_is_not_encoded(self, mock_dns: AsyncMock) -> None:
+        """A host longer than a DNS name is compared as written and refused as a URL, without reaching the encoder."""
+        # UTS 46 ignores a soft hyphen, so without the cap this host would key and dial as `example.com`.
+        host = 'exa' + '\u00ad' * 250 + 'mple.com'
+        assert _domain_key(host) == host
+        with pytest.raises(ValueError, match='not a valid internationalized domain name'):
+            await safe_download(f'http://{host}/')
+
     async def test_domain_key_falls_back_on_unencodable_host(self, mock_dns: AsyncMock) -> None:
         """A label the IDNA codec rejects is compared as-is rather than raising."""
-        mock_dns.return_value = [(2, 1, 6, '', ('93.184.215.14', 0))]
         host = 'a' * 64 + '.example'
         with pytest.raises(ValueError, match='is blocked'):
             await safe_download(f'https://{host}/page', blocked_domains=[host])
@@ -1738,11 +2251,8 @@ class TestSafeDownload:
         await safe_download('https://example.com/page', blocked_domains=['evil.com'])
 
     async def test_redirect_to_blocked_domain_rejected(self, mock_dns: AsyncMock, mock_ssrf_client: MagicMock) -> None:
-        """Test that redirects to blocked domains are caught."""
-        mock_dns.side_effect = [
-            [(2, 1, 6, '', ('93.184.215.14', 0))],
-            [(2, 1, 6, '', ('140.82.114.4', 0))],
-        ]
+        """Test that redirects to blocked domains are caught before the target is resolved."""
+        mock_dns.return_value = [(2, 1, 6, '', ('93.184.215.14', 0))]
         redirect_response = AsyncMock()
         redirect_response.is_redirect = True
         redirect_response.headers = {'location': 'https://evil.com/payload'}
@@ -1752,15 +2262,13 @@ class TestSafeDownload:
 
         with pytest.raises(ValueError, match='is blocked'):
             await safe_download('https://example.com/page', blocked_domains=['evil.com'])
+        mock_dns.assert_awaited_once()
 
     async def test_redirect_to_non_allowed_domain_rejected(
         self, mock_dns: AsyncMock, mock_ssrf_client: MagicMock
     ) -> None:
-        """Test that redirects to non-allowed domains are caught."""
-        mock_dns.side_effect = [
-            [(2, 1, 6, '', ('93.184.215.14', 0))],
-            [(2, 1, 6, '', ('140.82.114.4', 0))],
-        ]
+        """Test that redirects to non-allowed domains are caught before the target is resolved."""
+        mock_dns.return_value = [(2, 1, 6, '', ('93.184.215.14', 0))]
         redirect_response = AsyncMock()
         redirect_response.is_redirect = True
         redirect_response.headers = {'location': 'https://other.com/page'}
@@ -1770,6 +2278,28 @@ class TestSafeDownload:
 
         with pytest.raises(ValueError, match='not in the allowed domains'):
             await safe_download('https://example.com/page', allowed_domains=['example.com'])
+        mock_dns.assert_awaited_once()
+
+    @pytest.mark.parametrize(
+        ('allowed_domains', 'blocked_domains', 'error'),
+        [
+            (['example.com'], None, 'not in the allowed domains'),
+            (None, ['evil.com'], 'is blocked'),
+        ],
+    )
+    async def test_rejected_domain_is_not_resolved(
+        self, allowed_domains: list[str] | None, blocked_domains: list[str] | None, error: str, mock_dns: AsyncMock
+    ) -> None:
+        """A hostname the domain lists reject is rejected for that reason, without resolving it.
+
+        The host would resolve to a private address, so resolving first would report that instead.
+        """
+        mock_dns.return_value = [(2, 1, 6, '', ('10.0.0.1', 0))]
+        with pytest.raises(ValueError, match=error):
+            await safe_download(
+                'https://evil.com/page', allowed_domains=allowed_domains, blocked_domains=blocked_domains
+            )
+        mock_dns.assert_not_awaited()
 
 
 class TestSensitiveHeaderStrippingOnRedirects:
@@ -1785,9 +2315,10 @@ class TestSensitiveHeaderStrippingOnRedirects:
     assertions are about what we send rather than what a server replies.
     """
 
+    # One spelling per case: a caller's header names are matched case-insensitively.
     _SENSITIVE_VALUES = {
-        'Authorization': 'Bearer SECRET',
-        'Cookie': 'session=abc',
+        'authorization': 'Bearer SECRET',
+        'COOKIE': 'session=abc',
         'Proxy-Authorization': 'Basic abc',
     }
 
@@ -1964,3 +2495,94 @@ class TestDnsRebindingPrevention:
         ]
         with pytest.raises(ValueError, match='Access to private/internal IP address'):
             await validate_and_resolve_url('http://attacker.com/path', allow_local=False)
+
+
+class TestTlsServerNameForIpLiterals:
+    """The TLS server name an HTTPS request sends: none for an IP literal, zone-scoped or not, the hostname for a DNS name."""
+
+    @pytest.mark.parametrize(
+        ('url', 'sni_hostname', 'sends_server_name'),
+        [
+            ('https://93.184.215.14/', '93.184.215.14', False),
+            ('https://[fe80::1%25eth0]/', 'fe80::1', False),
+            ('https://example.com/', 'example.com', True),
+        ],
+        ids=['ipv4-literal', 'zone-scoped-ipv6-literal', 'dns-name'],
+    )
+    async def test_https_server_name_never_carries_a_zone(
+        self, mock_dns: AsyncMock, mock_ssrf_client: MagicMock, url: str, sni_hostname: str, sends_server_name: bool
+    ) -> None:
+        """The ClientHello is built below HTTPX, so no cassette records it: build it from the `sni_hostname` `safe_download` passes.
+
+        The DNS-name case is the control: it shows this capture sees a server name when one is sent.
+        """
+        mock_dns.return_value = [(2, 1, 6, '', ('93.184.215.14', 0))]
+        client = MagicMock()
+
+        async def get(request_url: str, **_: object) -> httpx2.Response:
+            return httpx2.Response(200, content=b'ok', request=httpx2.Request('GET', request_url))
+
+        client.get = AsyncMock(side_effect=get)
+        mock_ssrf_client.return_value = client
+
+        await safe_download(url, allow_local=True)
+
+        extensions = client.get.call_args.kwargs['extensions']
+        assert extensions == {'sni_hostname': sni_hostname}
+
+        # `httpcore2` passes this value to `ssl` as `server_hostname`; only a DNS name ends up in the ClientHello.
+        incoming, outgoing = ssl.MemoryBIO(), ssl.MemoryBIO()
+        connection = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT).wrap_bio(incoming, outgoing, server_hostname=sni_hostname)
+        with pytest.raises(ssl.SSLWantReadError):
+            connection.do_handshake()
+        assert (sni_hostname.encode() in outgoing.read()) is sends_server_name
+
+
+class TestIpv6ZoneIdIsABareInterfaceName:
+    """A zone written in a URL has to decode to a bare interface name."""
+
+    @pytest.mark.parametrize('zone', ['x!y', 'x;y', 'x:y', 'x*y'])
+    async def test_a_zone_must_be_a_bare_interface_name(self, mock_dns: AsyncMock, zone: str) -> None:
+        with pytest.raises(ValueError, match='not a plain token'):
+            await validate_and_resolve_url(f'http://[fe80::1%25{zone}]/', allow_local=True)
+        mock_dns.assert_not_called()
+
+    @pytest.mark.parametrize('zone', ['x%5Dy', 'x%40y', 'x%3Ay', 'x%23y', 'x%2Fy', 'x%20y', '%5D', '%', ''])
+    def test_a_decoded_zone_must_be_a_bare_interface_name(self, zone: str) -> None:
+        """Calls the helper directly: the standard library rejects most of these before `safe_download` sees them."""
+        with pytest.raises(ValueError, match='not a plain token'):
+            _ssrf._decode_zone_id(f'fe80::1%25{zone}')  # pyright: ignore[reportPrivateUsage]
+
+    @pytest.mark.parametrize('zone', ['eth0', 'en0.1', 'eth0.', 'wlan_0', 'a-b~c', '1'])
+    async def test_a_bare_interface_name_is_accepted(self, zone: str) -> None:
+        resolved = await validate_and_resolve_url(f'http://[fe80::1%25{zone}]/', allow_local=True)
+        assert resolved.resolved_ip == f'fe80::1%{zone}'
+        assert build_url_with_ip(resolved) == f'http://[fe80::1%{zone}]/'
+
+    @pytest.mark.parametrize('zone', ['x@y', 'x#y', 'x/y'])
+    def test_the_connect_url_must_name_the_validated_address(self, zone: str) -> None:
+        resolved = ResolvedUrl(resolved_ip=f'fe80::1%{zone}', hostname='host', port=80, is_https=False, path='/')
+        with pytest.raises(ValueError, match='does not name the address it resolved to'):
+            build_url_with_ip(resolved)
+
+    async def test_a_zone_scoped_host_that_cannot_be_used_as_a_request_host_raises_value_error(
+        self, mock_dns: AsyncMock, mock_ssrf_client: MagicMock, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Stands in for a host that `urlparse` of some Python versions accepts but the request layer refuses."""
+        build_url = _ssrf._build_url  # pyright: ignore[reportPrivateUsage]
+
+        def build(resolved: ResolvedUrl, host: str) -> str:
+            return 'http://host:not-a-port/' if host == resolved.hostname else build_url(resolved, host)
+
+        monkeypatch.setattr(_ssrf, '_build_url', build)
+        with pytest.raises(ValueError, match='cannot be used as a request host'):
+            await safe_download('http://[fe80::1%25eth0]/', allow_local=True)
+        mock_ssrf_client.return_value.get.assert_not_called()
+
+    async def test_a_dns_name_containing_a_percent_encoded_percent_is_not_read_as_a_zone(
+        self, mock_dns: AsyncMock
+    ) -> None:
+        mock_dns.side_effect = ValueError('could not resolve')
+        with pytest.raises(ValueError, match='could not resolve'):
+            await validate_and_resolve_url('http://a%25b!c/', allow_local=True)
+        mock_dns.assert_awaited_once()

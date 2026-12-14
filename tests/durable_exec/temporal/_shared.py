@@ -206,13 +206,16 @@ class Response:
     answers: list[Answer]
 
 
+complex_mcp_transport = StdioTransport(command='python', args=['-m', 'tests.mcp_server'])
+
+
 complex_agent = Agent(
     model,
     deps_type=Deps,
     output_type=Response,
     toolsets=[
         FunctionToolset[Deps](tools=[get_country], id='country'),
-        MCPToolset(StdioTransport(command='python', args=['-m', 'tests.mcp_server']), id='mcp', init_timeout=20),
+        MCPToolset(complex_mcp_transport, id='mcp', init_timeout=20),
         ExternalToolset(tool_defs=[ToolDefinition(name='external')], id='external'),
     ],
     tools=[get_weather],
@@ -517,6 +520,14 @@ def _scheduled_activity_count(history: WorkflowHistory) -> int:
     return len([e for e in history.events if e.HasField('activity_task_scheduled_event_attributes')])
 
 
+def scheduled_activity_types(history: WorkflowHistory) -> list[str]:
+    return [
+        event.activity_task_scheduled_event_attributes.activity_type.name
+        for event in history.events
+        if event.HasField('activity_task_scheduled_event_attributes')
+    ]
+
+
 @dataclass(kw_only=True)
 class DurableCheckpointEvent(CapabilityEvent, namespace='durability_test', name='checkpoint'):
     """A capability event for the durability tests.
@@ -531,6 +542,10 @@ class DurableCheckpointEvent(CapabilityEvent, namespace='durability_test', name=
 
 @dataclass(kw_only=True)
 class DurableUnserializableEvent(CapabilityEvent, namespace='durability_test', name='unserializable'):
-    """A capability event whose payload can't cross an activity boundary."""
+    """A capability event whose payload can't cross an activity boundary.
 
-    blob: Any
+    Its field is annotated with a builtin: a workflow sandbox that doesn't import this module can't resolve a name
+    such as `Any` from it, and every durable unit result decoded in that sandbox includes the registered events.
+    """
+
+    blob: object

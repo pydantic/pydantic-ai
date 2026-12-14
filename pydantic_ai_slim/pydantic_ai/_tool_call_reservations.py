@@ -22,9 +22,11 @@ from collections.abc import Generator, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
-from .messages import ToolCallPart
-from .usage import RunUsage
+if TYPE_CHECKING:
+    from .messages import ToolCallPart
+    from .usage import RunUsage
 
 __all__ = (
     'ToolCallReservation',
@@ -81,15 +83,24 @@ def reserved_enclosing_tool_calls(usage: RunUsage) -> int:
 
 
 class ToolCallReservation:
-    """The calls of one approved batch that are still reserved against the batch's `RunUsage`.
+    """The approved calls of one run step that are still reserved against its `RunUsage`.
 
     Calls are held by `tool_call_id`, which outlives the `ToolCallPart` an approval's `override_args` replaces.
     """
 
-    def __init__(self, usage: RunUsage, calls: Sequence[ToolCallPart]) -> None:
+    def __init__(self, usage: RunUsage) -> None:
         self.usage = usage
-        self._held = Counter(call.tool_call_id for call in calls)
-        _reserved[id(usage)] = reserved_tool_calls(usage) + len(calls)
+        self._held: Counter[str] = Counter()
+
+    def hold(self, calls: Sequence[ToolCallPart]) -> None:
+        """Reserve `calls` until each is counted or released."""
+        self._held.update(call.tool_call_id for call in calls)
+        _reserved[id(self.usage)] = reserved_tool_calls(self.usage) + len(calls)
+
+    def release_calls(self, calls: Sequence[ToolCallPart]) -> None:
+        """Release whatever is still held for `calls`, like ones a handler approves after the batch deferred them."""
+        for call in calls:
+            self.release(call.tool_call_id, self._held[call.tool_call_id])
 
     @contextmanager
     def running(self, call: ToolCallPart) -> Generator[None]:

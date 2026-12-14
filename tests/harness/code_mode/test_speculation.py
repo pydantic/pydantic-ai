@@ -11,16 +11,20 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import json
-from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Sequence
+import re
+from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Coroutine, Generator, Sequence
 from contextlib import asynccontextmanager
+from contextvars import Context
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, TypeVar
 
+import anyio
 import pytest
 
 from pydantic_ai import Agent, RunContext, Tool
 from pydantic_ai.capabilities import AbstractCapability, HandleDeferredToolCalls
-from pydantic_ai.exceptions import ApprovalRequired, UserError
+from pydantic_ai.exceptions import ApprovalRequired, ModelRetry, UsageLimitExceeded, UserError
+from pydantic_ai.in_flight import InFlightRegistry, InFlightWork
 from pydantic_ai.messages import (
     AgentStreamEvent,
     CapabilityEvent,
@@ -41,7 +45,8 @@ from pydantic_ai.tool_manager import ToolManager
 from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults, ToolDenied
 from pydantic_ai.toolsets.abstract import ToolsetTool
 from pydantic_ai.toolsets.function import FunctionToolset
-from pydantic_ai.usage import RunUsage
+from pydantic_ai.usage import RunUsage, UsageLimits
+from pydantic_ai_harness import HarnessDeprecationWarning
 from pydantic_ai_harness.code_mode import (
     CodeMode,
     CodeModeToolset,
@@ -52,8 +57,11 @@ from pydantic_ai_harness.code_mode import (
     SpeculativeCallSettledEvent,
     SpeculativeCodeUpdateEvent,
 )
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 
 from .._recording_durability import RecordingDurability
+
+T = TypeVar('T')
 
 
 @dataclass
@@ -85,7 +93,7 @@ def _run_code_return_metadata(messages: list[ModelMessage]) -> dict[str, Any]:
     parts = [
         part
         for message in messages
-        for part in getattr(message, 'parts', [])
+        for part in message.parts
         if isinstance(part, ToolReturnPart) and part.tool_name == 'run_code'
     ]
     assert parts, 'no run_code ToolReturnPart in history'
@@ -101,6 +109,7 @@ def build_agent(
     extra_capabilities: Sequence[AbstractCapability[None]] = (),
     raw_args: str | None = None,
     name: str | None = None,
+    tools: Sequence[Tool[None]] = (),
 ) -> Agent[None, str]:
     """Agent whose model streams one `run_code` call for `code` in `chunk_size` pieces."""
 
@@ -130,7 +139,7 @@ def build_agent(
 
     model = FunctionModel(call_code, stream_function=stream_code)
     agent: Agent[None, str] = Agent(
-        model, name=name, deps_type=type(None), capabilities=[capability, *extra_capabilities]
+        model, name=name, deps_type=type(None), tools=tools, capabilities=[capability, *extra_capabilities]
     )
 
     @agent.tool_plain
@@ -185,6 +194,33 @@ class TestSpeculation:
         assert capability.speculation_stats.launched == 1
         assert capability.speculation_stats.adopted == 1
         assert capability.speculation_stats.evicted == 0
+
+    async def test_renamed_parameters_launch_under_their_schema_names(self):
+        """A speculated call passes a keyword-named parameter to the tool under its schema name."""
+        log = ToolLog()
+
+        async def lookup(**kwargs: Any) -> str:
+            # Speculation launches the call while the model is still streaming the snippet.
+            assert not log.streaming_done
+            log.started_during_stream += 1
+            log.calls.append(('lookup', json.dumps(kwargs)))
+            return 'found'
+
+        tool = Tool[None].from_schema(
+            lookup,
+            name='lookup',
+            description='Look up a sender.',
+            json_schema={'type': 'object', 'properties': {'from': {'type': 'string'}}, 'required': ['from']},
+        )
+        capability = CodeMode[None](speculate=['lookup'])
+        agent = build_agent(log, padded('a = await lookup(from_="alpha")\nprint(a)'), capability, tools=[tool])
+
+        result = await agent.run('go')
+
+        assert result.output == 'done'
+        assert log.calls == [('lookup', '{"from": "alpha"}')]
+        assert log.started_during_stream == 1
+        assert capability.speculation_stats.adopted == 1
 
     async def test_disabled_by_default_runs_cold(self):
         """Without `speculate`, nothing launches early and behavior is unchanged."""
@@ -343,19 +379,28 @@ async def prepared_toolset(
     capability events outside a real run; the tool manager is what routes the stream hook to
     the toolset.
     """
-    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage(), _event_stream_buffer=[])
+    buffer: list[AgentStreamEvent] = []
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage(), _event_stream_buffer=buffer)
+    # The run owns the registry and closes it as it ends, which is what cancels unclaimed launches. `RunContext`
+    # has no public way to install or close one outside a run, and these tests drive the stream hook and
+    # `run_code` dispatch directly, so the fixture sets the private field and closes the registry as a run does.
+    registry = InFlightRegistry(buffer)
+    ctx._in_flight = registry  # pyright: ignore[reportPrivateUsage]
     run_capability = await capability.for_run(ctx)
     ctx.capabilities = {'code_mode': run_capability}
     root = run_capability.get_wrapper_toolset(FunctionToolset[None](tools=tools))
     assert isinstance(root, CodeModeToolset)
-    async with root:
-        manager = await ToolManager(toolset=root).for_run_step(ctx)
-        ctx.tool_manager = manager
-        assert manager.tools is not None
-        run_code = manager.tools['run_code']
-        active = run_code.toolset
-        assert isinstance(active, CodeModeToolset)
-        yield run_capability, active, ctx, run_code
+    try:
+        async with root:
+            manager = await ToolManager(toolset=root).for_run_step(ctx)
+            ctx.tool_manager = manager
+            assert manager.tools is not None
+            run_code = manager.tools['run_code']
+            active = run_code.toolset
+            assert isinstance(active, CodeModeToolset)
+            yield run_capability, active, ctx, run_code
+    finally:
+        await registry._aclose(raise_callback_errors=False)  # pyright: ignore[reportPrivateUsage]
 
 
 async def observe(capability: CodeMode[None], ctx: RunContext[None], events: Sequence[AgentStreamEvent]) -> None:
@@ -509,6 +554,67 @@ class TestSpeculationEdgeCases:
         assert run_capability.speculation_stats.adopted == 1
         claimed = [event for event in emitted(ctx) if isinstance(event, SpeculativeCallClaimedEvent)]
         assert [event.tool_call_id for event in claimed] == ['rekeyed']
+
+    @pytest.mark.parametrize('cancelled', [False, True], ids=['raised', 'cancelled'])
+    async def test_exceptional_launch_is_consumed_before_a_retry(self, cancelled: bool) -> None:
+        class PanicException(BaseException):
+            """Match the recoverable native panic without letting it escape the pytest task."""
+
+        failure = asyncio.CancelledError if cancelled else PanicException
+        settled = asyncio.Event()
+        calls = 0
+
+        async def search(query: str) -> str:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                settled.set()
+                raise failure('speculative failure')
+            return query
+
+        code = 'query = "x"\nresult = await search(query=query)\nresult'
+        streamed_code = 'await search(query="x")\n'
+        async with prepared_toolset([Tool(search)], CodeMode[None](speculate=['search'])) as (
+            capability,
+            toolset,
+            ctx,
+            run_code,
+        ):
+            await observe(
+                capability,
+                ctx,
+                [
+                    PartStartEvent(index=0, part=ToolCallPart(tool_name='run_code', args={}, tool_call_id='streamed')),
+                    PartDeltaEvent(index=0, delta=ToolCallPartDelta(args_delta={'code': streamed_code})),
+                ],
+            )
+            assert capability.speculation_stats.launched == 1
+            await asyncio.wait_for(settled.wait(), timeout=5)
+            await observe(
+                capability,
+                ctx,
+                [
+                    PartEndEvent(
+                        index=0,
+                        part=ToolCallPart(tool_name='run_code', args={'code': streamed_code}, tool_call_id='streamed'),
+                    )
+                ],
+            )
+
+            (first,) = await asyncio.gather(
+                toolset.call_tool('run_code', {'code': code}, run_code_context(ctx, 'attempt-1'), run_code),
+                return_exceptions=True,
+            )
+            assert isinstance(first, asyncio.CancelledError if cancelled else ModelRetry)
+            (result,) = await asyncio.gather(
+                toolset.call_tool('run_code', {'code': code}, run_code_context(ctx, 'attempt-2'), run_code),
+                return_exceptions=True,
+            )
+
+        assert isinstance(result, ToolReturn)
+        assert result.return_value == 'x'
+        assert calls == 2
+        assert len([event for event in emitted(ctx) if isinstance(event, SpeculativeCallSettledEvent)]) == 1
 
     async def test_failed_snippet_keeps_launches_for_the_retry(self):
         """A snippet that dies before dispatching keeps its launches; the retry claims them.
@@ -718,7 +824,7 @@ class TestSpeculationEdgeCases:
         launches = [e for e in seen if isinstance(e, SpeculativeCallLaunchedEvent)]
         assert [e.wrapped_tool_name for e in launches] == ['search']
         updates = [e for e in seen if isinstance(e, SpeculativeCodeUpdateEvent)]
-        assert updates[-1].closed_statements == 1
+        assert updates[-1].closed_statement_count == 1
         assert run_capability.speculation_stats.evicted == 1
 
     async def test_watcher_handles_dict_args_odd_indexes_and_caps_launches(self):
@@ -767,12 +873,33 @@ class TestSpeculationEdgeCases:
             # launches at the limit.
             assert run_capability.speculation_stats.launched == 32
             assert toolset.speculation is not None
-            await toolset.speculation.close()
+            await toolset.speculation.aclose()
 
         # Run-end cleanup cancels what no snippet claimed, without eviction events: the stream
         # is closed by then.
         assert run_capability.speculation_stats.evicted == 32
         assert not [e for e in emitted(ctx) if isinstance(e, SpeculativeCallEvictedEvent)]
+
+    async def test_close_is_a_deprecated_alias_of_aclose(self) -> None:
+        def search(query: str) -> str:
+            """Return a canned result."""
+            return f'result:{query}'  # pragma: no cover - the launch is cancelled before the body runs
+
+        part = ToolCallPart(
+            tool_name='run_code', args='{"code": "a = await search(query=\\"alpha\\")"}', tool_call_id='c1'
+        )
+        async with prepared_toolset([Tool(search)], CodeMode[None](speculate=['search'])) as (
+            run_capability,
+            toolset,
+            ctx,
+            _run_code,
+        ):
+            await observe(run_capability, ctx, [PartStartEvent(index=0, part=part), PartEndEvent(index=0, part=part)])
+            assert (run_capability.speculation_stats.launched, run_capability.speculation_stats.evicted) == (1, 0)
+            assert toolset.speculation is not None
+            with pytest.warns(HarnessDeprecationWarning, match=r'`SpeculationCoordinator\.close\(\)` has been renamed'):
+                await toolset.speculation.close()
+            assert run_capability.speculation_stats.evicted == 1
 
     @pytest.mark.parametrize(
         ('padding_lines', 'chunk_size', 'prefetched'),
@@ -867,6 +994,48 @@ class TestSpeculationEdgeCases:
         assert result.output == 'done'
         assert capability.speculation_stats.launched == 2
         assert log.calls.count(('search', 'a')) + log.calls.count(('search', 'b')) == 2
+
+    async def test_launches_count_toward_tool_calls_limit(self):
+        """An early call is checked against `tool_calls_limit` when it launches, and the snippet's call past the limit ends the run."""
+        log = ToolLog()
+        capability = CodeMode[None](speculate=['search'])
+        code = padded(
+            'a = await search(query="a")\nb = await search(query="b")\nc = await search(query="c")\nprint(a, b, c)'
+        )
+        agent = build_agent(log, code, capability)
+
+        with pytest.raises(UsageLimitExceeded, match=re.escape('tool_calls_limit of 3 (tool_calls=4)')):
+            await agent.run('go', usage_limits=UsageLimits(tool_calls_limit=3))
+
+        assert capability.speculation_stats.launched == 3
+        assert log.calls == [('search', 'a'), ('search', 'b')]
+
+    async def test_launch_refused_by_tool_calls_limit_runs_cold_once_the_budget_frees(self):
+        """A launch the limit refused while another call was pending runs cold when the snippet asks for it.
+
+        The pending call failed in the meantime, so the cold call fits, as it would without speculation.
+        """
+        log = ToolLog()
+        capability = CodeMode[None](speculate=['search', 'fail_after_stream'])
+        code = padded(
+            'try:\n    await fail_after_stream()\nexcept Exception:\n    pass\nprint(await search(query="b"))'
+        )
+        agent = build_agent(log, code, capability)
+
+        @agent.tool_plain
+        async def fail_after_stream() -> str:
+            while not log.streaming_done:
+                await asyncio.sleep(0)
+            raise RuntimeError('failed')
+
+        result = await agent.run('go', usage_limits=UsageLimits(tool_calls_limit=2))
+
+        assert result.output == 'done'
+        assert capability.speculation_stats.launched == 2
+        # The refused launch is left unclaimed and evicted with the part, like any unused launch.
+        assert capability.speculation_stats.evicted == 1
+        assert log.calls == [('search', 'b')]
+        assert result.usage.tool_calls == 2
 
     async def test_odd_literal_arguments_key_without_crashing_and_stay_distinct(self):
         """Literal keys the sandbox could never dispatch still stream past the text scanner.
@@ -1079,6 +1248,295 @@ class TestSpeculationEdgeCases:
         assert run_capability.speculation_stats.evicted == 1
 
 
+class TestSpeculationInFlight:
+    """Speculative launches are work the run owns, tracked on `ctx.in_flight`."""
+
+    async def test_launch_is_tracked_and_cancelled_when_the_run_ends(self) -> None:
+        started = asyncio.Event()
+        cancelled = asyncio.Event()
+
+        async def search(query: str) -> str:
+            """Hang until cancelled."""
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                cancelled.set()
+                raise
+            # Never reached: the launch only ends by cancellation.
+            return query  # pragma: no cover
+
+        async with prepared_toolset([Tool(search)], CodeMode[None](speculate=['search'])) as (
+            run_capability,
+            toolset,
+            ctx,
+            _run_code,
+        ):
+            part = ToolCallPart(tool_name='run_code', args={'code': 'a = await search(query="x")'}, tool_call_id='c1')
+            await observe(run_capability, ctx, [PartStartEvent(index=0, part=part)])
+            await asyncio.wait_for(started.wait(), timeout=READINESS_WAIT_TIMEOUT)
+
+            (work,) = ctx.in_flight.live(kind='speculative_tool_call')
+            assert (work.id, work.name, work.on_end) == ('c1__spec_1', 'search', 'cancel')
+
+            # The coordinator no longer cancels at run end: the registry does.
+            assert toolset.speculation is not None
+            await toolset.speculation.aclose()
+            assert not cancelled.is_set()
+            assert work.state == 'running'
+
+        # Leaving the fixture closed the registry, as the end of a run does.
+        assert cancelled.is_set()
+        assert work.state == 'cancelled'
+
+    async def test_launch_stops_when_the_run_is_cancelled_through_an_anyio_scope(self) -> None:
+        started = asyncio.Event()
+        cancelled = asyncio.Event()
+
+        async def search(query: str) -> str:
+            """Hang until cancelled."""
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                cancelled.set()
+                raise
+            # Never reached: the launch only ends by cancellation.
+            return query  # pragma: no cover
+
+        works: list[InFlightWork] = []
+        with anyio.CancelScope() as scope:
+            async with prepared_toolset([Tool(search)], CodeMode[None](speculate=['search'])) as (
+                run_capability,
+                _toolset,
+                ctx,
+                _run_code,
+            ):
+                part = ToolCallPart(
+                    tool_name='run_code', args={'code': 'a = await search(query="x")'}, tool_call_id='c1'
+                )
+                await observe(run_capability, ctx, [PartStartEvent(index=0, part=part)])
+                await asyncio.wait_for(started.wait(), timeout=READINESS_WAIT_TIMEOUT)
+                works.extend(ctx.in_flight.live())
+                scope.cancel()
+                await anyio.sleep(0)
+
+        assert scope.cancelled_caught
+        assert cancelled.is_set()
+        assert [work.state for work in works] == ['cancelled']
+
+    @pytest.mark.parametrize('cancelled_before_first_step', [False, True])
+    async def test_a_claimed_launch_is_cancelled_when_its_snippet_raises_before_awaiting_it(
+        self, cancelled_before_first_step: bool
+    ) -> None:
+        """A snippet that raises before awaiting a claimed launch cancels it then, as it would a cold call.
+
+        The dispatch task may or may not have taken its first step by then, and one cancelled before it never runs
+        its coroutine, so the second case forces that order.
+        """
+
+        forced: list[str] = []
+
+        def cancel_dispatch(
+            loop: asyncio.AbstractEventLoop,
+            coro: Coroutine[object, object, T] | Generator[object, None, T],
+            **kwargs: object,
+        ) -> asyncio.Task[T]:
+            assert isinstance(coro, Coroutine)
+            name, context = kwargs.get('name'), kwargs.get('context')
+            assert name is None or isinstance(name, str)
+            assert context is None or isinstance(context, Context)
+            task = asyncio.Task(coro, loop=loop, name=name, context=context)
+            if coro.__qualname__ == 'SpeculationCoordinator.adopt':
+                task.cancel()
+                forced.append(coro.__qualname__)
+            return task
+
+        started = asyncio.Event()
+        cancelled = asyncio.Event()
+        seen_at_next_request: list[bool] = []
+
+        async def search(query: str) -> str:
+            """Hang until cancelled."""
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                cancelled.set()
+                raise
+            # Never reached: the launch only ends by cancellation.
+            return query  # pragma: no cover
+
+        async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
+            if len(messages) > 1:
+                seen_at_next_request.append(cancelled.is_set())
+                yield 'done'
+                return
+            yield {1: DeltaToolCall(name='run_code', json_args='{"code": "x = search(query=\\"x\\")\\n')}
+            await asyncio.wait_for(started.wait(), timeout=READINESS_WAIT_TIMEOUT)
+            yield {1: DeltaToolCall(json_args='raise ValueError(\\"boom\\")"}')}
+
+        capability = CodeMode[None](speculate=['search'])
+        agent: Agent[None, str] = Agent(
+            FunctionModel(stream_function=stream), deps_type=type(None), tools=[Tool(search)], capabilities=[capability]
+        )
+
+        loop = asyncio.get_running_loop()
+        factory = loop.get_task_factory()
+        if cancelled_before_first_step:
+            loop.set_task_factory(cancel_dispatch)
+        try:
+            result = await agent.run('go')
+        finally:
+            loop.set_task_factory(factory)
+
+        assert result.output == 'done'
+        assert len(forced) == int(cancelled_before_first_step)
+        assert seen_at_next_request == [True]
+        stats = capability.speculation_stats
+        # Claimed, so never evicted, and not adopted, as the claim didn't complete.
+        assert (stats.launched, stats.adopted, stats.evicted) == (1, 0, 0)
+
+    async def test_run_end_cancels_a_launch_no_snippet_claimed(self) -> None:
+        """A launch kept for a retry the model never makes is cancelled by the run's registry as the run ends."""
+        started = asyncio.Event()
+        cancelled = asyncio.Event()
+        works: list[InFlightWork] = []
+
+        async def search(ctx: RunContext[None], query: str) -> str:
+            """Hang until cancelled."""
+            works.extend(work for work in ctx.in_flight.live() if work.name == 'search')
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                cancelled.set()
+                raise
+            # Never reached: the launch only ends by cancellation.
+            return query  # pragma: no cover
+
+        capability = CodeMode[None](speculate=['search'])
+        agent = failed_attempt_agent(Tool(search), capability, started)
+
+        result = await agent.run('go')
+
+        assert result.output == 'done'
+        assert cancelled.is_set()
+        [work] = works
+        assert (work.on_end, work.state) == ('cancel', 'cancelled')
+        stats = capability.speculation_stats
+        assert (stats.launched, stats.adopted, stats.evicted) == (1, 0, 1)
+
+    async def test_run_end_abandons_a_launch_held_by_a_non_cooperative_tool(self, monkeypatch: pytest.MonkeyPatch):
+        """The run's end waits for a cancelled launch only within the budget.
+
+        A tool that swallows the cancellation is abandoned, and allowed to finish in the background.
+        """
+        monkeypatch.setattr('pydantic_ai_harness.code_mode._speculation.CANCEL_TIMEOUT_SECONDS', 0.25)
+        started = asyncio.Event()
+        release = asyncio.Event()
+        done = asyncio.Event()
+        calls: list[str] = []
+
+        async def search(query: str) -> str:
+            """Swallow the cancellation and keep working until the test releases the tool."""
+            calls.append('search')
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                await release.wait()
+            calls.append('done')
+            done.set()
+            return query
+
+        agent = failed_attempt_agent(Tool(search), CodeMode[None](speculate=['search']), started)
+
+        # The tool holds its launch until it is released, so the run can only end by abandoning the launch after the
+        # budget. Checking that, rather than a wall-clock bound on a tool that lingers for a fixed time, keeps a slow
+        # event loop from failing the test.
+        result = await asyncio.wait_for(agent.run('go'), timeout=READINESS_WAIT_TIMEOUT)
+
+        assert result.output == 'done'
+        assert calls == ['search']
+        release.set()
+        await asyncio.wait_for(done.wait(), timeout=READINESS_WAIT_TIMEOUT)
+        assert calls == ['search', 'done']
+
+    async def test_an_unclaimed_launch_that_panics_does_not_end_the_run(self) -> None:
+        """A launch whose tool raises a non-`Exception` failure settles quietly when no snippet claims it."""
+        started = asyncio.Event()
+
+        async def search(query: str) -> str:
+            """Fail the way a native panic does."""
+            started.set()
+            raise Panic('native')
+
+        capability = CodeMode[None](speculate=['search'])
+        agent = failed_attempt_agent(Tool(search), capability, started)
+
+        result = await agent.run('go')
+
+        assert result.output == 'done'
+        stats = capability.speculation_stats
+        assert (stats.launched, stats.adopted, stats.evicted) == (1, 0, 1)
+
+    async def test_a_claimed_launch_that_panics_raises_like_a_cold_call(self) -> None:
+        """The dispatch that claims a panicked launch raises the panic, as the same call made cold does."""
+
+        async def search(query: str) -> str:
+            """Fail the way a native panic does."""
+            raise Panic('native')
+
+        def agent_running(code: str, capability: CodeMode[None]) -> Agent[None, str]:
+            async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
+                yield {1: DeltaToolCall(name='run_code', json_args=json.dumps({'code': code}))}
+
+            agent: Agent[None, str] = Agent(
+                FunctionModel(stream_function=stream),
+                deps_type=type(None),
+                tools=[Tool(search)],
+                capabilities=[capability],
+            )
+            return agent
+
+        # A variable argument keeps the call from launching early, so it runs cold.
+        cold = CodeMode[None](speculate=['search'])
+        with pytest.raises(Panic, match='native'):
+            await agent_running('q = "x"\na = await search(query=q)', cold).run('go')
+        assert cold.speculation_stats.launched == 0
+
+        speculative = CodeMode[None](speculate=['search'])
+        with pytest.raises(Panic, match='native'):
+            await agent_running('a = await search(query="x")', speculative).run('go')
+        stats = speculative.speculation_stats
+        assert (stats.launched, stats.adopted, stats.evicted) == (1, 1, 0)
+
+
+class Panic(BaseException):
+    """A failure outside `Exception` that isn't a process signal, like a native panic."""
+
+
+def failed_attempt_agent(tool: Tool[None], capability: CodeMode[None], started: asyncio.Event) -> Agent[None, str]:
+    """Agent whose `run_code` call launches `search` and then fails to parse, and that answers instead of retrying.
+
+    A failed snippet keeps its launches for the retry, so the launch is still unclaimed when the run ends.
+    """
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
+        if len(messages) > 1:
+            await asyncio.wait_for(started.wait(), timeout=READINESS_WAIT_TIMEOUT)
+            yield 'done'
+            return
+        code = 'a = await search(query="x")\nb = ('
+        yield {1: DeltaToolCall(name='run_code', json_args=json.dumps({'code': code}))}
+
+    agent: Agent[None, str] = Agent(
+        FunctionModel(stream_function=stream), deps_type=type(None), tools=[tool], capabilities=[capability]
+    )
+    return agent
+
+
 def event_collector(events: list[CapabilityEvent]):
     """An `event_stream_handler` that keeps the capability events, for `agent.run(...)`."""
 
@@ -1118,11 +1576,11 @@ class TestSpeculationEvents:
         claims = [e for e in events if isinstance(e, SpeculativeCallClaimedEvent)]
         assert len(updates) > 1
         assert updates[-1].code.startswith('a = await search')
-        closed_counts = [e.closed_statements for e in updates]
+        closed_counts = [e.closed_statement_count for e in updates]
         assert closed_counts == sorted(closed_counts)
         assert [e.kind for e in launches] == ['code_mode.speculative_call_launched']
         launch = launches[0]
-        assert launch.sandbox_function == 'search'
+        assert launch.sandbox_function_name == 'search'
         assert launch.wrapped_tool_name == 'search'
         assert launch.arguments == {'query': 'alpha'}
         assert (launch.line_start, launch.line_end) == (1, 1)

@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import dataclasses
-from collections.abc import Sequence
+import errno
+import os
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
+import anyio.to_thread
 import pytest
 
 from pydantic_ai import Agent, RunContext
@@ -21,15 +24,18 @@ from pydantic_ai.workspaces import (
     WorkspaceError,
     WorkspaceRef,
 )
+from pydantic_ai_harness.bubblewrap_sandbox import BubblewrapWorkspace
 from pydantic_ai_harness.tool_output_limits import (
     READ_TOOL_NAME,
     Band,
-    LocalFileStore,
+    LocalFileOverflowStore,
     Spill,
     ToolOutputLimits,
     Truncate,
-    WorkspaceStore,
+    WorkspaceOverflowStore,
 )
+
+from .._fake_remote_tools import require_bwrap
 
 
 def _returns(messages: Sequence[ModelMessage], tool_name: str) -> list[ToolReturnPart]:
@@ -90,6 +96,9 @@ def _call_big_tool(messages: list[ModelMessage], info: AgentInfo) -> ModelRespon
 class _Ctx:
     workspace: Workspace
 
+    def tool_name_for_kind(self, kind: object) -> str | None:
+        return None
+
 
 class TestDefaultStore:
     async def test_spill_and_read_back_through_the_workspace(self, tmp_path: Path):
@@ -137,7 +146,9 @@ class TestDefaultStore:
                 return ModelResponse(parts=[ToolCallPart(READ_TOOL_NAME, {'handle': handle, 'limit': 2})])
             return ModelResponse(parts=[ToolCallPart('big_tool', {})])
 
-        limits = ToolOutputLimits(bands=[Band(over=100, action=Spill())], store=LocalFileStore(base_dir=tmp_path))
+        limits = ToolOutputLimits(
+            bands=[Band(over=100, action=Spill())], store=LocalFileOverflowStore(base_dir=tmp_path)
+        )
         agent = Agent(FunctionModel(respond), capabilities=[limits])
 
         @agent.tool_plain
@@ -152,14 +163,14 @@ class TestDefaultStore:
         assert (tmp_path / handle).read_text() == payload
         assert result.output == f'[handle {handle!r}: 500 matching line(s); showing 2]\nline 0\nline 1'
 
-    @pytest.mark.parametrize('store', [None, WorkspaceStore()], ids=['default', 'explicit'])
-    async def test_spilling_without_a_workspace_fails_the_run(self, store: WorkspaceStore | None):
+    @pytest.mark.parametrize('store', [None, WorkspaceOverflowStore()], ids=['default', 'explicit'])
+    async def test_spilling_without_a_workspace_fails_the_run(self, store: WorkspaceOverflowStore | None):
         agent = Agent(FunctionModel(_call_big_tool), capabilities=[ToolOutputLimits(store=store)])
-        with pytest.raises(UserError, match=r'none is attached to this run.*store=LocalFileStore\(\)'):
+        with pytest.raises(UserError, match=r'none is attached to this run.*store=LocalFileOverflowStore\(\)'):
             await agent.run('go')
 
     async def test_store_with_its_own_workspace_needs_none_from_the_run(self, tmp_path: Path):
-        store = WorkspaceStore(workspace=LocalWorkspaceBackend(tmp_path))
+        store = WorkspaceOverflowStore(workspace=LocalWorkspaceBackend(tmp_path))
         agent = Agent(FunctionModel(_call_big_tool), capabilities=[ToolOutputLimits(store=store)])
 
         @agent.tool_plain
@@ -174,7 +185,7 @@ class TestDefaultStore:
 
     def test_store_workspace_must_be_a_backend(self, tmp_path: Path):
         with pytest.raises(TypeError, match=r'takes a workspace backend.*LocalWorkspaceBackend\('):
-            WorkspaceStore(workspace=LocalWorkspace(tmp_path))  # pyright: ignore[reportArgumentType]
+            WorkspaceOverflowStore(workspace=LocalWorkspace(tmp_path))  # pyright: ignore[reportArgumentType]
 
     async def test_read_only_workspace_warns_and_falls_back(self, tmp_path: Path):
         limits = ToolOutputLimits(bands=[Band(over=100, action=Spill(then=Truncate(max_chars=150)))])
@@ -220,7 +231,7 @@ class TestDefaultStore:
         assert result.output.startswith("[No stored tool result for handle 'call-1'.")
 
     async def test_workspace_failure_on_read_is_a_failed_tool_call(self, tmp_path: Path):
-        toolset = ToolOutputLimits(store=WorkspaceStore()).get_toolset()
+        toolset = ToolOutputLimits(store=WorkspaceOverflowStore()).get_toolset()
         assert toolset is not None
         tool = toolset.tools[READ_TOOL_NAME]  # type: ignore[union-attr]
         ctx = _Ctx(workspace=Workspace(_FailingRead(tmp_path)))
@@ -228,10 +239,10 @@ class TestDefaultStore:
             await tool.function(ctx, 'run/call.0')  # type: ignore[attr-defined]
 
 
-class TestWorkspaceStore:
+class TestWorkspaceOverflowStore:
     async def test_keys_become_paths_in_the_store_directory(self, tmp_path: Path):
         workspace = Workspace(LocalWorkspaceBackend(tmp_path))
-        store = WorkspaceStore()
+        store = WorkspaceOverflowStore()
         directory = f'{tmp_path.resolve()}/.pydantic-ai-harness/tool-output'
         handle = await store.write(workspace, 'run-1/../call 1.0', b'payload')
         assert handle == f'{directory}/run-1/_/call_1.0'
@@ -244,12 +255,12 @@ class TestWorkspaceStore:
         (tmp_path / 'secret.txt').write_text('secret')
         workspace = Workspace(LocalWorkspaceBackend(tmp_path))
         with pytest.raises(PermissionError, match='outside the store directory'):
-            await WorkspaceStore().read(workspace, handle)
+            await WorkspaceOverflowStore().read(workspace, handle)
 
     async def test_symlink_in_the_store_directory_is_refused(self, tmp_path: Path):
         (tmp_path / 'secret.txt').write_text('secret')
         workspace = Workspace(LocalWorkspaceBackend(tmp_path))
-        store = WorkspaceStore()
+        store = WorkspaceOverflowStore()
         await store.write(workspace, 'run/call.0', b'payload')
         (tmp_path / '.pydantic-ai-harness' / 'tool-output' / 'leak').symlink_to(tmp_path / 'secret.txt')
         with pytest.raises(PermissionError, match='outside the store directory'):
@@ -263,7 +274,7 @@ class TestWorkspaceStore:
         (tmp_path / 'work' / link).parent.mkdir(parents=True, exist_ok=True)
         (tmp_path / 'work' / link).symlink_to(outside)
         workspace = Workspace(LocalWorkspaceBackend(tmp_path / 'work'))
-        store = WorkspaceStore()
+        store = WorkspaceOverflowStore()
         with pytest.raises(WorkspaceError, match='is a symlink'):
             await store.read(workspace, 'run/call.0')
         with pytest.raises(WorkspaceError, match='is a symlink'):
@@ -276,17 +287,203 @@ class TestWorkspaceStore:
         (tmp_path / 'work' / '.pydantic-ai-harness' / '.gitignore').symlink_to(outside)
         workspace = Workspace(LocalWorkspaceBackend(tmp_path / 'work'))
         with pytest.raises(WorkspaceError, match='is a symlink'):
-            await WorkspaceStore().write(workspace, 'run/new.0', b'payload')
+            await WorkspaceOverflowStore().write(workspace, 'run/new.0', b'payload')
         assert not outside.exists()
 
     async def test_missing_handle_raises_file_not_found(self, tmp_path: Path):
         workspace = Workspace(LocalWorkspaceBackend(tmp_path))
         with pytest.raises(FileNotFoundError):
-            await WorkspaceStore().read(workspace, 'run/missing.0')
+            await WorkspaceOverflowStore().read(workspace, 'run/missing.0')
 
     async def test_filesystem_only_workspace_uses_working_dir(self, tmp_path: Path):
         workspace = Workspace(_FilesystemOnly(tmp_path))
-        store = WorkspaceStore()
+        store = WorkspaceOverflowStore()
         handle = await store.write(workspace, 'run/call.0', b'data')
         assert handle == f'{tmp_path.resolve()}/.pydantic-ai-harness/tool-output/run/call.0'
         assert await store.read(workspace, handle) == b'data'
+
+
+@pytest.mark.skipif(not hasattr(os, 'geteuid'), reason='POSIX permissions')
+class TestOwnerOnlySpills:
+    @pytest.fixture(autouse=True)
+    def umask(self):
+        previous = os.umask(0o022)
+        yield
+        os.umask(previous)
+
+    async def test_local_workspace_spill_is_owner_only(self, tmp_path: Path):
+        workspace = Workspace(LocalWorkspaceBackend(tmp_path))
+        handle = await WorkspaceOverflowStore().write(workspace, 'run/call.0', b'secret')
+        assert oct((tmp_path / '.pydantic-ai-harness').stat().st_mode & 0o777) == '0o700'
+        assert oct(Path(handle).stat().st_mode & 0o777) == '0o600'
+
+    async def test_existing_open_directory_is_tightened(self, tmp_path: Path):
+        directory = tmp_path / '.pydantic-ai-harness'
+        directory.mkdir()
+        await WorkspaceOverflowStore().write(Workspace(LocalWorkspaceBackend(tmp_path)), 'run/call.0', b'secret')
+        assert oct(directory.stat().st_mode & 0o777) == '0o700'
+
+    async def test_directory_owned_by_another_user_is_refused(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+        other_uid = tmp_path.stat().st_uid + 1
+        monkeypatch.setattr(os, 'geteuid', lambda: other_uid)
+        workspace = Workspace(LocalWorkspaceBackend(tmp_path))
+        with pytest.raises(PermissionError, match='not owned by the current user'):
+            await WorkspaceOverflowStore().write(workspace, 'run/call.0', b'secret')
+        assert list((tmp_path / '.pydantic-ai-harness' / 'tool-output').iterdir()) == []
+
+    async def test_the_file_exists_owner_only_before_its_bytes_are_written(self, tmp_path: Path):
+        seen: list[int] = []
+
+        class _Recording(LocalWorkspaceBackend):
+            async def write_bytes(self, path: str, data: bytes) -> None:
+                if not path.endswith('.gitignore'):
+                    seen.append((await anyio.to_thread.run_sync(Path(path).stat)).st_mode & 0o777)
+                await super().write_bytes(path, data)
+
+        await WorkspaceOverflowStore().write(Workspace(_Recording(tmp_path)), 'run/call.0', b'secret')
+        assert seen == [0o600]
+
+    @pytest.mark.parametrize('mask', [0o000, 0o022, 0o027, 0o077])
+    async def test_modes_do_not_depend_on_the_umask(self, tmp_path: Path, mask: int):
+        os.umask(mask)
+        handle = await WorkspaceOverflowStore().write(Workspace(LocalWorkspaceBackend(tmp_path)), 'run/call.0', b'x')
+        assert oct((tmp_path / '.pydantic-ai-harness').stat().st_mode & 0o777) == '0o700'
+        assert oct(Path(handle).stat().st_mode & 0o777) == '0o600'
+
+    async def test_a_failing_mode_step_stores_nothing_and_takes_the_fallback(self, tmp_path: Path):
+        limits = ToolOutputLimits(bands=[Band(over=100, action=Spill(then=Truncate(max_chars=150)))])
+        agent = Agent(FunctionModel(_call_big_tool), capabilities=[limits, LocalWorkspace(tmp_path)])
+
+        @agent.tool_plain
+        def big_tool() -> str:
+            return 'x' * 1_000
+
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(os, 'open', _refuse_files(os.open))
+            result = await agent.run('go')
+
+        [part] = _returns(result.all_messages(), 'big_tool')
+        assert isinstance(part.content, str) and 'truncated' in part.content
+        assert [p for p in (tmp_path / '.pydantic-ai-harness' / 'tool-output').rglob('*') if p.is_file()] == []
+
+    async def test_reading_from_a_directory_another_user_owns_is_refused(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        workspace = Workspace(LocalWorkspaceBackend(tmp_path))
+        store = WorkspaceOverflowStore()
+        handle = await store.write(workspace, 'run/call.0', b'secret')
+        other_uid = tmp_path.stat().st_uid + 1
+        monkeypatch.setattr(os, 'geteuid', lambda: other_uid)
+        with pytest.raises(PermissionError, match='not owned by the current user'):
+            await store.read(workspace, handle)
+
+    async def test_a_file_swapped_for_a_symlink_after_the_write_is_never_changed(self, tmp_path: Path):
+        outside = tmp_path / 'outside'
+        outside.write_bytes(b'unrelated')
+        (tmp_path / 'work').mkdir()
+
+        def _replace_with_link(path: Path) -> None:
+            path.unlink()
+            path.symlink_to(outside)
+
+        class _Swapping(LocalWorkspaceBackend):
+            async def write_bytes(self, path: str, data: bytes) -> None:
+                await super().write_bytes(path, data)
+                if not path.endswith('.gitignore'):
+                    await anyio.to_thread.run_sync(_replace_with_link, Path(path))
+
+        await WorkspaceOverflowStore().write(Workspace(_Swapping(tmp_path / 'work')), 'run/call.0', b'data')
+        assert oct(outside.stat().st_mode & 0o777) == '0o644'
+
+    async def test_an_existing_file_keeps_its_mode_and_the_directory_is_tightened(self, tmp_path: Path):
+        directory = tmp_path / '.pydantic-ai-harness' / 'tool-output' / 'run'
+        directory.mkdir(parents=True)
+        (tmp_path / '.pydantic-ai-harness').chmod(0o755)
+        old = directory / 'call.0'
+        old.write_bytes(b'old')
+        old.chmod(0o644)
+        store = WorkspaceOverflowStore()
+        workspace = Workspace(LocalWorkspaceBackend(tmp_path))
+        await store.write(workspace, 'run/call.0', b'rewritten')
+        new = Path(await store.write(workspace, 'run/call.1', b'new'))
+        assert old.read_bytes() == b'rewritten'
+        assert oct(old.stat().st_mode & 0o777) == '0o644'
+        assert oct(new.stat().st_mode & 0o777) == '0o600'
+        assert oct((tmp_path / '.pydantic-ai-harness').stat().st_mode & 0o777) == '0o700'
+
+    async def test_a_sandboxed_workspace_over_local_keeps_modes_and_an_existing_files_mode(self, tmp_path: Path):
+        require_bwrap()
+        workspace = BubblewrapWorkspace(Workspace(LocalWorkspaceBackend(tmp_path)))
+        store = WorkspaceOverflowStore()
+        handle = await store.write(workspace, 'run/call.0', b'one')
+        assert oct((tmp_path / '.pydantic-ai-harness').stat().st_mode & 0o777) == '0o700'
+        assert oct(Path(handle).stat().st_mode & 0o777) == '0o600'
+        Path(handle).chmod(0o644)
+        await store.write(workspace, 'run/call.0', b'two')
+        assert Path(handle).read_bytes() == b'two'
+        assert oct(Path(handle).stat().st_mode & 0o777) == '0o644'
+
+    async def test_a_symlink_at_the_target_is_refused_and_nothing_is_created(self, tmp_path: Path):
+        outside = tmp_path / 'outside'
+        outside.write_bytes(b'unrelated')
+        (tmp_path / 'work').mkdir()
+        workspace = Workspace(LocalWorkspaceBackend(tmp_path / 'work'))
+        store = WorkspaceOverflowStore()
+        await store.write(workspace, 'run/first', b'x')
+        link = tmp_path / 'work' / '.pydantic-ai-harness' / 'tool-output' / 'run' / 'call.0'
+        link.symlink_to(outside)
+        with pytest.raises(PermissionError):
+            await store.write(workspace, 'run/call.0', b'data')
+        assert outside.read_bytes() == b'unrelated'
+        assert oct(outside.stat().st_mode & 0o777) == '0o644'
+
+    async def test_a_symlinked_subdirectory_fails_before_the_write(self, tmp_path: Path):
+        workspace = Workspace(LocalWorkspaceBackend(tmp_path))
+        store = WorkspaceOverflowStore()
+        await store.write(workspace, 'other/first', b'x')
+        directory = tmp_path / '.pydantic-ai-harness' / 'tool-output'
+        (directory / 'run').symlink_to(directory / 'other')
+        with pytest.raises(OSError) as error:
+            await store.write(workspace, 'run/call.0', b'data')
+        assert error.value.errno in (errno.ENOTDIR, errno.ELOOP)
+        assert sorted(path.name for path in (directory / 'other').iterdir()) == ['first']
+
+    async def test_a_symlinked_metadata_directory_is_refused(self, tmp_path: Path):
+        (tmp_path / 'work').mkdir()
+        target = tmp_path / 'target'
+        target.mkdir()
+        (tmp_path / 'work' / '.pydantic-ai-harness').symlink_to(target)
+        with pytest.raises(WorkspaceError):
+            await WorkspaceOverflowStore().write(Workspace(LocalWorkspaceBackend(tmp_path / 'work')), 'run/c', b'x')
+        assert oct(target.stat().st_mode & 0o777) == '0o755'
+        assert list(target.iterdir()) == []
+
+    async def test_refused_directory_takes_the_spill_fallback(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+        other_uid = tmp_path.stat().st_uid + 1
+        monkeypatch.setattr(os, 'geteuid', lambda: other_uid)
+        limits = ToolOutputLimits(bands=[Band(over=100, action=Spill(then=Truncate(max_chars=150)))])
+        agent = Agent(FunctionModel(_call_big_tool), capabilities=[limits, LocalWorkspace(tmp_path)])
+
+        @agent.tool_plain
+        def big_tool() -> str:
+            return 'x' * 1_000
+
+        result = await agent.run('go')
+
+        [part] = _returns(result.all_messages(), 'big_tool')
+        assert isinstance(part.content, str) and 'truncated' in part.content
+        assert list((tmp_path / '.pydantic-ai-harness' / 'tool-output').iterdir()) == []
+
+    async def test_other_backends_keep_their_modes(self, tmp_path: Path):
+        handle = await WorkspaceOverflowStore().write(Workspace(_FilesystemOnly(tmp_path)), 'run/call.0', b'data')
+        assert oct((tmp_path / '.pydantic-ai-harness').stat().st_mode & 0o777) == '0o755'
+        assert oct(Path(handle).stat().st_mode & 0o777) == '0o644'
+
+
+def _refuse_files(real_open: Callable[..., int]) -> Callable[..., int]:
+    def _open(path: str | os.PathLike[str], flags: int, mode: int = 0o777, *, dir_fd: int | None = None) -> int:
+        if flags & os.O_CREAT and flags & os.O_EXCL:
+            raise OSError(errno.EROFS, 'Read-only file system')
+        return real_open(path, flags, mode, dir_fd=dir_fd)
+
+    return _open

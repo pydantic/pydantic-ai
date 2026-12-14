@@ -1,30 +1,41 @@
 from __future__ import annotations
 
+import asyncio
 import errno
 import importlib.util
+import json
 import os
 import signal
 import sys
+import sysconfig
 import threading
 from collections.abc import Callable
 from importlib import metadata
 from io import StringIO
+from pathlib import Path
 from typing import Any
+from unittest.mock import Mock
 
+import anyio
+import httpx2
 import pytest
 from pydantic import BaseModel
 
 import pydantic_ai
 import pydantic_ai._display as _display
+import pydantic_ai._version_check as _version_check
 from pydantic_ai import Agent, ModelMessage, ModelRequest, UserPromptPart, __version__
 from pydantic_ai.agent import _registered_capability_count  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai.capabilities import AbstractCapability, Instrumentation
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.toolsets import FunctionToolset
+from pydantic_graph import _utils as graph_utils
 
 from ._inline_snapshot import snapshot
+from .coding_agent_utils import agent_env_vars_in_scope
 from .conftest import try_import
 from .continuation_utils import ScriptedContinuationModel, scripted_response
+from .version_check_utils import install_transport
 
 with try_import() as imports_successful:
     # What it takes to build a terminal of a known width, which only a POSIX platform has.
@@ -33,27 +44,12 @@ with try_import() as imports_successful:
     import termios
 
 _find_spec = importlib.util.find_spec
+_detect_coding_agent = _display.detect_coding_agent
 
 
 _CODING_AGENTS = _display._CODING_AGENTS  # pyright: ignore[reportPrivateUsage]
 _MIN_TEXT_WIDTH = _display._MIN_TEXT_WIDTH  # pyright: ignore[reportPrivateUsage]
 _MIN_WIDTH_FOR_LOGO = _display._MIN_WIDTH_FOR_LOGO  # pyright: ignore[reportPrivateUsage]
-
-
-def _agent_env_vars_in_scope() -> set[str]:
-    """Every variable `detect_coding_agent` would read, so the suite decides rather than the shell.
-
-    The agent running the tests sets some of these itself, so leaving any behind would make whether
-    a banner appears depend on who ran `pytest`.
-    """
-    names: set[str] = set(_display._NAMED_AGENT_ENV_VARS)  # pyright: ignore[reportPrivateUsage]
-    for _, signals in _CODING_AGENTS:
-        for env_signal in signals:
-            if env_signal.endswith('*'):
-                names.update(name for name in os.environ if name.startswith(env_signal[:-1]))
-            else:
-                names.add(env_signal.partition('=')[0])
-    return names
 
 
 def agent_env(env_signal: str) -> tuple[str, str]:
@@ -79,21 +75,31 @@ def reset_banner(monkeypatch: pytest.MonkeyPatch):
     def find_spec_without_harness(name: str) -> object | None:
         return None if name == 'pydantic_ai_harness' else _find_spec(name)
 
+    def uvx_not_found(_command: str) -> None:
+        return None
+
     # Process-wide state has to be reset so each test starts at its first run.
     _display._banner_displayed = False  # pyright: ignore[reportPrivateUsage]
     pydantic_ai.BANNER_ENABLED = True
     monkeypatch.delenv('PYDANTIC_AI_NO_BANNER', raising=False)
+    # Existing banner tests opt out so none can start a thread, touch a cache, or make a request.
+    # Tests for the version check remove this explicitly.
+    monkeypatch.setenv('PYDANTIC_AI_NO_VERSION_CHECK', '1')
+    # A test that turns the check on gets it on, whatever the developer's shell says.
+    monkeypatch.delenv('DO_NOT_TRACK', raising=False)
     monkeypatch.delenv('CI', raising=False)
     # This suite is the one place a test run may show a banner, and the only place that decides
     # whether an agent is watching — the agent running the suite doesn't get to answer that.
     monkeypatch.delenv('PYTEST_VERSION', raising=False)
     # Left in place, the width of the pane the suite happens to run in would decide the layout.
     monkeypatch.delenv('COLUMNS', raising=False)
-    for agent_var in _agent_env_vars_in_scope():
+    for agent_var in agent_env_vars_in_scope():
         monkeypatch.delenv(agent_var, raising=False)
     # Colour is asserted on its own; everywhere else it would only obscure what's being asserted.
     monkeypatch.setenv('NO_COLOR', '1')
     monkeypatch.setattr(importlib.util, 'find_spec', find_spec_without_harness)
+    # Runtime callers detect `uvx`, but rendering tests must not inspect the test machine's PATH.
+    monkeypatch.setattr(_display.shutil, 'which', uvx_not_found)
     yield
     _display._banner_displayed = False  # pyright: ignore[reportPrivateUsage]
     pydantic_ai.BANNER_ENABLED = True
@@ -111,6 +117,7 @@ def render(monkeypatch: pytest.MonkeyPatch) -> Callable[..., str]:
             'output_type': str,
             'tools': 2,
             'capabilities': 0,
+            'logfire_cli_available': True,
             'color': False,
         }
         kwargs.update(overrides)
@@ -150,7 +157,7 @@ def test_render_banner(render: Callable[..., str]):
      /   \\       agent: support_agent • model: openai:gpt-5.6-sol • tools: 2 • capabilities: 0
    /___.___\\
   /    |    \\    observability: off — see every model and tool call live, with cost
-/      |      \\    set it up free with Logfire and a GitHub login: https://pydantic.dev/ai-setup.md
+/      |      \\    set it up free with Pydantic Logfire: uvx logfire-cli wizard --task pydantic-ai
 `---.._|_..---'    or use any OpenTelemetry backend: https://pydantic.dev/docs/ai/logfire/#otel
 
                  goes away once observability is on — or PYDANTIC_AI_NO_BANNER=1\
@@ -165,7 +172,7 @@ def test_render_banner_for_an_unnamed_agent(render: Callable[..., str]):
      /   \\       model: openai:gpt-5.6-sol • output: list[str] • tools: 2 • capabilities: 3
    /___.___\\
   /    |    \\    observability: off — see every model and tool call live, with cost
-/      |      \\    set it up free with Logfire and a GitHub login: https://pydantic.dev/ai-setup.md
+/      |      \\    set it up free with Pydantic Logfire: uvx logfire-cli wizard --task pydantic-ai
 `---.._|_..---'    or use any OpenTelemetry backend: https://pydantic.dev/docs/ai/logfire/#otel
 
                  goes away once observability is on — or PYDANTIC_AI_NO_BANNER=1\
@@ -259,24 +266,68 @@ def test_render_banner_leaves_out_a_tool_count_the_caller_could_not_take(render:
     assert 'tools' not in banner
 
 
-def test_the_observability_links_each_survive_on_one_line(render: Callable[..., str]):
-    """A URL `textwrap` splits stops being clickable, which is the only reason it's in the banner."""
-    lines = _display._observability_lines(_MIN_TEXT_WIDTH)  # pyright: ignore[reportPrivateUsage]
+@pytest.mark.parametrize(
+    ('logfire_cli_available', 'logfire_destination', 'expected_urls'),
+    [
+        (True, 'uvx logfire-cli wizard --task pydantic-ai', ['https://pydantic.dev/docs/ai/logfire/#otel']),
+        (
+            False,
+            'https://pydantic.dev/ai-setup.md',
+            ['https://pydantic.dev/ai-setup.md', 'https://pydantic.dev/docs/ai/logfire/#otel'],
+        ),
+    ],
+)
+def test_the_observability_links_and_command_each_survive_on_one_line(
+    render: Callable[..., str], logfire_cli_available: bool, logfire_destination: str, expected_urls: list[str]
+):
+    """The command must stay pasteable and the URL clickable at every supported width."""
+    lines = _display._observability_lines(  # pyright: ignore[reportPrivateUsage]
+        _MIN_TEXT_WIDTH, logfire_cli_available=logfire_cli_available
+    )
     urls = [word for line in lines for word in line.split() if word.startswith('http')]
 
-    assert urls == snapshot(['https://pydantic.dev/ai-setup.md', 'https://pydantic.dev/docs/ai/logfire/#otel'])
+    assert urls == expected_urls
     assert max(map(len, lines)) <= _MIN_TEXT_WIDTH
     # Whole, on one line, at every width the banner lays itself out for — which is the whole job of
-    # a floor under the text column measured from the copy rather than written down beside it.
+    # a floor under the text column measured from the copy rather than written down beside it. When
+    # a destination continues the sentence on its own line, the extra indent keeps it visually
+    # attached to that sentence.
     for width in range(_MIN_TEXT_WIDTH, 121):
-        rendered = render(width=width).splitlines()
-        for url in urls:
-            assert sum(url in line for line in rendered) == 1, f'{url} was broken at {width} columns'
+        rendered = render(width=width, logfire_cli_available=logfire_cli_available).splitlines()
+        for copyable in [logfire_destination, *urls]:
+            assert sum(copyable in line for line in rendered) == 1, f'{copyable} was broken at {width} columns'
+
+        text_width, _ = _display._columns(width)  # pyright: ignore[reportPrivateUsage]
+        observability_lines = _display._observability_lines(  # pyright: ignore[reportPrivateUsage]
+            text_width, logfire_cli_available=logfire_cli_available
+        )
+        for copyable in [logfire_destination, *urls]:
+            copyable_line = next(line for line in observability_lines if copyable in line)
+            if copyable_line.strip() == copyable:
+                assert copyable_line == f'    {copyable}'
+
+
+@pytest.mark.parametrize(
+    ('uvx_path', 'expected'),
+    [('/usr/bin/uvx', 'uvx logfire-cli wizard --task pydantic-ai'), (None, 'https://pydantic.dev/ai-setup.md')],
+)
+def test_display_banner_detects_uvx(
+    monkeypatch: pytest.MonkeyPatch, stderr: TTYStream, uvx_path: str | None, expected: str
+):
+    def which(_command: str) -> str | None:
+        return uvx_path
+
+    monkeypatch.setattr(sys, 'stderr', stderr)
+    monkeypatch.setattr(_display.shutil, 'which', which)
+
+    display_banner()
+
+    assert expected in stderr.getvalue()
 
 
 def test_the_narrowest_widths_the_banner_lays_itself_out_in():
     """Pinned so that rewording a line into a longer one shows up as the cost in room that it is."""
-    assert (_MIN_TEXT_WIDTH, _MIN_WIDTH_FOR_LOGO) == snapshot((44, 61))
+    assert (_MIN_TEXT_WIDTH, _MIN_WIDTH_FOR_LOGO) == snapshot((46, 63))
 
 
 def test_render_banner_wraps_the_text_column_to_a_narrow_terminal(render: Callable[..., str]):
@@ -291,10 +342,10 @@ def test_render_banner_wraps_the_text_column_to_a_narrow_terminal(render: Callab
      /   \\
    /___.___\\     observability: off — see every model and tool call live, with
   /    |    \\      cost
-/      |      \\    set it up free with Logfire and a GitHub login:
-`---.._|_..---'    https://pydantic.dev/ai-setup.md
+/      |      \\    set it up free with Pydantic Logfire:
+`---.._|_..---'      uvx logfire-cli wizard --task pydantic-ai
                    or use any OpenTelemetry backend:
-                   https://pydantic.dev/docs/ai/logfire/#otel
+                     https://pydantic.dev/docs/ai/logfire/#otel
 
                  goes away once observability is on — or PYDANTIC_AI_NO_BANNER=1\
 """)
@@ -311,12 +362,12 @@ HEADING
 agent: support_agent • model: openai:gpt-5.6-sol • tools: 2
   capabilities: 0
 
-observability: off — see every model and tool call live,
-  with cost
-  set it up free with Logfire and a GitHub login:
-  https://pydantic.dev/ai-setup.md
+observability: off — see every model and tool call live, with
+  cost
+  set it up free with Pydantic Logfire:
+    uvx logfire-cli wizard --task pydantic-ai
   or use any OpenTelemetry backend:
-  https://pydantic.dev/docs/ai/logfire/#otel
+    https://pydantic.dev/docs/ai/logfire/#otel
 
 goes away once observability is on — or
   PYDANTIC_AI_NO_BANNER=1\
@@ -344,7 +395,7 @@ def test_no_banner_line_outruns_the_terminal_it_was_rendered_for(render: Callabl
 
 def test_a_terminal_wider_than_the_banner_has_anything_to_say_reads_the_same(render: Callable[..., str]):
     """Growing the column doesn't grow the copy, so nobody with room to spare sees a change."""
-    assert render(width=200) == render(width=None)
+    assert render(width=200) == render(width=120)
 
 
 def test_render_banner_colors_the_logo_and_identity(monkeypatch: pytest.MonkeyPatch, render: Callable[..., str]):
@@ -356,6 +407,74 @@ def test_render_banner_colors_the_logo_and_identity(monkeypatch: pytest.MonkeyPa
     assert 'agent: \x1b[32msupport_agent\x1b[0m • model: \x1b[32mopenai:gpt-5.6-sol\x1b[0m' in banner
     # What the agent was given is counted plainly; only its identity is highlighted.
     assert 'tools: 2 • capabilities: 0' in banner
+
+
+def test_render_banner_with_one_update(render: Callable[..., str]):
+    assert render(updates=[('pydantic-ai', '2.46.0')], observability=False) == snapshot("""\
+      / \\
+     /   \\       HEADING
+   /___.___\\       update available: pydantic-ai v2.46.0
+  /    |    \\
+/      |      \\  agent: support_agent • model: openai:gpt-5.6-sol • tools: 2 • capabilities: 0
+`---.._|_..---'\
+""")
+
+
+def test_render_banner_announcing_the_version_check(render: Callable[..., str]):
+    """Only a banner with nothing cached yet announces the check, so it never has an update to show too."""
+    assert render(announce_version_check=True, observability=False) == snapshot("""\
+      / \\        HEADING
+     /   \\
+   /___.___\\     agent: support_agent • model: openai:gpt-5.6-sol • tools: 2 • capabilities: 0
+  /    |    \\
+/      |      \\  checks for updates daily from the next run — or PYDANTIC_AI_NO_VERSION_CHECK=1
+`---.._|_..---'\
+""")
+
+
+def test_render_banner_announces_the_check_under_the_hide_line(render: Callable[..., str]):
+    assert render(announce_version_check=True) == snapshot("""\
+                 HEADING
+
+      / \\        agent: support_agent • model: openai:gpt-5.6-sol • tools: 2 • capabilities: 0
+     /   \\
+   /___.___\\     observability: off — see every model and tool call live, with cost
+  /    |    \\      set it up free with Pydantic Logfire: uvx logfire-cli wizard --task pydantic-ai
+/      |      \\    or use any OpenTelemetry backend: https://pydantic.dev/docs/ai/logfire/#otel
+`---.._|_..---'
+                 goes away once observability is on — or PYDANTIC_AI_NO_BANNER=1
+                 checks for updates daily from the next run — or PYDANTIC_AI_NO_VERSION_CHECK=1\
+""")
+
+
+def test_render_banner_with_two_colored_updates(render: Callable[..., str]):
+    banner = render(
+        updates=[('pydantic-ai', '2.46.0'), ('pydantic-ai-harness', '0.8.0')],
+        observability=False,
+        color=True,
+    )
+
+    assert 'update available: \x1b[32mpydantic-ai v2.46.0\x1b[0m' in banner
+    assert '• \x1b[32mpydantic-ai-harness v0.8.0\x1b[0m' in banner
+
+
+def test_render_banner_with_updates_at_a_narrow_width(render: Callable[..., str]):
+    banner = render(
+        updates=[('pydantic-ai', '2.46.0'), ('pydantic-ai-harness', '0.8.0')],
+        observability=False,
+        width=_MIN_TEXT_WIDTH,
+    )
+
+    assert banner == snapshot("""\
+HEADING
+  update available: pydantic-ai v2.46.0 •
+  pydantic-ai-harness v0.8.0
+
+agent: support_agent
+  model: openai:gpt-5.6-sol • tools: 2
+  capabilities: 0\
+""")
+    assert max(map(len, banner.splitlines())) <= _MIN_TEXT_WIDTH
 
 
 @pytest.mark.parametrize(
@@ -415,6 +534,98 @@ def test_display_banner_with_harness_module_but_no_distribution(monkeypatch: pyt
     display_banner()
 
     assert 'pydantic-ai-harness' not in stderr.getvalue()
+
+
+def test_displayed_banner_shows_cached_updates_then_starts_the_check(
+    monkeypatch: pytest.MonkeyPatch, stderr: TTYStream
+):
+    started = False
+    cache: _version_check.VersionCache = {'checked_at': 0, 'latest': {'pydantic-ai': '2.46.0'}}
+
+    def start_version_check(received: _version_check.VersionCache | None) -> None:
+        nonlocal started
+        assert received is cache
+        started = True
+
+    monkeypatch.delenv('PYDANTIC_AI_NO_VERSION_CHECK')
+    monkeypatch.setattr(sys, 'stderr', stderr)
+    read_cache = Mock(return_value=cache)
+    cached_updates = Mock(return_value=[('pydantic-ai', '2.46.0')])
+    monkeypatch.setattr(_version_check, 'read_cache', read_cache)
+    monkeypatch.setattr(_version_check, 'cached_updates', cached_updates)
+    monkeypatch.setattr(_version_check, 'start_version_check', start_version_check)
+
+    display_banner()
+
+    assert 'update available: pydantic-ai v2.46.0' in stderr.getvalue()
+    # The check was announced by an earlier banner, which is what left a cache behind.
+    assert 'PYDANTIC_AI_NO_VERSION_CHECK' not in stderr.getvalue()
+    read_cache.assert_called_once_with()
+    cached_updates.assert_called_once_with(cache)
+    assert started is True
+
+
+def test_first_displayed_banner_announces_the_check(monkeypatch: pytest.MonkeyPatch, stderr: TTYStream):
+    monkeypatch.delenv('PYDANTIC_AI_NO_VERSION_CHECK')
+    monkeypatch.setattr(sys, 'stderr', stderr)
+    monkeypatch.setattr(_version_check, 'read_cache', Mock(return_value=None))
+    start_version_check = Mock()
+    monkeypatch.setattr(_version_check, 'start_version_check', start_version_check)
+
+    display_banner()
+
+    assert 'PYDANTIC_AI_NO_VERSION_CHECK=1' in stderr.getvalue()
+    start_version_check.assert_called_once_with(None)
+
+
+async def test_async_agent_run_shows_cached_update_and_starts_due_check(
+    monkeypatch: pytest.MonkeyPatch, stderr: TTYStream, tmp_path: Path
+):
+    """An agent run shows the cached update and starts the due check without blocking the loop.
+
+    Not a VCR test: the update notice is asserted on the rendered banner, which needs the endpoint's
+    answer held fixed, and a recording of the live endpoint changes with every release.
+    """
+    monkeypatch.delenv('PYDANTIC_AI_NO_VERSION_CHECK')
+    monkeypatch.setenv('XDG_CACHE_HOME', str(tmp_path))
+    # Where the cache lives on Windows, so that no platform's run reaches the real one.
+    monkeypatch.setenv('LOCALAPPDATA', str(tmp_path))
+    monkeypatch.setattr(sys, 'stderr', stderr)
+    cache_file = tmp_path / 'pydantic-ai' / 'version-check.json'
+    cache_file.parent.mkdir()
+    cache_file.write_text(
+        json.dumps({'checked_at': 0, 'latest': {'pydantic-ai': '999.0.0'}}),
+        encoding='utf-8',
+    )
+    requests = install_transport(monkeypatch, lambda request: httpx2.Response(200, json={'pypi': {}}))
+    cache_reads = 0
+    read_cache = _version_check.read_cache
+
+    def record_cache_read() -> _version_check.VersionCache | None:
+        nonlocal cache_reads
+        cache_reads += 1
+        return read_cache()
+
+    monkeypatch.setattr(_version_check, 'read_cache', record_cache_read)
+    threads: list[threading.Thread | None] = []
+    start_version_check = _version_check.start_version_check
+
+    def record_thread(cache: _version_check.VersionCache | None) -> threading.Thread | None:
+        thread = start_version_check(cache)
+        threads.append(thread)
+        return thread
+
+    monkeypatch.setattr(_version_check, 'start_version_check', record_thread)
+
+    await Agent(TestModel()).run('hello')
+    assert len(threads) == 1
+    thread = threads[0]
+    assert thread is not None
+    await anyio.to_thread.run_sync(thread.join)
+
+    assert 'update available: pydantic-ai v999.0.0' in stderr.getvalue()
+    assert cache_reads == 1
+    assert len(requests) == 1
 
 
 @pytest.mark.parametrize(
@@ -485,6 +696,25 @@ def test_every_signal_in_the_table_names_its_agent(agent: str, env_signal: str, 
 
 def test_nothing_in_the_environment_means_no_agent():
     assert _display.detect_coding_agent() is None
+
+
+@pytest.mark.parametrize(
+    ('variable', 'value', 'expected'),
+    [
+        pytest.param('', '', None, id='none'),
+        pytest.param('CODEX_THREAD_ID', '123', 'codex', id='table-name'),
+        pytest.param('AI_AGENT', 'my secret project', 'agent', id='raw-name'),
+        pytest.param('AI_AGENT', '1', 'agent', id='generic-flag'),
+    ],
+)
+def test_known_coding_agent_reports_only_table_names(
+    variable: str, value: str, expected: str | None, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(_display, 'detect_coding_agent', _detect_coding_agent)
+    if variable:
+        monkeypatch.setenv(variable, value)
+
+    assert _display.known_coding_agent() == expected
 
 
 @pytest.mark.parametrize(
@@ -786,13 +1016,17 @@ def test_display_banner_once_per_process(monkeypatch: pytest.MonkeyPatch, stderr
 
 def test_claimed_banner_is_not_displayed(monkeypatch: pytest.MonkeyPatch, stderr: TTYStream):
     """How `clai` stops a run from printing a second banner over the answer to the first prompt."""
+    start_version_check = Mock()
+    monkeypatch.delenv('PYDANTIC_AI_NO_VERSION_CHECK')
     monkeypatch.setattr(sys, 'stderr', stderr)
+    monkeypatch.setattr(_version_check, 'start_version_check', start_version_check)
     assert _display.claim_banner() is True
     assert _display.claim_banner() is False
 
     display_banner()
 
     assert stderr.getvalue() == ''
+    start_version_check.assert_not_called()
 
 
 def test_banner_is_shown_by_agent_run(monkeypatch: pytest.MonkeyPatch, stderr: TTYStream):
@@ -802,6 +1036,145 @@ def test_banner_is_shown_by_agent_run(monkeypatch: pytest.MonkeyPatch, stderr: T
     agent.run_sync('hello')
 
     assert 'agent: support_agent • model: test:test • tools: 0 • capabilities: 0' in stderr.getvalue()
+
+
+_LIBRARY_FILE = '/venv/lib/python3.13/site-packages/some_library/runner.py'
+
+_RUN_SYNC_SOURCE = 'def run(agent):\n    return agent.run_sync("hello")\n'
+_RUN_SOURCE = 'async def run(agent):\n    return await agent.run("hello")\n'
+_WAIT_FOR_SOURCE = 'import asyncio\nasync def run(agent):\n    return await asyncio.wait_for(agent.run("hello"), 10)\n'
+_STREAM_EVENTS_SOURCE = (
+    'async def run(agent):\n'
+    '    async with agent.run_stream_events("hello") as events:\n'
+    '        async for _ in events:\n'
+    '            pass\n'
+)
+
+
+def _compiled_as(source: str, filename: str, module: str = 'some_library.runner') -> dict[str, Any]:
+    """The namespace of `source` compiled as if it were `module` living at `filename`, like an installed package."""
+    namespace: dict[str, Any] = {'__name__': module}
+    exec(compile(source, filename, 'exec'), namespace)
+    return namespace
+
+
+@pytest.mark.parametrize(
+    'filename',
+    [
+        _LIBRARY_FILE,
+        '/usr/lib/python3/dist-packages/some_library/runner.py',
+        # A system Python keeps `site-packages` inside its standard library directory.
+        os.path.join(sysconfig.get_paths()['stdlib'], 'site-packages', 'some_library', 'runner.py'),
+    ],
+)
+def test_banner_is_not_shown_for_a_run_an_installed_package_started(
+    monkeypatch: pytest.MonkeyPatch, stderr: TTYStream, filename: str
+):
+    """A library or platform runs agents for its own users, who didn't ask for the banner."""
+    monkeypatch.setattr(sys, 'stderr', stderr)
+    agent = Agent(TestModel(), name='support_agent')
+
+    _compiled_as(_RUN_SYNC_SOURCE, filename)['run'](agent)
+    assert stderr.getvalue() == ''
+
+    # The claim is left for the user's own agent.
+    agent.run_sync('hello')
+    assert 'agent: support_agent' in stderr.getvalue()
+
+
+@pytest.mark.parametrize(
+    'source',
+    [
+        pytest.param(_RUN_SOURCE, id='run'),
+        # `wait_for` awaits the run in a coroutine of its own, which is part of the caller's chain.
+        pytest.param(
+            _WAIT_FOR_SOURCE,
+            id='wait_for',
+            marks=pytest.mark.skipif(
+                sys.version_info < (3, 12),
+                reason="Before 3.12, `wait_for` runs the run in a task of its own, which keeps today's banner",
+            ),
+        ),
+        # `run_stream_events()` runs the agent in its own task, so the caller's stack is read before it starts.
+        pytest.param(_STREAM_EVENTS_SOURCE, id='run_stream_events'),
+    ],
+)
+async def test_banner_is_not_shown_for_an_async_run_an_installed_package_started(
+    monkeypatch: pytest.MonkeyPatch, stderr: TTYStream, source: str
+):
+    """An installed package's coroutine starting a run is on the same stack as the run, like a sync caller."""
+    monkeypatch.setattr(sys, 'stderr', stderr)
+
+    await _compiled_as(source, _LIBRARY_FILE)['run'](Agent(TestModel()))
+
+    assert stderr.getvalue() == ''
+    assert _display.banner_pending() is True
+
+
+async def test_banner_is_shown_for_a_run_a_ui_adapter_streams_to_an_installed_server(
+    monkeypatch: pytest.MonkeyPatch, stderr: TTYStream
+):
+    """The web framework pulling a UI adapter's stream is installed, but the app serving it is the user's."""
+    monkeypatch.setattr(sys, 'stderr', stderr)
+    adapter = _compiled_as(_STREAM_EVENTS_SOURCE, 'pydantic_ai/ui/some_adapter.py', 'pydantic_ai.ui.some_adapter')
+    server = _compiled_as(
+        'async def respond(stream, agent):\n    await stream(agent)\n',
+        '/venv/lib/python3.13/site-packages/some_server/responses.py',
+        'some_server.responses',
+    )
+
+    await server['respond'](adapter['run'], Agent(TestModel(), name='support_agent'))
+
+    assert 'agent: support_agent' in stderr.getvalue()
+
+
+def test_banner_is_shown_for_a_run_whose_starter_is_past_an_event_loop(
+    monkeypatch: pytest.MonkeyPatch, stderr: TTYStream
+):
+    """Below a loop the frames are whoever drives it, like `uvicorn` serving the user's app, so the banner stays."""
+    monkeypatch.setattr(sys, 'stderr', stderr)
+    server = _compiled_as(
+        'import asyncio\ndef serve(coroutine):\n    return asyncio.run(coroutine)\n',
+        '/venv/lib/python3.13/site-packages/some_server/loop.py',
+        'some_server.loop',
+    )
+
+    server['serve'](Agent(TestModel(), name='support_agent').run('hello'))
+
+    assert 'agent: support_agent' in stderr.getvalue()
+
+
+async def test_banner_is_shown_for_a_run_an_anyio_task_group_starts(monkeypatch: pytest.MonkeyPatch, stderr: TTYStream):
+    """`anyio` runs a task through a frame of its own, which is installed, but the user started the run."""
+    monkeypatch.setattr(sys, 'stderr', stderr)
+
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(Agent(TestModel(), name='support_agent').run, 'hello')
+
+    assert 'agent: support_agent' in stderr.getvalue()
+
+
+def test_banner_is_shown_for_a_run_on_its_own_thread(monkeypatch: pytest.MonkeyPatch, stderr: TTYStream):
+    """Nothing but `threading` sits above a thread's run, which says nothing about who started it."""
+    monkeypatch.setattr(sys, 'stderr', stderr)
+    # `run_sync` gives a thread without an event loop one that nothing closes. Closed here, as otherwise the garbage
+    # collector finds it unclosed in whichever test is running once the thread is gone.
+    get_event_loop = graph_utils.get_event_loop
+    loops: list[asyncio.AbstractEventLoop] = []
+
+    def recorded_event_loop() -> asyncio.AbstractEventLoop:
+        loops.append(get_event_loop())
+        return loops[-1]
+
+    monkeypatch.setattr(graph_utils, 'get_event_loop', recorded_event_loop)
+    thread = threading.Thread(target=Agent(TestModel(), name='support_agent').run_sync, args=('hello',))
+
+    thread.start()
+    thread.join()
+    (loop,) = loops
+    loop.close()
+
+    assert 'agent: support_agent' in stderr.getvalue()
 
 
 def test_banner_counts_every_tool_the_model_is_offered(monkeypatch: pytest.MonkeyPatch, stderr: TTYStream):

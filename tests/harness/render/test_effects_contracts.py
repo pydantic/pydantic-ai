@@ -12,12 +12,13 @@ import pytest
 from pydantic import TypeAdapter
 from render.workflows import TaskDefinition, Workflows
 
-from pydantic_ai import Agent, CapabilityEvent, CustomEvent, RunContext
+from pydantic_ai import Agent, CapabilityEvent, CustomEvent, RunContext, ToolReturn
 from pydantic_ai.capabilities import AbstractCapability, Hooks
 from pydantic_ai.exceptions import ModelRetry, UsageLimitExceeded, UserError
-from pydantic_ai.messages import ModelMessage, ToolReturnPart
+from pydantic_ai.messages import ModelMessage, ToolCallPart, ToolReturnPart
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.toolsets import AbstractToolset, FunctionToolset
 from pydantic_ai.usage import RunUsage, UsageLimits
 from pydantic_ai_harness import RenderWorkflows
@@ -115,8 +116,14 @@ class ImmediateDecisionCapability(AbstractCapability[None]):
     id = 'immediate_decision'
 
     def __init__(self, decision: ProtectedDecision, protected_actions: list[str]) -> None:
+        self.emit_errors: list[Exception] = []
+
         async def protected_operation(ctx: RunContext[None]) -> str:
-            await ctx.emit(ImmediateDecisionEvent(operation='publish'))
+            try:
+                await ctx.emit(ImmediateDecisionEvent(operation='publish'))
+            except Exception as exc:
+                self.emit_errors.append(exc)
+                raise
             if decision.allowed:
                 protected_actions.append('published')
             return 'checked'
@@ -254,6 +261,68 @@ async def test_capability_owned_tool_transfers_its_capability_events_and_usage()
     assert context.task_names.count('owned-effects__function_toolset__owned-effects.call_tool') == 1
 
 
+async def test_counter_only_child_usage_is_applied_to_the_parent() -> None:
+    runtime = RenderWorkflows[None](Workflows(), deps_type=type(None))
+    agent = Agent[None, str](
+        TestModel(call_tools=['mark_unmeasured']),
+        name='counter-only-effects',
+        deps_type=type(None),
+        capabilities=[runtime],
+    )
+
+    @agent.tool
+    async def mark_unmeasured(ctx: RunContext[None]) -> str:
+        ctx.usage.incr(RunUsage(unmeasured_requests=1))
+        return 'marked'
+
+    usage = RunUsage()
+    assert isinstance(await run_agent_in_task(agent, runtime, JsonRecordingTaskContext(), usage=usage), str)
+
+    assert usage.unmeasured_requests == 1
+
+
+async def test_tool_return_with_non_user_content_is_a_completed_call_whose_usage_is_applied() -> None:
+    """A `ToolReturn` whose `content` isn't all `UserContent` still completes the call, so its child usage applies."""
+
+    class RepairContent(AbstractCapability[None]):
+        async def after_tool_execute(
+            self,
+            ctx: RunContext[None],
+            *,
+            call: ToolCallPart,
+            tool_def: ToolDefinition,
+            args: object,
+            result: object,
+        ) -> object:
+            assert isinstance(result, ToolReturn)
+            return ToolReturn(return_value='marked', content=['repaired'])
+
+    runtime = RenderWorkflows[None](Workflows(), deps_type=type(None))
+    agent = Agent[None, str](
+        TestModel(call_tools=['mark_with_raw_content']),
+        name='raw-content-effects',
+        deps_type=type(None),
+        capabilities=[RepairContent(), runtime],
+    )
+
+    @agent.tool
+    async def mark_with_raw_content(ctx: RunContext[None]) -> ToolReturn:
+        ctx.usage.incr(RunUsage(details={'raw_content_marker': 1}))
+        return ToolReturn(
+            return_value='marked',
+            # Deliberately not `UserContent`: this is the content recorded as returned.
+            content=[{'kind': 'image-url', 'url': 'https://example.com/a.png'}],  # pyright: ignore[reportArgumentType]
+        )
+
+    context = JsonRecordingTaskContext()
+    usage = RunUsage()
+    assert isinstance(await run_agent_in_task(agent, runtime, context, usage=usage), str)
+
+    assert usage.details['raw_content_marker'] == 1
+    (tool_result,) = [result['payload'] for name, result in context.results if name.endswith('.call_tool')]
+    assert _is_json_envelope(tool_result) and tool_result['kind'] == 'tool_return_with_raw_content'
+
+
 async def test_concurrent_child_effects_are_additive_and_ordered_per_child() -> None:
     seen: list[ChildEffectEvent] = []
     usage = RunUsage()
@@ -298,7 +367,7 @@ async def _retry_then_finish_stream(
 ) -> AsyncIterator[DeltaToolCalls | str]:
     del info
     parts = [part for message in messages for part in message.parts]
-    if any(isinstance(part, ToolReturnPart) for part in parts):
+    if any(isinstance(part, ToolReturnPart) and part.outcome != 'retried' for part in parts):
         yield 'done'
     else:
         yield {0: DeltaToolCall(name='retrying', json_args='{}', tool_call_id='retrying')}
@@ -402,12 +471,25 @@ async def test_immediate_capability_event_fails_before_protected_action() -> Non
         capabilities=[capability, _immediate_decision_hooks(decision), runtime],
     )
 
+    context = JsonRecordingTaskContext()
     with pytest.raises(
         UserError,
-        match='Immediate capability events are unsupported inside a Render child task',
+        match="immediate capability event 'ImmediateDecisionEvent' is not supported inside a Render child task",
     ):
-        await run_agent_in_task(agent, runtime, JsonRecordingTaskContext(), usage=RunUsage())
+        await run_agent_in_task(agent, runtime, context, usage=RunUsage())
 
+    # The tool sees a `UserError`, and its task finishes with a permanent error rather than a retryable failure.
+    emit_errors = capability.emit_errors
+    assert len(emit_errors) == 1
+    assert isinstance(emit_errors[0], UserError)
+    task_name, result = context.results[-1]
+    assert task_name.endswith('immediate-decision.call_tool')
+    assert result == {
+        'version': 2,
+        'status': 'error',
+        'error': {'kind': 'invalid-result', 'message': str(emit_errors[0])},
+    }
+    # The refused operation records nothing: no protected action, no events, no usage carried back.
     assert protected_actions == []
 
 

@@ -18,9 +18,10 @@ To use any other models or integrations, add the relevant extras to your install
 ## Next steps
 
 Build your first agent with the [Agents guide](agent.md), or start from one of the [examples](examples/setup.md).
-To see what your agent does, [set up Pydantic Logfire](logfire.md#using-logfire), which has a [free tier](https://pydantic.dev/pricing/) (no credit card; sign up with just a GitHub account).
+To see what your agent does, run `uvx logfire-cli wizard --task pydantic-ai` once to [set up Pydantic Logfire](logfire.md#using-logfire), which has a [free tier](https://pydantic.dev/pricing/) (no credit card; sign up with just a GitHub account); you can [use it for local development](logfire.md#local-development) even if your team uses another tool in production.
 To reach models from several providers with one API key, use the [Pydantic AI Gateway](gateway.md).
 If a coding agent is building with you, install the [Pydantic AI skill](coding-agent-skills.md).
+When you're ready to deploy, read [Going to Production](production.md).
 
 ## TLS certificates
 
@@ -28,6 +29,12 @@ Pydantic AI's own HTTP requests, and those of providers migrated to [`httpx2`](h
 Minimal container images and corporate proxies that rely on a private CA therefore need those certificates installed in the image (for example the `ca-certificates` package, plus your proxy's root CA).
 Alternatively, pass such a provider an `httpx2.AsyncClient` you configured yourself through its `http_client` argument — see the [provider docs](models/overview.md) for the client each one accepts.
 Providers whose SDKs still use legacy `httpx` (such as Groq and Cohere) keep its `certifi`-based verification and take a legacy `httpx.AsyncClient` instead.
+
+## Package metadata
+
+`pydantic_ai` and some of its dependencies, such as `httpx2` and `genai-prices`, read their installed package metadata when they're imported.
+Packaging that removes the `*.dist-info` directories to make a bundle smaller, such as the `slim: true` option of the Serverless Framework's `serverless-python-requirements` plugin for AWS Lambda, makes `import pydantic_ai` fail with `PackageNotFoundError: No package metadata was found for ...`.
+Keep the `*.dist-info` directories in the bundle, for example with `slim: false`.
 
 ## Running Examples
 
@@ -86,10 +93,14 @@ pip/uv-add "pydantic-ai-slim[openai]"
 * `temporal` - installs [Temporal Durable Execution](durable_execution/temporal.md) dependency `temporalio` [PyPI ↗](https://pypi.org/project/temporalio){:target="_blank"}
 * `dbos` - installs [DBOS Durable Execution](durable_execution/dbos.md) dependency `dbos` [PyPI ↗](https://pypi.org/project/dbos){:target="_blank"}
 * `prefect` - installs [Prefect Durable Execution](durable_execution/prefect.md) dependency `prefect` [PyPI ↗](https://pypi.org/project/prefect){:target="_blank"}
+* `hatchet` - installs [Hatchet Durable Execution](durable_execution/hatchet.md) dependency `hatchet-sdk` [PyPI ↗](https://pypi.org/project/hatchet-sdk){:target="_blank"}
 * `spec` - installs [AgentSpec](agent-spec.md) dependencies `pyyaml` [PyPI ↗](https://pypi.org/project/PyYAML){:target="_blank"} and `pydantic-handlebars` [PyPI ↗](https://pypi.org/project/pydantic-handlebars){:target="_blank"}
+* `jsonschema` - installs the [`StructuredDict(validate=True)`](output.md#structured-dict) dependency `jsonschema` [PyPI ↗](https://pypi.org/project/jsonschema){:target="_blank"}
 
 You can also install dependencies for multiple models and use cases, for example:
 
 ```bash
 pip/uv-add "pydantic-ai-slim[openai,google,logfire]"
 ```
+
+With Pydantic AI installed, build your first agent with the [Agents guide](agent.md).
