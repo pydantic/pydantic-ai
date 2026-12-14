@@ -767,15 +767,17 @@ async def test_a_task_outliving_its_conversation_brings_no_deleted_log_back(tmp_
 
 
 async def test_deleting_a_conversation_keeps_nothing_of_its_work_log(tmp_path: Path) -> None:
+    """Not a VCR test: it makes no model request, only pins the store's state after a delete."""
     loaded = make_plugin(Transcript(conversation_id='c'), tmp_path / 'config.db', strategy='reset')
     logs = session_work_logs(loaded)
     await logs.append('c', work_log_record('1'))
     await loaded.dispatch(ConversationDeleted(conversation_id='c'))
-    kept = (logs._starters, logs._task_stores, logs._checked)  # pyright: ignore[reportPrivateUsage]
-    assert kept == ({}, {}, set())
+    kept = (logs._starters, logs._task_stores, logs._checked, logs._deleted)  # pyright: ignore[reportPrivateUsage]
+    assert kept == ({}, {}, set(), set())
 
 
 async def test_deleting_a_conversation_frees_its_work_log_in_memory() -> None:
+    """Not a VCR test: it makes no model request, only reads the in-memory log after a delete."""
     loaded = make_plugin(Transcript(conversation_id='c'), strategy='reset')
     logs = session_work_logs(loaded)
     await logs.append('c', work_log_record('1'))
