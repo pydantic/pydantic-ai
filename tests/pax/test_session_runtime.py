@@ -41,6 +41,7 @@ from pydantic_ai_harness.sub_agents import (
     DelegationTask,
     DelegationTaskEvent,
 )
+from pydantic_ai_pax import Session
 from pydantic_ai_pax.auth import CodexAuth
 from pydantic_ai_pax.commands import Command, Commands
 from pydantic_ai_pax.config import PluginSettings, Settings
@@ -654,3 +655,35 @@ async def test_an_answer_to_a_question_not_waited_on_ends_no_wait(tmp_path: Path
     assert list(status.waits['run']) == ['asked']
     await status.on_event(ctx, event=AskUserAnsweredEvent(request_id='asked', response=cancelled))
     assert status.waits['run'] == {}
+
+
+def test_a_runtime_keeps_a_preset_write_diffs_recorder(tmp_path: Path) -> None:
+    """A runtime built over a session that already has a recorder keeps that instance.
+
+    Not a VCR test: building a runtime sends no provider request.
+    """
+    agent: Agent[None, str] = Agent(TestModel())
+    session = Session(agent, deps=None, workspace=tmp_path)
+    session.track_write_diffs()
+    preset = session.write_diffs
+    process = ClaiProcess.open(SettingsStore(tmp_path / 'config.db'))
+    runtime, _ = runtime_over(process, tmp_path / 'project')
+    fresh = SessionRuntime(
+        process=runtime.process,
+        agent=agent,
+        session=session,
+        plugins=(),
+        loader=runtime.loader,
+        commands=runtime.commands,
+        console=runtime.console,
+        context=runtime.context,
+        status=runtime.status,
+        interrupts=runtime.interrupts,
+        screen=runtime.screen,
+        sessions=runtime.sessions,
+        speculation=runtime.speculation,
+        session_settings=runtime.session_settings,
+        spinners=runtime.spinners,
+        updates=runtime.updates,
+    )
+    assert fresh.session.write_diffs is preset

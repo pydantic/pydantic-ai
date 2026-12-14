@@ -402,11 +402,11 @@ class WorkspaceTools:
 
 
 def _prompt_only(text: str) -> None:
-    """Refuse a `/command`: in a workspace's session one would run with no one there to confirm it."""
-    if expand_bare_command(text).lstrip().startswith('/'):
+    """Refuse a `/command`, which would run unconfirmed in a workspace's session, or a `!` line, terminal-only."""
+    if expand_bare_command(text).lstrip().startswith(('/', '!')):
         raise ValueError(
             'Send prompts only. A `/command`, such as `/worktrees destroy`, would run in the workspace with no one '
-            'to confirm it; ask the user to type it themselves.'
+            'to confirm it, and a `!` shell line runs only in the terminal; ask the user to run it themselves.'
         )
 
 
