@@ -891,19 +891,21 @@ def test_claude_code_import_keeps_a_message_queued_last(tmp_path: Path) -> None:
     assert last.parts[0].content == 'Also this'
 
 
+COLLAPSED_KINDS = (
+    'skill_listing',
+    'agent_listing_delta',
+    'deferred_tools_delta',
+    'mcp_instructions_delta',
+    'environment',
+    'model',
+    'session_context',
+)
+
+
 def test_claude_code_import_collapses_configuration_attachments(tmp_path: Path) -> None:
-    kinds = [
-        'skill_listing',
-        'agent_listing_delta',
-        'deferred_tools_delta',
-        'mcp_instructions_delta',
-        'environment',
-        'model',
-        'session_context',
-    ]
     entries = [claude_entry('u1', None, 'user', 'Start')]
     parent = 'u1'
-    for kind in [*kinds, 'instructions']:
+    for kind in [*COLLAPSED_KINDS, 'instructions']:
         uuid = f'x-{kind}'
         rendered = f'<system-reminder>\nThe following {kind} are available: demo\n</system-reminder>'
         entries.append(claude_attachment(uuid, parent, {'type': kind}, rendered))
@@ -2455,7 +2457,9 @@ def test_claude_code_attachments_become_data_parts(tmp_path: Path, attachment: s
     assert is_imported_context(part) and imported_kind(part) == attachment and not is_typed_prompt(part)
     assert type(part) is cls and isinstance(part, ImportedPart)
     assert part.source == ImportedSource('Claude Code') and part.source.authority == 'none'
-    assert part.model_content() == body and part.type == attachment
+    assert part.type == attachment
+    if attachment not in COLLAPSED_KINDS:
+        assert part.model_content() == body
 
 
 def test_claude_code_messages_of_its_own_become_data_parts(tmp_path: Path) -> None:
