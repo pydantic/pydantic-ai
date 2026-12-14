@@ -30,7 +30,7 @@ from pydantic_ai.toolsets import FunctionToolset, _deferred_capability_loader
 from ._inline_snapshot import snapshot
 
 
-class _Toolset(FunctionToolset[Any]):
+class _Toolset(FunctionToolset[None]):
     """A toolset that writes when it's entered and exited, to the log it was given."""
 
     def __init__(self, log: list[str], name: str, *, fail_relisting: bool = False) -> None:
@@ -45,7 +45,7 @@ class _Toolset(FunctionToolset[Any]):
             # These tests activate the toolset; the model never calls it.
             return f'{name} looked up'  # pragma: no cover
 
-    async def get_tools(self, ctx: RunContext[Any]):
+    async def get_tools(self, ctx: RunContext[None]):
         self.listings += 1
         if self.fail_relisting and self.listings == 2:
             raise RuntimeError('listing failed')
@@ -61,7 +61,7 @@ class _Toolset(FunctionToolset[Any]):
 
 
 @dataclass
-class _Recorder(AbstractCapability[Any]):
+class _Recorder(AbstractCapability[None]):
     """A capability that writes each lifecycle hook it receives to a shared log."""
 
     log: list[str] = field(default_factory=list[str])
@@ -79,10 +79,10 @@ class _Recorder(AbstractCapability[Any]):
     def get_toolset(self) -> _Toolset | None:
         return self.toolset
 
-    async def before_run(self, ctx: RunContext[Any]) -> None:
+    async def before_run(self, ctx: RunContext[None]) -> None:
         self.log.append(f'{self.id}: before_run')
 
-    async def on_activate(self, ctx: RunContext[Any]) -> None:
+    async def on_activate(self, ctx: RunContext[None]) -> None:
         if self.cancel_activate:
             raise anyio.get_cancelled_exc_class()()
         if self.fail_activate:
@@ -90,15 +90,33 @@ class _Recorder(AbstractCapability[Any]):
             raise RuntimeError(f'{self.id} cannot activate')
         self.log.append(f'{self.id}: activate (active={self.id in ctx.active_capability_ids})')
 
-    async def on_deactivate(self, ctx: RunContext[Any]) -> None:
+    async def on_deactivate(self, ctx: RunContext[None]) -> None:
         self.log.append(f'{self.id}: deactivate')
         if self.fail_deactivate:
             raise RuntimeError(f'{self.id} cannot deactivate')
 
 
-def _recorder(name: str, log: list[str], *, deferred: bool = False, **kwargs: Any) -> _Recorder:
+def _recorder(
+    name: str,
+    log: list[str],
+    *,
+    deferred: bool = False,
+    fail_activate: int = 0,
+    fail_deactivate: bool = False,
+    with_toolset: bool = True,
+    fail_relisting: bool = False,
+    cancel_activate: bool = False,
+) -> _Recorder:
     return _Recorder(
-        log=log, id=name, description=f'The {name}.' if deferred else None, defer_loading=deferred, **kwargs
+        log=log,
+        id=name,
+        description=f'The {name}.' if deferred else None,
+        defer_loading=deferred,
+        fail_activate=fail_activate,
+        fail_deactivate=fail_deactivate,
+        with_toolset=with_toolset,
+        fail_relisting=fail_relisting,
+        cancel_activate=cancel_activate,
     )
 
 
@@ -133,7 +151,7 @@ async def test_an_always_on_capability_activates_at_the_start_and_deactivates_at
     log: list[str] = []
 
     class Audited(_Recorder):
-        async def after_run(self, ctx: RunContext[Any], *, result: AgentRunResult[Any]) -> AgentRunResult[Any]:
+        async def after_run(self, ctx: RunContext[None], *, result: AgentRunResult[str]) -> AgentRunResult[str]:
             log.append(f'{self.id}: after_run')
             return result
 
@@ -190,15 +208,15 @@ async def test_a_capability_the_model_loads_activates_at_the_load_and_deactivate
 @pytest.mark.parametrize('where', ['before_run', 'before_model_request', 'tool'])
 async def test_a_capability_loaded_from_code_activates_before_the_request_that_follows(where: str) -> None:
     log: list[str] = []
-    hooks = Hooks[Any]()
+    hooks = Hooks[None]()
 
     @hooks.on.before_run
-    def load_before_run(ctx: RunContext[Any]) -> None:
+    def load_before_run(ctx: RunContext[None]) -> None:
         if where == 'before_run':
             ctx.load_capability('billing')
 
     @hooks.on.before_model_request
-    def load_before_request(ctx: RunContext[Any], request_context: ModelRequestContext) -> ModelRequestContext:
+    def load_before_request(ctx: RunContext[None], request_context: ModelRequestContext) -> ModelRequestContext:
         if where == 'before_model_request':
             ctx.load_capability('billing')
         return request_context
@@ -212,7 +230,7 @@ async def test_a_capability_loaded_from_code_activates_before_the_request_that_f
     agent = Agent(FunctionModel(model_fn), capabilities=[_recorder('billing', log, deferred=True), hooks])
 
     @agent.tool
-    def open_case(ctx: RunContext[Any]) -> str:
+    def open_case(ctx: RunContext[None]) -> str:
         ctx.load_capability('billing')
         return 'opened'
 
@@ -298,7 +316,7 @@ async def test_capabilities_deactivate_in_reverse_order_of_activation() -> None:
 
 async def test_a_deferred_group_activates_and_deactivates_with_its_children() -> None:
     log: list[str] = []
-    group = CombinedCapability[Any](
+    group = CombinedCapability[None](
         [_recorder('one', log, with_toolset=False), _recorder('two', log, with_toolset=False)],
         id='group',
         description='A group.',
@@ -343,8 +361,8 @@ async def test_recovering_a_failed_run_does_not_hide_a_failing_on_deactivate() -
         raise RuntimeError('model down')
 
     @dataclass
-    class _RecoversModelDown(AbstractCapability[Any]):
-        async def on_run_error(self, ctx: RunContext[Any], *, error: BaseException) -> AgentRunResult[Any]:
+    class _RecoversModelDown(AbstractCapability[None]):
+        async def on_run_error(self, ctx: RunContext[None], *, error: BaseException) -> AgentRunResult[str]:
             seen.append(error)
             if str(error) == 'model down':  # pragma: no cover
                 # Reached only if it were handed the node error, which this test pins it isn't.
@@ -368,7 +386,7 @@ async def test_recovering_a_failed_run_does_not_hide_a_failing_on_deactivate() -
 async def test_a_run_whose_metadata_fails_to_resolve_still_deactivates() -> None:
     log: list[str] = []
 
-    def metadata(ctx: RunContext[Any]) -> dict[str, Any]:
+    def metadata(ctx: RunContext[None]) -> dict[str, str]:
         # Resolves as the run starts, and fails once the model has answered.
         if any(isinstance(message, ModelResponse) for message in ctx.messages):
             raise RuntimeError('metadata unavailable')
@@ -388,7 +406,7 @@ async def test_a_run_that_is_cancelled_deactivates_shielded_from_the_cancellatio
 
     @dataclass
     class Slow(_Recorder):
-        async def on_deactivate(self, ctx: RunContext[Any]) -> None:
+        async def on_deactivate(self, ctx: RunContext[None]) -> None:
             # A checkpoint in a cancelled scope raises, unless the teardown is shielded from it.
             await anyio.lowlevel.checkpoint()
             await super().on_deactivate(ctx)
@@ -415,7 +433,7 @@ async def test_in_flight_work_stops_before_capabilities_deactivate(ending: str) 
 
     @dataclass
     class Leasing(_Recorder):
-        async def on_activate(self, ctx: RunContext[Any]) -> None:
+        async def on_activate(self, ctx: RunContext[None]) -> None:
             await super().on_activate(ctx)
 
             async def uses_the_lease() -> None:
@@ -427,7 +445,7 @@ async def test_in_flight_work_stops_before_capabilities_deactivate(ending: str) 
 
             ctx.in_flight.start(uses_the_lease, kind='test', name='watcher', id='watcher', on_end='cancel')
 
-        async def after_run(self, ctx: RunContext[Any], *, result: AgentRunResult[Any]) -> AgentRunResult[Any]:
+        async def after_run(self, ctx: RunContext[None], *, result: AgentRunResult[str]) -> AgentRunResult[str]:
             log.append(f'{self.id}: after_run')
             return result
 
@@ -498,7 +516,7 @@ async def test_a_failing_on_activate_for_a_load_by_the_model_is_a_readable_load_
 
 async def test_a_failed_activation_of_a_group_deactivates_the_children_it_had_activated() -> None:
     log: list[str] = []
-    group = CombinedCapability[Any](
+    group = CombinedCapability[None](
         [_recorder('one', log, with_toolset=False), _recorder('two', log, fail_activate=1, with_toolset=False)],
         id='group',
         description='A group.',
@@ -514,7 +532,7 @@ async def test_a_failed_activation_of_a_group_deactivates_the_children_it_had_ac
 
 async def test_a_failing_rollback_is_raised_with_the_failed_activation() -> None:
     log: list[str] = []
-    group = CombinedCapability[Any](
+    group = CombinedCapability[None](
         [
             _recorder('one', log, fail_deactivate=True, with_toolset=False),
             _recorder('two', log, fail_activate=1, with_toolset=False),
@@ -523,10 +541,10 @@ async def test_a_failing_rollback_is_raised_with_the_failed_activation() -> None
         description='A group.',
         defer_loading=True,
     )
-    hooks = Hooks[Any]()
+    hooks = Hooks[None]()
 
     @hooks.on.before_run
-    def load(ctx: RunContext[Any]) -> None:
+    def load(ctx: RunContext[None]) -> None:
         # Loaded from code, so the failure reaches the application rather than being reported to the model.
         ctx.load_capability('group')
 
@@ -594,13 +612,13 @@ async def test_a_failed_load_does_not_deactivate_a_sibling_load_from_the_same_re
 
     @dataclass
     class _Audit(_Recorder):
-        async def on_activate(self, ctx: RunContext[Any]) -> None:
+        async def on_activate(self, ctx: RunContext[None]) -> None:
             await super().on_activate(ctx)
             audit_activated.set()
 
     @dataclass
     class _Billing(_Recorder):
-        async def on_activate(self, ctx: RunContext[Any]) -> None:
+        async def on_activate(self, ctx: RunContext[None]) -> None:
             # Its listing fails only once the sibling load's activation has landed.
             await audit_activated.wait()
             await super().on_activate(ctx)
@@ -635,16 +653,16 @@ async def test_a_failed_load_does_not_deactivate_a_sibling_load_from_the_same_re
 
 async def test_a_cancelled_activation_of_a_group_deactivates_the_children_it_had_activated() -> None:
     log: list[str] = []
-    group = CombinedCapability[Any](
+    group = CombinedCapability[None](
         [_recorder('one', log, with_toolset=False), _recorder('two', log, cancel_activate=True, with_toolset=False)],
         id='group',
         description='A group.',
         defer_loading=True,
     )
-    hooks = Hooks[Any]()
+    hooks = Hooks[None]()
 
     @hooks.on.before_run
-    def load(ctx: RunContext[Any]) -> None:
+    def load(ctx: RunContext[None]) -> None:
         ctx.load_capability('group')
 
     agent = Agent(FunctionModel(_answers(log)), capabilities=[group, hooks])
@@ -668,15 +686,15 @@ async def test_a_cancelled_load_by_the_model_exits_the_toolsets_it_entered() -> 
 
 async def test_every_on_deactivate_callback_of_one_hooks_runs_when_one_fails() -> None:
     log: list[str] = []
-    hooks = Hooks[Any]()
+    hooks = Hooks[None]()
 
     @hooks.on.deactivate
-    def first(ctx: RunContext[Any]) -> None:
+    def first(ctx: RunContext[None]) -> None:
         log.append('first')
         raise RuntimeError('first failed')
 
     @hooks.on.deactivate
-    def second(ctx: RunContext[Any]) -> None:
+    def second(ctx: RunContext[None]) -> None:
         log.append('second')
 
     with pytest.raises(RuntimeError, match='first failed'):
@@ -686,14 +704,14 @@ async def test_every_on_deactivate_callback_of_one_hooks_runs_when_one_fails() -
 
 
 async def test_several_failing_on_deactivate_callbacks_of_one_hooks_are_raised_together() -> None:
-    hooks = Hooks[Any]()
+    hooks = Hooks[None]()
 
     @hooks.on.deactivate
-    def first(ctx: RunContext[Any]) -> None:
+    def first(ctx: RunContext[None]) -> None:
         raise RuntimeError('first failed')
 
     @hooks.on.deactivate
-    def second(ctx: RunContext[Any]) -> None:
+    def second(ctx: RunContext[None]) -> None:
         raise RuntimeError('second failed')
 
     with pytest.raises(ExceptionGroup) as exc_info:
@@ -710,7 +728,7 @@ async def test_a_load_that_fails_and_cannot_deactivate_what_it_activated_reports
     original = _deferred_capability_loader._raise_load_failure  # pyright: ignore[reportPrivateUsage]
 
     def record(
-        ctx: RunContext[Any], capability_id: str, error: Exception, spec: DurabilityEngineSpec | None
+        ctx: RunContext[None], capability_id: str, error: Exception, spec: DurabilityEngineSpec | None
     ) -> NoReturn:
         raised.append(error)
         original(ctx, capability_id, error, spec)
@@ -733,14 +751,14 @@ async def test_a_load_that_fails_and_cannot_deactivate_what_it_activated_reports
 
 async def test_wrappers_and_hooks_receive_the_pair() -> None:
     log: list[str] = []
-    hooks = Hooks[Any]()
+    hooks = Hooks[None]()
 
     @hooks.on.activate
-    async def activate(ctx: RunContext[Any]) -> None:
+    async def activate(ctx: RunContext[None]) -> None:
         log.append('hooks: activate')
 
     @hooks.on.deactivate(timeout=5)
-    def deactivate(ctx: RunContext[Any]) -> None:
+    def deactivate(ctx: RunContext[None]) -> None:
         log.append('hooks: deactivate')
 
     agent = Agent(

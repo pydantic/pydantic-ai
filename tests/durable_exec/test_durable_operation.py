@@ -938,14 +938,18 @@ class SleepingJournalDurability(JournalDurability):
 
 
 async def test_an_on_activate_that_suspends_durably_suspends_the_load_instead_of_failing_it() -> None:
-    """The engine's control-flow error from a deferred capability's `on_activate` passes through the load unchanged."""
+    """The engine's control-flow error from a deferred capability's `on_activate` passes through the load unchanged.
+
+    Not a VCR test: the control-flow error is raised by a stand-in durable engine, which no recorded provider exchange
+    can produce.
+    """
 
     class SuspendingDurability(JournalDurability):
         engine_spec = replace(JournalDurability.engine_spec, control_flow_error_types=(_Suspended,))
 
     @dataclass
-    class WaitsDurably(AbstractCapability[Any]):
-        async def on_activate(self, ctx: RunContext[Any]) -> None:
+    class WaitsDurably(AbstractCapability[None]):
+        async def on_activate(self, ctx: RunContext[None]) -> None:
             raise _Suspended('waiting for an external event')
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
