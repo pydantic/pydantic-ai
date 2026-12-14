@@ -645,11 +645,9 @@ async def test_a_newline_less_preview_line_and_refused_calls_stay_bounded(monkey
     monkeypatch.setattr(tool_output, '_MAX_PREVIEW_LINE', 8)
     output = io.StringIO()
     renderer = StreamRenderer(Console(file=output, width=80), stop_loading=lambda: None, show_tool_output=True)
-    shells = renderer._tool_output._shells  # pyright: ignore[reportPrivateUsage]
     await renderer.on_stream_event(CommandStartedEvent(tool_call_id='long', command='yes', pid=1))
     for _ in range(3):
         await renderer.on_stream_event(CommandOutputEvent(tool_call_id='long', text='y' * 5))
-    assert shells['long'].pending == 'y' * 8
     await renderer.on_stream_event(
         CommandFinishedEvent(
             tool_call_id='long',
@@ -661,10 +659,13 @@ async def test_a_newline_less_preview_line_and_refused_calls_stay_bounded(monkey
             line_count=1,
         )
     )
-    assert output.getvalue().rstrip().endswith('exit 0 · 1 line · log /l.log')
-    for name, args in (('shell', {'command': 'rm -rf /'}), ('write_file', {'path': 'a.txt', 'content': ''})):
-        await renderer.on_stream_event(FunctionToolCallEvent(part=ToolCallPart(name, args, tool_call_id=name)))
-        await renderer.on_stream_event(
-            FunctionToolResultEvent(part=ToolReturnPart(name, 'Refused.', tool_call_id=name, outcome='failed'))
-        )
-    assert renderer._tool_output._headers == set()  # pyright: ignore[reportPrivateUsage]
+    assert output.getvalue().rstrip().endswith('y' * 8 + '\n  ⎿ exit 0 · 1 line · log /l.log')
+    # A refused call's header state must not hide the header of a later call that reuses its id.
+    await renderer.on_stream_event(
+        FunctionToolCallEvent(part=ToolCallPart('shell', {'command': 'rm -rf /'}, tool_call_id='r'))
+    )
+    await renderer.on_stream_event(
+        FunctionToolResultEvent(part=ToolReturnPart('shell', 'Refused.', tool_call_id='r', outcome='failed'))
+    )
+    await renderer.on_stream_event(CommandStartedEvent(tool_call_id='r', command='ls', pid=2))
+    assert '● shell ls' in output.getvalue()

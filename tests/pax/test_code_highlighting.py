@@ -191,15 +191,18 @@ def test_a_long_code_block_is_lexed_in_bounded_parts_under_one_pair_of_rules(
     console = Console(file=io.StringIO(), force_terminal=True, color_system=None, width=40)
     markdown = MarkdownPipeline(output=output, console=console, thinking=False, hyperlinks=False, preview=preview)
     code = [f'value_{index} = {index}' for index in range(12)] + ['x' * 60]
+
+    def shown() -> str:
+        return Text.from_ansi(re.sub(f'{PREVIEW}[^{DROP}]*(?:{DROP}|$)', '', output.getvalue())).plain
+
     markdown.line('```python')
-    buffered = 0
-    for line in code:
+    for line in code[:5]:
         markdown.line(line)
-        buffered = max(buffered, len(markdown._code_lines))  # pyright: ignore[reportPrivateUsage]
+    assert 'value_0 = 0' in shown()  # Written before the fence closes, once the part is over the limit.
+    for line in code[5:]:
+        markdown.line(line)
     markdown.finish()
-    shown = re.sub(f'{PREVIEW}[^{DROP}]*{DROP}', '', output.getvalue())
-    rows = [row.rstrip() for row in Text.from_ansi(shown).plain.splitlines()]
-    assert buffered <= 4
+    rows = [row.rstrip() for row in shown().splitlines()]
     assert [row for row in rows if row.startswith(('python', '\u2500'))] == ['python ' + '\u2500' * 33, '\u2500' * 40]
     assert ''.join(row for row in rows if not row.startswith(('python', '\u2500'))) == ''.join(code)
 

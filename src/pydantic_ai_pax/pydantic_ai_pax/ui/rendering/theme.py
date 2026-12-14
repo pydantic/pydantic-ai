@@ -70,7 +70,10 @@ def reported_background() -> str | None:
     return _REPORTED_BACKGROUND.get()
 
 
-def render_key() -> tuple[str, str | None, bool]:
+RenderKey = tuple[str, str | None, bool]
+
+
+def render_key() -> RenderKey:
     """What a render depends on besides width: the theme, a light background, and `display.diff_blocks`."""
     return name(), light_background(), _DIFF_BLOCKS.get()()
 

@@ -85,7 +85,7 @@ class RenderMarkdown(Protocol):
     def __call__(self, *, source: str, width: int, thinking: bool, colors: ColorSystemName | None) -> str: ...
 
 
-_RenderCacheKey = tuple[int, tuple[str, str | None, bool], ColorSystemName | None]
+_RenderCacheKey = tuple[int, theme.RenderKey, ColorSystemName | None]
 
 
 @dataclass

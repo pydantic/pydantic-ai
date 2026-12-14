@@ -1908,12 +1908,13 @@ async def test_evicting_an_expanded_blocks_rows_releases_its_entries_renders() -
 
 @pytest.mark.parametrize('native', [False, True])
 async def test_evicted_tool_entries_release_their_charged_chars(native: bool) -> None:
-    con = Console(file=io.StringIO(), width=80)
+    surf = PromptSurface(output=io.StringIO(), size=lambda: (80, 30), transcript=TranscriptBuffer(max_chars=1_000))
+    con = Console(file=surf, force_terminal=True, color_system=None, width=80)
+    con.print('earlier output')
     compact = CompactTranscript(con, render_markdown=render_markdown, max_entries=1)
-    charged: list[int] = []
-    for index in range(3):
+    for index in range(8):
         compact.add_tool_call(_call('lookup', f'f{index}'))
         result = _result('lookup', f'f{index}', 'boom ' * 40, outcome='success' if native else 'failed')
         compact.add_tool_result(NativeToolResultEvent(result.part) if native else result)
-        charged.append(compact._state.charged_chars)  # pyright: ignore[reportPrivateUsage]
-    assert charged[0] == charged[1] == charged[2]
+    # Charged for one retained entry, the block leaves the transcript's budget room for earlier output.
+    assert 'earlier output' in _rows(surf, width=80)
