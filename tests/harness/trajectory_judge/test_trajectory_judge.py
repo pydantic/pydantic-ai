@@ -281,7 +281,8 @@ def _text_response(text: str = 'ok') -> ModelResponse:
 
 class TestConfigValidation:
     def test_is_a_dataclass_with_capability_fields(self) -> None:
-        cap = TrajectoryJudge(model='test', id='judge', description='reviews trajectory', defer_loading=True)
+        with pytest.warns(UserWarning, match='does nothing until the model loads it'):
+            cap = TrajectoryJudge(model='test', id='judge', description='reviews trajectory', defer_loading=True)
 
         assert is_dataclass(cap)
         assert (cap.id, cap.description, cap.defer_loading) == ('judge', 'reviews trajectory', True)

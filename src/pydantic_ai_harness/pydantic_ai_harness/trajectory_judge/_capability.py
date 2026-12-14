@@ -45,6 +45,7 @@ from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai_harness._judge import claim_offset_limits
 from pydantic_ai_harness._message_text import CHARS_PER_TOKEN, user_prompt_text
+from pydantic_ai_harness._warn import warn_deferred_control
 
 if TYPE_CHECKING:
     from pydantic_ai.models import ModelRequestContext
@@ -265,6 +266,7 @@ class TrajectoryJudge(AbstractCapability[AgentDepsT]):
     _work: InFlightWork[None] | None = field(default=None, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
+        warn_deferred_control('TrajectoryJudge', self.defer_loading)
         _positive_int_adapter.validate_python(self.every)
         _positive_int_adapter.validate_python(self.window)
         if self.agent is None:
