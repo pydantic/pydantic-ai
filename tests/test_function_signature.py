@@ -18,6 +18,7 @@ from pydantic_ai.function_signature import (
     FunctionParam,
     FunctionSignature,
     GenericTypeExpr,
+    LiteralTypeExpr,
     SimpleTypeExpr,
     TypeFieldSignature,
     TypeSignature,
@@ -1140,6 +1141,27 @@ def test_distinct_refs_to_an_over_budget_chain_share_one_budget_per_call(monkeyp
     assert 'Any' in str(sig.params['p0'].type)
     assert {str(sig.params[f'p{k}'].type) for k in range(1, wrappers)} == {'Any'}
     assert str(sig.return_type) == 'Any'
+
+
+def test_unions_do_not_render_the_subtrees_they_compare_again_at_each_level(monkeypatch: pytest.MonkeyPatch):
+    """A union compares the text of its members, so a doubling chain renders each leaf a bounded number of times."""
+    renders: list[LiteralTypeExpr] = []
+    render = LiteralTypeExpr.__str__
+
+    def counting_render(self: LiteralTypeExpr) -> str:
+        renders.append(self)
+        return render(self)
+
+    monkeypatch.setattr(LiteralTypeExpr, '__str__', counting_render)
+    depth = 8
+    defs = _doubling_defs('B', depth, lambda ref: ref)
+    defs[f'B{depth}'] = {'enum': ['a']}
+    FunctionSignature.from_schema(
+        name='unions',
+        parameters_schema={'type': 'object', 'properties': {'x': _ref('B0')}, '$defs': defs},
+    )
+    # The chain resolves its leaf 2**depth times, and each level used to render every leaf below it again.
+    assert len(renders) < 2 ** (depth + 1)
 
 
 def test_recursive_non_object_type_ref_renders_any():

@@ -628,9 +628,11 @@ _MAX_INLINE_RESOLUTIONS = 8_192
 
 @dataclass
 class _InlineResolutions:
-    """The inline `$ref` resolutions taken so far by one `from_schema` call."""
+    """The state of one `from_schema` call: the inline `$ref` resolutions it has taken and the text it rendered."""
 
     count: int = 0
+    rendered: dict[int, tuple[TypeExpr, str]] = field(default_factory=dict[int, tuple[TypeExpr, str]])
+    """The text of each type expression compared so far, by `id`, with the expression to keep that `id` unique."""
 
 
 _inline_resolutions: ContextVar[_InlineResolutions] = ContextVar('_inline_resolutions')
@@ -957,6 +959,25 @@ def _type_list_to_expr(
     return _ANY
 
 
+def _render_expr(expr: TypeExpr) -> str:
+    """Render `expr` as `str` does, reusing the text of each union and generic type expression compared before.
+
+    A union compares the text of its members, so rendering each one from its leaves would take a time that grows
+    with the depth times the size of the text.
+    """
+    rendered = _inline_resolutions.get().rendered
+    if (hit := rendered.get(id(expr))) is not None:
+        return hit[1]
+    if isinstance(expr, GenericTypeExpr):
+        text = f'{expr.base}[{", ".join(_render_expr(arg) for arg in expr.args)}]'
+    elif isinstance(expr, UnionTypeExpr):
+        text = ' | '.join(_render_expr(member) for member in expr.members)
+    else:
+        return str(expr)
+    rendered[id(expr)] = (expr, text)
+    return text
+
+
 def _handle_union_schema(
     schemas: list[dict[str, Any] | bool],
     defs: dict[str, dict[str, Any]],
@@ -979,7 +1000,7 @@ def _handle_union_schema(
     seen: set[str] = set()
     unique_exprs: list[TypeExpr] = []
     for expr in type_exprs:
-        rendered = str(expr)
+        rendered = _render_expr(expr)
         if rendered not in seen:
             seen.add(rendered)
             unique_exprs.append(expr)
