@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import itertools
 import json
+import re
 import sys
 from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager
@@ -103,22 +104,32 @@ so it goes in our own `pydantic_ai.request.*` namespace. One shared mapping for 
 profile.
 """
 
-_CODE_VALUED_SETTINGS = frozenset({'languages', 'timestamps'})
-"""Operational settings whose value can be a short code, like a language or a timestamp granularity, or a list of them."""
+_LANGUAGE_CODE_SETTINGS = frozenset({'languages'})
+"""Operational settings whose value can be an ISO language code, or a list of them."""
+
+_LANGUAGE_CODE = re.compile(r'[a-z]{2,3}(?:-(?:[A-Za-z]{2,4}|\d{3}))?')
+"""An ISO 639 language code, optionally with a script or region subtag, such as `en`, `en-US`, `zh-Hans` or `es-419`.
+
+Anything else could be free text, which a span without content mustn't carry.
+"""
 
 
 def operational_setting_attributes(settings: Mapping[str, object] | None) -> dict[str, AttributeValue]:
-    """The `OPERATIONAL_SETTING_ATTRIBUTES` for `settings`: a number or a flag, or for a code-valued setting, its codes."""
+    """The `OPERATIONAL_SETTING_ATTRIBUTES` for `settings`: a number or a flag, or for a language setting, its ISO codes.
+
+    A string that isn't a language code, like a timestamp granularity, is dropped: it could be free text.
+    """
     attributes: dict[str, AttributeValue] = {}
     for key, name in OPERATIONAL_SETTING_ATTRIBUTES.items():
         value = (settings or {}).get(key)
         if isinstance(value, bool | int | float):
             attributes[name] = value
-        elif key in _CODE_VALUED_SETTINGS and isinstance(value, str):
+        elif key in _LANGUAGE_CODE_SETTINGS and isinstance(value, str) and _LANGUAGE_CODE.fullmatch(value):
             attributes[name] = value
-        elif key in _CODE_VALUED_SETTINGS and isinstance(value, list | tuple):
-            codes = [item for item in cast(Sequence[object], value) if isinstance(item, str)]
-            if len(codes) == len(cast(Sequence[object], value)):
+        elif key in _LANGUAGE_CODE_SETTINGS and isinstance(value, list | tuple):
+            items = cast(Sequence[object], value)
+            codes = [item for item in items if isinstance(item, str) and _LANGUAGE_CODE.fullmatch(item)]
+            if len(codes) == len(items):
                 attributes[name] = codes
     return attributes
 
