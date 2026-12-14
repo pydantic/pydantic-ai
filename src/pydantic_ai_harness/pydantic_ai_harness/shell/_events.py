@@ -77,8 +77,8 @@ class BackgroundShellJob(Protocol):
 
 
 @dataclass(frozen=True, kw_only=True)
-class _ShellJobHandle:
-    """Internal concrete `BackgroundShellJob` created by `Shell`."""
+class ShellJobHandle:
+    """The `BackgroundShellJob` `Shell` hands a watcher; not exported."""
 
     job_id: str
     command: str
@@ -96,34 +96,6 @@ class _ShellJobHandle:
 
     async def is_alive(self) -> bool:
         return await self._is_alive()
-
-
-def make_background_shell_job(
-    *,
-    job_id: str,
-    command: str,
-    pid: int,
-    launch_tool: ShellLaunchTool,
-    tool_call_id: str | None = None,
-    conversation_id: str | None = None,
-    output_path: str,
-    status_path: str,
-    status: Callable[[], Awaitable[tuple[bool, int | None]]],
-    is_alive: Callable[[], Awaitable[bool]],
-) -> BackgroundShellJob:
-    """Construct a `BackgroundShellJob` backed by `status` and `is_alive` callables."""
-    return _ShellJobHandle(
-        job_id=job_id,
-        command=command,
-        pid=pid,
-        launch_tool=launch_tool,
-        tool_call_id=tool_call_id,
-        conversation_id=conversation_id,
-        output_path=output_path,
-        status_path=status_path,
-        _status=status,
-        _is_alive=is_alive,
-    )
 
 
 _JOB_HANDLE_SCHEMA = GetPydanticSchema(

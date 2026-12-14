@@ -29,8 +29,8 @@ from pydantic_ai_harness.shell._events import (
     CommandFinishedEvent,
     CommandOutputEvent,
     CommandStartedEvent,
+    ShellJobHandle,
     ShellLaunchTool,
-    make_background_shell_job,
 )
 from pydantic_ai_harness.shell._jobs import (
     CONTROL_TIMEOUT,
@@ -484,7 +484,7 @@ def backgrounded_event(
         launch_tool=launch_tool,
         output_path=job.output_path,
         status_path=job.status_path,
-        job=make_background_shell_job(
+        job=ShellJobHandle(
             job_id=command_id,
             command=command,
             pid=job.pid,
@@ -493,8 +493,8 @@ def backgrounded_event(
             conversation_id=ctx.conversation_id,
             output_path=job.output_path,
             status_path=job.status_path,
-            status=job.watched_status,
-            is_alive=job.is_alive,
+            _status=job.watched_status,
+            _is_alive=job.is_alive,
         ),
     )
 

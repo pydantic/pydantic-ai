@@ -307,10 +307,6 @@ def _question_part(record: DelegationTask, question: _Question) -> TaskQuestionP
     )
 
 
-_KeyT = TypeVar('_KeyT')
-_ItemT = TypeVar('_ItemT')
-
-
 _ADAPTER = TypeAdapter(DelegationTask)
 _SAFE_ID = re.compile(r'[0-9a-f]{32}\Z')
 
