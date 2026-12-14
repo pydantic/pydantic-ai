@@ -27,6 +27,7 @@ from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.messages import (
     AgentStreamEvent,
     CompactionPart,
+    FunctionToolResultEvent,
     ModelMessage,
     ModelRequest,
     ModelResponse,
@@ -36,7 +37,7 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
-from pydantic_ai_harness.file_system import FileChangeRequestedEvent, FileSystem
+from pydantic_ai_harness.file_system import FileSystem
 from pydantic_ai_harness.step_persistence import conversations as conversations_store
 from pydantic_ai_harness.step_persistence.conversations import ConversationSummary
 from pydantic_ai_pax import chat
@@ -563,8 +564,8 @@ async def test_a_background_fork_save_cannot_prune_the_foreground_pending_write_
 
     class ForkSave(AbstractCapability[None]):
         async def on_event(self, ctx: RunContext[None], *, event: AgentStreamEvent) -> None:
-            # The fork's save lands while the foreground's write is announced but uncommitted.
-            if isinstance(event, FileChangeRequestedEvent) and self.child and self.child.write_diffs:
+            # The fork's save lands once the foreground has recorded the write, before it commits it.
+            if isinstance(event, FunctionToolResultEvent) and self.child and self.child.write_diffs:
                 self.child.write_diffs.commit(self.child.messages)
 
         child: Session[None, str] | None = None

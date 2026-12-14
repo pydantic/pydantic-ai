@@ -306,9 +306,7 @@ async def test_chat_closes_codex_providers_on_reload_and_exit(tmp_path: Path, mo
     assert providers[0].client.is_closed() and providers[1].client.is_closed()
 
 
-async def test_reload_keeps_the_write_diffs_of_earlier_turns(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rebuilt: list[SessionRuntime[None, str]]
-) -> None:
+async def test_reload_keeps_the_write_diffs_of_earlier_turns(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """A write after `/reload` keeps the diff the reloaded conversation saved before it, live and in its store.
 
     Not a VCR test: `FunctionModel` drives the turns, with no provider request to record.
@@ -327,6 +325,15 @@ async def test_reload_keeps_the_write_diffs_of_earlier_turns(
         args = json.dumps({'path': path, 'content': 'new\n'})
         yield {0: DeltaToolCall(name='write_file', json_args=args, tool_call_id=f'w-{path}')}
 
+    rebuilt: list[SessionRuntime[None, str]] = []
+    seeded: list[list[str]] = []
+
+    def rebuild(build: Callable[[], SessionRuntime[None, str]]) -> SessionRuntime[None, str]:
+        rebuilt.append(build())
+        seeded.append(sorted(rebuilt[-1].session.write_diff_entries()))
+        return rebuilt[-1]
+
+    monkeypatch.setattr(app, 'reload_clai', rebuild)
     inputs(monkeypatch, ['write a.py', '/reload', 'write b.py', '/exit'])
     await app.chat(
         Agent(FunctionModel(stream_function=turns), capabilities=[FileSystem(root_dir=tmp_path)]),
@@ -336,6 +343,7 @@ async def test_reload_keeps_the_write_diffs_of_earlier_turns(
         store=SettingsStore(tmp_path / 'config.db'),
         builtin_plugins=[],
     )
+    assert seeded == [['w-a.py']], 'the reloaded session shows the earlier diff before any new write'
     [shell] = rebuilt
     assert sorted(shell.session.write_diff_entries()) == ['w-a.py', 'w-b.py']
     store = shell.session.conversations
