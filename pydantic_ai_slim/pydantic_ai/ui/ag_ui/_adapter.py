@@ -144,6 +144,7 @@ try:
         MODEL_SETTINGS_DELTA_ACTIVITY_TYPE,
         MULTIMODAL_VERSION,
         REASONING_VERSION,
+        REPLAYED_PROVIDER_DETAILS,
         TOOL_AVAILABILITY_DELTA_ACTIVITY_TYPE,
         UPLOADED_FILE_ACTIVITY_TYPE,
         PartProviderMetadata,
@@ -834,7 +835,9 @@ class AGUIAdapter(UIAdapter[RunAgentInput, Message, BaseEvent, AgentDepsT, Outpu
           `provider_url`, are lost.
         - `TextPart.id` and `.citations` are lost, and so are `.provider_name` and `.provider_details`
           when `ag_ui_version < '0.1.11'`. From 0.1.11 those two ride the `AssistantMessage`'s
-          `encrypted_value`, so Gemini's thought signatures come back.
+          `encrypted_value`, so Gemini's thought signatures come back. Only the `provider_details` keys a
+          model reads to send the part back ride along (`REPLAYED_PROVIDER_DETAILS`); the rest, such as a
+          text's citations, are lost.
         - Text parts dumped into one `AssistantMessage` reload as one `TextPart`. It keeps the
           `.provider_name` and `.provider_details` the parts that have either agree on, and none when
           they differ. Parts that have neither don't count, so the merged text can carry fields that
@@ -1477,7 +1480,9 @@ def _dump_text_part(part: TextPart, index: int, context: _DumpResponseContext) -
     else:
         context.text_content.append(part.content)
     if provider := part_provider_metadata(
-        part, canonical_system=part_canonical_system(context.msg, part.provider_name)
+        part,
+        canonical_system=part_canonical_system(context.msg, part.provider_name),
+        replayed_keys=REPLAYED_PROVIDER_DETAILS,
     ):
         context.text_providers.append(provider)
 
@@ -1508,7 +1513,11 @@ def _dump_tool_call_part(part: ToolCallPart, context: _DumpResponseContext) -> N
     provider: PartProviderMetadata = (
         {}
         if part.tool_kind == COMPUTER_KIND.id
-        else part_provider_metadata(part, canonical_system=part_canonical_system(context.msg, part.provider_name))
+        else part_provider_metadata(
+            part,
+            canonical_system=part_canonical_system(context.msg, part.provider_name),
+            replayed_keys=REPLAYED_PROVIDER_DETAILS,
+        )
     )
     context.tool_calls_list.append(
         ToolCall(

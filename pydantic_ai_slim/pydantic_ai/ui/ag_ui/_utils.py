@@ -205,20 +205,42 @@ class PartProviderMetadata(TypedDict, total=False):
     canonical_system: str
 
 
+REPLAYED_PROVIDER_DETAILS: Final = frozenset({'thought_signature', 'phase', 'extra_content', 'namespace'})
+"""The `provider_details` keys of a text or tool-call part that a model reads to send the part back.
+
+- `thought_signature`: `GoogleModel`, in `_decode_inline_thought_signature`.
+- `phase`: `OpenAIResponsesModel`, in `_map_response_text_part`, on text.
+- `namespace`: `OpenAIResponsesModel`, in `_map_response_function_call`, on a tool call.
+- `extra_content`: `OpenAIChatModel`, in `_map_response_tool_call_part`, on a tool call.
+
+No other model reads a key from a text or tool-call part's `provider_details`. Anything else there, such as a text's
+citations and the grounding data they hold, never goes back to a model, so it stays off the client-visible carrier.
+"""
+
+
 def part_provider_metadata(
-    part: TextPart | ThinkingPart | ToolCallPart, *, canonical_system: str | None
+    part: TextPart | ThinkingPart | ToolCallPart,
+    *,
+    canonical_system: str | None,
+    replayed_keys: frozenset[str] | None = None,
 ) -> PartProviderMetadata:
     """Collect the provider fields of `part` that are set, for its `encrypted_value` carrier.
 
     They're what a model needs to send its own part data back, such as a Gemini thought signature: the data in
     `provider_details`, and the `provider_name` and `canonical_system` that say it goes back to the system that
-    issued it.
+    issued it. With `replayed_keys`, only those keys of `provider_details` are kept.
     """
     metadata: PartProviderMetadata = {}
     if part.provider_name is not None:
         metadata['provider_name'] = part.provider_name
     if part.provider_details is not None:
-        metadata['provider_details'] = part.provider_details
+        details = (
+            part.provider_details
+            if replayed_keys is None
+            else {key: value for key, value in part.provider_details.items() if key in replayed_keys}
+        )
+        if details:
+            metadata['provider_details'] = details
     if canonical_system is not None:
         metadata['canonical_system'] = canonical_system
     return metadata

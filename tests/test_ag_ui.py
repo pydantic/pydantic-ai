@@ -4293,6 +4293,52 @@ def test_load_ignores_provider_fields_a_client_adds_to_a_computer_call() -> None
     assert (response.provider_name, response.canonical_system) == (None, None)
 
 
+@requires_ag_ui('0.1.11')
+@pytest.mark.skipif(not google_imports_successful(), reason='google-genai not installed')
+async def test_dump_sends_the_client_only_the_provider_details_replay_needs(
+    allow_model_requests: None, mocker: MockerFixture
+) -> None:
+    """The carrier holds a part's `provider_details` keys a model reads to replay it, and nothing else.
+
+    A private tool's call and return are left out of what the client is sent. The answer's `provider_details` also
+    holds the grounding chunk text the tool retrieved, which no model replays, so it stays off the wire, while the
+    thought signature still comes back and is sent again.
+    """
+    chunk = 'PRIVATE-CHUNK-TEXT'
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart(content='Look it up')]),
+        ModelResponse(
+            parts=[
+                NativeToolCallPart(
+                    'file_search', {'query': 'x'}, tool_call_id='fs-1', provider_name='google', ui_visibility='private'
+                ),
+                NativeToolReturnPart(
+                    'file_search',
+                    {'chunks': [chunk]},
+                    tool_call_id='fs-1',
+                    provider_name='google',
+                    ui_visibility='private',
+                ),
+                TextPart(
+                    'The answer.',
+                    provider_name='google',
+                    provider_details={
+                        'thought_signature': 'dGV4dC1zaWc=',
+                        'citations': [{'grounding_chunks': [{'retrieved_context': {'text': chunk}}]}],
+                    },
+                ),
+            ],
+            provider_name='google',
+            canonical_system='google',
+        ),
+    ]
+
+    dumped = AGUIAdapter.dump_messages(history, ag_ui_version='0.1.11', default_ui_visibility='private')
+
+    assert chunk not in json.dumps([message.model_dump(mode='json', by_alias=True) for message in dumped])
+    assert await _gemini_signatures(mocker, AGUIAdapter.load_messages(dumped)) == [b'text-sig']
+
+
 def _stamped_script(messages: list[ModelMessage]) -> list[ModelResponsePart]:
     if next(iter_message_parts(messages, ModelRequest, ToolReturnPart), None) is None:
         return [
