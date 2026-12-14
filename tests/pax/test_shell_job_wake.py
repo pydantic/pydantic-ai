@@ -1552,3 +1552,26 @@ async def test_attaching_an_editor_wakes_for_a_pending_job_notice(
             assert woken == [True]
             shell.bind(None)
     await shell.close('exit')
+
+
+async def test_a_session_watching_a_job_is_not_idle(tmp_path: Path) -> None:
+    """A session with a watched job or an undelivered notice is busy, so a hidden one is not closed as idle."""
+    shell = _make_shell(tmp_path, Agent(TestModel(), deps_type=type(None)))
+    finished = anyio.Event()
+
+    async def status() -> tuple[bool, int | None]:
+        return (False, 0) if finished.is_set() else (True, None)
+
+    async with shell.shell_jobs.opened():
+        assert shell.idle
+        conversation_id = shell.session.summary.id
+        shell.shell_jobs.on_job_started(_fake_job(job_id='9' * 32, conversation_id=conversation_id, status=status))
+        assert not shell.idle
+        finished.set()
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            while not shell.shell_jobs.waiting(conversation_id):
+                await anyio.lowlevel.checkpoint()
+        assert not shell.idle
+        shell.shell_jobs.clear(conversation_id=conversation_id)
+        assert shell.idle
+    await shell.close('exit')

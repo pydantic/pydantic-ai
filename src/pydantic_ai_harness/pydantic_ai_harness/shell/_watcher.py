@@ -252,6 +252,12 @@ class ShellJobWatcher:
         """Whether at least one finished shell job notice awaits delivery for `conversation_id`."""
         return bool(self._pending.get(conversation_id))
 
+    def busy(self, conversation_id: str) -> bool:
+        """Whether a job of `conversation_id` is still watched, or its finish notice still awaits delivery."""
+        return self.waiting(conversation_id) or any(
+            watched.conversation_id == conversation_id for watched in self._watched.values()
+        )
+
     @contextmanager
     def _receiving(
         self,

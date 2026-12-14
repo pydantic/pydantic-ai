@@ -1917,8 +1917,12 @@ class SessionRuntime(Generic[DepsT, OutputT]):
                 menus.start_soon(self._run_mid_turn, text)
 
     def background_running(self) -> bool:
-        """Whether a background fork or a delegated task of this session runs, using the plugins loaded now."""
-        return any(record.status == 'running' for record in self.forks.records) or self.tasks.running()
+        """Whether a background fork, delegated task or watched shell job of this session runs or awaits delivery."""
+        return (
+            any(record.status == 'running' for record in self.forks.records)
+            or self.tasks.running()
+            or self.shell_jobs.busy(self.session.summary.id)
+        )
 
     def plugins_busy(self, text: str) -> bool:
         """Keep plugin-owned transports alive until all children using them settle."""
