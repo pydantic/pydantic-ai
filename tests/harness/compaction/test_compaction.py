@@ -231,6 +231,8 @@ def _make_ctx(
             default_factory=dict[str, AbstractCapability[None]]
         )
         enqueued: list[Any] = dataclasses.field(default_factory=list[Any])
+        # No durable engine: every durable operation runs inline.
+        _durable_operations: None = None
 
         def enqueue(self, *content: Any) -> None:
             self.enqueued.extend(content)

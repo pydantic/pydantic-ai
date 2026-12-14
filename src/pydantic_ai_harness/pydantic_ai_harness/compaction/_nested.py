@@ -24,12 +24,9 @@ from pydantic_ai.capabilities import (
     CompactionResult,
     durable_operation,
 )
-from pydantic_ai.durable_exec._capability_operation import get_durable_operation_marker
+from pydantic_ai.durable_exec._capability_operation import durable_operation_dispatch, get_durable_operation_marker
 from pydantic_ai.exceptions import (
     AgentRunError,
-    FallbackExceptionGroup,
-    ModelAPIError,
-    UnexpectedModelBehavior,
     UserError,
 )
 from pydantic_ai.messages import CompactionReason, ModelMessage
@@ -47,7 +44,11 @@ from pydantic_ai_harness.compaction._handler import (
     untraced,
 )
 from pydantic_ai_harness.compaction._receipts import ResolvedReceipts, receipts_resolved, resolve_receipts
-from pydantic_ai_harness.compaction._summarizing_compaction import SummarizingCompaction, run_summary_prompt
+from pydantic_ai_harness.compaction._summarizing_compaction import (
+    SUMMARY_SKIP_ERRORS,
+    SummarizingCompaction,
+    run_summary_prompt,
+)
 from pydantic_ai_harness.compaction._summary import WrittenSummary
 
 _DOCS_URL = 'https://pydantic.dev/docs/ai/harness/compaction/#nested-strategies-under-durable-execution'
@@ -153,13 +154,6 @@ def _declares_durable_operations(cls: type) -> bool:
     )
 
 
-def _dispatches(ctx: RunContext[Any], capability_id: str | None, operation: str) -> bool:
-    """Whether the run installed a durable dispatcher for *capability_id*'s *operation*."""
-    # Read like `durable_operation_dispatch` does, tolerating a stand-in context that has no dispatchers.
-    operations: dict[tuple[str, str], object] | None = getattr(ctx, '_durable_operations', None)
-    return operations is not None and capability_id is not None and (capability_id, operation) in operations
-
-
 def _is_composite(strategy: AbstractCapability[AgentDepsT]) -> TypeIs[ComposingCompaction[AgentDepsT]]:
     # The typed input lets the guard keep the type parameter, which a plain `isinstance` loses to `Unknown`.
     return isinstance(strategy, ComposingCompaction)
@@ -241,9 +235,9 @@ class ComposingCompaction(AbstractCapability[AgentDepsT]):
                 return await strategy.compact_history(ctx, request)
             finally:
                 _route.reset(token)
-        if _is_summarizer(strategy) and _dispatches(ctx, root.id, 'summarize_strategy'):
+        if _is_summarizer(strategy) and durable_operation_dispatch(ctx, root, 'summarize_strategy') is not None:
             return await root._compact_nested_summarizer(ctx, strategy, path, request)
-        if not _has_durable_operations(strategy) or not _dispatches(ctx, root.id, 'compact_strategy'):
+        if not _has_durable_operations(strategy) or durable_operation_dispatch(ctx, root, 'compact_strategy') is None:
             return await strategy.compact_history(ctx, request)
         conversation = request.conversation_request
         result = await root._compact_strategy(
@@ -309,7 +303,7 @@ class ComposingCompaction(AbstractCapability[AgentDepsT]):
         handled = self._handled_errors_along(path)
         if is_manual(reason):
             return handled
-        return tuple(dict.fromkeys((*handled, UnexpectedModelBehavior, ModelAPIError, FallbackExceptionGroup)))
+        return tuple(dict.fromkeys((*handled, *SUMMARY_SKIP_ERRORS)))
 
     @durable_operation('summarize_strategy')
     async def _summarize_strategy(

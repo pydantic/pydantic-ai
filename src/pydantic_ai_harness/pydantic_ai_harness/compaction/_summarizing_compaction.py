@@ -597,6 +597,10 @@ def _is_valid_summary_prompt(prompt: str) -> bool:
     return fields == {'messages'}
 
 
+SUMMARY_SKIP_ERRORS: tuple[type[Exception], ...] = (UnexpectedModelBehavior, ModelAPIError, FallbackExceptionGroup)
+"""The errors a summarizer skips itself on, except on a `'manual'` compaction."""
+
+
 @reject_trigger_fields(
     *TRIGGER_FIELDS,
     removed={
@@ -865,7 +869,7 @@ class SummarizingCompaction(AbstractCapability[AgentDepsT]):
                 else (lambda: self._summarized_with_prompt_runner(ctx, request, run_prompt))
             )
             result, receipts = await with_receipts(summarize)
-        except (UnexpectedModelBehavior, ModelAPIError, FallbackExceptionGroup) as error:
+        except SUMMARY_SKIP_ERRORS as error:
             if is_manual(request.reason):
                 raise
             record_failed_compaction(

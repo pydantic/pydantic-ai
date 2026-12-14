@@ -1117,9 +1117,10 @@ composite without such a strategy, no `id` is needed.
 
 An exception that `fallback_on` handles (on the composite or an outer `FallbackCompaction`) comes
 back from the operation as data -- keeping only the class names, `status_code` and `model_name`,
-with no provider response body -- and is restored against the handled classes and `AgentRunError`
-subclasses rather than arriving as the engine's error. A receipt or reset notice a nested strategy
-writes is attributed to the composite, resolved in workflow code, so it works under Temporal too.
+with no message or provider response body, since a `ModelHTTPError`'s message includes the body --
+and is restored against the handled classes and `AgentRunError` subclasses rather than arriving as
+the engine's error. A receipt or reset notice a nested strategy writes is attributed to the
+composite, resolved in workflow code, so it works under Temporal too.
 
 > [!WARNING]
 > **Compatibility impact: nested durable strategies need an id.** Earlier releases didn't record a
