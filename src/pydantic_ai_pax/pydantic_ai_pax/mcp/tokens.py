@@ -5,9 +5,9 @@ credential (`mcp-NAME`) using Pax's credential store: the keyring, chunked for W
 or a private file when no keyring exists. FastMCP keys entries by server URL, so a new URL signs in again.
 """
 
-import threading
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, SupportsFloat, TypeVar
 
@@ -16,7 +16,12 @@ from keyring.errors import KeyringError
 from pydantic import BaseModel, JsonValue, TypeAdapter, ValidationError
 
 from pydantic_ai.exceptions import UserError
-from pydantic_ai_pax.config.credential_store import delete_credentials, load_codex_credentials, save_codex_credentials
+from pydantic_ai_pax.config.credential_store import (
+    credential_lock,
+    delete_credentials,
+    load_codex_credentials,
+    save_codex_credentials,
+)
 from pydantic_ai_pax.mcp.settings import OAUTH_TIMEOUT
 from pydantic_ai_pax.plugins.sign_in import is_signed_in, not_signed_in
 
@@ -40,7 +45,6 @@ class _Entry(BaseModel):
         return self.expires_at is None or self.expires_at > now
 
 
-_WRITES = threading.Lock()
 _BUNDLE: TypeAdapter[dict[str, _Entry]] = TypeAdapter(dict[str, _Entry])
 Bundle = dict[str, _Entry]
 
@@ -48,6 +52,13 @@ Bundle = dict[str, _Entry]
 def account(name: str) -> str:
     """The credential account holding one server's tokens."""
     return f'mcp-{name}'
+
+
+def _lock(name: str) -> AbstractContextManager[None]:
+    """Serialize one server's credential updates across stores and Pax processes; each rewrites the whole bundle."""
+    return credential_lock(
+        account=account(name), busy=f'Another Pax process is updating the {name} MCP sign-in. Try again.'
+    )
 
 
 def _slot(collection: str | None, key: str) -> str:
@@ -93,15 +104,14 @@ class TokenStore:
 
     def forget(self) -> None:
         """Sign out: drop the tokens and the registered client."""
-        delete_credentials(account=account(self.name))
+        with _lock(self.name):
+            delete_credentials(account=account(self.name))
 
     async def _update(self, change: Callable[[Bundle], int]) -> int:
         return await to_thread.run_sync(self._update_now, change)
 
     def _update_now(self, change: Callable[[Bundle], int]) -> int:
-        # One lock for every store: FastMCP writes the token and the client entry for a server through
-        # separate store instances, and each write rewrites the whole credential.
-        with _WRITES:
+        with _lock(self.name):
             bundle = _load(self.name)
             count = change(bundle)
             _save(self.name, bundle)

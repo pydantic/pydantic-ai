@@ -2,14 +2,17 @@
 
 import json
 import re
+import threading
 import time
 import webbrowser
 from urllib.parse import parse_qs
 
+import anyio
 import httpx
 import httpx2
 import keyring
 import pytest
+from anyio import to_thread
 from keyring.errors import KeyringError
 from pydantic import JsonValue
 
@@ -27,6 +30,7 @@ from pydantic_ai_pax.logfire_oauth import (
     status,
 )
 from pydantic_ai_pax.plugins.sign_in import SignInRequiredError
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 
 ORIGIN = 'https://logfire.test'
 RESOURCE = f'{ORIGIN}/mcp'
@@ -471,23 +475,47 @@ class TestDeviceAuth:
             await self.mcp(logfire, read_only=False)
         assert (opened, logfire.forms) == ([], [])
 
-    async def test_logging_out_during_a_refresh_discards_it(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    async def test_logging_out_during_a_refresh_waits_and_then_signs_out(self) -> None:
         remember(stored(expires_in=-10))
         logfire = Logfire()
         logfire.valid = {'access-2'}
         logfire.refreshes = [granted('access-2')]
         handle = logfire.handle
+        logouts: list[threading.Thread] = []
 
-        def log_out_first(request: httpx.Request) -> httpx.Response:
-            # The expired token is refreshed before anything else is sent.
-            assert b'grant_type=refresh_token' in request.content
-            assert forget()
+        def log_out_meanwhile(request: httpx.Request) -> httpx.Response:
+            if b'grant_type=refresh_token' in request.content:
+                logouts.append(threading.Thread(target=forget))
+                logouts[0].start()
+                logouts[0].join(0.3)  # real-wait: a sign-out blocked on the lock has nothing to signal
+                assert logouts[0].is_alive(), 'signing out waits for the refresh to be saved'
             return handle(request)
 
-        logfire.handle = log_out_first
-        with pytest.raises(SignInError, match='Signed out of Logfire while signing in'):
-            await self.mcp(logfire)
+        logfire.handle = log_out_meanwhile
+        assert await self.mcp(logfire) == 200
+        await to_thread.run_sync(logouts[0].join, READINESS_WAIT_TIMEOUT)
         assert load(RESOURCE) is None
+
+    async def test_concurrent_refreshes_spend_the_refresh_token_once(self) -> None:
+        """Connections in two Pax processes refresh a rotating token once; the second reads the first's."""
+        remember(stored(expires_in=-10))
+        logfire = Logfire()
+        logfire.valid = {'access-2'}
+        logfire.refreshes = [granted('access-2', refresh='refresh-2'), pending('invalid_grant')]
+        handle = logfire.handle
+
+        async def slow_refresh(request: httpx.Request) -> httpx.Response:
+            if b'grant_type=refresh_token' in request.content:
+                await anyio.sleep(0.2)  # real-wait: time for the other connection to reach the lock
+            return handle(request)
+
+        logfire.handle = slow_refresh  # pyright: ignore[reportAttributeAccessIssue]
+        async with anyio.create_task_group() as group:
+            group.start_soon(self.mcp, logfire)
+            group.start_soon(self.mcp, logfire)
+        assert [form['refresh_token'] for form in logfire.forms] == ['refresh-1']
+        tokens = load(RESOURCE)
+        assert tokens is not None and tokens.refresh_token == 'refresh-2'
 
     async def test_fastmcp_4_connections_accept_it(self) -> None:
         """FastMCP 4 connects with `httpx2`, which rejected a legacy `httpx.Auth` as an invalid `auth`."""
@@ -588,7 +616,7 @@ def test_an_unreadable_sign_in_does_not_discard_the_others() -> None:
     kept = load(RESOURCE)
     assert kept is not None and kept.access_token == 'access-1'
     assert load(other) is None
-    assert logfire_oauth._save(other, stored(), logfire_oauth._logouts) is None  # pyright: ignore[reportPrivateUsage]
+    assert logfire_oauth._save_sign_in(other, stored(), logfire_oauth._logouts) is None  # pyright: ignore[reportPrivateUsage]
     assert load(RESOURCE) is not None
     assert load(other) is not None
 

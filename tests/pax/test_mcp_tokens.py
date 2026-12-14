@@ -2,6 +2,7 @@
 
 import importlib.metadata
 import json
+import threading
 from collections.abc import Callable
 from pathlib import Path
 
@@ -21,7 +22,7 @@ from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.mcp import MCPToolset
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.usage import RunUsage
-from pydantic_ai_pax.config.credential_store import load_codex_credentials
+from pydantic_ai_pax.config.credential_store import credential_lock, load_codex_credentials
 from pydantic_ai_pax.mcp import (
     HTTPServer,
     MCPCommand,
@@ -37,6 +38,7 @@ from pydantic_ai_pax.mcp.runtime import (
     sign_in as sign_in_for,
 )
 from pydantic_ai_pax.plugins.sign_in import SignInRequiredError
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.pax.conftest import stored_accounts
 from tests.pax.menu_script import UNTIL_CLOSED, Script, pick, typed
 
@@ -105,6 +107,21 @@ async def test_unreadable_bundle_means_signing_in_again(vault: Vault) -> None:
     assert await TokenStore('x').get('a') is None
     vault['pydantic-clai2', 'mcp-x'] = 'clai-chunks-v1:broken'
     assert not TokenStore('x').signed_in()
+
+
+@pytest.mark.parametrize('change', ['put', 'forget'])
+async def test_writes_wait_for_another_process(vault: Vault, change: str) -> None:
+    """Another Pax process updating the credential holds its lock: a write or sign-out here waits, not clobbers."""
+    store = TokenStore('x')
+    await store.put('a', {'v': 1})
+    write = (lambda: anyio.run(store.put, 'b', {'v': 2})) if change == 'put' else store.forget
+    with credential_lock(account='mcp-x', busy='busy'):
+        thread = threading.Thread(target=write)
+        thread.start()
+        thread.join(0.3)  # real-wait: a write blocked on the lock has nothing to signal
+        assert thread.is_alive(), 'the write waits for the lock'
+    await anyio.to_thread.run_sync(thread.join, READINESS_WAIT_TIMEOUT)
+    assert stored_accounts() == ({'mcp-x'} if change == 'put' else set())
 
 
 def test_oauth_uses_the_keyring_store() -> None:

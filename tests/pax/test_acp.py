@@ -1209,8 +1209,8 @@ async def test_acp_strips_plugin_approval_handlers_so_client_approves_writes(tmp
     assert (workspace / 'hello.txt').read_text(encoding='utf-8') == 'from-acp'
 
 
-async def test_acp_session_holds_codex_provider(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Not a VCR test: entering and exiting the session's model sends no requests."""
+async def test_acp_sessions_share_one_codex_provider(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Sessions share the server's Codex provider, so they refresh its rotating tokens once; no requests are sent."""
     store = SettingsStore(tmp_path / 'config.db')
     store.set_workspace_trust(tmp_path, trusted=True)
     store.plugins_dir.mkdir(parents=True)
@@ -1240,9 +1240,13 @@ async def test_acp_session_holds_codex_provider(tmp_path: Path, monkeypatch: pyt
             async with model:
                 pass
             assert not client.is_closed()
+            await conn.new_session(cwd=str(tmp_path), mcp_servers=[])
+            assert resolvers[-1] is not resolver
+            assert resolvers[-1].codex_providers['openai-codex'].client is client
             await conn.close_session(session_id=session.session_id)
-            assert client.is_closed()
-            assert not resolver.codex_providers
+            assert not client.is_closed(), 'the other session still uses it'
+    assert client.is_closed()
+    assert not resolver.codex_providers
 
 
 async def test_acp_honors_explicit_settings_and_accounts_pool(tmp_path: Path) -> None:
