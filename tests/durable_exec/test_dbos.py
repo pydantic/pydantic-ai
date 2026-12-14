@@ -4808,8 +4808,14 @@ class _RecoverToolErrors(AbstractCapability[object]):
     """Turns a tool's unexpected error into its result, so the run goes on after it."""
 
     async def on_tool_execute_error(
-        self, ctx: RunContext[object], *, call: Any, tool_def: Any, args: Any, error: Exception
-    ) -> Any:
+        self,
+        ctx: RunContext[object],
+        *,
+        call: ToolCallPart,
+        tool_def: ToolDefinition,
+        args: ValidatedToolArgs,
+        error: Exception,
+    ) -> str:
         return f'recovered from {error}'
 
 
