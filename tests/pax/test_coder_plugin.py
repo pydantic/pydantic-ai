@@ -29,7 +29,8 @@ from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.usage import RequestUsage, UsageLimits
-from pydantic_ai_harness.coder import Coder
+from pydantic_ai_harness.coder import MAX_IMAGE_SIDE, Coder
+from pydantic_ai_harness.file_system import FileSystem
 from pydantic_ai_harness.report_stale_files import ReportStaleFiles, StaleFilesPart
 from pydantic_ai_harness.sub_agents import SubAgents
 from pydantic_ai_harness.wrap_up_at_limits import WrapUpAtLimits, WrapUpPart, wrapped_up_by
@@ -39,6 +40,7 @@ from pydantic_ai_pax.builtin_plugins.coder import CoderPlugin, CoderSettings, Co
 from pydantic_ai_pax.builtin_plugins.compaction import CompactionPlugin
 from pydantic_ai_pax.commands import Commands
 from pydantic_ai_pax.config import PluginSettings
+from pydantic_ai_pax.config.builtins import DEFAULT_PLUGINS
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import PluginHost, SessionStart, collect
 from pydantic_ai_pax.plugins.loader import PluginLoader
@@ -87,6 +89,7 @@ def test_settings_source_validates_saves_and_resets() -> None:
     (
         unrestricted,
         sub_agents,
+        _task_control,
         folders,
         _skill_folders,
         skills,
@@ -96,6 +99,7 @@ def test_settings_source_validates_saves_and_resets() -> None:
         session_recall,
         _cache,
         stale,
+        _instructions,
     ) = source.rows()
     assert source.current(session_recall) == 'true'
     assert (source.current(skills), skills.display(source.current(skills))) == ('[]', 'All on')
@@ -530,3 +534,41 @@ async def test_coder_plugin_threshold_leaves_the_compaction_plugins_summary_to_i
 
     assert result.output == 'done'
     assert summarized_after == [2]
+
+
+def test_menu_rows_cover_every_setting() -> None:
+    keys = {row.key for row in CoderSource(coder_host()).rows()}
+    assert keys == CoderSettings.model_fields.keys() - {'workspace', 'repo_context'}
+
+
+async def test_reset_restores_the_shipped_defaults(tmp_path: Path) -> None:
+    (shipped,) = [plugin for plugin in DEFAULT_PLUGINS if plugin.id == 'coder']
+    loader: PluginLoader[None] = PluginLoader(
+        store=SettingsStore(tmp_path / 'config.db'),
+        console=Console(file=io.StringIO()),
+        commands=Commands(),
+        session_start=lambda: SessionStart(agent=Agent(TestModel())),
+        builtin=(shipped,),
+    )
+    await loader.load_all()
+    menu = loader.settings_menu('coder')
+    assert menu is not None
+    source = cast(CoderSource[None], menu.source)
+    rows = {row.key: row for row in source.rows()}
+    for key, edited in (('unrestricted_filesystem', 'false'), ('agent_folders', '[]'), ('sub_agents', 'true')):
+        row = rows[key]
+        shipped_value = json.dumps(shipped.settings[key])
+        assert row.default == shipped_value
+        source.apply(row, edited)
+        source.reset(row)
+        assert source.current(row) == shipped_value
+    await loader.unload('coder')
+
+
+def test_review_downsizes_images_like_the_other_specialists() -> None:
+    plugin = CoderPlugin[object].from_host(coder_host(review_agent=True, skill_folders=[]))
+    delegation = plugin._sub_agents()  # pyright: ignore[reportPrivateUsage]
+    assert isinstance(delegation, SubAgents)
+    (review,) = delegation.agents
+    (file_system,) = [c for c in review.agent.root_capability.capabilities if isinstance(c, FileSystem)]
+    assert file_system.max_image_side == MAX_IMAGE_SIDE

@@ -43,6 +43,9 @@ class _SettingsHost(Protocol):
 
     def save_settings(self, settings: BaseModel, /) -> None: ...
 
+    @property
+    def default_settings(self) -> Mapping[str, JsonValue]: ...
+
 
 class ChoicePreview(Protocol):
     """Render a sample of `choice` for the terminal choice picker's right-hand panel, `width` cells wide."""
@@ -215,10 +218,12 @@ class ModelFieldSource(Generic[_SettingsT]):
         return f'Saved {row.label or row.key}.'
 
     def reset(self, row: FieldRow) -> str:
-        """Restore one option's default."""
+        """Restore one option's shipped value, else the model's default."""
         current = self.settings
         data: dict[str, object] = {name: getattr(current, name) for name in current.model_fields_set}
         data.pop(row.key, None)
+        if row.key in (shipped := self._host.default_settings):
+            data[row.key] = shipped[row.key]
         self.save(self._model.model_validate(data, by_name=True))
         return f'Reset {row.label or row.key}.'
 

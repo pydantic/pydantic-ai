@@ -23,6 +23,7 @@ from pydantic import (
     field_validator,
     model_serializer,
 )
+from pydantic_core import to_jsonable_python
 from rich.console import RenderableType
 
 from pydantic_ai import Agent, AgentStreamEvent
@@ -36,7 +37,7 @@ from pydantic_ai.exceptions import UserError
 from pydantic_ai.models import Model, ModelResolutionContext
 from pydantic_ai.tools import RunContext
 from pydantic_ai.workspaces import LocalWorkspaceBackend, Workspace
-from pydantic_ai_harness.coder import Coder
+from pydantic_ai_harness.coder import MAX_IMAGE_SIDE, Coder
 from pydantic_ai_harness.file_system import FileSystem
 from pydantic_ai_harness.repo_context import RepoContext
 from pydantic_ai_harness.report_stale_files import ReportStaleFiles
@@ -293,6 +294,10 @@ class CoderSettings(BaseModel):
         return list(dict.fromkeys(libraries))
 
 
+def _description(key: str) -> str:
+    return CoderSettings.model_fields[key].description or ''
+
+
 class CoderSource(ModelFieldSource[CoderSettings], Generic[DepsT]):
     """File access and delegation settings, saved through the same validated model."""
 
@@ -306,27 +311,14 @@ class CoderSource(ModelFieldSource[CoderSettings], Generic[DepsT]):
         settings = self.settings
         folders, disabled = settings.agent_folders, settings.disabled_skills
         return (
-            FieldRow(
-                key='unrestricted_filesystem',
-                label='Unrestricted filesystem',
-                description=CoderSettings.model_fields['unrestricted_filesystem'].description or '',
-                default='false',
-                choices=('true', 'false'),
-                allow_custom=False,
-            ),
-            FieldRow(
-                key='sub_agents',
-                label='Sub-agents',
-                description='Enable delegation.',
-                default='true',
-                choices=('true', 'false'),
-                allow_custom=False,
-            ),
+            self._toggle('unrestricted_filesystem', 'Unrestricted filesystem'),
+            self._toggle('sub_agents', 'Sub-agents', 'Enable delegation.'),
+            self._toggle('task_control', 'Task control'),
             FieldRow(
                 key='agent_folders',
                 label='Agent folders',
                 description='Manage sub-agent definition folders.\nChoosing it opens the folder list.\nAn empty list turns disk agents off.',
-                default='[]',
+                default=self._default('agent_folders'),
                 choice_labels={
                     '[]': 'None (off)',
                     **({json.dumps(folders): f'{len(folders)} selected'} if folders else {}),
@@ -335,14 +327,14 @@ class CoderSource(ModelFieldSource[CoderSettings], Generic[DepsT]):
             FieldRow(
                 key='skill_folders',
                 label='Skill folders',
-                description=CoderSettings.model_fields['skill_folders'].description or '',
-                default=json.dumps(DEFAULT_SKILL_FOLDERS),
+                description=_description('skill_folders'),
+                default=self._default('skill_folders'),
             ),
             FieldRow(
                 key='disabled_skills',
                 label='Skills',
                 description='Turn each skill on or off.\nChoosing it opens the skill list.',
-                default='[]',
+                default=self._default('disabled_skills'),
                 choice_labels={
                     '[]': 'All on',
                     **({json.dumps(disabled): f'{len(disabled)} off'} if disabled else {}),
@@ -351,49 +343,33 @@ class CoderSource(ModelFieldSource[CoderSettings], Generic[DepsT]):
             FieldRow(
                 key='delegate_models',
                 label='Delegate models',
-                description=CoderSettings.model_fields['delegate_models'].description or '',
-                default='{}',
+                description=_description('delegate_models'),
+                default=self._default('delegate_models'),
             ),
-            FieldRow(
-                key='review_agent',
-                label='Review specialist',
-                description=CoderSettings.model_fields['review_agent'].description or '',
-                default='false',
-                choices=('true', 'false'),
-                allow_custom=False,
-            ),
-            FieldRow(
-                key='require_verification',
-                label='Require verification',
-                description=CoderSettings.model_fields['require_verification'].description or '',
-                default='false',
-                choices=('true', 'false'),
-                allow_custom=False,
-            ),
-            FieldRow(
-                key='session_recall',
-                label='Session recall',
-                description=CoderSettings.model_fields['session_recall'].description or '',
-                default='true',
-                choices=('true', 'false'),
-                allow_custom=False,
-            ),
-            FieldRow(
-                key='cache_notices',
-                label='Cache notices',
-                description=CoderSettings.model_fields['cache_notices'].description or '',
-                default='true',
-                choices=('true', 'false'),
-                allow_custom=False,
-            ),
-            FieldRow(
-                key='report_stale_files',
-                label='Stale file notices',
-                description=CoderSettings.model_fields['report_stale_files'].description or '',
-                default='false',
-                choices=('true', 'false'),
-                allow_custom=False,
-            ),
+            self._toggle('review_agent', 'Review specialist'),
+            self._toggle('require_verification', 'Require verification'),
+            self._toggle('session_recall', 'Session recall'),
+            self._toggle('cache_notices', 'Cache notices'),
+            self._toggle('report_stale_files', 'Stale file notices'),
+            FieldRow(key='instructions', label='Instructions', description=_description('instructions'), default=''),
+        )
+
+    def _default(self, key: str) -> str:
+        """The value a reset restores, as typed: the shipped declaration's, else the model's."""
+        shipped = self.host.default_settings
+        value = (
+            shipped[key] if key in shipped else CoderSettings.model_fields[key].get_default(call_default_factory=True)
+        )
+        return json.dumps(to_jsonable_python(value))
+
+    def _toggle(self, key: str, label: str, description: str | None = None) -> FieldRow:
+        return FieldRow(
+            key=key,
+            label=label,
+            description=description or _description(key),
+            default=self._default(key),
+            choices=('true', 'false'),
+            allow_custom=False,
         )
 
     def _with(self, key: str, value: JsonValue) -> CoderSettings:
@@ -606,7 +582,7 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
                     'Return actionable findings with file paths.'
                 ),
                 capabilities=[
-                    FileSystem[object](read_only=True),
+                    FileSystem[object](read_only=True, max_image_side=MAX_IMAGE_SIDE),
                     RepoContext[object](walk_up='repo_root'),
                     NON_STRICT_SCHEMAS,
                 ],
