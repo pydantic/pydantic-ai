@@ -291,6 +291,8 @@ current: PermissionMode = 'read-only'
 permissions = Permissions(lambda ctx: current)
 ```
 
+In a durable run, a `mode` or `max_mode` function runs in workflow code and is read again on replay, so it must be deterministic: pass a value that can change, such as a clock, a file or remote configuration, through `deps` or a durable step.
+
 ## Telemetry
 
 `Permissions` emits no spans of its own. It records each decision as attributes on core's `execute_tool` span for the call, whatever the content settings, so a denied or held call can be told apart from one that ran:

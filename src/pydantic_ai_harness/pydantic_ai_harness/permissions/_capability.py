@@ -249,7 +249,7 @@ class Permissions(AbstractCapability[AgentDepsT]):
     """
 
     mode: PermissionMode | Callable[[RunContext[AgentDepsT]], PermissionMode] = 'full'
-    """The permission mode, or a function returning it for a run."""
+    """The permission mode, or a function returning it for a run, which must be deterministic in a durable run."""
 
     _: KW_ONLY
 
@@ -261,7 +261,8 @@ class Permissions(AbstractCapability[AgentDepsT]):
 
     It is checked on its own, before the `'ask'` rules in `rules` and before `mode`: only an `'allow'` in
     `managed_rules` skips the blanket ask of a `'read-only'` `max_mode`, so an `'allow'` in `rules` doesn't lift
-    a call over it. What it asks about is `person_only`.
+    a call over it. What it asks about is `person_only`. A function must be deterministic in a durable run, where
+    a replay reads it again.
     """
 
     managed_rules: Sequence[PermissionRule[AgentDepsT]] = ()
