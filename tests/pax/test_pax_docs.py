@@ -388,6 +388,7 @@ async def test_agent_searches_then_reads_a_section() -> None:
 
 
 def test_reference_lists_every_field_name_that_is_not_its_set_key() -> None:
+    """Not a VCR test: it checks the shipped reference against `SETTING_FIELDS` and makes no model request."""
     reference = (PROJECT / 'docs' / 'reference.md').read_text(encoding='utf-8')
     for key, field in SETTING_FIELDS.items():
         if field not in (key.rpartition('.')[2], key.replace('.', '_')):
