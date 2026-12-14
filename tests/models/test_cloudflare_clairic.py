@@ -244,6 +244,8 @@ async def test_aliases_map_without_collisions(alias: str):
     [
         {'type': 'object', 'properties': {'nested': {'type': 'string'}}},
         {'type': 'integer', 'enum': [1, 2]},
+        {'type': 'integer', 'const': 1},
+        {'type': 'boolean', 'const': True},
         {'type': 'integer', 'minimum': 0},
         {'type': 'string', 'pattern': 'a+'},
         {'type': 'string', 'format': 'uuid'},
@@ -528,6 +530,23 @@ async def test_unsupported_prompt_content_rejected_before_http():
             params({'type': 'object', 'properties': {'x': {'type': 'string'}}}),
         )
     assert captured.requests == []
+
+
+async def test_single_value_literal_maps_to_a_one_value_enum():
+    """Pydantic renders `Literal['paid']` as `const`, which Cloudflare's `enum` field takes as one value."""
+    answers: dict[str, object] = {
+        'x': {'type': 'enum', 'value': 'paid', 'span': None, 'p_null': 0.01, 'confidence': 0.99}
+    }
+    captured = mock_model(answers)
+    await captured.model.request(
+        [ModelRequest.user_text_prompt('Paid in full.')],
+        None,
+        params({'type': 'object', 'properties': {'x': {'const': 'paid', 'type': 'string'}}}),
+    )
+    [request] = captured.requests
+    fields = _sent_fields(json.loads(request.content))
+    assert fields['x']['type'] == 'enum'
+    assert fields['x']['enum'] == ['paid']
 
 
 async def test_cache_points_are_dropped_and_text_content_is_sent_as_text():
@@ -1048,7 +1067,7 @@ async def test_native_field_controls(kind: str, controls: dict[str, JsonValue]):
         (
             {'type': 'array', 'items': {'type': 'number', 'x-cloudflare-clairic': {'unit': 'USD'}}},
             {},
-            'requires text, float or date list items',
+            'requires text, float, integer or date list items',
         ),
         ({'type': 'number'}, {'min': 0, 'max': 100}, 'Incompatible `ClairicField` controls'),
         ({'type': 'number'}, {'horizon': 3}, 'Incompatible `ClairicField` controls'),

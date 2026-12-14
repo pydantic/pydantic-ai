@@ -691,17 +691,21 @@ def _list_spec(items: dict[str, JsonValue], name: str) -> dict[str, JsonValue]:
         # An integer number list, accepted live on 2026-12-14: the answer was `[3, 5, 8]` for an `integer` list.
         return {'type': 'list', 'items': 'number', 'integer': True}
     if not plain or item_spec.keys() != {'type'} or item_spec['type'] not in ('text', 'number', 'date'):
-        raise UserError(f'Cloudflare Clairic requires text, float or date list items for field {name!r}.')
+        raise UserError(f'Cloudflare Clairic requires text, float, integer or date list items for field {name!r}.')
     return {'type': 'list', 'items': item_spec['type']}
 
 
 def _choice_spec(schema: dict[str, JsonValue], name: str) -> dict[str, JsonValue] | None:
     """The native `boolean` or `enum` field of a `bool` or a string choice, or `None` for any other schema."""
-    if schema.get('type') == 'boolean':
+    if schema.get('type') == 'boolean' and 'const' not in schema:
         return {'type': 'boolean'}
-    if 'enum' not in schema:
+    if 'enum' in schema:
+        allowed = schema['enum']
+    elif 'const' in schema:
+        # Pydantic renders a one-member `Literal` or `Enum` as `const`; Cloudflare's `enum` takes one value.
+        allowed = [schema['const']]
+    else:
         return None
-    allowed = schema['enum']
     if not isinstance(allowed, list) or schema.get('type') != 'string' or 'format' in schema:
         raise UserError(f'Cloudflare Clairic supports only string enums for field {name!r}.')
     # Cloudflare's `enum` field takes the allowed values in `enum`; accepted live on 2026-12-14.
@@ -718,6 +722,7 @@ def _scalar_spec(schema: dict[str, JsonValue], name: str) -> dict[str, JsonValue
         'format',
         'items',
         'enum',
+        'const',
         'x-cloudflare-clairic',
     }
     if unsupported:

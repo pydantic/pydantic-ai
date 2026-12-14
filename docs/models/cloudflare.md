@@ -403,3 +403,5 @@ To preserve output validation and span correspondence, `extra_body` cannot repla
 `fields`, `images`, `documents` or `options`. Other body overrides apply after typed settings, including `reference_date`.
 Both models have a 65,536-token context window, and Cloudflare never truncates the input: a request that does
 not fit is rejected.
+Clairic has no top-level instructions, so the agent's instructions and the output description are repeated in every
+field's `instructions`; with many fields, long instructions use that window and the billed input several times over.
