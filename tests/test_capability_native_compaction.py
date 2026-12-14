@@ -157,7 +157,6 @@ async def test_native_compaction_compacts_with_the_model_and_keeps_the_turn():
             ),
             ModelRequest(
                 parts=[UserPromptPart(content='What is my name?', timestamp=IsDatetime())],
-                metadata={'__pydantic_ai__': {'compacted_size': 1}},
                 timestamp=IsDatetime(),
                 run_id=result.run_id,
                 conversation_id=result.conversation_id,
