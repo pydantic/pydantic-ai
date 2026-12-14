@@ -361,6 +361,7 @@ what a provider connection can do — not to be confused with
 | `supports_interruption` | `interrupt()` |
 | `supports_output_truncation` | `interrupt(played_ms=...)` |
 | `supports_system_messages` | Whether a [system prompt](#system-prompts) goes out on the provider's channel for the operator's own text, rather than `<system>`-tagged |
+| [`supports_context_input`][pydantic_ai.realtime.RealtimeModelProfile.supports_context_input] | Whether `send(..., respond=False)` and mid-session instruction changes are deliverable; when `False`, `respond=False` raises [`UserError`][pydantic_ai.exceptions.UserError] and instruction changes warn and keep the opening instructions |
 
 Calling an unsupported method raises [`UserError`][pydantic_ai.exceptions.UserError] before a
 control message is sent. Current provider support is summarized on each provider page.

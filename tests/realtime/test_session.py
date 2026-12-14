@@ -5415,12 +5415,26 @@ async def test_send_context_input_requires_profile_support() -> None:
         await unsupported.send('Background note.', respond=False)
     with pytest.raises(UserError, match='does not support non-responding context'):
         await unsupported.send(SystemPromptPart('Stay brief.'), respond=False)
+    with pytest.raises(UserError, match='does not support non-responding context'):
+        await unsupported.send(['first', 'second'], respond=True)
+    with pytest.raises(UserError, match='does not support non-responding context'):
+        await unsupported.send(['first', 'second'], respond=False)
     assert conn.sent == []
     assert unsupported.all_messages() == []
 
-    supported = RealtimeSession(conn, _noop_runner, profile={**_profile(), 'supports_context_input': True})
+    # With default `respond=None`, each sequence item keeps its normal turn-taking behavior (`respond=True`).
+    seq_conn = FakeRealtimeConnection([])
+    async with RealtimeSession(
+        seq_conn, _noop_runner, profile={**_profile(), 'supports_context_input': False}
+    ) as seq_session:
+        await seq_session.send(['first', 'second'])
+    assert seq_conn.sent == ['first', 'second']
+    assert len(seq_session.all_messages()) == 2
+
+    supported_conn = FakeRealtimeConnection([])
+    supported = RealtimeSession(supported_conn, _noop_runner, profile={**_profile(), 'supports_context_input': True})
     await supported.send('Background note.', respond=False)
-    assert conn.sent == [TextContext('Background note.')]
+    assert supported_conn.sent == [TextContext('Background note.')]
     assert len(supported.all_messages()) == 1
 
 

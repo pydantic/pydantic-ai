@@ -85,7 +85,7 @@ pytestmark = [
 # Purpose-built test agent ids used when recording the HTTP and LiveKit cassettes; not secrets,
 # and pin the recorded REST paths for offline replay.
 AGENT_ID = os.environ.get('FISHAUDIO_TEST_AGENT_ID', 'ebeb52dd22d34ea3b046ced8017a2975')
-LIVE_WEBRTC_AGENT_ID = os.environ.get('FISHAUDIO_TEST_LIVE_WEBRTC_AGENT_ID', 'a24d80f69d044e9e87a2cfd3304bd337')
+LIVE_WEBRTC_AGENT_ID = os.environ.get('FISHAUDIO_TEST_LIVE_WEBRTC_AGENT_ID', '60d8a6573d0c4f3ab81e824dbd55da6f')
 LIVEKIT_CASSETTES_DIR = Path(__file__).parent / 'cassettes' / 'test_fishaudio_agents_http_and_http'
 
 

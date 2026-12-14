@@ -171,8 +171,8 @@ _UNSPOKEN_REPLY_GRACE = 5.0
 _SESSION_END_REST_TIMEOUT = 5.0
 """Bound in seconds on best-effort `POST /v1/agent/sessions/{id}/end` teardown so slow networks cannot stall cancel."""
 
-_CLEAN_END_REASONS = frozenset({'user_hangup', 'agent_hangup', 'escalated'})
-"""`session.ended` reasons representing a clean end of conversation rather than an error or timeout."""
+_ERROR_END_REASONS = frozenset({'conversation_timeout', 'internal_error'})
+"""Documented `session.ended` error reasons; treated as an open set so unrecognized reasons end cleanly."""
 
 _LIVEKIT_RUNTIME_ERRORS = (rtc.StreamError, RuntimeError, OSError)
 """LiveKit SDK and transport runtime errors surfaced during room I/O and teardown."""
@@ -627,22 +627,27 @@ class _LiveKitRoomTransport:
                 await self._publish_microphone_track()
             await self._wait_for_agent_ready(deadline=deadline)
         except (_LiveKitTransportError, rtc.ConnectError, *_PUBLISH_TRACK_ERRORS) as e:
-            await self.close()
+            # Settle `close()` outside the handler: an awaited cleanup inside `except` keeps `e`
+            # (and its traceback) alive in the frame and can be interrupted by a cancellation
+            # that would replace the connect failure.
             if isinstance(e, _LiveKitTransportError):
-                raise
-            raise _LiveKitTransportError(f'LiveKit connect failed: {e}') from e
+                pending_exc = e
+            else:
+                wrapped = _LiveKitTransportError(f'LiveKit connect failed: {e}')
+                wrapped.__cause__ = e
+                pending_exc = wrapped
         except BaseException as exc:
             pending_exc = exc
         if pending_exc is not None:
-            # Settle the uncancelled SDK join and read its outcome outside any `except` block so no
-            # reference cycle forms through `pending_exc`'s traceback (see `agent_docs/concurrency.md`).
-            if not connect_task.done():
-                with anyio.CancelScope(shield=True):
-                    await asyncio.wait((connect_task,))
-            if not connect_task.cancelled():
-                connect_task.exception()
-            await self.close()
             try:
+                # Settle the uncancelled SDK join and read its outcome outside any `except` block so no
+                # reference cycle forms through `pending_exc`'s traceback (see `agent_docs/concurrency.md`).
+                if not connect_task.done():
+                    with anyio.CancelScope(shield=True):
+                        await asyncio.wait((connect_task,))
+                if not connect_task.cancelled():
+                    connect_task.exception()
+                await self.close()
                 raise pending_exc
             finally:
                 del pending_exc
@@ -986,6 +991,7 @@ class _LiveKitRoomTransport:
                 self._room.unregister_text_stream_handler(_TRANSCRIPTION_TOPIC)
             self._close_task = asyncio.create_task(self._close_resources(streams))
         cancel_err: asyncio.CancelledError | None = None
+        close_exc: BaseException | None = None
         try:
             with anyio.CancelScope(shield=True):
                 while not self._close_task.done():
@@ -993,26 +999,35 @@ class _LiveKitRoomTransport:
                         await asyncio.wait((self._close_task,))
                     except asyncio.CancelledError as e:
                         cancel_err = e
-            self._close_task.result()
+                # Retrieve the outcome inside the shield, then check for an outer `anyio.CancelScope`
+                # cancel right after unshielding (`CancelScope.__exit__` defers delivery until the
+                # next checkpoint, so without this `close_exc` or returning into callers masks it).
+                if not self._close_task.cancelled():
+                    close_exc = self._close_task.exception()
             if cancel_err is not None:
                 raise cancel_err
+            await anyio.lowlevel.checkpoint_if_cancelled()
+            if close_exc is not None:
+                raise close_exc
         finally:
-            del cancel_err
+            del cancel_err, close_exc
 
     async def _close_resources(self, streams: list[rtc.AudioStream]) -> None:
-        for stream in streams:
+        try:
+            for stream in streams:
+                with contextlib.suppress(*_LIVEKIT_RUNTIME_ERRORS):
+                    await stream.aclose()
+            if self._tasks:
+                await _utils.cancel_and_drain(*list(self._tasks))
+                self._tasks.clear()
+            if self._audio_source is not None:
+                with contextlib.suppress(*_LIVEKIT_RUNTIME_ERRORS):
+                    await self._audio_source.aclose()
+                self._audio_source = None
             with contextlib.suppress(*_LIVEKIT_RUNTIME_ERRORS):
-                await stream.aclose()
-        if self._tasks:
-            await _utils.cancel_and_drain(*list(self._tasks))
-            self._tasks.clear()
-        if self._audio_source is not None:
-            with contextlib.suppress(*_LIVEKIT_RUNTIME_ERRORS):
-                await self._audio_source.aclose()
-            self._audio_source = None
-        with contextlib.suppress(*_LIVEKIT_RUNTIME_ERRORS):
-            await self._room.disconnect()
-        self._events_receive.close()
+                await self._room.disconnect()
+        finally:
+            self._events_receive.close()
 
 
 @asynccontextmanager
@@ -2113,7 +2128,13 @@ class FishAudioAgentsRealtimeConnection(RealtimeConnection):
         if isinstance(event, _ToolFailedEvent):
             return self._map_tool_failed(event)
         if isinstance(event, _AgentErrorEvent):
-            return [RealtimeSessionErrorEvent(message=f'{_PROVIDER_LABEL} error: {event.code}', recoverable=True)]
+            return [
+                RealtimeSessionErrorEvent(
+                    message=f'{_PROVIDER_LABEL} error: {event.code}',
+                    # `internal_error` means the agent runtime itself failed, so a retry hits the same failure.
+                    recoverable=event.code != 'internal_error',
+                )
+            ]
         assert_never(event)
 
     def _map_client_tool_call(self, call: _ClientToolCallEvent) -> list[RealtimeCodecEvent]:
@@ -2332,11 +2353,12 @@ class FishAudioAgentsRealtimeConnection(RealtimeConnection):
 
     def _handle_session_ended(self, event: _SessionEndedEvent) -> RealtimeFrame:
         self._session_ended = True
+        is_error = event.reason in _ERROR_END_REASONS
         ended: list[RealtimeCodecEvent] = []
         if self._response_open:
             ended.extend(
                 self._finish_open_turn(
-                    interrupted=self._turn_interrupted or event.reason not in _CLEAN_END_REASONS,
+                    interrupted=self._turn_interrupted or is_error,
                     provider_details={'end_reason': event.reason},
                 )
             )
@@ -2347,7 +2369,7 @@ class FishAudioAgentsRealtimeConnection(RealtimeConnection):
             *(self._lifecycle.frame_for(ended) if ended else []),
             *self._lifecycle.connection_lost(),
         ]
-        if event.reason not in _CLEAN_END_REASONS:
+        if is_error:
             frame.append(
                 RealtimeSessionErrorEvent(
                     message=f'{_PROVIDER_LABEL} session ended: {event.reason}',

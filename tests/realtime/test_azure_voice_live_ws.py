@@ -194,6 +194,7 @@ async def test_audio_in_server_vad_turn(
         supports_output_truncation=True,
         supports_session_seeding=True,
         supports_system_messages=True,
+        supports_context_input=True,
         supports_seeding_images=True,
         supports_seeding_audio=True,
         supports_appending_voice_instructions=False,

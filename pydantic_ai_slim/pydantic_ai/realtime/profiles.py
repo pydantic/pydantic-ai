@@ -260,6 +260,7 @@ DEFAULT_REALTIME_PROFILE: RealtimeModelProfile = {
     'supports_text_output': True,
     'supports_session_seeding': False,
     'supports_system_messages': False,
+    'supports_context_input': True,
     'supports_webrtc': False,
     'supports_seeding_images': False,
     'supports_seeding_audio': False,

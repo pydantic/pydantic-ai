@@ -311,11 +311,11 @@ Look up the session's transcript, duration, and tool-call record afterwards via
   as proof of identity or permissions; enforce caller verification and tool authorization in
   application code.
 - **Session end reasons**: exiting the session sends a best-effort `user.hangup`. Server-initiated
-  `session.ended` frames with clean reasons (`user_hangup`, `agent_hangup`, `escalated`) end the session
-  cleanly; error reasons (`conversation_timeout`, `internal_error`, or any other non-clean reason)
-  emit a non-recoverable
-  [`RealtimeSessionErrorEvent`][pydantic_ai.realtime.RealtimeSessionErrorEvent] and raise a
-  [`RealtimeError`][pydantic_ai.realtime.RealtimeError]. If the LiveKit room join fails or is
+  `session.ended` frames with documented error reasons (`conversation_timeout`, `internal_error`) emit a
+  non-recoverable [`RealtimeSessionErrorEvent`][pydantic_ai.realtime.RealtimeSessionErrorEvent] and raise a
+  [`RealtimeError`][pydantic_ai.realtime.RealtimeError]; clean reasons (`user_hangup`, `agent_hangup`,
+  `escalated`) and any unrecognized future reason end the session cleanly while preserving
+  `provider_details['end_reason']`. If the LiveKit room join fails or is
   cancelled mid-setup, or the session exits without having delivered `user.hangup` or received
   `session.ended` (for example while LiveKit is reconnecting or after a failed hangup publish),
   Pydantic AI sends a best-effort `POST /v1/agent/sessions/{session_id}/end` request so the session

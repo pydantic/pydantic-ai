@@ -163,7 +163,7 @@ def partition_workspace_tools(
         summary = workspace_tools.get(tool_id)
         if summary is None or not is_client(summary):
             preserved_ids.append(tool_id)
-        elif name := tool_name(summary):  # pragma: no branch
+        elif name := tool_name(summary):
             attached_client_ids[name] = tool_id
 
     attached_set = set(attached_ids)

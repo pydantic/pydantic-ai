@@ -43,6 +43,7 @@ with try_import() as imports_successful:
 
 _MAX_AUDIO_BYTES = 32
 _LOCAL_IDENTITY_PLACEHOLDER = 'user_local'
+_AGENT_IDENTITY_PLACEHOLDER = 'agent_remote'
 _SESSION_END_TYPES = frozenset({'user.hangup'})
 
 
@@ -151,7 +152,7 @@ class _LiveKitRecordingTransport:
             identity = (
                 _LOCAL_IDENTITY_PLACEHOLDER
                 if local_identity and event.participant_identity == local_identity
-                else scrub_cassette_value(event.participant_identity)
+                else _AGENT_IDENTITY_PLACEHOLDER
             )
             self._interactions.append(
                 {

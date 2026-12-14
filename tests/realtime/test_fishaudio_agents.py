@@ -926,8 +926,8 @@ async def test_tool_sync_preserves_server_tools_and_detaches_stale_client_tools(
         raise NotImplementedError  # pragma: no cover
 
     rest = FakeFishRest(
-        live_tool_ids=['t_webhook', 't_detached'],
-        draft_tool_ids=['t_webhook', 't_detached'],
+        live_tool_ids=['t_webhook', 't_detached', 't_nameless'],
+        draft_tool_ids=['t_webhook', 't_detached', 't_nameless'],
         tools={
             't_webhook': {
                 'tool_id': 't_webhook',
@@ -940,6 +940,14 @@ async def test_tool_sync_preserves_server_tools_and_detaches_stale_client_tools(
                 'tool_id': 't_detached',
                 'name': 'stale_client',
                 'description': 'Should be detached',
+                'tool_type': 'client',
+                'parameters': {'type': 'object', 'properties': {}},
+                'expects_response': True,
+            },
+            't_nameless': {
+                'tool_id': 't_nameless',
+                'name': '',
+                'description': 'Nameless client tool',
                 'tool_type': 'client',
                 'parameters': {'type': 'object', 'properties': {}},
                 'expects_response': True,
@@ -1502,14 +1510,47 @@ async def test_malformed_frames_do_not_mutate_turn_state_and_unknown_events_igno
 async def test_session_ended_error_reasons_disconnect_and_no_replay_reconnect() -> None:
     agent = Agent()
 
-    # 1. `conversation_timeout` raises RealtimeError.
+    # 1. Documented error `session.ended` reasons (`conversation_timeout`, `internal_error`) and
+    # `error` frames with `code='internal_error'` raise unrecoverable `RealtimeError`.
     rest = FakeFishRest()
+    for reason in ('conversation_timeout', 'internal_error'):
+        transport = FakeLiveKitTransport()
+        model = _make_model(rest, transport, settings={'fishaudio_agents_tool_sync': 'off'})
+        with pytest.raises(RealtimeError, match=reason):
+            async with agent.realtime(model).session() as session:
+                transport.push_agent_event({'type': 'session.ended', 'reason': reason})
+                _ = [e async for e in session]
+
     transport = FakeLiveKitTransport()
     model = _make_model(rest, transport, settings={'fishaudio_agents_tool_sync': 'off'})
-    with pytest.raises(RealtimeError, match='conversation_timeout'):
+    with pytest.raises(RealtimeError, match='internal_error'):
         async with agent.realtime(model).session() as session:
-            transport.push_agent_event({'type': 'session.ended', 'reason': 'conversation_timeout'})
+            transport.push_agent_event({'type': 'error', 'code': 'internal_error'})
             _ = [e async for e in session]
+
+    # Unrecognized `session.ended` reasons follow Fish Audio's open-set rule and end cleanly.
+    transport = FakeLiveKitTransport()
+    model = _make_model(rest, transport, settings={'fishaudio_agents_tool_sync': 'off'})
+    async with agent.realtime(model).session() as session:
+        transport.push(_AgentStateEvent(state='speaking'))
+        transport.push(
+            _TranscriptionEvent(
+                participant_identity='agent_1',
+                segment_id='seg_open_reason',
+                text='Transferring you now.',
+                is_final=True,
+                is_delta=False,
+                stream_started=True,
+                stream_closed=True,
+            )
+        )
+        transport.push_agent_event({'type': 'session.ended', 'reason': 'transferred'})
+        events_open = [e async for e in session]
+    assert not any(isinstance(e, RealtimeSessionErrorEvent) for e in events_open)
+    responses_open = [m for m in session.all_messages() if isinstance(m, ModelResponse)]
+    assert len(responses_open) == 1
+    assert responses_open[0].provider_details is not None
+    assert responses_open[0].provider_details['end_reason'] == 'transferred'
 
     # 2. Unexpected disconnect without `session.ended` raises RealtimeError.
     transport = FakeLiveKitTransport()
@@ -1930,8 +1971,35 @@ async def test_livekit_room_transport_wrapper_unit(monkeypatch: pytest.MonkeyPat
 async def test_livekit_room_transport_connect_and_publish_errors(monkeypatch: pytest.MonkeyPatch) -> None:
     _patch_livekit_sdk(monkeypatch, _FakeRoom(connect_exc=rtc.ConnectError('bad token')))
     transport = _LiveKitRoomTransport(input_sample_rate=24000, output_sample_rate=24000, publish_audio=False)
-    with pytest.raises(_LiveKitTransportError, match='LiveKit connect failed: bad token'):
+    with pytest.raises(_LiveKitTransportError, match='LiveKit connect failed: bad token') as exc_info:
         await transport.connect('wss://lk.test', 'bad', connect_timeout=5.0)
+    assert isinstance(exc_info.value.__cause__, rtc.ConnectError)
+
+    # Outer cancellation arriving while `close()` runs after a typed connect error still disconnects cleanly.
+    disconnect_started = anyio.Event()
+    release_disconnect = anyio.Event()
+
+    class _SlowDisconnectConnectFailRoom(_FakeRoom):
+        async def disconnect(self) -> None:
+            disconnect_started.set()
+            await release_disconnect.wait()
+            await super().disconnect()
+
+    cancel_room = _SlowDisconnectConnectFailRoom(connect_exc=rtc.ConnectError('bad token'))
+    _patch_livekit_sdk(monkeypatch, cancel_room)
+    t_outer = _LiveKitRoomTransport(input_sample_rate=24000, output_sample_rate=24000, publish_audio=False)
+    with anyio.CancelScope() as scope:
+
+        async def _cancel_during_close() -> None:
+            await disconnect_started.wait()
+            scope.cancel()
+            release_disconnect.set()
+
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(_cancel_during_close)
+            await t_outer.connect('wss://lk.test', 'bad', connect_timeout=5.0)
+    assert scope.cancelled_caught is True
+    assert cancel_room.disconnected is True
 
     pub_room = _FakeRoom()
     pub_room.local_participant.fail_publish = True
@@ -2330,13 +2398,13 @@ async def test_connection_empty_agent_segments_and_text_turn_close() -> None:
     assert conn._handle_transport_event(_DisconnectEvent(reason='AFTER')) == ([], True)  # pyright: ignore[reportPrivateUsage]
 
 
-async def test_connection_inactivity_timeout_interrupts_open_turn_with_unrecoverable_error() -> None:
-    """`session.ended` with a non-clean reason interrupts an open turn and emits an unrecoverable error."""
+async def test_connection_error_end_reason_interrupts_open_turn_with_unrecoverable_error() -> None:
+    """`session.ended` with a documented error reason interrupts an open turn and emits an unrecoverable error."""
     transport = FakeLiveKitTransport()
     conn = FishAudioAgentsRealtimeConnection(transport, session_id='sess_open', text_output=False)
     transport.push(_AgentStateEvent(state='speaking'))
     transport.push(_AudioChunkEvent(data=PCM_CHUNK))
-    transport.push_agent_event({'type': 'session.ended', 'reason': 'inactivity_timeout'})
+    transport.push_agent_event({'type': 'session.ended', 'reason': 'internal_error'})
     flat = [ev for frame in [f async for f in conn.frames()] for ev in frame]
     assert any(isinstance(ev, rt_fish.ResponseDone) and ev.interrupted for ev in flat)
     assert any(isinstance(ev, RealtimeSessionErrorEvent) and not ev.recoverable for ev in flat)
@@ -2935,7 +3003,7 @@ async def test_client_tool_batch_window_timeout_closes_calls(monkeypatch: pytest
     t_batch.push_agent_event(
         {'type': 'client_tool.call', 'callId': 'c_batch', 'toolName': 'ping', 'params': {}, 'expectsResponse': True}
     )
-    batch_events: list[Any] = []
+    batch_events: RealtimeFrame = []
     async for frame in conn_batch.frames():
         batch_events.extend(frame)
         if any(isinstance(ev, rt_fish.SessionUsage) for ev in frame):
@@ -3530,7 +3598,7 @@ async def test_livekit_cassette_record_and_replay_roundtrip(tmp_path: Path, monk
         _AudioChunkEvent(b'\x01\x02' * 20),
         _AudioChunkEvent(b'\x03\x04' * 20),
         _TranscriptionEvent('user_prod_real_id', 'seg-u', f'key {secret_val}', True, False, True, True),
-        _TranscriptionEvent('agent_1', 'seg-a', 'Hello', True, False, True, True),
+        _TranscriptionEvent('agent_prod_sess_secret', 'seg-a', 'Hello', True, False, True, True),
         _DataEvent('agent-event', json.dumps({'type': 'ping', 'items': ['Bearer tok_secret', 1]}).encode('utf-8')),
         _DataEvent('raw-topic', b'\xff\xfe' + secret_val.encode('utf-8')),
         _ReconnectEvent('reconnecting'),
@@ -3564,6 +3632,7 @@ async def test_livekit_cassette_record_and_replay_roundtrip(tmp_path: Path, monk
     raw_yaml = await anyio.Path(cassette_path).read_text(encoding='utf-8')
     assert secret_val not in raw_yaml
     assert 'user_prod_real_id' not in raw_yaml
+    assert 'agent_prod_sess_secret' not in raw_yaml
     assert 'tok_secret' not in raw_yaml
 
     # Replay the recorded cassette and verify every event, state flag, and outbound send assertion.
@@ -3588,7 +3657,7 @@ async def test_livekit_cassette_record_and_replay_roundtrip(tmp_path: Path, monk
 
     u_tx = await replay.next_event()
     assert u_tx == _TranscriptionEvent('user_local', 'seg-u', 'key <scrubbed>', True, False, True, True)
-    assert await replay.next_event() == _TranscriptionEvent('agent_1', 'seg-a', 'Hello', True, False, True, True)
+    assert await replay.next_event() == _TranscriptionEvent('agent_remote', 'seg-a', 'Hello', True, False, True, True)
     data_ev = await replay.next_event()
     assert isinstance(data_ev, _DataEvent) and data_ev.topic == 'agent-event'
     assert json.loads(data_ev.payload.decode('utf-8')) == {'type': 'ping', 'items': ['<scrubbed>', 1]}
@@ -3945,6 +4014,25 @@ async def test_livekit_transport_close_drains_on_native_cancel(monkeypatch: pyte
         # Subsequent idempotent `close()` returns cleanly.
         await transport.close()
 
+    # Outer `anyio.CancelScope` cancel retrieves `_close_task.exception()` inside the shield so an
+    # unexpected teardown failure does not go unretrieved, while uncancelled `close()` raises it.
+    class _UnexpectedDisconnectErrorRoom(_FakeRoom):
+        async def disconnect(self) -> None:
+            await anyio.lowlevel.checkpoint()
+            raise ValueError('unexpected teardown failure')
+
+    _patch_livekit_sdk(monkeypatch, _UnexpectedDisconnectErrorRoom())
+    t_outer_err = _LiveKitRoomTransport(input_sample_rate=24000, output_sample_rate=24000, publish_audio=False)
+    await t_outer_err.connect('wss://lk.test', 'tok', connect_timeout=5.0)
+    with anyio.CancelScope() as scope:
+        scope.cancel()
+        await t_outer_err.close()
+    assert scope.cancelled_caught is True
+    assert t_outer_err._close_task is not None  # pyright: ignore[reportPrivateUsage]
+    assert t_outer_err._close_task.done()  # pyright: ignore[reportPrivateUsage]
+    with pytest.raises(ValueError, match='unexpected teardown failure'):
+        await t_outer_err.close()
+
 
 async def test_fixed_opener_stays_single_response() -> None:
     """A fixed opener closing `lk.transcription` during `'listening'` stays one response with audio."""
@@ -3999,7 +4087,7 @@ async def test_unspoken_reply_finalizes_on_grace(monkeypatch: pytest.MonkeyPatch
             stream_closed=True,
         )
     )
-    silent_events: list[Any] = []
+    silent_events: RealtimeFrame = []
     async for frame in conn_silent.frames():
         silent_events.extend(frame)
         if any(isinstance(ev, rt_fish.ResponseDone) for ev in frame):
@@ -4025,7 +4113,7 @@ async def test_abandoned_segment_late_close_does_not_duplicate_text(monkeypatch:
     )
     t.push(_AgentStateEvent(state='listening'))
 
-    all_events: list[Any] = []
+    all_events: RealtimeFrame = []
     sent_late = False
     async for frame in conn.frames():
         all_events.extend(frame)
