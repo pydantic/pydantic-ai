@@ -7,6 +7,7 @@ from collections.abc import Callable
 from dataclasses import is_dataclass
 from typing import Any, Literal
 
+import anyio
 import pytest
 from inline_snapshot import snapshot
 from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
@@ -97,6 +98,17 @@ def _yielding_judge_model(answer: Literal['yes', 'no', 'unsure'], *, calls: list
 def _error_model() -> FunctionModel:
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         raise RuntimeError('judge unavailable')
+
+    return FunctionModel(respond)
+
+
+def _hanging_model(*, calls: list[str]) -> FunctionModel:
+    """A judge whose request never answers, so only a deadline ends it."""
+
+    async def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        calls.append('asked')
+        await anyio.sleep_forever()
+        raise AssertionError('unreachable')  # pragma: no cover
 
     return FunctionModel(respond)
 
@@ -227,6 +239,7 @@ class TestConfiguration:
             conversation_window=100,
             on_uncertain='ask',
             denial_message='blocked',
+            timeout=2.5,
             id='gate',
         )
         assert judge.model == 'test'
@@ -235,6 +248,7 @@ class TestConfiguration:
         assert judge.conversation_window == 100
         assert judge.on_uncertain == 'ask'
         assert judge.denial_message == 'blocked'
+        assert judge.timeout == 2.5
         assert judge.id == 'gate'
 
     def test_agent_spec_schema_includes_configuration_and_base_fields(self) -> None:
@@ -251,6 +265,7 @@ class TestConfiguration:
             'conversation_window',
             'on_uncertain',
             'denial_message',
+            'timeout',
             'id',
             'description',
             'defer_loading',
@@ -612,6 +627,89 @@ class TestDurableExecution:
         assert result.output == 'done'
         assert ran == []
         assert [v.verdict for v in verdicts] == ['block']
+
+
+class TestTimeout:
+    """`timeout` bounds the whole judgement; a passed deadline is a model failure."""
+
+    @pytest.mark.parametrize(
+        ('on_uncertain', 'ran_after'),
+        [('block', []), ('allow', ['danger:1'])],
+    )
+    async def test_a_judgement_past_its_timeout_follows_on_uncertain(
+        self, on_uncertain: Literal['block', 'allow'], ran_after: list[str]
+    ) -> None:
+        ran: list[str] = []
+        verdicts: list[ToolCallVerdict] = []
+        agent = _agent(
+            _judge(_hanging_model(calls=[]), timeout=0, on_uncertain=on_uncertain, on_verdict=verdicts.append),
+            _outer_model(ToolCallPart('danger', {'x': 1}, tool_call_id='call-1')),
+            ran=ran,
+        )
+
+        result = await agent.run('go')
+
+        assert result.output == 'done'
+        assert ran == ran_after
+        assert [(v.verdict, v.answer) for v in verdicts] == [(on_uncertain, None)]
+
+    async def test_the_span_records_a_timeout_as_a_timeout_error(self) -> None:
+        tracer, exporter = _recording_tracer()
+        judge = _judge(_hanging_model(calls=[]), timeout=0)
+        with pytest.raises(SkipToolExecution):
+            await judge.before_tool_execute(
+                _ctx(tracer=tracer),
+                call=ToolCallPart('danger', {'x': 1}, tool_call_id='call-1'),
+                tool_def=_tool_def(),
+                args={'x': 1},
+            )
+        attributes = _only_span(exporter).attributes or {}
+        assert attributes['tool_call_judge.model_result'] == 'error'
+        assert attributes['tool_call_judge.error.type'] == 'TimeoutError'
+        assert attributes['tool_call_judge.verdict'] == 'block'
+
+    async def test_a_judgement_inside_its_timeout_is_unaffected(self) -> None:
+        ran: list[str] = []
+        agent = _agent(
+            _judge(_judge_model('no'), timeout=60),
+            _outer_model(ToolCallPart('danger', {'x': 1}, tool_call_id='call-1')),
+            ran=ran,
+        )
+        await agent.run('go')
+        assert ran == ['danger:1']
+
+    async def test_a_replay_reuses_the_recorded_timeout(self) -> None:
+        """The timeout is the operation's result, so an engine journals it and a replay never asks again.
+
+        The replaying judge has no deadline and would answer `no`, so asking again would let the call run.
+        """
+
+        def build(judge: ToolCallJudge[None], durability: RecordingDurability, ran: list[str]) -> Agent[None, str]:
+            agent: Agent[None, str] = Agent(
+                _outer_model(ToolCallPart('danger', {'x': 1}, tool_call_id='call-1')),
+                name='judged',
+                deps_type=type(None),
+                capabilities=[judge, durability],
+            )
+
+            @agent.tool_plain
+            def danger(x: int) -> str:
+                ran.append(f'danger:{x!r}')
+                return 'danger ran'
+
+            return agent
+
+        first, first_ran = RecordingDurability(), list[str]()
+        await build(_judge(_hanging_model(calls=[]), id='gate', timeout=0), first, first_ran).run('go')
+        recorded = {name: result for name, result in first.results if name.endswith('.judge')}
+        assert list(recorded) == ['judged__capability__gate.judge']
+        assert "'value': [None, None]" in str(recorded)
+        assert first_ran == []
+
+        replay_ran: list[str] = []
+        await build(_judge(_judge_model('no'), id='gate'), RecordingDurability(journal=recorded), replay_ran).run('go')
+
+        assert replay_ran == [], 'the replay asked the judging model again'
 
 
 class TestComposition:

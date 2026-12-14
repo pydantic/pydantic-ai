@@ -7,6 +7,7 @@ from dataclasses import is_dataclass
 from datetime import timedelta
 from typing import Any, Literal
 
+import anyio
 import pytest
 from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
@@ -128,6 +129,16 @@ def _error_model() -> FunctionModel:
     return FunctionModel(respond)
 
 
+def _hanging_model() -> FunctionModel:
+    """A reviewer whose request never answers, so only a deadline ends it."""
+
+    async def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        await anyio.sleep_forever()
+        raise AssertionError('unreachable')  # pragma: no cover
+
+    return FunctionModel(respond)
+
+
 def _outer_model(*calls: ToolCallPart, returns: list[ToolReturnPart] | None = None) -> FunctionModel:
     """Request `calls` on the first step, then finish, recording the tool returns it saw."""
 
@@ -232,12 +243,14 @@ class TestConfiguration:
             tools=['danger'],
             include_conversation=True,
             conversation_window=100,
+            timeout=2.5,
             id='gate',
         )
         assert reviewer.model == 'test'
         assert reviewer.tools == ['danger']
         assert reviewer.include_conversation is True
         assert reviewer.conversation_window == 100
+        assert reviewer.timeout == 2.5
         assert reviewer.id == 'gate'
 
     def test_agent_spec_schema_includes_configuration_and_base_fields(self) -> None:
@@ -251,6 +264,7 @@ class TestConfiguration:
             'tools',
             'include_conversation',
             'conversation_window',
+            'timeout',
             'id',
             'description',
             'defer_loading',
@@ -634,6 +648,81 @@ class TestDurableExecution:
     async def test_a_reviewer_without_an_id_cannot_bind_to_a_durable_agent(self) -> None:
         with pytest.raises(UserError, match='needs an explicit `id`'):
             self._durable_agent(_reviewer(_reviewer_model('no')), name='unnamed_reviewer')
+
+
+class TestTimeout:
+    """`timeout` bounds the whole review; a passed deadline is a model failure that leaves the call to the person."""
+
+    async def test_a_review_past_its_timeout_leaves_the_call_to_the_person(self) -> None:
+        ran: list[str] = []
+        reviews: list[ApprovalReview] = []
+        agent = _agent(
+            _reviewer(_hanging_model(), timeout=0, on_review=reviews.append), outer=_outer_model(_danger()), ran=ran
+        )
+
+        result = await agent.run('go')
+
+        assert isinstance(result.output, DeferredToolRequests)
+        assert ran == []
+        assert [(r.decision, r.answer) for r in reviews] == [('ask', None)]
+
+    async def test_the_span_records_a_timeout_as_a_timeout_error(self) -> None:
+        exporter = InMemorySpanExporter()
+        provider = TracerProvider()
+        provider.add_span_processor(SimpleSpanProcessor(exporter))
+        agent = _agent(_reviewer(_hanging_model(), timeout=0), outer=_outer_model(_danger()), ran=[])
+        agent.instrument = InstrumentationSettings(tracer_provider=provider)
+        await agent.run('go')
+        [span] = _review_spans(exporter)
+        attributes = span.attributes or {}
+        assert attributes['approval_reviewer.model_result'] == 'error'
+        assert attributes['approval_reviewer.error.type'] == 'TimeoutError'
+        assert attributes['approval_reviewer.decision'] == 'ask'
+
+    async def test_a_review_inside_its_timeout_is_unaffected(self) -> None:
+        ran: list[str] = []
+        agent = _agent(_reviewer(_reviewer_model('no'), timeout=60), outer=_outer_model(_danger()), ran=ran)
+        result = await agent.run('go')
+        assert result.output == 'done'
+        assert ran == ['danger:1']
+
+    async def test_a_replay_reuses_the_recorded_timeout(self) -> None:
+        """The timeout is the operation's result, so an engine journals it and a replay never asks again.
+
+        The replaying reviewer has no deadline and would answer `no`, so asking again would approve the call.
+        """
+
+        def build(
+            reviewer: ApprovalReviewer[None], durability: RecordingDurability, ran: list[str]
+        ) -> Agent[None, str | DeferredToolRequests]:
+            agent = Agent[None, 'str | DeferredToolRequests'](
+                _outer_model(_danger()),
+                name='reviewed',
+                deps_type=type(None),
+                capabilities=[reviewer, durability],
+                output_type=[str, DeferredToolRequests],
+            )
+
+            @agent.tool_plain(requires_approval=True)
+            def danger(x: int) -> str:
+                ran.append(f'danger:{x!r}')
+                return 'danger ran'
+
+            return agent
+
+        first = RecordingDurability()
+        assert isinstance(
+            (await build(_reviewer(_hanging_model(), id='gate', timeout=0), first, []).run('go')).output,
+            DeferredToolRequests,
+        )
+        recorded = {name: result for name, result in first.results if name.endswith('.review')}
+        assert list(recorded) == ['reviewed__capability__gate.review']
+        assert "'value': [None, None]" in str(recorded)
+
+        replay_ran: list[str] = []
+        replay = build(_reviewer(_reviewer_model('no'), id='gate'), RecordingDurability(journal=recorded), replay_ran)
+        assert isinstance((await replay.run('go')).output, DeferredToolRequests)
+        assert replay_ran == [], 'the replay asked the reviewing model again'
 
 
 class TestConversationContext:
