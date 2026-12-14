@@ -784,10 +784,10 @@ class SandboxPlugin(Plugin[SandboxSettings]):
         sandbox = self.current()
         if sandbox is None:
             return 'This conversation has no sandbox.'
+        await sandbox.provider.delete(sandbox.ref)
         if (minting := self._minting.pop(sandbox.ref, None)) is not None:
             minting.cancel()
             await asyncio.wait([minting])
-        await sandbox.provider.delete(sandbox.ref)
         # Marked first, so nothing reopens it while it closes.
         sandbox.deleted = True
         sandbox.env.clear()
