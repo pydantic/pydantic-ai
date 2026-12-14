@@ -366,8 +366,11 @@ async def test_wait_links_each_url_and_folds_one_too_long_for_the_pane(monkeypat
 
 
 @pytest.mark.parametrize('columns', [81, 200])
-async def test_wait_folds_urls_to_the_pane_termflow_draws(monkeypatch: pytest.MonkeyPatch, columns: int) -> None:
-    """Termflow cuts a row wider than its pane, closing escape and all, so each folded row must fit what it draws."""
+@pytest.mark.parametrize('prefix', ['Open', '你好世界 open'])
+async def test_wait_folds_urls_to_the_pane_termflow_draws(
+    monkeypatch: pytest.MonkeyPatch, columns: int, prefix: str
+) -> None:
+    """Termflow cuts a row wider than its pane, closing escape and all, so each folded row must fit the cells it draws."""
     monkeypatch.setattr(dialogs, 'terminal_size', lambda: (columns, 60))
     url = 'https://example.test/authorize?' + 'x' * 300
     shown = threading.Event()
@@ -380,7 +383,7 @@ async def test_wait_folds_urls_to_the_pane_termflow_draws(monkeypatch: pytest.Mo
         return CLOSED
 
     async def task(show: Callable[[str], None]) -> None:
-        show(f'Open {url}.')
+        show(f'{prefix} {url}.')
         shown.set()
         await anyio.sleep_forever()
 

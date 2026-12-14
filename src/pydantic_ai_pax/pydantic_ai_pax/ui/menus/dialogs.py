@@ -8,6 +8,7 @@ from functools import partial
 
 from anyio import to_thread
 from termflow.ansi import make_link
+from termflow.ansi.utils import visible_length
 from termflow.tui import MenuBuilder, MenuItem, PagerBuilder, TextInputBuilder, terminal_size
 from termflow.tui.menu import Menu
 from termflow.tui.pager import Pager
@@ -218,10 +219,24 @@ def _linked(text: str, *, width: int) -> str:
             for match in URL.finditer(line)
             if (url := trim_url(match[0])).isprintable() and len(url) <= MAX_LINK
         ]
-        lines += (
-            [_linked_row(line, start, start + width, urls) for start in range(0, len(line), width)] if urls else [line]
-        )
+        if urls:
+            starts = _row_starts(line, width)
+            lines += [_linked_row(line, start, end, urls) for start, end in zip(starts, [*starts[1:], len(line)])]
+        else:
+            lines.append(line)
     return '\n'.join(lines)
+
+
+def _row_starts(line: str, width: int) -> list[int]:
+    """Where each row of `line` folded at `width` terminal cells starts; a wide character never straddles two."""
+    starts, cells = [0], 0
+    for index, char in enumerate(line):
+        size = visible_length(char)
+        if cells and cells + size > width:
+            starts.append(index)
+            cells = 0
+        cells += size
+    return starts
 
 
 def _linked_row(line: str, start: int, end: int, urls: list[tuple[int, int, str]]) -> str:
