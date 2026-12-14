@@ -54,14 +54,19 @@ from pydantic_ai_pax.config.builtins import STOCK_PLUGINS
 from pydantic_ai_pax.config.hooks import PROJECT_HOOKS
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.models.accounts import account_settings
-from pydantic_ai_pax.models.chains import chain_name
+from pydantic_ai_pax.models.chains import chain_name, chains, settings_model
 from pydantic_ai_pax.models.context_window import saved_context_window
-from pydantic_ai_pax.models.model_settings import family_model_defaults, live_model_overrides
-from pydantic_ai_pax.models.resolver import ModelResolver
+from pydantic_ai_pax.models.model_settings import family_model_defaults, full_model_settings, live_model_overrides
+from pydantic_ai_pax.models.resolver import CodexProviderHold, ModelResolver
 from pydantic_ai_pax.plugins import SessionEndReason, SessionStart
 from pydantic_ai_pax.plugins.loader import SessionPlugins
 from pydantic_ai_pax.plugins.process_plugins import LiveRuntime, ProcessPlugins, handling
-from pydantic_ai_pax.runtime.permissions import KeepDelegatesChecked, without_interactive_handlers
+from pydantic_ai_pax.runtime.permissions import (
+    PROTECTED_COMMANDS,
+    KeepDelegatesChecked,
+    protected_paths,
+    without_interactive_handlers,
+)
 from pydantic_ai_pax.runtime.session import (
     ModelDefaults,
     SavedContextWindows,
@@ -105,6 +110,13 @@ _ACP_PERMISSION_RULES: tuple[PermissionRule[None], ...] = (
     ),
 )
 """Extra `Permissions` rules for `pax acp`: hold unsandboxed `IPythonCodeMode` execution for client approval."""
+
+
+def _read_only_permissions(store: SettingsStore, *rules: PermissionRule[None]) -> Permissions[None]:
+    """`Permissions('read-only')` that asks every time before a change to Pax's or Git's settings, as in the shell."""
+    return Permissions[None](
+        'read-only', rules=rules, protected_paths=protected_paths(store), protected_commands=PROTECTED_COMMANDS
+    )
 
 
 class _SessionAgent(WrapperAgent[None, str]):
@@ -371,11 +383,18 @@ def _acp_model_overrides(store: SettingsStore, selected_model: str | None) -> Ca
     return resolve
 
 
-async def _close_session_parts(loader: SessionPlugins[None], stack: AsyncExitStack, reason: SessionEndReason) -> None:
-    """Close a session's agent stack and plugins independently so one error never skips the other."""
-    async with AsyncExitStack() as cleanup:
-        cleanup.push_async_callback(loader.close, reason)
-        cleanup.push_async_callback(stack.aclose)
+@dataclass
+class _SessionResources:
+    loader: SessionPlugins[None]
+    stack: AsyncExitStack
+    codex: CodexProviderHold
+
+    async def close(self, reason: SessionEndReason) -> None:
+        """Plugins can still resolve models during session teardown."""
+        async with AsyncExitStack() as cleanup:
+            cleanup.push_async_callback(self.codex.aclose)
+            cleanup.push_async_callback(self.loader.close, reason)
+            cleanup.push_async_callback(self.stack.aclose)
 
 
 async def _open_session_agent(
@@ -388,14 +407,19 @@ async def _open_session_agent(
     session_settings: Settings,
     template: StockAgent[None, str],
     model_name: str | None,
-) -> tuple[StockAgent[None, str], SessionPlugins[None], AsyncExitStack, ACPSessionConfig[None], _PreviewTarget | None]:
+) -> tuple[StockAgent[None, str], _SessionResources, ACPSessionConfig[None], _PreviewTarget | None]:
     """Load per-session plugins rooted at `session.cwd`, bind them onto a `StockAgent`, and return its ACP config."""
     folder = Path(session.cwd).resolve()
-    models = ModelResolver(console=console, store=store, settings=lambda: effective)
-    loader: SessionPlugins[None]
-    model_defaults = ModelDefaults[None](
-        family_model_defaults(store, model_name, account_settings=partial(account_settings, effective.accounts))
+    codex = CodexProviderHold({})
+    models = ModelResolver(
+        console=console,
+        store=store,
+        settings=lambda: effective,
+        codex_providers=codex.providers,
+        hold_codex_provider=codex.hold,
     )
+    accounts = partial(account_settings, effective.accounts)
+    loader: SessionPlugins[None]
     loader = SessionPlugins[None](
         process=process,
         console=console,
@@ -406,12 +430,17 @@ async def _open_session_agent(
         ],
         workspace=lambda: folder,
         resolve_model=models.resolve,
-        model_settings=model_defaults.defaults,
+        model_settings=lambda name: full_model_settings(
+            store,
+            name,
+            account=accounts(name),
+            settings_as=loader.settings_model(settings_model(chains(store, effective), name)),
+        ),
         settings_overrides=None if effective.acp_sub_agents else {'coder': {'sub_agents': False}},
     )
     models.plugins = loader.model_providers
-    permissions = Permissions[None]('read-only', rules=_ACP_PERMISSION_RULES)
-    stack = AsyncExitStack()
+    permissions = _read_only_permissions(store, *_ACP_PERMISSION_RULES)
+    resources = _SessionResources(loader, AsyncExitStack(), codex)
     try:
         await loader.load_all(exclude=tuple(_EXCLUDED_PLUGINS))
         # Drop ApprovalHandler and AskUser capabilities, and mask approvals on other HandleDeferredToolCalls
@@ -419,6 +448,12 @@ async def _open_session_agent(
         plugin_capabilities = without_interactive_handlers(loader.run_capabilities())
         expanded = await models.expand(model_name) if model_name is not None else []
         selected_model = expanded[0] if expanded else model_name
+        launched = {model_name, *expanded}
+        model_defaults = ModelDefaults[None](
+            lambda name: family_model_defaults(
+                store, model_name if name in launched else name, account_settings=accounts
+            )(name)
+        )
         bound: list[AgentCapability[None]] = [
             *plugin_capabilities,
             permissions,
@@ -432,7 +467,7 @@ async def _open_session_agent(
             _SavedModelOverrides(_acp_model_overrides(store, model_name)),
         ]
         session_agent = template.with_plugins(bound, model=selected_model)
-        await stack.enter_async_context(session_agent)
+        await resources.stack.enter_async_context(session_agent)
         config = await _session_config(
             session,
             store=store,
@@ -444,9 +479,9 @@ async def _open_session_agent(
         preview_target = _preview_target(plugin_capabilities, folder)
     except BaseException:
         with CancelScope(shield=True):
-            await _close_session_parts(loader, stack, 'error')
+            await resources.close('error')
         raise
-    return session_agent, loader, stack, config, preview_target
+    return session_agent, resources, config, preview_target
 
 
 _PROMPT_CAPABILITIES = schema.PromptCapabilities(embedded_context=True)
@@ -473,24 +508,24 @@ def _validate_launch_plugins(launch_plugins: Sequence[str]) -> None:
 
 
 def _lookup_session(
-    sessions: dict[str, tuple[StockAgent[None, str], SessionPlugins[None], AsyncExitStack, _PreviewTarget | None]],
+    sessions: dict[str, tuple[StockAgent[None, str], _SessionResources, _PreviewTarget | None]],
     session_id: str,
 ) -> tuple[AbstractAgent[None, str], LiveRuntime, _PreviewTarget | None]:
     entry = sessions.get(session_id)
     if entry is None:
         # Same -32002 harness's adapter raises for an unknown session; its helper is private.
         raise acp.RequestError(-32002, 'Resource not found', {'sessionId': session_id})
-    return entry[0], entry[1].live_session, entry[3]
+    return entry[0], entry[1].loader.live_session, entry[2]
 
 
 async def _close_all_sessions(
-    sessions: dict[str, tuple[StockAgent[None, str], SessionPlugins[None], AsyncExitStack, _PreviewTarget | None]],
+    sessions: dict[str, tuple[StockAgent[None, str], _SessionResources, _PreviewTarget | None]],
     reason: SessionEndReason,
 ) -> None:
     with CancelScope(shield=True):
         async with AsyncExitStack() as cleanup:
-            for _agent, loader, stack, _preview in list(sessions.values()):
-                cleanup.push_async_callback(_close_session_parts, loader, stack, reason)
+            for _agent, resources, _preview in list(sessions.values()):
+                cleanup.push_async_callback(resources.close, reason)
             sessions.clear()
 
 
@@ -518,7 +553,7 @@ async def _open_stock_acp_agent(
     async with open_stock_agent_plugins(
         workspace=workspace,
         model=model,
-        capabilities=[Permissions[None]('read-only')],
+        capabilities=[_read_only_permissions(store)],
         plugin_settings={'coder': {'sub_agents': False}, 'repo_context': {'global_files': bool(global_file_paths)}},
         setting=acp_settings.__getitem__,
     ) as (agent, plugins):
@@ -601,17 +636,17 @@ async def open_acp_agent(
         output_type=str,
         capabilities=[],
     )
-    sessions: dict[str, tuple[StockAgent[None, str], SessionPlugins[None], AsyncExitStack, _PreviewTarget | None]] = {}
+    sessions: dict[str, tuple[StockAgent[None, str], _SessionResources, _PreviewTarget | None]] = {}
 
     async def close_session(session_id: str) -> None:
         if (entry := sessions.pop(session_id, None)) is not None:
-            _agent, loader, stack, _preview = entry
+            _agent, resources, _preview = entry
             with CancelScope(shield=True):
-                await _close_session_parts(loader, stack, 'exit')
+                await resources.close('exit')
 
     async def build_session(session: ACPSession) -> ACPSessionConfig[None]:
         await close_session(session.session_id)
-        session_agent, loader, stack, config, preview_target = await _open_session_agent(
+        session_agent, resources, config, preview_target = await _open_session_agent(
             session,
             process=process,
             store=store,
@@ -621,7 +656,7 @@ async def open_acp_agent(
             template=template,
             model_name=model_name,
         )
-        sessions[session.session_id] = (session_agent, loader, stack, preview_target)
+        sessions[session.session_id] = (session_agent, resources, preview_target)
         return config
 
     reason: SessionEndReason = 'error'

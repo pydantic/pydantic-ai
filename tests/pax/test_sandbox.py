@@ -121,6 +121,7 @@ from pydantic_ai_pax.runtime.imported_history import imported_kind
 from pydantic_ai_pax.runtime.rewind import rewind_points
 from pydantic_ai_pax.runtime.session import ConversationWorkspace, ShellLineWorkspace
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
+from pydantic_ai_pax.runtime.shell_parts import ShellOutputPart
 from pydantic_ai_pax.runtime.workspace_trust import WorkspaceTrust, trust_scope
 from tests.function_model_prefix import REQUEST_SCOPED_PROMPT_DROPPED
 from tests.pax.dialog_script import Back, Pick, ScriptedDialogs, Type
@@ -1023,6 +1024,16 @@ def saved_prompts(shell: SessionRuntime[None, str]) -> list[str]:
     ]
 
 
+def saved_shell_outputs(shell: SessionRuntime[None, str]) -> list[ShellOutputPart]:
+    return [
+        part
+        for message in shell.session.messages
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, ShellOutputPart)
+    ]
+
+
 @pytest.mark.skipif(sys.platform == 'win32', reason='uses POSIX shell syntax')
 async def test_shell_lines_run_in_the_sandbox(checkout: Path, provider: FakeProvider, tmp_path: Path) -> None:
     """A `!` line in a sandboxed conversation runs in the sandbox, where the agent's commands run, and says so."""
@@ -1041,12 +1052,17 @@ async def test_shell_lines_run_in_the_sandbox(checkout: Path, provider: FakeProv
     assert '!! needs this terminal, which the Fake sandbox does not have. Nothing ran.' in text
     cut = f'{"x" * 100_000}\n[Output truncated after 100000 characters]\n'
     assert '\x1b' not in text and '\\x1b]52;c;aGk=\\x07' in text
-    assert '\x1b]52;c;aGk=\x07' in saved_prompts(shell)[-1]
-    assert saved_prompts(shell)[-3:-1] == [
-        f'The user ran a shell command in the Fake sandbox (not an agent tool call):\n'
-        f'$ pwd -P\nExit code 0\n\nstdout:\n{folder}\n\n\nstderr:\n',
-        f'The user ran a shell command in the Fake sandbox (not an agent tool call):\n'
-        f"$ head -c 100001 /dev/zero | tr '\\0' x >&2; exit 3\nExit code 3\n\nstdout:\n\n\nstderr:\n{cut}",
+    assert saved_prompts(shell)[-3:] == [
+        'The user ran a shell command in the Fake sandbox (not an agent tool call):\n$ pwd -P',
+        "The user ran a shell command in the Fake sandbox (not an agent tool call):\n$ head -c 100001 /dev/zero | tr '\\0' x >&2; exit 3",
+        "The user ran a shell command in the Fake sandbox (not an agent tool call):\n$ printf '\\033]52;c;aGk=\\007'",
+    ]
+    outputs = saved_shell_outputs(shell)
+    assert all(part.source.authority == 'none' for part in outputs)
+    assert '\x1b]52;c;aGk=\x07' in outputs[-1].content
+    assert [part.content for part in outputs[-3:-1]] == [
+        f'Exit code 0\n\nstdout:\n{folder}\n\n\nstderr:\n',
+        f'Exit code 3\n\nstdout:\n\n\nstderr:\n{cut}',
     ]
 
 
@@ -1095,9 +1111,11 @@ async def test_a_shell_line_reports_a_sandbox_it_cannot_use(
         assert 'Shell error: The Fake sandbox stopped.' in text
         assert saved_prompts(shell) == [
             *saved,
-            'The user ran a shell command in the Fake sandbox (not an agent tool call):\n'
-            '$ pwd\nShell error: The Fake sandbox stopped.\n\nstdout:\n\n\nstderr:\n',
+            'The user ran a shell command in the Fake sandbox (not an agent tool call):\n$ pwd',
         ]
+        [output_part] = saved_shell_outputs(shell)
+        assert output_part.source.authority == 'none'
+        assert output_part.content == 'Shell error: The Fake sandbox stopped.\n\nstdout:\n\n\nstderr:\n'
     assert str(checkout.resolve()) not in text
 
 
@@ -3431,6 +3449,61 @@ async def test_a_restart_after_rewinding_past_a_run_never_raises_the_trust_the_s
         assert not any(isinstance(m, ModelResponse) for m in session.messages[started:])
 
     assert await _trusted_run(checkout, session.messages[:started], database) == ['none']
+
+
+async def test_a_sandbox_started_untrusted_keeps_the_folder_s_trust(
+    checkout: Path, provider: FakeProvider, tmp_path: Path
+) -> None:
+    """`/workspace` records and saves the launch folder's trust, so resuming before any turn can't raise it."""
+    database = tmp_path / 'settings.db'
+    loaded = load(checkout, database=database)
+    shell, _ = sandboxed_shell(loaded, checkout, tmp_path)
+    shell.commands.register_many(plugin_of(loaded).get_commands())
+    shell.session.trust = WorkspaceTrust(scope=trust_scope(checkout), trusted=False)
+    for line in ('/workspace fake', '/computer-use on', '/exit'):
+        shell.send_input(line)
+    assert await shell.run() == 'exit'
+
+    recorded = [m.metadata for m in shell.session.messages if isinstance(m, ModelResponse)]
+    assert [metadata and metadata[SANDBOX_AUTHORITY] for metadata in recorded] == ['none', 'none']
+    ref = history_sandbox(shell.session.messages)
+    assert ref is not None
+    assert await SandboxTrustStore(tmp_path / 'sessions.db').lower(ref, 'operator') == 'none'
+    assert await _trusted_run(checkout, shell.session.messages[:2], database) == ['none']
+
+
+async def test_computer_use_records_the_folder_s_trust(checkout: Path, provider: FakeProvider, tmp_path: Path) -> None:
+    """`/computer-use` in a folder that lost its trust since `/workspace` records the folder's trust, not the history's."""
+    loaded = load(checkout)
+    shell, _ = sandboxed_shell(loaded, checkout, tmp_path)
+    shell.session.trust = WorkspaceTrust(scope=trust_scope(checkout), trusted=True)
+    await plugin_of(loaded).command(['fake'])
+    shell.commands.register_many(plugin_of(loaded).get_commands())
+    shell.session.trust = WorkspaceTrust(scope=trust_scope(checkout), trusted=False)
+    for line in ('/computer-use on', '/exit'):
+        shell.send_input(line)
+    assert await shell.run() == 'exit'
+
+    last = shell.session.messages[-1]
+    assert isinstance(last, ModelResponse) and last.metadata == {COMPUTER_USE: True, SANDBOX_AUTHORITY: 'none'}
+
+
+async def test_a_shell_line_saves_the_trust_it_holds_the_sandbox_to(
+    checkout: Path, provider: FakeProvider, tmp_path: Path
+) -> None:
+    """A `!` line run after the folder lost its trust saves that trust before it runs, as a run does."""
+    database = tmp_path / 'settings.db'
+    loaded = load(checkout, database=database)
+    shell, _ = sandboxed_shell(loaded, checkout, tmp_path)
+    shell.session.trust = WorkspaceTrust(scope=trust_scope(checkout), trusted=True)
+    await plugin_of(loaded).command(['fake'])
+    started = shell.session.messages[:]
+    shell.session.trust = WorkspaceTrust(scope=trust_scope(checkout), trusted=False)
+    for line in ('!pwd', '/exit'):
+        shell.send_input(line)
+    assert await shell.run() == 'exit'
+
+    assert await _trusted_run(checkout, started, database) == ['none']
 
 
 async def _respond(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:

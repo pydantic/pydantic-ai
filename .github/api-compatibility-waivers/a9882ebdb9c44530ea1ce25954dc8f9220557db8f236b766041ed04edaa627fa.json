@@ -1,0 +1,5 @@
+{
+  "against": "v2.81.0",
+  "reason": "Pax 0.x: `DEFAULT_PLUGINS` lists `compaction` before `coder` (#17532: the first compaction handler to answer wins, and `coder`'s `ClearToolResults` answered first), and adds the built-in `current_time` plugin, enabled by default, which tells the model today's date in the local time zone; `/plugins disable current_time` opts out.",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/15469"
+}

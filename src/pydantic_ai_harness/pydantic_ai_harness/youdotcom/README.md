@@ -155,8 +155,8 @@ an error when you create the capability.
 Every tool returns a
 [`ToolReturn`](https://pydantic.dev/docs/ai/tools-toolsets/tools-advanced/#advanced-tool-returns).
 Its `return_value` is the text the model sees, with a `Sources:` block added
-when the tool has citations. Its `metadata['sources']` holds the same sources
-as `YouSource` records (`{'url': ..., 'title': ...}`). `web_search` also puts
+when the tool has citations. Its `metadata['sources']` holds those with an
+absolute `http`/`https` URL as `YouSource` records (`{'url': ..., 'title': ...}`). `web_search` also puts
 the response's `search_uuid` and `latency` in metadata, for tracing. The model
 does not see metadata: your application reads it from the `ToolReturnPart` in
 the message history, so you can show citations without parsing any text:

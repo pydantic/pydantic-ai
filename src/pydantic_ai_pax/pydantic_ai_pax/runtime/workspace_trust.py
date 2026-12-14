@@ -3,7 +3,8 @@
 Every folder starts untrusted. The interactive shell asks the first time it starts in one (`ui/menus/trust_prompt.py`),
 and `/trust` changes the answer later. The answer sets the `authority` of the session's `LocalWorkspace`: trusted, the
 folder's files are `'operator'`, as yours; untrusted, they are `'none'`, the repository's. Either way the agent reads,
-edits and runs code there as before: trust decides only the voice the folder's own files reach the model in.
+edits and runs code there as before: trust decides the voice the folder's own files reach the model in, and whether
+its agent definitions load at all.
 
 The answer is kept in the user's settings database, never in the repository, so a repository cannot trust itself;
 and nothing the repository holds is read to decide whether to ask. Inside a Git repository it is kept for the
@@ -12,13 +13,12 @@ submodule, a clone) gets its own. Outside a repository it is kept for the folder
 home folder, or the filesystem root, it holds for the session only, so Pax asks again next time.
 
 Harness `RepoContext` and `Skills` read `Workspace.authority`: an untrusted folder's instruction files and skills
-reach the model as the repository's, not in the instructions, except your own files in your home (your `~` skill and
-agent folders, `~/AGENTS.md`, `~/CLAUDE.md`), which `Session.operator_paths` keeps at `'operator'` through the
-workspace's `path_authority`, unless an untrusted path holds them. TODO(#11839): disk sub-agents don't read it yet, so
-an untrusted folder's agents still load as before. A `/workspace` conversation's workspace takes the same decision, never
-higher than any earlier run of that conversation had, so the copy of the folder is never more trusted than the folder
-it came from; nor does it keep your home files at `'operator'`. A forked session keeps exactly its parent's home files
-and untrusted paths.
+reach the model as the repository's, not in the instructions, and `SubAgents` doesn't load an untrusted folder's agent
+definitions at all, except your own files in your home (your `~` skill and agent folders, `~/AGENTS.md`, `~/CLAUDE.md`),
+which `Session.operator_paths` keeps at `'operator'` through the workspace's `path_authority`, unless an untrusted path
+holds them. A `/workspace` conversation's workspace takes the same decision, never higher than any earlier run of that
+conversation had, so the copy of the folder is never more trusted than the folder it came from; nor does it keep your
+home files at `'operator'`. A forked session keeps exactly its parent's home files and untrusted paths.
 """
 
 import contextlib
@@ -411,7 +411,7 @@ class RepositoryFiles:
     approved_separately: tuple[tuple[str, str], ...] = ()
     """Each file that waits for its own approval, trusted or not, with the command that approves it."""
     agent_folders: bool = False
-    """Whether `trusted` holds an agent folder, which still reaches the model as yours either way."""
+    """Whether `trusted` holds an agent folder, which is not loaded while the folder is untrusted."""
 
 
 def _scan_repository_files(directory: Path) -> tuple[RepositoryFiles, tuple[str, ...], tuple[str, ...]]:
@@ -506,7 +506,7 @@ def describe(trust: WorkspaceTrust, directory: Path) -> str:
         lines.append('This is your home folder or the filesystem root, so the answer holds for this session only.')
     files = repository_files(directory)
     if files.trusted:
-        note = ' (agent folders still reach the model as yours either way, for now)' if files.agent_folders else ''
+        note = ' (agent folders are not loaded until you trust the folder)' if files.agent_folders else ''
         lines.append(f'Found here: {_names(files.trusted)}{note}.')
     lines.append(
         'Untrusted, the agent can still read, edit and run code here, '
