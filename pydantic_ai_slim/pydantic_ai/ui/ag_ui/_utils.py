@@ -221,10 +221,9 @@ def part_provider_metadata(
     metadata: PartProviderMetadata = {}
     if part.provider_name is not None:
         metadata['provider_name'] = part.provider_name
-    if part.provider_details is not None:
-        details = _part_without_provider_state(part).provider_details if as_client_held else part.provider_details
-        if details:
-            metadata['provider_details'] = details
+    details = _part_without_provider_state(part).provider_details if as_client_held else part.provider_details
+    if details is not None:
+        metadata['provider_details'] = details
     if canonical_system is not None:
         metadata['canonical_system'] = canonical_system
     return metadata

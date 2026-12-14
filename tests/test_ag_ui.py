@@ -3778,6 +3778,22 @@ async def test_dump_load_roundtrip_openai_chat_extra_content(allow_model_request
 
 
 @requires_ag_ui('0.1.11')
+def test_a_thinking_parts_empty_provider_details_survive_the_round_trip() -> None:
+    """A thinking part's empty `provider_details` reload as `{}`, as they do on `main`: only text and tool-call parts are filtered.
+
+    It is a unit test on a hand-built response: it pins the persisted format, which no recorded request shows.
+    """
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart(content='Hi')]),
+        ModelResponse(parts=[ThinkingPart(content='Hmm.', provider_name='openai', provider_details={})]),
+    ]
+
+    reloaded = AGUIAdapter.load_messages(AGUIAdapter.dump_messages(history, ag_ui_version='0.1.11'))
+
+    assert [part.provider_details for part in reloaded[-1].parts if isinstance(part, ThinkingPart)] == [{}]
+
+
+@requires_ag_ui('0.1.11')
 def test_dump_load_part_provider_fields() -> None:
     """Text parts dumped into one assistant message reload as one, keeping the provider fields the parts agree on.
 
