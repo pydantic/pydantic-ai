@@ -5680,7 +5680,10 @@ def _approval_gated_agent(*, defer_loading: Literal[True, 'require_approval']) -
 
 
 async def test_adapter_client_held_history_refuses_a_capability_whose_load_needs_approval() -> None:
-    """A client holding the history could forge the load's result, so the run refuses to start, before a model request."""
+    """A client holding the history could forge the load's result, so the run refuses to start, before a model request.
+
+    Not a VCR test: the claim is the adapter's handling of the history and the approval, not a provider response.
+    """
     agent = _approval_gated_agent(defer_loading='require_approval')
     adapter = AGUIAdapter(agent=agent, run_input=create_input(UserMessage(id='msg0', content='Hi')), accept=None)
 
@@ -5694,6 +5697,10 @@ async def test_adapter_client_held_history_refuses_a_capability_whose_load_needs
 
 
 async def test_adapter_server_held_history_runs_a_capability_whose_load_needs_approval() -> None:
+    """With the history on the server, the run starts.
+
+    Not a VCR test: the claim is the adapter's handling of the history and the approval, not a provider response.
+    """
     agent = _approval_gated_agent(defer_loading='require_approval')
     adapter = AGUIAdapter(
         agent=agent,
@@ -5708,6 +5715,10 @@ async def test_adapter_server_held_history_runs_a_capability_whose_load_needs_ap
 
 
 async def test_adapter_client_held_history_runs_a_capability_whose_load_needs_no_approval() -> None:
+    """Only `defer_loading='require_approval'` needs the history on the server: a plain deferred capability is unaffected.
+
+    Not a VCR test: the claim is the adapter's handling of the history and the approval, not a provider response.
+    """
     agent = _approval_gated_agent(defer_loading=True)
     adapter = AGUIAdapter(agent=agent, run_input=create_input(UserMessage(id='msg0', content='Hi')), accept=None)
 
@@ -13617,6 +13628,8 @@ async def test_server_message_history_drops_a_client_result_for_a_load_awaiting_
 
     The call waits on the user's approval for a `defer_loading='require_approval'` capability. A client-supplied
     result would otherwise complete the load without it, so it's dropped, and the call still waits on the approval.
+
+    Not a VCR test: the claim is the adapter's handling of the history and the approval, not a provider response.
     """
     tools_seen: list[list[str]] = []
 
