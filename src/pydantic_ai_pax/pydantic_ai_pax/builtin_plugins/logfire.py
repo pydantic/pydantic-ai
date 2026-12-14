@@ -14,6 +14,7 @@ With `variables_key` naming one holding a Logfire API key, the same instance can
 loads the plugin again afterwards, so the next run uses it. Its first row runs the project setup in `logfire_setup`.
 """
 
+import asyncio
 import os
 from collections.abc import Callable, Sequence
 from concurrent.futures import Future
@@ -41,6 +42,8 @@ from pydantic_ai_pax.config.api_keys import KeyReference, load_keys
 from pydantic_ai_pax.plugins import (
     ConversationChanged,
     ConversationDeleted,
+    LiveSession,
+    LiveSessions,
     PanelView,
     Plugin,
     PluginHost,
@@ -146,7 +149,10 @@ class LogfirePlugin(Plugin[LogfireSettings]):
 
     def __init__(self, host: PluginHost[None], settings: LogfireSettings) -> None:
         super().__init__(host, settings)
-        self._unsubscribe: Callable[[], None] | None = None
+        self._unsubscribe: list[Callable[[], None]] = []
+        self._emails: dict[Path, str | None] = {}
+        """Each live session workspace's user email, `None` until known: a Git email can differ per repository."""
+        self._identifying: set[Future[None]] = set()
         self._httpx_instrumentors: list[HTTPXClientInstrumentor | HTTPX2ClientInstrumentor] = []
         token, send_to_logfire = _destination(settings, host)
         self._sending = send_to_logfire is not False
@@ -198,7 +204,11 @@ class LogfirePlugin(Plugin[LogfireSettings]):
         except BaseException:
             _shutdown(self.instance)
             raise
-        self._session_tracing = SessionTracing(instance=self.instance, session_id=lambda: self.host.session_id)
+        self._session_tracing = SessionTracing(
+            instance=self.instance,
+            session_id=lambda: self.host.session_id,
+            email=lambda: self._emails.get(self.host.workspace),
+        )
         # UI records and plugin errors are Pax's own, so they share the session root's scope.
         self._pax = logfire.Logfire(config=self.instance.config, otel_scope=telemetry.SCOPE)
 
@@ -239,7 +249,8 @@ class LogfirePlugin(Plugin[LogfireSettings]):
 
     # The UI lifecycle goes only to this plugin's own instance: every enabled copy of the plugin hears these events.
     async def on_session_start(self, event: SessionStart) -> None:
-        self._session_tracing.start(await _user_email(self.settings, workspace=self.host.workspace))
+        await self._identify(self.host.workspace)
+        self._session_tracing.start()
         agent_instrumentation.claim(self.instrumentation.settings)
         if self.settings.httpx:
             # Joined before instrumenting, so a session starting meanwhile doesn't instrument too.
@@ -249,12 +260,17 @@ class LogfirePlugin(Plugin[LogfireSettings]):
                 await to_thread.run_sync(self._instrument_httpx)
         # Subscribed even without `ui_events`, so handled errors are recorded and the root is bound as soon as
         # startup selects the conversation.
-        self._unsubscribe = telemetry.subscribe(
-            self._pax,
-            root=self._session_tracing.root,
-            include_content=self.settings.include_content,
-            ui_events=self.settings.ui_events,
+        self._unsubscribe.append(
+            telemetry.subscribe(
+                self._pax,
+                root=self._session_tracing.root,
+                include_content=self.settings.include_content,
+                ui_events=self.settings.ui_events,
+            )
         )
+        if self.host.live is not None:
+            listener = partial(self._live_changed, self.host.live, asyncio.get_running_loop())
+            self._unsubscribe.append(self.host.live.subscribe(listener))
         if self.settings.ui_events:
             model: JsonValue = None
             with suppress(KeyError):
@@ -294,9 +310,28 @@ class LogfirePlugin(Plugin[LogfireSettings]):
             if self.settings.ui_events:
                 self._pax.log('info', 'turn {outcome}', attributes={'outcome': event.outcome})
 
+    async def _identify(self, workspace: Path) -> None:
+        email = await _user_email(self.settings, workspace=workspace)
+        self._emails[workspace] = email
+        if email and self.host.live is not None:
+            live = [session for session in self.host.live.listing() if session.workspace == workspace]
+            self._session_tracing.identify(_held(live), email)
+
+    def _live_changed(self, sessions: LiveSessions, loop: asyncio.AbstractEventLoop) -> None:
+        """End the roots of sessions that closed, and look up the email of each new workspace."""
+        live = sessions.listing()
+        # The last session left: `on_session_end` ends its root with the reason.
+        if not live:
+            return
+        self._session_tracing.switch(_held(live))
+        for workspace in {session.workspace for session in live} - self._emails.keys():
+            self._emails[workspace] = None
+            identifying = asyncio.run_coroutine_threadsafe(self._identify(workspace), loop)
+            self._identifying.add(identifying)
+            identifying.add_done_callback(self._identifying.discard)
+
     async def on_conversation_changed(self, event: ConversationChanged) -> None:
-        live = self.host.live.listing() if self.host.live is not None else []
-        self._session_tracing.switch({session.session_id for session in live if session.session_id is not None})
+        self._session_tracing.switch(_held(self.host.live.listing() if self.host.live is not None else []))
 
     async def on_conversation_deleted(self, event: ConversationDeleted) -> None:
         self._session_tracing.forget(event.conversation_id)
@@ -312,15 +347,22 @@ class LogfirePlugin(Plugin[LogfireSettings]):
             if self._active_httpx:
                 with CancelScope(shield=True):
                     await to_thread.run_sync(self._active_httpx[-1]._instrument_httpx)
-        if self._unsubscribe is not None:
-            self._unsubscribe()
-            self._unsubscribe = None
+        for unsubscribe in self._unsubscribe:
+            unsubscribe()
+        self._unsubscribe.clear()
+        for identifying in tuple(self._identifying):
+            identifying.cancel()
         agent_instrumentation.release(self.instrumentation.settings)
         self._session_tracing.end(event.reason)
         with CancelScope(shield=True):
             finished = await to_thread.run_sync(_shutdown, self.instance)
             if not finished:
                 self.host.warn('Logfire shutdown timed out; some telemetry may not have been sent.')
+
+
+def _held(live: Sequence[LiveSession]) -> set[str]:
+    """The conversations `live` sessions hold."""
+    return {session.session_id for session in live if session.session_id is not None}
 
 
 async def _user_email(settings: LogfireSettings, *, workspace: Path) -> str | None:
