@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterable, AsyncIterator, Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from datetime import timedelta
 from typing import Any
@@ -33,6 +34,7 @@ from pydantic_ai import (
     RetryInfo,
     RunContext,
     TextPart,
+    ToolReturnPart,
     UnexpectedModelBehavior,
     UserError,
     UserPromptPart,
@@ -874,17 +876,79 @@ async def test_another_attempt_streams_in_the_request_steps_own_node_stream():
     assert run.result.output == ANSWER
 
 
-async def test_run_stream_ends_with_the_next_attempts_output():
-    """`run_stream()` reads on past the rejected response, and counts both attempts' tokens as one request."""
-    agent = Agent(announcing_model(), capabilities=reattempting('ModelFallback'))
+async def first_attempt_final_text(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+    yield ANNOUNCEMENT
 
-    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+
+async def first_attempt_output_tool(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls]:
+    yield {0: DeltaToolCall(name='final_result', json_args='{"response": 1}')}
+
+
+def not_from_the_second_attempt(response: ModelResponse) -> bool:
+    return response.model_name != 'second'
+
+
+@pytest.mark.parametrize('first', ['final text', 'output tool call'])
+async def test_run_stream_accepts_the_response_the_handlers_reject(first: str):
+    """`run_stream()` hands out its result at the first attempt's final result, so it takes no other attempt.
+
+    `ModelFallback` accepts the response its handlers reject there, with the warning, as it did before it judged
+    streamed responses: the result holds the first attempt's output and tool call, never a mix of two attempts, and the
+    second model is never asked.
+    """
+    asked: list[str] = []
+
+    async def second_attempt(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        asked.append('second')  # pragma: no cover
+        yield ANSWER  # pragma: no cover
+
+    first_model = FunctionModel(
+        stream_function=first_attempt_final_text if first == 'final text' else first_attempt_output_tool,
+        model_name='first',
+    )
+    agent = Agent(
+        first_model,
+        output_type=str if first == 'final text' else int,
+        capabilities=[
+            ModelFallback(
+                FunctionModel(stream_function=second_attempt, model_name='second'),
+                fallback_on=not_from_the_second_attempt,
+            )
+        ],
+    )
+
+    with (
+        anyio.fail_after(READINESS_WAIT_TIMEOUT),
+        pytest.warns(UserWarning, match='response handlers in `fallback_on` are not applied to streamed requests'),
+    ):
         async with agent.run_stream('When does the store open?') as stream:
-            assert await stream.get_output() == ANSWER
+            output = await stream.get_output()
 
-    assert stream.response.text == ANSWER
-    assert [attempt.model_name for attempt in stream.response.failed_attempts or []] == ['announcing']
-    assert stream.usage == snapshot(RunUsage(input_tokens=100, output_tokens=12, requests=1))
+    assert output == (ANNOUNCEMENT if first == 'final text' else 1)
+    assert stream.response.model_name == 'first'
+    assert stream.response.failed_attempts is None
+    assert asked == []
+    if first == 'output tool call':
+        returns = [
+            part
+            for message in stream.all_messages()
+            if isinstance(message, ModelRequest)
+            for part in message.parts
+            if isinstance(part, ToolReturnPart)
+        ]
+        assert [part.content for part in returns] == ['Final result processed.']
+
+
+async def test_run_stream_gives_a_hook_that_rejects_the_response_a_user_error():
+    """A hook raising `RetryModelRequest` on a response `run_stream()` streams raises `UserError`, as it always has."""
+    agent = Agent(announcing_model(), capabilities=reattempting('RetryModelRequest'))
+
+    with (
+        anyio.fail_after(READINESS_WAIT_TIMEOUT),
+        pytest.raises(UserError, match=r'or that `run_stream\(\)` is streaming'),
+    ):
+        async with agent.run_stream('When does the store open?') as stream:
+            await stream.get_output()
 
 
 async def test_another_attempt_at_the_same_model_is_a_retry():
@@ -983,8 +1047,8 @@ async def test_response_the_provider_cut_off_gets_another_attempt_once_read_to_t
 async def test_consumer_that_stops_the_stream_before_it_ends_gets_no_other_attempt(source: str, stop: str):
     """A response the consumer stopped reading, or cancelled, partway can't be followed by another attempt's stream.
 
-    `ModelFallback` accepts it as is, as the consumer didn't read it to the end, and a hook raising `RetryModelRequest`
-    on it gets a `UserError`. The answering model is never asked.
+    `ModelFallback` accepts it as is, with the warning that its handlers didn't judge it, as the consumer didn't read it
+    to the end, and a hook raising `RetryModelRequest` on it gets a `UserError`. The answering model is never asked.
     """
     asked: list[str] = []
 
@@ -1015,7 +1079,8 @@ async def test_consumer_that_stops_the_stream_before_it_ends_gets_no_other_attem
         return run.result.output
 
     if source == 'ModelFallback':
-        assert await stop_at_the_first_event() == ANNOUNCEMENT
+        with pytest.warns(UserWarning, match='response handlers in `fallback_on` are not applied to streamed requests'):
+            assert await stop_at_the_first_event() == ANNOUNCEMENT
     else:
         with pytest.raises(UserError, match='consumer stopped reading or cancelled before it ended'):
             await stop_at_the_first_event()
@@ -1183,7 +1248,10 @@ async def test_chain_given_up_on_reports_its_rejection_only_to_a_consumer_still_
 
 
 async def test_consumer_raising_during_another_attempt_leaves_no_task_behind():
-    """A consumer that raises after the rejection stops the step's next attempt, and counts the rejected one once."""
+    """A consumer that raises after the rejection stops the step's next attempt, and leaves the rejected response out.
+
+    The rejected attempt's tokens count once, and no response answers the request.
+    """
     agent = Agent(announcing_model(), capabilities=reattempting('ModelFallback'))
     runs: list[AgentRun[None, str]] = []
 
@@ -1197,16 +1265,46 @@ async def test_consumer_raising_during_another_attempt_leaves_no_task_behind():
                             if isinstance(event, ModelResponseRejectedEvent):
                                 raise RuntimeError('stop')
 
-    assert runs[0].usage == snapshot(RunUsage(input_tokens=50, output_tokens=5, requests=1))
-    assert runs[0].all_messages()[-1] == snapshot(
-        ModelResponse(
-            parts=[TextPart(content="I'll look that up.")],
-            usage=RequestUsage(input_tokens=50, output_tokens=5),
-            model_name='announcing',
-            model_id='function:announcing',
-            timestamp=IsDatetime(),
-            run_id=IsStr(),
-            conversation_id=IsStr(),
-            state='interrupted',
-        )
+    # The rejected attempt's tokens count, but its response stays out of history, and no response counts as a request.
+    assert runs[0].usage == snapshot(RunUsage(input_tokens=50, output_tokens=5))
+    assert runs[0].all_messages() == snapshot(
+        [
+            ModelRequest(
+                parts=[UserPromptPart(content='When does the store open?', timestamp=IsDatetime())],
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            )
+        ]
     )
+
+
+@pytest.mark.parametrize('source', ['RetryModelRequest', 'ModelFallback'])
+async def test_cancel_after_a_rejection_stops_the_next_attempts_stream(source: str):
+    """A consumer that cancels the stream when it reads the rejection gets none of the next attempt's events.
+
+    The cancel was meant for the response it was reading, which is the next attempt's from then on.
+    """
+    agent = Agent(announcing_model(), capabilities=reattempting(source))
+    seen: list[AgentStreamEvent] = []
+    cancelled: list[bool] = []
+
+    # The cancelled next attempt is accepted as is, which `ModelFallback` warns of.
+    with (
+        anyio.fail_after(READINESS_WAIT_TIMEOUT),
+        pytest.warns(UserWarning) if source == 'ModelFallback' else nullcontext(),
+    ):
+        async with agent.iter('When does the store open?') as run:
+            async for node in run:  # pragma: no branch
+                if Agent.is_model_request_node(node):  # pragma: no branch
+                    async with node.stream(run.ctx) as stream:
+                        async for event in stream:
+                            seen.append(event)
+                            if isinstance(event, ModelResponseRejectedEvent):
+                                await stream.cancel()
+                                cancelled.append(stream.cancelled)
+                        cancelled.append(stream.cancelled)
+                    break
+
+    assert summarize(seen) == [('text', ANNOUNCEMENT), ('rejected', ANNOUNCEMENT, 1, 1)]
+    assert cancelled == [True, True]

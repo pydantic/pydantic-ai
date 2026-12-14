@@ -386,8 +386,8 @@ async def test_streamed_request_rejected_without_progress_stops_at_the_attempt_l
 
     agent = Agent(FunctionModel(stream_function=fn), deps_type=type(None), capabilities=[RejectAfterStreaming()])
     with pytest.raises(UserError, match='attempted more than the maximum of 100 times'):
-        async with agent.run_stream('x') as stream:
-            await stream.get_output()
+        async with agent.run_stream_events('x') as stream:
+            _ = [event async for event in stream]
 
 
 async def test_streamed_before_model_request_error_is_raised_when_entering_the_stream():

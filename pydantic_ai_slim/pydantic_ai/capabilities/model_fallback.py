@@ -205,7 +205,8 @@ class ModelFallback(AbstractCapability[AgentDepsT]):
 
                 Response handlers judge a streamed response once the consumer has read it to the end, and
                 the next model's response streams after the rejected one. A stream the consumer stopped
-                reading or cancelled before it ended is accepted as is. A stream that fails to open, or whose provider
+                reading or cancelled before it ended, or that [`run_stream()`][pydantic_ai.agent.AbstractAgent.run_stream]
+                is streaming, is accepted as is, with a `UserWarning`. A stream that fails to open, or whose provider
                 reports an error before its first event, still falls back. A streamed refusal or cut-off
                 response is accepted, as is an empty `finish_reason='error'` one: only response handlers judge a
                 streamed response.
@@ -410,9 +411,10 @@ class ModelFallback(AbstractCapability[AgentDepsT]):
         request_context: ModelRequestContext,
         response: ModelResponse,
     ) -> ModelResponse:
-        if request_context.streaming and not request_context._stream_read_to_end:  # pyright: ignore[reportPrivateUsage]
-            # The consumer stopped reading the stream, or cancelled it, before it ended, so no other attempt can be
-            # streamed to it.
+        if request_context.streaming and not request_context._stream_reattemptable:  # pyright: ignore[reportPrivateUsage]
+            # The consumer stopped reading the stream, cancelled it before it ended, or reads it with `run_stream()`,
+            # so no other attempt can be streamed to it.
+            self._chain.warn_if_streamed_responses_unjudged()
             return response
         # A streamed response is judged once the consumer has read it, and the next model's response streams after it.
         if not await self._chain.falls_back(response, streamed=request_context.streaming):

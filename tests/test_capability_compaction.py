@@ -18,6 +18,7 @@ import pytest
 
 from pydantic_ai import (
     Agent,
+    AgentRunResultEvent,
     AgentStreamEvent,
     BinaryContent,
     CapabilityInstructionSource,
@@ -548,8 +549,11 @@ async def test_compaction_committed_at_handover_stays_when_the_streamed_response
             ModelFallback(FunctionModel(stream_function=fallback_stream, model_name='fallback'), fallback_on=is_nope),
         ],
     )
-    async with agent.run_stream('hi') as result:
-        assert await result.get_output() == 'hello'
+    async with agent.run_stream_events('hi') as stream:
+        run_result = [event async for event in stream][-1]
+    assert isinstance(run_result, AgentRunResultEvent)
+    result = run_result.result
+    assert result.output == 'hello'
     assert [request.conversation_request.model.model_name for request in summarize.calls] == ['primary']
     assert [type(event).__name__ for event in events.events] == ['CompactionStartEvent', 'CompactionEndEvent']
     assert not any(isinstance(part, CompactionPart) for message in seen[0] for part in message.parts)

@@ -35,6 +35,7 @@ from pydantic_ai import (
     AgentRunResult,
     AgentRunResultEvent,
     AgentStreamEvent,
+    FinalResultEvent,
     InstructionBaselinePart,
     InstructionDeltaPart,
     InstructionId,
@@ -44,6 +45,7 @@ from pydantic_ai import (
     ModelResponse,
     ModelResponseRejectedEvent,
     NativeOutput,
+    PartEndEvent,
     PartStartEvent,
     PendingModelResponse,
     RunContext,
@@ -121,7 +123,7 @@ from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
 
 from ._inline_snapshot import snapshot
 from .batch_utils import FAST_BATCH_SETTINGS, FailingBatchTestModel, SlowBatchTestModel
-from .conftest import try_import
+from .conftest import IsDatetime, IsInstance, IsStr, try_import
 from .continuation_utils import ScriptedContinuationModel, StreamSegment
 from .model_lifecycle_utils import LifecycleTrackingModel
 from .rejected_response_utils import CompletedStreamModel
@@ -1355,9 +1357,12 @@ async def test_response_handlers_judge_a_streamed_response(text: str, output: st
             ModelFallback(FunctionModel(stream_function=success_stream, model_name='success'), fallback_on=reject_nope)
         ],
     )
-    async with agent.run_stream('x') as stream:
-        assert await stream.get_output() == output
-    assert [attempt.model_name for attempt in stream.response.failed_attempts or []] == failed
+    async with agent.run_stream_events('x') as stream:
+        events = [event async for event in stream]
+    result = events[-1]
+    assert isinstance(result, AgentRunResultEvent)
+    assert result.result.output == output
+    assert [attempt.model_name for attempt in result.result.response.failed_attempts or []] == failed
 
 
 async def test_a_streamed_refusal_is_accepted():
@@ -1419,6 +1424,106 @@ async def test_a_provider_stream_the_handlers_reject_is_followed_by_the_next_mod
     assert isinstance(run_result, AgentRunResultEvent)
     assert run_result.result.output == 'hello'
     assert run_result.result.response.failed_attempts == [rejected.reason]
+    assert events == snapshot(
+        [
+            PartStartEvent(
+                index=0,
+                part=TextPart(
+                    content='hi',
+                    id='msg_0ab9b8ea8c271785006b114b1c320887d293ca7974bcc5b5a5',
+                    provider_name='openai',
+                    provider_details={'phase': 'final_answer'},
+                ),
+                canonical_system='openai',
+            ),
+            FinalResultEvent(tool_name=None, tool_call_id=None),
+            PartEndEvent(
+                index=0,
+                part=TextPart(
+                    content='hi',
+                    id='msg_0ab9b8ea8c271785006b114b1c320887d293ca7974bcc5b5a5',
+                    provider_name='openai',
+                    provider_details={'phase': 'final_answer'},
+                ),
+                canonical_system='openai',
+            ),
+            ModelResponseRejectedEvent(
+                response=ModelResponse(
+                    parts=[
+                        TextPart(
+                            content='hi',
+                            id='msg_0ab9b8ea8c271785006b114b1c320887d293ca7974bcc5b5a5',
+                            provider_name='openai',
+                            provider_details={'phase': 'final_answer'},
+                        )
+                    ],
+                    usage=RequestUsage(
+                        details={'reasoning_tokens': 0}, output_tokens=5, input_tokens=14, cost=Decimal('0.000156')
+                    ),
+                    model_name='gpt-5.6-sol',
+                    model_id='openai:gpt-5.6-sol',
+                    timestamp=IsDatetime(),
+                    provider_name='openai',
+                    provider_url='https://api.openai.com/v1/',
+                    canonical_system='openai',
+                    provider_details={
+                        'timestamp': IsDatetime(),
+                        'service_tier': 'default',
+                        'finish_reason': 'completed',
+                    },
+                    provider_response_id='resp_0ab9b8ea8c271785006b114b1b7bc087d2862ebc3b0f73ee41',
+                    finish_reason='stop',
+                ),
+                reason=ModelRequestAttempt(
+                    model_name='gpt-5.6-sol',
+                    provider_name='openai',
+                    outcome='rejected',
+                    timestamp=IsDatetime(),
+                    duration=IsInstance(timedelta),
+                    usage=RequestUsage(
+                        details={'reasoning_tokens': 0}, output_tokens=5, input_tokens=14, cost=Decimal('0.000156')
+                    ),
+                ),
+                run_step=1,
+                attempt=1,
+            ),
+            PartStartEvent(index=0, part=TextPart(content='hello')),
+            FinalResultEvent(tool_name=None, tool_call_id=None),
+            PartEndEvent(index=0, part=TextPart(content='hello')),
+            AgentRunResultEvent(result=AgentRunResult(output='hello')),
+        ]
+    )
+    assert run_result.result.all_messages() == snapshot(
+        [
+            ModelRequest(
+                parts=[UserPromptPart(content='Reply with the single word "hi".', timestamp=IsDatetime())],
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+            ModelResponse(
+                parts=[TextPart(content='hello')],
+                usage=RequestUsage(output_tokens=1, input_tokens=50),
+                model_name='success',
+                model_id='function:success',
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+                failed_attempts=[
+                    ModelRequestAttempt(
+                        model_name='gpt-5.6-sol',
+                        provider_name='openai',
+                        outcome='rejected',
+                        timestamp=IsDatetime(),
+                        duration=IsInstance(timedelta),
+                        usage=RequestUsage(
+                            details={'reasoning_tokens': 0}, output_tokens=5, input_tokens=14, cost=Decimal('0.000156')
+                        ),
+                    )
+                ],
+            ),
+        ]
+    )
 
 
 async def failure_before_first_event_stream(
