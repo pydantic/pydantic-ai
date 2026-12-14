@@ -69,7 +69,7 @@ Checking a candidate imports its provider's package, so `ModelFromCredentials()`
 
 ## Telemetry
 
-When the agent is [instrumented](../logfire.md), the run records a `usable models` span listing the run's usable candidates, in order, in its `pydantic_ai.usable_models.models` attribute. Each model request span names the model that answered, and lists the attempts that failed before it, as described in [Failed attempts and telemetry](model-fallback.md#failed-attempts-and-telemetry).
+When the agent is [instrumented](../logfire.md), the run records a `usable models` span listing the run's usable candidates, in order, in its `pydantic_ai.usable_models.models` attribute. When the agent has a model of its own and no candidate is usable, the capability steps aside for the run and records nothing. Each model request span names the model that answered, and lists the attempts that failed before it, as described in [Failed attempts and telemetry](model-fallback.md#failed-attempts-and-telemetry).
 
 ## In agent specs {#agent-specs}
 
