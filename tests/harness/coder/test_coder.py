@@ -5,19 +5,30 @@ import os
 import re
 import subprocess
 import sys
+import warnings
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import NoReturn
 
 import pytest
 
-from pydantic_ai import Agent
-from pydantic_ai.capabilities import LocalWorkspace, local_workspace
-from pydantic_ai.exceptions import ModelHTTPError, UsageLimitExceeded, UserError
+from pydantic_ai import Agent, RunContext
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    CompactionRequest,
+    CompactionResult,
+    CompactionThreshold,
+    LocalWorkspace,
+    ModelFallback,
+    PrefixTools,
+    local_workspace,
+)
+from pydantic_ai.exceptions import ModelAPIError, ModelHTTPError, UsageLimitExceeded, UserError
 from pydantic_ai.messages import (
     BinaryContent,
     ModelMessage,
     ModelMessagesTypeAdapter,
+    ModelRequest,
     ModelResponse,
     TextPart,
     ToolCallPart,
@@ -26,11 +37,13 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.tools import ToolDefinition
-from pydantic_ai.usage import UsageLimits
+from pydantic_ai.usage import RequestUsage, UsageLimits
 from pydantic_ai.workspaces import LocalWorkspaceBackend, ReadOnlyWorkspace, Workspace, WorkspaceRef
 from pydantic_ai_harness import coder
 from pydantic_ai_harness.coder import FILE_TOOL_NAMES, Coder, coder_agent
+from pydantic_ai_harness.compaction import ClearToolResults, CompactOnRequest, SummarizingCompaction
 from pydantic_ai_harness.detect_loops import DetectLoops, LoopNudgePart
 from pydantic_ai_harness.file_system import FileSystem
 from pydantic_ai_harness.repo_context import RepoContext
@@ -174,6 +187,7 @@ def test_coder_members_and_parameters() -> None:
         'Shell',
         'RepoContext',
         'SubAgents',
+        'FallbackWindowThreshold',
         'ClearToolResults',
         '_BoundToolOutputs',
         'RepairToolArguments',
@@ -226,6 +240,96 @@ async def test_no_workspace_fails_the_run_naming_coder() -> None:
         await Agent(TestModel(), capabilities=[Coder()]).run('go')
     assert 'from pydantic_ai.capabilities import LocalWorkspace' in str(raised.value)
     assert '- LocalWorkspace: .' in str(raised.value)
+
+
+_LARGE_OUTPUT = '\n'.join(f'line {i} needle' if i == 7000 else f'line {i}' for i in range(12_000))
+"""A tool result over `Coder`'s 64,000-character limit."""
+
+_SPILL_HANDLE = re.compile(r"stored to handle '([^']+)'")
+
+
+def _dump_then_finish(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    if len(messages) == 1:
+        return ModelResponse(parts=[ToolCallPart('dump', {})])
+    return ModelResponse(parts=[TextPart('done')])
+
+
+def _dump_agent(capability: AbstractCapability[object]) -> Agent[object]:
+    agent = Agent[object](FunctionModel(_dump_then_finish), capabilities=[capability])
+
+    @agent.tool_plain
+    def dump() -> str:
+        return _LARGE_OUTPUT
+
+    return agent
+
+
+def _dump_return(messages: list[ModelMessage]) -> str:
+    content = next(
+        part.content
+        for message in messages
+        for part in message.parts
+        if isinstance(part, ToolReturnPart) and part.tool_name == 'dump'
+    )
+    assert isinstance(content, str)
+    return content
+
+
+@pytest.mark.parametrize('prefix', [None, 'repo'])
+async def test_coder_spills_a_large_tool_result_to_the_workspace(tmp_path: Path, prefix: str | None) -> None:
+    coder = Coder[object](repo_context=False, sub_agents=False)
+    bound = coder if prefix is None else PrefixTools[object](coder, prefix=prefix)
+    read_file, grep = (name if prefix is None else f'{prefix}_{name}' for name in ('read_file', 'grep'))
+    agent = _dump_agent(bound)
+    first = await agent.run('dump it', workspace=LocalWorkspaceBackend(working_dir=tmp_path))
+
+    [spill] = [path for path in (tmp_path / '.pydantic-ai-harness' / 'tool-output').rglob('*') if path.is_file()]
+    assert spill.read_text() == _LARGE_OUTPUT
+    marker = _dump_return(first.all_messages())
+    assert marker.startswith(
+        f"[Tool output too large ({len(_LARGE_OUTPUT):,} chars); stored to handle '{spill}'. "
+        f"Read it with {read_file}(path='{spill}').]\nline 0\n"
+    )
+    assert len(marker) < 2_000
+
+    def follow_the_marker(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        returns = [part for part in messages[-1].parts if isinstance(part, ToolReturnPart)]
+        if returns:
+            return ModelResponse(parts=[TextPart('\n---\n'.join(part.model_response_str() for part in returns))])
+        match = _SPILL_HANDLE.search(_dump_return(messages))
+        assert match is not None
+        handle = match.group(1)
+        return ModelResponse(
+            parts=[
+                ToolCallPart(read_file, {'path': handle, 'offset': 11_999, 'limit': 2}),
+                ToolCallPart(grep, {'pattern': 'needle', 'path': handle, 'literal': True}),
+            ]
+        )
+
+    # A later run continues from the stored history: the marker it holds still leads to the spill.
+    second = await agent.run(
+        'read it back',
+        message_history=first.all_messages(),
+        model=FunctionModel(follow_the_marker),
+        workspace=LocalWorkspaceBackend(working_dir=tmp_path),
+    )
+    read, found = second.output.split('\n---\n')
+    assert read.endswith(' | 12000 lines]\n 11999\tline 11998\n 12000\tline 11999\n')
+    assert found.endswith(':7001:line 7000 needle')
+
+
+async def test_coder_truncates_a_large_tool_result_it_cannot_spill(tmp_path: Path) -> None:
+    agent = _dump_agent(Coder[object](repo_context=False, sub_agents=False))
+    workspace = ReadOnlyWorkspace(Workspace(LocalWorkspaceBackend(working_dir=tmp_path)))
+    with pytest.warns(UserWarning, match="could not spill a 'dump' result"):
+        result = await agent.run('dump it', workspace=workspace)
+
+    truncated = _dump_return(result.all_messages())
+    assert len(truncated) == 64_000
+    assert truncated.startswith('line 0\n')
+    assert truncated.endswith('\nline 11999')
+    assert 'rerun the original tool for the full output' in truncated
+    assert not (tmp_path / '.pydantic-ai-harness').exists()
 
 
 async def test_coder_read_file_returns_a_large_image_as_a_file(tmp_path: Path) -> None:
@@ -528,3 +632,151 @@ async def test_coder_raises_when_request_limit_is_spent_inside_a_delegate(tmp_pa
     with pytest.raises(UsageLimitExceeded):
         await agent.run('go', usage_limits=UsageLimits(request_limit=3))
     assert child_wrapped_up
+
+
+@pytest.fixture
+def cleared_for(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """The model of each attempt Coder's `ClearToolResults` was asked to compact for, which Coder's threshold is for."""
+    models: list[str] = []
+    compact_history = ClearToolResults.compact_history
+
+    async def recording(
+        self: ClearToolResults[object], ctx: RunContext[object], request: CompactionRequest
+    ) -> CompactionResult | None:
+        models.append(request.conversation_request.model.model_name)
+        return await compact_history(self, ctx, request)
+
+    monkeypatch.setattr(ClearToolResults, 'compact_history', recording)
+    return models
+
+
+def _lookup_then_answer(input_tokens: int, *, window: int | None, name: str = 'primary') -> FunctionModel:
+    """A model that calls `lookup`, reporting `input_tokens`, then answers; its profile knows `window`, if given."""
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if not any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
+            return ModelResponse(parts=[ToolCallPart('lookup', {})], usage=RequestUsage(input_tokens=input_tokens))
+        return ModelResponse(parts=[TextPart('done')])
+
+    return FunctionModel(respond, model_name=name, profile=ModelProfile(context_window=window))
+
+
+def _coder_agent(model: FunctionModel, workspace: Path, *capabilities: AbstractCapability[object]) -> Agent[object]:
+    agent = Agent[object](
+        model, capabilities=[LocalWorkspace(workspace), *capabilities, Coder[object](repo_context=False)]
+    )
+
+    @agent.tool_plain
+    def lookup() -> str:
+        return 'found'
+
+    return agent
+
+
+@pytest.mark.parametrize(
+    ('window', 'input_tokens', 'compacts'),
+    [
+        pytest.param(None, 135_000, False, id='unknown-window-under-70%-of-200k'),
+        pytest.param(None, 145_000, True, id='unknown-window-past-70%-of-200k'),
+        pytest.param(100_000, 65_000, False, id='known-window-under-70%'),
+        pytest.param(100_000, 75_000, True, id='known-window-past-70%'),
+    ],
+)
+async def test_coder_compacts_past_70_percent_of_the_window_or_of_200k(
+    tmp_path: Path, window: int | None, input_tokens: int, compacts: bool, cleared_for: list[str]
+) -> None:
+    """Coder compacts at 70% of the model's window, or of 200k for a model that doesn't know its own, without warning."""
+    agent = _coder_agent(_lookup_then_answer(input_tokens, window=window), tmp_path)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        result = await agent.run('go')
+
+    assert result.output == 'done'
+    assert cleared_for == (['primary'] if compacts else [])
+
+
+async def test_coder_measures_each_fallback_candidate_against_its_own_window(
+    tmp_path: Path, cleared_for: list[str]
+) -> None:
+    """Under `ModelFallback`, a candidate without a window is measured against 200k, one with a window against it."""
+    calls = 0
+
+    def unknown(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return ModelResponse(parts=[ToolCallPart('lookup', {})], usage=RequestUsage(input_tokens=75_000))
+        raise ModelAPIError(model_name='unknown', message='rate limited')
+
+    agent = _coder_agent(
+        FunctionModel(unknown, model_name='unknown'),
+        tmp_path,
+        ModelFallback(_lookup_then_answer(0, window=100_000, name='known')),
+    )
+
+    result = await agent.run('go')
+
+    assert result.output == 'done'
+    # 75k is under 70% of 200k, the unknown model's stand-in window, and past 70% of the known model's 100k.
+    assert cleared_for == ['known']
+
+
+@pytest.mark.parametrize(
+    'input_tokens',
+    [
+        pytest.param(60_000, id='past-the-users-threshold-only'),
+        pytest.param(145_000, id='past-both-thresholds'),
+    ],
+)
+async def test_coder_threshold_and_a_users_threshold_both_request(
+    tmp_path: Path, input_tokens: int, cleared_for: list[str]
+) -> None:
+    """A `CompactionThreshold` next to Coder isn't combined with Coder's: either asks, and the attempt compacts once."""
+    agent = _coder_agent(_lookup_then_answer(input_tokens, window=None), tmp_path, CompactionThreshold(tokens=50_000))
+
+    result = await agent.run('go')
+
+    assert result.output == 'done'
+    assert cleared_for == ['primary']
+
+
+@pytest.mark.parametrize(
+    ('ask', 'summarizes'),
+    [
+        pytest.param(False, False, id='coders-threshold'),
+        pytest.param(True, True, id='model-requested'),
+    ],
+)
+async def test_coder_threshold_compacts_only_with_its_own_clear_tool_results(
+    tmp_path: Path, ask: bool, summarizes: bool
+) -> None:
+    """Coder's 70% threshold is for its bundled `ClearToolResults`: with nothing to clear, a summarizer next to it
+    isn't run. The model asking with `compact_context` is a request for any capability, so the summarizer serves it."""
+    summaries: list[str] = []
+
+    def summarize(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        summaries.append('called')
+        return ModelResponse(parts=[TextPart('Summary.')])
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if not any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
+            tool = 'compact_context' if ask else 'lookup'
+            # Past 70% of the 200k Coder measures a model without a known window against.
+            return ModelResponse(parts=[ToolCallPart(tool, {})], usage=RequestUsage(input_tokens=145_000))
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = _coder_agent(
+        FunctionModel(respond),
+        tmp_path,
+        SummarizingCompaction[object](FunctionModel(summarize), keep_messages=1),
+        CompactOnRequest[object](),
+    )
+
+    # An earlier turn long enough that a summary of it is smaller.
+    earlier = [ModelRequest(parts=[UserPromptPart('earlier ' * 2_000)]), ModelResponse(parts=[TextPart('ok')])]
+    result = await agent.run('go', message_history=earlier)
+
+    assert result.output == 'done'
+    assert summaries == (['called'] if summarizes else [])
+    assert [record.handler for record in result.compactions] == (['summarizing'] if summarizes else [])

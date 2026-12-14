@@ -23,8 +23,10 @@ if TYPE_CHECKING:
         ModelMessage,
         ModelRequestAttempt,
         ModelResponse,
+        RetryFeedbackCause,
         RetryFeedbackPart,
         RetryPromptPart,  # pyright: ignore[reportDeprecated]  # TODO(v3): remove RetryPromptPart
+        ToolRetryCause,
         ToolReturnPart,
     )
     from .models import KnownModelName, Model
@@ -69,11 +71,14 @@ __all__ = (
     'ModelEmptyResponseError',
     'ModelInvalidResponseError',
     'ContentFilterError',
+    'ToolRetriesExceeded',
+    'OutputRetriesExceeded',
     'OutputTokenLimitExceeded',
     'IncompleteToolCall',
     'MessageHistoryMutatedWarning',
     'UnsupportedSettingWarning',
     'DeprecatedModelWarning',
+    'RequestLimitApproachingWarning',
     'PartialRubricWarning',
     'EnumDocstringsUnavailableWarning',
     'CostCalculationFailedWarning',
@@ -661,6 +666,72 @@ class ContentFilterError(UnexpectedModelBehavior):
     """
 
 
+class ToolRetriesExceeded(UnexpectedModelBehavior):
+    """Raised when a tool call had to be retried more often than the tool's retry limit allows.
+
+    The model kept calling a tool with arguments that failed validation, a tool that raised
+    [`ModelRetry`][pydantic_ai.exceptions.ModelRetry], or a tool that doesn't exist, so the run ended
+    without output. See [tool retries](../tools-advanced.md#tool-retries).
+    """
+
+    tool_name: str
+    """The name of the tool whose retries ran out.
+
+    When [`last_cause`][pydantic_ai.exceptions.ToolRetriesExceeded.last_cause] is `'unknown_tool'`, this is a name
+    the model made up: it is text written by the model.
+    """
+    max_retries: int
+    """The retry limit that was exceeded."""
+    last_cause: ToolRetryCause
+    """Why the last call had to be retried, as the `cause` of its [`RetryInfo`][pydantic_ai.messages.RetryInfo]:
+    `'validation_error'`, `'model_retry'`, `'unknown_tool'` or `'unavailable_tool'`."""
+
+    def __init__(self, message: str, tool_name: str, max_retries: int, last_cause: ToolRetryCause):
+        self.tool_name = tool_name
+        self.max_retries = max_retries
+        self.last_cause = last_cause
+        super().__init__(message)
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        # The state attached to the error comes from the base class, so only the new fields are added.
+        _, _, attached = super().__reduce__()
+        return self.__class__, (self.message, self.tool_name, self.max_retries, self.last_cause), attached
+
+
+class OutputRetriesExceeded(UnexpectedModelBehavior):
+    """Raised when the model's output had to be retried more often than the output retry limit allows.
+
+    The model responded, but never with output that passed validation: the output didn't match the
+    [output type](../output.md), an output validator or output function raised
+    [`ModelRetry`][pydantic_ai.exceptions.ModelRetry], or the response had no output at all.
+    """
+
+    tool_name: str | None
+    """The name of the output tool whose retries ran out, or `None` when the output wasn't an output tool call.
+
+    When [`last_cause`][pydantic_ai.exceptions.OutputRetriesExceeded.last_cause] is `'unknown_tool'`, this is a name
+    the model made up: it is text written by the model.
+    """
+    max_retries: int
+    """The retry limit that was exceeded: the output tool's own limit, or the agent's output retries otherwise."""
+    last_cause: ToolRetryCause | RetryFeedbackCause
+    """Why the last output had to be retried, as the `cause` of its [`RetryInfo`][pydantic_ai.messages.RetryInfo]:
+    for example `'no_output'` when the response had no output, `'validation_error'` or `'model_retry'`."""
+
+    def __init__(
+        self, message: str, tool_name: str | None, max_retries: int, last_cause: ToolRetryCause | RetryFeedbackCause
+    ):
+        self.tool_name = tool_name
+        self.max_retries = max_retries
+        self.last_cause = last_cause
+        super().__init__(message)
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        # The state attached to the error comes from the base class, so only the new fields are added.
+        _, _, attached = super().__reduce__()
+        return self.__class__, (self.message, self.tool_name, self.max_retries, self.last_cause), attached
+
+
 class ModelAPIError(AgentRunError):
     """Raised when a model provider API request fails.
 
@@ -958,10 +1029,13 @@ class ModelSchemaTooComplexError(ModelRequestRejectedError):
     """
 
 
-ModelFeature: TypeAlias = Literal['tool_output', 'native_output', 'text_output', 'image_output', 'tool_choice']
+ModelFeature: TypeAlias = Literal[
+    'function_tools', 'tool_output', 'native_output', 'text_output', 'image_output', 'tool_choice'
+]
 """A feature a request can ask of a model, which the model may not support; see
 [`ModelFeatureUnsupportedError.feature`][pydantic_ai.exceptions.ModelFeatureUnsupportedError.feature].
 
+- `'function_tools'`: [function tools](../tools.md).
 - `'tool_output'`: [Tool Output](../output.md#tool-output).
 - `'native_output'`: [Native Output](../output.md#native-output), which needs JSON schema output.
 - `'text_output'`: plain text output.
@@ -1618,13 +1692,39 @@ class DeprecatedModelWarning(UserWarning):
     """
 
 
+class RequestLimitApproachingWarning(UserWarning):
+    """Warning emitted once per run that is about to make its 40th model request under the default usage limits.
+
+    A run that is given no `usage_limits` gets the default [`UsageLimits`][pydantic_ai.usage.UsageLimits], whose
+    [`request_limit`][pydantic_ai.usage.UsageLimits.request_limit] of 50 raises
+    [`UsageLimitExceeded`][pydantic_ai.exceptions.UsageLimitExceeded] instead of making a 51st request. This warns,
+    once, when the run reaches 80% of that limit, so the limit is no surprise to a long agentic run. It's never
+    emitted for a run that is passed `usage_limits`, whatever its `request_limit`, or for a run below 40 requests.
+
+    For a long agentic run, pass a higher limit, e.g. `usage_limits=UsageLimits(request_limit=200)`. To silence the
+    warning and keep the default limit, use a warnings filter:
+
+    ```python
+    import warnings
+
+    from pydantic_ai import RequestLimitApproachingWarning
+
+    warnings.filterwarnings('ignore', category=RequestLimitApproachingWarning)
+    ```
+    """
+
+
 class PartialRubricWarning(UserWarning):
     """Warning emitted when a [decision model](../models/decision.md) asks a field that was likely meant as a rubric as a pick-one.
 
     A field whose options are the whole numbers from 0 upwards is scored as a rubric only when every level is
-    described. When some levels are described and others are not, such as an `IntEnum` mixing in
+    described, and only as a deprecated inference: spell a rubric with [`Rubric()`][pydantic_ai.output.Rubric] or
+    [`UseAsRubric`][pydantic_ai.UseAsRubric] instead, which refuse a level left undescribed rather than warn. When
+    some levels are described and others are not, such as an `IntEnum` mixing in
     [`UseEnumMemberDocstrings`][pydantic_ai.UseEnumMemberDocstrings] with a docstring missing under one member, the
-    field is asked as a pick-one instead, and this warning names it. Describe every level to have it scored.
+    field is asked as a pick-one instead, and this warning names it. To have it scored, replace
+    `UseEnumMemberDocstrings` with [`UseAsRubric`][pydantic_ai.UseAsRubric], or use
+    [`Rubric()`][pydantic_ai.output.Rubric].
 
     If the pick-one is what you want, silence it with a warnings filter:
 

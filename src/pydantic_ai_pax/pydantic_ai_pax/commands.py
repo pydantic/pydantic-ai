@@ -22,11 +22,12 @@ from pydantic_ai.exceptions import UserError
 from pydantic_ai.models import known_model_names
 from pydantic_ai_pax.config import (
     SETTING_FIELDS,
-    STRING_SETTINGS,
     TOOL_CALL_DISPLAYS,
+    TRANSCRIPT_DISPLAYS,
     UPDATE_CHANNELS,
     PluginSettings,
     Settings,
+    parse_setting_text,
     resolve_settings,
 )
 from pydantic_ai_pax.config.project_settings import SAFE_PROJECT_KEYS, widens
@@ -120,21 +121,24 @@ class Command:
     raw: bool = False
     """Pass the argument text unparsed, as one element, so free-form prompts keep quotes and apostrophes."""
     during_turn: bool = False
-    """Open the bare command's menu as soon as it is entered, even while a turn streams.
+    """Run the bare command as soon as it is entered, even while a turn streams.
 
-    Only for menus whose changes the running turn cannot observe, such as settings that
-    take effect on the next turn. The run's output is held while the menu owns the screen.
-    With arguments the command still queues, keeping its order among queued follow-ups,
-    unless the only argument is one of `during_turn_subcommands` or `args_during_turn` is set.
+    Use this for a bare command that only reads state (such as status output), opens a menu
+    whose changes take effect on the next turn, or edits live settings that safely apply to
+    the running turn's next model request. When it opens a menu, the run's output is held
+    while the menu owns the screen. With arguments the command still queues, keeping its order
+    among queued follow-ups, unless the only argument is one of `during_turn_subcommands` or
+    `args_during_turn` is set.
     """
     args_during_turn: bool = False
     """Also run the command with any arguments as soon as it is entered mid-turn, instead of queueing it.
 
-    For commands whose every form applies as soon as it is safe, such as `/plugins`. The command
-    then runs ahead of queued follow-ups instead of in order among them.
+    For commands whose every form is safe mid-turn, such as read-only queries, `/plugins`,
+    or live settings controls like `/effort` and `/fast` whose edits apply to the next request.
+    The command then runs ahead of queued follow-ups instead of in order among them.
     """
     during_turn_subcommands: tuple[str, ...] = ()
-    """Subcommands, like `add` in `/model add`, whose bare form also opens its menu mid-turn."""
+    """Subcommands, like `add` in `/model add` or `list` in `/project list`, whose bare form also runs mid-turn."""
     ahead: bool = False
     """Run ahead of prompts queued since the last command, as `/compact` does so they run on the compacted context."""
     live: bool = False
@@ -385,22 +389,17 @@ def config_command(store: SettingsStore, args: list[str]) -> str:
     if len(args) == 2 and args[0] == 'reset':
         store.reset(args[1])
     elif len(args) == 3 and args[0] == 'set':
-        store.set(args[1], _typed(args[1], args[2]))
+        store.set(args[1], parse_setting_text(args[1], args[2]))
     else:
         raise ValueError('Usage: config show|get KEY|set KEY VALUE|reset KEY')
     return 'Saved. Applies when you restart Pax or run /reload.'
-
-
-def _typed(key: str, raw: str) -> JsonValue:
-    adapter: TypeAdapter[JsonValue] = TypeAdapter(JsonValue)
-    return raw if key in STRING_SETTINGS else adapter.validate_json(raw)
 
 
 def refuse_widening(store: SettingsStore, args: list[str]) -> None:
     """Refuse a `pax config` change that could widen what the agent may do: only `/config` in a session makes it."""
     match args:
         case ['set', key, raw] if key in SETTING_FIELDS:
-            value = _typed(key, raw)
+            value = parse_setting_text(key, raw)
             resolve_settings({key: value})
         case ['reset', key] if key in SETTING_FIELDS:
             value = Settings().model_dump()[SETTING_FIELDS[key]]
@@ -436,8 +435,15 @@ def set_completions(args: list[str], *, plugin_models: Iterable[str] = ()) -> It
         names = (*plugin_models, *known_model_names())
         providers = sorted({name.partition(':')[0] + ':' for name in names} | {'openai-codex:'})
         return tuple(dict.fromkeys((*providers, *CODEX_MODELS, *names)))
-    if len(args) == 2 and args[0] in ('display.thinking', 'display.splash', 'display.full_screen'):
+    if len(args) == 2 and args[0] in (
+        'display.thinking',
+        'display.diff_blocks',
+        'display.splash',
+        'display.full_screen',
+    ):
         return ('true', 'false')
+    if len(args) == 2 and args[0] == 'display.transcript':
+        return TRANSCRIPT_DISPLAYS
     if len(args) == 2 and args[0] == 'display.tool_calls':
         return TOOL_CALL_DISPLAYS
     if len(args) == 2 and args[0] == 'updates.channel':

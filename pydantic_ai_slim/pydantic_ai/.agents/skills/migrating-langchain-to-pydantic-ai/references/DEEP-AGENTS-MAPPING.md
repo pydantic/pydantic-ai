@@ -1,6 +1,6 @@
 # Deep Agents Mapping
 
-Use this reference when the slice calls `create_deep_agent`, or a vendored equivalent, or depends on Deep Agents middleware, backends, profiles, skills, memory, subagents, permissions, sandboxes, or hosts. Deep Agents is an opinionated harness over the LangChain agent loop and the LangGraph runtime; Pydantic AI Harness is the matching capability library over the Pydantic AI agent loop. Map behavior to behavior, then confirm every candidate against the locked source and target versions. Rows that concern the plain agent loop, tools, structured output, state, or streaming are in [Concept Mapping](CONCEPT-MAPPING.md); this file covers what the harness adds on top.
+Use this reference when the slice calls `create_deep_agent`, or a vendored equivalent, or depends on Deep Agents middleware, backends, profiles, skills, memory, subagents, permissions, sandboxes, or hosts. Deep Agents is an opinionated harness over the LangChain agent loop and the LangGraph runtime; Pydantic AI Harness is the matching capability SDK over the Pydantic AI agent loop. Map behavior to behavior, then confirm every candidate against the locked source and target versions. Rows that concern the plain agent loop, tools, structured output, state, or streaming are in [Concept Mapping](CONCEPT-MAPPING.md); this file covers what the harness adds on top.
 
 ## Contents
 
@@ -120,6 +120,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from pydantic_ai import Agent
+from pydantic_ai.capabilities import CompactionThreshold
 from pydantic_ai.messages import ModelMessage
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
@@ -156,7 +157,8 @@ with TemporaryDirectory() as workspace:
             RepoContext(workspace_dir=root),
             Skills(root / 'skills'),
             SubAgents(agents=[SubAgent(worker, max_calls=1)]),
-            SlidingWindowCompaction(max_messages=20, keep_messages=10),
+            CompactionThreshold(tokens=100_000),
+            SlidingWindowCompaction(keep_messages=10),
         ],
     )
     result = asyncio.run(migrated.run('Describe the available workspace tools.'))

@@ -86,6 +86,20 @@ class _CallToolPayload:
 
 
 @dataclass(kw_only=True)
+class _DynamicCallToolPayload(_CallToolPayload):
+    """A dynamic toolset's tool call, which also carries the fingerprint of the definition the run discovered.
+
+    A class of its own, so the child task inputs of function and MCP tool calls stay what they were before it existed.
+    """
+
+    discovered_fingerprint: str | None = None
+    """A fingerprint of the definition the dynamic toolset returned at discovery.
+
+    It decodes as `None` from an input recorded before it existed, which skips the check.
+    """
+
+
+@dataclass(kw_only=True)
 class _ModelRequestPayload:
     messages: list[ModelMessage]
     model_settings: JSONObject | None
@@ -234,22 +248,24 @@ class RenderDynamicCallTransport(Generic[AgentDepsT], RenderJSONTransport[Dynami
         self._context_codec = context_codec
 
     def dump(self, params: DynamicToolsetCallToolParams) -> JSONObject:
-        payload = _CallToolPayload(
+        payload = _DynamicCallToolPayload(
             name=params.name,
             tool_args=dump_json_object(dict[str, object], params.tool_args),
             run_context=self._context_codec.dump(params.ctx),
             tool_def=params.tool_def,
+            discovered_fingerprint=params.discovered_fingerprint,
         )
-        return dump_json_object(_CallToolPayload, payload)
+        return dump_json_object(_DynamicCallToolPayload, payload)
 
     def load(self, payload: JSONObject, *, runtime: object) -> DynamicToolsetCallToolParams:
         del runtime
-        decoded = load_json_type(_CallToolPayload, payload)
+        decoded = load_json_type(_DynamicCallToolPayload, payload)
         return DynamicToolsetCallToolParams(
             decoded.name,
             tool_args=load_json_object(decoded.tool_args),
             ctx=self._context_codec.load(decoded.run_context),
             tool_def=decoded.tool_def,
+            discovered_fingerprint=decoded.discovered_fingerprint,
         )
 
 

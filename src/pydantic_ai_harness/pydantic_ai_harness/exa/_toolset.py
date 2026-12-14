@@ -19,6 +19,7 @@ from pydantic_ai.exceptions import ModelRetry, UserError
 from pydantic_ai.messages import ToolReturn
 from pydantic_ai.tools import AgentDepsT
 from pydantic_ai.toolsets import FunctionToolset
+from pydantic_ai_harness._citations import is_web_citation
 from pydantic_ai_harness._durable import ToolOperation, raise_retry
 from pydantic_ai_harness._output import one_line
 from pydantic_ai_harness._warn import tools_from_flag, warn_argument_renamed
@@ -70,7 +71,7 @@ def source_map(sources: Iterable[tuple[str, str | None]]) -> dict[str, str | Non
 
 def source_list(sources: Mapping[str, str | None]) -> list[ExaSource]:
     """Convert a `url -> title` mapping into the metadata `sources` list."""
-    return [{'url': url, 'title': title} for url, title in sources.items()]
+    return [{'url': url, 'title': title} for url, title in sources.items() if is_web_citation(url)]
 
 
 # exa-py raises a bare ValueError for any non-2xx response, embedding the HTTP

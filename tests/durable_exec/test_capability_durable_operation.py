@@ -65,6 +65,8 @@ from pydantic_ai.durable_exec._toolset import ToolConfig
 from pydantic_ai.exceptions import ModelAPIError, ModelRetry, UserError
 from pydantic_ai.messages import (
     CapabilityEvent,
+    CapabilityPart,
+    CapabilitySource,
     DocumentUrl,
     ModelMessagesTypeAdapter,
     ModelRequest,
@@ -1844,8 +1846,8 @@ def _load_group(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
 @dataclass(frozen=True)
 class SameIdCase:
     id: str
-    place: Callable[[RegisteredEcho, HoldsEcho], tuple[list[AbstractCapability[Any]], list[AbstractCapability[Any]]]]
-    """The agent's capabilities and the run's, given the registered capability and its holder."""
+    place: Callable[[RegisteredEcho, HoldsEcho], list[AbstractCapability[Any]]]
+    """The agent's capabilities, given the registered capability and its holder."""
     expected_holder_seen: list[tuple[str, str]]
     expected_units: list[str]
     model: Callable[[], Model] = TestModel
@@ -1854,7 +1856,7 @@ class SameIdCase:
 SAME_ID_CASES = [
     SameIdCase(
         id='wrapped',
-        place=lambda registered, holder: ([WrapperCapability(wrapped=CombinedCapability([registered])), holder], []),
+        place=lambda registered, holder: [WrapperCapability(wrapped=CombinedCapability([registered])), holder],
         expected_holder_seen=snapshot([('hook', 'nested'), ('own operation', 'nested')]),
         expected_units=snapshot(
             ['same_id__capability__echo.describe', 'same_id__capability__holds_echo.describe_echo']
@@ -1862,10 +1864,10 @@ SAME_ID_CASES = [
     ),
     SameIdCase(
         id='deferred_group',
-        place=lambda registered, holder: (
-            [CombinedCapability([registered], id='group', description='Group.', defer_loading=True), holder],
-            [],
-        ),
+        place=lambda registered, holder: [
+            CombinedCapability([registered], id='group', description='Group.', defer_loading=True),
+            holder,
+        ],
         model=lambda: FunctionModel(_load_group),
         # The group's hooks run once it is loaded, from the second request on.
         expected_holder_seen=snapshot(
@@ -1879,33 +1881,369 @@ SAME_ID_CASES = [
             ]
         ),
     ),
-    SameIdCase(
-        id='run_capabilities',
-        place=lambda registered, holder: ([registered], [holder]),
-        expected_holder_seen=snapshot([('hook', 'nested'), ('own operation', 'nested')]),
-        # A capability added for one run isn't bound to the agent, so the holder's own operation runs inline too.
-        expected_units=snapshot(['same_id__capability__echo.describe']),
-    ),
 ]
 
 
 @pytest.mark.parametrize('case', [pytest.param(case, id=case.id) for case in SAME_ID_CASES])
 async def test_a_same_id_capability_in_a_field_runs_inline_wherever_the_registered_one_is(case: SameIdCase) -> None:
-    """The registered capability still dispatches when the run reaches it through a wrapper, a group or `run()`.
+    """The registered capability still dispatches when the run reaches it through a wrapper or a group.
 
     Not a VCR test: the dispatch decision is made against the run's dispatcher table, which only the
     in-process `RecordingDurability` exposes, and no model API is involved.
     """
     registered = RegisteredEcho('registered')
     holder = HoldsEcho(Echo('nested'))
-    capabilities, run_capabilities = case.place(registered, holder)
-    agent = Agent(case.model(), name='same_id', capabilities=[*capabilities, RecordingDurability()])
+    agent = Agent(case.model(), name='same_id', capabilities=[*case.place(registered, holder), RecordingDurability()])
 
-    await agent.run('test', capabilities=run_capabilities)
+    await agent.run('test')
 
     assert registered.seen == ['registered']
     assert holder.seen == case.expected_holder_seen
     assert _capability_units(agent) == case.expected_units
+
+
+class Reminder(AbstractCapability[None]):
+    """A durable model request hook that says where it ran and enqueues a reminder."""
+
+    id = 'reminder'
+
+    def __init__(self) -> None:
+        self.ran_in_unit: list[bool] = []
+
+    @durable_operation('before_model_request')
+    async def before_model_request(
+        self, ctx: RunContext[None], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        self.ran_in_unit.append(in_durable_unit())
+        ctx.enqueue('Remember the house style.')
+        return request_context
+
+
+def _wrapped(reminder: Reminder) -> AbstractCapability[None]:
+    return WrapperCapability[None](reminder)
+
+
+def _nested_wrappers(reminder: Reminder) -> AbstractCapability[None]:
+    return WrapperCapability[None](WrapperCapability[None](reminder))
+
+
+def _wrapped_lowered(reminder: Reminder) -> AbstractCapability[None]:
+    return WrapperCapability[None](reminder).with_authority('none')
+
+
+def _combined(reminder: Reminder) -> AbstractCapability[None]:
+    return CombinedCapability[None]([WrapperCapability[None](reminder)])
+
+
+def _combined_lowered(reminder: Reminder) -> AbstractCapability[None]:
+    return CombinedCapability[None]([WrapperCapability[None](reminder)]).with_authority('none')
+
+
+@pytest.mark.parametrize(
+    'wrap',
+    [
+        pytest.param(_wrapped, id='wrapper'),
+        pytest.param(_nested_wrappers, id='nested_wrappers'),
+        pytest.param(_wrapped_lowered, id='wrapper_lowered'),
+        pytest.param(_combined, id='combined'),
+        pytest.param(_combined_lowered, id='combined_lowered'),
+    ],
+)
+async def test_a_wrapped_capabilitys_durable_hook_dispatches(
+    wrap: Callable[[Reminder], AbstractCapability[None]],
+) -> None:
+    """A wrapper sharing the wrapped capability's `id` stands in for it, so the wrapped hook dispatches to its unit.
+
+    Not a VCR test: the dispatch decision is made against the run's dispatcher table, which only the
+    in-process `RecordingDurability` exposes, and no model API is involved.
+    """
+    reminder = Reminder()
+    agent = Agent(
+        TestModel(call_tools=[]),
+        deps_type=type(None),
+        name='wrapped',
+        capabilities=[wrap(reminder), RecordingDurability()],
+    )
+
+    await agent.run('test')
+
+    assert reminder.ran_in_unit == [True]
+    assert _capability_units(agent) == snapshot(['wrapped__capability__reminder.before_model_request'])
+
+
+async def test_an_explicitly_renamed_wrappers_wrapped_durable_hook_runs_inline() -> None:
+    """A wrapper given an `id` of its own doesn't stand in for the wrapped capability, so its hook stays inline.
+
+    Nothing binds under the wrapper's `id` either: binding the wrapped capability's operations there would dispatch
+    them under an identity that isn't theirs.
+
+    Not a VCR test: the dispatch decision is made against the run's dispatcher table, which only the
+    in-process `RecordingDurability` exposes, and no model API is involved.
+    """
+    reminder = Reminder()
+    wrapper = WrapperCapability[None](reminder, id='renamed')
+    agent = Agent(
+        TestModel(call_tools=[]), deps_type=type(None), name='wrapped', capabilities=[wrapper, RecordingDurability()]
+    )
+
+    await agent.run('test')
+
+    assert reminder.ran_in_unit == [False]
+    assert _capability_units(agent) == snapshot([])
+    durability = RecordingDurability.from_agent(agent)
+    assert durability is not None
+    assert durability._bound_capability_operations == {}  # pyright: ignore[reportPrivateUsage]
+
+
+@dataclass
+class EchoWithSpare(Echo):
+    """Holds a field-equal copy of itself that the run doesn't register, and calls the copy's operation from a hook."""
+
+    spare: Echo | None = field(default=None, compare=False, kw_only=True)
+
+    async def before_model_request(
+        self, ctx: RunContext[Any], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        assert self.spare is not None
+        await self.spare.describe(ctx)
+        return request_context
+
+
+@pytest.mark.parametrize('wrapped', [False, True])
+async def test_a_field_equal_copy_of_the_registered_capability_runs_inline(wrapped: bool) -> None:
+    """Only the registered capability itself dispatches: an equal copy of it in a field is another capability.
+
+    Not a VCR test: the dispatch decision is made against the run's dispatcher table, which only the
+    in-process `RecordingDurability` exposes, and no model API is involved.
+    """
+    registered = EchoWithSpare('same', spare=EchoWithSpare('same'))
+    assert registered == registered.spare
+    capability = WrapperCapability(registered) if wrapped else registered
+    agent = Agent(TestModel(call_tools=[]), name='spare', capabilities=[capability, RecordingDurability()])
+
+    await agent.run('test')
+
+    assert _capability_units(agent) == []
+
+
+def _no_durability() -> list[AbstractCapability[None]]:
+    return []
+
+
+def _transparent_durability() -> list[AbstractCapability[None]]:
+    return [TransparentDurability()]
+
+
+def _recording_durability() -> list[AbstractCapability[None]]:
+    return [RecordingDurability()]
+
+
+class AuthorityReporter(AbstractCapability[None]):
+    """A durable hook that reports which capability its context names, and with how much authority."""
+
+    id = 'authority_reporter'
+
+    def __init__(self) -> None:
+        self.seen: list[tuple[str, str]] = []
+
+    @durable_operation('before_model_request')
+    async def before_model_request(
+        self, ctx: RunContext[None], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        named = ctx._capability  # pyright: ignore[reportPrivateUsage]
+        assert named is not None
+        self.seen.append((type(named).__name__, named._effective_authority))
+        return request_context
+
+
+@pytest.mark.parametrize(
+    'durability',
+    [
+        pytest.param(_no_durability, id='plain'),
+        pytest.param(_transparent_durability, id='outside_durable_context'),
+        pytest.param(_recording_durability, id='dispatched'),
+    ],
+)
+async def test_a_wrapped_durable_hook_runs_as_the_wrapper(
+    durability: Callable[[], list[AbstractCapability[None]]],
+) -> None:
+    """The hook's context names the lowered wrapper wherever the hook runs, so nothing in it gains authority.
+
+    Not a VCR test: it compares runs with and without an in-process `RecordingDurability`, and no model API
+    is involved.
+    """
+    reporter = AuthorityReporter()
+    agent = Agent(
+        TestModel(call_tools=[]),
+        deps_type=type(None),
+        name='reporter',
+        capabilities=[WrapperCapability(reporter).with_authority('none'), *durability()],
+    )
+
+    result = await agent.run('test')
+
+    assert result.output == 'success (no tool calls)'
+    assert reporter.seen == [('WrapperCapability', 'none')]
+
+
+class GatedDurability(RecordingDurability):
+    """Answers the wrapped-operations patch as an engine replaying a container recorded before or after it would."""
+
+    def __init__(self, *, dispatches: bool, asked: list[bool]) -> None:
+        super().__init__()
+        self._dispatches = dispatches
+        self._asked = asked
+
+    def _dispatches_wrapped_capability_operations_in_run(self, ctx: RunContext[Any]) -> bool:
+        self._asked.append(self._dispatches)
+        return self._dispatches
+
+
+@pytest.mark.parametrize('dispatches', [True, False])
+async def test_a_wrapped_capabilitys_durable_hook_dispatches_only_when_the_engine_says_so(dispatches: bool) -> None:
+    """An engine replaying a container recorded while the wrapped hook ran inline keeps it inline, asked once per run.
+
+    Not a VCR test: the engine's answer is faked on an in-process `RecordingDurability`, and no model API is involved.
+    """
+    reminder = Reminder()
+    asked: list[bool] = []
+    agent = Agent(
+        TestModel(call_tools=[]),
+        deps_type=type(None),
+        name='wrapped',
+        capabilities=[WrapperCapability(reminder), GatedDurability(dispatches=dispatches, asked=asked)],
+    )
+
+    await agent.run('test')
+
+    assert asked == [dispatches]
+    assert reminder.ran_in_unit == [dispatches]
+    assert _capability_units(agent) == (['wrapped__capability__reminder.before_model_request'] if dispatches else [])
+
+
+async def test_a_run_without_a_wrapped_capability_with_operations_is_not_asked() -> None:
+    """Only a run whose operations a wrapper stands in for is asked, so others record nothing for the patch.
+
+    Not a VCR test: the engine's answer is faked on an in-process `RecordingDurability`, and no model API is involved.
+    """
+    asked: list[bool] = []
+    agent = Agent(
+        TestModel(call_tools=[]),
+        deps_type=type(None),
+        name='unwrapped',
+        capabilities=[Reminder(), GatedDurability(dispatches=False, asked=asked)],
+    )
+
+    await agent.run('test')
+
+    assert asked == []
+    assert _capability_units(agent) == snapshot(['unwrapped__capability__reminder.before_model_request'])
+
+
+def _capability_part_authorities(messages: list[ModelMessage]) -> list[tuple[str | None, str]]:
+    return [
+        (part.capability_id, part.source.authority)
+        for message in messages
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, CapabilityPart) and isinstance(part.source, CapabilitySource)
+    ]
+
+
+async def test_a_wrapped_durable_hook_enqueues_at_the_wrappers_authority() -> None:
+    """What the dispatched hook enqueues is held to the wrapper's lowered authority, as in a run without durability.
+
+    `with_authority` lowers the wrapper, not the capability it wraps, and the unit's recorded messages are queued
+    through the context the wrapper passed on, which is attributed to the wrapper.
+
+    Not a VCR test: it compares runs with and without an in-process `RecordingDurability`, and no model API
+    is involved.
+    """
+    plain = await Agent(
+        TestModel(call_tools=[]),
+        deps_type=type(None),
+        name='wrapped',
+        capabilities=[WrapperCapability(Reminder()).with_authority('none')],
+    ).run('test')
+    reminder = Reminder()
+    agent = Agent(
+        TestModel(call_tools=[]),
+        deps_type=type(None),
+        name='wrapped',
+        capabilities=[WrapperCapability(reminder).with_authority('none'), RecordingDurability()],
+    )
+
+    result = await agent.run('test')
+
+    assert reminder.ran_in_unit == [True]
+    assert _capability_part_authorities(result.all_messages()) == snapshot([('reminder', 'none')])
+    assert _capability_part_authorities(result.all_messages()) == _capability_part_authorities(plain.all_messages())
+
+
+@dataclass
+class NotingWrapper(WrapperCapability[None]):
+    """Overrides the hook, noting where it ran, and delegates to the wrapped capability only if told to."""
+
+    delegate: bool = True
+    notes: list[bool] = field(default_factory=list[bool])
+
+    async def before_model_request(
+        self, ctx: RunContext[None], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        self.notes.append(in_durable_unit())
+        if self.delegate:
+            return await super().before_model_request(ctx, request_context)
+        return request_context
+
+
+@pytest.mark.parametrize('delegate', [True, False])
+async def test_a_wrappers_own_override_of_a_durable_hook_runs_in_the_container(delegate: bool) -> None:
+    """A wrapper's override of the hook runs where it did, and the wrapped hook dispatches only when it delegates.
+
+    Not a VCR test: the dispatch decision is made against the run's dispatcher table, which only the
+    in-process `RecordingDurability` exposes, and no model API is involved.
+    """
+    reminder = Reminder()
+    wrapper = NotingWrapper(reminder, delegate=delegate)
+    agent = Agent(
+        TestModel(call_tools=[]), deps_type=type(None), name='wrapped', capabilities=[wrapper, RecordingDurability()]
+    )
+
+    await agent.run('test')
+
+    assert wrapper.notes == [False]
+    assert reminder.ran_in_unit == ([True] if delegate else [])
+    assert _capability_units(agent) == (['wrapped__capability__reminder.before_model_request'] if delegate else [])
+
+
+class WrapperWithOperation(WrapperCapability[None]):
+    """A wrapper that declares the hook as a durable operation of its own."""
+
+    @durable_operation('before_model_request')
+    async def before_model_request(
+        self, ctx: RunContext[None], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        return await super().before_model_request(ctx, request_context)
+
+
+async def test_a_wrapper_with_durable_operations_of_its_own_stays_the_bound_capability() -> None:
+    """The wrapper's operation is the unit, and the wrapped hook runs inside it rather than in a unit of its own.
+
+    Not a VCR test: the dispatch decision is made against the run's dispatcher table, which only the
+    in-process `RecordingDurability` exposes, and no model API is involved.
+    """
+    reminder = Reminder()
+    agent = Agent(
+        TestModel(call_tools=[]),
+        deps_type=type(None),
+        name='wrapped',
+        capabilities=[WrapperWithOperation(reminder), RecordingDurability()],
+    )
+
+    await agent.run('test')
+
+    assert reminder.ran_in_unit == [True]
+    assert _capability_units(agent) == snapshot(['wrapped__capability__reminder.before_model_request'])
 
 
 async def test_an_operation_on_the_agents_capability_dispatches_to_its_run_copy() -> None:
@@ -4098,3 +4436,109 @@ async def test_wrapper_toolset_leaf_rebuilt_with_a_different_json_schema_is_refu
         await agent.run('go')
 
     assert str(exc_info.value) == _rebuilt_wrapper_leaf_message('unit', 'journal')
+
+
+async def test_unbound_operation_from_resolved_override() -> None:
+    """The override resolves before a model request, so no cassette can capture its rejection."""
+
+    class ResolveOperations(AbstractCapability[Any]):
+        async def for_run(self, ctx: RunContext[Any]) -> AbstractCapability[Any]:
+            return Operations()
+
+    agent = Agent(TestModel(), name='override_operations', capabilities=[RecordingDurability()])
+    with agent.override(capabilities=[*agent.root_capability.capabilities, ResolveOperations()]):
+        with pytest.raises(UserError, match='not bind'):
+            await agent.run('test')
+
+
+async def test_unbound_operation_from_combined_run_capabilities() -> None:
+    """Only the in-process engine sees the operation introduced by combine before the first request."""
+
+    @dataclass
+    class CombineOperations(AbstractCapability[Any]):
+        id: str | None = 'operations'
+
+        @classmethod
+        def combine(cls, capabilities: Sequence[AbstractCapability[Any]]) -> AbstractCapability[Any]:
+            return Operations()
+
+    class ResolveCombine(AbstractCapability[Any]):
+        async def for_run(self, ctx: RunContext[Any]) -> AbstractCapability[Any]:
+            return CombineOperations()
+
+    agent = Agent(TestModel(), name='combine_operations', capabilities=[RecordingDurability()])
+    with pytest.raises(UserError, match='not bind'):
+        await agent.run('test', capabilities=[ResolveCombine(), ResolveCombine()])
+
+
+class EngineWithOperation(RecordingDurability):
+    @durable_operation('record')
+    async def record(self, ctx: RunContext[Any]) -> None:
+        raise NotImplementedError
+
+
+@dataclass(frozen=True)
+class UnboundCase:
+    id: str
+    run: Callable[[], list[AbstractCapability[Any]]]
+    agent: Callable[[], list[AbstractCapability[Any]]] = lambda: [RecordingDurability()]
+
+
+@pytest.mark.parametrize(
+    'case',
+    [
+        UnboundCase('unbound', lambda: [Operations()]),
+        UnboundCase('anonymous', lambda: [Echo('run', id=None)]),
+        UnboundCase('wrapped', lambda: [WrapperCapability(wrapped=Operations())]),
+        UnboundCase('nested', lambda: [WrapperCapability(wrapped=WrapperCapability(wrapped=Operations()), id='other')]),
+        UnboundCase(
+            'renamed_wrapper',
+            lambda: [WrapperCapability(wrapped=Operations(), id='other')],
+            lambda: [Operations(), RecordingDurability()],
+        ),
+        UnboundCase('wrapper_operation', lambda: [WrapperWithOperation(wrapped=AbstractCapability[None]())]),
+        UnboundCase('run_engine', lambda: [RecordingDurability(), Operations()], list),
+        UnboundCase('engine_operation', lambda: [EngineWithOperation()], list),
+    ],
+    ids=lambda case: case.id,
+)
+async def test_unbound_run_operations(case: UnboundCase) -> None:
+    """The engine checks its bound declarations before any provider call."""
+    agent = Agent(TestModel(), name='unbound', capabilities=case.agent())
+    with pytest.raises(UserError, match='not bind'):
+        await agent.run('test', capabilities=case.run())
+
+
+async def test_wrapped_run_replacement_dispatches_bound_operation() -> None:
+    """A model cassette cannot show whether the wrapper dispatched a recorded unit."""
+    engine = RecordingDurability()
+    agent = Agent(TestModel(), name='wrapped_run', capabilities=[RegisteredEcho('agent'), engine])
+    replacement = RegisteredEcho('run')
+    await agent.run('test', capabilities=[WrapperCapability(wrapped=replacement)])
+    assert replacement.seen == ['run']
+    assert 'wrapped_run__capability__echo.describe' in [name for name, _ in engine.calls]
+
+
+async def test_override_cannot_replace_a_bound_method_with_another_implementation() -> None:
+    """The engine compares method identities before the first model request."""
+    agent = Agent(
+        TestModel(),
+        name='replace_method',
+        capabilities=[SpecializedForRun([], specialize=False), RecordingDurability()],
+    )
+    engine = RecordingDurability.from_agent(agent)
+    assert engine is not None
+    with agent.override(capabilities=[engine, SpecializedForRun([])]):
+        with pytest.raises(UserError, match='not bind'):
+            await agent.run('test')
+
+
+async def test_override_preserves_agent_for_run_replacements() -> None:
+    """Only the in-process journal shows whether the replacement ran in a durable unit."""
+    bodies: list[str] = []
+    engine = RecordingDurability()
+    agent = Agent(TestModel(), name='keep_method', capabilities=[SpecializedForRun(bodies), engine])
+    with agent.override(capabilities=[*agent.root_capability.capabilities, AbstractCapability[Any]()]):
+        await agent.run('test')
+    assert bodies == ['replacement']
+    assert 'keep_method__capability__specialized_for_run.describe' in [name for name, _ in engine.calls]
