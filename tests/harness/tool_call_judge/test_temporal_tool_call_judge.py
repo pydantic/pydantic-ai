@@ -112,7 +112,8 @@ def _activities(history: WorkflowHistory) -> tuple[list[str], list[str]]:
 async def test_a_timed_out_judgement_is_recorded_as_a_completed_activity_and_replays() -> None:
     """The judge activity returns the timeout, so Temporal records it once; a raised `TimeoutError` would be retried.
 
-    The agent's activities run a single attempt, so a raised timeout would fail the activity and the run.
+    The agent's activities run a single attempt, so a raised timeout would show as a failed judge activity in the
+    history. The run itself would still block the call through `on_uncertain`, so only the history tells them apart.
     """
     _verdicts.clear()
     _refunds.clear()
