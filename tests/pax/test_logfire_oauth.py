@@ -2,9 +2,12 @@
 
 import json
 import re
+import sqlite3
 import threading
 import time
 import webbrowser
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from urllib.parse import parse_qs
 
 import anyio
@@ -18,7 +21,7 @@ from pydantic import JsonValue
 
 import pydantic_ai_pax.mcp.client as mcp_client
 from pydantic_ai_pax import logfire_oauth
-from pydantic_ai_pax.config.credential_store import save_codex_credentials
+from pydantic_ai_pax.config.credential_store import credentials_path, save_codex_credentials
 from pydantic_ai_pax.logfire_oauth import (
     DeviceAuth,
     LogfireSignIn,
@@ -154,6 +157,25 @@ def stored(*, expires_in: float = 3600, refresh: str | None = 'refresh-1', writa
 
 def remember(tokens: Tokens) -> None:
     save_codex_credentials(value=json.dumps({RESOURCE: tokens.model_dump(mode='json')}), account=logfire_oauth.ACCOUNT)
+
+
+def lock_attempts(monkeypatch: pytest.MonkeyPatch, count: int) -> threading.Event:
+    """Set once `count` connections have tried the Logfire sign-in lock; each is a separate lock holder, like a process."""
+    original = sqlite3.connect
+    lock = credentials_path(account=logfire_oauth.ACCOUNT).with_suffix('.lock')
+    attempts: list[Path] = []
+    reached = threading.Event()
+
+    def connect(path: Path, *, timeout: float) -> sqlite3.Connection:
+        connection = original(path, timeout=timeout)
+        if Path(path) == lock:
+            attempts.append(path)
+            if len(attempts) >= count:
+                reached.set()
+        return connection
+
+    monkeypatch.setattr(sqlite3, 'connect', connect)
+    return reached
 
 
 async def no_wait(seconds: float) -> None:
@@ -475,41 +497,47 @@ class TestDeviceAuth:
             await self.mcp(logfire, read_only=False)
         assert (opened, logfire.forms) == ([], [])
 
-    async def test_logging_out_during_a_refresh_waits_and_then_signs_out(self) -> None:
+    async def test_logging_out_during_a_refresh_waits_and_then_signs_out(self, monkeypatch: pytest.MonkeyPatch) -> None:
         remember(stored(expires_in=-10))
         logfire = Logfire()
         logfire.valid = {'access-2'}
         logfire.refreshes = [granted('access-2')]
         handle = logfire.handle
-        logouts: list[threading.Thread] = []
+        locking = lock_attempts(monkeypatch, 1)
 
-        def log_out_meanwhile(request: httpx.Request) -> httpx.Response:
-            if b'grant_type=refresh_token' in request.content:
-                logouts.append(threading.Thread(target=forget))
-                logouts[0].start()
-                logouts[0].join(0.3)  # real-wait: a sign-out blocked on the lock has nothing to signal
-                assert logouts[0].is_alive(), 'signing out waits for the refresh to be saved'
-            return handle(request)
+        with ThreadPoolExecutor(max_workers=1) as pool:
 
-        logfire.handle = log_out_meanwhile
-        assert await self.mcp(logfire) == 200
-        await to_thread.run_sync(logouts[0].join, READINESS_WAIT_TIMEOUT)
+            async def log_out_meanwhile(request: httpx.Request) -> httpx.Response:
+                if b'grant_type=refresh_token' in request.content:
+                    logout = pool.submit(forget)
+                    logout.add_done_callback(lambda _: locking.set())  # Not waiting fails at once.
+                    assert await to_thread.run_sync(locking.wait, READINESS_WAIT_TIMEOUT)
+                    assert not logout.done(), 'signing out waits for the refresh to be saved'
+                return handle(request)
+
+            logfire.handle = log_out_meanwhile  # pyright: ignore[reportAttributeAccessIssue]
+            assert await self.mcp(logfire) == 200
         assert load(RESOURCE) is None
 
-    async def test_concurrent_refreshes_spend_the_refresh_token_once(self) -> None:
+    async def test_concurrent_refreshes_spend_the_refresh_token_once(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Connections in two Pax processes refresh a rotating token once; the second reads the first's."""
         remember(stored(expires_in=-10))
         logfire = Logfire()
         logfire.valid = {'access-2'}
         logfire.refreshes = [granted('access-2', refresh='refresh-2'), pending('invalid_grant')]
         handle = logfire.handle
+        both_locking = lock_attempts(monkeypatch, 2)
+        refreshing = threading.Event()
 
-        async def slow_refresh(request: httpx.Request) -> httpx.Response:
+        async def refresh_once_both_ask(request: httpx.Request) -> httpx.Response:
             if b'grant_type=refresh_token' in request.content:
-                await anyio.sleep(0.2)  # real-wait: time for the other connection to reach the lock
+                if refreshing.is_set():
+                    both_locking.set()  # A second refresh: the race this test catches.
+                refreshing.set()
+                assert await to_thread.run_sync(both_locking.wait, READINESS_WAIT_TIMEOUT)
             return handle(request)
 
-        logfire.handle = slow_refresh  # pyright: ignore[reportAttributeAccessIssue]
+        logfire.handle = refresh_once_both_ask  # pyright: ignore[reportAttributeAccessIssue]
         async with anyio.create_task_group() as group:
             group.start_soon(self.mcp, logfire)
             group.start_soon(self.mcp, logfire)
