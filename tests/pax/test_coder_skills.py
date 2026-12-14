@@ -21,6 +21,7 @@ from pydantic_ai.capabilities import (
     Capability,
     CombinedCapability,
     LocalWorkspace,
+    WindowsWorkspace,
     WrapperCapability,
 )
 from pydantic_ai.exceptions import UserError
@@ -70,6 +71,7 @@ from pydantic_ai_pax.runtime.session_runtime import create_shell
 from pydantic_ai_pax.runtime.workspace_trust import WorkspaceTrust, trust_scope
 from tests.function_model_prefix import INSTRUCTIONS_CHANGE_MID_RUN
 from tests.pax.dialog_script import Back, Pick, ScriptedDialogs
+from tests.pax.pretend_windows import pretend_windows
 
 PromptT = TypeVar('PromptT')
 
@@ -700,19 +702,41 @@ class TestSkillCatalog:
         assert 'Project review.' not in instructions
 
     async def test_skills_load_through_the_windows_backend_on_windows(
-        self, project: Path, monkeypatch: pytest.MonkeyPatch
+        self, tmp_path: Path, project: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        class Windows(LocalWorkspaceBackend):
-            """Stands in for `WindowsWorkspaceBackend`, which runs only on Windows."""
+        write_skill(project / '.agents' / 'skills', 'review', body='Review $ARGUMENTS.')
+        pretend_windows(monkeypatch)
 
-        write_skill(project / '.agents' / 'skills', 'review')
-        monkeypatch.setattr('pydantic_ai_pax.runtime.session.sys.platform', 'win32')
-        monkeypatch.setattr('pydantic_ai_pax.runtime.session.WindowsWorkspaceBackend', Windows)
+        loaded, output = await load_coder(submitted=[])
 
-        loaded, output = await load_coder()
-
-        assert Skills in bound_types(loaded)
+        named = [(kind.__module__, kind.__qualname__) for kind in (Coder, WarnOnCacheBusts, Skills)]
+        named.append(('pydantic_ai_pax.builtin_plugins.coder_skill_commands', 'SkillCommands'))
+        assert [(kind.__module__, kind.__qualname__) for kind in bound_types(loaded)] == named
         assert ([command.name for command in loaded.commands], output.getvalue()) == (['review'], '')
+
+        await commands_of(loaded).execute_async('/review app.py')
+        await loaded.dispatch(TurnStart(text='/review app.py'))
+        session = Session(
+            create_stock_agent(TestModel(call_tools=[], custom_output_text='done')),
+            deps=None,
+            workspace=project,
+            plugins=[*loaded.capabilities],
+        )
+        result = await session.prompt('/review app.py')
+        assert '- review: Help with the task.' in first_instructions(result.all_messages())
+        request = result.new_messages()[0]
+        assert isinstance(request, ModelRequest)
+        [prompt] = [part.content for part in request.parts if isinstance(part, UserPromptPart)]
+        assert isinstance(prompt, str) and prompt.endswith('Review app.py.')
+
+        # A run in another folder, such as an ACP session's, reads that folder's skills up to its git root.
+        elsewhere = tmp_path / 'elsewhere'
+        (elsewhere / '.git').mkdir(parents=True)
+        write_skill(elsewhere / '.agents' / 'skills', 'deploy', description='Elsewhere deploy.')
+        (elsewhere / 'app').mkdir()
+        agent = Agent(TestModel(call_tools=[], custom_output_text='done'), deps_type=type(None))
+        there = await agent.run('go', capabilities=[*loaded.capabilities, WindowsWorkspace[None](elsewhere / 'app')])
+        assert '- deploy: Elsewhere deploy.' in first_instructions(there.all_messages())
 
     @pytest.mark.parametrize('supplies_workspace', [False, True], ids=['no-workspace', 'sandbox'])
     async def test_skills_load_beside_a_plugin_capability_function(
