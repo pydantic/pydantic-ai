@@ -30,7 +30,7 @@ from pydantic_ai.messages import (
     ModelResponse,
     ToolReturn,
 )
-from pydantic_ai.tools import ToolDefinition
+from pydantic_ai.tools import ToolAnnotations, ToolDefinition
 from pydantic_ai.toolsets._capability_owned import CapabilityOwnedToolset
 from pydantic_ai.toolsets._instruction_collection import (
     collect_toolset_instructions,
@@ -40,6 +40,7 @@ from pydantic_ai.toolsets.wrapper import WrapperToolset
 
 if TYPE_CHECKING:
     from pydantic_ai.capabilities.abstract import AbstractCapability
+    from pydantic_ai.durable_exec import DurabilityEngineSpec
 
 LOAD_CAPABILITY_TOOL_NAME = 'load_capability'
 DEFERRED_TOOLS_PLACEHOLDER_NAME = 'pydantic_ai_deferred_tools'
@@ -101,6 +102,7 @@ class DeferredCapabilityLoaderToolset(WrapperToolset[AgentDepsT]):
             description=LOAD_CAPABILITY_TOOL_DESCRIPTION,
             parameters_json_schema=_LOAD_CAPABILITY_SCHEMA,
             tool_kind=CAPABILITY_LOAD_KIND,
+            annotations=ToolAnnotations(model_facing=True),
         )
 
         load_tool = ToolsetTool(
@@ -186,15 +188,18 @@ class DeferredCapabilityLoaderToolset(WrapperToolset[AgentDepsT]):
         whatever was entered exits and the capability stays unloaded, with no `on_deactivate` for it: the model reads
         why. The failure is a `ModelRetry`, charged to the `load_capability` tool's retries like any other, so a later
         load tries again until they're spent; then it's a `ToolFailed` saying so, which ends neither the run nor the
-        retries. Where the engine replays container code that connects MCP servers outside any recorded unit, the
-        error propagates instead, so the invocation fails and retries.
+        retries. Where a replay of the durable container could set up the toolsets successfully after this failure, the
+        error propagates instead, so the invocation fails and retries. An error the durable engine raises to suspend the
+        run or fail a diverged replay always propagates, unchanged.
         """
         owned = owned_toolsets(self, capability)
-        activated_before = set(ctx._activated_capabilities)  # pyright: ignore[reportPrivateUsage]
+        activated: list[AbstractCapability[AgentDepsT]] = []
+        spec = durable_container_spec(list(ctx.capabilities.values()))
+        engine_errors = (*spec.control_flow_error_types, *spec.nondeterminism_error_types) if spec is not None else ()
         try:
             for toolset in owned:
                 await toolset.activate_and_list_tools(ctx)
-            await activate_capabilities(ctx, loading=capability_id)
+            activated = await activate_capabilities(ctx, loading=capability_id)
             loaded_ctx = replace(ctx, loaded_capability_ids={*ctx.loaded_capability_ids, capability_id})
             return {name: tool.tool_def for name, tool in (await self.wrapped.get_tools(loaded_ctx)).items()}
         except BaseException as error:
@@ -202,37 +207,35 @@ class DeferredCapabilityLoaderToolset(WrapperToolset[AgentDepsT]):
             # activated either way, and the cleanup is shielded so the cancellation can't skip it.
             rollback_errors: list[Exception] = []
             with anyio.CancelScope(shield=True):
-                rollback_errors = await roll_back_activation(ctx, since=activated_before)
+                rollback_errors = await roll_back_activation(ctx, activated)
                 for toolset in owned:
                     # A failing exit is secondary to the load error, which is chained, and its message can hold
                     # credentials, so it mustn't replace the sanitized error or stop the other toolsets from exiting.
                     with suppress(Exception):
                         await toolset.deactivate()
-            # A cancellation, or the error a durable engine suspends the container with (an `on_activate` that
-            # waits durably on Absurd or pgtask), passes through unchanged: turning it into a failed load would
-            # let the task run on past a wait it never recorded.
-            spec = durable_container_spec(list(ctx.capabilities.values()))
-            if not isinstance(error, Exception) or (
-                spec is not None and isinstance(error, spec.control_flow_error_types)
-            ):
+            # A cancellation, the error a durable engine suspends the container with (an `on_activate` that
+            # waits durably on Absurd or pgtask), or the one it fails a diverged replay with passes through
+            # unchanged: turning it into a failed load would let the task run on past a wait it never recorded.
+            if not isinstance(error, Exception) or isinstance(error, engine_errors):
                 raise
             if rollback_errors:
                 error = ExceptionGroup(
                     'Loading the capability failed, and so did rolling back its activation', [error, *rollback_errors]
                 )
-            _raise_load_failure(ctx, capability_id, error)
+            _raise_load_failure(ctx, capability_id, error, spec)
 
 
-def _raise_load_failure(ctx: RunContext[Any], capability_id: str, error: Exception) -> NoReturn:
+def _raise_load_failure(
+    ctx: RunContext[Any], capability_id: str, error: Exception, spec: DurabilityEngineSpec | None
+) -> NoReturn:
     """Raise what a failed load of `capability_id` becomes, once nothing of it is left entered or activated."""
-    if _connects_in_replayed_container_code(ctx):
-        # Connecting happens in container code no unit records, so on a replay the connect may succeed where
-        # this one failed, and the run would take the success branch against the recorded failure's
-        # response. Failing the invocation retries it, as a connect failure at run start does. What the engine
-        # records is the message, naming the error's type alone, as for the model: the error's own message can
-        # hold a URL with credentials in its query. Our own errors (a misconfiguration, a limit, a model API
-        # error) are raised as they are, so the engine treats them as it does elsewhere instead of as a failure
-        # worth retrying.
+    if _replay_may_not_fail_alike(spec):
+        # Nothing records this failure, so on a replay the setup may succeed where this one failed, and the run
+        # would take the success branch against the recorded failure's response. Failing the invocation retries
+        # it, as a connect failure at run start does. What the engine records is the message, naming the error's
+        # type alone, as for the model: the error's own message can hold a URL with credentials in its query. Our
+        # own errors (a misconfiguration, a limit, a model API error) are raised as they are, so the engine treats
+        # them as it does elsewhere instead of as a failure worth retrying.
         if isinstance(error, UserError | AgentRunError):
             raise error
         raise RuntimeError(
@@ -245,10 +248,15 @@ def _raise_load_failure(ctx: RunContext[Any], capability_id: str, error: Excepti
     raise exception(template.format(capability_id=capability_id, error=_describe_error(error))) from error
 
 
-def _connects_in_replayed_container_code(ctx: RunContext[Any]) -> bool:
-    """Whether the run's durable engine replays container code and enters MCP toolsets in it, unrecorded."""
-    spec = durable_container_spec(list(ctx.capabilities.values()))
-    return spec is not None and spec.replays_orchestrator_code and spec.toolset_lifecycles.get('mcp') == 'enter-always'
+def _replay_may_not_fail_alike(spec: DurabilityEngineSpec | None) -> bool:
+    """Whether a replay of the durable container `spec` describes could set up a load's toolsets where this run failed.
+
+    It can when the engine replays container code and either doesn't record a durable unit's failure, so the
+    connecting or listing unit runs again, or enters MCP toolsets in container code, which no unit records.
+    """
+    if spec is None or not spec.replays_orchestrator_code:
+        return False
+    return not spec._records_unit_failures or spec.toolset_lifecycles.get('mcp') == 'enter-always'  # pyright: ignore[reportPrivateUsage]
 
 
 def owned_toolsets(
@@ -449,7 +457,7 @@ def _part_of_unloaded_group_message(ctx: RunContext[Any], capability_id: str) ->
         for group_id, group in ctx.capabilities.items()
         if group.defer_loading is True
         and group_id not in ctx.loaded_capability_ids
-        and any(inner is capability for inner in _beneath(group))
+        and any(inner is capability for inner in registered_beneath(group))
     ]
     names = ' or '.join(repr(group_id) for group_id in groups)
     return (
@@ -493,7 +501,7 @@ def capability_tool_names(tool_defs: Mapping[str, ToolDefinition], capability_id
     return sorted(name for name, tool_def in tool_defs.items() if tool_def.capability_id == capability_id)
 
 
-def _beneath(capability: AbstractCapability[Any]) -> list[AbstractCapability[Any]]:
+def registered_beneath(capability: AbstractCapability[Any]) -> list[AbstractCapability[Any]]:
     """What `capability` registers beneath itself: `apply` visits the capability first."""
     visited: list[AbstractCapability[Any]] = []
     capability.apply(visited.append)

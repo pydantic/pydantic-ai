@@ -10,6 +10,7 @@ import pytest
 
 from pydantic_ai import (
     Agent,
+    BinaryContent,
     ModelMessage,
     ModelRequest,
     ModelRequestPart,
@@ -18,19 +19,22 @@ from pydantic_ai import (
     TextPart,
     ToolCallPart,
     ToolReturnPart,
+    UserContent,
     UserPromptPart,
     capture_run_messages,
 )
-from pydantic_ai.capabilities import HistoryProcessor, Hooks, ProcessHistory, ReinjectSystemPrompt
-from pydantic_ai.exceptions import UserError
+from pydantic_ai.capabilities import FileUnderstanding, HistoryProcessor, Hooks, ProcessHistory, ReinjectSystemPrompt
+from pydantic_ai.exceptions import RetryModelRequest, UserError
 from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.tools import RunContext
 from pydantic_ai.usage import RequestUsage
 
 from ._inline_snapshot import snapshot
 from .append_only import inject_clock
 from .conftest import IsDatetime, IsInstance, IsStr
+from .function_model_prefix import HOOK_REWRITES_REQUEST
 
 
 @pytest.fixture
@@ -2505,6 +2509,366 @@ async def test_resumed_tool_loop_excludes_resumed_request_when_a_processor_remov
     assert new_messages == RESUMED_TOOL_LOOP_NEW_MESSAGES[change]
     resumed_request = result.all_messages()[-len(new_messages) - 1]
     assert resumed_request.parts[-1] == UserPromptPart(content='Original prompt', timestamp=IsDatetime())
+
+
+@pytest.mark.moves_cache_prefix(reason='the dynamic system prompt renders differently on every step, by design')
+@pytest.mark.parametrize('change', ['remove_after', 'insert_after', 'copy_and_remove_after'])
+async def test_resumed_tool_loop_follows_a_resumed_request_reinjection_rebuilds_on_a_later_step(
+    change: Literal['remove_after', 'insert_after', 'copy_and_remove_after'],
+):
+    """
+    With `ReinjectSystemPrompt(replace_existing=True)` and a dynamic system prompt that renders differently on
+    every step, reinjection rebuilds the resumed request on the step after a tool call too. On that step, a history
+    processor removes the message after it, inserts one after it, or replaces it with a copy sharing its parts and
+    removes the message after it. The rebuilt request keeps the resumed request's other parts, so the boundary
+    follows it. A message added this run stays in `new_messages()`, and the resumed request stays out.
+    Regression test for https://github.com/pydantic/pydantic-ai/issues/15205.
+
+    Not a VCR test: `new_messages()` depends only on how the run changes the history between model requests, which
+    no provider response affects.
+    """
+
+    call_count = 0
+
+    def model_function(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        nonlocal call_count
+        call_count += 1
+        if call_count == 1:
+            return ModelResponse(parts=[ToolCallPart(tool_name='my_tool', args={}, tool_call_id='tool_call_1')])
+        return ModelResponse(parts=[TextPart(content='done')])
+
+    def change_history(messages: list[ModelMessage]) -> list[ModelMessage]:
+        # Once the tool result is back, the history is the greeting, the resumed request, the tool-call
+        # response and the tool result.
+        if len(messages) != 4:
+            return messages
+        if change == 'remove_after':
+            return [*messages[:2], *messages[3:]]
+        if change == 'insert_after':
+            return [*messages[:2], ModelRequest(parts=[UserPromptPart(content='Note')]), *messages[2:]]
+        # `replace` shares the request's parts list with the copy.
+        return [messages[0], replace(messages[1], metadata={'tag': 'x'}), *messages[3:]]
+
+    agent = Agent(
+        FunctionModel(model_function, model_name='test'),
+        capabilities=[ReinjectSystemPrompt(replace_existing=True), ProcessHistory(change_history)],
+    )
+    renders = 0
+
+    @agent.system_prompt(dynamic=True)
+    def server_prompt() -> str:
+        nonlocal renders
+        renders += 1
+        return f'Server prompt {renders}'
+
+    @agent.tool_plain
+    def my_tool() -> str:
+        return 'tool result'
+
+    message_history: list[ModelMessage] = [
+        ModelResponse(parts=[TextPart(content='Hello!')]),
+        ModelRequest(parts=[UserPromptPart(content='Original prompt')]),
+    ]
+    result = await agent.run(message_history=message_history)
+
+    new_messages = result.new_messages()
+    assert (
+        new_messages == RESUMED_TOOL_LOOP_NEW_MESSAGES['insert_after' if change == 'insert_after' else 'remove_after']
+    )
+    # The resumed request, rebuilt with the prompt the second step rendered.
+    assert result.all_messages()[-len(new_messages) - 1].parts == snapshot(
+        [
+            SystemPromptPart(content='Server prompt 2', timestamp=IsDatetime(), dynamic_ref=server_prompt.__qualname__),
+            UserPromptPart(content='Original prompt', timestamp=IsDatetime()),
+        ]
+    )
+
+
+@pytest.mark.moves_cache_prefix(reason=HOOK_REWRITES_REQUEST)
+async def test_resumed_tool_loop_follows_a_resumed_request_a_processor_rewrites_by_its_system_prompt():
+    """
+    With `ReinjectSystemPrompt(replace_existing=True)` and a system prompt that renders the same on every step, the
+    prompt reinjection put in the resumed request stays in place. On the step after a tool call, a history processor
+    replaces the request's user prompt, keeping the system prompt, and removes the message after it. The system
+    prompt is the one part the rewritten request keeps, so the boundary follows it.
+
+    Not a VCR test: `new_messages()` depends only on how the run changes the history between model requests, which
+    no provider response affects.
+    """
+
+    call_count = 0
+
+    def model_function(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        nonlocal call_count
+        call_count += 1
+        if call_count == 1:
+            return ModelResponse(parts=[ToolCallPart(tool_name='my_tool', args={}, tool_call_id='tool_call_1')])
+        return ModelResponse(parts=[TextPart(content='done')])
+
+    def rewrite_prompt(messages: list[ModelMessage]) -> list[ModelMessage]:
+        # Once the tool result is back, the history is the greeting, the resumed request, the tool-call
+        # response and the tool result.
+        if len(messages) != 4:
+            return messages
+        resumed = messages[1]
+        assert isinstance(resumed, ModelRequest)
+        kept = [part for part in resumed.parts if isinstance(part, SystemPromptPart)]
+        return [messages[0], replace(resumed, parts=[*kept, UserPromptPart(content='Rewritten prompt')]), messages[3]]
+
+    agent = Agent(
+        FunctionModel(model_function, model_name='test'),
+        system_prompt='Server prompt',
+        capabilities=[ReinjectSystemPrompt(replace_existing=True), ProcessHistory(rewrite_prompt)],
+    )
+
+    @agent.tool_plain
+    def my_tool() -> str:
+        return 'tool result'
+
+    message_history: list[ModelMessage] = [
+        ModelResponse(parts=[TextPart(content='Hello!')]),
+        ModelRequest(parts=[UserPromptPart(content='Original prompt')]),
+    ]
+    result = await agent.run(message_history=message_history)
+
+    new_messages = result.new_messages()
+    assert new_messages == RESUMED_TOOL_LOOP_NEW_MESSAGES['remove_after']
+    assert result.all_messages()[-len(new_messages) - 1].parts == snapshot(
+        [
+            SystemPromptPart(content='Server prompt', timestamp=IsDatetime()),
+            UserPromptPart(content='Rewritten prompt', timestamp=IsDatetime()),
+        ]
+    )
+
+
+@pytest.mark.parametrize('change', ['remove_after', 'insert_after', None])
+@pytest.mark.parametrize('retry_once', [False, True], ids=['no_retry', 'retry'])
+@pytest.mark.parametrize('with_file', [True, False], ids=['file', 'no_file'])
+async def test_resumed_tool_loop_excludes_resumed_request_that_file_understanding_rewrote(
+    with_file: bool, retry_once: bool, change: Literal['remove_after', 'insert_after'] | None
+):
+    """
+    When the resumed request holds a file the model can't read, `FileUnderstanding` replaces it in history with a copy
+    that records the file's description, after the resuming step tracked the request. A later `prepare_model_request`
+    hook may retry that first attempt, whose retry finds the description recorded and records nothing. On the step
+    after a tool call, a history processor removes the message after the resumed request, inserts one there, or
+    changes nothing: the boundary has to land right after the rewritten request, as it does for the same run without
+    the file. Regression test for https://github.com/pydantic/pydantic-ai/issues/15232.
+
+    Not a VCR test: `new_messages()` depends only on how the run changes the history between model requests, which
+    no provider response affects.
+    """
+
+    call_count = 0
+
+    def model_function(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        nonlocal call_count
+        call_count += 1
+        if call_count == 1:
+            return ModelResponse(parts=[ToolCallPart(tool_name='my_tool', args={}, tool_call_id='tool_call_1')])
+        return ModelResponse(parts=[TextPart(content='done')])
+
+    def describe(_messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[TextPart(content='A chart.')])
+
+    def change_history(messages: list[ModelMessage]) -> list[ModelMessage]:
+        # Once the tool result is back, the history is the resumed request, the tool-call response and the tool result.
+        if len(messages) != 3:
+            return messages
+        if change == 'remove_after':
+            return [messages[0], messages[2]]
+        if change == 'insert_after':
+            return [messages[0], ModelRequest(parts=[UserPromptPart(content='Note')]), *messages[1:]]
+        return messages
+
+    retried = False
+
+    async def retry_first_attempt(_ctx: RunContext, request_context: ModelRequestContext) -> ModelRequestContext:
+        nonlocal retried
+        if retry_once and not retried:
+            retried = True
+            raise RetryModelRequest()
+        return request_context
+
+    agent = Agent(
+        FunctionModel(model_function, model_name='test', profile=ModelProfile(supports_image_input=False)),
+        capabilities=[
+            FileUnderstanding(fallback_subagent_model=FunctionModel(describe)),
+            ProcessHistory(change_history),
+            Hooks(prepare_model_request=retry_first_attempt),
+        ],
+    )
+
+    @agent.tool
+    async def my_tool(_ctx: RunContext) -> str:
+        return 'tool result'
+
+    content: list[UserContent] = ['Describe this.']
+    if with_file:
+        content.append(BinaryContent(b'\x89PNG', media_type='image/png'))
+    result = await agent.run(message_history=[ModelRequest(parts=[UserPromptPart(content=content)])])
+
+    assert retried == retry_once
+    # `FileUnderstanding` rewrote the resumed request only when it held the file.
+    assert ('__pydantic_ai__' in (result.all_messages()[0].metadata or {})) == with_file
+    # The copy keeps the request's parts.
+    assert result.all_messages()[0].parts == [UserPromptPart(content=content, timestamp=IsDatetime())]
+    # Only the messages after the resumed request are new, an inserted one included.
+    assert result.new_messages() == result.all_messages()[1:]
+
+
+async def test_resumed_tool_loop_keeps_out_a_request_a_prepare_hook_inserts_ahead_of_one_file_understanding_rewrote():
+    """
+    On the step `FileUnderstanding` replaces the resumed request with a copy recording a file's description, a later
+    `prepare_model_request` hook inserts a request ahead of it through `ctx.messages`. Where the request was, the
+    history now holds the inserted one, which must not be taken for the resumed request: on the next step, which
+    inserts a message after the resumed request, the copy and the request ahead of it stay out of `new_messages()`.
+
+    Not a VCR test: `new_messages()` depends only on how the run changes the history between model requests, which
+    no provider response affects.
+    """
+
+    call_count = 0
+
+    def model_function(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        nonlocal call_count
+        call_count += 1
+        if call_count == 1:
+            return ModelResponse(parts=[ToolCallPart(tool_name='my_tool', args={}, tool_call_id='tool_call_1')])
+        return ModelResponse(parts=[TextPart(content='done')])
+
+    def describe(_messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[TextPart(content='A chart.')])
+
+    async def insert_ahead(ctx: RunContext, request_context: ModelRequestContext) -> ModelRequestContext:
+        # Only on the first step, while the resumed request is the whole history.
+        if len(ctx.messages) == 1:
+            ctx.messages.insert(0, ModelRequest(parts=[UserPromptPart(content='Context')]))
+        return request_context
+
+    def insert_after(messages: list[ModelMessage]) -> list[ModelMessage]:
+        # Once the tool result is back, the history is the inserted request, the resumed request, the tool-call
+        # response and the tool result.
+        if len(messages) != 4:
+            return messages
+        return [*messages[:2], ModelRequest(parts=[UserPromptPart(content='Note')]), *messages[2:]]
+
+    agent = Agent(
+        FunctionModel(model_function, model_name='test', profile=ModelProfile(supports_image_input=False)),
+        capabilities=[
+            FileUnderstanding(fallback_subagent_model=FunctionModel(describe)),
+            ProcessHistory(insert_after),
+            Hooks(prepare_model_request=insert_ahead),
+        ],
+    )
+
+    @agent.tool
+    async def my_tool(_ctx: RunContext) -> str:
+        return 'tool result'
+
+    image = BinaryContent(b'\x89PNG', media_type='image/png')
+    result = await agent.run(message_history=[ModelRequest(parts=[UserPromptPart(content=['Describe this.', image])])])
+
+    inserted_ahead, resumed = result.all_messages()[:2]
+    assert inserted_ahead.parts == [UserPromptPart(content='Context', timestamp=IsDatetime())]
+    assert '__pydantic_ai__' in (resumed.metadata or {})
+    assert result.new_messages() == result.all_messages()[2:]
+
+
+@pytest.mark.parametrize('replacement', ['request', 'response'])
+async def test_resumed_tool_loop_boundary_after_a_prepare_hook_replaces_the_resumed_request(
+    replacement: Literal['request', 'response'],
+):
+    """
+    On the first step, a `prepare_model_request` hook replaces the resumed request in history through `ctx.messages`.
+    A request in its place stands for the resumed request, as the pinned position does, so it stays out of
+    `new_messages()` when the next step inserts a message after it. A response in its place is not taken for the
+    resumed request, and the pinned position keeps the boundary right after it.
+
+    Not a VCR test: `new_messages()` depends only on how the run changes the history between model requests, which
+    no provider response affects.
+    """
+
+    call_count = 0
+
+    def model_function(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        nonlocal call_count
+        call_count += 1
+        if call_count == 1:
+            return ModelResponse(parts=[ToolCallPart(tool_name='my_tool', args={}, tool_call_id='tool_call_1')])
+        return ModelResponse(parts=[TextPart(content='done')])
+
+    async def replace_resumed(ctx: RunContext, request_context: ModelRequestContext) -> ModelRequestContext:
+        # Only on the first step, while the resumed request is the whole history.
+        if len(ctx.messages) == 1:
+            ctx.messages[0] = (
+                ModelRequest(parts=[UserPromptPart(content='Other')])
+                if replacement == 'request'
+                else ModelResponse(parts=[TextPart(content='Other')])
+            )
+        return request_context
+
+    def insert_after(messages: list[ModelMessage]) -> list[ModelMessage]:
+        # Once the tool result is back, the history is the replacement, the tool-call response and the tool result.
+        if replacement == 'response' or len(messages) != 3:
+            return messages
+        return [messages[0], ModelRequest(parts=[UserPromptPart(content='Note')]), *messages[1:]]
+
+    agent = Agent(
+        FunctionModel(model_function, model_name='test'),
+        capabilities=[ProcessHistory(insert_after), Hooks(prepare_model_request=replace_resumed)],
+    )
+
+    @agent.tool
+    async def my_tool(_ctx: RunContext) -> str:
+        return 'tool result'
+
+    result = await agent.run(message_history=[ModelRequest(parts=[UserPromptPart(content='Original prompt')])])
+
+    assert isinstance(result.all_messages()[0], ModelRequest if replacement == 'request' else ModelResponse)
+    assert result.new_messages() == result.all_messages()[1:]
+
+
+async def test_resumed_tool_loop_counts_an_inserted_copy_of_the_resumed_request_with_empty_metadata_as_new():
+    """
+    On the step after a tool call, a history processor restores the resumed request as a deep copy, and inserts after
+    it a copy that differs only in having empty `metadata` where the resumed request has none. Value matching has to
+    keep telling them apart: the restored copy is the resumed request, and the inserted one is new.
+
+    Not a VCR test: `new_messages()` depends only on how the run changes the history between model requests, which
+    no provider response affects.
+    """
+
+    call_count = 0
+
+    def model_function(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        nonlocal call_count
+        call_count += 1
+        if call_count == 1:
+            return ModelResponse(parts=[ToolCallPart(tool_name='my_tool', args={}, tool_call_id='tool_call_1')])
+        return ModelResponse(parts=[TextPart(content='done')])
+
+    def restore_and_insert_copy(messages: list[ModelMessage]) -> list[ModelMessage]:
+        # Once the tool result is back, the history is the resumed request, the tool-call response and the tool result.
+        if len(messages) != 3:
+            return messages
+        restored = deepcopy(messages[0])
+        return [restored, replace(restored, metadata={}), *messages[1:]]
+
+    agent = Agent(
+        FunctionModel(model_function, model_name='test'), capabilities=[ProcessHistory(restore_and_insert_copy)]
+    )
+
+    @agent.tool
+    async def my_tool(_ctx: RunContext) -> str:
+        return 'tool result'
+
+    result = await agent.run(message_history=[ModelRequest(parts=[UserPromptPart(content='Original prompt')])])
+
+    resumed, inserted = result.all_messages()[:2]
+    assert resumed.metadata is None
+    assert inserted.metadata == {}
+    assert result.new_messages() == result.all_messages()[1:]
 
 
 @pytest.mark.parametrize('prompt_changes', [False, True])

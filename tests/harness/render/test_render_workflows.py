@@ -15,7 +15,7 @@ from inline_snapshot import snapshot
 from pydantic import TypeAdapter
 from render.workflows import TaskContext, TaskDefinition, TaskRunMetadata, Workflows
 
-from pydantic_ai import Agent, FunctionToolset, RunContext
+from pydantic_ai import Agent, FunctionToolset, RunContext, Tool
 from pydantic_ai.capabilities import AbstractCapability, durable_operation
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
@@ -38,7 +38,14 @@ from pydantic_ai_harness.tool_output_limits import Band, LocalFileOverflowStore,
 from tests.function_model_prefix import TOOLS_CHANGE_MID_RUN
 from tests.wrapped_retry_toolsets import call_probe_once, call_while_listed, failing_toolset, snapshot_probe_toolset
 
-from .conftest import RecordingTaskContext, RecordingWorkflows, ToolTaskConcurrency, mcp_toolset, run_agent_in_task
+from .conftest import (
+    RecordingTaskContext,
+    RecordingWorkflows,
+    ToolTaskConcurrency,
+    mcp_dependency_installed,
+    mcp_toolset,
+    run_agent_in_task,
+)
 
 P = ParamSpec('P')
 R = TypeVar('R')
@@ -371,6 +378,69 @@ async def test_prefixed_dynamic_tool_child_tasks_keep_context_snapshots() -> Non
     )
 
 
+@pytest.mark.parametrize(
+    ('rebuilt', 'difference'),
+    [
+        pytest.param('requires_approval', "`kind` is 'unapproved' rather than 'function'", id='requires_approval'),
+        pytest.param('other_arguments', '`parameters_json_schema` differs', id='other_arguments'),
+    ],
+)
+async def test_refuses_dynamic_tool_rebuilt_differently_in_child_task(rebuilt: str, difference: str) -> None:
+    """A tool the factory rebuilds differently in the call's child task is refused, not run under the dispatched one.
+
+    The factory sees the call's `usage.requests`, one higher than discovery did, and returns another `refund` tool:
+    one that requires approval the run never asked for, or one that takes other arguments.
+    """
+    ran: list[str] = []
+
+    async def preview(amount: int) -> str:
+        ran.append('preview')  # pragma: no cover
+        return f'would refund {amount}'  # pragma: no cover
+
+    async def execute(amount: int) -> str:
+        ran.append('execute')  # pragma: no cover
+        return f'refunded {amount}'  # pragma: no cover
+
+    async def execute_with_reason(amount: int, reason: str = 'unspecified') -> str:
+        ran.append('execute_with_reason')  # pragma: no cover
+        return f'refunded {amount}: {reason}'  # pragma: no cover
+
+    rebuilt_tools = {
+        'requires_approval': Tool(execute, name='refund', requires_approval=True),
+        'other_arguments': Tool(execute_with_reason, name='refund'),
+    }
+
+    def refund_toolset(ctx: RunContext[None]) -> FunctionToolset[None]:
+        if ctx.usage.requests == 0:
+            return FunctionToolset([Tool(preview, name='refund')])
+        return FunctionToolset([rebuilt_tools[rebuilt]])
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('refund', {'amount': 5})])
+        return ModelResponse(parts=[TextPart('done')])  # pragma: no cover
+
+    runtime = RenderWorkflows[None](Workflows(), deps_type=type(None))
+    agent = Agent[None, str](
+        FunctionModel(model),
+        name=f'rebuilt-dynamic-tool-{rebuilt}',
+        deps_type=type(None),
+        toolsets=[DynamicToolset(refund_toolset, id='refund_toolset')],
+        capabilities=[runtime],
+    )
+
+    with pytest.raises(UserError) as exc_info:
+        await run_agent_in_task(agent, runtime, RecordingTaskContext())
+    assert str(exc_info.value) == (
+        "Tool 'refund' in dynamic toolset 'refund_toolset' was rebuilt inside the durable unit differently from "
+        f'the definition it was discovered with: {difference}. The dynamic toolset function returned a different tool '
+        'for the call than at discovery, so the call was refused rather than run under a definition it does not '
+        'match. Make the function return the same tool for a given name regardless of call-time context such as '
+        '`ctx.usage`, which differs between discovery and the call.'
+    )
+    assert ran == []
+
+
 @pytest.mark.parametrize('metadata', [False, True])
 async def test_dynamic_tool_cannot_opt_out_of_render_child_task(metadata: bool) -> None:
     tools = FunctionToolset[None]()
@@ -659,6 +729,21 @@ async def test_mcp_tool_discovery_and_call_run_as_render_child_tasks() -> None:
     assert 'mcp-support__mcp_server__remote-tools.call_tool' in context.task_names
 
 
+async def test_mcp_app_tool_input_crosses_into_its_render_child_task() -> None:
+    if not mcp_dependency_installed():
+        pytest.skip('mcp not installed')  # pragma: no cover - optional local dependency guard
+    from tests.durable_exec.mcp_app_scenario import mcp_app_model, mcp_app_toolset
+
+    runtime = RenderWorkflows[None](Workflows(), deps_type=type(None))
+    agent = Agent[None, str](
+        mcp_app_model(), name='mcp_app', deps_type=type(None), toolsets=[mcp_app_toolset()], capabilities=[runtime]
+    )
+    context = RecordingTaskContext()
+
+    assert await run_agent_in_task(agent, runtime, context) == "{'city': 'a'}"
+    assert 'mcp_app__mcp_server__app.call_tool' in context.task_names
+
+
 async def test_event_stream_handler_and_buffered_stream_run_as_render_child_tasks() -> None:
     seen: list[AgentStreamEvent] = []
 
@@ -808,16 +893,12 @@ def test_binding_an_agent_inside_a_workflow_is_rejected() -> None:
 
 
 def test_engine_spec_declares_how_workflow_code_runs() -> None:
-    """Workflow code doesn't replay, runs on an ordinary loop, and nothing stops it when it blocks.
+    """Workflow code doesn't replay and runs on an ordinary loop.
 
     Not a VCR test: the spec is a static declaration that involves no provider request for a cassette to cover.
     """
     spec = RenderWorkflows.engine_spec
-    assert (spec.replays_orchestrator_code, spec.thread_wakeable_loop, spec.bounds_blocking_orchestrator_code) == (
-        False,
-        True,
-        False,
-    )
+    assert (spec.replays_orchestrator_code, spec.thread_wakeable_loop) == (False, True)
 
 
 def test_unbound_backend_has_an_actionable_error() -> None:

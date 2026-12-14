@@ -1,0 +1,5 @@
+{
+  "against": "v2.80.0",
+  "reason": "Additive: `PrefectDurability.engine_spec` sets the `DurabilityEngineSpec` field `replays_orchestrator_code=False` explicitly, because the field's default becomes `True` (ruling 976 B). Prefect's value is unchanged and every other field keeps its value.",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/14855"
+}

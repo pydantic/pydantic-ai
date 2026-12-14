@@ -95,7 +95,7 @@ class SessionChannel:
         """The queued input browsers were last sent, so only a change sends it again."""
         self._steered = 0
         self._prompt_images: list[BinaryContent] = []
-        """The last prompt's images, which its run may not have added to the conversation yet."""
+        """The running turn's prompt and steering images, held until its run adds them to the conversation."""
         self._image_ids = ImageIds()
 
     @property
@@ -122,7 +122,6 @@ class SessionChannel:
     def snapshot(self) -> Snapshot:
         conversation = self.session.conversation
         items = history_entries(conversation.messages, image_ids=self._image_ids)
-        self._image_ids.keep([*self._prompt_images, *history_images(conversation.messages)])
         if self.running:
             items += self._turn.items.values()
         service = self.service
@@ -146,14 +145,16 @@ class SessionChannel:
         )
 
     def image(self, image_id: str) -> BinaryContent | None:
-        """The image the transcript lists as `image_id`: the last prompt's, or one of the conversation's prompts."""
-        return self._image_ids.find(image_id)
+        """The image the transcript lists as `image_id`: the running turn's, or one of the conversation's prompts'."""
+        conversation = self.session.conversation.messages
+        held = [*self._prompt_images, *history_images(conversation), *history_images(self.messages)]
+        return next((image for image in held if self._image_ids(image) == image_id), None)
 
     def status(self) -> StatusInfo:
         status = self.session.status
         return StatusInfo(
             model=status.model,
-            activity=status.activity if self.running else 'ready',
+            activity=(status.subagent() or status).agent_activity if self.running else 'ready',
             context_tokens=status.context_tokens,
             context_window=status.window,
             cost=None if status.cost is None else str(status.cost),
@@ -225,7 +226,7 @@ class SessionChannel:
     def _show_steering(self, event: EnqueuedMessagesEvent) -> None:
         for part in delivered_steering(event):
             self._steered += 1
-            # The run's history may not hold these images yet; a snapshot keeps them, as the prompt's.
+            # The run's history may not hold these images yet.
             self._prompt_images += user_images(part)
             self._show(ItemAdded(item=user_item(part, id=f'steer{self._steered}', image_ids=self._image_ids)))
 
@@ -253,6 +254,7 @@ class SessionChannel:
         self.running = False
         self._usage = None
         self._run_messages = None
+        self._prompt_images = []
         self._turn.clear()
         self.publish(
             TurnEnded(

@@ -7,7 +7,7 @@ which no recorded provider exchange shows, so they drive `Agent.run` with a `Fun
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, NoReturn, cast
+from typing import Any, NoReturn
 
 import anyio
 import anyio.lowlevel
@@ -20,6 +20,7 @@ from pydantic_ai.capabilities import (
     Hooks,
     WrapperCapability,
 )
+from pydantic_ai.durable_exec import DurabilityEngineSpec
 from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
 from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.models.function import AgentInfo, FunctionModel
@@ -41,7 +42,8 @@ class _Toolset(FunctionToolset[Any]):
 
         @self.tool_plain
         def lookup() -> str:
-            return f'{name} looked up'  # pragma: no cover — these tests activate the toolset; the model never calls it
+            # These tests activate the toolset; the model never calls it.
+            return f'{name} looked up'  # pragma: no cover
 
     async def get_tools(self, ctx: RunContext[Any]):
         self.listings += 1
@@ -332,6 +334,37 @@ async def test_a_run_that_fails_still_deactivates() -> None:
     assert log[-2:] == ['audit: deactivate', 'audit: toolset exit']
 
 
+async def test_recovering_a_failed_run_does_not_hide_a_failing_on_deactivate() -> None:
+    """`on_run_error` is handed the `on_deactivate` failure, not the node error it ran after, which it could recover."""
+    log: list[str] = []
+    seen: list[BaseException] = []
+
+    def fails(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        raise RuntimeError('model down')
+
+    @dataclass
+    class _RecoversModelDown(AbstractCapability[Any]):
+        async def on_run_error(self, ctx: RunContext[Any], *, error: BaseException) -> AgentRunResult[Any]:
+            seen.append(error)
+            if str(error) == 'model down':  # pragma: no cover
+                # Reached only if it were handed the node error, which this test pins it isn't.
+                return AgentRunResult(output='recovered')
+            raise error
+
+    agent = Agent(
+        FunctionModel(fails),
+        capabilities=[_RecoversModelDown(), _recorder('audit', log, fail_deactivate=True)],
+    )
+
+    with pytest.raises(RuntimeError, match='audit cannot deactivate') as exc_info:
+        async with agent.iter('hi') as agent_run:
+            async for _ in agent_run:
+                pass
+
+    assert [str(error) for error in seen] == ['audit cannot deactivate']
+    assert str(exc_info.value.__context__) == 'model down'
+
+
 async def test_a_run_whose_metadata_fails_to_resolve_still_deactivates() -> None:
     log: list[str] = []
 
@@ -554,6 +587,52 @@ async def test_a_load_whose_tool_listing_fails_after_activation_deactivates_it_b
     )
 
 
+async def test_a_failed_load_does_not_deactivate_a_sibling_load_from_the_same_response() -> None:
+    """A load that fails rolls back only what it activated, not a load of another capability running beside it."""
+    log: list[str] = []
+    audit_activated = anyio.Event()
+
+    @dataclass
+    class _Audit(_Recorder):
+        async def on_activate(self, ctx: RunContext[Any]) -> None:
+            await super().on_activate(ctx)
+            audit_activated.set()
+
+    @dataclass
+    class _Billing(_Recorder):
+        async def on_activate(self, ctx: RunContext[Any]) -> None:
+            # Its listing fails only once the sibling load's activation has landed.
+            await audit_activated.wait()
+            await super().on_activate(ctx)
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        log.append('model request')
+        if len(messages) == 1:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart('load_capability', {'id': 'billing'}),
+                    ToolCallPart('load_capability', {'id': 'audit'}),
+                ]
+            )
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(
+        FunctionModel(model_fn),
+        capabilities=[
+            _Billing(log=log, id='billing', description='The billing.', defer_loading=True, fail_relisting=True),
+            _Audit(log=log, id='audit', description='The audit.', defer_loading=True),
+        ],
+    )
+
+    result = await agent.run('hi')
+
+    assert result.output == 'done'
+    # The audit load succeeded, so it stays active until the run ends and is deactivated once, then.
+    assert log.count('audit: activate (active=True)') == 1
+    assert log.count('audit: deactivate') == 1
+    assert log[-2:] == ['audit: deactivate', 'audit: toolset exit']
+
+
 async def test_a_cancelled_activation_of_a_group_deactivates_the_children_it_had_activated() -> None:
     log: list[str] = []
     group = CombinedCapability[Any](
@@ -630,9 +709,11 @@ async def test_a_load_that_fails_and_cannot_deactivate_what_it_activated_reports
     raised: list[Exception] = []
     original = _deferred_capability_loader._raise_load_failure  # pyright: ignore[reportPrivateUsage]
 
-    def record(ctx: RunContext[Any], capability_id: str, error: Exception) -> NoReturn:
+    def record(
+        ctx: RunContext[Any], capability_id: str, error: Exception, spec: DurabilityEngineSpec | None
+    ) -> NoReturn:
         raised.append(error)
-        original(ctx, capability_id, error)
+        original(ctx, capability_id, error, spec)
 
     # The model is only told the first failure's type, so capture the full error the load fails with.
     monkeypatch.setattr(_deferred_capability_loader, '_raise_load_failure', record)
@@ -645,9 +726,9 @@ async def test_a_load_that_fails_and_cannot_deactivate_what_it_activated_reports
     assert 'billing: deactivate' in log
     assert log.count('billing: toolset exit') == 1
     [error] = raised
-    assert isinstance(error, ExceptionGroup)
-    failures = cast('ExceptionGroup[Exception]', error).exceptions
-    assert [str(failure) for failure in failures] == ['listing failed', 'billing cannot deactivate']
+    with pytest.raises(ExceptionGroup) as exc_info:  # types the group's exceptions, as the tests above do
+        raise error
+    assert [str(failure) for failure in exc_info.value.exceptions] == ['listing failed', 'billing cannot deactivate']
 
 
 async def test_wrappers_and_hooks_receive_the_pair() -> None:
