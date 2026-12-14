@@ -374,9 +374,9 @@ async def ask_reviewer(ctx: RunContext[None], requests: DeferredToolRequests, to
 
 
 agent = Agent(
-    'openai:gpt-5',
+    '{{ openai:medium }}',
     name='review',
-    capabilities=[AzureDurableTaskDurability(), HandleDeferredToolCalls(ask_reviewer, id='review')],
+    capabilities=[AzureDurableTaskDurability[None](), HandleDeferredToolCalls[None](ask_reviewer, id='review')],
 )
 
 
