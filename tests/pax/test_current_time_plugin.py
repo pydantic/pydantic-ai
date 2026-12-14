@@ -1,4 +1,7 @@
-"""The built-in `current_time` plugin: today's date in this machine's time zone."""
+"""The built-in `current_time` plugin: today's date in this machine's time zone.
+
+Not VCR tests: resolving the zone and building the date instruction are local, with no model request to record.
+"""
 
 from __future__ import annotations
 
