@@ -317,7 +317,7 @@ async def test_codex_login_and_turns_share_lazy_auth(tmp_path: Path, monkeypatch
         instances.append(self)
         return 'Signed in.'
 
-    def model(self: CodexAuth, name: str) -> TestModel:
+    async def model(self: CodexAuth, name: str) -> TestModel:
         assert name == 'openai-codex:test'
         instances.append(self)
         return TestModel(custom_output_text='Connected response')
