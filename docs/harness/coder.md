@@ -171,13 +171,14 @@ The reviewer works in the workspace you pass. [`ReadOnlyWorkspace`](https://pyda
    instruction files are not loaded twice.
 5. [`Skills`](skills.md)`('.agents/skills', '.claude/skills')`, offering the Agent Skills the project ships. Only the
    workspace's project folders in its working directory are read, so personal folders such as `~/.agents/skills` are
-   not; a missing folder is skipped, and when both define a name, `.agents` wins. Two bundled-discovery limits
-   apply, and neither applies to a `Skills` passed as
+   not; a missing folder is skipped, and when both define a name, `.agents` wins. Bundled-discovery limits
+   apply, and none applies to a `Skills` passed as
    `skills=`, which reads what it names without them: a library or `SKILL.md` that
    resolves outside the working directory is skipped (a `.claude/skills` symlinked
-   to a shared checkout elsewhere is skipped too; pass it as `skills=` instead), and
-   a `SKILL.md` the workspace reports as over 1 MiB is skipped before it is read (a backend
-   that reports no size is read uncapped). An explicit `Skills` with the same capability ID replaces the
+   to a shared checkout elsewhere is skipped too; pass it as `skills=` instead). One load looks at no more than
+   100 skill directories and reads no more than 8 MiB of `SKILL.md` files, each at most 1 MiB with at most 64 KiB of
+   frontmatter; the rest are skipped with a warning. A backend that reports no size reads a file before it can tell,
+   so an oversized one is read once, counted, then skipped. An explicit `Skills` with the same capability ID replaces the
    bundled one. For a separate ID, pass `skills=False` to avoid overlapping discovery. Each skill's authority comes from
    its `SKILL.md` in the workspace, so a skill below `'operator'` is offered as data through `list_skills` and
    `load_skill` instead of the catalog the model reads as your instructions. Pass your own `Skills` as `skills=` to use it

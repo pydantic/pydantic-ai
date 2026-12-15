@@ -5,6 +5,7 @@ with real Git. Its global Git config sends the GitHub URL to a local bare reposi
 proxy would send it to GitHub.
 """
 
+import asyncio
 import base64
 import io
 import itertools
@@ -17,6 +18,7 @@ import stat
 import struct
 import subprocess
 import sys
+import threading
 import uuid
 import zlib
 from collections.abc import AsyncIterator, Callable, Iterator, Mapping
@@ -82,6 +84,7 @@ from pydantic_ai_pax.builtin_plugins.sandbox.computer_use import COMPUTER_USE
 from pydantic_ai_pax.builtin_plugins.sandbox.providers import (
     GITHUB_HOSTS,
     GitHubCredential,
+    base as base_provider,
     boxd as boxd_provider,
     daytona as daytona_provider,
     e2b as e2b_provider,
@@ -124,6 +127,7 @@ from pydantic_ai_pax.runtime.session import ConversationWorkspace, ShellLineWork
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from pydantic_ai_pax.runtime.shell_parts import ShellOutputPart
 from pydantic_ai_pax.runtime.workspace_trust import WorkspaceTrust, trust_scope
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.function_model_prefix import REQUEST_SCOPED_PROMPT_DROPPED
 from tests.pax.dialog_script import Back, Pick, ScriptedDialogs, Type
 
@@ -212,6 +216,14 @@ class FakeSandboxBackend(LocalWorkspaceBackend):
         return self._display
 
 
+def _on_event_loop() -> bool:
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return False
+    return True
+
+
 @dataclass
 class FakeProvider:
     """Sandboxes as folders under `root`, whose Git sends `https://github.com/owner/` to `upstream`'s folder."""
@@ -236,9 +248,12 @@ class FakeProvider:
     """When set, `create` waits for it after starting, as a slow provider would."""
     delete_error: Exception | None = None
     close_error: Exception | None = None
+    key_reads_on_loop: list[bool] = field(default_factory=list[bool])
+    """Whether each `missing` and `reopen`, which read the key store, ran on the event loop."""
 
     def missing(self, *, desktop: bool = False) -> str | None:
         del desktop
+        self.key_reads_on_loop.append(_on_event_loop())
         return self.requirement
 
     async def create(
@@ -258,6 +273,7 @@ class FakeProvider:
         return ref, self._backend(ref, env, desktop=desktop)
 
     def reopen(self, ref: WorkspaceRef, *, desktop: bool = False) -> FakeSandboxBackend:
+        self.key_reads_on_loop.append(_on_event_loop())
         self.reopened.append(ref)
         self.reopened_desktop.append(desktop)
         return self._backend(ref, {}, desktop=desktop)
@@ -1127,6 +1143,134 @@ async def test_shell_lines_run_in_the_sandbox(checkout: Path, provider: FakeProv
     ]
 
 
+async def test_a_turn_attaches_its_sandbox_off_the_event_loop(checkout: Path, provider: FakeProvider) -> None:
+    """Attaching reads the key store, so it runs in a worker before the run asks for the workspace."""
+    ref = WorkspaceRef(provider='fake', id='sbx-9')
+    provider.folder(ref).mkdir()
+    session = on_screen(load(checkout), checkout)
+    session.replace_messages(worked_in(ref))
+    await session.prompt('go')
+    assert provider.reopened == [ref]
+    assert provider.key_reads_on_loop == [False, False]
+
+
+async def test_a_sandbox_that_cannot_be_attached_fails_the_run_off_the_event_loop(
+    checkout: Path, provider: FakeProvider
+) -> None:
+    ref = WorkspaceRef(provider='fake', id='sbx-9')
+    provider.requirement = 'Save FAKE_API_KEY in /keys.'
+    session = on_screen(load(checkout), checkout)
+    session.replace_messages(worked_in(ref))
+    with pytest.raises(UserError, match='Save FAKE_API_KEY'):
+        await session.prompt('go')
+    assert provider.key_reads_on_loop == [False]
+
+
+class _WatchedLock:
+    """A sandbox's `_opening` lock, which says when a second caller waits for it."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._tries = 0
+        self.contended = threading.Event()
+
+    def __enter__(self) -> None:
+        self._tries += 1
+        if self._tries == 2:
+            self.contended.set()
+        self._lock.acquire()
+
+    def __exit__(self, *exc_info: object) -> None:
+        self._lock.release()
+
+
+@pytest.mark.parametrize('second', ['attach', 'close'])
+async def test_an_attach_still_running_is_shared_and_closed(
+    checkout: Path, provider: FakeProvider, monkeypatch: pytest.MonkeyPatch, second: Literal['attach', 'close']
+) -> None:
+    """Another attach, as the watch link's mint makes beside a run, or a `close` waits for an attach still reopening.
+
+    So the sandbox is reopened once, and the backend that attach makes is closed.
+    """
+    reopening, release = threading.Event(), threading.Event()
+    reopen = provider.reopen
+
+    def blocked_reopen(ref: WorkspaceRef, *, desktop: bool = False) -> FakeSandboxBackend:
+        reopening.set()
+        release.wait(READINESS_WAIT_TIMEOUT)
+        return reopen(ref, desktop=desktop)
+
+    monkeypatch.setattr(provider, 'reopen', blocked_reopen)
+    ref = WorkspaceRef(provider='fake', id='sbx-9')
+    plugin = plugin_of(load(checkout))
+    held = plugin.sandbox(ref)
+    lock = _WatchedLock()
+    monkeypatch.setattr(held, '_opening', lock)
+
+    async def end_session() -> None:
+        await plugin.on_session_end(SessionEnd(reason='exit'))
+
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(held.attach)
+        assert await to_thread.run_sync(reopening.wait, READINESS_WAIT_TIMEOUT)
+        tg.start_soon(held.attach if second == 'attach' else end_session)
+        assert await to_thread.run_sync(lock.contended.wait, READINESS_WAIT_TIMEOUT)
+        release.set()
+    if second == 'attach':
+        await end_session()
+    assert provider.reopened == provider.closed == [ref]
+
+
+async def test_a_desktop_added_while_attaching_is_attached(
+    checkout: Path, provider: FakeProvider, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`/computer-use on` while a worker still reopens the sandbox without the desktop gets it reopened with one."""
+    reopening, release = threading.Event(), threading.Event()
+    reopen = provider.reopen
+
+    def blocked_reopen(ref: WorkspaceRef, *, desktop: bool = False) -> FakeSandboxBackend:
+        reopening.set()
+        release.wait(READINESS_WAIT_TIMEOUT)
+        return reopen(ref, desktop=desktop)
+
+    monkeypatch.setattr(provider, 'reopen', blocked_reopen)
+    ref = WorkspaceRef(provider='fake', id='sbx-9')
+    plugin = plugin_of(load(checkout))
+    held = plugin.sandbox(ref)
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(held.attach)
+        assert await to_thread.run_sync(reopening.wait, READINESS_WAIT_TIMEOUT)
+        held.add_desktop()
+        release.set()
+    assert provider.reopened_desktop == [False, True]
+    await plugin.on_session_end(SessionEnd(reason='exit'))
+    assert provider.closed == [ref, ref]
+
+
+async def test_a_shell_line_attaches_its_sandbox_off_the_event_loop(
+    checkout: Path, provider: FakeProvider, tmp_path: Path
+) -> None:
+    ref = WorkspaceRef(provider='fake', id='sbx-9')
+    provider.folder(ref).mkdir()
+    loaded = load(checkout)
+    shell, _ = sandboxed_shell(loaded, checkout, tmp_path)
+    shell.session.replace_messages(worked_in(ref))
+    shell.send_input('!pwd')
+    shell.send_input('/exit')
+    assert await shell.run() == 'exit'
+    assert provider.reopened == [ref]
+    assert provider.key_reads_on_loop == [False, False]
+
+
+@pytest.mark.parametrize('command', [['fake'], ['local']])
+async def test_workspace_reads_the_key_store_off_the_event_loop(
+    checkout: Path, provider: FakeProvider, monkeypatch: pytest.MonkeyPatch, command: list[str]
+) -> None:
+    monkeypatch.setitem(sandbox.PROVIDERS, 'local fake', provider)
+    await plugin_of(load(checkout)).command(command)
+    assert provider.key_reads_on_loop == [False]
+
+
 @pytest.mark.parametrize('failure', ['stopped', 'deleted', 'unreachable'])
 async def test_a_shell_line_reports_a_sandbox_it_cannot_use(
     checkout: Path,
@@ -1430,7 +1574,7 @@ class TestE2B:
         def not_installed(name: str) -> None:
             return None
 
-        monkeypatch.setattr(e2b_provider, 'find_spec', not_installed)
+        monkeypatch.setattr(base_provider, 'find_spec', not_installed)
         assert e2b.missing() == (
             "E2B support is not installed. Install Pax with it: uv tool install 'pydantic-ai-pax[e2b]'."
         )
@@ -1591,7 +1735,7 @@ class TestBoxd:
         def not_installed(name: str) -> None:
             return None
 
-        monkeypatch.setattr(boxd_provider, 'find_spec', not_installed)
+        monkeypatch.setattr(base_provider, 'find_spec', not_installed)
         assert provider.missing() == (
             "boxd support is not installed. Install Pax with it: uv tool install 'pydantic-ai-pax[boxd]'."
         )
@@ -1715,13 +1859,13 @@ class TestBoxd:
         monkeypatch.setattr(uuid, 'uuid4', lambda: uuid.UUID(int=0))
         if failure == 'machine refused':
             fake.create_errors.append(boxd.APIStatusError('quota exceeded', code='resource_exhausted', grpc_code=8))
-            raised = boxd.APIStatusError
+            raised, match = boxd.APIStatusError, None
         else:
             # boxd put the token itself in the machine instead of a stand-in.
             monkeypatch.setenv('PAX_GITHUB_' + '0' * 32, 'gho_x')
-            raised = RuntimeError
+            raised, match = RuntimeError, 'did not give the machine a stand-in'
         provider = boxd_provider.BoxdProvider(working_dir=str(tmp_path / 'workspace'))
-        with pytest.raises(raised):
+        with pytest.raises(raised, match=match):
             await provider.create(github=GitHubCredential(login='Ada', token='gho_x'))
         assert account.secrets == {}
         assert all(machine.status == 'destroyed' for machine in fake.machines.values())
@@ -2023,7 +2167,7 @@ class TestDaytona:
         )
         save_key(name='DAYTONA_API_KEY', value='dtn_key')
         assert provider.missing() is None
-        monkeypatch.setattr(daytona_provider, 'find_spec', not_installed)
+        monkeypatch.setattr(base_provider, 'find_spec', not_installed)
         assert provider.missing() == (
             "Daytona support is not installed. Install Pax with it: uv tool install 'pydantic-ai-pax[daytona]'."
         )
@@ -2232,7 +2376,7 @@ class TestModal:
         monkeypatch.delenv('MODAL_TOKEN_ID')
         config.write_text('[default]\n', encoding='utf-8')
         assert provider.missing() is None
-        monkeypatch.setattr(modal_provider, 'find_spec', not_installed)
+        monkeypatch.setattr(base_provider, 'find_spec', not_installed)
         assert provider.missing() == (
             "Modal support is not installed. Install Pax with it: uv tool install 'pydantic-ai-pax[modal]'."
         )
@@ -2309,7 +2453,7 @@ class TestRender:
         assert provider.missing() == message
         monkeypatch.setenv('RENDER_WORKSPACE_ID', 'tea-1')
         assert provider.missing() is None
-        monkeypatch.setattr(render_provider, 'find_spec', not_installed)
+        monkeypatch.setattr(base_provider, 'find_spec', not_installed)
         assert provider.missing() == (
             "Render support is not installed. Install Pax with it: uv tool install 'pydantic-ai-pax[render]'."
         )
@@ -2413,7 +2557,7 @@ class TestSprites:
         )
         monkeypatch.setenv('SPRITE_TOKEN', 'spr-1')
         assert provider.missing() is None
-        monkeypatch.setattr(sprites_provider, 'find_spec', not_installed)
+        monkeypatch.setattr(base_provider, 'find_spec', not_installed)
         assert provider.missing() == (
             "Sprites support is not installed. Install Pax with it: uv tool install 'pydantic-ai-pax[sprites]'."
         )
@@ -2501,7 +2645,7 @@ class TestOpenSandbox:
         )
         monkeypatch.setenv('OPEN_SANDBOX_DOMAIN', 'https://sandbox.example.com')
         assert provider.missing() is None
-        monkeypatch.setattr(opensandbox_provider, 'find_spec', not_installed)
+        monkeypatch.setattr(base_provider, 'find_spec', not_installed)
         assert provider.missing() == (
             "OpenSandbox support is not installed. Install Pax with it: uv tool install 'pydantic-ai-pax[opensandbox]'."
         )
@@ -2654,7 +2798,7 @@ class TestKubernetes:
         assert provider.missing() is None
         monkeypatch.setattr(kubernetes_provider.shutil, 'which', not_installed)
         assert provider.missing() == 'Install kubectl: Pax reaches the sandbox pods through kubectl port-forward.'
-        monkeypatch.setattr(kubernetes_provider, 'find_spec', not_installed)
+        monkeypatch.setattr(base_provider, 'find_spec', not_installed)
         assert provider.missing() == (
             "Kubernetes support is not installed. Install Pax with it: uv tool install 'pydantic-ai-pax[kubernetes]'."
         )

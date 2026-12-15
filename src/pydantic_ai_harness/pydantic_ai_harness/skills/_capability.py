@@ -29,6 +29,7 @@ from pydantic_ai_harness._workspace import innermost_backend, require_workspace,
 from pydantic_ai_harness.artifact_scanning import ArtifactScanner
 from pydantic_ai_harness.artifact_scanning._scanner import record_flagged
 from pydantic_ai_harness.skills._loader import (
+    DiscoveryBudget,
     DuplicateNames,
     MissingDirectories,
     SkillCatalog,
@@ -74,7 +75,7 @@ class _SkillSource:
     scanner: ArtifactScanner | None
     read_files: bool
     confine_to_working_dir: bool = False
-    max_skill_bytes: int | None = None
+    budget: DiscoveryBudget | None = None
 
 
 @dataclass(frozen=True)
@@ -136,9 +137,8 @@ class Skills(AbstractCapability[AgentDepsT]):
     Two `Skills` on one agent combine, so every library either names stays reachable.
 
     Constructed directly, `Skills` reads every directory it names, with no confinement to the working directory
-    and no limit on a `SKILL.md`'s size. Those limits apply only to `Coder`'s bundled default discovery, which
-    confines libraries inside the working directory and skips a `SKILL.md` the workspace reports as over
-    1 MiB (a backend that reports no size is read uncapped).
+    and no limit on how much it reads. Those limits apply only to `Coder`'s bundled default discovery, which
+    confines libraries inside the working directory and limits how many skills and bytes one load reads.
     """
 
     directories: tuple[str | Path, ...]
@@ -310,13 +310,11 @@ class Skills(AbstractCapability[AgentDepsT]):
         cls,
         directories: str | Path | Sequence[str | Path],
         *,
-        max_skill_bytes: int | None = None,
+        budget: DiscoveryBudget | None = None,
     ) -> Self:
         """Build a bundled-discovery `Skills`: missing folders skipped, first duplicate kept, confined to `working_dir`."""
         skills = cls(directories, missing_directories='skip', duplicate_names='keep_first')
-        sources = tuple(
-            replace(source, confine_to_working_dir=True, max_skill_bytes=max_skill_bytes) for source in skills._sources
-        )
+        sources = tuple(replace(source, confine_to_working_dir=True, budget=budget) for source in skills._sources)
         return replace_no_init(skills, _sources=sources)
 
     @classmethod
@@ -618,7 +616,7 @@ class Skills(AbstractCapability[AgentDepsT]):
                 # A name read again need not be in every library.
                 unknown_names=source.unknown_names if only is None else 'skip',
                 confine_to_working_dir=source.confine_to_working_dir,
-                max_skill_bytes=source.max_skill_bytes,
+                budget=source.budget,
             )
             messages.extend(skipped)
             for skill in skills:
