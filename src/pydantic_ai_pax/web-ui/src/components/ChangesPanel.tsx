@@ -117,7 +117,7 @@ export function ChangesPanel({
   active: boolean
   /** Whether the page reaches Pax, so Refresh can ask. */
   connected: boolean
-  /** Changes whenever the session list does, including once the session has saved a turn; the panel then asks again. */
+  /** Changes once a session in this workspace has saved a turn; the panel then asks again. */
   saved: number
   /** Changes as a running turn's tool calls finish; the panel then asks again. */
   edits: number
@@ -129,12 +129,16 @@ export function ChangesPanel({
   })
   useEffect(() => localStorage.setItem('pax-changes-scope', scope), [scope])
   const { changes, error, refresh } = useChanges(session, scope, owner, active, true, saved, edits)
-  // Paths opened or closed by hand; the rest follow their size.
-  const [toggled, setToggled] = useState<ReadonlyMap<string, boolean>>(() => new Map())
+  // Paths opened or closed by hand in this session and scope; the rest follow their size.
+  const shown = `${owner}\0${scope}`
+  const [toggles, setToggles] = useState({ shown, paths: new Map<string, boolean>() })
+  const toggled = toggles.shown === shown ? toggles.paths : null
+  const toggle = (path: string, open: boolean) =>
+    setToggles((current) => ({ shown, paths: new Map(current.shown === shown ? current.paths : []).set(path, open) }))
   const files = changes?.files ?? []
-  const isOpen = (change: FileChange) => toggled.get(change.path) ?? change.added + change.removed <= COLLAPSE_LINES
+  const isOpen = (change: FileChange) => toggled?.get(change.path) ?? change.added + change.removed <= COLLAPSE_LINES
   const jump = (change: FileChange) => {
-    setToggled((all) => new Map(all).set(change.path, true))
+    toggle(change.path, true)
     window.setTimeout(() => document.getElementById(anchor(change.path))?.scrollIntoView({ block: 'start' }))
   }
   const total = files.reduce((sum, change) => ({ added: sum.added + change.added, removed: sum.removed + change.removed }), {
@@ -206,7 +210,7 @@ export function ChangesPanel({
                 key={change.path}
                 change={change}
                 open={isOpen(change)}
-                onToggle={() => setToggled((all) => new Map(all).set(change.path, !isOpen(change)))}
+                onToggle={() => toggle(change.path, !isOpen(change))}
               />
             ))}
           </>

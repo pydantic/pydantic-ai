@@ -112,6 +112,9 @@ export interface State {
   /** What open settings menus ask, oldest first; they belong to the page, not to one session. */
   dialogs: Dialog[]
   sessionsVersion: number
+  /** Bumped once a session in the shown session's workspace, the shown one included, has saved a turn, which may have
+   * changed its files, so its changes are asked for again. */
+  savedVersion: number
   /** Bumped after every command, which may have changed a plugin; an open plugins panel lists them again. */
   pluginsVersion: number
   /** Bumped after every command, or edit of a command's menu, which may have changed Pax's settings. */
@@ -138,6 +141,7 @@ export const initial: State = {
   live: {},
   dialogs: [],
   sessionsVersion: 0,
+  savedVersion: 0,
   pluginsVersion: 0,
   settingsVersion: 0,
   theme: null,
@@ -388,6 +392,9 @@ function giveUp(state: State): State {
   return { ...state, shown: back, awaiting: null, confirmed: false, previous: null, watched, chats }
 }
 
+/** The shown session's workspace, which a turn saved there must match to ask for its changes again. */
+const shownWorkspace = (state: State) => (state.shown === null ? undefined : state.chats[state.shown]?.session?.workspace)
+
 /** Apply one server message or page action to the page's state. */
 export function reduce(state: State, action: Action): State {
   switch (action.type) {
@@ -443,7 +450,12 @@ export function reduce(state: State, action: Action): State {
     case 'theme':
       return { ...state, theme: action.theme }
     case 'sessions':
-      return { ...state, sessionsVersion: state.sessionsVersion + 1 }
+      return {
+        ...state,
+        sessionsVersion: state.sessionsVersion + 1,
+        savedVersion:
+          state.savedVersion + (action.saved_in !== null && action.saved_in === shownWorkspace(state) ? 1 : 0),
+      }
     case 'plugins':
       return { ...state, pluginsVersion: state.pluginsVersion + 1 }
     case 'settings':

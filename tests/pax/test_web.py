@@ -282,7 +282,8 @@ def test_a_turn_streams_to_the_browser(make_web: 'MakeWeb', monkeypatch: pytest.
         live = [status.run for status in statuses if status.run is not None]
         assert [usage.requests for usage in live][-1] == 1, 'the second request reports only once the run ends'
         assert live[-1].input_tokens > 0
-        settled, _ = receive_until(socket, SessionsChanged)
+        settled, changed = receive_until(socket, SessionsChanged)
+        assert changed.saved_in == str(web_.plugin.service.default().session.directory)
         final = [message.status for message in settled if isinstance(message, StatusChanged)][-1]
         assert final.run is None and final.output_tokens == end.usage.output_tokens
         # A browser connecting now sees the finished turn as history, with its usage line.
@@ -462,6 +463,8 @@ def test_a_monty_cell_from_the_browser(make_web: 'MakeWeb') -> None:
         assert (cell.name, cell.by_user) == ('run_code', True)
         assert not any(isinstance(message, TurnStarted | TurnEnded) for message in messages)
         assert all(message.status.run is None for message in messages if isinstance(message, StatusChanged))
+        # Not a turn, so nothing keeps its items for a page that connects mid-turn.
+        assert not web_.plugin.service.default()._turn.items  # pyright: ignore[reportPrivateUsage]
         web_.post('/api/input', {'text': '/exit'})
         running.result(timeout=10)
 

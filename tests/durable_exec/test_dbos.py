@@ -73,6 +73,7 @@ from pydantic_ai.capabilities import (
     CompactionRequest,
     CompactionResult,
     CompactionThreshold,
+    DurableTraits,
     DynamicCapability,
     Hooks,
     LocalWorkspace,
@@ -5538,7 +5539,7 @@ async def test_dbos_rejects_in_flight_in_workflow_code_and_steps(dbos: DBOS) -> 
     await run_workflow()
     assert sorted(set(errors)) == snapshot(
         [
-            '`ctx.in_flight` is not supported in DBOS runs yet: DBOS identifies each recorded step by the order it starts in, so on recovery work running alongside the run could start its steps in a different order and read the recorded result of another step (https://github.com/pydantic/pydantic-ai/issues/14500). Run the work in the tool call itself instead.',
+            '`ctx.in_flight` is not supported in DBOS runs yet: DBOS identifies each recorded step by the order it starts in, so on recovery work running alongside the run could start its steps in a different order and read the recorded result of another step (see https://github.com/pydantic/pydantic-ai/issues/16537). Run the work in the tool call itself instead.',
             "`ctx.in_flight` is not supported inside a durable step: the durable runtime replays the step's recorded result without re-running your code, so work it started or registered would be lost.",
         ]
     )
@@ -7641,7 +7642,8 @@ async def test_per_run_capability_with_custom_non_executing_toolset_allowed_insi
 
 async def test_per_run_hooks_only_capability_allowed_inside_workflow(dbos: DBOS) -> None:
     class _HooksOnlyInstrumentation(Instrumentation):
-        _safe_at_runtime = False
+        def durable_traits(self) -> DurableTraits:
+            return DurableTraits()
 
     agent = Agent(_durability_fn_model, name='durability_per_run_hooks_only', capabilities=[DBOSDurability()])
 
@@ -7650,6 +7652,24 @@ async def test_per_run_hooks_only_capability_allowed_inside_workflow(dbos: DBOS)
         return (await agent.run('Hello', capabilities=[_HooksOnlyInstrumentation(InstrumentationSettings())])).output
 
     assert await run_with_hooks_only() == snapshot('Echo: Hello')
+
+
+async def test_per_run_wrapper_of_a_safe_capability_is_refused_for_its_own_toolset(dbos: DBOS) -> None:
+    """A wrapper doesn't inherit `safe_at_runtime` from what it wraps, so its own toolset is still checked."""
+
+    class AddsTools(WrapperCapability[object]):
+        def get_toolset(self) -> FunctionToolset[object]:
+            return FunctionToolset[object](id='adds_tools')
+
+    agent = Agent(_durability_fn_model, name='durability_per_run_wrapper', capabilities=[DBOSDurability()])
+
+    @DBOS.workflow()
+    async def run_with_wrapper() -> str:
+        wrapper = AddsTools(wrapped=Instrumentation(InstrumentationSettings()))
+        return (await agent.run('Hello', capabilities=[wrapper])).output
+
+    with pytest.raises(UserError, match='not supported: AddsTools'):
+        await run_with_wrapper()
 
 
 async def test_dbos_durability_allows_per_run_capabilities_outside_workflow(dbos: DBOS) -> None:
