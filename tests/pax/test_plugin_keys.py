@@ -1,6 +1,7 @@
 """A plugin settings menu's credential rows: a masked new value saved under the plugin's name, or a saved key's name."""
 
 import asyncio
+import threading
 
 import anyio
 import pytest
@@ -109,7 +110,7 @@ async def test_a_key_saved_by_another_session_meanwhile_is_only_replaced_after_a
             api_keys.save_key(name='DEMO_TOKEN', value='theirs')
         return keys
 
-    monkeypatch.setattr('pydantic_ai_pax.plugins.keys.load_keys', load_keys_then_another_session_saves)
+    monkeypatch.setattr('pydantic_ai_pax.ui.menus.key_picker.load_keys', load_keys_then_another_session_saves)
     assert await choose(dialogs) == (KeyReference(name='DEMO_TOKEN') if kept == 'mine' else None)
     assert [asked.kind for asked in dialogs.asked] == ['text', 'confirm']
     assert api_keys.load_keys()['DEMO_TOKEN'].get_secret_value() == kept
@@ -136,7 +137,7 @@ async def test_check_refuses_a_picked_or_typed_value_the_service_would_reject(mo
             api_keys.delete_key(name='BOT')
         return real_load_keys()
 
-    monkeypatch.setattr('pydantic_ai_pax.plugins.keys.load_keys', load_keys_after_another_session_deleted_it)
+    monkeypatch.setattr('pydantic_ai_pax.ui.menus.key_picker.load_keys', load_keys_after_another_session_deleted_it)
     # Nothing to check: saving the reference reports the missing key.
     reference = await choose_key(name='DEMO_TOKEN', label='Demo token', dialogs=dialogs, check=reject_bots)
     assert reference == KeyReference(name='BOT')
@@ -308,3 +309,21 @@ async def test_a_stopping_menu_worker_cancels_its_flow(monkeypatch: pytest.Monke
     loop = asyncio.get_running_loop()
     assert await to_thread.run_sync(on_loop, flow, loop) is None
     assert cancelled.is_set()
+
+
+@pytest.mark.parametrize('answer', [Pick(value='DEMO_TOKEN'), Type(text='typed-token')])
+async def test_the_check_runs_off_the_event_loop(answer: Answer) -> None:
+    """A check may build a provider, which blocks. Not a VCR test: no provider request runs."""
+    api_keys.save_key(name='DEMO_TOKEN', value='saved-token')
+    threads: list[threading.Thread] = []
+    answers: list[Answer] = [Pick(value='enter'), answer] if isinstance(answer, Type) else [answer]
+    if isinstance(answer, Type):
+        answers.append(Confirm(yes=True))
+    reference = await choose_key(
+        name='DEMO_TOKEN',
+        label='Demo token',
+        dialogs=ScriptedDialogs(answers),
+        check=lambda value: threads.append(threading.current_thread()),
+    )
+    assert reference == KeyReference(name='DEMO_TOKEN')
+    assert len(threads) == 1 and threads[0] is not threading.main_thread()

@@ -281,6 +281,7 @@ async def test_connection_profiles_reuse_the_connection_prompt(
 async def test_a_connection_profiles_typed_key_is_saved_under_its_own_name(
     monkeypatch: pytest.MonkeyPatch, provider: str
 ) -> None:
+    """A profile's typed key is saved as `PROVIDER_PROFILE`. Not a VCR test: no provider request runs; the claim is local key naming and storage."""
     script_command_dialogs(monkeypatch, [Type(text='lab-key')])
     if provider == 'openrouter':
         method = iter(['down', 'enter'])

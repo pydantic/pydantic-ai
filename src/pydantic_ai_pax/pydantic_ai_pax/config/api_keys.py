@@ -372,8 +372,8 @@ async def prompt_api_key(*, prompt: SecretPrompt, label: str, optional: bool = F
 
     Asks through the running command's `Dialogs`, so `prompt` is unused.
     """
-    from pydantic_ai_pax.plugins.keys import answer_kind, ask_key
     from pydantic_ai_pax.ui.menus.dialogs import command_dialogs
+    from pydantic_ai_pax.ui.menus.key_picker import answer_kind, ask_key
 
     with telemetry.span('key prompt', label=label) as span:
         choice = await ask_key(label=label, dialogs=command_dialogs(), optional=optional)

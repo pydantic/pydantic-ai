@@ -259,6 +259,8 @@ async def test_codex_signs_in_behind_the_waiting_screen(monkeypatch: pytest.Monk
 
 
 async def test_codex_sign_in_says_when_credentials_are_saved_in_plaintext(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Not a VCR test: the OAuth exchange is mocked; the claim is the local plaintext-storage message."""
+
     async def exchange(self: OpenAICodexOAuthFlow) -> OpenAICodexCredentials:
         return CREDENTIALS
 

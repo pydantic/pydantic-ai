@@ -8,38 +8,30 @@ import asyncio
 import concurrent.futures
 from collections.abc import Callable, Coroutine
 from dataclasses import dataclass, field
-from functools import partial
-from typing import ClassVar, Literal, TypeVar
+from typing import ClassVar, TypeVar
 
-from anyio import to_thread
 from pydantic import ValidationError
 
 from pydantic_ai.exceptions import UserError
 from pydantic_ai_pax.config.api_keys import (
-    KeyExistsError,
     KeyReference,
     SavedKeyRef,
     forget_connection,
     load_keys,
     resolve_key,
-    save_key,
     save_key_connection,
     validate_plugin_slot_name,
 )
 from pydantic_ai_pax.config.credential_store import PLUGIN_KEY_PREFIX, load_credentials
 from pydantic_ai_pax.pkce import PKCESignIn, finish_write
-from pydantic_ai_pax.plugins.menus import Dialogs, Option
+from pydantic_ai_pax.plugins.menus import Dialogs
 from pydantic_ai_pax.plugins.sign_in import wait_for_sign_in
-from pydantic_ai_pax.ui import telemetry
+from pydantic_ai_pax.ui.menus.key_picker import pick_key
 from pydantic_ai_pax.ui.menus.menu_worker import worker_stopping
 
 __all__ = ('KeySlot', 'browser_sign_in', 'choose_key')
 
 ResultT = TypeVar('ResultT')
-
-_ENTER = 'enter'
-_NONE = 'none'
-"""The picker's "type a new one" and "no key" choices; saved key names are upper case, so none can be these."""
 
 
 @dataclass(frozen=True)
@@ -134,80 +126,6 @@ async def choose_key(
     existing `name` asks first, because every plugin and connection naming that key would change with it.
     """
     return await pick_key(name=name, label=label, dialogs=dialogs, check=check) or None
-
-
-async def pick_key(
-    *,
-    name: str,
-    label: str,
-    dialogs: Dialogs,
-    check: Callable[[str], None] = lambda value: None,
-    optional: bool = False,
-) -> KeyReference | Literal[''] | None:
-    """`choose_key`, also offering no key when `optional`; `''` is that answer, or an empty typed value."""
-    # The key's name, not `label`: a caller's label can hold free text, such as the reason a model gave.
-    with telemetry.span('key prompt', key_name=name) as span:
-        placeholder = f'Paste the token; it is saved in /keys as {name}'
-        choice = await ask_key(label=label, dialogs=dialogs, placeholder=placeholder, optional=optional)
-        span.set('answer', answer_kind(choice))
-    if not choice:
-        return None if choice is None else ''
-    keys = await to_thread.run_sync(load_keys, abandon_on_cancel=True)
-    if isinstance(choice, KeyReference):
-        if choice.name in keys:  # Deleted since the picker opened: saving the reference reports it.
-            check(keys[choice.name].get_secret_value())
-        return choice
-    check(choice)
-    replace = name in keys
-    while True:
-        if replace and not await dialogs.confirm(
-            title=f'{name} is already in /keys',
-            yes=f'Replace {name} for every plugin and connection that uses it',
-            no='Keep the saved token',
-        ):
-            return None
-        try:
-            await finish_write(asyncio.to_thread(partial(save_key, name=name, value=choice, replace=replace)))
-        except KeyExistsError:  # Another session saved `name` since `keys` was read: ask before replacing it.
-            replace = True
-        else:
-            return KeyReference(name=name)
-
-
-async def ask_key(
-    *, label: str, dialogs: Dialogs, placeholder: str = '', optional: bool = False
-) -> KeyReference | str | None:
-    """A saved key's name, a typed value, or `''` for "No API key" when `optional`; nothing is saved.
-
-    The picker shows only names, and goes straight to typing when `/keys` is empty.
-    """
-    keys = await to_thread.run_sync(load_keys, abandon_on_cancel=True)
-    if keys:
-        picked = await dialogs.choose(
-            title=label,
-            options=[
-                *(Option(value=saved, label=saved) for saved in sorted(keys)),
-                Option(value=_ENTER, label='Enter a different API key'),
-                *([Option(value=_NONE, label='No API key')] if optional else []),
-            ],
-            description='Choose a saved key for this connection. Only key names are displayed.',
-        )
-        if picked is None:
-            return None
-        if picked == _NONE:
-            return ''
-        if picked != _ENTER:
-            return KeyReference(name=picked)
-    return await dialogs.text(title=label, label='Token', placeholder=placeholder, secret=True)
-
-
-def answer_kind(choice: KeyReference | str | None) -> str:
-    """What kind of answer the key prompt got; never the key's value."""
-    if choice is None:
-        return 'cancelled'
-    if isinstance(choice, KeyReference):
-        return 'saved key'
-    return 'typed' if choice else 'no key'
 
 
 async def browser_sign_in(session: PKCESignIn, dialogs: Dialogs) -> bool:

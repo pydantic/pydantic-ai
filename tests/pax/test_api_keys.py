@@ -106,6 +106,7 @@ async def test_entry_cancel(monkeypatch: pytest.MonkeyPatch, values: list[str | 
 async def test_deprecated_prompt_without_saved_keys_asks_for_a_masked_value(
     monkeypatch: pytest.MonkeyPatch, answer: Answer, expected: str | None
 ) -> None:
+    """The shim asks through the command dialogs. Not a VCR test: no provider request runs; the claim is the local prompt and warning."""
     dialogs = script_command_dialogs(monkeypatch, [answer])
     with pytest.warns(PydanticAIDeprecationWarning, match=DEPRECATED):
         assert await api_keys.prompt_api_key(prompt=Prompt(values=[]), label='Key') == expected  # pyright: ignore[reportDeprecated]
@@ -127,6 +128,7 @@ async def test_deprecated_prompt_without_saved_keys_asks_for_a_masked_value(
 async def test_deprecated_prompt_picks_by_name(
     monkeypatch: pytest.MonkeyPatch, answers: list[Answer], optional: bool, expected: str | None
 ) -> None:
+    """Saved keys are offered by name. Not a VCR test: no provider request runs; the claim is the local picker and key resolution."""
     api_keys.save_key(name='KEY', value='saved-secret')
     dialogs = script_command_dialogs(monkeypatch, answers)
     with pytest.warns(PydanticAIDeprecationWarning, match=DEPRECATED):
@@ -164,6 +166,7 @@ async def test_provider_saved_key(monkeypatch: pytest.MonkeyPatch, provider: str
     ('provider', 'name'), [('openai-compatible', 'OPENAI_COMPATIBLE'), ('openrouter', 'OPENROUTER')]
 )
 async def test_provider_typed_key_is_saved_in_keys(monkeypatch: pytest.MonkeyPatch, provider: str, name: str) -> None:
+    """A typed key lands in /keys under the connection name. Not a VCR test: no provider request runs; the claim is local key storage."""
     script_command_dialogs(monkeypatch, [Type(text=' typed-secret ')])
     if provider == 'openai-compatible':
         monkeypatch.setattr(compatible, 'PromptSession', lambda: Prompt(values=['http://localhost:8000']))
@@ -179,6 +182,7 @@ async def test_provider_typed_key_is_saved_in_keys(monkeypatch: pytest.MonkeyPat
 
 @pytest.mark.parametrize('saved', [True, False])
 async def test_compatible_connection_may_have_no_token(monkeypatch: pytest.MonkeyPatch, *, saved: bool) -> None:
+    """ "No API key" or an empty token builds a tokenless connection. Not a VCR test: no provider request runs; the claim is local connection construction."""
     if saved:
         api_keys.save_key(name='MY_KEY', value='saved-secret')
     script_command_dialogs(monkeypatch, [Pick(value='none') if saved else Type(text='')])

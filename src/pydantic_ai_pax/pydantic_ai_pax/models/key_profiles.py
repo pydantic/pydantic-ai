@@ -24,9 +24,9 @@ from pydantic_ai_pax.config.api_keys import KeyReference, load_keys, resolve_key
 from pydantic_ai_pax.config.credential_store import load_credentials, storage_summary
 from pydantic_ai_pax.models import COMPATIBLE, CONNECTIONS, DEPRECATED_CONNECTIONS, SignInCancelled, hosted
 from pydantic_ai_pax.models.profiles import account, key_name, parse_model
-from pydantic_ai_pax.plugins.keys import pick_key
 from pydantic_ai_pax.plugins.menus import Dialogs
 from pydantic_ai_pax.ui.menus.dialogs import command_dialogs
+from pydantic_ai_pax.ui.menus.key_picker import pick_key
 
 
 class KeyConnection(BaseModel):

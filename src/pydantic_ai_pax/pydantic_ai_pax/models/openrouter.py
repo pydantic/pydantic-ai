@@ -19,8 +19,8 @@ from pydantic_ai_pax.config.api_keys import KeyReference, resolve_key, save_key_
 from pydantic_ai_pax.config.credential_store import load_credentials
 from pydantic_ai_pax.models.profiles import key_name, parse_model
 from pydantic_ai_pax.openrouter_auth import OpenRouterAuth
-from pydantic_ai_pax.plugins.keys import pick_key
 from pydantic_ai_pax.ui.menus.dialogs import command_dialogs
+from pydantic_ai_pax.ui.menus.key_picker import pick_key
 from pydantic_ai_pax.ui.menus.menu_worker import menu_key, run_worker
 from pydantic_ai_pax.ui.menus.slash_search import slash_search
 from pydantic_ai_pax.ui.rendering.rendering import markdown_style

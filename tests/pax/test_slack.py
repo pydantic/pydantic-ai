@@ -20,7 +20,7 @@ from pydantic_ai_pax.config import PluginSettings
 from pydantic_ai_pax.config.api_keys import KeyReference, delete_key, load_keys, rename_key, save_key
 from pydantic_ai_pax.config.credential_store import load_credentials, save_credentials
 from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.plugins import SessionStart, keys as plugin_keys
+from pydantic_ai_pax.plugins import SessionStart
 from pydantic_ai_pax.plugins.loader import PluginError, PluginLoader
 from pydantic_ai_pax.plugins.menus import Option
 from pydantic_ai_pax.ui.menus import dialogs
@@ -193,7 +193,7 @@ async def test_a_key_saved_meanwhile_by_another_session_still_needs_confirmation
             save_key(name='SLACK_USER_TOKEN', value='xoxp-other-session')  # After the name was found free.
         return {}
 
-    monkeypatch.setattr('pydantic_ai_pax.plugins.keys.load_keys', keys_before_the_other_session)
+    monkeypatch.setattr('pydantic_ai_pax.ui.menus.key_picker.load_keys', keys_before_the_other_session)
     shown = script(monkeypatch, lists=[pick('token')], choices=[pick(replace)], texts=[typed('xoxp-mine')])
     app = await shell()
     await app.plugins.command(['configure', 'slack'])
@@ -222,7 +222,7 @@ async def test_a_key_deleted_before_saving_points_back_to_the_menu(monkeypatch: 
             delete_key(name='GONE')
         return keys
 
-    monkeypatch.setattr(plugin_keys, 'load_keys', deleted_once_listed)
+    monkeypatch.setattr('pydantic_ai_pax.ui.menus.key_picker.load_keys', deleted_once_listed)
     app = await shell()
     messages, _ = await app.act('token', [Pick(value='GONE')])
     assert messages == [
@@ -359,7 +359,7 @@ async def test_closing_the_menu_mid_save_waits_for_the_save(monkeypatch: pytest.
         order.append('saved')
         return save_key(name=name, value=value, replace=replace)
 
-    monkeypatch.setattr('pydantic_ai_pax.plugins.keys.save_key', slow_save)
+    monkeypatch.setattr('pydantic_ai_pax.ui.menus.key_picker.save_key', slow_save)
     script(monkeypatch, lists=[pick('token')], texts=[typed('xoxp-new')])
     app = await shell()
     async with anyio.create_task_group() as group:
