@@ -34,6 +34,7 @@ from pydantic_ai_pax.config import SETTING_FIELDS, PluginSettings
 from pydantic_ai_pax.config.credential_store import load_credentials, save_credentials
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.mcp.tokens import OAuthSignIn
+from pydantic_ai_pax.pkce import PKCESignIn, PublicClient
 from pydantic_ai_pax.plugins import (
     LiveSession,
     NoSettings,
@@ -2883,18 +2884,51 @@ SHARED_SLOT = KeySlot('removed-shared', default_name='SHARED_KEY', service='Shar
 SIGN_IN = OAuthSignIn(name='removed', service='Removed', setup='/removed login', url='https://example.com/mcp')
 
 
+PKCE = PKCESignIn(
+    client=PublicClient(
+        authorize_url='https://example.com/authorize',
+        token_url='https://example.com/token',
+        client_id='removed',
+        redirect_uri='http://localhost:53119/callback',
+    ),
+    account='removed-oauth',
+    service='Removed',
+    setup='/removed login',
+)
+
+
+class OwnSignIn:
+    """A third-party sign-in that compares by value, so it cannot be hashed."""
+
+    service = 'Own'
+    setup = '/own login'
+    signed_out = False
+
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, OwnSignIn)
+
+    async def sign_in(self, *, show: Callable[[str], object]) -> None: ...
+
+    def signed_in(self) -> bool:
+        return not OwnSignIn.signed_out
+
+    def sign_out(self) -> None:
+        OwnSignIn.signed_out = True
+
+
 class Owner(Plugin):
-    credentials = (OWN_SLOT, SHARED_SLOT, SIGN_IN)
+    credentials = (OWN_SLOT, SHARED_SLOT, SIGN_IN, PKCE, OwnSignIn())
 
 
 class Sharer(Plugin):
     credentials = (KeySlot(SHARED_SLOT.account, default_name='OTHER_KEY', service='Other', setup='Run /other.'),)
 
 
-ACCOUNTS = (OWN_SLOT.storage_account, SHARED_SLOT.storage_account, 'mcp-removed')
+ACCOUNTS = (OWN_SLOT.storage_account, SHARED_SLOT.storage_account, 'mcp-removed', 'removed-oauth')
 
 
 def save() -> None:
+    OwnSignIn.signed_out = False
     for account in ACCOUNTS:
         save_credentials(value='{}', account=account)
 
@@ -2904,12 +2938,14 @@ def saved(account: str) -> bool:
 
 
 async def test_remove_forgets_the_credentials_no_other_loaded_plugin_lists(tmp_path: Path) -> None:
+    """Not a VCR test: local plugin and credential-store state, with no model request."""
     builtin = PluginSettings(id='shipped', factory=f'{__name__}:Owner', enabled=False)
     harness = Harness(tmp_path, builtin=(builtin,))
     await harness.loader.load_all()
     save()
     await harness.loader.command(['remove', 'shipped'])
     assert not any(map(saved, ACCOUNTS)), 'a built-in that is off is imported to read them'
+    assert OwnSignIn.signed_out
 
     save()
     for name, factory in (('owner', 'Owner'), ('sharer', 'Sharer')):
@@ -2918,13 +2954,14 @@ async def test_remove_forgets_the_credentials_no_other_loaded_plugin_lists(tmp_p
     assert all(map(saved, ACCOUNTS)), 'disabling keeps them'
     await harness.loader.command(['enable', 'owner'])
     assert await harness.loader.command(['remove', 'owner']) == 'Removed owner.'
-    assert [saved(account) for account in ACCOUNTS] == [False, True, False], 'another loaded plugin lists one'
+    assert [saved(account) for account in ACCOUNTS] == [False, True, False, False], 'another loaded plugin lists one'
     await harness.loader.command(['disable', 'sharer'])
     assert await harness.loader.command(['remove', 'sharer']) == 'Removed sharer.'
     assert saved(SHARED_SLOT.storage_account), 'a plugin that is not loaded is not imported to read them'
 
 
 async def test_remove_across_sessions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Not a VCR test: local plugin and credential-store state, with no model request."""
     a, b = two_sessions(tmp_path)
     for session in (a, b):
         await session.loader.load_all()
@@ -2946,3 +2983,25 @@ async def test_remove_across_sessions(tmp_path: Path, monkeypatch: pytest.Monkey
     await a.loader.command(['remove', 'owner'])
     assert not saved(OWN_SLOT.storage_account), "another session's instance of the plugin keeps nothing"
     assert saved(SHARED_SLOT.storage_account), 'another plugin loaded only in another session keeps it'
+
+
+DROP_IN = """
+from pydantic_ai_pax.plugins import Plugin
+from {module} import OWN_SLOT
+
+
+class Dropped(Plugin):
+    credentials = (OWN_SLOT,)
+"""
+
+
+async def test_removing_a_drop_in_keeps_its_credentials(tmp_path: Path) -> None:
+    """Not a VCR test: a drop-in file and credential-store state, with no model request."""
+    harness = Harness(tmp_path)
+    (harness.store.plugins_dir / 'dropped.py').write_text(DROP_IN.format(module=__name__))
+    await harness.loader.load_all()
+    assert harness.loader.loaded('dropped') is not None
+    save()
+    assert (await harness.loader.command(['remove', 'dropped'])).startswith('Disabled dropped. Delete ')
+    assert saved(OWN_SLOT.storage_account), 'removing a drop-in only disables it'
+    assert [plugin.enabled for plugin in harness.store.plugins() if plugin.id == 'dropped'] == [False]

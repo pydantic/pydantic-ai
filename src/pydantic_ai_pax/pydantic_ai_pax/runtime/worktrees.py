@@ -196,10 +196,10 @@ def remove_worktree(*, path: Path, branch: str | None = None) -> None:
 
 
 def holds_work(repo: Path) -> bool:
-    """Whether `repo` has linked worktrees, or commits or stashes no remote branch has; `True` when Git fails."""
+    """Whether `repo` has linked worktrees, or commits only its own refs reach; `True` when Git fails."""
     try:
         return '\nworktree ' in _git('-C', str(repo), 'worktree', 'list', '--porcelain') or bool(
-            _git('-C', str(repo), 'rev-list', '-n1', '--branches', '--glob=refs/stash*', '--not', '--remotes')
+            _git('-C', str(repo), 'rev-list', '-n1', '--all', 'HEAD', '--not', '--remotes')
         )
     except (OSError, subprocess.CalledProcessError):
         return True

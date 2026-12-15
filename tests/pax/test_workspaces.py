@@ -526,7 +526,11 @@ async def test_destroying_the_last_workspace_of_a_clone_deletes_the_clone(direct
     git(second.path, *identity, 'commit', '--allow-empty', '-m', 'Unpushed')
     await workspaces.destroy(second.id)
     assert (clone / '.git').is_dir(), 'its kept branch has a commit no remote has'
+    git(clone, 'tag', 'kept', second.branch)
     git(clone, 'branch', '-D', second.branch)
+    await workspaces.destroy((await workspaces.create(kind='clones')).id)
+    assert (clone / '.git').is_dir(), 'a tag no remote has'
+    git(clone, 'tag', '-d', 'kept')
     third = await workspaces.create(kind='clones')
     (third.path / 'draft.txt').write_text('draft')
     git(third.path, *identity, 'stash', '--include-untracked')
