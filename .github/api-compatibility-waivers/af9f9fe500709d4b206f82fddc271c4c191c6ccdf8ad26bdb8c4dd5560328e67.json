@@ -1,0 +1,5 @@
+{
+  "against": "v2.81.0",
+  "reason": "`dialogs` is keyword-only in `sign_in_now`, `wait_for_sign_in` and `run_subcommand` (#18035); passing it positionally still works with a `PydanticAIDeprecationWarning`.",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/18269"
+}

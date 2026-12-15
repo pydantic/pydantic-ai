@@ -1,0 +1,5 @@
+{
+  "against": "v2.81.0",
+  "reason": "`choose_key` and `KeySlot.choose` default `check` to `None` (no check) instead of a no-op lambda, and take a check returning the problem like `Dialogs.text` (#18035). A check that raises `ValueError` still refuses the value, with a `PydanticAIDeprecationWarning`.",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/18269"
+}
