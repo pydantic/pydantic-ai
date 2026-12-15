@@ -173,15 +173,13 @@ def _make_permission_tool_call(
     *,
     name: str,
     title: str,
-    kind: v1_schema.ToolKind | None,
+    kind: v1_schema.ToolKind,
     content: list[V2ToolCallContent] | None,
     locations: list[v2_schema.ToolCallLocation] | None,
     raw_input: object,
 ) -> v2_schema.ToolCallUpdate:
     """Build a patch-safe `ToolCallUpdate` for a v2 `ToolCallPermissionSubjectVariant`."""
-    tool_call = v2_schema.ToolCallUpdate(tool_call_id=tool_call_id, name=name, title=title, status='pending')
-    if kind is not None:
-        tool_call.kind = kind
+    tool_call = v2_schema.ToolCallUpdate(tool_call_id=tool_call_id, name=name, title=title, kind=kind, status='pending')
     if content is not None:
         tool_call.content = content
     if locations is not None:
@@ -1102,6 +1100,7 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
         person_only: bool,
     ) -> bool | ToolDenied:
         fields = self._tool_call_fields(call, turn.cwd, default_kind='execute')
+        assert fields.kind is not None
         # Never a `command` subject: its required `cwd` would assert the session directory, but the
         # command runs in the run's workspace, which the session config or a capability may move.
         subject = v2_schema.ToolCallPermissionSubjectVariant(

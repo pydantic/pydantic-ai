@@ -463,6 +463,19 @@ async def _session_config(
 
 
 @dataclass
+class _CloseRetired(AbstractCapability[None]):
+    """Closes a v2 session's retired resources once a run on its current ones starts.
+
+    A session's turns run one at a time, so by then no turn still runs on the retired ones.
+    """
+
+    close: Callable[[], Awaitable[None]]
+
+    async def before_run(self, ctx: RunContext[None]) -> None:
+        await self.close()
+
+
+@dataclass
 class _SavedModelOverrides(AbstractCapability[None]):
     """Saved `/model settings` overrides for the requested model, innermost so they win over plugin capabilities."""
 
@@ -508,6 +521,40 @@ class _SessionResources:
             cleanup.push_async_callback(self.models.aclose)
             cleanup.push_async_callback(self.loader.close, reason)
             cleanup.push_async_callback(self.stack.aclose)
+
+
+@dataclass
+class _RetiredResources:
+    """Session resources a v2 resume replaced, which a turn running through it still uses (v1 cancels the turn)."""
+
+    by_session: dict[str, list[_SessionResources]] = field(default_factory=dict[str, list[_SessionResources]])
+
+    def retire(
+        self,
+        session: ACPSession | ACPv2Session,
+        sessions: dict[str, tuple[StockAgent[None, str], _SessionResources, _PreviewTarget | None]],
+    ) -> bool:
+        """Hold a v2 session's current resources until its next run; `False` when there is nothing to hold."""
+        if not isinstance(session, ACPv2Session) or (entry := sessions.pop(session.session_id, None)) is None:
+            return False
+        self.by_session.setdefault(session.session_id, []).append(entry[1])
+        return True
+
+    def releasing(self, config: ACPSessionConfig[None], session: ACPSession | ACPv2Session) -> ACPSessionConfig[None]:
+        """A v2 `config` that closes the session's retired resources once a run on it starts."""
+        if not isinstance(session, ACPv2Session):
+            return config
+        release = _CloseRetired(partial(self.close, session.session_id))
+        return replace(config, capabilities=[*(config.capabilities or ()), release])
+
+    async def close(self, session_id: str) -> None:
+        with CancelScope(shield=True):
+            for resources in self.by_session.pop(session_id, ()):
+                await resources.close('exit')
+
+    async def close_all(self) -> None:
+        for session_id in list(self.by_session):
+            await self.close(session_id)
 
 
 async def _open_session_agent(
@@ -758,15 +805,18 @@ async def open_acp_router(
         capabilities=[],
     )
     sessions: dict[str, tuple[StockAgent[None, str], _SessionResources, _PreviewTarget | None]] = {}
+    retired = _RetiredResources()
 
     async def close_session(session_id: str) -> None:
+        await retired.close(session_id)
         if (entry := sessions.pop(session_id, None)) is not None:
             _agent, resources, _preview = entry
             with CancelScope(shield=True):
                 await resources.close('exit')
 
     async def build_session(session: ACPSession | ACPv2Session) -> ACPSessionConfig[None]:
-        await close_session(session.session_id)
+        if not retired.retire(session, sessions):
+            await close_session(session.session_id)
         session_agent, resources, config, preview_target = await _open_session_agent(
             session,
             process=process,
@@ -778,7 +828,7 @@ async def open_acp_router(
             model_name=model_name,
         )
         sessions[session.session_id] = (session_agent, resources, preview_target)
-        return config
+        return retired.releasing(config, session)
 
     session_context = partial(_lookup_session, sessions)
     router = ACPRouter(
@@ -811,6 +861,7 @@ async def open_acp_router(
     finally:
         with CancelScope(shield=True):
             await router.aclose()
+        await retired.close_all()
         await _close_all_sessions(sessions, reason)
 
 

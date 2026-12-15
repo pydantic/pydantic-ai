@@ -1123,6 +1123,56 @@ async def test_acp_enters_and_closes_resolved_models(tmp_path: Path, monkeypatch
     assert [(model.entered, model.open) for model in built] == [(1, 0)]
 
 
+async def test_v2_resume_during_a_turn_keeps_its_resources_until_the_next_turn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A v2 resume mid-turn rebuilds the session for later turns; the running turn finishes on its own open resources.
+
+    Not a VCR test: a cassette records the requests sent, not whether the model was entered and closed.
+    """
+    built: list[EnteredModel] = []
+    in_flight = asyncio.Event()
+    release = asyncio.Event()
+    open_when_released: list[int] = []
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        yield 'working '
+        if len(built) == 1:
+            in_flight.set()
+            await release.wait()
+            open_when_released.append(built[0].open)
+        yield 'done'
+
+    async def resolve(self: object, name: str) -> EnteredModel:
+        built.append(EnteredModel(stream_function=stream, model_name=name))
+        return built[-1]
+
+    monkeypatch.setattr(ModelResolver, 'resolve', resolve)
+    workspace = tmp_path / 'work'
+    workspace.mkdir()
+    store = SettingsStore(tmp_path / 'config.db')
+    store.set_workspace_trust(workspace, trusted=True)
+    async with open_acp_router(
+        workspace=workspace, model='acme:gpt-5.6', store=store, usage_limits=UsageLimits()
+    ) as router:
+        async with wire_router_v2(router) as (conn, client):
+            await conn.initialize(protocol_version=2, info=v2_schema.Implementation(name='zed', version='1.0.0'))
+            session = await conn.new_session(cwd=str(workspace))
+            await conn.prompt(session_id=session.session_id, prompt=[v2_schema.TextContentBlock(text='one')])
+            await asyncio.wait_for(in_flight.wait(), timeout=READINESS_WAIT_TIMEOUT)
+            await conn.resume_session(session_id=session.session_id, cwd=str(workspace))
+            release.set()
+            assert (await client.wait_for_idle()).stop_reason == 'end_turn'
+            assert open_when_released == [1]
+            await conn.prompt(session_id=session.session_id, prompt=[v2_schema.TextContentBlock(text='two')])
+            assert (await client.wait_for_idle(count=2)).stop_reason == 'end_turn'
+            assert [(model.entered, model.open) for model in built] == [(1, 0), (1, 1)]
+            # Resources retired with no later turn close when the router does.
+            await conn.resume_session(session_id=session.session_id, cwd=str(workspace))
+            assert [(model.entered, model.open) for model in built] == [(1, 0), (1, 1)]
+    assert [(model.entered, model.open) for model in built] == [(1, 0), (1, 0)]
+
+
 async def test_acp_resolves_plugin_model_provider_and_saved_model_settings(tmp_path: Path) -> None:
     """Plugin model providers apply, saved `/model settings` beat plugin capabilities, and `host.setting` sees ACP overrides."""
     workspace = tmp_path / 'work'
