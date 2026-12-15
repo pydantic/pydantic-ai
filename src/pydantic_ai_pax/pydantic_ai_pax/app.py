@@ -29,7 +29,7 @@ from pydantic_ai_pax.plugins import SessionEndReason
 from pydantic_ai_pax.plugins.loader import SessionPlugins, plugin_summary, plugin_tool_names
 from pydantic_ai_pax.runtime.imported_sessions import ImportSource
 from pydantic_ai_pax.runtime.launch import launch_session_id
-from pydantic_ai_pax.runtime.reloading import reload_clai
+from pydantic_ai_pax.runtime.reloading import reload_pax
 from pydantic_ai_pax.runtime.session import StockAgent
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell, saved_id
 from pydantic_ai_pax.runtime.stock_agent import open_configured_stock_agent
@@ -243,6 +243,7 @@ async def chat(
         async with AsyncExitStack() as stack:
             stack.push_async_callback(lambda: shell.process.aclose())
             await stack.enter_async_context(agent)
+            stack.callback(lambda: _stop_warming(warming))
             while True:
                 reason: SessionEndReason = 'error'
                 completed = False
@@ -312,7 +313,6 @@ async def chat(
                         )
                 assert warming is not None, 'a finished run started warming'
                 if not last.reload_requested:
-                    warming.stop()
                     break
                 last.reload_requested = False
                 warming.join()
@@ -345,6 +345,12 @@ async def chat(
             if (relaunch := last.relaunch(web=served)) is not None:
                 raise relaunch
             _report_resumable(last, on_resumable_exit)
+
+
+def _stop_warming(warming: warm_imports.Warming | None) -> None:
+    """Stop the import warm-up however the run ends, so exiting waits only for the module being imported."""
+    if warming is not None:
+        warming.stop()
 
 
 def _report_resumable(shell: SessionRuntime[DepsT, OutputT], report: Callable[[str, Path], None] | None) -> None:
@@ -546,7 +552,7 @@ def _reload_shell(
 ) -> SessionRuntime[DepsT, OutputT]:
     """Reload Pax's modules and rebuild the session Pax started with from `last`, the session shown last.
 
-    A setting saved since `last` applied it, such as with `/config set`, takes the value `settings_for` starts
+    A setting saved since `last` applied it, such as with `pax config set`, takes the value `settings_for` starts
     Pax with, where launch flags and the project file still win; without `settings_for`, `last` keeps its own.
     """
     settings, usage_limits, project = last.context.settings, last.session.usage_limits, last.context.project
@@ -566,8 +572,9 @@ def _reload_shell(
         # A caller's own cap stays unless the reload changes the limit.
         if settings.request_limit != last.context.settings.request_limit:
             usage_limits = replace(usage_limits or UsageLimits(), request_limit=settings.request_limit)
-    return reload_clai(
-        lambda shell=last: create_shell(
+
+    def rebuild(shell: SessionRuntime[DepsT, OutputT] = last) -> SessionRuntime[DepsT, OutputT]:
+        rebuilt = create_shell(
             rebuild_stock(()) if rebuild_stock is not None else agent,
             deps=deps,
             plugins=plugins,
@@ -593,7 +600,11 @@ def _reload_shell(
             # A reload keeps the decision, also one held for the session only, as in your home folder.
             trust=shell.session.trust,
         )
-    )
+        # The same saved conversation: keep the diffs its earlier writes recorded.
+        rebuilt.session.track_write_diffs(shell.session.write_diff_entries())
+        return rebuilt
+
+    return reload_pax(rebuild)
 
 
 def _continued_conversation(

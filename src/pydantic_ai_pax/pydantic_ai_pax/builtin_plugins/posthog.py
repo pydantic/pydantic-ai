@@ -220,7 +220,7 @@ class PostHogPlugin(Plugin[PostHogSettings]):
         if self.settings.auth == 'browser':
             await warn_if_signed_out(browser(self.settings), self.host.console)
             return
-        usable = _usable_key()
+        usable = await anyio.to_thread.run_sync(_usable_key, abandon_on_cancel=True)
         if isinstance(usable, str):
             # Loading anyway keeps the settings menu available; each run fails closed until a key is chosen.
             self.host.warn(usable)
@@ -400,9 +400,10 @@ class PostHogSource(ModelFieldSource[PostHogSettings]):
         return super().current(row)
 
     def reset(self, row: FieldRow) -> str:
-        """Restore one option's default."""
+        """Restore one option's default, or forget the chosen key."""
         if row.key == 'key':
-            return 'The API key has no default: choose another one, or delete keys in /keys.'
+            _KEY_SLOT.clear()
+            return 'PostHog no longer uses a /keys entry; choose one again, or sign in through the browser.'
         return super().reset(row)
 
     async def pick_key(self, dialogs: Dialogs) -> list[str]:
