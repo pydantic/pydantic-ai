@@ -195,7 +195,7 @@ async def test_the_key_action_asks_through_dialogs() -> None:
     assert await run_token(loaded(plugin)) == 'entered-token'
 
 
-async def test_menu_repicks_a_shared_saved_key_and_resets_to_the_label() -> None:
+async def test_menu_repicks_a_shared_saved_key_and_resets_to_the_label(store: SettingsStore) -> None:
     api_keys.save_key(name='WORK_GOOGLE', value='shared-token')
     plugin = host()
     await activate_quietly(plugin)
@@ -213,7 +213,7 @@ async def test_menu_repicks_a_shared_saved_key_and_resets_to_the_label() -> None
     assert await run_token(loaded(plugin)) == 'shared-token'
     assert 'GOOGLE_ACCESS_TOKEN' not in api_keys.load_keys()
     with pytest.raises(ValueError, match='used by google-workspace'):
-        api_keys.rename_key(name='WORK_GOOGLE', new_name='OTHER')
+        api_keys.rename_key(name='WORK_GOOGLE', new_name='OTHER', store=store)
     assert settings.reset(token_row) == 'Google Workspace uses the saved key GOOGLE_ACCESS_TOKEN again.'
     assert load_credentials(account='google-workspace') is None
 
@@ -349,7 +349,7 @@ def test_a_key_deleted_before_saving_the_choice_points_to_google_workspace() -> 
     assert load_credentials(account='google-workspace') is None
 
 
-async def test_an_invalid_saved_choice_fails_closed() -> None:
+async def test_an_invalid_saved_choice_fails_closed(store: SettingsStore) -> None:
     save_credentials(account='google-workspace', value='{"token": ["inline-secret"]}')
     plugin = host()
     assert 'Run /google_workspace again' in await activate_quietly(plugin)
@@ -360,7 +360,7 @@ async def test_an_invalid_saved_choice_fails_closed() -> None:
     assert settings.current(settings.rows()[0]) == '(invalid; Enter to choose again)'
     api_keys.save_key(name='ANY', value='unrelated')
     with pytest.raises(UserError, match='through /google_workspace'):
-        api_keys.rename_key(name='ANY', new_name='OTHER')
+        api_keys.rename_key(name='ANY', new_name='OTHER', store=store)
 
 
 def loader(store: SettingsStore, builtin: Sequence[PluginSettings] = DEFAULT_PLUGINS) -> PluginLoader[None]:
