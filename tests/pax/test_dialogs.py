@@ -530,6 +530,16 @@ async def test_the_deprecated_runners_global_still_shows_terminal_dialogs() -> N
     assert dialogs.current_runners() is TERMINAL
 
 
+def test_nested_use_runners_blocks_with_equal_runners_unwind_in_order() -> None:
+    outer, inner = Runners(), Runners()
+    assert outer == inner
+    with dialogs.use_runners(outer):
+        with dialogs.use_runners(inner):
+            assert dialogs.current_runners() is inner
+        assert dialogs.current_runners() is outer
+    assert dialogs.current_runners() is TERMINAL
+
+
 async def test_an_undone_runners_patch_leaves_use_runners_in_charge() -> None:
     dialogs.RUNNERS = TERMINAL  # pyright: ignore[reportAttributeAccessIssue]  # What undoing an old `RUNNERS` patch leaves.
     scripted = Script([], [], []).runners

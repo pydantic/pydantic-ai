@@ -49,8 +49,8 @@ def _dialog_key(widget: Menu | TextInput | Pager, context: HintContext, actions:
     return key
 
 
-_shown_through: list[Runners] = []
-"""The runners of each open `use_runners` block, innermost last."""
+_shown_through: list[tuple[object, Runners]] = []
+"""Each open `use_runners` block's own marker and runners, innermost last."""
 
 
 @contextmanager
@@ -59,11 +59,12 @@ def use_runners(runners: Runners) -> Generator[None]:
 
     It applies in every task and thread, including ones started before the block, as plugins' are.
     """
-    _shown_through.append(runners)
+    block = (object(), runners)  # Its own marker: another block may use equal runners.
+    _shown_through.append(block)
     try:
         yield
     finally:
-        _shown_through.remove(runners)
+        _shown_through.remove(block)
 
 
 # TODO(1.0): remove with the module-level `RUNNERS` here and in `plugins.sign_in`.
@@ -90,7 +91,7 @@ def runners_attribute(module: str, name: str) -> Runners:
 
 def current_runners() -> Runners:
     """The runners `use_runners` set, else the real terminal's."""
-    return deprecated_runners(globals()) or (_shown_through[-1] if _shown_through else TERMINAL)
+    return deprecated_runners(globals()) or (_shown_through[-1][1] if _shown_through else TERMINAL)
 
 
 def __getattr__(name: str) -> object:
