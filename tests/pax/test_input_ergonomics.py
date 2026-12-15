@@ -38,7 +38,6 @@ from pydantic_ai_pax.plugins.menus import CloseMenu
 from pydantic_ai_pax.runtime.permissions import decision
 from pydantic_ai_pax.runtime.process import PaxProcess
 from pydantic_ai_pax.runtime.session import Session
-from pydantic_ai_pax.ui.menus import dialogs
 from pydantic_ai_pax.ui.menus.input_menu import input_menu
 from pydantic_ai_pax.ui.menus.question_menu import QuestionMenu
 from pydantic_ai_pax.ui.prompt.input_setup import KeyTest
@@ -48,7 +47,7 @@ from pydantic_ai_pax.ui.prompt.prompt_questions import PromptQuestions
 from pydantic_ai_pax.ui.prompt.prompt_queue import PromptWakeup
 from tests.conftest import no_leaked_tasks
 from tests.pax.dialog_script import Back, Pick, ScriptedDialogs
-from tests.pax.menu_script import Script, pick
+from tests.pax.menu_script import Script, pick, show_through
 from tests.pax.surface_terminal import SurfaceTerminal
 from tests.pax.test_live_prompt import editor, highlighted, popup_shows
 from tests.pax.test_permissions import request as permission_request
@@ -309,7 +308,7 @@ async def test_input_command_resets_every_input_setting_and_hands_key_tests_to_t
     with pytest.raises(ValueError, match='Key testing needs the terminal composer'):
         await runtime.commands.execute_async('/input test')
     # The bare command opens setup, whose Test row hands capture to the same composer.
-    monkeypatch.setattr(dialogs, 'RUNNERS', Script(lists=[pick('test')], choices=[], texts=[]).runners)
+    show_through(Script(lists=[pick('test')], choices=[], texts=[]).runners)
     async with editor() as (live, _, _):
         runtime.editor = live
         assert await runtime.commands.execute_async('/input test') == 'Test a key now. Ctrl+G closes.'

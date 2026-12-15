@@ -36,12 +36,11 @@ from pydantic_ai_pax.mcp import OAuthSignIn, SignIn as MCPSignIn, TokenStore, ht
 from pydantic_ai_pax.plugins import PluginHost, SessionStart
 from pydantic_ai_pax.plugins.loader import PluginError, PluginLoader
 from pydantic_ai_pax.plugins.menus import Option
-from pydantic_ai_pax.ui.menus import dialogs
 from pydantic_ai_pax.ui.menus.field_menu import Runners
 from pydantic_ai_pax.ui.menus.menu_worker import worker_stopping
 from pydantic_ai_pax.ui.menus.plugin_menu import Configure, PluginMenu, open_plugins_menu
 from tests.pax.dialog_script import Back, Confirm, Finish, Pick, ScriptedDialogs, Type
-from tests.pax.menu_script import UNTIL_CLOSED, Script, pick, typed
+from tests.pax.menu_script import UNTIL_CLOSED, Script, pick, show_through, typed
 
 BUILTIN = next(plugin for plugin in DEFAULT_PLUGINS if plugin.id == 'day_ai')
 CLOSE = MenuResult(cancelled=True)
@@ -138,7 +137,7 @@ def script(
     texts: list[TextInputResult] | None = None,
 ) -> Script:
     scripted = Script(lists=[*lists, CLOSE], choices=choices or [], texts=texts or [])
-    monkeypatch.setattr(dialogs, 'RUNNERS', scripted.runners)
+    show_through(scripted.runners)
     return scripted
 
 
@@ -325,10 +324,7 @@ async def test_esc_cancels_an_unfinished_sign_in_and_leaves_day_ai_signed_out(
 async def test_day_ai_login_signs_in_and_the_next_run_connects_without_a_reload(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(
-        'pydantic_ai_pax.plugins.sign_in.RUNNERS',
-        Script(lists=[], choices=[UNTIL_CLOSED, UNTIL_CLOSED], texts=[]).runners,
-    )
+    show_through(Script(lists=[], choices=[UNTIL_CLOSED, UNTIL_CLOSED], texts=[]).runners)
     shell = Shell(tmp_path, settings={'auth': 'oauth'})
     await shell.loader.enable('day_ai')
     assert await shell.run_capability() is None
@@ -497,9 +493,7 @@ async def test_cancelling_configure_cancels_an_open_key_picker(tmp_path: Path, m
         return TextInputResult(cancelled=True)
 
     shown = script(monkeypatch, lists=[pick('auth')], choices=[pick('key')])
-    monkeypatch.setattr(
-        dialogs, 'RUNNERS', Runners(run_list=shown.run_list, run_choice=shown.run_choice, run_text=run_text)
-    )
+    show_through(Runners(run_list=shown.run_list, run_choice=shown.run_choice, run_text=run_text))
     with anyio.fail_after(10):
         async with anyio.create_task_group() as tasks:
             tasks.start_soon(shell.loader.configure, 'day_ai')

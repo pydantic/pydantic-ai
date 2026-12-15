@@ -61,6 +61,8 @@ from pydantic_ai_pax.plugins import (
 )
 from pydantic_ai_pax.plugins.keys import KeySlot
 from pydantic_ai_pax.plugins.loader import plugin_handles, plugin_summary
+from pydantic_ai_pax.plugins.process_plugins import JoinedSessions, LiveRuntime
+from pydantic_ai_pax.runtime.live_runtimes import LiveRuntimes
 from pydantic_ai_pax.runtime.session import WorkspacelessCapability
 from pydantic_ai_pax.ui.rendering.spinners import Spinner
 from pydantic_ai_pax.ui.rendering.status import StatusSegment
@@ -174,7 +176,7 @@ def test_an_unknown_scope_is_refused(scope: str) -> None:
 
 
 @pytest.mark.parametrize(
-    'credentials', [KeySlot('bad', default_name='BAD', service='Bad', setup='Run /bad.'), ['token'], 'x']
+    'credentials', [KeySlot(account='bad', default_name='BAD', service='Bad', setup='Run /bad.'), ['token'], 'x']
 )
 def test_credentials_that_are_not_key_slots_or_sign_ins_are_refused(credentials: object) -> None:
     with pytest.raises(TypeError, match=r'^Bad.credentials must be a tuple of `KeySlot`s and sign-ins'):
@@ -360,6 +362,33 @@ def test_plugins_all_exports_curated_public_surface() -> None:
     assert documented.keys() <= set(plugins_module.__all__)
     assert {name: getattr(plugins_module, name) for name in documented} == documented
     assert 'NOT_SET' in plugin_menus.__all__
+
+
+@pytest.mark.parametrize(
+    'api',
+    [
+        PluginHost,
+        plugins_module.Conversation,
+        plugins_module.SessionCatalog,
+        plugins_module.PluginCatalog,
+        plugins_module.LiveSession,
+        plugins_module.LiveSessions,
+        plugins_module.TaskCatalog,
+        JoinedSessions,
+        LiveRuntime,
+        LiveRuntimes,
+    ],
+)
+def test_the_plugin_api_takes_every_argument_by_name(api: type) -> None:
+    """Checks the plugin API's parameter kinds by introspection; no provider request, so no cassette."""
+    positional_only = [
+        f'{name}({parameter.name})'
+        for name, member in inspect.getmembers(api, inspect.isfunction)
+        if not name.startswith('_')
+        for parameter in inspect.signature(member).parameters.values()
+        if parameter.kind is parameter.POSITIONAL_ONLY and parameter.name != 'self'
+    ]
+    assert positional_only == []
 
 
 class Prepared(Plugin):

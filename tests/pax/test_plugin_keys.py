@@ -1,7 +1,8 @@
 """A plugin settings menu's credential rows: a masked new value saved under the plugin's name, or a saved key's name."""
 
 import asyncio
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 
 import anyio
 import pytest
@@ -10,7 +11,7 @@ from pydantic import SecretStr
 from termflow.tui.menu import Menu, MenuResult
 from termflow.tui.textinput import TextInput, TextInputResult
 
-from pydantic_ai.exceptions import UserError
+from pydantic_ai.exceptions import PydanticAIDeprecationWarning, UserError
 from pydantic_ai_pax.config import api_keys
 from pydantic_ai_pax.config.api_keys import KeyReference
 from pydantic_ai_pax.config.credential_store import delete_credentials, load_credentials, save_credentials
@@ -39,9 +40,46 @@ async def choose(dialogs: ScriptedDialogs) -> KeyReference | None:
     return reference
 
 
+class IgnoresCheck(ScriptedDialogs):
+    """A `Dialogs` that accepts any typed text, whatever its `check` says."""
+
+    async def text(
+        self,
+        *,
+        title: str,
+        label: str = 'Value',
+        placeholder: str = '',
+        initial: str = '',
+        secret: bool = False,
+        check: Callable[[str], str | None] | None = None,
+        description: str = '',
+        multiline: bool = False,
+    ) -> str | None:
+        return await super().text(
+            title=title,
+            label=label,
+            placeholder=placeholder,
+            initial=initial,
+            secret=secret,
+            description=description,
+            multiline=multiline,
+        )
+
+
+class RefusesSilently:
+    """A deprecated raising check whose `ValueError` says nothing."""
+
+    def __call__(self, value: str) -> None:
+        raise ValueError
+
+
+def bot_problem(value: str) -> str | None:
+    return 'Bot tokens are refused.' if value.startswith('bot-') else None
+
+
 def reject_bots(value: str) -> None:
-    if value.startswith('bot-'):
-        raise ValueError('Bot tokens are refused.')
+    """A check in the deprecated style, raising instead of returning the problem; only given bot tokens."""
+    raise ValueError('Bot tokens are refused.')
 
 
 async def test_with_no_saved_keys_a_masked_value_is_typed_and_saved_under_the_plugins_name() -> None:
@@ -118,16 +156,45 @@ async def test_a_key_saved_by_another_session_meanwhile_is_only_replaced_after_a
 
 async def test_check_refuses_a_picked_or_typed_value_the_service_would_reject(monkeypatch: pytest.MonkeyPatch) -> None:
     api_keys.save_key(name='BOT', value='bot-picked')
-    for answers in ([Pick(value='BOT')], [Pick(value='enter'), Type(text='bot-typed')]):
-        with pytest.raises(ValueError, match='Bot tokens are refused'):
-            await choose_key(name='DEMO_TOKEN', label='Demo token', dialogs=ScriptedDialogs(answers), check=reject_bots)
+    picked_bot = ScriptedDialogs([Pick(value='BOT')])
+    with pytest.raises(ValueError, match='Bot tokens are refused'):
+        await choose_key(name='DEMO_TOKEN', label='Demo token', dialogs=picked_bot, check=bot_problem)
+    # A typed value is checked as it is typed, as `Dialogs.text` does: the dialog stays open until it is acceptable.
+    typed_bot = ScriptedDialogs([Pick(value='enter'), Type(text='bot-typed')])
+    with pytest.raises(AssertionError, match='would not accept'):
+        await choose_key(name='DEMO_TOKEN', label='Demo token', dialogs=typed_bot, check=bot_problem)
+    # A `Dialogs` that ignores `check` still cannot save the value.
+    with pytest.raises(ValueError, match='Bot tokens are refused'):
+        await choose_key(
+            name='DEMO_TOKEN',
+            label='Demo token',
+            dialogs=IgnoresCheck([Pick(value='enter'), Type(text='bot-typed')]),
+            check=bot_problem,
+        )
     assert 'DEMO_TOKEN' not in api_keys.load_keys()
-    # A value `check` accepts is saved as usual.
     accepted = ScriptedDialogs([Pick(value='enter'), Type(text='user-typed')])
-    assert await choose_key(name='DEMO_TOKEN', label='Demo token', dialogs=accepted, check=reject_bots) == KeyReference(
+    assert await choose_key(name='DEMO_TOKEN', label='Demo token', dialogs=accepted, check=bot_problem) == KeyReference(
         name='DEMO_TOKEN'
     )
     api_keys.delete_key(name='DEMO_TOKEN')
+    # A check that raises, as they used to, still refuses the value.
+    with pytest.warns(
+        PydanticAIDeprecationWarning,
+        match='Key check `reject_bots` raises `ValueError`, which is deprecated; return the problem instead',
+    ):
+        with pytest.raises(ValueError, match='Bot tokens are refused'):
+            await choose_key(
+                name='DEMO_TOKEN', label='Demo token', dialogs=ScriptedDialogs([Pick(value='BOT')]), check=reject_bots
+            )
+    # One raising a bare `ValueError()`, from an instance with no `__qualname__`, is still named and refuses.
+    with pytest.warns(PydanticAIDeprecationWarning, match=r'Key check `<.*RefusesSilently object at .*>` raises'):
+        with pytest.raises(ValueError, match=r'^This value is not accepted.$'):
+            await choose_key(
+                name='DEMO_TOKEN',
+                label='Demo token',
+                dialogs=ScriptedDialogs([Pick(value='BOT')]),
+                check=RefusesSilently(),
+            )
 
     real_load_keys = api_keys.load_keys
     dialogs = ScriptedDialogs([Pick(value='BOT')])
@@ -139,7 +206,7 @@ async def test_check_refuses_a_picked_or_typed_value_the_service_would_reject(mo
 
     monkeypatch.setattr('pydantic_ai_pax.plugins.keys.load_keys', load_keys_after_another_session_deleted_it)
     # Nothing to check: saving the reference reports the missing key.
-    reference = await choose_key(name='DEMO_TOKEN', label='Demo token', dialogs=dialogs, check=reject_bots)
+    reference = await choose_key(name='DEMO_TOKEN', label='Demo token', dialogs=dialogs, check=bot_problem)
     assert reference == KeyReference(name='BOT')
 
 
@@ -199,13 +266,13 @@ async def test_the_flows_result_is_returned() -> None:
 
 async def test_key_slot_menu_row_value_and_action() -> None:
     """Not a VCR test: scripted dialogs and local credential state make no model request."""
-    slot = KeySlot('demo-slot', default_name='DEMO_TOKEN', service='Demo', setup='Run /demo setup.')
+    slot = KeySlot(account='demo-slot', default_name='DEMO_TOKEN', service='Demo', setup='Run /demo setup.')
     pick = slot.pick_action(
-        label='Demo key', chosen=lambda key: f'Uses {key.name}.', unchanged=['Unchanged.'], check=reject_bots
+        label='Demo key', chosen=lambda key: f'Uses {key.name}.', unchanged=['Unchanged.'], check=bot_problem
     )
     assert await to_thread.run_sync(lambda: slot.display(unset='(none)')) == '(none)'
     assert await pick(ScriptedDialogs([Back()])) == ['Unchanged.']
-    assert await pick(ScriptedDialogs([Type(text='bot-token')])) == ['Bot tokens are refused.']
+    assert await pick(IgnoresCheck([Type(text='bot-token')])) == ['Bot tokens are refused.']
     assert await to_thread.run_sync(slot.load) is None
 
     assert await pick(ScriptedDialogs([Type(text='secret-value')])) == ['Uses DEMO_TOKEN.']
@@ -232,7 +299,7 @@ async def test_key_slot_menu_row_value_and_action() -> None:
 
 
 async def test_key_slot_lifecycle_and_notes(store: SettingsStore) -> None:
-    slot = KeySlot('demo-slot', default_name='DEMO_TOKEN', service='Demo', setup='Run /demo setup.')
+    slot = KeySlot(account='demo-slot', default_name='DEMO_TOKEN', service='Demo', setup='Run /demo setup.')
     assert await to_thread.run_sync(slot.load) is None
     assert await to_thread.run_sync(slot.resolve) is None
     assert await to_thread.run_sync(slot.note) == ''
@@ -291,7 +358,7 @@ async def test_key_slot_lifecycle_and_notes(store: SettingsStore) -> None:
 
 async def test_orphaned_third_party_key_slot_can_be_forgotten_through_keys_command(store: SettingsStore) -> None:
     await to_thread.run_sync(lambda: api_keys.save_key(name='ORPHAN_KEY', value='secret'))
-    slot = KeySlot('removed-plugin', default_name='ORPHAN_KEY', service='Removed', setup='Run /removed key.')
+    slot = KeySlot(account='removed-plugin', default_name='ORPHAN_KEY', service='Removed', setup='Run /removed key.')
     await to_thread.run_sync(slot.save, KeyReference(name='ORPHAN_KEY'))
 
     # While the orphaned slot remains on disk, `/keys` refuses to rename and explains how to forget it.
@@ -317,12 +384,12 @@ async def test_orphaned_third_party_key_slot_can_be_forgotten_through_keys_comma
 async def test_key_slot_isolates_namespace_and_validates_account() -> None:
     for bad in ('', '../escape', 'a/b', 'openai@work', 'foo.bar', '-leading', 'Demo'):
         with pytest.raises(ValueError, match='Invalid KeySlot account'):
-            KeySlot(bad, default_name='DEMO_TOKEN', service='Demo', setup='Run /demo setup.')
+            KeySlot(account=bad, default_name='DEMO_TOKEN', service='Demo', setup='Run /demo setup.')
 
     # A plugin choosing a provider name as its slot account cannot overwrite or clear that provider login.
     await to_thread.run_sync(lambda: save_credentials(account='openai', value='{"token": "provider-login"}'))
     await to_thread.run_sync(lambda: api_keys.save_key(name='DEMO_TOKEN', value='plugin-secret'))
-    slot = KeySlot('openai', default_name='DEMO_TOKEN', service='My Plugin', setup='Run /my-plugin key.')
+    slot = KeySlot(account='openai', default_name='DEMO_TOKEN', service='My Plugin', setup='Run /my-plugin key.')
     assert slot.storage_account == 'plugin-key-openai'
     await to_thread.run_sync(slot.save, KeyReference(name='DEMO_TOKEN'))
     assert await to_thread.run_sync(lambda: load_credentials(account='openai')) == '{"token": "provider-login"}'
@@ -343,3 +410,23 @@ async def test_a_stopping_menu_worker_cancels_its_flow(monkeypatch: pytest.Monke
     loop = asyncio.get_running_loop()
     assert await to_thread.run_sync(on_loop, flow, loop) is None
     assert cancelled.is_set()
+
+
+@dataclass(frozen=True)
+class Extended(KeySlot):
+    extra: str = ''
+
+
+async def test_key_slot_takes_every_field_by_keyword() -> None:
+    """Checks `KeySlot`'s constructor signature and validation locally; no provider exchange, so no cassette."""
+    fields = {'default_name': 'DEMO_TOKEN', 'service': 'Demo', 'setup': 'Run /demo setup.'}
+    slot = KeySlot(account='demo-slot', **fields)
+    assert slot.storage_account == 'plugin-key-demo-slot'
+    with pytest.warns(PydanticAIDeprecationWarning, match='Pass `account` to `KeySlot` by keyword'):
+        assert KeySlot('demo-slot', **fields) == slot  # pyright: ignore[reportDeprecated]
+    with pytest.raises(ValueError, match='Invalid KeySlot account'):
+        Extended(account='Bad Name!', **fields)
+    with pytest.raises(TypeError):
+        Extended('demo-slot', 'DEMO_TOKEN', 'Demo', 'Run /demo setup.')  # pyright: ignore[reportCallIssue]
+    with pytest.raises(TypeError, match="multiple values for argument 'account'"):
+        KeySlot('demo-slot', account='demo-slot', **fields)  # pyright: ignore[reportCallIssue]

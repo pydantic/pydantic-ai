@@ -24,11 +24,10 @@ from pydantic_ai_pax.gh_cli import GhToken
 from pydantic_ai_pax.plugins import PluginError, PluginHost, SessionStart
 from pydantic_ai_pax.plugins.loader import PluginLoader
 from pydantic_ai_pax.plugins.menus import Option, SettingsMenu
-from pydantic_ai_pax.ui.menus import dialogs
 from pydantic_ai_pax.ui.menus.field_menu import CUSTOM, FieldRow
 from pydantic_ai_pax.ui.menus.plugin_menu import PluginMenu, open_plugins_menu
 from tests.pax.dialog_script import Back, Confirm, Pick, ScriptedDialogs, Type
-from tests.pax.menu_script import Script, pick, typed
+from tests.pax.menu_script import Script, pick, show_through, typed
 
 pytestmark = pytest.mark.subprocess(
     reason='drives the fake `gh` CLI (`tests/pax/fake_gh_cli.py`) as a real child process'
@@ -73,7 +72,7 @@ def script(
 ) -> Script:
     """Drive the terminal menu and its actions' dialogs."""
     scripted = Script(lists=[*lists, CLOSE], choices=choices or [], texts=texts or [])
-    monkeypatch.setattr(dialogs, 'RUNNERS', scripted.runners)
+    show_through(scripted.runners)
     return scripted
 
 

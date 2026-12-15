@@ -5,6 +5,7 @@ import io
 import re
 import sys
 import threading
+import warnings
 from collections.abc import Callable, Generator, Sequence
 from contextlib import contextmanager
 from functools import partial
@@ -30,11 +31,11 @@ from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, Option, SettingsMen
 from pydantic_ai_pax.ui.control_hints import ControlHints, keyboard_hints
 from pydantic_ai_pax.ui.menus import dialogs
 from pydantic_ai_pax.ui.menus.dialogs import TerminalDialogs, build_pager, run_settings_menu, wrap
-from pydantic_ai_pax.ui.menus.field_menu import Runners
+from pydantic_ai_pax.ui.menus.field_menu import TERMINAL, Runners
 from pydantic_ai_pax.ui.menus.menu_worker import holding_output
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.pax.dialog_script import Back, Pick, ScriptedDialogs, Type
-from tests.pax.menu_script import UNTIL_CLOSED, Script, labels, pick, preview, typed
+from tests.pax.menu_script import UNTIL_CLOSED, Script, labels, pick, preview, show_through, typed
 
 CLOSED = MenuResult(cancelled=True)
 
@@ -517,12 +518,93 @@ def plugin(cls: type[Plugin[Settings]], *, terminal: bool) -> Plugin[BaseModel]:
     return load_plugin(cls, PluginHost[None](name='sample', console=console, settings={})).plugin
 
 
+async def test_the_deprecated_runners_global_still_shows_terminal_dialogs() -> None:
+    """Pins the deprecated `RUNNERS` read and assign path in-process; no model request is involved, so no cassette."""
+    with pytest.warns(
+        PydanticAIDeprecationWarning, match='Module-level `RUNNERS` is deprecated; pass a `Dialogs` through `dialogs=`'
+    ):
+        assert dialogs.RUNNERS is TERMINAL
+    dialogs.RUNNERS = Script([], [pick(True)], []).runners
+    try:
+        with pytest.warns(
+            PydanticAIDeprecationWarning,
+            match='Module-level `RUNNERS` is deprecated; pass a `Dialogs` through `dialogs=`',
+        ):
+            assert await TerminalDialogs().confirm(title='Go?', yes='Go', no='Stay')
+    finally:
+        del dialogs.RUNNERS
+    assert dialogs.current_runners() is TERMINAL
+
+
+def test_nested_use_runners_blocks_with_equal_runners_unwind_in_order() -> None:
+    """Pins the internal runners seam in-process; no model request is involved, so no cassette."""
+    outer, inner = Runners(), Runners()
+    assert outer == inner
+    with dialogs.use_runners(outer):
+        with dialogs.use_runners(inner):
+            assert dialogs.current_runners() is inner
+        assert dialogs.current_runners() is outer
+    assert dialogs.current_runners() is TERMINAL
+
+
+async def test_use_runners_reaches_tasks_and_threads_started_before_it() -> None:
+    """Pins the internal runners seam across tasks and threads; no model request is involved, so no cassette."""
+    scripted = Script([], [], []).runners
+    entered, seen, task_done = threading.Event(), list[Runners](), anyio.Event()
+
+    def in_a_thread() -> None:
+        entered.wait(READINESS_WAIT_TIMEOUT)
+        seen.append(dialogs.current_runners())
+
+    async def in_a_task() -> None:
+        await to_thread.run_sync(entered.wait, READINESS_WAIT_TIMEOUT)
+        seen.append(dialogs.current_runners())
+        task_done.set()
+
+    thread = threading.Thread(target=in_a_thread)
+    thread.start()
+    async with anyio.create_task_group() as tasks:
+        tasks.start_soon(in_a_task)
+        await anyio.sleep(0)
+        with dialogs.use_runners(scripted):
+            entered.set()
+            await to_thread.run_sync(thread.join)
+            await task_done.wait()
+    assert seen == [scripted, scripted]
+
+
+def test_a_runners_patch_undone_inside_use_runners_leaves_the_terminal() -> None:
+    """Pins restoring the deprecated `RUNNERS` in-process; no model request is involved, so no cassette."""
+    # pytest's `monkeypatch` deletes the attribute on undo; code that saves and restores it reads it first.
+    with dialogs.use_runners(Script([], [], []).runners), pytest.warns(PydanticAIDeprecationWarning):
+        saved = dialogs.RUNNERS
+        dialogs.RUNNERS = Script([], [], []).runners
+        dialogs.RUNNERS = saved
+    try:
+        assert dialogs.current_runners() is TERMINAL
+    finally:
+        del dialogs.RUNNERS
+
+
+async def test_an_undone_runners_patch_leaves_use_runners_in_charge() -> None:
+    """Pins the deprecated `RUNNERS` default in-process; no model request is involved, so no cassette."""
+    dialogs.RUNNERS = TERMINAL  # What undoing an old `RUNNERS` patch leaves.
+    scripted = Script([], [], []).runners
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter('error')
+            with dialogs.use_runners(scripted):
+                assert dialogs.current_runners() is scripted
+    finally:
+        del dialogs.RUNNERS
+
+
 async def test_a_declared_menu_is_what_configure_shows(monkeypatch: pytest.MonkeyPatch) -> None:
     declared = plugin(Declared, terminal=True)
     assert declared.settings_menu() is not None
-    monkeypatch.setattr(dialogs, 'RUNNERS', Script([pick('name'), CLOSED], [], [typed('grace')]).runners)
+    show_through(Script([pick('name'), CLOSED], [], [typed('grace')]).runners)
     assert await declared.configure() == 'Saved Name.'
-    monkeypatch.setattr(dialogs, 'RUNNERS', Script([CLOSED], [], []).runners)
+    show_through(Script([CLOSED], [], []).runners)
     assert await declared.configure() == 'Sample settings: nothing changed.'
 
 

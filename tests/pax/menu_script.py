@@ -2,6 +2,7 @@
 
 import time
 from collections.abc import Iterator
+from contextlib import ExitStack
 from io import StringIO
 from pathlib import Path
 
@@ -12,6 +13,7 @@ from termflow.tui.textinput import TextInput, TextInputResult
 
 from pydantic_ai_pax.cli.command_context import CommandContext
 from pydantic_ai_pax.config.settings_store import SettingsStore
+from pydantic_ai_pax.ui.menus.dialogs import use_runners
 from pydantic_ai_pax.ui.menus.field_menu import Runners
 from pydantic_ai_pax.ui.menus.menu_worker import worker_stopping
 
@@ -28,6 +30,19 @@ def make_context(tmp_path: Path) -> tuple[CommandContext, list[str]]:
         apply_setting=lambda key, settings: applied.append(key),
     )
     return context, applied
+
+
+_SHOWING = ExitStack()
+
+
+def show_through(runners: Runners) -> None:
+    """Show terminal dialogs and menus through `runners` for the rest of the test: a `use_runners` block it ends."""
+    _SHOWING.enter_context(use_runners(runners))
+
+
+def stop_showing() -> None:
+    """End every `show_through`, as each test does."""
+    _SHOWING.close()
 
 
 def pick(value: object) -> MenuResult:

@@ -54,7 +54,7 @@ async def choose_value(
 
 async def sign_in_if_needed(method: SignInMethod, dialogs: Dialogs) -> list[str]:
     """Sign in behind the waiting screen unless a sign-in is stored; what happened, if anything."""
-    return [] if await is_signed_in(method) else [await sign_in_now(method, dialogs)]
+    return [] if await is_signed_in(method) else [await sign_in_now(method, dialogs=dialogs)]
 
 
 async def choose_sign_in(

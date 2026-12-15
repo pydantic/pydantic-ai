@@ -44,11 +44,10 @@ from pydantic_ai_pax.logfire_oauth import DeviceAuth, LogfireSignIn, SignInError
 from pydantic_ai_pax.plugins import PluginHost, SessionStart, load_plugin
 from pydantic_ai_pax.plugins.loader import PluginError, PluginLoader
 from pydantic_ai_pax.plugins.menus import SettingsMenu
-from pydantic_ai_pax.ui.menus import dialogs
 from pydantic_ai_pax.ui.menus.field_menu import FieldMenu, Runners, is_save_and_close
 from pydantic_ai_pax.ui.menus.plugin_menu import PluginMenu, open_plugins_menu
 from tests.pax.dialog_script import Answer, Asked, Back, Confirm, Pick, ScriptedDialogs, Type
-from tests.pax.menu_script import UNTIL_CLOSED, Script, pick, typed
+from tests.pax.menu_script import UNTIL_CLOSED, Script, pick, show_through, typed
 
 BUILTIN = next(plugin for plugin in DEFAULT_PLUGINS if plugin.id == 'logfire_mcp')
 CLOSE = MenuResult(cancelled=True)
@@ -113,7 +112,7 @@ def script(
 ) -> Script:
     """Drive the declared menu in the terminal: its list, then each dialog an action opens."""
     scripted = Script(lists=[*lists, CLOSE], choices=choices or [], texts=texts or [])
-    monkeypatch.setattr(dialogs, 'RUNNERS', scripted.runners)
+    show_through(scripted.runners)
     return scripted
 
 
@@ -125,7 +124,7 @@ def watch_highlights(monkeypatch: pytest.MonkeyPatch, shown: Script) -> list[obj
         highlighted.append(menu.highlighted.value if menu.highlighted else None)
         return shown.run_choice(menu)
 
-    monkeypatch.setattr(dialogs, 'RUNNERS', Runners(run_list=shown.run_list, run_choice=watch, run_text=shown.run_text))
+    show_through(Runners(run_list=shown.run_list, run_choice=watch, run_text=shown.run_text))
     return highlighted
 
 
@@ -509,9 +508,7 @@ def logfire_command(
 
 def waiting(monkeypatch: pytest.MonkeyPatch, *screens: MenuResult) -> None:
     """Answer `/logfire login`'s waiting screens in the terminal."""
-    monkeypatch.setattr(
-        'pydantic_ai_pax.plugins.sign_in.RUNNERS', Script(lists=[], choices=list(screens), texts=[]).runners
-    )
+    show_through(Script(lists=[], choices=list(screens), texts=[]).runners)
 
 
 async def test_login_signs_in_now_behind_the_waiting_screen(monkeypatch: pytest.MonkeyPatch) -> None:

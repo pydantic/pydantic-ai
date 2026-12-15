@@ -279,15 +279,15 @@ class LiveRuntime:
         """The most recent active user wait, or `None`."""
         return self._user_waits.current
 
-    def wait_for_user(self, reason: str, /) -> Callable[[], None]:
+    def wait_for_user(self, reason: str) -> Callable[[], None]:
         """Report a nonempty reason until the returned idempotent function ends the wait."""
         return self._user_waits.start(reason)
 
-    def setting(self, key: str, /) -> JsonValue:
+    def setting(self, key: str) -> JsonValue:
         """The effective value of a Pax setting in the session."""
         return self._host.setting(key)
 
-    def command_menu(self, name: str, /) -> SettingsMenu | None:
+    def command_menu(self, name: str) -> SettingsMenu | None:
         """The menu bare `/NAME` opens in the session, built now from the session's own commands."""
         return self._host.command_menu(name)
 
@@ -303,24 +303,24 @@ class LiveRuntime:
         inputs = self._inputs()
         return [] if inputs is None else inputs.queue
 
-    def edit_queued(self, input_id: str, text: str, /) -> None:
+    def edit_queued(self, input_id: str, text: str) -> None:
         """Replace a waiting input's text, keeping its place."""
         if (inputs := self._inputs()) is None:
             raise LookupError(NOT_QUEUED)
         inputs.edit_queued(input_id, text)
 
-    def remove_queued(self, input_id: str, /) -> None:
+    def remove_queued(self, input_id: str) -> None:
         """Drop a waiting input."""
         if (inputs := self._inputs()) is None:
             raise LookupError(NOT_QUEUED)
         inputs.remove_queued(input_id)
 
-    def steer(self, text: str, /) -> bool:
+    def steer(self, text: str) -> bool:
         """Send `text` to the running turn now; `False` when nothing takes it."""
         inputs = self._inputs()
         return inputs is not None and inputs.steer(text)
 
-    def send_message(self, text: str, /, *, sender: str, steer: bool = False) -> MessageDelivery:
+    def send_message(self, text: str, *, sender: str, steer: bool = False) -> MessageDelivery:
         """Deliver `text` from the peer `sender` as its words, never as typed input."""
         if (inputs := self._inputs()) is None:
             raise RuntimeError(NO_MESSAGES)
@@ -366,7 +366,7 @@ class LiveRuntime:
 
         return unlisten
 
-    def send_input(self, text: str, /, *, images: Sequence[BinaryContent] = ()) -> None:
+    def send_input(self, text: str, *, images: Sequence[BinaryContent] = ()) -> None:
         """Enter `text` at the session's prompt, with `images` attached."""
         self._host.send_input(text, images=images)
 
@@ -374,7 +374,7 @@ class LiveRuntime:
         """Cancel the session's running turn or command."""
         return self._host.interrupt()
 
-    async def complete(self, text: str, /) -> list[Completion]:
+    async def complete(self, text: str) -> list[Completion]:
         """What Tab offers at the session's prompt for `text`."""
         return await self._host.complete(text)
 
@@ -411,7 +411,7 @@ class JoinedSessions:
     def listing(self) -> list[LiveSession]:
         return list(self._sessions())
 
-    def get(self, live_id: str, /) -> LiveSession:
+    def get(self, live_id: str) -> LiveSession:
         found = next((session for session in self._sessions() if session.id == live_id), None)
         if found is None:
             raise LookupError(f'No live session {live_id}')
@@ -421,13 +421,13 @@ class JoinedSessions:
         current = _CURRENT.get()
         return current if any(session is current for session in self._sessions()) else None
 
-    async def open(self, conversation_id: str, /) -> LiveSession:
+    async def open(self, conversation_id: str) -> LiveSession:
         raise RuntimeError(_OPENS_NONE)
 
     async def new(self, *, directory: Path | None = None) -> LiveSession:
         raise RuntimeError(_OPENS_NONE)
 
-    async def close(self, live_id: str, /) -> None:
+    async def close(self, live_id: str) -> None:
         raise RuntimeError(_OPENS_NONE)
 
     def subscribe(self, listener: Callable[[], None]) -> Callable[[], None]:

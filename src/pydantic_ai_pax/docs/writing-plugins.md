@@ -1083,14 +1083,17 @@ does not export or read an environment variable.
 For a token row, `await choose_key(name=..., label=..., dialogs=...)` (from `pydantic_ai_pax.plugins`)
 offers the saved `/keys` by name, or a masked input when no keys are saved. Pass
 the `Dialogs` your settings menu action receives, so it asks wherever the menu was
-opened. `check`, if given, raises `ValueError` for a picked or typed value the
-service would reject. It saves a new value under `name` only after confirming a
-replacement, and returns a `KeyReference` to persist in place of the secret, or
+opened. `check`, if given, works as `Dialogs.text`'s does: it returns why a value
+would be rejected, or `None`. A typed value is checked as it is typed, on every
+edit, so keep `check` cheap and synchronous and validate with the service after
+`choose_key` returns; a picked key it rejects raises `ValueError` with that
+reason. It saves a new value under `name` only after confirming a replacement,
+and returns a `KeyReference` to persist in place of the secret, or
 `None` when the user backed out. The built-in `slack` plugin is a complete
 example.
 
 When a plugin keeps its chosen key name in Pax's credential store rather than in
-plugin settings, `pydantic_ai_pax.plugins.keys.KeySlot(account, *, default_name, service, setup)`
+plugin settings, `pydantic_ai_pax.plugins.keys.KeySlot(*, account, default_name, service, setup)`
 stores only the reference under `plugin-key-<account>`, separate from provider
 logins and built-in slots. Pick a lowercase `account` unique to your plugin
 (letters, digits, hyphens, and underscores, such as the plugin's own name) so two
@@ -1135,7 +1138,7 @@ menu or a command, and runs use only what is already stored.
   `None` while signed out and `build(method.client())` once signed in.
 - `await is_signed_in(method)` checks `method.signed_in()` off the event loop and
   returns `bool` (`False` when unreadable).
-- `await sign_in_now(method, dialogs)` signs in behind a waiting screen that shows
+- `await sign_in_now(method, dialogs=...)` signs in behind a waiting screen that shows
   what `sign_in` passes to `show` (a link, a code). Esc cancels it. It returns the
   message to show: signed in, cancelled, or why it failed. Pass the `Dialogs` your
   settings menu action receives, so the screen shows wherever the menu was opened;
@@ -1145,13 +1148,15 @@ menu or a command, and runs use only what is already stored.
   plain text. While the screen is open, the session being handled reports the
   user wait `SIGNING_IN` (`'a sign-in'`), so its `LiveSession.waiting_for` reads
   that value and the web UI and live registry show it as waiting.
+- `sign_in_command`, `sign_in_subcommands`, and `run_subcommand` take a
+  `SignInMethod`, or a zero-argument callable returning one when it depends on
+  current plugin settings.
 - `sign_in_command('NAME', method)` is `/NAME [login | logout | status]`, with
   `during_turn=True` so bare `/NAME` reports sign-in status mid-turn.
-  `sign_in_subcommands(method, *, dialogs=None)` returns that handler dict
-  (accepting a `SignInMethod` or a zero-argument callable returning one) for
+  `sign_in_subcommands(method, *, dialogs=None)` returns that handler dict for
   merging into `Command.subcommands` when a command adds or overrides
   subcommands of its own.
-- `await run_subcommand(method, args, dialogs=None)` is the arg-list form of the
+- `await run_subcommand(method, args, *, dialogs=None)` is the arg-list form of the
   same words (with `[]` mapping to `status`, and `None` for any other words) for
   commands that parse `args` themselves alongside `SUBCOMMANDS`.
 - In `on_session_start`, `await warn_if_signed_out(method, host.console)` prints
@@ -1911,6 +1916,11 @@ assert plugin.capabilities == ()
 `plugin.commands`, `plugin.status_segments`, and the rest hold what the plugin
 declared. A plugin that reads the history gets a `Transcript` by default; pass
 `conversation=Transcript(messages=[...], model=TestModel())` to seed it.
+
+To answer a plugin's dialogs in a test, give it your own `Dialogs`, whose
+methods return scripted answers: call a settings menu action with it, and pass
+it as `dialogs=` to `sign_in_now`, `wait_for_sign_in`, and `run_subcommand`,
+and as `dialogs` to `choose_key` and `KeySlot.choose`.
 
 `load_plugin` cannot await `prepare`, so it raises `TypeError` for a plugin that
 has one. Load that plugin with `prepare_plugin`, which awaits it:

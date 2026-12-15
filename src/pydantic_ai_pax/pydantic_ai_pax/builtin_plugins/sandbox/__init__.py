@@ -105,7 +105,7 @@ from pydantic_ai_pax.runtime.session import (
     ShellLineWorkspace,
     run_folder_authority,
 )
-from pydantic_ai_pax.ui.menus.dialogs import RUNNERS, TerminalDialogs
+from pydantic_ai_pax.ui.menus.dialogs import TerminalDialogs
 from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.rendering.status import StatusLink, StatusSegment
 from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
@@ -341,7 +341,7 @@ class _ConversationSandbox(ConversationWorkspace[None]):
                 # The model wrote `reason`: escaped, so control characters cannot redraw the question the user answers.
                 label=f'The agent asks for {name} to {terminal_text(reason, keep="")}. '
                 'Anything run in the sandbox can read it.',
-                dialogs=TerminalDialogs(RUNNERS),
+                dialogs=TerminalDialogs(),
             )
         if key is None:
             return f'The user did not give {name}.'

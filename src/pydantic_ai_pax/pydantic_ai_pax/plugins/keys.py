@@ -6,15 +6,17 @@ Browser sign-ins go through `pydantic_ai_pax.plugins.sign_in`.
 
 import asyncio
 import concurrent.futures
+import warnings
 from collections.abc import Callable, Coroutine, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from functools import partial
-from typing import ClassVar, TypeVar
+from typing import ClassVar, TypeVar, overload
 
 from anyio import to_thread
 from pydantic import BaseModel, ValidationError
+from typing_extensions import deprecated
 
-from pydantic_ai.exceptions import UserError
+from pydantic_ai.exceptions import PydanticAIDeprecationWarning, UserError
 from pydantic_ai_pax.config.api_keys import (
     KeyExistsError,
     KeyReference,
@@ -47,7 +49,11 @@ class _SavedKeyRef(BaseModel):
     setup: str | None = None
 
 
-@dataclass(frozen=True)
+_Check = Callable[[str], str | None]
+"""Why a key value would be rejected, or `None` when it is fine, as `Dialogs.text`'s `check` says."""
+
+
+@dataclass(frozen=True, init=False, kw_only=True)
 class KeySlot:
     """One plugin's named `/keys` reference in the credential store, never the secret itself.
 
@@ -57,12 +63,38 @@ class KeySlot:
     """
 
     account: str
-    default_name: str = field(kw_only=True)
-    service: str = field(kw_only=True)
-    setup: str = field(kw_only=True)
+    default_name: str
+    service: str
+    setup: str
     _builtin: ClassVar[bool] = False
 
+    @overload
+    def __init__(self, /, *, account: str, default_name: str, service: str, setup: str) -> None: ...
+
+    # TODO(1.0): remove, leaving every field keyword-only.
+    @overload
+    @deprecated('Pass `account` to `KeySlot` by keyword.', category=PydanticAIDeprecationWarning)
+    def __init__(self, positional: str, /, *, default_name: str, service: str, setup: str) -> None: ...
+
+    def __init__(
+        self, positional: str | None = None, /, *, account: str = '', default_name: str, service: str, setup: str
+    ) -> None:
+        if positional is not None:
+            if account:
+                raise TypeError("KeySlot() got multiple values for argument 'account'")
+            warnings.warn('Pass `account` to `KeySlot` by keyword.', PydanticAIDeprecationWarning, stacklevel=2)
+            account = positional
+        for name, value in (
+            ('account', account),
+            ('default_name', default_name),
+            ('service', service),
+            ('setup', setup),
+        ):
+            object.__setattr__(self, name, value)
+        self.__post_init__()
+
     def __post_init__(self) -> None:
+        # Also run by the generated `__init__` of a `@dataclass` subclass.
         validate_plugin_slot_name(self.account)
 
     @property
@@ -105,7 +137,7 @@ class KeySlot:
         dialogs: Dialogs,
         *,
         label: str | None = None,
-        check: Callable[[str], None] = lambda value: None,
+        check: Callable[[str], str | None] | None = None,
     ) -> KeyReference | None:
         """Pick a saved key or enter a new masked one, save the reference, and return it; `None` means cancelled."""
         prompt_label = label or f'{self.service} API key (saved in /keys as {self.default_name})'
@@ -121,7 +153,7 @@ class KeySlot:
         label: str,
         chosen: Callable[[KeyReference], str],
         unchanged: Sequence[str] = (),
-        check: Callable[[str], None] = lambda value: None,
+        check: Callable[[str], str | None] | None = None,
     ) -> Action:
         """A settings menu action running `choose`: `[chosen(reference)]`, `unchanged` when cancelled, or the error."""
 
@@ -158,25 +190,30 @@ class KeySlot:
 
 
 async def choose_key(
-    *, name: str, label: str, dialogs: Dialogs, check: Callable[[str], None] = lambda value: None
+    *, name: str, label: str, dialogs: Dialogs, check: Callable[[str], str | None] | None = None
 ) -> KeyReference | None:
     """Pick a saved key, or save a new masked value under `name`; `None` means cancelled.
 
-    `check` raises `ValueError` for a value the service would reject, whether picked or typed. Replacing an
-    existing `name` asks first, because every plugin and connection naming that key would change with it.
+    `check` says why a value would be rejected: a typed one is checked as it is typed, on every edit, so keep it
+    cheap and synchronous; a picked one that fails raises `ValueError` with that reason. Replacing an existing
+    `name` asks first, because every plugin and connection naming that key would change with it.
     """
+    problem = None if check is None else partial(_problem, check)
     # The key's name, not `label`: a caller's label can hold free text, such as the reason a model gave.
     with telemetry.span('key prompt', key_name=name) as span:
-        choice = await _ask(name=name, label=label, dialogs=dialogs)
+        choice = await _ask(name=name, label=label, dialogs=dialogs, check=problem)
         span.set('answer', _answer(choice))
     if not choice:
         return None
     keys = await to_thread.run_sync(load_keys, abandon_on_cancel=True)
     if isinstance(choice, KeyReference):
-        if choice.name in keys:  # Deleted since the picker opened: saving the reference reports it.
-            check(keys[choice.name].get_secret_value())
+        # Deleted since the picker opened: saving the reference reports it.
+        if problem is not None and choice.name in keys and (reason := problem(keys[choice.name].get_secret_value())):
+            raise ValueError(reason)
         return choice
-    check(choice)
+    # A `Dialogs` that ignores `check`, such as a plugin's own, would otherwise let it through.
+    if problem is not None and (reason := problem(choice)):
+        raise ValueError(reason)
     replace = name in keys
     while True:
         if replace and not await dialogs.confirm(
@@ -193,7 +230,22 @@ async def choose_key(
             return KeyReference(name=name)
 
 
-async def _ask(*, name: str, label: str, dialogs: Dialogs) -> KeyReference | str | None:
+# TODO(1.0): call `check` directly once a raising one is no longer accepted.
+def _problem(check: _Check, value: str) -> str | None:
+    try:
+        return check(value)
+    except ValueError as exc:
+        # Named, since the warning's location is inside Pax, at a depth that depends on the dialog.
+        warnings.warn(
+            f'Key check `{getattr(check, "__qualname__", check)}` raises `ValueError`, which is deprecated; '
+            'return the problem instead.',
+            PydanticAIDeprecationWarning,
+            stacklevel=2,
+        )
+        return str(exc) or 'This value is not accepted.'
+
+
+async def _ask(*, name: str, label: str, dialogs: Dialogs, check: _Check | None) -> KeyReference | str | None:
     """A saved key's name, or a typed value; straight to typing when `/keys` is empty. The picker shows only names."""
     keys = await to_thread.run_sync(load_keys, abandon_on_cancel=True)
     if keys:
@@ -210,7 +262,11 @@ async def _ask(*, name: str, label: str, dialogs: Dialogs) -> KeyReference | str
         if picked != _ENTER:
             return KeyReference(name=picked)
     return await dialogs.text(
-        title=label, label='Token', placeholder=f'Paste the token; it is saved in /keys as {name}', secret=True
+        title=label,
+        label='Token',
+        placeholder=f'Paste the token; it is saved in /keys as {name}',
+        secret=True,
+        check=check,
     )
 
 
@@ -229,7 +285,7 @@ async def browser_sign_in(session: PKCESignIn, dialogs: Dialogs) -> bool:
     The screen closes by itself when the callback arrives.
     Sign-in errors, such as a denial in the browser or a timeout, propagate as `UserError`.
     """
-    return await wait_for_sign_in(_ShowsLink(session), dialogs)
+    return await wait_for_sign_in(_ShowsLink(session), dialogs=dialogs)
 
 
 class _ShowsLink:

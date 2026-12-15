@@ -31,10 +31,9 @@ from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import PluginHost, SessionStart, load_plugin
 from pydantic_ai_pax.plugins.loader import PluginLoader
 from pydantic_ai_pax.plugins.menus import Option
-from pydantic_ai_pax.ui.menus import dialogs
 from pydantic_ai_pax.ui.menus.plugin_menu import Configure, PluginMenu
 from tests.pax.dialog_script import Asked, Back, Confirm, Pick, ScriptedDialogs, Type
-from tests.pax.menu_script import Script, pick, typed
+from tests.pax.menu_script import Script, pick, show_through, typed
 
 
 class Redraw:
@@ -80,7 +79,7 @@ async def configure(
 ) -> str:
     """Open the declared menu in a scripted terminal, through the plugin's `configure`."""
     script = Script(lists=[*lists, MenuResult(cancelled=True)], choices=list(choices), texts=list(texts))
-    monkeypatch.setattr(dialogs, 'RUNNERS', script.runners)
+    show_through(script.runners)
     plugin.console = Console(file=io.StringIO(), force_terminal=True)
     return await load_plugin(google_workspace.GoogleWorkspacePlugin, plugin).plugin.configure()
 
@@ -417,7 +416,7 @@ async def test_plugins_configure_opens_the_google_workspace_menu(
 ) -> None:
     """`/plugins configure google_workspace`, `/google-workspace` and its deprecated `/google_workspace` open the same menu."""
     script = Script(lists=[MenuResult(cancelled=True)] * 3, choices=[], texts=[])
-    monkeypatch.setattr(dialogs, 'RUNNERS', script.runners)
+    show_through(script.runners)
     [declaration] = [plugin for plugin in DEFAULT_PLUGINS if plugin.id == 'google_workspace']
     store = SettingsStore(tmp_path / 'settings.db')
     plugins = PluginLoader[None](

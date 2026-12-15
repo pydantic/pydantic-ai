@@ -37,14 +37,13 @@ from pydantic_ai_pax.plugins.process_plugins import handling
 from pydantic_ai_pax.runtime.live_runtimes import LiveRuntimes
 from pydantic_ai_pax.runtime.permissions import TOOL_APPROVAL_WAIT
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
-from pydantic_ai_pax.ui.menus import dialogs
 from pydantic_ai_pax.ui.menus.session_browser import SessionBrowser
 from pydantic_ai_pax.ui.menus.update_menu import VERSION
 from pydantic_ai_pax.ui.prompt.interrupts import Interrupts
 from pydantic_ai_pax.ui.prompt.prompt_transcript import TranscriptBuffer
 from pydantic_ai_pax.ui.prompt.terminal import NOWHERE, Terminal
 from tests.pax.dialog_script import ScriptedDialogs
-from tests.pax.menu_script import Script, pick
+from tests.pax.menu_script import Script, pick, show_through
 from tests.pax.surface_terminal import SurfaceTerminal
 from tests.pax.test_input_ergonomics import question_request
 from tests.pax.test_live_runtimes import RECORDER, Fleet, Recorder, blocked, until
@@ -194,7 +193,7 @@ async def test_restarts_are_refused_while_other_sessions_run_turns(
             # Bare `/update` can still show its read-only status and channel while an install is refused; its
             # Update action says why and stays in the menu.
             shown = Script(lists=[pick(VERSION), MenuResult(cancelled=True)], choices=[], texts=[])
-            monkeypatch.setattr(dialogs, 'RUNNERS', shown.runners)
+            show_through(shown.runners)
             home.updates.fetch = lambda channel: home.updates.current.version
             home.updates.spawn = lambda work: work()
             assert (
@@ -223,7 +222,7 @@ async def test_a_session_shown_in_the_terminal_restarts_pax(tmp_path: Path, monk
     """A hidden session cannot open a terminal menu or restart Pax; the shown session can restart."""
     desk = Desk(tmp_path)
     home, terminal = desk.home, desk.terminal
-    monkeypatch.setattr(dialogs, 'RUNNERS', Script(lists=[MenuResult(cancelled=True)], choices=[], texts=[]).runners)
+    show_through(Script(lists=[MenuResult(cancelled=True)], choices=[], texts=[]).runners)
     home.updates.fetch = lambda channel: home.updates.current.version
     home.updates.spawn = lambda work: work()
 

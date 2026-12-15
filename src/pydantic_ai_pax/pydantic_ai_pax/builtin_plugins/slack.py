@@ -210,10 +210,11 @@ def save_connection(reference: KeyReference) -> None:
     _KEY_SLOT.save(reference)
 
 
-def user_token_only(value: str) -> None:
+def user_token_only(value: str) -> str | None:
     """Slack's MCP server acts as a user; it rejects bot tokens, so catch one before saving it."""
     if value.startswith('xoxb-'):
-        raise ValueError("That is a bot token (xoxb-). Slack's MCP server accepts only user tokens (xoxp-).")
+        return "That is a bot token (xoxb-). Slack's MCP server accepts only user tokens (xoxp-)."
+    return None
 
 
 _pick_token = _KEY_SLOT.pick_action(

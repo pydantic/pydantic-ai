@@ -587,18 +587,18 @@ class LiveSession(Protocol):
         """The most recent active user wait, or `None` when none is open."""
         ...
 
-    def wait_for_user(self, reason: str, /) -> Callable[[], None]:
+    def wait_for_user(self, reason: str) -> Callable[[], None]:
         """Report a user wait until the returned idempotent function is called; pair it in `finally`.
 
         Raises `ValueError` for an empty reason. Overlapping waits keep their own lifetimes.
         """
         ...
 
-    def setting(self, key: str, /) -> JsonValue:
+    def setting(self, key: str) -> JsonValue:
         """The effective value of a Pax setting in the session, as `PluginHost.setting` reads it."""
         ...
 
-    def command_menu(self, name: str, /) -> SettingsMenu | None:
+    def command_menu(self, name: str) -> SettingsMenu | None:
         """The menu bare `/NAME` opens in the session, built now, as `PluginHost.command_menu` builds it."""
         ...
 
@@ -612,18 +612,18 @@ class LiveSession(Protocol):
         """The inputs waiting for the session's running turn or command to end, oldest first, the order they run in."""
         ...
 
-    def edit_queued(self, input_id: str, text: str, /) -> None:
+    def edit_queued(self, input_id: str, text: str) -> None:
         """Replace a waiting input's text, keeping its place, as editing a recalled one at the prompt does.
 
         Raises `LookupError` once it has run or was removed, and `ValueError` for blank text.
         """
         ...
 
-    def remove_queued(self, input_id: str, /) -> None:
+    def remove_queued(self, input_id: str) -> None:
         """Drop a waiting input; raises `LookupError` once it has run or was removed."""
         ...
 
-    def steer(self, text: str, /) -> bool:
+    def steer(self, text: str) -> bool:
         """Send `text` to the running turn now, as steering at the prompt does; its model reads it at its next request.
 
         Returns `False` when nothing takes it: no turn runs, or it is a `/command` or `!` shell line, which never steer.
@@ -642,11 +642,11 @@ class LiveSession(Protocol):
         """
         ...
 
-    def send_input(self, text: str, /, *, images: Sequence[BinaryContent] = ()) -> None:
+    def send_input(self, text: str, *, images: Sequence[BinaryContent] = ()) -> None:
         """Enter `text` at the session's prompt, with `images` attached, as `PluginHost.send_input` does."""
         ...
 
-    def send_message(self, text: str, /, *, sender: str, steer: bool = False) -> MessageDelivery:
+    def send_message(self, text: str, *, sender: str, steer: bool = False) -> MessageDelivery:
         """Deliver `text` from the peer `sender` as that peer's words with no authority, never as typed input.
 
         An idle session starts a turn on it; a running one reads it when the run would end, or at its next model
@@ -660,7 +660,7 @@ class LiveSession(Protocol):
         """Cancel the session's running turn or command; `False` when nothing was running."""
         ...
 
-    async def complete(self, text: str, /) -> list[Completion]:
+    async def complete(self, text: str) -> list[Completion]:
         """What Tab offers at the session's prompt for `text`, as `PluginHost.complete` returns it."""
         ...
 
@@ -672,7 +672,7 @@ class LiveSessions(Protocol):
         """Every live session, oldest first."""
         ...
 
-    def get(self, live_id: str, /) -> LiveSession:
+    def get(self, live_id: str) -> LiveSession:
         """The live session with this `LiveSession.id`; raises `LookupError` when none is live.
 
         A session still loading is found, so plugins handling its moments can reach it, though `listing`
@@ -687,7 +687,7 @@ class LiveSessions(Protocol):
         """
         ...
 
-    async def open(self, conversation_id: str, /) -> LiveSession:
+    async def open(self, conversation_id: str) -> LiveSession:
         """The live session holding a saved conversation, resuming it in a new one, in its own directory, if none does.
 
         Concurrent calls for one conversation return the same session. A conversation another process runs
@@ -705,7 +705,7 @@ class LiveSessions(Protocol):
         """
         ...
 
-    async def close(self, live_id: str, /) -> None:
+    async def close(self, live_id: str) -> None:
         """Close a session Pax opened with `open` or `new`, cancelling its turn; its plugins end with `'exit'`.
 
         Raises `LookupError` when none is live and `ValueError` for one its own driver runs, such as the terminal's.
@@ -1480,7 +1480,7 @@ class PluginHost(Generic[DepsT]):
         """
         return self._tasks()
 
-    def submit_prompt(self, text: str, /) -> None:
+    def submit_prompt(self, text: str) -> None:
         """Run `text` as the next turn, as if typed at the prompt but without echoing it.
 
         Call it from a `/command` handler that starts a turn, such as a skill command sending its
@@ -1502,14 +1502,14 @@ class PluginHost(Generic[DepsT]):
         """
         return () if self._transcript_blocks is None else self._transcript_blocks()
 
-    def append_to_draft(self, text: str, /) -> bool:
+    def append_to_draft(self, text: str) -> bool:
         """Append `text` to the prompt's draft, after any text already there.
 
         Returns `False`, changing nothing, when no editor holds a draft or the draft is a `!` shell or `/` command line.
         """
         return self._append_to_draft is not None and self._append_to_draft(text)
 
-    def send_input(self, text: str, /, *, images: Sequence[BinaryContent] = ()) -> None:
+    def send_input(self, text: str, *, images: Sequence[BinaryContent] = ()) -> None:
         """Enter `text` at the prompt as Enter does, as if it was typed there, at any time from the shell's event loop.
 
         For a plugin that is another way to type, such as a remote UI. The text is trimmed, a bare
@@ -1576,7 +1576,7 @@ class PluginHost(Generic[DepsT]):
         """
         return None if self._default_model_name is None else await self._default_model_name()
 
-    def setting(self, key: str, /) -> JsonValue:
+    def setting(self, key: str) -> JsonValue:
         """The effective value of a Pax setting, such as `run.code_mode`, read now, as `/set KEY` shows it.
 
         Read-only: change one as the user would, with `send_input('/set KEY VALUE')`. Raises `KeyError`
@@ -1588,7 +1588,7 @@ class PluginHost(Generic[DepsT]):
         return self._setting(key)
 
     async def ask_in_composer(
-        self, request: AskUserRequest, /, *, approval: bool = False, preamble: RenderableType | None = None
+        self, request: AskUserRequest, *, approval: bool = False, preamble: RenderableType | None = None
     ) -> AskUserResponse | None:
         """Ask `request` in the session's terminal composer: it waits above the draft until it is answered.
 
@@ -1614,7 +1614,7 @@ class PluginHost(Generic[DepsT]):
         """
         return self._interrupt()
 
-    async def complete(self, text: str, /) -> list[Completion]:
+    async def complete(self, text: str) -> list[Completion]:
         """What Tab offers at the prompt for `text`: command names with descriptions, their arguments, `@` paths.
 
         Each `Completion` replaces the `-start_position` characters before the end of `text`. As in the
@@ -1634,7 +1634,7 @@ class PluginHost(Generic[DepsT]):
         except Exception:  # noqa: BLE001 -- optional suggestions, as in the editor; a broken completer offers none.
             return []
 
-    def command_menu(self, name: str, /) -> SettingsMenu | None:
+    def command_menu(self, name: str) -> SettingsMenu | None:
         """The settings menu bare `/NAME` opens, as the command declares it with `Command.menu`, built now.
 
         For a plugin that is another way to use Pax, such as a remote UI, to show that menu itself
@@ -1658,7 +1658,6 @@ class PluginHost(Generic[DepsT]):
     def settings(
         self,
         model: type[ModelT],
-        /,
         *,
         requires: Mapping[str, Iterable[str]] | Callable[[ModelT], Mapping[str, Iterable[str]]] | None = None,
     ) -> ModelT:
@@ -1684,7 +1683,7 @@ class PluginHost(Generic[DepsT]):
             self._requires = lambda _settings: tags
         return model.model_validate(self._settings)
 
-    def save_settings(self, settings: BaseModel, /) -> None:
+    def save_settings(self, settings: BaseModel) -> None:
         """Remember new settings for this plugin, as `plugins add` would; they are stored in plaintext.
 
         A plugin loaded for one launch with `pax -x` keeps its saved enabled flag as it was.

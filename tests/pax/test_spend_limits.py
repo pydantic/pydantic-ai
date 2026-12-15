@@ -34,9 +34,8 @@ from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import LoadedPlugin, PluginHost, SessionStart, TurnEnd, TurnStart, load_plugin
 from pydantic_ai_pax.plugins.loader import PluginLoader
 from pydantic_ai_pax.runtime.session_runtime import create_shell
-from pydantic_ai_pax.ui.menus import dialogs
 from pydantic_ai_pax.ui.rendering.status import Status
-from tests.pax.menu_script import Script, pick, typed
+from tests.pax.menu_script import Script, pick, show_through, typed
 from tests.pax.test_app_edges import inputs
 
 FACTORY = 'pydantic_ai_pax.builtin_plugins.spend_limits'
@@ -371,7 +370,7 @@ async def test_configure_opens_the_settings_menu(monkeypatch: pytest.MonkeyPatch
     script = Script(
         [pick('budgets'), MenuResult(cancelled=True)], [], [typed('[{"usd": "2", "window": "conversation"}]')]
     )
-    monkeypatch.setattr(dialogs, 'RUNNERS', script.runners)
+    show_through(script.runners)
     assert await plugin.configure() == 'Saved Budgets.'
     assert saved == [{'budgets': [{'window': 'conversation', 'usd': '2'}]}]
 

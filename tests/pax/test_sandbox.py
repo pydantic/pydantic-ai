@@ -1390,9 +1390,9 @@ def write_key(file: str) -> Step:
     return ('run_command', {'command': f'printf %s "${{ANTHROPIC_API_KEY-unset}}" > {file}'})
 
 
-def scripted(dialogs: ScriptedDialogs) -> Callable[[object], ScriptedDialogs]:
-    """Stands in for `TerminalDialogs`, whatever runners it is given."""
-    return lambda runners: dialogs
+def scripted(dialogs: ScriptedDialogs) -> Callable[[], ScriptedDialogs]:
+    """Stands in for `TerminalDialogs`."""
+    return lambda: dialogs
 
 
 class TestRequestEnv:

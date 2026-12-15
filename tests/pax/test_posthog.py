@@ -48,11 +48,10 @@ from pydantic_ai_pax.mcp import OAuthSignIn, SignIn as MCPSignIn, TokenStore
 from pydantic_ai_pax.plugins import PluginHost, SessionStart, load_plugin
 from pydantic_ai_pax.plugins.loader import PluginError, PluginLoader, PluginSettingsError
 from pydantic_ai_pax.plugins.menus import Option, SettingsMenu
-from pydantic_ai_pax.ui.menus import dialogs
 from pydantic_ai_pax.ui.menus.field_menu import CUSTOM
 from pydantic_ai_pax.ui.menus.plugin_menu import PluginMenu, open_plugins_menu
 from tests.pax.dialog_script import Answer, Asked, Back, Confirm, Finish, Pick, ScriptedDialogs, Type
-from tests.pax.menu_script import UNTIL_CLOSED, Script, pick, typed
+from tests.pax.menu_script import UNTIL_CLOSED, Script, pick, show_through, typed
 
 pytestmark = pytest.mark.anyio
 
@@ -141,7 +140,7 @@ def script(
 ) -> Script:
     """Drive the declared menu in the terminal: its list, and the widgets its actions' dialogs show."""
     scripted = Script(lists=[*lists, CLOSE], choices=choices or [], texts=texts or [])
-    monkeypatch.setattr(dialogs, 'RUNNERS', scripted.runners)
+    show_through(scripted.runners)
     return scripted
 
 
@@ -488,7 +487,7 @@ async def test_edits_saved_before_the_menu_fails_still_apply(tmp_path: Path, mon
             raise RuntimeError('terminal went away')
         return scripted.run_list(menu)  # pyright: ignore[reportArgumentType]
 
-    monkeypatch.setattr(dialogs, 'RUNNERS', replace(scripted.runners, run_list=fail_after_the_edit))
+    show_through(replace(scripted.runners, run_list=fail_after_the_edit))
     with pytest.raises(RuntimeError, match='terminal went away'):
         await shell.loader.configure('posthog')
     assert shell.saved()['read_only'] is False
@@ -582,9 +581,7 @@ async def test_no_browser_sign_in_loads_without_tools_and_says_how(tmp_path: Pat
 async def test_posthog_login_signs_in_and_the_next_run_connects_without_a_reload(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(
-        'pydantic_ai_pax.plugins.sign_in.RUNNERS', Script(lists=[], choices=[UNTIL_CLOSED], texts=[]).runners
-    )
+    show_through(Script(lists=[], choices=[UNTIL_CLOSED], texts=[]).runners)
     shell = Shell(tmp_path, {'auth': 'browser', 'url': EU_URL}, terminal=False)
     await shell.loader.enable('posthog')
     assert await shell.run_capability() is None

@@ -31,11 +31,10 @@ from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.gh_cli import INSTALL, GhLogin, GhToken, gh_command, gh_host, gh_token, gh_user, start_login
 from pydantic_ai_pax.plugins import PluginHost, SessionStart
 from pydantic_ai_pax.plugins.loader import PluginLoader
-from pydantic_ai_pax.ui.menus import dialogs
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.pax.conftest import FakeGh
 from tests.pax.dialog_script import Answer, Back, Finish, Pick, ScriptedDialogs
-from tests.pax.menu_script import UNTIL_CLOSED, Script, pick
+from tests.pax.menu_script import UNTIL_CLOSED, Script, pick, show_through
 
 pytestmark = pytest.mark.subprocess(
     reason='drives the fake `gh` CLI (`tests/pax/fake_gh_cli.py`) as a real child process'
@@ -98,7 +97,7 @@ async def test_the_terminal_waiting_screen_closes_once_gh_finishes(
     shell = Shell(tmp_path, {'login': 'key'}, terminal=True)
     await shell.loader.enable('github')
     shown = Script(lists=[pick('login'), CLOSE], choices=[pick('gh'), UNTIL_CLOSED], texts=[])
-    monkeypatch.setattr(dialogs, 'RUNNERS', shown.runners)
+    show_through(shown.runners)
     with anyio.fail_after(20):
         assert await shell.loader.configure('github') == (
             'Signed in to GitHub as octocat.\nGitHub uses your GitHub CLI login for github.com.'
@@ -128,7 +127,7 @@ async def test_signed_in_gh_loads_without_a_warning(
 ) -> None:
     fake_gh.sign_in()
     shell = Shell(tmp_path, terminal=True)
-    monkeypatch.setattr(dialogs, 'RUNNERS', Script(lists=[CLOSE], choices=[], texts=[]).runners)
+    show_through(Script(lists=[CLOSE], choices=[], texts=[]).runners)
     assert await shell.loader.command(['enable', 'github']) == 'Enabled github.\nGitHub: nothing changed.'
     assert shell.output.getvalue() == ''
 
