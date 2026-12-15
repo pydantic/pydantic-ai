@@ -69,10 +69,10 @@ _SUBTASK_GUIDANCE = (
 
 
 _PLAN_SOURCE = ModelSource('agent')
+"""Who wrote a recorded plan: the agent's model, whose plan tools stored the steps, so it has no authority."""
 
 _SEQUENTIAL_PLAN_TOOLS_PATCH = 'pydantic_ai_harness:planning_sequential_plan_tools'
 """The replay patch for running plan tool calls one at a time when the plan is the run's capability state."""
-"""Who wrote a recorded plan: the agent's model, whose plan tools stored the steps, so it has no authority."""
 
 
 @dataclass(kw_only=True)
@@ -229,11 +229,13 @@ class Planning(AbstractCapability[AgentDepsT]):
             run_state.last_writer_wins(self, Planning._run_plan)
 
     def sequential_plan_tools(self, ctx: RunContext[AgentDepsT]) -> bool:
-        """Whether the run's plan tools, with the plan in its capability state, run one call at a time.
+        """Whether the run's plan tools run one call at a time, which they do only with the plan in its capability state.
 
         Asked of the run's copy of the capability, which holds the engine's answer from `before_run`. Elsewhere, such as
         inside a durable unit in another process, or before `before_run` ran, it's `True`, the new behavior.
         """
+        if not self._keeps_run_plan(ctx):
+            return False
         run_capability = find_run_capability(ctx, self, self._planning_toolset)
         answer = None if run_capability is None else run_capability._sequential_plan_tools
         return True if answer is None else answer

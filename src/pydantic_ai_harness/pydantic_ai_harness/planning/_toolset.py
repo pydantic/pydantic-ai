@@ -546,11 +546,9 @@ class PlanningToolset(FunctionToolset[AgentDepsT]):
         Prefect, record no such steps, so tools on a configured store keep running alongside each other.
         """
         tools = await super().get_tools(ctx)
-        keeps_run_plan = self._capability.store is None and self._capability.store_resolver is None
-        sequential_run_plan = (
-            keeps_run_plan and run_durability(ctx) is not None and self._capability.sequential_plan_tools(ctx)
-        )
-        if not sequential_run_plan and (self._operations is None or not _runs_function_tools_in_workflow_code(ctx)):
+        if not self._capability.sequential_plan_tools(ctx) and (
+            self._operations is None or not _runs_function_tools_in_workflow_code(ctx)
+        ):
             return tools
         return {name: replace(tool, tool_def=replace(tool.tool_def, sequential=True)) for name, tool in tools.items()}
 

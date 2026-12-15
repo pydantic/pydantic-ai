@@ -199,6 +199,12 @@ async def test_history_recorded_before_sequential_plan_tools_replays_on_concurre
     history = WorkflowHistory.from_json(
         MAIN_RECORDED_PARALLEL_PLAN_CALL_WORKFLOW_ID, MAIN_RECORDED_PARALLEL_PLAN_CALL_HISTORY.read_text()
     )
+    # The recorded facts the docstring states: a file regenerated from current code would schedule them apart and
+    # record the marker, and this replay would no longer exercise the gate.
+    assert [batch for batch in _scheduled_together(history) if any(name.endswith('call_tool') for name in batch)] == [
+        ['toolset__planning__call_tool', 'toolset__notes__call_tool']
+    ]
+    assert SEQUENTIAL_PLAN_TOOLS_PATCH not in _patch_ids(history)
     replay = await Replayer(
         workflows=[MainRecordedParallelPlanCallWorkflow],
         plugins=[PydanticAIPlugin()],
