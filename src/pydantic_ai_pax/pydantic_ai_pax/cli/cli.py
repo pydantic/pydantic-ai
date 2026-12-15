@@ -181,7 +181,8 @@ def _prune_sessions(arguments: list[str], *, settings: Path | None) -> None:
     parser = argparse.ArgumentParser(
         prog='pax sessions prune',
         description='Delete the step checkpoints, events and tool effects of runs, delegated ones included, '
-        'that finished more than DAYS ago. Saved conversations stay resumable.',
+        'that finished more than DAYS ago. Saved conversations stay resumable, but conversation search no longer '
+        'finds messages compaction dropped from those runs, or their mid-run steps.',
     )
     parser.add_argument('--older-than', metavar='DAYS', type=_days, required=True)
     parser.add_argument('--database', type=Path, default=settings, help='Settings database the sessions are beside')

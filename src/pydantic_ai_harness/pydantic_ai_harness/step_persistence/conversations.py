@@ -652,6 +652,7 @@ class SqliteSessionStore:
         Conversation heads are kept, and so are the runs a head may still recover from (its `run_id` while its
         outcome is `running`, `failed` or `cancelled`) and every run with a kept run below it, so deleting the
         conversation later still finds them. Runs are deleted in small transactions, so other processes keep writing.
+        A `SnapshotHistorySource` then no longer finds the pruned runs' snapshots, such as messages compaction dropped.
         A naive `finished_before`, or event timestamp, is taken as UTC. Returns how many runs were deleted.
         """
         return await run_sync(self._prune_runs, finished_before)

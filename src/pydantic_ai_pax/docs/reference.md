@@ -3702,7 +3702,7 @@ as it can type into your terminal. Outside `full`, the agent asks before running
 `pax sessions prune --older-than DAYS` deletes the step checkpoints, events and tool effects of runs,
 delegated ones included, that finished more than DAYS ago, from the `sessions.db` beside the settings
 database (`--database`, before or after `prune`, picks another). Every saved conversation stays resumable: it keeps conversation
-heads, runs with no recorded end, and the run an interrupted or failed session recovers from. Outside
+heads, runs with no recorded end, and the run an interrupted or failed session recovers from. Conversation search then no longer finds messages compaction dropped from those runs, or their mid-run steps. Outside
 `full`, the agent asks before running it from its shell. The file shrinks only after `VACUUM`; see
 [Storage and recovery limits](#storage-and-recovery-limits).
 
@@ -4051,6 +4051,7 @@ erasure. Snapshot retention keeps eight recent checkpoints per run, plus the
 latest settled recovery point when needed. Nothing is deleted by age on its own:
 `pax sessions prune --older-than DAYS` deletes the checkpoints, events and tool effects of runs that
 finished more than DAYS ago, delegated ones included, and keeps every saved conversation resumable.
+Conversation search then no longer finds messages compaction dropped from those runs, or their mid-run steps.
 There is no media garbage collection.
 
 Deleting sessions frees space inside `sessions.db` but does not shrink the file. To return
