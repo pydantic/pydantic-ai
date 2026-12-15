@@ -8,7 +8,7 @@ import sys
 import threading
 import weakref
 from collections.abc import AsyncIterable, Awaitable, Callable, Generator, Mapping, Sequence
-from contextlib import AbstractContextManager, AsyncExitStack, ExitStack, contextmanager, nullcontext, suppress
+from contextlib import AbstractContextManager, AsyncExitStack, contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from copy import copy as shallow_copy
 from dataclasses import dataclass, field, replace
@@ -1253,7 +1253,6 @@ class _WorkspacePlan(Generic[DepsT]):
 
     agent_capabilities: list[AbstractCapability[DepsT]] | None
     run_capabilities: list[AgentCapability[DepsT]]
-    fallback: AbstractCapability[DepsT] | None
     set_up_root: tuple[Path, str] | None
 
 
@@ -1278,15 +1277,6 @@ def _rewrite_capability(
         assert replaced is not None
         return replaced
     return capability
-
-
-def _rewrite_agent_capabilities(
-    agent_caps: Sequence[AbstractCapability[DepsT]] | None, rewriter: _WorkspaceRewriter[DepsT]
-) -> list[AbstractCapability[DepsT]] | None:
-    if agent_caps is None:
-        return None
-    candidate = [_rewrite_capability(cap, rewriter.rewrite_leaf) for cap in agent_caps]
-    return candidate if any(new is not old for new, old in zip(candidate, agent_caps)) else None
 
 
 def _rewrite_run_capabilities(
@@ -1316,20 +1306,27 @@ def _plan_workspace_overrides(
 ) -> _WorkspacePlan[DepsT]:
     """Compute in-place agent and run-level `LocalWorkspace` rewrites; resolves links, so call off the event loop."""
     if _conversation_supplies(configured, messages):
-        return _WorkspacePlan(agent_capabilities=None, run_capabilities=list(run_caps), fallback=None, set_up_root=None)
+        return _WorkspacePlan(agent_capabilities=None, run_capabilities=list(run_caps), set_up_root=None)
     promotable_set_up = agent_workspace(
         configured, folder, messages, run_level=run_level, authority=authority, path_authority=path_authority
     )
     if promotable_set_up is None and authority == 'operator':
-        return _WorkspacePlan(agent_capabilities=None, run_capabilities=list(run_caps), fallback=None, set_up_root=None)
+        return _WorkspacePlan(agent_capabilities=None, run_capabilities=list(run_caps), set_up_root=None)
     promotable = _promotable(configured, folder, run_level) if promotable_set_up is not None else None
     paired = (promotable, promotable_set_up) if promotable is not None and promotable_set_up is not None else None
     set_up_root = (folder, os.path.normpath(promotable.working_dir)) if promotable is not None else None
     agent_rewriter = _WorkspaceRewriter(folder=folder, authority=authority, promotable=paired)
+    rewritten = (
+        [_rewrite_capability(cap, agent_rewriter.rewrite_leaf) for cap in agent_caps or ()]
+        if authority != 'operator'
+        else []
+    )
+    run = _rewrite_run_capabilities(run_caps, folder, authority)
+    if not agent_rewriter.lowered_non_promotable and promotable_set_up is not None:
+        run.append(promotable_set_up)
     return _WorkspacePlan(
-        agent_capabilities=_rewrite_agent_capabilities(agent_caps, agent_rewriter),
-        run_capabilities=_rewrite_run_capabilities(run_caps, folder, authority),
-        fallback=None if agent_rewriter.lowered_non_promotable else promotable_set_up,
+        agent_capabilities=rewritten if agent_rewriter.lowered_non_promotable else None,
+        run_capabilities=run,
         set_up_root=set_up_root,
     )
 
@@ -2677,23 +2674,6 @@ class Session(Generic[DepsT, OutputT]):
         except NotImplementedError:
             return None
 
-    @contextmanager
-    def _override_agent_capabilities(
-        self,
-        agent_caps: Sequence[AbstractCapability[DepsT]],
-        run_capabilities: list[AgentCapability[DepsT]],
-        fallback: AbstractCapability[DepsT] | None,
-    ) -> Generator[None]:
-        """Install `agent_caps` via `agent.override`, falling back to run-level append only when `fallback` covers it."""
-        with ExitStack() as stack:
-            try:
-                stack.enter_context(self.agent.override(capabilities=agent_caps))
-            except (NotImplementedError, UserError):
-                if fallback is None:
-                    raise
-                run_capabilities.append(fallback)
-            yield
-
     async def _add_local_workspace(
         self, capabilities: list[AgentCapability[DepsT]]
     ) -> tuple[AbstractContextManager[None], bool]:
@@ -2744,7 +2724,7 @@ class Session(Generic[DepsT, OutputT]):
         capabilities[:] = plan.run_capabilities
         self._set_up_root = plan.set_up_root
         agent_override: AbstractContextManager[None] = (
-            self._override_agent_capabilities(plan.agent_capabilities, capabilities, plan.fallback)
+            self.agent.override(capabilities=plan.agent_capabilities)
             if plan.agent_capabilities is not None
             else nullcontext()
         )

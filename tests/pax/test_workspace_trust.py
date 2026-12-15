@@ -380,11 +380,15 @@ async def test_an_agents_wrapped_launch_workspace_gets_the_trust_answer_and_keep
     else:
         wrapped = BubblewrappedWorkspace[None](CombinedCapability([own]))
 
-    layers: list[list[type[object]]] = []
-
     class LayerProbe(AbstractCapability[None]):
         async def before_run(self, ctx: RunContext[None]) -> None:
-            layers.append(workspace_layers(ctx.workspace))
+            if wrap.startswith('bubblewrap'):
+                assert BubblewrapWorkspace in workspace_layers(ctx.workspace)
+            else:
+                assert ctx.root_capability is not None
+                caps: list[AbstractCapability[None]] = []
+                ctx.root_capability.apply(caps.append)
+                assert any(type(cap) is WrapperCapability and cap.id == wrapped.id for cap in caps)
 
     shell, probe = agent_shell(launch, store, wrapped, LayerProbe(), agent_folder=launch.resolve())
     try:
@@ -394,8 +398,6 @@ async def test_an_agents_wrapped_launch_workspace_gets_the_trust_answer_and_keep
         await shell.commands.execute_async('/trust no')
         await shell.session.prompt('revoked')
         assert probe.seen == ['none', 'operator', 'none']
-        if wrap.startswith('bubblewrap'):
-            assert all(BubblewrapWorkspace in seen for seen in layers)
         assert own.authority == 'operator', "the agent's own instance is left alone"
     finally:
         await shell.close('exit')
@@ -724,10 +726,10 @@ async def test_stock_agent_deferred_and_unrelated_wrappers_compose_with_trust(tm
         await shell.close('exit')
 
 
-async def test_override_unavailable_falls_back_for_promotable_and_fails_closed_otherwise(
+async def test_only_non_promotable_workspaces_require_an_override(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """When `agent.override` is unavailable, bare promotable workspaces fall back to append-a-copy; wrapped ones fail closed."""
+    """Bare workspaces skip the override; wrapped ones fail closed if it is unavailable."""
     launch = tmp_path / 'launch'
     launch.mkdir()
     store = SettingsStore(tmp_path / 'config.db')
@@ -738,14 +740,17 @@ async def test_override_unavailable_falls_back_for_promotable_and_fails_closed_o
 
     bare_own = LocalWorkspace[None](launch)
     shell, probe = agent_shell(launch, store, bare_own, agent_folder=launch.resolve())
-    monkeypatch.setattr(shell.session.agent, 'override', reject_override)
+    monkeypatch.setattr(shell.session.agent, 'override', lambda **_: pytest.fail('bare workspace entered override'))
     try:
-        await shell.session.prompt('fallback-bare')
-        assert probe.seen == ['none']
+        await shell.session.prompt('untrusted')
+        await shell.commands.execute_async('/trust yes')
+        await shell.session.prompt('trusted')
+        assert probe.seen == ['none', 'operator']
         assert bare_own.authority == 'operator'
     finally:
         await shell.close('exit')
 
+    store.set_workspace_trust(launch.resolve(), trusted=False)
     wrapped_shell, _ = agent_shell(launch, store, WrapperCapability[None](LocalWorkspace[None](launch)))
     monkeypatch.setattr(wrapped_shell.session.agent, 'override', reject_override)
     try:
