@@ -61,9 +61,8 @@ flowchart TB
 | `WarnNearLimits` | zero-LLM | Injects an URGENT/CRITICAL warning as limits approach | The agent should wrap up rather than have its history rewritten |
 | `ReportContextUsage` | zero-LLM | Reports context usage to your application; never edits history | You want a live context gauge in a UI |
 
-`ClampOversizedMessages` updates the persisted run history and replaces the current request view,
-discarding earlier request-only edits even when it has nothing to shorten. List request-only
-injectors such as `Memory` after it so they apply to the clamped request.
+`ClampOversizedMessages` clamps the current request in place, keeping earlier request-only edits,
+and the same messages in the persisted run history.
 
 ## Searching compacted history
 

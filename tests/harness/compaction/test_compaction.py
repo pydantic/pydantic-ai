@@ -6766,7 +6766,7 @@ OLD SUMMARY\
 @pytest.mark.parametrize('anyio_backend', ['asyncio'])
 @pytest.mark.parametrize('inject_first', [False, True])
 @pytest.mark.parametrize('clamp', [False, True])
-async def test_compaction_replaces_earlier_request_only_edits(inject_first: bool, clamp: bool):
+async def test_compaction_keeps_earlier_request_only_edits(inject_first: bool, clamp: bool):
     class InjectTemporary(AbstractCapability[object]):
         async def before_model_request(
             self, ctx: RunContext[object], request_context: ModelRequestContext
@@ -6807,8 +6807,8 @@ async def test_compaction_replaces_earlier_request_only_edits(inject_first: bool
 
     expected = ['old', 'reply', 'new'] if clamp else ['reply', 'new']
     # A compaction runs on the request every `before_model_request` hook prepared, whichever order they're in;
-    # `ClampOversizedMessages` rewrites the request in its own hook, so it replaces an edit made ahead of it.
-    assert captured == (expected if clamp and inject_first else [*expected, 'TEMP'])
+    # `ClampOversizedMessages` clamps the request in its own hook, in place, so an edit made ahead of it stays.
+    assert captured == [*expected, 'TEMP']
 
 
 # ---------------------------------------------------------------------------

@@ -616,8 +616,6 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
         if not settings.sub_agents:
             return False
         has_options = bool(settings.sub_agent_models or self._saved_models or settings.review_agent)
-        if not has_options and self._cache_monitor is None:
-            return True
         agents: list[SubAgent[object]] = []
         if settings.review_agent:
             reviewer = Agent(

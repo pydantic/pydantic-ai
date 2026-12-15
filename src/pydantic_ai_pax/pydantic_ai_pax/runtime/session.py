@@ -341,19 +341,10 @@ def local_workspace_backend(directory: str | Path) -> LocalBackend:
 class ClampOversizedParts(ClampOversizedMessages[DepsT]):
     """Keep tool-call arguments and response text over OpenAI's per-string limit out of history and requests.
 
-    A longer string is rejected with `string_above_max_length`, so one in the history would fail every later
-    request. The saved history is clamped, and so is the request as earlier hooks left it, keeping their changes.
+    A longer string is rejected with `string_above_max_length`, so one in the history would fail every later request.
     """
 
     max_part_chars: int | None = 1_048_576
-
-    async def before_model_request(
-        self, ctx: RunContext[DepsT], request_context: ModelRequestContext
-    ) -> ModelRequestContext:
-        await super().before_model_request(ctx, request_context)
-        # In place: the list mirrors later hooks' appends into history.
-        request_context.messages[:] = await self.compact(list(request_context.messages), ctx)
-        return request_context
 
 
 @dataclass

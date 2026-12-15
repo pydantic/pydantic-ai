@@ -4,8 +4,9 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import KW_ONLY, dataclass, replace
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING
 
+from pydantic import JsonValue
 from pydantic_core import to_json
 
 from pydantic_ai.capabilities import AbstractCapability
@@ -148,17 +149,17 @@ class ClampOversizedMessages(AbstractCapability[AgentDepsT]):
         """Return the clamped form of oversized *text*, or `None` if it is not oversized or would not shrink."""
         return self._cut(text) if self._is_oversized(text) else None
 
-    def _cut_strings(self, value: Any) -> Any:
+    def _cut_strings(self, value: JsonValue) -> JsonValue:
         """*value* with every string in it that a cut shrinks clamped, keeping its shape."""
         if isinstance(value, str):
             return self._cut(value) or value
         if isinstance(value, dict):
-            return {key: self._cut_strings(item) for key, item in cast(dict[str, Any], value).items()}
+            return {key: self._cut_strings(item) for key, item in value.items()}
         if isinstance(value, list):
-            return [self._cut_strings(item) for item in cast(list[Any], value)]
+            return [self._cut_strings(item) for item in value]
         return value
 
-    def _clamp_args(self, part: ToolCallPart) -> str | dict[str, Any] | None:
+    def _clamp_args(self, part: ToolCallPart) -> str | dict[str, JsonValue] | None:
         """The clamped args of an oversized call, or `None` if it is not clamped."""
         if type(part) is ToolCallPart:
             clamped = self._clamp(part.args_as_json_str())
@@ -172,11 +173,11 @@ class ClampOversizedMessages(AbstractCapability[AgentDepsT]):
             return None
         raw = part.args if isinstance(part.args, str) else raw
         try:
-            args = part.args_as_dict(raise_if_invalid=True)
+            args: dict[str, JsonValue] = part.args_as_dict(raise_if_invalid=True)
         except (ValueError, AssertionError):
             return self._cut(raw)
         clamped = self._cut_strings(args)
-        if clamped != args and not self._is_oversized(to_json(clamped).decode()):
+        if isinstance(clamped, dict) and clamped != args and not self._is_oversized(to_json(clamped).decode()):
             return clamped
         return self._cut(raw)
 
@@ -221,8 +222,11 @@ class ClampOversizedMessages(AbstractCapability[AgentDepsT]):
         ctx: RunContext[AgentDepsT],
         request_context: ModelRequestContext,
     ) -> ModelRequestContext:
-        """Clamp any oversized response part before the request is sent."""
-        messages: list[ModelMessage] = list(ctx.messages)
+        """Clamp any oversized response part of the request, and its copy in the run's history, before it is sent.
+
+        The request is clamped in place, so request-only edits made by earlier hooks are kept.
+        """
+        messages: list[ModelMessage] = list(request_context.messages)
         request_ctx = context_for_request(ctx, request_context)
         compacted = await compact_with_span(
             request_ctx,
@@ -231,6 +235,10 @@ class ClampOversizedMessages(AbstractCapability[AgentDepsT]):
             compact=lambda: self.compact(messages, request_ctx),
             tokenizer=self.tokenizer,
         )
-        ctx.messages[:] = compacted
+        if compacted is messages:
+            return request_context
+        clamped = {id(old): new for old, new in zip(messages, compacted) if new is not old}
+        ctx.messages[:] = [clamped.get(id(message), message) for message in ctx.messages]
+        request_context.messages[:] = compacted
         # Not recorded: clamping's own reclaim has never fed the usage-reporter correction.
-        return replace(request_context, messages=compacted)
+        return request_context

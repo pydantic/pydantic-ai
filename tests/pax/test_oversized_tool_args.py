@@ -105,9 +105,15 @@ async def test_clamping_keeps_what_earlier_hooks_did_to_the_request() -> None:
     assert sent == [1]
 
 
-def test_delegates_clamp_oversized_parts() -> None:
+@pytest.mark.parametrize('cache_notices', [True, False])
+def test_delegates_clamp_oversized_parts(cache_notices: bool) -> None:
     """Not a VCR test: it pins the capabilities delegates share, and no request is sent."""
-    settings: dict[str, JsonValue] = {'repo_context': False, 'skill_folders': [], 'sub_agents': True}
+    settings: dict[str, JsonValue] = {
+        'repo_context': False,
+        'skill_folders': [],
+        'sub_agents': True,
+        'cache_notices': cache_notices,
+    }
     host = PluginHost[None](name='coder', console=Console(file=io.StringIO()), settings=settings)
     capabilities = [cap for cap in CoderPlugin[None].from_host(host).get_capabilities() if not callable(cap)]
     (coder,) = [cap for cap in capabilities if isinstance(cap, Coder)]
