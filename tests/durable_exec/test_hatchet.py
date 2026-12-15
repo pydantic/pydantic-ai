@@ -2248,7 +2248,10 @@ async def _child_task_count(app: App, scenario: Scenario) -> int:
 
 
 async def test_deferred_capability_toolset_runs_in_tasks_only_once_loaded(app: App):
-    """A run that never loads a deferred capability starts no task for its toolset; one that does runs its tool after the load."""
+    """Hatchet runs the tool only after the capability loads.
+
+    A provider cassette can't show which child tasks Hatchet records or whether a task enters the toolset.
+    """
     quiet, loading = app.scenarios['deferred_quiet'], app.scenarios['deferred_loading']
 
     # Only the model request, as a child task: nothing was listed, entered or run for the unloaded toolset.
