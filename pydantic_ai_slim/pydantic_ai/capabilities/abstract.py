@@ -502,8 +502,8 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
     def is_bundled_default(self) -> bool:
         """Whether this is a default a bundle adds on its own, which a namesake from an earlier layer overrides.
 
-        Such as a run-level bundle's catalog that must not replace one the agent configured. The default `False` keeps
-        the later layer's override. Settled when the run binds its capabilities, before `for_run`, so it sees neither
+        `Coder`'s bundled `Skills`, for example, returns `True`, so an agent-level `Skills` keeps its folders and scanner
+        when a run adds `Coder()`. The default `False` keeps the later layer's override. Settled when the run binds its capabilities, before `for_run`, so it sees neither
         what a capability function returns nor a `DynamicCapability`'s capability.
         """
         return False
