@@ -417,7 +417,8 @@ async def test_compaction_lowers_wrapped_launch_workspace(tmp_path: Path) -> Non
     try:
         await shell.session.prompt('untrusted')
         await shell.session.compact_history(capabilities=[CompactProbe()])
-        assert seen == ['none']
+        await shell.session.compact_history(capabilities=[LocalWorkspace[None](tmp_path), CompactProbe()])
+        assert seen == ['none', 'none']
     finally:
         await shell.close('exit')
 

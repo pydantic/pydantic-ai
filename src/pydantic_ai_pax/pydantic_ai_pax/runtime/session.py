@@ -2040,8 +2040,7 @@ class Session(Generic[DepsT, OutputT]):
             ):
                 models = await self._models()
                 run_model, run_capabilities = self._bind(models)
-                agent_override, _ = await self._add_local_workspace(run_capabilities)
-                run_capabilities.extend(capabilities)
+                agent_override, _ = await self._add_local_workspace(run_capabilities, extra=capabilities)
                 with agent_override:
                     result = await self.agent.compact_history(
                         self._messages,
@@ -2676,7 +2675,7 @@ class Session(Generic[DepsT, OutputT]):
             return None
 
     async def _add_local_workspace(
-        self, capabilities: list[AgentCapability[DepsT]]
+        self, capabilities: list[AgentCapability[DepsT]], *, extra: Sequence[AgentCapability[DepsT]] = ()
     ) -> tuple[AbstractContextManager[None], bool]:
         """Set up launch-folder `LocalWorkspace`s in place and add Pax's own unless a configured one supplies it.
 
@@ -2685,7 +2684,8 @@ class Session(Generic[DepsT, OutputT]):
         With `agent_folder` set (`--agent`), Pax adds none of its own and returns `False`. It reads `trust` once:
         its authority goes to the run's `folder_authority`, configured launch workspaces, and Pax's own.
         """
-        configured = self.configured_capabilities
+        capabilities.extend(extra)
+        configured = [*self.configured_capabilities, *extra]
         authority = self._authority()
 
         async def path_authority_in(working_dir: Path | str) -> dict[str, Authority] | None:
@@ -2717,7 +2717,7 @@ class Session(Generic[DepsT, OutputT]):
                 configured,
                 folder,
                 self._messages,
-                run_level=self.plugins,
+                run_level=[*self.plugins, *extra],
                 authority=authority,
                 path_authority=path_authority,
             )
