@@ -101,7 +101,7 @@ class CompactionSettings(BaseModel):
     strategy: Literal['summarization', 'sliding_window', 'reset'] = Field(
         default='summarization',
         description='`summarization` summarises older messages and falls back to a sliding window; `sliding_window` '
-        '(formerly `truncation`, still accepted) only drops '
+        '(saved as `truncation`, its earlier name, which still loads) only drops '
         'them; `reset` clears the conversation without a model call and points the model at a work log of its '
         'earlier tool calls.',
     )
@@ -399,7 +399,7 @@ def build_chain(
 
     It compacts when compaction is requested: `build_threshold` requests it at `threshold_tokens` when
     set, else at `threshold` of the window. With a decision model as `judge`, `RelevanceCompaction` runs
-    first, reducing steps with the summarizer (or, for `truncation`, by cutting their tool results) down
+    first, reducing steps with the summarizer (or, for `sliding_window`, by cutting their tool results) down
     to half the threshold. With `explicit`, for `/compact`, a summary the model got wrong
     (`UnexpectedModelBehavior`) is raised rather than truncated, so the user sees why their compaction
     didn't summarize. `/compact` passes no `judge`: `RelevanceCompaction` keeps a history that already
