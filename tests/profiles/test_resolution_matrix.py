@@ -1412,8 +1412,8 @@ def test_gpt_oss_inline_defs_without_openai_rewrite():
     """Bedrock Converse and Hugging Face only inline gpt-oss `$defs`, and keep a schema whose `$ref` they can't reach.
 
     The inliner doesn't walk under a `type` list, so inlining such a schema would leave its `$ref` pointing at a
-    dropped definition. A recursive schema's root goes under `$defs` by its `title`, and the root `$ref` escapes a `%`
-    in it, so the schema stays reachable and is inlined.
+    dropped definition. A recursive schema's root goes under `$defs` by its `title`, and the root `$ref` names it as
+    written, a `%` included, so the schema stays reachable and is inlined.
     """
     nested: dict[str, Any] = {
         'type': 'object',
@@ -1467,7 +1467,7 @@ def test_gpt_oss_inline_defs_without_openai_rewrite():
                         },
                     },
                 },
-                '$ref': '#/$defs/10%25Cash',
+                '$ref': '#/$defs/10%Cash',
             }
         )
 

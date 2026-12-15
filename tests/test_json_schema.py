@@ -14,7 +14,12 @@ from pydantic import BaseModel, create_model
 from typing_extensions import TypeAliasType
 
 from pydantic_ai import Agent, ModelMessage, ModelResponse, PromptedOutput, TextPart, Tool, UserError
-from pydantic_ai._json_schema import InlineDefsJsonSchemaTransformer, JsonSchema, JsonSchemaTransformer
+from pydantic_ai._json_schema import (
+    InlineDefsJsonSchemaTransformer,
+    JsonSchema,
+    JsonSchemaTransformer,
+    resolve_json_pointer,
+)
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.profiles.google import GoogleJsonSchemaTransformer, GoogleOpenAPISchemaTransformer
@@ -967,12 +972,13 @@ def test_inline_defs_recursive_ref_root_key_collides_with_a_def():
     assert result['$defs']['Node']['properties']['child'] == {'$ref': '#/$defs/Node'}
 
 
-@pytest.mark.parametrize('title,ref', [('10%Cash', '#/$defs/10%25Cash'), (5, '#/$defs/5')])
+@pytest.mark.parametrize('title,ref', [('10%Cash', '#/$defs/10%Cash'), (5, '#/$defs/5')])
 def test_inline_defs_recursive_root_ref_from_title(title: object, ref: str):
-    """A recursive root with no `$ref` of its own goes under `$defs` by its `title`, which the root `$ref` escapes.
+    """A recursive root with no `$ref` of its own goes under `$defs` by its `title`, which the root `$ref` names as is.
 
-    Resolving the `$ref` percent-decodes it, so a `%` in the title is written as `%25`. Nothing validates `title`,
-    so a value that isn't a string is written as its `str()`, as before.
+    Providers match a `$ref` to a name as written, so a `%` in the title is not escaped, and the `$ref` resolves
+    because a name as written is looked up first. Nothing validates `title`, so a value that isn't a string is written
+    as its `str()`.
     Unit test: the walker writes the `$ref` before any request is built.
     """
     schema = {
@@ -985,6 +991,8 @@ def test_inline_defs_recursive_root_ref_from_title(title: object, ref: str):
     result = InlineDefsJsonSchemaTransformer(deepcopy(schema)).walk()
 
     assert (result['$ref'], set(result['$defs'])) == (ref, {'Node', title})
+    # A title that isn't a string keeps its own type as the `$defs` key, so its `$ref` doesn't resolve, as before.
+    assert (resolve_json_pointer(result, result['$ref']) is not None) == isinstance(title, str)
 
 
 @pytest.mark.parametrize(
@@ -1006,7 +1014,7 @@ def test_inline_defs_recursive_root_ref_from_title(title: object, ref: str):
                 'properties': {'a': {'$ref': '#/definitions/A%20B~1C'}},
                 'definitions': {'A B/C': {'type': 'object', 'properties': {'x': 'string'}}},
             },
-            'definitions.A B/C.properties.x',
+            'definitions.A%20B/C.properties.x',
             id='through-escaped-ref',
         ),
     ],
@@ -1122,6 +1130,14 @@ MCP_POINTER_REF_SCHEMA: dict[str, Any] = {
         pytest.param(
             {
                 'type': 'object',
+                'properties': {'from address': ADDRESS_SCHEMA, 'to': {'$ref': '#/properties/from%20address'}},
+            },
+            {'type': 'object', 'properties': {'from address': ADDRESS_SCHEMA, 'to': ADDRESS_SCHEMA}},
+            id='percent-encoded-token',
+        ),
+        pytest.param(
+            {
+                'type': 'object',
                 'properties': {
                     'from address': ADDRESS_SCHEMA,
                     'from%20address': {'type': 'integer'},
@@ -1133,10 +1149,10 @@ MCP_POINTER_REF_SCHEMA: dict[str, Any] = {
                 'properties': {
                     'from address': ADDRESS_SCHEMA,
                     'from%20address': {'type': 'integer'},
-                    'to': ADDRESS_SCHEMA,
+                    'to': {'type': 'integer'},
                 },
             },
-            id='percent-encoded-token',
+            id='raw-token-wins-over-percent-decoded',
         ),
         pytest.param(
             {
@@ -1275,28 +1291,27 @@ def test_inline_defs_dangling_ref_raises(ref: str):
         InlineDefsJsonSchemaTransformer(schema).walk()
 
 
-@pytest.mark.parametrize(
-    'ref,name',
-    [
-        ('#/$defs/Display%20Name', 'Display Name'),
-        ('#/$defs/a~1b', 'a/b'),
-        pytest.param('#/$defs/%23/properties/a', '#/properties/a', id='decoded-name-reads-as-a-pointer'),
-    ],
-)
-def test_inline_defs_dangling_escaped_definition_name_raises(ref: str, name: str):
-    """A dangling `$defs` `$ref` with escapes in its name names the `$ref` as written, besides the decoded name.
+@pytest.mark.parametrize('name', ['10%Cash', '50%off', 'a%20b'])
+@pytest.mark.parametrize('keyword', ['properties', 'not'])
+def test_inline_defs_resolves_a_name_with_percent_as_written(name: str, keyword: str):
+    """A `$defs` name that holds a `%` is matched as written, as providers match it, also under a keyword the walk skips.
 
-    The decoded name can appear nowhere in the schema the user wrote. A decoded name that reads as a JSON pointer is
-    still only a definition name, so it doesn't reach `properties.a`.
-    Unit test: the walker raises before any request is built.
+    `10%Cash` is no valid escape and `a%20b` is one for `a b`: the name as written is looked up first, so both resolve.
+    Unit test: the walker inlines the `$ref` before any request is built.
     """
-    schema = {'type': 'object', 'properties': {'a': {'type': 'string'}, 'b': {'$ref': ref}}}
+    reference: JsonSchema = {'$ref': f'#/$defs/{name}'}
+    field: JsonSchema = reference if keyword == 'properties' else {'type': 'string', 'not': reference}
+    schema: JsonSchema = {
+        'type': 'object',
+        'properties': {'a': field},
+        'required': ['a'],
+        '$defs': {name: {'const': 'x'}},
+    }
 
-    with pytest.raises(
-        UserError,
-        match=f'^Could not find \\$ref definition for {re.escape(ref)} \\(definition name {re.escape(repr(name))}\\)$',
-    ):
-        InlineDefsJsonSchemaTransformer(schema).walk()
+    result = InlineDefsJsonSchemaTransformer(schema).walk()
+
+    expected_field = {'const': 'x'} if keyword == 'properties' else {'type': 'string', 'not': {'const': 'x'}}
+    assert result == {'type': 'object', 'properties': {'a': expected_field}, 'required': ['a']}
 
 
 def test_non_inlining_transformer_keeps_json_pointer_refs():
