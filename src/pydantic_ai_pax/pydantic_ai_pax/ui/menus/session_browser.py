@@ -321,7 +321,8 @@ class SessionBrowser:
                 list_width=min(30, max(12, width // 3)),
                 focus='left' if self.mode == 'projects' else 'right',
             )[:budget]
-        return [truncate(line, width) for line in [*[header, '', *body, self.notice][: height - 1], self.footer()]]
+        spacer = [''] if height > 3 else []
+        return [truncate(line, width) for line in [*[header, *spacer, *body, self.notice][: height - 1], self.footer()]]
 
     def _projects_frame(self, *, budget: int) -> list[str]:
         rows = self.rows

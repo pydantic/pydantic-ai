@@ -752,7 +752,10 @@ def test_an_unbound_key_keeps_the_projects_pane() -> None:
 @pytest.mark.parametrize('height', [3, 4])
 def test_short_frames_keep_the_footer(height: int) -> None:
     widget, _ = browser()
-    assert widget.frame(width=200, height=height)[-1] == widget.footer()
+    widget.mode = 'sessions'
+    frame = widget.frame(width=200, height=height)
+    assert frame[-1] == widget.footer()
+    assert 'SELECT SESSION' in plain('\n'.join(frame[1:-1]))
 
 
 def test_tags_survive_a_long_subtitle_beside_the_location() -> None:
