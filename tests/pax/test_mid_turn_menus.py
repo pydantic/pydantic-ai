@@ -829,13 +829,14 @@ async def test_non_blocking_commands_run_during_turn(tmp_path: Path) -> None:
         )
     )
 
-    workspaces = load_plugin(WorkspacesPlugin, _host('workspaces'))
-    assert workspaces.commands.runs_during_turn('/worktrees')
-    assert workspaces.commands.runs_during_turn('/worktrees list')
-    assert not any(
-        workspaces.commands.runs_during_turn(text)
-        for text in ('/worktrees create default', '/worktrees destroy ws1', '/worktrees list extra')
-    )
+    workspaces = load_plugin(WorkspacesPlugin, _host('worktrees'))
+    for name in ('/worktrees', '/workspaces'):
+        assert workspaces.commands.runs_during_turn(name)
+        assert workspaces.commands.runs_during_turn(f'{name} list')
+        assert not any(
+            workspaces.commands.runs_during_turn(f'{name} {rest}')
+            for rest in ('create default', 'destroy ws1', 'list extra')
+        )
 
     compaction = collect(CompactionPlugin.from_host(_host('compaction')))
     assert compaction.commands.runs_during_turn('/auto-compact')
