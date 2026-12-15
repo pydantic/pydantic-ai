@@ -51,6 +51,7 @@ from tests.harness.step_persistence._histories import (
     record_less_json,
     tool_files_history,
 )
+from tests.pax.function_models import EnteredModel
 from tests.pax.test_web import TOKEN, WIRE, MakeWeb, Web, make_web, receive_until
 
 __all__ = ('make_web',)
@@ -182,6 +183,35 @@ def test_a_conversation_it_cannot_save(make_web: MakeWeb) -> None:
         web_.post('/api/orchestrator/input', {'text': 'Say hello again'})
         assert orchestrator_until(socket, TurnEnded)[1].outcome == 'completed'
     assert len(web_.portal.call(Orchestrator(service=web_.plugin.service).state).items) == 4
+
+
+def test_each_turn_enters_and_closes_its_model(make_web: MakeWeb) -> None:
+    """The default model a turn resolves is entered for the turn and closed after it.
+
+    Not a VCR test: a cassette records the requests sent, not whether the model was entered and closed.
+    """
+    model = EnteredModel(stream_function=orchestrating)
+    web_ = make_web(Agent(model, deps_type=type(None)), extra=[WORKSPACES])
+    with web_.client.websocket_connect(
+        f'/ws?token={TOKEN}&protocol={PROTOCOL}', headers={'origin': 'http://testserver'}
+    ) as socket:
+        opened(socket)
+        before = model.entered, model.open
+        web_.post('/api/orchestrator/input', {'text': 'Say hello'})
+        assert orchestrator_until(socket, TurnEnded)[1].outcome == 'completed'
+    assert (model.entered - before[0], model.open) == (1, before[1])
+
+
+def test_a_turn_on_a_model_name_leaves_it_to_core(make_web: MakeWeb) -> None:
+    """A default model name reaches core unentered, which builds the model, so its error is the turn's."""
+    web_ = make_web(Agent('nowhere:model', deps_type=type(None), defer_model_check=True), extra=[WORKSPACES])
+    with web_.client.websocket_connect(
+        f'/ws?token={TOKEN}&protocol={PROTOCOL}', headers={'origin': 'http://testserver'}
+    ) as socket:
+        opened(socket)
+        web_.post('/api/orchestrator/input', {'text': 'Say hello'})
+        ended = orchestrator_until(socket, TurnEnded)[1]
+    assert (ended.outcome, ended.error) == ('failed', 'Unknown model: nowhere:model')
 
 
 def test_stopping_failing_and_starting_over(make_web: MakeWeb, tmp_path: Path) -> None:
