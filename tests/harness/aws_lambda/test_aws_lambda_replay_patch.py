@@ -213,8 +213,9 @@ def test_model_fallback_judging_a_streamed_response_is_gated_by_a_patch(
 ) -> None:
     """Only an execution with the patch marker falls back from a streamed response `ModelFallback` rejected.
 
-    An execution recorded while `ModelFallback` accepted streamed responses as is has one model step, so the code
-    after the upgrade must accept the response too, with the warning it gave then. Faking `replay_patched` off
+    An execution recorded while `ModelFallback` accepted streamed responses as is has a later step behind its first
+    model request, so the code after the upgrade must accept the response too, with the warning it gave then. An
+    execution with nothing recorded after the response takes the patch. Faking `replay_patched` off
     stands in for the code before the upgrade, which never asked it.
     """
     agent = Agent(

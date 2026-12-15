@@ -181,8 +181,10 @@ before.
 With [`ModelFallback`](../capabilities/model-fallback.md) and a response handler in `fallback_on`, a
 streamed response the handlers reject makes another attempt instead of being accepted, which adds
 steps to the run. A task already in flight across the upgrade keeps accepting such a response, with
-the warning it gave then, so it resumes with the steps it recorded; a task that starts after the
-upgrade makes the other attempt.
+the warning it gave then, once it has recorded a step after the response, so it resumes with the steps
+it recorded; a task that starts after the upgrade, or that stopped right after the response, makes the
+other attempt. Let a task that streams with such a `ModelFallback` reach its next step on the previous
+version before upgrading.
 
 Upgrading Pydantic AI to a version in which `run_stream()` hands a streamed call to a tool that
 requires approval or is external to a capability that resolves deferred tool calls, such as
