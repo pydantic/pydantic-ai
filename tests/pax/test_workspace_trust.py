@@ -1267,3 +1267,17 @@ def test_trust_prompt_idle_polls_do_not_repaint(monkeypatch: pytest.MonkeyPatch)
     monkeypatch.setattr(prompt, 'frame', counted)
     assert prompt.run(console=console, key_source=iter(['', '', '', 'y']).__next__) is True
     assert len(frames) == 1
+
+
+def test_repository_files_lists_a_claude_folders_instruction_file(repository: Path) -> None:
+    (repository / '.claude').mkdir()
+    (repository / '.claude' / 'CLAUDE.md').write_text('x')
+    assert repository_files(repository).trusted == ('.claude/CLAUDE.md',)
+
+
+def test_repository_files_leaves_out_the_global_claude_file() -> None:
+    """In `~`, `.claude/CLAUDE.md` is Claude Code's user-global file, which the walk-up doesn't load."""
+    home = Path.home()
+    (home / '.claude').mkdir(parents=True)
+    (home / '.claude' / 'CLAUDE.md').write_text('x')
+    assert repository_files(home).trusted == ()
