@@ -218,7 +218,7 @@ requires an explicit ISO-639-1 language in `languages`.
 - `timestamps`: `True` (provider default granularity), `False` (disable timestamps), `'word'`, or `'segment'`.
 - `diarize`: enable or disable speaker diarization (`SpeechTimestamp.speaker_id`).
 - `keyterms`: domain terms, names, or phrases to bias recognition toward.
-- `timeout`: per-request or polling timeout in seconds.
+- `timeout`: per-request timeout in seconds.
 - `extra_headers`, `extra_body`, `extra_query`: low-level HTTP request escape hatches.
 
 Pass defaults to [`Transcriber`][pydantic_ai.transcription.Transcriber] for every call, or pass `settings=` to a single

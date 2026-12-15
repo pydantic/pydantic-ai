@@ -385,7 +385,7 @@ async def test_elevenlabs_transcription_url_diarize_multichannel_and_errors(monk
         await v1.transcribe(AUDIO, settings=ElevenLabsTranscriptionSettings(keyterms=['Pydantic']))
     assert b'name="keyterms"' not in requests[-1].content
 
-    # 3. Multichannel response (`transcripts[]` without top-level `text`) + omitted duration -> unmeasured_requests=1
+    # 3. Multichannel response (`transcripts[]` without top-level `text`), chronological word sorting, omitted duration -> unmeasured_requests=1
     mc_provider = ElevenLabsProvider(
         api_key='xi-test',
         http_client=_httpx2_client(
@@ -398,9 +398,12 @@ async def test_elevenlabs_transcription_url_diarize_multichannel_and_errors(monk
                             'text': 'Agent line',
                             'language_code': 'eng',
                             'language_probability': 0.95,
-                            'words': [{'text': 'Agent', 'start': 0.0, 'end': 0.5, 'type': 'word'}],
+                            'words': [{'text': 'Agent', 'start': 0.8, 'end': 1.1, 'type': 'word'}],
                         },
-                        {'text': 'Caller line', 'words': []},
+                        {
+                            'text': 'Caller line',
+                            'words': [{'text': 'Caller', 'start': 0.2, 'end': 0.5, 'type': 'word'}],
+                        },
                     ]
                 },
             ),
@@ -411,6 +414,10 @@ async def test_elevenlabs_transcription_url_diarize_multichannel_and_errors(monk
     assert mc_res.text == 'Agent line\nCaller line'
     assert mc_res.provider_response_id == 'hdr_mc'
     assert mc_res.usage == RequestUsage(unmeasured_requests=1)
+    assert mc_res.timestamps == [
+        SpeechTimestamp(text='Caller', start_ms=200, duration_ms=300, granularity='word'),
+        SpeechTimestamp(text='Agent', start_ms=800, duration_ms=300, granularity='word'),
+    ]
     assert mc_res.provider_details is not None and 'transcripts' in mc_res.provider_details
 
     # 4. Zero duration -> empty RequestUsage()
@@ -427,6 +434,9 @@ async def test_elevenlabs_transcription_url_diarize_multichannel_and_errors(monk
         ElevenLabsTranscriptionModel('scribe_v2', provider=DeepgramProvider(api_key='k'))
     with pytest.raises(UserError, match='UploadedFile'):
         await model.transcribe(UploadedFile(file_id='f', provider_name='openai'))
+    for reserved_key in ('model_id', 'file', 'cloud_storage_url'):
+        with pytest.raises(UserError, match=reserved_key):
+            await model.transcribe(AUDIO, settings={'extra_body': {reserved_key: 'hijacked'}})
 
     err_provider = ElevenLabsProvider(
         api_key='xi-test',

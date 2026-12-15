@@ -56,7 +56,7 @@ class TranscriptionSettings(TypedDict, total=False):
     """
 
     timeout: float
-    """Override the default request (or async-job polling) timeout for this transcription call, in seconds."""
+    """Override the default request timeout for this transcription call, in seconds."""
 
     extra_headers: dict[str, str]
     """Extra headers to send to the model.

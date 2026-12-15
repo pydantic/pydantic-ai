@@ -57,7 +57,7 @@ class ElevenLabsTranscriptionSettings(TranscriptionSettings, total=False):
     """ElevenLabs timestamp granularity (`'none'`, `'word'`, or `'character'`)."""
 
     elevenlabs_use_multi_channel: bool
-    """Transcribe up to 5 discrete audio channels independently."""
+    """Transcribe up to 5 discrete audio channels independently; word timestamps are merged chronologically across channels."""
 
     elevenlabs_file_format: Literal['other', 'pcm_s16le_16']
     """Input audio format (`'other'` default, or `'pcm_s16le_16'` for 16 kHz mono 16-bit PCM)."""
@@ -194,6 +194,8 @@ class ElevenLabsTranscriptionModel(TranscriptionModel):
     def _map_response(self, payload: dict[str, Any], *, request_id: str | None) -> TranscriptionResult:
         text, raw_words, language_code, language_probability, transcripts = _extract_channel_payload(payload)
         timestamps, audio_events = _map_words(raw_words)
+        if isinstance(transcripts, list) and 'text' not in payload:
+            timestamps.sort(key=lambda ts: ts.start_ms)
         provider_details = _collect_provider_details(
             payload, language_code, language_probability, transcripts, audio_events
         )
@@ -336,13 +338,19 @@ def _append_optional_fields(fields: dict[str, str | list[str]], settings: Eleven
     if (entities := settings.get('elevenlabs_entity_detection')) is not None:
         fields['entity_detection'] = list(entities) if isinstance(entities, list) else entities
 
-    if isinstance(extra_body := settings.get('extra_body'), dict):
-        fields.update(
-            {
-                key: json.dumps(value) if isinstance(value, (dict, list)) else str(value)
-                for key, value in cast(dict[str, Any], extra_body).items()
-            }
-        )
+    _append_extra_body(fields, settings)
+
+
+def _append_extra_body(fields: dict[str, str | list[str]], settings: ElevenLabsTranscriptionSettings) -> None:
+    if not isinstance(extra_body := settings.get('extra_body'), dict):
+        return
+    extra_dict = cast(dict[str, Any], extra_body)
+    if forbidden := {'model_id', 'file', 'cloud_storage_url'} & extra_dict.keys():
+        keys = ', '.join(f'`{k}`' for k in sorted(forbidden))
+        raise UserError(f'Cannot set {keys} via `extra_body`; pass `model` and `audio` directly.')
+    fields.update(
+        {key: json.dumps(value) if isinstance(value, (dict, list)) else str(value) for key, value in extra_dict.items()}
+    )
 
 
 def _map_words(raw_words: list[dict[str, Any]]) -> tuple[list[SpeechTimestamp], list[dict[str, Any]]]:
