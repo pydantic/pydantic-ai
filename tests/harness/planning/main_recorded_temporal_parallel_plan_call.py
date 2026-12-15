@@ -30,7 +30,7 @@ MAIN_RECORDED_PARALLEL_PLAN_CALL_WORKFLOW_ID = 'main-recorded-parallel-plan-call
 
 
 # The model and the tools run in activities, which a replay takes from the history, so they only run while recording.
-def _plan_and_note(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:  # pragma: no cover
+def _plan_and_note(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
     if not any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
         return ModelResponse(
             parts=[
@@ -41,7 +41,7 @@ def _plan_and_note(messages: list[ModelMessage], info: AgentInfo) -> ModelRespon
     return ModelResponse(parts=[TextPart('done')])
 
 
-def note(text: str) -> str:  # pragma: no cover
+def note(text: str) -> str:
     """Note something down."""
     return f'noted: {text}'
 
