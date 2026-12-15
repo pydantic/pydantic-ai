@@ -576,6 +576,70 @@ async def test_a_run_stopped_while_the_next_attempt_is_primed_records_what_it_wa
     assert usage == RunUsage(input_tokens=150, output_tokens=11)
 
 
+@pytest.mark.parametrize('stop', ['cancel_task', 'cancel_run'])
+async def test_a_run_stopped_before_the_next_attempt_offers_its_stream_does_not_commit_the_rejected_one(stop: str):
+    """Stopping the run while the next attempt is still preparing its request leaves the step without a response.
+
+    The rejected first attempt was already recorded, usage included, when it was handed over, so stopping before the
+    next attempt's stream is offered must not commit it again as an interrupted response.
+
+    Not a VCR test: the stop lands in a hook between two attempts, which no recording reaches.
+    """
+    preparing = asyncio.Event()
+
+    @dataclass
+    class HangOnTheFallback(AbstractCapability[Any]):
+        async def prepare_model_request(
+            self, ctx: RunContext[Any], request_context: ModelRequestContext
+        ) -> ModelRequestContext:
+            if request_context.model.model_name == 'fallback':
+                preparing.set()
+                await asyncio.Event().wait()
+            return request_context
+
+    async def rejected_stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        yield 'nope'
+
+    agent = Agent(
+        FunctionModel(stream_function=rejected_stream, model_name='primary'),
+        capabilities=[
+            ModelFallback(
+                FunctionModel(stream_function=rejected_stream, model_name='fallback'), fallback_on=reject_nope
+            ),
+            HangOnTheFallback(),
+        ],
+    )
+    contexts: list[RunContext[object]] = []
+
+    @agent.instructions
+    def capture_context(ctx: RunContext[object]) -> None:
+        contexts.append(ctx)
+
+    async def consume(ctx: RunContext[object], events: AsyncIterable[AgentStreamEvent]) -> None:
+        [event async for event in events]
+
+    usage = RunUsage()
+    run = asyncio.create_task(agent.run('x', usage=usage, event_stream_handler=consume))
+    await preparing.wait()
+    if stop == 'cancel_task':
+        run.cancel()
+    else:
+        contexts[-1].cancel()
+    with pytest.raises((asyncio.CancelledError, RunCancelled)) as exc_info:
+        await run
+    stopped = (
+        RunCancelled.from_cancellation(exc_info.value)
+        if isinstance(exc_info.value, asyncio.CancelledError)
+        else exc_info.value
+    )
+    assert stopped is not None
+    assert [(type(message).__name__, getattr(message, 'state', None)) for message in stopped.all_messages()] == [
+        ('ModelRequest', 'complete')
+    ]
+    # The rejected primary's usage, counted once.
+    assert usage == RunUsage(input_tokens=50, output_tokens=1)
+
+
 async def test_suspended_response_is_pinned_to_the_model_that_served_it():
     """Walking away from a suspended stream leaves it in history pinned to the candidate that started the job."""
     served = ScriptedContinuationModel(

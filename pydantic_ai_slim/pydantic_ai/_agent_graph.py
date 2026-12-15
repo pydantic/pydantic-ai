@@ -4042,6 +4042,9 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             # in the consuming task, which primes the stream the attempt loop offers, as it does before the first
             # attempt's stream is handed over. `None` when the handler finished without another stream, like when no
             # attempt could open one, which the stream's teardown then raises.
+            # The previous attempt's stream was handed over, so it's no longer the one being primed: a stop before this
+            # attempt offers its stream has nothing primed to commit, the rejected response is already recorded.
+            handoff.priming = None
             next_verdict = handler_verdict.attempt
             ready_waiter = asyncio.create_task(next_verdict.handed_over.wait())
             try:
