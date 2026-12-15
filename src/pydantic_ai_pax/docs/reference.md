@@ -100,7 +100,7 @@ Plugins add their own commands, such as `/notion login` or `/google-workspace`. 
 | `pax plugins list` | List saved plugin declarations from your shell; add, enable, disable, and remove them with `/plugins` in a session |
 | `pax sessions` | On Unix, list live sessions by unique ID prefix, folder name, status, title, and workspace |
 | `pax sessions send TARGET TEXT` | On Unix, message a live session as a peer; see [Sessions](#sessions) |
-| `pax sessions prune --older-than DAYS` | Delete the step data of runs that finished more than DAYS ago, in the sessions beside the settings database (`--database` picks another); see [Sessions](#sessions) |
+| `pax sessions prune --older-than DAYS` | Delete the step data of runs that finished more than DAYS ago, in the sessions beside the settings database (`--database`, before or after `prune`, picks another); see [Sessions](#sessions) |
 | `pax acp` | Serve Pax's coding agent to an editor or another Agent Client Protocol client on stdin and stdout; takes `-m`, `--request-limit`, `--database`, `-x`/`--plugin`, and `--stock`; see [Serving it over ACP](#serving-it-over-acp) |
 
 ### Settings
@@ -3701,7 +3701,7 @@ as it can type into your terminal. Outside `full`, the agent asks before running
 
 `pax sessions prune --older-than DAYS` deletes the step checkpoints, events and tool effects of runs,
 delegated ones included, that finished more than DAYS ago, from the `sessions.db` beside the settings
-database (`--database` picks another). Every saved conversation stays resumable: it keeps conversation
+database (`--database`, before or after `prune`, picks another). Every saved conversation stays resumable: it keeps conversation
 heads, runs with no recorded end, and the run an interrupted or failed session recovers from. Outside
 `full`, the agent asks before running it from its shell. The file shrinks only after `VACUUM`; see
 [Storage and recovery limits](#storage-and-recovery-limits).

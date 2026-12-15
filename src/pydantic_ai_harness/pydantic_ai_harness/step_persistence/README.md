@@ -796,7 +796,7 @@ Naming has its own metadata version: `name(source=..., title=..., ...)` cannot
 overwrite a newer content revision, newer name, or manual title, and leaves the
 activity timestamp alone. `delete(source=...)` atomically removes the
 conversation and its run records, including the delegated runs below them
-(linked by `parent_run_id`), from the same SQLite database, keeping shared
+(linked by `parent_run_id`) that no other saved conversation owns, from the same SQLite database, keeping shared
 media; it is not secure erasure. `prune_runs(finished_before=...)` deletes the
 step data of every run whose `run_completed` or `run_failed` event is older than
 the cutoff, in small transactions. It keeps conversation heads, the run a

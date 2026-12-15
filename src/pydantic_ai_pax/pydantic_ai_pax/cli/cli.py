@@ -184,8 +184,9 @@ def _prune_sessions(arguments: list[str], *, settings: Path | None) -> None:
         'that finished more than DAYS ago. Saved conversations stay resumable.',
     )
     parser.add_argument('--older-than', metavar='DAYS', type=_days, required=True)
+    parser.add_argument('--database', type=Path, default=settings, help='Settings database the sessions are beside')
     args = parser.parse_args(arguments)
-    store = SqliteSessionStore(database=SettingsStore(settings).path.with_name('sessions.db'))
+    store = SqliteSessionStore(database=SettingsStore(args.database).path.with_name('sessions.db'))
     pruned = asyncio.run(store.prune_runs(finished_before=datetime.now(UTC) - timedelta(days=args.older_than)))
     runs = 'run' if pruned == 1 else 'runs'
     print(f'Deleted the step data of {pruned} finished {runs}. Run `VACUUM` with every Pax closed to shrink the file.')

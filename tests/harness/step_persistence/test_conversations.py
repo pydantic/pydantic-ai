@@ -358,11 +358,12 @@ async def test_delete_removes_delegated_runs(tmp_path: Path) -> None:
         ('grandchild', 'task-2', 'child'),
         ('other', kept.id, None),
         ('other-child', 'task-3', 'other'),
+        ('kept-below-gone', kept.id, 'child'),
     ):
         await steps.register_run(RunRecord(run_id=run_id, conversation_id=conversation_id, parent_run_id=parent_run_id))
         await steps.append_event(StepEvent(run_id=run_id, kind='run_started', step_index=0))
     await store.delete(source=gone)
-    assert sorted(run.run_id for run in await steps.list_runs()) == ['other', 'other-child']
+    assert sorted(run.run_id for run in await steps.list_runs()) == ['kept-below-gone', 'other', 'other-child']
     assert await steps.list_events(run_id='grandchild') == []
 
 
@@ -398,7 +399,8 @@ async def test_prune_runs_deletes_finished_runs_before_the_cutoff(tmp_path: Path
         ('old-running', None, None, old),
         ('new-done', None, 'run_completed', now),
         *((f'recover-{outcome}', None, 'run_failed', old) for outcome in outcomes),
-        ('old-parent', None, 'run_completed', old),
+        ('old-grandparent', None, 'run_completed', old),
+        ('old-parent', 'old-grandparent', 'run_completed', old),
         ('new-child', 'old-parent', 'run_completed', now),
     )
     for run_id, parent, end, at in ends:
@@ -418,6 +420,7 @@ async def test_prune_runs_deletes_finished_runs_before_the_cutoff(tmp_path: Path
     kept = [
         'new-child',
         'new-done',
+        'old-grandparent',
         'old-parent',
         'old-running',
         'recover-cancelled',

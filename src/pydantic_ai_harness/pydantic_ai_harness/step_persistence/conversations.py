@@ -635,10 +635,12 @@ class SqliteSessionStore:
             if deleted.rowcount != 1:
                 raise SessionConflict('Session changed or was deleted. Refresh the browser.')
             if 'runs' in _tables(conn):
-                # Its runs and the delegated runs below them, which are saved under their task's ID.
+                # Its runs and the delegated runs below them, which are saved under their task's ID;
+                # not a run below them that another saved conversation owns.
                 runs = conn.execute(
                     'WITH RECURSIVE tree(run_id) AS (SELECT run_id FROM runs WHERE conversation_id=? '
-                    'UNION SELECT runs.run_id FROM runs JOIN tree ON runs.parent_run_id = tree.run_id) '
+                    'UNION SELECT runs.run_id FROM runs JOIN tree ON runs.parent_run_id = tree.run_id '
+                    'WHERE runs.conversation_id IS NULL OR runs.conversation_id NOT IN (SELECT id FROM conversations)) '
                     'SELECT run_id FROM tree',
                     (source.id,),
                 ).fetchall()

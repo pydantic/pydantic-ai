@@ -12,6 +12,7 @@ from collections.abc import Coroutine
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Literal
 
 import pytest
 
@@ -162,16 +163,16 @@ def test_sessions_rejects_ignored_arguments(run_cli: CliRunner, args: list[str])
     )
 
 
-@pytest.mark.parametrize('custom', [False, True])
+@pytest.mark.parametrize('database_at', [None, 'before', 'after'])
 def test_sessions_prune_deletes_runs_finished_before_the_cutoff(
-    run_cli: CliRunner, tmp_path: Path, custom: bool
+    run_cli: CliRunner, tmp_path: Path, database_at: Literal['before', 'after'] | None
 ) -> None:
     """It prunes the sessions beside the default or a `--database` settings database.
 
     Not a VCR test: local SQLite state, with no model request.
     """
-    database = ['--database', str(tmp_path / 'custom' / 'config.db')] if custom else []
-    folder = tmp_path / 'custom' if custom else config_dir()
+    database = ['--database', str(tmp_path / 'custom' / 'config.db')] if database_at else []
+    folder = tmp_path / 'custom' if database_at else config_dir()
     steps = SqliteStepStore(database=folder / 'sessions.db')
 
     async def finish(run_id: str, age: int) -> None:
@@ -179,11 +180,13 @@ def test_sessions_prune_deletes_runs_finished_before_the_cutoff(
         at = datetime.now(UTC) - timedelta(days=age)
         await steps.append_event(StepEvent(run_id=run_id, kind='run_completed', step_index=0, timestamp=at))
 
-    asyncio.run(finish('old', 31))
-    asyncio.run(finish('new', 29))
-    result = run_cli(*database, 'sessions', 'prune', '--older-than', '30')
-    assert result.returncode == 0
-    assert 'Deleted the step data of 1 finished run.' in result.stdout
+    for run_id, age in (('oldest', 40), ('older', 40), ('old', 31), ('new', 29)):
+        asyncio.run(finish(run_id, age))
+    for days, deleted in (('35', '2 finished runs'), ('30', '1 finished run'), ('30', '0 finished runs')):
+        prune = ['sessions', 'prune', '--older-than', days]
+        result = run_cli(*(prune + database if database_at == 'after' else database + prune))
+        assert result.returncode == 0
+        assert f'Deleted the step data of {deleted}.' in result.stdout
     assert [run.run_id for run in asyncio.run(steps.list_runs())] == ['new']
     for days in ('-1', '36501'):
         result = run_cli('sessions', 'prune', '--older-than', days)
