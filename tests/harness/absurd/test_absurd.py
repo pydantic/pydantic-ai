@@ -61,7 +61,7 @@ from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls
 from pydantic_ai.tools import RunContext, ToolDefinition
 from pydantic_ai.toolsets import AbstractToolset, DynamicToolset, ExternalToolset, FunctionToolset
 from pydantic_ai_harness import BackgroundTools
-from pydantic_ai_harness.absurd import AbsurdDurability
+from pydantic_ai_harness.absurd import AbsurdDurability, ReplayDivergenceError
 from pydantic_ai_harness.absurd._operation_backend import (
     _CONTROL_FLOW_KINDS,  # pyright: ignore[reportPrivateUsage]
     _RAW_RESULT_KINDS,  # pyright: ignore[reportPrivateUsage]
@@ -70,7 +70,8 @@ from pydantic_ai_harness.absurd._operation_backend import (
 from tests.harness._rate_limited_model import rate_limited_once, streaming_then_failing_once
 
 from .._background_job import BackgroundJobModel
-from ._task import checkpoints, reenter_running_task, running_task_context, wake_sleeping_task
+from .._replay_divergence_cases import FALLBACK_CODE, falling_back_toolset, lookup_agents, run_code_model
+from ._task import checkpoints, reenter_running_task, running_task_context, tool_result, wake_sleeping_task
 
 
 @dataclass(kw_only=True)
@@ -208,7 +209,7 @@ class TestDurability:
 
         stored = await checkpoints(absurd, ctx.task_id)
         step = 'a__function_toolset__shared.call_tool:echo'
-        assert {k: v for k, v in stored.items() if 'call_tool' in k} == {step: 'a', f'{step}#2': 'b'}
+        assert {k: tool_result(v) for k, v in stored.items() if 'call_tool' in k} == {step: 'a', f'{step}#2': 'b'}
 
     async def test_duplicate_toolset_id_raises(self) -> None:
         toolsets = [FunctionToolset[object](id='tools'), FunctionToolset[object](id='tools')]
@@ -265,9 +266,9 @@ class TestDurability:
 
         async with running_task_context(absurd, 'billing') as ctx:
             first = await agent.run('charge it')
-        # The raw tool return value is what is stored.
+        # The raw tool return value is stored under `checkpoint`, next to the hash of the call's arguments.
         stored = await checkpoints(absurd, ctx.task_id)
-        assert stored['billing__function_toolset__tools.call_tool:charge_card'] == 'charged 42'
+        assert tool_result(stored['billing__function_toolset__tools.call_tool:charge_card']) == 'charged 42'
         async with reenter_running_task(absurd, ctx.task_id):
             replayed = await agent.run('charge it')
 
@@ -355,10 +356,10 @@ class TestDurability:
         assert primary['calls'] == cheap['calls'] == 1
         assert list(await checkpoints(absurd, ctx.task_id)) == ['a__model.request', 'a__model.request.cheap']
 
-    async def test_diverged_replay_serves_another_calls_result(self, absurd: AsyncAbsurd) -> None:
+    async def test_diverged_replay_fails_the_run(self, absurd: AsyncAbsurd) -> None:
         # The retry selects a model whose steps are not checkpointed, as after a deploy that changed it, and
-        # that model calls the tool with its arguments in the opposite order. A tool step is looked up by
-        # name and encounter order alone, so each call is served the other call's checkpoint.
+        # that model calls the tool with its arguments in the opposite order, which the replay must not serve
+        # each call the other call's checkpoint for.
         lookups = {'calls': 0}
         toolset = FunctionToolset[object](id='tools')
 
@@ -378,23 +379,27 @@ class TestDurability:
 
         async with running_task_context(absurd, 'diverge') as ctx:
             first = await agent.run('go')
-        async with reenter_running_task(absurd, ctx.task_id):
-            replayed = await agent.run('go', model='v2')
-
-        first_returns = {
+        assert {
             p.tool_call_id: p.content for m in first.all_messages() for p in m.parts if isinstance(p, ToolReturnPart)
+        } == {
+            'lookup_a': 'A',
+            'lookup_b': 'B',
         }
-        replayed_returns = {
-            p.tool_call_id: p.content for m in replayed.all_messages() for p in m.parts if isinstance(p, ToolReturnPart)
-        }
-        assert first_returns == {'lookup_a': 'A', 'lookup_b': 'B'}
-        # Pins today's wrong behavior: https://github.com/pydantic/pydantic-ai/issues/14502. Once it's fixed, this
-        # run should either fail or return each call's own result; update this test to match.
-        assert replayed_returns == {'lookup_a': 'B', 'lookup_b': 'A'}, (
-            'Absurd no longer serves a diverged replay the checkpoint of another call; '
-            'see https://github.com/pydantic/pydantic-ai/issues/14502 and update this test to match the fix'
-        )
+        async with reenter_running_task(absurd, ctx.task_id):
+            with pytest.raises(ReplayDivergenceError, match='call_tool:lookup'):
+                await agent.run('go', model='v2')
         assert lookups['calls'] == 2
+
+    async def test_replay_after_adding_a_defaulted_parameter_serves_the_checkpoint(self, absurd: AsyncAbsurd) -> None:
+        first, second, calls = lookup_agents(
+            'defaults', AbsurdDurability(), _tool_calling_model(ToolCallPart('lookup', {'key': 'a'}, 'lookup_a'))
+        )
+
+        async with running_task_context(absurd) as ctx:
+            assert (await first.run('go')).output == 'done'
+        async with reenter_running_task(absurd, ctx.task_id):
+            assert (await second.run('go')).output == 'done'
+        assert calls == ['a']
 
     @pytest.mark.parametrize('kind', ['function', 'dynamic'])
     async def test_runtime_toolset_rejected(self, absurd: AsyncAbsurd, kind: str) -> None:
@@ -767,7 +772,7 @@ class TestToolResults:
             first = await agent.run('go')
         # A `ToolReturn` has no raw form, so it is stored under a reserved key.
         stored = await checkpoints(absurd, ctx.task_id)
-        assert stored['tr__function_toolset__tools.call_tool:lookup'] == snapshot(
+        assert tool_result(stored['tr__function_toolset__tools.call_tool:lookup']) == snapshot(
             {
                 '__pydantic_ai_harness_absurd_tool_result__': {
                     'result': {
@@ -905,7 +910,7 @@ class TestToolResults:
         assert content == [ImageUrl('https://example.com/cat.png'), _FILE_SHAPED]
         # The record of the file items goes with the result, so it is stored under the reserved key.
         stored = await checkpoints(absurd, ctx.task_id)
-        assert stored['files__function_toolset__tools.call_tool:lookup'] == snapshot(
+        assert tool_result(stored['files__function_toolset__tools.call_tool:lookup']) == snapshot(
             {
                 '__pydantic_ai_harness_absurd_tool_result__': {
                     'result': [
@@ -1086,7 +1091,7 @@ class TestParallelExecutionMode:
         async with running_task_context(absurd) as ctx:
             first = await agent.run('go')
         stored = await checkpoints(absurd, ctx.task_id)
-        assert (stored[step], stored[f'{step}#2']) == ('first', 'second')
+        assert (tool_result(stored[step]), tool_result(stored[f'{step}#2'])) == ('first', 'second')
         async with reenter_running_task(absurd, ctx.task_id):
             second = await agent.run('go')
 
@@ -1270,13 +1275,35 @@ class TestCodeMode:
         async with running_task_context(absurd) as ctx:
             first = await agent.run('go')
         stored = await checkpoints(absurd, ctx.task_id)
-        assert stored['composed__function_toolset__tools.call_tool:search'] == 'results for x'
+        assert tool_result(stored['composed__function_toolset__tools.call_tool:search']) == 'results for x'
         async with reenter_running_task(absurd, ctx.task_id):
             second = await agent.run('go')
 
         # The `run_code` body re-runs on replay, but its `search` call is served from the checkpoint.
         assert first.output == second.output == 'done: results for x'
         assert calls['calls'] == 1
+
+    async def test_diverged_call_inside_run_code_fails_the_run(self, absurd: AsyncAbsurd) -> None:
+        """A snippet that falls back from a failed call reaches the next call with other arguments on replay (#17749)."""
+        pytest.importorskip('pydantic_monty')
+        from pydantic_ai_harness import CodeMode
+
+        toolset, multiplied, attempts = falling_back_toolset()
+        agent = Agent(
+            run_code_model(FALLBACK_CODE),
+            name='fallback',
+            toolsets=[toolset],
+            capabilities=[CodeMode(), AbsurdDurability()],
+        )
+
+        attempts.append(1)
+        async with running_task_context(absurd) as ctx:
+            assert (await agent.run('go')).output == 'done: [11, 110]'
+        attempts.append(2)
+        async with reenter_running_task(absurd, ctx.task_id):
+            with pytest.raises(ReplayDivergenceError, match='call_tool:multiply'):
+                await agent.run('go')
+        assert multiplied == [11]
 
 
 class TestDurableSleep:
