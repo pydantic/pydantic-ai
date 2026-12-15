@@ -2679,8 +2679,10 @@ async def test_open_acp_router_serves_v1_clients_with_pax_session_config(tmp_pat
     assert seen_instructions and 'Trusted v1 router rule.' in seen_instructions[0]
 
 
-async def test_stock_open_acp_router_runs_a_v2_session(tmp_path: Path) -> None:
+async def test_stock_open_acp_router_runs_a_v2_session(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     """`pax acp --stock` opens a v2 session through its own `v2_session_config` and runs a prompt in it.
+
+    A v2-only `OtherMcpServer` reaches that config's notice; the bridged v1 config would reject it.
 
     Not a VCR test: `FunctionModel` drives the run; this pins the stock router's v2 session wiring.
     """
@@ -2700,11 +2702,12 @@ async def test_stock_open_acp_router_runs_a_v2_session(tmp_path: Path) -> None:
     ) as router:
         async with wire_router_v2(router) as (conn, client):
             await conn.initialize(protocol_version=2, info=v2_schema.Implementation(name='zed', version='1.0.0'))
-            session = await conn.new_session(cwd=str(folder))
+            session = await conn.new_session(cwd=str(folder), mcp_servers=[v2_schema.OtherMcpServer(type='custom-mcp')])
             await conn.prompt(session_id=session.session_id, prompt=[v2_schema.TextContentBlock(text='hi')])
             assert (await client.wait_for_idle()).stop_reason == 'end_turn'
             await conn.close_session(session_id=session.session_id)
     assert client.texts() == 'stock v2 ok'
+    assert 'The MCP servers the client offered are not connected: custom-mcp.' in capsys.readouterr().err
 
 
 async def test_open_acp_router_serves_v2_session_config_and_closes_adapters_on_exit(

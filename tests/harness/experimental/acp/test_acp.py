@@ -2635,6 +2635,14 @@ class TestEntryPoints:
             )
         assert response.stop_reason == 'max_turn_requests'
 
+        async with wire_router_v2(served[0]) as (conn2, client2):
+            await conn2.initialize(
+                protocol_version=2, info=v2_schema.Implementation(name='test-client', version='1.0.0')
+            )
+            session2 = await conn2.new_session(cwd='/ws', mcp_servers=[])
+            await conn2.prompt(prompt=[v2_schema.TextContentBlock(text='go')], session_id=session2.session_id)
+            assert (await client2.wait_for_idle()).stop_reason == 'max_turn_requests'
+
     async def test_run_acp_stdio_forwards_model_resolver(self, monkeypatch: pytest.MonkeyPatch) -> None:
         served: list[AgentProtocolRouter] = []
 
@@ -2664,6 +2672,16 @@ class TestEntryPoints:
             )
         assert response.stop_reason == 'end_turn'
         assert seen == ['host:custom']
+
+        async with wire_router_v2(served[0]) as (conn2, client2):
+            await conn2.initialize(
+                protocol_version=2, info=v2_schema.Implementation(name='test-client', version='1.0.0')
+            )
+            session2 = await conn2.new_session(cwd='/ws', mcp_servers=[])
+            await conn2.set_config_option(config_id='model', value='host:custom', session_id=session2.session_id)
+            await conn2.prompt(prompt=[v2_schema.TextContentBlock(text='hi')], session_id=session2.session_id)
+            assert (await client2.wait_for_idle()).stop_reason == 'end_turn'
+        assert seen == ['host:custom', 'host:custom']
 
     def test_run_acp_stdio_sync_serves_the_agent(self, monkeypatch: pytest.MonkeyPatch) -> None:
         served: list[AgentProtocolRouter] = []
@@ -2740,9 +2758,21 @@ class TestEntryPoints:
                     prompt=[schema.TextContentBlock(type='text', text='go')], session_id=session.session_id
                 )
 
+        async def drive_v2() -> str | None:
+            async with wire_router_v2(served[0]) as (conn, client):
+                await conn.initialize(
+                    protocol_version=2, info=v2_schema.Implementation(name='test-client', version='1.0.0')
+                )
+                session = await conn.new_session(cwd='/ws', mcp_servers=[])
+                await conn.set_config_option(config_id='model', value='host:custom', session_id=session.session_id)
+                await conn.prompt(prompt=[v2_schema.TextContentBlock(text='go')], session_id=session.session_id)
+                return (await client.wait_for_idle()).stop_reason
+
         response = asyncio.run(drive())
         assert seen == ['host:custom']
         assert response.stop_reason == 'max_turn_requests'
+        assert asyncio.run(drive_v2()) == 'max_turn_requests'
+        assert seen == ['host:custom', 'host:custom']
 
     @pytest.mark.subprocess(reason='the one test that drives the ACP entry point over real stdio')
     async def test_end_to_end_over_stdio(self) -> None:
