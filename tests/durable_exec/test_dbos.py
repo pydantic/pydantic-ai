@@ -10831,7 +10831,8 @@ async def test_dbos_durability_activation_hooks_fire_at_the_same_points_when_the
     """`on_activate` runs at the run's first request and at the model's load, `on_deactivate` at the end, decided from history.
 
     Recovering a workflow replays its recorded steps, so the hooks fire at the same points: their operations take the
-    recorded results and don't run again.
+    recorded results and don't run again. Not a VCR test: it pins the steps DBOS records and recovers; the model is a
+    `FunctionModel`.
     """
     _activation_executions.clear()
     workflow_id = f'activation-recovery-{uuid.uuid4()}'
@@ -10914,7 +10915,8 @@ async def test_dbos_per_step_drop_deactivates_at_the_same_step_when_the_workflow
     """A capability a per-step factory drops is deactivated once per execution, at the step that drops it.
 
     The workflow crashes after the drop, in the tool call of the step that dropped the capability. Recovering it
-    replays the recorded steps and runs the hooks again, in workflow code, at the same steps.
+    replays the recorded steps and runs the hooks again, in workflow code, at the same steps. Not a VCR test: it pins
+    the steps DBOS records and recovers; the model is a `FunctionModel`.
     """
     _per_step_hook_calls.clear()
     workflow_id = f'per-step-drop-recovery-{uuid.uuid4()}'

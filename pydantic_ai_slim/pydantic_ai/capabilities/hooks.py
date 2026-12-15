@@ -37,6 +37,7 @@ from pydantic_ai.exceptions import AgentRunError, ModelRetry, RetryModelRequest
 from pydantic_ai.messages import AgentStreamEvent, ModelMessage, ModelResponse, ToolCallPart
 from pydantic_ai.tools import AgentDepsT, DeferredToolRequests, DeferredToolResults, RunContext, ToolDefinition
 
+from ._deactivation import raise_deactivation_errors
 from ._on_event import collect_on_event_methods, marked_listens_to
 from .abstract import (
     AbstractCapability,
@@ -1059,10 +1060,7 @@ class Hooks(AbstractCapability[AgentDepsT]):
                 await _call_entry(entry, 'on_deactivate', ctx)
             except Exception as error:
                 errors.append(error)
-        if len(errors) == 1:
-            raise errors[0]
-        if errors:
-            raise ExceptionGroup('`on_deactivate` callbacks failed', errors)
+        raise_deactivation_errors(errors)
 
     async def after_run(self, ctx: RunContext[AgentDepsT], *, result: AgentRunResult[Any]) -> AgentRunResult[Any]:
         for entry in self._get('after_run'):
