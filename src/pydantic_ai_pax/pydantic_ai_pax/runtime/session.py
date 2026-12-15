@@ -2048,8 +2048,9 @@ class Session(Generic[DepsT, OutputT]):
         # A restore about to be forked (busy-fork or startup `--fork-session`), or continued in another folder than
         # the paused model saw, drops the pause as interrupted history: its calls must not run where their paths
         # and permission rules differ, and the notice carries the interrupted wording.
-        restorable = forking is None and not fork and summary.workspace == self.workspace
-        pending = await self._checkpoint.restore(summary, restorable=restorable)
+        pending = await self._checkpoint.restore(
+            summary, forking=forking is not None or fork, here=summary.workspace == self.workspace
+        )
         if pending is not None:
             return pending.messages, pending_notice(pending.requests, unattended=unattended), pending
         messages = saved_messages
