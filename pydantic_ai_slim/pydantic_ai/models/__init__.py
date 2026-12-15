@@ -3040,7 +3040,7 @@ class Model(AbstractModel, Generic[InterfaceClient]):
         """The notes `request` gets for lookalikes in native tool results that `replies` send back as a tool's output.
 
         `replies` are the replies since the request before `request`. A note goes in the request after its reply, never
-        in one that already went out, and names the tool and call like any tool result's note.
+        in one that already went out, and names the tool like any tool result's note.
         """
         return [
             self._lookalike_note(
@@ -3051,7 +3051,6 @@ class Model(AbstractModel, Generic[InterfaceClient]):
                 genuine_change=False,
                 framed_kinds=framed_kinds,
                 tool_name=call.tool_name,
-                tool_call_id=call.tool_call_id,
             )
             for response in replies
             if isinstance(response, ModelResponse)
