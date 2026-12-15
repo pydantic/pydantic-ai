@@ -3267,7 +3267,8 @@ class TestInheritedBySubAgents:
         observed: list[str] = []
 
         def check() -> str:
-            return 'ran'  # pragma: no cover -- every caller denies it
+            # Every caller denies it.
+            return 'ran'  # pragma: no cover
 
         child = Agent[object, str](
             call_then_echo('check', {}, 'c1', 'child done', observed),
