@@ -280,7 +280,7 @@ async def transcribe_english(audio: BinaryContent) -> str:
 
 Each adapter declares a [`TranscriptionModelProfile`][pydantic_ai.transcription.TranscriptionModelProfile] describing what
 the model supports (`supports_multiple_languages`, `supports_diarization`, `supports_timestamps`,
-`supported_timestamp_granularities`, `supports_keyterms`, `supports_prompt`, `supports_url_passthrough`,
+`supported_timestamp_granularities`, `supports_keyterms`, `supports_url_passthrough`,
 `supports_uploaded_files`). When a shared setting is unsupported by the active profile, Pydantic AI
 emits [`UnsupportedSettingWarning`][pydantic_ai.exceptions.UnsupportedSettingWarning].
 
@@ -335,7 +335,8 @@ async def print_subtitles(audio: BinaryContent) -> None:
 `language` (when reported by the provider), timed `timestamps`
 ([`SpeechTimestamp`][pydantic_ai.messages.SpeechTimestamp] entries in milliseconds, with optional `speaker_id` when
 diarization is enabled, matching realtime's [`SpeechPart.timestamps`][pydantic_ai.messages.SpeechPart.timestamps]),
-request `usage`, model and provider identity, and any `provider_details` returned by the backend.
+request `usage`, model and provider identity, and any `provider_details` returned by the backend. Call
+[`to_speech_part()`][pydantic_ai.transcription.TranscriptionResult.to_speech_part] to convert a result into a message-history [`SpeechPart`][pydantic_ai.messages.SpeechPart].
 
 Transcription models are billed either by audio duration — reporting `audio_seconds` in
 [`usage`][pydantic_ai.transcription.TranscriptionResult.usage] (with multichannel providers like Deepgram reporting

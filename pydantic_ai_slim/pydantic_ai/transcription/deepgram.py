@@ -7,7 +7,7 @@ import httpx2
 
 from pydantic_ai import _model_errors
 from pydantic_ai.exceptions import ModelAPIError, UserError
-from pydantic_ai.messages import AudioUrl, BinaryContent, SpeechTimestamp, UploadedFile, VideoUrl
+from pydantic_ai.messages import AudioUrl, SpeechTimestamp, VideoUrl
 from pydantic_ai.models import check_allow_model_requests
 from pydantic_ai.providers import Provider, infer_provider
 from pydantic_ai.providers.deepgram import DeepgramProvider
@@ -68,7 +68,10 @@ class DeepgramTranscriptionSettings(TranscriptionSettings, total=False):
     """Enable automatic language detection (`True`) or restrict detection to candidate BCP-47 languages."""
 
     deepgram_multichannel: bool
-    """Transcribe each audio channel independently (billed per channel)."""
+    """Transcribe each audio channel independently (billed per channel).
+
+    Word-level `timestamps` across channels are sorted chronologically by `start_ms`; channel origin is not recorded on `SpeechTimestamp`.
+    """
 
     deepgram_redact: list[str]
     """Redaction policies to apply (e.g. `['pci', 'pii', 'ssn']`)."""
@@ -145,7 +148,6 @@ class DeepgramTranscriptionModel(TranscriptionModel):
             'supports_timestamps': True,
             'supported_timestamp_granularities': frozenset({'word', 'segment'}),
             'supports_keyterms': is_nova3,
-            'supports_prompt': False,
         }
 
     @property
@@ -168,8 +170,6 @@ class DeepgramTranscriptionModel(TranscriptionModel):
         """Transcribe audio using Deepgram's `/v1/listen` endpoint."""
         check_allow_model_requests()
         settings = cast(DeepgramTranscriptionSettings, self.prepare_transcribe(audio, settings))
-        if isinstance(audio, UploadedFile):
-            raise UserError('Deepgram transcription does not support `UploadedFile` inputs')
 
         profile = self.profile
         warn_unsupported_common_settings(self.model_name, settings, profile)
@@ -181,7 +181,7 @@ class DeepgramTranscriptionModel(TranscriptionModel):
 
     async def _send_request(
         self,
-        audio: AudioUrl | VideoUrl | BinaryContent,
+        audio: TranscriptionInput,
         settings: DeepgramTranscriptionSettings,
         headers: dict[str, str],
         query_params: list[tuple[str, str]],
@@ -224,7 +224,7 @@ class DeepgramTranscriptionModel(TranscriptionModel):
 
     async def _prepare_payload(
         self,
-        audio: AudioUrl | VideoUrl | BinaryContent,
+        audio: TranscriptionInput,
         settings: DeepgramTranscriptionSettings,
     ) -> tuple[dict[str, Any] | None, bytes | None, str | None]:
         if (
@@ -448,6 +448,10 @@ def _map_timestamps(
             for utt in cast(list[dict[str, Any]], utterances)
         ]
 
+    return _channel_word_timestamps(channels)
+
+
+def _channel_word_timestamps(channels: list[dict[str, Any]]) -> list[SpeechTimestamp]:
     words: list[SpeechTimestamp] = []
     for channel in channels:
         alts = cast(list[dict[str, Any]], channel.get('alternatives') or [])
@@ -467,6 +471,8 @@ def _map_timestamps(
                     speaker_id=str(speaker) if speaker is not None else None,
                 )
             )
+    if len(channels) > 1:
+        words.sort(key=lambda ts: ts.start_ms)
     return words
 
 

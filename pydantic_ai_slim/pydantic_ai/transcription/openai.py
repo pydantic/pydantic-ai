@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import warnings
 from dataclasses import dataclass, field
 from typing import Any, Literal, cast
 
@@ -8,8 +9,8 @@ from typing_extensions import TypedDict
 
 from pydantic_ai import _model_errors
 from pydantic_ai._gateway_cost import gateway_reported_cost
-from pydantic_ai.exceptions import UserError
-from pydantic_ai.messages import SpeechTimestamp, SpeechTimestampGranularity, UploadedFile
+from pydantic_ai.exceptions import UnsupportedSettingWarning, UserError
+from pydantic_ai.messages import SpeechTimestamp, SpeechTimestampGranularity
 from pydantic_ai.models import check_allow_model_requests
 from pydantic_ai.models._decode_errors import check_json_response, map_decode_errors
 from pydantic_ai.providers import Provider, infer_provider
@@ -194,7 +195,6 @@ class OpenAITranscriptionModel(TranscriptionModel):
             'supports_multiple_languages': self._model_name.startswith(_MULTI_LANGUAGE_MODEL_PREFIXES),
             'supports_timestamps': is_whisper,
             'supported_timestamp_granularities': frozenset({'word', 'segment'}) if is_whisper else frozenset(),
-            'supports_prompt': True,
         }
 
     @property
@@ -220,8 +220,6 @@ class OpenAITranscriptionModel(TranscriptionModel):
     ) -> TranscriptionResult:
         check_allow_model_requests()
         settings = cast(OpenAITranscriptionSettings, self.prepare_transcribe(audio, settings))
-        if isinstance(audio, UploadedFile):
-            raise UserError('OpenAI transcription does not support `UploadedFile` inputs')
         data, media_type = await download_audio_bytes(audio)
 
         # Strip MIME parameters like `; codecs=opus` (common on browser MediaRecorder / voice-note uploads)
@@ -242,7 +240,7 @@ class OpenAITranscriptionModel(TranscriptionModel):
             settings.get('languages'),
             supports_multiple=bool(profile.get('supports_multiple_languages')),
         )
-        response_format, granularities = _resolve_format_and_granularities(settings, profile)
+        response_format, granularities = _resolve_format_and_granularities(self.model_name, settings, profile)
 
         prompt = settings.get('openai_prompt')
         timeout = settings.get('timeout')
@@ -403,6 +401,7 @@ def _language_params(
 
 
 def _resolve_format_and_granularities(
+    model_name: str,
     settings: OpenAITranscriptionSettings,
     profile: TranscriptionModelProfile,
 ) -> tuple[Literal['json', 'verbose_json'], list[Literal['word', 'segment']] | Omit]:
@@ -410,6 +409,12 @@ def _resolve_format_and_granularities(
     explicit_format = settings.get('openai_response_format')
     timestamps = settings.get('timestamps')
     if explicit_format is not None:
+        if explicit_format == 'json' and timestamps and profile.get('supports_timestamps'):
+            warnings.warn(
+                f"Model {model_name!r}: `timestamps` is ignored when `openai_response_format='json'`.",
+                UnsupportedSettingWarning,
+                stacklevel=3,
+            )
         granularities: list[Literal['word', 'segment']] | Omit = (
             [timestamps] if explicit_format == 'verbose_json' and isinstance(timestamps, str) else OMIT
         )

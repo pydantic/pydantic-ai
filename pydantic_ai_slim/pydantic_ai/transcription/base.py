@@ -133,12 +133,15 @@ class TranscriptionModel(ABC):
 
         Raises:
             UserError: If `audio` isn't an `AudioUrl`, `VideoUrl`, `BinaryContent` with an audio or video
-                media type, or `UploadedFile`.
+                media type, or `UploadedFile`, or if `UploadedFile` is passed to a model whose profile
+                has `supports_uploaded_files=False`.
         """
         if not isinstance(audio, (AudioUrl, VideoUrl, BinaryContent, UploadedFile)):
             raise UserError(
                 'Transcription input must be an `AudioUrl`, `VideoUrl`, `BinaryContent`, or `UploadedFile` instance'
             )
+        if isinstance(audio, UploadedFile) and not self.profile.get('supports_uploaded_files'):
+            raise UserError(f'Provider {self.system!r} does not support `UploadedFile` inputs')
         if isinstance(audio, BinaryContent) and not (audio.is_audio or audio.is_video):
             raise UserError(f'Transcription input must have an audio or video media type, got {audio.media_type!r}')
 

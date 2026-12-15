@@ -4,7 +4,7 @@ from dataclasses import dataclass, field
 from typing import Any, Literal, cast
 
 from pydantic_ai.exceptions import UserError
-from pydantic_ai.messages import AudioUrl, SpeechTimestamp, SpeechTimestampGranularity, UploadedFile, VideoUrl
+from pydantic_ai.messages import AudioUrl, SpeechTimestamp, SpeechTimestampGranularity, VideoUrl
 from pydantic_ai.models import check_allow_model_requests
 from pydantic_ai.models._decode_errors import check_json_response, map_decode_errors
 from pydantic_ai.providers import Provider, infer_provider
@@ -127,7 +127,6 @@ class GroqTranscriptionModel(TranscriptionModel):
             'supports_timestamps': True,
             'supported_timestamp_granularities': frozenset({'word', 'segment'}),
             'supports_keyterms': False,
-            'supports_prompt': True,
         }
 
     @property
@@ -247,8 +246,6 @@ async def _prepare_groq_audio(
     audio: TranscriptionInput,
     profile: TranscriptionModelProfile,
 ) -> tuple[tuple[str, bytes, str] | NotGiven, str | NotGiven]:
-    if isinstance(audio, UploadedFile):
-        raise UserError('Groq transcription does not support `UploadedFile` inputs')
     if isinstance(audio, (AudioUrl, VideoUrl)) and not audio.force_download and profile.get('supports_url_passthrough'):
         return NOT_GIVEN, audio.url
     data, media_type = await download_audio_bytes(audio)

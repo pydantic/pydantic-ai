@@ -117,7 +117,6 @@ class MistralTranscriptionModel(TranscriptionModel):
             'supports_timestamps': True,
             'supported_timestamp_granularities': frozenset({'segment'}),
             'supports_keyterms': True,
-            'supports_prompt': False,
         }
 
     @property

@@ -8,7 +8,7 @@ import httpx2
 
 from pydantic_ai import _model_errors
 from pydantic_ai.exceptions import ModelAPIError, UserError
-from pydantic_ai.messages import AudioUrl, BinaryContent, SpeechTimestamp, UploadedFile, VideoUrl
+from pydantic_ai.messages import AudioUrl, SpeechTimestamp, VideoUrl
 from pydantic_ai.models import check_allow_model_requests
 from pydantic_ai.providers import Provider, infer_provider
 from pydantic_ai.providers.elevenlabs import ElevenLabsProvider
@@ -123,7 +123,6 @@ class ElevenLabsTranscriptionModel(TranscriptionModel):
             'supports_timestamps': True,
             'supported_timestamp_granularities': frozenset({'word'}),
             'supports_keyterms': is_v2_plus,
-            'supports_prompt': False,
         }
 
     @property
@@ -146,8 +145,6 @@ class ElevenLabsTranscriptionModel(TranscriptionModel):
         """Transcribe audio using ElevenLabs' `/v1/speech-to-text` endpoint."""
         check_allow_model_requests()
         settings = cast(ElevenLabsTranscriptionSettings, self.prepare_transcribe(audio, settings))
-        if isinstance(audio, UploadedFile):
-            raise UserError('ElevenLabs transcription does not support `UploadedFile` inputs')
 
         profile = self.profile
         warn_unsupported_common_settings(self.model_name, settings, profile)
@@ -216,7 +213,7 @@ class ElevenLabsTranscriptionModel(TranscriptionModel):
 
 
 async def _build_multipart(
-    audio: AudioUrl | VideoUrl | BinaryContent,
+    audio: TranscriptionInput,
     form_fields: dict[str, str | list[str]],
     profile: TranscriptionModelProfile,
 ) -> list[tuple[str, tuple[None, str] | tuple[str, bytes, str]]]:

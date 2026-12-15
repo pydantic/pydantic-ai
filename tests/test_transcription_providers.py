@@ -230,6 +230,14 @@ async def test_mistral_transcription_diarize_url_and_uploaded_file(env: TestEnv,
     # Wrong provider_name on UploadedFile raises UserError
     with pytest.raises(UserError, match="UploadedFile\\(provider_name='mistral'\\)"):
         await model.transcribe(UploadedFile(file_id='file-abc', provider_name='openai'))
+    # Disabling `supports_uploaded_files` via profile rejects UploadedFile in base prepare_transcribe()
+    no_upload_model = MistralTranscriptionModel(
+        'voxtral-mini-transcribe-3-0',
+        provider=MistralProvider(mistral_client=client),
+        profile={'supports_uploaded_files': False},
+    )
+    with pytest.raises(UserError, match="Provider 'mistral' does not support `UploadedFile` inputs"):
+        await no_upload_model.transcribe(UploadedFile(file_id='file-abc', provider_name='mistral'))
 
 
 @requires_mistral
@@ -811,6 +819,42 @@ async def test_deepgram_transcription_url_binary_query_params_and_errors(monkeyp
     assert requests[1].headers['content-type'] == 'audio/ogg'
     assert word_res.timestamps == [
         SpeechTimestamp(text='Hello', start_ms=0, duration_ms=500, granularity='word', speaker_id='0')
+    ]
+
+    # Multichannel word timestamps across channels are sorted chronologically by `start_ms`
+    mc_words_provider = DeepgramProvider(
+        api_key='dg-test',
+        http_client=_httpx2_client(
+            lambda req: httpx2.Response(
+                200,
+                json={
+                    'metadata': {'duration': 2.0, 'channels': 2},
+                    'results': {
+                        'channels': [
+                            {
+                                'alternatives': [
+                                    {'transcript': 'Second', 'words': [{'word': 'Second', 'start': 0.8, 'end': 1.1}]}
+                                ]
+                            },
+                            {
+                                'alternatives': [
+                                    {'transcript': 'First', 'words': [{'word': 'First', 'start': 0.2, 'end': 0.4}]}
+                                ]
+                            },
+                        ]
+                    },
+                },
+            ),
+            [],
+        ),
+    )
+    mc_word_res = await DeepgramTranscriptionModel('nova-3', provider=mc_words_provider).transcribe(
+        AUDIO,
+        settings=DeepgramTranscriptionSettings(timestamps='word', deepgram_multichannel=True),
+    )
+    assert mc_word_res.timestamps == [
+        SpeechTimestamp(text='First', start_ms=200, duration_ms=200, granularity='word'),
+        SpeechTimestamp(text='Second', start_ms=800, duration_ms=300, granularity='word'),
     ]
     await model.transcribe(
         AudioUrl('https://example.com/no-extra.wav'),

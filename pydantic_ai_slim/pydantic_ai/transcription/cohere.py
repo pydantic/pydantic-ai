@@ -8,7 +8,7 @@ import httpx
 
 from pydantic_ai import _model_errors
 from pydantic_ai.exceptions import ModelAPIError, UserError
-from pydantic_ai.messages import SpeechTimestamp, UploadedFile
+from pydantic_ai.messages import SpeechTimestamp
 from pydantic_ai.models import check_allow_model_requests
 from pydantic_ai.providers import Provider, infer_provider
 from pydantic_ai.usage import RequestUsage
@@ -114,7 +114,6 @@ class CohereTranscriptionModel(TranscriptionModel):
             'supports_timestamps': supports_timestamps,
             'supported_timestamp_granularities': frozenset({'word'}) if supports_timestamps else frozenset(),
             'supports_keyterms': False,
-            'supports_prompt': False,
         }
 
     @property
@@ -137,8 +136,6 @@ class CohereTranscriptionModel(TranscriptionModel):
         """Transcribe audio using Cohere's `/v2/audio/transcriptions` endpoint."""
         check_allow_model_requests()
         typed_settings = cast(CohereTranscriptionSettings, self.prepare_transcribe(audio, settings))
-        if isinstance(audio, UploadedFile):
-            raise UserError('Cohere transcription does not support `UploadedFile` inputs')
 
         profile = self.profile
         warn_unsupported_common_settings(self.model_name, typed_settings, profile)
@@ -237,7 +234,6 @@ async def _build_multipart(
     settings: CohereTranscriptionSettings,
     profile: TranscriptionModelProfile,
 ) -> list[tuple[str, tuple[None, str] | tuple[str, bytes, str]]]:
-    assert not isinstance(audio, UploadedFile)
     data, media_type = await download_audio_bytes(audio)
     base_media_type = normalize_media_type(media_type)
     extension = _FILE_EXTENSIONS.get(base_media_type)

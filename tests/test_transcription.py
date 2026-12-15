@@ -18,6 +18,7 @@ from pydantic_ai import (
     BinaryAudio,
     BinaryContent,
     BinaryImage,
+    SpeechPart,
     SpeechTimestamp,
     Transcriber,
     UploadedFile,
@@ -183,6 +184,17 @@ def test_transcription_model_profile_defaults_and_overrides():
     assert merge_transcription_profile({'supports_keyterms': True}, None) == {'supports_keyterms': True}
 
 
+async def test_supports_uploaded_files_profile_gate():
+    """Not a VCR test: verifies base `prepare_transcribe()` enforces `profile['supports_uploaded_files']` without HTTP I/O."""
+    uploaded = UploadedFile(file_id='file-123', provider_name='openai')
+    with pytest.raises(UserError, match="Provider 'test' does not support `UploadedFile` inputs"):
+        await TestTranscriptionModel().transcribe(uploaded)
+
+    allowed = TestTranscriptionModel(profile={'supports_uploaded_files': True})
+    await allowed.transcribe(uploaded)
+    assert allowed.last_audio is uploaded
+
+
 def test_transcription_result_cost_rejects_unmeasured_usage():
     """Not a VCR test: checks local `TranscriptionResult.cost()` error on `unmeasured_requests` without HTTP I/O."""
     result = TranscriptionResult(
@@ -193,6 +205,35 @@ def test_transcription_result_cost_rejects_unmeasured_usage():
     )
     with pytest.raises(ValueError, match=r'usage\.unmeasured_requests'):
         result.cost()
+
+
+def test_transcription_result_to_speech_part():
+    """Not a VCR test: checks pure in-memory `TranscriptionResult.to_speech_part()` conversion without HTTP I/O."""
+    ts = [SpeechTimestamp(text='Hi', start_ms=0, duration_ms=200)]
+    result = TranscriptionResult(
+        'Hi.',
+        model_name='whisper-1',
+        provider_name='openai',
+        timestamps=ts,
+        provider_response_id='resp_1',
+        provider_details={'language': 'english'},
+    )
+    user_part = result.to_speech_part(audio=AUDIO)
+    assert user_part == SpeechPart(
+        speaker='user',
+        transcript='Hi.',
+        audio=AUDIO,
+        timestamps=ts,
+        id='resp_1',
+        provider_name='openai',
+        provider_details={'language': 'english'},
+    )
+    assert user_part.timestamps is not ts
+    assert user_part.provider_details is not result.provider_details
+
+    empty_result = TranscriptionResult('Empty', model_name='m', provider_name='')
+    assistant_part = empty_result.to_speech_part(speaker='assistant')
+    assert assistant_part == SpeechPart(speaker='assistant', transcript='Empty', timestamps=None, provider_name=None)
 
 
 def test_speech_timestamp_speaker_id_serializes_as_null():
@@ -1048,8 +1089,22 @@ async def test_openai_downloads_media_urls(
 async def test_openai_rejects_uploaded_file():
     """Not a VCR test: pre-request validation guard raises `UserError` before any HTTP request is sent."""
     model = _openai_model('gpt-transcribe', _json_response({'text': 'unreachable'}), [])
-    with pytest.raises(UserError, match='OpenAI transcription does not support `UploadedFile` inputs'):
+    with pytest.raises(UserError, match="Provider 'openai' does not support `UploadedFile` inputs"):
         await model.transcribe(UploadedFile(file_id='file-123', provider_name='openai'))
+    # Overriding `supports_uploaded_files=True` passes the base check and still hits the shared binary-download guard.
+    forced = OpenAITranscriptionModel(
+        'gpt-transcribe',
+        provider=OpenAIProvider(
+            openai_client=AsyncOpenAI(
+                api_key='test-api-key',
+                max_retries=0,
+                http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(lambda req: httpx2.Response(200))),
+            )
+        ),
+        profile={'supports_uploaded_files': True},
+    )
+    with pytest.raises(UserError, match='This transcription model does not support `UploadedFile` inputs'):
+        await forced.transcribe(UploadedFile(file_id='file-123', provider_name='openai'))
 
 
 @requires_openai
@@ -1082,6 +1137,17 @@ async def test_openai_shared_timestamps_timeout_and_profile_override():
     await whisper.transcribe(AUDIO, settings={'timestamps': True})
     assert _form(requests[1])['response_format'] == 'verbose_json'
     assert 'timestamp_granularities[]' not in _form(requests[1])
+
+    # Explicit `openai_response_format='json'` warns when `timestamps` is enabled on a timestamp-capable model,
+    # and stays silent when `timestamps=False`.
+    with pytest.warns(UnsupportedSettingWarning, match="openai_response_format='json'"):
+        await whisper.transcribe(
+            AUDIO, settings=OpenAITranscriptionSettings(timestamps=True, openai_response_format='json')
+        )
+    assert _form(requests[2])['response_format'] == 'json'
+    await whisper.transcribe(
+        AUDIO, settings=OpenAITranscriptionSettings(timestamps=False, openai_response_format='json')
+    )
 
     # Custom Azure deployment name can opt into multi-language hints via `profile=`.
     azure_requests: list[httpx2.Request] = []

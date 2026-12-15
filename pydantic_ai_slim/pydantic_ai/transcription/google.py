@@ -208,7 +208,6 @@ class GoogleTranscriptionModel(TranscriptionModel):
                 'supports_timestamps': True,
                 'supported_timestamp_granularities': frozenset({'word'}),
                 'supports_keyterms': True,
-                'supports_prompt': is_chirp3,
             }
             if is_chirp
             else {
@@ -219,7 +218,6 @@ class GoogleTranscriptionModel(TranscriptionModel):
                 'supports_timestamps': True,
                 'supported_timestamp_granularities': frozenset({'word'}),
                 'supports_keyterms': True,
-                'supports_prompt': False,
             }
         )
 
@@ -583,7 +581,7 @@ def _build_recognition_config(
         features['profanityFilter'] = profanity
     if settings.get('google_multi_channel'):
         features['multiChannelMode'] = 'SEPARATE_RECOGNITION_PER_CHANNEL'
-    if (prompt := settings.get('google_prompt')) and profile.get('supports_prompt'):
+    if (prompt := settings.get('google_prompt')) and model_name == 'chirp_3':
         features['customPromptConfig'] = {'customPrompt': prompt}
 
     config: dict[str, Any] = {

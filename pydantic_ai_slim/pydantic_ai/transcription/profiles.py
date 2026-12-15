@@ -50,9 +50,6 @@ class TranscriptionModelProfile(TypedDict, total=False):
     supports_keyterms: bool
     """Whether the model supports structured vocabulary biasing via [`TranscriptionSettings.keyterms`][pydantic_ai.transcription.TranscriptionSettings.keyterms]. Default: `False`."""
 
-    supports_prompt: bool
-    """Whether the model accepts a free-text prompt to guide style or spelling. Default: `False`."""
-
 
 DEFAULT_TRANSCRIPTION_PROFILE: TranscriptionModelProfile = {
     'supports_multiple_languages': False,
@@ -62,7 +59,6 @@ DEFAULT_TRANSCRIPTION_PROFILE: TranscriptionModelProfile = {
     'supports_timestamps': False,
     'supported_timestamp_granularities': frozenset(),
     'supports_keyterms': False,
-    'supports_prompt': False,
 }
 """Default transcription model profile values."""
 

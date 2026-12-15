@@ -8,7 +8,7 @@ from collections.abc import Mapping, Sequence
 from typing import assert_never
 
 from pydantic_ai.exceptions import UnsupportedSettingWarning, UserError
-from pydantic_ai.messages import AudioUrl, BinaryContent, VideoUrl
+from pydantic_ai.messages import AudioUrl, BinaryContent, UploadedFile, VideoUrl
 from pydantic_ai.models import _download_item  # pyright: ignore[reportPrivateUsage]
 
 from .profiles import TranscriptionModelProfile
@@ -25,8 +25,10 @@ def normalize_media_type(media_type: str) -> str:
     return normalized
 
 
-async def download_audio_bytes(audio: AudioUrl | VideoUrl | BinaryContent) -> tuple[bytes, str]:
+async def download_audio_bytes(audio: AudioUrl | VideoUrl | BinaryContent | UploadedFile) -> tuple[bytes, str]:
     """Resolve an `AudioUrl`, `VideoUrl`, or `BinaryContent` into `(bytes, raw_media_type)`."""
+    if isinstance(audio, UploadedFile):
+        raise UserError('This transcription model does not support `UploadedFile` inputs')
     if isinstance(audio, (AudioUrl, VideoUrl)):
         downloaded = await _download_item(audio, data_format='bytes')
         return downloaded['data'], downloaded['data_type']

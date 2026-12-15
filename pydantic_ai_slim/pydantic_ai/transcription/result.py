@@ -1,13 +1,12 @@
-from collections.abc import Sequence
 from dataclasses import KW_ONLY, dataclass, field
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 
 from genai_prices import types as genai_types
 
 from pydantic_ai._genai_prices import calculate_price_for_usage
 from pydantic_ai._utils import now_utc as _now_utc
-from pydantic_ai.messages import SpeechTimestamp
+from pydantic_ai.messages import BinaryContent, SpeechPart, SpeechTimestamp
 from pydantic_ai.usage import RequestUsage
 
 
@@ -38,7 +37,7 @@ class TranscriptionResult:
     _: KW_ONLY
 
     model_name: str
-    """The name of the model that produced the transcript (may differ from the requested model on fallback)."""
+    """The name of the model that produced the transcript (may differ from the requested model when the provider resolves an alias such as a `-latest` id to a specific snapshot)."""
 
     provider_name: str
     """The name of the provider (e.g. `'openai'`)."""
@@ -46,7 +45,7 @@ class TranscriptionResult:
     language: str | None = None
     """Primary detected or reported language as returned by the provider (e.g. `'en'`, `'en-US'`, `'eng'`, or `'english'`), if available."""
 
-    timestamps: Sequence[SpeechTimestamp] = field(default_factory=list[SpeechTimestamp])
+    timestamps: list[SpeechTimestamp] = field(default_factory=list[SpeechTimestamp])
     """Timed spans of the transcript, if the provider returned them.
 
     Each entry is a [`SpeechTimestamp`][pydantic_ai.messages.SpeechTimestamp] carrying millisecond offsets,
@@ -101,4 +100,21 @@ class TranscriptionResult:
             provider_name=self.provider_name,
             genai_request_timestamp=self.timestamp,
             price_context=self.provider_details,
+        )
+
+    def to_speech_part(
+        self,
+        *,
+        audio: BinaryContent | None = None,
+        speaker: Literal['user', 'assistant'] = 'user',
+    ) -> SpeechPart:
+        """Convert this transcription result into a [`SpeechPart`][pydantic_ai.messages.SpeechPart] for message history."""
+        return SpeechPart(
+            speaker=speaker,
+            transcript=self.text,
+            audio=audio,
+            timestamps=list(self.timestamps) or None,
+            id=self.provider_response_id,
+            provider_name=self.provider_name or None,
+            provider_details=dict(self.provider_details) if self.provider_details is not None else None,
         )
