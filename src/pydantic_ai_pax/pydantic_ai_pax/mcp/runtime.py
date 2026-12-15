@@ -313,7 +313,9 @@ class MCPServers:
         """
         await self.sync()
         capabilities: list[AbstractCapability[None]] = []
-        for entry in self._usable():
+        for entry in self.entries():
+            if not self.enabled(entry) or missing(entry.server):
+                continue
             authority = await self.authority(entry)
             if entry.server.defer_loading:
                 capability = Toolset(
@@ -325,7 +327,11 @@ class MCPServers:
                     else f'Tools from the {entry.name} MCP server.',
                     defer_loading=True,
                 )
-            elif authority != 'operator' and (toolset := await self._attach(entry)) is not None:
+            elif (
+                authority != 'operator'
+                and self.state(entry) in ('running', 'ready')
+                and (toolset := await self._attach(entry)) is not None
+            ):
                 capability = Toolset(toolset, id=capability_id(entry.name))
             else:
                 continue
