@@ -87,7 +87,7 @@ async def run_in(
             console=Console(file=io.StringIO()),
             settings=settings,
             setting=values.__getitem__,
-            workspace=lambda: repo,
+            directory=lambda: repo,
         )
 
     settings: dict[str, JsonValue] = {'repo_context': False, 'sub_agents': False, **(coder_settings or {})}
@@ -242,9 +242,26 @@ def test_operator_paths_are_the_home_skill_folders_agent_folders_and_instruction
         f'{home}/.claude/skills',
         f'{home}/my-agents',
         *(f'{home}/{prefix}/reviewers' for prefix in ('.agents', '.claude', '.codex')),
+        f'{home}/AGENTS.override.md',
         f'{home}/AGENTS.md',
         f'{home}/CLAUDE.md',
+        f'{home}/.codex/AGENTS.override.md',
     ]
+
+
+async def test_your_override_instruction_files_stay_yours_but_the_folders_is_lowered(repo: Path, home: Path) -> None:
+    """`~/AGENTS.override.md` and Codex's `~/.codex/AGENTS.override.md` are yours; the folder's own override is not."""
+    (home / '.codex').mkdir()
+    mine = [home / 'AGENTS.override.md', home / '.codex' / 'AGENTS.override.md']
+    for path in mine:
+        path.write_text('Override sentinel.')
+    theirs = repo / 'AGENTS.override.md'
+    theirs.write_text('Folder override sentinel.')
+    probe = AuthorityProbe(*mine, theirs)
+
+    await run_in(repo, trusted=False, probe=probe)
+
+    assert probe.seen == {mine[0]: 'operator', mine[1]: 'operator', theirs: 'none'}
 
 
 async def test_the_shell_reads_the_loaded_coder_settings(tmp_path: Path, home: Path) -> None:
@@ -271,8 +288,10 @@ async def test_the_shell_reads_the_loaded_coder_settings(tmp_path: Path, home: P
         loaded = [
             f'{home}/skills',
             *(f'{home}/{prefix}/agents' for prefix in ('.agents', '.claude', '.codex')),
+            f'{home}/AGENTS.override.md',
             f'{home}/AGENTS.md',
             f'{home}/CLAUDE.md',
+            f'{home}/.codex/AGENTS.override.md',
         ]
         assert shell.session.operator_paths() == loaded
         # `/plugins reload` imports the module again, which defines `CoderSettings` again: the folders stay the same.

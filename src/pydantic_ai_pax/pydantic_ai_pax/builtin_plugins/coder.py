@@ -50,6 +50,7 @@ from pydantic_ai_pax.builtin_plugins.coder_folders import edit_agent_folders, is
 from pydantic_ai_pax.builtin_plugins.coder_recall import recall_capabilities
 from pydantic_ai_pax.builtin_plugins.coder_skill_commands import SkillCommands
 from pydantic_ai_pax.builtin_plugins.coder_skills import edit_skills
+from pydantic_ai_pax.builtin_plugins.repo_context import CODEX_GLOBAL_OVERRIDE_FILE
 from pydantic_ai_pax.commands import Command
 from pydantic_ai_pax.config import INSTRUCTION_FILENAMES
 from pydantic_ai_pax.config.project_settings import repository_directories
@@ -318,10 +319,16 @@ class CoderSettings(BaseModel):
 def operator_paths(settings: CoderSettings, *, home: Path) -> list[str]:
     """The files in your home that an untrusted folder's `LocalWorkspace` keeps at `'operator'` authority.
 
-    That is the skill and agent folders `settings` names under `home`, and `~/AGENTS.md` and `~/CLAUDE.md`. The folders
-    between the repository and `home` are not on it: they belong to whoever put them there.
+    That is the skill and agent folders `settings` names under `home`, the instruction files in `home` itself
+    (`INSTRUCTION_FILENAMES`: `~/AGENTS.override.md`, `~/AGENTS.md`, `~/CLAUDE.md`), and Codex's global
+    `~/.codex/AGENTS.override.md`. The folders between the repository and `home` are not on it: they belong to
+    whoever put them there.
     """
-    return [*settings.personal_folders(home=home), *(str(home / name) for name in INSTRUCTION_FILENAMES)]
+    return [
+        *settings.personal_folders(home=home),
+        *(str(home / name) for name in INSTRUCTION_FILENAMES),
+        str(home / Path(CODEX_GLOBAL_OVERRIDE_FILE).relative_to('~')),
+    ]
 
 
 def _description(key: str) -> str:

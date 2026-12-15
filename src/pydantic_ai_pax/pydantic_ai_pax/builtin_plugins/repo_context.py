@@ -26,6 +26,8 @@ _PATHS = TypeAdapter(list[str])
 
 _CODEX_GLOBAL_FILE = '~/.codex/AGENTS.md'
 """Codex's user-global instruction file, which Codex reads `AGENTS.override.md` beside in place of."""
+CODEX_GLOBAL_OVERRIDE_FILE = str(Path(_CODEX_GLOBAL_FILE).with_name('AGENTS.override.md'))
+"""The `AGENTS.override.md` beside Codex's global file."""
 GLOBAL_FILES_FEATURE = 'repo-context-global-files'
 """Builds without it would reject a saved `global_files`, so they drop the setting instead."""
 

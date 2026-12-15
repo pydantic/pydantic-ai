@@ -412,9 +412,9 @@ after your command line as the repository's data.
 Your own files in your home folder stay yours, whatever folder you work in: your `~` skill folders
 (`skill_folders` entries starting with `~/`, `~/.agents/skills` and `~/.claude/skills` by default),
 your personal agent folders (`~/.agents/agents`, `~/.claude/agents`, `~/.codex/agents` for each
-`agent_folders` name, and any `agent_folders` entry starting with `~/`), and `~/AGENTS.md` and
-`~/CLAUDE.md`. Pax names exactly these in the `LocalWorkspace`'s `path_authority` at `'operator'`, so
-your home skills are in the catalog and your home instruction file is in the instructions. The folders
+`agent_folders` name, and any `agent_folders` entry starting with `~/`), your instruction files in your home
+folder (`~/AGENTS.override.md`, `~/AGENTS.md`, `~/CLAUDE.md`), and Codex's `~/.codex/AGENTS.override.md`. Pax names exactly these in the `LocalWorkspace`'s `path_authority` at `'operator'`, so
+your home skills are in the catalog and your home instruction files are in the instructions. The folders
 between the repository and your home are not on that list: their instruction files are still the
 repository's. The same holds for `pax acp`, with the stock `coder` settings. In your home folder
 itself, an untrusted session therefore treats these files as yours too. A file of yours inside a
