@@ -1864,7 +1864,7 @@ class Scratchpad(AbstractCapability[Any]):
     def get_toolset(self) -> FunctionToolset[Any]:
         toolset = FunctionToolset[Any]()
 
-        @toolset.tool
+        @toolset.tool(sequential=True)
         def save_note(ctx: RunContext[Any], note: str) -> str:
             """Save a note for later."""
             self.notes(ctx).lines.append(note)
@@ -1887,7 +1887,7 @@ print(saved_per_run)
 
 As each call writes back its own copy, two calls that run at the same time can't both change the same state: the second to finish started from the value before the first one's change, so writing back its value would lose that change. A tool call or durable unit that changed a state that another call running at the same time, or a hook, changed after it started raises a [`UserError`][pydantic_ai.exceptions.UserError] when it finishes, rather than letting whichever finished last win. Calls that only read the state, that change different states, or that run one after the other never conflict.
 
-Conflicts are judged on the whole value of a state, not field by field: a change is any difference in its serialized value. So two parallel calls that change different fields of one value, or append to the same list, conflict too. Give values that parallel calls change independently their own `CapabilityState`, or make the tool [`sequential`](../tools-advanced.md#parallel-tool-calls-concurrency).
+Conflicts are judged on the whole value of a state, not field by field: a change is any difference in its serialized value. So two parallel calls that change different fields of one value, or append to the same list, conflict too. Give values that parallel calls change independently their own `CapabilityState`, or make the tool [`sequential`](../tools-advanced.md#parallel-tool-calls-concurrency). A tool that changes `tool_access='copy'` state should be `sequential`, as `save_note` is above, unless each parallel call writes its own state.
 
 A durable unit that isn't a tool call or a capability durable operation can't read the state, even with `tool_access='copy'`: its result doesn't carry changes back to the workflow. That includes a model request's unit, such as the Temporal activity where an [`event_stream_handler`](../agent.md#streaming-all-events) runs. Reading it there raises a [`UserError`][pydantic_ai.exceptions.UserError]; read it in a capability hook instead.
 

@@ -56,7 +56,8 @@ mode. The mode decides what code inside a durable unit, such as a tool, gets:
   a cancellation or a validation error. A call that raises any other exception drops what it changed. Under durable
   execution the copy crosses into the durable unit and the change comes back in the unit's recorded result, so a
   replay or recovery writes back the same change; a unit that fails has no result to carry one, hence the rule. The value must be serializable by Pydantic. Two calls running at the same time that change the same
-  state raise: see [`CapabilityState`][pydantic_ai.capabilities.CapabilityState].
+  state raise: see [`CapabilityState`][pydantic_ai.capabilities.CapabilityState]. A tool that changes
+  such state should be `sequential`, unless each parallel call writes its own state.
 """
 
 

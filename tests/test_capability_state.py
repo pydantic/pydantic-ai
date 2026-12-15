@@ -560,6 +560,39 @@ async def test_parallel_tool_calls_changing_the_same_copy_state_raise() -> None:
         await agent.run('write')
 
 
+async def test_a_sequential_tool_keeps_the_changes_of_parallel_calls_to_the_same_copy_state() -> None:
+    notebook = Notebook()
+    agent = Agent(FunctionModel(_in_parallel('write', 'write')), capabilities=[notebook], deps_type=type(None))
+
+    @agent.tool(sequential=True)
+    async def write(ctx: RunContext[None]) -> str:
+        page = notebook.pages(ctx)
+        page.lines.append(f'line {len(page.lines)}')
+        await anyio.lowlevel.checkpoint()
+        return 'written'
+
+    await agent.run('write')
+
+    assert notebook.reports == [(['line 0', 'line 1'], [], 0)]
+
+
+async def test_the_same_tool_without_sequential_conflicts_on_parallel_calls() -> None:
+    notebook = Notebook()
+    agent = Agent(FunctionModel(_in_parallel('write', 'write')), capabilities=[notebook], deps_type=type(None))
+    all_started = _AllStarted(2)
+
+    @agent.tool
+    async def write(ctx: RunContext[None]) -> str:
+        notebook.pages(ctx).lines.append('line')
+        await all_started.wait()
+        return 'written'
+
+    with pytest.raises(
+        UserError, match=r'^`Notebook\.pages` was changed by a tool call or durable unit, and while it ran'
+    ):
+        await agent.run('write')
+
+
 async def test_parallel_tool_calls_changing_different_states_or_only_reading_dont_conflict() -> None:
     notebook = Notebook()
     read: list[list[str]] = []
