@@ -10,6 +10,7 @@ import pytest
 
 from .._inline_snapshot import snapshot
 from ..conftest import try_import
+from .utils import QuoteInReason, RaiseQuoting
 
 with try_import() as imports_successful:
     from opentelemetry.trace import NoOpTracerProvider, StatusCode
@@ -23,7 +24,6 @@ with try_import() as imports_successful:
     from pydantic_ai.models.test import TestModel
     from pydantic_ai.run import AgentRunResult
     from pydantic_evals.evaluators import (
-        EvaluationReason,
         EvaluationResult,
         Evaluator,
         EvaluatorContext,
@@ -753,19 +753,6 @@ PROMPT = 'prompt-sentinel'
 OUTPUT = 'output-sentinel'
 
 
-if TYPE_CHECKING or imports_successful():
-
-    @dataclass
-    class QuoteInReason(Evaluator):
-        def evaluate(self, ctx: EvaluatorContext) -> EvaluationReason:
-            return EvaluationReason(value=False, reason=f'{ctx.inputs} gave {ctx.output}')
-
-    @dataclass
-    class RaiseQuoting(Evaluator):
-        def evaluate(self, ctx: EvaluatorContext) -> bool:
-            raise ValueError(f'could not judge {ctx.inputs}')
-
-
 def evaluation_events(capfire: CaptureLogfire) -> dict[str, dict[str, object]]:
     """The body and explanation of each `gen_ai.evaluation.result` event, by evaluation name."""
     events: dict[str, dict[str, object]] = {}
@@ -797,15 +784,6 @@ def evaluator_exceptions(capfire: CaptureLogfire) -> list[dict[str, object]]:
         for span in capfire.exporter.exported_spans
         if span.name == 'evaluator: {evaluator_name}' and span.status.status_code is StatusCode.ERROR
     ]
-
-
-def exported_telemetry(capfire: CaptureLogfire) -> str:
-    """Every exported span and log record, as one string to search."""
-    logs = [
-        f'{data.log_record.body} {dict(data.log_record.attributes or {})}'
-        for data in capfire.log_exporter.get_finished_logs()
-    ]
-    return '\n'.join([span.to_json() for span in capfire.exporter.exported_spans] + logs)
 
 
 @dataclass(frozen=True)
@@ -935,7 +913,14 @@ async def test_content_withheld_where_the_run_withholds_it(capfire: CaptureLogfi
     assert evaluator_exceptions(capfire) == snapshot(
         [{'exceptions': [{'type': 'ValueError', 'message': None, 'has_stacktrace': False}], 'status': None}]
     )
-    exported = exported_telemetry(capfire)
+    # Every exported span and log record, as one string to search.
+    exported = '\n'.join(
+        [span.to_json() for span in capfire.exporter.exported_spans]
+        + [
+            f'{data.log_record.body} {dict(data.log_record.attributes or {})}'
+            for data in capfire.log_exporter.get_finished_logs()
+        ]
+    )
     assert PROMPT not in exported
     assert OUTPUT not in exported
     assert received == snapshot(['prompt-sentinel gave output-sentinel', 'ValueError: could not judge prompt-sentinel'])

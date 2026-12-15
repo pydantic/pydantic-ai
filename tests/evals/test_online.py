@@ -19,6 +19,7 @@ import pytest
 
 from .._inline_snapshot import snapshot
 from ..conftest import try_import
+from .utils import QuoteInReason, RaiseQuoting
 
 with try_import() as imports_successful:
     from pydantic_ai import Agent
@@ -26,7 +27,6 @@ with try_import() as imports_successful:
     from pydantic_evals import _online
     from pydantic_evals.dataset import increment_eval_metric, set_eval_attribute
     from pydantic_evals.evaluators import (
-        EvaluationReason,
         EvaluationResult,
         Evaluator,
         EvaluatorContext,
@@ -707,16 +707,6 @@ async def test_evaluate_keeps_content_under_instrument_all_without_content(capfi
     Not a VCR test: it checks the telemetry this process emits, and no provider request is made for a cassette to record.
     """
     Agent.instrument_all(InstrumentationSettings(include_content=False))
-
-    @dataclass
-    class QuoteInReason(Evaluator):
-        def evaluate(self, ctx: EvaluatorContext) -> EvaluationReason:
-            return EvaluationReason(value=False, reason=f'{ctx.inputs} gave {ctx.output}')
-
-    @dataclass
-    class RaiseQuoting(Evaluator):
-        def evaluate(self, ctx: EvaluatorContext) -> bool:
-            raise ValueError(f'could not judge {ctx.inputs}')
 
     @evaluate(QuoteInReason(), RaiseQuoting())
     async def answer(prompt: str) -> str:
