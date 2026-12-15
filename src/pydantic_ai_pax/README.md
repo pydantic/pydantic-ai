@@ -199,7 +199,7 @@ remove it. Changes apply from your next prompt, with no restart.
 These are on from the start:
 
 - `coder`: the file and shell tools, delegating tasks to sub-agents (on any saved `/model` model, or
-  a configured delegate model menu), Agent Skills, and repo-scoped session recall
+  a configured sub-agent model menu), Agent Skills, and repo-scoped conversation search
   (`search_conversation_history`). A turn that reaches `run.request_limit` in the
   main run ends with a final answer instead of an error (reaching the limit inside a `delegate_task`
   child still raises). Separately enable a read-only `Review`
