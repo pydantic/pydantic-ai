@@ -35,6 +35,7 @@ from pydantic_ai_pax.mcp import (
     edit_in_editor,
     run_form,
 )
+from pydantic_ai_pax.mcp.command import _uptime  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai_pax.plugins import PluginHost, collect
 from pydantic_ai_pax.runtime.processes import program_executable
 from pydantic_ai_pax.ui.menus import text_editor
@@ -838,3 +839,10 @@ async def test_project_stdio_relative_commands_anchor_to_project_root(tmp_path: 
     sub_entry = command.servers.get('local').server
     assert isinstance(sub_entry, StdioServer)
     assert sub_entry.command == str((repo / 'pkg').resolve() / './scripts/mcp-server')
+
+
+@pytest.mark.parametrize(
+    ('seconds', 'label'), [(None, '-'), (59, '59s'), (60, '1m'), (3661, '1h 1m 1s'), (86400, '1d')]
+)
+def test_uptime_reads_like_other_durations(seconds: float | None, label: str) -> None:
+    assert _uptime(seconds) == label
