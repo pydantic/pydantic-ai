@@ -329,7 +329,7 @@ async def _session_config(
                 global_file_paths, store.load().workspace_untrusted_paths, working_dir=folder, authority=trust.authority
             )
         )
-        # For `folder_authority` and Review, as `Session` sets it in the terminal.
+        # For `workspace_authority` and Review, as `Session` sets it in the terminal.
         set_folder_authority(resolved, trust.authority, path_authority, trust=trust)
         local: AgentCapability[None] | None = local_workspace(
             configured, folder, authority=trust.authority, path_authority=path_authority

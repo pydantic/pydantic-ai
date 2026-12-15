@@ -113,7 +113,7 @@ async def test_effort_uses_mapped_controls_and_validation(tmp_path: Path) -> Non
     assert (shell.context.model_settings(model) or {}).get('anthropic_effort') == 'low'
     store.save_model_settings(model, {'custom_params': {'output_config.effort': 'low'}})
     assert 'Custom output_config.effort="low"' in await shell.commands.execute_async('/effort high')
-    assert (shell.context.model_overrides(model) or {}).get('extra_body') == {'output_config': {'effort': 'low'}}
+    assert shell.context.live_model_overrides(model)(None).get('extra_body') == {'output_config': {'effort': 'low'}}
     # An obsolete override does not make an unsupported control available.
     await shell.commands.execute_async('/set model test')
     store.save_model_settings('test', {'openai_reasoning_effort': 'high'})
@@ -262,12 +262,12 @@ async def test_effort_custom_parameter_precedence(
     else:
         assert 'Saved' in result
         assert store.model_settings(model) == {**saved, key: 'high'}
-    assert (shell.context.model_overrides(model) or {}).get('extra_body') == body
+    assert shell.context.live_model_overrides(model)(None).get('extra_body') == body
     reset = await shell.commands.execute_async('/effort reset')
     assert 'Reset' in reset
     assert ('overrides configured effort' in reset) is conflict
     assert store.model_settings(model) == {'custom_params': custom}
-    assert (shell.context.model_overrides(model) or {}).get('extra_body') == body
+    assert shell.context.live_model_overrides(model)(None).get('extra_body') == body
 
 
 async def test_effort_command_output(tmp_path: Path) -> None:

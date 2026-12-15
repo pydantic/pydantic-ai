@@ -51,15 +51,9 @@ _KEY_SLOT = builtin_key_slot(
 )
 
 
-class Connection(BaseModel):
-    """Which saved `/keys` entry the plugin authenticates with."""
-
-    token: KeyReference
-
-
-def load_connection() -> Connection:
+def _key() -> KeyReference:
     """The chosen key reference, defaulting to the conventional label so an existing key needs no setup."""
-    return Connection(token=_KEY_SLOT.load() or KeyReference(name=TOKEN_LABEL))
+    return _KEY_SLOT.load() or KeyReference(name=TOKEN_LABEL)
 
 
 def missing(name: str) -> str:
@@ -72,7 +66,7 @@ def missing(name: str) -> str:
 
 def access_token() -> str:
     """Resolve at use time: replacing the key in /keys reaches the next turn, and a deleted key fails closed."""
-    reference = load_connection().token
+    reference = _key()
     if reference.name not in load_keys():
         raise UserError(missing(reference.name))
     return resolve_key(token=reference)
@@ -146,7 +140,7 @@ class SettingsSource(ModelFieldSource[GoogleWorkspaceSettings], Generic[DepsT]):
         """The value as the menu shows it; the token row shows only a key name."""
         if row.key == 'token':
             try:
-                return load_connection().token.name
+                return _key().name
             except UserError:
                 return '(invalid; Enter to choose again)'
         if row.key == 'services':
@@ -250,6 +244,6 @@ class GoogleWorkspacePlugin(Plugin[GoogleWorkspaceSettings, DepsT]):
 
 
 def _status(settings: GoogleWorkspaceSettings) -> str:
-    name = load_connection().token.name
+    name = _key().name
     connection = f'Google Workspace uses {name} from /keys.' if name in load_keys() else missing(name)
     return f'{connection} Products: {", ".join(settings.services)}; read-only tools {str(settings.read_only).lower()}.'

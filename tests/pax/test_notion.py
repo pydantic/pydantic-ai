@@ -237,7 +237,7 @@ async def test_reopening_repicks_a_saved_key_and_resets_options_without_reinstal
 
 async def test_a_chosen_key_is_resolved_each_run_and_fails_closed(tmp_path: Path, store: SettingsStore) -> None:
     api_keys.save_key(name='NOTION_API_KEY', value='ntn-first')
-    notion.select_key(KeyReference(name='NOTION_API_KEY'))
+    notion.KEY_SLOT.save(KeyReference(name='NOTION_API_KEY'))
     shell = Shell(tmp_path, {'auth': 'key'})
     await shell.loader.enable('notion')
     assert (await shell.built()).auth == 'ntn-first'
@@ -448,7 +448,7 @@ async def test_key_only_mode_warns_and_never_opens_a_browser(tmp_path: Path) -> 
         await shell.built()
     assert await shell.run('/notion status') == 'No Notion key is selected. Choose one with /plugins configure notion.'
     api_keys.save_key(name='NOTION_API_KEY', value='ntn-token')
-    notion.select_key(KeyReference(name='NOTION_API_KEY'))
+    notion.KEY_SLOT.save(KeyReference(name='NOTION_API_KEY'))
     await shell.loader.reload('notion')
     assert shell.output.getvalue().count('no key selected') == 1, 'a chosen key silences the warning'
     assert await shell.run('/notion') == 'Notion connects with NOTION_API_KEY from /keys.'
@@ -458,7 +458,7 @@ async def test_key_only_mode_warns_and_never_opens_a_browser(tmp_path: Path) -> 
 
 async def test_browser_sign_in_is_the_default_and_ignores_a_chosen_key(tmp_path: Path) -> None:
     api_keys.save_key(name='NOTION_API_KEY', value='ntn-token')
-    notion.select_key(KeyReference(name='NOTION_API_KEY'))
+    notion.KEY_SLOT.save(KeyReference(name='NOTION_API_KEY'))
     await store_sign_in()
     shell = Shell(tmp_path)
     await shell.loader.enable('notion')
@@ -470,7 +470,7 @@ async def test_browser_sign_in_is_the_default_and_ignores_a_chosen_key(tmp_path:
 async def test_automatic_saved_by_an_earlier_build_means_the_browser(tmp_path: Path) -> None:
     assert notion.NotionSettings.model_validate({'auth': None}) == notion.NotionSettings()
     api_keys.save_key(name='NOTION_API_KEY', value='ntn-token')
-    notion.select_key(KeyReference(name='NOTION_API_KEY'))
+    notion.KEY_SLOT.save(KeyReference(name='NOTION_API_KEY'))
     shell = Shell(tmp_path, {'auth': None, 'read_only': True})
     await shell.loader.enable('notion')
     assert await shell.capability() is None, 'the chosen key is not used, and no browser opens'
@@ -563,7 +563,7 @@ async def test_logout_forgets_the_sign_in_and_the_choice(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, vault: Vault
 ) -> None:
     api_keys.save_key(name='NOTION_API_KEY', value='ntn-token')
-    notion.select_key(KeyReference(name='NOTION_API_KEY'))
+    notion.KEY_SLOT.save(KeyReference(name='NOTION_API_KEY'))
     await store_sign_in()
     shell = Shell(tmp_path)
     await shell.loader.enable('notion')

@@ -233,14 +233,8 @@ class CommandContext:
             self.store, model, account=self.account_settings(model), settings_as=self.settings_model(model)
         )
 
-    def model_overrides(self, model: str) -> ModelSettings | None:
-        """The saved overrides alone, for `agent.run(model_settings=...)`, where they beat every other setting."""
-        from pydantic_ai_pax.models.model_settings import saved_model_overrides
-
-        return saved_model_overrides(self.store, model)
-
     def live_model_overrides(self, model: str) -> Callable[[object], ModelSettings]:
-        """`model_overrides(model)` for a run, read again before each model request.
+        """The saved overrides alone, for `agent.run(model_settings=...)`, read again before each model request.
 
         Core resolves a callable per request, so edits saved while a turn runs reach its next
         request. Invalid saved settings raise `ValidationError` now, before the run starts; an

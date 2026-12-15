@@ -5,11 +5,10 @@ Browser sign-ins go through `pydantic_ai_pax.plugins.sign_in`.
 """
 
 import asyncio
-import concurrent.futures
-from collections.abc import Callable, Coroutine
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from functools import partial
-from typing import ClassVar, TypeVar
+from typing import ClassVar
 
 from anyio import to_thread
 from pydantic import BaseModel, ValidationError
@@ -30,11 +29,8 @@ from pydantic_ai_pax.pkce import PKCESignIn, finish_write
 from pydantic_ai_pax.plugins.menus import Dialogs, Option
 from pydantic_ai_pax.plugins.sign_in import wait_for_sign_in
 from pydantic_ai_pax.ui import telemetry
-from pydantic_ai_pax.ui.menus.menu_worker import worker_stopping
 
 __all__ = ('KeySlot', 'browser_sign_in', 'choose_key')
-
-ResultT = TypeVar('ResultT')
 
 _ENTER = 'enter'
 """The picker's "type a new one" choice; saved key names are upper case, so none can be this."""
@@ -217,21 +213,3 @@ class _ShowsLink:
         minutes = round(self.session.timeout / 60)
         show(f'Waiting up to {minutes} minutes. If no browser opened, open this URL:\n\n{flow.authorization_url()}')
         await self.session.sign_in(flow, show=lambda url: None)
-
-
-def on_loop(
-    operation: Callable[[], Coroutine[object, object, ResultT]], loop: asyncio.AbstractEventLoop
-) -> ResultT | None:
-    """Run an async flow from a menu worker thread; `None` when the worker is told to stop first.
-
-    The flow's own widgets watch their own stop signal, so a stopping worker must cancel it explicitly, then wait
-    for it to wind down.
-    """
-    running = asyncio.run_coroutine_threadsafe(operation(), loop)
-    # Poll with `wait`, not `result(timeout=)`: its `TimeoutError` is the builtin, which the flow may raise too.
-    while not concurrent.futures.wait([running], timeout=0.05).done:
-        if worker_stopping():
-            running.cancel()
-            concurrent.futures.wait([running])  # A started `/keys` write finishes before the menu is released.
-            return None
-    return running.result()

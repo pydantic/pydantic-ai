@@ -25,7 +25,7 @@ from pydantic_ai_harness.slack import Slack
 from pydantic_ai_pax import slack_app
 from pydantic_ai_pax.builtin_plugins.key_slot import builtin_key_slot
 from pydantic_ai_pax.commands import Command
-from pydantic_ai_pax.config.api_keys import KeyReference, load_keys
+from pydantic_ai_pax.config.api_keys import load_keys
 from pydantic_ai_pax.pkce import PKCESignIn
 from pydantic_ai_pax.plugins import DepsT, Plugin, PluginHost, SessionStart
 from pydantic_ai_pax.plugins.keys import browser_sign_in
@@ -37,7 +37,7 @@ TOKEN_NAME = 'SLACK_USER_TOKEN'
 SETUP = 'Run /plugins configure slack to choose its user token from /keys.'
 
 _ACCOUNT = 'slack'
-_KEY_SLOT = builtin_key_slot(_ACCOUNT, default_name=TOKEN_NAME, service='Slack', setup=SETUP)
+KEY_SLOT = builtin_key_slot(_ACCOUNT, default_name=TOKEN_NAME, service='Slack', setup=SETUP)
 
 
 class SlackSettings(BaseModel):
@@ -57,13 +57,6 @@ class SlackSettings(BaseModel):
         description='Keep only the tools Slack marks read-only, so the agent cannot post or edit as you.',
     )
     include_instructions: bool = Field(default=True, description="Forward the Slack server's instructions.")
-
-
-class SlackConnection(BaseModel):
-    """What the menu saves in the credential store: the name of a `/keys` entry, never its value."""
-
-    model_config = ConfigDict(extra='forbid', frozen=True)
-    token: KeyReference
 
 
 class _NotSetUpError(UserError):
@@ -128,7 +121,7 @@ class SlackPlugin(Plugin[SlackSettings, DepsT]):
         """The User token row: pick a saved key, or save a new user token in `/keys`; Slack keeps only its name."""
         label = f'Slack user token (xoxp-); a new one is saved in /keys as {TOKEN_NAME}'
         try:
-            reference = await _KEY_SLOT.choose(dialogs, label=label, check=user_token_only)
+            reference = await KEY_SLOT.choose(dialogs, label=label, check=user_token_only)
             if reference is None:
                 return []
         except (ValueError, UserError) as exc:
@@ -177,7 +170,7 @@ async def signed_in_token(settings: SlackSettings) -> str:
 
 def connected_token() -> str:
     """The chosen key's current value, so replacing it in `/keys` reaches the next turn and deleting it fails closed."""
-    token = _KEY_SLOT.resolve()
+    token = KEY_SLOT.resolve()
     if token is None:
         if os.environ.get(TOKEN_NAME):
             raise UserError(f'Pax does not read {TOKEN_NAME} from the environment. {SETUP}')
@@ -194,26 +187,15 @@ def status(settings: SlackSettings) -> str:
             return 'Slack uses the browser sign-in.'
         return 'Not signed in to Slack. Run /plugins configure slack to sign in.'
     try:
-        connection = saved_connection()
+        reference = KEY_SLOT.load()
     except UserError as exc:
         return str(exc)
-    if connection is None:
+    if reference is None:
         return f'Slack has no user token. {SETUP}'
-    name = connection.token.name
+    name = reference.name
     if name in load_keys():
         return f'Slack uses {name} from /keys.'
     return f'Slack uses {name}, which is missing from /keys. {SETUP}'
-
-
-def saved_connection() -> SlackConnection | None:
-    """The saved key reference, or `None` when no key was chosen."""
-    reference = _KEY_SLOT.load()
-    return None if reference is None else SlackConnection(token=reference)
-
-
-def save_connection(reference: KeyReference) -> None:
-    """Persist the key's name; `save_key_connection` checks it still exists under the `/keys` lock."""
-    _KEY_SLOT.save(reference)
 
 
 def user_token_only(value: str) -> None:
@@ -313,10 +295,10 @@ class SlackSource(ModelFieldSource[SlackSettings], Generic[DepsT]):
             return 'signed in' if session is not None and session.signed_in() else row.default
         if row.key == 'token':
             try:
-                connection = saved_connection()
+                reference = KEY_SLOT.load()
             except UserError:
                 return '(invalid)'
-            return connection.token.name if connection else row.default
+            return reference.name if reference else row.default
         return super().current(row)
 
     def apply(self, row: FieldRow, raw: str) -> str:
@@ -329,7 +311,7 @@ class SlackSource(ModelFieldSource[SlackSettings], Generic[DepsT]):
     def reset(self, row: FieldRow) -> str:
         """Restore an option's default, forget the chosen key, or sign out; the last two turn Slack's tools off."""
         if row.key == 'token':
-            _KEY_SLOT.clear()
+            KEY_SLOT.clear()
             return 'Slack no longer uses a key from /keys; its tools are off until you choose one.'
         if row.key in ('client_id', 'account') and (session := self.session()):
             session.sign_out()
@@ -344,4 +326,4 @@ class SlackSource(ModelFieldSource[SlackSettings], Generic[DepsT]):
         return '' if session is not None and session.signed_in() else 'sign in: Enter on Browser sign-in'
 
     def _token_note(self) -> str:
-        return _KEY_SLOT.note(unset='choose a key')
+        return KEY_SLOT.note(unset='choose a key')

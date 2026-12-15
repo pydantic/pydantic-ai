@@ -21,7 +21,6 @@ from pydantic_ai_pax.ui.menus.field_menu import (
     SAVE_AND_CLOSE,
     FieldMenu,
     is_save_and_close,
-    run_flow,
     run_flow_async,
     save_and_close_item,
 )
@@ -109,7 +108,7 @@ def test_input_rows_show_binding_defaults_and_take_typed_keys(tmp_path: Path) ->
     assert source.apply(rows['test'], 'enter') == f'test: {source.problem(rows["test"], "enter")}'
 
 
-def test_flow_edits_resets_and_reports(tmp_path: Path) -> None:
+async def test_flow_edits_resets_and_reports(tmp_path: Path) -> None:
     context, applied = make_context(tmp_path)
     menu = FieldMenu(SettingsSource(context))
     script = Script(
@@ -134,7 +133,7 @@ def test_flow_edits_resets_and_reports(tmp_path: Path) -> None:
         ],
         texts=[typed('50'), typed('bad'), typed('test'), typed('')],
     )
-    messages = run_flow(menu, script.runners)
+    messages = await run_flow_async(menu, script.runners)
     assert messages == [
         'Saved display.thinking. Applied.',
         'Saved run.request_limit. Applied.',
@@ -234,7 +233,7 @@ def test_space_cycles_declared_choices_and_wraps(
 
 
 @pytest.mark.parametrize('current', [None, 'custom:model-not-in-the-catalog'])
-def test_space_starts_unlisted_values_at_the_first_choice(
+async def test_space_starts_unlisted_values_at_the_first_choice(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, current: str | None
 ) -> None:
     context, applied = make_context(tmp_path)
@@ -246,18 +245,18 @@ def test_space_starts_unlisted_values_at_the_first_choice(
     assert source.current(row) not in row.choices
     pressed = iter([' ', 'end', 'enter'])
     monkeypatch.setattr(field_menu, 'menu_key', lambda: next(pressed))
-    assert run_flow(fields) == ['Saved model. Applied.']
+    assert await run_flow_async(fields) == ['Saved model. Applied.']
     assert context.store.load().model == row.choices[0]
     assert applied == ['model']
 
 
-def test_space_search_text_and_filtered_toggle(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_space_search_text_and_filtered_toggle(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     context, applied = make_context(tmp_path)
     fields = FieldMenu(SettingsSource(context))
     # The trailing Space belongs to the query. Enter ends search; Space then toggles the match.
     pressed = iter(['/', *'run.code_mode', 'R', 'backspace', ' ', 'enter', ' ', 'escape', 'end', 'enter'])
     monkeypatch.setattr(field_menu, 'menu_key', lambda: next(pressed))
-    assert run_flow(fields) == ['Saved run.code_mode. Applied.']
+    assert await run_flow_async(fields) == ['Saved run.code_mode. Applied.']
     assert applied == ['run.code_mode']
     assert context.store.load().code_mode is True
 
@@ -322,7 +321,7 @@ def test_filtered_cycle_recomputes_matches_after_query_edit_or_clear(
 
 
 @pytest.mark.parametrize('searchable', [True, False])
-def test_space_on_choice_free_field_keeps_enter_editing(
+async def test_space_on_choice_free_field_keeps_enter_editing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, searchable: bool
 ) -> None:
     context, applied = make_context(tmp_path)
@@ -331,7 +330,7 @@ def test_space_on_choice_free_field_keeps_enter_editing(
     monkeypatch.setattr(field_menu, 'menu_key', lambda: next(pressed))
     script = Script(lists=[], choices=[], texts=[typed('42')])
     runners = field_menu.Runners(run_text=script.run_text)
-    assert run_flow(fields, runners) == ['Saved run.request_limit. Applied.']
+    assert await run_flow_async(fields, runners) == ['Saved run.request_limit. Applied.']
     assert context.store.load().request_limit == 42
     assert applied == ['run.request_limit']
     assert script.opened == ['text']
@@ -378,10 +377,9 @@ def test_choice_free_search_keeps_type_to_filter_and_literal_space(
     assert context.store.overrides() == {}
 
 
-@pytest.mark.parametrize('asynchronous', [True, False])
 @pytest.mark.parametrize('key', ['run.code_mode', 'display.theme'])
 async def test_space_does_not_bypass_choice_row_actions(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], asynchronous: bool, key: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], key: str
 ) -> None:
     context, applied = make_context(tmp_path)
     fields = FieldMenu(SettingsSource(context, keys=[key]))
@@ -396,10 +394,7 @@ async def test_space_does_not_bypass_choice_row_actions(
     async def async_action() -> list[str]:
         return action()
 
-    if asynchronous:
-        messages = await run_flow_async(fields, submenus={key: async_action})
-    else:
-        messages = run_flow(fields, submenus={key: action})
+    messages = await run_flow_async(fields, submenus={key: async_action})
     assert messages == ['Action ran.']
     assert calls == ['action']
     assert applied == []
@@ -407,17 +402,17 @@ async def test_space_does_not_bypass_choice_row_actions(
     assert 'Space cycle' not in capsys.readouterr().out
 
 
-def test_flow_stops_on_cancel(tmp_path: Path) -> None:
+async def test_flow_stops_on_cancel(tmp_path: Path) -> None:
     context, _ = make_context(tmp_path)
     script = Script(lists=[MenuResult(cancelled=True)], choices=[], texts=[])
-    assert run_flow(FieldMenu(SettingsSource(context)), script.runners) == []
+    assert await run_flow_async(FieldMenu(SettingsSource(context)), script.runners) == []
     script = Script(
         lists=[pick('run.request_limit'), MenuResult(item=None)], choices=[], texts=[TextInputResult(cancelled=True)]
     )
-    assert run_flow(FieldMenu(SettingsSource(context)), script.runners) == []
+    assert await run_flow_async(FieldMenu(SettingsSource(context)), script.runners) == []
 
 
-def test_save_and_close_is_the_last_row_and_leaves_with_edits_saved(
+async def test_save_and_close_is_the_last_row_and_leaves_with_edits_saved(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     context, _ = make_context(tmp_path)
@@ -433,7 +428,7 @@ def test_save_and_close_is_the_last_row_and_leaves_with_edits_saved(
     script = Script(
         lists=[pick('display.thinking'), MenuResult(item=save_and_close_item())], choices=[pick('false')], texts=[]
     )
-    assert run_flow(menu, script.runners) == ['Saved display.thinking. Applied.']
+    assert await run_flow_async(menu, script.runners) == ['Saved display.thinking. Applied.']
     assert context.store.overrides() == {'display.thinking': False}
     assert script.opened == ['list', 'choice', 'list']
 

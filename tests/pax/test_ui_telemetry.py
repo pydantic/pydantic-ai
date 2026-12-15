@@ -22,9 +22,8 @@ from prompt_toolkit.history import InMemoryHistory
 from prompt_toolkit.input import create_pipe_input
 from prompt_toolkit.output import DummyOutput
 from rich.console import Console
-from termflow.tui import MenuItem
-from termflow.tui.menu import Menu, MenuResult
-from termflow.tui.textinput import TextInput, TextInputResult
+from termflow.tui.menu import MenuResult
+from termflow.tui.textinput import TextInputResult
 
 from pydantic_ai import Agent
 from pydantic_ai.exceptions import UserError
@@ -40,7 +39,7 @@ from pydantic_ai_pax.plugins import PluginError, PluginSettingsError
 from pydantic_ai_pax.plugins.keys import choose_key
 from pydantic_ai_pax.runtime.session import Session
 from pydantic_ai_pax.ui import telemetry
-from pydantic_ai_pax.ui.menus.field_menu import FieldMenu, FieldRow, Runners, run_flow
+from pydantic_ai_pax.ui.menus.field_menu import FieldMenu, FieldRow, run_flow_async
 from pydantic_ai_pax.ui.menus.menu_worker import run_worker, worker_stopping
 from pydantic_ai_pax.ui.prompt.image_input import ImageInput
 from pydantic_ai_pax.ui.prompt.interrupts import Interrupts
@@ -129,34 +128,20 @@ class Paint:
         return f'Reset {row.key}.'
 
 
-def scripted(picks: list[str | None], choices: list[str], typed: list[str]) -> Runners:
-    """Pick field rows by key (`None` closes the list), choose values, and type text, in order."""
-
-    def run_list(menu: Menu) -> MenuResult:
-        key = picks.pop(0)
-        return MenuResult(cancelled=True) if key is None else MenuResult(item=MenuItem(key, value=key))
-
-    def run_choice(menu: Menu) -> MenuResult:
-        choice = choices.pop(0)
-        return MenuResult(item=MenuItem(choice, value=choice))
-
-    def run_text(widget: TextInput) -> TextInputResult:
-        return TextInputResult(value=typed.pop(0))
-
-    return Runners(run_list=run_list, run_choice=run_choice, run_text=run_text)
-
-
 async def test_a_command_its_menu_and_the_fields_it_changes_nest(exporter: InMemorySpanExporter) -> None:
-    source = Paint()
-    runners = scripted(['color', 'note', None], ['blue'], ['my private note'])
+    fields = FieldMenu(Paint())
+
+    def edit() -> list[str]:
+        color, note = fields.rows
+        return [fields.apply(color, 'blue'), fields.apply(note, 'my private note')]
 
     async def paint(args: list[str]) -> str:
-        return '\n'.join(await run_worker(lambda: run_flow(FieldMenu(source), runners)))
+        return '\n'.join(await run_worker(edit))
 
     commands = Commands()
     commands.register(Command(name='paint', description='Paint', handler=paint))
     assert await commands.execute_async('/paint the fence') == 'Saved color.\nSaved note.'
-    menu = 'tests.pax.test_ui_telemetry:test_a_command_its_menu_and_the_fields_it_changes_nest.paint'
+    menu = 'tests.pax.test_ui_telemetry:test_a_command_its_menu_and_the_fields_it_changes_nest.edit'
     assert recorded(exporter) == [
         ('Paint field color set', {'menu': 'Paint', 'field': 'color', 'choice': 'blue'}),
         ('Paint field note set', {'menu': 'Paint', 'field': 'note'}),
@@ -225,8 +210,8 @@ async def test_a_menu_its_owner_cancels_says_so(exporter: InMemorySpanExporter) 
 
 
 def test_operation_names_are_where_the_menu_was_written() -> None:
-    assert telemetry.operation_name(run_flow) == 'ui.menus.field_menu:run_flow'
-    assert telemetry.operation_name(partial(partial(run_flow))) == 'ui.menus.field_menu:run_flow'
+    assert telemetry.operation_name(run_flow_async) == 'ui.menus.field_menu:run_flow_async'
+    assert telemetry.operation_name(partial(partial(run_flow_async))) == 'ui.menus.field_menu:run_flow_async'
     assert telemetry.operation_name(FieldMenu.build) == 'ui.menus.field_menu:FieldMenu.build'
     assert telemetry.operation_name(Paint()) == 'tests.pax.test_ui_telemetry:Paint'
     assert telemetry.operation_name(len) == 'builtins:len'

@@ -107,7 +107,7 @@ async def test_closing_the_menu_unchanged_says_so(monkeypatch: pytest.MonkeyPatc
 async def test_reopening_repicks_a_shared_key_that_stays_live(store: SettingsStore) -> None:
     save_key(name='SLACK_USER_TOKEN', value='xoxp-first')
     save_key(name='ACME_SLACK', value='xoxp-acme')
-    slack_plugin.save_connection(KeyReference(name='SLACK_USER_TOKEN'))
+    slack_plugin.KEY_SLOT.save(KeyReference(name='SLACK_USER_TOKEN'))
     app = await shell()
     assert await app.turn_token() == 'xoxp-first'
     messages, asked = await app.act('token', [Pick(value='ACME_SLACK')])
@@ -234,7 +234,7 @@ async def test_a_key_deleted_before_saving_points_back_to_the_menu(monkeypatch: 
 
 async def test_reset_forgets_the_key_or_restores_a_default(monkeypatch: pytest.MonkeyPatch) -> None:
     save_key(name='SLACK_USER_TOKEN', value='xoxp-first')
-    slack_plugin.save_connection(KeyReference(name='SLACK_USER_TOKEN'))
+    slack_plugin.KEY_SLOT.save(KeyReference(name='SLACK_USER_TOKEN'))
     app = await shell(ENABLED.model_copy(update={'settings': {'read_only': False}}))
     source = app.source()
     [_, token, read_only, _] = source.rows()
@@ -258,7 +258,7 @@ async def test_rows_show_the_token_state_and_validate_options() -> None:
     assert source.problem(source.rows()[2], 'false') is None
 
     save_key(name='GONE', value='xoxp-gone')
-    slack_plugin.save_connection(KeyReference(name='GONE'))
+    slack_plugin.KEY_SLOT.save(KeyReference(name='GONE'))
     delete_key(name='GONE')
     assert source.rows()[1].note == 'missing from /keys'
     assert source.current(source.rows()[1]) == 'GONE'
@@ -305,7 +305,7 @@ class Redraw:
 
 async def test_add_replacing_the_builtin_opens_the_menu(monkeypatch: pytest.MonkeyPatch) -> None:
     save_key(name='SLACK_USER_TOKEN', value='xoxp-saved')
-    slack_plugin.save_connection(KeyReference(name='SLACK_USER_TOKEN'))
+    slack_plugin.KEY_SLOT.save(KeyReference(name='SLACK_USER_TOKEN'))
     script(monkeypatch, lists=[pick('read_only')], choices=[pick('true')])
     app = await shell(BUILTIN)
     assert await app.plugins.command(
@@ -328,7 +328,7 @@ async def test_configure_needs_a_loaded_plugin_with_a_menu() -> None:
 
 async def test_enabling_slack_in_the_plugins_menu_opens_its_settings_menu(monkeypatch: pytest.MonkeyPatch) -> None:
     save_key(name='SLACK_USER_TOKEN', value='xoxp-saved')
-    slack_plugin.save_connection(KeyReference(name='SLACK_USER_TOKEN'))
+    slack_plugin.KEY_SLOT.save(KeyReference(name='SLACK_USER_TOKEN'))
     script(monkeypatch, lists=[pick('read_only')], choices=[pick('false')])
     app = await shell(BUILTIN)
     runs: list[None] = []
@@ -439,7 +439,7 @@ async def test_slack_status_says_how_slack_connects() -> None:
     commands = entry.loaded.commands
     assert await commands.execute_async('/slack') == f'Slack has no user token. {slack_plugin.SETUP}'
     save_key(name='SLACK_USER_TOKEN', value='xoxp-saved')
-    slack_plugin.save_connection(KeyReference(name='SLACK_USER_TOKEN'))
+    slack_plugin.KEY_SLOT.save(KeyReference(name='SLACK_USER_TOKEN'))
     assert await commands.execute_async('/slack status') == 'Slack uses SLACK_USER_TOKEN from /keys.'
     delete_key(name='SLACK_USER_TOKEN')
     assert await commands.execute_async('/slack') == (
