@@ -2802,7 +2802,10 @@ def _fixed_kind_parts() -> list[ModelRequestPart]:
 
 
 def test_a_fixed_kinds_source_gives_the_authority_it_always_had():
-    """What each kind's authority was before it came from `source`, written out so the refactor can't move one."""
+    """What each kind's authority was before it came from `source`, written out so the refactor can't move one.
+
+    Not a VCR test: a part's authority is read locally from its `source`, and no provider request records it.
+    """
     expected: dict[type[object], Authority] = {
         SystemPromptPart: 'operator',
         InstructionBaselinePart: 'operator',
