@@ -11450,7 +11450,11 @@ _SESSION_VAR: ContextVar[str | None] = ContextVar('test_session.session_var', de
 
 async def test_each_step_of_a_realtime_session_sees_its_own_run_context() -> None:
     """Two sessions opened in one task and read in turn: each one's event listeners, stream wrapper and instruction
-    refresh see that session's context and `wrap_run` values."""
+    refresh see that session's context and `wrap_run` values.
+
+    Uses `FakeRealtimeModel` rather than a recording: what it asserts, which session's context variables are current
+    as two sessions are advanced from one task, never appears in a provider exchange.
+    """
     seen: list[tuple[str, str, str | None, str | None]] = []
 
     def record(location: str, ctx: RunContext[str]) -> None:
