@@ -196,29 +196,26 @@ An entry whose only kind is `annotation_only` is a definition the engines name o
 such as a type in a mirrored signature. It stays in the manifest, and `gates` leaves it out of review
 routing.
 
-CI labels a pull request `needs-durable-exec-review` while its changed lines touch an entry for which
-`gates` holds, and removes the label once a push no longer does. A changed line counts for the
-innermost definition around it, a comment, docstring or blank line for none, and a removed or renamed
-core file for all of its entries; `touched_entries` in the generator has the rules. The label job
-(`durable-exec-label` in `.github/workflows/bots.yml`) runs the generator and the manifest from the
-base branch, never the pull request's copies, so an edit to either takes effect only once merged. To
-list the touched entries yourself, run
+A pull request whose changed lines touch an entry for which `gates` holds is in the durable-exec
+review area and carries the `area-review:durable-exec` label (the `durable-exec` area in
+`.github/scripts/review_areas.py`); add it yourself when the area labeler hasn't. A changed line
+counts for the innermost definition around it, a comment, docstring or blank line for none, and a
+removed or renamed core file for all of its entries; `touched_entries` in the generator has the rules.
+To list the touched entries, run
 `uv run python scripts/durable_exec_contract.py --touched <owner/repo> <pr> <base sha> <head sha>`.
 
 A durable-exec reviewer with write access signs off by commenting the marker line that
 `uv run python scripts/durable_exec_contract.py --signoff-marker <owner/repo> <pr> <base sha> <head sha>`
-prints, on a line of its own, and removing the label. Run it from a checkout of the current base
-branch, with that branch's tip as `<base sha>`, so it uses the manifest the label job uses, and with
-the head you reviewed as `<head sha>`: it refuses when that is not the pull request's current head.
-The label then stays off until the pull request's own added or removed lines in the core files whose
+prints, on a line of its own. Run it from a checkout of the current base branch, with that branch's
+tip as `<base sha>`, so it uses the base branch's manifest, and with the head you reviewed as
+`<head sha>`: it refuses when that is not the pull request's current head. `--signed-off` then
+accepts the sign-off until the pull request's own added or removed lines in the core files whose
 gating entries it touches change, or a newer marker comment by a user with write access carries
-another fingerprint. Merging the base branch in does not bring it back, unless a manifest change
+another fingerprint. Merging the base branch in keeps it, unless a manifest change
 there gives a core file the pull request changes its first touched gating entry or takes away its
 last, which changes the set of files fingerprinted. The fingerprint covers the
 text and order of those lines, not where they are, so moving a changed line to another definition in
-the same file keeps it. A core file GitHub shows no patch for cannot be signed off. A push that lands
-while the label job checks the previous one can bring the label back: remove it again, and the next
-push's run checks the fingerprint again.
+the same file keeps it. A core file GitHub shows no patch for cannot be signed off.
 
 `tests/durable_exec/test_durable_exec_contract_manifest.py` fails when the manifest is stale.
 Regenerate it with `uv run python scripts/durable_exec_contract.py --write` and commit the diff.

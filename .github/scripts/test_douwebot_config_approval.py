@@ -287,9 +287,8 @@ def test_workflow_routes_events_and_cancellation_without_relying_on_label_presen
     )
     assert jobs['size-label']['needs'] == 'trust'
     assert jobs['size-label']['if'] == "needs.trust.outputs.trusted == 'true'"
-    for name in ('category-classify', 'durable-exec-label'):
-        assert jobs[name]['needs'] == 'trust'
-        assert jobs[name]['if'] == "needs.trust.outputs.trusted == 'true' && github.event.action != 'edited'"
+    assert jobs['category-classify']['needs'] == 'trust'
+    assert jobs['category-classify']['if'] == "needs.trust.outputs.trusted == 'true' && github.event.action != 'edited'"
     assert workflow['concurrency']['group'] == (
         "pr-bots-${{ github.event.pull_request.number }}${{ github.event.action == 'edited' && '-size' "
         "|| ((github.event.action == 'labeled' "

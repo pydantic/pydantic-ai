@@ -111,69 +111,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
 
-  # Labels a pull request that changes a core definition the durable engines depend on
-  # (`scripts/durable_exec_contract.json`), and unlabels it once a later push no longer does.
-  # A durable-exec reviewer who signs off comments the line `--signoff-marker` prints and removes
-  # the label; it then stays off while `--signed-off` finds that the newest marker comment by a
-  # user with write access carries the current fingerprint of the pull request's own durable
-  # changes, which merging the base branch in leaves unchanged.
-  # Nothing here checks out or runs the pull request's files: the classifier and the manifest are
-  # fetched from the default branch, the pull request's base commit is only compared, and the
-  # classifier reads the pull request's files and comments through the API and only parses them.
-  durable-exec-label:
-    name: Durable-Exec Review Label
-    needs: trust
-    if: needs.trust.outputs.trusted == 'true' && github.event.action != 'edited'
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    permissions:
-      contents: read
-      issues: write
-      pull-requests: write
-    steps:
-      - name: Classify the change and set the label
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-          TRUSTED_REF: ${{ github.event.repository.default_branch }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          LABEL: needs-durable-exec-review
-        run: |
-          set -euo pipefail
-
-          GATE="$RUNNER_TEMP/durable-exec-gate"
-          mkdir -p "$GATE/scripts"
-          for path in scripts/durable_exec_contract.py scripts/durable_exec_contract.json; do
-            gh api -H 'Accept: application/vnd.github.raw+json' "repos/${REPO}/contents/${path}?ref=${TRUSTED_REF}" > "$GATE/$path"
-          done
-          # `-I` keeps the fetched directory off `sys.path`; the classifier validates its arguments.
-          TOUCHED=$(python3 -I "$GATE/scripts/durable_exec_contract.py" --touched "$REPO" "$PR_NUMBER" "$BASE_SHA" "$HEAD_SHA")
-          COUNT=$(jq '[.[] | length] | add // 0' <<<"$TOUCHED")
-          {
-            echo "## Durable-exec contract entries touched: $COUNT"
-            jq -r 'to_entries[] | .key as $file | .value | to_entries[]
-              | "- `\($file)::\(.key)` (\(.value.engines | join(", ")))"' <<<"$TOUCHED"
-          } >> "$GITHUB_STEP_SUMMARY"
-
-          # Read live labels so queued events cannot overwrite newer label state.
-          LABELS=$(gh api "repos/${REPO}/pulls/${PR_NUMBER}" --jq '
-            .labels | if type == "array" and all(.[]; .name | type == "string")
-            then map(.name) else error("Invalid PR labels") end')
-          HAS_LABEL=$(jq --arg label "$LABEL" 'index($label) != null' <<<"$LABELS")
-
-          if [ "$COUNT" -gt 0 ] && [ "$HAS_LABEL" = false ]; then
-            # Any failure, like no covering sign-off, adds the label.
-            if SIGNOFF=$(python3 -I "$GATE/scripts/durable_exec_contract.py" --signed-off "$REPO" "$PR_NUMBER" "$BASE_SHA" "$HEAD_SHA"); then
-              printf '%s\n' "$SIGNOFF" >> "$GITHUB_STEP_SUMMARY"
-            else
-              gh api "repos/${REPO}/issues/${PR_NUMBER}/labels" --method POST -f "labels[]=$LABEL"
-            fi
-          elif [ "$COUNT" -eq 0 ] && [ "$HAS_LABEL" = true ]; then
-            gh api "repos/${REPO}/issues/${PR_NUMBER}/labels/${LABEL}" --method DELETE
-          fi
-
   # Security: The classify job runs the LLM with READ-ONLY permissions and no label API access.
   # The LLM's output is validated against an allowlist before the apply job takes any write action.
   # This prevents prompt injection from adding arbitrary labels (e.g. 'douwebot' to trigger the review job).
