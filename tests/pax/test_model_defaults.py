@@ -5,6 +5,7 @@ from pathlib import Path
 import pytest
 from pydantic import JsonValue
 from termflow.tui import MenuItem
+from termflow.tui.keys import Key
 from termflow.tui.menu import MenuResult
 
 from pydantic_ai_pax.cli.command_context import CommandContext
@@ -220,6 +221,16 @@ def test_picker_builds_without_active_model(tmp_path: Path) -> None:
     context.store.add_model(name='openai:gpt-6')
     menu = build_model_settings_picker(context=context, current='openai:gpt-6')
     assert menu.highlighted is not None and menu.highlighted.value == 'openai:gpt-6'
+
+
+def test_picker_footer_names_its_keys(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Not a VCR test: building and rendering the picker sends no model request."""
+    context, _ = make_context(tmp_path)
+    monkeypatch.setattr('pydantic_ai_pax.ui.menus.model_menu.menu_key', lambda: Key.ESCAPE)
+    assert build_model_settings_picker(context=context, current=None).run().cancelled
+    assert 'type to filter - Enter configure - Esc close' in capsys.readouterr().out
 
 
 @pytest.mark.parametrize('model', ['openai:gpt-6', 'openai:gpt-5.6', 'openrouter:openai/gpt-6'])

@@ -1,8 +1,8 @@
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from functools import partial
-from typing import TypeGuard
+from typing import Any, TypeGuard
 
 from absurd_sdk import AsyncTaskContext
 
@@ -22,6 +22,7 @@ from .._non_retryable import (
     recorded_failure,
     step_recording_non_retryable,
 )
+from .._replay_divergence import checked_replay, tool_args_digest, unwrapped, with_digest
 from .._retry_after import (
     MINIMUM_RETRY_AFTER_CAP,
     MODEL_OPERATION_IDS,
@@ -31,8 +32,9 @@ from .._retry_after import (
 )
 from ._context import current_async_task_context
 
-# A tool-call checkpoint holds the raw return value. A `ToolReturn`, a result carrying `side_effects`, or a result
-# holding file items (whose record a raw value can't carry) has no raw form, so it goes under this key.
+# A tool-call checkpoint holds the raw return value, next to the call's hashed arguments. A `ToolReturn`,
+# a result carrying `side_effects`, or a result holding file items (whose record a raw value can't carry) has no raw
+# form, so it goes under this key.
 #
 # `_FILE_DIGESTS_KEY` names the record of the file items in a tool result, which tells them apart from data shaped
 # like them when it loads. A raw checkpoint holds no file items, so it loads with an empty record and file-shaped data
@@ -143,6 +145,8 @@ def _retry_after_limits(task_ctx: AsyncTaskContext) -> tuple[int | None, float]:
 
 
 class AbsurdOperationBackend(JournalCallableOperationBackend[None]):
+    _receives_args_as_sent = True
+
     def __init__(self, *, agent_name: str, default_model_id: str | None) -> None:
         super().__init__(agent_name=agent_name, default_model_id=default_model_id, config=_NO_CONFIG)
 
@@ -164,6 +168,7 @@ class AbsurdOperationBackend(JournalCallableOperationBackend[None]):
         body: Callable[[], Awaitable[object]],
         cache_key: tuple[object, ...],
         config: None,
+        args_as_sent: Mapping[str, Any] | None = None,
     ) -> object:
         del cache_key, config
         task_ctx = current_async_task_context()
@@ -182,15 +187,17 @@ class AbsurdOperationBackend(JournalCallableOperationBackend[None]):
         if not isinstance(operation_id, ToolsetCallToolId):
             return await step_recording_non_retryable(name, body, step=task_ctx.step)
 
+        digest = tool_args_digest(args_as_sent)
+
         handle = await task_ctx.begin_step(name)
         if handle.done:
-            return _from_checkpoint(handle.state)
+            return _from_checkpoint(checked_replay(name, digest, handle.state))
         try:
             payload = await body()
         except Exception as error:
             if not journals_failure(error):
                 raise
-            await task_ctx.complete_step(handle, recorded_failure(error))
+            await task_ctx.complete_step(handle, with_digest(digest, recorded_failure(error)))
             raise
         assert is_str_dict(payload)
         kind = payload.get('kind')
@@ -198,4 +205,6 @@ class AbsurdOperationBackend(JournalCallableOperationBackend[None]):
             return payload
         # Fail on a result kind this backend doesn't know, rather than silently not checkpointing it.
         assert kind in _RAW_RESULT_KINDS | _CONTROL_FLOW_KINDS, kind
-        return _from_checkpoint(await task_ctx.complete_step(handle, _to_checkpoint(payload)))
+        return _from_checkpoint(
+            unwrapped(await task_ctx.complete_step(handle, with_digest(digest, _to_checkpoint(payload))))
+        )

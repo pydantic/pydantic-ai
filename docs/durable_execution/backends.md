@@ -569,7 +569,9 @@ class TestMyEngine(DurableEngineSuite):
   process. A case you add whose stand-ins make requests of their own overrides `count_requests` to count them too,
   which keeps the suite's own counts.
 - Override `expected_units` and `model_request_unit` to pin the names your engine records, which a run recorded by
-  an earlier release recovers by.
+  an earlier release recovers by. A unit counts as a model request when it's named `model_request_unit`'s name, or
+  that name followed by a `:`, so an engine that names its request units after the model, such as
+  `Model Request: <model>`, returns the part before the `:`.
 
 [`HarnessDurableEngineSuite`][pydantic_ai_harness.conformance.HarnessDurableEngineSuite],
 from `pydantic_ai_harness.conformance`, is the same suite with the [Pydantic AI Harness](../harness/index.md)

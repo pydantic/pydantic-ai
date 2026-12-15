@@ -9,6 +9,7 @@ import sys
 from functools import partial
 from pathlib import Path
 
+import anyio
 import pytest
 from pydantic import HttpUrl
 from rich.console import Console
@@ -342,7 +343,10 @@ async def test_edit_prefills_renames_and_cancels(tmp_path: Path) -> None:
     assert json.loads(form.config) == {'type': 'stdio', 'command': 'python', 'env': {'A': 'b'}}
     assert form.title == 'Edit MCP Server' and 'Save changes' in [option.label for option in form.options()]
     assert form.name_problem('local') is None, 'keeping the name is not a clash'
+    await anyio.to_thread.run_sync(lambda: store.logs.mkdir(parents=True))
+    await anyio.to_thread.run_sync(store.log_path('local').write_text, 'old')
     assert (await command(['edit', 'local'])).startswith('Updated renamed.')
+    assert not await anyio.to_thread.run_sync(store.log_path('local').exists), "the old name's log goes"
     assert list(store.load().servers) == ['renamed']
     assert store.load().servers['renamed'] == StdioServer(type='stdio', command='uvx', args=['new'], timeout=5)
     assert await command(['edit', 'renamed']) == 'No changes.'
