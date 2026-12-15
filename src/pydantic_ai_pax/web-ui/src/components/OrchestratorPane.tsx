@@ -42,7 +42,7 @@ export function OrchestratorPane({ view, model, connected, onShowSidebar, onOpen
   const enable = async () => {
     setEnabling(true)
     try {
-      await api.plugin('workspaces', 'enable')
+      await api.plugin('worktrees', 'enable')
     } catch (error) {
       report(error)
     } finally {
@@ -65,10 +65,11 @@ export function OrchestratorPane({ view, model, connected, onShowSidebar, onOpen
       model={model}
       disabled={!connected}
       placeholder={
-        chat.running ? 'The orchestrator is working…' : fresh ? 'Describe the work for your workspaces' : 'Ask for more, or steer it'
+        chat.running ? 'The orchestrator is working…' : fresh ? 'Describe the work for your workspaces' : 'Ask for more'
       }
       chat={CHAT}
       commands={false}
+      queues={false}
       label="Message the orchestrator"
       draft={draft}
       onDraft={onDraft}
@@ -107,8 +108,8 @@ export function OrchestratorPane({ view, model, connected, onShowSidebar, onOpen
           </span>
           <h1>The orchestrator runs workspaces</h1>
           <p className="hero-hint">
-            It makes checkouts of a repository, starts a session in each, gives their agents tasks, watches and steers
-            them, and reports back. It needs the workspaces plugin.
+            It makes checkouts of a repository, starts a session in each, gives their agents tasks, watches them, and
+            reports back. It needs the worktrees plugin.
           </p>
           {enableButton}
         </div>
@@ -130,7 +131,7 @@ export function OrchestratorPane({ view, model, connected, onShowSidebar, onOpen
               composer
             ) : (
               <div className="orchestrator-off-bar">
-                <span>The workspaces plugin is off, so the orchestrator cannot work.</span>
+                <span>The worktrees plugin is off, so the orchestrator cannot work.</span>
                 {enableButton}
               </div>
             )}
