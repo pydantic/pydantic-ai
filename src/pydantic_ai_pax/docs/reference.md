@@ -3722,6 +3722,11 @@ history after successful, failed, and cancelled turns. `/compact` commits its
 replacement immediately, even if you exit before another prompt. `/new` switches
 to a fresh session ID; it does not delete the previous session.
 
+A tool call's arguments or a reply longer than 1,048,576 characters is clamped to its
+first and last 2,000 characters, joined by a `[clamped: removed N of M characters]`
+marker, in the saved session and in each request. OpenAI rejects any longer string,
+so one left in the history would fail every later turn of the session.
+
 ```bash
 pax --resume                 # browse saved sessions
 pax --resume SESSION-ID      # restore one session

@@ -611,10 +611,10 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
         active = configured if isinstance(configured, str) else await self.host.default_model_name()
         return tuple(names) if any(name != active for name in names) else ()
 
-    def _sub_agents(self) -> bool | SubAgents[DepsT]:
+    def _sub_agents(self) -> SubAgents[DepsT] | None:
         settings = self.settings
         if not settings.sub_agents:
-            return False
+            return None
         has_options = bool(settings.sub_agent_models or self._saved_models or settings.review_agent)
         agents: list[SubAgent[object]] = []
         if settings.review_agent:
@@ -677,9 +677,7 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
             repo_context=settings.repo_context,
             # Pax supplies its own `Skills` below, with `skill_folders` and `disabled_skills`.
             skills=False,
-            sub_agents=sub_agents,
-            agent_folders=None if isinstance(sub_agents, SubAgents) else settings.folders(home=Path.home()) or None,
-            task_control=TaskControl() if sub_agents is True and settings.task_control else None,
+            sub_agents=sub_agents or False,
             detect_loops=False,
         )
         capabilities: list[AgentCapability[DepsT]] = [coder]

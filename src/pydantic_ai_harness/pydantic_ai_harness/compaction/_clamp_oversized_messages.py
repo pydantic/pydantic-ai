@@ -224,7 +224,7 @@ class ClampOversizedMessages(AbstractCapability[AgentDepsT]):
     ) -> ModelRequestContext:
         """Clamp any oversized response part of the request, and its copy in the run's history, before it is sent.
 
-        The request is clamped in place, so request-only edits made by earlier hooks are kept.
+        The request is clamped as earlier hooks left it, so their request-only edits are kept.
         """
         messages: list[ModelMessage] = list(request_context.messages)
         request_ctx = context_for_request(ctx, request_context)
@@ -239,6 +239,5 @@ class ClampOversizedMessages(AbstractCapability[AgentDepsT]):
             return request_context
         clamped = {id(old): new for old, new in zip(messages, compacted) if new is not old}
         ctx.messages[:] = [clamped.get(id(message), message) for message in ctx.messages]
-        request_context.messages[:] = compacted
         # Not recorded: clamping's own reclaim has never fed the usage-reporter correction.
-        return request_context
+        return replace(request_context, messages=compacted)
