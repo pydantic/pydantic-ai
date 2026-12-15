@@ -121,7 +121,10 @@ class MCPBridgeToolset(WrapperToolset[AgentDepsT]):
     """
 
     server: str
-    """The server's id, which only the catalog carries, as data: the bridge tool's name is a hash of it."""
+    """The server's id, which only the catalog and errors carry, as data: the bridge tool's name is a hash of it."""
+
+    named_for: str | None = None
+    """What the bridge tool's name is a hash of when not `server`: the capability's `tool_prefix`, if it has one."""
 
     name_prefix: str = ''
     """What `prefixed` has put before the bridge tool's name, so the catalog names the tool as the model sees it."""
@@ -131,7 +134,7 @@ class MCPBridgeToolset(WrapperToolset[AgentDepsT]):
     @property
     def tool_name(self) -> str:
         """The bridge tool's name, as the model calls it."""
-        return f'{self.name_prefix}{bridge_tool_name(self.server)}'
+        return f'{self.name_prefix}{bridge_tool_name(self.named_for or self.server)}'
 
     @property
     def label(self) -> str:

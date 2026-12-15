@@ -382,10 +382,11 @@ class MCP(NativeOrLocalTool[AgentDepsT]):
             # No server text in tool definitions: one fixed bridge tool, named for the server, calls the server's
             # tools, and their catalog goes out with the capability's instructions, which below operator authority
             # are stated as data. The tools keep the names they'd have natively, so policies keyed on them still match.
-            server = prefix or self.id
+            server = self.id or prefix or None
             if server is None:
                 raise UserError("MCP with 'none' authority needs an `id` to name its bridge tool. Pass `id='…'`.")
-            toolset = MCPBridgeToolset(toolset, server=server)
+            # Named for the prefix, which the server's tools carry too; the catalog names the server by its id.
+            toolset = MCPBridgeToolset(toolset, server=server, named_for=prefix or None)
         return toolset
 
     @classmethod

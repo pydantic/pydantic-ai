@@ -683,6 +683,12 @@ async def test_the_bridge_is_named_for_the_server_and_its_prefix_names_the_tools
             'capability:both': ['kept_add'],
         }
     )
+    # The catalog names the server by its id, also when the bridge is named for its `tool_prefix`.
+    assert {key: catalog['server'] for key, catalog in catalogs.items()} == {
+        'capability:docs.example.com': 'docs.example.com',
+        'capability:other': 'other',
+        'capability:both': 'both',
+    }
     # A tool with no description lists only its name and schema.
     [entry] = [tool for catalog in catalogs.values() for tool in catalog['tools'] if tool['name'] == 'wiki_negate']
     assert list(entry) == ['name', 'input_schema']
