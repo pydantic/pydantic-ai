@@ -190,8 +190,8 @@ class CallableOperationBackend(DurableOperationBackend[ConfigT]):
             config: Engine-specific durable unit configuration.
             args_as_sent: For a tool call, its arguments as the model or a dispatcher such as Code Mode sent them,
                 before validation filled in defaults, so a journal engine can tell a replayed call that differs
-                from the one it recorded. They can hold secrets, so store a digest of them, not the arguments. Passed only to an
-                override that declares it.
+                from the one it recorded. They can hold secrets, so store a digest of them, not the arguments.
+                Passed only to an override that declares it.
         """
         ...
 

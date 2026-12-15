@@ -22,7 +22,7 @@ from .._non_retryable import (
     recorded_failure,
     step_recording_non_retryable,
 )
-from .._replay_divergence import checked_replay, tool_call_args, unwrapped, with_args
+from .._replay_divergence import checked_replay, tool_args_digest, unwrapped, with_digest
 from .._retry_after import (
     MINIMUM_RETRY_AFTER_CAP,
     MODEL_OPERATION_IDS,
@@ -185,17 +185,17 @@ class AbsurdOperationBackend(JournalCallableOperationBackend[None]):
         if not isinstance(operation_id, ToolsetCallToolId):
             return await step_recording_non_retryable(name, body, step=task_ctx.step)
 
-        args = tool_call_args(args_as_sent)
+        digest = tool_args_digest(args_as_sent)
 
         handle = await task_ctx.begin_step(name)
         if handle.done:
-            return _from_checkpoint(checked_replay(name, args, handle.state))
+            return _from_checkpoint(checked_replay(name, digest, handle.state))
         try:
             payload = await body()
         except Exception as error:
             if not journals_failure(error):
                 raise
-            await task_ctx.complete_step(handle, with_args(args, recorded_failure(error)))
+            await task_ctx.complete_step(handle, with_digest(digest, recorded_failure(error)))
             raise
         assert is_str_dict(payload)
         kind = payload.get('kind')
@@ -204,5 +204,5 @@ class AbsurdOperationBackend(JournalCallableOperationBackend[None]):
         # Fail on a result kind this backend doesn't know, rather than silently not checkpointing it.
         assert kind in _RAW_RESULT_KINDS | _CONTROL_FLOW_KINDS, kind
         return _from_checkpoint(
-            unwrapped(await task_ctx.complete_step(handle, with_args(args, _to_checkpoint(payload))))
+            unwrapped(await task_ctx.complete_step(handle, with_digest(digest, _to_checkpoint(payload))))
         )
