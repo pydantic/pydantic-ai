@@ -6,7 +6,7 @@ Browser sign-ins go through `pydantic_ai_pax.plugins.sign_in`.
 
 import asyncio
 import concurrent.futures
-from collections.abc import Awaitable, Callable, Coroutine, Sequence
+from collections.abc import Callable, Coroutine, Sequence
 from dataclasses import dataclass, field
 from functools import partial
 from typing import ClassVar, TypeVar
@@ -27,7 +27,7 @@ from pydantic_ai_pax.config.api_keys import (
 )
 from pydantic_ai_pax.config.credential_store import PLUGIN_KEY_PREFIX, load_credentials
 from pydantic_ai_pax.pkce import PKCESignIn, finish_write
-from pydantic_ai_pax.plugins.menus import Dialogs, Option
+from pydantic_ai_pax.plugins.menus import Action, Dialogs, Option
 from pydantic_ai_pax.plugins.sign_in import wait_for_sign_in
 from pydantic_ai_pax.ui import telemetry
 from pydantic_ai_pax.ui.menus.menu_worker import worker_stopping
@@ -122,7 +122,7 @@ class KeySlot:
         chosen: Callable[[KeyReference], str],
         unchanged: Sequence[str] = (),
         check: Callable[[str], None] = lambda value: None,
-    ) -> Callable[[Dialogs], Awaitable[list[str]]]:
+    ) -> Action:
         """A settings menu action running `choose`: `[chosen(reference)]`, `unchanged` when cancelled, or the error."""
 
         async def pick(dialogs: Dialogs) -> list[str]:
