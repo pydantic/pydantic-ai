@@ -805,8 +805,8 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
         pass received before the limit, including one the history leaves out because its tool
         calls never ran: those tokens were spent.
 
-        A turn ended by a refusal with no text answers `refusal` and commits the prompt and the tool
-        calls that ran, without the refused response.
+        A turn ended by a `ContentFilterError`, however it was raised, answers `refusal` and commits the
+        prompt and the tool calls that ran, without the refused response.
         """
         conn = self._conn
         assert conn is not None
@@ -859,8 +859,8 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
             await self._commit_cancelled_turn(state, turn, repair_messages(captured or history))
             raise
         except (UsageLimitExceeded, ContentFilterError) as exc:
-            # ACP models a turn ending at a limit, or at a refusal with no text to return, as a
-            # normal stop reason, not a request error (a refusal with text takes the success path).
+            # ACP models a turn ending at a limit, or at a refusal that raised, as a normal stop reason,
+            # not a request error (a refusal the run returns as output takes the success path).
             history = await self._commit_interrupted_turn(turn, captured, history, usage, exc)
             stop_reason = 'refusal' if isinstance(exc, ContentFilterError) else _usage_limit_stop_reason(exc)
         except Exception:
@@ -904,9 +904,9 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
         have edited files, and rolling the history back would leave the next turn unaware of those
         changes. The interrupted pass has no run result, so its usage is added to `usage` from the
         responses it got before the interruption: those of a run the history does not yet hold.
-        A refusal's own response has no text to keep, and the Anthropic and OpenAI Chat adapters already
-        drop such a response when they replay history, so the prompt is committed without it rather than
-        relying on every provider to accept a lone reasoning item or an empty assistant turn.
+        The refused response is not kept: the Anthropic and OpenAI Chat adapters already drop an empty or
+        reasoning-only response when they replay history, so the prompt is committed without it rather than
+        relying on every provider to accept one.
         """
         await self._fail_outstanding_tool_calls(turn, record=True)
         if not captured:

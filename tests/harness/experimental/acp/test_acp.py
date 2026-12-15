@@ -1023,6 +1023,11 @@ class TestStopReason:
     async def test_refusal_without_text_ends_the_turn_with_refusal(
         self, chunks: list[str | dict[int, DeltaThinkingPart]]
     ) -> None:
+        """A refusal with no text ends the turn with `refusal` and commits the prompt without the response.
+
+        Not a VCR test: no provider recording yields this refusal on demand, so it is synthesized with a
+        `FunctionModel` and a capability that marks the response `content_filter`.
+        """
         follow_up_messages: list[ModelMessage] = []
 
         async def refuse(
@@ -1057,7 +1062,11 @@ class TestStopReason:
 
     @pytest.mark.parametrize('after_tool_call', [False, True], ids=['second-turn', 'after-tool-call'])
     async def test_raised_refusal_keeps_the_history_it_did_not_append(self, after_tool_call: bool) -> None:
-        """`RaiseContentFilterError` raises before the refused response reaches history: nothing is dropped."""
+        """`RaiseContentFilterError` raises before the refused response reaches history: nothing is dropped.
+
+        Not a VCR test: no provider recording yields this refusal on demand, so it is synthesized with a
+        `FunctionModel` and a capability that marks the response `content_filter`.
+        """
         follow_up_messages: list[ModelMessage] = []
 
         async def stream(
@@ -1116,7 +1125,8 @@ class TestStopReason:
         """`RaiseContentFilterError` ends the turn with `refusal` for a response with text or tool calls too.
 
         The turn is stored without the response: no orphan tool call, and the refused response and its body
-        never reach the client.
+        never reach the client. Not a VCR test: no provider recording yields this refusal on demand, so it is synthesized with a
+        `FunctionModel` and a capability that marks the response `content_filter`.
         """
         follow_up_messages: list[ModelMessage] = []
         refusing = True
@@ -1169,7 +1179,11 @@ class TestStopReason:
         assert not any(isinstance(m, ModelResponse) for m in follow_up_messages)
 
     async def test_refusal_raised_before_the_request_keeps_the_earlier_response(self) -> None:
-        """A `ContentFilterError` raised before the turn's request is built drops no earlier response."""
+        """A `ContentFilterError` raised before the turn's request is built drops no earlier response.
+
+        Not a VCR test: no provider recording yields this refusal on demand, so it is synthesized with a
+        `FunctionModel` and a capability that marks the response `content_filter`.
+        """
         follow_up_messages: list[ModelMessage] = []
         armed = False
 

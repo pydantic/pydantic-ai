@@ -3895,16 +3895,33 @@ async def test_run_stream_error_closes_open_text():
 
 
 @pytest.mark.parametrize(
-    'chunks, raised',
+    'chunks, raised, expected_types',
     [
-        ([''], False),
-        ([{0: DeltaThinkingPart(content='I should refuse.')}], False),
-        (['I cannot help with that.'], True),
+        ([''], False, ['start', 'start-step', 'text-start', 'text-end', 'finish-step', 'finish', '[DONE]']),
+        (
+            [{0: DeltaThinkingPart(content='I should refuse.')}],
+            False,
+            [
+                'start',
+                'start-step',
+                'reasoning-start',
+                'reasoning-delta',
+                'reasoning-end',
+                'finish-step',
+                'finish',
+                '[DONE]',
+            ],
+        ),
+        (
+            ['I cannot help with that.'],
+            True,
+            ['start', 'start-step', 'text-start', 'text-delta', 'text-end', 'finish-step', 'finish', '[DONE]'],
+        ),
     ],
     ids=['empty', 'thinking-only', 'text-with-raise-capability'],
 )
 async def test_run_stream_content_filter_error_finishes_with_content_filter(
-    chunks: list[str | dict[int, DeltaThinkingPart]], raised: bool
+    chunks: list[str | dict[int, DeltaThinkingPart]], raised: bool, expected_types: list[str]
 ):
     """A `ContentFilterError` finishes as `content-filter` with no `error` chunk, whatever raised it.
 
@@ -3942,11 +3959,10 @@ async def test_run_stream_content_filter_error_finishes_with_content_filter(
     ]
 
     event_types = [e if isinstance(e, str) else e['type'] for e in events]
-    assert 'error' not in event_types
+    # No `error` chunk, and an open reasoning part closes before `finish`.
+    assert event_types == expected_types
     finish = next(e for e in events if not isinstance(e, str) and e['type'] == 'finish')
     assert finish['finishReason'] == 'content-filter'
-    if 'reasoning-start' in event_types:
-        assert event_types.index('reasoning-end') < event_types.index('finish')
 
 
 async def test_run_stream_error_closes_open_thinking():
