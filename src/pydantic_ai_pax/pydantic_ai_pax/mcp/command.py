@@ -136,12 +136,12 @@ class MCPCommand:
             lines = ['No MCP servers yet. /mcp install adds a stdio, http, or sse server; /mcp help lists commands.']
             return '\n'.join([*lines, *([trust] if trust else [])])
         width = max(len(entry.name) for entry in entries)
-        lines = ['MCP servers', f'  {"NAME":<{width}}  TYPE   STATE    SOURCE   UPTIME   STATUS']
+        lines = ['MCP servers', f'  {"NAME":<{width}}  TYPE   STATE    SOURCE   UPTIME       STATUS']
         for entry in entries:
             state = self.servers.state(entry)
             lines.append(
                 f'{_GLYPHS[state]} {entry.name:<{width}}  {entry.server.type:<5}  {state:<7}  '
-                f'{entry.source:<7}  {_uptime(self.servers.uptime(entry)):<7}  {self._summary(entry, state)}'
+                f'{entry.source:<7}  {_uptime(self.servers.uptime(entry)):<11}  {self._summary(entry, state)}'
             )
         running = sum(self.servers.state(entry) == 'running' for entry in entries)
         usable = sum(self.servers.state(entry) in ('running', 'ready') for entry in entries)

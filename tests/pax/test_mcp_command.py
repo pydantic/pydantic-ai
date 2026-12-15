@@ -854,5 +854,5 @@ def test_dashboard_uptime_reads_like_other_durations(tmp_path: Path, monkeypatch
     monkeypatch.setattr(command.servers, 'uptime', uptime)
     labels = {'stopped': '-', 'a': '59s', 'b': '1m', 'c': '1h 1m 1s', 'd': '1d'}
     rows = {line.split()[1]: line for line in command.dashboard().splitlines()[2:7]}
-    assert all(f'  user     {labels[name]:<7}  ' in row for name, row in rows.items())
+    assert all(f'  user     {labels[name]:<11}  ' in row for name, row in rows.items())
     assert rows.keys() == labels.keys()
