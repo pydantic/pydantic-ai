@@ -3,7 +3,6 @@
 from dataclasses import dataclass
 from enum import Enum
 from functools import partial
-from textwrap import fill
 
 from anyio import to_thread
 from rich.console import Console
@@ -18,8 +17,10 @@ from pydantic_ai_pax.models.chains import chain_name
 from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, Option, SettingsMenu
 from pydantic_ai_pax.ui.control_hints import fit_hints
 from pydantic_ai_pax.ui.menus.chain_menu import ChainChange, chain_details, edit_chain, rename_chain
+from pydantic_ai_pax.ui.menus.dialogs import preview_width, wrap
 from pydantic_ai_pax.ui.menus.field_menu import TERMINAL, RowHandlers, Runners, first_error, shown
 from pydantic_ai_pax.ui.menus.menu_worker import menu_key, run_worker
+from pydantic_ai_pax.ui.menus.slash_search import slash_search
 from pydantic_ai_pax.ui.rendering.rendering import markdown_style
 from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
 
@@ -64,7 +65,7 @@ _USAGE = (
 _DELETE_DETAILS = (
     'Remove this saved model and its\nper-model settings.\n\nProvider credentials are kept.\nThis cannot be undone.'
 )
-_HINTS = ('type to filter', 'Enter select', 'Ctrl+E edit chain', 'Ctrl+R rename chain', 'Ctrl+D/Del delete')
+_HINTS = ('Enter select', 'Ctrl+E edit chain', 'Ctrl+R rename chain', 'Ctrl+D/Del delete')
 
 
 def model_completions(context: CommandContext, args: list[str]) -> list[str]:
@@ -126,21 +127,21 @@ def build_model_picker(context: CommandContext, *, message: str = '', focus: obj
     # Headings and the status row have no value, so neither `None` target can land on them.
     rows = [(index, item.value) for index, item in enumerate(items) if not item.disabled]
     initial = next((index for target in (focus, current) for index, value in rows if value == target), 0)
-    return (
+    builder = (
         MenuBuilder('Select model')
         .style(markdown_style())
         .items(items)
-        .searchable()
         .initial_index(initial)
         .preview(partial(_picker_preview, chains=chains, protected=protected))
-        .on_key('ctrl-d', _delete_key)
-        .on_key('delete', _delete_key)
-        .on_key('ctrl-e', partial(_chain_key, EditChain))
-        .on_key('ctrl-r', partial(_chain_key, RenameChain))
-        .footer_hint(fit_hints(_HINTS, width=terminal_size()[0] - 1, last='Esc close'))
-        .key_source(menu_key)
-        .build()
     )
+    hotkeys = {
+        'ctrl-d': _delete_key,
+        'delete': _delete_key,
+        'ctrl-e': partial(_chain_key, EditChain),
+        'ctrl-r': partial(_chain_key, RenameChain),
+    }
+    footer = fit_hints(_HINTS, width=terminal_size()[0] - 1 - len('/ search - '), last='Esc close')
+    return slash_search(builder, footer=footer, key_source=menu_key, hotkeys=hotkeys)
 
 
 def _status(context: CommandContext, name: str, protected: dict[str, str]) -> str:
@@ -165,6 +166,10 @@ def _chain_key(action: type[EditChain] | type[RenameChain], menu: Menu, item: Me
 
 
 def _picker_preview(item: MenuItem, *, chains: dict[str, list[str]], protected: dict[str, str]) -> str:
+    return '\n'.join(wrap(_picker_details(item, chains=chains, protected=protected), preview_width()))
+
+
+def _picker_details(item: MenuItem, *, chains: dict[str, list[str]], protected: dict[str, str]) -> str:
     if item.disabled:
         return item.label
     if isinstance(item.value, str):
@@ -173,14 +178,14 @@ def _picker_preview(item: MenuItem, *, chains: dict[str, list[str]], protected: 
         )
         if (chain := chain_name(item.value)) is not None:
             lines = [item.value, '', *chain_details(chains.get(chain)), '', 'Enter selects this chain.']
-            lines += ['Ctrl+E changes its models,', 'Ctrl+R renames it.', '', fill(deletion, width=35)]
+            lines += ['Ctrl+E changes its models, Ctrl+R renames it.', '', deletion]
             return '\n'.join(lines)
-        return f'{item.value}\n\nEnter selects this model\nfor the next prompt.\n\n{fill(deletion, width=35)}'
+        return f'{item.value}\n\nEnter selects this model for the next prompt.\n\n{deletion}'
     if item.value is ModelPickerAction.NEW_CHAIN:
-        return 'Create a fallback chain:\nmodels tried in order, each\ntaking over when the one\nbefore it fails.'
+        return 'Create a fallback chain: models tried in order, each taking over when the one before it fails.'
     if item.value is ModelPickerAction.DECISION:
-        return 'Pick the decision model\nthat smart_search, relevance\ncompaction, and system_one\nuse, or turn it off.'
-    return 'Browse providers to add\nand select a model.'
+        return 'Pick the decision model that smart_search, relevance compaction, and system_one use, or turn it off.'
+    return 'Browse providers to add and select a model.'
 
 
 def _chain_action(context: CommandContext, value: object, runners: Runners) -> ChainChange | None:

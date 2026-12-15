@@ -1,6 +1,7 @@
 """The `/model` commands and menus, the catalog behind it, and per-model settings."""
 
 import sys
+from collections.abc import Callable
 from dataclasses import replace
 from io import StringIO
 from pathlib import Path
@@ -11,6 +12,7 @@ from genai_prices.data_snapshot import get_snapshot
 from genai_prices.types import Provider
 from pydantic import JsonValue, ValidationError
 from rich.console import Console
+from rich.text import Text
 from termflow.tui import MenuItem
 from termflow.tui.completion import CompleteEvent, Document
 from termflow.tui.keys import Key
@@ -30,8 +32,8 @@ from pydantic_ai_pax.models import model_catalog
 from pydantic_ai_pax.models.model_catalog import catalog, genai_prices_models, runnable_providers
 from pydantic_ai_pax.models.model_settings import ModelSettingsForm, model_settings_from_json
 from pydantic_ai_pax.runtime.session_runtime import create_shell
-from pydantic_ai_pax.ui.menus import model_menu
-from pydantic_ai_pax.ui.menus.field_menu import FieldMenu, Runners
+from pydantic_ai_pax.ui.menus import chain_menu, model_menu
+from pydantic_ai_pax.ui.menus.field_menu import TERMINAL, FieldMenu, Runners
 from pydantic_ai_pax.ui.menus.menu_worker import without_terminal
 from pydantic_ai_pax.ui.menus.model_menu import (
     ModelMenu,
@@ -49,6 +51,8 @@ from pydantic_ai_pax.ui.menus.model_picker import (
 )
 from pydantic_ai_pax.ui.menus.set_menu import SettingsSource
 from tests.pax.menu_script import QUIET, Script, make_context, pick, typed
+
+PICK_MEMBER = chain_menu._pick_member  # pyright: ignore[reportPrivateUsage]
 
 
 def test_catalog_merges_sources_and_only_lists_runnable_providers() -> None:
@@ -203,7 +207,7 @@ def test_settings_shortcut_does_not_consume_search(
 ) -> None:
     context, _ = make_context(tmp_path)
     menu = ModelMenu(context)
-    keys = iter(['s', shortcut])
+    keys = iter(['/', 's', shortcut])
     monkeypatch.setattr('pydantic_ai_pax.ui.menus.model_menu.menu_key', lambda: next(keys))
     widget = menu.build()
     result = widget.run()
@@ -501,7 +505,7 @@ async def test_delete_model_through_picker_keys(
     context.store.set('model', original)
     context.store.add_model(name='unused:model')
     context.store.save_model_settings('unused:model', {'max_tokens': 5})
-    pressed = iter([*'unused:', delete_key, 'down', 'enter', 'escape'])
+    pressed = iter(['/', *'unused:', delete_key, 'down', 'enter', 'escape'])
     monkeypatch.setattr('pydantic_ai_pax.ui.menus.model_picker.menu_key', lambda: next(pressed))
 
     assert await model_command(context, [], console=QUIET) == 'Deleted unused:model.'
@@ -511,15 +515,6 @@ async def test_delete_model_through_picker_keys(
     assert context.store.model_settings('unused:model') == {}
     assert model_completions(context, ['settings', '']) == [original]
     assert 'Deleted unused:model.' in capsys.readouterr().out
-
-
-def test_model_picker_search_still_accepts_d(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    context, _ = make_context(tmp_path)
-    context.store.add_model(name='unused:model')
-    pressed = iter([*'unused:', 'enter'])
-    monkeypatch.setattr('pydantic_ai_pax.ui.menus.model_picker.menu_key', lambda: next(pressed))
-    result = build_model_picker(context).run()
-    assert result.item is not None and result.item.value == 'unused:model'
 
 
 @pytest.mark.parametrize('delete_key', ['ctrl-d', 'delete'])
@@ -616,7 +611,7 @@ async def test_delete_confirmation_keeps_model_by_default(
 ) -> None:
     context, applied = make_context(tmp_path)
     context.store.add_model(name='unused:model')
-    pressed = iter([*'unused:', 'ctrl-d', *keys, 'escape'])
+    pressed = iter(['/', *'unused:', 'ctrl-d', *keys, 'escape'])
     monkeypatch.setattr('pydantic_ai_pax.ui.menus.model_picker.menu_key', lambda: next(pressed))
     assert await model_command(context, [], console=QUIET) == 'No changes.'
     assert 'unused:model' in context.store.models() and applied == []
@@ -872,3 +867,71 @@ def test_a_provider_without_models_says_so(
     monkeypatch.setattr('pydantic_ai_pax.ui.menus.model_menu.menu_key', lambda: next(keys))
     assert ModelMenu(context).for_provider('openrouter').build().run().cancelled
     assert 'No models for this provider.' in capsys.readouterr().out
+
+
+def _picked(result: MenuResult) -> object:
+    return None if result.cancelled or result.item is None else result.item.value
+
+
+def _provider(context: CommandContext) -> object:
+    return _picked(ModelMenu(context).build_providers().run())
+
+
+def _model_to_configure(context: CommandContext) -> object:
+    return _picked(build_model_settings_picker(context=context, current=None).run())
+
+
+def _picker_model(context: CommandContext) -> object:
+    return _picked(build_model_picker(context).run())
+
+
+def _chain_member(context: CommandContext) -> object:
+    return PICK_MEMBER(context, [], TERMINAL)
+
+
+@pytest.mark.parametrize(
+    ('module', 'choose', 'query', 'expected'),
+    [
+        ('model_menu', _provider, 'anthropic', 'anthropic'),
+        ('model_menu', _model_to_configure, 'gpt-5', 'openai:gpt-5'),
+        ('model_picker', _picker_model, 'gpt-5', 'openai:gpt-5'),
+        ('chain_menu', _chain_member, 'gpt-5', 'openai:gpt-5'),
+    ],
+)
+def test_model_menus_search_after_slash(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    module: str,
+    choose: Callable[[CommandContext], object],
+    query: str,
+    expected: str,
+) -> None:
+    """Plain letters do not filter and `/` starts the search; in the picker, which has hotkeys, the first Enter keeps the matches."""
+    context, _ = make_context(tmp_path)
+    context.store.add_model(name='openai:gpt-5')
+    enters = ['enter', 'enter'] if module == 'model_picker' else ['enter']
+    pressed = iter([*'zz', '/', *query, *enters])
+    monkeypatch.setattr(f'pydantic_ai_pax.ui.menus.{module}.menu_key', lambda: next(pressed))
+    assert choose(context) == expected
+    with pytest.raises(StopIteration):
+        next(pressed)
+    shown = capsys.readouterr().out
+    assert '/ search - Enter' in shown and 'type to filter -' not in shown
+
+
+@pytest.mark.parametrize('columns', [80, 120])
+def test_model_picker_preview_wraps_to_its_pane(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, columns: int) -> None:
+    """Termflow cuts preview lines at the pane, so the preview wraps to the pane's width, long names included."""
+    context, _ = make_context(tmp_path)
+    name = 'openrouter:anthropic/claude-sonnet-with-a-name-longer-than-the-pane'
+    context.store.add_model(name=name)
+    monkeypatch.setattr('pydantic_ai_pax.ui.menus.dialogs.terminal_size', lambda: (columns, 60))
+    menu = build_model_picker(context, focus=name)
+    menu._size = lambda: (columns, 60)  # pyright: ignore[reportPrivateUsage]
+    frame = Text.from_ansi('\n'.join(menu._frame())).plain.splitlines()  # pyright: ignore[reportPrivateUsage]
+    pane = [line.partition(' \u2502 ')[2] for line in frame if ' \u2502 ' in line]
+    assert name in ''.join(pane)
+    assert ' '.join(' '.join(pane).split()).endswith('removes this model and its settings after confirmation.')
+    if columns == 120:
+        assert any('Ctrl+D or Delete removes this model and its' in line for line in pane)
