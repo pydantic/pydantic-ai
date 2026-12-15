@@ -9,6 +9,8 @@ from bisect import bisect_left, bisect_right
 from functools import cache, lru_cache
 from itertools import pairwise
 
+from pydantic_ai.exceptions import UserError
+
 HIDDEN = re.compile(
     '[\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180b-\u180f\u200b-\u200f\u202a-\u202e\u2060-\u206f\u3164'
     '\ufe00-\ufe0f\ufeff\uffa0\ufff0-\ufff8\U0001bca0-\U0001bca3\U0001d173-\U0001d17a\U000e0000-\U000e0fff]'
@@ -25,6 +27,38 @@ FILLERS = re.compile('[\u115f\u1160\u3164\uffa0]')
 _NON_ASCII = re.compile(r'[^\x00-\x7f]+')
 
 _MAX_NON_STARTERS = 30
+
+MAX_ADDED_CHARS = 1_000_000
+"""The default `max_added_chars`: how many characters NFKC may add to text the detectors and `ArtifactScanner` match.
+
+NFKC can make text 18 times longer (U+FDFA), so matching over the fold could cost far more than the text's length.
+"""
+
+
+def check_max_added_chars(max_added_chars: int) -> None:
+    """Raise `UserError` unless `max_added_chars` is positive."""
+    if max_added_chars < 1:
+        raise UserError(f'max_added_chars must be positive, got {max_added_chars!r}.')
+
+
+def adds_past(text: str, max_added_chars: int) -> bool:
+    """Whether NFKC adds more than `max_added_chars` characters to `text`, normalizing no further than that.
+
+    The NFKC form of each 4,096-character slice is measured as `fold` takes it, in the Stream-Safe Text Format.
+    It stops early only once the rest of the text could not take the excess back: each composition removes at most
+    one of its characters. Characters cannot compose across a slice edge, so the count can come out a few
+    characters high per edge; never low.
+    """
+    if text.isascii():
+        return False
+    added = 0
+    for start in range(0, len(text), 4096):
+        piece = text[start : start + 4096]
+        caps = _caps(piece)
+        added += len(unicodedata.normalize('NFKC', _capped(piece, 0, len(piece), caps))) - len(piece) - len(caps)
+        if added - (len(text) - start - len(piece)) > max_added_chars:
+            return True
+    return added > max_added_chars
 
 
 def fold(text: str) -> str:
