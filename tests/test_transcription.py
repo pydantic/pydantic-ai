@@ -1150,6 +1150,11 @@ async def test_openai_shared_timestamps_timeout_and_profile_override():
     await whisper.transcribe(
         AUDIO, settings=OpenAITranscriptionSettings(timestamps=False, openai_response_format='json')
     )
+    await whisper.transcribe(
+        AUDIO, settings=OpenAITranscriptionSettings(timestamps='word', openai_response_format='verbose_json')
+    )
+    assert _form(requests[4])['response_format'] == 'verbose_json'
+    assert _form(requests[4])['timestamp_granularities[]'] == 'word'
 
     # Custom Azure deployment name can opt into multi-language hints via `profile=`.
     azure_requests: list[httpx2.Request] = []
