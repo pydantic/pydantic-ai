@@ -10,7 +10,6 @@ import weakref
 from collections.abc import AsyncIterable, Awaitable, Callable, Generator, Mapping, Sequence
 from contextlib import AbstractContextManager, AsyncExitStack, contextmanager, nullcontext, suppress
 from contextvars import ContextVar
-from copy import copy as shallow_copy
 from dataclasses import dataclass, field, replace
 from functools import partial
 from pathlib import Path
@@ -110,6 +109,12 @@ from pydantic_ai_pax.runtime.repl_state import ReplStates
 from pydantic_ai_pax.runtime.saved_metadata import saved_metadata
 from pydantic_ai_pax.runtime.sessions_db import is_lock_error
 from pydantic_ai_pax.runtime.task_prompts import TASK_PROMPT, TaskPrompt
+from pydantic_ai_pax.runtime.workspace_overrides import (
+    WorkspacePlan,
+    lower_local_workspace,
+    plan_workspace_overrides,
+    resolved_path,
+)
 from pydantic_ai_pax.runtime.workspace_trust import (
     WorkspaceTrust,
     folder_pax_picked,
@@ -1029,14 +1034,6 @@ def _submodule_paths(working_dir: Path) -> list[str]:
     return ['.'] if returncode or len(paths) > _MAX_SUBMODULES else paths
 
 
-def _resolved(path: Path) -> Path | None:
-    """`path` resolved; `None` when it cannot be, as for a symlink loop before Python 3.13."""
-    resolved = None
-    with suppress(OSError, RuntimeError):
-        resolved = path.resolve()
-    return resolved
-
-
 def untrusted_paths_authority(
     extra: Sequence[str], *, working_dir: str | Path, authority: Authority = 'operator'
 ) -> dict[str, Authority] | None:
@@ -1076,11 +1073,11 @@ def workspace_path_authority(
         untrusted_paths_authority(untrusted, working_dir=working_dir, authority=authority) or {}
     )
     root = Path(working_dir).resolve()
-    caps = [cap for path in lowered if (cap := _resolved(root / path))]
+    caps = [cap for path in lowered if (cap := resolved_path(root / path))]
     granted: dict[str, Authority] = {
         path: level
         for path, level in (global_files_authority(global_files, working_dir=working_dir) or {}).items()
-        if not ((resolved := _resolved(Path(path))) and any(resolved.is_relative_to(cap) for cap in caps))
+        if not ((resolved := resolved_path(Path(path))) and any(resolved.is_relative_to(cap) for cap in caps))
     }
     return {**granted, **lowered} or None
 
@@ -1143,8 +1140,18 @@ def agent_workspace(
     """
     if _conversation_supplies(configured, messages) or (own := _promotable(configured, folder, run_level)) is None:
         return None
+    return _set_up_agent_workspace(own, configured, folder, authority, path_authority)
+
+
+def _set_up_agent_workspace(
+    own: LocalWorkspace[DepsT],
+    configured: Sequence[AgentCapability[DepsT]],
+    folder: Path,
+    authority: Authority,
+    path_authority: Mapping[str, Authority] | None,
+) -> AbstractCapability[DepsT] | None:
     set_up: AbstractCapability[DepsT] = (
-        _lower_local_workspace(own, folder, authority=authority, path_authority=path_authority, apply_pax_paths=True)
+        lower_local_workspace(own, folder, authority=authority, path_authority=path_authority, apply_pax_paths=True)
         if own.authority == 'operator'
         else own
     )
@@ -1153,147 +1160,7 @@ def agent_workspace(
     return None if set_up is own else set_up
 
 
-def _lower_local_workspace(
-    own: LocalWorkspace[DepsT],
-    folder: Path,
-    *,
-    authority: Authority,
-    path_authority: Mapping[str, Authority] | None = None,
-    apply_pax_paths: bool = False,
-) -> LocalWorkspace[DepsT]:
-    """A copy of `own` at `authority` with its folder grants capped, leaving `own` untouched."""
-    own_root = Path(os.path.normpath(own.working_dir))
-    own_paths = _absolute(own.path_authority, own_root)
-    capped_own = _cap_own_path_authority(own_paths, own_root=own_root, folder=folder, authority=authority)
-    paths: dict[str, Authority] = (
-        {**_capped(_absolute(path_authority, folder), capped_own), **capped_own} if apply_pax_paths else capped_own
-    )
-    # A copy, not `replace`, which would drop a `with_authority` ceiling.
-    promoted = shallow_copy(own)
-    promoted.authority = authority
-    promoted.path_authority = paths or None
-    promoted.__post_init__()
-    return promoted
-
-
-def _within_folder(
-    written: Path, target: Path | None, own_real: Path, folder_real: Path, roots: Sequence[Path]
-) -> bool:
-    return (
-        target is None
-        or target.is_relative_to(own_real)
-        or target.is_relative_to(folder_real)
-        or any(written.is_relative_to(root) for root in roots)
-    )
-
-
-def _contains_folder(written: Path, target: Path, own_real: Path, folder_real: Path, roots: Sequence[Path]) -> bool:
-    return (
-        own_real.is_relative_to(target)
-        or folder_real.is_relative_to(target)
-        or any(root.is_relative_to(written) for root in roots)
-    )
-
-
-def _cap_own_path_authority(
-    own_paths: Mapping[str, Authority], *, own_root: Path, folder: Path, authority: Authority
-) -> dict[str, Authority]:
-    """Cap `own_paths` entries inside or containing the untrusted folder at `authority`, keeping `'none'` and outside grants."""
-    if not own_paths or authority == 'operator':
-        return dict(own_paths)
-    folder_norm = Path(os.path.normpath(folder))
-    own_real = _resolved(own_root) or own_root
-    folder_real = _resolved(folder_norm) or folder_norm
-    roots = tuple(dict.fromkeys((own_root, own_real, folder_norm, folder_real)))
-    capped: dict[str, Authority] = {}
-    has_elevating_ancestor = False
-    for path, level in own_paths.items():
-        written = Path(path)
-        target = _resolved(written)
-        if _within_folder(written, target, own_real, folder_real, roots):
-            capped[path] = min(level, authority, key=_RANK.__getitem__)
-            continue
-        capped[path] = level
-        if (
-            target is not None
-            and _RANK[level] > _RANK[authority]
-            and _contains_folder(written, target, own_real, folder_real, roots)
-        ):
-            has_elevating_ancestor = True
-    if has_elevating_ancestor:
-        # Cap each root spelling so an ancestor grant such as `'~'` cannot elevate the untrusted folder,
-        # without raising a folder already lowered by a closer ancestor.
-        root_levels = _capped({str(root): authority for root in roots}, capped)
-        for root, level in root_levels.items():
-            capped[root] = min(level, capped.get(root, level), key=_RANK.__getitem__)
-    return capped
-
-
-@dataclass(kw_only=True)
-class _WorkspaceRewriter(Generic[DepsT]):
-    """In-place `LocalWorkspace` rewriter for one run."""
-
-    folder: Path
-    authority: Authority
-    promotable: tuple[LocalWorkspace[DepsT], AbstractCapability[DepsT]] | None = None
-    lowered_non_promotable: bool = field(default=False, init=False)
-
-    def rewrite_leaf(self, workspace: LocalWorkspace[DepsT]) -> AbstractCapability[DepsT]:
-        if self.promotable is not None and workspace is self.promotable[0]:
-            return self.promotable[1]
-        if self.authority != 'operator' and workspace.authority == 'operator' and works_in(workspace, self.folder):
-            self.lowered_non_promotable = True
-            return _lower_local_workspace(workspace, self.folder, authority=self.authority)
-        return workspace
-
-
-@dataclass(frozen=True, kw_only=True)
-class _WorkspacePlan(Generic[DepsT]):
-    """In-place workspace rewrites computed off the event loop for one run."""
-
-    agent_capabilities: list[AbstractCapability[DepsT]] | None
-    run_capabilities: list[AgentCapability[DepsT]]
-    set_up_root: tuple[Path, str] | None
-
-
-def _rewrite_capability(
-    capability: AbstractCapability[DepsT],
-    transform: Callable[[LocalWorkspace[DepsT]], AbstractCapability[DepsT]],
-) -> AbstractCapability[DepsT]:
-    """Rewrite matching non-deferred `LocalWorkspace`s inside `capability`, keeping wrappers and groups in place."""
-    if capability.defer_loading is True:
-        return capability
-    if isinstance(capability, LocalWorkspace):
-        return transform(capability)
-    if isinstance(capability, WrapperCapability):
-        new_wrapped = _rewrite_capability(capability.wrapped, transform)
-        if new_wrapped is capability.wrapped:
-            return capability
-        copied = shallow_copy(capability)
-        copied.wrapped = new_wrapped
-        return copied
-    if isinstance(capability, CombinedCapability):
-        replaced = capability.visit_and_replace(lambda child: _rewrite_capability(child, transform))
-        assert replaced is not None
-        return replaced
-    return capability
-
-
-def _rewrite_run_capabilities(
-    run_caps: Sequence[AgentCapability[DepsT]], folder: Path, authority: Authority
-) -> list[AgentCapability[DepsT]]:
-    if authority == 'operator':
-        return list(run_caps)
-    rewriter = _WorkspaceRewriter[DepsT](folder=folder, authority=authority)
-    return [
-        _rewrite_capability(cast('AbstractCapability[DepsT]', cap), rewriter.rewrite_leaf)
-        if isinstance(cap, AbstractCapability)
-        else cap
-        for cap in run_caps
-    ]
-
-
-def _plan_workspace_overrides(
+def _prepare_workspace_plan(
     agent_caps: Sequence[AbstractCapability[DepsT]] | None,
     run_caps: Sequence[AgentCapability[DepsT]],
     configured: Sequence[AgentCapability[DepsT]],
@@ -1303,7 +1170,7 @@ def _plan_workspace_overrides(
     run_level: Sequence[AgentCapability[DepsT]],
     authority: Authority,
     path_authority: Mapping[str, Authority] | None,
-) -> _WorkspacePlan[DepsT]:
+) -> WorkspacePlan[DepsT]:
     """Compute in-place agent and run-level `LocalWorkspace` rewrites; resolves links, so call off the event loop."""
     if agent_caps is None and authority != 'operator':
         raise UserError(
@@ -1311,53 +1178,13 @@ def _plan_workspace_overrides(
             'Launch Pax in a trusted folder or use `/trust yes` if you trust this folder.'
         )
     if _conversation_supplies(configured, messages):
-        return _WorkspacePlan(agent_capabilities=None, run_capabilities=list(run_caps), set_up_root=None)
-    promotable_set_up = agent_workspace(
-        configured, folder, messages, run_level=run_level, authority=authority, path_authority=path_authority
-    )
-    if promotable_set_up is None and authority == 'operator':
-        return _WorkspacePlan(agent_capabilities=None, run_capabilities=list(run_caps), set_up_root=None)
-    promotable = _promotable(configured, folder, run_level) if promotable_set_up is not None else None
-    paired = (promotable, promotable_set_up) if promotable is not None and promotable_set_up is not None else None
-    set_up_root = (folder, os.path.normpath(promotable.working_dir)) if promotable is not None else None
-    agent_rewriter = _WorkspaceRewriter(folder=folder, authority=authority, promotable=paired)
-    rewritten = (
-        [_rewrite_capability(cap, agent_rewriter.rewrite_leaf) for cap in agent_caps or ()]
-        if authority != 'operator'
-        else []
-    )
-    run = _rewrite_run_capabilities(run_caps, folder, authority)
-    if not agent_rewriter.lowered_non_promotable and promotable_set_up is not None:
-        run.append(promotable_set_up)
-    return _WorkspacePlan(
-        agent_capabilities=rewritten if agent_rewriter.lowered_non_promotable else None,
-        run_capabilities=run,
-        set_up_root=set_up_root,
-    )
-
-
-_RANK: dict[Authority, int] = {'none': 0, 'user': 1, 'operator': 2}
-
-
-def _absolute(paths: Mapping[str, Authority] | None, root: Path) -> dict[str, Authority]:
-    """`paths` made absolute under `root`; two spellings of one path keep the lower level."""
-    merged: dict[str, Authority] = {}
-    for path, level in (paths or {}).items():
-        key = os.path.normpath(root / path)
-        merged[key] = min(level, merged.get(key, level), key=_RANK.__getitem__)
-    return merged
-
-
-def _capped(granted: Mapping[str, Authority], limits: Mapping[str, Authority]) -> dict[str, Authority]:
-    """`granted` with each level kept at most that of the longest entry of `limits` containing it, links resolved."""
-    real = {limit: _resolved(Path(limit)) or Path(limit) for limit in limits}
-    capped: dict[str, Authority] = {}
-    for path, level in granted.items():
-        target = _resolved(Path(path)) or Path(path)
-        if within := [limit for limit in limits if target.is_relative_to(real[limit])]:
-            level = min(level, limits[max(within, key=lambda limit: len(real[limit].parts))], key=_RANK.__getitem__)
-        capped[path] = level
-    return capped
+        return WorkspacePlan(agent_capabilities=None, run_capabilities=list(run_caps), set_up_root=None)
+    paired = None
+    if (own := _promotable(configured, folder, run_level)) is not None:
+        replacement = _set_up_agent_workspace(own, configured, folder, authority, path_authority)
+        if replacement is not None:
+            paired = (own, replacement)
+    return plan_workspace_overrides(agent_caps, run_caps, folder, authority=authority, paired=paired)
 
 
 def interrupted_history(messages: Sequence[ModelMessage]) -> list[ModelMessage]:
@@ -2716,7 +2543,7 @@ class Session(Generic[DepsT, OutputT]):
         path_authority = session_paths if folder == Path(self.workspace) else await path_authority_in(folder)
         plan = await to_thread.run_sync(
             partial(
-                _plan_workspace_overrides,
+                _prepare_workspace_plan,
                 self._agent_root_capabilities(),
                 capabilities,
                 configured,
