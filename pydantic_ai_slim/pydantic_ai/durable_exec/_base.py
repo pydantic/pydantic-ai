@@ -2808,7 +2808,7 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         )
 
     @asynccontextmanager
-    async def _model_request_dispatch_scope(self, ctx: RunContext[AgentDepsT], model: Model) -> AsyncIterator[None]:
+    async def _model_request_dispatch_scope(self, ctx: RunContext[AgentDepsT], model: Model) -> AsyncGenerator[None]:
         """Entered on the workflow side around dispatching a model request's unit.
 
         An engine whose cache key is computed before its unit runs, like Prefect's, resolves the request's

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import AsyncGenerator, AsyncIterator, Callable
+from collections.abc import AsyncGenerator, Callable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager, nullcontext
 from typing import Any
 
@@ -117,7 +117,7 @@ class PrefectModel(WrapperModel):
         self._wrapped_cancel_suspended_response = cancel_suspended_response_task
 
     @asynccontextmanager
-    async def _dispatch(self, run_context: RunContext[Any] | None) -> AsyncIterator[TaskConfig]:
+    async def _dispatch(self, run_context: RunContext[Any] | None) -> AsyncGenerator[TaskConfig]:
         """Resolve the request's `resolve_model_settings` settings in the flow, for its task's cache key and body.
 
         Prefect computes the key before the task runs. Outside a flow, the agent graph already added them.

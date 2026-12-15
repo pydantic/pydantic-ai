@@ -37,8 +37,8 @@ with try_import() as imports_successful:
     from prefect.results import ResultRecord
     from prefect.settings import PREFECT_RESULTS_LOCAL_STORAGE_PATH, temporary_settings
 
-    from pydantic_ai.durable_exec.prefect import (  # pyright: ignore[reportDeprecated]
-        PrefectAgent,
+    from pydantic_ai.durable_exec.prefect import (
+        PrefectAgent,  # pyright: ignore[reportDeprecated]
         PrefectDurability,
         _request_settings as prefect_request_settings,
     )

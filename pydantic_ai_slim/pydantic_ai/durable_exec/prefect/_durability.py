@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncGenerator, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime
@@ -248,7 +248,7 @@ class PrefectDurability(BaseDurabilityCapability[AgentDepsT]):
         _stamp_response_provenance(response, messages)
 
     @asynccontextmanager
-    async def _model_request_dispatch_scope(self, ctx: RunContext[AgentDepsT], model: Model) -> AsyncIterator[None]:
+    async def _model_request_dispatch_scope(self, ctx: RunContext[AgentDepsT], model: Model) -> AsyncGenerator[None]:
         # Prefect computes the task's cache key before the task runs, so the settings are resolved here, in the flow,
         # for the key to include their digest, and handed to the task without becoming one of its parameters.
         with dispatch_request_settings(await resolve_request_settings(ctx, model)):

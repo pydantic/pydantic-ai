@@ -12,7 +12,7 @@ import hashlib
 import json
 import math
 import warnings
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -105,7 +105,7 @@ def _warn_uncacheable() -> None:
 
 
 @contextmanager
-def dispatch_request_settings(settings: ModelSettings | None) -> Iterator[DispatchedRequestSettings]:
+def dispatch_request_settings(settings: ModelSettings | None) -> Generator[DispatchedRequestSettings]:
     """Hand `settings` to the model request task dispatched inside this block."""
     if not settings:
         dispatched = DispatchedRequestSettings(settings, digest=None, cacheable=True)
