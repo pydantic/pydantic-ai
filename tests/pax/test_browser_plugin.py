@@ -583,7 +583,14 @@ def test_settings_menu_edits_every_setting() -> None:
     assert host.settings(BrowserSettings) == BrowserSettings()
 
 
-def test_settings_reject_blank_allowed_domains() -> None:
+@pytest.mark.parametrize('domains', [[], [' ']])
+def test_settings_reject_blank_allowed_domains(domains: list[str]) -> None:
     """Not a VCR test: `BrowserSettings` validation fails before any model request, so there is nothing to record."""
     with pytest.raises(ValidationError, match='Name at least one domain'):
-        BrowserSettings.model_validate({'allowed_domains': [' ']})
+        BrowserSettings.model_validate({'allowed_domains': domains})
+
+
+def test_settings_strip_allowed_domains() -> None:
+    """Not a VCR test: `BrowserSettings` validation runs before any model request, so there is nothing to record."""
+    settings = BrowserSettings.model_validate({'allowed_domains': [' example.com ', ' ']})
+    assert settings.allowed_domains == ['example.com']
