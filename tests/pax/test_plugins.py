@@ -1,6 +1,7 @@
 """Declarative plugins: settings, host events, capabilities, commands, and renderers."""
 
 import ast
+import importlib
 import inspect
 import io
 import re
@@ -373,7 +374,9 @@ def test_what_a_plugin_declares_lists_every_contribution() -> None:
 def test_documented_imports_resolve(guide: str) -> None:
     text = (Path(__file__).parents[2] / 'src' / 'pydantic_ai_pax' / guide).read_text()
     for module, names in re.findall(r'^from (pydantic_ai_pax[\w.]*) import ([\w, ]+)$', text, re.MULTILINE):
-        exec(f'from {module} import {names}', {})
+        imported = importlib.import_module(module)
+        for name in names.split(','):
+            getattr(imported, name.strip())
 
 
 def test_authoring_submodules_export_only_what_plugins_re_exports() -> None:
