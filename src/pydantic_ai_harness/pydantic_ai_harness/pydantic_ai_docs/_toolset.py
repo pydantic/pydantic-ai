@@ -148,13 +148,16 @@ class PydanticAIDocsToolset(FunctionToolset[AgentDepsT]):
         return text
 
     async def _read_local(self, ctx: RunContext[AgentDepsT], file: str) -> str | None:
-        """Return the local checkout's `file`, or `None` to fall back to remote."""
+        """Return the local checkout's `file`, or `None` to fall back to remote, as for a link out of the checkout."""
         if self._local_docs_path is None:
             return None
-        local_path = self._local_docs_path / file
-        path = await ctx.workspace.resolve(workspace_path(local_path))
+        workspace = ctx.workspace
+        root = await workspace.realpath(await workspace.resolve(workspace_path(self._local_docs_path)))
+        path = await workspace.realpath(await workspace.resolve(workspace_path(self._local_docs_path / file)))
+        if workspace.paths.commonpath([root, path]) != root:
+            return None
         try:
-            return await ctx.workspace.read_text(path)
+            return await workspace.read_text(path)
         except (FileNotFoundError, IsADirectoryError, NotADirectoryError):
             return None
 
