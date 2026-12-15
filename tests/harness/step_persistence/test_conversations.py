@@ -27,7 +27,14 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai_harness import HarnessDeprecationWarning
 from pydantic_ai_harness.media import MediaStore
-from pydantic_ai_harness.step_persistence import ContinuableSnapshot, EventKind, RunRecord, SqliteStepStore, StepEvent
+from pydantic_ai_harness.step_persistence import (
+    ContinuableSnapshot,
+    EventKind,
+    RunRecord,
+    SqliteStepStore,
+    StepEvent,
+    ToolEffectRecord,
+)
 from pydantic_ai_harness.step_persistence.conversations import (
     ConversationSummary,
     SessionConflict,
@@ -336,7 +343,10 @@ async def test_delete_removes_run_data_but_not_other_conversations(tmp_path: Pat
 
 
 async def test_delete_removes_delegated_runs(tmp_path: Path) -> None:
-    """Delegated runs are saved under their task's ID, linked to the conversation only through `parent_run_id`."""
+    """Delegated runs are saved under their task's ID, linked to the conversation only through `parent_run_id`.
+
+    Not a VCR test: local SQLite state, with no model request.
+    """
     store = SqliteSessionStore(database=tmp_path / 'sessions.db')
     gone = await store.save(summary=ConversationSummary(workspace='/a'), messages=[])
     kept = await store.save(summary=ConversationSummary(workspace='/a'), messages=[])
@@ -355,11 +365,11 @@ async def test_delete_removes_delegated_runs(tmp_path: Path) -> None:
     assert await steps.list_events(run_id='grandchild') == []
 
 
-async def test_prune_runs_deletes_finished_runs_before_the_cutoff(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Runs a head may recover from, or with a kept run below them, stay; offsets compare as instants."""
-    monkeypatch.setattr(conversations_module, '_PRUNE_BATCH', 2)
+async def test_prune_runs_deletes_finished_runs_before_the_cutoff(tmp_path: Path) -> None:
+    """Runs a head may recover from, or with a kept run below them, stay; offsets compare as instants.
+
+    Not a VCR test: local SQLite state, with no model request.
+    """
     store = SqliteSessionStore(database=tmp_path / 'sessions.db')
     assert await store.prune_runs(finished_before=datetime.now(UTC)) == 0
     messages: list[ModelMessage] = [
@@ -389,10 +399,19 @@ async def test_prune_runs_deletes_finished_runs_before_the_cutoff(
         await steps.register_run(RunRecord(run_id=run_id, conversation_id=head.id, parent_run_id=parent))
         await steps.append_event(StepEvent(run_id=run_id, kind='run_started', step_index=0, timestamp=at))
         history: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart(f'only in {run_id}')])]
-        await steps.save_snapshot(ContinuableSnapshot(run_id=run_id, step_index=0, messages=history))
+        await steps.save_snapshot(
+            ContinuableSnapshot(run_id=run_id, step_index=0, messages=history, idempotency_key='step-0')
+        )
+        await steps.record_tool_effect(
+            ToolEffectRecord(tool_call_id='call', tool_name='shell', run_id=run_id, status='completed')
+        )
         if end is not None:
             await steps.append_event(StepEvent(run_id=run_id, kind=end, step_index=1, timestamp=at))
     assert await store.prune_runs(finished_before=cutoff) == 4
+    kept = ['new-child', 'new-done', 'old-parent', 'old-running', 'recover']
+    with closing(sqlite3.connect(store.database)) as conn:
+        for table in ('tool_effects', 'snapshot_idempotency_keys'):
+            assert sorted(row[0] for row in conn.execute(f'SELECT run_id FROM {table}')) == kept
     assert sorted(run.run_id for run in await steps.list_runs()) == [
         'new-child',
         'new-done',
@@ -409,16 +428,11 @@ async def test_prune_runs_deletes_finished_runs_before_the_cutoff(
     assert await store.prune_runs(finished_before=cutoff) == 0
 
 
-async def test_prune_runs_deletes_deep_chains_children_first(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A chain deeper than the recursion limit prunes, each batch below the runs of the next."""
-    batches: list[list[str]] = []
-    delete_runs = conversations_module._delete_runs  # pyright: ignore[reportPrivateUsage]
+async def test_prune_runs_deletes_deep_chains_children_first(tmp_path: Path) -> None:
+    """A chain deeper than the recursion limit prunes, every run after the runs below it.
 
-    def record(conn: sqlite3.Connection, runs: list[tuple[str]]) -> int:
-        batches.append([run_id for (run_id,) in runs])
-        return delete_runs(conn, runs)
-
-    monkeypatch.setattr(conversations_module, '_delete_runs', record)
+    Not a VCR test: local SQLite state, with no model request.
+    """
     store = SqliteSessionStore(database=tmp_path / 'sessions.db')
     steps = SqliteStepStore(database=store.database)
     await steps.register_run(RunRecord(run_id='0'))
@@ -433,8 +447,12 @@ async def test_prune_runs_deletes_deep_chains_children_first(tmp_path: Path, mon
             "INSERT INTO events (run_id, kind, step_index, timestamp, metadata) VALUES (?, 'run_completed', 0, ?, '{}')",
             [(str(i), old) for i in range(depth)],
         )
+        conn.execute(
+            'CREATE TRIGGER parent_last BEFORE DELETE ON runs '
+            'WHEN EXISTS (SELECT 1 FROM runs WHERE parent_run_id = OLD.run_id) '
+            "BEGIN SELECT RAISE(ABORT, 'deleted a parent first'); END"
+        )
     assert await store.prune_runs(finished_before=datetime.now(UTC)) == depth
-    assert [int(run_id) for batch in batches for run_id in batch] == list(reversed(range(depth)))
 
 
 async def test_stale_naming_usage_is_still_accounted(tmp_path: Path) -> None:
