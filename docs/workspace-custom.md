@@ -284,8 +284,6 @@ Supply it from a capability's [`get_workspace`](#supplying-a-workspace-from-a-ca
 - Reuse one provider client across a run's operations, rather than opening and closing one per call. Close a
   client the backend opened itself when the run ends, from the capability's `wrap_run`, and never close one
   the caller passed in.
-- Make no more provider calls per operation than it needs. Each call crosses the network to the provider's
-  region, so a write that takes four calls waits on four network trips instead of one.
 - Raise `WorkspaceUnavailableError` for a `ref` whose environment is gone, and never create a replacement.
 - Never destroy the environment when a run ends, and never stop a process a command detached into its own
   session. [`Shell`](harness/shell.md) background jobs rely on that.
