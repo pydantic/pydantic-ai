@@ -705,7 +705,7 @@ async def test_auto_asks_before_hiding_a_live_session(tmp_path: Path, config_hom
     assert RAN == []
 
 
-@pytest.mark.parametrize('name', ['config.db', 'sessions.db'])
+@pytest.mark.parametrize('name', ['config.db', 'sessions.db', 'plugins/mine.py'])
 async def test_auto_asks_before_a_write_through_a_symlinked_database_folder(
     tmp_path: Path, config_home: Path, name: str
 ) -> None:
