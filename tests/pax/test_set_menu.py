@@ -410,6 +410,7 @@ async def test_flow_stops_on_cancel(tmp_path: Path) -> None:
         lists=[pick('run.request_limit'), MenuResult(item=None)], choices=[], texts=[TextInputResult(cancelled=True)]
     )
     assert await run_flow_async(FieldMenu(SettingsSource(context)), script.runners) == []
+    assert script.opened == ['list', 'text', 'list']
 
 
 async def test_save_and_close_is_the_last_row_and_leaves_with_edits_saved(
@@ -431,15 +432,6 @@ async def test_save_and_close_is_the_last_row_and_leaves_with_edits_saved(
     assert await run_flow_async(menu, script.runners) == ['Saved display.thinking. Applied.']
     assert context.store.overrides() == {'display.thinking': False}
     assert script.opened == ['list', 'choice', 'list']
-
-
-async def test_async_flow_matches_the_sync_one_without_submenus(tmp_path: Path) -> None:
-    context, _ = make_context(tmp_path)
-    script = Script(
-        lists=[pick('run.request_limit'), MenuResult(item=None)], choices=[], texts=[TextInputResult(cancelled=True)]
-    )
-    assert await run_flow_async(FieldMenu(SettingsSource(context)), script.runners) == []
-    assert script.opened == ['list', 'text', 'list']
 
 
 async def test_open_menu_runs_in_a_thread(tmp_path: Path) -> None:
