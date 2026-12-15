@@ -387,7 +387,8 @@ def test_no_warning_unless_the_tool_asks_for_strict(case: str):
 def test_non_constraint_keywords_do_not_warn(schema: JsonSchema, expected_warning: str | None):
     """Keywords that annotate a schema aren't constraints, but an argument named `default` keeps its constraints.
 
-    A `oneOf` the SDK rewrites as an `anyOf` of the same members keeps what it says.
+    A `oneOf` the SDK rewrites as an `anyOf` of the same members keeps what it says, and a `type` it drops beside a
+    literal `enum` or `const` restricts no more than the literals do.
 
     Unit (not VCR): the warning is raised while the request parameters are prepared, before any request is sent.
     """
