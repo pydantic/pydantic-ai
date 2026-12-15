@@ -872,7 +872,7 @@ def test_keep_latest_must_name_declared_fields() -> None:
     with pytest.raises(UserError, match=r"not a string: pass `keep_latest=\('board',\)`"):
 
         @dataclass(kw_only=True)
-        class Bare(DataCapabilityPart, namespace='ok', tag='x', keep_latest='board'):  # pyright: ignore[reportArgumentType]
+        class Bare(DataCapabilityPart, namespace='ok', tag='x', keep_latest='board'):
             board: str
 
 

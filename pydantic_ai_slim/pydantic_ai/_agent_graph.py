@@ -7002,7 +7002,7 @@ def _keep_loaded_state_across_response_compaction(
     surviving = [
         part
         for message in keep_surviving_parts(history[:index], history, kept_from=len(history))
-        if id(message) not in existing
+        if isinstance(message, _messages.ModelRequest) and id(message) not in existing
         for part in message.parts
     ]
     kept = len(request.parts) - len(delivered)
