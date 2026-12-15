@@ -155,7 +155,7 @@ readable only by you. Do not put secrets in it: write `$VAR` or `${VAR}` in an
 `env` or `headers` value and Pax fills it from its own environment when it
 connects, so the file holds only the reference; a server whose variable is
 unset shows as `error` until you set it. Stdio server stderr goes to `mcp_logs/NAME.log` next to
-`mcp.json`, which `/mcp logs` reads. The file shape is:
+`mcp.json`, which `/mcp logs` reads and `/mcp remove` deletes. The file shape is:
 
 ```json
 {"servers": {"local": {"type": "stdio", "command": "uvx", "args": ["my-mcp-server"], "env": {"TOKEN": "$MY_TOKEN"}},
@@ -529,7 +529,7 @@ done
 
 **Conversation.** The current conversation ID goes to `session_id` beside the status
 file, and to `$XDG_STATE_HOME/pydantic-ai-pax/aoe/<id>` (default
-`~/.local/state/pydantic-ai-pax/aoe/<id>`, mode 0600). When AoE restarts the session,
+`~/.local/state/pydantic-ai-pax/aoe/<id>`, mode 0600), which deleting the conversation removes. When AoE restarts the session,
 Pax starts empty, so the plugin resumes the conversation recorded there and shows its
 history, as `/resume ID` does; `--resume`,
 `--continue` when it finds a session, `--session-id`, and `--fork-session` take precedence
@@ -1024,7 +1024,7 @@ With browser sign-in, the key row is hidden. Choosing it signs in right away,
 behind a waiting screen that Esc cancels, unless you are already signed in.
 Tokens belong to one endpoint, so choosing an Access you are not signed in for
 signs in again the same way. `/linear login` signs in again later,
-`/linear logout` signs out, and `/linear` shows whether you are signed in. Tokens
+`/linear logout` signs out, and `/linear` shows how Linear connects, key or sign-in. Tokens
 go to the keyring the way `/mcp` OAuth tokens do. Loading and prompts never open
 the browser: until you sign in, runs have no Linear tools and the session start
 says how to sign in.
@@ -1501,7 +1501,10 @@ compatibility. Set `"sub_agents": true` in `/plugins configure coder` to opt in;
 explicit `false` remains an opt-out. **Unrestricted filesystem** in
 `/plugins configure coder` decides whether the file tools reach any path on this
 machine (`true`, the stock default) or only the launch directory (`false`). It
-saves `unrestricted_filesystem` in the `coder` declaration. Supplied agents are not rebuilt: their plugins
+saves `unrestricted_filesystem` in the `coder` declaration. Resetting a row (`R`) in that menu restores
+the launch's built-in value (`unrestricted_filesystem: true`, `agent_folders: ["agents"]`, and `sub_agents`
+as `STOCK_PLUGINS` or `DEFAULT_PLUGINS` sets it), not the model's default; the menu also has **Task control**
+(`task_control`) and **Instructions** (`instructions`) rows; Instructions opens a multi-line editor. Supplied agents are not rebuilt: their plugins
 are still run-level capabilities, so self-delegation requires binding `Coder` and
 the capabilities it should carry when constructing that agent.
 
@@ -2278,7 +2281,8 @@ repository, ref, branch, folder, creation time, teardown, and `conversation`, th
 orchestrator runs there, if any. Every Pax reads the same folders, so a workspace made in one
 session can be destroyed from another. `destroy` removes only a checkout named after the workspace
 directly inside the folder it was made in, through `git worktree remove`, which also refuses
-anything that is not a worktree.
+anything that is not a worktree. A `create` whose record fails to save, or is cancelled, removes its
+checkout and deletes its new branch.
 
 **From another plugin.** `pydantic_ai_pax.builtin_plugins.workspaces` exports `Workspaces`, what
 `/workspaces` calls, built from the kinds: `Workspaces(kinds=settings.kinds)`. Read the user's kinds
@@ -2287,7 +2291,8 @@ from `host.plugins` (the `workspaces` row's `settings`, a `WorkspacesSettings`).
 `base`), `attach(id, conversation)`, which records the session run there, and
 `destroy(id, live=host.live)`, which closes the live sessions in the checkout before it removes it
 (refusing, with none closed, when the session asking is one of them), each returning
-a `Workspace` record. A new backend implements `backend.Backend`: `create` and `destroy`.
+a `Workspace` record. A new backend implements `backend.Backend`: `create` and `destroy(workspace, *, branch=False)`,
+which with `branch=True`, as a failed or cancelled `create` calls it, also deletes the new branch.
 `configured(host.plugins)` builds that `Workspaces` from the loaded plugin's settings, or returns
 `None` while it is off.
 
@@ -2398,6 +2403,7 @@ MCP server, acting as the account behind a token, each named `github_` plus the 
 settings menu. To change the settings later, run `/plugins configure github` or
 press `c` on it in `/plugins`. The same menu opens in the web UI's plugins
 panel, with the sign-in, key, and host steps shown as dialogs in the page.
+`/github` says where the token comes from, or why there is none.
 You never need to reinstall it.
 
 The menu is the [shared field editor](docs/writing-plugins.md#offer-a-settings-menu-def-settings_menuself)
@@ -2483,7 +2489,7 @@ The settings menu is full-screen with one row per setting. Up/Down moves, Space
 cycles eligible choices, Enter edits a row, `r` puts a row back to its default, and
 **Save & close** or Esc leaves. Each change is saved to the plugin's declaration as soon as you make it and applies
 from the next turn, without reloading. Run `/google_workspace` again at any time
-to change a setting or pick a different key. The same rows show in the
+to change a setting or pick a different key; `/google_workspace status` shows the key and options without opening it. The same rows show in the
 [web UI](#web-this-session-in-your-browser)'s plugins panel, where Access token key
 and Products have a **Change…** button: the key picker, the masked token prompt,
 and the products checklist open as dialogs in the page.
@@ -2547,7 +2553,7 @@ in, so only Member and Admin users with Pylon's `MCP Access` role can use it.
 
 Turning the plugin on opens its settings menu, like any plugin with a
 [settings menu](docs/writing-plugins.md#offer-a-settings-menu-def-settings_menuself). `c` in
-`/plugins`, `/plugins configure pylon`, and `/pylon` reopen it at any time to
+`/plugins` and `/plugins configure pylon` reopen it at any time to
 change anything, including the key. Press `/` to search the rows. Outside search,
 Space cycles eligible choices, Enter edits a row, and `R` restores its default.
 **Save & close** leaves the menu; Esc clears a filter first, then leaves. Each
@@ -2564,7 +2570,7 @@ the browser sign-in's waiting screen as dialogs in the page.
 | Read-only tools (`read_only`) | `false` | keep only the tools Pylon's server labels read-only |
 | Server instructions (`include_instructions`) | `true` | pass Pylon's own server instructions to the agent |
 
-`/pylon status` prints the current setup without opening the menu, and
+`/pylon` (or `/pylon status`) prints the current setup without opening the menu, and
 `/pylon key` goes straight to the key picker. A declaration can also carry the
 settings as JSON, since none of them are secret:
 
@@ -2656,7 +2662,7 @@ Tokens are kept out of plugin settings, which are stored in plaintext:
   browser opens right away, behind a waiting screen. Esc
   cancels it, and a failed sign-in is reported in the menu. `/day_ai login`
   signs in the same way at any time, `/day_ai logout` signs out, and `/day_ai`
-  shows whether you are signed in. Loading and prompts never open the browser:
+  shows whether you are signed in, or which key a key setup uses. Loading and prompts never open the browser:
   until you sign in, runs have no Day AI tools and the session start says how to
   sign in. Signing in applies to the next prompt, without a reload.
 
@@ -2736,7 +2742,7 @@ settings is left as it is.
 
 Turning it on (Space in `/plugins`, `/plugins enable slack`, or `/plugins add`),
 or pressing `c` on it in `/plugins`, opens its settings menu. `/plugins configure slack`
-reopens it later, with no reinstall. Press `/` to search. Outside search, Space
+reopens it later, with no reinstall, and `/slack` shows how Slack connects. Press `/` to search. Outside search, Space
 cycles eligible choices, Enter edits the highlighted row, and `R` resets it.
 **Save & close** closes; Esc clears a filter first, then closes. The same menu
 shows in the [web UI](#web-this-session-in-your-browser)'s Plugins panel, where
@@ -2891,7 +2897,7 @@ turning it on (Space in `/plugins`, or `/plugins enable grain`) opens its
 settings menu. Until you have closed the menu in the terminal once, changed a
 setting, or chosen the token source, loading it prints a line pointing there.
 
-`/grain`, `c` in `/plugins`, or `/plugins configure grain` opens the settings
+`c` in `/plugins` or `/plugins configure grain` opens the settings
 menu. Space cycles eligible choices, Enter edits a row, `r` resets it to its default,
 and Esc or **Save & close** leaves the menu. Each change is saved to the plugin's settings at once
 and applies to the next prompt. Reopen it any time to change a setting or pick a
@@ -2939,7 +2945,7 @@ the first of these that applies:
    again. Loading and prompts never open the browser: until you sign in, runs
    have no Grain tools and the session start says how to sign in.
 
-`/grain status` says which of the three this session uses. `/grain logout`
+`/grain` (or `/grain status`) says which of the three this session uses. `/grain logout`
 forgets the browser sign-in, so Grain has no tools until `/grain login`. It cannot revoke `GRAIN_ACCESS_TOKEN` (unset it,
 then `/plugins reload grain`) or a `/keys` entry (pick "No API key").
 
@@ -3049,6 +3055,8 @@ narrows it further, to the sites you list and their subdomains:
 ```text
 /plugins add browser pydantic_ai_pax.builtin_plugins.browser '{"allowed_domains": ["example.com"]}'
 ```
+
+`/plugins configure browser` edits the same four settings in a menu.
 
 Neither is a security boundary. The allowlist bounds navigation and the requests a
 page's scripts use to send data (`fetch`, XHR, WebSocket, `sendBeacon`), not the

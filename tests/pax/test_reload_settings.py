@@ -55,6 +55,8 @@ class Case:
     expected: object
     flag: str | None = None
     """The `--model` flag Pax was launched with."""
+    saved: dict[str, str | bool | int] = field(default_factory=dict[str, str | bool | int])
+    """Settings saved outside the session, as `pax config set` from a shell saves them."""
     project: dict[str, bool] = field(default_factory=dict[str, bool])
     """What the project file sets, all of it safe display keys, which apply without approval."""
     request_limit: int | None = None
@@ -77,15 +79,17 @@ CASES = [
         expected=('openai-codex:gpt-6-astra', False),
     ),
     Case(
-        id='config-set-request-limit-applies',
-        commands=['/config set run.request_limit 7'],
+        id='saved-request-limit-applies',
+        saved={'run.request_limit': 7},
+        commands=[],
         read=_request_limit,
         expected=7,
     ),
     Case(
-        id='config-set-request-limit-applies-without-usage-limits',
+        id='saved-request-limit-applies-without-usage-limits',
         usage_limits=False,
-        commands=['/config set run.request_limit 7'],
+        saved={'run.request_limit': 7},
+        commands=[],
         read=_request_limit,
         expected=7,
     ),
@@ -99,7 +103,8 @@ CASES = [
     Case(
         id='launch-flag-beats-saved',
         flag='anthropic:claude-sonnet-4-5',
-        commands=['/config set model openai:gpt-5'],
+        saved={'model': 'openai:gpt-5'},
+        commands=[],
         read=_model,
         expected=('anthropic:claude-sonnet-4-5', True),
     ),
@@ -113,7 +118,8 @@ CASES = [
     Case(
         id='project-beats-saved',
         project={'display.thinking': True},
-        commands=['/config set display.thinking false'],
+        saved={'display.thinking': False},
+        commands=[],
         read=_thinking,
         expected=True,
     ),
@@ -150,6 +156,8 @@ async def test_reload_applies_saved_settings(
     project = ProjectSettings(overrides={**case.project})
     settings_for = cli._settings_for(store, model=case.flag, request_limit=None)  # pyright: ignore[reportPrivateUsage]
     settings = settings_for(project)
+    for key, value in case.saved.items():
+        store.set(key, value)
     await app.chat(
         Agent(TestModel()),
         deps=None,
@@ -171,13 +179,15 @@ async def test_reload_keeps_the_settings_a_caller_supplied(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rebuilt: list[SessionRuntime[None, str]]
 ) -> None:
     """Without `settings_for`, Pax does not know what a restart would start with, so `/reload` keeps the session's."""
-    inputs(monkeypatch, ['/config set model openai:gpt-5', '/reload', '/exit'])
+    inputs(monkeypatch, ['/reload', '/exit'])
+    store = SettingsStore(tmp_path / 'config.db')
+    store.set('model', 'openai:gpt-5')
     await app.chat(
         Agent(TestModel()),
         deps=None,
         settings=Settings(model='test'),
         console=Console(file=io.StringIO()),
-        store=SettingsStore(tmp_path / 'config.db'),
+        store=store,
         builtin_plugins=[],
     )
     [shell] = rebuilt
@@ -243,6 +253,33 @@ async def test_exit_stops_import_warming_and_reload_does_not(
         builtin_plugins=[],
     )
     assert stopped_at_reload == [False]
+    [warming] = warmings
+    assert warming.stopped.is_set()
+
+
+async def test_a_failed_run_stops_import_warming(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Not a VCR test: it checks local import warming after the run raises, with no model request."""
+    warmings: list[warm_imports.Warming] = []
+    start = warm_imports.start
+
+    def recorded(modules: Sequence[str] = ()) -> warm_imports.Warming:
+        warmings.append(warming := start(()))
+        return warming
+
+    async def broken(self: SessionRuntime[None, str]) -> str:
+        raise RuntimeError('broken run')
+
+    monkeypatch.setattr(warm_imports, 'start', recorded)
+    monkeypatch.setattr(SessionRuntime, 'run', broken)
+    with pytest.raises(RuntimeError, match='broken run'):
+        await app.chat(
+            Agent(TestModel()),
+            deps=None,
+            settings=Settings(model='test'),
+            console=Console(file=io.StringIO()),
+            store=SettingsStore(tmp_path / 'config.db'),
+            builtin_plugins=[],
+        )
     [warming] = warmings
     assert warming.stopped.is_set()
 

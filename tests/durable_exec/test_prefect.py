@@ -71,7 +71,7 @@ from pydantic_ai import (
     UserPromptPart,
 )
 from pydantic_ai._instrumentation import include_content_ctx
-from pydantic_ai._run_context import AnchoredEvidence, get_current_run_context
+from pydantic_ai._run_context import AnchoredEvidence, get_current_run_context, set_permission_layers
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
 from pydantic_ai.capabilities import (
     MCP,
@@ -3841,6 +3841,18 @@ async def test_cache_policy_empty_inputs():
     assert result is None
 
 
+def test_cache_key_projects_permission_layers_only_when_set():
+    """A delegation under another managed layer can end differently, so the layer forks the key; none leaves it as it was.
+
+    A unit test: no provider response shows a cache key, so the projection is asserted directly.
+    """
+    ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage())
+    assert '_permission_layers' not in projected_cache_inputs({'ctx': ctx})['ctx']
+    layer: list[dict[str, Any]] = [{'max_mode': 'auto', 'managed_rules': [], 'ask_commands': []}]
+    set_permission_layers(ctx, layer)
+    assert projected_cache_inputs({'ctx': ctx})['ctx']['_permission_layers'] == layer
+
+
 def test_cache_key_run_context_projection_is_exhaustive():
     """Every `RunContext` field must be consciously categorized for Prefect cache-key hashing.
 
@@ -3892,6 +3904,7 @@ def test_cache_key_run_context_projection_is_exhaustive():
         # Live contexts of the runs this one was started in, read only for the settings a request is sent with,
         # which are never part of a task's inputs.
         '_enclosing_runs',
+        '_tool_call',  # the call's args as sent; the validated args the tool task gets are hashed already
         # Span ids for parenting and linking spans; they differ on every attempt, so in the key every retry would miss
         # the cache and run the task's work again.
         '_run_span',
@@ -3904,6 +3917,7 @@ def test_cache_key_run_context_projection_is_exhaustive():
         '_tool_name_path',  # so keys of toolsets listed outside a name-changing wrapper don't change
         'deadline',  # so keys of runs without a `timeout=` don't change
         'user_id',  # so keys of runs without one don't change
+        '_permission_layers',  # so keys of calls without a managed layer don't change
     }
     ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage())
     projected = set(_replace_run_context({'ctx': ctx})['ctx'])

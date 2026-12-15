@@ -261,6 +261,18 @@ def context_window_fraction(messages: Sequence[_messages.ModelMessage], context_
     return None
 
 
+@dataclasses.dataclass
+class _PermissionLayers:
+    """Private implementation detail -- not part of the public API.
+
+    The managed permission layers one tool call carries into the durable units it starts, as JSON-able data set by
+    the harness `Permissions` and `SubAgents` capabilities. A dedicated type rather than a general bag, so no other
+    capability's value can pass for a permission layer.
+    """
+
+    layers: list[dict[str, Any]] | None = None
+
+
 @dataclasses.dataclass(repr=False, kw_only=True)
 class RunContext(Generic[RunContextAgentDepsT]):
     """Information about the current call."""
@@ -600,6 +612,14 @@ class RunContext(Generic[RunContextAgentDepsT]):
     tool its own name. `emit` resolves the tool's owning capability by this name.
     """
 
+    _tool_call: _messages.ToolCallPart | None = field(default=None, repr=False, compare=False)
+    """Private implementation detail — not part of the public API; do not read or write.
+
+    The current tool call, whose arguments are as the model or a dispatcher such as Code Mode sent them, before
+    validation, set when the executing `ToolManager` builds the call's context. A durable tool call passes them to an
+    engine that asks for them as `args_as_sent`.
+    """
+
     _answered_by: str | None = field(default=None, repr=False, compare=False)
     """Private implementation detail — not part of the public API; do not read or write.
 
@@ -627,6 +647,14 @@ class RunContext(Generic[RunContextAgentDepsT]):
     The contexts of the agent runs this run was started in, outermost first, such as the run whose capability started
     this one for a summary or a review. Their capabilities' `resolve_model_settings` add to this run's model requests
     too. Not carried into a durable unit: a run started there is started in the unit's context.
+    """
+
+    _permission_layers: _PermissionLayers = field(default_factory=_PermissionLayers, repr=False, compare=False)
+    """Private implementation detail — not part of the public API; do not read or write.
+
+    Fresh for every tool call's execution context, so a layer set while one call runs never reaches another; the
+    `dataclasses.replace` copies made within one call share it, as intended. Read through `permission_layers`, also
+    inside a durable unit, where it arrives only when it was set.
     """
 
     _tool_name_path: ToolNamePath = field(default=(), repr=False, compare=False)
@@ -1813,6 +1841,17 @@ def _run_context_init_with_capability_loaded(
 # keyword is invisible to `replace()`, and `@wraps` keeps `inspect.signature` resolving to the real
 # one. `TemporalRunContext` defines its own `__init__` and is unaffected either way.
 RunContext.__init__ = _run_context_init_with_capability_loaded
+
+
+def permission_layers(ctx: RunContext[Any]) -> list[dict[str, Any]] | None:
+    """Private: the managed permission layers the current tool call carries, `None` when none were set."""
+    holder = getattr(ctx, '_permission_layers', None)
+    return holder.layers if isinstance(holder, _PermissionLayers) else None
+
+
+def set_permission_layers(ctx: RunContext[Any], layers: list[dict[str, Any]]) -> None:
+    """Private: carry `layers` into the durable units the current tool call starts."""
+    ctx._permission_layers.layers = layers  # pyright: ignore[reportPrivateUsage]
 
 
 def with_tool_name_path(ctx: RunContext[AgentDepsT], path: ToolNamePath) -> RunContext[AgentDepsT]:
