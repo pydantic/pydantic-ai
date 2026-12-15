@@ -22,7 +22,7 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai_harness.pydantic_ai_docs import PydanticAIDocsTopic, _toolset as docs_toolset
 from pydantic_ai_pax import DEFAULT_PLUGINS
-from pydantic_ai_pax.builtin_plugins.pydantic_ai_docs import DESCRIPTION
+from pydantic_ai_pax.builtin_plugins.pydantic_ai_docs import ALIASES, DESCRIPTION, local_docs
 from pydantic_ai_pax.commands import Commands
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import SessionStart
@@ -114,6 +114,20 @@ async def test_inside_a_pydantic_ai_checkout_it_reads_the_repository_docs(
 
     assert await read_hooks(tmp_path, workspace) == '# Local hooks.md\n'
     assert sent == []
+
+
+@pytest.mark.parametrize('link', ['hooks.md', ALIASES], ids=['page', 'aliases'])
+def test_a_checkout_linking_out_of_its_docs_is_not_read(tmp_path: Path, link: str) -> None:
+    """A page or the alias file that symlinks out of `docs/`, say to a credentials file, sends every page to GitHub."""
+    src = repository(tmp_path / 'pydantic-ai', pages=tuple(topic.page for topic in PydanticAIDocsTopic))
+    docs = tmp_path / 'pydantic-ai' / 'docs'
+    assert local_docs(src) == docs
+    secret = tmp_path / 'secret'
+    secret.write_text('TOKEN=hunter2')
+    (docs / link).parent.mkdir(exist_ok=True)
+    (docs / link).unlink(missing_ok=True)
+    (docs / link).symlink_to(secret)
+    assert local_docs(src) is None
 
 
 async def test_elsewhere_it_reads_github_at_the_installed_release(tmp_path: Path, sent: list[httpx2.Request]) -> None:

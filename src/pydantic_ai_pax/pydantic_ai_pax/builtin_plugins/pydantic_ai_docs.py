@@ -24,6 +24,9 @@ from pydantic_ai_harness.pydantic_ai_docs import PydanticAIDocs, PydanticAIDocsT
 from pydantic_ai_pax.config.project_settings import repository_directories
 from pydantic_ai_pax.plugins import DepsT, NoSettings, Plugin
 
+ALIASES = 'model_aliases/aliases.json'
+"""The model-alias file harness reads beside the pages, relative to `docs/`."""
+
 DESCRIPTION = (
     'Read Pydantic AI documentation (capabilities, hooks, tools, toolsets, agents) before writing or changing '
     'Pydantic AI code.'
@@ -35,11 +38,17 @@ def local_docs(workspace: Path) -> Path | None:
     """The `docs/` folder at the root of the repository holding `workspace`, when it has every page the tool serves.
 
     The root is the nearest folder at or above `workspace` with a `.git`, or `workspace` itself outside a repository.
-    Requiring every page keeps a project's own `docs/agent.md` from being served as Pydantic AI's.
+    Requiring every page keeps a project's own `docs/agent.md` from being served as Pydantic AI's. A page or the
+    model-alias file that links out of `docs/`, as an untrusted checkout could to a credentials file, rules it out.
     """
     docs = repository_directories(workspace)[-1] / 'docs'
+    real = os.path.realpath(docs)
+    pages = [docs / topic.page for topic in PydanticAIDocsTopic]
     # `os.path.isfile` rather than `Path.is_file`: before Python 3.12 an unreadable folder raises there.
-    return docs if all(os.path.isfile(docs / page) for page in (topic.page for topic in PydanticAIDocsTopic)) else None
+    if not all(os.path.isfile(page) for page in pages):
+        return None
+    inside = all(os.path.realpath(path).startswith(real + os.sep) for path in (*pages, docs / ALIASES))
+    return docs if inside else None
 
 
 class PydanticAIDocsPlugin(Plugin[NoSettings, DepsT]):
