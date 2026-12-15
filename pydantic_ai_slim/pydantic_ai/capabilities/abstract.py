@@ -1080,6 +1080,9 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         that only one provider should see. `model` is the model the request is handed to: a
         [`FallbackModel`][pydantic_ai.models.fallback.FallbackModel] is asked about once, and the settings are sent
         to each of its models it tries, in order, until one serves the request.
+
+        A capability with `defer_loading=True` isn't asked, loaded or not, as with
+        [`resolve_model_id()`][pydantic_ai.capabilities.AbstractCapability.resolve_model_id].
         """
         return None
 
