@@ -37,7 +37,12 @@ from pydantic_ai_harness.ask_user import AskUserRequest, Question, QuestionOptio
 from pydantic_ai_harness.shell import CommandFinishedEvent
 from pydantic_ai_pax import StreamRenderer
 from pydantic_ai_pax.commands import Command, Commands
-from pydantic_ai_pax.config.input_bindings import KEYBOARD_LABELS, InputAction, InputBindings, KeyboardLabels
+from pydantic_ai_pax.config.input_bindings import (
+    KEYBOARD_LABELS,
+    InputAction,
+    InputBindings,
+    KeyboardLabels,
+)
 from pydantic_ai_pax.ui.prompt.image_input import ImageInput
 from pydantic_ai_pax.ui.prompt.interrupts import Interrupts
 from pydantic_ai_pax.ui.prompt.live_prompt import IDLE_REPAINT, LivePrompt, PromptWakeup
@@ -529,6 +534,34 @@ async def test_escape_on_an_edited_queued_prompt_waits_for_a_pending_image_paste
                 assert live.queued_messages == ('queued',)
                 assert live.buffer.text == 'draft'
                 assert live.interrupts.active
+                tasks.cancel_scope.cancel()
+        finally:
+            release.set()
+
+
+async def test_escape_stays_behind_a_held_key_that_may_take_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Up held by a pending paste may open an edit of a queued prompt, which takes Esc, so Esc keeps its place.
+
+    Not a VCR test: key handling during a paste is local and sends no model request.
+    """
+    async with editor() as (live, _, _):
+        release = _slow_clipboard(monkeypatch, BinaryContent(data=b'png', media_type='image/png'))
+        started = anyio.Event()
+
+        async def operation() -> None:
+            started.set()
+            await anyio.sleep_forever()
+
+        try:
+            async with anyio.create_task_group() as tasks:
+                tasks.start_soon(live.interrupts.run, operation())
+                await started.wait()
+                live.submit('queued')
+                for key in ('ctrl-v', 'up', 'escape'):
+                    live.feed(key)
+                release.set()
+                await _pasted(live)
+                assert live.interrupts.active, 'Esc cancelled the turn'
                 tasks.cancel_scope.cancel()
         finally:
             release.set()

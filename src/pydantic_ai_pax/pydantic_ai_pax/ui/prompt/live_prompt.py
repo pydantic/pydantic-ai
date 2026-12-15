@@ -74,6 +74,7 @@ class PromptRewind(Exception):
 
 
 _Submission = QueuedPrompt | KeyboardInterrupt | EOFError | PromptRewind
+_DRAFT_EDIT_KEYS = frozenset({'backspace', 'delete', 'left', 'right', 'home', 'end'})
 
 
 class LivePrompt:
@@ -505,6 +506,15 @@ class LivePrompt:
             and not self.delivery.active
             and not self.queue_panel.open
             and not (self.questions.focused or self.questions.routing)
+            and all(self._only_edits_draft(held) for held, _ in self._pasted_keys or ())
+        )
+
+    def _only_edits_draft(self, key: str) -> bool:
+        """Whether a held key only edits the draft, so replaying it later cannot change which widget takes Esc."""
+        return (
+            ((len(key) == 1 and key.isprintable()) or key in _DRAFT_EDIT_KEYS)
+            and self.bindings().action(key) is None
+            and key not in self.chords
         )
 
     def _held_by_paste(self, key: str, data: str) -> bool:
