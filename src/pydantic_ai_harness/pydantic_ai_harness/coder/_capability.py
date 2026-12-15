@@ -295,10 +295,12 @@ class Coder(CombinedCapability[AgentDepsT]):
             `RepoContext(walk_up='repo_root')`; e.g. `RepoContext(walk_up=None)` loads only the working directory's instruction files.
         skills: Include `Skills` over the workspace's project folders, `.agents/skills` then `.claude/skills`
             in its working directory, so the agent offers the Agent Skills the project ships. A missing
-            folder is skipped, and when two folders define the same skill name the earlier one wins.
+            folder is skipped, and when two folders define the same skill name the earlier one wins, unless
+            only one of them is at `'operator'` authority, which then wins.
             Each skill's authority comes from its `SKILL.md` in the workspace: a skill below `'operator'`
             is offered as data through `list_skills` and `load_skill`, not in the catalog the model reads
-            as the operator's instructions. Personal folders such as `~/.agents/skills` are not read; pass
+            as the operator's instructions. A skill at `'user'` is also listed in the conversation, and its
+            instructions arrive as framed data. Personal folders such as `~/.agents/skills` are not read; pass
             a `Skills` naming them by absolute path (`~` is not expanded), e.g. `str(Path.home() / '.agents/skills')`
             for a local workspace, to use it in place of the bundled one, or `False` to leave skills out.
             An explicit `Skills` with the same capability ID, on the agent or the run, takes precedence over

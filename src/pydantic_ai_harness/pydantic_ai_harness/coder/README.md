@@ -177,7 +177,9 @@ The reviewer works in the workspace you pass. [`ReadOnlyWorkspace`](https://pyda
    that reports no size is read uncapped). An explicit `Skills` with the same capability ID replaces the
    bundled one. For a separate ID, pass `skills=False` to avoid overlapping discovery. Each skill's authority comes from
    its `SKILL.md` in the workspace, so a skill below `'operator'` is offered as data through `list_skills` and
-   `load_skill` instead of the catalog the model reads as your instructions. Pass your own `Skills` as `skills=` to use it
+   `load_skill` instead of the catalog the model reads as your instructions. A skill at `'user'` is also listed in the
+   conversation, and its instructions arrive as framed data
+   ([Skills from the user's files](https://pydantic.dev/docs/ai/harness/skills/#skills-from-the-users-files)). Pass your own `Skills` as `skills=` to use it
    in this one's place, such as to add personal folders by absolute path (`~` is not expanded; for a local workspace,
    `str(Path.home() / '.agents/skills')`), or `skills=False` to leave it out.
 6. [`SubAgents`](https://pydantic.dev/docs/ai/harness/subagents/)`(include_self=True)`, so the agent can hand a self-contained
