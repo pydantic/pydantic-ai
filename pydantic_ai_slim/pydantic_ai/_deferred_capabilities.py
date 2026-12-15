@@ -15,6 +15,7 @@ from typing_extensions import TypedDict
 
 # Imported late by `messages.py`; avoid imports that would re-enter it.
 from ._framing import neutralize_tags
+from ._utils import is_str_dict
 from .messages import (
     _TYPED_PART_TAGS,  # pyright: ignore[reportPrivateUsage]
     _TYPED_PART_TAGS_BY_TYPE,  # pyright: ignore[reportPrivateUsage]
@@ -477,17 +478,100 @@ def _fold_unloads(messages: Sequence[ModelMessage], unloaded: dict[str, bool]) -
     """Fold the unloads and loads in `messages` into `unloaded`, as `code_unloaded_capability_ids` does for the history."""
     exchanges = LoadExchanges()
     for message in messages:
+        from_client = _holds_client_loads(message)
         for part in message.parts:
-            ended = exchanges.unloads(part)
-            if isinstance(part, CapabilityLoadDeltaPart) and part.reloadable is not None:
-                unloaded.update(dict.fromkeys(ended, part.reloadable))
-                # A revocation holds even if the load it ended is no longer in these messages (compacted away or
-                # trimmed by a history processor), where `exchanges` never saw the capability loaded.
-                if not part.reloadable:
-                    unloaded.update(dict.fromkeys(part.unloaded, False))
-            for capability_id in exchanges.loads(part):
-                unloaded.pop(capability_id, None)
+            _fold_unload_part(exchanges, part, unloaded, from_client=from_client)
     return unloaded
+
+
+def _fold_unload_part(
+    exchanges: LoadExchanges,
+    part: ModelRequestPart | ModelResponsePart,
+    unloaded: dict[str, bool],
+    *,
+    from_client: bool,
+) -> None:
+    """Fold one part into `unloaded`; a load in a client's history (`from_client`) doesn't end a revocation."""
+    ended = exchanges.unloads(part)
+    if isinstance(part, CapabilityLoadDeltaPart) and part.reloadable is not None:
+        unloaded.update(dict.fromkeys(ended, part.reloadable))
+        # A revocation holds even if the load it ended is no longer in these messages (compacted away or
+        # trimmed by a history processor), where `exchanges` never saw the capability loaded.
+        if not part.reloadable:
+            unloaded.update(dict.fromkeys(part.unloaded, False))
+    for capability_id in exchanges.loads(part):
+        # Only the application ends a revocation, never a load a client's history holds.
+        if not (from_client and unloaded.get(capability_id) is False):
+            unloaded.pop(capability_id, None)
+
+
+def without_client_loads_of_revoked(messages: Sequence[ModelMessage] | None) -> Sequence[ModelMessage] | None:
+    """`messages` without the loads a client's history holds of capabilities the application revoked.
+
+    A revocation, an unload from code with `reloadable=False`, can only be ended by the application. A client's
+    history passed through [`sanitize_messages`][pydantic_ai.messages.sanitize_messages] can still hold a load of the
+    capability, a `CapabilityLoadDeltaPart` or a `load_capability` exchange, so a run drops those before it reads
+    which capabilities are loaded, as the UI adapters already do. `messages` itself is returned when there's nothing
+    to drop, the common case.
+    """
+    if not messages or not any(_holds_client_loads(message) for message in messages):
+        return messages
+    revoked = {
+        capability_id for capability_id, reloadable in code_unloaded_capability_ids(messages).items() if not reloadable
+    }
+    if not revoked:
+        return messages
+    dropped_calls = _client_load_calls_of(messages, revoked)
+    result: list[ModelMessage] = []
+    for message in messages:
+        from_client = _holds_client_loads(message)
+        parts = [
+            kept for part in message.parts if (kept := _without_load_of(part, revoked, dropped_calls, from_client))
+        ]
+        if parts:
+            result.append(message if parts == message.parts else replace(message, parts=parts))
+    return result
+
+
+def _client_load_calls_of(messages: Sequence[ModelMessage], revoked: set[str]) -> set[str]:
+    """The ids of the `load_capability` calls of `revoked` capabilities whose returns a client's history holds."""
+    calls = {
+        part.tool_call_id: part.capability_id
+        for message in messages
+        for part in message.parts
+        if isinstance(part, LoadCapabilityCallPart)
+    }
+    return {
+        part.tool_call_id
+        for message in messages
+        if _holds_client_loads(message)
+        for part in message.parts
+        if isinstance(part, LoadCapabilityReturnPart) and calls.get(part.tool_call_id) in revoked
+    }
+
+
+def _without_load_of(
+    part: ModelRequestPart | ModelResponsePart, revoked: set[str], dropped_calls: set[str], from_client: bool
+) -> ModelRequestPart | ModelResponsePart | None:
+    """`part` without a client's load of the `revoked` capabilities, or `None` if nothing is left of it."""
+    if isinstance(part, (LoadCapabilityCallPart, LoadCapabilityReturnPart)):
+        return None if part.tool_call_id in dropped_calls else part
+    if not from_client or not isinstance(part, CapabilityLoadDeltaPart) or revoked.isdisjoint(part.loaded):
+        return part
+    loaded = [capability_id for capability_id in part.loaded if capability_id not in revoked]
+    return replace(part, loaded=loaded) if loaded or part.unloaded else None
+
+
+def _holds_client_loads(message: ModelMessage) -> bool:
+    """Whether `message` holds loads from a client's history, as `sanitize_messages` marked it."""
+    # Imported here for the reason `parse_loaded_capabilities` does: `messages` imports this module.
+    from .messages import (
+        _PYDANTIC_AI_METADATA_KEY,  # pyright: ignore[reportPrivateUsage]
+        _UNSTATED_LOADS_KEY,  # pyright: ignore[reportPrivateUsage]
+    )
+
+    namespace = (message.metadata or {}).get(_PYDANTIC_AI_METADATA_KEY)
+    return is_str_dict(namespace) and namespace.get(_UNSTATED_LOADS_KEY) is True
 
 
 _NOTE_CAPABILITY_ID = re.compile(r'[A-Za-z0-9_.:<>/-]{1,128}')

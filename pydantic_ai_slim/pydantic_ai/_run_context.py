@@ -1732,7 +1732,8 @@ class RunContext(Generic[RunContextAgentDepsT]):
 
         Returns:
             `True` if the unload was queued, or `False` if there's nothing to unload: the capability isn't loaded,
-            or its unload is already queued. Unloading a capability whose load is still queued cancels the load
+            its unload is already queued, or the model's own `load_capability` call in the response being handled is
+            loading it and it isn't loaded yet. Unloading a capability whose load is still queued cancels the load
             instead, and returns `True`.
 
         Raises:

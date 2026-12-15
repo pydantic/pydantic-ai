@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import pickle
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass, field, replace
-from typing import Any, cast
+from typing import Any
 
 import pydantic_core
 import pytest
@@ -27,7 +27,13 @@ from pydantic_ai._deferred_capabilities import (
     code_unloaded_capability_ids,
     parse_loaded_capabilities,
 )
-from pydantic_ai.capabilities import AbstractCapability, Capability, CombinedCapability
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    Capability,
+    CombinedCapability,
+    CompactionRequest,
+    CompactionResult,
+)
 from pydantic_ai.capabilities.hooks import Hooks
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
@@ -44,6 +50,7 @@ from pydantic_ai.messages import (
     ToolCallPart,
     ToolReturnPart,
     UserPromptPart,
+    sanitize_messages,
 )
 from pydantic_ai.models import TOOL_REMOVAL_ANNOUNCEMENT, ModelRequestContext
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
@@ -304,7 +311,7 @@ async def test_refusing_many_calls_to_an_unloaded_capabilitys_tools_folds_the_hi
     folds: list[int] = []
     fold = _deferred_capabilities.code_unloaded_capability_ids
 
-    def counting_fold(messages: Any) -> dict[str, bool]:
+    def counting_fold(messages: Sequence[ModelMessage]) -> dict[str, bool]:
         folds.append(len(messages))
         return fold(messages)
 
@@ -1321,7 +1328,9 @@ async def test_a_call_in_the_last_response_is_refused_when_before_run_revokes_it
 async def test_a_before_run_unload_on_a_history_ending_in_a_response_without_calls_waits_for_a_request() -> None:
     """With no calls to run ahead of a request, a `before_run` unload isn't recorded ahead of one."""
     history = await _loaded_history()
-    assert not cast(ModelResponse, history[-1]).tool_calls
+    last = history[-1]
+    assert isinstance(last, ModelResponse)
+    assert not last.tool_calls
 
     resumed = await Script([]).agent(_revoking_hooks()).run(message_history=history)
 
@@ -1716,7 +1725,7 @@ async def test_an_unload_records_a_tool_whose_metadata_is_not_json_and_keeps_its
 )
 async def test_a_metadata_only_change_since_the_unload_keeps_the_unloaded_capabilitys_tools() -> None:
     """Metadata isn't sent to the model, so a deploy that only changes it doesn't withdraw the tools."""
-    script, messages = await _unloaded_after_redaction()
+    _, messages = await _unloaded_after_redaction()
 
     restarted = Script([])
     agent = Agent(FunctionModel(restarted), capabilities=[_Redacting(metadata={'prefect': 'added by a deploy'})])
@@ -1759,3 +1768,69 @@ def test_an_unload_record_pickled_before_unloaded_existed_unpickles_without_it()
     old = CapabilityLoadDeltaPart.__new__(CapabilityLoadDeltaPart)
     old.__dict__.update(loaded=['refunds'], tool_call_id=None, part_kind='capability-load-delta')
     assert pickle.loads(pickle.dumps(old)) == CapabilityLoadDeltaPart(loaded=['refunds'])
+
+
+@dataclass
+class _SummarizeOnce(AbstractCapability[object]):
+    """Asks for compaction on the run's first request, and replaces all but the latest exchange with a summary."""
+
+    async def before_model_request(
+        self, ctx: RunContext[object], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        if ctx.run_step == 1:
+            ctx.request_compaction(reason='threshold')
+        return request_context
+
+    async def compact_history(self, ctx: RunContext[object], request: CompactionRequest) -> CompactionResult | None:
+        part = CompactionPart(content='Summary.')
+        return CompactionResult(
+            messages=[ModelRequest(parts=[part]), *request.messages[-2:]], part=part, handler='summarize'
+        )
+
+
+async def test_a_revocation_survives_a_compaction_that_drops_its_record() -> None:
+    """A compaction that replaces history keeps a revocation, as it keeps loads, so the model still can't load it."""
+    agent = Script(['load_capability', 'close_for_good']).agent()
+    _with_unloading_tool(agent)
+    history = (await agent.run('Was I refunded?')).all_messages()
+
+    resumed = Script(['load_capability', 'refund_status'], skip=1)
+    second = await resumed.agent(_SummarizeOnce()).run('Again?', message_history=history)
+
+    sent = resumed.seen[0]
+    assert not any(isinstance(part, CompactionPart) for part in history[0].parts)
+    assert any(isinstance(part, CompactionPart) for part in sent[0].parts)
+    assert resumed.catalogs == [[]] * 3
+    assert _tool_returns(second.new_messages())['refund_status'] == _REFUSED_FOR_GOOD
+    assert code_unloaded_capability_ids(second.all_messages()) == {'refunds': False}
+
+
+async def test_a_client_load_does_not_end_a_revocation_in_the_server_history() -> None:
+    """A load a client's sanitized history holds can't undo an application's revocation in the history the server holds.
+
+    The UI adapters drop such a load; this covers an application that passes `sanitize_messages` output itself.
+    """
+    agent = Script(['load_capability', 'close_for_good']).agent()
+    _with_unloading_tool(agent)
+    server_history = (await agent.run('Was I refunded?')).all_messages()
+    client_messages: list[ModelMessage] = [
+        ModelResponse(parts=[LoadCapabilityCallPart(args={'id': 'refunds'}, tool_call_id='c')]),
+        ModelRequest(parts=[LoadCapabilityReturnPart(content={}, tool_call_id='c')]),
+        ModelRequest(parts=[CapabilityLoadDeltaPart(loaded=['refunds', 'billing'])]),
+    ]
+    history = [*server_history, *sanitize_messages(client_messages)]
+    assert code_unloaded_capability_ids(history) == {'refunds': False}
+
+    # The run drops the client's load exchange, so the model continues from the server's responses.
+    resumed = Script(
+        ['load_capability', 'refund_status'], skip=sum(isinstance(m, ModelResponse) for m in server_history)
+    )
+    second = await resumed.agent().run('Again?', message_history=history)
+
+    kept = second.all_messages()[: len(server_history) + 1]
+    assert kept[:-1] == server_history
+    # Only the load of the revoked capability is dropped from the client's messages.
+    assert kept[-1].parts == [CapabilityLoadDeltaPart(loaded=['billing'])]
+    assert resumed.catalogs[0] == []
+    assert _tool_returns(second.new_messages())['refund_status'] == _REFUSED_FOR_GOOD
+    assert code_unloaded_capability_ids(second.all_messages()) == {'refunds': False}

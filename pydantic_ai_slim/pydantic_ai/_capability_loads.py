@@ -20,7 +20,7 @@ from __future__ import annotations
 from collections.abc import Collection, Iterator, Sequence
 from dataclasses import dataclass
 
-from pydantic_ai._deferred_capabilities import LoadExchanges
+from pydantic_ai._deferred_capabilities import LoadExchanges, code_unloaded_capability_ids
 from pydantic_ai._instructions import restated_lowered_instructions
 from pydantic_ai.messages import (
     CapabilityLoadDeltaPart,
@@ -220,14 +220,48 @@ def keep_loaded_state(
     kept_from: int,
     deferred_ids: Collection[str] | None,
 ) -> list[ModelMessage]:
-    """Keep the capability loads and tool discoveries *compacted* lost from *original*.
+    """Keep the capability loads, revocations and tool discoveries *compacted* lost from *original*.
 
-    See `keep_capability_loads` and `keep_tool_discoveries`; *kept_from* is the index in *compacted* where the
+    See `keep_capability_loads`, `keep_capability_revocations` and `keep_tool_discoveries`; *kept_from* is the index in *compacted* where the
     kept messages start. The reveal goes ahead of the load records wherever they go: consecutive requests merge
     when a run starts, and right after a `CapabilityLoadDeltaPart` it would pass for what that load revealed.
     """
+    index = _insert_index(compacted, kept_from)
     result = keep_capability_loads(original, compacted, kept_from=kept_from, deferred_ids=deferred_ids)
-    return keep_tool_discoveries(original, result, index=_insert_index(compacted, kept_from))
+    # After the load records, so a load recorded again can't read as ending a revocation.
+    result = keep_capability_revocations(
+        original, result, index=index + len(result) - len(compacted), deferred_ids=deferred_ids
+    )
+    return keep_tool_discoveries(original, result, index=index)
+
+
+def keep_capability_revocations(
+    original: Sequence[ModelMessage],
+    compacted: list[ModelMessage],
+    *,
+    index: int,
+    deferred_ids: Collection[str] | None,
+) -> list[ModelMessage]:
+    """Record again at *index* each revocation *compacted* lost from *original*.
+
+    A revocation is an application's unload with `reloadable=False`, which only the application can end, so it
+    outlives the history that recorded it: a compaction that drops its record must not let the model load the
+    capability again. Each is recorded again as a `CapabilityLoadDeltaPart(unloaded=[...], reloadable=False)`,
+    for a capability in *deferred_ids* (`None` keeps every one). A no-op when nothing was lost, including on its
+    own result.
+    """
+    after = code_unloaded_capability_ids(compacted)
+    lost = [
+        capability_id
+        for capability_id, reloadable in code_unloaded_capability_ids(original).items()
+        if not reloadable
+        and after.get(capability_id) is not False
+        and (deferred_ids is None or capability_id in deferred_ids)
+    ]
+    if not lost:
+        return compacted
+    revocation = ModelRequest(parts=[CapabilityLoadDeltaPart(unloaded=lost, reloadable=False)])
+    return [*compacted[:index], revocation, *compacted[index:]]
 
 
 def keep_lowered_instructions(

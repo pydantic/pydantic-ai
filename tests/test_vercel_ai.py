@@ -14084,8 +14084,11 @@ async def test_mixed_custody_drops_client_supplied_loads_of_a_capability_unloade
     ]
 
 
+@pytest.mark.parametrize('reloadable', [None, False], ids=['unload', 'revocation'])
 @pytest.mark.parametrize('with_history', [True, False])
-async def test_a_client_supplied_unload_or_revocation_has_no_effect(with_history: bool) -> None:
+async def test_a_client_supplied_unload_or_revocation_has_no_effect(
+    with_history: bool, reloadable: bool | None
+) -> None:
     """An unload, and the revocation `reloadable=False` makes of it, is never taken from a client's messages.
 
     The application unloads a capability, and the server enforces that from the history it holds. A client's record
@@ -14103,9 +14106,10 @@ async def test_a_client_supplied_unload_or_revocation_has_no_effect(with_history
     guardrail = Capability[None](id='guardrail', description='Guardrail.', tools=[guarded], defer_loading=True)
     agent = Agent(FunctionModel(stream_function=stream_function), deps_type=type(None), capabilities=[guardrail])
     load = DataUIPart(type='data-capability-load-delta', data={'loaded': ['guardrail']})
-    revocation = DataUIPart(
-        type='data-capability-load-delta', data={'loaded': [], 'unloaded': ['guardrail'], 'reloadable': False}
-    )
+    unload: dict[str, Any] = {'loaded': [], 'unloaded': ['guardrail']}
+    if reloadable is not None:
+        unload['reloadable'] = reloadable
+    revocation = DataUIPart(type='data-capability-load-delta', data=unload)
     request = SubmitMessage(
         id='chat-1',
         messages=[
@@ -14127,6 +14131,11 @@ async def test_a_client_supplied_unload_or_revocation_has_no_effect(with_history
         pass
 
     [result] = results
+    assert not any(
+        isinstance(part, CapabilityLoadDeltaPart) and part.unloaded
+        for message in result.all_messages()
+        for part in message.parts
+    )
     assert code_unloaded_capability_ids(result.all_messages()) == {}
     assert parse_loaded_capabilities(result.all_messages()) == {'guardrail'}
     assert 'guarded' in tools_seen[0]

@@ -141,6 +141,7 @@ from pydantic_ai.messages import (
     ModelRequestAttempt,
     OperatorSource,
     OperatorText,
+    PreparedToolsRecord,
     RunInstructionSource,
     ToolResultSource,
     ToolsetInstructionSource,
@@ -3025,7 +3026,9 @@ def test_cache_policy_keys_for_unset_ui_visibility_are_pinned():
 def test_cache_policy_keys_for_an_empty_unloaded_are_pinned():
     """An empty `CapabilityLoadDeltaPart.unloaded` stays out of the key, so a flow retried across the upgrade that added it hits.
 
-    The digests were computed before the field existed. An unload stays in the key.
+    The digests were computed before the field existed. An unload stays in the key, and so does the record of the
+    tools it kept, `prepared_tools`, once set. A unit test, as a recorded run can't show a key matching one computed
+    before a field existed.
     """
     cache_policy = PrefectAgentInputs()
     mock_task_ctx = MagicMock()
@@ -3039,12 +3042,15 @@ def test_cache_policy_keys_for_an_empty_unloaded_are_pinned():
     assert key_for(history) == snapshot('7ea0fd75bd622bad710f9378c64e65fe')
     assert key_for(replace(load, unloaded=['refunds'])) != key_for(load)
     assert key_for(replace(load, unloaded=['refunds'], reloadable=True)) != key_for(replace(load, unloaded=['refunds']))
+    unload = replace(load, unloaded=['refunds'], reloadable=True)
+    assert key_for(replace(unload, prepared_tools=PreparedToolsRecord(hash='0'))) != key_for(unload)
 
 
 def test_cache_policy_keys_keep_a_set_tools_removed():
     """An empty `ToolAvailabilityDeltaPart.tools_removed` stays out of the key, as the fields before it were hashed; a removal stays in.
 
-    The digest was computed before the field existed.
+    The digest was computed before the field existed. A unit test, as a recorded run can't show a key matching one
+    computed before a field existed.
     """
     cache_policy = PrefectAgentInputs()
     mock_task_ctx = MagicMock()

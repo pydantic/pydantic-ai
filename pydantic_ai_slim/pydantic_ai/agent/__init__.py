@@ -85,7 +85,7 @@ from .._cancel import (
     take_run_binding,
 )
 from .._compaction_requests import RequestedCompaction, claim_compaction_only_run
-from .._deferred_capabilities import registered_loaded_capability_ids
+from .._deferred_capabilities import registered_loaded_capability_ids, without_client_loads_of_revoked
 from .._instructions import AgentInstructions, lowered_block_id
 from .._output import OutputToolset
 from .._run_context import (
@@ -2232,6 +2232,8 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
                     spec_metadata=resolved.metadata if resolved is not None else None,
                 )
             )
+        # A client's history can't undo an application's revocation in the history the server holds.
+        message_history = without_client_loads_of_revoked(message_history)
         resolved_run_id = _agent_graph.resolve_run_id(run_id, message_history)
         state = _agent_graph.GraphAgentState(
             message_history=list(message_history) if message_history else [],
