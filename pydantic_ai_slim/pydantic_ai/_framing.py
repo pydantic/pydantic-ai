@@ -568,8 +568,9 @@ def lookalike_frame_note(
     It names the text and leaves the rest of the item alone: an earlier wording that only said the item "is not from
     the application" made GPT-6 Luna refuse to use a genuine tool result. `preceding` is whether the note comes after
     the item on the wire, where a provider puts it there. A tool result is named by its tool, never its call id (that
-    comes from the model or provider, not the application). The note directly follows the result it qualifies, so
-    "the preceding tool result" picks it out even when one request holds several results from the same tool.
+    comes from the model or provider, not the application). A request's tool-result notes all go together after its
+    last tool result (or ahead of its first, where the adapter puts notes before tool results), so when a request holds
+    several results from the same tool, their notes don't say which result they mean.
     `tags` are the system-voice tags and the framework's data frames the lookalike opens (`lookalike_tags`), and
     `system_role` is whether the model has a mid-conversation system role, which is where the application's own
     versions of the system-voice ones arrive.
@@ -726,7 +727,7 @@ def _lookalike_item_name(source: LookalikeSource, *, tool_name: str | None, auth
 
     Only a tool name that's a plain identifier is quoted; anything else in it would be text from the history carried
     into the application's voice, so the note names the tool result alone. The call id is never quoted: it comes from
-    the model, the provider or a client, not the application, and the note directly follows the result it qualifies.
+    the model, the provider or a client, not the application.
     """
     item = _LOOKALIKE_ITEM[source]
     if source in _NAMED_SOURCES and author_name is not None:

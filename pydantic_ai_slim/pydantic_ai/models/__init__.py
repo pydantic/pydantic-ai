@@ -2806,7 +2806,7 @@ class Model(AbstractModel, Generic[InterfaceClient]):
         framed_kinds: FramedKinds,
         relocated: bool = False,
     ) -> list[_FrameworkNote]:
-        """The notes for tool result `part`'s lookalikes in `request`, naming its tool (not its call id: each note directly follows the result it qualifies).
+        """The notes for tool result `part`'s lookalikes in `request`, naming its tool but not its call id.
 
         Where this adapter moves the result's files onto the user channel (`relocated`), they go out in a user
         `<pyai:tool_result>` block after the tool results and their notes, so a lookalike in a text file gets a note of its
