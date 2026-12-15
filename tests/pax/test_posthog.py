@@ -1,6 +1,7 @@
 """The built-in `posthog` plugin: its settings menu, its `/keys` reference, and the connection it builds."""
 
 import io
+import threading
 from collections.abc import Callable, Sequence
 from dataclasses import replace
 from pathlib import Path
@@ -44,7 +45,7 @@ from pydantic_ai_pax.config.api_keys import KeyReference
 from pydantic_ai_pax.config.credential_store import load_credentials, save_credentials
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.mcp import OAuthSignIn, SignIn as MCPSignIn, TokenStore
-from pydantic_ai_pax.plugins import PluginHost, SessionStart
+from pydantic_ai_pax.plugins import PluginHost, SessionStart, load_plugin
 from pydantic_ai_pax.plugins.loader import PluginError, PluginLoader, PluginSettingsError
 from pydantic_ai_pax.plugins.menus import Option, SettingsMenu
 from pydantic_ai_pax.ui.menus import dialogs
@@ -767,3 +768,18 @@ async def test_turning_it_on_in_the_plugins_menu_opens_its_settings_menu(
 class Redraw:
     def replace_items(self, items: object) -> None:
         pass
+
+
+async def test_session_start_checks_the_key_off_the_event_loop(monkeypatch: pytest.MonkeyPatch) -> None:
+    on_loop: list[bool] = []
+
+    def usable() -> str:
+        on_loop.append(threading.current_thread() is threading.main_thread())
+        return 'PostHog has no key yet.'
+
+    monkeypatch.setattr(posthog, '_usable_key', usable)
+    output = io.StringIO()
+    host = PluginHost[None](name='posthog', console=Console(file=output), settings={'auth': 'key'})
+    await load_plugin(posthog.PostHogPlugin, host).dispatch(SessionStart(agent=Agent(TestModel())))
+    assert on_loop == [False]
+    assert 'PostHog has no key yet.' in output.getvalue()

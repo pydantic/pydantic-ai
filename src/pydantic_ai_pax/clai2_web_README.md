@@ -139,7 +139,7 @@ changed here are what `/effort` and `/fast` read; the current model's opens firs
 model** asks for a provider and one of its catalog models, then the account when the provider has
 several, as `/model add` does; GitHub Copilot, OpenRouter, and compatible servers, which sign in or ask for an
 address first, are added from the terminal. **Remove a model** deletes one after asking, keeping the
-current model and the saved default. Creating, editing, and renaming fallback chains stays in the
+current model, the saved default, and the naming and decision models. Creating, editing, and renaming fallback chains stays in the
 terminal's `/model chains`. `/effort` typed in the composer opens a dialog with the active model's
 settings, effort among them, and `/fast` still sets the Codex speed.
 
