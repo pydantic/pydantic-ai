@@ -2231,9 +2231,10 @@ A bare command that declares its menu (`host.command_menu`), such as `/set`, wou
 in a page, so `send` raises `ValueError` for it and nothing runs; send it with arguments instead.
 
 `SessionView(client)` follows the stream as the page does: `items` (the transcript, the running turn
-included), `running`, `questions`, `dialogs`, `notices` (command results), `last_turn` (how it ended,
-with its usage), and `session`. `wait(timeout=)` returns `'idle'` once no turn runs and nothing sent
-through the view is still queued, `'asking'` while a question or dialog waits (question requests whose
+included), `turn_items` (the items since the last turn the view saw start), `running`, `queue` (the
+input the server holds for later), `questions`, `dialogs`, `notices` (command results), `last_turn` (how
+it ended, with its usage), and `session`. `wait(timeout=)` returns `'idle'` once no turn runs, nothing
+sent through the view is still queued, and the server's queue is empty, `'asking'` while a question or dialog waits (question requests whose
 IDs are in `ignoring=` do not count, though the view is not `'idle'` while one is open), `'timeout'`, or
 `'closed'` once the connection ended. `send`, `answer`, and `answer_dialog` go through the view so
 `wait` counts what they started or closed.
