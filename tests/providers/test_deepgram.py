@@ -10,6 +10,7 @@ from ..conftest import TestEnv
 
 
 def test_deepgram_provider(env: TestEnv):
+    """Not a VCR test: verifies local env-var API key resolution and default client setup with no API call."""
     env.set('DEEPGRAM_API_KEY', 'env-api-key')
     provider = DeepgramProvider()
     assert provider.name == 'deepgram'
@@ -19,18 +20,21 @@ def test_deepgram_provider(env: TestEnv):
 
 
 def test_deepgram_provider_needs_api_key(env: TestEnv) -> None:
+    """Not a VCR test: verifies local `UserError` before any network request when `DEEPGRAM_API_KEY` is unset."""
     env.remove('DEEPGRAM_API_KEY')
     with pytest.raises(UserError, match='DEEPGRAM_API_KEY'):
         DeepgramProvider()
 
 
 def test_deepgram_provider_explicit_key_and_base_url() -> None:
+    """Not a VCR test: verifies local constructor handling of explicit `api_key` and `base_url` normalization."""
     provider = DeepgramProvider(api_key='api-key', base_url='https://api.eu.deepgram.com/')
     assert provider.api_key == 'api-key'
     assert provider.base_url == 'https://api.eu.deepgram.com'
 
 
 async def test_deepgram_provider_passes_http_client_through() -> None:
+    """Not a VCR test: asserts injected `http_client` identity and ownership tracking without network I/O."""
     async with httpx2.AsyncClient() as http_client:
         provider = DeepgramProvider(api_key='api-key', http_client=http_client)
         assert provider.client is http_client
@@ -38,7 +42,11 @@ async def test_deepgram_provider_passes_http_client_through() -> None:
 
 
 async def test_deepgram_provider_replaces_recreated_http_client() -> None:
+    """Not a VCR test: exercises local async context re-entry and owned HTTP client replacement with no API exchange."""
     provider = DeepgramProvider(api_key='api-key')
-    async with httpx2.AsyncClient() as replacement:
-        provider._set_http_client(replacement)  # pyright: ignore[reportPrivateUsage]
-        assert provider.client is replacement
+    async with provider:
+        first = provider.client
+    assert first.is_closed
+    async with provider:
+        assert provider.client is not first
+        assert not provider.client.is_closed
