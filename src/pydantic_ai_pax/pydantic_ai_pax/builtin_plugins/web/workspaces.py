@@ -31,7 +31,7 @@ async def workspace_session(service: 'WebService', workspace_id: str, *, start: 
     moved to another folder, gets a new one there; without, that is a `RuntimeError`. `ValueError` when the
     checkout is gone. Under a per-workspace lock, so the page and the orchestrator asking at once start one.
     """
-    async with service.workspace_locks[workspace_id]:
+    async with service.workspace_locks.hold(workspace_id):
         workspaces = required_workspaces(service.host.plugins)
         workspace = await workspaces.get(workspace_id)
         session = None

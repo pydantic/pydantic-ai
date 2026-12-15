@@ -1333,6 +1333,7 @@ _NOT_INHERITED_SUMMARY_SETTINGS: frozenset[str] = frozenset(
         'openai_prompt_cache_key',
         'openai_prompt_cache_options',
         'openai_reasoning_context',
+        'openai_reasoning_deadline',
         'openai_reasoning_effort',
         'openai_reasoning_mode',
         'openai_reasoning_summary',
