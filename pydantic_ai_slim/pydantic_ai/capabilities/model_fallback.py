@@ -52,13 +52,6 @@ A streamed response they reject is followed by another attempt in a durable unit
 """
 
 
-async def _replay_patched(ctx: RunContext[Any], patch_id: str) -> bool:
-    # Imported when asked: the module loads `durable_exec`, which the benchmark classifier doesn't track.
-    from pydantic_ai.durable_exec._patches import replay_patched
-
-    return await replay_patched(ctx, patch_id)
-
-
 def _is_transient(error: BaseException) -> bool:
     """Whether `error` is one that waiting may fix, as `RetryOnModelErrors` treats it by default."""
     return isinstance(error, TRANSIENT_MODEL_ERRORS) and not (
@@ -426,7 +419,10 @@ class ModelFallback(AbstractCapability[AgentDepsT]):
             # A suspended response's continuation, in this run or a later one that resumes it, goes back to the
             # model that started the provider-side job, which the agent records as the response's `model_id`.
             return response
-        if request_context.streaming and not await _replay_patched(ctx, _STREAMED_JUDGING_PATCH):
+        # Imported when asked: the module loads `durable_exec`, which the benchmark classifier doesn't track.
+        from pydantic_ai.durable_exec._patches import replay_patched
+
+        if request_context.streaming and not await replay_patched(ctx, _STREAMED_JUDGING_PATCH):
             # A durable run recorded while streamed responses were accepted as is replays that way.
             self._chain.rejected_responses.pop()
             self._chain.warn_if_streamed_responses_unjudged()
