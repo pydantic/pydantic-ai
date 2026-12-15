@@ -1908,10 +1908,33 @@ def get_current_run_context() -> RunContext[Any] | None:
     return _CURRENT_RUN_CONTEXT.get()
 
 
+_TOOL_FUNCTION_RUN_CONTEXT: ContextVar[RunContext[Any] | None] = ContextVar(
+    'pydantic_ai.tool_function_run_context',
+    default=None,
+)
+"""The run context that was current when the running tool function was called, if any; see `current_enclosing_runs`."""
+
+
 def current_enclosing_runs() -> tuple[RunContext[Any], ...]:
-    """The contexts of the runs a run started now is started in, outermost first: the current one and its own."""
+    """The contexts of the runs a run started now is started in, outermost first: the current one and its own.
+
+    A run a tool function starts, such as a sub-agent it delegates to, is started in none of them: it may send its
+    requests to another model or provider, which a credential the enclosing runs' capabilities add must not reach.
+    """
     current = _CURRENT_RUN_CONTEXT.get()
-    return () if current is None else (*current._enclosing_runs, current)  # pyright: ignore[reportPrivateUsage]
+    if current is None or current is _TOOL_FUNCTION_RUN_CONTEXT.get():
+        return ()
+    return (*current._enclosing_runs, current)  # pyright: ignore[reportPrivateUsage]
+
+
+@contextmanager
+def tool_function_scope() -> Generator[None]:
+    """Mark the current run context as the one a tool function is called in, for `current_enclosing_runs`."""
+    token = _TOOL_FUNCTION_RUN_CONTEXT.set(_CURRENT_RUN_CONTEXT.get())
+    try:
+        yield
+    finally:
+        _TOOL_FUNCTION_RUN_CONTEXT.reset(token)
 
 
 @contextmanager

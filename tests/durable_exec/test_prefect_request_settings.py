@@ -19,10 +19,10 @@ import httpx
 import pytest
 from inline_snapshot import snapshot
 
-from pydantic_ai import Agent, ModelMessage, ModelResponse, TextPart, ToolCallPart
+from pydantic_ai import Agent, ModelMessage, ModelResponse, TextPart
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.messages import AgentStreamEvent
-from pydantic_ai.models import Model, ModelResolutionContext
+from pydantic_ai.models import Model, ModelRequestContext, ModelResolutionContext
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import RunContext
@@ -203,6 +203,20 @@ def _persisted_response_keys(since: float, model_name: str) -> set[str]:
     }
 
 
+@dataclass
+class AsksInner(AbstractCapability[str]):
+    """Runs `inner` before each model request, as a capability's own run, like a summary or a review."""
+
+    inner: Agent[None, str]
+
+    async def before_model_request(
+        self, ctx: RunContext[str], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        # The same nested run for every tenant: only the enclosing run's capability tells them apart.
+        await self.inner.run('the same question')
+        return request_context
+
+
 async def test_nested_runs_with_different_resolved_settings_get_their_own_cache_keys() -> None:
     """Two nested runs in one flow with the same inputs, whose enclosing runs add different credentials, aren't served
     each other's response: the digest of the settings forks the model request task's cache key."""
@@ -212,21 +226,14 @@ async def test_nested_runs_with_different_resolved_settings_get_their_own_cache_
     inner = Agent(inner_model, name='prefect_nested_inner', capabilities=[PrefectDurability()])
 
     def outer_reply(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        if len(messages) == 1:
-            return ModelResponse(parts=[ToolCallPart('ask', {})])
         return ModelResponse(parts=[TextPart('done')])
 
     outer = Agent(
         FunctionModel(outer_reply),
         name='prefect_nested_outer',
         deps_type=str,
-        capabilities=[TenantCredentials(), PrefectDurability()],
+        capabilities=[TenantCredentials(), AsksInner(inner), PrefectDurability()],
     )
-
-    @outer.tool(metadata={'prefect': False})
-    async def ask(ctx: RunContext[str]) -> str:
-        # The same nested run for every tenant: only the enclosing run's capability tells them apart.
-        return (await inner.run('the same question')).output
 
     flow_run_ids: list[UUID] = []
 

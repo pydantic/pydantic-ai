@@ -134,7 +134,7 @@ async def test_later_capabilities_win_and_headers_merge_per_header() -> None:
         FunctionModel(reply, model_name='main'),
         capabilities=[
             Resolved({'extra_headers': {'X-A': '1', 'X-Both': 'first'}, 'temperature': 0.1}, models),
-            WrapperCapability(Resolved(None)),
+            WrapperCapability(Resolved({'extra_headers': {'X-Wrapped': '1'}})),
             Resolved({'extra_headers': {'x-both': 'second'}, 'temperature': 0.2}),
             Resolved(
                 {'extra_headers': {'X-Deferred': '1'}}, id='deferred', description='Never loaded.', defer_loading=True
@@ -145,48 +145,114 @@ async def test_later_capabilities_win_and_headers_merge_per_header() -> None:
     await agent.run('go', model_settings={'max_tokens': 10, 'extra_headers': {'X-Run': '1'}})
 
     assert sent == snapshot(
-        [{'max_tokens': 10, 'extra_headers': {'X-Run': '1', 'X-A': '1', 'x-both': 'second'}, 'temperature': 0.2}]
+        [
+            {
+                'max_tokens': 10,
+                'extra_headers': {'X-Run': '1', 'X-A': '1', 'X-Wrapped': '1', 'x-both': 'second'},
+                'temperature': 0.2,
+            }
+        ]
     )
     assert models == ['main']
 
 
-async def test_a_run_started_in_another_is_asked_about_by_both() -> None:
+def _settings_recording_agent(
+    name: str, sent: list[ModelSettings | None], *capabilities: AbstractCapability[Any]
+) -> Agent[None, str]:
+    def reply(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        sent.append(info.model_settings)
+        return ModelResponse(parts=[TextPart('approved')])
+
+    return Agent(
+        FunctionModel(reply, model_name=name),
+        capabilities=[Resolved({'extra_headers': {'X-Agent': name}}), *capabilities],
+    )
+
+
+@dataclass
+class Reviews(AbstractCapability[Any]):
+    """Has `reviewer` review the conversation before the run's first model request, as a capability's own run."""
+
+    reviewer: Agent[None, str]
+    reviews: list[str]
+
+    async def before_model_request(
+        self, ctx: RunContext[Any], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        if not self.reviews:
+            self.reviews.append((await self.reviewer.run('review this')).output)
+        return request_context
+
+
+async def test_a_capabilitys_own_run_is_asked_about_by_both() -> None:
     """A capability's own agent run, like a review, gets the enclosing run's settings, with its own winning a conflict.
 
     The enclosing run's capability is told the model the nested request goes to.
     """
-    sent: dict[str, list[ModelSettings | None]] = {'outer': [], 'reviewer': []}
-
-    def reviewer_reply(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        sent['reviewer'].append(info.model_settings)
-        return ModelResponse(parts=[TextPart('approved')])
-
-    reviewer = Agent(
-        FunctionModel(reviewer_reply, model_name='reviewer'),
-        capabilities=[Resolved({'extra_headers': {'X-Agent': 'reviewer'}})],
-    )
+    reviewer_sent: list[ModelSettings | None] = []
+    reviewer = _settings_recording_agent('reviewer', reviewer_sent)
+    outer_sent: list[ModelSettings | None] = []
 
     def outer_reply(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        sent['outer'].append(info.model_settings)
-        if len(sent['outer']) == 1:
-            return ModelResponse(parts=[ToolCallPart('review', {})])
+        outer_sent.append(info.model_settings)
+        return ModelResponse(parts=[TextPart('done')])
+
+    models: list[str] = []
+    reviews: list[str] = []
+    agent = Agent(
+        FunctionModel(outer_reply, model_name='outer'),
+        deps_type=str,
+        capabilities=[
+            TenantCredentials(),
+            Resolved({'extra_headers': {'X-Agent': 'outer'}}, models),
+            Reviews(reviewer, reviews),
+        ],
+    )
+
+    assert (await agent.run('go', deps='acme')).output == 'done'
+    assert reviews == ['approved']
+    assert outer_sent == [{'extra_headers': {'Authorization': f'Bearer {SECRET}', 'X-Agent': 'outer'}}]
+    assert reviewer_sent == [{'extra_headers': {'Authorization': f'Bearer {SECRET}', 'X-Agent': 'reviewer'}}]
+    assert models == ['reviewer', 'outer']
+
+
+async def test_a_sub_agent_run_from_a_tool_is_not_asked_about_by_the_outer_run() -> None:
+    """A sub-agent a tool delegates to may send to another model or provider, so the outer run's credential stays out.
+
+    A run its own capability starts from inside the sub-agent is still asked about by the sub-agent's capabilities.
+    """
+    sub_sent: list[ModelSettings | None] = []
+    reviewer_sent: list[ModelSettings | None] = []
+    reviews: list[str] = []
+    sub_agent = _settings_recording_agent(
+        'sub',
+        sub_sent,
+        Resolved({'extra_headers': {'X-Tenant': 'sub'}}),
+        Reviews(_settings_recording_agent('reviewer', reviewer_sent), reviews),
+    )
+    outer_sent: list[ModelSettings | None] = []
+
+    def outer_reply(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        outer_sent.append(info.model_settings)
+        if len(outer_sent) == 1:
+            return ModelResponse(parts=[ToolCallPart('delegate', {})])
         return ModelResponse(parts=[TextPart('done')])
 
     models: list[str] = []
     agent = Agent(
         FunctionModel(outer_reply, model_name='outer'),
         deps_type=str,
-        capabilities=[TenantCredentials(), Resolved({'extra_headers': {'X-Agent': 'outer'}}, models)],
+        capabilities=[TenantCredentials(), Resolved(None, models)],
     )
 
     @agent.tool_plain
-    async def review() -> str:
-        return (await reviewer.run('review this')).output
+    async def delegate() -> str:
+        return (await sub_agent.run('do this')).output
 
     assert (await agent.run('go', deps='acme')).output == 'done'
-    outer: ModelSettings = {'extra_headers': {'Authorization': f'Bearer {SECRET}', 'X-Agent': 'outer'}}
-    assert sent == {
-        'outer': [outer, outer],
-        'reviewer': [{'extra_headers': {'Authorization': f'Bearer {SECRET}', 'X-Agent': 'reviewer'}}],
-    }
-    assert models == ['outer', 'reviewer', 'outer']
+    outer: ModelSettings = {'extra_headers': {'Authorization': f'Bearer {SECRET}'}}
+    assert outer_sent == [outer, outer]
+    assert sub_sent == [{'extra_headers': {'X-Agent': 'sub', 'X-Tenant': 'sub'}}]
+    assert reviews == ['approved']
+    assert reviewer_sent == [{'extra_headers': {'X-Tenant': 'sub', 'X-Agent': 'reviewer'}}]
+    assert models == ['outer', 'outer']
