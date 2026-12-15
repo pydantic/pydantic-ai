@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import base64
 
+import pytest
 from acp import schema
+from acp.experimental.v2 import schema as v2_schema
 
 from pydantic_ai.messages import BinaryContent, ImageUrl
 from pydantic_ai_harness.experimental.acp._content import prompt_blocks_to_user_content
+from pydantic_ai_harness.experimental.acp._v2_content import v1_presentation_to_v2_content
 
 
 def test_text_block_becomes_string() -> None:
@@ -105,3 +108,25 @@ def test_mixed_blocks_preserve_order() -> None:
     content = prompt_blocks_to_user_content(blocks)
     assert content[0] == 'look at'
     assert isinstance(content[1], ImageUrl)
+
+
+@pytest.mark.parametrize(
+    'path, header',
+    [
+        pytest.param('/home/me/proj/src/a.py', 'diff --git a/src/a.py b/src/a.py\n', id='inside-cwd'),
+        pytest.param('src/a.py', 'diff --git a/src/a.py b/src/a.py\n', id='relative'),
+        pytest.param('/srv/data/config.yaml', None, id='outside-cwd'),
+        pytest.param('C:\\data\\config.yaml', None, id='windows-drive'),
+    ],
+)
+def test_v2_diff_patch_names_paths_relative_to_cwd_only(path: str, header: str | None) -> None:
+    """A git patch is labelled relative to the session `cwd`; an edit outside it keeps its real path and no patch."""
+    [diff] = v1_presentation_to_v2_content(
+        [schema.FileEditToolCallContent(type='diff', path=path, old_text='a\n', new_text='b\n')], '/home/me/proj'
+    )
+    assert isinstance(diff, v2_schema.DiffToolCallContent)
+    assert diff.changes == [v2_schema.ModifyDiffChange(path=path, file_type='text')]
+    if header is None:
+        assert diff.patch is None
+    else:
+        assert diff.patch is not None and diff.patch.text.startswith(header)

@@ -7,6 +7,7 @@ import binascii
 import difflib
 import json
 from collections.abc import Iterator, Sequence
+from pathlib import PureWindowsPath
 from typing import TypeAlias
 
 import acp
@@ -84,13 +85,18 @@ def _v2_resource_link_text(block: v2_schema.ResourceContentBlock) -> str:
     return f'{label} ({uri})' if label else uri
 
 
-def _relative_patch_path(path: str, cwd: str) -> str:
-    """Derive a POSIX-style relative path for git patch headers without touching the filesystem."""
+def _relative_patch_path(path: str, cwd: str) -> str | None:
+    """Derive a POSIX-style path relative to `cwd` for git patch headers, without touching the filesystem.
+
+    `None` for an absolute path outside `cwd`, which a patch applied at the session root would misplace.
+    """
     norm_path = path.replace('\\', '/')
     norm_cwd = cwd.replace('\\', '/').rstrip('/')
     if norm_cwd and norm_path.startswith(norm_cwd + '/'):
         return norm_path[len(norm_cwd) + 1 :]
-    return norm_path.lstrip('/')
+    if norm_path.startswith('/') or PureWindowsPath(norm_path).drive:
+        return None
+    return norm_path
 
 
 _MAX_PATCH_LINE_PAIRS = 65_536
@@ -112,17 +118,21 @@ def _split_lf_lines(text: str) -> list[str]:
 
 
 def _build_git_patch(path: str, old_text: str | None, new_text: str, cwd: str) -> str | None:
-    """Build a unified `git_patch` string for an add or modify file diff, or `None` when bounds are exceeded."""
+    """Build a unified `git_patch` string for an add or modify file diff.
+
+    `None` when bounds are exceeded or the file is outside `cwd`.
+    """
     old_len = 0 if old_text is None else len(old_text)
     old_line_count = 0 if old_text is None else old_text.count('\n') + 1
     new_line_count = new_text.count('\n') + 1
+    rel = _relative_patch_path(path, cwd)
     if (
-        old_len > MAX_TEXT_UPDATE_BYTES
+        rel is None
+        or old_len > MAX_TEXT_UPDATE_BYTES
         or len(new_text) > MAX_TEXT_UPDATE_BYTES
         or old_line_count * new_line_count > _MAX_PATCH_LINE_PAIRS
     ):
         return None
-    rel = _relative_patch_path(path, cwd)
     old_lines = [] if old_text is None else _split_lf_lines(old_text)
     new_lines = _split_lf_lines(new_text)
     a_path = _git_patch_path('a', rel)

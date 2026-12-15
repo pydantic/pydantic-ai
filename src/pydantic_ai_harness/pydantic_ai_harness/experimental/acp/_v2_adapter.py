@@ -568,7 +568,14 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
         )
         state.queued_turns.append(task)
         task.add_done_callback(lambda done: _discard_task(state.queued_turns, done))
+        self.on_turn_started(session_id, task)
         return v2_schema.PromptResponse(message_id=message_id)
+
+    def on_turn_started(self, session_id: str, task: asyncio.Task[None]) -> None:
+        """Called with the task of each turn `prompt` starts, before it runs; a replayed prompt starts none.
+
+        Override it to tie per-session resources to the turns that use them. Does nothing by default.
+        """
 
     async def cancel_session(self, session_id: str, **kwargs: object) -> None:
         """Cancel the in-flight and queued turns for a session, if any."""

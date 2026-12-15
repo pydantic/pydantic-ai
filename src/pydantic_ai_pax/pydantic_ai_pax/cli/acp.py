@@ -214,12 +214,11 @@ class _Turn:
     """A v2 prompt's turn task, holding the resources it was sent on open until it ends."""
 
     resources: '_SessionResources'
-    tasks: set[asyncio.Task[object]]
+    task: asyncio.Task[None]
 
     def __post_init__(self) -> None:
         self.resources.turns.add(self)
-        ended = asyncio.gather(*self.tasks, return_exceptions=True)
-        ended.add_done_callback(lambda _ended: self.resources.turns.discard(self))
+        self.task.add_done_callback(lambda _task: self.resources.turns.discard(self))
 
 
 @dataclass
@@ -423,6 +422,7 @@ class _ManagedPaxACPv2Agent(PaxACPv2Agent):
     ) -> None:
         self._current_agent: ContextVar[AbstractAgent[None, str] | None] = ContextVar('pax_acp_v2_agent', default=None)
         self._current_preview: ContextVar[_PreviewTarget | None] = ContextVar('pax_acp_v2_preview', default=None)
+        self._dispatching: ContextVar[_SessionResources | None] = ContextVar('pax_acp_v2_dispatching', default=None)
         super().__init__(
             _SessionAgent(self._current_agent),
             name=name,
@@ -458,19 +458,22 @@ class _ManagedPaxACPv2Agent(PaxACPv2Agent):
         agent, live_session, preview_target, resources = self._session_context(session_id)
         agent_token = self._current_agent.set(agent)
         preview_token = self._current_preview.set(preview_target)
+        dispatching_token = self._dispatching.set(resources)
         with handling(live_session):
             try:
-                # The base `prompt` spawns the turn task without awaiting first, so it is the only new task.
-                before = asyncio.all_tasks()
-                response = await super().prompt(
+                return await super().prompt(
                     session_id=session_id, prompt=prompt, idempotency_key=idempotency_key, **kwargs
                 )
-                if spawned := asyncio.all_tasks() - before:
-                    _Turn(resources, spawned)
-                return response
             finally:
+                self._dispatching.reset(dispatching_token)
                 self._current_preview.reset(preview_token)
                 self._current_agent.reset(agent_token)
+
+    def on_turn_started(self, session_id: str, task: asyncio.Task[None]) -> None:
+        """Hold the resources the turn was sent on open until it ends; the base `prompt` calls it inside ours."""
+        resources = self._dispatching.get()
+        assert resources is not None
+        _Turn(resources, task)
 
     async def close_session(self, session_id: str, **kwargs: object) -> v2_schema.CloseSessionResponse:
         response = await super().close_session(session_id, **kwargs)
