@@ -30,6 +30,10 @@ TOKEN_TIMEOUT = 10.0
 """Seconds `gh auth token` may take, for example while the OS keyring is locked."""
 CODE_TIMEOUT = 30.0
 """Seconds `gh auth login` may take to show its one-time code."""
+STOP_TIMEOUT = 5.0
+"""Seconds `gh` has to exit once asked to stop, before it is killed."""
+OUTPUT_TIMEOUT = 1.0
+"""Seconds to wait for the rest of `gh`'s output once it exits: a child such as `xclip` may keep the pipe open."""
 
 
 def gh_command(*, windows: bool = os.name == 'nt') -> list[str] | None:
@@ -132,8 +136,7 @@ class GhLogin:
 
     def cancel(self) -> None:
         """Stop waiting for the browser."""
-        self.process.terminate()
-        self.process.wait()
+        _stop(self.process)
 
 
 def start_login(hostname: str, *, stopping: Callable[[], bool] = lambda: False) -> GhLogin | str | None:
@@ -171,12 +174,19 @@ def start_login(hostname: str, *, stopping: Callable[[], bool] = lambda: False) 
             if code and (url := _URL.search(line)):
                 return GhLogin(process=process, code=code, url=url.group(0), output=output)
     except BaseException:
-        process.terminate()
-        process.wait()
+        _stop(process)
         raise
-    process.terminate()
-    process.wait()
+    _stop(process)
     return None if stopping() else f'gh auth login showed no code within {CODE_TIMEOUT:g} seconds.'
+
+
+def _stop(process: subprocess.Popen[str]) -> None:
+    process.terminate()
+    try:
+        process.wait(STOP_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait()
 
 
 def _read(process: subprocess.Popen[str], output: queue.Queue[str | None]) -> None:
@@ -189,8 +199,11 @@ def _read(process: subprocess.Popen[str], output: queue.Queue[str | None]) -> No
 
 def _rest(output: queue.Queue[str | None]) -> list[str]:
     lines: list[str] = []
-    while (line := output.get()) is not None:
-        lines.append(line)
+    try:
+        while (line := output.get(timeout=OUTPUT_TIMEOUT)) is not None:
+            lines.append(line)
+    except queue.Empty:
+        pass
     return lines
 
 

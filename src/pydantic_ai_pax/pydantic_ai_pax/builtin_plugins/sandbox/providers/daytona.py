@@ -31,6 +31,9 @@ if TYPE_CHECKING:
 
 KEY_NAME = 'DAYTONA_API_KEY'
 
+SECRET_PREFIX = 'CLAI_GITHUB_'
+"""The start of the name of each GitHub secret Pax makes."""
+
 SECRET_LABEL = 'clai-github-secret'
 """The sandbox label naming its GitHub secret, so `delete` deletes the secret too."""
 
@@ -90,7 +93,7 @@ class DaytonaProvider:
                 # Daytona refuses a sandbox naming a secret that does not exist yet, so the secret comes first.
                 secret = await client.secret.create(
                     daytona.CreateSecretParams(
-                        name=f'CLAI_GITHUB_{uuid.uuid4().hex.upper()}', value=github.token, hosts=list(GITHUB_HOSTS)
+                        name=f'{SECRET_PREFIX}{uuid.uuid4().hex.upper()}', value=github.token, hosts=list(GITHUB_HOSTS)
                     )
                 )
             backend = DaytonaSandboxBackend(
@@ -106,6 +109,8 @@ class DaytonaProvider:
                 if not stand_in or stand_in == github.token:
                     # The token would sit in every command's environment.
                     raise RuntimeError('Daytona did not give the sandbox a stand-in for the GitHub token')
+                # The label finds the secret while the sandbox exists; the description, once Daytona deleted it.
+                await client.secret.update(secret.id, daytona.UpdateSecretParams(description=sandbox.id))
                 # `set_labels` replaces them all, so the harness's own label is kept.
                 await sandbox.set_labels({**sandbox.labels, SECRET_LABEL: secret.id})
         except BaseException:
@@ -162,7 +167,7 @@ class DaytonaProvider:
             try:
                 secret = (await client.get(ref.id)).labels.get(SECRET_LABEL)
             except daytona.DaytonaNotFoundError:
-                secret = None
+                secret = await _secret_of(client, ref)
             # The secret goes first: its id is only in the sandbox's label, so a failure here leaves the sandbox
             # for a retry to find it by, rather than the token in the organization with nothing pointing to it.
             if secret is not None:
@@ -175,6 +180,21 @@ class DaytonaProvider:
         from pydantic_ai_harness.daytona_sandbox import DaytonaSandbox
 
         await DaytonaSandbox[None](client=client).destroy(ref)
+
+
+async def _secret_of(client: 'daytona.AsyncDaytona', ref: WorkspaceRef) -> str | None:
+    """The GitHub secret `create` described with `ref`'s sandbox, found once Daytona deleted the sandbox and its label.
+
+    Per the daytona 0.226.1 SDK, `secret.list` pages with `next_cursor`, and `name` filters by partial match.
+    """
+    cursor: str | None = None
+    while True:
+        page = await client.secret.list(cursor=cursor, name=SECRET_PREFIX)
+        for secret in page.items:
+            if secret.description == ref.id:
+                return secret.id
+        if (cursor := page.next_cursor) is None:
+            return None
 
 
 async def _delete_secret(client: 'daytona.AsyncDaytona', secret_id: str) -> None:
