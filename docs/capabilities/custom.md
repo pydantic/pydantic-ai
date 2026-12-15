@@ -911,8 +911,10 @@ A short-circuiting wrapper skips `before_*`, including policy hooks. Put mandato
 | A deferred capability the model loads with `load_capability` | In the `load_capability` call, so before the model's next request | At the end of the run |
 | A deferred capability your code loads with [`ctx.load_capability()`][pydantic_ai.tools.RunContext.load_capability] | Where the request that carries the load is prepared | At the end of the run |
 | A deferred capability a [per-step `DynamicCapability`](on-demand.md#per-step) stops returning, which unloads it | Again, if it's returned and loaded again | As the step that drops it is prepared, before its model request |
-| A deferred capability that's unloaded otherwise, once [unloading](https://github.com/pydantic/pydantic-ai/issues/14594) is supported | Again, if it's loaded again | When it's unloaded |
 | A run that fails or is cancelled | | For every capability still active, shielded from the cancellation |
+
+!!! note
+    Unloading a deferred capability other than by a per-step `DynamicCapability` dropping it isn't supported yet ([#14594](https://github.com/pydantic/pydantic-ai/issues/14594)), so a capability loaded otherwise stays active, and is deactivated at the end of the run.
 
 Use them for anything a capability sets up for itself that must also work when it's loaded mid-run: opening a client or a background task, claiming a resource, registering state. Keep `before_run` for what belongs to the run as a whole, and `after_run` for the run's result. Unlike `after_run`, `on_deactivate` also runs when the run fails or is cancelled, so cleanup that must always happen belongs there. A capability in a [deferred group](on-demand.md) is activated and deactivated with the group.
 
