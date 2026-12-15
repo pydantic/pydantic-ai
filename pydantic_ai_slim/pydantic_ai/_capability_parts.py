@@ -351,7 +351,7 @@ def _author_phrase(source: CapabilityPartSource) -> str | None:
     if isinstance(source, ToolResultSource):
         return f'the `{source.tool_name}` tool' if _NOTE_IDENTIFIER.fullmatch(source.tool_name) else 'a tool'
     if isinstance(source, ModelSource):
-        return _model_author_phrase(source)
+        return f'the {source.author}' if _note_author(source.author) else 'another model'
     if isinstance(source, ImportedSource):
         if _note_author(source.harness):
             return f'{source.harness}, the harness this conversation was imported from'
@@ -371,13 +371,6 @@ def _workspace_author_phrase(source: WorkspaceSource) -> str:
     return f'the author of `{source.path}`' if quotable else 'the author of a workspace file'
 
 
-def _model_author_phrase(source: ModelSource) -> str:
-    """Who wrote a model's text, as a note names them: "you" for the run's own model's earlier text."""
-    if source.own_model:
-        return 'you earlier in this conversation'
-    return f'the {source.author}' if _note_author(source.author) else 'another model'
-
-
 def _note_author(author: str) -> bool:
     return len(author) <= 128 and _NOTE_AUTHOR.fullmatch(author) is not None
 
@@ -389,7 +382,7 @@ def _lookalike_naming(source: CapabilityPartSource, tag: str) -> LookalikeNaming
         if source.tool_call_id:
             naming['tool_call_id'] = source.tool_call_id
     elif isinstance(source, ModelSource):
-        if not source.own_model and _note_author(source.author):
+        if _note_author(source.author):
             naming['author_name'] = source.author
     elif isinstance(source, ImportedSource):
         if _note_author(source.harness):

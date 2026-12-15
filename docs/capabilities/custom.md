@@ -467,7 +467,7 @@ Model-written text is `'none'` even when you configured the model: it read the c
 | [`await WorkspaceSource.from_workspace(workspace, path)`][pydantic_ai.messages.WorkspaceSource.from_workspace]: read from a file in a workspace, which it asks for the authority of its files; there's no other way to build one | The workspace's [`authority`][pydantic_ai.workspaces.Workspace.authority]: `'operator'` unless an [`AuthorityWorkspace`][pydantic_ai.workspaces.AuthorityWorkspace] lowers it, such as to `'user'` for the user's uploads or `'none'` for a cloned third-party repository |
 | [`UserSource()`][pydantic_ai.messages.UserSource]: the user wrote it, such as a prompt they saved earlier | `'user'` |
 | [`ToolResultSource(tool_name=...)`][pydantic_ai.messages.ToolResultSource]: a tool's output | `'none'` |
-| [`ModelSource(author)`][pydantic_ai.messages.ModelSource]: a model wrote it, such as a judge or a sub-agent, which `author` names. With [`own_model=True`][pydantic_ai.messages.ModelSource.own_model], the run's own model wrote it earlier in this conversation, such as its own earlier summary, and the note tells the model it wrote it | `'none'` |
+| [`ModelSource(author)`][pydantic_ai.messages.ModelSource]: a model wrote it, such as a judge or a sub-agent, which `author` names | `'none'` |
 | [`ImportedSource(harness)`][pydantic_ai.messages.ImportedSource]: another agent harness added it to a conversation that was imported, such as Claude Code's `<system-reminder>` blocks, which `harness` names | `'none'` |
 | [`CapabilitySource(capability_id, authority=...)`][pydantic_ai.messages.CapabilitySource]: stored by `ctx.enqueue` in place of a source with more authority than the capability's ceiling (below) | The capability's ceiling |
 

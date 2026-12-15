@@ -4901,7 +4901,7 @@ class SpeechPart:
 
         The user's speech from a user, and the model's own words from the assistant.
         """
-        return UserSource() if self.speaker == 'user' else ModelSource('model', own_model=True)
+        return UserSource() if self.speaker == 'user' else ModelSource('model')
 
     @property
     def content(self) -> str:
@@ -5438,7 +5438,7 @@ class OperatorText(str):
         return text
 
 
-_ContentAuthor: TypeAlias = Literal['user', 'tool', 'file', 'model', 'own_model', 'imported', 'application']
+_ContentAuthor: TypeAlias = Literal['user', 'tool', 'file', 'model', 'imported', 'application']
 """Who wrote content from a `CapabilityPartSource`, as the lookalike note names them: the application writes its own."""
 
 
@@ -5547,40 +5547,22 @@ class UserSource:
 
 @dataclass(frozen=True)
 class ModelSource:
-    """A [`CapabilityPart`][pydantic_ai.messages.CapabilityPart] whose content a model wrote, such as a judge's assessment, a generated reminder, a summary or a sub-agent's report.
-
-    Another model by default. With [`own_model`][pydantic_ai.messages.ModelSource.own_model], the run's own model,
-    earlier in this conversation.
-    """
+    """A [`CapabilityPart`][pydantic_ai.messages.CapabilityPart] whose content another model wrote, such as a judge's assessment, a generated reminder, a summary or a sub-agent's report."""
 
     author: str
-    """The model's role, as the notes about its text name it, such as `'trajectory judge'`: "the trajectory judge".
-
-    With [`own_model`][pydantic_ai.messages.ModelSource.own_model] set the notes say "you" instead, so the role is only
-    recorded for your code.
-    """
+    """The model's role, as the notes about its text name it, such as `'trajectory judge'`: "the trajectory judge"."""
 
     _: KW_ONLY
-
-    own_model: Annotated[bool, pydantic.Field(exclude_if=lambda own_model: not own_model)] = False
-    """Whether the run's own model wrote the content earlier in this conversation, such as its own earlier summary.
-
-    The notes about the content then tell the model it wrote it, rather than naming another model. The content still
-    has no authority: the model wrote it from everything it had read, including text with no authority. Left out of
-    the serialized part when `False`, so a part without it dumps as it did before the field existed.
-    """
 
     source_kind: Literal['model'] = 'model'
     """Source type identifier, used as a discriminator."""
 
-    @property
-    def _author(self) -> _ContentAuthor:
-        """Who wrote content from this source, for the lookalike note."""
-        return 'own_model' if self.own_model else 'model'
+    _author: ClassVar[_ContentAuthor] = 'model'
+    """Who wrote content from this source, for the lookalike note."""
 
     @property
     def authority(self) -> Authority:
-        """Always `'none'`: a model's text is data, whatever it says, even the run's own model's."""
+        """Always `'none'`: another model's text is data, whatever it says."""
         return 'none'
 
 
