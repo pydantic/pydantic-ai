@@ -647,7 +647,9 @@ class SqliteSessionStore:
     async def prune_runs(self, *, finished_before: datetime) -> int:
         """Delete the step data of runs, delegated ones included, that finished before `finished_before`.
 
-        Conversation heads are kept. Runs are deleted in small transactions, so other processes keep writing.
+        Conversation heads are kept, and so are the runs a head may still recover from (its `run_id` while its
+        outcome is `running`, `failed` or `cancelled`) and every run with a kept run below it, so deleting the
+        conversation later still finds them. Runs are deleted in small transactions, so other processes keep writing.
         Returns how many runs were deleted.
         """
         return await run_sync(self._prune_runs, finished_before)
@@ -656,14 +658,40 @@ class SqliteSessionStore:
         with self._connection() as conn:
             if not {'runs', 'events'} <= _tables(conn):
                 return 0
-            runs = conn.execute(
-                "SELECT DISTINCT run_id FROM events WHERE kind IN ('run_completed', 'run_failed') AND timestamp < ?",
-                (finished_before.astimezone(UTC).isoformat(),),
-            ).fetchall()
+            finished = {
+                run_id
+                for run_id, timestamp in conn.execute(
+                    "SELECT run_id, timestamp FROM events WHERE kind IN ('run_completed', 'run_failed')"
+                )
+                if datetime.fromisoformat(timestamp) < finished_before
+            }
+            finished -= {
+                row[0]
+                for row in conn.execute(
+                    "SELECT json_extract(metadata, '$.run_id') FROM conversations "
+                    "WHERE json_extract(metadata, '$.outcome') IN ('running', 'failed', 'cancelled')"
+                )
+            }
+            children: dict[str, list[str]] = {}
+            for run_id, parent in conn.execute(
+                'SELECT run_id, parent_run_id FROM runs WHERE parent_run_id IS NOT NULL'
+            ):
+                children.setdefault(parent, []).append(run_id)
+        prunable: dict[str, bool] = {}
+
+        def whole(run_id: str) -> bool:
+            """Whether `run_id` and every run below it may go."""
+            if run_id not in prunable:
+                prunable[run_id] = False  # A cycle keeps its runs.
+                prunable[run_id] = run_id in finished and all(whole(child) for child in children.get(run_id, ()))
+            return prunable[run_id]
+
+        runs = [(run_id,) for run_id in sorted(finished) if whole(run_id)]
+        deleted = 0
         for start in range(0, len(runs), _PRUNE_BATCH):
             with self._connection() as conn:
-                _delete_runs(conn, runs[start : start + _PRUNE_BATCH])
-        return len(runs)
+                deleted += _delete_runs(conn, runs[start : start + _PRUNE_BATCH])
+        return deleted
 
 
 _PRUNE_BATCH = 100
@@ -674,13 +702,14 @@ def _tables(conn: sqlite3.Connection) -> set[str]:
     return {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
 
 
-def _delete_runs(conn: sqlite3.Connection, runs: list[tuple[str]]) -> None:
-    """Delete `runs` and their step data in the caller's transaction."""
+def _delete_runs(conn: sqlite3.Connection, runs: list[tuple[str]]) -> int:
+    """Delete `runs` and their step data in the caller's transaction, returning how many run rows went."""
     tables = _tables(conn)
-    for table in ('events', 'snapshots', 'snapshot_idempotency_keys', 'tool_effects', 'runs'):
+    for table in ('events', 'snapshots', 'snapshot_idempotency_keys', 'tool_effects'):
         if table in tables:
             # Fixed internal table names, never user input.
             conn.executemany(f'DELETE FROM {table} WHERE run_id=?', runs)
+    return conn.executemany('DELETE FROM runs WHERE run_id=?', runs).rowcount
 
 
 if TYPE_CHECKING:

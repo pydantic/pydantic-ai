@@ -7,7 +7,7 @@ import subprocess
 import sys
 from contextlib import closing
 from dataclasses import replace
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -355,7 +355,11 @@ async def test_delete_removes_delegated_runs(tmp_path: Path) -> None:
     assert await steps.list_events(run_id='grandchild') == []
 
 
-async def test_prune_runs_deletes_finished_runs_before_the_cutoff(tmp_path: Path) -> None:
+async def test_prune_runs_deletes_finished_runs_before_the_cutoff(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Runs a head may recover from, or with a kept run below them, stay; offsets compare as instants."""
+    monkeypatch.setattr(conversations_module, '_PRUNE_BATCH', 2)
     store = SqliteSessionStore(database=tmp_path / 'sessions.db')
     assert await store.prune_runs(finished_before=datetime.now(UTC)) == 0
     messages: list[ModelMessage] = [
@@ -363,30 +367,46 @@ async def test_prune_runs_deletes_finished_runs_before_the_cutoff(tmp_path: Path
         ModelResponse(parts=[TextPart('hello')]),
     ]
     head = await store.save(summary=ConversationSummary(workspace='/a'), messages=messages)
+    await store.save(summary=ConversationSummary(workspace='/a', outcome='failed', run_id='recover'), messages=[])
     steps = SqliteStepStore(database=store.database)
     now = datetime.now(UTC)
+    cutoff = now - timedelta(days=30)
     old = now - timedelta(days=40)
-    ends: tuple[tuple[str, EventKind | None, datetime], ...] = (
-        ('old-done', 'run_completed', old),
-        ('old-failed', 'run_failed', old),
-        ('old-running', None, old),
-        ('new-done', 'run_completed', now),
+    # Its local time reads later than the cutoff's UTC text, but it finished before it.
+    offset = (cutoff - timedelta(hours=6)).astimezone(timezone(timedelta(hours=14)))
+    ends: tuple[tuple[str, str | None, EventKind | None, datetime], ...] = (
+        ('old-done', None, 'run_completed', old),
+        ('old-failed', None, 'run_failed', old),
+        ('old-child', 'old-done', 'run_completed', old),
+        ('old-offset', None, 'run_completed', offset),
+        ('old-running', None, None, old),
+        ('new-done', None, 'run_completed', now),
+        ('recover', None, 'run_failed', old),
+        ('old-parent', None, 'run_completed', old),
+        ('new-child', 'old-parent', 'run_completed', now),
     )
-    for run_id, end, at in ends:
-        await steps.register_run(RunRecord(run_id=run_id, conversation_id=head.id))
+    for run_id, parent, end, at in ends:
+        await steps.register_run(RunRecord(run_id=run_id, conversation_id=head.id, parent_run_id=parent))
         await steps.append_event(StepEvent(run_id=run_id, kind='run_started', step_index=0, timestamp=at))
         history: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart(f'only in {run_id}')])]
         await steps.save_snapshot(ContinuableSnapshot(run_id=run_id, step_index=0, messages=history))
         if end is not None:
             await steps.append_event(StepEvent(run_id=run_id, kind=end, step_index=1, timestamp=at))
-    assert await store.prune_runs(finished_before=now - timedelta(days=30)) == 2
-    assert sorted(run.run_id for run in await steps.list_runs()) == ['new-done', 'old-running']
+    assert await store.prune_runs(finished_before=cutoff) == 4
+    assert sorted(run.run_id for run in await steps.list_runs()) == [
+        'new-child',
+        'new-done',
+        'old-parent',
+        'old-running',
+        'recover',
+    ]
     assert await steps.latest_snapshot(run_id='old-done') is None
     assert await steps.list_events(run_id='old-failed') == []
     with closing(sqlite3.connect(store.database)) as conn:
         stored = [row[0] for row in conn.execute('SELECT message FROM snapshot_messages')]
     assert not any('only in old-done' in message for message in stored)
     assert (await store.get(conversation_id=head.id)).messages == messages
+    assert await store.prune_runs(finished_before=cutoff) == 0
 
 
 async def test_stale_naming_usage_is_still_accounted(tmp_path: Path) -> None:

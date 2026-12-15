@@ -175,9 +175,10 @@ def test_sessions_prune_deletes_runs_finished_before_the_cutoff(run_cli: CliRunn
     assert result.returncode == 0
     assert 'Deleted the step data of 1 finished runs.' in result.stdout
     assert [run.run_id for run in asyncio.run(steps.list_runs())] == ['new']
-    result = run_cli('sessions', 'prune', '--older-than', '-1')
-    assert result.returncode == 2
-    assert 'DAYS is a whole number of days, 0 or more' in result.stderr
+    for days in ('-1', '36501'):
+        result = run_cli('sessions', 'prune', '--older-than', days)
+        assert result.returncode == 2
+        assert 'DAYS is a whole number of days, from 0 to 36500' in result.stderr
 
 
 def test_cli_startup_interrupt(tmp_path: Path, run_cli: CliRunner, monkeypatch: pytest.MonkeyPatch) -> None:

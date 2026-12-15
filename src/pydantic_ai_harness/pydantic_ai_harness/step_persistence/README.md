@@ -799,7 +799,9 @@ conversation and its run records, including the delegated runs below them
 (linked by `parent_run_id`), from the same SQLite database, keeping shared
 media; it is not secure erasure. `prune_runs(finished_before=...)` deletes the
 step data of every run whose `run_completed` or `run_failed` event is older than
-the cutoff, in small transactions, and keeps conversation heads. A live local PID marks an unfinished
+the cutoff, in small transactions. It keeps conversation heads, the run a
+`running`, `failed` or `cancelled` head may still recover from, and any run
+with a kept run below it. A live local PID marks an unfinished
 conversation busy. This is not a distributed lease: don't share the database
 between hosts. On Linux, a process started after the last save means the PID was
 reused, so the conversation is not busy; elsewhere PID reuse is conservatively

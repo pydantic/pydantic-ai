@@ -188,8 +188,8 @@ def _prune_sessions(arguments: list[str]) -> None:
 
 
 def _days(value: str) -> int:
-    if not value.isdigit():
-        raise argparse.ArgumentTypeError('DAYS is a whole number of days, 0 or more')
+    if not value.isdigit() or int(value) > 36500:
+        raise argparse.ArgumentTypeError('DAYS is a whole number of days, from 0 to 36500')
     return int(value)
 
 
