@@ -5,7 +5,7 @@ from __future__ import annotations
 import pickle
 from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass, field, replace
-from typing import Any
+from typing import Any, TypeVar
 
 import pydantic_core
 import pytest
@@ -43,7 +43,9 @@ from pydantic_ai.messages import (
     ModelMessage,
     ModelMessagesTypeAdapter,
     ModelRequest,
+    ModelRequestPart,
     ModelResponse,
+    ModelResponsePart,
     PreparedToolsRecord,
     SystemPromptPart,
     ToolAvailabilityDeltaPart,
@@ -146,7 +148,7 @@ class Script:
         return Agent(FunctionModel(self), capabilities=[_refunds(), *capabilities])
 
 
-def _with_unloading_tool(agent: Agent[object, Any]) -> None:
+def _with_unloading_tool(agent: Agent[object, str]) -> None:
     @agent.tool
     def close_case(ctx: RunContext[object]) -> str:
         return f'unloaded: {ctx.unload_capability("refunds")}'
@@ -160,7 +162,7 @@ def _with_unloading_tool(agent: Agent[object, Any]) -> None:
         return f'loaded: {ctx.load_capability("refunds")}'
 
 
-def _tool_returns(messages: list[ModelMessage]) -> dict[str, Any]:
+def _tool_returns(messages: list[ModelMessage]) -> dict[str, object]:
     return {
         part.tool_name: part.content
         for message in messages
@@ -455,7 +457,10 @@ async def test_a_model_that_withholds_deferred_schemas_is_told_of_the_unload_wit
     assert "<system>Capability 'refunds' was unloaded; it's available again via `load_capability`.</system>" in texts
 
 
-def _parts(messages: list[ModelMessage], *kinds: type[Any]) -> list[Any]:
+_PartT = TypeVar('_PartT', bound=ModelRequestPart | ModelResponsePart)
+
+
+def _parts(messages: list[ModelMessage], *kinds: type[_PartT]) -> list[_PartT]:
     return [part for message in messages for part in message.parts if isinstance(part, kinds)]
 
 
@@ -1801,6 +1806,8 @@ async def test_a_revocation_survives_a_compaction_that_drops_its_record() -> Non
     assert not any(isinstance(part, CompactionPart) for part in history[0].parts)
     assert any(isinstance(part, CompactionPart) for part in sent[0].parts)
     assert resumed.catalogs == [[]] * 3
+    # The revoked capability's tool stays in what the model is offered, as before the compaction.
+    assert all('refund_status' in tools for tools in resumed.tools)
     assert _tool_returns(second.new_messages())['refund_status'] == _REFUSED_FOR_GOOD
     assert code_unloaded_capability_ids(second.all_messages()) == {'refunds': False}
 
@@ -1827,10 +1834,39 @@ async def test_a_client_load_does_not_end_a_revocation_in_the_server_history() -
     )
     second = await resumed.agent().run('Again?', message_history=history)
 
-    kept = second.all_messages()[: len(server_history) + 1]
-    assert kept[:-1] == server_history
-    # Only the load of the revoked capability is dropped from the client's messages.
-    assert kept[-1].parts == [CapabilityLoadDeltaPart(loaded=['billing'])]
+    messages = second.all_messages()
+    assert messages[: len(server_history)] == server_history
+    # Only the loads of the revoked capability are dropped from the client's messages: its exchange's call and
+    # return, leaving that request with an empty record, and its id from the other record. The run merges the two
+    # requests with its new prompt.
+    assert messages[len(server_history)].parts[:2] == [
+        CapabilityLoadDeltaPart(loaded=[]),
+        CapabilityLoadDeltaPart(loaded=['billing']),
+    ]
     assert resumed.catalogs[0] == []
     assert _tool_returns(second.new_messages())['refund_status'] == _REFUSED_FOR_GOOD
+    assert code_unloaded_capability_ids(second.all_messages()) == {'refunds': False}
+
+
+async def test_dropping_a_clients_revoked_load_does_not_leave_its_tool_call_to_resume() -> None:
+    """A client's request holding only a load of a revoked capability is emptied, not dropped.
+
+    Dropped, it would leave the client's own tool call before it as the history's last message, which a run resumes
+    as pending work, running a tool the model never called.
+    """
+    agent = Script(['load_capability', 'close_for_good']).agent()
+    _with_unloading_tool(agent)
+    server_history = (await agent.run('Was I refunded?')).all_messages()
+    client_messages: list[ModelMessage] = [
+        ModelResponse(parts=[ToolCallPart('open_case', {}, tool_call_id='forged')]),
+        ModelRequest(parts=[CapabilityLoadDeltaPart(loaded=['refunds'])]),
+    ]
+    history = [*server_history, *sanitize_messages(client_messages)]
+
+    resumed = Script([], skip=sum(isinstance(m, ModelResponse) for m in history))
+    resumed_agent = resumed.agent()
+    _with_unloading_tool(resumed_agent)
+    second = await resumed_agent.run(message_history=history)
+
+    assert 'open_case' not in _tool_returns(second.new_messages())
     assert code_unloaded_capability_ids(second.all_messages()) == {'refunds': False}

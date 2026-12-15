@@ -13548,18 +13548,18 @@ def test_application_unload_ui_round_trip():
     loaded = VercelAIAdapter.load_messages(VercelAIAdapter.dump_messages(messages))
     _sync_load_bookkeeping(messages, loaded)
     assert loaded == messages
-    from pydantic_ai.ui._adapter import (
-        tool_availability_delta_from_payload,
-        tool_availability_delta_payload,
-    )
 
-    removal = ToolAvailabilityDeltaPart(tools_removed=['look', 'not a tool name!'])
-    assert tool_availability_delta_payload(removal) == {
-        'added': [],
-        'removed': ['look', 'not a tool name!'],
-        'tool_call_id': None,
-    }
-    assert tool_availability_delta_from_payload(tool_availability_delta_payload(removal)).tools_removed == ['look']
+    # A name that isn't a tool name doesn't survive loading.
+    removal: list[ModelMessage] = [
+        ModelRequest(parts=[ToolAvailabilityDeltaPart(tools_removed=['look', 'not a tool name!'])])
+    ]
+    reloaded = VercelAIAdapter.load_messages(VercelAIAdapter.dump_messages(removal))
+    assert [
+        part.tools_removed
+        for message in reloaded
+        for part in message.parts
+        if isinstance(part, ToolAvailabilityDeltaPart)
+    ] == [['look']]
 
 
 def test_compaction_ui_round_trip_and_sanitization():

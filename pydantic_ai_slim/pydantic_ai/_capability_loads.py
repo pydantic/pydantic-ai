@@ -20,7 +20,7 @@ from __future__ import annotations
 from collections.abc import Collection, Iterator, Sequence
 from dataclasses import dataclass
 
-from pydantic_ai._deferred_capabilities import LoadExchanges, code_unloaded_capability_ids
+from pydantic_ai._deferred_capabilities import LoadExchanges, code_unloaded_capability_ids, code_unloaded_prepared_tools
 from pydantic_ai._instructions import restated_lowered_instructions
 from pydantic_ai.messages import (
     CapabilityLoadDeltaPart,
@@ -246,8 +246,9 @@ def keep_capability_revocations(
 
     A revocation is an application's unload with `reloadable=False`, which only the application can end, so it
     outlives the history that recorded it: a compaction that drops its record must not let the model load the
-    capability again. Each is recorded again as a `CapabilityLoadDeltaPart(unloaded=[...], reloadable=False)`,
-    for a capability in *deferred_ids* (`None` keeps every one). A no-op when nothing was lost, including on its
+    capability again. Each is recorded again as a `CapabilityLoadDeltaPart(unloaded=[...], reloadable=False)` of its
+    own, with the `prepared_tools` its latest unload recorded, for a capability in *deferred_ids* (`None` keeps
+    every one). A no-op when nothing was lost, including on its
     own result.
     """
     after = code_unloaded_capability_ids(compacted)
@@ -260,7 +261,17 @@ def keep_capability_revocations(
     ]
     if not lost:
         return compacted
-    revocation = ModelRequest(parts=[CapabilityLoadDeltaPart(unloaded=lost, reloadable=False)])
+    # One record per capability, carrying what the latest unload recorded of its tools, so the request keeps offering
+    # them as it did, and the cached prefix holds.
+    prepared = code_unloaded_prepared_tools(original)
+    revocation = ModelRequest(
+        parts=[
+            CapabilityLoadDeltaPart(
+                unloaded=[capability_id], reloadable=False, prepared_tools=prepared.get(capability_id)
+            )
+            for capability_id in lost
+        ]
+    )
     return [*compacted[:index], revocation, *compacted[index:]]
 
 

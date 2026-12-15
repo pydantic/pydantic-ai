@@ -20,6 +20,7 @@ from .messages import (
     _TYPED_PART_TAGS,  # pyright: ignore[reportPrivateUsage]
     _TYPED_PART_TAGS_BY_TYPE,  # pyright: ignore[reportPrivateUsage]
     CapabilityLoadDeltaPart,
+    ModelRequest,
     PreparedToolsRecord,
     ToolAvailabilityDeltaPart,
     ToolCallPart,
@@ -535,6 +536,9 @@ def without_client_loads_of_revoked(messages: Sequence[ModelMessage] | None) -> 
         ]
         if parts:
             result.append(message if parts == message.parts else replace(message, parts=parts))
+        elif isinstance(message, ModelRequest):
+            # Kept, emptied: dropped, it could leave a tool call before it as the last message, which a run resumes.
+            result.append(replace(message, parts=[CapabilityLoadDeltaPart(loaded=[])]))
     return result
 
 
