@@ -1167,8 +1167,17 @@ class TestRunCommand:
             persist_cwd=False,
             allow_interactive=False,
         )
-        result = await ts.run_command(_ctx(shell_dir), 'sleep 10', timeout_seconds=0.5)
+        result = await ts.run_command(_ctx(shell_dir), 'sleep 10', timeout=0.5)
         assert 'timed out after 0.5s' in result
+
+    def test_run_command_schema_says_timeout_and_still_takes_timeout_seconds(self) -> None:
+        """Not a VCR test: it asserts the published argument schema and its validation alias, which no recording pins."""
+        toolset = Shell[None]().get_toolset()
+        assert isinstance(toolset, ShellToolset)
+        schema = toolset.tools['run_command'].function_schema
+        assert set(schema.json_schema['properties']) == {'command', 'timeout'}
+        assert schema.json_schema['properties']['timeout']['description'] == 'Maximum seconds to wait (default: 30).'
+        assert schema.validator.validate_python({'command': 'ls', 'timeout_seconds': 1})['timeout'] == 1
 
     async def test_persist_cwd_disabled_no_update(self, shell_dir: Path) -> None:
         ts = ShellToolset(
@@ -1845,11 +1854,11 @@ async def _tools_offered_to_model(cwd: Path, *, shell_first: bool) -> tuple[dict
 
 
 class TestCodeModeInterop:
-    """`run_command` and `start_command` take a command line, so CodeMode leaves them native.
+    """CodeMode leaves every command tool native.
 
-    Folding them into `run_code` would make the model write a Monty script whose argument is a
-    shell script quoted as a Python string. The command-id tools carry no command line, so they
-    stay sandboxed like any other tool.
+    Folding `run_command` or `start_command` into `run_code` would make the model write a Monty script whose
+    argument is a shell script quoted as a Python string. `check_command` and `stop_command` stay beside
+    `start_command`, so a background command's id never crosses between a tool result and generated code.
     """
 
     @pytest.mark.parametrize('shell_first', [True, False], ids=['shell-first', 'code-mode-first'])
@@ -1859,24 +1868,10 @@ class TestCodeModeInterop:
             pytest.skip('Agent.run() requires asyncio')
         tools, catalog = await _tools_offered_to_model(tmp_path, shell_first=shell_first)
 
-        assert 'run_command' in tools
-        assert 'start_command' in tools
-        assert 'async def check_command' in catalog
-        assert 'async def run_command' not in catalog
-        assert 'async def start_command' not in catalog
-
-    @pytest.mark.parametrize('shell_first', [True, False], ids=['shell-first', 'code-mode-first'])
-    async def test_command_id_tools_are_still_sandboxed(self, tmp_path: Path, shell_first: bool) -> None:
-
-        if sniffio.current_async_library() != 'asyncio':  # pragma: no cover
-            pytest.skip('Agent.run() requires asyncio')
-        tools, catalog = await _tools_offered_to_model(tmp_path, shell_first=shell_first)
-
-        assert 'check_command' not in tools
-        assert 'stop_command' not in tools
         assert 'run_code' in tools
-        assert 'async def check_command' in catalog
-        assert 'async def stop_command' in catalog
+        for name in ('run_command', 'start_command', 'check_command', 'stop_command'):
+            assert name in tools
+            assert f'async def {name}' not in catalog
 
 
 class TestStopEscalation:
@@ -2829,7 +2824,7 @@ class TestDetachedJobRoundTrip:
             result = await call_tool(
                 [Shell[None](tools=['run_command'], denied_commands=[])],
                 'run_command',
-                {'command': wait, 'timeout_seconds': 10},
+                {'command': wait, 'timeout': 10},
                 workspace=LocalWorkspaceBackend(tmp_path),
             )
             assert 'exit code' not in result and 'timed out' not in result

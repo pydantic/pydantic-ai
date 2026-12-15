@@ -148,7 +148,7 @@ Keep the `id` fixed once a workflow is live. Each store numbers entries in the m
 
 ## Relationship to other capabilities
 
-- [Conversation Search](conversation-search.md) searches the message history `StepPersistence` saved: user turns, replies, and tool results as the conversation held them. `WorkLog` keeps its own record of tool calls with their full results, including the ones made inside Code Mode, and the model's replies, but no user prompts. Use Conversation Search to recall what was said, and `WorkLog` to recall what tools returned.
+- [Conversation Search](conversation-search.md) searches the saved message history, from a `ConversationStore` or `StepPersistence`: user turns, replies, and tool results as the conversation held them. `WorkLog` keeps its own record of tool calls with their full results, including the ones made inside Code Mode, and the model's replies, but no user prompts. Use Conversation Search to recall what was said, and `WorkLog` to recall what tools returned.
 - [`ResetCompaction`](compaction.md#resetcompaction-clear-the-context-keep-the-work-log) clears the history down to the task and the latest step, and leaves a notice naming this log and its tools.
 - [Tool Output Limits](tool-output-limits.md) keeps one large result from filling the context; the log keeps that result whole.
 

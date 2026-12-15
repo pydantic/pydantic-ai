@@ -12,7 +12,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any, cast
 
 import pytest
-from pydantic import Discriminator, TypeAdapter, ValidationError
+from pydantic import Discriminator, JsonValue, TypeAdapter, ValidationError
 
 from pydantic_ai import (
     Agent,
@@ -1370,6 +1370,34 @@ async def test_validation_error_crosses_call_tool_result_boundary() -> None:
         unwrap_tool_call_result(payload)
 
 
+@pytest.mark.parametrize('is_async', [False, True])
+async def test_args_validator_signature_matched_args_across_boundary(is_async: bool) -> None:
+    """A validator that mirrors a `*args` tool runs inside the durable unit on JSON-decoded arguments.
+
+    Not a VCR test: it checks argument binding across the JSON codec, which no provider request exercises.
+    """
+    received: list[tuple[Any, ...]] = []
+
+    def typed(ctx: RunContext[None], first: int, /, *rest: int) -> int:
+        return first + sum(rest)
+
+    def validate(ctx: RunContext[None], first: int, /, *rest: int) -> None:
+        received.append((first, rest))
+
+    async def validate_async(ctx: RunContext[None], first: int, /, *rest: int) -> None:
+        received.append((first, rest))
+
+    toolset = FunctionToolset(tools=[Tool(typed, args_validator=validate_async if is_async else validate)])
+    ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage())
+    tool = (await toolset.get_tools(ctx))['typed']
+
+    args = JSON_CODEC.load(dict[str, Any], JSON_CODEC.dump(dict[str, Any], {'first': 1, 'rest': [2, 3]}))
+    await run_args_validator(tool, args, ctx)
+    assert await toolset.call_tool('typed', args, ctx, tool) == 6
+    assert args == {'first': 1, 'rest': [2, 3]}
+    assert received == [(1, (2, 3))]
+
+
 @pytest.mark.parametrize('exc_type', [RunCancelled, RunTimedOut])
 async def test_run_cancelled_crosses_call_tool_result_boundary(exc_type: type[RunCancelled]) -> None:
     """A sub-agent's `RunCancelled` raised in a durable unit is raised again, with its type, on the other side.
@@ -1519,13 +1547,25 @@ def test_run_durability_answers_from_the_engine_spec_and_is_neutral_outside_it()
         outside.nondeterminism_error_types,
         outside.name,
         outside.container_noun,
-    ) == (False, False, True, False, False, (), None, None)
+        outside.waits_for_external_events,
+        outside.keeps_tasks_across_waits,
+    ) == (False, False, True, False, False, (), None, None, True, True)
+
+    # The defaults: no waiter, so a wait is refused, and a run that isn't ended to park keeps its tasks.
+    plain = RunDurability(JournalDurability())
+    assert (plain.waits_for_external_events, plain.keeps_tasks_across_waits) == (False, True)
 
     class Suspended(Exception):
         pass
 
     class Diverged(Exception):
         pass
+
+    class Waiter(durable_exec.ExternalEventWaiter):
+        async def wait(
+            self, name: str, *, ask: Callable[[str], Awaitable[JsonValue]], timeout: timedelta | None
+        ) -> JsonValue:
+            raise NotImplementedError
 
     class UnusualJournalDurability(JournalDurability):
         """Every spec field `RunDurability` reads set away from its default, so each property's mapping is pinned."""
@@ -1539,7 +1579,28 @@ def test_run_durability_answers_from_the_engine_spec_and_is_neutral_outside_it()
             control_flow_error_types=(Suspended,),
             wrapped_toolset_kinds=frozenset({'mcp', 'dynamic'}),
             nondeterminism_error_types=(Diverged,),
+            _suspends_by_ending_run=True,
         )
+
+        def external_event_waiter(self) -> Waiter:
+            return Waiter()
+
+    class InactiveJournalDurability(JournalDurability):
+        """No waiter and parks by ending the run, but this code runs outside its container."""
+
+        engine_spec = replace(JournalDurability.engine_spec, _suspends_by_ending_run=True)
+
+        @property
+        def in_durable_context(self) -> bool:
+            return False
+
+    # Outside the container the engine's waiter and spec don't apply: the run waits in process.
+    inactive = RunDurability(InactiveJournalDurability())
+    assert (inactive.active, inactive.waits_for_external_events, inactive.keeps_tasks_across_waits) == (
+        False,
+        True,
+        True,
+    )
 
     durability = RunDurability(UnusualJournalDurability())
     assert (
@@ -1551,7 +1612,9 @@ def test_run_durability_answers_from_the_engine_spec_and_is_neutral_outside_it()
         durability.nondeterminism_error_types,
         durability.name,
         durability.container_noun,
-    ) == (True, False, False, True, True, (Diverged,), 'Unusual journal stub', 'ledger')
+        durability.waits_for_external_events,
+        durability.keeps_tasks_across_waits,
+    ) == (True, False, False, True, True, (Diverged,), 'Unusual journal stub', 'ledger', True, False)
 
 
 async def test_run_durability_patched_asks_the_engine_only_in_its_container() -> None:

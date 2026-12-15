@@ -73,7 +73,11 @@ async def open_configured_stock_agent(
             console = Console(file=sink, force_terminal=False)
             store = SettingsStore(config / 'config.db')
             models = ModelResolver(
-                console=console, store=store, codex_providers=codex.providers, hold_codex_provider=codex.hold
+                console=console,
+                store=store,
+                codex_providers=codex.providers,
+                hold_codex_provider=codex.hold,
+                release_codex_provider=codex.release,
             )
             model_defaults = ModelDefaults[None](lambda name: default_model_settings(model=name, saved={}))
             loader = SessionPlugins[None](
@@ -90,7 +94,7 @@ async def open_configured_stock_agent(
             models.plugins = loader.model_providers
             try:
                 for declaration in declarations:
-                    await loader.load(declaration.id)
+                    await loader.load(declaration.id, reason='startup')
                 bound: list[AgentCapability[None]] = [*loader.run_capabilities(), *capabilities, NON_STRICT_SCHEMAS]
                 path_authority = global_files_authority(
                     active_global_file_paths(loader.loaded_plugins()), working_dir=root

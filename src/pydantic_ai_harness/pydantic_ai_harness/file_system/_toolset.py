@@ -194,8 +194,11 @@ _NOT_A_REGULAR_FILE = 'not a regular file'
 
 _NOT_A_REGULAR_FILE_REASON = 'The path is not a regular file (a FIFO, socket, or device); use a regular file.'
 
-_SOCKET_OPEN_ERRNOS = frozenset({errno.ENXIO, errno.EOPNOTSUPP})
-"""How opening a socket to read it fails before core checks the file type: `ENXIO` on Linux, `EOPNOTSUPP` on macOS.
+_SPECIAL_FILE_READ_ERRNOS = frozenset({errno.ENXIO, errno.EOPNOTSUPP, errno.EINVAL})
+"""How reading a special file fails before core checks its type.
+
+Opening a socket gives `ENXIO` on Linux and `EOPNOTSUPP` on macOS; a kernel file such as
+`/proc/self/clear_refs` gives `EINVAL`.
 
 Only reads of the target catch these: elsewhere the same errno can mean an unsupported operation.
 """
@@ -979,11 +982,11 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
         )
 
     async def _read_target(self, scope: _Scope, resolved: str) -> bytes:
-        """The bytes of the file a tool call names, refusing a socket the way core refuses a FIFO."""
+        """The bytes of the file a tool call names, refusing a socket or kernel file the way core refuses a FIFO."""
         try:
             return await scope.workspace.read_bytes(resolved)
         except OSError as exc:
-            if exc.errno in _SOCKET_OPEN_ERRNOS:
+            if exc.errno in _SPECIAL_FILE_READ_ERRNOS:
                 raise ModelRetry(_NOT_A_REGULAR_FILE_REASON) from exc
             raise
 
