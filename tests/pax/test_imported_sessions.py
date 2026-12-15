@@ -989,7 +989,8 @@ def test_tail_records_skip_the_cut_line(tmp_path: Path) -> None:
     assert tail_records(path, containing=b'1') == [{'n': 1}]
 
 
-def test_claude_session_with_a_late_first_prompt_is_listed_and_resumes_by_id(tmp_path: Path) -> None:
+@pytest.mark.parametrize('title', ['Busy session', None])
+def test_claude_session_with_a_late_first_prompt_is_listed_and_resumes_by_id(tmp_path: Path, title: str | None) -> None:
     """No VCR: discovery parses a local Claude Code transcript without making a model request."""
     path = write_jsonl(
         claude_code_sessions.home() / 'projects' / '-work' / 'late.jsonl',
@@ -998,13 +999,25 @@ def test_claude_session_with_a_late_first_prompt_is_listed_and_resumes_by_id(tmp
             claude_entry('a', 'u', 'assistant', [{'type': 'text', 'text': 'Started'}]),
             *[{'type': 'attachment'} for _ in range(200)],
             claude_entry('next', 'a', 'user', 'Continue'),
-            {'type': 'ai-title', 'aiTitle': 'Busy session'},
+            *([{'type': 'ai-title', 'aiTitle': title}] if title else []),
         ],
     )
     session = find_import('claude', 'late')
     assert session.path == path
-    assert session.summary.title == 'Busy session'
+    assert session.summary.title == (title or 'late')
     assert [item.id for item in ImportCatalog(('claude',)).listing()] == [session.summary.id]
+
+
+def test_short_claude_command_without_a_prompt_stays_hidden(tmp_path: Path) -> None:
+    """No VCR: only local transcript parsing is involved."""
+    path = write_jsonl(
+        tmp_path / 'short.jsonl',
+        [
+            claude_entry('u', None, 'user', '<command-name>/init</command-name>', cwd=str(tmp_path)),
+            claude_entry('a', 'u', 'assistant', [{'type': 'text', 'text': 'Started'}]),
+        ],
+    )
+    assert claude_code_sessions.header(path) is None
 
 
 def test_claude_code_headers_and_files(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
