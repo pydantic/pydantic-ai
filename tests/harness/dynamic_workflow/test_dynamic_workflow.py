@@ -1560,6 +1560,25 @@ async def test_sub_agents_on_an_engine_without_start_order_run_concurrently_unde
     assert calls[-1] == 'alpha 3'
 
 
+class _StartOrderDurability(RecordingDurability):
+    """An engine that identifies units by start order and can scope them."""
+
+    engine_spec = replace(RecordingDurability.engine_spec, steps_identified_by_start_order=True)
+
+    async def can_scope_concurrent_units(self, ctx: RunContext[object]) -> bool:
+        return True
+
+
+async def test_sub_agents_on_a_start_order_engine_run_one_at_a_time_under_a_plain_orchestrator() -> None:
+    """Without a durable orchestrator to name their units, a start-order engine's delegates don't overlap."""
+    calls: list[str] = []
+    orchestrator = build_orchestrator(
+        _StartOrderDurability, summarize_model(calls, alpha_waits_for_beta=False), durable_orchestrator=False
+    )
+    assert (await orchestrator.run('Summarize alpha and beta')).output == EXPECTED
+    assert calls == ['alpha 1', 'alpha 3', 'beta 1', 'beta 3']
+
+
 async def test_sub_agent_usage_limits_replace_parent_usage_limits() -> None:
     # An explicit `sub_agent_usage_limits` replaces the parent's limits rather than intersecting them:
     # a shared counter that already spent the parent's limit doesn't trip a sub-agent under its own cap.
