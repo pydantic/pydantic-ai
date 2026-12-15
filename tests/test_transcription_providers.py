@@ -637,6 +637,26 @@ async def test_deepgram_transcription_url_binary_query_params_and_errors(monkeyp
     )
     assert 'detect_language=true' in str(requests[-1].url.query)
 
+    # `deepgram_utterances=True` emits `utterances=true` and maps `results.utterances` unless `timestamps='word'`;
+    # `deepgram_utterances=False` emits `utterances=false`.
+    utt_res = await model.transcribe(AUDIO, settings=DeepgramTranscriptionSettings(deepgram_utterances=True))
+    assert 'utterances=true' in str(requests[-1].url.query)
+    assert utt_res.timestamps == [
+        SpeechTimestamp(text='Hello world.', start_ms=0, duration_ms=1200, granularity='segment', speaker_id='0')
+    ]
+    utt_word_res = await model.transcribe(
+        AUDIO, settings=DeepgramTranscriptionSettings(timestamps='word', deepgram_utterances=True)
+    )
+    assert 'utterances=true' in str(requests[-1].url.query)
+    assert utt_word_res.timestamps == [
+        SpeechTimestamp(text='Hello', start_ms=0, duration_ms=500, granularity='word', speaker_id='0')
+    ]
+    no_utt_res = await model.transcribe(AUDIO, settings=DeepgramTranscriptionSettings(deepgram_utterances=False))
+    assert 'utterances=false' in str(requests[-1].url.query)
+    assert no_utt_res.timestamps == [
+        SpeechTimestamp(text='Hello', start_ms=0, duration_ms=500, granularity='word', speaker_id='0')
+    ]
+
     with pytest.raises(UserError, match='deepgram_mip_opt_out'):
         await model.transcribe(
             AudioUrl('https://example.com/no-extra.wav'),

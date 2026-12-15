@@ -1132,11 +1132,13 @@ async def test_openai_shared_timestamps_timeout_and_profile_override():
     assert result.language == 'english'
     assert _form(requests[0])['response_format'] == 'verbose_json'
     assert _form(requests[0])['timestamp_granularities[]'] == 'word'
+    assert requests[0].extensions['timeout'] == {'connect': 45.0, 'read': 45.0, 'write': 45.0, 'pool': 45.0}
 
     # `timestamps=True` selects `verbose_json` without setting `timestamp_granularities[]`
     await whisper.transcribe(AUDIO, settings={'timestamps': True})
     assert _form(requests[1])['response_format'] == 'verbose_json'
     assert 'timestamp_granularities[]' not in _form(requests[1])
+    assert requests[1].extensions['timeout'] != requests[0].extensions['timeout']
 
     # Explicit `openai_response_format='json'` warns when `timestamps` is enabled on a timestamp-capable model,
     # and stays silent when `timestamps=False`.
