@@ -576,7 +576,8 @@ async def test_a_tool_claiming_an_unloaded_capability_stays_gated_by_it() -> Non
     agent = Agent(FunctionModel(model_fn), capabilities=[_billing(_Probe())])
 
     @agent.tool_plain(prepare=_claim_billing)
-    def refund() -> str:  # pragma: no cover - refused before the capability loads
+    # Refused before the capability loads.
+    def refund() -> str:  # pragma: no cover
         return 'refunded'
 
     @agent.tool_plain

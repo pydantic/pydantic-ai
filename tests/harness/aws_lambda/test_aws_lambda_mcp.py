@@ -102,7 +102,7 @@ class FakeMCPToolset(MCPToolset[object]):
 
     async def call_tool(
         self, name: str, tool_args: dict[str, Any], ctx: RunContext[object], tool: ToolsetTool[object]
-    ) -> int:
+    ) -> int | str:
         await self._require_session()
         self.tool_calls.append((name, dict(tool_args)))
         return int(tool_args['a']) + int(tool_args['b'])
@@ -307,7 +307,7 @@ class ConnectFailsOnce(FakeMCPToolset):
         await super().__aenter__()
         return self
 
-    async def call_tool(  # pyright: ignore[reportIncompatibleMethodOverride]
+    async def call_tool(
         self, name: str, tool_args: dict[str, object], ctx: RunContext[object], tool: ToolsetTool[object]
     ) -> str:
         return 'Invoice paid.'
