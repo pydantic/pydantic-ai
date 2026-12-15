@@ -1320,6 +1320,17 @@ class RunContext(Generic[RunContextAgentDepsT]):
         # Subclasses can rely on reconstruction, e.g. TemporalRunContext's field availability guards.
         return replace(self, _capability=capability)
 
+    @property
+    def calling_capability_id(self) -> str | None:
+        """The run id of the capability whose hook or tool is using this context, or `None` outside any capability.
+
+        That's the id the capability is registered under in [`capabilities`][pydantic_ai.tools.RunContext.capabilities]:
+        its own `id`, or the one the run gave it. A capability that runs code it doesn't register, like a strategy it
+        delegates to, can use it to attribute what that code records to the capability whose hook is running. It's
+        `None` in code the application calls directly, outside any capability's hook or tool.
+        """
+        return self._calling_capability_id()
+
     def _calling_capability_id(self) -> str | None:
         """The run id of the capability whose hook or tool is using this context, or `None` outside one."""
         capability = self._capability

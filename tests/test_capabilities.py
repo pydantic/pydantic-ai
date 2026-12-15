@@ -5243,3 +5243,52 @@ async def test_a_result_hook_rejecting_an_answer_raises_raw_from_handle_call_whe
     result = await agent.run('go')
 
     assert result.output == f'raw {type(error).__name__}: {error}'
+
+
+async def test_calling_capability_id_names_the_capability_whose_hook_or_tool_is_running() -> None:
+    """A capability's hooks and tools see their own run id, also for a capability the run named; other code sees `None`."""
+    seen: dict[str, str | None] = {}
+    toolset = FunctionToolset[None]()
+
+    @toolset.tool
+    def probe_tool(ctx: RunContext[None]) -> str:
+        seen['tool'] = ctx.calling_capability_id
+        return 'ok'
+
+    @dataclass
+    class Probe(AbstractCapability[None]):
+        id: str | None = 'probe'
+
+        def get_toolset(self) -> FunctionToolset[None] | None:
+            return toolset if self.id == 'probe' else None
+
+        async def before_model_request(
+            self, ctx: RunContext[None], request_context: ModelRequestContext
+        ) -> ModelRequestContext:
+            seen.setdefault(f'hook:{self.id}', ctx.calling_capability_id)
+            return request_context
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(
+                parts=[ToolCallPart('probe_tool', {}), ToolCallPart('agent_tool', {}, tool_call_id='agent')]
+            )
+        return make_text_response('done')
+
+    agent = Agent(FunctionModel(model_fn), capabilities=[Probe(), Probe(id=None)])
+
+    @agent.tool
+    def agent_tool(ctx: RunContext[None]) -> str:
+        seen['agent_tool'] = ctx.calling_capability_id
+        return 'ok'
+
+    await agent.run('go')
+
+    assert seen['hook:probe'] == 'probe'
+    assert seen['tool'] == 'probe'
+    assert seen['agent_tool'] is None
+    # A capability without an `id` sees the run id it was registered under.
+    unnamed = seen['hook:None']
+    assert unnamed is not None and unnamed != 'probe'
+    ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage())
+    assert ctx.calling_capability_id is None

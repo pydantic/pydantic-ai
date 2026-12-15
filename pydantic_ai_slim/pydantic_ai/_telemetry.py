@@ -435,7 +435,7 @@ class RunInstrumentation:
                 return {}
             capability_id = capability.id
         else:
-            capability_id = ctx._calling_capability_id()  # pyright: ignore[reportPrivateUsage]
+            capability_id = ctx.calling_capability_id
             # In a capability's `for_run`, the capability is known but one without an explicit `id` gets its run id
             # only after it, so its spans carry its namespace and no id.
             capability = ctx._capability or (ctx.capabilities.get(capability_id) if capability_id else None)  # pyright: ignore[reportPrivateUsage]

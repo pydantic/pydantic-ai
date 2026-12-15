@@ -174,7 +174,7 @@ def receipt_capability_id(ctx: RunContext[AgentDepsT], capability: AbstractCapab
     own = next((run_id for run_id, registered in ctx.capabilities.items() if registered is capability), None)
     if own is not None:
         return own
-    calling = ctx._calling_capability_id()  # pyright: ignore[reportPrivateUsage]
+    calling = ctx.calling_capability_id
     return calling if calling in ctx.capabilities else None
 
 
