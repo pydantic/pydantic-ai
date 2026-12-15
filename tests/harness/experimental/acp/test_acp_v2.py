@@ -31,6 +31,7 @@ from pydantic_ai.messages import (
     UserContent,
     UserPromptPart,
 )
+from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.models.function import (
     AgentInfo,
     DeltaThinkingCalls,
@@ -783,6 +784,44 @@ class TestV2ToolsAndTerminalStreaming:
         assert deny_updates[-1].status == 'failed'
         assert deny_updates[-1].content is not None
         assert isinstance(deny_updates[-1].content[0], v2_schema.ContentToolCallContent)
+
+    async def test_command_events_outside_a_tool_call_send_no_terminal_updates(self) -> None:
+        """Shell events with no `tool_call_id`, or one the client was never told about, are not sent."""
+
+        class _Emitter(AbstractCapability[None]):
+            async def before_model_request(
+                self, ctx: RunContext[None], request_context: ModelRequestContext
+            ) -> ModelRequestContext:
+                for tool_call_id in (None, 'ghost'):
+                    await ctx.emit(CommandStartedEvent(command='ls', pid=1, tool_call_id=tool_call_id))
+                    await ctx.emit(CommandOutputEvent(text='out\n', tool_call_id=tool_call_id))
+                    await ctx.emit(
+                        CommandFinishedEvent(
+                            pid=1,
+                            output_path='',
+                            status_path='',
+                            exit_code=0,
+                            truncated=False,
+                            tool_call_id=tool_call_id,
+                        )
+                    )
+                return request_context
+
+        adapter = PydanticAIACPv2Agent(Agent(TestModel(), deps_type=type(None), capabilities=[_Emitter()]))
+        client = V2WireClient()
+        sid = await _start_v2(adapter, client)
+        await adapter.prompt(session_id=sid, prompt=[_v2_text('go')])
+        assert (await client.wait_for_idle()).stop_reason == 'end_turn'
+        assert not [
+            u
+            for u in client.updates
+            if isinstance(
+                u,
+                v2_schema.SessionTerminalUpdate
+                | v2_schema.SessionTerminalOutputChunk
+                | v2_schema.SessionToolCallUpdate,
+            )
+        ]
 
 
 class TestV2ApprovalsAndCancellation:

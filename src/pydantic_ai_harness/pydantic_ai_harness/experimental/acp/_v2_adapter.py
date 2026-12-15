@@ -812,8 +812,7 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
             case CommandOutputEvent():
                 await self._emit_command_output(turn, event)
             case CommandFinishedEvent():
-                # `CapabilityEvent.tool_call_id` is populated when emitted from a tool call after `CommandStartedEvent`.
-                if event.tool_call_id is not None and event.tool_call_id in turn.terminal_calls:  # pragma: no branch
+                if event.tool_call_id is not None and event.tool_call_id in turn.terminal_calls:
                     turn.terminal_exit_codes[event.tool_call_id] = event.exit_code
             case _:
                 pass
@@ -906,19 +905,16 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
         await self._send_update(turn, _make_terminal_update(tool_call_id, command=command))
 
     async def _emit_command_started(self, turn: _V2TurnState, event: CommandStartedEvent) -> None:
+        # An event emitted outside a tool call, or for one the client was never told about, has no terminal.
         tool_call_id = event.tool_call_id
-        # `CapabilityEvent.tool_call_id` is always populated when emitted from a tool call.
-        if tool_call_id is None:  # pragma: no cover
+        if tool_call_id is None or tool_call_id not in turn.started:
             return
         turn.terminal_commands[tool_call_id] = event.command
         await self._attach_and_start_terminal(turn, tool_call_id, event.command)
 
     async def _emit_command_output(self, turn: _V2TurnState, event: CommandOutputEvent) -> None:
         tool_call_id = event.tool_call_id
-        # `CapabilityEvent.tool_call_id` is always populated when emitted from a tool call.
-        if tool_call_id is None:  # pragma: no cover
-            return
-        if not event.text:
+        if tool_call_id is None or tool_call_id not in turn.started or not event.text:
             return
         await self._attach_and_start_terminal(turn, tool_call_id, turn.terminal_commands.get(tool_call_id))
         turn.streamed_terminal_calls.add(tool_call_id)
