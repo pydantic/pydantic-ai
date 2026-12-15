@@ -50,7 +50,7 @@ from pydantic_ai.workspaces import AuthorityWorkspace, LocalWorkspaceBackend, Wo
 from pydantic_ai_harness import ArtifactScanner
 from pydantic_ai_harness.artifact_scanning import ArtifactFinding, ArtifactScanResult
 from pydantic_ai_harness.coder import Coder
-from pydantic_ai_harness.skills import SkillListingPart, SkillPart, Skills, SkippedSkill
+from pydantic_ai_harness.skills import DuplicateNames, SkillListingPart, SkillPart, Skills, SkippedSkill
 from tests.harness._authority import untrusted
 from tests.harness._recording_durability import RecordingDurability
 from tests.harness.conftest import IsStr
@@ -998,11 +998,11 @@ def _clashing(tmp_path: Path, path_authority: Mapping[str, Literal['user', 'none
     )
 
 
-def _configured(libraries: list[str], combine: bool, **options: Any) -> Skills[Any]:
+def _configured(libraries: list[str], combine: bool, *, duplicate_names: DuplicateNames = 'error') -> Skills[None]:
     """`libraries` in one configuration, or each in its own, combined: the two places a name clash is settled."""
     if combine:
-        return _combined(*(Skills(library, **options) for library in libraries))
-    return Skills(libraries, **options)
+        return _combined(*(Skills[None](library, duplicate_names=duplicate_names) for library in libraries))
+    return Skills(libraries, duplicate_names=duplicate_names)
 
 
 class _PatchAnswering(RecordingDurability):

@@ -32,6 +32,7 @@ class KeptParts(Generic[PartT]):
     key: Callable[[PartT], str]
     _pending: set[str] = field(default_factory=set[str], init=False)
     """The keys enqueued for the request being sent, so a hook that runs again for it doesn't enqueue them twice."""
+    _step: int | None = field(default=None, init=False)
     _compaction: CompactionPart | None = field(default=None, init=False)
     """The latest compaction checked against, after which an enqueued part may be gone."""
 
@@ -40,7 +41,8 @@ class KeptParts(Generic[PartT]):
         if not self.parts:
             return
         compaction = _latest_compaction(ctx.messages)
-        if compaction is not self._compaction:
+        if self._step != ctx.run_step or compaction is not self._compaction:
+            self._step = ctx.run_step
             self._pending.clear()
             self._compaction = compaction
         kinds = tuple({type(part) for part in self.parts})

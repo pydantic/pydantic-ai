@@ -13,7 +13,7 @@ import pytest
 from inline_snapshot import snapshot
 
 from pydantic_ai import Agent
-from pydantic_ai.capabilities import LocalWorkspace
+from pydantic_ai.capabilities import LocalWorkspace, ProcessHistory
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     ModelMessage,
@@ -853,6 +853,22 @@ _RESEARCHER = '---\nname: researcher\ndescription: Researches topics.\n---\nYou 
 
 
 class TestUserLevelDiskAgents:
+    @pytest.mark.moves_cache_prefix(reason='The history processor drops the opening request between steps.')
+    async def test_a_trimmed_listing_returns_on_the_next_request(self, tmp_path: Path) -> None:
+        def trim(messages: list[ModelMessage]) -> list[ModelMessage]:
+            return messages[-2:]
+
+        _write_agent(tmp_path / '.agents' / 'agents', 'researcher.md', _RESEARCHER)
+        seen = _Seen()
+        parent, child = _delegating(seen, 'researcher')
+        cap: SubAgents[object] = SubAgents(
+            agent_folders='agents', agent_overrides={'researcher': AgentOverride(model=child)}
+        )
+        await Agent(parent, capabilities=[ProcessHistory(trim), cap, LocalWorkspace(tmp_path, authority='user')]).run(
+            'go'
+        )
+        assert _framed(seen.parent[-1]) == ['<sub_agent_listing>researcher: Researches topics.</sub_agent_listing>']
+
     async def test_a_user_definition_is_listed_and_delegated_to_as_framed_data(self, tmp_path: Path) -> None:
         _write_agent(tmp_path / '.agents' / 'agents', 'researcher.md', _RESEARCHER)
         seen = _Seen()
@@ -1010,7 +1026,7 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
         assert _delegate_returns(result) == ['found it']
         assert asked == []
         assert seen.child_tools == []
-        assert toolset not in _built(cap)['helper'].toolsets
+        assert 'helper' not in _built(cap)  # User definitions don't outlive the run in the shared cache.
 
     async def test_a_user_definition_is_listed_once_per_conversation(self, tmp_path: Path) -> None:
         _write_agent(tmp_path / '.agents' / 'agents', 'helper.md', 'Help out.')

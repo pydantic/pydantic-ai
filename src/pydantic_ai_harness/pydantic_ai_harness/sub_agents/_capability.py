@@ -267,7 +267,7 @@ class SubAgents(AbstractCapability[AgentDepsT]):
     (resolver returns `None`) is skipped with a warning. When unset, the
     frontmatter tool list is ignored and disk agents have no tools of their own.
     A definition at `'user'` authority never gets the resolver's tools: naming any
-    warns, and the agent has no tools of its own."""
+    warns when a resolver is configured, and the agent has no tools of its own."""
 
     forward_usage: bool = True
     """If `True`, the parent run's `usage` is shared with each sub-agent run, so
@@ -398,7 +398,7 @@ class SubAgents(AbstractCapability[AgentDepsT]):
     _built: dict[DiskDefinition, SubAgent[AgentDepsT]] = field(
         default_factory=dict[DiskDefinition, 'SubAgent[AgentDepsT]'], init=False, repr=False, compare=False
     )
-    """Disk delegates built so far, shared with every per-run copy. A definition is built once, so
+    """Operator disk delegates built so far, shared with every per-run copy. A definition is built once, so
     runs over unchanged files reuse the same agents and `tool_resolver` is not asked again."""
 
     _warned_host_folders: set[str] = field(default_factory=set[str], init=False, repr=False, compare=False)
@@ -483,9 +483,12 @@ class SubAgents(AbstractCapability[AgentDepsT]):
         self._build_roster([])
 
     def _disk_agents(self, definitions: Sequence[DiskDefinition]) -> list[SubAgent[AgentDepsT]]:
-        """The delegates for `definitions`, built on first sight and reused after that."""
+        """Reuse operator delegates without retaining user files across runs."""
         result: list[SubAgent[AgentDepsT]] = []
         for definition in definitions:
+            if definition.source is not None:
+                result.append(self._build_disk_agent(definition))
+                continue
             sub_agent = self._built.get(definition)
             if sub_agent is None:
                 sub_agent = self._built[definition] = self._build_disk_agent(definition)
@@ -590,7 +593,7 @@ class SubAgents(AbstractCapability[AgentDepsT]):
         """Map a definition's tool names to toolsets via `tool_resolver`, warning on unknown names.
 
         `None` without a resolver. A definition at `'user'` authority gets none: the resolver's toolsets are for the
-        operator's definitions, so a file the user wrote can't pick them, and naming any warns.
+        operator's definitions, so a file the user wrote can't pick them, and naming any warns when a resolver is configured.
         """
         resolver = self.tool_resolver
         if resolver is None:
@@ -660,7 +663,8 @@ class SubAgents(AbstractCapability[AgentDepsT]):
         # An operator definition wins a name clash over a user one, whatever folder each is in, so a file the user
         # controls can't displace an agent the operator configured: the user one is shadowed with a warning.
         definitions = [d for d in definitions if d.source is None] + [d for d in definitions if d.source is not None]
-        self._build_roster(self._disk_agents(definitions))
+        delegates = self._disk_agents(definitions)
+        self._build_roster(delegates)
         self._user_listings = KeptParts(
             [
                 SubAgentListingPart(
@@ -670,9 +674,9 @@ class SubAgents(AbstractCapability[AgentDepsT]):
                     source=definition.source,
                     agent_name=definition.name,
                 )
-                for definition in definitions
+                for definition, delegate in zip(definitions, delegates, strict=True)
                 # One a higher-precedence definition shadows isn't in the roster.
-                if definition.source is not None and self._by_name.get(definition.name) is self._built[definition]
+                if definition.source is not None and self._by_name.get(definition.name) is delegate
             ],
             key=lambda part: part.agent_name,
         )
