@@ -151,10 +151,12 @@ when GitHub delays the schedule.
 
 `.github/workflows/actions.lock` is the workflow lockfile that `gh actions-lock` writes. It lists the
 action refs each workflow uses, and the remote actions that its `$/` local actions use. The refs that a remote
-action itself uses sit under `dependencies`. `.github/aw/actions-lock.json` is gh-aw's own pin store, a separate file
-that `gh aw compile` writes. GitHub checks an onboarded workflow against it
+action itself uses sit under `dependencies`. GitHub checks an onboarded workflow against `actions.lock`
 at job start, and `actions-lockfile.yml` runs `gh actions-lock --verify` on a pull request or merge group
 that changes `.github/`. That job is not a required check.
+
+Not to be confused with `.github/aw/actions-lock.json`, gh-aw's own pin store, a separate file that
+`gh aw compile` writes.
 
 - Write it with `gh actions-lock --no-narrow`, and no flag for local actions. Without `--no-narrow` the
   tool rewrites each SHA pin to a tag, and the next `gh aw compile` restores the SHAs.
