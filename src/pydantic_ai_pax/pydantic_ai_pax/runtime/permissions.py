@@ -17,7 +17,7 @@ from collections.abc import Awaitable, Callable, Generator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, Literal, TypeGuard
+from typing import Any, Literal, Self, TypeGuard
 
 from pydantic import BaseModel, ValidationError
 
@@ -334,7 +334,7 @@ class ToolHoldGuard(AbstractCapability[AgentDepsT]):
         reason: str,
         check_available: Callable[[], Awaitable[str | None]] | None = None,
         upload_hold: Callable[[RunContext[AgentDepsT], ValidatedToolArgs], Awaitable[str | None]] | None = None,
-    ) -> 'ToolHoldGuard[AgentDepsT]':
+    ) -> Self:
         """A guard reading the permission mode from `host`'s `run.permissions` setting."""
         return cls(
             capability_id=capability_id,
