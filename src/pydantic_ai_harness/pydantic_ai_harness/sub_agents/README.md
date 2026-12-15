@@ -136,12 +136,18 @@ orchestrator = Agent(
 | `models` | The `SubAgents` menu keys this delegate may run on. The first key is its default. See [Per-delegation model selection](#per-delegation-model-selection). |
 | `usage_limits` | A request/token budget for one delegation. The child gets its own usage accounting, so the budget counts only that child's requests and tokens. With `forward_usage=True`, the child's usage is added to the parent's after the delegation. Reaching the budget is a soft outcome (see below), not a run-stopping `UsageLimitExceeded`. |
 | `timeout` | A wall-clock budget for one delegation. A child that exceeds it is cancelled and the parent gets a steering message. The cancelled child's `event_stream_handler` stops receiving events without a terminal event. |
-| `max_calls` | The maximum delegations to this sub-agent per parent run. After that, delegations return a budget-exhausted steering message without running the child. Counts are per `Agent.run` (a `run_id`) and cleared when it ends, so each parent run and each level of a nested tree has its own budget. A delegation refused before it starts, by `max_running_tasks` or a listener's veto, doesn't count. |
+| `max_calls` | The maximum delegations to this sub-agent per parent run. After that, delegations return a budget-exhausted steering message without running the child. Counts are per `Agent.run`, so each parent run, including one that reuses a `run_id`, and each level of a nested tree has its own budget. Under durable execution they're kept in workflow code, so they hold across activities and replay. A delegation refused before it starts (by the delegate tool, `max_running_tasks`, a listener's veto, or another capability's hook) doesn't count. See [`max_calls` and other capabilities' hooks](#max_calls-and-other-capabilities-hooks). |
 | `on_failure` | A steering message that replaces the built-in default for any soft outcome of this delegate. While `on_model_error` is unset, it also makes child failures soft (see below). |
 | `on_model_error` | What the parent gets when the child fails with a soft model error: `'retry'` raises a parent `ModelRetry`, `'return'` returns the error and the steering message as a normal tool result. Unset means `'return'`, with the `on_failure` message alone, when `on_failure` is set, and `'retry'` otherwise. |
 | `contain_errors` | Whether an unexpected crash in this delegate returns to the parent as a bounded `ModelRetry` instead of aborting the parent run. Unset inherits `SubAgents(contain_errors=...)` (off). |
 | `keep_partial_output` | Whether a child stopped by `timeout` or its own `usage_limits` passes its last text response to the parent. Off by default. |
 | `read_only` | Wrap the child's workspace in `ReadOnlyWorkspace`, which refuses commands and file changes through the workspace API. Off by default. |
+
+### `max_calls` and other capabilities' hooks
+
+A delegation counts once it reaches the delegate tool, after every capability's tool hooks, wherever those capabilities are [ordered](https://pydantic.dev/docs/ai/capabilities/custom/#ordering). One that a capability's hook stops first, such as with `SkipToolExecution` or `ModelRetry`, doesn't count, nor does one the delegate tool refuses before it starts (such as for a `working_directory` it can't use), `max_running_tasks` refuses, or a listener vetoes. That's decided from the call's result, so a durable engine that replays the run from its recorded results gives back the same slots.
+
+A delegation over budget gets the budget-exhausted message as its result, as when the delegate tool returns it: every capability's tool hooks see it, and the run's usage counts the call. Under durable execution it doesn't run the delegate tool's durable unit.
 
 ## Per-delegation model selection
 
