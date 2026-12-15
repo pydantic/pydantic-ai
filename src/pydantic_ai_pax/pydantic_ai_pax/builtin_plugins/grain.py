@@ -115,7 +115,7 @@ class GrainConnection:
         if not self.settings.model_fields_set:
             self.host.save_settings(GrainSettings.model_validate(self.settings.model_dump()))
 
-    async def capability(self, _ctx: RunContext[None]) -> Grain[None] | None:
+    async def capability(self, ctx: RunContext[None]) -> Grain[None] | None:
         """The `Grain` for this run, or nothing while the browser sign-in is not done.
 
         A token source's `Grain` is rebuilt only when the source or a setting changed. The browser sign-in's is
@@ -128,7 +128,7 @@ class GrainConnection:
                 lambda client: Grain[None](
                     defer_loading=True, client=client, read_only=read_only, include_instructions=instructions
                 )
-            )(_ctx)
+            )(ctx)
         identity = (source.name if isinstance(source, KeyReference) else None, self.settings)
         if self._built is None or self._built[0] != identity:
             if source is None:
