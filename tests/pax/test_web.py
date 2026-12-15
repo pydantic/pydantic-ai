@@ -1869,7 +1869,9 @@ def test_access_checks(make_web: 'MakeWeb') -> None:
     assert client.get(f'/?token={TOKEN}', headers={'host': 'evil.example'}).status_code == 403
 
     page = client.get(f'/?token={TOKEN}')
-    assert f'<meta name="pax-token" content="{TOKEN}"></head>' in page.text
+    # Both names, so a bundle built before the rename still finds its token.
+    tags = f'<meta name="pax-token" content="{TOKEN}"><meta name="clai-token" content="{TOKEN}"></head>'
+    assert tags in page.text
     assert "frame-ancestors 'none'" in page.headers['content-security-policy']
     assert 'set-cookie' not in page.headers, 'cookies reach every port of the host'
 
@@ -1892,7 +1894,8 @@ def test_assets_are_versioned_cached_and_compressed(make_web: 'MakeWeb', tmp_pat
     page = client.get(f'/?token={TOKEN}').text
     assert f'src="/assets/app.js?v={version}"' in page
     assert 'href="/assets/index.css"' in page, 'a link to a missing file is left alone'
-    assert TOKEN not in page.replace(f'<meta name="pax-token" content="{TOKEN}">', '')
+    tags = f'<meta name="pax-token" content="{TOKEN}"><meta name="clai-token" content="{TOKEN}">'
+    assert TOKEN not in page.replace(tags, '')
     other = TestClient(
         create_app(service=web_.plugin.service, token='next-launch', hosts=HOSTS, static=tmp_path / 'static')
     )

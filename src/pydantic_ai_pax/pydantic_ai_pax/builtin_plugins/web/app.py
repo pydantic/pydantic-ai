@@ -418,7 +418,9 @@ def _page(app: FastAPI, *, token: str, static: Path, assets: Assets) -> None:
             return match[0] if found is None else f'{match[1]}?v={found.version}"'
 
         page = _ASSET.sub(link, page)
-        page = page.replace('</head>', f'<meta name="pax-token" content="{token}"></head>', 1)
+        # `clai-token` too, for a committed bundle built before the rename, until the rebuilt one ships.
+        tags = f'<meta name="pax-token" content="{token}"><meta name="clai-token" content="{token}">'
+        page = page.replace('</head>', f'{tags}</head>', 1)
         return HTMLResponse(
             page,
             headers={

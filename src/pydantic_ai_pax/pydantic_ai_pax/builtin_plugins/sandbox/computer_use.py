@@ -49,13 +49,15 @@ Pax's own, never sent to a model. `/workspace` and `/computer-use` save it on th
 later response in the sandbox carries it on, so a recent response says both, even after compaction. A turn cut off
 mid-stream keeps a response without it, as core records that one without `after_model_request`.
 """
+FORMER_COMPUTER_USE = 'clai2_computer_use'
+"""`COMPUTER_USE` in histories saved before the `pax_` name."""
 
 
 def computer_use_state(messages: Sequence[ModelMessage]) -> bool | None:
     """`COMPUTER_USE` on the history's latest response that has it: `None` when its sandbox has no desktop."""
     for message in reversed(messages):
         if isinstance(message, ModelResponse) and isinstance(
-            state := saved_metadata(message.metadata, COMPUTER_USE), bool
+            state := saved_metadata(message.metadata, COMPUTER_USE, FORMER_COMPUTER_USE), bool
         ):
             return state
     return None

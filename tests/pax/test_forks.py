@@ -167,12 +167,21 @@ async def test_fork_copies_history_and_reports(tmp_path: Path) -> None:
 async def test_fork_without_history_starts_fresh_with_model_override(tmp_path: Path) -> None:
     model, output = Model(), io.StringIO()
     shell = shell_for(tmp_path, model, output)
-    await shell.commands.execute_async('/fork $test hello')
+    await shell.commands.execute_async('/fork @test hello')
     (record,) = shell.forks.records
     await record.task
-    assert model.seen == {}  # `$test` replaced the agent's FunctionModel.
+    assert model.seen == {}  # The deprecated `@test` replaced the agent's FunctionModel.
     assert record.model == 'test'
     assert 'success (no tool calls)' in output.getvalue()
+
+
+async def test_a_dollar_word_that_names_no_model_stays_in_the_prompt(tmp_path: Path) -> None:
+    model, output = Model(), io.StringIO()
+    shell = shell_for(tmp_path, model, output)
+    await shell.commands.execute_async('/fork $HOME is wrong here, fix it')
+    (record,) = shell.forks.records
+    await record.task
+    assert (record.model, model.seen) == ('agent default', {'$HOME is wrong here, fix it': 1})
 
 
 async def test_snapshot_failure_forks_fresh(tmp_path: Path) -> None:

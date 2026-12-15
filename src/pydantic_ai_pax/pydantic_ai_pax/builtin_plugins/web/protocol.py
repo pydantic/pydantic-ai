@@ -62,7 +62,7 @@ from pydantic_ai_pax.runtime.imported_history import is_typed_prompt
 from pydantic_ai_pax.runtime.rewind import rewind_points
 from pydantic_ai_pax.runtime.sandbox_calls import SandboxCallFinishedEvent, SandboxCallStartedEvent
 from pydantic_ai_pax.runtime.saved_metadata import saved_metadata
-from pydantic_ai_pax.runtime.session import STEERING
+from pydantic_ai_pax.runtime.session import FORMER_STEERING, STEERING
 from pydantic_ai_pax.runtime.shell_parts import ShellOutputPart
 from pydantic_ai_pax.runtime.write_diffs import WriteDiff
 from pydantic_ai_pax.ui.prompt.prompt_queue import InputKind, input_kind
@@ -389,7 +389,7 @@ def delivered_steering(event: EnqueuedMessagesEvent) -> list[UserPromptPart]:
     return [
         part
         for message in event.messages
-        if isinstance(message, ModelRequest) and saved_metadata(message.metadata, STEERING)
+        if isinstance(message, ModelRequest) and saved_metadata(message.metadata, STEERING, FORMER_STEERING)
         for part in message.parts
         if isinstance(part, UserPromptPart)
     ]

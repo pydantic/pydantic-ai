@@ -133,11 +133,13 @@ class Forks(Generic[DepsT, OutputT]):
         fire: Callable[[HostEvent], Awaitable[None]] | None = None,
         clock: Callable[[], float] = time.monotonic,
         branch: Callable[[], Awaitable[str]] | None = None,
+        model_word: Callable[[str], Awaitable[str | None]] | None = None,
     ) -> None:
         """Bind the foreground history, child-session factory, and the shell's plugin hooks.
 
         `fire` receives each fork's `TurnStart` and `TurnEnd`, like a foreground turn, then its `ForkEnd`.
         `branch`, when given, runs for bare `/fork` to fork the current session at a chosen point.
+        `model_word` resolves a leading `$MODEL` as a prompt does, `None` when it names no model and stays prompt text.
         """
         self.console = console
         self._history = history
@@ -146,6 +148,7 @@ class Forks(Generic[DepsT, OutputT]):
         self._fire = fire or _ignore
         self._clock = clock
         self._branch = branch
+        self._model_word = model_word
         self._store_ready = False
         self._records: dict[int, ForkRecord] = {}
         self._busy = 0
@@ -223,6 +226,8 @@ class Forks(Generic[DepsT, OutputT]):
         if head == 'cancel':
             return self.cancel(''.join(rest).strip())
         model, prompt = parse_fork_args(text)
+        if text.startswith('$') and self._model_word is not None and (model := await self._model_word(head)) is None:
+            prompt = text
         if not prompt:
             raise ValueError('Fork what, exactly? Usage: /fork [$model] PROMPT')
         return await self.start(prompt, model=model)

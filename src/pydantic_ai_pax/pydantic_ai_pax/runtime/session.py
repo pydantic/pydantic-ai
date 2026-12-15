@@ -124,6 +124,8 @@ OutputT = TypeVar('OutputT')
 
 STEERING = 'pax_steering'
 """Request metadata marking the user's steering message, so a UI can tell it from input a capability enqueues."""
+FORMER_STEERING = 'clai2_steering'
+"""`STEERING` in histories saved before the `pax_` name."""
 _CURRENT_SESSION_ID: ContextVar[str | None] = ContextVar('pax_session_id', default=None)
 
 
@@ -2770,7 +2772,7 @@ class Session(Generic[DepsT, OutputT]):
         return [
             _steering_text(part)
             for request in (*self._pending_steering, *queued)
-            if isinstance(request, ModelRequest) and saved_metadata(request.metadata, STEERING)
+            if isinstance(request, ModelRequest) and saved_metadata(request.metadata, STEERING, FORMER_STEERING)
             for part in request.parts
             if isinstance(part, UserPromptPart)
         ]

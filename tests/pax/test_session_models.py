@@ -366,6 +366,8 @@ async def test_a_fork_closes_its_models_after_its_turn(tmp_path: Path) -> None:
     await shell.commands.execute_async('/fork $a:x hello')
     (record,) = shell.forks.records
     await record.task
-    assert record.status == 'done'
-    assert build.closed == [True]
+    assert (record.status, record.model) == ('done', 'a:x')
+    assert build.closed == [True, True], (
+        'the `$a:x` word is probed and closed, as in a prompt, then the fork closes its own'
+    )
     await shell.close('exit')

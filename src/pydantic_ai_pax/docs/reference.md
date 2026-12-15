@@ -4063,9 +4063,11 @@ The fork copies the retained history at the moment `/fork` runs and continues
 from that copy as its own saved session. Later turns in the foreground do not
 reach it, and it does not change the foreground history. With no history yet, or
 if the copy fails, the fork starts with a fresh context and says so. It uses the
-current model, plugins, and model settings unless `$model` names another model, as
-in a prompt; `@model` still works but is deprecated. Pax has one agent, so unlike
-Code Puppy there is no `@agent` argument.
+current model, plugins, and model settings unless a leading `$model` names another
+model. It is read as in a prompt: a `$` word that names no model stays part of the
+prompt, and `+EFFORT` is refused, since a fork runs at its model's saved effort.
+`@model` still works but is deprecated. Pax has one agent, so unlike Code Puppy
+there is no `@agent` argument.
 
 While forks run, the editor shows one row per fork above the prompt, like Code
 Puppy's sub-agent panel: the fork number, its model, your `/spinner`, the elapsed
