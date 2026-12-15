@@ -6,6 +6,7 @@ renders each test conversation as an Anthropic request and fails one whose cache
 model gets.
 """
 
+import asyncio
 import io
 import sys
 from collections.abc import AsyncIterator
@@ -19,7 +20,7 @@ from inline_snapshot import snapshot
 from rich.console import Console
 
 from pydantic_ai import Agent
-from pydantic_ai.capabilities import AbstractCapability, CombinedCapability
+from pydantic_ai.capabilities import AbstractCapability, Capability, CombinedCapability
 from pydantic_ai.messages import ModelMessage, ModelMessagesTypeAdapter, ModelRequest, UserPromptPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai_pax import Session
@@ -93,12 +94,22 @@ class Live:
     """One live session of a process: its loader, its conversation, and a prompt that binds what is loaded now."""
 
     def __init__(
-        self, tmp_path: Path, model: Recorder, *, process: ProcessPlugins[None], name: str, docs: bool = True
+        self,
+        tmp_path: Path,
+        model: Recorder,
+        *,
+        process: ProcessPlugins[None],
+        name: str,
+        docs: bool = True,
+        extra: tuple[AbstractCapability[None], ...] = (),
     ) -> None:
         self.store = process.store
         self.store.plugins_dir.mkdir(exist_ok=True)
         self.agent = Agent(
-            model.model, deps_type=type(None), instructions=BASE, capabilities=[PaxDocs()] if docs else []
+            model.model,
+            deps_type=type(None),
+            instructions=BASE,
+            capabilities=[PaxDocs(), *extra] if docs else list(extra),
         )
         self.session = Session(self.agent, deps=None, workspace=tmp_path)
         self.loader: PluginLoader[None] = PluginLoader(
@@ -712,11 +723,51 @@ async def test_first_deferred_plugin_moves_the_prefix_only_once(
     await session.loader.enable('greeter')
     await session.prompt('First load')
     await session.prompt('After')
-    assert model.tools == [[], ['load_capability'], ['load_capability']]
+    await session.loader.disable('greeter')
+    await session.prompt('Disabled')
+    await session.loader.enable('greeter')
+    await session.prompt('Re-enabled')
+    assert model.tools == [[], *[['load_capability']] * 4]
+    assert loaded() in model.appended(4)
     assert loaded() in model.appended(1)
-    before, first, after = requests.requests
-    assert before.model is first.model is after.model
-    assert after.messages[: len(first.messages)] == first.messages
-    assert len(after.messages) > len(first.messages)
+    for earlier, later in zip(requests.requests, requests.requests[1:]):
+        assert earlier.model is later.model
+        assert later.messages[: len(earlier.messages)] == earlier.messages
+        assert len(later.messages) > len(earlier.messages)
     assert [v.pair_index for v in function_model_prefix_violations(requests.requests)] == [1]
+    await session.loader.close('exit')
+
+
+@pytest.mark.parametrize('owner', ['agent', 'plugin'])
+async def test_existing_group_id_keeps_original_binding(tmp_path: Path, owner: str) -> None:
+    model = Recorder()
+    process = ProcessPlugins[None](store=SettingsStore(tmp_path / 'config.db'))
+    extra = (Capability[None](id='plugin_greeter', instructions='Original.'),) if owner == 'agent' else ()
+    session = Live(tmp_path, model, process=process, name='custom', extra=extra)
+    await session.loader.load_all()
+    source = greeter() if extra else greeter().replace('Capability(', "Capability(id='plugin_greeter', ")
+    write(session, source)
+    async with session.loader.turn():
+        await session.loader.enable('greeter')
+    await session.prompt('Again')
+    assert session.loader.run_capabilities() == session.loader.capabilities()
+    assert 'Use greet to greet.' in str(model.instructions[-1])
+    if extra:
+        assert 'Original.' in str(model.instructions[-1])
+    await session.loader.close('exit')
+
+
+@pytest.mark.parametrize('cancel', [True, False])
+async def test_unsuccessful_start_does_not_persist_a_load(tmp_path: Path, cancel: bool) -> None:
+    _, [session] = live(tmp_path)
+    await session.loader.load_all()
+    await session.prompt('Before')
+    error = 'asyncio.CancelledError' if cancel else 'RuntimeError'
+    write(
+        session,
+        'import asyncio\n' + greeter() + f'    async def on_session_start(self, event):\n        raise {error}()\n',
+    )
+    with pytest.raises(asyncio.CancelledError if cancel else PluginError):
+        await session.loader.enable('greeter')
+    assert not session.store.deferred_plugins(session.session.conversation_id)
     await session.loader.close('exit')

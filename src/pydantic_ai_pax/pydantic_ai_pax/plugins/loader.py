@@ -13,7 +13,7 @@ from inspect import isfunction
 from itertools import groupby
 from pathlib import Path
 from types import ModuleType
-from typing import Any, Generic, Literal, TypeGuard, cast
+from typing import Generic, Literal, TypeGuard, cast
 from uuid import uuid4
 
 from anyio import CancelScope, fail_after, to_thread
@@ -21,7 +21,14 @@ from anyio.lowlevel import checkpoint
 from pydantic import BaseModel, JsonValue, ValidationError
 from rich.console import Console, RenderableType
 
-from pydantic_ai.capabilities import AbstractCapability, AgentCapability, CombinedCapability, Hooks, WrapperCapability
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    AgentCapability,
+    CombinedCapability,
+    DynamicCapability,
+    Hooks,
+    WrapperCapability,
+)
 from pydantic_ai.messages import BinaryContent, CapabilityLoadDeltaPart, ModelRequest
 from pydantic_ai.models import Model
 from pydantic_ai.settings import ModelSettings
@@ -231,11 +238,11 @@ def _groupable(capability: AgentCapability[DepsT]) -> TypeGuard[AbstractCapabili
         or part.authority != 'operator'
         or any(getattr(type(part), method) not in _PASS_THROUGH for method in _HOOKS)
         or (type(part).get_toolset not in _PASS_THROUGH and _gives_tools(part))
-        for part in parts(cast('AbstractCapability[Any]', capability))
+        for part in parts(cast('AbstractCapability[DepsT]', capability))
     )
 
 
-def _gives_tools(capability: AbstractCapability[Any]) -> bool:
+def _gives_tools(capability: AbstractCapability[DepsT]) -> bool:
     try:
         toolset = capability.get_toolset()
     except Exception:  # noqa: BLE001 -- one that can't build its toolset yet, before `for_agent`, may have tools.
@@ -362,6 +369,7 @@ class SessionPlugins(Generic[DepsT]):
             tuple[list[AgentCapability[DepsT]], list[AbstractCapability[DepsT]], CombinedCapability[DepsT] | None],
         ] = {}
         self._loads = PluginLoads[DepsT]()
+        self._keep_loader = DynamicCapability[DepsT](lambda ctx: None, per_run_step=True)
         # The mode a plugin being loaded again keeps, so an unchanged reload leaves the prefix as it was.
         self._carried: dict[str, bool] = {}
         self._starting = False
@@ -537,8 +545,10 @@ class SessionPlugins(Generic[DepsT]):
         """
         bound: list[AgentCapability[DepsT]] = []
         groups: list[str] = []
-        for name, group in groupby(self._active_capabilities(), key=lambda item: item[0]):
-            capabilities, grouped = self._bound(name, [capability for _, capability in group])
+        active = self._active_capabilities()
+        occupied = self._occupied_ids(active) if self._deferred else set[str]()
+        for name, group in groupby(active, key=lambda item: item[0]):
+            capabilities, grouped = self._bound(name, [capability for _, capability in group], occupied)
             bound += capabilities
             if grouped is not None:
                 bound.append(grouped)
@@ -547,14 +557,25 @@ class SessionPlugins(Generic[DepsT]):
             if groups != self._loads.groups:
                 self._loads = PluginLoads[DepsT](groups)
             bound.append(self._loads)
+        elif any(key.startswith('plugin_') for key in self._recorded_loads()):
+            bound.append(self._keep_loader)
         return bound
 
+    def _occupied_ids(self, active: list[tuple[str, AgentCapability[DepsT]]]) -> set[str]:
+        ids = {part.id for part in parts(self._session_start().agent.root_capability) if part.id is not None}
+        for _, capability in active:
+            if isinstance(capability, AbstractCapability):
+                ids.update(
+                    part.id for part in parts(cast('AbstractCapability[DepsT]', capability)) if part.id is not None
+                )
+        return ids
+
     def _bound(
-        self, name: str, raw: list[AgentCapability[DepsT]]
+        self, name: str, raw: list[AgentCapability[DepsT]], occupied: set[str]
     ) -> tuple[list[AgentCapability[DepsT]], CombinedCapability[DepsT] | None]:
         """`name`'s capabilities guarded, with those that can join it in a deferred group if `name` is deferred."""
         capabilities = [self._guarded(name, c) for c in raw]
-        if name not in self._deferred:
+        if name not in self._deferred or group_id(name) in occupied:
             return self._ungrouped(name, raw, capabilities), None
         kept = self._groups.get(name)
         if kept is None or len(kept[0]) != len(raw) or any(a is not b for a, b in zip(kept[0], raw)):
@@ -616,14 +637,15 @@ class SessionPlugins(Generic[DepsT]):
         return self.in_turn or (self._conversation is not None and bool(self._conversation.messages))
 
     def _loaded_in_history(self, name: str) -> bool:
-        if self._conversation is None:
-            return False
-        return any(
-            isinstance(part, CapabilityLoadDeltaPart) and group_id(name) in part.loaded
-            for message in self._conversation.messages
-            if isinstance(message, ModelRequest)
-            for part in message.parts
-        )
+        return group_id(name) in self._recorded_loads()
+
+    def _recorded_loads(self) -> Generator[str]:
+        if self._conversation is not None:
+            for message in self._conversation.messages:
+                if isinstance(message, ModelRequest):
+                    for part in message.parts:
+                        if isinstance(part, CapabilityLoadDeltaPart):
+                            yield from part.loaded
 
     def _guarded(self, name: str, capability: AgentCapability[DepsT]) -> AgentCapability[DepsT]:
         built = self._from_settings.get(name)
@@ -862,10 +884,10 @@ class SessionPlugins(Generic[DepsT]):
                 self._register(loaded)
                 entry.loaded = loaded
                 self._loaded[name] = loaded
-                self._note_mode(name)
                 if process:
                     self._process.register_shared(name, loaded=loaded)
                 await loaded.dispatch(replace(self._session_start(), reason=reason))
+                self._note_mode(name)
         except asyncio.CancelledError:
             await self._failed_load(entry, plugin, loaded, module)
             raise
