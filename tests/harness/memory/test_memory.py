@@ -24,6 +24,7 @@ from pydantic_ai import (
     Agent,
     AgentRunResult,
     AgentSpec,
+    CapabilityPartSurvival,
     DeferredToolRequests,
     DeferredToolResults,
     ModelRetry,
@@ -2719,6 +2720,10 @@ class TestInjection:
         assert len(result.compactions) >= 3
         assert [len(_memory_contexts(messages)) for messages in sent] == [1, 1, 1, 1, 1]
         assert all('- likes tea' in _memory_contexts(messages)[0] for messages in sent)
+        # Each memory scope and capability keeps its own latest snapshot, not just the single latest one.
+        assert {part.survival for part in _snapshot_parts(result.all_messages())} == {
+            CapabilityPartSurvival(keep_latest=('scope_hash', 'memory_id'))
+        }
 
     async def test_a_snapshot_stored_before_it_could_survive_compaction_loads_as_stored(self) -> None:
         """A snapshot stored by an earlier release has no survival policy, and loading it doesn't add one.

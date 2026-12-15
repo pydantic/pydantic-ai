@@ -2884,6 +2884,9 @@ def test_cache_policy_key_of_a_capability_part_without_a_survival_policy_is_pinn
     """A part with no `survival` keys as it did before the field existed, so a flow retried across the upgrade hits.
 
     The digest was computed before the field was added. A set policy stays in the key.
+
+    A unit test, because the claim is what the cache key is made of: a recorded run can't expose a key's digest, so the
+    key is computed directly to pin it across the upgrade.
     """
     cache_policy = PrefectAgentInputs()
     mock_task_ctx = MagicMock()

@@ -242,6 +242,15 @@ def test_shadowing_a_base_field_is_refused() -> None:
             source: str  # pyright: ignore[reportIncompatibleVariableOverride]
 
 
+def test_a_kind_cannot_declare_its_own_survival_field() -> None:
+    """`survival` stores a part's survival policy, so a kind's own field by that name is refused."""
+    with pytest.raises(UserError, match='reserved for the part envelope: survival'):
+
+        @dataclass(kw_only=True)
+        class Odds(DataCapabilityPart, namespace='ok', tag='x'):
+            survival: float  # pyright: ignore[reportIncompatibleVariableOverride]
+
+
 def test_duplicate_kind_is_refused() -> None:
     with pytest.raises(UserError, match=re.escape("Duplicate capability part kind 'test_parts.task_report'")):
 
