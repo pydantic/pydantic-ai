@@ -5266,6 +5266,8 @@ async def test_attributed_capability_id_names_the_capability_whose_hook_or_tool_
             self, ctx: RunContext[None], request_context: ModelRequestContext
         ) -> ModelRequestContext:
             seen.setdefault(f'hook:{self.id}', ctx.attributed_capability_id)
+            [run_id] = [run_id for run_id, capability in ctx.capabilities.items() if capability is self]
+            seen.setdefault(f'registered:{self.id}', run_id)
             return request_context
 
     def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -5288,7 +5290,9 @@ async def test_attributed_capability_id_names_the_capability_whose_hook_or_tool_
     assert seen['tool'] == 'probe'
     assert seen['agent_tool'] is None
     # A capability without an `id` sees the run id it was registered under.
-    unnamed = seen['hook:None']
-    assert unnamed is not None and unnamed != 'probe'
+    assert seen['hook:None'] == seen['registered:None'] != 'probe'
     ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage())
     assert ctx.attributed_capability_id is None
+    # A capability the run hasn't registered, as in a unit test, gives its own `id`, or `None` without one.
+    assert ctx.attributed_to(Probe(id='direct')).attributed_capability_id == 'direct'
+    assert ctx.attributed_to(Probe(id=None)).attributed_capability_id is None

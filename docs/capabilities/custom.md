@@ -1736,6 +1736,8 @@ class AuditedCapability(WrapperCapability[Any]):
 
 The built-in [`PrefixTools`][pydantic_ai.capabilities.PrefixTools] is an example of a `WrapperCapability` — it wraps another capability and prefixes its tool names.
 
+A capability that runs code it doesn't register, like a strategy it delegates to, can read [`ctx.attributed_capability_id`][pydantic_ai.tools.RunContext.attributed_capability_id] to attribute what that code records to the capability whose hook is running. During a run, it's the id that capability is registered under in `ctx.capabilities`, and `None` in code the application calls directly. It records provenance, not proof, so don't authorize on it.
+
 ## Per-run state isolation
 
 After construction-time [`for_agent()`][pydantic_ai.capabilities.AbstractCapability.for_agent] binding, the resulting capability instance is shared across all runs of an agent. If your capability accumulates mutable state that should not leak between runs, override [`for_run`][pydantic_ai.capabilities.AbstractCapability.for_run] to return a fresh instance:
