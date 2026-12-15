@@ -3327,6 +3327,8 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         if isinstance(item, (ThinkingPart, NativeToolCallPart, NativeToolReturnPart)) and (
             timing := timing_input(item.provider_details)
         ):
+            # OpenAI's guide only describes timing items inside a persistent turn; dropping them without the
+            # deadline is our choice, so the model doesn't see a stale clock, not a documented API rejection.
             if from_same_provider and context.persistent:
                 context.openai_messages.append(timing)
             return

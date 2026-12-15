@@ -151,7 +151,7 @@ async def test_persistent_reasoning_stored_continuation(allow_model_requests: No
 
 
 async def test_timing_items_not_replayed_without_deadline(allow_model_requests: None):
-    """A request without the deadline drops the timing items, which OpenAI only takes in a persistent turn."""
+    """A request without the deadline drops the timing items, so the model doesn't see a stale clock."""
     result = await _first_response()
     sent = await _replayed_input([START, result, FOLLOW], OpenAIResponsesModelSettings())
     assert all(item.get('type') not in TIMING_TYPES for item in sent)
