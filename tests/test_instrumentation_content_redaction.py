@@ -492,7 +492,8 @@ def test_a_cached_fragment_is_rebuilt_when_a_later_message_names_its_mcp_id() ->
     response = ModelResponse(parts=[NativeToolCallPart(tool_name=f'mcp_server:{identity}', tool_call_id='call-1')])
     settings, exporter = redacted_setup(True)
     cache: MessageJsonCache = {}
-    for history in ([request], [request, response]):
+    histories: list[list[ModelMessage]] = [[request], [request, response]]
+    for history in histories:
         with settings.tracer.start_as_current_span('chat') as span:
             settings.handle_messages(
                 history,
