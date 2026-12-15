@@ -219,10 +219,7 @@ def key_action(change: Callable[[Dialogs], Awaitable[str]]) -> Action:
 
 
 def keys_menu(*, store: SettingsStore) -> SettingsMenu:
-    """`/keys` as a declared menu: a row per saved key that replaces, renames, or deletes it, and one that adds one.
-
-    Reads the saved names, so call it off the loop.
-    """
+    """`/keys` as a declared menu: a row per saved key that replaces, renames, or deletes it, and one that adds one."""
     source = KeysSource(store=store)
     actions = RowHandlers(
         source, lambda name: key_action(add_key if name == ADD else partial(change_key, name, store=store))
