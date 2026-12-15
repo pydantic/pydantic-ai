@@ -124,10 +124,10 @@ export function ChangesPanel({
   onClose: () => void
 }) {
   const [scope, setScope] = useState<ChangeScope>(() => {
-    const stored = localStorage.getItem('clai-changes-scope')
+    const stored = localStorage.getItem('pax-changes-scope')
     return SCOPES.find((entry) => entry.scope === stored)?.scope ?? 'session'
   })
-  useEffect(() => localStorage.setItem('clai-changes-scope', scope), [scope])
+  useEffect(() => localStorage.setItem('pax-changes-scope', scope), [scope])
   const { changes, error, refresh } = useChanges(session, scope, owner, active, true, saved, edits)
   // Paths opened or closed by hand in this session and scope; the rest follow their size.
   const shown = `${owner}\0${scope}`

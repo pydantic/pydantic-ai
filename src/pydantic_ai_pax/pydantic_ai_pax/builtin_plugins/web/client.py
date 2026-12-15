@@ -25,7 +25,16 @@ from websockets.exceptions import ConnectionClosed
 from websockets.typing import Origin
 
 from pydantic_ai_harness.ask_user import AskUserAnswer
-from pydantic_ai_pax.builtin_plugins.web.app import HEADER, Answer, Answers, DialogAnswer, Entered, Input, Interrupted
+from pydantic_ai_pax.builtin_plugins.web.app import (
+    FORMER_HEADER,
+    HEADER,
+    Answer,
+    Answers,
+    DialogAnswer,
+    Entered,
+    Input,
+    Interrupted,
+)
 from pydantic_ai_pax.builtin_plugins.web.protocol import (
     PROTOCOL,
     Dialog,
@@ -97,7 +106,9 @@ class WebClient:
         self.url = f'http://{parts.netloc}/'
         self._netloc = parts.netloc
         self._token = token
-        self._http = httpx.AsyncClient(base_url=f'http://{parts.netloc}', headers={HEADER: token}, trust_env=False)
+        # An older Pax only reads the former header.
+        headers = {HEADER: token, FORMER_HEADER: token}
+        self._http = httpx.AsyncClient(base_url=f'http://{parts.netloc}', headers=headers, trust_env=False)
 
     async def __aenter__(self) -> Self:
         await self._http.__aenter__()

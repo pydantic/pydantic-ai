@@ -769,7 +769,7 @@ command line, so pass any other value through the JSON payload on stdin, whose
 discarded. Each command runs in a process group of its own: a timeout or an
 interrupted turn stops the whole group, while anything a command that exits on
 its own leaves running in the background carries on. Every run is a
-`clai hook EVENT` span, with the command, the tool, and the outcome (`ok`,
+`pax hook EVENT` span, with the command, the tool, and the outcome (`ok`,
 `blocked`, `failed`, or `timeout`); a failed, blocked, or timed-out run marks
 its span as an error. When tracing leaves out content, the span keeps
 the command as configured, without filled placeholders, and leaves out stderr.
@@ -2036,7 +2036,7 @@ there (`host.sessions.follows_workspace`); its session-scoped plugins load again
 `on_session_end` and then `on_session_start`, as on `/plugins reload`, and process-scoped ones
 stay loaded. Nothing moves while a turn, a background
 `/fork`, or a delegated task runs. `pax --web --resume ID` starts in that session's directory.
-The [wire protocol](clai2_web_README.md#wire-protocol) names each message's session and lists the
+The [wire protocol](WEB_UI.md#wire-protocol) names each message's session and lists the
 routes for one session.
 
 A session whose directory is gone opens read-only, as does one another Pax is running, until
@@ -2048,7 +2048,7 @@ shows that session, even mid-turn, instead of copying it, and the session shown 
 Shell lines (`!`) run only in the terminal. A bare
 command that declares its menu (`host.command_menu`), such as `/set`, `/theme`, or `/spinner`,
 opens that menu in the page instead and runs nothing: `/set` and `/settings` open the Settings
-window's General section, `/system_prompt` its System prompt section, `/update` its About section,
+window's General section, `/system-prompt` its System prompt section, `/update` its About section,
 the others a dialog, except where a section lists the command, as Keys & accounts lists `/keys`,
 `/login`, and `/accounts`, and MCP servers lists `/mcp`. Its edits go through the menu's own
 source, as in the terminal, which prints what each one saved. Any other bare command that opens a
@@ -2126,7 +2126,7 @@ menu, from `host.command_menu('set')`, grouped by the part of each key before it
 **MCP servers** (`#settings/mcp`) is `/mcp`'s menu, from `host.command_menu('mcp')`: one row
 per server, each an action whose dialogs run `/mcp`'s subcommands; see
 [Connect MCP servers](#connect-mcp-servers).
-**System prompt** is `/system_prompt`'s menu, the one the terminal runs: your instructions in a
+**System prompt** is `/system-prompt`'s menu, the one the terminal runs: your instructions in a
 multi-line dialog (`Dialogs.text(multiline=True)`), a paragraph to append, and the full system
 prompt the model last received in a read-only one (`Dialogs.view`). **About** is `/update`'s
 menu, the one bare `/update` opens in the terminal: the running version with a note saying whether
@@ -2294,7 +2294,7 @@ machine. The default settings have one kind of that name:
 | `repo` | empty | the repository when `create` names none: a local path, or a URL |
 | `ref` | empty | the branch, tag, or commit to start from when `create` names none; empty is the repository's `HEAD` |
 | `root` | empty | the folder checkouts go in, an absolute path; empty is `.worktrees/` in the repository, as for `pax --worktree` |
-| `branch_prefix` | `clai-` | each worktree's branch is this prefix and its ID |
+| `branch_prefix` | `pax-` | each worktree's branch is this prefix and its ID |
 | `teardown` | `remove` | `destroy` removes the checkout, uncommitted changes included, or `keep`s it |
 
 A session in a workspace runs on the model any new session starts with. Settings saved by an older
@@ -2513,14 +2513,14 @@ its settings menu. Open it again later with `c` in `/plugins`,
 `/plugins configure google_workspace`, or:
 
 ```text
-/google_workspace
+/google-workspace
 ```
 
 The settings menu is full-screen with one row per setting. Up/Down moves, Space
 cycles eligible choices, Enter edits a row, `r` puts a row back to its default, and
 **Save & close** or Esc leaves. Each change is saved to the plugin's declaration as soon as you make it and applies
-from the next turn, without reloading. Run `/google_workspace` again at any time
-to change a setting or pick a different key; `/google_workspace status` shows the key and options without opening it. The same rows show in the
+from the next turn, without reloading. Run `/google-workspace` again at any time
+to change a setting or pick a different key; `/google-workspace status` shows the key and options without opening it. The same rows show in the
 [web UI](#web-this-session-in-your-browser)'s plugins panel, where Access token key
 and Products have a **Change…** button: the key picker, the masked token prompt,
 and the products checklist open as dialogs in the page.
@@ -2546,7 +2546,7 @@ named key, such as GitHub integrations all using `GITHUB_TOKEN`. While the plugi
 refers to a key, `/keys` refuses to rename it; pick another key here first. To
 replace the token itself, edit the key in `/keys`.
 
-The plugin loads without a token so that `/google_workspace` is available, and
+The plugin loads without a token so that `/google-workspace` is available, and
 prints which key it is missing. Each turn looks the key up again, because Google
 access tokens expire after about an hour: replacing the value in `/keys` applies
 from the next turn. If the key is missing or was deleted, the turn fails with a
@@ -2691,8 +2691,8 @@ Tokens are kept out of plugin settings, which are stored in plaintext:
   keeps using the browser even when `DAY_AI_ACCESS_TOKEN` is saved. Choosing
   **browser sign-in** in the menu signs in: if you are not signed in yet, the
   browser opens right away, behind a waiting screen. Esc
-  cancels it, and a failed sign-in is reported in the menu. `/day_ai login`
-  signs in the same way at any time, `/day_ai logout` signs out, and `/day_ai`
+  cancels it, and a failed sign-in is reported in the menu. `/day-ai login`
+  signs in the same way at any time, `/day-ai logout` signs out, and `/day-ai`
   shows whether you are signed in, or which key a key setup uses. Loading and prompts never open the browser:
   until you sign in, runs have no Day AI tools and the session start says how to
   sign in. Signing in applies to the next prompt, without a reload.

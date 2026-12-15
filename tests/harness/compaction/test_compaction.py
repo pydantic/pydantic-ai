@@ -41,6 +41,7 @@ from pydantic_ai.capabilities import (
     ToolSearch,
     WrapperCapability,
 )
+from pydantic_ai.conversation_store import InMemoryConversationStore
 from pydantic_ai.exceptions import (
     ModelAPIError,
     ModelRetry,
@@ -7474,3 +7475,92 @@ async def test_sliding_window_keeps_older_messages_out_of_new_messages_when_it_r
         if isinstance(message, ModelRequest)
         for part in message.parts
     )
+
+
+@pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
+@pytest.mark.parametrize('preserve_first', [False, True])
+@pytest.mark.parametrize('tool_call', [False, True])
+async def test_a_reloaded_history_is_estimated_as_what_it_sends(tool_call: bool, preserve_first: bool):
+    """The last response measured the compacted request, so the restored messages before it still count, once.
+
+    Each run is saved to a store and the next run continues from what the store loads, which keeps the messages a
+    compaction replaced, and sends them. Without the compacted-size record the estimate leaves them out, and the third
+    request goes out at 2113 tokens against a 1500 limit. A kept first user message was measured by the anchor, so it
+    isn't counted again.
+    """
+    request_sizes: list[int] = []
+
+    def reply(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        size = estimate_token_count(messages)
+        request_sizes.append(size)
+        last = messages[-1].parts[-1]
+        parts = (
+            [ToolCallPart('noop', {})]
+            if tool_call and not isinstance(last, ToolReturnPart) and len(request_sizes) > 1
+            else [TextPart('ok')]
+        )
+        return ModelResponse(parts=parts, usage=RequestUsage(input_tokens=size, output_tokens=2))
+
+    agent = Agent(
+        FunctionModel(reply),
+        capabilities=[
+            CompactionThreshold(tokens=1500),
+            SlidingWindowCompaction(keep_tokens=100, preserve_first_user_message=preserve_first),
+        ],
+    )
+
+    @agent.tool_plain
+    def noop() -> str:
+        return 'done'
+
+    store = InMemoryConversationStore()
+    conversation = None
+    for prompt in ('a ' * 200, 'b ' * 2000, 'c ' * 1500, 'd ' * 200):
+        result = await agent.run(prompt, conversation=conversation)
+        await store.save(result)
+        conversation = await store.load(result.conversation_id)
+        assert conversation is not None
+        estimate = estimate_context_tokens(conversation.messages)
+        assert abs(estimate - estimate_token_count(conversation.messages)) <= 3, (estimate, request_sizes)
+    assert max(request_sizes) <= 1500, request_sizes
+
+
+@pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
+async def test_a_reloaded_history_counts_what_a_tool_loop_compaction_replaced():
+    """A compaction partway through a tool loop, or twice in one run, replaced tool results the next run reloads.
+
+    The store keeps those results wherever the compacted history branched off, so each reload is estimated as what it
+    sends however many compactions its runs made. Without that, the first reload is estimated at 1878 tokens
+    against 2079, and the last at 6049 against 6237.
+    """
+    calls = 0
+
+    def reply(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal calls
+        calls += 1
+        parts = [TextPart('ok')] if calls % 9 == 0 else [ToolCallPart('lookup', {})]
+        return ModelResponse(parts=parts, usage=RequestUsage(input_tokens=estimate_token_count(messages)))
+
+    agent = Agent(
+        FunctionModel(reply), capabilities=[CompactionThreshold(tokens=1500), SlidingWindowCompaction(keep_tokens=100)]
+    )
+
+    @agent.tool_plain
+    def lookup() -> str:
+        return 'x ' * 500
+
+    store = InMemoryConversationStore()
+    conversation = None
+    for prompt in ('a ' * 100, 'b ' * 100, 'c ' * 100):
+        result = await agent.run(prompt, conversation=conversation)
+        await store.save(result)
+        conversation = await store.load(result.conversation_id)
+        assert conversation is not None
+        estimate = estimate_context_tokens(conversation.messages)
+        assert abs(estimate - estimate_token_count(conversation.messages)) <= 3, estimate
+    compactions = [
+        message.run_id
+        for message in conversation.messages
+        if isinstance(message, ModelRequest) and '__pydantic_ai__' in (message.metadata or {})
+    ]
+    assert max(compactions.count(run_id) for run_id in compactions) >= 2, 'a run compacted twice'

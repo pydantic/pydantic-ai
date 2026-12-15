@@ -141,17 +141,17 @@ async def test_a_workspace_from_creation_to_destruction(directory: Path, reposit
     created = await run(plugin, f'/worktrees create local-worktree "{repository}" feature')
     [workspace] = await workspaces_in(directory).listing()
     assert created == (
-        f'Created worktree {workspace.id} at {workspace.path} on branch clai-{workspace.id}. '
+        f'Created worktree {workspace.id} at {workspace.path} on branch pax-{workspace.id}. '
         "Start a session there with the web UI's New session, or run Pax in it."
     )
     assert workspace.id.startswith('my-repo-') and workspace.conversation is None
     assert workspace.path == (repository / '.worktrees' / workspace.id).resolve()
-    assert git(workspace.path, 'branch', '--show-current') == f'clai-{workspace.id}'
+    assert git(workspace.path, 'branch', '--show-current') == f'pax-{workspace.id}'
     assert git(workspace.path, 'rev-parse', 'HEAD') == git(repository, 'rev-parse', 'feature')
     assert '/.worktrees/' in (repository / '.git/info/exclude').read_text()
     assert git(repository, 'status', '--porcelain') == '', 'the checkout is excluded from the repository'
     listed = await run(plugin, '/worktrees list')
-    assert listed == describe(workspace) == f'{workspace.id}  local-worktree  clai-{workspace.id}  {workspace.path}'
+    assert listed == describe(workspace) == f'{workspace.id}  local-worktree  pax-{workspace.id}  {workspace.path}'
     folder = directory / 'registry' / workspace.id
     assert stat.S_IMODE(folder.stat().st_mode) == 0o700
     assert stat.S_IMODE((folder / 'workspace.json').stat().st_mode) == 0o600
@@ -163,7 +163,7 @@ async def test_a_workspace_from_creation_to_destruction(directory: Path, reposit
     destroyed = await run(plugin, f'/worktrees destroy {workspace.id}')
     assert destroyed == f'Destroyed worktree {workspace.id}; its checkout at {workspace.path} was removed.'
     assert not workspace.path.exists() and not folder.exists()
-    assert git(repository, 'branch', '--list', f'clai-{workspace.id}'), 'the branch is kept'
+    assert git(repository, 'branch', '--list', f'pax-{workspace.id}'), 'the branch is kept'
     assert await workspaces_in(directory).listing() == []
 
 
@@ -364,7 +364,7 @@ async def test_the_settings_menu(directory: Path) -> None:
         False,
         'Keep the checkout',
     )
-    assert source.current(rows['local-worktree.branch_prefix']) == 'clai-'
+    assert source.current(rows['local-worktree.branch_prefix']) == 'pax-'
     assert source.current(rows['add']) == 'local-worktree'
     assert (
         source.problem(rows['local-worktree.root'], 'relative')
