@@ -32,6 +32,7 @@ from pydantic_ai_pax.builtin_plugins.web.protocol import (
     QuestionClosed,
     QuestionInfo,
     Questions,
+    ServerMessage,
     Snapshot,
     TitleChanged,
     TurnEnded,
@@ -294,6 +295,30 @@ async def test_a_command_that_starts_ahead_of_an_earlier_prompt(monkeypatch: pyt
     assert await view.wait(timeout=0) == 'timeout', "the prompt's turn has not started"
     view.apply(TurnStarted(item=None))
     view.apply(TurnEnded(outcome='completed'))
+    assert await view.wait(timeout=0) == 'idle'
+
+
+@pytest.mark.parametrize(
+    ('text', 'ended'),
+    [
+        ('/tmp/project/file', [TurnStarted(item=None), TurnEnded(outcome='completed')]),
+        (' clear ', [PluginsChanged()]),
+    ],
+)
+async def test_inputs_count_as_what_the_session_runs(
+    text: str, ended: list[ServerMessage], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A prompt starting with a path ends with its turn, and bare `clear` ends as the `/clear` command."""
+    view = SessionView(WebClient(url='http://127.0.0.1:1/', token='x'))
+
+    async def send(text: str) -> None:
+        pass
+
+    monkeypatch.setattr(view.client, 'send', send)
+    await view.send(text)
+    assert await view.wait(timeout=0) == 'timeout'
+    for message in ended:
+        view.apply(message)
     assert await view.wait(timeout=0) == 'idle'
 
 
