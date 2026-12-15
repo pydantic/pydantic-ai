@@ -1,7 +1,6 @@
 --- expected
 +++ actual
-@@ -35,21 +35 @@
--     "outcome": "success",
+@@ -36,20 +35,0 @@
 -     "attachments": [
 -      {
 -       "content": "The page as rendered:",
@@ -21,10 +20,8 @@
 -       "tool_name": "take_picture",
 -       "capability_id": null
 -      }
--     ]
-+     "outcome": "success"
-@@ -147,21 +127 @@
--     "outcome": "success",
+-     ],
+@@ -150,20 +129,0 @@
 -     "attachments": [
 -      {
 -       "content": "The page as rendered:",
@@ -44,5 +41,4 @@
 -       "tool_name": "take_picture",
 -       "capability_id": null
 -      }
--     ]
-+     "outcome": "success"
+-     ],

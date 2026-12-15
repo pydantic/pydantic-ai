@@ -1,6 +1,6 @@
 --- expected
 +++ actual
-@@ -35,20 +35,7 @@
+@@ -36,20 +36,7 @@
 -    },
 -    {
 -     "kind": "tool-availability-delta",
@@ -28,7 +28,7 @@
 +   "response",
 +   {},
 +   [
-@@ -140,7 +126,0 @@
+@@ -143,7 +129,0 @@
 -    },
 -    {
 -     "kind": "tool-availability-delta",
@@ -36,7 +36,7 @@
 -      "secret"
 -     ],
 -     "tool_call_id": "unlock-5"
-@@ -334,7 +313,0 @@
+@@ -342,7 +321,0 @@
 -    },
 -    {
 -     "kind": "tool-availability-delta",

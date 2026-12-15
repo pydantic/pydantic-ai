@@ -5,7 +5,7 @@
 -    "unstated_loads": true
 -   },
 +   {},
-@@ -38,15 +35,0 @@
+@@ -39,15 +36,0 @@
 -    },
 -    {
 -     "kind": "capability-load-delta",
@@ -21,12 +21,12 @@
 -      "refund_status"
 -     ],
 -     "tool_call_id": "open-1"
-@@ -187,3 +170 @@
+@@ -191,3 +174 @@
 -   {
 -    "unstated_loads": true
 -   },
 +   {},
-@@ -197,15 +177,0 @@
+@@ -202,15 +182,0 @@
 -    },
 -    {
 -     "kind": "capability-load-delta",

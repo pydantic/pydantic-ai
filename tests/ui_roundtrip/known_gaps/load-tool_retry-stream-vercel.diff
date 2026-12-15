@@ -6,13 +6,13 @@
 -      "cause": "model_retry",
 -      "attempt": 1,
 -      "max_retries": 2
--     }
-+     "outcome": "failed"
-@@ -192,6 +187 @@
+-     },
++     "outcome": "failed",
+@@ -196,6 +191 @@
 -     "outcome": "retried",
 -     "retry": {
 -      "cause": "model_retry",
 -      "attempt": 1,
 -      "max_retries": 2
--     }
-+     "outcome": "failed"
+-     },
++     "outcome": "failed",

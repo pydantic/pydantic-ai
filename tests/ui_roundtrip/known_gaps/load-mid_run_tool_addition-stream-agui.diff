@@ -1,6 +1,6 @@
 --- expected
 +++ actual
-@@ -36,6 +35,0 @@
+@@ -37,6 +36,0 @@
 -    },
 -    {
 -     "kind": "tool-availability-delta",
