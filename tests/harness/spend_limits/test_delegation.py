@@ -7,7 +7,7 @@ from datetime import UTC, datetime
 import pytest
 
 from pydantic_ai import Agent
-from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart, ToolCallPart, UserPromptPart
+from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.tools import RunContext
 from pydantic_ai.usage import RequestUsage, UsageLimits
@@ -15,6 +15,7 @@ from pydantic_ai_harness.code_mode import CodeMode
 from pydantic_ai_harness.dynamic_workflow import DynamicWorkflow
 from pydantic_ai_harness.spend_limits import Budget, InMemorySpendStore, SpendLimitExceeded, SpendLimits, Spent
 from pydantic_ai_harness.sub_agents import SubAgent, SubAgents
+from tests.harness.sub_agents._sent import sent_texts
 
 NOW = datetime(2026, 12, 15, tzinfo=UTC)
 
@@ -27,10 +28,7 @@ def _model(delegate_to: str, prompts: list[str] | None = None) -> FunctionModel:
     tasks = {'parent': 'child', 'child': 'grandchild'} if delegate_to == 'self' else {'parent': 'child'}
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        first = messages[0]
-        assert isinstance(first, ModelRequest)
-        prompt = next(part.content for part in first.parts if isinstance(part, UserPromptPart))
-        assert isinstance(prompt, str)
+        prompt = sent_texts(messages[:1])[-1]
         if prompts is not None:
             prompts.append(prompt)
         usage = RequestUsage(input_tokens=5, output_tokens=5)
