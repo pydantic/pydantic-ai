@@ -9,7 +9,7 @@ from typing import Protocol
 
 from anyio import to_thread
 from prompt_toolkit import PromptSession
-from pydantic import BaseModel, ConfigDict, Field, SecretStr, TypeAdapter, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, SecretStr, TypeAdapter, ValidationError
 from termflow.tui import MenuBuilder, MenuItem
 from termflow.tui.menu import Menu
 
@@ -19,11 +19,13 @@ from pydantic_ai_pax.config.credential_store import (
     credential_lock,
     credentials_path,
     delete_credentials,
-    load_codex_credentials,
+    load_credentials,
     plugin_key_accounts,
     profile_accounts,
-    save_codex_credentials,
+    save_credentials,
 )
+from pydantic_ai_pax.config.settings_store import SettingsStore
+from pydantic_ai_pax.models import hosted
 from pydantic_ai_pax.models.profiles import KEY_NAME
 from pydantic_ai_pax.ui import telemetry
 from pydantic_ai_pax.ui.menus.menu_worker import menu_key, require_terminal, run_worker
@@ -76,7 +78,7 @@ def save_key_connection(*, account: str, token: SecretStr | KeyReference, value:
         if isinstance(token, KeyReference) and token.name not in _load_keys():
             guidance = setup if setup is not None else f'Select a saved key again through {_setup(account)}.'
             raise UserError(f'The selected API key no longer exists. {guidance}')
-        save_codex_credentials(account=account, value=value)
+        save_credentials(account=account, value=value)
 
 
 def forget_connection(*, account: str) -> None:
@@ -120,7 +122,7 @@ def load_keys() -> dict[str, SecretStr]:
 
 
 def _load_keys() -> dict[str, SecretStr]:
-    raw = load_codex_credentials(account='api-keys')
+    raw = load_credentials(account='api-keys')
     if raw is None:
         return {}
     try:
@@ -157,16 +159,18 @@ def save_key(*, name: str, value: str, replace: bool = True) -> str:
 
 
 def _save_keys(*, keys: dict[str, SecretStr]) -> None:
-    save_codex_credentials(
+    save_credentials(
         account='api-keys', value=json.dumps({label: key.get_secret_value() for label, key in keys.items()})
     )
 
 
 _KEY_CONSUMERS = {
+    'openai-compatible': '/model add',
+    'anthropic-compatible': '/model add',
     'vllm': '/model add',
     'openrouter': '/model add',
-    'google-workspace': '/google_workspace',
-    'pylon': '/pylon',
+    'google-workspace': '/google-workspace',
+    'pylon': '/pylon key',
     'ordinal': '/ordinal',
     'notion': '/plugins configure notion',
     'slack': '/plugins configure slack',
@@ -227,7 +231,7 @@ class _KeyUser:
 
 def _key_user_entry(*, account: str, is_plugin_slot: bool, name: str) -> _KeyUser | None:
     """Inspect one credential account for a reference to `name`; corrupt third-party slots are skipped."""
-    raw = load_codex_credentials(account=account)
+    raw = load_credentials(account=account)
     if raw is None:
         return None
     if is_plugin_slot:
@@ -250,22 +254,50 @@ def _key_user_entry(*, account: str, is_plugin_slot: bool, name: str) -> _KeyUse
     return None
 
 
-def _key_users_with_setup(*, name: str) -> list[_KeyUser]:
-    """Find saved provider and plugin references without exposing inline credentials, with any stored setup hint."""
+def _key_users_with_setup(*, name: str, store: SettingsStore) -> list[_KeyUser]:
+    """Find saved provider and plugin references without exposing inline credentials, with any stored setup hint.
+
+    `store` is the session's settings database, whose model and plugin settings are checked too.
+    """
     candidates = [
-        *((account, False) for account in (*_KEY_CONSUMERS, *profile_accounts())),
+        *((account, False) for account in (*_KEY_CONSUMERS, *hosted.ENDPOINTS, *profile_accounts())),
         *((account, True) for account in plugin_key_accounts()),
     ]
     users: list[_KeyUser] = []
     for account, is_plugin_slot in candidates:
         if (entry := _key_user_entry(account=account, is_plugin_slot=is_plugin_slot, name=name)) is not None:
             users.append(entry)
-    return users
+    return [*users, *_settings_key_users(name, store=store)]
 
 
-def key_users(*, name: str) -> list[str]:
-    """Find saved provider and plugin references without exposing their inline credentials."""
-    return [user.label for user in _key_users_with_setup(name=name)]
+def _settings_key_users(name: str, *, store: SettingsStore) -> list[_KeyUser]:
+    """Models and plugins whose settings in `store` name the key."""
+    models = [
+        _KeyUser(label=f'model {model}', setup=f'/model settings {model}')
+        for model, settings in store.all_model_settings().items()
+        if settings.get('api_key') == name
+    ]
+    plugins = [
+        _KeyUser(label=f'plugin {plugin.id}', setup=f'/plugins configure {plugin.id}')
+        for plugin in store.plugins()
+        if _names_key(plugin.settings, name=name)
+    ]
+    return [*models, *plugins]
+
+
+def _names_key(value: JsonValue, *, name: str) -> bool:
+    """Whether `value` holds a `KeyReference` to `name` at any depth."""
+    if isinstance(value, dict):
+        return value == {'name': name} or any(_names_key(item, name=name) for item in value.values())
+    return isinstance(value, list) and any(_names_key(item, name=name) for item in value)
+
+
+def key_users(*, name: str, store: SettingsStore | None = None) -> list[str]:
+    """Find saved provider and plugin references, and model and plugin settings in `store`, without exposing secrets.
+
+    `store` defaults to the user's settings database; pass the session's own when it has one.
+    """
+    return [user.label for user in _key_users_with_setup(name=name, store=store or SettingsStore())]
 
 
 def _rename_refusal(users: list[_KeyUser]) -> str:
@@ -279,8 +311,11 @@ def _rename_refusal(users: list[_KeyUser]) -> str:
     return ' '.join(parts)
 
 
-def rename_key(*, name: str, new_name: str) -> str:
-    """Rename unused keys; do not strand saved connections or overwrite another key."""
+def rename_key(*, name: str, new_name: str, store: SettingsStore | None = None) -> str:
+    """Rename unused keys; do not strand saved connections, settings in `store`, or overwrite another key.
+
+    `store` defaults to the user's settings database; pass the session's own when it has one.
+    """
     new_name = normalize_name(name=new_name)
     with key_transaction():
         keys = _load_keys()
@@ -290,7 +325,7 @@ def rename_key(*, name: str, new_name: str) -> str:
             return 'API key unchanged.'
         if new_name in keys:
             raise ValueError('That key name already exists.')
-        users = _key_users_with_setup(name=name)
+        users = _key_users_with_setup(name=name, store=store or SettingsStore())
         if users:
             raise ValueError(_rename_refusal(users))
         keys[new_name] = keys.pop(name)

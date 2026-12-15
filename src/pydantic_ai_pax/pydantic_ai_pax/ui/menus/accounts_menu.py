@@ -43,6 +43,7 @@ from pydantic_ai_pax.ui.menus.dialogs import TerminalDialogs
 from pydantic_ai_pax.ui.menus.field_menu import (
     SAVE_AND_CLOSE_DETAILS,
     TERMINAL,
+    RowHandlers,
     Runners,
     is_save_and_close,
     save_and_close_item,
@@ -221,7 +222,7 @@ async def open_accounts_menu(
     *,
     login: Login,
     plugins: Callable[[], Mapping[str, PluginLogin]],
-    forget: Callable[[str], None],
+    forget: Callable[[str], Awaitable[None]],
     usage: Callable[[Account], UsageFetch | None] = lambda _: None,
     runners: Runners = TERMINAL,
     listed: Sequence[AccountSettings] = (),
@@ -257,7 +258,7 @@ async def _run_menu(
     *,
     login: Login,
     plugins: Callable[[], Mapping[str, PluginLogin]],
-    forget: Callable[[str], None],
+    forget: Callable[[str], Awaitable[None]],
     runners: Runners,
     listed: Sequence[AccountSettings],
     load_usage: Callable[[list[Account]], None],
@@ -294,7 +295,7 @@ async def _sign_out(
     leaving: Account,
     *,
     dialogs: Dialogs,
-    forget: Callable[[str], None],
+    forget: Callable[[str], Awaitable[None]],
     messages: list[str],
 ) -> None:
     """Sign out of `leaving` once the user confirms, and drop its cached provider."""
@@ -302,7 +303,7 @@ async def _sign_out(
     await menu.usage.stop(leaving.login)
     menu.notice = await sign_out_account(store, leaving, dialogs) or None
     if menu.notice is not None:
-        forget(leaving.login)
+        await forget(leaving.login)
         messages.append(menu.notice)
 
 
@@ -312,11 +313,11 @@ async def _sign_in(menu: AccountsMenu, target: str | None, *, login: Login, mess
         menu.notice = None
         return
     menu.focus = target
+    await menu.usage.stop(target)
     try:
         menu.notice = await login([target])
     except (UserError, ValueError) as exc:
         menu.notice = str(exc)
-    menu.usage.forget(target)
     messages.append(menu.notice)
 
 
@@ -532,7 +533,7 @@ async def _change(
     key: str,
     store: SettingsStore,
     sign_in: SignIn,
-    forget: Callable[[str], None],
+    forget: Callable[[str], Awaitable[None]],
     plugins: Callable[[], Mapping[str, PluginLogin]],
     listed: Sequence[AccountSettings],
 ) -> list[str]:
@@ -560,7 +561,7 @@ async def _change(
         case 'sign-out':
             message = await sign_out_account(store, item, dialogs)
             if message:
-                forget(item.login)
+                await forget(item.login)
         case _:
             message = ''
     return [message] if message else []
@@ -571,19 +572,19 @@ def accounts_settings_menu(
     *,
     sign_in: SignIn,
     plugins: Callable[[], Mapping[str, PluginLogin]],
-    forget: Callable[[str], None],
+    forget: Callable[[str], Awaitable[None]],
     listed: Sequence[AccountSettings] = (),
 ) -> SettingsMenu:
     """`/accounts` as a declared menu: a row per account to sign in, rename, reorder, or sign out, and one to add one.
 
     `sign_in` is `/login`'s handler for one target, `plugins` the loaded plugins' sign-ins, and `forget`
-    drops a cached provider once its account signs out. Reads the accounts, so call it off the loop.
+    drops a cached provider once its account signs out.
     """
     change = partial(_change, store=store, sign_in=sign_in, forget=forget, plugins=plugins, listed=listed)
-    found = accounts(store, listed)
-    actions: dict[str, Action] = {account_key(item): partial(change, key=account_key(item)) for item in found}
-    actions[ADD] = partial(_add, store=store, sign_in=sign_in, plugins=plugins, listed=listed)
-    return SettingsMenu(source=AccountsSource(store, listed), actions=actions, searchable=False)
+    add: Action = partial(_add, store=store, sign_in=sign_in, plugins=plugins, listed=listed)
+    source = AccountsSource(store, listed)
+    actions = RowHandlers[Action](source, lambda key: add if key == ADD else partial(change, key=key))
+    return SettingsMenu(source=source, actions=actions, searchable=False)
 
 
 def choose_account(

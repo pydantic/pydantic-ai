@@ -191,7 +191,7 @@ class TestDurableRun:
 
         assert errors == snapshot(
             [
-                '`ctx.in_flight` is not supported in AWS Lambda runs yet: AWS Lambda identifies each recorded step by the order it starts in, so on recovery work running alongside the run could start its steps in a different order and read the recorded result of another step (https://github.com/pydantic/pydantic-ai/issues/14500). Run the work in the tool call itself instead.'
+                '`ctx.in_flight` is not supported in AWS Lambda runs yet: AWS Lambda identifies each recorded step by the order it starts in, so on recovery work running alongside the run could start its steps in a different order and read the recorded result of another step (see https://github.com/pydantic/pydantic-ai/issues/16537). Run the work in the tool call itself instead.'
             ]
         )
 
@@ -270,6 +270,19 @@ class TestDurableAgentHandler:
 
 
 class TestCapabilityOperation:
+    def test_per_run_operation_the_agent_did_not_bind_is_refused(self) -> None:
+        class Recorder(AbstractCapability[object]):
+            id = 'recorder'
+
+            @durable_operation('record')
+            async def record(self, ctx: RunContext[object]) -> None:  # pragma: no cover
+                pass
+
+        agent = Agent(TestModel(), name='a', capabilities=[AWSLambdaDurability()])
+
+        with pytest.raises(UserError, match=r'not supported when .* not bind: Recorder'):
+            run_durable(lambda: agent.run('go', capabilities=[Recorder()]), context=FakeDurableContext())
+
     def test_operation_is_journaled_and_replayed_without_rerunning_handler(self) -> None:
         class Contributor(AbstractCapability[Any]):
             id = 'contributor'

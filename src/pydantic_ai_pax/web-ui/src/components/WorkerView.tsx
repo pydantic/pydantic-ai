@@ -86,6 +86,7 @@ export function WorkerView({ task, tasks, live, onOpen, onBack, onError }: Props
       </div>
       <WorkersContext.Provider value={links}>
         <Transcript
+          key={task.id}
           entries={entries}
           running={!finished}
           empty={<div className="empty">{finished && saved === null ? 'Loading…' : 'Nothing yet.'}</div>}

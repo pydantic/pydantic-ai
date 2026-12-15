@@ -16,19 +16,59 @@ from __future__ import annotations
 import base64
 import heapq
 import json
+import math
 import shlex
 import uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from dataclasses import dataclass, field
-from typing import AnyStr
+from dataclasses import dataclass, field, replace
+from typing import Any, AnyStr
 
 import anyio
 
-from pydantic_ai.exceptions import ModelRetry
-from pydantic_ai.workspaces import Workspace, WorkspaceCommand, WorkspaceError
+from pydantic_ai import RunContext
+from pydantic_ai.exceptions import ModelRetry, UserError
+from pydantic_ai.workspaces import CommandResult, Workspace, WorkspaceCommand, WorkspaceError, WorkspaceTimeoutError
+from pydantic_ai_harness._typeguards import is_mapping
 from pydantic_ai_harness.shell import _powershell
 from pydantic_ai_harness.shell._limits import LIMIT_FUNCTION
 from pydantic_ai_harness.shell._policy import run_model_command
+
+JOB_KIND = 'shell_job'
+"""The `kind` a job's work has on `ctx.in_flight`."""
+
+_WORK_NAME_CHARS = 100
+
+
+def track_job(ctx: RunContext[Any], command_id: str, command: str) -> None:
+    """List the job `command_id` on the run's `ctx.in_flight` as detached work.
+
+    A job outlives its run by design, so the run only lists it and never waits for or cancels it. Without a registry
+    (a context not backed by a running agent, or a durable unit, where work would be lost on replay) nothing is
+    tracked. A retried tool call names the job it launched before, which may still be listed.
+    """
+    try:
+        registry = ctx.in_flight
+    except UserError:
+        return
+    if any(work.id == command_id for work in registry.live(kind=JOB_KIND)):
+        return
+    registry.register(kind=JOB_KIND, name=command[:_WORK_NAME_CHARS], id=command_id, on_end='detach')
+
+
+def settle_job(ctx: RunContext[Any], command_id: str) -> None:
+    """Settle the job `command_id` on the run's `ctx.in_flight`, as it exited or was stopped.
+
+    Only a job this run listed is found: a later run that checks or stops a job an earlier run started has no entry
+    for it, and the earlier run's registry is gone.
+    """
+    try:
+        registry = ctx.in_flight
+    except UserError:
+        return
+    for work in registry.live(kind=JOB_KIND):
+        if work.id == command_id:
+            registry.settle(work)
+
 
 CONTROL_TIMEOUT = 30.0
 """Deadline in seconds for one control command (launch, read, signal).
@@ -58,6 +98,7 @@ step. Windows refuses an open that does not share delete while it does, and `os.
 reports that refusal and an access denial alike, so a refusal that outlasts these attempts is raised. They match the
 retry `_powershell`'s `Publish` gives its replace. Counted rather than timed, so a durable engine replays the reads.
 """
+
 
 _WRAPPER = f"""{LIMIT_FUNCTION}
 dir=$1
@@ -125,6 +166,7 @@ code=$?
 [ -w "$dir" ] || chmod u+w "$dir" 2> /dev/null
 stop_watcher
 publish $code
+exit $code
 """
 """The job's supervisor: arguments are the job directory, the log mode, the command, the file limit, the launcher's PID,
 the log limit, and the seconds between log checks.
@@ -187,6 +229,17 @@ the job's group holds only zombies. A group `ps` no longer lists was reaped afte
 zombies, so elsewhere this exits 1 and the refusal stands.
 """
 
+_ALIVE_SCRIPT = """kill -0 -- "$1" 2> /dev/null || exit 1
+if [ -r "/proc/$1/stat" ]; then
+  IFS= read -r stat < "/proc/$1/stat" 2> /dev/null || exit 1
+  case ${stat##*') '} in Z*) exit 1 ;; esac
+elif command -v ps > /dev/null 2>&1; then
+  state=$(ps -o stat= -p "$1" 2> /dev/null) || exit 1
+  case ${state#"${state%%[! ]*}"} in ""|Z*) exit 1 ;; esac
+fi
+"""
+"""Exit 0 while process `$1` is alive and not a zombie (containers without an orphan reaper leave killed wrappers as Z)."""
+
 _REQUIRED_TOOLS = ('mv', 'base64')
 """Executables the job files need: the wrapper publishes its status with `mv`, and logs are read back through `base64`."""
 
@@ -212,6 +265,16 @@ was lost. A word rather than an exit status, as a shell that cannot start the la
 for a command longer than the operating system takes as one argument.
 """
 
+_DETACHED = 'detached'
+_DETACHED_STATUS = 124
+"""What an attached launcher prints, and the status it exits with, when the wrapper outlives its wait.
+
+A job can write into the launcher's stdout. The exact word `_DETACHED` after the handle makes the call report no exit
+code; any other extra output makes it fail as a launcher that printed something unexpected does. Neither reports a
+passing code: the exit code is read from the launcher's own status, which no job can set to `0` for a command that
+failed.
+"""
+
 _LAUNCHER = f"""missing=
 for tool in {' '.join(_REQUIRED_TOOLS)}; do command -v "$tool" > /dev/null 2>&1 || missing="$missing $tool"; done
 if [ -n "$missing" ]; then echo $missing; exit {_MISSING_TOOLS}; fi
@@ -233,6 +296,21 @@ while [ ! -e "$dir/status.json" ]; do sleep 0.1 2> /dev/null || sleep 1; done
 : > "$dir/launch.ready"
 echo "$pid $group" > "$dir/handle"
 echo "$pid $group"
+[ -n "$wait" ] || exit 0
+sleep 0.01 2> /dev/null && span=$wait || span=$wait_whole
+timed_out=
+trap 'timed_out=1' USR1
+(
+  trap 'kill "$sleeper" 2> /dev/null; exit 0' TERM
+  sleep "$span" & sleeper=$!
+  wait "$sleeper" && kill -USR1 "$$"
+) < /dev/null > /dev/null 2>&1 &
+timer=$!
+[ -n "$timed_out" ] || wait "$pid"
+code=$?
+kill "$timer" 2> /dev/null
+if [ -n "$timed_out" ]; then echo {_DETACHED}; exit {_DETACHED_STATUS}; fi
+exit $code
 """
 """Start the wrapper detached and print `<pid> <process group or ->`, also kept in the job's `handle` file.
 
@@ -250,6 +328,12 @@ Before returning, the launcher waits for the wrapper to publish its status after
 has detached it: some workspaces kill the launching process group as soon as it exits.
 The workspace run is bounded by `CONTROL_TIMEOUT`. `sleep 1` stands in where `sleep`
 takes only whole seconds.
+
+With a `wait` (a foreground `shell` call), the launcher stays attached after printing the handle and waits for the
+wrapper, which ends with the command's exit status, for up to `wait` seconds. It exits with that status. When the
+wrapper is still running then, it prints `_DETACHED` and exits `_DETACHED_STATUS`, leaving the job running. A timer
+subshell sends the launcher `USR1` at the bound, as `watch_logs` stops its sleeper; `wait_whole` stands in for `wait`
+where `sleep` takes only whole seconds.
 
 Without `setsid`, the job stays in the launcher's process group, which is only the job's to
 signal when the workspace started the launcher as a group leader (the local workspace starts
@@ -270,6 +354,14 @@ class Job:
     """The process group to signal, or `None` when only the wrapper's PID is safe to signal."""
     combined: bool
     """Whether stdout and stderr share `output.log`, rather than `stdout.log` and `stderr.log`."""
+    process_exit_code: int | None = None
+    """The command's exit status as the launcher's own wait saw it, or `None` when the launch did not wait, the
+    command was still running when the wait ended, or the job was attached rather than launched.
+
+    Unlike `status.json`, a command cannot write it.
+    """
+    claimed: bool = False
+    """Whether an earlier launch of this tool call started the job, so this call only attached to it."""
     _final_status: str | None = field(default=None, init=False, repr=False)
 
     @classmethod
@@ -285,8 +377,14 @@ class Job:
         file_limit: int | None = None,
         log_limit: int | None = None,
         job_id: str | None = None,
+        name: str | None = None,
+        wait: float = 0,
     ) -> Job:
-        directory = workspace.paths.join(base, job_id or uuid.uuid4().hex)
+        """Start `command` as a job, returning once it is running, or, with `wait`, once it exits or `wait` seconds pass.
+
+        `name` is the job directory's name when `job_id`, which makes the launch exclusive, is `None`.
+        """
+        directory = workspace.paths.join(base, job_id or name or uuid.uuid4().hex)
         launcher = cls._launcher(
             workspace,
             directory,
@@ -295,11 +393,20 @@ class Job:
             combined=combined,
             file_limit=file_limit,
             log_limit=log_limit,
+            wait=wait,
         )
-        result = await run_model_command(workspace, launcher, command, env=env, timeout=CONTROL_TIMEOUT)
-        if result.exit_code == _MISSING_TOOLS:
+        try:
+            result = await run_model_command(workspace, launcher, command, env=env, timeout=CONTROL_TIMEOUT + wait)
+        except WorkspaceTimeoutError:
+            # The attached launch ran past its bound, with `CONTROL_TIMEOUT` to spare, so the workspace gave up on it.
+            # The job is running, and no verdict was seen for it.
+            if wait and (job := await cls.attach(workspace, directory, combined=combined)):
+                return job
+            raise
+        if result.exit_code == _MISSING_TOOLS and not result.stdout.strip()[:1].isdigit():
             # Without these the launcher would wait out `CONTROL_TIMEOUT` for a status that is never
-            # published, or a log read would fail looking like the command's own output.
+            # published, or a log read would fail looking like the command's own output. It prints tool names, where
+            # an attached launch that exits `_MISSING_TOOLS` as its command did prints the handle, a PID, first.
             needed = ' and '.join(f'`{tool}`' for tool in _REQUIRED_TOOLS)
             lacking = ' and '.join(f'`{tool}`' for tool in result.stdout.split())
             raise WorkspaceError(f'Shell needs {needed} on PATH in the workspace; this image lacks {lacking}.')
@@ -307,12 +414,33 @@ class Job:
             # An existing claim can be an in-flight launch, a lost reply, or a cleanup that failed partway. Never
             # spawn a second process in any case.
             return await cls._attach_claimed(workspace, directory, combined=combined)
-        fields = result.stdout.split()
-        if result.exit_code != 0 or len(fields) != 2 or not fields[0].isdigit():
+        return cls._launched(result, workspace, directory, combined=combined, wait=wait)
+
+    @classmethod
+    def _launched(
+        cls, result: CommandResult, workspace: Workspace, directory: str, *, combined: bool, wait: float
+    ) -> Job:
+        """The job a launcher's `result` names: its handle, and with a `wait` the exit status it saw, if it saw one."""
+        tokens = result.stdout.split()
+        detached = tokens[2:] == [_DETACHED]
+        fields = tokens[: 2 + detached]
+        if (
+            (not wait and result.exit_code != 0)
+            or len(tokens) != len(fields)
+            or len(fields) < 2
+            or not fields[0].isdigit()
+        ):
             detail = result.stderr.strip() or f'launcher output {result.stdout.strip()!r}'
             raise ModelRetry(f'Shell supervisor exited with {result.exit_code}: {detail}')
         pgid = int(fields[1]) if fields[1].isdigit() else None
-        return cls(workspace=workspace, directory=directory, pid=int(fields[0]), pgid=pgid, combined=combined)
+        return cls(
+            workspace=workspace,
+            directory=directory,
+            pid=int(fields[0]),
+            pgid=pgid,
+            combined=combined,
+            process_exit_code=result.exit_code if wait and not detached else None,
+        )
 
     @classmethod
     def _launcher(
@@ -325,6 +453,7 @@ class Job:
         combined: bool,
         file_limit: int | None,
         log_limit: int | None,
+        wait: float,
     ) -> Callable[[str], WorkspaceCommand]:
         """The launcher invocation for a command: `sh` running `_LAUNCHER`, or on Windows, `_powershell.launch_script`."""
         if workspace.platform == 'windows':
@@ -338,15 +467,29 @@ class Job:
                 combined=combined,
                 log_limit=log_limit,
                 interval=_LOG_CHECK_INTERVAL,
+                wait=wait,
             )
         script = cls._launch_script(
-            directory, cwd, exclusive=exclusive, combined=combined, file_limit=file_limit, log_limit=log_limit
+            directory,
+            cwd,
+            exclusive=exclusive,
+            combined=combined,
+            file_limit=file_limit,
+            log_limit=log_limit,
+            wait=wait,
         )
         return lambda cmd: ['sh', '-c', script, 'sh', cmd]
 
     @staticmethod
     def _launch_script(
-        directory: str, cwd: str, *, exclusive: bool, combined: bool, file_limit: int | None, log_limit: int | None
+        directory: str,
+        cwd: str,
+        *,
+        exclusive: bool,
+        combined: bool,
+        file_limit: int | None,
+        log_limit: int | None,
+        wait: float,
     ) -> str:
         """The `sh` script that runs `_LAUNCHER` in `cwd`, its variables set for a job in `directory`."""
         mode = 'combined' if combined else 'separate'
@@ -359,6 +502,8 @@ class Job:
                 ('limit', '' if file_limit is None else str(file_limit)),
                 ('log_limit', '' if log_limit is None else str(log_limit)),
                 ('log_interval', f'{_LOG_CHECK_INTERVAL:g}'),
+                ('wait', f'{wait:g}' if wait else ''),
+                ('wait_whole', str(math.ceil(wait))),
                 ('wrapper', _WRAPPER),
             )
         )
@@ -378,7 +523,7 @@ class Job:
                 await anyio.sleep(delay)
                 delay = min(delay * 2, POLL_MAX)
             if existing := await cls.attach(workspace, directory, combined=combined):
-                return existing
+                return replace(existing, claimed=True)
         raise JobClaimedError(
             f'Shell job directory {directory!r} is claimed by an earlier launch of this tool call that recorded no '
             'handle, so the command is not started again. Once that launch has stopped, remove the directory.'
@@ -424,14 +569,18 @@ class Job:
             return f'& {_powershell.literal(self.workspace.paths.join(self.directory, "stop.ps1"))}'
         return f'kill -- -{self.pgid}' if self.pgid is not None else f'kill {self.pid}'
 
-    async def status_text(self) -> str | None:
-        """`status.json` as the wrapper published it, or `None` before the first publication."""
+    async def status_text(self, *, bounded: bool = False) -> str | None:
+        """`status.json` as the wrapper published it, or `None` before the first publication.
+
+        `bounded` stats it first and skips an oversized one, for a watcher polling on its own schedule.
+        """
         if self._final_status is not None:
             return self._final_status
         attempts = 1
         while True:
             try:
-                text = (await self.workspace.read_bytes(self.status_path)).decode('utf-8', errors='replace')
+                data = await (self._read_small if bounded else self.workspace.read_bytes)(self.status_path)
+                text = '' if data is None else data.decode('utf-8', errors='replace')
                 break
             except FileNotFoundError:
                 return None
@@ -443,25 +592,53 @@ class Job:
                     raise
             attempts += 1
             await anyio.sleep(_STATUS_READ_DELAY)
-        try:
-            exit_code = json.loads(text)['exit_code']
-        except (ValueError, KeyError, TypeError):
-            exit_code = None
         # A published exit code never changes; reuse it during drain and final rendering.
-        if isinstance(exit_code, int) and not isinstance(exit_code, bool):
+        if _parse_exit_code(text) is not None:
             self._final_status = text
         return text
 
+    async def read_status(self) -> tuple[str | None, int | None]:
+        """`(status_text, exit_code)` from one read of `status.json`, so callers report the same snapshot."""
+        text = await self.status_text()
+        return text, _parse_exit_code(text)
+
     async def status(self) -> tuple[bool, int | None]:
         """`(running, exit_code)`; a job whose status is not yet published counts as running."""
-        text = await self.status_text()
-        try:
-            exit_code = json.loads(text)['exit_code'] if text is not None else None
-        except (ValueError, KeyError, TypeError):
-            exit_code = None
-        if isinstance(exit_code, bool) or not isinstance(exit_code, int):
-            return True, None
-        return False, exit_code
+        _, exit_code = await self.read_status()
+        return exit_code is None, exit_code
+
+    async def watched_status(self) -> tuple[bool, int | None]:
+        """`status()` for a watcher: an oversized `status.json`, which the command can write, is never read."""
+        exit_code = _parse_exit_code(await self.status_text(bounded=True))
+        return exit_code is None, exit_code
+
+    async def is_alive(self) -> bool:
+        """Whether the job's supervisor process is still alive in the workspace."""
+        if self.workspace.platform == 'windows':
+            # Windows reuses PIDs soon, so identity is the start time the launcher recorded in
+            # `wrapper.started` (as `Job.kill`'s stop script compares): a reused PID is not the supervisor.
+            try:
+                data = await self._read_small(self.workspace.paths.join(self.directory, 'wrapper.started'))
+                started: int | None = int((data or b'').decode().strip())
+            except (FileNotFoundError, UnicodeDecodeError, ValueError):
+                # Unparsable `wrapper.started` (a command rewrote it): fall back to bare PID existence.
+                started = None
+            script = _powershell.liveness_script(self.pid, started)
+            result = await self.workspace.run(script, shell=True, timeout=CONTROL_TIMEOUT)
+            return result.exit_code == 0
+        result = await self.workspace.run(
+            ['sh', '-c', _ALIVE_SCRIPT, 'sh', str(self.pid)],
+            timeout=CONTROL_TIMEOUT,
+        )
+        return result.exit_code == 0
+
+    async def _read_small(self, path: str) -> bytes | None:
+        """`path`, a job file the command can rewrite, or `None` when it grew past what the wrappers publish."""
+        size = (await self.workspace.stat(path)).size
+        if size is None or size > _STATUS_MAX_BYTES:
+            return None
+        data = await self.workspace.read_bytes(path)
+        return data if len(data) <= _STATUS_MAX_BYTES else None
 
     async def size(self, path: str) -> int:
         try:
@@ -574,6 +751,32 @@ class Job:
             await self.workspace.remove(self.directory)
         except FileNotFoundError:
             pass
+
+
+EXIT_CODE_METADATA_KEY = 'exit_code'
+
+
+def metadata_exit_code(metadata: object) -> int | None:
+    """The integer `exit_code` in `metadata`, or `None` when absent, running, or malformed."""
+    if not is_mapping(metadata):
+        return None
+    exit_code = metadata.get(EXIT_CODE_METADATA_KEY)
+    return exit_code if isinstance(exit_code, int) and not isinstance(exit_code, bool) else None
+
+
+_STATUS_MAX_BYTES = 4096
+"""Larger than any `status.json` or `wrapper.started` the wrappers write; a command that rewrites one bigger is not read."""
+
+
+def _parse_exit_code(text: str | None) -> int | None:
+    """The integer `exit_code` in a published `status.json`, or `None` while running or malformed."""
+    if text is None:
+        return None
+    try:
+        payload: object = json.loads(text)
+    except (ValueError, RecursionError):  # a command can rewrite it, nested past the parser's depth on some Pythons
+        return None
+    return metadata_exit_code(payload)
 
 
 def secret_spans(data: AnyStr, secrets: Sequence[AnyStr], start: int = 0) -> Iterator[tuple[int, int, int]]:

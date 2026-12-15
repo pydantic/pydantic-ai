@@ -3,7 +3,8 @@
 Every folder starts untrusted. The interactive shell asks the first time it starts in one (`ui/menus/trust_prompt.py`),
 and `/trust` changes the answer later. The answer sets the `authority` of the session's `LocalWorkspace`: trusted, the
 folder's files are `'operator'`, as yours; untrusted, they are `'none'`, the repository's. Either way the agent reads,
-edits and runs code there as before: trust decides only the voice the folder's own files reach the model in.
+edits and runs code there as before: trust decides the voice the folder's own files reach the model in, and whether
+its agent definitions load at all.
 
 The answer is kept in the user's settings database, never in the repository, so a repository cannot trust itself;
 and nothing the repository holds is read to decide whether to ask. Inside a Git repository it is kept for the
@@ -12,9 +13,10 @@ submodule, a clone) gets its own. Outside a repository it is kept for the folder
 home folder, or the filesystem root, it holds for the session only, so Pax asks again next time.
 
 Harness `RepoContext` and `Skills` read `Workspace.authority`: an untrusted folder's instruction files and skills
-reach the model as the repository's, not in the instructions. TODO(#11839): disk sub-agents don't read it yet, so an
-untrusted folder's agents still load as before. A `/workspace` conversation's workspace takes the same decision, never
-higher than any earlier run of that conversation had, so the copy of the folder is never more trusted than the folder it came from.
+reach the model as the repository's, not in the instructions, and `SubAgents` doesn't load an untrusted folder's agent
+definitions at all. The `mcp` plugin gives each server from an accepted project MCP file at most the folder's authority
+(`MCPServers.ceiling`). A `/workspace` conversation's workspace takes the same decision, never higher than any earlier run
+of that conversation had, so the copy of the folder is never more trusted than the folder it came from.
 """
 
 import contextlib
@@ -26,14 +28,12 @@ from typing import Self, TypeVar
 
 from pydantic_ai.capabilities import AbstractCapability, AgentCapability, LocalWorkspace, WrapperCapability
 from pydantic_ai.messages import Authority
-from pydantic_ai_pax.config import TrustLevel
+from pydantic_ai_pax.config import INSTRUCTION_FILENAMES, TrustLevel
 from pydantic_ai_pax.config.project_settings import PROJECT_FILES, repository_directories
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.mcp.store import CLAUDE_MCP_FILE, PAX_MCP_FILES
 from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
 
-_INSTRUCTION_FILES = ('AGENTS.md', 'CLAUDE.md')
-"""What `repo_context` loads from each folder: the first of these it finds there."""
 _SKILL_FOLDERS = (Path('.agents') / 'skills', Path('.claude') / 'skills')
 _AGENT_FOLDERS = (Path('.agents') / 'agents', Path('.claude') / 'agents', Path('.codex') / 'agents')
 _APPROVED_SEPARATELY: tuple[tuple[tuple[Path, ...], str, str | None], ...] = (
@@ -407,7 +407,7 @@ class RepositoryFiles:
     approved_separately: tuple[tuple[str, str], ...] = ()
     """Each file that waits for its own approval, trusted or not, with the command that approves it."""
     agent_folders: bool = False
-    """Whether `trusted` holds an agent folder, which still reaches the model as yours either way."""
+    """Whether `trusted` holds an agent folder, which is not loaded while the folder is untrusted."""
 
 
 def _scan_repository_files(directory: Path) -> tuple[RepositoryFiles, tuple[str, ...], tuple[str, ...]]:
@@ -420,7 +420,7 @@ def _scan_repository_files(directory: Path) -> tuple[RepositoryFiles, tuple[str,
     prompt_separate: list[str] = []
     for folder in repository_directories(start):
         # Each folder contributes its first instruction file, as `repo_context` loads it.
-        name = next((name for name in _INSTRUCTION_FILES if os.path.isfile(folder / name)), None)
+        name = next((name for name in INSTRUCTION_FILENAMES if os.path.isfile(folder / name)), None)
         if name is not None:
             trusted.append(_label(folder / name, start))
             prompt_found.append(name)
@@ -502,7 +502,7 @@ def describe(trust: WorkspaceTrust, directory: Path) -> str:
         lines.append('This is your home folder or the filesystem root, so the answer holds for this session only.')
     files = repository_files(directory)
     if files.trusted:
-        note = ' (agent folders still reach the model as yours either way, for now)' if files.agent_folders else ''
+        note = ' (agent folders are not loaded until you trust the folder)' if files.agent_folders else ''
         lines.append(f'Found here: {_names(files.trusted)}{note}.')
     lines.append(
         'Untrusted, the agent can still read, edit and run code here, '

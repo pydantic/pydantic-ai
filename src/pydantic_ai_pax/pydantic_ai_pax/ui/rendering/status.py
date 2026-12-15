@@ -13,11 +13,15 @@ from typing import ClassVar, Literal, Self, cast
 import anyio
 from rich.cells import cell_len, set_cell_size
 from rich.console import Console
+from typing_extensions import deprecated
 
 from pydantic_ai import AgentStreamEvent, FunctionToolCallEvent, FunctionToolResultEvent, PartDeltaEvent, PartStartEvent
+from pydantic_ai.exceptions import PydanticAIDeprecationWarning
 from pydantic_ai.messages import (
     ModelMessage,
     ModelResponse,
+    ModelResponsePart,
+    NativeToolCallPart,
     TextPart,
     TextPartDelta,
     ThinkingPart,
@@ -26,14 +30,18 @@ from pydantic_ai.messages import (
     ToolCallPartDelta,
 )
 from pydantic_ai_pax.config import DEFAULT_FOOTER_FIELDS, FooterField, PermissionMode, TrustLevel
+from pydantic_ai_pax.runtime.saved_metadata import saved_metadata
 from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.rendering.duration import format_duration
+from pydantic_ai_pax.ui.rendering.native_tool_calls import native_call, native_stream_event
 from pydantic_ai_pax.ui.rendering.spinners import BUILTIN_SPINNERS, DEFAULT_SPINNER, Spinner
 from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
 from pydantic_ai_pax.ui.rendering.usage_report import format_cost
 
-TEXT_TIME = 'clai2_last_text_at'
+TEXT_TIME = 'pax_last_text_at'
 """Local text-observation time stored in response metadata, not sent to the provider."""
+FORMER_TEXT_TIME = 'clai2_last_text_at'
+"""`TEXT_TIME` in histories saved before the `pax_` name."""
 
 LINK_MARK = '↗'
 """Follows a link's text in the status row, so it reads as clickable."""
@@ -60,7 +68,7 @@ class LinkText(str):
 
 
 StatusSegment = Callable[[], str | StatusLink]
-"""One short status-row fragment supplied by a plugin; see `PluginHost.status_segment`."""
+"""One short status-row fragment supplied by a plugin; see `Plugin.get_status_segments`."""
 
 
 @dataclass(kw_only=True)
@@ -79,6 +87,8 @@ class Status:
     """When the oldest queued input was entered; its wait shows in whole minutes once it reaches one."""
     _text_response: ModelResponse | None = field(default=None, init=False, repr=False)
     _streamed_text: bool = field(default=False, init=False, repr=False)
+    _seen_native_calls: set[str] = field(default_factory=set[str], init=False, repr=False)
+    _native_replacement: str | None = field(default=None, init=False, repr=False)
     model: str = 'agent default'
     workspace: str = ''
     """The session's working directory; hidden while empty."""
@@ -110,7 +120,7 @@ class Status:
     """Fragments in the main footer's configurable `plugins` group; the shell fills this in each turn."""
     agent: str = ''
     """The sub-agent these figures belong to, named after the activity; empty for the main conversation."""
-    subagent: 'Callable[[], Status | None]' = lambda: None
+    sub_agent: 'Callable[[], Status | None]' = lambda: None
     """The running sub-agent whose figures replace these on the row until it settles; see `Tasks.focused`."""
 
     FIT_STEPS: ClassVar[tuple[tuple[Literal['shorten', 'hide'], FooterField], ...]] = (
@@ -147,6 +157,8 @@ class Status:
         self.last_text_at = None
         self._text_response = None
         self._streamed_text = False
+        self._seen_native_calls.clear()
+        self._native_replacement = None
 
     def restore_text_age(self, messages: Sequence[ModelMessage], *, keep_live: bool = True) -> None:
         """Restore from the last textual response's local receipt time, retaining an observed live delta time.
@@ -172,11 +184,23 @@ class Status:
         if response is None:
             self.last_text_at = None
             return
-        saved = response.metadata.get(TEXT_TIME) if response.metadata else None
+        saved = saved_metadata(response.metadata, TEXT_TIME, FORMER_TEXT_TIME)
         if isinstance(saved, (int, float)) and not isinstance(saved, bool) and math.isfinite(saved):
             self.last_text_at = float(saved)
         else:
             self.last_text_at = response.timestamp.timestamp()
+
+    # TODO(1.0): remove.
+    @property
+    @deprecated('`Status.subagent` is deprecated, use `Status.sub_agent`.', category=PydanticAIDeprecationWarning)
+    def subagent(self) -> 'Callable[[], Status | None]':
+        """Deprecated alias of `sub_agent`."""
+        return self.sub_agent
+
+    @subagent.setter
+    @deprecated('`Status.subagent` is deprecated, use `Status.sub_agent`.', category=PydanticAIDeprecationWarning)
+    def subagent(self, value: 'Callable[[], Status | None]') -> None:
+        self.sub_agent = value
 
     @property
     def agent_activity(self) -> str:
@@ -197,17 +221,40 @@ class Status:
             self.text_updates += 1
             self._streamed_text = True
 
+    def _observe_part_start(self, part: ModelResponsePart) -> None:
+        if isinstance(part, (TextPart, ThinkingPart)):
+            self.streamed_chars += len(part.content)
+            self.activity = 'thinking' if isinstance(part, ThinkingPart) else 'responding'
+        elif isinstance(part, ToolCallPart):
+            self.streamed_chars += len(part.args_as_json_str())
+            self.activity = f'tool: {part.tool_name}'
+        elif isinstance(part, NativeToolCallPart):
+            if part.tool_call_id not in self._seen_native_calls:
+                self._seen_native_calls.add(part.tool_call_id)
+                if isinstance(part.args, str):
+                    self.streamed_chars += len(part.args)
+                elif part.args is not None:
+                    self.streamed_chars += len(part.args_as_json_str())
+            self.activity = f'tool: {native_call(part).tool_name}'
+
+    def _settle_native_replacement(self, event: AgentStreamEvent) -> None:
+        if self._native_replacement is None:
+            return
+        pending, self._native_replacement = self._native_replacement, None
+        if not (
+            isinstance(event, PartStartEvent)
+            and isinstance(event.part, NativeToolCallPart)
+            and event.part.tool_call_id == pending
+        ):
+            self._seen_native_calls.discard(pending)
+
     def observe(self, event: AgentStreamEvent) -> None:
         """Include text, thinking, and streamed tool arguments in the estimate."""
         self._observe_text(event)
+        event = native_stream_event(event) or event
+        self._settle_native_replacement(event)
         if isinstance(event, PartStartEvent):
-            part = event.part
-            if isinstance(part, (TextPart, ThinkingPart)):
-                self.streamed_chars += len(part.content)
-                self.activity = 'thinking' if isinstance(part, ThinkingPart) else 'responding'
-            elif isinstance(part, ToolCallPart):
-                self.streamed_chars += len(part.args_as_json_str())
-                self.activity = f'tool: {part.tool_name}'
+            self._observe_part_start(event.part)
         elif isinstance(event, PartDeltaEvent):
             delta = event.delta
             if isinstance(delta, (TextPartDelta, ThinkingPartDelta)):
@@ -215,6 +262,8 @@ class Status:
             elif isinstance(delta, ToolCallPartDelta) and isinstance(delta.args_delta, str):
                 self.streamed_chars += len(delta.args_delta)
         elif isinstance(event, FunctionToolCallEvent):
+            if event.part.tool_call_id in self._seen_native_calls:
+                self._native_replacement = event.part.tool_call_id
             self.activity = f'running: {event.part.tool_name}'
         elif isinstance(event, FunctionToolResultEvent):
             self.activity = 'working'
@@ -229,7 +278,7 @@ class Status:
 
         Also returns the shorter form of each field a `FIT_STEPS` step shortens.
         """
-        shown = self.subagent() or self
+        shown = self.sub_agent() or self
         estimated = '~' if shown.context_estimated else ''
         context = f'{estimated}{_compact_tokens(shown.context_tokens)}/{_compact_tokens(shown.window)}'
         output = f'~{math.ceil(shown.streamed_chars / 4):,}'
@@ -404,9 +453,10 @@ class StatusLine:
         remaining = max(0, width - 1)
         painted = ''
         for role, fragment in fragments:
-            text = _printable(fragment)[:remaining]
-            painted += ''.join(theme.sgr(role) + char for char in text)
-            remaining -= len(text)
+            text = _printable(fragment)
+            cells = min(remaining, cell_len(text))
+            painted += theme.sgr(role) + set_cell_size(text, cells)
+            remaining -= cells
         if rows == 4:
             inner_width = width - 3
             glyph = self.spinner().frame(self.clock())
@@ -487,7 +537,7 @@ def _segment_text(segment: StatusSegment) -> str:
         # Plugins may be untyped, so validate the runtime result despite the callable's contract.
         shown = cast(object, segment())
         if isinstance(shown, StatusLink):
-            return LinkText(f'{_printable(shown.text)} {LINK_MARK}', url=_printable(shown.url))
+            return LinkText(f'{_printable(shown.text)} {LINK_MARK}', url=_printable(shown.url, ascii_only=True))
     except Exception as exc:  # noqa: BLE001 -- a plugin fragment must not take down the footer.
         return f'!{type(exc).__name__}'
     if isinstance(shown, str):
@@ -497,5 +547,6 @@ def _segment_text(segment: StatusSegment) -> str:
     return f'!{type(shown).__name__}' if shown else ''
 
 
-def _printable(text: str) -> str:
-    return ''.join(char if (char.isascii() and char.isprintable()) or char == LINK_MARK else '?' for char in text)
+def _printable(text: str, *, ascii_only: bool = False) -> str:
+    """Replace unprintable characters with `?`; `ascii_only` for a URL, which OSC 8 limits to ASCII."""
+    return ''.join(char if char.isprintable() and (char.isascii() or not ascii_only) else '?' for char in text)

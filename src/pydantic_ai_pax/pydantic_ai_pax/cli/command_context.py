@@ -1,16 +1,16 @@
 """Conversation-local settings and actions behind `/set`."""
 
+import json
 import threading
 from collections.abc import Callable, Collection, Iterable, Sequence
-from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
-from pydantic import JsonValue, ValidationError
+from pydantic import JsonValue
 
 from pydantic_ai.settings import ModelSettings
-from pydantic_ai_pax.commands import Command, set_completions
+from pydantic_ai_pax.commands import Command, config_command, set_completions
 from pydantic_ai_pax.config import (
     SETTING_FIELDS,
     SETTING_KEYS,
@@ -177,6 +177,7 @@ class CommandContext:
             value, settings = self.validate(key, raw)
             self.store.set(key, value)
             self._apply(key, settings)
+        self.saved(key)
         return f'Saved {key}. ' + self._when(key)
 
     def validate(self, key: str, raw: str) -> tuple[JsonValue, Settings]:
@@ -189,7 +190,14 @@ class CommandContext:
         updated = self.settings.model_dump(exclude_unset=True)
         updated[SETTING_FIELDS[key]] = value
         settings = Settings.model_validate(updated)
-        checked = settings.model if key == 'model' else settings.decision_model if key == 'run.decision_model' else None
+        if key == 'sessions.naming_model' and settings.session_namer_model == '':
+            # Not a `Settings` constraint, so an empty name saved by an older build still loads.
+            raise ValueError('`sessions.naming_model` takes a model name, or `null` for the current model.')
+        checked = {
+            'model': settings.model,
+            'run.decision_model': settings.decision_model,
+            'sessions.naming_model': settings.session_namer_model,
+        }.get(key)
         if checked:
             from pydantic_ai_pax.models.model_catalog import check_installed
 
@@ -219,16 +227,17 @@ class CommandContext:
 
     def model_settings(self, model: str) -> ModelSettings | None:
         """Family defaults, account settings, then saved overrides: what Pax applies to a run with `model`."""
-        from pydantic_ai_pax.models.model_settings import model_settings_from_json
+        from pydantic_ai_pax.models.model_settings import full_model_settings
 
-        saved = {**self.account_settings(model), **self.store.model_settings(model)}
-        return model_settings_from_json(saved, model=self.settings_model(model)).to_model_settings()
+        return full_model_settings(
+            self.store, model, account=self.account_settings(model), settings_as=self.settings_model(model)
+        )
 
     def model_overrides(self, model: str) -> ModelSettings | None:
         """The saved overrides alone, for `agent.run(model_settings=...)`, where they beat every other setting."""
-        from pydantic_ai_pax.models.model_settings import model_settings_from_json
+        from pydantic_ai_pax.models.model_settings import saved_model_overrides
 
-        return model_settings_from_json(self.store.model_settings(model)).to_model_settings()
+        return saved_model_overrides(self.store, model)
 
     def live_model_overrides(self, model: str) -> Callable[[object], ModelSettings]:
         """`model_overrides(model)` for a run, read again before each model request.
@@ -237,15 +246,9 @@ class CommandContext:
         request. Invalid saved settings raise `ValidationError` now, before the run starts; an
         invalid read later keeps the last valid settings instead of failing the running turn.
         """
-        current = self.model_overrides(model) or ModelSettings()
+        from pydantic_ai_pax.models.model_settings import live_model_overrides
 
-        def resolve(_: object) -> ModelSettings:
-            nonlocal current
-            with suppress(ValidationError):
-                current = self.model_overrides(model) or ModelSettings()
-            return current
-
-        return resolve
+        return live_model_overrides(self.store, model)
 
     def model_defaults(self, model: str) -> 'FamilyDefaults':
         """Family defaults and account settings for a model name; for `model`, only those its saved overrides leave unset.
@@ -254,18 +257,9 @@ class CommandContext:
         `live_model_overrides(model)`, they make `model_settings(model)`. The saved overrides are
         read again on each call, so a field saved or reset mid-turn moves between the two.
         """
-        from pydantic_ai.settings import merge_model_settings
-        from pydantic_ai_pax.models.model_settings import default_model_settings, model_settings_from_json
+        from pydantic_ai_pax.models.model_settings import family_model_defaults
 
-        def defaults(name: str) -> ModelSettings | None:
-            saved = self.store.model_settings(model)
-            own = saved if name == model else {}
-            account = self.account_settings(name)
-            family = default_model_settings(model=name, saved={**account, **own}, selected={**account, **saved})
-            below = model_settings_from_json({key: value for key, value in account.items() if key not in own})
-            return merge_model_settings(family, below.to_model_settings())
-
-        return defaults
+        return family_model_defaults(self.store, model, account_settings=self.account_settings)
 
     def reset_setting(self, key: str) -> str:
         """Forget the saved override and apply the default now."""
@@ -274,26 +268,46 @@ class CommandContext:
             updated = self.settings.model_dump(exclude_unset=True)
             updated.pop(SETTING_FIELDS[key], None)
             self._apply(key, Settings.model_validate(updated))
+        self.saved(key)
         return f'Reset {key}. ' + self._when(key)
 
-    def adopt(self, key: str, source: Settings) -> None:
-        """Apply `key` as `source`, another live session's settings, holds it now, unless the project file sets it here."""
-        if self.from_project(key):
-            return
+    def config_command(self, args: list[str]) -> str:
+        """`/config` in a session: reads this session's settings, and saves and applies as `/set` does."""
+        match args:
+            case [] | ['show']:
+                return self.settings.model_dump_json(indent=2)
+            case ['get', key] if key in SETTING_FIELDS:
+                return json.dumps(self.setting(key))
+            case ['set', key, raw] if key in SETTING_FIELDS:
+                return self.set_setting([key, raw])
+            case ['reset', key] if key in SETTING_FIELDS:
+                return self.reset_setting(key)
+            case _:
+                return config_command(self.store, args)  # Raises the same errors `pax config` does.
+
+    def adopt(self, key: str) -> None:
+        """Apply `key` as saved now, after another live session saved it, unless the project file sets it here.
+
+        Read from the store rather than that session, so saves racing across sessions all end on the last one.
+        """
         field = SETTING_FIELDS[key]
-        updated = self.settings.model_dump(exclude_unset=True)
-        if field in source.model_fields_set:
-            updated[field] = source.model_dump(include={field})[field]
-        else:
-            updated.pop(field, None)
-        self.settings = Settings.model_validate(updated)
-        self.apply_setting(key, self.settings)
+        with self.edits:
+            if self.from_project(key):
+                return
+            source = self.store.load()
+            updated = self.settings.model_dump(exclude_unset=True)
+            if field in source.model_fields_set:
+                updated[field] = source.model_dump(include={field})[field]
+            else:
+                updated.pop(field, None)
+            self.settings = Settings.model_validate(updated)
+            self.apply_setting(key, self.settings)
 
     def _apply(self, key: str, settings: Settings) -> None:
+        """Hold and apply `settings`; the caller tells other sessions with `saved` once it releases `edits`."""
         self.settings = settings
         self.apply_setting(key, settings)
         telemetry.record('setting {setting} changed', setting=key, value=_shown(key, settings))
-        self.saved(key)
 
     def _when(self, key: str) -> str:
         when = 'Applies at next startup.' if key in ('display.splash', 'display.full_screen') else 'Applied.'
