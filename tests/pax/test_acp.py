@@ -1382,9 +1382,8 @@ async def test_v2_a_close_during_a_resume_closes_the_rebuilt_resources(
     open_session_agent = pax_acp._open_session_agent  # pyright: ignore[reportPrivateUsage]
 
     async def gated_open(*args: object, **kwargs: object) -> object:
-        if not rebuilding.is_set():
-            rebuilding.set()
-            await release.wait()
+        rebuilding.set()
+        await release.wait()
         return await open_session_agent(*args, **kwargs)  # pyright: ignore[reportArgumentType]
 
     closing = asyncio.Event()
