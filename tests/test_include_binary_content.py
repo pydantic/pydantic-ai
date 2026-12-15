@@ -764,7 +764,8 @@ async def test_deeply_nested_tool_result_does_not_fail_a_run_whose_tool_succeede
     def deep() -> ToolReturn:
         return ToolReturn(return_value='ok', metadata=nested)
 
-    agent = Agent(TestModel(call_tools=['deep']), capabilities=[Instrumentation(), Shallow()], tools=[deep])
+    capabilities: list[AbstractCapability[None]] = [Instrumentation(), Shallow()]
+    agent = Agent(TestModel(call_tools=['deep']), capabilities=capabilities, tools=[deep])
     result = await agent.run('go')
     assert result.output == snapshot('{"deep":"ok"}')
 

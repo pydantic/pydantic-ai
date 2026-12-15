@@ -2304,13 +2304,20 @@ async def test_url_derived_mcp_id_in_an_attachments_note_is_masked_in_message_te
     assert 'mcp.example.test' in str(result.all_messages())
 
 
+def _image_url_with_preview(preview: object) -> ImageUrl:
+    return ImageUrl('https://example.test/a.png', vendor_metadata={'preview': preview})
+
+
+def _uploaded_file_with_preview(preview: object) -> UploadedFile:
+    return UploadedFile('file-1', provider_name='openai', vendor_metadata={'preview': preview})
+
+
 @pytest.mark.parametrize(
     'make_file',
     [
-        lambda preview: ImageUrl('https://example.test/a.png', vendor_metadata={'preview': preview}),
-        lambda preview: UploadedFile('file-1', provider_name='openai', vendor_metadata={'preview': preview}),
+        pytest.param(_image_url_with_preview, id='url'),
+        pytest.param(_uploaded_file_with_preview, id='uploaded-file'),
     ],
-    ids=['url', 'uploaded-file'],
 )
 async def test_a_binary_preview_in_a_file_attachments_vendor_metadata_is_redacted(
     make_file: Callable[[BinaryContent], ImageUrl | UploadedFile],
@@ -2389,9 +2396,8 @@ def _relay_result_span_text(relayed: ToolReturn[str], *, capabilities: Sequence[
             return ModelResponse(parts=[ToolCallPart('relay', {}, tool_call_id='c1')])
         return ModelResponse(parts=[TextPart('done')])
 
-    Agent(
-        FunctionModel(respond), tools=[relay], capabilities=[*capabilities, Instrumentation(settings=settings)]
-    ).run_sync('go')
+    all_capabilities: list[AbstractCapability[None]] = [*capabilities, Instrumentation(settings=settings)]
+    Agent(FunctionModel(respond), tools=[relay], capabilities=all_capabilities).run_sync('go')
     tool_span = next(span for span in exporter.get_finished_spans() if span.name == 'execute_tool relay')
     assert tool_span.attributes is not None
     recorded = tool_span.attributes['gen_ai.tool.call.result']
@@ -2448,9 +2454,9 @@ def test_url_derived_mcp_id_is_masked_in_a_deeply_nested_result_with_many_siblin
             ToolResultAttachment(content='x', tool_call_id='c1__1', tool_name='ping', capability_id=capability.id)
         ],
     )
-    nested: object = [[] for _ in range(2000)]
+    nested: object = [list[object]() for _ in range(2000)]
     for _ in range(100):
-        nested = [nested, {'sibling': []}]
+        nested = [nested, {'sibling': list[object]()}]
 
     recorded = _relay_result_span_text(
         ToolReturn(return_value='ok', metadata={'deep': nested, 'part': part}), capabilities=[capability]
