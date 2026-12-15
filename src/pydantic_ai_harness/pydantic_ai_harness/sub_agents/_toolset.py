@@ -754,7 +754,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
                 metadata={'temporal': False},
             )
 
-    def delegates(self, tool_name: str) -> bool:
+    def _delegates_tool(self, tool_name: str) -> bool:
         """Whether `tool_name`, this toolset's own name for a tool, is its delegate tool, whose units take the layer."""
         return tool_name == self._tool_name
 
