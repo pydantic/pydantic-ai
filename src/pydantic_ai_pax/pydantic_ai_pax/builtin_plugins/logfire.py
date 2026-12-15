@@ -250,7 +250,7 @@ class LogfirePlugin(Plugin[LogfireSettings]):
     # The UI lifecycle goes only to this plugin's own instance: every enabled copy of the plugin hears these events.
     async def on_session_start(self, event: SessionStart) -> None:
         if self.settings.user_tag == 'git-email':
-            await self._identify(self.host.workspace)
+            await self._identify(self.host.directory)
         self._session_tracing.start()
         agent_instrumentation.claim(self.instrumentation.settings)
         if self.settings.httpx:
@@ -319,7 +319,7 @@ class LogfirePlugin(Plugin[LogfireSettings]):
     def _email(self) -> str | None:
         """The email `user_tag` names for the current session: its workspace's Git email only with `git-email`."""
         if self.settings.user_tag == 'git-email':
-            return self._emails.get(self.host.workspace)
+            return self._emails.get(self.host.directory)
         account = self.settings.account
         if self.settings.user_tag == 'logfire-account' and account is not None and account.token == self.settings.token:
             return account.email
@@ -329,7 +329,7 @@ class LogfirePlugin(Plugin[LogfireSettings]):
         email = await git_email(cwd=workspace)
         self._emails[workspace] = email
         if email and self.host.live is not None:
-            live = [session for session in self.host.live.listing() if session.workspace == workspace]
+            live = [session for session in self.host.live.listing() if session.directory == workspace]
             self._session_tracing.identify(_held(live), email)
 
     def _live_changed(self, sessions: LiveSessions) -> None:
@@ -341,7 +341,7 @@ class LogfirePlugin(Plugin[LogfireSettings]):
         self._session_tracing.switch(_held(live))
         if self.settings.user_tag != 'git-email':
             return
-        for workspace in {session.workspace for session in live} - self._emails.keys():
+        for workspace in {session.directory for session in live} - self._emails.keys():
             self._emails[workspace] = None
             identifying = asyncio.get_running_loop().create_task(self._identify(workspace))
             self._identifying.add(identifying)

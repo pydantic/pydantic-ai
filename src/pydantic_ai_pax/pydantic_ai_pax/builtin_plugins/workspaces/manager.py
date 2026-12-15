@@ -6,11 +6,12 @@ in the Pax that opens them, in its checkout, as any other session does.
 
 import secrets
 from collections.abc import Mapping
+from contextlib import suppress
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 
-from anyio import to_thread
+from anyio import CancelScope, to_thread
 
 from pydantic_ai_pax.builtin_plugins.workspaces.backend import Backend, LocalWorktrees, is_url, repo_slug
 from pydantic_ai_pax.builtin_plugins.workspaces.kinds import WorktreeKind
@@ -38,7 +39,7 @@ async def close_sessions_in(live: LiveSessions, folder: Path) -> None:
     Raises `ValueError`, closing none, when the session asking is one of them, since closing it would cancel
     the asking itself, and `ValueError` for one only its own driver closes, such as the terminal's.
     """
-    inside = [session for session in live.listing() if works_in(session.workspace, folder)]
+    inside = [session for session in live.listing() if works_in(session.directory, folder)]
     current = live.current()
     if current is not None and any(session.id == current.id for session in inside):
         raise ValueError(f'This session works in {folder}. Run this from a session outside it.')
@@ -97,7 +98,13 @@ class Workspaces:
             created=datetime.now(UTC),
             teardown=options.teardown,
         )
-        return await self._save(workspace)
+        try:
+            return await self._save(workspace)
+        except BaseException:
+            # A refused rollback must not hide why the save failed.
+            with CancelScope(shield=True), suppress(ValueError):
+                await self.backend.destroy(workspace, branch=True)
+            raise
 
     async def attach(self, workspace_id: str, conversation: str) -> Workspace:
         """Remember `conversation` as the session the orchestrator runs in the workspace."""

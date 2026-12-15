@@ -52,9 +52,9 @@ overrides only what it needs, and the agent asks for each contribution.
 |---|---|
 | constructor arguments | `Plugin[Settings]`, validated from the saved JSON into `self.settings` |
 | `get_toolset()`, `get_instructions()`, ... | `get_capabilities()`, `get_commands()`, `get_status_segments()`, `get_spinners()`, `get_model_providers()`, `get_logins()` |
-| `before_run`, `after_tool_execute`, ... | `on_session_start`, `on_session_end`, `on_turn_start`, `on_turn_end`, `on_conversation_changed`, `on_conversation_deleted`, `on_command_end`, `on_plugin_load_failed`, `on_task_progress`, `on_fork_end`, `on_install_progress`, `on_transcript_selection` |
+| `before_run`, `after_tool_execute`, ... | `on_session_start`, `on_session_end`, `on_turn_start`, `on_turn_end`, `on_conversation_changed`, `on_conversation_deleted`, `on_history_replaced`, `on_command_end`, `on_plugin_load_failed`, `on_task_progress`, `on_fork_end`, `on_install_progress`, `on_transcript_selection` |
 | `@on_event(EventClass)` | `render(event)` for display; `@on_event` / `Hooks` inside `get_capabilities` for observing |
-| `RunContext` | `self.host`, a `PluginHost` holding the console, conversation, status, full screen, and saved settings, the prompt (`send_input`/`interrupt`/`complete`), the saved `sessions`, the session's `workspace`, and, for a process-scoped plugin, the `live` sessions |
+| `RunContext` | `self.host`, a `PluginHost` holding the console, conversation, status, full screen, and saved settings, the prompt (`send_input`/`interrupt`/`complete`), the saved `sessions`, the session's `directory`, and, for a process-scoped plugin, the `live` sessions |
 
 ```python
 class MyPlugin(Plugin[Settings]):
@@ -124,7 +124,7 @@ session it was loaded in (its console, its conversation, a connection, a task), 
 the default, `scope = 'session'`, builds one instance per live session. Each one
 loads with its session and ends with it, including when an idle session closes, so a
 plugin written for the terminal needs no change as long as it keeps its state on
-`self` and reads its folder from `host.workspace` instead of the process's working
+`self` and reads its folder from `host.directory` instead of the process's working
 directory, which Pax never changes after startup.
 
 Some plugins own something the process can only have once: `web` listens on one port,
@@ -143,7 +143,7 @@ a plugin once, by the first session that loads it, and joins it to every live se
   learns which session through `host.live.current()`, a context variable set around
   each dispatch, command, and run. A task started there inherits it.
 - **The host follows the handled session where that is the only sensible answer.**
-  Attributes that act on a session, such as `session_id`, `workspace`, and `send_input`, resolve to
+  Attributes that act on a session, such as `session_id`, `directory`, and `send_input`, resolve to
   `host.live.current()`, else to the loading session; the rest, such as `conversation`, `status`, and
   `console`, are the loading session's, until it closes. [Several live
   sessions](writing-plugins.md#several-live-sessions) lists each attribute, and what is detached while

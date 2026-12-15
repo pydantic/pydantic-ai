@@ -18,7 +18,7 @@ from pydantic_ai_pax.models.chains import chain_name
 from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, Option, SettingsMenu
 from pydantic_ai_pax.ui.control_hints import fit_hints
 from pydantic_ai_pax.ui.menus.chain_menu import ChainChange, chain_details, edit_chain, rename_chain
-from pydantic_ai_pax.ui.menus.field_menu import TERMINAL, Runners, first_error, shown
+from pydantic_ai_pax.ui.menus.field_menu import TERMINAL, RowHandlers, Runners, first_error, shown
 from pydantic_ai_pax.ui.menus.menu_worker import menu_key, run_worker
 from pydantic_ai_pax.ui.rendering.rendering import markdown_style
 from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
@@ -393,16 +393,14 @@ def _saved(names: list[str]) -> list[str]:
 
 
 def models_menu(context: CommandContext) -> SettingsMenu:
-    """Bare `/model`'s menu, which the web UI shows: each saved model's row opens `/model settings NAME`'s menu.
-
-    Reads the saved models, so build it off the event loop.
-    """
+    """Bare `/model`'s menu, which the web UI shows: each saved model's row opens `/model settings NAME`'s menu."""
     from pydantic_ai_pax.ui.menus.model_menu import add_model
 
+    source = ModelsSource(context)
     return SettingsMenu(
-        source=ModelsSource(context),
+        source=source,
         actions={_ADD: partial(add_model, context), _REMOVE: partial(remove_model, context)},
-        menus={name: partial(_settings_menu, context, name) for name in _saved(context.models())},
+        menus=RowHandlers(source, lambda name: partial(_settings_menu, context, name), lambda key: key not in _ROWS),
     )
 
 

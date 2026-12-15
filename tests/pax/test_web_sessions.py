@@ -68,7 +68,7 @@ class Project(Plugin):
     """A session-scoped side panel only folder `b` offers, as a plugin of that project alone would."""
 
     def get_side_panels(self) -> Sequence[SidePanel]:
-        return (SidePanel(id='b', title='B', view=self.view),) if self.host.workspace.name == 'b' else ()
+        return (SidePanel(id='b', title='B', view=self.view),) if self.host.directory.name == 'b' else ()
 
     async def view(self) -> PanelView:
         return PanelView(note='b')
@@ -788,7 +788,7 @@ async def test_a_host_outside_the_loader_is_its_one_session() -> None:
     finished()
     finished()
     assert session.waiting_for is None
-    assert (session.session_id, session.workspace, session.conversation) == (None, Path.cwd(), host.conversation)
+    assert (session.session_id, session.directory, session.conversation) == (None, Path.cwd(), host.conversation)
     assert (session.status, session.sessions, session.tasks) == (host.status, None, None)
     assert host.process_idle, 'a bare host is always idle'
     assert (session.running, session.busy, session.idle, session.queued, session.watchers, session.interrupt()) == (
