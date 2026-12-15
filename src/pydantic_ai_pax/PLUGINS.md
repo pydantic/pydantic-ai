@@ -246,8 +246,10 @@ that names a file there, such as the script in `python scripts/server.py` or
 `uv run server.py`. A change to one unloads the servers the same way. That
 includes a file the server writes, such as `./data.db` in
 `--db-path ./data.db`: keep such a file outside the repository, or pass it in
-one word, as in `--db-path=./data.db`, which names no file and is not checked. In the `/mcp` menu, trust
-covers the bytes you reviewed, not the file as it is when you accept.
+one word, as in `--db-path=./data.db`, which names no file and is not checked.
+A file accepted before Pax checked the files its servers run shows as untrusted
+until you accept it again. In the `/mcp` menu, trust covers the bytes you
+reviewed, not the file as it is when you accept.
 A symlinked project file or `.pax`/`.clai` folder is never trusted, so a
 repository cannot point at a file you trusted elsewhere. `/mcp stop` on a
 project server lasts for the session; edit the project file to change it
@@ -795,7 +797,8 @@ through. The check runs just before the start, so a change landing between the
 two is not caught. Nor does the approval cover a program outside the project,
 such as `sh` or `/usr/bin/python3`, a file such a program reads without naming
 it, such as a module it imports, or a path a shell string builds at run time. A
-table cannot be approved while one of its programs is missing or unreadable. Pax remembers one approved project table at a time, and
+table cannot be approved while one of the project files its commands run is
+missing or unreadable. Pax remembers one approved project table at a time, and
 it runs only in sessions whose project file declares that very table. Headless
 runs use the same approval, so they only run a project table you already
 approved. A project cannot list the hooks plugin's module in its `plugins`,
