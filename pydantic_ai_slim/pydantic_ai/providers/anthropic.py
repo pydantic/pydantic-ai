@@ -1,6 +1,5 @@
 from __future__ import annotations as _annotations
 
-import os
 import warnings
 from collections.abc import Iterator, Mapping
 from contextlib import suppress
@@ -182,6 +181,8 @@ def _computer_use_profile(model_name: str, profile: ModelProfile | None) -> Anth
 class AnthropicProvider(Provider[AsyncAnthropicClient]):
     """Provider for Anthropic API."""
 
+    credential_env_vars = ('ANTHROPIC_API_KEY',)
+
     @property
     def name(self) -> str:
         return 'anthropic'
@@ -308,7 +309,7 @@ class AnthropicProvider(Provider[AsyncAnthropicClient]):
             assert api_key is None, 'Cannot provide both `anthropic_client` and `api_key`'
             self._client = anthropic_client
         else:
-            api_key = api_key or os.getenv('ANTHROPIC_API_KEY')
+            api_key = api_key or self.credential_from_env()
             if not api_key:
                 raise missing_api_key_error(
                     'Set the `ANTHROPIC_API_KEY` environment variable or pass it via `AnthropicProvider(api_key=...)`'

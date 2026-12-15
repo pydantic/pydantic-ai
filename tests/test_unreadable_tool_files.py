@@ -550,6 +550,7 @@ ALL_VIDEO = [
     'video/x-matroska',
     'video/x-ms-wmv',
 ]
+RESPONSES_AUDIO = ['audio/mp4', 'audio/mpeg', 'audio/ogg', 'audio/wav', 'audio/webm']
 DOCUMENTS_BUT_OFFICE = ['application/pdf', 'text/csv', 'text/html', 'text/markdown', 'text/plain']
 GEMINI_IMAGES = [
     'image/avif',
@@ -638,6 +639,7 @@ GEMINI_IMAGES = [
                     'document_media_types': ALL_DOCUMENTS,
                     'audio': False,
                     'video': False,
+                    'audio_media_types': RESPONSES_AUDIO,
                     'image_media_types': COMMON_IMAGES,
                 }
             ),

@@ -685,6 +685,14 @@ class OpenAIModelProfile(ModelProfile, total=False):
     endpoints may reject the field (OpenRouter does), so it stays off for them.
     """
 
+    openai_responses_supports_audio_input: bool
+    """Whether the model takes audio files as `input_audio` on the Responses API. Default: `False`.
+
+    `OpenAIResponsesModel` takes it as its default for `supports_audio_file_input`, which the profile shares with
+    Chat Completions and a user's `profile=` can still set. Set by `OpenAIProvider` for `gpt-6.3-astra`.
+    https://developers.openai.com/api/docs/guides/audio-understanding
+    """
+
     openai_responses_supports_websocket: bool
     """Whether the model can send Responses requests over a WebSocket. Default: `True`.
 
