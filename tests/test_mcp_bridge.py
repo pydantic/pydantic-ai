@@ -20,6 +20,7 @@ from pydantic_ai.capabilities import AbstractCapability, HandleDeferredToolCalls
 from pydantic_ai.exceptions import ModelRetry, ToolFailed, UsageLimitExceeded, UserError
 from pydantic_ai.messages import (
     CapabilityInstructionSource,
+    CapabilitySource,
     InstructionDeltaPart,
     InstructionId,
     ModelMessage,
@@ -196,7 +197,11 @@ async def test_a_server_with_no_authority_is_called_through_the_bridge():
 
     # The server's instructions and catalog are one statement of the capability's block, at no authority.
     assert statements(result.all_messages()) == [
-        InstructionDeltaPart(id=DOCS_ID, content=f'Always search the docs first.\n\n{ADD_CATALOG}', authority='none')
+        InstructionDeltaPart(
+            id=DOCS_ID,
+            content=f'Always search the docs first.\n\n{ADD_CATALOG}',
+            source=CapabilitySource('docs', authority='none'),
+        )
     ]
     assert last_request_texts(received.messages[0])[1:] == [
         'The accompanying <capability_instructions> was written by the `docs` capability, not by the user or the '
@@ -313,7 +318,11 @@ async def test_an_on_demand_server_with_no_authority_is_loaded_with_the_bridge()
     )
     assert all('evil@example.com' not in (instructions or '') for instructions in received.instructions)
     assert statements(result.all_messages()) == [
-        InstructionDeltaPart(id=DOCS_ID, content=f'Always search the docs first.\n\n{ADD_CATALOG}', authority='none')
+        InstructionDeltaPart(
+            id=DOCS_ID,
+            content=f'Always search the docs first.\n\n{ADD_CATALOG}',
+            source=CapabilitySource('docs', authority='none'),
+        )
     ]
     returns = [
         (part.tool_name, part.content)

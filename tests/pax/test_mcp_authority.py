@@ -371,6 +371,9 @@ def test_an_invalid_authority_is_a_validation_error() -> None:
         ProjectFile.model_validate({'servers': {'repo': {'command': 'unused', 'authority': 'root'}}})
 
 
+@pytest.mark.moves_cache_prefix(
+    reason="the server's authority drops to `'none'` mid-session, so its tools are then offered through its bridge tool"
+)
 async def test_a_session_folder_that_moves_mid_session_gives_a_project_server_nothing(tmp_path: Path) -> None:
     """If the session's folder resolves elsewhere during a run, say a subfolder of an untrusted repository replaced by
     a symlink to a sibling, the run's folder trust can't be matched to it, so a project server's ceiling is `'none'`,
