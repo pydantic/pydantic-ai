@@ -25,7 +25,7 @@ from pydantic_ai.capabilities import (
     WrapperCapability,
     durable_operation,
 )
-from pydantic_ai.exceptions import ModelAPIError, ModelHTTPError, UserError
+from pydantic_ai.exceptions import ModelAPIError, ModelHTTPError, UsageLimitExceeded, UserError
 from pydantic_ai.messages import (
     BinaryContent,
     CompactionPart,
@@ -1070,14 +1070,20 @@ def _spending_summarizer(label: str, input_tokens: int) -> SummarizingCompaction
 _spending_tiers_agent = _nested_agent(
     'nested_spending_tiers',
     TieredCompaction(
-        tiers=[_spending_summarizer('costly', 1_000), _spending_summarizer('next', 10)], target_tokens=1, id='tiers'
+        tiers=[
+            _spending_summarizer('costly', 1_000),
+            _spending_summarizer('next', 10),
+            _spending_summarizer('last', 1),
+        ],
+        target_tokens=1,
+        id='tiers',
     ),
 )
 
 
 @DBOS.workflow(name='nested_spending_tiers')
-async def _spending_tiers() -> str:
-    limits = UsageLimits(input_tokens_limit=1_500)
+async def _spending_tiers(limit: int) -> str:
+    limits = UsageLimits(input_tokens_limit=limit)
     return (await _spending_tiers_agent.run('continue', message_history=_nested_history(), usage_limits=limits)).output
 
 
@@ -1085,7 +1091,11 @@ async def test_a_later_tier_counts_an_earlier_tiers_spend_once(dbos: DBOS) -> No
     """DBOS runs the step in the workflow's task, so the earlier tiers' spend reaches it both as an argument and in context."""
     _nested_summary_calls.clear()
     with SetWorkflowID(str(uuid.uuid4())):
-        await _spending_tiers()
+        assert await _spending_tiers(1_500) == 'done'
+    assert _nested_summary_calls == ['costly', 'next', 'last']
+    _nested_summary_calls.clear()
+    with SetWorkflowID(str(uuid.uuid4())), pytest.raises(UsageLimitExceeded):
+        await _spending_tiers(1_005)
     assert _nested_summary_calls == ['costly', 'next']
 
 

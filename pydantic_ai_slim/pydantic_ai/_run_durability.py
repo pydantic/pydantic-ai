@@ -121,12 +121,13 @@ class RunDurability:
         """What the engine calls the code it records, like `'workflow'` or `'flow'`, for messages only."""
         return spec.durable_container_noun if (spec := self._spec) is not None else None
 
-    async def _patched(self, patch_id: str) -> bool:
-        """Whether this run takes the code path a change identified by `patch_id` introduced.
+    async def replay_patched(self, patch_id: str) -> bool:
+        """Whether to take the new path rather than replay a run recorded before `patch_id`.
 
-        `False` only for a run the engine recorded before the change, which must replay along its old path: see
-        `BaseDurabilityCapability._patched`. Outside a durable workflow or flow, and inside a durable unit, nothing
-        replays this code, so it's `True`.
+        Ask at run start or when introducing a new patch, only where the answer changes what is recorded.
+        The first call must not race other units. Move a released patch's first call only in a separate
+        change tested against an old recording. Outside workflows, inside durable units and on engines
+        without patch markers (including Prefect, Azure, Hatchet and Render), this returns `True`.
         """
         capability = self._capability
         if capability is None or not capability.in_durable_context or capability.in_durable_unit:

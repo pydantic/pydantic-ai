@@ -238,8 +238,9 @@ def _make_ctx(
         enqueued: list[Any] = dataclasses.field(default_factory=list[Any])
         # No durable engine: every durable operation runs inline.
         _durable_operations: None = None
-        # Like the real `RunContext`, whose identifier for the run's model `context_for_compaction` replaces.
-        _model_id: str | None = None
+
+        def for_model_request(self, *, model: Model, model_settings: ModelSettings | None) -> _FakeCtx:
+            return dataclasses.replace(self, model=model, model_settings=model_settings)
 
         def enqueue(self, *content: Any) -> None:
             self.enqueued.extend(content)
@@ -7662,10 +7663,10 @@ async def test_a_reloaded_history_counts_what_a_tool_loop_compaction_replaced():
 @pytest.mark.parametrize(
     'strategy',
     [
-        TieredCompaction[None](tiers=[ClearToolResults()], target_tokens=1, id='cheap'),
-        FallbackCompaction[None]([ClearToolResults()], id='cheap'),
+        TieredCompaction[object](tiers=[ClearToolResults()], target_tokens=1, id='cheap'),
+        FallbackCompaction[object]([ClearToolResults()], id='cheap'),
     ],
 )
-async def test_per_run_cheap_composite_on_callable_backend(strategy: AbstractCapability[None]) -> None:
+async def test_per_run_cheap_composite_on_callable_backend(strategy: AbstractCapability[object]) -> None:
     agent = Agent(TestModel(custom_output_text='done'), name='cheap', capabilities=[SerializedContextDurability()])
     assert (await agent.run('go', capabilities=[strategy])).output == 'done'

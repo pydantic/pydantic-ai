@@ -17,4 +17,4 @@ async def replay_patched(ctx: RunContext[Any], patch_id: str) -> bool:
     durable unit, and on engines that can't tell such a run apart. The first call for a `patch_id` must come at the
     same point of the run every time, and not race other durable units: see `BaseDurabilityCapability._patched`.
     """
-    return await ctx.durability._patched(patch_id)  # pyright: ignore[reportPrivateUsage]
+    return await ctx.durability.replay_patched(patch_id)

@@ -566,10 +566,13 @@ def _declares_durable_operations(cls: type[AbstractCapability[Any]]) -> bool:
     return declares
 
 
-def has_durable_operations(capability: AbstractCapability[Any], *, ctx: RunContext[Any] | None = None) -> bool:
-    """Whether the capability declares durable operations, or, with `ctx`, has one bound in this run."""
-    if ctx is None:
-        return _declares_durable_operations(type(operation_capability(capability)))
+def declares_durable_operations(capability: AbstractCapability[Any]) -> bool:
+    """Whether the capability declares durable operations, including through a wrapper sharing its ID."""
+    return _declares_durable_operations(type(operation_capability(capability)))
+
+
+def has_bound_durable_operations(capability: AbstractCapability[Any], ctx: RunContext[Any]) -> bool:
+    """Whether this run dispatches any of the capability's operations as durable units."""
     return any(
         durable_operation_dispatch(ctx, capability, name) is not None
         for capability_id, name in (ctx._durable_operations or {})  # pyright: ignore[reportPrivateUsage]

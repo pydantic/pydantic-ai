@@ -37,7 +37,7 @@ from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.wrapper import WrapperModel
 from pydantic_ai.output import StructuredOutputMode
 from pydantic_ai.settings import ModelSettings
-from pydantic_ai.tools import AgentDepsT, RunContext
+from pydantic_ai.tools import RunContext
 from pydantic_ai.usage import RequestUsage
 
 __all__ = [
@@ -255,26 +255,6 @@ SegmentExecutor: TypeAlias = Callable[[ModelRequestContext], Awaitable[_ResultT]
 Receives a fresh `ModelRequestContext` carrying the segment's messages/settings/parameters
 (each continuation segment of a suspended response differs from the original request).
 """
-
-
-def context_for_model_request(
-    ctx: RunContext[AgentDepsT], *, model: Model, model_settings: ModelSettings | None
-) -> RunContext[AgentDepsT]:
-    """Apply a request's model and settings, preserving its model ID across durable operations."""
-    if model is ctx.model and model_settings is ctx.model_settings:
-        return ctx
-    candidate = model
-    while isinstance(candidate, WrapperModel):
-        if isinstance(candidate, DurableModel):
-            model_id = candidate.durable_model_id
-            break
-        candidate = candidate.wrapped
-    else:
-        original = ctx.model
-        while isinstance(original, WrapperModel):
-            original = original.wrapped
-        model_id = ctx.model_id if candidate is original else None
-    return replace(ctx, model=model, model_settings=model_settings, _model_id=model_id)
 
 
 class DurableModel(WrapperModel):

@@ -25,7 +25,7 @@ from pydantic_ai.capabilities import (
     DurableTraits,
     durable_operation,
 )
-from pydantic_ai.durable_exec import has_durable_operations, replay_patched
+from pydantic_ai.durable_exec import declares_durable_operations, has_bound_durable_operations
 from pydantic_ai.exceptions import (
     AgentRunError,
     UserError,
@@ -195,7 +195,7 @@ class ComposingCompaction(AbstractCapability[AgentDepsT]):
 
     def _holds_durable_strategy(self) -> bool:
         return any(
-            strategy._holds_durable_strategy() if _is_composite(strategy) else has_durable_operations(strategy)
+            strategy._holds_durable_strategy() if _is_composite(strategy) else declares_durable_operations(strategy)
             for strategy in self._nested_strategies()
         )
 
@@ -205,7 +205,7 @@ class ComposingCompaction(AbstractCapability[AgentDepsT]):
             self.id is None
             and self._holds_durable_strategy()
             and ctx.durability.active
-            and await replay_patched(ctx, _NESTED_OPERATIONS_PATCH)
+            and await ctx.durability.replay_patched(_NESTED_OPERATIONS_PATCH)
         ):
             name = type(self).__name__
             raise UserError(
@@ -240,9 +240,9 @@ class ComposingCompaction(AbstractCapability[AgentDepsT]):
                 return await strategy.compact_history(ctx, request)
             finally:
                 _route.reset(token)
-        recorded = has_durable_operations(strategy) and has_durable_operations(root, ctx=ctx)
+        recorded = declares_durable_operations(strategy) and has_bound_durable_operations(root, ctx)
         # A run recorded before these operations existed ran the strategy inline, and replays that way.
-        if not recorded or not await replay_patched(ctx, _NESTED_OPERATIONS_PATCH):
+        if not recorded or not await ctx.durability.replay_patched(_NESTED_OPERATIONS_PATCH):
             return await strategy.compact_history(ctx, request)
         if _runs_as_summarizer(strategy):
             return await root._compact_nested_summarizer(ctx, strategy, path, request)

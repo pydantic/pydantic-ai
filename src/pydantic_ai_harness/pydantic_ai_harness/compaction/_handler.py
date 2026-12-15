@@ -16,7 +16,6 @@ from dataclasses import dataclass, replace
 from typing import Any, TypeVar
 
 from pydantic_ai.capabilities import CompactionRequest, CompactionResult
-from pydantic_ai.durable_exec import context_for_model_request
 from pydantic_ai.exceptions import UsageLimitExceeded
 from pydantic_ai.messages import (
     CompactionPart,
@@ -184,7 +183,7 @@ def unwrap_model(model: AbstractModel) -> AbstractModel:
 
 def context_for_compaction(ctx: RunContext[AgentDepsT], request: CompactionRequest) -> RunContext[AgentDepsT]:
     conversation = request.conversation_request
-    return context_for_model_request(ctx, model=conversation.model, model_settings=conversation.settings)
+    return ctx.for_model_request(model=conversation.model, model_settings=conversation.settings)
 
 
 def split_standing_prompt(messages: Sequence[ModelMessage]) -> tuple[list[SystemPromptPart], list[ModelMessage]]:

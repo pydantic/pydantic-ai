@@ -199,6 +199,8 @@ def test_public_engine_builder_exports() -> None:
         'BoundDurableOperation',
         'CacheIdentity',
         'CallToolResult',
+        'declares_durable_operations',
+        'has_bound_durable_operations',
         'capability_operation_result_type',
         'CapabilityMethodDeclaration',
         'CapabilityOperationParams',
@@ -1619,7 +1621,7 @@ def test_run_durability_answers_from_the_engine_spec_and_is_neutral_outside_it()
 
 
 async def test_run_durability_patched_asks_the_engine_only_in_its_container() -> None:
-    """`RunDurability._patched` is `True` where nothing replays the code, and the engine's answer in its container.
+    """`RunDurability.replay_patched` is `True` where nothing replays the code, and the engine's answer in its container.
 
     An engine with no way to tell a run recorded before a patch apart keeps the base answer, `True`. Not a VCR
     test: it asks a stub engine, with no model request.
@@ -1632,13 +1634,13 @@ async def test_run_durability_patched_asks_the_engine_only_in_its_container() ->
             self.recorded_names.append(patch_id)
             return False
 
-    assert await RunDurability(None)._patched('tests:patch')  # pyright: ignore[reportPrivateUsage]
-    assert await RunDurability(JournalDurability())._patched('tests:patch')  # pyright: ignore[reportPrivateUsage]
+    assert await RunDurability(None).replay_patched('tests:patch')
+    assert await RunDurability(JournalDurability()).replay_patched('tests:patch')
 
     replaying = RecordedBeforeThePatch()
-    assert not await RunDurability(replaying)._patched('tests:patch')  # pyright: ignore[reportPrivateUsage]
+    assert not await RunDurability(replaying).replay_patched('tests:patch')
     with durable_unit_scope():
-        assert await RunDurability(replaying)._patched('tests:in-unit')  # pyright: ignore[reportPrivateUsage]
+        assert await RunDurability(replaying).replay_patched('tests:in-unit')
     assert replaying.recorded_names == ['tests:patch']
 
 
