@@ -298,7 +298,7 @@ async def test_hostile_markdown_and_external_links(page: Page, web_ui: WebUI) ->
     assert await opened.evaluate('window.opener === null')
     assert len(requests) == 1
     assert 'referer' not in requests[0]
-    assert 'x-clai-token' not in requests[0]
+    assert 'x-pax-token' not in requests[0] and 'x-clai-token' not in requests[0]
 
 
 async def test_single_line_breaks_survive_like_the_tui(page: Page, web_ui: WebUI) -> None:
@@ -333,7 +333,7 @@ async def test_browser_token_host_and_websocket_origin(page: Page, web_ui: WebUI
     assert await page.evaluate("fetch('/api/state').then(response => response.status)") == 403
     assert (
         await page.evaluate(
-            "fetch('/api/state', {headers: {'x-clai-token': 'wrong'}}).then(response => response.status)"
+            "fetch('/api/state', {headers: {'x-pax-token': 'wrong'}}).then(response => response.status)"
         )
         == 403
     )
@@ -1094,7 +1094,7 @@ async def test_a_watched_session_switching_conversation_in_the_background_stays_
     async with page.expect_response(f'**/api/sessions/{web_ui.alpha}/input') as sent:
         await page.evaluate(
             """([id, token]) => fetch(`/api/sessions/${id}/input`, {
-              method: 'POST', headers: {'x-clai-token': token, 'content-type': 'application/json'},
+              method: 'POST', headers: {'x-pax-token': token, 'content-type': 'application/json'},
               body: JSON.stringify({text: '/new'}),
             })""",
             [web_ui.alpha, TOKEN],
@@ -1551,7 +1551,7 @@ async def send(page: Page, conversation: str, text: str) -> None:
     async with page.expect_response(f'**/api/sessions/{conversation}/input') as sent:
         await page.evaluate(
             """([id, token, text]) => fetch(`/api/sessions/${id}/input`, {
-              method: 'POST', headers: {'x-clai-token': token, 'content-type': 'application/json'},
+              method: 'POST', headers: {'x-pax-token': token, 'content-type': 'application/json'},
               body: JSON.stringify({text}),
             })""",
             [conversation, TOKEN, text],
@@ -1586,7 +1586,7 @@ async def test_sidebar_rows_keep_their_places(page: Page, web_ui: WebUI) -> None
 
     response = await page.evaluate(
         """([id, token]) => fetch(`/api/sessions/${id}/rename`, {
-          method: 'POST', headers: {'x-clai-token': token, 'content-type': 'application/json'},
+          method: 'POST', headers: {'x-pax-token': token, 'content-type': 'application/json'},
           body: JSON.stringify({title: 'Browser Delta renamed'}),
         }).then(response => response.status)""",
         [web_ui.delta, TOKEN],
@@ -1613,7 +1613,7 @@ async def test_sidebar_rows_keep_their_places(page: Page, web_ui: WebUI) -> None
     )
     await page.evaluate(
         """([id, token]) => fetch(`/api/sessions/${id}/rename`, {
-          method: 'POST', headers: {'x-clai-token': token, 'content-type': 'application/json'},
+          method: 'POST', headers: {'x-pax-token': token, 'content-type': 'application/json'},
           body: JSON.stringify({title: 'Browser Delta'}),
         })""",
         [web_ui.delta, TOKEN],
@@ -1723,14 +1723,45 @@ async def test_sidebar_keyboard(page: Page, web_ui: WebUI) -> None:
 async def test_sidebar_ignores_saved_state_of_another_shape(page: Page, web_ui: WebUI, cache: str) -> None:
     """A cached list, view, or folding of the wrong shape, as another version might leave, does not break the page."""
     await page.add_init_script(f"""
-      localStorage.setItem('clai-sidebar-cache', {json.dumps(cache)});
-      localStorage.setItem('clai-sidebar-view', JSON.stringify('nonsense'));
-      localStorage.setItem('clai-sidebar-collapsed', JSON.stringify([1, 2]));
+      localStorage.setItem('pax-sidebar-cache', {json.dumps(cache)});
+      localStorage.setItem('pax-sidebar-view', JSON.stringify('nonsense'));
+      localStorage.setItem('pax-sidebar-collapsed', JSON.stringify([1, 2]));
     """)
     await page.goto(f'{web_ui.url}/?token={TOKEN}')
     sidebar = page.locator('.sidebar')
     await expect(sidebar.get_by_role('button', name='Projects', exact=True)).to_have_attribute('aria-pressed', 'true')
     await expect(sidebar.get_by_text('Browser Alpha', exact=True)).to_be_visible()
+
+
+async def test_storage_that_refuses_the_move_keeps_its_state_and_the_page_starts(page: Page, web_ui: WebUI) -> None:
+    """Full or blocked storage leaves the `clai-*` key where it is instead of stopping the page from loading."""
+    await page.add_init_script("""
+      localStorage.setItem('clai-probe', 'old');
+      const setItem = Storage.prototype.setItem;
+      Storage.prototype.setItem = function (key, value) {
+        if (key === 'pax-probe') throw new DOMException('full', 'QuotaExceededError');
+        return setItem.call(this, key, value);
+      };
+    """)
+    await page.goto(f'{web_ui.url}/?token={TOKEN}')
+    await expect(page.locator('.sidebar').get_by_text('Browser Alpha', exact=True)).to_be_visible()
+    assert await page.evaluate("() => localStorage.getItem('clai-probe')") == 'old'
+
+
+async def test_page_state_saved_under_former_names_moves_to_pax_names(page: Page, web_ui: WebUI) -> None:
+    """What a page from before the `pax` name kept under `clai-*` keys is read under `pax-*` ones, never over them."""
+    await page.add_init_script("""
+      for (const storage of [localStorage, sessionStorage]) {
+        storage.setItem('clai-probe', 'old');
+        storage.setItem('clai-kept', 'old');
+        storage.setItem('pax-kept', 'new');
+      }
+    """)
+    await page.goto(f'{web_ui.url}/?token={TOKEN}')
+    keys = ['pax-probe', 'clai-probe', 'pax-kept', 'clai-kept']
+    for storage in ('localStorage', 'sessionStorage'):
+        stored = await page.evaluate(f'(keys) => keys.map((key) => {storage}.getItem(key))', keys)
+        assert stored == ['old', None, 'new', None], storage
 
 
 def git(*args: str) -> str:
@@ -1960,10 +1991,10 @@ async def _saved_drafts(page: Page) -> dict[str, str]:
             const drafts = {};
             for (let i = 0; i < localStorage.length; i++) {
                 const key = localStorage.key(i);
-                if (!key?.startsWith('clai-draft:')) continue;
+                if (!key?.startsWith('pax-draft:')) continue;
                 try {
                     const parsed = JSON.parse(localStorage.getItem(key) ?? '');
-                    if (parsed && typeof parsed.text === 'string') drafts[key.slice('clai-draft:'.length)] = parsed.text;
+                    if (parsed && typeof parsed.text === 'string') drafts[key.slice('pax-draft:'.length)] = parsed.text;
                 } catch {}
             }
             return drafts;
@@ -1973,7 +2004,7 @@ async def _saved_drafts(page: Page) -> dict[str, str]:
 
 async def _expect_no_saved_drafts(page: Page) -> None:
     """Wait until no draft is saved: an accepted send clears its draft just after the server replies."""
-    await page.wait_for_function("() => !Object.keys(localStorage).some((key) => key.startsWith('clai-draft:'))")
+    await page.wait_for_function("() => !Object.keys(localStorage).some((key) => key.startsWith('pax-draft:'))")
 
 
 async def _seed_drafts(page: Page, entries: list[tuple[str, str, int]]) -> None:
@@ -1982,7 +2013,7 @@ async def _seed_drafts(page: Page, entries: list[tuple[str, str, int]]) -> None:
         """entries => {
             const base = Date.now() - 60_000;
             for (const [id, text, at] of entries) {
-                localStorage.setItem(`clai-draft:${id}`, JSON.stringify({ at: base + at, text }));
+                localStorage.setItem(`pax-draft:${id}`, JSON.stringify({ at: base + at, text }));
             }
         }""",
         entries,
@@ -2202,10 +2233,10 @@ async def test_corrupt_draft_storage_is_ignored_while_healthy_drafts_persist(pag
     await _open_draft_session(page, 'Browser Beta')
     await page.evaluate(
         """([betaId, gammaId]) => {
-            localStorage.setItem(`clai-draft:${betaId}`, '{not json');
-            localStorage.setItem('clai-draft:wrong', '{"wrong": 1}');
-            localStorage.setItem('clai-draft:bad-types', '{"at": "bad", "text": 42}');
-            localStorage.setItem(`clai-draft:${gammaId}`, JSON.stringify({ at: Date.now(), text: 'Gamma intact' }));
+            localStorage.setItem(`pax-draft:${betaId}`, '{not json');
+            localStorage.setItem('pax-draft:wrong', '{"wrong": 1}');
+            localStorage.setItem('pax-draft:bad-types', '{"at": "bad", "text": 42}');
+            localStorage.setItem(`pax-draft:${gammaId}`, JSON.stringify({ at: Date.now(), text: 'Gamma intact' }));
         }""",
         [web_ui.beta, web_ui.gamma],
     )
@@ -2238,7 +2269,7 @@ async def test_blocked_draft_storage_keeps_in_memory_editing_available(
             const getItem = Storage.prototype.getItem;
             const setItem = Storage.prototype.setItem;
             const removeItem = Storage.prototype.removeItem;
-            window.__readDraft = (id) => getItem.call(localStorage, `clai-draft:${id}`);
+            window.__readDraft = (id) => getItem.call(localStorage, `pax-draft:${id}`);
             Object.defineProperty(Storage.prototype, 'length', {
                 configurable: true,
                 get() { throw new DOMException('Blocked', 'SecurityError'); },
@@ -2247,15 +2278,15 @@ async def test_blocked_draft_storage_keeps_in_memory_editing_available(
                 throw new DOMException('Blocked', 'SecurityError');
             };
             Storage.prototype.getItem = function(key) {
-                if (key.startsWith('clai-draft:')) throw new DOMException('Blocked', 'SecurityError');
+                if (key.startsWith('pax-draft:')) throw new DOMException('Blocked', 'SecurityError');
                 return getItem.call(this, key);
             };
             Storage.prototype.setItem = function(key, value) {
-                if (key.startsWith('clai-draft:')) throw new DOMException('Blocked', 'SecurityError');
+                if (key.startsWith('pax-draft:')) throw new DOMException('Blocked', 'SecurityError');
                 return setItem.call(this, key, value);
             };
             Storage.prototype.removeItem = function(key) {
-                if (key.startsWith('clai-draft:')) throw new DOMException('Blocked', 'SecurityError');
+                if (key.startsWith('pax-draft:')) throw new DOMException('Blocked', 'SecurityError');
                 return removeItem.call(this, key);
             };
             """
@@ -2265,7 +2296,7 @@ async def test_blocked_draft_storage_keeps_in_memory_editing_available(
             """
             const setItem = Storage.prototype.setItem;
             Storage.prototype.setItem = function(key, value) {
-                if (key.startsWith('clai-draft:')) throw new DOMException('Full', 'QuotaExceededError');
+                if (key.startsWith('pax-draft:')) throw new DOMException('Full', 'QuotaExceededError');
                 return setItem.call(this, key, value);
             };
             """
