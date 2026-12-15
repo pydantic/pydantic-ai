@@ -356,7 +356,9 @@ class CodeUnloadedCache:
     Read on every refused tool call, every `load_capability` call and every deferred capability's tool preparation,
     so a step that refuses many calls would otherwise scan the whole history for each. Held by one step's
     `RunContext` and the copies made from it, and folded again when `messages` is another list, or the same one
-    grown or with a different last message.
+    grown or with a different last message. A hook that replaces an earlier message of the same list in place within
+    the step isn't seen until the next step, whose `RunContext` starts a new cache: history processors hand the step
+    a new list, and an unload record is only ever appended.
     """
 
     _key: tuple[int, ...] | None = None
