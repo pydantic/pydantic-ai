@@ -5,13 +5,33 @@ Based on https://github.com/lmolkova/semantic-conventions/blob/eccd1f806e426a32c
 
 from __future__ import annotations
 
-from typing import Literal, NotRequired, TypeAlias
+from typing import TYPE_CHECKING, Literal, NotRequired, TypeAlias
 
 from pydantic import JsonValue
 from typing_extensions import TypedDict
 
+if TYPE_CHECKING:
+    from .messages import Authority
 
-class TextPart(TypedDict):
+
+class CapabilityPartIdentity(TypedDict):
+    """Who a capability part came from and the authority it reached the model with, recorded without content.
+
+    Not (currently?) part of the spec: set under `pydantic_ai.part` on each part a `CapabilityPart` renders to.
+    """
+
+    part_kind: Literal['capability']
+    kind: str
+    capability_id: str | None
+    source: dict[str, str]
+    authority: Authority
+
+
+_IdentifiedPart = TypedDict('_IdentifiedPart', {'pydantic_ai.part': NotRequired[CapabilityPartIdentity]})
+"""The key every message part may carry; declared this way because it isn't a Python identifier."""
+
+
+class TextPart(_IdentifiedPart):
     type: Literal['text']
     content: NotRequired[str]
     # Not (currently?) part of the spec: `False` on a request-scoped system prompt an earlier request was
@@ -39,7 +59,7 @@ class ToolCallPartOtelMetadata(TypedDict, total=False):
     code_arg_language: str
 
 
-class ToolCallPart(TypedDict):
+class ToolCallPart(_IdentifiedPart):
     type: Literal['tool_call']
     id: str
     name: str
@@ -49,7 +69,7 @@ class ToolCallPart(TypedDict):
     code_arg_language: NotRequired[str]  # Not (currently?) part of the spec, used by Logfire
 
 
-class ToolCallResponsePart(TypedDict):
+class ToolCallResponsePart(_IdentifiedPart):
     type: Literal['tool_call_response']
     id: str
     name: str
@@ -57,12 +77,12 @@ class ToolCallResponsePart(TypedDict):
     builtin: NotRequired[bool]  # Not (currently?) part of the spec, used by Logfire
 
 
-class MediaUrlPart(TypedDict):
+class MediaUrlPart(_IdentifiedPart):
     type: Literal['image-url', 'audio-url', 'video-url', 'document-url']
     url: NotRequired[str]
 
 
-class UriPart(TypedDict):
+class UriPart(_IdentifiedPart):
     """Part type for URIs following OpenTelemetry GenAI semantic conventions.
 
     Used in instrumentation version 4+ to align with the GenAI spec:
@@ -78,7 +98,7 @@ class UriPart(TypedDict):
     mime_type: NotRequired[str]
 
 
-class FilePart(TypedDict):
+class FilePart(_IdentifiedPart):
     """Represents an external referenced file sent to the model by file id (OTel GenAI spec)."""
 
     type: Literal['file']
@@ -87,13 +107,13 @@ class FilePart(TypedDict):
     mime_type: NotRequired[str]
 
 
-class BinaryDataPart(TypedDict):
+class BinaryDataPart(_IdentifiedPart):
     type: Literal['binary']
     media_type: str
     content: NotRequired[str]
 
 
-class BlobPart(TypedDict):
+class BlobPart(_IdentifiedPart):
     """Part type for inline binary data following OpenTelemetry GenAI semantic conventions.
 
     Used in instrumentation version 4+ to align with the GenAI spec:
@@ -109,7 +129,7 @@ class BlobPart(TypedDict):
     content: NotRequired[str]
 
 
-class ThinkingPart(TypedDict):
+class ThinkingPart(_IdentifiedPart):
     type: Literal['thinking']
     content: NotRequired[str]
 

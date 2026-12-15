@@ -7,7 +7,7 @@ import warnings
 from collections.abc import AsyncGenerator, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
-from typing import Any, Literal, NotRequired, assert_never, cast
+from typing import Any, Literal, NotRequired, assert_never
 
 from genai_prices.types import PriceCalculation
 from opentelemetry.metrics import MeterProvider, get_meter_provider
@@ -36,7 +36,6 @@ from .._capability_parts import effective_authority
 from .._run_context import RunContext
 from .._warnings import PydanticAIDeprecationWarning
 from ..messages import (
-    Authority,
     BaseToolReturnPart,
     CapabilityInstructionSource,
     CapabilityLoadDeltaPart,
@@ -118,21 +117,15 @@ def _instruction_identity(part: InstructionPart) -> _InstructionIdentity:
     }
 
 
-class _CapabilityPartIdentity(TypedDict):
-    part_kind: Literal['capability']
-    kind: str
-    capability_id: str | None
-    source: dict[str, str]
-    authority: Authority
-
-
 def _capability_part_identity(
     part: CapabilityPart, *, include_content: bool, url_ids: frozenset[str]
-) -> _CapabilityPartIdentity:
+) -> _otel_messages.CapabilityPartIdentity:
     """Who a capability part came from and the authority it reaches the model with, as `pydantic_ai.part` records it.
 
-    Ids and enums only, so it's recorded without content. What can quote content, a workspace path or a model-chosen
-    author label, is recorded only with it, and the id of an MCP server derived from its URL is redacted.
+    Ids and enums only, so it's recorded without content. The source's own authority says why a part was lowered,
+    whether by a capability's ceiling or a workspace file's authority. What can quote content is recorded only with
+    it: a workspace path, or a model source's author label, which capability code sets and can name a person or a
+    peer agent. The id of an MCP server derived from its URL is redacted.
     """
     return {
         'part_kind': 'capability',
@@ -146,7 +139,7 @@ def _capability_part_identity(
 def _capability_part_source_identity(
     source: CapabilityPartSource, *, include_content: bool, url_ids: frozenset[str]
 ) -> dict[str, str]:
-    identity: dict[str, str] = {'source_kind': source.source_kind}
+    identity: dict[str, str] = {'source_kind': source.source_kind, 'authority': source.authority}
     match source:
         case CapabilitySource():
             identity['capability_id'] = _redacted(source.capability_id, url_ids)
@@ -168,12 +161,6 @@ def _capability_part_source_identity(
 def _redacted(capability_id: str, url_ids: frozenset[str]) -> str:
     """`capability_id`, or `[REDACTED]` when it's the id of an MCP server derived from its URL."""
     return '[REDACTED]' if capability_id in url_ids else capability_id
-
-
-def _set_part_identity(otel_part: _otel_messages.MessagePart, identity: _CapabilityPartIdentity) -> None:
-    # The key isn't a Python identifier and goes on whichever part type the content rendered to, so it can't be
-    # declared on each `TypedDict`.
-    cast(dict[str, object], otel_part)['pydantic_ai.part'] = identity
 
 
 @dataclass(init=False)
@@ -377,7 +364,7 @@ class InstrumentationSettings:
                             part, include_content=self.include_content, url_ids=mcp_url_ids
                         )
                         for otel_part in part_otel_parts:
-                            _set_part_identity(otel_part, identity)
+                            otel_part['pydantic_ai.part'] = identity
                     message_parts.extend(part_otel_parts)
 
             otel_messages.append(_otel_messages.ChatMessage(role=role, parts=message_parts))
@@ -463,6 +450,7 @@ class InstrumentationSettings:
         self,
         input_messages: list[ModelMessage],
         message_json_cache: MessageJsonCache | None,
+        known_url_ids: frozenset[str] = frozenset(),
     ) -> bytes:
         """Serialize the input message history to a JSON array.
 
@@ -473,14 +461,15 @@ class InstrumentationSettings:
         bounded by the current history even when a history processor prunes or rebuilds messages.
         Without a cache (one-off requests), the whole history is serialized in a single call.
         Historical MCP names lack their original request provenance, so each cached fragment
-        withholds those names without rescanning every part on subsequent requests.
+        withholds those names without rescanning every part on subsequent requests. `known_url_ids` are the
+        URL-derived MCP ids the request knows of, which a capability part names without a marker in the history.
         """
         current_request_start = _current_request_start(input_messages)
         if not self.include_message_history:
             input_messages = input_messages[current_request_start:]
             current_request_start = 0
         if message_json_cache is None:
-            history_ids = mcp_telemetry_history_ids(input_messages, frozenset())
+            history_ids = mcp_telemetry_history_ids(input_messages, known_url_ids)
             return safe_to_json(
                 self._span_input_messages(
                     input_messages, mcp_url_ids=history_ids, current_request_start=current_request_start
@@ -498,8 +487,9 @@ class InstrumentationSettings:
                 entry is None
                 or entry.parts is not message.parts
                 or (entry.request_scoped and entry.answered != answered)
+                or not known_url_ids <= entry.mcp_url_ids
             ):
-                history_ids = mcp_telemetry_history_ids([message], frozenset())
+                history_ids = mcp_telemetry_history_ids([message], known_url_ids)
                 request_scoped = _holds_request_scoped_prompt(message)
                 answered = answered and request_scoped
                 entry = CachedMessageJson(
@@ -542,7 +532,9 @@ class InstrumentationSettings:
         system_instructions_attributes = self.system_instructions_attributes(instruction_parts)
 
         attributes: dict[str, AttributeValue] = {
-            'gen_ai.input.messages': self._input_messages_json(input_messages, message_json_cache).decode(),
+            'gen_ai.input.messages': self._input_messages_json(
+                input_messages, message_json_cache, mcp_url_ids
+            ).decode(),
             'gen_ai.output.messages': safe_to_json([output_message]).decode(),
             **system_instructions_attributes,
             'logfire.json_schema': to_json(
