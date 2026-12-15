@@ -984,7 +984,7 @@ class TestMCPToolsetIntegration:
         nested_agent = Agent(TestModel())
 
         @nested_agent.instructions
-        def record_user_id(ctx: RunContext[None]) -> str:
+        def record_user_id(ctx: RunContext) -> str:
             nested_user_ids.append(ctx.user_id)
             return ''
 
