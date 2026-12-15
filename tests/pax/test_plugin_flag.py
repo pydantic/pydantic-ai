@@ -37,7 +37,7 @@ from pydantic_ai_pax.plugins import (
     SessionStartReason,
     loader,
 )
-from pydantic_ai_pax.runtime.process import ClaiProcess
+from pydantic_ai_pax.runtime.process import PaxProcess
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.pax.cli_runner import CliRunner
@@ -115,7 +115,7 @@ def _shell(
     store: SettingsStore,
     *,
     project: ProjectSettings | None = None,
-    process: ClaiProcess[None] | None = None,
+    process: PaxProcess[None] | None = None,
     builtin: PluginSettings = PROBE,
 ) -> SessionRuntime[None, str]:
     return create_shell(
@@ -210,7 +210,7 @@ async def test_reload_keeps_the_launch(
     def rebuild(build: Callable[[], object]) -> object:
         return build()
 
-    monkeypatch.setattr(app, 'reload_clai', rebuild)
+    monkeypatch.setattr(app, 'reload_pax', rebuild)
     inputs(monkeypatch, [*commands, '/exit'])
     store = SettingsStore(tmp_path / 'config.db')
     await app.chat(
@@ -586,7 +586,7 @@ async def test_reload_under_agent_keeps_launch_and_enabled_plugins(
         reloads += 1
         return build()
 
-    monkeypatch.setattr(app, 'reload_clai', rebuild)
+    monkeypatch.setattr(app, 'reload_pax', rebuild)
     inputs(monkeypatch, list[str | BaseException](commands))
     store = SettingsStore(tmp_path / 'config.db')
     store.save_plugin(PROBE)

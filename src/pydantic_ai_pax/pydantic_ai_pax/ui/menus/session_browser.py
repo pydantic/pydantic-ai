@@ -61,7 +61,7 @@ OLDER = '\0older'
 ACTIVE = timedelta(days=14)
 """How recently a worktree has a session to be listed on its own, rather than among the older ones."""
 
-SourceFilter = ImportSource | Literal['clai'] | None
+SourceFilter = ImportSource | Literal['pax'] | None
 
 
 def colored(text: str, *, role: str = theme.INFO, bold: bool = False) -> str:
@@ -120,7 +120,7 @@ class SessionBrowser:
         self.now = now
         self.source: SourceFilter = None
         """The one source whose sessions are listed, or `None` for all."""
-        self.filters: tuple[SourceFilter, ...] = (None, 'clai', *sources)
+        self.filters: tuple[SourceFilter, ...] = (None, 'pax', *sources)
         """What `f` cycles through: every session, Pax's own, then each agent's imports."""
         self.older: dict[str, frozenset[str]] = {}
         """Each project's checkout roots that the sidebar gathers into one row, as removed or idle."""
@@ -166,7 +166,7 @@ class SessionBrowser:
         """
         if self.source is None:
             return self.entries
-        if self.source == 'clai':
+        if self.source == 'pax':
             return [entry for entry in self.entries if source_of(entry) is None or not self.importing(entry)]
         return [entry for entry in self.entries if source_of(entry) == self.source]
 
@@ -180,7 +180,7 @@ class SessionBrowser:
         """What the source filter lists, for the header and notices."""
         if self.source is None:
             return 'all'
-        return 'Pax' if self.source == 'clai' else source_label(self.source)
+        return 'Pax' if self.source == 'pax' else source_label(self.source)
 
     def _fold(self) -> None:
         """Gather each project's removed and idle worktrees, when it also has active ones to list on their own."""

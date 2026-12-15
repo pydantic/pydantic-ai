@@ -111,6 +111,7 @@ from pydantic_ai_pax.runtime.imported_sessions import (
 from pydantic_ai_pax.runtime.session import Session
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from pydantic_ai_pax.runtime.sessions import Sessions
+from pydantic_ai_pax.runtime.tasks import TaskRouter
 from pydantic_ai_pax.runtime.workspace_trust import WorkspaceTrust
 from pydantic_ai_pax.runtime.worktrees import Worktree
 from pydantic_ai_pax.ui.menus.session_browser import SessionBrowser, SourceFilter
@@ -843,10 +844,10 @@ async def test_claude_code_sub_agents_become_tasks(tmp_path: Path) -> None:
 async def test_resume_by_id_saves_sub_agents_before_the_task_owner_opens(tmp_path: Path) -> None:
     service, _ = sessions_service(tmp_path)
     # The process's owner, as `--resume-claude` imports before the shell opens it.
-    service.tasks = DelegationTasks(directory=tmp_path / 'tasks')
+    service.tasks = TaskRouter(directory=tmp_path / 'tasks')
     path = claude_agent_session(tmp_path)
     await service.command(['claude', CLAUDE_ID])
-    async with service.tasks.opened() as owner:
+    async with service.tasks.owner.opened() as owner:
         assert {task.id for task in owner.records.values()} == {
             task.id for task in await run_sync(claude_code_sessions.tasks, path, service.session.summary.id)
         }
@@ -1800,7 +1801,7 @@ async def test_resume_browser_lists_imports_beside_saved_sessions(
         browser.mode = 'sessions'
         assert 'Claude Code · imported ·' in '\n'.join(browser.frame(width=140, height=20))
         # An import makes a Pax session, so the Pax filter lists the copy too, but not what is still to import.
-        browser.source = 'clai'
+        browser.source = 'pax'
         assert {entry.id for entry in browser.visible} == {native_id, imported_id}
         return imported_id
 
@@ -1835,10 +1836,10 @@ async def test_resume_browser_leaves_imports_out_when_turned_off(
     monkeypatch.setattr(SessionBrowser, 'run', own_only)
     assert await service.command([]) == ''
     assert seen == [[()], [()]]
-    assert sources == ['clai', None]
+    assert sources == ['pax', None]
 
     def claude_only(browser: SessionBrowser) -> str:
-        assert browser.filters == (None, 'clai', 'claude')
+        assert browser.filters == (None, 'pax', 'claude')
         return next(entry.id for entry in browser.entries if entry.tags == ('claude',))
 
     monkeypatch.setattr(SessionBrowser, 'run', claude_only)

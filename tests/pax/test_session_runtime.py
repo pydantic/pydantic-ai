@@ -1,4 +1,4 @@
-"""`SessionRuntime`: live sessions built over the `ClaiProcess` whose stores and services they share."""
+"""`SessionRuntime`: live sessions built over the `PaxProcess` whose stores and services they share."""
 
 import asyncio
 import io
@@ -22,6 +22,7 @@ from rich.style import Style
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import HandleDeferredToolCalls
 from pydantic_ai.messages import ModelMessage, ToolCallPart
+from pydantic_ai.models import Model
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.openai_codex import OpenAICodexModel
 from pydantic_ai.models.test import TestModel
@@ -42,14 +43,14 @@ from pydantic_ai_harness.sub_agents import (
     DelegationTaskEvent,
 )
 from pydantic_ai_pax import Session
-from pydantic_ai_pax.auth import CodexAuth
 from pydantic_ai_pax.commands import Command, Commands
 from pydantic_ai_pax.config import PluginSettings, Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
+from pydantic_ai_pax.models.resolver import ModelResolver
 from pydantic_ai_pax.plugins import CommandEnd, Plugin, SessionEnd, SessionEndReason, TaskProgress, git as plugin_git
 from pydantic_ai_pax.runtime import memory as runtime_memory
-from pydantic_ai_pax.runtime.process import ClaiProcess
+from pydantic_ai_pax.runtime.process import PaxProcess
 from pydantic_ai_pax.runtime.question_status import QuestionStatus
 from pydantic_ai_pax.runtime.session import resolve_model_name
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
@@ -64,7 +65,7 @@ from tests.pax.test_tasks import task
 
 
 def runtime_over(
-    process: ClaiProcess, workspace: Path, agent: Agent[None, str] | None = None, *, colored: bool = False
+    process: PaxProcess, workspace: Path, agent: Agent[None, str] | None = None, *, colored: bool = False
 ) -> tuple[SessionRuntime[None, str], io.StringIO]:
     workspace.mkdir(exist_ok=True)
     output = io.StringIO()
@@ -93,7 +94,7 @@ def runtime_over(
 
 async def test_a_runtime_without_a_terminal_serves_input_over_the_process_stores(tmp_path: Path) -> None:
     """With no terminal, `send_input` feeds the read loop; the turn is saved in the process's conversation store."""
-    process = ClaiProcess.open(SettingsStore(tmp_path / 'config.db'))
+    process = PaxProcess.open(SettingsStore(tmp_path / 'config.db'))
     runtime, output = runtime_over(process, tmp_path / 'project')
     assert (runtime.process, runtime.context.store, runtime.sessions.store) == (
         process,
@@ -112,7 +113,7 @@ async def test_a_runtime_without_a_terminal_serves_input_over_the_process_stores
 
 async def test_command_results_and_errors_are_shown_as_returned(tmp_path: Path) -> None:
     """Rich's repr highlighter does not colour a command's result or error, such as `True` or `/set`."""
-    process = ClaiProcess.open(SettingsStore(tmp_path / 'config.db'))
+    process = PaxProcess.open(SettingsStore(tmp_path / 'config.db'))
     runtime, output = runtime_over(process, tmp_path / 'project', colored=True)
 
     result = '10\u202fkm\xa0ok'
@@ -144,7 +145,7 @@ async def test_command_results_and_errors_sanitize_terminal_controls(
     """Slash-command output and errors escape terminal controls before reaching `PromptSurface`, keeping raw `CommandEnd`."""
     _CommandEndRecorder.events.clear()
     recorder = PluginSettings(id='cmd-recorder', factory=f'{__name__}:_CommandEndRecorder')
-    process = ClaiProcess[None].open(SettingsStore(tmp_path / 'config.db'), builtin_plugins=(recorder,))
+    process = PaxProcess[None].open(SettingsStore(tmp_path / 'config.db'), builtin_plugins=(recorder,))
     workspace = tmp_path / 'project'
     workspace.mkdir()
     terminal = io.StringIO()
@@ -218,7 +219,7 @@ async def test_exiting_the_codex_model_leaves_the_shared_provider_open(tmp_path:
 
     Not a VCR test: a cassette records the requests sent, not whether a provider client stayed open and closed on exit.
     """
-    process = ClaiProcess.open(SettingsStore(tmp_path / 'config.db'))
+    process = PaxProcess.open(SettingsStore(tmp_path / 'config.db'))
     runtime, _ = runtime_over(process, tmp_path / 'a')
     model = await resolve_model_name(runtime.session.resolve_model, 'openai-codex:gpt-5')
     assert type(model) is OpenAICodexModel
@@ -247,7 +248,15 @@ async def test_process_closes_multiple_forgotten_and_unentered_codex_providers(
     store = SettingsStore(tmp_path / 'config.db')
     proxy_url = 'https://proxy.example/v1'
     store.save_model_settings('openai-codex@work:gpt-6', {'base_url': proxy_url})
-    process = ClaiProcess.open(store)
+    resolvers: list[ModelResolver] = []
+    resolve = ModelResolver.resolve
+
+    async def capture(resolver: ModelResolver, name: str) -> Model | str:
+        resolvers.append(resolver)
+        return await resolve(resolver, name)
+
+    monkeypatch.setattr(ModelResolver, 'resolve', capture)
+    process = PaxProcess.open(store)
     runtime, _ = runtime_over(process, tmp_path / 'a')
 
     default_model = await resolve_model_name(runtime.session.resolve_model, 'openai-codex:gpt-5')
@@ -258,15 +267,17 @@ async def test_process_closes_multiple_forgotten_and_unentered_codex_providers(
     work_provider = process.codex_providers['openai-codex@work']
     proxy_provider = process.codex_providers[f'openai-codex@work {proxy_url}']
     # Build one provider synchronously without entering it; process exit still closes it.
-    auth = CodexAuth(Console(file=io.StringIO()), providers=process.codex_providers)
+    # The session's own sign-in, so signing out goes through the process's release hook.
+    auth = resolvers[-1].codex_auth()
     sync_provider = auth.account_provider('openai-codex@sync')
 
     async with default_model, work_model, proxy_model:
         pass
     assert not any(p.client.is_closed() for p in (default_provider, work_provider, proxy_provider, sync_provider))
 
-    # Forgetting an account drops all its keys (including custom base_url) so next resolve builds a fresh provider.
-    auth.forget('openai-codex@work')
+    # Forgetting an account drops and closes all its keys (including custom base_url) so next resolve builds afresh.
+    await auth.forget('openai-codex@work')
+    assert work_provider.client.is_closed() and proxy_provider.client.is_closed()
     assert 'openai-codex@work' not in process.codex_providers
     assert f'openai-codex@work {proxy_url}' not in process.codex_providers
     rebuilt_model = await resolve_model_name(runtime.session.resolve_model, 'openai-codex@work:gpt-5')
@@ -283,7 +294,7 @@ async def test_process_closes_multiple_forgotten_and_unentered_codex_providers(
 
 async def test_runtimes_share_the_process_services(tmp_path: Path) -> None:
     """One task owner, one naming worker and one Codex sign-in, whichever session uses them."""
-    process = ClaiProcess.open(SettingsStore(tmp_path / 'config.db'))
+    process = PaxProcess.open(SettingsStore(tmp_path / 'config.db'))
     a, _ = runtime_over(process, tmp_path / 'a')
     b, _ = runtime_over(process, tmp_path / 'b')
     assert a.tasks is not b.tasks
@@ -299,13 +310,13 @@ async def test_runtimes_share_the_process_services(tmp_path: Path) -> None:
     assert list(process.codex_providers) == ['openai-codex']
     assert process.codex_providers['openai-codex'] is provider
     assert not (a.interrupts.signals or b.interrupts.signals)
-    alone, _ = runtime_over(ClaiProcess.open(SettingsStore(tmp_path / 'other.db')), tmp_path / 'alone')
+    alone, _ = runtime_over(PaxProcess.open(SettingsStore(tmp_path / 'other.db')), tmp_path / 'alone')
     assert alone.tasks.owner is not process.tasks.owner
 
 
 async def test_closing_one_runtime_leaves_the_others_tasks_running(tmp_path: Path) -> None:
     """The owner stays open while any runtime runs: A's exit cancels A's tasks, whose plugins close, not B's."""
-    process = ClaiProcess.open(SettingsStore(tmp_path / 'config.db'))
+    process = PaxProcess.open(SettingsStore(tmp_path / 'config.db'))
     started, release = anyio.Event(), anyio.Event()
 
     async def blocked(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
@@ -551,7 +562,7 @@ def test_a_runtime_takes_its_store_from_the_process(tmp_path: Path) -> None:
             builtin_plugins=(),
             project=ProjectSettings(),
             headless=True,
-            process=ClaiProcess.open(store),
+            process=PaxProcess.open(store),
         )
 
 
@@ -568,7 +579,7 @@ async def test_close_still_closes_plugins_when_saving_an_unsaved_turn_raises(
     """A non-lock failure in `save_unsaved_turn` during `close` still closes plugins and cleans up the runtime."""
     _EndRecorder.reasons.clear()
     recorder = PluginSettings(id='end-recorder', factory=f'{__name__}:_EndRecorder')
-    process = ClaiProcess[None].open(SettingsStore(tmp_path / 'config.db'), builtin_plugins=(recorder,))
+    process = PaxProcess[None].open(SettingsStore(tmp_path / 'config.db'), builtin_plugins=(recorder,))
     runtime, _ = runtime_over(process, tmp_path / 'project')
     await runtime.loader.load_all()
 
@@ -586,13 +597,13 @@ async def test_close_still_closes_plugins_when_saving_an_unsaved_turn_raises(
 
 
 async def test_reload_takes_no_arguments(tmp_path: Path) -> None:
-    runtime, _ = runtime_over(ClaiProcess.open(SettingsStore(tmp_path / 'config.db')), tmp_path / 'project')
+    runtime, _ = runtime_over(PaxProcess.open(SettingsStore(tmp_path / 'config.db')), tmp_path / 'project')
     with pytest.raises(ValueError, match='Usage: /reload'):
         runtime.request_reload(['now'])
 
 
 async def test_every_run_binds_the_same_terminal_plan_approval(tmp_path: Path) -> None:
-    runtime, _ = runtime_over(ClaiProcess.open(SettingsStore(tmp_path / 'config.db')), tmp_path / 'project')
+    runtime, _ = runtime_over(PaxProcess.open(SettingsStore(tmp_path / 'config.db')), tmp_path / 'project')
     runtime.console = Console(file=io.StringIO(), force_terminal=True)
     runtime.plan_mode.set_active(True)
     handlers: list[HandleDeferredToolCalls[None]] = [
@@ -614,7 +625,7 @@ async def test_every_run_binds_the_same_terminal_plan_approval(tmp_path: Path) -
 
 
 async def test_wake_reaches_the_editor(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    runtime, _ = runtime_over(ClaiProcess.open(SettingsStore(tmp_path / 'config.db')), tmp_path / 'project')
+    runtime, _ = runtime_over(PaxProcess.open(SettingsStore(tmp_path / 'config.db')), tmp_path / 'project')
     woken: list[bool] = []
     with create_pipe_input() as pipe, create_app_session(input=pipe, output=DummyOutput()):
         editor = LivePrompt(
@@ -631,19 +642,19 @@ async def test_wake_reaches_the_editor(tmp_path: Path, monkeypatch: pytest.Monke
 
 
 async def test_fork_without_saved_conversations_has_no_repl_states(tmp_path: Path) -> None:
-    runtime, _ = runtime_over(ClaiProcess.open(SettingsStore(tmp_path / 'config.db')), tmp_path / 'project')
+    runtime, _ = runtime_over(PaxProcess.open(SettingsStore(tmp_path / 'config.db')), tmp_path / 'project')
     runtime.session.conversations = None
     assert (await runtime.fork_session(None, [])).repl_states is None
 
 
 async def test_run_returns_the_exit_reason(tmp_path: Path) -> None:
-    runtime, _ = runtime_over(ClaiProcess.open(SettingsStore(tmp_path / 'config.db')), tmp_path / 'project')
+    runtime, _ = runtime_over(PaxProcess.open(SettingsStore(tmp_path / 'config.db')), tmp_path / 'project')
     runtime.send_input('/exit')
     assert await runtime.run() == 'exit'
 
 
 async def test_an_answer_to_a_question_not_waited_on_ends_no_wait(tmp_path: Path) -> None:
-    runtime, _ = runtime_over(ClaiProcess.open(SettingsStore(tmp_path / 'config.db')), tmp_path / 'project')
+    runtime, _ = runtime_over(PaxProcess.open(SettingsStore(tmp_path / 'config.db')), tmp_path / 'project')
     status = QuestionStatus[None](session=runtime.live_session)
     ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage(), run_id='run')
     question = Question(
@@ -666,7 +677,7 @@ def test_a_runtime_keeps_a_preset_write_diffs_recorder(tmp_path: Path) -> None:
     session = Session(agent, deps=None, workspace=tmp_path)
     session.track_write_diffs()
     preset = session.write_diffs
-    process = ClaiProcess.open(SettingsStore(tmp_path / 'config.db'))
+    process = PaxProcess.open(SettingsStore(tmp_path / 'config.db'))
     runtime, _ = runtime_over(process, tmp_path / 'project')
     fresh = SessionRuntime(
         process=runtime.process,

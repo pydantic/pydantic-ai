@@ -150,7 +150,7 @@ The coding tools are themselves the built-in plugin named coder, shown by
 second Coder under another name. To change its options, declare coder again
 with the same name and different JSON; that replaces the built-in. Keep
 "repo_context": false in that JSON: the second built-in, repo_context
-(pydantic_ai_pax.builtin_plugins.repo_context), already reads AGENTS.md or CLAUDE.md from the
+(pydantic_ai_pax.builtin_plugins.repo_context), already reads the instruction files from the
 launch directory, and Coder's bundled RepoContext would load it again. Pax
 enables task delegation in the stock Coder plugin. When the active plugin
 capabilities change, Pax rebuilds its stock agent before the next prompt with
@@ -678,8 +678,8 @@ without checking that it exists; a wrong name fails on the next prompt with the
 provider's error. Bare `/model` picks from previously added models, and its Tab
 suggestions are the `add` and `settings` subcommands plus saved models.
 In `/model`, Ctrl+D or Delete removes a saved model and its per-model settings
-after confirmation. The current model and saved default are protected; select
-another model or change the default with `/set model NAME` first. Provider
+after confirmation, except the current model and those `model`,
+`sessions.naming_model` or `run.decision_model` saves; change those first. Provider
 credentials and plugins are left alone.
 Adding a model also selects it and saves it for later sessions. Install optional provider dependencies in the same environment as Pax
 and supply credentials via the provider's supported environment variables.

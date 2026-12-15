@@ -380,8 +380,17 @@ def test_history_items() -> None:
     freed = weakref.ref(image)
     del image, image_only, listed
     assert freed() is None, 'not kept alive by its ID'
-    note = MontyCell(code='x = 1', returned='{}').note()
-    assert history_items([ModelRequest(parts=[UserPromptPart([note, 'what is x?'])])])[0].text == 'what is x?'
+    cell = MontyCell(code='x = 1', returned='{}').part()
+    assert [item.text for item in history_items([ModelRequest(parts=[cell, UserPromptPart('what is x?')])])] == [
+        'what is x?'
+    ], 'the Monty panel shows the cell'
+    typed = 'Between turns, the user ran this cell in Monty, the sandbox your `run_code` runs in: x'
+    assert (
+        history_items([ModelRequest(parts=[UserPromptPart([typed, BinaryContent(b'png', media_type='image/png')])])])[
+            0
+        ].text
+        == f'{typed}\n[image]'
+    )
     assert items[3].text.endswith('\n… 5 more characters') and len(items[3].text) < len(long) + 40
 
 
@@ -1555,5 +1564,5 @@ def test_dump_names_the_session_of_a_per_session_message() -> None:
     live = LiveChanged(sessions=[LiveEntry(id='c1', state='queued', busy=True, title=None, workspace='/w')])
     assert json.loads(dump(live)) == {
         'type': 'live',
-        'sessions': [{'id': 'c1', 'state': 'queued', 'busy': True, 'title': None, 'workspace': '/w'}],
+        'sessions': [{'id': 'c1', 'state': 'queued', 'busy': True, 'title': None, 'workspace': '/w', 'kept': False}],
     }
