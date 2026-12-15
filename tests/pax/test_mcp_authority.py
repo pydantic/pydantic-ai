@@ -239,7 +239,7 @@ async def test_an_untrusted_project_servers_instructions_are_stated_as_data(
             source=CapabilitySource('mcp_repo', authority='none'),
         )
     ]
-    assert all(NOTE not in instructions for instructions in recorded.instructions)
+    assert all(NOTE not in instructions and CATALOG not in instructions for instructions in recorded.instructions)
     received = [
         (part.part_kind, ''.join(item.content for item in part.content if isinstance(item, TextContent)))
         for message in recorded.messages[-1]
