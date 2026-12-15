@@ -69,6 +69,7 @@ dependencies = [
     "genai-prices>=0.1.7",
     # 1.1's `ScreenBuffer` measures grapheme clusters, as the transcript panel's wrapping does with `wcwidth`.
     "termflow-md>=1.1.0,<2",
+    # 0.3.0 adds `iter_graphemes`, which the transcript panel folds rows with.
     "wcwidth>=0.3.0",
     "pyfiglet>=1.0.4",
     "prompt-toolkit>=3.0.52",

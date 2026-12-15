@@ -161,6 +161,7 @@ def test_wide_character_in_one_column_cannot_scroll_the_replayed_screen() -> Non
 
 
 def test_zwj_emoji_sequence_is_one_cluster_in_rows_and_cells() -> None:
+    """Not a VCR test: transcript row folding is local rendering with no model request."""
     family = '\U0001f468\u200d\U0001f469\u200d\U0001f467'
     buffer = TranscriptBuffer()
     buffer.write(f'ab{family}c')
@@ -172,6 +173,7 @@ def test_zwj_emoji_sequence_is_one_cluster_in_rows_and_cells() -> None:
 
 
 def test_rows_fit_by_termflow_width_even_where_rich_measures_wider() -> None:
+    """Not a VCR test: transcript row folding is local rendering with no model request."""
     buffer = TranscriptBuffer()
     buffer.write('\u0938\u094d\u0924\u094d\u0930\u0940X')
     assert plain(buffer, width=3) == ['\u0938\u094d\u0924\u094d\u0930\u0940X']
