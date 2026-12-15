@@ -287,14 +287,14 @@ class Conversation(Protocol):
         """
         ...
 
-    async def resume(self, conversation_id: str, *, allow_other_workspace: bool = False) -> str:
+    async def resume(self, conversation_id: str, *, allow_other_directory: bool = False) -> str:
         """Switch to a saved conversation and show its history, as `/resume ID` does, and return the notice to show.
 
         Only restores the saved history: nothing runs and no tool is replayed. Call it between
         turns, such as from `on_session_start` or a command. It raises `RuntimeError` during a run,
         `LookupError` for an unknown ID, and `ValueError` for a conversation saved in another
         directory, when persistence is not configured, or when another live session of this Pax holds
-        it. `allow_other_workspace=True` continues a conversation saved in another directory in this one
+        it. `allow_other_directory=True` continues a conversation saved in another directory in this one
         instead, as confirming it in the `/resume` browser does. A conversation still running in another
         process is not taken over: a fork of it is resumed, and the notice says so.
         `on_conversation_changed` follows when the conversation or its title changed.
@@ -538,7 +538,7 @@ class LiveSession(Protocol):
         ...
 
     @property
-    def workspace(self) -> Path:
+    def directory(self) -> Path:
         """The directory the session works in."""
         ...
 
@@ -698,8 +698,8 @@ class LiveSessions(Protocol):
         """
         ...
 
-    async def new(self, *, workspace: Path | None = None) -> LiveSession:
-        """A new live session with a new conversation, in `workspace`, by default the directory Pax started in.
+    async def new(self, *, directory: Path | None = None) -> LiveSession:
+        """A new live session with a new conversation, in `directory`, by default the directory Pax started in.
 
         Do not await it from `on_session_start`: the new session waits for the plugins still loading.
         """
@@ -888,7 +888,7 @@ class Transcript:
         """The `model` given at construction."""
         return self.model
 
-    async def resume(self, conversation_id: str, *, allow_other_workspace: bool = False) -> str:
+    async def resume(self, conversation_id: str, *, allow_other_directory: bool = False) -> str:
         """An in-memory transcript has no saved conversations to switch to."""
         raise LookupError(f'No saved session: {conversation_id}')
 
@@ -942,8 +942,8 @@ class ConversationDeleted:
     conversation_id: str
     reason: ConversationDeletedReason = 'deleted'
     """`'deleted'` when a saved conversation was deleted; `'reused'` when a new conversation claimed an unused ID."""
-    workspace: Path | None = None
-    """The deleted conversation's workspace, or the claiming session's for `'reused'`. `None` if unknown."""
+    directory: Path | None = None
+    """The deleted conversation's directory, or the claiming session's for `'reused'`. `None` if unknown."""
     repository: Path | None = None
     """The deleted conversation's common Git directory as saved, which outlives a removed worktree. `None` if unknown."""
 
@@ -1347,7 +1347,7 @@ class PluginHost(Generic[DepsT]):
         setting: Callable[[str], JsonValue] | None = None,
         plugins: PluginCatalog | None = None,
         tasks: Callable[[], TaskCatalog | None] = lambda: None,
-        workspace: Callable[[], Path] = Path.cwd,
+        directory: Callable[[], Path] = Path.cwd,
         live: LiveSessions | None = None,
         default_model: Callable[[], Awaitable[Model | str | None]] | None = None,
         default_model_name: Callable[[], Awaitable[str | None]] | None = None,
@@ -1368,7 +1368,7 @@ class PluginHost(Generic[DepsT]):
         session's and the process's full idle checks; see the methods and properties of the same names.
         `commands` is the shell's registry, or a function returning it, read on each `complete` and `command_menu`; `sessions` its saved
         conversations; `setting` reads its settings, as the method of the same name does; `plugins`
-        is what `/plugins` manages; `tasks` returns what `/tasks` shows, and `workspace` the session's
+        is what `/plugins` manages; `tasks` returns what `/tasks` shows, and `directory` the session's
         directory, each read each time, as the properties of the same names are. `live` is given to a
         process-scoped plugin's host only. `default_model` resolves the model a new session starts with,
         and `default_model_name` names it without building it. `composer` answers `ask_in_composer`, and `append_to_draft` and `transcript_blocks` back the methods of the same names.
@@ -1410,7 +1410,7 @@ class PluginHost(Generic[DepsT]):
         self.plugins = plugins
         """The plugins `/plugins` manages; `None` on a host built outside the loader, such as in a test."""
         self._tasks = tasks
-        self._workspace = workspace
+        self._directory = directory
         self._default_model = default_model
         self._default_model_name = default_model_name
         self._resolve_model = resolve_model
@@ -1421,7 +1421,7 @@ class PluginHost(Generic[DepsT]):
         self.live = live
         """Every live session of this Pax, for a plugin with `scope = 'process'`; `None` for any other.
 
-        Such a plugin is built once for the whole process. Its host's `session_id`, `workspace`, `tasks`,
+        Such a plugin is built once for the whole process. Its host's `session_id`, `directory`, `tasks`,
         `plugins`, `setting`, `send_input`, `submit_prompt`, `append_to_draft`, `transcript_blocks`, `wake`, `can_wake`, `idle`,
         `interrupt`, `full_screen`, `ask_in_composer`, `resolve_model`, and `model_settings` follow `live.current()`,
         the session whose moment, command, or run is being handled, else the session that loaded it. `console`,
@@ -1452,14 +1452,23 @@ class PluginHost(Generic[DepsT]):
         return self._model_settings(name) if self._model_settings is not None else None
 
     @property
-    def workspace(self) -> Path:
-        """The directory this session works in: where its runs' tools work and its project files are read.
+    def directory(self) -> Path:
+        """The directory this session works in: where its runs' tools start and its project files are read.
 
         Use it instead of the process's working directory, which Pax does not change after startup,
         and pass it as `cwd=` to a subprocess. Under `pax --web` each session has its own. A host
         built outside the shell, such as in a test, has the current directory.
         """
-        return self._workspace()
+        return self._directory()
+
+    # TODO(1.0): remove.
+    @property
+    @deprecated(
+        '`PluginHost.workspace` is deprecated, use `PluginHost.directory`.', category=PydanticAIDeprecationWarning
+    )
+    def workspace(self) -> Path:
+        """Deprecated alias of `directory`."""
+        return self.directory
 
     @property
     def tasks(self) -> TaskCatalog | None:

@@ -349,7 +349,7 @@ async def test_resume_in_another_folder_falls_back_without_reasking(tmp_path: Pa
         return PermissionDecision(approved=False)
 
     resumed, _ = _shell(elsewhere, tmp_path / 'after', _removing_agent(ran), plugins=(approval_handler(approve),))
-    notice = await resumed.sessions.resume(conversation_id, allow_other_workspace=True)
+    notice = await resumed.sessions.resume(conversation_id, allow_other_directory=True)
     assert 'Interrupted session' in notice and 'No tools were replayed.' in notice
     assert resumed.session.pending_deferred is None
     resumed.send_input('/exit')

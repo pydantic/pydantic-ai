@@ -662,8 +662,8 @@ run right away instead of queueing:
   `/auto-compact`, and the `/google_workspace` settings menu.
 - Read-only status commands: `/help` (with or without arguments), `/usage`,
   `/cost`, `/forks`, `/cd`, `/workspace`, `/trust`, `/project` (and
-  `/project list`), `/config` (and `/config show`), `/workspaces` (and
-  `/workspaces list`), and bare sign-in status commands (`/linear`, `/day_ai`,
+  `/project list`), `/config` (and `/config show`), `/worktrees` (and
+  `/worktrees list`), and bare sign-in status commands (`/linear`, `/day_ai`,
   `/notion`, `/posthog`, `/logfire`, `/logfire_mcp`, `/ordinal`).
 - Quick controls (with or without arguments): `/theme`, `/spinner`, `/timers`,
   `/effort`, `/fast`, `/web`, `/permissions`, `/plan`, `/input`, and
@@ -4227,7 +4227,7 @@ on exit, Pax warns and offers the existing Git cleanup prompt instead. If Git
 metadata cannot be read to prepare a registered command, Pax keeps the checkout
 and reports the error. `.pax/settings.json` cannot set `worktree_remove_commands`;
 Pax refuses to start if it does. Automatic removal and
-`/workspaces destroy` continue to use Git.
+`/worktrees destroy` continue to use Git.
 
 When you no longer need the checkout, use Git's own cleanup commands from your
 original repository root. Without `--force`, Git refuses to remove a dirty worktree:
@@ -4467,7 +4467,7 @@ shell startup files, run later outside the wrapper. The
 It needs the `bwrap` command (the `bubblewrap` package) and user namespaces, which some containers turn off.
 `/workspace bubblewrap` refuses on other systems and without `bwrap`. If `bwrap` goes missing later, or cannot
 start, each command fails and says why, rather than running unwrapped; on a system other than Linux, the turn
-fails, and so does a `!` line. The setting is the `sandbox` plugin's `bubblewrap`, saved for every session on this machine; a Pax
+fails, and so does a `!` line. The setting is the `workspace` plugin's `bubblewrap`, saved for every session on this machine; a Pax
 build that predates it ignores it.
 
 ### Computer use: `/computer-use`
@@ -4702,6 +4702,12 @@ default, and opens its settings menu (`/plugins configure linear` reopens it). T
 key is picked from `/keys` by name (a new one is saved there as `LINEAR_API_KEY`),
 or choose browser sign-in. See [PLUGINS.md](../PLUGINS.md#linear-issues-and-projects).
 
+`/plugins enable pydantic_ai_docs` gives the agent a `read_pyai_docs` tool that returns
+a Pydantic AI docs page on demand, for writing Pydantic AI code. In a Pydantic AI
+checkout, a repository whose root `docs/` has every page the tool serves, it reads
+that `docs/`; elsewhere it fetches the page from GitHub at the installed release's
+tag. See [PLUGINS.md](../PLUGINS.md#pydantic_ai_docs-pydantic-ai-docs-on-demand).
+
 `/plugins enable web_search` gives the agent web search and page reading through
 [Keenable](https://keenable.ai), with no key or install. It is off by default
 because every search query and every page address the model reads is sent to
@@ -4814,6 +4820,13 @@ The built-in `refinement` plugin adds `/refine` and `/reflect`:
 - `/reflect` asks the model to inspect friction in this session (and earlier saved sessions in this repository when `search_conversation_history` is available) and propose concrete `AGENTS.md` / `CLAUDE.md`, skill, hook, or plugin edits, waiting for your approval before changing any file. Add words to focus on a topic, such as `/reflect why the tests flaked`. It also runs in a fresh session to reflect across earlier saved sessions in the same repository.
 The built-in `memory` plugin, off until `/plugins enable memory`, lets the model keep notes that
 later sessions in the same project recall; see [Memory across sessions](#memory-across-sessions).
+The disabled built-in `advisor` gives the model an `advisor` tool to consult a second model you
+choose, usually a stronger one. `/plugins enable advisor` opens its settings menu, where you name the
+model as in `/model`; Pax builds it each prompt from your saved keys, sign-ins, accounts, and chains,
+with its saved `/model settings`.
+The advisor usually sees only the question the model writes for it, which goes to the advisor
+model's provider. Its requests count toward `run.request_limit` but not toward `/cost`; see
+[`advisor`](../PLUGINS.md#advisor-consult-a-second-model).
 Other harness capabilities are not listed in `/plugins`; add one on purpose with
 `/plugins add`, see [other harness capabilities](../PLUGINS.md#other-harness-capabilities).
 The disabled built-in `google_workspace` connects Gmail, Calendar, and Drive with a
@@ -4834,7 +4847,7 @@ memory, one set per live session, so it offers `run` and `conversation` windows 
 task is not charged to the budget of the prompt that started it; see
 [`spend_limits`](../PLUGINS.md#spend_limits-a-budget-per-run-or-conversation).
 Hosted integrations such as `github`, `slack`, `linear`, `logfire_mcp`, and
-`web_search`, and the `cdp_browser`, `browser`, and `macroscope` plugins, load on demand: the model
+`web_search`, and the `cdp_browser`, `browser`, `macroscope`, and `pydantic_ai_docs` plugins, load on demand: the model
 sees one catalog line for each enabled one and loads its tools with `load_capability`
 when a task needs them; see [the built-in plugins](../PLUGINS.md#the-built-in-plugins).
 
@@ -5275,7 +5288,7 @@ Earlier versions gave every agent the session's folder when it had no workspace;
 Pax sets up that workspace as it sets up its own, also for an agent a launcher passes to `chat()`: when it is the
 agent's first workspace, works in the launch directory, has an `id` (the default `'local_workspace'`, not
 `id=None`) and isn't inside a wrapper of the agent's, [`/workspace bubblewrap`](#bubblewrap-workspace-bubblewrap) wraps
-it (under `--agent`, load its plugin with `-x sandbox`). If it also leaves `authority` at its default, your [trust
+it (under `--agent`, load its plugin with `-x workspace`). If it also leaves `authority` at its default, your [trust
 answer](#folder-trust) sets its authority and Pax lowers the same untrusted paths (vendored code, submodules,
 `workspace.untrusted_paths`), beneath any `path_authority=` entry you set; an `authority=` below `'operator'` is
 kept as you wrote it, with neither. Its commands get only `PATH`, `HOME`, the locale and the `env=` you pass, never
@@ -5291,7 +5304,7 @@ with [`Coder`](https://pydantic.dev/docs/ai/harness/coder/) (for example,
 its `shell` tool to `root`: `Coder`'s file tools stay inside `root` (unless you pass
 `unrestricted_filesystem=True`), while its `shell` tool runs unrestricted commands on
 your machine as you and can reach paths outside `root`. Pax does not add a sandbox around
-supplied agents. `-x sandbox` enables `/workspace PROVIDER` and lets you resume a sandboxed
+supplied agents. `-x workspace` enables `/workspace PROVIDER` and lets you resume a sandboxed
 conversation; it does not isolate a fresh run. When you need confinement, give the agent a
 [sandbox workspace](https://pydantic.dev/docs/ai/core-concepts/workspace/#supported-workspaces)
 for isolation, add [`Permissions`](https://pydantic.dev/docs/ai/harness/permissions/)
@@ -5312,7 +5325,7 @@ Your answer then sets that workspace's authority.
 See [Folder trust](#folder-trust).
 
 To give the agent some of Pax's plugins, name them with `-x`, as in
-`pax --agent my_agents:reviewer -x sandbox -x observability`, in the terminal, with `-p`,
+`pax --agent my_agents:reviewer -x workspace -x observability`, in the terminal, with `-p`,
 or with `--web` (which also loads `web`). Then only those plugins load, whether enabled or
 not: nothing else does, and the stock `coder` and `ask_user` plugins load only if you name
 them. Plugin names work as for [`-x`](#plugins-for-one-launch): an unknown one fails before
@@ -5472,7 +5485,7 @@ What it serves:
   fallback chains apply. `run.permissions` (always `read-only`), `run.code_mode`,
   `run.speculative_code_mode`, `run.tool_retries`, `display.*`, `input.*`, and `sessions.*` do not.
 - **Plugins follow `pax plugins` for capabilities and model providers**: saved declarations, drop-in
-  plugins, and `-x` / `--plugin` launches load per ACP session with `host.workspace` set to the
+  plugins, and `-x` / `--plugin` launches load per ACP session with `host.directory` set to the
   folder the client opened (`session.cwd`). Their `get_capabilities()` and `get_model_providers()`
   apply, and `on_session_start` / `on_session_end` fire when each session opens and closes.
   Terminal and shell-owned surfaces do not apply: `ask_user` and `project_hooks` are skipped (and

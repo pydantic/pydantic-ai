@@ -2335,7 +2335,7 @@ def test_sessions_continue_in_their_own_directories(
 ) -> None:
     """Under `pax --web`, opening a session moves it to its directory, and a new one asks where it runs.
 
-    The process's working directory stays where Pax started; plugins read the session's from `host.workspace`.
+    The process's working directory stays where Pax started; plugins read the session's from `host.directory`.
     """
     launch, other, gone = tmp_path / 'launch', tmp_path / 'other', tmp_path / 'gone'
     launch.mkdir()
@@ -2379,7 +2379,7 @@ def test_sessions_continue_in_their_own_directories(
         loaded = shell.loader._loaded  # pyright: ignore[reportPrivateUsage]
         assert list(loaded) == ['repo_context', 'web'], 'the page keeps its plugin, still after the others'
         assert (loaded['web'].plugin, loaded['repo_context'] is repo_context) == (plugin, False)
-        assert loaded['repo_context'].plugin.host.workspace == other.resolve()
+        assert loaded['repo_context'].plugin.host.directory == other.resolve()
 
         assert web_.post('/api/sessions/new', {'workspace': str(launch)}).status_code == 200
         snapshot = receive_until(socket, Snapshot)[1]

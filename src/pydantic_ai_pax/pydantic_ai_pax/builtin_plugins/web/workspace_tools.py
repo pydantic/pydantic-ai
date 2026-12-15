@@ -1,6 +1,6 @@
 """The orchestrator's tools: make a workspace, start a session in it with a prompt, watch it, follow up, and report back.
 
-They work over the `workspaces` plugin's registry, whose settings are the kinds of workspace the model may
+They work over the `worktrees` plugin's registry, whose settings are the kinds of workspace the model may
 make. Each workspace's session is a live session of this Pax in its checkout, followed through
 `local_client.LocalClient` as a page follows it, so the sidebar lists it under its repository like any
 other. Only the orchestrator's own agent gets these tools (`web.orchestrator`), never a session's.
@@ -199,7 +199,7 @@ class WorkspaceTools:
         """Per workspace no longer followed, how its last turn ended, which a snapshot leaves out, by `_place`."""
 
     def workspaces(self) -> Workspaces:
-        """The registry with the kinds the `workspaces` plugin is configured with; `RuntimeError` while it is off."""
+        """The registry with the kinds the `worktrees` plugin is configured with; `RuntimeError` while it is off."""
         return required_workspaces(self.service.host.plugins)
 
     async def view(self, workspace_id: str, *, start: bool = False) -> SessionView:
@@ -232,7 +232,7 @@ class WorkspaceTools:
         # Only between the session closing and its view seeing it.
         if session is None:  # pragma: lax no cover
             return False
-        return works_in(session.workspace, (await self.workspaces().get(workspace_id)).path)
+        return works_in(session.directory, (await self.workspaces().get(workspace_id)).path)
 
     @asynccontextmanager
     async def _using(self, workspace_id: str, *, start: bool = False) -> AsyncGenerator[SessionView]:
@@ -334,7 +334,7 @@ class WorkspaceTools:
         `ref` is a branch, tag, or commit, such as `main`; empty for the kind's own or the repository's `HEAD`.
         The workspace gets a new branch. Nothing runs in it until `session_start`.
         """
-        workspace = await self.workspaces().create(kind=kind, repo=repo, ref=ref, base=self.service.host.workspace)
+        workspace = await self.workspaces().create(kind=kind, repo=repo, ref=ref, base=self.service.host.directory)
         self.service.hub.publish(SessionsChanged())  # The sidebar lists its checkout.
         return f'Created workspace {workspace.id} at {workspace.path} on branch {workspace.branch}.'
 
@@ -486,7 +486,7 @@ def _prompt_only(text: str) -> None:
     command = expand_bare_command(text.strip())
     if command.startswith('!') or is_command_input(command):
         raise ValueError(
-            'Send prompts only. A `/command`, such as `/workspaces destroy`, would run in the workspace with no one '
+            'Send prompts only. A `/command`, such as `/worktrees destroy`, would run in the workspace with no one '
             'to confirm it, and a `!` shell line runs only in the terminal; ask the user to run it themselves.'
         )
 
