@@ -6,8 +6,8 @@ This module has to use numerous internal Pydantic APIs and is therefore brittle 
 from __future__ import annotations as _annotations
 
 import warnings
-from collections.abc import Awaitable, Callable, Collection, Iterator, Sequence
-from dataclasses import dataclass, field, replace
+from collections.abc import Awaitable, Callable, Collection, Sequence
+from dataclasses import dataclass, field
 from functools import cached_property, partial
 from inspect import Parameter, Signature, signature
 from typing import TYPE_CHECKING, Any, Concatenate, Literal, Self, cast, get_args, get_origin
@@ -101,13 +101,10 @@ class FunctionSchema:
     """
     secret_moving_kwargs: bool = False
     """Whether the schema of the arguments `**kwargs` takes has a serializer function of its own over a secret."""
-    argument_schemas: _ArgumentSchemas | None = None
-    """The parameters' schemas, to find the `val_json_bytes` that applies to a secret's bytes.
-
-    Set only where a model, dataclass or `TypedDict` outside the definitions sets `base64` or `hex`: elsewhere every
-    secret's bytes are UTF-8, and nothing is walked. It leaves out a parameter whose schema has a union with a
-    definition as a choice, which is sent as UTF-8 too.
-    """
+    secret_bytes_modes: dict[str, _BytesMode] = field(default_factory=dict[str, '_BytesMode'])
+    """The `val_json_bytes` every secret's bytes in a parameter are read with, where `_secret_bytes_mode` finds one."""
+    secret_bytes_kwargs_mode: _BytesMode | None = None
+    """`secret_bytes_modes` for the arguments `**kwargs` takes."""
     computed_parameter_serializers: dict[str, SchemaSerializer] = field(default_factory=dict[str, SchemaSerializer])
     """A serializer for each parameter whose schema has computed fields, for a `round_trip` `dump_json_parameters`."""
     computed_kwargs_serializer: SchemaSerializer | None = None
@@ -182,8 +179,6 @@ class FunctionSchema:
         as the secret. So the argument is also dumped in Python mode, which keeps the secrets, and each one is
         replaced by its value. A secret whose place in the JSON-mode dump can't be found, like one inside a `Json`
         value, stays masked, and a warning says so, once per tool. Every other argument is returned as it is.
-
-        Secret bytes are written with the `val_json_bytes` of their position, which is what `revalidate` reads them with.
         """
         if not (
             self.json_parameter_serializers
@@ -218,15 +213,14 @@ class FunctionSchema:
         self, name: str, value: Any, masked: list[str], *, by_alias: bool | None, round_trip: bool
     ) -> Any:
         """Dump one argument for `dump_json_parameters`."""
-        schemas = self.argument_schemas
         if name in self.parameter_fields or name == self.single_arg_name:
-            argument_schema = schemas and schemas.parameters.get(name)
             json_serializer = self.json_parameter_serializers.get(name)
             secret_serializer = self.secret_parameter_serializers.get(name)
             computed_serializer = self.computed_parameter_serializers.get(name)
             moves_secrets = name in self.secret_moving_parameters
+            bytes_mode = self.secret_bytes_modes.get(name)
         else:
-            argument_schema = schemas and schemas.kwargs
+            bytes_mode = self.secret_bytes_kwargs_mode
             json_serializer, secret_serializer = self.json_kwargs_serializer, self.secret_kwargs_serializer
             computed_serializer = self.computed_kwargs_serializer
             moves_secrets = self.secret_moving_kwargs
@@ -240,12 +234,8 @@ class FunctionSchema:
             # JSON string in `dumped`, so the secrets inside one stay masked. Computed fields are left out, so a secret
             # one returns stays masked: the durable unit computes it again.
             kept = serializer.to_python(value, by_alias=by_alias, exclude_computed_fields=True, warnings=False)
-            bytes_modes: dict[int, _BytesMode] = {}
-            if argument_schema is not None:
-                # `function_schema` sets no `val_json_bytes`, so the top level is UTF-8.
-                _find_bytes_modes(value, argument_schema, 'utf8', bytes_modes)
             dumped = _with_revealed_secrets(
-                dumped, kept, name, masked, by_position=not moves_secrets, bytes_modes=bytes_modes
+                dumped, kept, name, masked, by_position=not moves_secrets, bytes_mode=bytes_mode or 'utf8'
             )
         if not round_trip and json_serializer is not None:
             plain = serializer.to_python(value, mode='json', by_alias=by_alias, warnings=False)
@@ -459,7 +449,14 @@ def function_schema(
         secret_kwargs_serializer=secret_kwargs_serializer,
         secret_moving_parameters=secret_moving_parameters,
         secret_moving_kwargs=secret_moving_kwargs,
-        argument_schemas=arguments.without_definition_unions() if arguments.contains_inline(_sets_bytes_mode) else None,
+        secret_bytes_modes={
+            name: mode
+            for name, parameter_schema in arguments.parameters.items()
+            if name not in secret_moving_parameters and (mode := _secret_bytes_mode(parameter_schema)) is not None
+        },
+        secret_bytes_kwargs_mode=(
+            _secret_bytes_mode(arguments.kwargs) if arguments.kwargs is not None and not secret_moving_kwargs else None
+        ),
         computed_parameter_serializers=computed_parameter_serializers,
         computed_kwargs_serializer=computed_kwargs_serializer,
     )
@@ -549,13 +546,7 @@ def _with_left_out_fields(round_tripped: Any, plain: Any) -> Any:
 
 
 def _with_revealed_secrets(
-    dumped: Any,
-    kept: Any,
-    path: str,
-    masked: list[str],
-    *,
-    by_position: bool,
-    bytes_modes: dict[int, _BytesMode],
+    dumped: Any, kept: Any, path: str, masked: list[str], *, by_position: bool, bytes_mode: _BytesMode
 ) -> Any:
     """`dumped`, a JSON-mode dump, with each secret that `kept`, the Python-mode dump of the same value, holds revealed.
 
@@ -564,17 +555,14 @@ def _with_revealed_secrets(
     paired by position, only `by_position`: not when a serializer function of the argument's own may have reordered
     them in JSON mode. Where the two dumps differ in shape, as a `Json` value or a serializer that reads the mode makes
     them, `dumped` is kept, and the `path` to it is added to `masked` if `kept` holds a secret.
-
-    `bytes_modes` is what `_find_bytes_modes` found for the value.
     """
     if isinstance(kept, Secret | SecretStr | SecretBytes):
         # `isinstance` leaves `Secret`'s type parameter unknown.
-        secret = cast(Secret[Any] | SecretStr | SecretBytes, kept)
-        return _revealed_secret(dumped, secret, path, masked, bytes_modes.get(id(secret), 'utf8'))
+        return _revealed_secret(dumped, cast(Secret[Any] | SecretStr | SecretBytes, kept), path, masked, bytes_mode)
     if is_str_dict(dumped) and is_str_dict(kept) and (kept_values := _paired_values(dumped, kept)) is not None:
         return {
             key: _with_revealed_secrets(
-                value, kept_value, f'{path}.{key}', masked, by_position=by_position, bytes_modes=bytes_modes
+                value, kept_value, f'{path}.{key}', masked, by_position=by_position, bytes_mode=bytes_mode
             )
             for (key, value), kept_value in zip(dumped.items(), kept_values)
         }
@@ -587,7 +575,7 @@ def _with_revealed_secrets(
     ):
         return [
             _with_revealed_secrets(
-                item, kept_item, f'{path}[{index}]', masked, by_position=by_position, bytes_modes=bytes_modes
+                item, kept_item, f'{path}[{index}]', masked, by_position=by_position, bytes_mode=bytes_mode
             )
             for index, (item, kept_item) in enumerate(zip(dumped, kept_items))
         ]
@@ -597,11 +585,7 @@ def _with_revealed_secrets(
 
 
 def _revealed_secret(
-    dumped: Any,
-    secret: Secret[Any] | SecretStr | SecretBytes,
-    path: str,
-    masked: list[str],
-    bytes_mode: _BytesMode,
+    dumped: Any, secret: Secret[Any] | SecretStr | SecretBytes, path: str, masked: list[str], bytes_mode: _BytesMode
 ) -> Any:
     """`secret`'s value where `dumped` is Pydantic's mask for it, for `_with_revealed_secrets`.
 
@@ -618,91 +602,6 @@ def _revealed_secret(
     if dumped == to_json(mask).decode():
         masked.append(path)
     return dumped
-
-
-def _find_bytes_modes(
-    value: Any,
-    schema: core_schema.CoreSchema,
-    mode: _BytesMode,
-    modes: dict[int, _BytesMode],
-) -> None:
-    """Add to `modes` the `val_json_bytes` in effect for each secret in `value`, keyed by the secret's `id`.
-
-    Not `ser_json_bytes`: the dump is only read back by `revalidate`, and the two may differ.
-    As in pydantic-core, a model, dataclass or `TypedDict` is read with its schema's own `config`, and anything else
-    with the mode around it. A dataclass or `TypedDict` that sets none has the inherited mode written into that
-    `config`; a model inherits nothing. `value` is walked as validated, so aliases and serializers don't matter. A
-    secret that isn't found, or whose places disagree, is written as UTF-8.
-    """
-    value_id = id(value)  # Before `isinstance`, which leaves `Secret`'s type parameter unknown.
-    if isinstance(value, Secret | SecretBytes):
-        # One object in places that disagree, like one a hook put in both, falls back to UTF-8.
-        if modes.setdefault(value_id, mode) != mode:
-            modes[value_id] = 'utf8'
-        return
-    if schema['type'] == 'model' or schema['type'] == 'dataclass':
-        if not isinstance(value, schema['cls']):
-            return
-        mode = schema.get('config', {}).get('val_json_bytes', 'utf8')
-    elif schema['type'] == 'typed-dict':
-        mode = schema.get('config', {}).get('val_json_bytes', 'utf8')
-    for child, child_schema in _schema_children(value, schema):
-        _find_bytes_modes(child, child_schema, mode, modes)
-
-
-def _schema_children(value: Any, schema: core_schema.CoreSchema) -> Iterator[tuple[Any, core_schema.CoreSchema]]:
-    """Each part of `value` that a schema under `schema` may describe, with that schema.
-
-    Every choice of a union is tried: one that doesn't fit `value` yields nothing, or the walk stops at its class.
-    A reference to a definition is not followed: pydantic-core reads a definition with the config it is compiled under,
-    which may not be its position's, so its secrets are written as UTF-8, as they are without this walk.
-    """
-    match schema:
-        case {'type': 'model', 'root_model': True, 'schema': inner}:
-            yield value.root, inner
-        case {'type': 'model-fields' | 'dataclass-args' | 'typed-dict'}:
-            yield from _schema_fields(value, schema)
-        case {'type': 'list', 'items_schema': items} if issubclass(type(value), list):
-            # `issubclass`, as `isinstance` would leave the item type unknown.
-            yield from ((item, items) for item in value)
-        case {'type': 'tuple', 'items_schema': items} if issubclass(type(value), tuple):
-            variadic = schema.get('variadic_item_index')
-            for index, item in enumerate(value):
-                position = index if variadic is None else min(index, variadic)
-                if position < len(items):
-                    yield item, items[position]
-        case {'type': 'named-tuple', 'fields': fields} if issubclass(type(value), tuple):
-            yield from zip(value, (f['schema'] for f in fields))
-        case {'type': 'dict', 'values_schema': values} if issubclass(type(value), dict):
-            yield from ((item, values) for item in value.values())
-        case {'type': 'union', 'choices': choices}:
-            yield from ((value, choice[0] if isinstance(choice, tuple) else choice) for choice in choices)
-        case {'type': 'tagged-union', 'choices': choices}:
-            yield from ((value, choice) for choice in choices.values())
-        case {'schema': inner}:
-            # A wrapper, like a model, `nullable`, `default` or a validator function.
-            yield value, inner
-        case _:
-            pass
-
-
-def _schema_fields(
-    value: Any, schema: core_schema.ModelFieldsSchema | core_schema.DataclassArgsSchema | core_schema.TypedDictSchema
-) -> Iterator[tuple[Any, core_schema.CoreSchema]]:
-    """`_schema_children` for the fields of a model, dataclass or `TypedDict`, and its extra items."""
-    if schema['type'] == 'dataclass-args':
-        # An `InitVar` isn't stored on the instance.
-        yield from ((getattr(value, f['name']), f['schema']) for f in schema['fields'] if not f.get('init_only'))
-        return
-    if schema['type'] == 'model-fields':
-        fields, extra = value.__dict__, value.__pydantic_extra__
-    elif is_str_dict(value):
-        fields = extra = value
-    else:
-        return
-    yield from ((fields[name], f['schema']) for name, f in schema['fields'].items() if name in fields)
-    if extra and (extras_schema := schema.get('extras_schema')) is not None:
-        yield from ((item, extras_schema) for name, item in extra.items() if name not in schema['fields'])
 
 
 def _holds_secret(kept: Any) -> bool:
@@ -741,6 +640,127 @@ _SECRET_SERIALIZERS: tuple[Any, ...] = tuple(
 
 _BytesMode = Literal['utf8', 'base64', 'hex']
 
+_PLAIN_SCHEMA_TYPES = frozenset(
+    {
+        'none',
+        'bool',
+        'int',
+        'float',
+        'decimal',
+        'str',
+        'bytes',
+        'date',
+        'time',
+        'datetime',
+        'timedelta',
+        'literal',
+        'enum',
+        'uuid',
+        'url',
+        'multi-host-url',
+        'complex',
+    }
+)
+"""Schema types that read one JSON value with no code of the user's and no choice between schemas."""
+
+
+def _secret_bytes_mode(schema: core_schema.CoreSchema) -> _BytesMode | None:
+    """`base64` or `hex` where every secret's bytes in a value of `schema` are sure to be read with that mode.
+
+    Decided from the schema alone, so a value is never walked. `None`, which sends the bytes as they are, unless
+    `schema` is built only of models, dataclasses, `TypedDict`s, lists, tuples, dicts, optionals, defaults, secrets
+    and plain values: no union, definition, `Any`, validator function, `model_post_init` or extra field, each of which
+    could read a secret's bytes another way, or build a secret from text. Then a secret is read only by a `bytes`
+    schema with the `val_json_bytes` of the nearest model, dataclass or `TypedDict` around it, as in pydantic-core,
+    and where that is `base64` or `hex` for every one, non-empty UTF-8 text never reads back as the bytes it encodes.
+    """
+    modes: set[_BytesMode] = set()
+    if not _collect_secret_bytes_modes(schema, 'utf8', modes) or len(modes) != 1:
+        return None
+    (mode,) = modes
+    return None if mode == 'utf8' else mode
+
+
+def _is_stock_secret_bytes(schema: Any) -> bool:
+    """Whether `schema` is what Pydantic builds for `SecretBytes` or `Secret[bytes]`, not a subclass's own schema.
+
+    A schema of another shape may read the bytes some other way than `bytes` does.
+    """
+    children: list[Any]
+    match schema:
+        case {'type': 'bytes' | 'is-instance'}:
+            return True
+        case {'type': 'lax-or-strict', 'lax_schema': lax, 'strict_schema': strict}:
+            children = [lax, strict]
+        case {'type': 'json-or-python', 'json_schema': json_schema, 'python_schema': python_schema}:
+            children = [json_schema, python_schema]
+        case {'type': 'union', 'choices': choices}:
+            children = list(choices)
+        case {'type': 'function-after' | 'function-wrap', 'function': {'function': function}, 'schema': inner} if (
+            _is_secret_function(function)
+        ):
+            children = [inner]
+        case _:
+            return False
+    return all(_is_stock_secret_bytes(child) for child in children)
+
+
+def _is_secret_function(function: Any) -> bool:
+    """Whether `function` is one that Pydantic's schema for `SecretBytes` or `Secret[T]` validates with."""
+    if isinstance(function, type):
+        return issubclass(function, SecretBytes | Secret)
+    return getattr(function, '__qualname__', '').startswith('Secret.__get_pydantic_core_schema__')
+
+
+def _collect_secret_bytes_modes(schema: Any, mode: _BytesMode, modes: set[_BytesMode]) -> bool:
+    """Add to `modes` the mode of each secret over bytes in `schema`, read with `mode` unless a config says otherwise.
+
+    `False` where `schema` isn't built only as `_secret_bytes_mode` requires.
+    """
+    if not is_str_dict(schema):
+        return False
+    if _is_secret_schema(schema):
+        if not _contains_schema(schema, lambda node: node.get('type') == 'bytes', {}, set()):
+            return True
+        if not _is_stock_secret_bytes(schema):
+            return False
+        modes.add(mode)
+        return True
+    if schema.get('type') in _PLAIN_SCHEMA_TYPES:
+        return True
+    if schema.get('extra_behavior') == 'allow' or schema.get('post_init') or schema.get('custom_init'):
+        return False
+    if schema.get('type') in ('model', 'dataclass', 'typed-dict'):
+        config: dict[str, Any] = schema.get('config') or {}
+        if config.get('extra_fields_behavior') == 'allow':
+            return False
+        mode = config.get('val_json_bytes', 'utf8')
+    children = _bytes_mode_children(schema)
+    return children is not None and all(_collect_secret_bytes_modes(child, mode, modes) for child in children)
+
+
+def _bytes_mode_children(schema: dict[str, Any]) -> list[Any] | None:
+    """The schemas under `schema` that `_secret_bytes_mode` follows, or `None` where it doesn't follow `schema`."""
+    match schema:
+        case {'type': 'model' | 'dataclass' | 'nullable' | 'default', 'schema': inner}:
+            return [inner]
+        case {'type': 'model-fields' | 'typed-dict', 'fields': fields} if 'extras_schema' not in schema:
+            return [field_schema.get('schema') for field_schema in fields.values()]
+        case {'type': 'dataclass-args', 'fields': fields}:
+            return [field_schema.get('schema') for field_schema in fields]
+        case {'type': 'lax-or-strict', 'lax_schema': lax, 'strict_schema': strict}:
+            # Pydantic's own choice between two schemas of one type, by strictness.
+            return [lax, strict]
+        case {'type': 'list', 'items_schema': items}:
+            return [items]
+        case {'type': 'tuple', 'items_schema': items}:
+            return list(items)
+        case {'type': 'dict', 'keys_schema': keys, 'values_schema': values}:
+            return [keys, values]
+        case _:
+            return None
+
+
 _NON_SCHEMA_KEYS = frozenset({'metadata', 'serialization', 'default'})
 """Core schema keys whose values aren't validation schemas, so a `{'type': 'json'}` dict there isn't a `Json` value."""
 
@@ -758,7 +778,7 @@ class _ArgumentSchemas:
     parameters: dict[str, core_schema.CoreSchema]
     kwargs: core_schema.CoreSchema | None
     definitions: list[core_schema.CoreSchema]
-    definitions_by_ref: dict[str, core_schema.CoreSchema]
+    definitions_by_ref: dict[str, Any]
 
     @classmethod
     def of(cls, schema: core_schema.CoreSchema, single_arg_name: str | None) -> _ArgumentSchemas:
@@ -768,60 +788,11 @@ class _ArgumentSchemas:
             definitions = schema['definitions']
             arguments_schema = schema['schema']
         parameters, kwargs = _argument_schemas(arguments_schema, single_arg_name)
-        definitions_by_ref: dict[str, core_schema.CoreSchema] = {
-            definition['ref']: definition for definition in definitions if 'ref' in definition
-        }
+        definitions_by_ref = {definition['ref']: definition for definition in definitions if 'ref' in definition}
         return cls(parameters, kwargs, definitions, definitions_by_ref)
-
-    def without_definition_unions(self) -> _ArgumentSchemas:
-        """These schemas without each parameter, and `**kwargs`, with a union that has a definition as a choice.
-
-        The choice that validated a value can't be told from the others without following the definition, and a choice
-        outside it may read another mode.
-        """
-
-        def has_definition_choice(node: dict[str, Any]) -> bool:
-            match node:
-                case {'type': 'union', 'choices': choices}:
-                    # A choice is a schema, or a schema with its label.
-                    schemas: list[Any] = [choice[0] if isinstance(choice, tuple) else choice for choice in choices]
-                case {'type': 'tagged-union', 'choices': choices}:
-                    schemas = list(choices.values())
-                case _:
-                    return False
-            return any(_contains_schema(schema, _is_definition_ref, {}, set()) for schema in schemas)
-
-        parameters = {
-            name: schema
-            for name, schema in self.parameters.items()
-            if not _contains_schema(schema, has_definition_choice, {}, set())
-        }
-        kwargs = self.kwargs
-        if kwargs is not None and _contains_schema(kwargs, has_definition_choice, {}, set()):
-            kwargs = None
-        return replace(self, parameters=parameters, kwargs=kwargs)
-
-    def contains_inline(self, matches: Callable[[dict[str, Any]], bool]) -> bool:
-        """Whether a parameter's or `**kwargs`' schema has a node that `matches`, outside the definitions."""
-        schemas = [*self.parameters.values(), self.kwargs]
-        return any(_contains_schema(schema, matches, {}, set()) for schema in schemas)
 
     def contains(self, schema: Any, matches: Callable[[dict[str, Any]], bool]) -> bool:
         return _contains_schema(schema, matches, self.definitions_by_ref, set())
-
-
-def _is_definition_ref(node: dict[str, Any]) -> bool:
-    return node.get('type') == 'definition-ref'
-
-
-def _sets_bytes_mode(node: dict[str, Any]) -> bool:
-    """Whether `node` is a model, dataclass or `TypedDict` schema whose config reads bytes as `base64` or `hex`."""
-    config = node.get('config')
-    return (
-        node.get('type') in ('model', 'dataclass', 'typed-dict')
-        and is_str_dict(config)
-        and config.get('val_json_bytes') in ('base64', 'hex')
-    )
 
 
 def _argument_serializers(

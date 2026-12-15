@@ -7,8 +7,9 @@ import contextvars
 import copy
 import json
 import warnings
+from collections import OrderedDict
 from collections.abc import AsyncIterable, Callable, Sequence
-from dataclasses import InitVar, dataclass, field, replace
+from dataclasses import dataclass, field, replace
 from typing import Annotated, Any, Literal, NamedTuple, cast
 
 import pytest
@@ -27,7 +28,6 @@ from pydantic import (
     SecretBytes,
     SecretStr,
     SerializerFunctionWrapHandler,
-    Tag,
     TypeAdapter,
     ValidationError,
     computed_field,
@@ -35,20 +35,12 @@ from pydantic import (
     model_serializer,
     with_config,
 )
-from pydantic_core import to_json, to_jsonable_python
+from pydantic_core import SchemaValidator, core_schema, to_json, to_jsonable_python
 from typing_extensions import TypeAliasType, TypedDict
 
-from pydantic_ai import (
-    Agent,
-    ModelMessage,
-    ModelResponse,
-    RunContext,
-    TextPart,
-    ToolCallPart,
-    ToolReturnPart,
-    _function_schema,
-)
+from pydantic_ai import Agent, ModelMessage, ModelResponse, RunContext, TextPart, ToolCallPart, ToolReturnPart
 from pydantic_ai._enqueue import recording_unit_side_effects
+from pydantic_ai._function_schema import _secret_bytes_mode  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai._instrumentation import record_denied_tool_call
 from pydantic_ai.capabilities import AbstractCapability, Capability, ValidatedToolArgs
 from pydantic_ai.durable_exec import (
@@ -1041,447 +1033,6 @@ async def test_dump_json_function_args_pairs_a_reordered_dict_by_key():
     assert dumped == snapshot({'accounts': {'keys': {'2': 'key2', '1': 'key1'}, 'names': {'b': 'key-b', 'a': 'key-a'}}})
 
 
-class Base64Keys(BaseModel):
-    model_config = ConfigDict(ser_json_bytes='base64', val_json_bytes='base64')
-    key: SecretBytes
-    generic: Secret[bytes]
-    plain: bytes
-
-
-class HexKeys(BaseModel):
-    model_config = ConfigDict(ser_json_bytes='hex', val_json_bytes='hex')
-    key: SecretBytes
-    generic: Secret[bytes]
-    plain: bytes
-
-
-@dataclass
-@with_config(ConfigDict(ser_json_bytes='hex', val_json_bytes='hex'))
-class HexVault:
-    key: SecretBytes
-
-
-@with_config(ConfigDict(ser_json_bytes='base64', val_json_bytes='base64'))
-class Base64Note(TypedDict):
-    key: SecretBytes
-
-
-@with_config(ConfigDict(ser_json_bytes='base64', val_json_bytes='base64'))
-class Base64Label(TypedDict):
-    label: SecretBytes
-
-
-class Utf8Keys(BaseModel):
-    key: SecretBytes
-
-
-class Utf8Item(BaseModel):
-    key: SecretBytes
-
-
-class Utf8Note(BaseModel):
-    key: SecretBytes
-
-
-class HexRoot(RootModel[SecretBytes]):
-    model_config = ConfigDict(ser_json_bytes='hex', val_json_bytes='hex')
-
-
-class PlainNote(TypedDict):
-    key: SecretBytes
-
-
-@dataclass
-class PlainVault:
-    key: SecretBytes
-
-
-class KeyPair(NamedTuple):
-    key: SecretBytes
-
-
-class Base64Tree(BaseModel):
-    """Containers and wrapper schemas between the model's config and its secrets."""
-
-    model_config = ConfigDict(ser_json_bytes='base64', val_json_bytes='base64', extra='allow')
-    # Typing the extra items narrows `BaseModel`'s `dict[str, Any] | None`.
-    __pydantic_extra__: dict[str, SecretBytes] = Field(init=False)  # pyright: ignore[reportIncompatibleVariableOverride]
-
-    items: list[SecretBytes]
-    pair: tuple[SecretBytes, int]
-    many: tuple[SecretBytes, ...]
-    by_name: dict[str, SecretBytes]
-    by_number: dict[int, SecretBytes]
-    either: Utf8Item | SecretBytes | None = None
-    nested: HexRoot
-    checked: Annotated[SecretBytes, AfterValidator(lambda v: v)]
-    sized: tuple[SecretBytes] | tuple[SecretBytes, SecretBytes]
-    notes: list[Utf8Note | Base64Label]
-    inherited: tuple[PlainNote, PlainVault, KeyPair]
-
-
-class Cat(BaseModel):
-    model_config = ConfigDict(ser_json_bytes='hex', val_json_bytes='hex')
-    kind: Literal['cat']
-    key: SecretBytes
-
-
-class Dog(BaseModel):
-    kind: Literal['dog']
-    key: SecretBytes
-
-
-def store(
-    b64: Base64Keys,
-    hexed: HexKeys,
-    vault: HexVault,
-    note: Base64Note,
-    plain: Utf8Keys,
-    top: SecretBytes,
-    tree: Base64Tree,
-    pet: Annotated[Cat | Dog, Field(discriminator='kind')],
-) -> str:
-    return 'ok'  # pragma: no cover
-
-
-@pytest.mark.parametrize('round_trip', [False, True])
-async def test_dump_json_function_args_encodes_secret_bytes_as_their_position_does(round_trip: bool):
-    """A revealed `SecretBytes` or `Secret[bytes]` is written with the `val_json_bytes` that applies to its position.
-
-    That's the `config` of the nearest model, dataclass or `TypedDict`, which a nested model doesn't inherit. The
-    non-UTF-8 values can only cross as base64 or hex. Not a VCR test: no model request is involved.
-    """
-    toolset = FunctionToolset[None]([store])
-    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
-    tool = (await toolset.get_tools(ctx))['store']
-    keys = {'key': b'\xff\x00', 'generic': Secret(b'\xfe\x01'), 'plain': b'\xfd\x02'}
-    validated = tool.args_validator.validate_python(
-        {
-            'b64': keys,
-            'hexed': keys,
-            'vault': {'key': b'\xff\x00'},
-            'note': {'key': b'\xff\x00'},
-            'plain': {'key': b'text'},
-            'top': b'text',
-            'tree': {
-                'items': [b'\xff\x02'],
-                'pair': (b'\xff\x03', 1),
-                'many': (b'\xff\x04',),
-                'by_name': {'a': b'\xff\x05'},
-                'by_number': {1: b'\xff\x0b'},
-                'either': SecretBytes(b'\xff\x06'),
-                'nested': b'\xff\x07',
-                'checked': b'\xff\x08',
-                'sized': (b'\xff\x0c', b'\xff\x0d'),
-                'notes': [{'label': b'\xff\x0e'}, Utf8Note(key=SecretBytes(b'text'))],
-                'inherited': ({'key': b'\xff\x0f'}, {'key': b'\xff\x10'}, (b'\xff\x11',)),
-                'extra_key': b'\xff\x09',
-            },
-            'pet': {'kind': 'cat', 'key': b'\xff\x0a'},
-        }
-    )
-
-    dumped = dump_json_function_args(toolset, tool, validated, by_alias=True, round_trip=round_trip)
-
-    shipped = JSON_CODEC.load(dict[str, Any], JSON_CODEC.dump(dict[str, Any], dumped))
-    params = ToolsetCallToolParams('store', tool_args=shipped, ctx=ctx, tool=tool)
-    revalidated = (await revalidate_function_call(toolset, params, engine_spec=SPEC)).tool_args
-    assert _revealed(revalidated) == _revealed(validated)
-    assert dumped == snapshot(
-        {
-            'b64': {'key': '_wA=', 'generic': '_gE=', 'plain': '_QI='},
-            'hexed': {'key': 'ff00', 'generic': 'fe01', 'plain': 'fd02'},
-            'vault': {'key': 'ff00'},
-            'note': {'key': '_wA='},
-            'plain': {'key': b'text'},
-            'top': b'text',
-            'tree': {
-                'items': ['_wI='],
-                'pair': ['_wM=', 1],
-                'many': ['_wQ='],
-                'by_name': {'a': '_wU='},
-                'by_number': {'1': '_ws='},
-                'either': '_wY=',
-                'nested': 'ff07',
-                'checked': '_wg=',
-                'sized': ['_ww=', '_w0='],
-                'notes': [{'label': '_w4='}, {'key': b'text'}],
-                'inherited': [{'key': '_w8='}, {'key': '_xA='}, ['_xE=']],
-                'extra_key': '_wk=',
-            },
-            'pet': {'kind': 'cat', 'key': 'ff0a'},
-        }
-    )
-
-
-async def test_dump_json_function_args_writes_a_secret_shared_by_two_encodings_as_utf8():
-    """One `SecretBytes` object at two positions of an argument with different `val_json_bytes` is written as UTF-8.
-
-    A hook can put the same object in both, and the object alone doesn't say which position it's dumped at.
-    Not a VCR test: no model request is involved.
-    """
-
-    def copy_key(keys: tuple[Utf8Keys, Base64Note]) -> str:
-        return 'ok'  # pragma: no cover
-
-    toolset = FunctionToolset[None]([copy_key])
-    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
-    tool = (await toolset.get_tools(ctx))['copy_key']
-    shared = SecretBytes(b'text')
-
-    dumped = dump_json_function_args(
-        toolset, tool, {'keys': (Utf8Keys(key=shared), Base64Note(key=shared))}, by_alias=True
-    )
-
-    assert dumped == {'keys': [{'key': b'text'}, {'key': b'text'}]}
-
-
-class ReadsUtf8(BaseModel):
-    model_config = ConfigDict(ser_json_bytes='base64')
-    key: SecretBytes
-
-
-class ReadsBase64(BaseModel):
-    model_config = ConfigDict(val_json_bytes='base64')
-    key: SecretBytes
-
-
-@pytest.mark.parametrize(
-    'model,key,sent',
-    [
-        pytest.param(ReadsUtf8, b'text', b'text', id='written-base64-read-utf8'),
-        pytest.param(ReadsBase64, b'\xff\x00', '_wA=', id='written-utf8-read-base64'),
-    ],
-)
-async def test_dump_json_function_args_writes_secret_bytes_as_the_worker_reads_them(
-    model: type[ReadsUtf8] | type[ReadsBase64], key: bytes, sent: bytes | str
-):
-    """Where a model's `ser_json_bytes` and `val_json_bytes` differ, a secret is written with `val_json_bytes`.
-
-    The dump is only read back by the worker's validation. Where that reads UTF-8, the bytes are passed on as they
-    are. Not a VCR test: no model request is involved.
-    """
-
-    def use_key(keys: ReadsUtf8 | ReadsBase64) -> str:
-        return 'ok'  # pragma: no cover
-
-    toolset = FunctionToolset[None]([use_key])
-    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
-    tool = (await toolset.get_tools(ctx))['use_key']
-    validated = {'keys': model(key=SecretBytes(key))}
-
-    dumped = dump_json_function_args(toolset, tool, validated, by_alias=True)
-
-    assert dumped == {'keys': {'key': sent}}
-
-
-@with_config(ConfigDict(val_json_bytes='base64'))
-class Base64Pairs(TypedDict):
-    first: KeyPair
-    second: KeyPair
-
-
-Nested = TypeAliasType('Nested', 'list[Nested | SecretBytes]')
-
-
-@with_config(ConfigDict(val_json_bytes='base64'))
-class Base64Nest(TypedDict):
-    nest: Nested
-
-
-@with_config(ConfigDict(val_json_bytes='base64'))
-class Base64Mixed(TypedDict):
-    direct: SecretBytes
-    first: KeyPair
-    second: KeyPair
-
-
-def keep_pairs(pairs: Base64Pairs, nest: Base64Nest, mixed: Base64Mixed) -> str:
-    return 'ok'  # pragma: no cover
-
-
-async def test_dump_json_function_args_sends_secret_bytes_in_a_definition_as_they_are():
-    """A secret in a shared or recursive definition is sent as it is, however its container is configured.
-
-    pydantic-core reads a definition that sets no config of its own with the config of whatever it is compiled under, not
-    its position's, so there is no mode to write it with: it is sent as UTF-8, as before secret bytes were encoded. A
-    secret outside a definition, beside one, is still encoded. Not a VCR test: no model request is involved.
-    """
-    toolset = FunctionToolset[None]([keep_pairs])
-    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
-    tool = (await toolset.get_tools(ctx))['keep_pairs']
-    validated = tool.args_validator.validate_python(
-        {
-            'pairs': {'first': (b'text',), 'second': (b'text',)},
-            'nest': {'nest': [b'text', [b'text']]},
-            'mixed': {'direct': b'\xff\x00', 'first': (b'text',), 'second': (b'text',)},
-        }
-    )
-
-    dumped = dump_json_function_args(toolset, tool, validated, by_alias=True)
-
-    assert dumped == snapshot(
-        {
-            'pairs': {'first': [b'text'], 'second': [b'text']},
-            'nest': {'nest': [b'text', [b'text']]},
-            'mixed': {'direct': '_wA=', 'first': [b'text'], 'second': [b'text']},
-        }
-    )
-
-
-@with_config(ConfigDict(val_json_bytes='base64'))
-class Upload(TypedDict):
-    kind: Literal['upload']
-    key: SecretBytes
-
-
-class Stored(TypedDict):
-    kind: Literal['stored']
-    key: SecretBytes
-
-
-@with_config(ConfigDict(val_json_bytes='base64'))
-class Direct(TypedDict):
-    key: SecretBytes
-
-
-def save_item(
-    item: Upload | Stored,
-    backup: Stored,
-    direct: Direct,
-    tagged: Annotated[Upload | Stored, Field(discriminator='kind')],
-    # Left unset: a secret under labelled choices is masked whatever its mode. The parameter covers the choices' labels.
-    labeled: Annotated[Upload, Tag('upload')] | Annotated[Stored, Tag('stored')] | None = None,
-    **extra: Upload | Stored,
-) -> str:
-    return 'ok'  # pragma: no cover
-
-
-async def test_dump_json_function_args_sends_secret_bytes_as_they_are_where_a_union_has_a_definition():
-    """A parameter whose schema has a union with a shared choice is sent as it is, however its other choices are configured.
-
-    The choice that validated a value can't be told from the others without following the definition, and a choice
-    that reads `base64` would give its mode to a value that a shared `TypedDict` validated. Another parameter of the
-    same tool is still encoded. Not a VCR test: no model request is involved.
-    """
-    toolset = FunctionToolset[None]([save_item])
-    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
-    tool = (await toolset.get_tools(ctx))['save_item']
-    validated = tool.args_validator.validate_python(
-        {
-            'item': {'kind': 'stored', 'key': b'text'},
-            'backup': {'kind': 'stored', 'key': b'text'},
-            'direct': {'key': b'\xff\x00'},
-            'tagged': {'kind': 'stored', 'key': b'text'},
-            'spare': {'kind': 'stored', 'key': b'text'},
-        }
-    )
-
-    dumped = dump_json_function_args(toolset, tool, validated, by_alias=True)
-
-    assert dumped == snapshot(
-        {
-            'item': {'kind': 'stored', 'key': b'text'},
-            'backup': {'kind': 'stored', 'key': b'text'},
-            'direct': {'key': '_wA='},
-            'tagged': {'kind': 'stored', 'key': b'text'},
-            'labeled': None,
-            'spare': {'kind': 'stored', 'key': b'text'},
-        }
-    )
-
-
-class Lit(TypedDict):
-    kind: Literal['lit']
-    value: SecretStr
-
-
-class Call(TypedDict):
-    kind: Literal['call']
-    args: list[Expr]
-
-
-Expr = Annotated[Lit | Call, Field(discriminator='kind')]
-
-
-@with_config(ConfigDict(val_json_bytes='base64'))
-class Base64Program(TypedDict):
-    key: SecretBytes
-
-
-def run_expr(expr: Expr) -> str:
-    return 'ok'  # pragma: no cover
-
-
-def run_program(program: Base64Program, expr: Expr) -> str:
-    return 'ok'  # pragma: no cover
-
-
-@pytest.mark.parametrize(
-    'tool_function,walks',
-    [
-        pytest.param(run_expr, False, id='no-base64-or-hex'),
-        pytest.param(run_program, True, id='base64-beside-a-recursive-union-parameter'),
-    ],
-)
-async def test_dump_json_function_args_walks_only_where_a_position_sets_base64_or_hex(
-    tool_function: Callable[..., str], walks: bool, monkeypatch: pytest.MonkeyPatch
-):
-    """Arguments are walked for their secret bytes' modes only if a position outside a definition sets base64 or hex.
-
-    Where one does, a parameter whose schema has a union with a definition is not walked, so a recursive union costs
-    nothing, whatever its depth. Counting
-    calls rather than timing them, so the test doesn't depend on the runner. Not a VCR test: no model request is
-    involved.
-    """
-    walked: list[Any] = []
-    find_bytes_modes = _function_schema._find_bytes_modes  # pyright: ignore[reportPrivateUsage]
-
-    def count_walk(*args: Any) -> None:
-        walked.append(args)
-        find_bytes_modes(*args)
-
-    monkeypatch.setattr(_function_schema, '_find_bytes_modes', count_walk)
-    toolset = FunctionToolset[None]([tool_function])
-    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
-    tool = (await toolset.get_tools(ctx))[tool_function.__name__]
-    expr: dict[str, Any] = {'kind': 'lit', 'value': 'leaf'}
-    for _ in range(40):
-        expr = {'kind': 'call', 'args': [expr]}
-    arguments = {'expr': expr} if tool_function is run_expr else {'program': {'key': b'\xff\x00'}, 'expr': expr}
-    validated = tool.args_validator.validate_python(arguments)
-
-    dumped = dump_json_function_args(toolset, tool, validated, by_alias=True)
-
-    assert bool(walked) is walks
-    assert len(walked) <= 8
-    assert 'leaf' in to_json(dumped).decode()
-
-
-@dataclass
-@with_config(ConfigDict(val_json_bytes='base64'))
-class SaltedKey:
-    key: SecretBytes
-    salt: InitVar[str]
-
-
-async def test_dump_json_function_args_sends_a_secret_beside_an_init_var():
-    """A dataclass with an `InitVar`, which isn't stored on the instance, still sends the secret beside it.
-
-    Not a VCR test: no model request is involved.
-    """
-
-    def sign_in(login: SaltedKey) -> str:
-        return 'ok'  # pragma: no cover
-
-    toolset = FunctionToolset[None]([sign_in])
-    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
-    tool = (await toolset.get_tools(ctx))['sign_in']
-    validated = tool.args_validator.validate_python({'login': {'key': b'\xff\x00', 'salt': 'x'}})
-
-    assert dump_json_function_args(toolset, tool, validated, by_alias=True) == {'login': {'key': '_wA='}}
-
-
 async def test_dump_json_function_args_leaves_arguments_without_secrets_as_they_are():
     """A tool whose parameters take no secret or `Json` value gets back the arguments it was given, unchanged.
 
@@ -1917,3 +1468,488 @@ def test_a_denial_in_a_unit_that_carried_no_tracer_is_not_recorded() -> None:
     Not a VCR test: no provider request is involved.
     """
     record_denied_tool_call(DurableRunContext(None, run_id='run'), ToolCallPart('t', {}, tool_call_id='call-1'))
+
+
+class Base64Keys(BaseModel):
+    model_config = ConfigDict(ser_json_bytes='base64', val_json_bytes='base64')
+    key: SecretBytes
+    generic: Secret[bytes]
+    plain: bytes
+
+
+class HexKeys(BaseModel):
+    model_config = ConfigDict(ser_json_bytes='hex', val_json_bytes='hex')
+    key: SecretBytes
+    generic: Secret[bytes]
+
+
+@dataclass
+@with_config(ConfigDict(ser_json_bytes='hex', val_json_bytes='hex'))
+class HexVault:
+    key: SecretBytes
+
+
+@with_config(ConfigDict(ser_json_bytes='base64', val_json_bytes='base64'))
+class Base64Note(TypedDict):
+    key: SecretBytes
+
+
+class HexRoot(RootModel[SecretBytes]):
+    model_config = ConfigDict(ser_json_bytes='hex', val_json_bytes='hex')
+
+
+@with_config(ConfigDict(val_json_bytes='base64'))
+class Base64Label(TypedDict):
+    label: SecretBytes
+
+
+@with_config(ConfigDict(val_json_bytes='base64'))
+class Base64Item(TypedDict):
+    item: SecretBytes
+
+
+@with_config(ConfigDict(val_json_bytes='hex'))
+class HexItem(TypedDict):
+    item: SecretBytes
+
+
+@with_config(ConfigDict(val_json_bytes='base64'))
+class Base64Pair(TypedDict):
+    pair: Secret[bytes]
+
+
+@with_config(ConfigDict(val_json_bytes='hex'))
+class HexExtra(TypedDict):
+    extra: SecretBytes
+
+
+class Utf8Keys(BaseModel):
+    key: SecretBytes
+
+
+class PlainNote(TypedDict):
+    key: SecretBytes
+
+
+@dataclass
+class PlainVault:
+    key: SecretBytes
+
+
+class Base64Outer(BaseModel):
+    """A secret under a model, dataclass or `TypedDict` with no config of its own, which inherit the outer one."""
+
+    model_config = ConfigDict(val_json_bytes='base64')
+    own: SecretBytes
+    inherited: tuple[PlainNote, PlainVault]
+
+
+class ReadsUtf8(BaseModel):
+    model_config = ConfigDict(ser_json_bytes='base64')
+    key: SecretBytes
+
+
+class ReadsBase64(BaseModel):
+    model_config = ConfigDict(val_json_bytes='base64')
+    key: SecretBytes
+
+
+def store(
+    b64: Base64Keys,
+    hexed: HexKeys,
+    vault: HexVault,
+    note: Base64Note,
+    root: HexRoot,
+    maybe: Base64Label | None,
+    listed: list[Base64Item],
+    mapped: dict[str, HexItem],
+    paired: tuple[Base64Pair, int],
+    outer: Base64Outer,
+    utf8: Utf8Keys,
+    top: SecretBytes,
+    reads_utf8: ReadsUtf8,
+    reads_base64: ReadsBase64,
+    **extra: HexExtra,
+) -> str:
+    return 'ok'  # pragma: no cover
+
+
+@pytest.mark.parametrize('round_trip', [False, True])
+async def test_dump_json_function_args_encodes_secret_bytes_as_their_position_reads_them(round_trip: bool):
+    """A revealed `SecretBytes` or `Secret[bytes]` is written with the `val_json_bytes` its position is read with.
+
+    That is the `config` of the nearest model, dataclass or `TypedDict`, which a model doesn't inherit from the one
+    around it. The non-UTF-8 values can only cross as base64 or hex. Not a VCR test: no model request is involved.
+    """
+    toolset = FunctionToolset[None]([store])
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+    tool = (await toolset.get_tools(ctx))['store']
+    keys = {'key': b'\xff\x00', 'generic': Secret(b'\xfe\x01')}
+    validated = tool.args_validator.validate_python(
+        {
+            'b64': {**keys, 'plain': b'\xfd\x02'},
+            'hexed': keys,
+            'vault': {'key': b'\xff\x01'},
+            'note': {'key': b'\xff\x02'},
+            'root': b'\xff\x03',
+            'maybe': {'label': b'\xff\x04'},
+            'listed': [{'item': b'\xff\x05'}],
+            'mapped': {'a': {'item': b'\xff\x06'}},
+            'paired': ({'pair': Secret(b'\xff\x07')}, 1),
+            'outer': {'own': b'\xff\x08', 'inherited': ({'key': b'\xff\x09'}, {'key': b'\xff\x0a'})},
+            'utf8': {'key': b'text'},
+            'top': b'text',
+            'reads_utf8': {'key': b'text'},
+            'reads_base64': {'key': b'\xff\x0b'},
+            'spare': {'extra': b'\xff\x0c'},
+        }
+    )
+
+    dumped = dump_json_function_args(toolset, tool, validated, by_alias=True, round_trip=round_trip)
+
+    shipped = JSON_CODEC.load(dict[str, Any], JSON_CODEC.dump(dict[str, Any], dumped))
+    params = ToolsetCallToolParams('store', tool_args=shipped, ctx=ctx, tool=tool)
+    revalidated = (await revalidate_function_call(toolset, params, engine_spec=SPEC)).tool_args
+    assert _revealed(revalidated) == _revealed(validated)
+    assert dumped == snapshot(
+        {
+            'b64': {'key': '_wA=', 'generic': '_gE=', 'plain': '_QI='},
+            'hexed': {'key': 'ff00', 'generic': 'fe01'},
+            'vault': {'key': 'ff01'},
+            'note': {'key': '_wI='},
+            'root': 'ff03',
+            'maybe': {'label': '_wQ='},
+            'listed': [{'item': '_wU='}],
+            'mapped': {'a': {'item': 'ff06'}},
+            'paired': [{'pair': '_wc='}, 1],
+            'outer': {'own': '_wg=', 'inherited': [{'key': '_wk='}, {'key': '_wo='}]},
+            'utf8': {'key': b'text'},
+            'top': b'text',
+            'reads_utf8': {'key': b'text'},
+            'reads_base64': {'key': '_ws='},
+            'spare': {'extra': 'ff0c'},
+        }
+    )
+
+
+SECRET_BYTES_SCHEMA = TypeAdapter(SecretBytes).core_schema
+
+
+def _typed_dict(inner: core_schema.CoreSchema, ref: str | None = None, **config: Any) -> core_schema.TypedDictSchema:
+    return core_schema.typed_dict_schema(
+        {'k': core_schema.typed_dict_field(inner)}, ref=ref, config=core_schema.CoreConfig(**config) if config else None
+    )
+
+
+@pytest.mark.parametrize(
+    'schema,root_config,payload,read,mode',
+    [
+        pytest.param(
+            _typed_dict(SECRET_BYTES_SCHEMA, val_json_bytes='base64'),
+            None,
+            {'k': 'dGV4dA=='},
+            {'k': b'text'},
+            'base64',
+            id='config-of-the-nearest-typed-dict',
+        ),
+        pytest.param(
+            _typed_dict(core_schema.list_schema(SECRET_BYTES_SCHEMA), val_json_bytes='hex'),
+            None,
+            {'k': ['74657874']},
+            {'k': [b'text']},
+            'hex',
+            id='list-in-a-typed-dict',
+        ),
+        pytest.param(
+            _typed_dict(_typed_dict(SECRET_BYTES_SCHEMA), val_json_bytes='base64'),
+            None,
+            {'k': {'k': 'dGV4dA=='}},
+            {'k': {'k': b'dGV4dA=='}},
+            None,
+            id='an-inner-schema-without-config-is-not-given-the-outer-one',
+        ),
+        pytest.param(
+            _typed_dict(SECRET_BYTES_SCHEMA),
+            core_schema.CoreConfig(val_json_bytes='base64'),
+            {'k': 'dGV4dA=='},
+            {'k': b'dGV4dA=='},
+            None,
+            id='a-config-the-schema-is-built-under-is-not-the-typed-dicts',
+        ),
+        pytest.param(
+            core_schema.definitions_schema(
+                _typed_dict(core_schema.definition_reference_schema('r'), val_json_bytes='base64'),
+                [_typed_dict(SECRET_BYTES_SCHEMA, ref='r')],
+            ),
+            None,
+            {'k': {'k': 'dGV4dA=='}},
+            {'k': {'k': b'dGV4dA=='}},
+            None,
+            id='a-definition-is-not-read-with-the-config-of-where-it-is-used',
+        ),
+        pytest.param(
+            core_schema.definitions_schema(
+                _typed_dict(core_schema.definition_reference_schema('r')),
+                [_typed_dict(SECRET_BYTES_SCHEMA, ref='r', val_json_bytes='base64')],
+            ),
+            None,
+            {'k': {'k': 'dGV4dA=='}},
+            {'k': {'k': b'text'}},
+            None,
+            id='a-definition-reads-with-its-own-config',
+        ),
+        pytest.param(
+            core_schema.typed_dict_schema(
+                {
+                    'a': core_schema.typed_dict_field(SECRET_BYTES_SCHEMA),
+                    'b': core_schema.typed_dict_field(_typed_dict(SECRET_BYTES_SCHEMA, val_json_bytes='hex')),
+                },
+                config=core_schema.CoreConfig(val_json_bytes='base64'),
+            ),
+            None,
+            {'a': 'dGV4dA==', 'b': {'k': '74657874'}},
+            {'a': b'text', 'b': {'k': b'text'}},
+            None,
+            id='secrets-read-with-different-modes',
+        ),
+    ],
+)
+def test_secret_bytes_mode_follows_how_pydantic_core_reads_a_position(
+    schema: Any, root_config: Any, payload: Any, read: Any, mode: Any
+):
+    """A mode is found only where pydantic-core reads every secret of a schema with one non-UTF-8 mode.
+
+    Each case is read by a real `SchemaValidator`, so the rule can't drift from pydantic-core: a position is read with
+    the `val_json_bytes` of its own schema's config, never an enclosing one's or the root's, and a definition is read
+    as built. Not a VCR test: no model request is involved.
+    """
+    assert _revealed(SchemaValidator(schema, root_config).validate_python(payload)) == read
+    assert _secret_bytes_mode(schema) == mode
+
+
+@with_config(ConfigDict(val_json_bytes='base64'))
+class Upload(TypedDict):
+    kind: Literal['upload']
+    key: SecretBytes
+
+
+class Stored(TypedDict):
+    kind: Literal['stored']
+    key: SecretBytes
+
+
+class KeyPair(NamedTuple):
+    key: SecretBytes
+
+
+@with_config(ConfigDict(val_json_bytes='base64'))
+class Base64Pairs(TypedDict):
+    first: KeyPair
+    second: KeyPair
+
+
+Nested = TypeAliasType('Nested', 'list[Nested | SecretBytes]')
+
+
+@with_config(ConfigDict(val_json_bytes='base64'))
+class Base64Nest(TypedDict):
+    nest: Nested
+
+
+def keep_secret(key: SecretBytes) -> SecretBytes:
+    return key
+
+
+@with_config(ConfigDict(val_json_bytes='base64'))
+class Checked(TypedDict):
+    key: Annotated[SecretBytes, AfterValidator(keep_secret)]
+
+
+class Extras(BaseModel):
+    model_config = ConfigDict(val_json_bytes='base64', extra='allow')
+    key: SecretBytes
+
+
+class AfterInit(BaseModel):
+    model_config = ConfigDict(val_json_bytes='base64')
+    key: SecretBytes
+
+    def model_post_init(self, context: Any) -> None:
+        """Runs user code after validation, which may read the secret another way."""
+
+
+class Anything(BaseModel):
+    model_config = ConfigDict(val_json_bytes='base64')
+    key: SecretBytes
+    other: Any
+
+
+class MixedModes(BaseModel):
+    model_config = ConfigDict(val_json_bytes='base64')
+    key: SecretBytes
+    inner: HexKeys
+
+
+class Reordered(BaseModel):
+    model_config = ConfigDict(val_json_bytes='base64')
+    keys: dict[str, SecretBytes]
+
+    @field_serializer('keys')
+    def reverse(self, keys: dict[str, SecretBytes]) -> dict[str, SecretBytes]:
+        return dict(reversed(keys.items()))
+
+
+class Base64Pointer(BaseModel):
+    model_config = ConfigDict(val_json_bytes='base64')
+    key: SecretBytes
+
+
+def union_with_an_ordered_dict(item: Upload | OrderedDict[str, SecretBytes]) -> str:
+    return 'ok'  # pragma: no cover
+
+
+def union_with_a_shared_type(item: Upload | Stored, backup: Stored) -> str:
+    return 'ok'  # pragma: no cover
+
+
+def one_object_in_two_modes(pair: tuple[Base64Pointer, Utf8Keys]) -> str:
+    return 'ok'  # pragma: no cover
+
+
+def named_tuple_used_twice(pairs: Base64Pairs) -> str:
+    return 'ok'  # pragma: no cover
+
+
+def recursive_alias(nest: Base64Nest) -> str:
+    return 'ok'  # pragma: no cover
+
+
+def validated_secret(checked: Checked) -> str:
+    return 'ok'  # pragma: no cover
+
+
+def extra_fields(extras: Extras) -> str:
+    return 'ok'  # pragma: no cover
+
+
+def model_post_init_hook(after_init: AfterInit) -> str:
+    return 'ok'  # pragma: no cover
+
+
+def any_field(anything: Anything) -> str:
+    return 'ok'  # pragma: no cover
+
+
+def mixed_modes(mixed: MixedModes) -> str:
+    return 'ok'  # pragma: no cover
+
+
+def reordering_serializer(reordered: Reordered) -> str:
+    return 'ok'  # pragma: no cover
+
+
+SHARED_KEY = SecretBytes(b'text')
+
+
+@pytest.mark.parametrize(
+    'function,arguments,sent',
+    [
+        pytest.param(
+            union_with_an_ordered_dict,
+            {'item': {'key': b'text'}},
+            {'item': {'key': b'text'}},
+            id='union-with-an-ordered-dict',
+        ),
+        pytest.param(
+            union_with_a_shared_type,
+            {'item': {'kind': 'stored', 'key': b'text'}, 'backup': {'kind': 'stored', 'key': b'text'}},
+            {'item': {'kind': 'stored', 'key': b'text'}, 'backup': {'kind': 'stored', 'key': b'text'}},
+            id='union-with-a-shared-type',
+        ),
+        pytest.param(
+            one_object_in_two_modes,
+            {'pair': (Base64Pointer(key=SHARED_KEY), Utf8Keys(key=SHARED_KEY))},
+            {'pair': [{'key': b'text'}, {'key': b'text'}]},
+            id='one-object-in-two-modes',
+        ),
+        pytest.param(
+            named_tuple_used_twice,
+            {'pairs': {'first': (b'text',), 'second': (b'text',)}},
+            {'pairs': {'first': [b'text'], 'second': [b'text']}},
+            id='named-tuple-used-twice',
+        ),
+        pytest.param(
+            recursive_alias,
+            {'nest': {'nest': [b'text', [b'text']]}},
+            {'nest': {'nest': [b'text', [b'text']]}},
+            id='recursive-alias',
+        ),
+        pytest.param(
+            validated_secret, {'checked': {'key': b'text'}}, {'checked': {'key': b'text'}}, id='validator-function'
+        ),
+        pytest.param(extra_fields, {'extras': {'key': b'text'}}, {'extras': {'key': b'text'}}, id='extra-fields'),
+        pytest.param(
+            model_post_init_hook,
+            {'after_init': {'key': b'text'}},
+            {'after_init': {'key': b'text'}},
+            id='model-post-init',
+        ),
+        pytest.param(
+            any_field,
+            {'anything': {'key': b'text', 'other': SecretBytes(b'text')}},
+            {'anything': {'key': b'text', 'other': b'text'}},
+            id='any',
+        ),
+        pytest.param(
+            mixed_modes,
+            {'mixed': {'key': b'text', 'inner': {'key': b'text', 'generic': Secret(b'text')}}},
+            {'mixed': {'key': b'text', 'inner': {'key': b'text', 'generic': b'text'}}},
+            id='mixed-modes',
+        ),
+        pytest.param(
+            reordering_serializer,
+            {'reordered': {'keys': {'a': b'a', 'b': b'b'}}},
+            {'reordered': {'keys': {'b': b'b', 'a': b'a'}}},
+            id='serializer-that-reorders',
+        ),
+    ],
+)
+async def test_dump_json_function_args_sends_secret_bytes_as_they_are_where_the_schema_does_not_decide_a_mode(
+    function: Callable[..., str], arguments: dict[str, Any], sent: dict[str, Any]
+):
+    """A parameter that isn't built only of models, dataclasses, `TypedDict`s, containers and plain values keeps its bytes.
+
+    That's a union, a shared or recursive type, a validator, extra fields, `Any`, code that runs after
+    validation, a serializer that moves a secret, and positions that read with different modes. No mode is found for
+    it, so the bytes go as they did before: for the first two cases, what `main` sent for the value that a choice other
+    than the first validated, and for one object at two places. Not a VCR test: no model request is involved.
+    """
+    toolset = FunctionToolset[None]([function])
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+    tool = (await toolset.get_tools(ctx))[function.__name__]
+    function_schema = toolset.tools[function.__name__].function_schema
+    assert function_schema.secret_bytes_modes == {}
+    assert function_schema.secret_bytes_kwargs_mode is None
+
+    validated = tool.args_validator.validate_python(arguments)
+
+    assert dump_json_function_args(toolset, tool, validated, by_alias=True) == sent
+
+
+def encode_each(first: Base64Pointer, second: Utf8Keys) -> str:
+    return 'ok'  # pragma: no cover
+
+
+async def test_dump_json_function_args_decides_a_mode_for_each_parameter():
+    """One secret object in two parameters is written as each of them reads it.
+
+    Not a VCR test: no model request is involved.
+    """
+    toolset = FunctionToolset[None]([encode_each])
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+    tool = (await toolset.get_tools(ctx))['encode_each']
+    validated = {'first': Base64Pointer(key=SHARED_KEY), 'second': Utf8Keys(key=SHARED_KEY)}
+
+    dumped = dump_json_function_args(toolset, tool, validated, by_alias=True)
+
+    assert dumped == {'first': {'key': 'dGV4dA=='}, 'second': {'key': b'text'}}
