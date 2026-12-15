@@ -348,6 +348,8 @@ async def test_saved_vllm_connection_keeps_working_and_migrates(
     # Only the deprecated `vllm:` prefix keeps vLLM's profile (#17828).
     server = OpenAICompatibleProvider('openai-compatible', base_url='http://lab:8000/v1', api_key='lab-secret')
     assert migrated.profile == OpenAIChatModel('my/model', provider=server).profile != legacy.profile
+    # A self-hosted server may serve an open-weight model under a closed model's name.
+    assert compatible.model('openai-compatible:gpt-4o').profile.get('may_tokenize_special_tokens_in_content') is True
     assert api_keys.key_users(name='LAB_KEY', store=store) == ['openai-compatible', 'vllm']
 
 

@@ -26,6 +26,7 @@ from typing_extensions import override
 
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.models.openai import OpenAIChatModel
+from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.providers.openai import OpenAIAPIKey
 from pydantic_ai.providers.openai_compatible import OpenAICompatibleProvider
 from pydantic_ai.providers.vllm import VLLMProvider
@@ -210,8 +211,13 @@ def model(name: str, *, base_url: str | None = None) -> 'OpenAIChatModel | Anthr
         root = (base_url or api_url(connection.url)).rstrip('/').removesuffix('/v1')
         return AnthropicModel(ref.name, provider=CompatibleProvider(base_url=root, api_key=key))
     # A deprecated `vllm:` model keeps its provider name, which decides what its saved history sends back, and vLLM's
-    # profile; any other server gets core's OpenAI-compatible defaults.
-    profile = VLLMProvider.model_profile if ref.provider in DEPRECATED_CONNECTIONS else None
+    # profile. Any other server gets core's OpenAI-compatible defaults, but may serve an open-weight model under a
+    # closed model's name, so its chat-template special tokens are still escaped.
+    profile = (
+        VLLMProvider.model_profile
+        if ref.provider in DEPRECATED_CONNECTIONS
+        else ModelProfile(may_tokenize_special_tokens_in_content=True)
+    )
     openai = RetryingProvider(ref.provider, base_url=base_url or api_url(connection.url), api_key=key, profile=profile)
     return OpenAIChatModel(ref.name, provider=openai)
 
