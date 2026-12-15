@@ -159,7 +159,7 @@ class LivePrompt:
             remember_busy_delivery=lambda mode: self.remember_busy_delivery(mode),
             edit=self.edit_queue_entry,
             discard=self.discard,
-            steer=self._steered,
+            steer=self._steered_and_followed,
             paste=self.paste,
             set_notice=self._set_notice,
             on_toggle=self._clear_question_focus,
@@ -918,6 +918,12 @@ class LivePrompt:
         command = expand_bare_command(text)
         return self.steer is not None and can_steer(command) and self.steer(command)
 
+    def _steered_and_followed(self, text: str) -> bool:
+        """Steer as `_steered` does, then show the response, as steering the draft does."""
+        if steered := self._steered(text):
+            self.output.view.follow()
+        return steered
+
     def steer_draft(self) -> None:
         """Send the draft to the active run now, or accept it as Enter would when it cannot steer."""
         text = self.buffer.text.strip()
@@ -1369,14 +1375,15 @@ class LivePrompt:
 
         def resized() -> None:
             self.output.resize_notice()
-            loop.call_soon_threadsafe(self.paint)
+            self.paint()
 
         original = self.console.file
         self._opened = True
         self.console.file = self.output
         try:
             with (
-                resize_notifications(resized),
+                # The handler can interrupt a paint holding the surface's lock in this same thread.
+                resize_notifications(lambda: loop.call_soon_threadsafe(resized)),
                 holding_output(self.output.held),
                 keyboard_hints(lambda: self.keyboard_labels()),
             ):

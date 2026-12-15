@@ -312,7 +312,7 @@ def test_only_nonempty_assistant_text_refreshes_age() -> None:
     status.observe(PartDeltaEvent(index=0, delta=TextPartDelta(' world')))
     assert status.last_text_at == 142
     child = Status(last_text_at=999, model='child')
-    status.subagent = lambda: child
+    status.sub_agent = lambda: child
     now = 150
     assert status.text() == 'last text: 8s'
     now = 100
@@ -484,7 +484,7 @@ async def test_child_text_never_refreshes_the_main_clock_or_borrows_it(tmp_path:
             group.create_task(shell.run_turn(TurnStart(text='parent')))
             await asyncio.wait_for(child_started.wait(), timeout=10)
             assert shell.status.last_text_at == 100
-            assert shell.status.subagent() is not None
+            assert shell.status.sub_agent() is not None
             assert ('last text: 50s' in shell.status.text()) is enabled
             release.set()
         assert shell.status.last_text_at == 200
