@@ -1136,8 +1136,12 @@ Sub-agent 'worker' exceeded its 0.05s time budget. Treat this as a recoverable o
         worker = Agent(TestModel(custom_output_text='W'), name='worker')
 
         def parent_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-            if not any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
+            returned = sum(isinstance(part, ToolReturnPart) for message in messages for part in message.parts)
+            if returned == 0:
                 return ModelResponse(parts=[ToolCallPart('list_tasks', {}, tool_call_id='list')])
+            if returned < 3:
+                args = {'agent_name': 'worker', 'task': 't'}
+                return ModelResponse(parts=[ToolCallPart('delegate_task', args, tool_call_id=f'delegate{returned}')])
             return ModelResponse(parts=[TextPart('all done')])
 
         parent: Agent[object, str] = Agent(
@@ -1151,7 +1155,12 @@ Sub-agent 'worker' exceeded its 0.05s time budget. Treat this as a recoverable o
             for message in result.all_messages()
             for part in message.parts
             if isinstance(part, ToolReturnPart)
-        ] == ['list_tasks']
+        ] == ['list_tasks', 'delegate_task', 'delegate_task']
+        # `list_tasks` used no slot: the one delegation after it was admitted (task control starts it in the
+        # background, so its result is a receipt), and only the next was over budget.
+        first, second = _delegate_returns(result)
+        assert 'is running in the background' in first
+        assert "Delegate budget for 'worker' is exhausted" in second
 
     @pytest.mark.parametrize('hook_before_sub_agents', [True, False], ids=['ordered before', 'ordered after'])
     async def test_a_delegation_over_max_calls_is_an_ordinary_tool_result(self, hook_before_sub_agents: bool) -> None:
@@ -1200,11 +1209,12 @@ Sub-agent 'worker' exceeded its 0.05s time budget. Treat this as a recoverable o
         # second run actually delegates again.
         first = await Agent(_delegate_then_finish('worker'), capabilities=[capability]).run('go')
         second = await Agent(_delegate_then_finish('worker'), capabilities=[capability]).run('go')
-        # A fresh run starts the budget over: each delegation succeeds, none is exhausted.
+        third = await Agent(_delegate_then_finish('worker'), capabilities=[capability]).run('go')
+        # A fresh run starts the budget over: each delegation succeeds, none is exhausted, however many runs
+        # went before it on the shared capability.
         assert _delegate_returns(first) == ['W']
         assert _delegate_returns(second) == ['W']
-        # Each run counts on its own `for_run` copy, so nothing is left on the shared capability.
-        assert capability._calls == {}  # pyright: ignore[reportPrivateUsage]
+        assert _delegate_returns(third) == ['W']
 
     async def test_on_failure_makes_child_failure_soft(self) -> None:
         def boom(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -1304,7 +1314,7 @@ steer: decide\
         worker = Agent(FunctionModel(worker_fn), name='worker')
 
         # Two delegations issued in a single parent model step run concurrently; the charge
-        # `SubAgents.before_tool_execute` takes before its first await must still cap them at max_calls=1.
+        # `CountedDelegations.call_tool` takes before its first await must still cap them at max_calls=1.
         step = {'n': 0}
 
         def parent_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -1474,6 +1484,9 @@ steer: decide\
     async def test_a_refused_delegation_retries_as_the_bare_tool_does(self) -> None:
         """A refusal the delegate tool raises reaches the run as the tool's own `ModelRetry`, despite the charge.
 
+        The call is charged against `worker`'s `max_calls`, and the refusal, raised before the delegation starts, gives
+        the slot back, so every retry is charged and refunded alike.
+
         Each refusal counts against `max_retries` and isn't a tool call in the run's usage, and the one that runs out
         reaches every capability's `on_tool_execute_error`, as when the toolset is registered without `SubAgents`.
         """
@@ -1497,7 +1510,8 @@ steer: decide\
         def parent_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             if any(isinstance(part, ToolReturnPart) and part.outcome == 'failed' for part in messages[-1].parts):
                 return ModelResponse(parts=[TextPart('all done')])
-            return ModelResponse(parts=[ToolCallPart('delegate_task', {'agent_name': 'ghost', 'task': 't'})])
+            args = {'agent_name': 'worker', 'task': 't', 'working_directory': 'elsewhere'}
+            return ModelResponse(parts=[ToolCallPart('delegate_task', args)])
 
         worker = Agent(TestModel(custom_output_text='W'), name='worker')
         with_capability: Agent[object, str] = Agent(
@@ -1521,7 +1535,7 @@ steer: decide\
             FunctionModel(parent_fn), toolsets=[bare_toolset], capabilities=[ReportExhausted()]
         )
 
-        unknown = "Unknown sub-agent 'ghost'. Available sub-agents: worker."
+        refused = '`working_directory` requires `SubAgents(workspace_resolver=...)`.'
         for agent in (with_capability, bare):
             result = await agent.run('go')
             outcomes = [
@@ -1530,14 +1544,17 @@ steer: decide\
                 for part in message.parts
                 if isinstance(part, ToolReturnPart)
             ]
-            assert outcomes == [('retried', unknown), ('retried', unknown), ('failed', f'gave up: {unknown}')]
+            assert outcomes == [('retried', refused), ('retried', refused), ('failed', f'gave up: {refused}')]
             assert result.usage.tool_calls == 0
 
     @pytest.mark.parametrize('skip_before_sub_agents', [True, False], ids=['ordered before', 'ordered after'])
     async def test_a_delegation_another_capability_skips_does_not_use_a_max_calls_slot(
         self, skip_before_sub_agents: bool
     ) -> None:
-        """Ordered after `SubAgents`, the skip gives back the slot it charged; ordered before, none was charged."""
+        """A skip stops the call before `CountedDelegations.call_tool`, which sits inside every capability's hooks.
+
+        So the skipped delegation is never charged, wherever the skipping capability is ordered.
+        """
 
         @dataclass
         class SkipFirst(AbstractCapability[object]):

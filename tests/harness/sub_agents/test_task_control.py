@@ -3043,6 +3043,26 @@ class TestTaskControlTelemetry:
         assert first.endswith('child output')
         assert "Delegate budget for 'alpha' is exhausted" in second
 
+    async def test_max_calls_counts_a_delegation_made_through_an_owners_alias(self) -> None:
+        # The alias resolves to the owner's `alpha` before the budget is looked up, so both calls charge `alpha`.
+        parent = Agent(
+            scripted(
+                call('delegate_task', agent_name='scout', task='One.'),
+                call('delegate_task', agent_name='scout', task='Two.'),
+                lambda messages: text(' | '.join(tool_returns(messages))),
+            ),
+            capabilities=[controlled()],
+        )
+        owner = DelegationTasks(agents={'alpha': researcher(max_calls=1)}, aliases={'scout': 'alpha'})
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            async with owner.opened():
+                with owner.bind():
+                    result = await parent.run('Go.')
+
+        first, second = result.output.split(' | ')
+        assert first.endswith('child output')
+        assert "Delegate budget for 'alpha' is exhausted" in second
+
     async def test_a_remote_task_nobody_picks_up_is_a_span(self) -> None:
         parent, _ = remote_parent(
             InMemoryTransport(),

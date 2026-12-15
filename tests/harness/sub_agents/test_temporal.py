@@ -701,8 +701,8 @@ async def test_max_calls_counts_each_run_in_workflow_code(client: Client) -> Non
 
     The tool refuses the first delegation in its activity, before it starts, and the result it records gives the slot
     back, on the original run and on every replay alike. The two delegations after it run in separate activities, and
-    only one is allowed. Two runs with the same `run_id`, as a
-    business key gives them, each get a fresh budget, and no counts are left on the worker. Each workflow task
+    only one is allowed. Three runs with the same `run_id`,
+    as a business key gives them, each get a fresh budget, so none is left over for the next. Each workflow task
     replays the run from history, which rebuilds the count.
     """
     exhausted = (
@@ -718,7 +718,7 @@ async def test_max_calls_counts_each_run_in_workflow_code(client: Client) -> Non
         workflow_runner=SandboxedWorkflowRunner(restrictions=_RESTRICTIONS),
         max_cached_workflows=0,
     ):
-        for attempt in (1, 2):
+        for attempt in (1, 2, 3):
             outputs.append(
                 await client.execute_workflow(
                     MaxCallsWorkflow.run,
@@ -731,8 +731,7 @@ async def test_max_calls_counts_each_run_in_workflow_code(client: Client) -> Non
     refused = '{"error":"`working_directory` requires `SubAgents(workspace_resolver=...)`."}'
     # The usage counts the call refused over budget, as when the tool refused it in its activity, but not the one the
     # tool refused with a retry, as for any tool that raises `ModelRetry`.
-    assert outputs == [f'{refused} | from the worker | {exhausted} (2 tool calls)'] * 2
-    assert budgeted_sub_agents._calls == {}  # pyright: ignore[reportPrivateUsage]
+    assert outputs == [f'{refused} | from the worker | {exhausted} (2 tool calls)'] * 3
 
     history = await client.get_workflow_handle('test_subagents_temporal_max_calls_2').fetch_history()
     replay = await Replayer(
