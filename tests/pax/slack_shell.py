@@ -117,5 +117,5 @@ def script(
     texts: list[TextInputResult] | None = None,
 ) -> Script:
     scripted = Script(lists=[*lists, CLOSE], choices=choices or [], texts=texts or [])
-    show_through(monkeypatch, scripted.runners)
+    show_through(scripted.runners)
     return scripted

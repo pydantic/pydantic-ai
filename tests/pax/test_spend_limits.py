@@ -370,7 +370,7 @@ async def test_configure_opens_the_settings_menu(monkeypatch: pytest.MonkeyPatch
     script = Script(
         [pick('budgets'), MenuResult(cancelled=True)], [], [typed('[{"usd": "2", "window": "conversation"}]')]
     )
-    show_through(monkeypatch, script.runners)
+    show_through(script.runners)
     assert await plugin.configure() == 'Saved Budgets.'
     assert saved == [{'budgets': [{'window': 'conversation', 'usd': '2'}]}]
 

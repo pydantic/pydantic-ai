@@ -18,6 +18,7 @@ from pydantic_ai_pax import warm_imports
 from pydantic_ai_pax.config import Settings, credential_store
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from tests.pax.cli_runner import CliRunner
+from tests.pax.menu_script import stop_showing
 
 # Keep browser-only fixtures out of ordinary test collection.
 collect_ignore: list[str] = ['browser'] if os.environ.get('PAX_BROWSER_TESTS') != '1' else []
@@ -71,6 +72,13 @@ def fake_gh(tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.Monkey
 
     monkeypatch.setattr('pydantic_ai_pax.builtin_plugins.github.OPEN_BROWSER', open_browser)
     return fake
+
+
+@pytest.fixture(autouse=True)
+def scripted_dialogs_end() -> Iterator[None]:
+    """End the test's `show_through` runners, so the next test shows dialogs in the terminal again."""
+    yield
+    stop_showing()
 
 
 @pytest.fixture(autouse=True)

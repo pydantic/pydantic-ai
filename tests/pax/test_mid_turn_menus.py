@@ -962,7 +962,7 @@ async def test_auto_compact_menu_reloads_mid_turn_and_args_queue(
 
     monkeypatch.setattr('pydantic_ai_pax.ui.prompt.live_prompt.PromptSurface', Surface)
     script = Script([pick('compact_at'), MenuResult(cancelled=True)], [pick('70%')], [])
-    show_through(monkeypatch, script.runners)
+    show_through(script.runners)
 
     compaction_decl = next(plugin for plugin in DEFAULT_PLUGINS if plugin.id == 'compaction')
     store = SettingsStore(tmp_path / 'config.db')

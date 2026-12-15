@@ -72,7 +72,7 @@ def script(
 ) -> Script:
     """Drive the terminal menu and its actions' dialogs."""
     scripted = Script(lists=[*lists, CLOSE], choices=choices or [], texts=texts or [])
-    show_through(monkeypatch, scripted.runners)
+    show_through(scripted.runners)
     return scripted
 
 

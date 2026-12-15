@@ -140,7 +140,7 @@ def script(
 ) -> Script:
     """Drive the declared menu in the terminal: its list, and the widgets its actions' dialogs show."""
     scripted = Script(lists=[*lists, CLOSE], choices=choices or [], texts=texts or [])
-    show_through(monkeypatch, scripted.runners)
+    show_through(scripted.runners)
     return scripted
 
 
@@ -487,7 +487,7 @@ async def test_edits_saved_before_the_menu_fails_still_apply(tmp_path: Path, mon
             raise RuntimeError('terminal went away')
         return scripted.run_list(menu)  # pyright: ignore[reportArgumentType]
 
-    show_through(monkeypatch, replace(scripted.runners, run_list=fail_after_the_edit))
+    show_through(replace(scripted.runners, run_list=fail_after_the_edit))
     with pytest.raises(RuntimeError, match='terminal went away'):
         await shell.loader.configure('posthog')
     assert shell.saved()['read_only'] is False
@@ -581,7 +581,7 @@ async def test_no_browser_sign_in_loads_without_tools_and_says_how(tmp_path: Pat
 async def test_posthog_login_signs_in_and_the_next_run_connects_without_a_reload(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    show_through(monkeypatch, Script(lists=[], choices=[UNTIL_CLOSED], texts=[]).runners)
+    show_through(Script(lists=[], choices=[UNTIL_CLOSED], texts=[]).runners)
     shell = Shell(tmp_path, {'auth': 'browser', 'url': EU_URL}, terminal=False)
     await shell.loader.enable('posthog')
     assert await shell.run_capability() is None

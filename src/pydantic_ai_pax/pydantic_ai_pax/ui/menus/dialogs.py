@@ -6,7 +6,6 @@ import threading
 import warnings
 from collections.abc import Awaitable, Callable, Generator, Sequence
 from contextlib import contextmanager
-from contextvars import ContextVar
 from functools import partial
 from itertools import pairwise
 
@@ -50,17 +49,21 @@ def _dialog_key(widget: Menu | TextInput | Pager, context: HintContext, actions:
     return key
 
 
-_RUNNERS = ContextVar[Runners]('runners', default=TERMINAL)
+_shown_through: list[Runners] = []
+"""The runners of each open `use_runners` block, innermost last."""
 
 
 @contextmanager
 def use_runners(runners: Runners) -> Generator[None]:
-    """Show terminal dialogs and menus through `runners` within the block, such as scripted ones in tests."""
-    token = _RUNNERS.set(runners)
+    """Show terminal dialogs and menus through `runners` within the block, such as scripted ones in tests.
+
+    It applies in every task and thread, including ones started before the block, as plugins' are.
+    """
+    _shown_through.append(runners)
     try:
         yield
     finally:
-        _RUNNERS.reset(token)
+        _shown_through.remove(runners)
 
 
 # TODO(1.0): remove with the module-level `RUNNERS` here and in `plugins.sign_in`.
@@ -87,7 +90,7 @@ def runners_attribute(module: str, name: str) -> Runners:
 
 def current_runners() -> Runners:
     """The runners `use_runners` set, else the real terminal's."""
-    return deprecated_runners(globals()) or _RUNNERS.get()
+    return deprecated_runners(globals()) or (_shown_through[-1] if _shown_through else TERMINAL)
 
 
 def __getattr__(name: str) -> object:

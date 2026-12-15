@@ -191,7 +191,7 @@ async def test_sign_out_and_the_session_start_notice() -> None:
 
 async def test_the_shared_command(monkeypatch: pytest.MonkeyPatch) -> None:
     service = Service()
-    show_through(monkeypatch, runners(UNTIL_CLOSED))
+    show_through(runners(UNTIL_CLOSED))
     command = sign_in_command('example', service)
     commands = Commands()
     commands.register_many([command])
@@ -470,18 +470,25 @@ def test_sign_in_required_error_is_a_user_error() -> None:
 async def test_dialogs_go_by_keyword_and_the_method_can_follow_settings() -> None:
     service = Service()
     with pytest.warns(PydanticAIDeprecationWarning, match='Pass `dialogs` to `wait_for_sign_in` by keyword'):
-        assert await wait_for_sign_in(service, ScriptedDialogs([Finish()]))  # pyright: ignore[reportCallIssue]
+        assert await wait_for_sign_in(service, ScriptedDialogs([Finish()]))  # pyright: ignore[reportDeprecated]
     with pytest.warns(PydanticAIDeprecationWarning, match='Pass `dialogs` to `sign_in_now` by keyword'):
-        assert await sign_in_now(service, ScriptedDialogs([Finish()])) == 'Signed in to Example.'  # pyright: ignore[reportCallIssue]
+        assert await sign_in_now(service, ScriptedDialogs([Finish()])) == 'Signed in to Example.'  # pyright: ignore[reportDeprecated]
     with pytest.warns(PydanticAIDeprecationWarning, match='Pass `dialogs` to `run_subcommand` by keyword'):
-        assert await run_subcommand(service, ['status'], None) == 'Signed in to Example.'  # pyright: ignore[reportCallIssue]
+        assert await run_subcommand(service, ['status'], None) == 'Signed in to Example.'  # pyright: ignore[reportDeprecated]
     with pytest.raises(TypeError, match="multiple values for argument 'dialogs'"):
-        await sign_in_now(service, None, dialogs=None)  # pyright: ignore[reportCallIssue]
+        await sign_in_now(service, None, dialogs=ScriptedDialogs([]))  # pyright: ignore[reportCallIssue]
     assert await run_subcommand(lambda: service, ['logout']) == (
         'Signed out of Example. Run /example login to sign in again.'
     )
+    resolved: list[Service] = []
+
+    def when_settings_allow() -> Service:
+        resolved.append(service)
+        return service
+
     commands = Commands()
-    commands.register_many([sign_in_command('example', lambda: service)])
+    commands.register_many([sign_in_command('example', when_settings_allow)])
+    assert resolved == []  # Building the command does not need the method yet.
     assert await commands.execute_async('/example') == 'Not signed in to Example. Run /example login to sign in.'
 
 

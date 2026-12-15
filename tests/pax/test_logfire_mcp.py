@@ -112,7 +112,7 @@ def script(
 ) -> Script:
     """Drive the declared menu in the terminal: its list, then each dialog an action opens."""
     scripted = Script(lists=[*lists, CLOSE], choices=choices or [], texts=texts or [])
-    show_through(monkeypatch, scripted.runners)
+    show_through(scripted.runners)
     return scripted
 
 
@@ -124,7 +124,7 @@ def watch_highlights(monkeypatch: pytest.MonkeyPatch, shown: Script) -> list[obj
         highlighted.append(menu.highlighted.value if menu.highlighted else None)
         return shown.run_choice(menu)
 
-    show_through(monkeypatch, Runners(run_list=shown.run_list, run_choice=watch, run_text=shown.run_text))
+    show_through(Runners(run_list=shown.run_list, run_choice=watch, run_text=shown.run_text))
     return highlighted
 
 
@@ -508,7 +508,7 @@ def logfire_command(
 
 def waiting(monkeypatch: pytest.MonkeyPatch, *screens: MenuResult) -> None:
     """Answer `/logfire login`'s waiting screens in the terminal."""
-    show_through(monkeypatch, Script(lists=[], choices=list(screens), texts=[]).runners)
+    show_through(Script(lists=[], choices=list(screens), texts=[]).runners)
 
 
 async def test_login_signs_in_now_behind_the_waiting_screen(monkeypatch: pytest.MonkeyPatch) -> None:

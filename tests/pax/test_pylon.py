@@ -350,7 +350,7 @@ class TestSettingsMenu:
             choices=[pick('false'), pick('false'), pick('browser'), UNTIL_CLOSED],
             texts=[],
         )
-        show_through(monkeypatch, script.runners)
+        show_through(script.runners)
         assert (await loaded.plugin.configure()).splitlines() == [
             'Pylon read-only tools: false. Applies from the next run.',
             'Pylon server instructions: false. Applies from the next run.',
@@ -365,7 +365,7 @@ class TestSettingsMenu:
     async def test_key_row_opens_the_key_picker_and_reopens_the_menu(self, monkeypatch: pytest.MonkeyPatch) -> None:
         api_keys.save_key(name='SHARED_PYLON', value='secret')
         script = Script(lists=[pick('key'), CLOSE], choices=[pick('SHARED_PYLON')], texts=[])
-        show_through(monkeypatch, script.runners)
+        show_through(script.runners)
         assert await make_plugin(terminal=True).plugin.configure() == 'Pylon connects with SHARED_PYLON from /keys.'
         assert script.opened == ['list', 'choice', 'list'], 'the menu comes back after the picker'
 
@@ -374,7 +374,7 @@ class TestSettingsMenu:
         save_credentials(account='pylon', value='{"token": {"name": "SHARED_PYLON"}}')
         loaded = make_plugin({'read_only': False}, terminal=True)
         script = Script(lists=[reset('key'), reset('read_only'), CLOSE], choices=[], texts=[])
-        show_through(monkeypatch, script.runners)
+        show_through(script.runners)
         assert (await loaded.plugin.configure()).splitlines() == [
             'Pylon no longer uses a /keys entry; runs get no Pylon tools until you choose one.',
             'Pylon read-only tools: true. Applies from the next run.',
@@ -383,7 +383,7 @@ class TestSettingsMenu:
         assert 'SHARED_PYLON' in api_keys.load_keys(), 'the key itself stays in /keys'
 
     async def test_closing_without_changes(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        show_through(monkeypatch, Script(lists=[pick('auth'), CLOSE], choices=[CLOSE], texts=[]).runners)
+        show_through(Script(lists=[pick('auth'), CLOSE], choices=[CLOSE], texts=[]).runners)
         assert await make_plugin(terminal=True).plugin.configure() == 'Pylon settings: nothing changed.'
 
     async def test_configure_outside_a_terminal_explains_how(self) -> None:
@@ -396,7 +396,7 @@ class TestSettingsMenu:
         save_credentials(account='pylon', value='{"token": {"name": "SHARED_PYLON"}}')
         loaded = make_plugin(terminal=True)
         script = Script(lists=[pick('read_only'), CLOSE], choices=[pick('false')], texts=[])
-        show_through(monkeypatch, script.runners)
+        show_through(script.runners)
         assert await loaded.plugin.configure() == 'Pylon read-only tools: false. Applies from the next run.'
         assert not (await built(loaded)).read_only, 'no reload needed'
 
@@ -412,7 +412,7 @@ class TestShellIntegration:
     async def test_enabling_opens_the_settings_menu(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
         store = SettingsStore(tmp_path / 'settings.db')
         script = Script(lists=[pick('read_only'), CLOSE], choices=[pick('false')], texts=[])
-        show_through(monkeypatch, script.runners)
+        show_through(script.runners)
         plugins = loader(store, terminal=True)
         assert await plugins.command(['enable', 'pylon']) == (
             'Enabled pylon.\nPylon read-only tools: false. Applies from the next run.'
@@ -425,14 +425,12 @@ class TestShellIntegration:
         plugins = loader(SettingsStore(tmp_path / 'settings.db'), terminal=True)
         await plugins.enable('pylon')
         assert plugins.configurable('pylon')
-        show_through(monkeypatch, Script(lists=[CLOSE], choices=[], texts=[]).runners)
+        show_through(Script(lists=[CLOSE], choices=[], texts=[]).runners)
         assert await plugins.command(['configure', 'pylon']) == 'Pylon settings: nothing changed.'
 
     async def test_saved_settings_survive_a_reload(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
         store = SettingsStore(tmp_path / 'settings.db')
-        show_through(
-            monkeypatch, Script(lists=[pick('auth'), CLOSE], choices=[pick('browser'), UNTIL_CLOSED], texts=[]).runners
-        )
+        show_through(Script(lists=[pick('auth'), CLOSE], choices=[pick('browser'), UNTIL_CLOSED], texts=[]).runners)
         plugins = loader(store, terminal=True)
         await plugins.command(['enable', 'pylon'])
         await plugins.reload('pylon')
@@ -457,7 +455,7 @@ class TestShellIntegration:
         assert 'no key yet' in await command(loaded, 'status')
         assert await command(loaded) == await command(loaded, 'status'), 'bare /pylon reports, as /posthog does'
         script = Script(lists=[], choices=[], texts=[TextInputResult(cancelled=True), typed('secret')])
-        show_through(monkeypatch, script.runners)
+        show_through(script.runners)
         assert await command(loaded, 'key') == 'Pylon key unchanged.'
         assert await command(loaded, 'key') == 'Pylon connects with PYLON_ACCESS_TOKEN from /keys.'
         assert script.opened == ['text', 'text']
@@ -481,7 +479,7 @@ class TestShellIntegration:
     async def test_login_and_logout_apply_to_the_next_run_without_a_reload(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        show_through(monkeypatch, Script(lists=[], choices=[UNTIL_CLOSED], texts=[]).runners)
+        show_through(Script(lists=[], choices=[UNTIL_CLOSED], texts=[]).runners)
         loaded = make_plugin({'auth': 'browser'})
         assert await for_run(loaded) is None
         assert await command(loaded, 'login') == 'Signed in to Pylon.'
@@ -492,7 +490,7 @@ class TestShellIntegration:
         assert SignIn.attempts == 1
 
     async def test_login_cancelled_or_failed(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        show_through(monkeypatch, Script(lists=[], choices=[CLOSE, UNTIL_CLOSED], texts=[]).runners)
+        show_through(Script(lists=[], choices=[CLOSE, UNTIL_CLOSED], texts=[]).runners)
         SignIn.unfinished = True
         loaded = make_plugin({'auth': 'browser'})
         with anyio.fail_after(5):

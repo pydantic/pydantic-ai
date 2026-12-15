@@ -1025,7 +1025,7 @@ async def test_variables_key_is_kept_apart_from_another_builds_settings(
         requires={key: frozenset({'fleet-control'}) for key in leftovers},
     )
     scripted = Script(lists=[pick('variables_key'), MenuResult(cancelled=True)], choices=[], texts=[typed('MY_KEY')])
-    show_through(monkeypatch, scripted.runners)
+    show_through(scripted.runners)
     save_key(name='MY_KEY', value='lf-read-variables-key')
     try:
         await loader.load_all()
@@ -1089,7 +1089,7 @@ async def test_menu_saves_every_option_and_reloads_with_them(
         texts=[typed('my-clai'), typed('LOGFIRE_API_KEY_TEAM')],
     )
     save_key(name='LOGFIRE_API_KEY_TEAM', value='lf-read-variables-key')
-    show_through(monkeypatch, scripted.runners)
+    show_through(scripted.runners)
     loader, store = observability_loader(tmp_path)
     try:
         await loader.load_all()
@@ -1130,7 +1130,7 @@ async def test_closing_the_menu_unchanged_keeps_the_running_plugin(
     tmp_path: Path, recorder: Recorder, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     scripted = Script(lists=[MenuResult(cancelled=True)], choices=[], texts=[])
-    show_through(monkeypatch, scripted.runners)
+    show_through(scripted.runners)
     loader, _ = observability_loader(tmp_path)
     try:
         await loader.load_all()

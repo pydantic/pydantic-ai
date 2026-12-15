@@ -143,7 +143,7 @@ def script(
 ) -> Script:
     """Script the terminal settings menu's widgets, its actions' dialogs included."""
     scripted = Script(lists=[*lists, CLOSE], choices=choices or [], texts=texts or [])
-    show_through(monkeypatch, scripted.runners)
+    show_through(scripted.runners)
     return scripted
 
 
@@ -349,7 +349,7 @@ async def test_signed_out_adds_no_tools_and_says_how_to_sign_in_without_a_browse
 async def test_notion_login_signs_in_and_the_next_run_connects_without_a_reload(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    show_through(monkeypatch, Script(lists=[], choices=[UNTIL_CLOSED], texts=[]).runners)
+    show_through(Script(lists=[], choices=[UNTIL_CLOSED], texts=[]).runners)
     shell = Shell(tmp_path)
     await shell.loader.enable('notion')
     assert await shell.run('/notion') == SIGNED_OUT
@@ -374,7 +374,7 @@ async def test_notion_login_cancelled_or_failed_stays_signed_out(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error: Exception | None, unfinished: bool, message: str
 ) -> None:
     SignIn.error, SignIn.unfinished = error, unfinished
-    show_through(monkeypatch, Script(lists=[], choices=[CLOSE], texts=[]).runners)
+    show_through(Script(lists=[], choices=[CLOSE], texts=[]).runners)
     shell = Shell(tmp_path)
     await shell.loader.enable('notion')
     with anyio.fail_after(5):

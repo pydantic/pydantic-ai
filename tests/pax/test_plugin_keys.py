@@ -136,7 +136,7 @@ async def test_check_refuses_a_picked_or_typed_value_the_service_would_reject(mo
     )
     api_keys.delete_key(name='DEMO_TOKEN')
     # A check that raises, as they used to, still refuses the value.
-    with pytest.warns(PydanticAIDeprecationWarning, match='return the problem instead'):
+    with pytest.warns(PydanticAIDeprecationWarning, match='Key check `reject_bots` raises `ValueError`'):
         with pytest.raises(ValueError, match='Bot tokens are refused'):
             await choose_key(
                 name='DEMO_TOKEN', label='Demo token', dialogs=ScriptedDialogs([Pick(value='BOT')]), check=reject_bots

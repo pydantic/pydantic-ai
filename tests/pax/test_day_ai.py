@@ -137,7 +137,7 @@ def script(
     texts: list[TextInputResult] | None = None,
 ) -> Script:
     scripted = Script(lists=[*lists, CLOSE], choices=choices or [], texts=texts or [])
-    show_through(monkeypatch, scripted.runners)
+    show_through(scripted.runners)
     return scripted
 
 
@@ -324,7 +324,7 @@ async def test_esc_cancels_an_unfinished_sign_in_and_leaves_day_ai_signed_out(
 async def test_day_ai_login_signs_in_and_the_next_run_connects_without_a_reload(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    show_through(monkeypatch, Script(lists=[], choices=[UNTIL_CLOSED, UNTIL_CLOSED], texts=[]).runners)
+    show_through(Script(lists=[], choices=[UNTIL_CLOSED, UNTIL_CLOSED], texts=[]).runners)
     shell = Shell(tmp_path, settings={'auth': 'oauth'})
     await shell.loader.enable('day_ai')
     assert await shell.run_capability() is None
@@ -493,7 +493,7 @@ async def test_cancelling_configure_cancels_an_open_key_picker(tmp_path: Path, m
         return TextInputResult(cancelled=True)
 
     shown = script(monkeypatch, lists=[pick('auth')], choices=[pick('key')])
-    show_through(monkeypatch, Runners(run_list=shown.run_list, run_choice=shown.run_choice, run_text=run_text))
+    show_through(Runners(run_list=shown.run_list, run_choice=shown.run_choice, run_text=run_text))
     with anyio.fail_after(10):
         async with anyio.create_task_group() as tasks:
             tasks.start_soon(shell.loader.configure, 'day_ai')

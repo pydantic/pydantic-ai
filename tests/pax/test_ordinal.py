@@ -155,7 +155,7 @@ def script(
 ) -> Script:
     """Answer the terminal settings menu's widgets in order, its actions' dialogs included; the list closes after `lists`."""
     scripted = Script(lists=[*lists, CLOSE], choices=choices or [], texts=texts or [])
-    show_through(monkeypatch, scripted.runners)
+    show_through(scripted.runners)
     return scripted
 
 
@@ -656,7 +656,7 @@ async def test_an_invalid_key_choice_is_reported_at_session_start(
 async def test_ordinal_login_signs_in_and_the_next_run_connects_without_a_reload(
     vault: Vault, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    show_through(monkeypatch, Script(lists=[], choices=[UNTIL_CLOSED], texts=[]).runners)
+    show_through(Script(lists=[], choices=[UNTIL_CLOSED], texts=[]).runners)
     shell = Shell(tmp_path, {'sign_in': 'browser'})
     await shell.loader.enable('ordinal')
     assert await shell.run_capability() is None

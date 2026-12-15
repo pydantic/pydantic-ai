@@ -308,7 +308,7 @@ async def test_input_command_resets_every_input_setting_and_hands_key_tests_to_t
     with pytest.raises(ValueError, match='Key testing needs the terminal composer'):
         await runtime.commands.execute_async('/input test')
     # The bare command opens setup, whose Test row hands capture to the same composer.
-    show_through(monkeypatch, Script(lists=[pick('test')], choices=[], texts=[]).runners)
+    show_through(Script(lists=[pick('test')], choices=[], texts=[]).runners)
     async with editor() as (live, _, _):
         runtime.editor = live
         assert await runtime.commands.execute_async('/input test') == 'Test a key now. Ctrl+G closes.'

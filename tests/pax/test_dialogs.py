@@ -532,9 +532,9 @@ async def test_the_deprecated_runners_global_still_shows_terminal_dialogs() -> N
 async def test_a_declared_menu_is_what_configure_shows(monkeypatch: pytest.MonkeyPatch) -> None:
     declared = plugin(Declared, terminal=True)
     assert declared.settings_menu() is not None
-    show_through(monkeypatch, Script([pick('name'), CLOSED], [], [typed('grace')]).runners)
+    show_through(Script([pick('name'), CLOSED], [], [typed('grace')]).runners)
     assert await declared.configure() == 'Saved Name.'
-    show_through(monkeypatch, Script([CLOSED], [], []).runners)
+    show_through(Script([CLOSED], [], []).runners)
     assert await declared.configure() == 'Sample settings: nothing changed.'
 
 

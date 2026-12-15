@@ -2,11 +2,10 @@
 
 import time
 from collections.abc import Iterator
-from contextvars import ContextVar
+from contextlib import ExitStack
 from io import StringIO
 from pathlib import Path
 
-import pytest
 from rich.console import Console
 from termflow.tui import MenuItem
 from termflow.tui.menu import Menu, MenuResult
@@ -14,7 +13,7 @@ from termflow.tui.textinput import TextInput, TextInputResult
 
 from pydantic_ai_pax.cli.command_context import CommandContext
 from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.ui.menus import dialogs
+from pydantic_ai_pax.ui.menus.dialogs import use_runners
 from pydantic_ai_pax.ui.menus.field_menu import Runners
 from pydantic_ai_pax.ui.menus.menu_worker import worker_stopping
 
@@ -33,12 +32,17 @@ def make_context(tmp_path: Path) -> tuple[CommandContext, list[str]]:
     return context, applied
 
 
-def show_through(monkeypatch: pytest.MonkeyPatch, runners: Runners) -> None:
-    """Show terminal dialogs and menus through `runners` for the rest of the test, in every task and thread.
+_SHOWING = ExitStack()
 
-    `use_runners` sets them for one block of one task; a test's fixtures and background loops need them throughout.
-    """
-    monkeypatch.setattr(dialogs, '_RUNNERS', ContextVar('runners', default=runners))
+
+def show_through(runners: Runners) -> None:
+    """Show terminal dialogs and menus through `runners` for the rest of the test: a `use_runners` block it ends."""
+    _SHOWING.enter_context(use_runners(runners))
+
+
+def stop_showing() -> None:
+    """End every `show_through`, as each test does."""
+    _SHOWING.close()
 
 
 def pick(value: object) -> MenuResult:

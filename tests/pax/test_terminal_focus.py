@@ -193,7 +193,7 @@ async def test_restarts_are_refused_while_other_sessions_run_turns(
             # Bare `/update` can still show its read-only status and channel while an install is refused; its
             # Update action says why and stays in the menu.
             shown = Script(lists=[pick(VERSION), MenuResult(cancelled=True)], choices=[], texts=[])
-            show_through(monkeypatch, shown.runners)
+            show_through(shown.runners)
             home.updates.fetch = lambda channel: home.updates.current.version
             home.updates.spawn = lambda work: work()
             assert (
@@ -222,7 +222,7 @@ async def test_a_session_shown_in_the_terminal_restarts_pax(tmp_path: Path, monk
     """A hidden session cannot open a terminal menu or restart Pax; the shown session can restart."""
     desk = Desk(tmp_path)
     home, terminal = desk.home, desk.terminal
-    show_through(monkeypatch, Script(lists=[MenuResult(cancelled=True)], choices=[], texts=[]).runners)
+    show_through(Script(lists=[MenuResult(cancelled=True)], choices=[], texts=[]).runners)
     home.updates.fetch = lambda channel: home.updates.current.version
     home.updates.spawn = lambda work: work()
 

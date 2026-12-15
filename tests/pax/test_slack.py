@@ -290,7 +290,7 @@ async def test_closing_the_menu_mid_pick_cancels_the_key_prompt(monkeypatch: pyt
         return MenuResult(cancelled=True)
 
     shown = script(monkeypatch, lists=[pick('token')])
-    show_through(monkeypatch, Runners(run_list=shown.run_list, run_choice=run_choice))
+    show_through(Runners(run_list=shown.run_list, run_choice=run_choice))
     app = await shell()
     async with anyio.create_task_group() as group:
         group.start_soon(app.plugins.command, ['configure', 'slack'])

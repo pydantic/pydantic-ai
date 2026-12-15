@@ -97,7 +97,7 @@ async def test_the_terminal_waiting_screen_closes_once_gh_finishes(
     shell = Shell(tmp_path, {'login': 'key'}, terminal=True)
     await shell.loader.enable('github')
     shown = Script(lists=[pick('login'), CLOSE], choices=[pick('gh'), UNTIL_CLOSED], texts=[])
-    show_through(monkeypatch, shown.runners)
+    show_through(shown.runners)
     with anyio.fail_after(20):
         assert await shell.loader.configure('github') == (
             'Signed in to GitHub as octocat.\nGitHub uses your GitHub CLI login for github.com.'
@@ -127,7 +127,7 @@ async def test_signed_in_gh_loads_without_a_warning(
 ) -> None:
     fake_gh.sign_in()
     shell = Shell(tmp_path, terminal=True)
-    show_through(monkeypatch, Script(lists=[CLOSE], choices=[], texts=[]).runners)
+    show_through(Script(lists=[CLOSE], choices=[], texts=[]).runners)
     assert await shell.loader.command(['enable', 'github']) == 'Enabled github.\nGitHub: nothing changed.'
     assert shell.output.getvalue() == ''
 

@@ -12,11 +12,11 @@ OAuth; `pydantic_ai_pax.pkce.PKCESignIn` and Logfire's device sign-in are others
 
 import warnings
 from collections.abc import Awaitable, Callable
-from functools import wraps
-from typing import ParamSpec, Protocol, TypeVar, cast
+from typing import Protocol, overload
 
 from anyio import to_thread
 from rich.console import Console
+from typing_extensions import deprecated
 
 from pydantic_ai.exceptions import PydanticAIDeprecationWarning, UserError
 from pydantic_ai.models._transport_errors import redact_echoed_header_value
@@ -128,9 +128,6 @@ async def warn_if_signed_out(method: SignInMethod, console: Console) -> bool:
     return bool(signed_in)
 
 
-_P = ParamSpec('_P')
-_R = TypeVar('_R')
-
 _Method = SignInMethod | Callable[[], SignInMethod]
 """A `SignInMethod`, or a zero-argument callable returning one when it depends on current plugin settings."""
 
@@ -139,38 +136,38 @@ def __getattr__(name: str) -> object:
     return runners_attribute(__name__, name)
 
 
-# TODO(1.0): remove, leaving `dialogs` keyword-only.
-def _keyword_dialogs(position: int) -> Callable[[Callable[_P, Awaitable[_R]]], Callable[_P, Awaitable[_R]]]:
-    """Still accept `dialogs` at its old position, with a deprecation warning."""
-
-    def decorate(function: Callable[_P, Awaitable[_R]]) -> Callable[_P, Awaitable[_R]]:
-        name = getattr(function, '__name__', 'it')
-
-        @wraps(function)
-        async def accept(*args: object, **kwargs: object) -> _R:
-            if len(args) > position:
-                if 'dialogs' in kwargs:
-                    raise TypeError(f"{name}() got multiple values for argument 'dialogs'")
-                warnings.warn(f'Pass `dialogs` to `{name}` by keyword.', PydanticAIDeprecationWarning, stacklevel=2)
-                kwargs['dialogs'] = args[position]
-                args = (*args[:position], *args[position + 1 :])
-            return await cast(Callable[..., Awaitable[_R]], function)(*args, **kwargs)
-
-        return cast(Callable[_P, Awaitable[_R]], accept)
-
-    return decorate
+# TODO(1.0): remove with the deprecated overloads that take `dialogs` positionally.
+def _dialogs(function: str, positional: tuple[Dialogs | None, ...], dialogs: Dialogs | None) -> Dialogs | None:
+    """`dialogs`, also when passed at its old position, with a deprecation warning."""
+    match positional:
+        case ():
+            return dialogs
+        case (given,) if dialogs is None:
+            warnings.warn(f'Pass `dialogs` to `{function}` by keyword.', PydanticAIDeprecationWarning, stacklevel=3)
+            return given
+        case _:
+            raise TypeError(f"{function}() got multiple values for argument 'dialogs'")
 
 
 def _resolve(method: _Method) -> SignInMethod:
     return method() if callable(method) else method
 
 
-@_keyword_dialogs(1)
-async def sign_in_now(method: SignInMethod, *, dialogs: Dialogs | None = None) -> str:
+@overload
+async def sign_in_now(method: SignInMethod, *, dialogs: Dialogs | None = None) -> str: ...
+
+
+@overload
+@deprecated('Pass `dialogs` to `sign_in_now` by keyword.', category=PydanticAIDeprecationWarning)
+async def sign_in_now(method: SignInMethod, dialogs: Dialogs | None, /) -> str: ...
+
+
+async def sign_in_now(method: SignInMethod, *positional: Dialogs | None, dialogs: Dialogs | None = None) -> str:
     """Sign in behind the waiting screen, and say how it went. Esc cancels; nothing here raises a sign-in failure.
 
     `dialogs` shows the screen, such as the one a settings menu action gets; `None` means the terminal.
     """
+    dialogs = _dialogs('sign_in_now', positional, dialogs)
     try:
         finished = await wait_for_sign_in(method, dialogs=dialogs)
     except Exception as exc:  # noqa: BLE001 -- every sign-in fails its own way; each leaves the service signed out.
@@ -199,9 +196,20 @@ def _sign_in_handlers(method: _Method, *, dialogs: Dialogs | None = None) -> dic
     }
 
 
-@_keyword_dialogs(2)
-async def run_subcommand(method: _Method, args: list[str], *, dialogs: Dialogs | None = None) -> str | None:
+@overload
+async def run_subcommand(method: _Method, args: list[str], *, dialogs: Dialogs | None = None) -> str | None: ...
+
+
+@overload
+@deprecated('Pass `dialogs` to `run_subcommand` by keyword.', category=PydanticAIDeprecationWarning)
+async def run_subcommand(method: _Method, args: list[str], dialogs: Dialogs | None, /) -> str | None: ...
+
+
+async def run_subcommand(
+    method: _Method, args: list[str], *positional: Dialogs | None, dialogs: Dialogs | None = None
+) -> str | None:
     """`login`, `logout`, or `status` (also no arguments); `None` for anything else, so a command can add its own."""
+    dialogs = _dialogs('run_subcommand', positional, dialogs)
     if len(args) > 1:
         return None
     handler = _sign_in_handlers(method, dialogs=dialogs).get(args[0] if args else 'status')
@@ -217,26 +225,37 @@ def sign_in_command(name: str, method: _Method, *, status: SubcommandHandler | N
     """`/NAME [login | logout | status]`, for a plugin whose command does nothing else.
 
     `status` replaces the sign-in's own, for a plugin that can also connect another way, such as with a key.
+    A callable `method` is only called when a subcommand runs, so it may need settings that are not set yet.
     """
+    service = '' if callable(method) else f' to {method.service}'
     handlers = sign_in_subcommands(method)
     if status is not None:
         handlers['status'] = status
     return Command.subcommands(
         name,
-        f'Sign in to {_resolve(method).service} in the browser, sign out, or show the sign-in (/{name} login|logout).',
+        f'Sign in{service} in the browser, sign out, or show the sign-in (/{name} login|logout).',
         handlers,
         default='status',
         during_turn=True,
     )
 
 
-@_keyword_dialogs(1)
-async def wait_for_sign_in(method: Signing, *, dialogs: Dialogs | None = None) -> bool:
+@overload
+async def wait_for_sign_in(method: Signing, *, dialogs: Dialogs | None = None) -> bool: ...
+
+
+@overload
+@deprecated('Pass `dialogs` to `wait_for_sign_in` by keyword.', category=PydanticAIDeprecationWarning)
+async def wait_for_sign_in(method: Signing, dialogs: Dialogs | None, /) -> bool: ...
+
+
+async def wait_for_sign_in(method: Signing, *positional: Dialogs | None, dialogs: Dialogs | None = None) -> bool:
     """Run `method.sign_in` behind `dialogs`' waiting screen; whether it finished. Esc cancels it; its errors propagate.
 
     The screen closes by itself when the sign-in returns, and shows the latest text the sign-in passed to `show`.
     `None` shows it in the terminal. Meanwhile the session being handled reports `SIGNING_IN` as a user wait.
     """
+    dialogs = _dialogs('wait_for_sign_in', positional, dialogs)
     if dialogs is None:
         dialogs = TerminalDialogs(deprecated_runners(globals()))
     session = handled_session()

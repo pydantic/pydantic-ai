@@ -199,8 +199,10 @@ def _problem(check: _Check, value: str) -> str | None:
     try:
         return check(value)
     except ValueError as exc:
+        # Named, since the warning's location is inside Pax, at a depth that depends on the dialog.
         warnings.warn(
-            'A key `check` that raises `ValueError` is deprecated; return the problem instead.',
+            f'Key check `{getattr(check, "__qualname__", check)}` raises `ValueError`, which is deprecated; '
+            'return the problem instead.',
             PydanticAIDeprecationWarning,
             stacklevel=2,
         )

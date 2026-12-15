@@ -1877,7 +1877,7 @@ async def test_bare_update_opens_the_menu_and_installs_once_it_closes(
 
     monkeypatch.setattr(session_runtime, 'Updates', build)
     shown = Script(lists=[pick(VERSION), MenuResult(cancelled=True)], choices=[pick(confirm)], texts=[])
-    show_through(monkeypatch, shown.runners)
+    show_through(shown.runners)
     inputs(monkeypatch, ['/update', '/exit'])
     output = StringIO()
     await chat(

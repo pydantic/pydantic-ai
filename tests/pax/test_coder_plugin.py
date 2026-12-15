@@ -192,7 +192,7 @@ async def test_configure_shows_the_declared_menu_in_the_terminal(
     host = PluginHost[object](
         name='coder', console=Console(file=io.StringIO(), force_terminal=True), settings={}, save_settings=saved.append
     )
-    show_through(monkeypatch, script.runners)
+    show_through(script.runners)
     assert await CoderPlugin[object].from_host(host).configure() == shown
     assert saved == saves
 

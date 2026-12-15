@@ -214,7 +214,7 @@ async def test_the_terminal_menu_runs_setup_from_the_project_row(
         choices=[pick('Logfire US'), UNTIL_CLOSED, pick('0')],
         texts=[],
     )
-    show_through(monkeypatch, shown.runners)
+    show_through(shown.runners)
     host = make_host(terminal=True)
     plugin = load_plugin(logfire_plugin.LogfirePlugin, host)
     try:
@@ -253,7 +253,7 @@ async def test_setup_from_the_web_ui_loads_the_plugin_again_with_the_new_token(
 async def test_the_terminal_menu_closed_unchanged_says_so(monkeypatch: pytest.MonkeyPatch, recorder: Recorder) -> None:
     monkeypatch.setattr(logfire_plugin.logfire, 'configure', recorder.configure)
     shown = Script(lists=[MenuResult(cancelled=True)], choices=[], texts=[])
-    show_through(monkeypatch, shown.runners)
+    show_through(shown.runners)
     plugin = load_plugin(logfire_plugin.LogfirePlugin, make_host(terminal=True))
     try:
         assert await plugin.plugin.configure() == 'Observability (Logfire): nothing changed.'

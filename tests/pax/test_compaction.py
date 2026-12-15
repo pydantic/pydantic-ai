@@ -1493,7 +1493,7 @@ async def test_configure_shows_the_settings_menu(
         save_settings=saved.append,
     )
     plugin = collect(CompactionPlugin.from_host(host)).plugin
-    show_through(monkeypatch, script.runners)
+    show_through(script.runners)
     assert await plugin.configure() == shown
     assert saved == saves
 
@@ -1655,12 +1655,12 @@ async def test_auto_compact_alone_opens_the_compaction_settings(
     try:
         await plugins.load_all()
         script = Script([pick('compact_at'), MenuResult(cancelled=True)], [pick('70%')], [])
-        show_through(monkeypatch, script.runners)
+        show_through(script.runners)
         assert await commands.execute_async('/auto-compact') == 'Saved Compact at.'
         assert script.opened == ['list', 'choice', 'list']
         assert await compacts_past_share(threshold(), 0.7) and store.plugins()[0].settings == {'threshold': 0.7}
 
-        show_through(monkeypatch, Script([MenuResult(cancelled=True)], [], []).runners)
+        show_through(Script([MenuResult(cancelled=True)], [], []).runners)
         assert await commands.execute_async('/auto-compact') == (
             'Auto-compaction unchanged: it runs above 70% of the context window.'
         )
