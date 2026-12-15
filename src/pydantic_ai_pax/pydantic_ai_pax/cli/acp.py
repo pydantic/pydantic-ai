@@ -511,13 +511,11 @@ def _acp_model_overrides(store: SettingsStore, selected_model: str | None) -> Ca
 class _SessionResources:
     loader: SessionPlugins[None]
     stack: AsyncExitStack
-    codex: CodexProviderHold
     models: AsyncExitStack = field(default_factory=AsyncExitStack)
 
     async def close(self, reason: SessionEndReason) -> None:
         """Plugins can still resolve models during session teardown."""
         async with AsyncExitStack() as cleanup:
-            cleanup.push_async_callback(self.codex.aclose)
             cleanup.push_async_callback(self.models.aclose)
             cleanup.push_async_callback(self.loader.close, reason)
             cleanup.push_async_callback(self.stack.aclose)
@@ -567,10 +565,10 @@ async def _open_session_agent(
     session_settings: Settings,
     template: StockAgent[None, str],
     model_name: str | None,
+    codex: CodexProviderHold,
 ) -> tuple[StockAgent[None, str], _SessionResources, ACPSessionConfig[None], _PreviewTarget | None]:
     """Load per-session plugins rooted at `session.cwd`, bind them onto a `StockAgent`, and return its ACP config."""
     folder = Path(session.cwd).resolve()
-    codex = CodexProviderHold({})
     models = ModelResolver(
         console=console,
         store=store,
@@ -601,7 +599,7 @@ async def _open_session_agent(
     )
     models.plugins = loader.model_providers
     permissions = _read_only_permissions(store, *_ACP_PERMISSION_RULES)
-    resources = _SessionResources(loader, AsyncExitStack(), codex)
+    resources = _SessionResources(loader, AsyncExitStack())
     try:
         await loader.load_all(exclude=tuple(_EXCLUDED_PLUGINS))
         # Drop ApprovalHandler and AskUser capabilities, and mask approvals on other HandleDeferredToolCalls
@@ -806,6 +804,8 @@ async def open_acp_router(
     )
     sessions: dict[str, tuple[StockAgent[None, str], _SessionResources, _PreviewTarget | None]] = {}
     retired = _RetiredResources()
+    # One Codex provider per account for the whole server, so concurrent sessions refresh its rotating tokens once.
+    codex = CodexProviderHold({})
 
     async def close_session(session_id: str) -> None:
         await retired.close(session_id)
@@ -826,6 +826,7 @@ async def open_acp_router(
             session_settings=session_settings,
             template=template,
             model_name=model_name,
+            codex=codex,
         )
         sessions[session.session_id] = (session_agent, resources, preview_target)
         return retired.releasing(config, session)
@@ -855,14 +856,15 @@ async def open_acp_router(
     )
 
     reason: SessionEndReason = 'error'
-    try:
-        yield router
-        reason = 'exit'
-    finally:
-        with CancelScope(shield=True):
-            await router.aclose()
-        await retired.close_all()
-        await _close_all_sessions(sessions, reason)
+    async with codex:
+        try:
+            yield router
+            reason = 'exit'
+        finally:
+            with CancelScope(shield=True):
+                await router.aclose()
+            await retired.close_all()
+            await _close_all_sessions(sessions, reason)
 
 
 @contextmanager

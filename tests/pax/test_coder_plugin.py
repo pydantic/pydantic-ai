@@ -29,7 +29,8 @@ from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.usage import RequestUsage, UsageLimits
-from pydantic_ai_harness.coder import Coder
+from pydantic_ai_harness.coder import MAX_IMAGE_SIDE, Coder
+from pydantic_ai_harness.file_system import FileSystem
 from pydantic_ai_harness.report_stale_files import ReportStaleFiles, StaleFilesPart
 from pydantic_ai_harness.sub_agents import SubAgents
 from pydantic_ai_harness.wrap_up_at_limits import WrapUpAtLimits, WrapUpPart, wrapped_up_by
@@ -39,12 +40,14 @@ from pydantic_ai_pax.builtin_plugins.coder import CoderPlugin, CoderSettings, Co
 from pydantic_ai_pax.builtin_plugins.compaction import CompactionPlugin
 from pydantic_ai_pax.commands import Commands
 from pydantic_ai_pax.config import PluginSettings
+from pydantic_ai_pax.config.builtins import DEFAULT_PLUGINS
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import PluginHost, SessionStart, collect
 from pydantic_ai_pax.plugins.loader import PluginLoader
 from pydantic_ai_pax.ui.menus import dialogs
 from pydantic_ai_pax.ui.menus.field_menu import FieldMenu, run_flow
 from tests.function_model_prefix import REQUEST_SCOPED_PROMPT_DROPPED
+from tests.pax.dialog_script import Back, ScriptedDialogs, Type
 from tests.pax.menu_script import Script, pick, typed
 
 
@@ -87,6 +90,7 @@ def test_settings_source_validates_saves_and_resets() -> None:
     (
         unrestricted,
         sub_agents,
+        _task_control,
         folders,
         _skill_folders,
         skills,
@@ -96,6 +100,7 @@ def test_settings_source_validates_saves_and_resets() -> None:
         session_recall,
         _cache,
         stale,
+        _instructions,
     ) = source.rows()
     assert source.current(session_recall) == 'true'
     assert (source.current(skills), skills.display(source.current(skills))) == ('[]', 'All on')
@@ -530,3 +535,88 @@ async def test_coder_plugin_threshold_leaves_the_compaction_plugins_summary_to_i
 
     assert result.output == 'done'
     assert summarized_after == [2]
+
+
+def test_menu_rows_cover_every_setting() -> None:
+    keys = {row.key for row in CoderSource(coder_host()).rows()}
+    assert keys == CoderSettings.model_fields.keys() - {'workspace', 'repo_context'}
+
+
+async def test_reset_restores_the_shipped_defaults(tmp_path: Path) -> None:
+    (shipped,) = [plugin for plugin in DEFAULT_PLUGINS if plugin.id == 'coder']
+    loader: PluginLoader[None] = PluginLoader(
+        store=SettingsStore(tmp_path / 'config.db'),
+        console=Console(file=io.StringIO()),
+        commands=Commands(),
+        session_start=lambda: SessionStart(agent=Agent(TestModel())),
+        builtin=(shipped,),
+        project=(shipped.model_copy(update={'settings': {**shipped.settings, 'agent_folders': ['repo']}}),),
+    )
+    await loader.load_all()
+    menu = loader.settings_menu('coder')
+    assert menu is not None
+    source = menu.source
+    assert source.current(next(row for row in source.rows() if row.key == 'agent_folders')) == '["repo"]', (
+        "the repository's declaration is the one loaded"
+    )
+    rows = {row.key: row for row in source.rows()}
+    for key, edited in (('unrestricted_filesystem', 'false'), ('agent_folders', '[]'), ('sub_agents', 'true')):
+        row = rows[key]
+        shipped_value = json.dumps(shipped.settings[key])
+        assert row.default == shipped_value
+        source.apply(row, edited)
+        source.reset(row)
+        assert source.current(row) == shipped_value
+    await loader.unload('coder')
+
+
+def test_review_downsizes_images_like_the_other_specialists() -> None:
+    plugin = CoderPlugin[object].from_host(coder_host(review_agent=True, skill_folders=[]))
+    coder, *_ = plugin.get_capabilities()
+    assert isinstance(coder, Coder)
+    capabilities = cast(Coder[object], coder).capabilities
+    (delegation,) = [capability for capability in capabilities if isinstance(capability, SubAgents)]
+    (review,) = delegation.agents
+    (file_system,) = [c for c in review.agent.root_capability.capabilities if isinstance(c, FileSystem)]
+    assert file_system.max_image_side == MAX_IMAGE_SIDE
+
+
+async def test_instructions_are_edited_over_several_lines() -> None:
+    host = coder_host(instructions='Keep it short.')
+    menu = CoderPlugin[object].from_host(host).settings_menu()
+    assert menu is not None
+    edit = menu.actions['instructions']
+    guidance = 'Run the tests.\nThen run the linter.'
+    asked = ScriptedDialogs([Type(text=guidance)])
+    assert await edit(asked) == ['Saved Instructions.']
+    (shown,) = asked.asked
+    assert (shown.kind, shown.initial, shown.multiline) == ('text', 'Keep it short.', True)
+    assert host.settings(CoderSettings).instructions == guidance, 'several lines round-trip unchanged'
+    [row] = [row for row in menu.source.rows() if row.key == 'instructions']
+    assert menu.source.current(row) == 'Run the tests. …'
+    unchanged = ScriptedDialogs([Type(text=guidance)])
+    assert await edit(unchanged) == [] and unchanged.asked[0].initial == guidance
+    assert await edit(ScriptedDialogs([Back()])) == []
+    assert await edit(ScriptedDialogs([Type(text='')])) == ['Reset Instructions.']
+    assert host.settings(CoderSettings).instructions is None
+    fresh = ScriptedDialogs([Type(text='Be brief.')])
+    assert await edit(fresh) == ['Saved Instructions.']
+    assert fresh.asked[0].initial == '', 'unset instructions open an empty editor'
+
+
+async def test_another_factory_under_the_coder_id_gets_no_built_in_defaults(tmp_path: Path) -> None:
+    (shipped,) = [plugin for plugin in DEFAULT_PLUGINS if plugin.id == 'coder']
+    store = SettingsStore(tmp_path / 'config.db')
+    store.save_plugin(PluginSettings(id='coder', factory='pydantic_ai_pax.builtin_plugins.repo_context'))
+    loader: PluginLoader[None] = PluginLoader(
+        store=store,
+        console=Console(file=io.StringIO()),
+        commands=Commands(),
+        session_start=lambda: SessionStart(agent=Agent(TestModel())),
+        builtin=(shipped,),
+    )
+    await loader.load_all()
+    (entry,) = loader.entries()
+    assert entry.loaded is not None and entry.declaration.factory != shipped.factory
+    assert entry.loaded.host.default_settings == {}
+    await loader.unload('coder')

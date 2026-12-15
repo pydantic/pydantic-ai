@@ -102,6 +102,7 @@ __all__ = (
     'LiveSession',
     'LiveSessions',
     'LoadedPlugin',
+    'MessageDelivery',
     'ModelFieldSource',
     'ModelProvider',
     'NoSettings',
@@ -481,6 +482,10 @@ class QueuedInput:
     """The prompt or `/command`, as it will run."""
 
 
+MessageDelivery = Literal['started', 'queued', 'steered']
+"""How `LiveSession.send_message` delivered a message: it started a turn, waits for the run to end, or steers it."""
+
+
 SendInput = Callable[[str, Sequence[BinaryContent]], None]
 """How a host enters input at its session's prompt: the text, and the images attached to it."""
 
@@ -609,6 +614,16 @@ class LiveSession(Protocol):
 
     def send_input(self, text: str, /, *, images: Sequence[BinaryContent] = ()) -> None:
         """Enter `text` at the session's prompt, with `images` attached, as `PluginHost.send_input` does."""
+        ...
+
+    def send_message(self, text: str, /, *, sender: str, steer: bool = False) -> MessageDelivery:
+        """Deliver `text` from the peer `sender` as that peer's words with no authority, never as typed input.
+
+        An idle session starts a turn on it; a running one reads it when the run would end, or at its next model
+        request with `steer`. It never answers an open question or approval. Raises `RuntimeError` where the session
+        takes no messages: a line-mode or headless prompt, or `sessions.accept_messages` off; and `ValueError` for
+        blank or oversized text, or a full queue.
+        """
         ...
 
     def interrupt(self) -> bool:
@@ -1266,6 +1281,7 @@ class PluginHost(Generic[DepsT]):
         name: str,
         console: Console,
         settings: dict[str, JsonValue],
+        default_settings: Mapping[str, JsonValue] | None = None,
         full_screen: FullScreen = bare_screen,
         conversation: Conversation | None = None,
         settings_database: Path | None = None,
@@ -1297,6 +1313,7 @@ class PluginHost(Generic[DepsT]):
     ) -> None:
         """`settings` is the raw JSON from `plugins add`; validate it with `settings(Model)`.
 
+        `default_settings` are Pax's built-in declaration's settings, for a settings menu's reset to restore.
         `settings_database` is the settings store's exact path, if the host has one.
         `save_settings` writes changed settings back to the plugin's declaration; without it they
         last until the plugin unloads. `submit_prompt` runs a prompt as the next turn, `send_input`
@@ -1328,6 +1345,8 @@ class PluginHost(Generic[DepsT]):
         self._session_id = session_id
         self.status = status if status is not None else Status()
         self._settings = settings
+        self.default_settings: Mapping[str, JsonValue] = default_settings or {}
+        """Pax's built-in declaration's settings, for a settings menu's reset; empty for any other plugin."""
         self._persist = save_settings
         tags: Requirements = dict(requirements or {})
         self._requires: Callable[[dict[str, JsonValue]], Requirements] = lambda _settings: tags

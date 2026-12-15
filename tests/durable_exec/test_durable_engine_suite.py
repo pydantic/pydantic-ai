@@ -307,6 +307,32 @@ async def test_the_first_run_must_answer_once_and_record_the_pinned_units(tmp_pa
     ]
 
 
+async def test_a_unit_named_after_the_model_request_unit_counts_as_a_model_request(tmp_path: Path) -> None:
+    """A unit that starts with the model request unit and a `:` is a model request, such as a fallback model's.
+
+    It judges synthetic runs from a stand-in engine, with no provider exchange to record, so it isn't a VCR test.
+    """
+
+    def expected_units(self: DurableEngineSuite, name: str) -> tuple[str, ...]:
+        return ('tool',)
+
+    def model_request_unit(self: DurableEngineSuite, name: str) -> str:
+        return 'model'
+
+    pinned = {'model_request_unit': model_request_unit, 'expected_units': expected_units}
+    fallback = EngineRun('', ANSWER, ['model: step', 'tool', 'model: fallback'])
+    engine = _Engine([fallback, fallback, fallback])
+    assert await _breaks(engine, {}, {}, {}, directory=tmp_path, overrides=pinned) == []
+    # Only a `:` after the name makes it a model request: a unit that merely shares the prefix is one of the case's.
+    lookalike = EngineRun('', ANSWER, ['model', 'tool', 'model', 'models'])
+    assert await _breaks(
+        _Engine([lookalike, lookalike, lookalike]), {}, {}, {}, directory=tmp_path, overrides=pinned
+    ) == [
+        "the calls record ('tool', 'models'), not ('tool',). A recorded name is what a run from an earlier release "
+        'recovers by: change it only with a compatibility note',
+    ]
+
+
 async def test_pinned_units_need_the_model_request_unit(tmp_path: Path) -> None:
     """A suite that pins a case's units but not its model request unit fails, rather than pinning nothing.
 
