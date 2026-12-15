@@ -248,6 +248,15 @@ def test_disabled_row_has_no_key_actions(monkeypatch: pytest.MonkeyPatch) -> Non
     assert build_keys_menu(names=['KEY'], message='zzz status').run().cancelled
 
 
+async def test_resetting_a_key_is_refused_and_keeps_it(store: SettingsStore) -> None:
+    api_keys.save_key(name='KEY', value='secret')
+    menu = keys_menu(store=store)
+    reset = FieldMenu(menu.source, searchable=False).reset_marker(object(), MenuItem('KEY', value='KEY'))
+    script = Script(lists=[reset, MenuResult(cancelled=True)], choices=[], texts=[])
+    assert await run_settings_menu(menu, script.runners) == ['An API key is required. Delete it from its menu instead.']
+    assert 'KEY' in api_keys.load_keys()
+
+
 async def test_the_keys_menu_follows_keys_saved_while_it_is_open(store: SettingsStore) -> None:
     api_keys.save_key(name='KEY', value='secret')
     menu = keys_menu(store=store)
