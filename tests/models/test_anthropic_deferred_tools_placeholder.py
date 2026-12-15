@@ -102,7 +102,7 @@ async def test_anthropic_deferred_capability_tool_added_mid_run_follows_the_plac
     No tool is deferred on request 1, so without the placeholder the later request would be the first to
     declare a deferred tool and, on `claude-sonnet-5-5`, add the one-time preamble, moving the cached prefix. Each
     request's tools must stay a prefix of the next one's, and the request that adds `late_notes_lookup` must read
-    the whole prefix the first request wrote.
+    the whole prefix, and neither request may rewrite it.
     """
     toolset = FunctionToolset[None]()
     notes = Capability[None](id='notes', description='Notes tools.', toolsets=[toolset], defer_loading=True)
@@ -142,11 +142,9 @@ async def test_anthropic_deferred_capability_tool_added_mid_run_follows_the_plac
         for r in result.all_messages()
         if isinstance(r, ModelResponse)
     ]
-    # The first request wrote the prefix (or read it, when an earlier recording left it warm); the request that adds
-    # `late_notes_lookup` reads all of it and writes nothing.
-    first_cached = sum(usages[0])
-    assert first_cached == snapshot(11828)
-    assert usages[-1] == (0, first_cached)
+    # Two requests, both reading the whole prefix and writing nothing: the cache was already warm when this was
+    # recorded, so the first request read it too. The second request's `tools` extend the first's, so it hits it.
+    assert usages == snapshot([(0, 11828), (0, 11828)])
 
 
 @pytest.mark.vcr()

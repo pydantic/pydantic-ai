@@ -379,11 +379,11 @@ class TestUnavailableCapabilityToolsAreNotCallable:
         )
 
     @staticmethod
-    def _search_gated_capability(*, retries: int | None = None) -> Capability[Any]:
+    def _search_gated_capability(*, retries: int | None = None) -> Capability[object]:
         """An always-on capability whose tool is listed but has to be searched for: refused as not available yet."""
-        toolset = FunctionToolset[Any]()
+        toolset = FunctionToolset[object]()
         toolset.add_function(secret_op, name='secret_op', defer_loading=True, retries=retries)
-        return Capability[Any](id='eager', description='Always on.', toolsets=[toolset], defer_loading=False)
+        return Capability[object](id='eager', description='Always on.', toolsets=[toolset], defer_loading=False)
 
     async def test_never_loaded_capability_tool_is_refused(self):
         """A direct call to an unloaded capability's tool is refused, and says how to fix it."""
@@ -920,7 +920,7 @@ async def test_unknown_tool_names_are_charged_when_a_capability_is_unloaded_and_
         calls += 1
         return ModelResponse(parts=[ToolCallPart(tool_name=f'bogus_{calls}', args={}, tool_call_id=f'b{calls}')])
 
-    guarded = Capability[Any](
+    guarded = Capability[object](
         id='guarded', description='Guarded tools.', toolsets=[FunctionToolset([secret_op])], defer_loading=True
     )
     agent = Agent(FunctionModel(fresh_name_each_turn), capabilities=[guarded], retries=0)
@@ -939,7 +939,7 @@ async def test_the_free_refusal_of_unknown_tool_names_is_spent_once_per_run() ->
         calls += 1
         return ModelResponse(parts=[ToolCallPart(tool_name=names[calls - 1], args={}, tool_call_id=f'b{calls}')])
 
-    guarded = Capability[Any](
+    guarded = Capability[object](
         id='guarded', description='Guarded tools.', toolsets=[FunctionToolset([secret_op])], defer_loading=True
     )
     agent = Agent(FunctionModel(two_fresh_names_twice_each), capabilities=[guarded])

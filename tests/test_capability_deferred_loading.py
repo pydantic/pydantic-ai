@@ -4951,10 +4951,10 @@ async def test_deferred_capability_prepared_tools_survive_a_restart() -> None:
         assert render_anthropic_bodies([resumed[0]]) == render_anthropic_bodies([expected])
 
 
-def _claimed_by(capability_id: str) -> ToolPrepareFunc[Any]:
+def _claimed_by(capability_id: str) -> ToolPrepareFunc[object]:
     """A tool `prepare` function that makes a tool listed outside a capability claim it."""
 
-    async def claim(ctx: RunContext[Any], tool_def: ToolDefinition) -> ToolDefinition:
+    async def claim(ctx: RunContext[object], tool_def: ToolDefinition) -> ToolDefinition:
         return replace(tool_def, capability_id=capability_id, defer_loading=True)
 
     return claim
