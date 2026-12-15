@@ -28,7 +28,13 @@ from pydantic_ai_pax.mcp import OAuthSignIn
 from pydantic_ai_pax.plugins import DepsT, Plugin, PluginHost, SessionStart
 from pydantic_ai_pax.plugins.keys import choose_key
 from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, ModelFieldSource, Option, SettingsMenu
-from pydantic_ai_pax.plugins.sign_in import is_signed_in, sign_in_command, sign_in_now, warn_if_signed_out
+from pydantic_ai_pax.plugins.sign_in import (
+    is_signed_in,
+    sign_in_command,
+    sign_in_now,
+    status as sign_in_status,
+    warn_if_signed_out,
+)
 
 DAY_AI_MCP_URL = 'https://day.ai/api/mcp'
 """The hosted MCP endpoint harness `DayAI` connects to; Day AI has no other."""
@@ -86,7 +92,10 @@ class DayAIPlugin(Plugin[DayAISettings, DepsT]):
         return (self.for_run,)
 
     def get_commands(self) -> Sequence[Command]:
-        return (sign_in_command('day_ai', SIGN_IN),)
+        return (sign_in_command('day_ai', SIGN_IN, status=self._status_command),)
+
+    async def _status_command(self) -> str:
+        return await to_thread.run_sync(_status, self.current_settings(), abandon_on_cancel=True)
 
     async def for_run(self, ctx: RunContext[DepsT]) -> DayAI[DepsT] | None:
         return await self._oauth_for_run(ctx)
@@ -158,12 +167,22 @@ class DayAISource(ModelFieldSource[DayAISettings], Generic[DepsT]):
         return super().parse(row, raw)
 
 
+def _status(settings: DayAISettings) -> str:
+    """How the next run connects, reading `/keys` or the keyring; call it off the loop."""
+    auth = settings.auth
+    if not isinstance(auth, KeyReference):
+        return sign_in_status(SIGN_IN)
+    if auth.name in load_keys():
+        return f'Day AI uses {auth.name} from /keys.'
+    return f'Day AI uses {auth.name}, which is missing from /keys, so runs fail. {SETUP}'
+
+
 async def _choose_auth(source: DayAISource[DepsT], dialogs: Dialogs) -> list[str]:
     """The Sign-in row: browser sign-in, signing in now if needed, or a key picked or entered in `/keys`."""
     picked = await dialogs.choose(
         title=f'Choose {_AUTH.label}',
         options=[Option(value=choice, label=_AUTH.display(choice)) for choice in _AUTH.choices],
-        current=await to_thread.run_sync(source.current, _AUTH),
+        current='oauth' if source.settings.auth == 'oauth' else _KEY,
     )
     if picked is None:
         return []

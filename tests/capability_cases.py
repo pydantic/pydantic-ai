@@ -8,9 +8,10 @@ or why it can't run offline (`Unbuildable`). The suites that run over every capa
 here: `tests/test_history_append_only.py` and `tests/test_capability_combine.py`, and their Harness twins. A case
 whose `calls` run its tools is also run by the `CONTRACTS` at the end of this module, which
 `tests/harness/test_capability_contracts.py` checks, and under each durable engine, by
-`tests/harness/test_durable_tool_io.py` (DBOS) and `tests/harness/test_durable_temporal_replay.py` (Temporal),
-which check the units its calls record against its `durable_steps`. A case whose capability contributes a toolset
-or a tool hook declares `calls`, or an exemption from `DECLARES_CALLS` with its reason. A public capability's calls
+`tests/harness/test_durable_tool_io.py` (DBOS), `tests/harness/test_durable_temporal_replay.py` (Temporal) and
+`tests/harness/test_durable_prefect.py` (Prefect), which check the units its calls record against its
+`durable_steps`. A case whose capability contributes a toolset or a tool hook declares `calls`, or an exemption from
+`DECLARES_CALLS` with its reason. A public capability's calls
 are defined once, in `pydantic_ai.capabilities.conformance.CALLS` (`pydantic_ai_harness.conformance.CALLS` for
 Pydantic AI Harness), which a third-party durable engine's suite runs, and its case refers to them; only a case
 whose calls need a stand-in from the tests defines its calls here.
@@ -32,7 +33,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from functools import cached_property
 from types import ModuleType
-from typing import Any, Literal, TypeGuard, cast, get_args
+from typing import Any, Literal, TypeGuard, assert_never, cast, get_args
 from unittest.mock import patch
 
 import httpx2
@@ -52,6 +53,7 @@ from pydantic_ai.capabilities import (
     Instrumentation,
     LocalWorkspace,
     ModelFallback,
+    ModelFromCredentials,
     ModelInstructions,
     NativeCompaction,
     NativeTool,
@@ -205,10 +207,10 @@ class Unbuildable:
 class DurableSteps:
     """The durable units a case's calls record under each engine, in the order they record them.
 
-    The names are persisted: a workflow recorded by one release replays by them in the next, so `DURABLE_DBOS` and
-    `DURABLE_TEMPORAL` fail when a case records anything else. The run's own model requests are left out, as
-    every case makes one per call, one per follow-up its calls' `follow_ups` counts, and one to answer. A case
-    whose tools do no I/O through a durable unit records nothing, which is checked too.
+    The names are persisted: a workflow recorded by one release replays by them in the next, so `DURABLE_DBOS`,
+    `DURABLE_TEMPORAL` and `DURABLE_PREFECT` fail when a case records anything else. The run's own model requests are
+    left out, as every case makes one per call, one per follow-up its calls' `follow_ups` counts, and one to answer. A
+    case whose tools do no I/O through a durable unit records nothing, which is checked too.
     """
 
     dbos: tuple[str, ...] = ()
@@ -218,6 +220,11 @@ class DurableSteps:
     """Temporal activity names, without the `agent__<agent name>__` prefix: `toolset__<toolset id>__call_tool` for a
     function tool, which runs in its activity, `capability__<id>__<operation>` for a `durable_operation` that
     workflow code calls, and `mcp_server__<toolset id>__<operation>` for an MCP server."""
+    prefect: tuple[str, ...] = ()
+    """Prefect task names, without the `<agent name>__` prefix of a task named after the agent (such as a workspace's
+    `workspace_create_token`): `Call Tool: <tool name>` for a function tool, `Capability: <id>.<operation>` for a
+    `durable_operation`, and `Get MCP Tools: <toolset id>`, `Get MCP Instructions: <toolset id>` and
+    `Call MCP Tool: <tool name>` for an MCP server."""
     streams: bool = False
     """Whether the run's model requests are streamed units (`model.request_stream`, `model_request_stream`), as they
     are when a capability listens for events. The unit's name is persisted like the others, so a case whose model
@@ -225,6 +232,18 @@ class DurableSteps:
     requests: tuple[str, ...] = ()
     """The requests the calls make, as the built-in engines' suites count them in `REQUESTS`, one entry per time made:
     a case's stand-in that stops making its request then fails its cells, instead of passing with nothing to repeat."""
+
+    def for_engine(self, engine: Literal['dbos', 'temporal', 'prefect']) -> tuple[str, ...]:
+        """The units the calls record under `engine`."""
+        match engine:
+            case 'dbos':
+                return self.dbos
+            case 'temporal':
+                return self.temporal
+            case 'prefect':
+                return self.prefect
+            case _:
+                assert_never(engine)
 
 
 Channel = Literal['instructions', 'tool_definitions', 'tool_returns', 'capability_parts']
@@ -412,9 +431,9 @@ def _no_op_tool() -> str:
     return 'ok'  # pragma: no cover
 
 
-ECHO_STEPS = DurableSteps(temporal=('toolset__echo__call_tool',))
-"""What a call to the `echo` tool records under each durable engine: `echo` does no I/O, so only Temporal's activity
-for it."""
+ECHO_STEPS = DurableSteps(temporal=('toolset__echo__call_tool',), prefect=('Call Tool: echo',))
+"""What a call to the `echo` tool records under each durable engine: `echo` does no I/O, so only the activity Temporal
+and the task Prefect run it in."""
 
 
 def _keep_history(messages: list[ModelMessage]) -> list[ModelMessage]:
@@ -711,6 +730,7 @@ CASES: dict[str, CapabilityCase] = {
         durable_steps=DurableSteps(
             dbos=('mcp_server__extra.get_tools', 'mcp_server__extra.call_tool'),
             temporal=('mcp_server__extra__get_tools', 'mcp_server__extra__call_tool'),
+            prefect=('Get MCP Tools: extra', 'Call MCP Tool: extra_tool'),
         ),
     ),
     'Toolset': CapabilityCase(
@@ -741,13 +761,21 @@ CASES: dict[str, CapabilityCase] = {
         Anonymous('receives the lower-precedence model; chaining is designed'),
         build=lambda _: SelectModel(_keep_model),
     ),
+    'ModelFromCredentials': CapabilityCase(
+        Anonymous('each instance walks its own chain of usable candidates, as `ModelFallback` does'),
+        # A `Model` instance is always usable; the step's model answers, so it's never sent anything.
+        build=lambda _: ModelFromCredentials(TestModel()),
+    ),
     'ModelFallback': CapabilityCase(
         Anonymous('each instance walks its own chain; the innermost handles a failure first'),
         # Built alone, the step's model answers, so this fallback model is never sent anything. Its `calls` make
         # the step's model unavailable for the first request, so their fallback makes the call.
         build=lambda _: ModelFallback(TestModel()),
         calls=CALLS['ModelFallback'],
-        durable_steps=ECHO_STEPS,
+        # Prefect names a model request's task after its model, so the fallback model's request is a unit of its own.
+        durable_steps=DurableSteps(
+            temporal=ECHO_STEPS.temporal, prefect=('Model Request: conformance:fallback', *ECHO_STEPS.prefect)
+        ),
     ),
     'RetryOnModelErrors': CapabilityCase(
         Anonymous(
@@ -1098,15 +1126,7 @@ generator (`scripts/durable_exec_support.py`) read them. An engine that doesn't 
 measured elsewhere. Importing a table imports its engine's SDK, through its package.
 """
 
-PENDING_ENGINES: tuple[Engine, ...] = (
-    'prefect',
-    'aws_lambda',
-    'absurd',
-    'pgtask',
-    'azure_durable_task',
-    'render',
-    'hatchet',
-)
+PENDING_ENGINES: tuple[Engine, ...] = ('aws_lambda', 'absurd', 'pgtask', 'azure_durable_task', 'render', 'hatchet')
 """The engines that don't run `DurableEngineSuite` yet, whose tables list only what is measured elsewhere.
 
 It may only shrink, which `test_every_durability_capability_has_a_suite` pins: a new engine joins with a suite.
@@ -1360,6 +1380,18 @@ Temporal runs a function tool in an activity named after its toolset's `id`, whi
 replays is the workflow code around it: hooks, instructions and workflow-side tools.
 """
 
+DURABLE_PREFECT = Contract(
+    'durable_prefect', applies=lambda _, case: case.calls is not None, exempt=_EngineExemptions('prefect')
+)
+"""D1: in a Prefect flow, a case's calls run the tasks its `durable_steps.prefect` lists, and retrying the flow run
+returns their recorded results, without a request. `TestPrefect` (`tests/harness/test_durable_prefect.py`) checks it.
+Its exemptions are the cases Prefect's support table marks `refused` or `broken`.
+
+Prefect runs a function tool in a task named after the tool (`Call Tool: <tool name>`), and only for a toolset with an
+`id`, which is what makes its tools durable. What a retry runs again is the flow code around the tasks: hooks,
+instructions and flow-side tools.
+"""
+
 DEFAULT_ID_MATCHES_COMBINE = Contract('default_id_matches_combine', applies=lambda _name, _case: True)
 """A capability's class declares a default `id`, as `_declares_default_id` reads it, exactly when its `combine`
 policy says two of it are one: `Combines` and `Narrows` declare one, so two meet and `combine` resolves them;
@@ -1380,6 +1412,7 @@ CONTRACTS = (
     SINK,
     DURABLE_DBOS,
     DURABLE_TEMPORAL,
+    DURABLE_PREFECT,
     DEFAULT_ID_MATCHES_COMBINE,
     DECLARES_STREAMS,
     SENDS_ONLY_ITS_STREAMS,

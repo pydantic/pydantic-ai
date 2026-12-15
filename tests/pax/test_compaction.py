@@ -76,7 +76,7 @@ from pydantic_ai_pax.builtin_plugins.compaction import (
     build_chain,
     build_threshold,
 )
-from pydantic_ai_pax.builtin_plugins.work_logs import SessionWorkLogStore
+from pydantic_ai_pax.builtin_plugins.work_logs import WORK_LOGS, SessionWorkLogStore, delete_work_logs
 from pydantic_ai_pax.commands import Command, Commands
 from pydantic_ai_pax.config import PluginSettings, Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
@@ -113,6 +113,7 @@ from tests.pax.decision_models import (
     BrokenDecisionModel,
     StubDecisionModel,
     decision_host,
+    http_judge,
     load_prepared,
 )
 from tests.pax.menu_script import Script, pick, typed
@@ -253,7 +254,7 @@ def tool_rounds(rounds: int, return_chars: int) -> list[ModelMessage]:
     return messages
 
 
-@pytest.mark.parametrize('strategy', ['summarization', 'truncation'])
+@pytest.mark.parametrize('strategy', ['summarization', 'sliding_window'])
 async def test_compact_shrinks_a_history_just_over_the_protected_tail(strategy: str) -> None:
     """186 messages a little over 50,000 tokens once became 187 with nothing saved; now half is compacted."""
     before = tool_rounds(92, 2160)
@@ -317,13 +318,13 @@ async def test_compact_reports_the_context_size_the_status_row_shows() -> None:
     history = cleared_tool_results(60_000)
     assert estimate_context_tokens(history) == 60_100 and sum(estimate_message_tokens(history)) > 400_000
     transcript = Transcript(messages=history, model=TestModel(custom_output_text='the gist'))
-    notice = await make_plugin(transcript, strategy='truncation').commands.execute_async('/compact')
+    notice = await make_plugin(transcript, strategy='sliding_window').commands.execute_async('/compact')
     # The kept tool results are sent in full, after a note of what was left out.
     assert sum(estimate_message_tokens(transcript.messages)) == 50_615
     assert notice == 'Compacted 82 messages down to 13; about 9,485 of 60,100 tokens saved.'
     # The kept responses still report the context from before; the second total is the history's own size:
     # behind the compaction's note, their usage no longer anchors the count.
-    notice = await make_plugin(transcript, strategy='truncation').commands.execute_async('/compact')
+    notice = await make_plugin(transcript, strategy='sliding_window').commands.execute_async('/compact')
     size = 50_033
     saved = size - sum(estimate_message_tokens(transcript.messages))
     assert (
@@ -333,7 +334,7 @@ async def test_compact_reports_the_context_size_the_status_row_shows() -> None:
 
 async def test_compact_claims_no_saving_when_the_kept_tail_outweighs_the_context() -> None:
     transcript = Transcript(messages=cleared_tool_results(30_000), model=TestModel(custom_output_text='the gist'))
-    notice = await make_plugin(transcript, strategy='truncation').commands.execute_async('/compact')
+    notice = await make_plugin(transcript, strategy='sliding_window').commands.execute_async('/compact')
     assert notice == 'Compacted 82 messages down to 13.'
 
 
@@ -375,10 +376,10 @@ def assert_truncated_without_a_summary(transcript: Transcript) -> None:
     assert all(isinstance(part, UserPromptPart) for part in request.parts)
 
 
-async def test_truncation_strategy_drops_older_messages_without_a_summary() -> None:
+async def test_sliding_window_strategy_drops_older_messages_without_a_summary() -> None:
     model, requests = summariser('the gist')
     transcript = Transcript(messages=two_turns(), model=model)
-    plugin = make_plugin(transcript, strategy='truncation', protected_tokens=0)
+    plugin = make_plugin(transcript, strategy='sliding_window', protected_tokens=0)
     notice = await plugin.commands.execute_async('/compact')
     assert notice.startswith('Compacted 4 messages down to 3;') and not requests
     assert_truncated_without_a_summary(transcript)
@@ -460,18 +461,37 @@ def test_reset_strategy_runs_reset_compaction_alone() -> None:
         build_chain(settings)
 
 
-@pytest.mark.parametrize(('strategy', 'tagged'), [('summarization', False), ('truncation', False), ('reset', True)])
-def test_only_a_saved_reset_is_tagged_for_older_builds(strategy: str, tagged: bool) -> None:
-    """A build without `reset` drops a saved `reset` and summarizes, while it keeps the strategies it knows."""
+STRATEGY_TAGS = {
+    'summarization': None,
+    'sliding_window': None,
+    'reset': frozenset({'compaction-reset'}),
+}
+
+
+@pytest.mark.parametrize(
+    ('strategy', 'switched'), [('summarization', 'reset'), ('sliding_window', 'reset'), ('reset', 'summarization')]
+)
+def test_only_reset_is_tagged_for_older_builds(strategy: str, switched: str) -> None:
+    """A build without `reset` drops it and summarizes; `sliding_window` is saved as `truncation`, which every build reads."""
     host = PluginHost[None](name='compaction', console=Console(file=io.StringIO()), settings={'strategy': strategy})
     CompactionPlugin.from_host(host)
-    assert host.requirements.get('strategy') == (frozenset({'compaction-reset'}) if tagged else None)
+    assert host.requirements.get('strategy') == STRATEGY_TAGS[strategy]
     source = CompactionSource(host)
     [row] = [row for row in source.rows() if row.key == 'strategy']
-    source.apply(row, 'truncation' if tagged else 'reset')
-    assert host.requirements.get('strategy') == (None if tagged else frozenset({'compaction-reset'})), (
+    source.apply(row, switched)
+    assert host.requirements.get('strategy') == STRATEGY_TAGS[switched], (
         'tagged as saved, before the plugin loads again'
     )
+
+
+def test_truncation_loads_as_sliding_window() -> None:
+    """`truncation`, the strategy's earlier name, loads as `sliding_window` and saves back as `truncation`.
+
+    Local settings validation: no model request, so no VCR.
+    """
+    settings = CompactionSettings.model_validate({'strategy': 'truncation'})
+    assert settings.strategy == 'sliding_window'
+    assert settings.model_dump()['strategy'] == 'truncation', 'saved under the name older builds read'
 
 
 def work_log_record(key: str) -> WorkLogRecord:
@@ -492,6 +512,13 @@ def work_log_record(key: str) -> WorkLogRecord:
     )
 
 
+async def deleted(loaded: LoadedPlugin[None], event: ConversationDeleted) -> None:
+    """Dispatch `event`, then delete the conversation's work logs, as the session does."""
+    await loaded.dispatch(event)
+    if (database := loaded.plugin.host.settings_database) is not None:
+        await delete_work_logs(database.with_name(WORK_LOGS), event.conversation_id)
+
+
 async def test_work_logs_follow_their_conversations(tmp_path: Path) -> None:
     """A conversation shown again rereads its log, which another session may have written; deleting it deletes it."""
     database = tmp_path / 'config.db'
@@ -509,12 +536,12 @@ async def test_work_logs_follow_their_conversations(tmp_path: Path) -> None:
     assert await mine.append('c', work_log_record('3')) == 3
 
     # Deleted with its conversation, whatever the strategy, and nothing left to delete is not an error.
-    await make_plugin(None, database).dispatch(ConversationDeleted(conversation_id='c'))
+    await deleted(make_plugin(None, database), ConversationDeleted(conversation_id='c'))
     assert not Path(mine.locate('c')).exists()
-    await here.dispatch(ConversationDeleted(conversation_id='c'))
+    await deleted(here, ConversationDeleted(conversation_id='c'))
     assert await mine.append('c', work_log_record('4')) == 1
     # A host that saves no conversations has no file to delete.
-    await make_plugin(strategy='reset').dispatch(ConversationDeleted(conversation_id='c'))
+    await deleted(make_plugin(strategy='reset'), ConversationDeleted(conversation_id='c'))
 
 
 def reads_then_recalls(reads: list[str], *, tools: list[list[str]] | None = None) -> FunctionModel:
@@ -555,7 +582,7 @@ async def tool_calls_logged(store: SessionWorkLogStore, conversation_id: str) ->
 
 
 @pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
-@pytest.mark.parametrize('strategy', ['summarization', 'truncation'])
+@pytest.mark.parametrize('strategy', ['summarization', 'sliding_window'])
 async def test_a_reset_conversation_keeps_its_work_log_tools_under_another_strategy(
     tmp_path: Path, strategy: str
 ) -> None:
@@ -634,7 +661,7 @@ async def test_a_fork_reads_the_work_log_of_the_conversation_it_was_forked_from(
     loaded = make_plugin(fork, database, strategy='reset', threshold_tokens=100_000)
     logs = session_work_logs(loaded)
     await loaded.dispatch(ConversationChanged(conversation_id=fork.conversation_id, title=None))
-    await loaded.dispatch(ConversationDeleted(conversation_id=source.conversation_id))
+    await deleted(loaded, ConversationDeleted(conversation_id=source.conversation_id))
     assert await tool_calls_logged(logs, source.conversation_id) == []
     fork.plugins = loaded.capabilities
     await fork.prompt('recall')
@@ -715,7 +742,7 @@ async def test_a_delegated_task_keeps_its_work_log_with_its_conversation(tmp_pat
     [recalled] = reads
     assert result in recalled
 
-    await restarted.dispatch(ConversationDeleted(conversation_id=session.conversation_id))
+    await deleted(restarted, ConversationDeleted(conversation_id=session.conversation_id))
     assert [str(path) for path in work_logs.iterdir()] == [logs.locate('background')]
 
 
@@ -756,14 +783,34 @@ async def test_a_task_outliving_its_conversation_brings_no_deleted_log_back(tmp_
     assert tasks.is_dir()
 
     transcript.conversation_id = 'shown'
-    await loaded.dispatch(ConversationDeleted(conversation_id='started'))
+    await deleted(loaded, ConversationDeleted(conversation_id='started'))
+    assert 'started' not in logs._task_stores  # pyright: ignore[reportPrivateUsage]
     await logs.append('task-1', work_log_record('2'))
     assert not tasks.exists()
     assert [entry['key'] for entry in await logs.read('task-1')] == ['2']
 
-    await loaded.dispatch(ConversationDeleted(conversation_id='started', reason='reused'))
+    await deleted(loaded, ConversationDeleted(conversation_id='started', reason='reused'))
     await logs.append('task-1', work_log_record('3'))
     assert tasks.is_dir()
+
+
+async def test_deleting_a_conversation_keeps_nothing_of_its_work_log(tmp_path: Path) -> None:
+    """Not a VCR test: it makes no model request, only pins the store's state after a delete."""
+    loaded = make_plugin(Transcript(conversation_id='c'), tmp_path / 'config.db', strategy='reset')
+    logs = session_work_logs(loaded)
+    await logs.append('c', work_log_record('1'))
+    await loaded.dispatch(ConversationDeleted(conversation_id='c'))
+    kept = (logs._starters, logs._task_stores, logs._checked, logs._deleted)  # pyright: ignore[reportPrivateUsage]
+    assert kept == ({}, {}, set(), set())
+
+
+async def test_deleting_a_conversation_frees_its_work_log_in_memory() -> None:
+    """Not a VCR test: it makes no model request, only reads the in-memory log after a delete."""
+    loaded = make_plugin(Transcript(conversation_id='c'), strategy='reset')
+    logs = session_work_logs(loaded)
+    await logs.append('c', work_log_record('1'))
+    await loaded.dispatch(ConversationDeleted(conversation_id='c'))
+    assert await logs.read('c') == []
 
 
 async def test_summariser_failure_falls_back_to_truncation() -> None:
@@ -891,7 +938,7 @@ async def test_automatic_compaction_is_native_first(
         pytest.param(NativeModel(native=False), '/compact', {}, ['the gist'], id='no-native-model'),
         pytest.param(NativeModel(), '/compact keep auth', {}, ['the gist'], id='focus'),
         pytest.param(NativeModel(), '/compact', {'native': False}, ['the gist'], id='native-off'),
-        pytest.param(NativeModel(), '/compact', {'strategy': 'truncation'}, [], id='truncation'),
+        pytest.param(NativeModel(), '/compact', {'strategy': 'sliding_window'}, [], id='sliding_window'),
         pytest.param(NativeModel(fail=True), '/compact', {}, ['the gist'], id='native-fails'),
         pytest.param(NativeModel(grows=True), '/compact', {}, ['the gist'], id='native-not-smaller'),
     ],
@@ -950,7 +997,7 @@ async def test_compact_falls_to_the_chain_when_native_compaction_has_nothing_to_
         ({}, False, [NativeFirst, SummarizingCompaction, SlidingWindowCompaction]),
         ({}, True, [SummarizingCompaction, SlidingWindowCompaction]),
         ({'native': False}, False, [SummarizingCompaction, SlidingWindowCompaction]),
-        ({'strategy': 'truncation'}, False, [SlidingWindowCompaction]),
+        ({'strategy': 'sliding_window'}, False, [SlidingWindowCompaction]),
         ({'background_compaction': True}, False, [SummarizingCompaction, SlidingWindowCompaction]),
     ],
 )
@@ -1026,7 +1073,7 @@ async def test_threshold_measures_the_window_or_200k(
     assert recorder.models == (['primary'] if compacts else [])
 
 
-@pytest.mark.parametrize(('strategy', 'strategies'), [('summarization', 2), ('truncation', 1)])
+@pytest.mark.parametrize(('strategy', 'strategies'), [('summarization', 2), ('sliding_window', 1)])
 async def test_threshold_and_protected_tokens_reach_every_strategy(strategy: str, strategies: int) -> None:
     """Unset, it compacts at 85% and keeps the last 50,000 tokens; set, it uses the chosen values."""
     default = CompactionSettings.model_validate({'strategy': strategy})
@@ -1039,7 +1086,7 @@ async def test_threshold_and_protected_tokens_reach_every_strategy(strategy: str
     assert build_threshold(tokens) == CompactionThreshold(tokens=120_000), 'a token count replaces the fraction'
 
 
-@pytest.mark.parametrize('strategy', ['summarization', 'truncation'])
+@pytest.mark.parametrize('strategy', ['summarization', 'sliding_window'])
 async def test_threshold_tokens_compacts_and_alerts_at_that_count(strategy: str) -> None:
     """Far below 85% of the window, the token count alone triggers compaction and colours the gauge."""
     session = Session(Agent(TestModel(custom_output_text='gist')), deps=None)
@@ -1078,7 +1125,7 @@ async def test_settings_are_validated_on_activation() -> None:
         make_plugin(threshold_tokens=0)
 
 
-@pytest.mark.parametrize('strategy', ['summarization', 'truncation'])
+@pytest.mark.parametrize('strategy', ['summarization', 'sliding_window'])
 async def test_direct_fallback_capability_compacts_before_gauging(strategy: str) -> None:
     session = Session(Agent(TestModel(custom_output_text='gist')), deps=None)
     plugin = make_plugin(session, strategy=strategy, context_window=1000, protected_tokens=0)
@@ -1136,7 +1183,7 @@ async def test_unloading_clears_the_context_window_and_alert() -> None:
     assert plugin.host.status.context_tokens == 123
 
 
-@pytest.mark.parametrize('strategy', ['summarization', 'truncation'])
+@pytest.mark.parametrize('strategy', ['summarization', 'sliding_window'])
 async def test_compact_is_saved_without_another_turn(tmp_path: Path, strategy: str) -> None:
     store = SqliteSessionStore(database=tmp_path / 'sessions.db')
     agent = Agent(TestModel(custom_output_text='the gist'))
@@ -1155,7 +1202,7 @@ async def test_compact_is_saved_without_another_turn(tmp_path: Path, strategy: s
     assert restored.messages == session.messages
 
 
-@pytest.mark.parametrize('strategy', ['summarization', 'truncation'])
+@pytest.mark.parametrize('strategy', ['summarization', 'sliding_window'])
 async def test_compact_keeps_the_latest_workspace_response(strategy: str) -> None:
     # A `!command` saves a request with no response after it, so the kept tail can be that request alone.
     sandbox = WorkspaceRef(provider='e2b', id='sbx-1')
@@ -1328,11 +1375,11 @@ def test_settings_source_shows_validates_saves_and_resets() -> None:
     assert search.choices == ('true', 'false') and not search.allow_custom
     assert native.choices == ('true', 'false') and not native.allow_custom
     assert source.problem(start, '1') == 'Input should be less than 1'
-    assert strategy.choices == ('summarization', 'truncation', 'reset') and not strategy.allow_custom
+    assert strategy.choices == ('summarization', 'sliding_window', 'reset') and not strategy.allow_custom
     assert source.problem(protected, '2.5') == 'Input should be a valid integer'
     assert source.apply(window, '200000') == 'Saved Context window.'
     assert source.apply(summarizer, 'openai:gpt-5-mini') == 'Saved Summarization model.'
-    assert source.apply(strategy, 'truncation') == 'Saved Strategy.'
+    assert source.apply(strategy, 'sliding_window') == 'Saved Strategy.'
     assert source.apply(background, 'true') == 'Saved Background compaction.'
     assert source.apply(start, '0.9') == 'Saved Background start.'
     assert source.apply(search, 'true') == 'Saved Search history.'
@@ -1624,7 +1671,7 @@ async def test_auto_compact_alone_opens_the_compaction_settings(
         ({}, None),
         ({'background_compaction': True}, 0.85),
         ({'background_compaction': True, 'background_start': 0.7}, 0.7),
-        ({'background_compaction': True, 'strategy': 'truncation'}, None),
+        ({'background_compaction': True, 'strategy': 'sliding_window'}, None),
     ],
 )
 def test_background_compaction_is_off_unless_chosen(
@@ -1918,7 +1965,7 @@ async def said_then_compacted(session: Session[None, str], codeword: str) -> Non
 
 
 @pytest.mark.moves_cache_prefix(reason='compaction rewrites the history before every request')
-@pytest.mark.parametrize('strategy', ['summarization', 'truncation'])
+@pytest.mark.parametrize('strategy', ['summarization', 'sliding_window'])
 async def test_search_history_finds_what_compaction_dropped(tmp_path: Path, strategy: str) -> None:
     store = SqliteSessionStore(database=tmp_path / 'sessions.db')
     other = searching_session(store, tmp_path, strategy=strategy, search_history=True)
@@ -1988,8 +2035,8 @@ def test_search_history_needs_a_store_it_can_read_snapshots_from() -> None:
 
 
 @pytest.mark.moves_cache_prefix(reason='disabling coder between turns changes the active toolset')
-async def test_search_history_yields_to_coder_session_recall(tmp_path: Path) -> None:
-    """With `coder`'s `session_recall` on, `compaction` yields its `ConversationSearch` so turns don't fail."""
+async def test_search_history_yields_to_coder_conversation_search(tmp_path: Path) -> None:
+    """With `coder`'s `conversation_search` on, `compaction` yields its `ConversationSearch` so turns don't fail."""
     conversations = SqliteSessionStore(database=tmp_path / 'sessions.db')
     requests: list[tuple[list[str], str | None]] = []
     session = Session(Agent(tools_and_instructions(requests)), deps=None, conversations=conversations)
@@ -2131,7 +2178,7 @@ async def test_the_chain_without_a_decision_model_is_unchanged(
     ('strategy', 'chain'),
     [
         ('summarization', [NativeFirst, RelevanceCompaction, SummarizingCompaction, SlidingWindowCompaction]),
-        ('truncation', [RelevanceCompaction, SlidingWindowCompaction]),
+        ('sliding_window', [RelevanceCompaction, SlidingWindowCompaction]),
     ],
 )
 async def test_a_decision_model_puts_relevance_compaction_ahead_of_the_strategy(
@@ -2150,6 +2197,26 @@ async def test_a_decision_model_puts_relevance_compaction_ahead_of_the_strategy(
     assert relevance.model is judge and relevance.keep_tokens == 9000
     assert (relevance.summarizer is not None) == (strategy == 'summarization')
     assert (relevance.target_fraction, relevance.target_tokens) == (0.425, None), 'half the threshold'
+
+
+async def test_the_decision_models_client_closes_at_session_end() -> None:
+    """Even when closing the chain fails.
+
+    Not a VCR test: a cassette records requests, not whether the decision model's client is closed.
+    """
+    judge = http_judge()
+    loaded = await load_prepared(CompactionPlugin, decision_host('compaction', decision_model=NAME, judge=judge))
+    compaction = loaded.plugin
+    assert isinstance(compaction, CompactionPlugin)
+    assert not judge.client.is_closed
+
+    async def fail() -> None:
+        raise RuntimeError('chain close failed')
+
+    compaction.chain.aclose = fail
+    with pytest.raises(RuntimeError, match='chain close failed'):
+        await loaded.dispatch(SessionEnd(reason='exit'))
+    assert judge.client.is_closed
 
 
 async def test_relevance_compaction_triggers_at_the_token_count_too() -> None:
@@ -2172,7 +2239,7 @@ async def test_a_decision_model_leaves_the_reset_strategy_alone() -> None:
     assert [type(strategy) for strategy in compaction.chain.fallback_chain] == [ResetCompaction]
 
 
-@pytest.mark.parametrize('strategy', ['summarization', 'truncation'])
+@pytest.mark.parametrize('strategy', ['summarization', 'sliding_window'])
 @pytest.mark.parametrize(
     'error',
     [UnexpectedModelBehavior('Invalid System One answer.'), UsageLimitExceeded('The request_limit of 1 is used up')],
@@ -2348,7 +2415,7 @@ async def test_compaction_records_auxiliary_usage_in_cost_usage_and_footer(tmp_p
 
         # 3. Truncation strategy makes no model request and records no auxiliary usage.
         trunc_transcript = Transcript(messages=two_turns(), model=FunctionModel(summary_model))
-        await make_plugin(trunc_transcript, strategy='truncation', protected_tokens=0).commands.execute_async(
+        await make_plugin(trunc_transcript, strategy='sliding_window', protected_tokens=0).commands.execute_async(
             '/compact'
         )
         assert trunc_transcript.auxiliary_usage == ()
