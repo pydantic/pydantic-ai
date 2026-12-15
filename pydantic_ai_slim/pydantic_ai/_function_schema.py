@@ -681,15 +681,19 @@ def _secret_bytes_mode(schema: core_schema.CoreSchema) -> _BytesMode | None:
     return None if mode == 'utf8' else mode
 
 
-def _is_stock_secret_bytes(schema: Any) -> bool:
-    """Whether `schema` is what Pydantic builds for `SecretBytes` or `Secret[bytes]`, not a subclass's own schema.
+def _stock_secret_leaves(schema: Any) -> set[str] | None:
+    """The types of the plain schemas that the secret `schema` reads its value with, or `None` if it isn't stock.
 
-    A schema of another shape may read the bytes some other way than `bytes` does.
+    Stock is what Pydantic builds for `SecretBytes`, `SecretStr` and `Secret[T]` of a plain `T`, not a subclass's own
+    schema or a validator on `T`: such a schema may read its value some other way than as the plain type does, and
+    build bytes from text.
     """
-    children: list[Any]
+    leaves: set[str] = set()
     match schema:
-        case {'type': 'bytes' | 'is-instance'}:
-            return True
+        case {'type': 'is-instance'}:
+            return leaves
+        case {'type': str(plain_type)} if plain_type in _PLAIN_SCHEMA_TYPES:
+            return {plain_type}
         case {'type': 'lax-or-strict', 'lax_schema': lax, 'strict_schema': strict}:
             children = [lax, strict]
         case {'type': 'json-or-python', 'json_schema': json_schema, 'python_schema': python_schema}:
@@ -701,8 +705,13 @@ def _is_stock_secret_bytes(schema: Any) -> bool:
         ):
             children = [inner]
         case _:
-            return False
-    return all(_is_stock_secret_bytes(child) for child in children)
+            return None
+    for child in children:
+        child_leaves = _stock_secret_leaves(child)
+        if child_leaves is None:
+            return None
+        leaves |= child_leaves
+    return leaves
 
 
 def _is_secret_function(function: Any) -> bool:
@@ -720,11 +729,11 @@ def _collect_secret_bytes_modes(schema: Any, mode: _BytesMode, modes: set[_Bytes
     if not is_str_dict(schema):
         return False
     if _is_secret_schema(schema):
-        if not _contains_schema(schema, lambda node: node.get('type') == 'bytes', {}, set()):
-            return True
-        if not _is_stock_secret_bytes(schema):
+        leaves = _stock_secret_leaves(schema)
+        if leaves is None:
             return False
-        modes.add(mode)
+        if 'bytes' in leaves:
+            modes.add(mode)
         return True
     if schema.get('type') in _PLAIN_SCHEMA_TYPES:
         return True

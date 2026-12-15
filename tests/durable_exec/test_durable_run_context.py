@@ -24,6 +24,7 @@ from pydantic import (
     Field,
     GetCoreSchemaHandler,
     Json,
+    PlainValidator,
     RootModel,
     Secret,
     SecretBytes,
@@ -1817,6 +1818,38 @@ class StrippedSecret(SecretBytes):
         return stripped
 
 
+def _to_bytes(value: Any) -> bytes:
+    return value.get_secret_value() if isinstance(value, SecretBytes) else value.encode()
+
+
+class TextSecretBytes(SecretBytes):
+    """A `SecretBytes` that reads text as UTF-8 with a schema of its own and masks like `SecretBytes`."""
+
+    @classmethod
+    def __get_pydantic_core_schema__(cls, source: Any, handler: GetCoreSchemaHandler) -> core_schema.CoreSchema:
+        secret: Any = super().__get_pydantic_core_schema__(source, handler)
+        return core_schema.no_info_plain_validator_function(
+            lambda value: cls(_to_bytes(value)),
+            serialization=secret['lax_schema']['serialization'],
+            json_schema_input_schema=core_schema.str_schema(),
+        )
+
+
+class Base64Optional(BaseModel):
+    model_config = ConfigDict(val_json_bytes='base64')
+    key: SecretBytes
+
+
+class PlainValidated(BaseModel):
+    token: Secret[Annotated[bytes, PlainValidator(_to_bytes, json_schema_input_type=str)]]
+    keys: Base64Optional | None = None
+
+
+class TextSubclass(BaseModel):
+    token: TextSecretBytes
+    keys: Base64Optional | None = None
+
+
 class OwnSchema(BaseModel):
     model_config = ConfigDict(val_json_bytes='base64')
     key: StrippedSecret
@@ -1825,6 +1858,14 @@ class OwnSchema(BaseModel):
 class Base64Pointer(BaseModel):
     model_config = ConfigDict(val_json_bytes='base64')
     key: SecretBytes
+
+
+def secret_with_a_plain_validator(cfg: PlainValidated) -> str:
+    return 'ok'  # pragma: no cover
+
+
+def secret_subclass_with_a_text_schema(cfg: TextSubclass) -> str:
+    return 'ok'  # pragma: no cover
 
 
 def secret_subclass_with_its_own_schema(own: OwnSchema) -> str:
@@ -1881,6 +1922,18 @@ SHARED_KEY = SecretBytes(b'text')
 @pytest.mark.parametrize(
     'function,arguments,sent',
     [
+        pytest.param(
+            secret_with_a_plain_validator,
+            {'cfg': {'token': 'hi'}},
+            {'cfg': {'token': b'hi', 'keys': None}},
+            id='secret-with-a-plain-validator-beside-a-base64-model',
+        ),
+        pytest.param(
+            secret_subclass_with_a_text_schema,
+            {'cfg': {'token': 'hi'}},
+            {'cfg': {'token': b'hi', 'keys': None}},
+            id='secret-subclass-with-a-text-schema-beside-a-base64-model',
+        ),
         pytest.param(
             secret_subclass_with_its_own_schema,
             {'own': {'key': b' text '}},
