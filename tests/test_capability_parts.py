@@ -2948,6 +2948,18 @@ def test_holding_many_similar_messages_compares_each_with_one_received_copy(monk
     assert comparisons == len(history)
 
 
+def test_holding_a_copied_message_with_an_unhashable_value_keeps_it() -> None:
+    """A tool result holding a value with no hash, such as a set, is still recognised in a hook's copy of the history."""
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[ToolReturnPart('tags', {'tags': {'a', 'b'}}, tool_call_id='call-1')]),
+        ModelResponse(parts=[TextPart('Tagged.')]),
+    ]
+    snapshot = snapshot_messages(history)
+    copied = copy.deepcopy(history)
+    hold_added_messages(copied, snapshot, 'plugin', 'none')
+    assert copied == history
+
+
 _MessageEdit = Literal[
     'system_request',
     'user_part',
