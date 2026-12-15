@@ -12,7 +12,7 @@ from pydantic import SecretStr
 from pydantic_ai.exceptions import UserError
 from pydantic_ai_pax import slack_app
 from pydantic_ai_pax.builtin_plugins import slack as slack_plugin
-from pydantic_ai_pax.config.credential_store import load_codex_credentials, save_codex_credentials
+from pydantic_ai_pax.config.credential_store import load_credentials, save_credentials
 from pydantic_ai_pax.pkce import PKCEFlow, PKCESignIn, Tokens
 from tests.pax.dialog_script import Asked, Back, Finish, Type
 from tests.pax.menu_script import UNTIL_CLOSED, pick, typed
@@ -63,7 +63,7 @@ class SlackAccount:
             if isinstance(answer, UserError):
                 raise answer
             signed = signed_in_tokens(answer, client_id=session.client.client_id, scopes=session.client.scopes)
-            save_codex_credentials(account=slack_app.ACCOUNT, value=signed.stored())
+            save_credentials(account=slack_app.ACCOUNT, value=signed.stored())
             return signed
 
         monkeypatch.setattr(PKCESignIn, 'sign_in', sign_in)
@@ -94,7 +94,7 @@ async def browser_shell(*, signed_in: bool = False, client_id: str | None = APP)
     app = await shell()
     app.host().save_settings(slack_plugin.SlackSettings(auth='browser', client_id=client_id))
     if signed_in:
-        save_codex_credentials(account=slack_app.ACCOUNT, value=signed_in_tokens().stored())
+        save_credentials(account=slack_app.ACCOUNT, value=signed_in_tokens().stored())
     await app.plugins.reload('slack')
     return app
 
@@ -197,7 +197,7 @@ async def test_backing_out_of_the_waiting_screen_stops_the_sign_in(monkeypatch: 
     messages, _ = await app.act('account', [Back()])
     assert messages == ['Slack sign-in cancelled.']
     assert account.cancelled
-    assert load_codex_credentials(account=slack_app.ACCOUNT) is None
+    assert load_credentials(account=slack_app.ACCOUNT) is None
     await app.plugins.close('exit')
 
 
@@ -253,7 +253,7 @@ async def test_rows_show_what_the_browser_sign_in_needs_next() -> None:
     _, client_id, account, *_ = source.rows()
     assert (source.current(client_id), client_id.note) == (APP, 'sign in: Enter on Browser sign-in')
     assert source.current(account) == 'signed out'
-    save_codex_credentials(account=slack_app.ACCOUNT, value=signed_in_tokens().stored())
+    save_credentials(account=slack_app.ACCOUNT, value=signed_in_tokens().stored())
     _, client_id, account, *_ = source.rows()
     assert (source.current(client_id), client_id.note, source.current(account)) == (APP, '', 'signed in')
     app.host().save_settings(slack_plugin.SlackSettings(auth='browser'))
@@ -287,14 +287,14 @@ async def test_r_signs_out_or_forgets_the_app_and_turns_fail_closed() -> None:
     source = app.source()
     _, client_id, account, *_ = source.rows()
     assert source.reset(account) == 'Signed out of Slack; its tools are off until you sign in again.'
-    assert load_codex_credentials(account=slack_app.ACCOUNT) is None
+    assert load_credentials(account=slack_app.ACCOUNT) is None
     assert await app.turn_token() is None
     assert 'Slack tools are off. Not signed in to Slack. Run /plugins configure slack to sign in.' in (
         app.output.getvalue()
     )
-    save_codex_credentials(account=slack_app.ACCOUNT, value=signed_in_tokens().stored())
+    save_credentials(account=slack_app.ACCOUNT, value=signed_in_tokens().stored())
     assert source.reset(client_id) == 'Reset Slack app.'
-    assert load_codex_credentials(account=slack_app.ACCOUNT) is None
+    assert load_credentials(account=slack_app.ACCOUNT) is None
     assert source.settings.client_id is None
     assert source.reset(client_id) == 'Reset Slack app.'  # Nothing left to sign out of.
     await app.plugins.reload('slack')
@@ -305,7 +305,7 @@ async def test_r_signs_out_or_forgets_the_app_and_turns_fail_closed() -> None:
 
 async def test_a_sign_in_for_another_app_is_not_used() -> None:
     app = await browser_shell()
-    save_codex_credentials(account=slack_app.ACCOUNT, value=signed_in_tokens(client_id='1.2').stored())
+    save_credentials(account=slack_app.ACCOUNT, value=signed_in_tokens(client_id='1.2').stored())
     assert await app.turn_token() is None
     assert not app.source().session() or not app.source().session().signed_in()  # pyright: ignore[reportOptionalMemberAccess]
     await app.plugins.close('exit')

@@ -164,7 +164,8 @@ def test_provider_catalog_and_back_navigation(tmp_path: Path) -> None:
     context, _ = make_context(tmp_path)
     menu = ModelMenu(context)
     assert menu.providers() == sorted(
-        {model.name.partition(':')[0] for model in menu.models} | {'github-copilot', 'openrouter', 'vllm'}
+        {model.name.partition(':')[0] for model in menu.models}
+        | {'github-copilot', 'openrouter', 'openai-compatible', 'anthropic-compatible'}
     )
     codex = menu.for_provider('openai-codex')
     assert all(model.provider == 'openai-codex' for model in codex.models)
@@ -576,6 +577,10 @@ async def test_cannot_delete_saved_default_model(
     store = SettingsStore(tmp_path / 'config.db')
     store.set('model', 'saved:default')
     store.save_model_settings('saved:default', {'max_tokens': 5})
+    # The saved default's reason wins over the naming model's on the same model.
+    store.set('sessions.naming_model', 'saved:default')
+    store.add_model(name='system-one:nimble')
+    store.set('run.decision_model', 'system-one:nimble')
     context = CommandContext(
         settings=Settings(model=current),
         store=store,
@@ -586,6 +591,8 @@ async def test_cannot_delete_saved_default_model(
     assert await model_command(context, [], console=QUIET) == 'No changes.'
     output = capsys.readouterr().out
     assert 'saved:default (saved default)' in output
+    assert 'system-one:nimble (in use)' in output
+    assert 'sessions.naming_model uses this model' not in output
     assert 'This is your saved default model.' in output
     assert '/set model' in output
     assert 'Delete saved:default?' not in output
