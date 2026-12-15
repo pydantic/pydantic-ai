@@ -6,13 +6,15 @@ and type, the response headers (so a 429's `Retry-After` reaches `retry_after`),
 
 The upgrades are real: each model dials, through the `websockets` client, a local server that rejects the upgrade
 with the case's response. The HTTP requests are served by an `httpx2.MockTransport`.
+
+The redirect tests check that a dial through `RealtimeConnect` follows a redirect only to the same host and port.
 """
 
 from __future__ import annotations as _annotations
 
 import platform
 from collections.abc import AsyncIterator, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Literal, assert_never
 from unittest import mock
 
@@ -39,7 +41,7 @@ with try_import() as imports_successful:
     from pydantic_ai.providers.google import GoogleProvider
     from pydantic_ai.providers.openai import OpenAIProvider
     from pydantic_ai.providers.xai import XaiProvider
-    from pydantic_ai.realtime import RealtimeModel, WebRTCSession, _websocket
+    from pydantic_ai.realtime import RealtimeError, RealtimeModel, WebRTCSession, _websocket
     from pydantic_ai.realtime.azure import AzureRealtimeModel
     from pydantic_ai.realtime.elevenlabs import ElevenLabsRealtimeModel
     from pydantic_ai.realtime.elevenlabs_agents import ElevenLabsAgentsRealtimeModel
@@ -474,13 +476,20 @@ async def rejector() -> AsyncIterator[Rejector]:
         _never_accepted, '127.0.0.1', 0, process_request=rejector.process_request, server_header=None
     ) as server:
         host, port = next(iter(server.sockets)).getsockname()[:2]
+        realtime_connect = _websocket.RealtimeConnect
 
-        def dial(uri: str, **kwargs: Any) -> websocket_connect:
+        def dial(uri: str, **kwargs: Any) -> _websocket.RealtimeConnect:
+            return realtime_connect(f'ws://{host}:{port}', **kwargs)
+
+        def genai_dial(uri: str, **kwargs: Any) -> websocket_connect:
             # `google-genai` passes a TLS context for its `wss://` URL; the local server is plain text.
             kwargs.pop('ssl', None)
             return websocket_connect(f'ws://{host}:{port}', **kwargs)
 
-        with mock.patch.object(_websocket, 'RealtimeConnect', dial), mock.patch.object(genai_live, 'ws_connect', dial):
+        with (
+            mock.patch.object(_websocket, 'RealtimeConnect', dial),
+            mock.patch.object(genai_live, 'ws_connect', genai_dial),
+        ):
             yield rejector
 
 
@@ -493,6 +502,89 @@ async def test_rejected_upgrade(case: UpgradeCase, rejector: Rejector) -> None:
         ):
             pass  # pragma: no cover
     assert describe(exc_info.value) == case.expected
+
+
+Target = Literal['same host', 'another host']
+
+
+@dataclass
+class RedirectServer:
+    port: int
+    landed: list[str] = field(default_factory=list[str])
+    target: Target = 'same host'
+
+    def process_request(self, connection: ServerConnection, request: Request) -> Response | None:
+        if request.path.startswith('/landed'):
+            self.landed.append(request.path)
+            return None
+        host = '127.0.0.1' if self.target == 'same host' else 'localhost'
+        return Response(307, 'Redirect', Headers([('Location', f'ws://{host}:{self.port}/landed')]), b'')
+
+
+async def _close(connection: ServerConnection) -> None:
+    await connection.close()
+
+
+@pytest.fixture
+async def server() -> AsyncIterator[RedirectServer]:
+    redirects = RedirectServer(port=0)
+    async with serve(_close, '127.0.0.1', 0, process_request=redirects.process_request, server_header=None) as running:
+        redirects.port = next(iter(running.sockets)).getsockname()[1]
+        yield redirects
+
+
+def _pinned(server: RedirectServer) -> Callable[..., _websocket.RealtimeConnect]:
+    """The real `RealtimeConnect`, aimed at the local server whatever URL the model builds."""
+    dial = _websocket.RealtimeConnect
+
+    def pinned(uri: str, **kwargs: Any) -> _websocket.RealtimeConnect:
+        return dial(f'ws://127.0.0.1:{server.port}/start', **kwargs)
+
+    return pinned
+
+
+def _assert_redirect(server: RedirectServer, target: Target, error: pytest.ExceptionInfo[RealtimeError]) -> None:
+    assert server.landed == (['/landed'] if target == 'same host' else [])
+    if target == 'another host':
+        assert 'redirects to another host' in str(error.value)
+
+
+@pytest.mark.parametrize('target', ['same host', 'another host'])
+@pytest.mark.parametrize('model_name', ['openai', 'azure', 'elevenlabs', 'xai', 'openai_live', 'elevenlabs_agents'])
+async def test_dial_follows_a_redirect_only_within_the_same_host(
+    model_name: str, target: Target, server: RedirectServer
+) -> None:
+    server.target = target
+    with mock.patch.object(_websocket, 'RealtimeConnect', _pinned(server)):
+        with pytest.raises(RealtimeError) as exc_info:
+            async with MODELS[model_name]().connect(
+                messages=MESSAGES, model_settings=None, model_request_parameters=ModelRequestParameters()
+            ):
+                pass  # pragma: no cover
+    _assert_redirect(server, target, exc_info)
+
+
+@pytest.mark.parametrize('target', ['same host', 'another host'])
+@pytest.mark.parametrize('model_name', ['openai', 'openai_live'])
+async def test_sideband_follows_a_redirect_only_within_the_same_host(
+    model_name: str, target: Target, server: RedirectServer
+) -> None:
+    server.target = target
+    model = (
+        OpenAIRealtimeModel('gpt-realtime', provider=OpenAIProvider(api_key='sk-test'))
+        if model_name == 'openai'
+        else OpenAILiveModel('gpt-live-1', provider=OpenAIProvider(api_key='sk-test'))
+    )
+    with mock.patch.object(_websocket, 'RealtimeConnect', _pinned(server)):
+        with pytest.raises(RealtimeError) as exc_info:
+            async with model.connect_webrtc(
+                WebRTCSession(provider_name='openai', session_id='call_1'),
+                messages=MESSAGES,
+                model_settings=None,
+                model_request_parameters=ModelRequestParameters(),
+            ):
+                pass  # pragma: no cover
+    _assert_redirect(server, target, exc_info)
 
 
 SDP_OFFER = 'v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n'

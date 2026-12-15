@@ -21,8 +21,6 @@ pip/uv-add "pydantic-ai-slim[openai-realtime]"
 Set `AZURE_OPENAI_ENDPOINT` and `AZURE_OPENAI_API_KEY` as for the
 [Microsoft Azure / Foundry provider](../models/azure.md).
 
-Realtime WebSocket connections follow a redirect only to the same host and port, and refuse one to another host.
-
 Use the `azure:` prefix followed
 by your Azure deployment name:
 
@@ -52,6 +50,8 @@ a bare resource endpoint or its `/openai/v1` form. The GA realtime protocol uses
 and does not take an `api_version`. Requests authenticate with the resource API key by default, or
 with a Microsoft Entra ID token when a `credential` is passed (see
 [Browser WebRTC and Microsoft Entra ID](#browser-webrtc-and-microsoft-entra-id)).
+
+Realtime WebSocket connections follow a redirect only to the same host and port, and refuse one to another host.
 
 ## Model names
 
