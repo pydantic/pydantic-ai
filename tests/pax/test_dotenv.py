@@ -139,11 +139,11 @@ def test_module_launch_acp_dotenv_cannot_set_config_dir_vars(tmp_path: Path, mon
     observed: list[tuple[str | None, str | None, str, str]] = []
     real_init = SettingsStore.__init__
 
-    def observe(self: SettingsStore, path: Path | None = None) -> None:
+    def observe(self: SettingsStore, path: Path | None = None, *, typed_path: Path | None = None) -> None:
         observed.append(
             (os.getenv('XDG_CONFIG_HOME'), os.getenv('XDG_STATE_HOME'), str(config_dir()), str(state_dir()))
         )
-        real_init(self, path)
+        real_init(self, path, typed_path=typed_path)
 
     monkeypatch.setattr(SettingsStore, '__init__', observe)
     with warnings.catch_warnings():
