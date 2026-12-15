@@ -1,0 +1,5 @@
+{
+  "against": "v2.80.0",
+  "reason": "Harness 0.x: `ClampOversizedMessages` implements `process_history` instead of overriding `before_model_request`, so the history it returns is both what is sent and what the run keeps. The constructor arguments, `compact()` and what the model receives for a given history are unchanged.",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/16486"
+}

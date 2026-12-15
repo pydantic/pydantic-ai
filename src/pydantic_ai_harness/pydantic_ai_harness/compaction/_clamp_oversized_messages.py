@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import KW_ONLY, dataclass, replace
-from typing import TYPE_CHECKING
 
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.messages import (
@@ -16,10 +15,7 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai_harness._warn import positional_args_deprecated
-from pydantic_ai_harness.compaction._shared import compact_with_span, context_for_request, estimate_text_tokens
-
-if TYPE_CHECKING:
-    from pydantic_ai.models import ModelRequestContext
+from pydantic_ai_harness.compaction._shared import compact_with_span, estimate_text_tokens
 
 _CLAMP_MARKER = '\n[clamped: removed {removed} of {original} characters]\n'
 """Inserted between the head and tail slices of a clamped part. `{removed}` and `{original}`
@@ -188,21 +184,13 @@ class ClampOversizedMessages(AbstractCapability[AgentDepsT]):
             out.append(replace(message, parts=new_parts) if changed else message)
         return out
 
-    async def before_model_request(
-        self,
-        ctx: RunContext[AgentDepsT],
-        request_context: ModelRequestContext,
-    ) -> ModelRequestContext:
-        """Clamp any oversized response part before the request is sent."""
-        messages: list[ModelMessage] = list(ctx.messages)
-        request_ctx = context_for_request(ctx, request_context)
-        compacted = await compact_with_span(
-            request_ctx,
+    async def process_history(self, ctx: RunContext[AgentDepsT], messages: list[ModelMessage]) -> list[ModelMessage]:
+        """Clamp any oversized response part; the clamped history is sent and kept."""
+        # Not recorded: clamping's own reclaim has never fed the usage-reporter correction.
+        return await compact_with_span(
+            ctx,
             strategy=self.strategy_id,
             messages=messages,
-            compact=lambda: self.compact(messages, request_ctx),
+            compact=lambda: self.compact(messages, ctx),
             tokenizer=self.tokenizer,
         )
-        ctx.messages[:] = compacted
-        # Not recorded: clamping's own reclaim has never fed the usage-reporter correction.
-        return replace(request_context, messages=compacted)
