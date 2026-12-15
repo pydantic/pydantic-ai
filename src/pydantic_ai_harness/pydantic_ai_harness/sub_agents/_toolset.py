@@ -2133,11 +2133,13 @@ def _unsettled_output_call(response: ModelResponse, request: ModelMessage, outpu
 class _ChildToolCallBudget(AbstractCapability[Any]):
     """Hold a managed child sharing its parent's usage to its own `tool_calls_limit`, counting only its own calls.
 
-    A call counts from when it starts unless it fails, so calls in flight count as the shared limit counts them.
+    A call counts from when it starts, as the shared limit counts calls in flight, unless it ends without core
+    counting it: core counts a call whose tool ran, even if a later hook fails, and one a hook skipped.
     """
 
     limit: int
     calls: int = 0
+    ran: set[str] = dataclass_field(default_factory=set[str])
 
     async def wrap_tool_execute(
         self,
@@ -2152,9 +2154,18 @@ class _ChildToolCallBudget(AbstractCapability[Any]):
         self.calls += 1
         try:
             return await handler(args)
-        except BaseException:
-            self.calls -= 1
+        except SkipToolExecution:
             raise
+        except BaseException:
+            if call.tool_call_id not in self.ran:
+                self.calls -= 1
+            raise
+
+    async def after_tool_execute(
+        self, ctx: RunContext[Any], *, call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, Any], result: Any
+    ) -> Any:
+        self.ran.add(call.tool_call_id)
+        return result
 
 
 def _managed_limits(usage: RunUsage, *, parent: UsageLimits | None, child: UsageLimits) -> UsageLimits:
