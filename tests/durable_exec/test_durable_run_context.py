@@ -1857,6 +1857,11 @@ class TextSubclass(BaseModel):
     keys: Base64Optional | None = None
 
 
+class TextOrBytesSecret(BaseModel):
+    model_config = ConfigDict(val_json_bytes='base64')
+    token: Secret[str | bytes]
+
+
 class OwnSchema(BaseModel):
     model_config = ConfigDict(val_json_bytes='base64')
     key: StrippedSecret
@@ -1872,6 +1877,10 @@ def secret_with_a_plain_validator(cfg: PlainValidated) -> str:
 
 
 def secret_subclass_with_a_text_schema(cfg: TextSubclass) -> str:
+    return 'ok'  # pragma: no cover
+
+
+def secret_of_text_or_bytes(mixed: TextOrBytesSecret) -> str:
     return 'ok'  # pragma: no cover
 
 
@@ -1940,6 +1949,12 @@ SHARED_KEY = SecretBytes(b'text')
             {'cfg': {'token': 'hi'}},
             {'cfg': {'token': b'hi', 'keys': None}},
             id='secret-subclass-with-a-text-schema-beside-a-base64-model',
+        ),
+        pytest.param(
+            secret_of_text_or_bytes,
+            {'mixed': {'token': Secret(b'text')}},
+            {'mixed': {'token': b'text'}},
+            id='secret-of-text-or-bytes',
         ),
         pytest.param(
             secret_subclass_with_its_own_schema,

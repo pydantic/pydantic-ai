@@ -719,6 +719,19 @@ def _is_secret_function(function: Any) -> bool:
     return getattr(function, '__qualname__', '').startswith('Secret.__get_pydantic_core_schema__')
 
 
+def _add_secret_bytes_mode(schema: Any, mode: _BytesMode, modes: set[_BytesMode]) -> bool:
+    """Add `mode` to `modes` if the secret `schema` reads bytes. `False` if it isn't a stock secret of one type.
+
+    A secret that also reads text, like `Secret[str | bytes]`, may take a JSON string as text, not as bytes.
+    """
+    leaves = _stock_secret_leaves(schema)
+    if leaves is None or ('bytes' in leaves and len(leaves) > 1):
+        return False
+    if 'bytes' in leaves:
+        modes.add(mode)
+    return True
+
+
 def _collect_secret_bytes_modes(schema: Any, mode: _BytesMode, modes: set[_BytesMode]) -> bool:
     """Add to `modes` the mode of each secret over bytes in `schema`, read with `mode` unless a config says otherwise.
 
@@ -727,12 +740,7 @@ def _collect_secret_bytes_modes(schema: Any, mode: _BytesMode, modes: set[_Bytes
     # Every schema `_bytes_mode_children` returns is a core schema, a dict.
     assert is_str_dict(schema)
     if _is_secret_schema(schema):
-        leaves = _stock_secret_leaves(schema)
-        if leaves is None:
-            return False
-        if 'bytes' in leaves:
-            modes.add(mode)
-        return True
+        return _add_secret_bytes_mode(schema, mode, modes)
     if schema.get('type') in _PLAIN_SCHEMA_TYPES:
         return True
     if schema.get('extra_behavior') == 'allow' or schema.get('post_init') or schema.get('custom_init'):
