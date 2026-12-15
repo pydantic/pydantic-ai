@@ -1,7 +1,8 @@
 """Private process discovery and typed, same-UID Unix control frames.
 
-The discovery file contains only process identity and socket path. A `hello` carries fresh sessions;
-requests are bounded at 64 KiB and replies at 1 MiB, with explicit errors for oversized session data.
+The discovery file contains only process identity and socket path. A `hello` carries fresh sessions, and a `send`
+delivers a peer message to one; requests are bounded at 64 KiB and replies at 1 MiB, with explicit errors for
+oversized session data.
 """
 
 import asyncio
@@ -17,7 +18,7 @@ from contextlib import asynccontextmanager, contextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Annotated, Literal
+from typing import Annotated, Literal, overload
 
 from anyio import CancelScope, to_thread
 from pydantic import Field, TypeAdapter, ValidationError
@@ -25,7 +26,7 @@ from pydantic import Field, TypeAdapter, ValidationError
 from pydantic_ai import _utils
 from pydantic_ai_pax.config.private_files import write_private
 from pydantic_ai_pax.paths import state_dir
-from pydantic_ai_pax.plugins import LiveSession
+from pydantic_ai_pax.plugins import LiveSession, MessageDelivery
 
 ProtocolVersion = Literal[1]
 _PROTOCOL: ProtocolVersion = 1
@@ -85,15 +86,40 @@ class Hello:
 
 
 @dataclass(frozen=True, kw_only=True)
+class SendRequest:
+    """Send a live session a message, which its model reads as the words of the peer `sender`, never the user's."""
+
+    op: Literal['send'] = 'send'
+    protocol: ProtocolVersion = _PROTOCOL
+    session: str
+    """The session's `LiveEntry.id` or `conversation_id`."""
+    text: str
+    sender: Annotated[str, Field(min_length=1, max_length=64)]
+    """The name the message is shown as from."""
+    steer: bool = False
+    """Deliver it at the running turn's next model request, not when the turn would end."""
+
+
+@dataclass(frozen=True, kw_only=True)
+class SendReply:
+    """How the session took a message, and its status after taking it."""
+
+    op: Literal['send_reply']
+    delivered: MessageDelivery
+    status: LiveStatus
+    waiting_for: str | None = None
+
+
+@dataclass(frozen=True, kw_only=True)
 class ControlError:
     """A typed control-protocol failure."""
 
     op: Literal['error']
-    error: Literal['unsupported', 'response_too_large']
+    error: Literal['unsupported', 'response_too_large', 'not_found', 'refused']
     message: str
 
 
-Frame = Annotated[HelloRequest | Hello | ControlError, Field(discriminator='op')]
+Frame = Annotated[HelloRequest | Hello | SendRequest | SendReply | ControlError, Field(discriminator='op')]
 _FRAME: TypeAdapter[Frame] = TypeAdapter(Frame)
 _RECORD = TypeAdapter(LiveRecord)
 
@@ -165,7 +191,15 @@ def peer_uid(connection: socket.socket) -> int | None:
     return uid
 
 
-async def request(path: Path, frame: HelloRequest) -> Hello:
+@overload
+async def request(path: Path, frame: HelloRequest) -> Hello: ...
+
+
+@overload
+async def request(path: Path, frame: SendRequest) -> SendReply: ...
+
+
+async def request(path: Path, frame: HelloRequest | SendRequest) -> Hello | SendReply:
     """Exchange a typed, bounded control frame."""
     payload = _FRAME.dump_json(frame) + b'\n'
     if len(payload) > _MAX_REQUEST:
@@ -185,8 +219,8 @@ async def request(path: Path, frame: HelloRequest) -> Hello:
             if reply.error == 'response_too_large':
                 raise ResponseTooLargeError(reply.message)
             raise ControlProtocolError(reply.message)
-        if isinstance(reply, HelloRequest):
-            raise ControlProtocolError('Unexpected hello request reply')
+        if not isinstance(reply, Hello if isinstance(frame, HelloRequest) else SendReply):
+            raise ControlProtocolError(f'Unexpected {reply.op} reply')
         return reply
     finally:
         writer.close()
@@ -369,6 +403,21 @@ class LiveRegistry:
             )
         return Hello(op='hello_reply', instance=self.instance, sessions=entries)
 
+    def _send(self, frame: SendRequest) -> SendReply | ControlError:
+        session = next(
+            (s for s in self._track() if frame.session in (s.id, s.conversation.conversation_id)),
+            None,
+        )
+        if session is None:
+            return ControlError(op='error', error='not_found', message=f'No live session {frame.session}')
+        try:
+            delivered = session.send_message(frame.text, sender=frame.sender, steer=frame.steer)
+        except (RuntimeError, ValueError) as exc:
+            return ControlError(op='error', error='refused', message=str(exc))
+        self._track()
+        status, _ = self._statuses[session.id]
+        return SendReply(op='send_reply', delivered=delivered, status=status, waiting_for=session.waiting_for)
+
     def changed(self) -> None:
         """Track session transitions in memory; discovery metadata is never rewritten."""
         self._track()
@@ -385,10 +434,12 @@ class LiveRegistry:
                 frame = _FRAME.validate_json(line)
             except ValidationError:
                 frame = None
-            if not isinstance(frame, HelloRequest):
-                reply: Frame = ControlError(op='error', error='unsupported', message='Unsupported control request')
+            if isinstance(frame, HelloRequest):
+                reply: Frame = self.snapshot()
+            elif isinstance(frame, SendRequest):
+                reply = self._send(frame)
             else:
-                reply = self.snapshot()
+                reply = ControlError(op='error', error='unsupported', message='Unsupported control request')
             payload = _FRAME.dump_json(reply) + b'\n'
             if len(payload) > _MAX_REPLY:
                 payload = (
