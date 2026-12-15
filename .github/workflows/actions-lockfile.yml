@@ -1,8 +1,8 @@
 name: Actions Lockfile
 
 # Read-only check that `.github/workflows/actions.lock` covers every workflow and every action it
-# runs, as `gh actions-lock --verify` judges it. It executes no code from the pull request: the
-# extension only reads the workflow files. `.github/workflows/AGENTS.md` says how to keep the lockfile.
+# runs, as `gh actions-lock --verify` judges it. It runs no code from the pull request: the
+# extension reads the workflow files and asks the GitHub API about the actions they use. `.github/workflows/AGENTS.md` says how to keep the lockfile.
 #
 # Not a required check, so a pull request that touches nothing under `.github/` needs no run.
 

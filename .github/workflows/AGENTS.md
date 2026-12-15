@@ -168,9 +168,8 @@ that changes `.github/`. That job is not a required check.
 - A local action called with `./` runs shell steps only: see [`./` or `$/` for a local action](#-or--for-a-local-action).
 - A Dependabot bump of an action pin changes the workflow files and not `actions.lock`, and `actions lockfile` is not
   a required check. Before merging one, a maintainer runs `gh actions-lock --no-narrow` on its branch and pushes the
-  lockfile. GitHub's docs say Dependabot updates the lockfile of an onboarded workflow itself; nobody has
-  observed that here. On the first bump after this file merges, check whether the PR carries the lockfile change, and
-  drop this bullet when it does.
+  lockfile. Nobody has observed Dependabot updating `actions.lock` here. On the first bump after this file
+  merges, check whether the PR carries the lockfile change, and drop this bullet when it does.
 
 # `./` or `$/` for a local action
 
