@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import itertools
 import json
+import re
 import sys
 from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager
@@ -88,6 +89,71 @@ MODEL_SETTING_ATTRIBUTES: tuple[
     'presence_penalty',
     'frequency_penalty',
 )
+
+OPERATIONAL_SETTING_ATTRIBUTES: dict[str, str] = {
+    'timeout': 'pydantic_ai.request.timeout',
+    'truncate': 'pydantic_ai.request.truncate',
+    'languages': 'pydantic_ai.request.languages',
+    'timestamps': 'pydantic_ai.request.timestamps',
+    'diarize': 'pydantic_ai.request.diarize',
+}
+"""Operational settings every model kind's span records, with or without `include_content`, by the attribute they go in.
+
+For a setting that carries no content and that the OpenTelemetry GenAI conventions give no `gen_ai.request.*` attribute,
+so it goes in our own `pydantic_ai.request.*` namespace. One shared mapping for every model kind: never per model or
+profile.
+"""
+
+_LANGUAGE_CODE_SETTINGS = frozenset({'languages'})
+"""Operational settings whose value can be an ISO language code, or a list of them."""
+
+_LANGUAGE_CODE = re.compile(r'[a-z]{2,3}(?:-(?:[A-Za-z]{2,4}|\d{3}))?')
+"""An ISO 639 language code, optionally with a script or region subtag, such as `en`, `en-US`, `zh-Hans` or `es-419`.
+
+Anything else could be free text, which a span without content mustn't carry.
+"""
+
+
+def operational_setting_attributes(settings: Mapping[str, object] | None) -> dict[str, AttributeValue]:
+    """The `OPERATIONAL_SETTING_ATTRIBUTES` for `settings`: a number or a flag, or for a language setting, its ISO codes.
+
+    A string that isn't a language code, like a timestamp granularity, is dropped: it could be free text.
+    """
+    attributes: dict[str, AttributeValue] = {}
+    for key, name in OPERATIONAL_SETTING_ATTRIBUTES.items():
+        value = (settings or {}).get(key)
+        if isinstance(value, bool | int | float):
+            attributes[name] = value
+        elif key in _LANGUAGE_CODE_SETTINGS and isinstance(value, str) and _LANGUAGE_CODE.fullmatch(value):
+            attributes[name] = value
+        elif key in _LANGUAGE_CODE_SETTINGS and isinstance(value, list | tuple):
+            items = cast(Sequence[object], value)
+            codes = [item for item in items if isinstance(item, str) and _LANGUAGE_CODE.fullmatch(item)]
+            if len(codes) == len(items):
+                attributes[name] = codes
+    return attributes
+
+
+UNRECORDED_SETTINGS = frozenset({'extra_headers', 'extra_body', 'extra_query', 'google_image_config'})
+"""Settings a model's span never records, even with `include_content`: they can carry credentials or request content.
+
+Add a setting here when it can hold a secret, like a webhook URL or its auth header, or passes a raw dict through to the
+provider's request or client config. Only top-level keys are matched.
+"""
+
+
+def recorded_settings(
+    settings: Mapping[str, object] | None, instrumentation: InstrumentationSettings
+) -> dict[str, object]:
+    """The settings a model's span records as a dict: none without `include_content`, never the `UNRECORDED_SETTINGS`.
+
+    A provider's setting can carry content, like a prompt, and a settings dict has no schema telling those apart, so
+    the dict is recorded only when content is. See "Recording a model's settings on its span" in `AGENTS.md`.
+    """
+    if not instrumentation.include_content or not settings:
+        return {}
+    return {key: value for key, value in settings.items() if key not in UNRECORDED_SETTINGS}
+
 
 # Response headers that carry the provider's request ID: OpenAI, Azure OpenAI and others use `x-request-id`, Anthropic `request-id`.
 _PROVIDER_REQUEST_ID_HEADERS = ('x-request-id', 'request-id')

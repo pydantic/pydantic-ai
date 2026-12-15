@@ -5102,6 +5102,50 @@ async def test_instrumentation_omits_empty_recorded_settings(capfire: CaptureLog
     assert 'image_generation_settings' not in span['attributes']
 
 
+@pytest.mark.skipif(not logfire_imports_successful(), reason='logfire not installed')
+@pytest.mark.skipif(not google_imports_successful(), reason='Google Gen AI SDK not installed')
+async def test_instrumentation_never_records_the_google_image_config(capfire: CaptureLogfire):
+    """`google_image_config` passes a raw dict through to the provider's request, so it's never recorded."""
+    generator = ImageGenerator(TestImageGenerationModel(), instrument=InstrumentationSettings(include_content=True))
+    settings: GoogleImageGenerationSettings = {'google_image_config': {'aspect_ratio': '16:9'}}
+    await generator.generate('tiny robot', settings=settings)
+
+    spans = capfire.exporter.exported_spans_as_dict(parse_json_attributes=True)
+    span = next(span for span in spans if 'image_generation' in span['name'])
+    assert 'image_generation_settings' not in span['attributes']
+    assert '16:9' not in json.dumps(span['attributes'])
+
+
+@pytest.mark.skipif(not logfire_imports_successful(), reason='logfire not installed')
+@pytest.mark.parametrize('include_model_request_parameters', [True, False])
+@pytest.mark.parametrize('include_content', [True, False])
+async def test_instrumentation_records_settings_only_with_include_content(
+    capfire: CaptureLogfire, include_content: bool, include_model_request_parameters: bool
+):
+    """A provider setting can carry prompt text, so the settings dict is recorded only with `include_content`.
+
+    Image generation also keeps its `include_model_request_parameters` gate, so the dict needs both flags.
+    """
+    generator = ImageGenerator(
+        TestImageGenerationModel(),
+        instrument=InstrumentationSettings(
+            include_content=include_content, include_model_request_parameters=include_model_request_parameters
+        ),
+    )
+    settings: CloudflareImageGenerationSettings = {'cloudflare_negative_prompt': 'no robots with red eyes'}
+    await generator.generate('tiny robot', settings=settings)
+
+    spans = capfire.exporter.exported_spans_as_dict(parse_json_attributes=True)
+    span = next(span for span in spans if 'image_generation' in span['name'])
+    if include_content and include_model_request_parameters:
+        assert span['attributes']['image_generation_settings'] == {
+            'cloudflare_negative_prompt': 'no robots with red eyes'
+        }
+    else:
+        assert 'image_generation_settings' not in span['attributes']
+        assert 'no robots' not in json.dumps(span['attributes'])
+
+
 @pytest.mark.parametrize(
     'base_url,expected',
     [
