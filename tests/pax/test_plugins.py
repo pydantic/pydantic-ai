@@ -371,6 +371,7 @@ def test_plugins_all_exports_curated_public_surface() -> None:
     ],
 )
 def test_the_plugin_api_takes_every_argument_by_name(api: type) -> None:
+    """Checks the plugin API's parameter kinds by introspection; no provider request, so no cassette."""
     positional_only = [
         f'{name}({parameter.name})'
         for name, member in inspect.getmembers(api, inspect.isfunction)

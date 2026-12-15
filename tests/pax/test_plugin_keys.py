@@ -369,6 +369,7 @@ class Extended(KeySlot):
 
 
 async def test_key_slot_takes_every_field_by_keyword() -> None:
+    """Checks `KeySlot`'s constructor signature and validation locally; no provider exchange, so no cassette."""
     fields = {'default_name': 'DEMO_TOKEN', 'service': 'Demo', 'setup': 'Run /demo setup.'}
     slot = KeySlot(account='demo-slot', **fields)
     assert slot.storage_account == 'plugin-key-demo-slot'

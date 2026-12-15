@@ -468,6 +468,7 @@ def test_sign_in_required_error_is_a_user_error() -> None:
 
 
 async def test_dialogs_go_by_keyword_and_the_method_can_follow_settings() -> None:
+    """Pins the sign-in helpers' argument and deprecation handling in-process; no provider exchange, so no cassette."""
     service = Service()
     with pytest.warns(PydanticAIDeprecationWarning, match='Pass `dialogs` to `wait_for_sign_in` by keyword'):
         assert await wait_for_sign_in(service, ScriptedDialogs([Finish()]))  # pyright: ignore[reportDeprecated]
@@ -493,6 +494,7 @@ async def test_dialogs_go_by_keyword_and_the_method_can_follow_settings() -> Non
 
 
 async def test_the_deprecated_runners_still_show_the_waiting_screen() -> None:
+    """Pins the deprecated `RUNNERS` path for the waiting screen in-process; no provider exchange, so no cassette."""
     service = Service()
     with pytest.warns(
         PydanticAIDeprecationWarning, match='Module-level `RUNNERS` is deprecated; pass a `Dialogs` through `dialogs=`'

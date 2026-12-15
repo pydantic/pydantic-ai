@@ -519,6 +519,7 @@ def plugin(cls: type[Plugin[Settings]], *, terminal: bool) -> Plugin[BaseModel]:
 
 
 async def test_the_deprecated_runners_global_still_shows_terminal_dialogs() -> None:
+    """Pins the deprecated `RUNNERS` read and assign path in-process; no model request is involved, so no cassette."""
     with pytest.warns(
         PydanticAIDeprecationWarning, match='Module-level `RUNNERS` is deprecated; pass a `Dialogs` through `dialogs=`'
     ):
@@ -536,6 +537,7 @@ async def test_the_deprecated_runners_global_still_shows_terminal_dialogs() -> N
 
 
 def test_nested_use_runners_blocks_with_equal_runners_unwind_in_order() -> None:
+    """Pins the internal runners seam in-process; no model request is involved, so no cassette."""
     outer, inner = Runners(), Runners()
     assert outer == inner
     with dialogs.use_runners(outer):
@@ -546,6 +548,7 @@ def test_nested_use_runners_blocks_with_equal_runners_unwind_in_order() -> None:
 
 
 async def test_use_runners_reaches_tasks_and_threads_started_before_it() -> None:
+    """Pins the internal runners seam across tasks and threads; no model request is involved, so no cassette."""
     scripted = Script([], [], []).runners
     entered, seen, task_done = threading.Event(), list[Runners](), anyio.Event()
 
@@ -571,6 +574,7 @@ async def test_use_runners_reaches_tasks_and_threads_started_before_it() -> None
 
 
 def test_a_runners_patch_undone_inside_use_runners_leaves_the_terminal() -> None:
+    """Pins restoring the deprecated `RUNNERS` in-process; no model request is involved, so no cassette."""
     # pytest's `monkeypatch` deletes the attribute on undo; code that saves and restores it reads it first.
     with dialogs.use_runners(Script([], [], []).runners), pytest.warns(PydanticAIDeprecationWarning):
         saved = dialogs.RUNNERS
@@ -583,6 +587,7 @@ def test_a_runners_patch_undone_inside_use_runners_leaves_the_terminal() -> None
 
 
 async def test_an_undone_runners_patch_leaves_use_runners_in_charge() -> None:
+    """Pins the deprecated `RUNNERS` default in-process; no model request is involved, so no cassette."""
     dialogs.RUNNERS = TERMINAL  # What undoing an old `RUNNERS` patch leaves.
     scripted = Script([], [], []).runners
     try:
