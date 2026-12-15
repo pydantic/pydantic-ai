@@ -2349,7 +2349,7 @@ def test_a_lowered_system_prompt_keeps_its_scope_and_dynamic_ref() -> None:
 
 
 def test_a_lowered_copy_of_the_agents_dynamic_prompt_is_replaced_once_it_renders_different_text() -> None:
-    """A client sent back an old rendering of the agent's dynamic prompt: its ref, not its text, makes it the agent's."""
+    """A client sent back an old rendering of the agent's dynamic prompt, which is its own by its ref, not its text."""
     plan = 'free'
 
     def brief() -> str:
