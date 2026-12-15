@@ -135,6 +135,11 @@ _HANDSHAKE_TIMEOUT = 10.0
 _INTERNAL_EXEC_TIMEOUT = 30
 # Bounds the control-plane lookup that confirms, after each command, the Sprite was not deleted while it ran.
 _DELETION_CHECK_TIMEOUT = 2.0
+# A deletion can end a command before the control plane stops listing the Sprite: the live test that deletes
+# one mid-command got it back from a lookup right after the command ended (2026-11-25 and 2026-11-30). A
+# command whose wrapper never reported is looked up again until the Sprite is gone or this many seconds pass.
+_DELETION_WAIT = 10.0
+_DELETION_POLL_INTERVAL = 0.5
 # Combined output ceiling and error preview size, as in Pydantic AI's local backend.
 _MAX_OUTPUT_BYTES = 10 * 1024 * 1024
 _PREVIEW_BYTES = 64 * 1024
@@ -402,20 +407,29 @@ def _gone_message(sprite_name: str) -> str:
     )
 
 
-async def _check_sprite_deleted(sprite: AsyncSprite, *, deadline: float) -> None:
+async def _check_sprite_deleted(sprite: AsyncSprite, *, deadline: float, finished: bool) -> None:
     """Raise `WorkspaceUnavailableError` if the control plane says `sprite` no longer exists.
 
     A Sprite deleted mid-command can still report a normal exit, and a user's SIGKILL also exits
     137; only a control-plane 404 proves the Sprite died. A stalled or failing lookup must not
-    replace the command's real result, and the lookup ends by the command's `deadline`.
+    replace the command's real result, and the lookups end by the command's `deadline`.
+
+    A command that `finished` (its wrapper reported) gets one lookup. One whose wrapper was killed
+    may have been ended by a deletion the control plane does not show yet, so it is looked up again
+    for up to `_DELETION_WAIT` seconds.
     """
-    with anyio.CancelScope(deadline=min(deadline, anyio.current_time() + _DELETION_CHECK_TIMEOUT)):
-        try:
-            await sprite.client.get_sprite(sprite.name)
-        except NotFoundError as error:
-            raise WorkspaceUnavailableError(_gone_message(sprite.name)) from error
-        except Exception:
-            pass
+    wait = _DELETION_CHECK_TIMEOUT if finished else _DELETION_WAIT
+    with anyio.CancelScope(deadline=min(deadline, anyio.current_time() + wait)):
+        while True:
+            try:
+                await sprite.client.get_sprite(sprite.name)
+            except NotFoundError as error:
+                raise WorkspaceUnavailableError(_gone_message(sprite.name)) from error
+            except Exception:
+                pass
+            if finished:
+                return
+            await anyio.sleep(_DELETION_POLL_INTERVAL)
 
 
 def _create_refused(error: Exception) -> bool:
@@ -792,7 +806,12 @@ class SpritesSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsFilesyst
         unconfirmed = _working_dir_to_confirm(code, directory, marker, exec_command, check=check_working_dir)
         if unconfirmed is not None:
             await self._check_working_dir(sandbox, unconfirmed, result, timeout=timeout, deadline=deadline.deadline)
-        await _check_sprite_deleted(sandbox, deadline=deadline.deadline)
+        # Without the marker the wrapper was killed or never ran; a working-directory check that ran since shows
+        # the Sprite was still there, so only an unexplained missing marker is looked up again. A wrapper that
+        # could not create its stderr capture (a full disk, a read-only `/tmp`) also exits 125 without the
+        # marker, so in that state every command waits out `_DELETION_WAIT` before it returns.
+        finished = unconfirmed is not None or marker.encode() in exec_command.get_stdout()
+        await _check_sprite_deleted(sandbox, deadline=deadline.deadline, finished=finished)
         return result
 
     def _command_args(self, command: WorkspaceCommand, shell: bool, env: Mapping[str, str] | None) -> list[str]:

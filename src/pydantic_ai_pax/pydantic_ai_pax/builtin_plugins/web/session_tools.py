@@ -28,11 +28,12 @@ INSTRUCTIONS = """\
 You also see the saved sessions of every project, the ones the sidebar and `/resume` list. `sessions_find` \
 searches them by text, project or worktree, and age; archived ones only with `include_archived`. To clean up \
 sessions, archive them with `sessions_archive`: it hides them from the sidebar and `/resume` and deletes \
-nothing, and `sessions_unarchive` lists them again, so archiving needs no confirmation. Report exactly which \
-sessions were archived and which were refused. No tool deletes a session, and archiving removes no folder or \
-worktree; `workspace_destroy` removes only the checkout of a workspace you manage, as described above. When \
-asked to delete sessions or remove other worktrees, archive their sessions instead and say that removing those \
-worktrees is not available here."""
+nothing, and `sessions_unarchive` lists them again, so archiving needs no confirmation. A session marked `(kept \
+open)` is one the terminal or a page shows, or the launch or default session; archiving it is refused. Report \
+exactly which sessions were archived and which were refused. No tool deletes a session, and archiving removes no \
+folder or worktree; `workspace_destroy` removes only the checkout of a workspace you manage, as described above. \
+When asked to delete sessions or remove other worktrees, archive their sessions instead and say that removing \
+those worktrees is not available here."""
 
 
 class SessionTools:
@@ -86,14 +87,14 @@ class SessionTools:
         shown = found[: max(limit, 1)]
         sessions = self.service.live_message().sessions
         live = {entry.id: entry.state for entry in sessions}
-        current = {entry.id for entry in sessions if entry.kept}
+        kept = {entry.id for entry in sessions if entry.kept}
         lines = [
             f'{len(shown)} of {len(found)} matching sessions, newest first.',
             '| id | title | project | worktree | last active | live | archived |',
             '|---|---|---|---|---|---|---|',
         ]
         lines += [
-            f'| {entry.id} | {_cell(entry.title)}{_from(entry)}{" (current session)" if entry.id in current else ""} '
+            f'| {entry.id} | {_cell(entry.title)}{_from(entry)}{" (kept open)" if entry.id in kept else ""} '
             f'| {_cell(place.name)} | {_cell(place.checkout or entry.workspace)} | {_active(entry.updated_at, now)} '
             f'| {live.get(entry.id, "no")} | {"yes" if entry.archived_at is not None else "no"} |'
             for entry, place in shown
@@ -103,7 +104,7 @@ class SessionTools:
     async def sessions_archive(self, ids: list[str]) -> str:
         """Archive saved sessions by ID: hidden from the sidebar and `/resume`, nothing deleted.
 
-        `sessions_unarchive` undoes it. An idle live one closes first; the current session and busy ones are refused.
+        `sessions_unarchive` undoes it. An idle live one closes first; `(kept open)` and busy ones are refused.
         """
         return await self._change(ids, archived=True)
 
