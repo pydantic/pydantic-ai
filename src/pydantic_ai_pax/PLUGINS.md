@@ -2999,9 +2999,11 @@ What the advisor sees, and where it goes:
   model's provider, with the advisor's own instructions and none of the agent's tools. That prompt
   can carry anything from the conversation the model chooses to include, so choosing an advisor on
   another provider sends that text to that provider too.
-- When the advisor is named as `anthropic:MODEL` with no key, endpoint, or account saved for it,
-  and the conversation's model runs on Anthropic and supports it, Anthropic's own advisor tool runs
-  inside the model's request instead. It sees the whole transcript, and nothing leaves Anthropic.
+- When the advisor is named as `anthropic:MODEL` or `openrouter:MODEL` with no key, endpoint, or
+  account saved for it, and the conversation's model runs on the same service and supports it, that
+  service's own advisor tool runs inside the model's request instead. It sees the whole transcript.
+  On Anthropic, nothing leaves Anthropic; on OpenRouter, the transcript goes through OpenRouter to
+  the advisor model's upstream provider.
 
 A consultation's requests and tokens count toward the run's usage and its `run.request_limit`, as
 the agent's own requests do. `/cost`, `/usage`, and the status row's cost are read from the

@@ -3,9 +3,9 @@
 Harness `Advisor` gives the model an `advisor` tool. Pax builds the advisor model each run through the
 session's own resolver, the one `/model` uses, so saved `/keys` entries, `/login` sign-ins, accounts,
 plugin model prefixes, and `chain:` names work for it, and its saved `/model settings` apply to every
-consultation. A name Pax leaves to core stays a name, so an `anthropic:` advisor beside an Anthropic
-conversation model still gets Anthropic's own advisor tool; harness has no way yet to give that name's
-local consultation saved settings (#18177).
+consultation. A name Pax leaves to core stays a name, so an `anthropic:` or `openrouter:` advisor beside
+a conversation model on the same service still gets that service's own advisor tool; harness has no way
+yet to give that name's local consultation saved settings (#18177).
 
 It binds its capability eagerly rather than deferred: it is one small tool the user turned on to be
 used, and a deferred one would cost the model a `load_capability` call before every first consultation.
