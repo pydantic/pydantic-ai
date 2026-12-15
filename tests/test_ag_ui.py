@@ -14430,7 +14430,10 @@ def _recording_model(model_inputs: list[list[ModelMessage]]) -> FunctionModel:
 
 @requires_ag_ui('0.1.11')
 async def test_tool_result_attachments_round_trip_and_stay_data() -> None:
-    """A client-held history keeps a tool's `ToolReturn.content` on its result, and the model is sent it as data again."""
+    """A client-held history keeps a tool's `ToolReturn.content` on its result, and the model is sent it as data again.
+
+    Not VCR-backed: this pins local adapter serialization and the history it reloads into, with no provider request a cassette could record.
+    """
     agent = _attachments_agent()
     first_inputs: list[list[ModelMessage]] = []
     history = (await agent.run('Look.', model=_recording_model(first_inputs))).all_messages()
@@ -14478,7 +14481,10 @@ async def test_tool_result_attachments_round_trip_and_stay_data() -> None:
 
 
 def test_tool_result_attachments_below_the_carrier_dump_as_a_user_message() -> None:
-    """Below `encrypted_value`'s floor the attachments dump as the user message they were before, so nothing is lost."""
+    """Below `encrypted_value`'s floor the attachments dump as the user message they were before, so nothing is lost.
+
+    Not VCR-backed: this pins local adapter serialization and the history it reloads into, with no provider request a cassette could record.
+    """
     history: list[ModelMessage] = [
         ModelRequest(parts=[UserPromptPart(content='Look.')]),
         ModelResponse(parts=[ToolCallPart(tool_name='look', tool_call_id='c1', args={})]),
@@ -14502,7 +14508,10 @@ def test_tool_result_attachments_below_the_carrier_dump_as_a_user_message() -> N
 @requires_ag_ui('0.1.11')
 @pytest.mark.parametrize('preserve_file_data', [False, True])
 def test_an_uploaded_file_attachment_reaches_the_client_only_with_preserve_file_data(preserve_file_data: bool) -> None:
-    """An `UploadedFile` attachment's provider file reference is dumped only when the application opts in, as for user content."""
+    """An `UploadedFile` attachment's provider file reference is dumped only when the application opts in, as for user content.
+
+    Not VCR-backed: this pins local adapter serialization and the history it reloads into, with no provider request a cassette could record.
+    """
     uploaded = UploadedFile(file_id='file-abc123', provider_name='openai', media_type='application/pdf')
     history: list[ModelMessage] = [
         ModelRequest(parts=[UserPromptPart(content='Look.')]),
@@ -14539,7 +14548,10 @@ def test_an_uploaded_file_attachment_reaches_the_client_only_with_preserve_file_
 
 @requires_ag_ui('0.1.11')
 def test_tool_result_attachments_keep_their_capability_id_server_side() -> None:
-    """The client isn't sent an attachment's `capability_id`, which for an `MCP(url=...)` is the server's host, and one it sends back is ignored."""
+    """The client isn't sent an attachment's `capability_id`, which for an `MCP(url=...)` is the server's host, and one it sends back is ignored.
+
+    Not VCR-backed: this pins local adapter serialization and the history it reloads into, with no provider request a cassette could record.
+    """
     history: list[ModelMessage] = [
         ModelRequest(parts=[UserPromptPart(content='Look.')]),
         ModelResponse(parts=[ToolCallPart(tool_name='look', tool_call_id='c1', args={})]),
