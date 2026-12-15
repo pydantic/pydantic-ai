@@ -2,7 +2,11 @@
 
 import importlib.metadata
 import json
+import sqlite3
+import threading
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from pathlib import Path
 
 import anyio
@@ -21,7 +25,7 @@ from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.mcp import MCPToolset
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.usage import RunUsage
-from pydantic_ai_pax.config.credential_store import load_credentials
+from pydantic_ai_pax.config.credential_store import credential_lock, load_credentials
 from pydantic_ai_pax.mcp import (
     HTTPServer,
     MCPCommand,
@@ -37,6 +41,7 @@ from pydantic_ai_pax.mcp.runtime import (
     sign_in as sign_in_for,
 )
 from pydantic_ai_pax.plugins.sign_in import SignInRequiredError
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.pax.conftest import stored_accounts
 from tests.pax.menu_script import UNTIL_CLOSED, Script, pick, typed
 
@@ -105,6 +110,38 @@ async def test_unreadable_bundle_means_signing_in_again(vault: Vault) -> None:
     assert await TokenStore('x').get('a') is None
     vault['pydantic-clai2', 'mcp-x'] = 'clai-chunks-v1:broken'
     assert not TokenStore('x').signed_in()
+
+
+@pytest.mark.parametrize('change', ['put', 'forget'])
+def test_writes_wait_for_another_process(vault: Vault, monkeypatch: pytest.MonkeyPatch, change: str) -> None:
+    """A write or sign-out waits on another Pax process's lock rather than clobbering its update.
+
+    Not a VCR test: the lock and the credential are local state; no provider request is made.
+    """
+    store = TokenStore('x')
+
+    def put(key: str) -> None:
+        anyio.run(partial(store.put, key, {'v': 1}))
+
+    write = partial(put, 'b') if change == 'put' else store.forget
+    original = sqlite3.connect
+    locking = threading.Event()
+
+    def connect(path: Path, *, timeout: float) -> sqlite3.Connection:
+        locking.set()
+        return original(path, timeout=timeout)
+
+    # SQLite connections are independent lock participants, just as in separate processes.
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pool.submit(put, 'a').result(timeout=READINESS_WAIT_TIMEOUT)
+        with credential_lock(account='mcp-x', busy='busy'):
+            monkeypatch.setattr(sqlite3, 'connect', connect)
+            writing = pool.submit(write)
+            writing.add_done_callback(lambda _: locking.set())  # Not waiting fails at once, not at the timeout.
+            assert locking.wait(timeout=READINESS_WAIT_TIMEOUT)
+            assert not writing.done()
+        writing.result(timeout=READINESS_WAIT_TIMEOUT)
+    assert stored_accounts() == ({'mcp-x'} if change == 'put' else set())
 
 
 def test_oauth_uses_the_keyring_store() -> None:
