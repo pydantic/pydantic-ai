@@ -29,6 +29,7 @@ import importlib.util
 import tempfile
 import warnings
 from collections.abc import Callable
+from dataclasses import replace
 from functools import cache
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -1029,7 +1030,7 @@ CASES: dict[str, CapabilityCase] = {
         build=lambda _: ClearToolResults(keep_pairs=1),
         calls=CALLS['ClearToolResults'],
         moves_cache_prefix=COMPACTION_REWRITES_HISTORY,
-        durable_steps=DurableSteps(dbos=(COMPACTED_SIZE_STEP,), temporal=ECHO_STEPS.temporal),
+        durable_steps=replace(ECHO_STEPS, dbos=(COMPACTED_SIZE_STEP,)),
     ),
     'DenyUnanswered': CapabilityCase(Anonymous('a second instance would deny what the first already denied')),
     'DeduplicateFileReads': CapabilityCase(
