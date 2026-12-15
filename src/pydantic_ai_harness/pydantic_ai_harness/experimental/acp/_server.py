@@ -7,7 +7,7 @@ from collections.abc import Awaitable, Callable, Sequence
 from typing import Literal
 
 import anyio
-from acp import Client, RequestError, schema
+from acp import schema
 from acp.agent.connection import AgentSideConnection as V1AgentSideConnection
 from acp.experimental.negotiation import AgentProtocolRouter
 from acp.experimental.v2.agent import AgentSideConnection as V2AgentSideConnection
@@ -21,116 +21,23 @@ from pydantic_ai_harness.experimental.acp._adapter import PydanticAIACPAgent
 from pydantic_ai_harness.experimental.acp._common import DEFAULT_VERSION
 from pydantic_ai_harness.experimental.acp._permission import PermissionPolicy
 from pydantic_ai_harness.experimental.acp._presentation import ToolCallPresenter
-from pydantic_ai_harness.experimental.acp._session import ACPSession, ACPSessionConfig, SessionConfigFunc
+from pydantic_ai_harness.experimental.acp._session import (
+    ACPSession,
+    ACPSessionConfig,
+    SessionConfigFunc,
+    V2UnsupportedV1Client,
+)
 from pydantic_ai_harness.experimental.acp._store import SessionStore
 from pydantic_ai_harness.experimental.acp._v2_adapter import PydanticAIACPv2Agent
 from pydantic_ai_harness.experimental.acp._v2_content import v2_mcp_servers_to_v1
 from pydantic_ai_harness.experimental.acp._v2_session import ACPv2Session, V2SessionConfigFunc
 
 
-class _V2UnsupportedV1Client(Client):
-    """Sentinel v1 `Client` placed on a bridged `ACPSession` when a v2 client negotiates `run_acp_stdio`."""
-
-    def _unsupported(self) -> RuntimeError:
-        return RuntimeError('ACP v1 client methods are unavailable on an ACP v2 connection')
-
-    def on_connect(self, conn: object) -> None:
-        return None
-
-    async def session_update(self, session_id: str, update: object, **kwargs: object) -> None:
-        raise self._unsupported()
-
-    async def request_permission(
-        self,
-        session_id: str,
-        tool_call: schema.ToolCallUpdate,
-        options: list[schema.PermissionOption],
-        **kwargs: object,
-    ) -> schema.RequestPermissionResponse:
-        raise self._unsupported()
-
-    async def read_text_file(
-        self, session_id: str, path: str, line: int | None = None, limit: int | None = None, **kwargs: object
-    ) -> schema.ReadTextFileResponse:
-        raise self._unsupported()
-
-    async def write_text_file(
-        self, session_id: str, path: str, content: str, **kwargs: object
-    ) -> schema.WriteTextFileResponse | None:
-        raise self._unsupported()
-
-    async def create_terminal(
-        self,
-        session_id: str,
-        command: str,
-        args: list[str] | None = None,
-        env: list[schema.EnvVariable] | None = None,
-        cwd: str | None = None,
-        output_byte_limit: int | None = None,
-        **kwargs: object,
-    ) -> schema.CreateTerminalResponse:
-        raise self._unsupported()
-
-    async def wait_for_terminal_exit(
-        self, session_id: str, terminal_id: str, **kwargs: object
-    ) -> schema.WaitForTerminalExitResponse:
-        raise self._unsupported()
-
-    async def terminal_output(
-        self, session_id: str, terminal_id: str, **kwargs: object
-    ) -> schema.TerminalOutputResponse:
-        raise self._unsupported()
-
-    async def kill_terminal(
-        self, session_id: str, terminal_id: str, **kwargs: object
-    ) -> schema.KillTerminalResponse | None:
-        raise self._unsupported()
-
-    async def release_terminal(
-        self, session_id: str, terminal_id: str, **kwargs: object
-    ) -> schema.ReleaseTerminalResponse | None:
-        raise self._unsupported()
-
-    async def create_elicitation(
-        self, message: str, mode: schema.ElicitationMode, **kwargs: object
-    ) -> schema.CreateElicitationResponse:
-        raise self._unsupported()
-
-    async def complete_elicitation(self, elicitation_id: str, **kwargs: object) -> None:
-        raise self._unsupported()
-
-    async def mcp_message(
-        self,
-        server_id: str,
-        request_id: str,
-        method: str,
-        params: dict[str, object] | None = None,
-        session_id: str | None = None,
-        tool_call_id: str | None = None,
-        **kwargs: object,
-    ) -> schema.MessageMcpResponse:
-        raise self._unsupported()
-
-    async def auth_status_update(
-        self,
-        state: str,
-        accounts: list[schema.AuthAccount] | None = None,
-        **kwargs: object,
-    ) -> None:
-        raise self._unsupported()
-
-    async def ext_method(self, method: str, params: dict[str, object]) -> dict[str, object]:
-        raise RequestError.method_not_found(method)
-
-    async def ext_notification(self, method: str, params: dict[str, object]) -> None:
-        return None
-
-
 def _bridge_v1_session_config(
     session_config: SessionConfigFunc[AgentDepsT],
 ) -> V2SessionConfigFunc[AgentDepsT]:
     """Adapt a v1 `SessionConfigFunc` for ACP v2 sessions (exposing `cwd`, `session_id`, and converted MCP servers)."""
-    client = _V2UnsupportedV1Client()
+    client = V2UnsupportedV1Client()
 
     def bridged(
         session: ACPv2Session,
@@ -229,7 +136,8 @@ def create_acp_router(
         session_config: Per-session factory deriving deps, capabilities, toolsets, and an optional
             workspace from the client's [`ACPSession`][pydantic_ai_harness.experimental.acp.ACPSession].
             Applies to both v1 and v2 connections (v2 sessions bridge `cwd`, `session_id`, and MCP
-            servers into `ACPSession` with `client_capabilities=None` and no client fs/terminal RPCs).
+            servers into `ACPSession` with `client_capabilities=None` and no client fs/terminal RPCs; a
+            v2 session is refused if it calls `acp_filesystem` or `acp_terminal`).
         v2_session_config: Optional native [`ACPv2Session`][pydantic_ai_harness.experimental.acp.ACPv2Session]
             override for ACP v2 connections (which have no client fs/terminal RPCs). Requires
             `session_config` so v1 clients are never left silently unconfigured; pass
@@ -340,7 +248,8 @@ async def run_acp_stdio(
         session_config: Per-session factory deriving deps, capabilities, toolsets, and an optional
             workspace from the client's [`ACPSession`][pydantic_ai_harness.experimental.acp.ACPSession].
             Applies to both v1 and v2 connections (v2 sessions bridge `cwd`, `session_id`, and MCP
-            servers into `ACPSession` with `client_capabilities=None` and no client fs/terminal RPCs).
+            servers into `ACPSession` with `client_capabilities=None` and no client fs/terminal RPCs; a
+            v2 session is refused if it calls `acp_filesystem` or `acp_terminal`).
         v2_session_config: Optional native [`ACPv2Session`][pydantic_ai_harness.experimental.acp.ACPv2Session]
             override for ACP v2 connections (which have no client fs/terminal RPCs). Requires
             `session_config` so v1 clients are never left silently unconfigured (raises `ValueError`

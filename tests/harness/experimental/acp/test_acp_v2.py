@@ -12,7 +12,7 @@ import contextlib
 import json
 import logging
 import socket
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Callable, Sequence
 from dataclasses import dataclass
 
 import anyio
@@ -2040,6 +2040,30 @@ class TestDualStackRouterAndClientToolsetFallback:
         )
         assert acp_filesystem(session) is None
         assert acp_terminal(session) is None
+
+    @pytest.mark.parametrize('client_toolset', [acp_filesystem, acp_terminal])
+    async def test_v1_client_routed_session_config_refuses_v2_sessions(
+        self, client_toolset: Callable[[ACPSession], Toolset[None] | None]
+    ) -> None:
+        local_fallbacks: list[str] = []
+
+        def session_config(session: ACPSession) -> ACPSessionConfig[None]:
+            if client_toolset(session) is None:
+                local_fallbacks.append(session.cwd)  # pragma: no cover
+            return ACPSessionConfig(deps=None)  # pragma: no cover
+
+        router = create_acp_router(Agent(TestModel()), session_config=session_config)
+        async with wire_router_v2(router) as (conn, _client):
+            await conn.initialize(protocol_version=2, info=_CLIENT_INFO)
+            with pytest.raises(RequestError) as exc:
+                await conn.new_session(cwd='/v2-ws')
+            assert exc.value.code == -32600
+            assert str(exc.value) == (
+                f'session_config calls {client_toolset.__name__}, which needs ACP v1 client RPCs; '
+                'pass v2_session_config to serve ACP v2 clients'
+            )
+            assert (await conn.list_sessions()).sessions == []
+        assert local_fallbacks == []
 
     async def test_dual_stack_router_negotiates_both_v1_and_v2_with_shared_session_config(self) -> None:
         agent = Agent(TestModel(), deps_type=_SessionDeps)

@@ -29,13 +29,13 @@ from datetime import timedelta
 from typing import Protocol
 
 import anyio
-from acp import Client, schema
+from acp import Client, RequestError, schema
 
 from pydantic_ai.capabilities import Toolset
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.toolsets import FunctionToolset
 from pydantic_ai.workspaces import LocalWorkspaceBackend, Workspace
-from pydantic_ai_harness.experimental.acp._session import ACPSession
+from pydantic_ai_harness.experimental.acp._session import ACPSession, V2UnsupportedV1Client
 from pydantic_ai_harness.experimental.acp._v2_session import ACPv2Session
 from pydantic_ai_harness.file_system import WRITE_FILE_KIND, FileSystem, FileSystemToolset
 
@@ -128,6 +128,16 @@ class ACPFileSystemToolset(FunctionToolset[AgentDepsT]):
         return f'Wrote {path} ({len(content)} characters).'
 
 
+def _refuse_bridged_v2_session(session: ACPSession, helper: str) -> None:
+    """Refuse an ACP v2 session whose v1 `session_config` routes I/O to the client, rather than fall back to local."""
+    if isinstance(session.client, V2UnsupportedV1Client):
+        raise RequestError(
+            -32600,
+            f'session_config calls {helper}, which needs ACP v1 client RPCs; '
+            'pass v2_session_config to serve ACP v2 clients',
+        )
+
+
 def acp_filesystem(session: ACPSession | ACPv2Session) -> Toolset[None] | None:
     """Build an ACP-client-backed filesystem capability for `session`, or `None` if unsupported.
 
@@ -143,7 +153,8 @@ def acp_filesystem(session: ACPSession | ACPv2Session) -> Toolset[None] | None:
       disk, not the editor's.
 
     Returns `None` only when the client advertised no readable filesystem, so the caller can fall
-    back to a fully local capability:
+    back to a fully local capability. On an ACP v2 connection bridged from a v1 `session_config` it
+    raises `RequestError`, refusing the session rather than falling back to local:
 
     ```python
     def session_config(session: ACPSession) -> ACPSessionConfig[None]:
@@ -156,6 +167,7 @@ def acp_filesystem(session: ACPSession | ACPv2Session) -> Toolset[None] | None:
     """
     if isinstance(session, ACPv2Session):
         return None
+    _refuse_bridged_v2_session(session, 'acp_filesystem')
     capabilities = session.client_capabilities
     fs = capabilities.fs if capabilities is not None else None
     if fs is None or not fs.read_text_file:
@@ -258,7 +270,8 @@ def acp_terminal(session: ACPSession | ACPv2Session) -> Toolset[None] | None:
 
     Returns a `Toolset` capability wrapping an `ACPTerminalToolset` only when the
     client advertised terminal support during `initialize`; otherwise returns `None` so the caller
-    can fall back to a local capability:
+    can fall back to a local capability. On an ACP v2 connection bridged from a v1 `session_config`
+    it raises `RequestError`, refusing the session rather than falling back to local:
 
     ```python
     def session_config(session: ACPSession) -> ACPSessionConfig[None]:
@@ -272,6 +285,7 @@ def acp_terminal(session: ACPSession | ACPv2Session) -> Toolset[None] | None:
     """
     if isinstance(session, ACPv2Session):
         return None
+    _refuse_bridged_v2_session(session, 'acp_terminal')
     capabilities = session.client_capabilities
     if capabilities is None or not capabilities.terminal:
         return None
