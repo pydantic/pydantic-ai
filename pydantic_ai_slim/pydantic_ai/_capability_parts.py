@@ -592,15 +592,14 @@ def record_lookalikes(found: dict[LookalikeSource, Lookalikes], source: Lookalik
 
 @dataclass
 class FramedKinds:
-    """The capabilities whose parts of each kind the model has been shown framed in `<pyai:data>`, so far in a conversation.
+    """The kinds of the capability parts the model has been shown framed in `<pyai:data>`, so far in a conversation.
 
-    For naming the capability data a copied `<pyai:data>` frame imitates (`lookalike_frame_note`'s `imitated`).
+    For naming the kind of data a copied `<pyai:data>` frame imitates (`lookalike_frame_note`'s `imitated`).
     `Model.prepare_messages` adds each request before noting its lookalikes, so a note only ever depends on that request
     and the ones before it, and a request that went out keeps its bytes, and its prompt cache, when the history grows.
     """
 
-    _capabilities: dict[str, set[str]] = field(default_factory=dict[str, set[str]])
-    """The ids of the capabilities whose framed parts have each kind, as stored, plain identifiers or not."""
+    _kinds: set[str] = field(default_factory=set[str])
 
     def add(self, request: ModelRequest) -> None:
         """Count the framed capability parts in `request`, a lowered capability's instructions included.
@@ -608,33 +607,23 @@ class FramedKinds:
         Those are capability parts by the time the lookalike pass runs: `prepare_messages` projects each statement
         below `'operator'` as one first (`lowered_instruction_statement`).
         """
-        for part in request.parts:
-            if (framed := _framed_kind(part)) is not None:
-                kind, capability_id = framed
-                self._capabilities.setdefault(kind, set()).add(capability_id)
+        self._kinds.update(kind for part in request.parts if (kind := _framed_kind(part)) is not None)
 
-    def imitated(self, kinds: Sequence[str]) -> list[tuple[str, str | None]]:
-        """Each of `kinds` that exactly one capability's framed parts have, with that capability's id.
+    def imitated(self, kinds: Sequence[str]) -> list[str]:
+        """Each of `kinds` that framed parts here have.
 
-        `kinds` come from a copy's text (`copied_data_kinds`): one that matches no kind here, or one that several
-        capabilities' parts have, names nothing, and the note keeps its generic wording; it never picks one of them.
-        The id is `None` when it isn't a plain identifier, such as an MCP server's id taken from its URL, as for the
-        `capability` attribute (`_capability_attribute`): the note then names the kind alone.
+        `kinds` come from a copy's text (`copied_data_kinds`): one that matches no kind here names nothing, and the note
+        keeps its generic wording. No capability is named, so a kind several capabilities' parts have is named too.
         """
-        named: list[tuple[str, str | None]] = []
-        for kind in kinds:
-            if len(capabilities := self._capabilities.get(kind, set())) == 1:
-                [capability_id] = capabilities
-                named.append((kind, capability_id if _NOTE_IDENTIFIER.fullmatch(capability_id) else None))
-        return named
+        return [kind for kind in kinds if kind in self._kinds]
 
 
-def _framed_kind(part: ModelRequestPart) -> tuple[str, str] | None:
-    """The `kind` of the `<pyai:data>` frame `part` renders in and the id of the capability it's from, as stored.
+def _framed_kind(part: ModelRequestPart) -> str | None:
+    """The `kind` of the `<pyai:data>` frame capability part `part` renders in, when a note may name it.
 
     A part from no capability names none, nor does user content a capability without authority enqueued, whose frame
     names the capability rather than a kind. A kind from history is named only when it's a plain identifier, as a note
-    quotes it in the application's voice; the id is checked when it's named (`FramedKinds.imitated`).
+    quotes it in the application's voice.
     """
     if (
         not isinstance(part, CapabilityPart)
@@ -646,7 +635,7 @@ def _framed_kind(part: ModelRequestPart) -> tuple[str, str] | None:
     capability_id = source.capability_id if isinstance(source, CapabilitySource) else part.capability_id
     if not capability_id or not _NOTE_IDENTIFIER.fullmatch(part.kind):
         return None
-    return part.kind, capability_id
+    return part.kind
 
 
 LOWERED_TEXT_MIN_LENGTH = 20

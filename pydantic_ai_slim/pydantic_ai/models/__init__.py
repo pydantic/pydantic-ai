@@ -2725,7 +2725,7 @@ class Model(AbstractModel, Generic[InterfaceClient]):
 
         Each [`CapabilityPart`][pydantic_ai.messages.CapabilityPart] is rendered here, in place: its system parts are
         the application's, its framed body is a frame to announce, and the lookalike notes for its body name the
-        author its source gives (`render_capability_part`). A note on a copied `<pyai:data>` frame names the capability
+        author its source gives (`render_capability_part`). A note on a copied `<pyai:data>` frame names the kind of
         data it imitates where `framed_kinds` knows it (`FramedKinds.imitated`).
         """
         inline_system = self.profile.get('supports_inline_system_prompts', False)
@@ -2922,7 +2922,7 @@ class Model(AbstractModel, Generic[InterfaceClient]):
         """The note for the lookalikes `found` that `source` wrote in `request`, worded for this model (`lookalike_frame_note`).
 
         `naming` names a capability part's body and its author (`render_capability_part`), and `framed_kinds` the capability
-        data a copied `<pyai:data>` frame imitates.
+        kinds of data a copied `<pyai:data>` frame imitates.
         """
         naming = naming or LookalikeNaming()
         return _FrameworkNote(
