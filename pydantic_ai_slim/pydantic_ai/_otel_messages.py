@@ -17,7 +17,7 @@ if TYPE_CHECKING:
 class CapabilityPartIdentity(TypedDict):
     """Who a capability part came from and the authority it reached the model with, recorded without content.
 
-    Not (currently?) part of the spec: set under `pydantic_ai.part` on each part a `CapabilityPart` renders to.
+    Not part of the OpenTelemetry GenAI spec: set under `pydantic_ai.part` on each part a `CapabilityPart` renders to.
     """
 
     part_kind: Literal['capability']
