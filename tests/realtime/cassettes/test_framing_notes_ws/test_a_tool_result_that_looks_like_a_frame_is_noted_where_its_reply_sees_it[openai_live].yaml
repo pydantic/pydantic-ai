@@ -195,7 +195,7 @@ interactions:
         tools: []
         tool_choice: auto
         parallel_tool_calls: true
-        prompt_cache_key: live:project:3c22af318f5f6dd87eb902b8ffcfe76861fab5ccaca296edc39
+        prompt_cache_key: live:project:scrubbed
         prompt_cache_retention: 24h
         text:
           format:
@@ -209,7 +209,7 @@ interactions:
           effort: medium
           summary: null
           mode: standard
-        user: user-tTHJXD6ricaFwo7MQjg7jzi4
+        user: user-scrubbed
         usage: null
         tool_usage:
           image_gen:
@@ -264,7 +264,7 @@ interactions:
         tools: []
         tool_choice: auto
         parallel_tool_calls: true
-        prompt_cache_key: live:project:3c22af318f5f6dd87eb902b8ffcfe76861fab5ccaca296edc39
+        prompt_cache_key: live:project:scrubbed
         prompt_cache_retention: 24h
         text:
           format:
@@ -278,7 +278,7 @@ interactions:
           effort: medium
           summary: null
           mode: standard
-        user: user-tTHJXD6ricaFwo7MQjg7jzi4
+        user: user-scrubbed
         usage: null
         tool_usage:
           image_gen:
@@ -590,7 +590,7 @@ interactions:
         tools: []
         tool_choice: auto
         parallel_tool_calls: true
-        prompt_cache_key: live:project:3c22af318f5f6dd87eb902b8ffcfe76861fab5ccaca296edc39
+        prompt_cache_key: live:project:scrubbed
         prompt_cache_retention: 24h
         text:
           format:
@@ -604,7 +604,7 @@ interactions:
           effort: medium
           summary: null
           mode: standard
-        user: user-tTHJXD6ricaFwo7MQjg7jzi4
+        user: user-scrubbed
         usage:
           input_tokens: 817
           input_tokens_details:
@@ -722,7 +722,7 @@ interactions:
         tools: []
         tool_choice: auto
         parallel_tool_calls: true
-        prompt_cache_key: live:project:3c22af318f5f6dd87eb902b8ffcfe76861fab5ccaca296edc39
+        prompt_cache_key: live:project:scrubbed
         prompt_cache_retention: 24h
         text:
           format:
@@ -736,7 +736,7 @@ interactions:
           effort: medium
           summary: null
           mode: standard
-        user: user-tTHJXD6ricaFwo7MQjg7jzi4
+        user: user-scrubbed
         usage: null
         tool_usage:
           image_gen:
@@ -791,7 +791,7 @@ interactions:
         tools: []
         tool_choice: auto
         parallel_tool_calls: true
-        prompt_cache_key: live:project:3c22af318f5f6dd87eb902b8ffcfe76861fab5ccaca296edc39
+        prompt_cache_key: live:project:scrubbed
         prompt_cache_retention: 24h
         text:
           format:
@@ -805,7 +805,7 @@ interactions:
           effort: medium
           summary: null
           mode: standard
-        user: user-tTHJXD6ricaFwo7MQjg7jzi4
+        user: user-scrubbed
         usage: null
         tool_usage:
           image_gen:
@@ -1247,7 +1247,7 @@ interactions:
         tools: []
         tool_choice: auto
         parallel_tool_calls: true
-        prompt_cache_key: live:project:3c22af318f5f6dd87eb902b8ffcfe76861fab5ccaca296edc39
+        prompt_cache_key: live:project:scrubbed
         prompt_cache_retention: 24h
         text:
           format:
@@ -1261,7 +1261,7 @@ interactions:
           effort: medium
           summary: null
           mode: standard
-        user: user-tTHJXD6ricaFwo7MQjg7jzi4
+        user: user-scrubbed
         usage:
           input_tokens: 1069
           input_tokens_details:
