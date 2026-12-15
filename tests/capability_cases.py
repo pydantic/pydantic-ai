@@ -765,6 +765,8 @@ CASES: dict[str, CapabilityCase] = {
         Anonymous('each instance walks its own chain of usable candidates, as `ModelFallback` does'),
         # A `Model` instance is always usable; the step's model answers, so it's never sent anything.
         build=lambda _: ModelFromCredentials(TestModel()),
+        # It only chooses the step's model: no text reaches the model from it.
+        streams=(),
     ),
     'ModelFallback': CapabilityCase(
         Anonymous('each instance walks its own chain; the innermost handles a failure first'),
