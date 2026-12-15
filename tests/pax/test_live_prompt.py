@@ -499,8 +499,8 @@ async def test_interrupt_and_transcript_keys_pass_a_pending_image_paste(
         assert live.images.resolve(live.buffer.text) == ('a', [image])
 
 
-async def test_idle_escape_waits_for_a_pending_image_paste(monkeypatch: pytest.MonkeyPatch) -> None:
-    """With no turn to interrupt, Esc keeps its place after the paste, so the image is not lost.
+async def test_idle_interrupt_keys_wait_for_a_pending_image_paste(monkeypatch: pytest.MonkeyPatch) -> None:
+    """With no turn to interrupt, Esc and Ctrl+C keep their place after the paste, as they did before.
 
     Not a VCR test: key handling during a paste is local and sends no model request.
     """
@@ -509,9 +509,20 @@ async def test_idle_escape_waits_for_a_pending_image_paste(monkeypatch: pytest.M
         release = _slow_clipboard(monkeypatch, image)
         live.feed('ctrl-v')
         live.feed('escape')
+        assert live.notice == '', 'Esc acted before the paste'
         release.set()
         await _pasted(live)
         assert live.images.resolve(live.buffer.text) == ('', [image])
+
+        # Ctrl+C after the paste clears the draft, image included; before it, the image would survive.
+        release = _slow_clipboard(monkeypatch, image)
+        live.feed('ctrl-v')
+        live.feed('ctrl-c')
+        release.set()
+        await _pasted(live)
+        assert live.buffer.text == ''
+        with pytest.raises(KeyboardInterrupt):
+            await live.read()
 
 
 async def test_empty_paste_reads_the_clipboard_image(monkeypatch: pytest.MonkeyPatch) -> None:
