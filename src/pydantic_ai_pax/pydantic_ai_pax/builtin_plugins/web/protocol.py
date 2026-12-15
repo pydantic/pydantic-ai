@@ -53,7 +53,7 @@ from pydantic_ai_harness.file_system import (
 from pydantic_ai_harness.permissions import PermissionAction
 from pydantic_ai_harness.shell import CommandFinishedEvent, CommandOutputEvent
 from pydantic_ai_harness.shell._jobs import metadata_exit_code
-from pydantic_ai_harness.sub_agents import DelegationOutcome
+from pydantic_ai_harness.sub_agents import DelegationOutcome, ParentMessagePart
 from pydantic_ai_pax.config import PermissionMode
 from pydantic_ai_pax.plugins import ForkEnd, ForkInfo, ForkStatus, PanelIcon, PluginOrigin, PluginStatus, QueuedInput
 from pydantic_ai_pax.runtime.eager_timing import NESTED_CALL
@@ -697,6 +697,9 @@ class SessionsChanged:
     """The saved sessions changed; the sidebar should list them again."""
 
     type: Literal['sessions'] = 'sessions'
+    saved_in: str | None = None
+    """The workspace of the session whose turn was saved, when that is the change, so only pages showing a session
+    there ask for its changes again."""
 
 
 @dataclass(kw_only=True)
@@ -1284,6 +1287,9 @@ def _add_request_entries(history: _HistoryEntriesContext, request: ModelRequest,
                     user_item(part, id=f'h{len(history.entries)}', image_ids=history.image_ids, run_id=run_id)
                 )
                 run_id = None
+            case ParentMessagePart():
+                # A task's message from the agent that delegated it, shown where the prompt it stands for was.
+                history.entries.append(Item(id=f'h{len(history.entries)}', kind='user', text=part.content))
             case ShellOutputPart():
                 history.entries.append(
                     Item(

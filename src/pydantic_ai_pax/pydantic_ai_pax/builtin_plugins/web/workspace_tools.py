@@ -23,6 +23,7 @@ from pydantic_ai.messages import ModelRequest, ModelRequestPart, ToolReturnPart
 from pydantic_ai_harness.ask_user import AskUserAnswer
 from pydantic_ai_pax.builtin_plugins.web.client import SessionView, WaitOutcome
 from pydantic_ai_pax.builtin_plugins.web.local_client import LocalClient, live_session
+from pydantic_ai_pax.builtin_plugins.web.locks import KeyedLocks
 from pydantic_ai_pax.builtin_plugins.web.protocol import Item, QuestionInfo, Questions, SessionsChanged, TurnEnded
 from pydantic_ai_pax.builtin_plugins.web.workspaces import required_workspaces, workspace_session
 from pydantic_ai_pax.builtin_plugins.workspaces import Workspaces, describe
@@ -188,7 +189,7 @@ class WorkspaceTools:
     def __init__(self, service: 'WebService') -> None:
         self.service = service
         self.links: dict[str, _Link] = {}
-        self._locks: defaultdict[str, anyio.Lock] = defaultdict(anyio.Lock)
+        self._locks = KeyedLocks[str]()
         """One per workspace, so tool calls the model makes at once follow its session once, not once each."""
         self._turns: dict[str, tuple[str, InFlightWork[None]]] = {}
         """Per workspace, the live session a run tracks and its work, until it settles."""
@@ -203,7 +204,7 @@ class WorkspaceTools:
 
     async def view(self, workspace_id: str, *, start: bool = False) -> SessionView:
         """The workspace's session, followed until `disconnect`; with `start`, a new one if it has none."""
-        async with self._locks[workspace_id]:
+        async with self._locks.hold(workspace_id):
             link = self.links.get(workspace_id)
             if link is not None and not link.view.closed and await self._in_checkout(workspace_id, link.live_id):
                 return link.view
@@ -255,7 +256,7 @@ class WorkspaceTools:
             self.links.get(workspace_id) is not link
             or link.users
             or workspace_id in self._turns
-            or self._locks[workspace_id].locked()
+            or workspace_id in self._locks
         ):
             return False
         del self.links[workspace_id]
@@ -349,12 +350,11 @@ class WorkspaceTools:
             )
         service = self.service
         # Neither a tool call nor the page opens its session again meanwhile.
-        async with self._locks[workspace], service.workspace_locks[workspace]:
+        async with self._locks.hold(workspace), service.workspace_locks.hold(workspace):
             await self.disconnect(workspace)
             destroyed = await self.workspaces().destroy(workspace, live=service.live)
         if (tracked := self._turns.get(workspace)) is not None:
             tracked[1].cancel()  # Forgotten: a kept checkout's session goes on, untracked.
-        del self._locks[workspace], service.workspace_locks[workspace]
         self._reported.pop(workspace, None)
         self._ended.pop(workspace, None)
         service.hub.publish(SessionsChanged())
