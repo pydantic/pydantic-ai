@@ -74,7 +74,6 @@ class PromptRewind(Exception):
 
 
 _Submission = QueuedPrompt | KeyboardInterrupt | EOFError | PromptRewind
-_DRAFT_EDIT_KEYS = frozenset({'backspace', 'delete', 'left', 'right', 'home', 'end'})
 
 
 class LivePrompt:
@@ -506,15 +505,7 @@ class LivePrompt:
             and not self.delivery.active
             and not self.queue_panel.open
             and not (self.questions.focused or self.questions.routing)
-            and all(self._only_edits_draft(held) for held, _ in self._pasted_keys or ())
-        )
-
-    def _only_edits_draft(self, key: str) -> bool:
-        """Whether a held key only edits the draft, so replaying it later cannot change which widget takes Esc."""
-        return (
-            ((len(key) == 1 and key.isprintable()) or key in _DRAFT_EDIT_KEYS)
-            and self.bindings().action(key) is None
-            and key not in self.chords
+            and all(_edits_draft(held) for held, _ in self._pasted_keys or ())
         )
 
     def _held_by_paste(self, key: str, data: str) -> bool:
@@ -1470,3 +1461,14 @@ def _toolbar_text(text: str) -> str:
     """One toolbar fragment on one row; a link becomes an OSC 8 hyperlink, which a click opens on either screen."""
     shown = ' '.join(terminal_text(text).splitlines())
     return hyperlink(shown, url=text.url) if isinstance(text, LinkText) else shown
+
+
+_DRAFT_EDIT_KEYS = frozenset({'backspace', 'delete', 'left', 'right', 'home', 'end'})
+
+
+def _edits_draft(key: str) -> bool:
+    """Whether a key only edits the draft, so replaying it later cannot change which widget takes Esc.
+
+    No such key can be bound to an input action or start a chord.
+    """
+    return (len(key) == 1 and key.isprintable()) or key in _DRAFT_EDIT_KEYS

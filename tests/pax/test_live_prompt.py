@@ -44,6 +44,7 @@ from pydantic_ai_pax.config.input_bindings import (
     KeyboardLabels,
 )
 from pydantic_ai_pax.ui.prompt.image_input import ImageInput
+from pydantic_ai_pax.ui.prompt.input_setup import KeyTest
 from pydantic_ai_pax.ui.prompt.interrupts import Interrupts
 from pydantic_ai_pax.ui.prompt.live_prompt import IDLE_REPAINT, LivePrompt, PromptWakeup
 from pydantic_ai_pax.ui.prompt.prompt_completion import CompletionWorker
@@ -492,7 +493,7 @@ async def test_interrupt_and_transcript_keys_pass_a_pending_image_paste(
             async with anyio.create_task_group() as tasks:
                 tasks.start_soon(run)
                 await started.wait()
-                for typed in ('ctrl-v', 'a', 'mouse'):
+                for typed in ('ctrl-v', 'a', 'b', 'backspace', 'mouse'):
                     live.feed(typed, typed)
                 assert scrolled == ['mouse']
                 live.feed(key)
@@ -562,6 +563,54 @@ async def test_escape_stays_behind_a_held_key_that_may_take_it(monkeypatch: pyte
                 release.set()
                 await _pasted(live)
                 assert live.interrupts.active, 'Esc cancelled the turn'
+                tasks.cancel_scope.cancel()
+        finally:
+            release.set()
+
+
+@pytest.mark.parametrize('key', ['ctrl-c', 'escape'])
+@pytest.mark.parametrize('overlay', ['key setup', 'delivery choice', 'queue panel', 'question'])
+async def test_interrupt_keys_wait_for_a_pending_paste_behind_an_open_overlay(
+    monkeypatch: pytest.MonkeyPatch, overlay: str, key: str
+) -> None:
+    """An open overlay takes Ctrl+C and Esc before the turn does, so they wait for the paste and then reach it.
+
+    Not a VCR test: key handling during a paste is local and sends no model request.
+    """
+    async with editor() as (live, _, _):
+        image = BinaryContent(data=b'png', media_type='image/png')
+        release = _slow_clipboard(monkeypatch, image)
+        owner, attribute, value = {
+            'key setup': (live.calibration, 'test', KeyTest()),
+            'delivery choice': (live.delivery, 'active', True),
+            'queue panel': (live.queue_panel, 'open', True),
+            'question': (live.questions, 'focused', True),
+        }[overlay]
+        started, taken = anyio.Event(), anyio.Event()
+
+        def take(key: str, data: str, **_: object) -> bool:
+            taken.set()
+            return True
+
+        async def operation() -> None:
+            started.set()
+            await anyio.sleep_forever()
+
+        monkeypatch.setattr(live, 'paint', lambda: None)
+        try:
+            async with anyio.create_task_group() as tasks:
+                tasks.start_soon(live.interrupts.run, operation())
+                await started.wait()
+                live.feed('ctrl-v')
+                monkeypatch.setattr(owner, attribute, value)
+                monkeypatch.setattr(owner, 'feed', take)
+                live.feed(key)
+                await anyio.wait_all_tasks_blocked()
+                assert not taken.is_set(), 'the key passed the paste'
+                release.set()
+                await taken.wait()
+                assert live.images.resolve(live.buffer.text) == ('', [image])
+                assert live.interrupts.active
                 tasks.cancel_scope.cancel()
         finally:
             release.set()
