@@ -121,7 +121,7 @@ detectors.redact_personal_data  # rewrites emails, card numbers, IBANs, US SSNs
 detectors.blocked_keywords(['internal-only'])  # refuses text containing any of them
 ```
 
-The redactors rewrite rather than refuse, except text whose NFKC form grows past `max_chars` (below): an agent that quoted a key back has still done the work, and blocking would lose it while leaving the key in the history. They are `secret_data()` and `personal_data()` with defaults; call the factories to narrow or extend them:
+The redactors rewrite rather than refuse: an agent that quoted a key back has still done the work, and blocking would lose it while leaving the key in the history. Text NFKC normalization lengthens by more than `max_added_chars` is blocked instead (see below). They are `secret_data()` and `personal_data()` with defaults; call the factories to narrow or extend them:
 
 ```python
 from pydantic_ai_harness.guardrails.detectors import secret_data
@@ -177,7 +177,7 @@ An input guard rewrites the prompt in place, so the model receives the broken co
 
 Detectors match text as a reader sees it: NFKC-normalized, with default-ignorable characters such as a zero-width space or a soft hyphen removed, so full-width letters or an invisible character inside a match do not hide it. A redaction replaces the original span, hidden characters included. An encoded value, such as base64 or hex, still gets past any regex.
 
-Each detector blocks, without scanning, text that NFKC normalization makes longer than both itself and its `max_chars`, 1,000,000 by default: one character can fold to 18, so the bound keeps a match over the fold from taking seconds. The normalized length is measured in slices, so a form just under the bound can count as over it. Text that does not grow is scanned whatever its length. Pass a larger `max_chars` to the factory if you expect longer text.
+Each detector blocks, without scanning, text that NFKC normalization lengthens by more than its `max_added_chars`, 1,000,000 by default: one character can fold to 18, so the bound keeps a match over the fold from taking seconds. The added length is measured in slices, so it can come out a little high. Text that does not grow, or grows less, is scanned whatever its length. Pass a larger `max_added_chars` to the factory if you expect more.
 
 ## `GuardrailResult`
 

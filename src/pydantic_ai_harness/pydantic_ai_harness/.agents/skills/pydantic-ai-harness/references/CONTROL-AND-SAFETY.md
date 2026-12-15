@@ -214,11 +214,11 @@ where a redactor would redact: `guard=lambda text: redact_secrets(text).action =
   GitHub, Slack, Stripe, Google), JWTs, private-key blocks. Placeholder `[redacted:{name}]`.
 - `redact_personal_data` = `personal_data()`: `email`, `credit_card` (Luhn), `iban` (mod-97), `us_ssn`.
 - Matching covers the text as written and its NFKC fold with default-ignorable characters removed;
-  overlapping redactions merge into one placeholder named for the earliest match. Text whose NFKC
-  form grows past `max_chars` (default 1,000,000) is blocked unscanned.
-- Factories: `secret_data(only=[...], extra={'name': regex}, placeholder=..., max_chars=...)`, same for
+  overlapping redactions merge into one placeholder named for the earliest match. Text NFKC
+  lengthens by over `max_added_chars` (default 1,000,000) is blocked unscanned.
+- Factories: `secret_data(only=[...], extra={'name': regex}, placeholder=..., max_added_chars=...)`, same for
   `personal_data`; `blocked_keywords(keywords, case_sensitive=False, whole_words=False, message=None,
-  max_chars=1_000_000)`.
+  max_added_chars=1_000_000)`.
 - Adapters: `for_text(detector, on_other='raise')` for outputs that may not be `str`;
   `for_tool_result_text(detector, on_other='raise')` for `result_guard` (scans string results and
   `ToolReturn` text; adjacent text parts are scanned joined, so a secret split across them is caught,
@@ -334,7 +334,7 @@ result.flagged, result.summary()  # True, 'injection (ignore_instructions)'
 ```
 
 Threats: `injection`, `role_override`, `exfiltration`, `html_comment`, `invisible_unicode` (plus
-`custom` for `extra_patterns`, and `oversized` for text whose NFKC form grows past `max_chars`,
+`custom` for `extra_patterns`, and `oversized` for text NFKC lengthens by over `max_added_chars`,
 default 1,000,000, which is flagged unscanned whatever `threats` says). With a scanner: `write_memory` refuses flagged text with a
 `ToolFailed`-style result (nothing stored); a flagged `MEMORY.md` is replaced by a notice in the
 snapshot; `read_memory` refuses a flagged file; flagged `search_memory` snippets become a notice; a

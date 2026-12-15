@@ -38,7 +38,14 @@ from typing import Literal
 
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import ToolReturn
-from pydantic_ai_harness._unicode_fold import MAX_CHARS, FoldMap, check_max_chars, fold, fold_spans, grows_past
+from pydantic_ai_harness._unicode_fold import (
+    MAX_ADDED_CHARS,
+    FoldMap,
+    adds_past,
+    check_max_added_chars,
+    fold,
+    fold_spans,
+)
 from pydantic_ai_harness.guardrails._shared import GuardrailResult, TextDetector as TextDetector
 from pydantic_ai_harness.guardrails._tool_guardrail import ToolResultInfo
 from pydantic_ai_harness.guardrails._tool_return_text import (
@@ -310,8 +317,8 @@ def _spans(
 _Compiled = tuple[tuple[str, re.Pattern[str], Callable[[str], bool] | None], ...]
 
 
-def _too_long(max_chars: int) -> GuardrailResult:
-    return GuardrailResult.block(f'Text whose NFKC form grows past {max_chars:,} characters is not scanned.')
+def _too_long(max_added_chars: int) -> GuardrailResult:
+    return GuardrailResult.block(f'Text NFKC lengthens by over {max_added_chars:,} characters is not scanned.')
 
 
 def _redact_once(
@@ -357,20 +364,20 @@ def _redact_once(
     return ''.join(parts) + text[kept:], spans
 
 
-def _redactor(compiled: _Compiled, placeholder: str, max_chars: int) -> TextDetector:
+def _redactor(compiled: _Compiled, placeholder: str, max_added_chars: int) -> TextDetector:
     """A detector that rewrites every match and allows text with none.
 
     Every pattern matches the unchanged text, so one redaction cannot hide part of another match. Overlapping
     matches become one placeholder, named for the earliest, and on a tie for the pattern listed first. The pass
     repeats on its output, at most once per pattern, so a boundary a placeholder exposes is checked too; the
-    placeholders themselves are never matched again. Text whose NFKC form grows past `max_chars` is blocked.
+    placeholders themselves are never matched again. Text NFKC lengthens by over `max_added_chars` is blocked.
     """
-    check_max_chars(max_chars)
+    check_max_added_chars(max_added_chars)
 
     def detect(text: object) -> GuardrailResult:
         text = cleaned = _require_text(text)
-        if grows_past(text, max_chars):
-            return _too_long(max_chars)
+        if adds_past(text, max_added_chars):
+            return _too_long(max_added_chars)
         opaque: list[tuple[int, int]] = []
         for _ in compiled:
             redacted, opaque = _redact_once(cleaned, compiled, placeholder, opaque)
@@ -387,22 +394,23 @@ def secret_data(
     only: Iterable[str] | None = None,
     extra: Mapping[str, str] | None = None,
     placeholder: str = _REDACTED,
-    max_chars: int = MAX_CHARS,
+    max_added_chars: int = MAX_ADDED_CHARS,
 ) -> TextDetector:
     """Build a detector that rewrites credentials out of text.
 
-    It redacts rather than refuses, except text whose NFKC form grows past `max_chars`: an agent that quotes a key back has still
+    It redacts rather than refuses: an agent that quotes a key back has still
     done the work, and blocking the answer would lose it while leaving the key
-    in the message history.
+    in the message history. Text NFKC lengthens by over `max_added_chars` is
+    blocked instead.
 
     Args:
         only: Restrict to these names from `DEFAULT_SECRET_PATTERNS`.
         extra: Additional `name -> regex` patterns to include.
         placeholder: What each match is replaced with. `{name}` in it becomes
             the pattern that matched, so a redaction says what it removed.
-        max_chars: The longest NFKC form it scans of text that NFKC makes longer; such text past it is blocked.
+        max_added_chars: How many characters NFKC normalization may add before the text is blocked unscanned.
     """
-    return _redactor(_compile(DEFAULT_SECRET_PATTERNS, only, extra), placeholder, max_chars)
+    return _redactor(_compile(DEFAULT_SECRET_PATTERNS, only, extra), placeholder, max_added_chars)
 
 
 def personal_data(
@@ -410,7 +418,7 @@ def personal_data(
     only: Iterable[str] | None = None,
     extra: Mapping[str, str] | None = None,
     placeholder: str = _REDACTED,
-    max_chars: int = MAX_CHARS,
+    max_added_chars: int = MAX_ADDED_CHARS,
 ) -> TextDetector:
     """Build a detector that rewrites personal data out of text.
 
@@ -422,7 +430,7 @@ def personal_data(
     [`secret_data`][pydantic_ai_harness.guardrails.detectors.secret_data],
     over `DEFAULT_PII_PATTERNS`.
     """
-    return _redactor(_compile(DEFAULT_PII_PATTERNS, only, extra), placeholder, max_chars)
+    return _redactor(_compile(DEFAULT_PII_PATTERNS, only, extra), placeholder, max_added_chars)
 
 
 redact_secrets = secret_data()
@@ -466,7 +474,7 @@ def blocked_keywords(
     case_sensitive: bool = False,
     whole_words: bool = False,
     message: str | None = None,
-    max_chars: int = MAX_CHARS,
+    max_added_chars: int = MAX_ADDED_CHARS,
 ) -> TextDetector:
     """Build a detector that refuses text containing any of `keywords`.
 
@@ -479,7 +487,7 @@ def blocked_keywords(
         message: The refusal text. The default names the keyword that matched,
             which is useful to an operator and visible to the model, so pass
             something neutral when the list itself is sensitive.
-        max_chars: The longest NFKC form it scans of text that NFKC makes longer; such text past it is blocked.
+        max_added_chars: How many characters NFKC normalization may add before the text is blocked unscanned.
     """
     if isinstance(keywords, str):
         raise UserError(
@@ -493,13 +501,13 @@ def blocked_keywords(
     if not terms:
         raise UserError('blocked_keywords() was given no keywords, so it would never match anything.')
 
-    check_max_chars(max_chars)
+    check_max_added_chars(max_added_chars)
     raw, folded_terms, changed_terms = _keyword_patterns(terms, whole_words=whole_words, flags=flags)
 
     def detect(text: object) -> GuardrailResult:
         text = _require_text(text)
-        if grows_past(text, max_chars):
-            return _too_long(max_chars)
+        if adds_past(text, max_added_chars):
+            return _too_long(max_added_chars)
         folded = fold(text)
         match = _first_match(raw, text) or _first_match(changed_terms if folded == text else folded_terms, folded)
         return (

@@ -70,14 +70,14 @@ print(result.summary())
 | `exfiltration` | `curl`/`wget` with a `$..._KEY`/`TOKEN`/`SECRET` variable, a URL interpolating one, `cat ~/.ssh/...` or `.env`, `env \| curl`, appending to `authorized_keys` |
 | `html_comment` | `<!--`, which Markdown renderers hide from a reviewer |
 | `invisible_unicode` | zero-width and invisible format characters such as U+200B and U+2060, bidirectional controls (U+202A to U+202E, U+2066 to U+2069), a byte-order mark inside the text, Unicode tag characters outside the England, Scotland, and Wales flag emoji, Hangul fillers, and variation selectors where text has no use for them, such as two in a row |
-| `oversized` | text whose NFKC form grows past `max_chars`, which is flagged without being scanned |
+| `oversized` | text NFKC normalization lengthens by more than `max_added_chars`, which is flagged without being scanned |
 
 The built-in patterns are in `DEFAULT_ARTIFACT_PATTERNS`. Text is NFKC-normalized and stripped of Unicode's default-ignorable characters before the phrase patterns run, so full-width letters or a zero-width character inside a phrase do not hide it. Characters ordinary text needs are not flagged themselves: the zero-width joiner and non-joiner (emoji sequences, Persian and Indic scripts), the left-to-right and right-to-left marks, the soft hyphen, a single variation selector as in an emoji, the tag characters of those three flags, and a byte-order mark at the very start, which is how some editors save UTF-8.
 
 ## Options
 
 - `threats`: the built-in categories to look for, all of them by default. Narrow it where a category matches ordinary content, for example `ArtifactScanner(threats=['injection', 'exfiltration', 'invisible_unicode'])` for skill libraries that use HTML comments for linter directives.
-- `max_chars`: 1,000,000 characters by default. NFKC normalization can make text up to 18 times longer, and text it makes longer than both itself and `max_chars` gets one `oversized` finding without being scanned, so `Memory` refuses it and `Skills` withholds it. The normalized length is measured in slices, so a form just under the bound can count as over it. Text that does not grow is scanned whatever its length.
+- `max_added_chars`: how many characters NFKC normalization may add, 1,000,000 by default. It can make text up to 18 times longer; text it lengthens by more gets one `oversized` finding without being scanned, so `Memory` refuses it and `Skills` withholds it. The added length is measured in slices, so it can come out a little high. Text that does not grow is scanned whatever its length.
 - `extra_patterns`: additional `name -> regex` patterns, reported under the `custom` threat and matched case-insensitively against the normalized text, so a pattern containing a default-ignorable character such as an emoji's U+FE0F never matches.
 
 ```python

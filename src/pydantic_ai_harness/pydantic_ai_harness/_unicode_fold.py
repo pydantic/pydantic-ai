@@ -25,32 +25,32 @@ FILLERS = re.compile('[\u115f\u1160\u3164\uffa0]')
 
 _NON_ASCII = re.compile(r'[^\x00-\x7f]+')
 
-MAX_CHARS = 1_000_000
-"""The default `max_chars`: the longest NFKC form of growing text that the detectors and `ArtifactScanner` match.
+MAX_ADDED_CHARS = 1_000_000
+"""The default `max_added_chars`: how many characters NFKC may add to text the detectors and `ArtifactScanner` match.
 
 NFKC can make text 18 times longer (U+FDFA), so matching over the fold could cost far more than the text's length.
 """
 
 
-def check_max_chars(max_chars: int) -> None:
-    """Raise `UserError` unless `max_chars` is positive."""
-    if max_chars < 1:
-        raise UserError(f'max_chars must be positive, got {max_chars!r}.')
+def check_max_added_chars(max_added_chars: int) -> None:
+    """Raise `UserError` unless `max_added_chars` is positive."""
+    if max_added_chars < 1:
+        raise UserError(f'max_added_chars must be positive, got {max_added_chars!r}.')
 
 
-def grows_past(text: str, max_chars: int) -> bool:
-    """Whether NFKC makes `text` longer than itself and than `max_chars`, normalizing no further than that bound.
+def adds_past(text: str, max_added_chars: int) -> bool:
+    """Whether NFKC adds more than `max_added_chars` characters to `text`, normalizing no further than that.
 
-    The NFKC form is measured in 4,096-character slices. Characters cannot compose across a slice edge, so a form
-    just under the bound can count as over it; none counts as shorter.
+    The NFKC form is measured in 4,096-character slices. Characters cannot compose across a slice edge, so the
+    count can come out a little high; never low.
     """
     if text.isascii():
         return False
-    bound = max(max_chars, len(text))
-    length = 0
+    added = 0
     for start in range(0, len(text), 4096):
-        length += len(unicodedata.normalize('NFKC', text[start : start + 4096]))
-        if length > bound:
+        piece = text[start : start + 4096]
+        added += len(unicodedata.normalize('NFKC', piece)) - len(piece)
+        if added > max_added_chars:
             return True
     return False
 

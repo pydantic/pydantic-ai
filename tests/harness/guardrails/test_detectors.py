@@ -651,27 +651,27 @@ class TestUnicodeEvasion:
 
 
 class TestMaxChars:
-    """Text whose NFKC form grows past `max_chars` is blocked before any pattern runs; other text is scanned."""
+    """Text NFKC lengthens by over `max_added_chars` is blocked before any pattern runs; other text is scanned."""
 
     @pytest.mark.parametrize(
         'factory', [secret_data, personal_data, partial(blocked_keywords, ['x'])], ids=['secret', 'pii', 'keywords']
     )
-    def test_only_text_folding_past_the_bound_is_blocked(self, factory: Callable[..., TextDetector]):
-        detector = factory(max_chars=18)
-        blocked = GuardrailResult.block('Text whose NFKC form grows past 18 characters is not scanned.')
+    def test_only_text_lengthened_past_the_bound_is_blocked(self, factory: Callable[..., TextDetector]):
+        detector = factory(max_added_chars=18)
+        blocked = GuardrailResult.block('Text NFKC lengthens by over 18 characters is not scanned.')
 
-        assert detector('\ufdfa') == GuardrailResult.allow()
-        assert detector('a' * 19) == GuardrailResult.allow()
-        assert detector('\u4e00' * 19) == GuardrailResult.allow()
-        assert detector('a\ufdfa') == blocked
-        with pytest.raises(UserError, match='max_chars must be positive, got 0'):
-            factory(max_chars=0)
+        assert detector('a' * 10_000 + '\u2026' * 9) == GuardrailResult.allow()
+        assert detector('\u4e00' * 10_000) == GuardrailResult.allow()
+        assert detector('a' * 10_000 + '\u2026' * 10) == blocked
+        assert detector('\ufdfa\ufdfa') == blocked
+        with pytest.raises(UserError, match='max_added_chars must be positive, got 0'):
+            factory(max_added_chars=0)
 
     def test_the_nfkc_form_is_summed_over_slices(self):
         text = '\ufdfa' * 5000
 
-        assert secret_data(max_chars=90_000)(text) == GuardrailResult.allow()
-        assert secret_data(max_chars=89_999)(text).action == 'block'
+        assert secret_data(max_added_chars=85_000)(text) == GuardrailResult.allow()
+        assert secret_data(max_added_chars=84_999)(text).action == 'block'
 
     @pytest.mark.parametrize(
         'factory', [secret_data, personal_data, partial(blocked_keywords, ['x'])], ids=['secret', 'pii', 'keywords']
@@ -680,7 +680,7 @@ class TestMaxChars:
         self, factory: Callable[..., TextDetector], monkeypatch: pytest.MonkeyPatch
     ):
         """U+FDFA folds to 18 characters; measuring stops after the first slice instead of folding all of it."""
-        detector = factory(max_chars=10_000)
+        detector = factory(max_added_chars=10_000)
         normalized: list[int] = []
         normalize = unicodedata.normalize
 
