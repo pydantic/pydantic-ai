@@ -63,6 +63,7 @@ from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai.workspaces import LocalWorkspaceBackend, WindowsWorkspaceBackend, WorkspaceBackend, WorkspaceRef
 from pydantic_ai_harness._workspace import WorkingDirWorkspace
+from pydantic_ai_harness.shell import ShellJobWatcher
 from pydantic_ai_harness.step_persistence import (
     ContinuableSnapshot,
     RunRecord,
@@ -1168,6 +1169,37 @@ def _inside_any(path: str, caps: Sequence[Path]) -> bool:
     return any(_read_into(readings, cap) for cap in caps)
 
 
+async def enter_run_folder(
+    folder: str,
+    authority: Authority,
+    *,
+    global_files: Sequence[str],
+    untrusted: Callable[[], Sequence[str]],
+    trust: WorkspaceTrust | None,
+    resolve_trust: Callable[[Path], Awaitable[WorkspaceTrust]] | None = None,
+    working_dir: str | Path | None = None,
+    operator_trust: WorkspaceTrust | None = None,
+    operator_paths: Sequence[str] = (),
+) -> dict[str, Authority] | None:
+    """Compute `folder`'s `workspace_path_authority` off the event loop, then `set_folder_authority` with it; return it.
+
+    It is computed in `working_dir`, by default `folder`, keeping your own `operator_paths` at `'operator'` where
+    `operator_trust` lowers the folder.
+    """
+    path_authority = await to_thread.run_sync(
+        lambda: workspace_path_authority(
+            global_files,
+            untrusted(),
+            working_dir=working_dir or folder,
+            authority=authority,
+            trust=operator_trust,
+            operator_paths=operator_paths,
+        )
+    )
+    set_folder_authority(folder, authority, path_authority, trust=trust, resolve_trust=resolve_trust)
+    return path_authority
+
+
 def local_workspace(
     configured: Sequence[AgentCapability[DepsT]],
     directory: str | Path,
@@ -1453,6 +1485,7 @@ class Session(Generic[DepsT, OutputT]):
         summary: ConversationSummary | None = None,
     ) -> None:
         self.delegations: DelegationTasks | None = None
+        self.shell_jobs: ShellJobWatcher | None = None
         self.peer_input = PeerInput[DepsT]()
         """Messages other local processes sent this session, which its runs read as peer data."""
         self.reads_peer_input = not _would_flatten_group(plugins)
@@ -2144,8 +2177,9 @@ class Session(Generic[DepsT, OutputT]):
         # A restore about to be forked (busy-fork or startup `--fork-session`), or continued in another folder than
         # the paused model saw, drops the pause as interrupted history: its calls must not run where their paths
         # and permission rules differ, and the notice carries the interrupted wording.
-        restorable = forking is None and not fork and summary.workspace == self.workspace
-        pending = await self._checkpoint.restore(summary, restorable=restorable)
+        pending = await self._checkpoint.restore(
+            summary, forking=forking is not None or fork, here=summary.workspace == self.workspace
+        )
         if pending is not None:
             return pending.messages, pending_notice(pending.requests, unattended=unattended), pending
         messages = saved_messages
@@ -2614,13 +2648,16 @@ class Session(Generic[DepsT, OutputT]):
         # Your own files keep `'operator'` in the run's `LocalWorkspace`s, Pax's and the agent's own, for the folder
         # `trust` lowers. `set_folder_authority` keeps only the lowered paths, so a `/workspace` copy takes the folder's
         # `authority` alone.
-        session_paths = await path_authority_in(self.workspace)
-        set_folder_authority(
+        untrusted = self.untrusted_paths()
+        session_paths = await enter_run_folder(
             self.workspace,
             authority,
-            session_paths,
+            global_files=self.global_instruction_files(),
+            untrusted=lambda: untrusted,
             trust=self.trust or self.folder_trust,
             resolve_trust=self.resolve_trust,
+            operator_trust=self.trust,
+            operator_paths=self.operator_paths(),
         )
         folder = folder_pax_picked(Path(self.workspace), agent_folder=self.agent_folder)
         path_authority = session_paths if folder == Path(self.workspace) else await path_authority_in(folder)
@@ -2674,9 +2711,10 @@ class Session(Generic[DepsT, OutputT]):
         """`_bind` for a prompt, plus its task reports, peer messages and Pax's `LocalWorkspace`, and the run's `workspace`.
 
         The `workspace` is `'new'` when `previous` last worked in a local directory none of the run's `LocalWorkspace`s
-        has as its root. With `usage_limits` (`run.request_limit`), the last request the limits allow answers instead
-        of raising — except when the sole run-level capability is a non-deferred `CombinedCapability` subclass, where
-        appending the fallback would make core flatten its overrides (#16708).
+        has as its root. With `shell_jobs`, the watcher's reports capability is added. With `usage_limits`
+        (`run.request_limit`), the last request the limits allow answers instead of raising. Both are omitted
+        when the sole run-level capability is a non-deferred `CombinedCapability` subclass, where appending
+        would make core flatten its overrides (#16708).
         """
         session_models = await self._models()
         override_models = await self._models(model=model) if model is not None else ()
@@ -2713,6 +2751,8 @@ class Session(Generic[DepsT, OutputT]):
         if self.reads_peer_input:
             # Before the workspace, so a sandbox plugin listed earlier still supplies it.
             capabilities.insert(before_workspace, self.peer_input)
+            if self.shell_jobs is not None:
+                capabilities.append(self.shell_jobs.reports())
             if self.usage_limits is not None:
                 capabilities.append(_FallbackWrapUp[DepsT]())
         return run_model, override_models or session_models, capabilities, workspace

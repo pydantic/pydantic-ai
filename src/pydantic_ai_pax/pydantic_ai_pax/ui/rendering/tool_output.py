@@ -42,6 +42,15 @@ def terminal_text(text: str, *, keep: str = '\n\t') -> str:
     return ''.join(char if char.isprintable() or char in keep else f'\\x{ord(char):02x}' for char in text)
 
 
+PREVIEW_CHARS = 200
+
+
+def one_line(text: str) -> str:
+    """`text` made terminal-safe on one line, cut to `PREVIEW_CHARS`."""
+    line = ' '.join(terminal_text(text[: PREVIEW_CHARS * 4]).split())
+    return line if len(line) <= PREVIEW_CHARS else f'{line[: PREVIEW_CHARS - 3]}...'
+
+
 def terminal_plain_text(text: str) -> str:
     """Escape terminal controls without changing Unicode spacing or emoji in plain text."""
     return re.sub(r'[\x00-\x1f\x7f-\x9f]+', lambda match: terminal_text(match[0]), text)

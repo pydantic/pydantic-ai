@@ -20,7 +20,7 @@ from typing_extensions import TypeIs
 
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.agent.spec import AgentSpec
-from pydantic_ai.capabilities import LocalWorkspace
+from pydantic_ai.capabilities import DurableTraits, LocalWorkspace
 from pydantic_ai.exceptions import ModelRetry, UserError
 from pydantic_ai.messages import (
     InstructionDeltaPart,
@@ -41,6 +41,7 @@ from pydantic_ai.usage import RunUsage
 from pydantic_ai.workspaces import AuthorityWorkspace, LocalWorkspaceBackend, Workspace
 from pydantic_ai_harness import ArtifactScanner
 from pydantic_ai_harness.artifact_scanning import ArtifactFinding, ArtifactScanResult
+from pydantic_ai_harness.coder import Coder
 from pydantic_ai_harness.skills import Skills, SkippedSkill
 from tests.harness._authority import untrusted
 from tests.harness.conftest import IsStr
@@ -1082,6 +1083,34 @@ class TestSkillValidation:
             warnings.simplefilter('error')
             await _run(Skills('skills'), tmp_path)
 
+    async def test_plain_skills_loads_a_skill_file_over_the_bundled_cap(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The discovery cap applies only to `Coder`'s bundled auto-discovery, leaving explicit `Skills` uncapped.
+
+        Not a VCR test: it loads skill files directly and makes no model request.
+        """
+        monkeypatch.setattr('pydantic_ai_harness.coder._capability._MAX_BUNDLED_SKILL_BYTES', 64)
+        _write_skill(tmp_path / '.agents' / 'skills', 'large', description='Large skill.', body='x' * 200)
+        [bundled] = [capability for capability in Coder().capabilities if isinstance(capability, Skills)]
+        workspace = LocalWorkspaceBackend(tmp_path)
+
+        plain = await Skills('.agents/skills').load(workspace)
+        capped = await bundled.load(workspace)
+
+        assert [skill.name for skill in plain.skills] == ['large']
+        assert capped.skills == ()
+
+    async def test_many_blank_lines_after_frontmatter_trim_cleanly(self, tmp_path: Path) -> None:
+        """Not a VCR test: it loads a skill file directly and makes no model request."""
+        body = '\n' * 5 + 'Actual body.' + '\n' * 5
+        _write_skill(tmp_path / 'skills', 'spaced', description='Spaced.', body=body)
+
+        catalog = await Skills('skills').load(LocalWorkspaceBackend(tmp_path))
+
+        assert len(catalog.skills) == 1
+        assert catalog.skills[0].body == 'Actual body.'
+
 
 class TestSkillLibraryLayering:
     """Conventional libraries layered the way coding agents use them: project over personal, `.agents` over `.claude`."""
@@ -1978,3 +2007,10 @@ class TestSkillFiles:
 
     def test_repr_shows_read_files(self) -> None:
         assert repr(Skills('skills', read_files=True)).endswith("unknown_names='error', read_files=True)")
+
+
+def test_only_bundled_skills_declare_the_replay_patch() -> None:
+    """Not a VCR test: it checks declared durable traits and makes no model request."""
+    [bundled] = [capability for capability in Coder().capabilities if isinstance(capability, Skills)]
+    assert bundled.durable_traits() == DurableTraits(replay_patches=('pydantic_ai_harness.coder.bundled_skills',))
+    assert Skills('skills').durable_traits() == DurableTraits()

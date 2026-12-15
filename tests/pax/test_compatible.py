@@ -15,6 +15,7 @@ from pydantic_ai.models.anthropic import AnthropicModel
 from pydantic_ai.models.openai import OpenAIChatModel
 from pydantic_ai.providers.anthropic import AnthropicProvider
 from pydantic_ai.providers.openai_compatible import OpenAICompatibleProvider
+from pydantic_ai.providers.vllm import VLLMProvider
 from pydantic_ai_pax.config import api_keys
 from pydantic_ai_pax.config.api_keys import KeyReference
 from pydantic_ai_pax.config.credential_store import save_credentials
@@ -326,6 +327,8 @@ async def test_saved_vllm_connection_keeps_working_and_migrates(
         'http://lab:8000/v1/',
         'lab-secret',
     )
+    vllm = VLLMProvider(base_url='http://lab:8000/v1', api_key='lab-secret')
+    assert legacy.profile == OpenAIChatModel('my/model', provider=vllm).profile
 
     async def discovery(connection: compatible.Connection, *, provider: str) -> dict[str, int | None]:
         assert connection.token == KeyReference(name='LAB_KEY')
@@ -342,6 +345,11 @@ async def test_saved_vllm_connection_keeps_working_and_migrates(
     migrated = compatible.model('openai-compatible:my/model')
     assert isinstance(migrated, OpenAIChatModel)
     assert migrated.client.api_key == 'lab-secret'
+    # Only the deprecated `vllm:` prefix keeps vLLM's profile (#17828).
+    server = OpenAICompatibleProvider('openai-compatible', base_url='http://lab:8000/v1', api_key='lab-secret')
+    assert migrated.profile == OpenAIChatModel('my/model', provider=server).profile != legacy.profile
+    # A self-hosted server may serve an open-weight model under a closed model's name.
+    assert compatible.model('openai-compatible:gpt-4o').profile.get('may_tokenize_special_tokens_in_content') is True
     assert api_keys.key_users(name='LAB_KEY', store=store) == ['openai-compatible', 'vllm']
 
 

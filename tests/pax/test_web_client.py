@@ -18,7 +18,7 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai_harness.ask_user import AskUserAnswer
 from pydantic_ai_pax.builtin_plugins.web import WebPlugin
 from pydantic_ai_pax.builtin_plugins.web.app import FORMER_HEADER, HEADER
-from pydantic_ai_pax.builtin_plugins.web.client import SessionView, WebClient, _error  # pyright: ignore[reportPrivateUsage]
+from pydantic_ai_pax.builtin_plugins.web.client import NOTICES, SessionView, WebClient, _error  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai_pax.builtin_plugins.web.protocol import (
     ApprovalInfo,
     Dialog,
@@ -27,6 +27,7 @@ from pydantic_ai_pax.builtin_plugins.web.protocol import (
     Item,
     ItemAdded,
     MenuEdited,
+    Notice,
     Option,
     PluginsChanged,
     QuestionAsked,
@@ -447,3 +448,11 @@ async def test_unknown_approval_action_does_not_crash_client(tmp_path: Path) -> 
         snapshot = replace(await served.client.state(), questions=[questions])
         decoded = TypeAdapter(Snapshot).validate_json(dump(snapshot))
         assert decoded.questions[0].approval == approval
+
+
+def test_a_view_keeps_its_latest_notices() -> None:
+    """Not a VCR test: the limit is local client bookkeeping, applied to messages with no provider request."""
+    view = SessionView(WebClient(url='http://127.0.0.1:1/', token='token'))
+    for number in range(NOTICES + 5):
+        view.apply(Notice(text=str(number)))
+    assert [notice.text for notice in view.notices] == [str(number) for number in range(5, NOTICES + 5)]
