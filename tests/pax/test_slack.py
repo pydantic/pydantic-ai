@@ -26,7 +26,7 @@ from pydantic_ai_pax.plugins.menus import Option
 from pydantic_ai_pax.ui.menus.field_menu import FieldMenu, Runners
 from pydantic_ai_pax.ui.menus.menu_worker import worker_stopping
 from pydantic_ai_pax.ui.menus.plugin_menu import PluginMenu, open_plugins_menu
-from tests.pax.dialog_script import Asked, Back, Confirm, Pick, Type
+from tests.pax.dialog_script import Asked, Back, Confirm, Pick, ScriptedDialogs, Type
 from tests.pax.menu_script import pick, show_through, typed
 from tests.pax.slack_shell import BUILTIN, ENABLED, script, shell
 
@@ -148,8 +148,18 @@ async def test_bot_tokens_are_refused(picked: bool) -> None:
         messages, _ = await app.act('token', [Pick(value='BOT')])
         assert messages == ["That is a bot token (xoxb-). Slack's MCP server accepts only user tokens (xoxp-)."]
     else:  # The masked input, open straight away with `/keys` empty, does not accept it.
+        asked = ScriptedDialogs([Type(text='xoxb-bot')])
         with pytest.raises(AssertionError, match="would not accept 'xoxb-bot': That is a bot token"):
-            await app.act('token', [Type(text='xoxb-bot')])
+            await app.plugins.edit_settings('slack', lambda menu: menu.actions['token'](asked))
+        assert asked.asked == [
+            Asked(
+                kind='text',
+                title=LABEL,
+                label='Token',
+                placeholder='Paste the token; it is saved in /keys as SLACK_USER_TOKEN',
+                secret=True,
+            )
+        ]
     assert load_credentials(account='slack') is None
     assert ('SLACK_USER_TOKEN' in load_keys()) is False
     await app.plugins.close('exit')

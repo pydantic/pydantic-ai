@@ -30,7 +30,7 @@ from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, Option, SettingsMen
 from pydantic_ai_pax.ui.control_hints import ControlHints, keyboard_hints
 from pydantic_ai_pax.ui.menus import dialogs
 from pydantic_ai_pax.ui.menus.dialogs import TerminalDialogs, build_pager, run_settings_menu, wrap
-from pydantic_ai_pax.ui.menus.field_menu import Runners
+from pydantic_ai_pax.ui.menus.field_menu import TERMINAL, Runners
 from pydantic_ai_pax.ui.menus.menu_worker import holding_output
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.pax.dialog_script import Back, Pick, ScriptedDialogs, Type
@@ -515,6 +515,18 @@ class Bare(Plugin[Settings]):
 def plugin(cls: type[Plugin[Settings]], *, terminal: bool) -> Plugin[BaseModel]:
     console = Console(file=io.StringIO(), force_terminal=terminal)
     return load_plugin(cls, PluginHost[None](name='sample', console=console, settings={})).plugin
+
+
+async def test_the_deprecated_runners_global_still_shows_terminal_dialogs() -> None:
+    with pytest.warns(PydanticAIDeprecationWarning, match='use `use_runners`'):
+        assert dialogs.RUNNERS is TERMINAL
+    dialogs.RUNNERS = Script([], [pick(True)], []).runners  # pyright: ignore[reportAttributeAccessIssue]
+    try:
+        with pytest.warns(PydanticAIDeprecationWarning, match='use `use_runners`'):
+            assert await TerminalDialogs().confirm(title='Go?', yes='Go', no='Stay')
+    finally:
+        del dialogs.RUNNERS  # pyright: ignore[reportAttributeAccessIssue]
+    assert dialogs.current_runners() is TERMINAL
 
 
 async def test_a_declared_menu_is_what_configure_shows(monkeypatch: pytest.MonkeyPatch) -> None:
