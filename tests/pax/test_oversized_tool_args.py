@@ -68,6 +68,7 @@ def _history(*, interrupted: bool) -> list[ModelMessage]:
 
 @pytest.mark.parametrize('interrupted', [False, True])
 async def test_continue_after_oversized_tool_call_arguments(interrupted: bool) -> None:
+    """Not a VCR test: a 1.5 MB call would make an unwieldy cassette; `_openai_codex` replays OpenAI's 400 body."""
     session = Session(
         Agent(FunctionModel(stream_function=_openai_codex)),
         deps=None,
@@ -82,6 +83,8 @@ async def test_continue_after_oversized_tool_call_arguments(interrupted: bool) -
 
 
 async def test_clamping_keeps_what_earlier_hooks_did_to_the_request() -> None:
+    """Not a VCR test: what is pinned is how many messages reach the model, not a wire exchange."""
+
     class LatestOnly(AbstractCapability[None]):
         async def before_model_request(
             self, ctx: RunContext[None], request_context: ModelRequestContext
@@ -103,6 +106,7 @@ async def test_clamping_keeps_what_earlier_hooks_did_to_the_request() -> None:
 
 
 def test_delegates_clamp_oversized_parts() -> None:
+    """Not a VCR test: it pins the capabilities delegates share, and no request is sent."""
     settings: dict[str, JsonValue] = {'repo_context': False, 'skill_folders': [], 'sub_agents': True}
     host = PluginHost[None](name='coder', console=Console(file=io.StringIO()), settings=settings)
     capabilities = [cap for cap in CoderPlugin[None].from_host(host).get_capabilities() if not callable(cap)]
