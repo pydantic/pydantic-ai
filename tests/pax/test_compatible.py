@@ -132,7 +132,7 @@ async def test_saved_connection(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 
 async def test_provider_menu_connection(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     context, _ = make_context(tmp_path)
-    keys = iter([*'openai-com', 'enter', *'anthropic-com', 'enter'])
+    keys = iter(['/', *'openai-com', 'enter', '/', *'anthropic-com', 'enter'])
     monkeypatch.setattr('pydantic_ai_pax.ui.menus.model_menu.menu_key', lambda: next(keys))
     results = iter(['Connection cancelled.', 'Saved model. Applied.'])
     providers: list[str] = []

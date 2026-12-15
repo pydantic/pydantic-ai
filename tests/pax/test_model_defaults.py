@@ -230,7 +230,7 @@ def test_picker_footer_names_its_keys(
     context, _ = make_context(tmp_path)
     monkeypatch.setattr('pydantic_ai_pax.ui.menus.model_menu.menu_key', lambda: Key.ESCAPE)
     assert build_model_settings_picker(context=context, current=None).run().cancelled
-    assert 'type to filter - Enter configure - Esc close' in capsys.readouterr().out
+    assert '/ search - Enter configure - Esc close' in capsys.readouterr().out
 
 
 @pytest.mark.parametrize('model', ['openai:gpt-6', 'openai:gpt-5.6', 'openrouter:openai/gpt-6'])
