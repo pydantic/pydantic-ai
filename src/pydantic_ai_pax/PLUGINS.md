@@ -3226,16 +3226,13 @@ Each budget takes these keys:
 
 | Key | Meaning |
 |---|---|
-| `window` | `run` (one prompt, with its tool calls and retries, but not its delegated tasks) or `conversation`; required |
+| `window` | `run` (one prompt, with its tool calls, retries and delegated tasks) or `conversation`; required |
 | `usd` | ceiling in US dollars, as a string or a number |
 | `tokens` | ceiling in total tokens |
 | `name` | tells apart two budgets on one window, such as a strict and a loose one |
 
-A task the model delegates with `delegate_task` runs as its own run and conversation, so it is not
-charged to the prompt or conversation that started it: a `self` delegate gets an allowance of its own,
-and a named agent that doesn't inherit `spend_limits` has none. One prompt that delegates can
-spend past its `run` ceiling. Turn delegation off (`/plugins configure coder`, `sub_agents`) to
-keep every request under one budget.
+A task the model delegates with `delegate_task` is charged to the prompt and conversation that
+started it, whichever agent runs it, so one prompt and its delegated tasks share one `run` budget.
 
 A budget with neither ceiling only counts. `day`, `month` and `total` windows are refused when you
 save them: Pax keeps the counters in memory, so their counts would start again from zero whenever

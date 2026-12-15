@@ -220,7 +220,14 @@ class BudgetSpec(TypedDict, total=False):
     retain: Literal['window default', 'forever']
 
 
-def bucket(window: Window, ctx: RunContext[Any] | None, now: datetime) -> str | None:
+class RunIdentity(NamedTuple):
+    """The run and conversation that `run` and `conversation` windows count against."""
+
+    run_id: str | None
+    conversation_id: str | None
+
+
+def bucket(window: Window, run: RunIdentity | None, now: datetime) -> str | None:
     """The period identifier for `window`, or `None` when it needs a run and none was given.
 
     `run` and `conversation` are meaningless outside an agent run, which is what
@@ -228,9 +235,9 @@ def bucket(window: Window, ctx: RunContext[Any] | None, now: datetime) -> str | 
     """
     match window:
         case 'run':
-            return None if ctx is None else _run_identity(ctx.run_id, 'run')
+            return None if run is None else _run_identity(run.run_id, 'run')
         case 'conversation':
-            return None if ctx is None else _run_identity(ctx.conversation_id, 'conversation')
+            return None if run is None else _run_identity(run.conversation_id, 'conversation')
         case 'day':
             return now.date().isoformat()
         case 'month':
