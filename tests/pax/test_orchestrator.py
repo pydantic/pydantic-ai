@@ -959,6 +959,7 @@ async def test_a_live_change_queued_before_a_switch_does_not_end_the_stream(tmp_
         assert [entry.id for entry in message.sessions] == [before]
 
 
+@pytest.mark.slow(reason='`session_wait` after the path prompt waits out its full 10 s timeout')
 async def test_commands_are_not_forwarded(tmp_path: Path, repository: Path) -> None:
     """A `/command` would run in the workspace's session with no one to confirm it, as `/workspaces destroy` would."""
     async with parent(tmp_path) as made:
