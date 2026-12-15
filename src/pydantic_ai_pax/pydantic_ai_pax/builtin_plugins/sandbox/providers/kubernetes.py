@@ -51,7 +51,9 @@ class KubernetesProvider:
 
     def missing(self, *, desktop: bool = False) -> str | None:
         del desktop
-        if (missing := not_installed(self.title, 'kubernetes', 'k8s_agent_sandbox', 'grpc')) is not None:
+        if (
+            missing := not_installed(title=self.title, extra='kubernetes', modules=['k8s_agent_sandbox', 'grpc'])
+        ) is not None:
             return missing
         if sys.platform == 'win32' and (kubectl := working_directory_program('kubectl')) is not None:
             return (

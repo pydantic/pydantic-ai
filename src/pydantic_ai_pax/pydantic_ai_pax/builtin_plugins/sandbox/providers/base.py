@@ -5,7 +5,7 @@ import os
 import posixpath
 import uuid
 from abc import ABC, abstractmethod
-from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
+from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from functools import partial
@@ -153,16 +153,16 @@ def saved_key(name: str) -> str | None:
     return key or None
 
 
-def not_installed(title: str, extra: str, *modules: str) -> str | None:
+def not_installed(*, title: str, extra: str, modules: Sequence[str] = ()) -> str | None:
     """What `missing` says when any of `modules` (by default `extra`'s own) is not installed; else `None`."""
     if any(find_spec(module) is None for module in modules or (extra,)):
         return f'{title} support is not installed. Install Pax with it: {install_hint(extra)}.'
     return None
 
 
-def check_extra_or_key(title: str, extra: str, add_keys: str, *keys: str) -> str | None:
+def check_extra_or_key(*, title: str, extra: str, add_keys: str, keys: Sequence[str]) -> str | None:
     """What `missing` says when `extra` is not installed, or `add_keys` when any of `keys` is not saved; else `None`."""
-    if (missing := not_installed(title, extra)) is not None:
+    if (missing := not_installed(title=title, extra=extra)) is not None:
         return missing
     return add_keys if any(saved_key(key) is None for key in keys) else None
 
@@ -185,7 +185,7 @@ def github_secret_name() -> str:
 
 
 async def verify_github_stand_in(
-    backend: SandboxBackend, variable: str, github: GitHubCredential, title: str, sandbox: str = 'sandbox'
+    backend: SandboxBackend, *, variable: str, github: GitHubCredential, title: str, sandbox: str = 'sandbox'
 ) -> str:
     """The stand-in the provider's proxy put in the sandbox's `variable` for `github.token`.
 

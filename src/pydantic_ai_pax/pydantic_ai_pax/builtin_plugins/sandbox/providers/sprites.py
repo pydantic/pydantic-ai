@@ -44,10 +44,10 @@ class SpritesProvider(ClientProvider['AsyncSpritesClient']):
     def missing(self, *, desktop: bool = False) -> str | None:
         del desktop
         return check_extra_or_key(
-            self.title,
-            'sprites',
-            f'Add your Sprites token in /keys as {KEY_NAME}. Make one at https://sprites.dev/account.',
-            KEY_NAME,
+            title=self.title,
+            extra='sprites',
+            add_keys=f'Add your Sprites token in /keys as {KEY_NAME}. Make one at https://sprites.dev/account.',
+            keys=[KEY_NAME],
         )
 
     def _client(self) -> 'AsyncSpritesClient':

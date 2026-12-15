@@ -30,7 +30,7 @@ class ModalProvider:
 
     def missing(self, *, desktop: bool = False) -> str | None:
         del desktop
-        if (missing := not_installed(self.title, 'modal')) is not None:
+        if (missing := not_installed(title=self.title, extra='modal')) is not None:
             return missing
         # Checked without importing Modal, which reads its config file as it loads; a file without a token
         # fails at create with Modal's own message.

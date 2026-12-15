@@ -44,10 +44,10 @@ class E2BProvider:
     def missing(self, *, desktop: bool = False) -> str | None:
         del desktop
         return check_extra_or_key(
-            self.title,
-            'e2b',
-            f'Add your E2B API key in /keys as {KEY_NAME}. Get one at https://e2b.dev/dashboard?tab=keys.',
-            KEY_NAME,
+            title=self.title,
+            extra='e2b',
+            add_keys=f'Add your E2B API key in /keys as {KEY_NAME}. Get one at https://e2b.dev/dashboard?tab=keys.',
+            keys=[KEY_NAME],
         )
 
     def _client(self) -> 'e2b.E2B':

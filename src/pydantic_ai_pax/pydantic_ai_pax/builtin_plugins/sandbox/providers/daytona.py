@@ -59,10 +59,10 @@ class DaytonaProvider(ClientProvider['daytona.AsyncDaytona']):
     def missing(self, *, desktop: bool = False) -> str | None:
         del desktop
         return check_extra_or_key(
-            self.title,
-            'daytona',
-            f'Add your Daytona API key in /keys as {KEY_NAME}. Make one at https://app.daytona.io/dashboard/keys.',
-            KEY_NAME,
+            title=self.title,
+            extra='daytona',
+            add_keys=f'Add your Daytona API key in /keys as {KEY_NAME}. Make one at https://app.daytona.io/dashboard/keys.',
+            keys=[KEY_NAME],
         )
 
     def _client(self) -> 'daytona.AsyncDaytona':
@@ -99,7 +99,7 @@ class DaytonaProvider(ClientProvider['daytona.AsyncDaytona']):
             )
             sandbox = await backend.get_sandbox()
             if github is not None and secret is not None:
-                await verify_github_stand_in(backend, 'GH_TOKEN', github, self.title)
+                await verify_github_stand_in(backend, variable='GH_TOKEN', github=github, title=self.title)
                 # The label finds the secret while the sandbox exists; the description, once Daytona deleted it.
                 await client.secret.update(secret.id, daytona.UpdateSecretParams(description=sandbox.id))
                 # `set_labels` replaces them all, so the harness's own label is kept.

@@ -1716,13 +1716,13 @@ class TestBoxd:
         monkeypatch.setattr(uuid, 'uuid4', lambda: uuid.UUID(int=0))
         if failure == 'machine refused':
             fake.create_errors.append(boxd.APIStatusError('quota exceeded', code='resource_exhausted', grpc_code=8))
-            raised = boxd.APIStatusError
+            raised, match = boxd.APIStatusError, None
         else:
             # boxd put the token itself in the machine instead of a stand-in.
             monkeypatch.setenv('PAX_GITHUB_' + '0' * 32, 'gho_x')
-            raised = RuntimeError
+            raised, match = RuntimeError, 'did not give the machine a stand-in'
         provider = boxd_provider.BoxdProvider(working_dir=str(tmp_path / 'workspace'))
-        with pytest.raises(raised, match=None if raised is not RuntimeError else 'did not give the machine a stand-in'):
+        with pytest.raises(raised, match=match):
             await provider.create(github=GitHubCredential(login='Ada', token='gho_x'))
         assert account.secrets == {}
         assert all(machine.status == 'destroyed' for machine in fake.machines.values())

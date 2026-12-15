@@ -37,7 +37,7 @@ from pydantic_ai_pax.builtin_plugins.key_slot import builtin_key_slot
 from pydantic_ai_pax.commands import Command
 from pydantic_ai_pax.config.api_keys import KeyReference, load_keys
 from pydantic_ai_pax.mcp import OAuthSignIn, http_client
-from pydantic_ai_pax.mcp.settings import LOOPBACK_HOSTS
+from pydantic_ai_pax.net import LOOPBACK_HOSTS
 from pydantic_ai_pax.plugins import Plugin, PluginHost, SessionStart
 from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, ModelFieldSource, Option, SettingsMenu
 from pydantic_ai_pax.plugins.sign_in import (

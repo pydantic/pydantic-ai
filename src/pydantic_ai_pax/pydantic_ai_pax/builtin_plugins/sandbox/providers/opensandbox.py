@@ -29,7 +29,7 @@ from pydantic_ai_pax.builtin_plugins.sandbox.providers.base import (
     undo,
 )
 from pydantic_ai_pax.builtin_plugins.sandbox.seed import SandboxBackend
-from pydantic_ai_pax.mcp.settings import LOOPBACK_HOSTS
+from pydantic_ai_pax.net import LOOPBACK_HOSTS
 
 if TYPE_CHECKING:
     from opensandbox.config import ConnectionConfig
@@ -59,12 +59,12 @@ class OpenSandboxProvider:
             # Its desktop installs its programs with apt, which the GitHub-only network policy blocks.
             return 'OpenSandbox has no desktop for /computer-use. Use another provider, such as e2b or daytona.'
         return check_extra_or_key(
-            self.title,
-            'opensandbox',
-            f"Add your OpenSandbox server's address in /keys as {DOMAIN_NAME}, such as localhost:8080 or "
+            title=self.title,
+            extra='opensandbox',
+            add_keys=f"Add your OpenSandbox server's address in /keys as {DOMAIN_NAME}, such as localhost:8080 or "
             'https://sandbox.example.com (an address without a scheme uses HTTPS unless it is this machine), '
             f'and its API key as {KEY_NAME} if it needs one.',
-            DOMAIN_NAME,
+            keys=[DOMAIN_NAME],
         )
 
     def _connection(self) -> 'ConnectionConfig':

@@ -8,13 +8,12 @@ from typing import Annotated, Literal
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, HttpUrl, TypeAdapter, model_validator
 
 from pydantic_ai.messages import Authority
+from pydantic_ai_pax.net import LOOPBACK_HOSTS
 
 ServerName = Annotated[str, Field(pattern=r'^[A-Za-z][A-Za-z0-9-]{0,63}$')]
 """Underscores are reserved for the `server_tool` separator, so two pairs cannot produce one name."""
 
 ServerType = Literal['stdio', 'http', 'sse']
-LOOPBACK_HOSTS = frozenset({'localhost', '127.0.0.1', '::1'})
-"""Host names of this machine, where plain `http://` is allowed."""
 OAUTH_TIMEOUT = 330.0
 """Seconds to allow for the initialize handshake when it includes a browser sign-in."""
 

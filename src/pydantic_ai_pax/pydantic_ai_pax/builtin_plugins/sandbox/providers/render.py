@@ -45,12 +45,11 @@ class RenderProvider(ClientProvider['RenderAsync']):
     def missing(self, *, desktop: bool = False) -> str | None:
         del desktop
         return check_extra_or_key(
-            self.title,
-            'render',
-            f'Add your Render API key in /keys as {KEY_NAME}, and the tea-... ID of a workspace with sandboxes '
+            title=self.title,
+            extra='render',
+            add_keys=f'Add your Render API key in /keys as {KEY_NAME}, and the tea-... ID of a workspace with sandboxes '
             f'as {WORKSPACE_KEY_NAME}. Make a key as https://render.com/docs/api#1-create-an-api-key says.',
-            KEY_NAME,
-            WORKSPACE_KEY_NAME,
+            keys=[KEY_NAME, WORKSPACE_KEY_NAME],
         )
 
     def _client(self) -> 'RenderAsync':

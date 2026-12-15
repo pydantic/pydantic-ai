@@ -52,10 +52,10 @@ class BoxdProvider(ClientProvider['boxd.AsyncBoxd']):
     def missing(self, *, desktop: bool = False) -> str | None:
         del desktop
         return check_extra_or_key(
-            self.title,
-            'boxd',
-            f'Add your boxd API key in /keys as {KEY_NAME}. Make one with boxd api-keys create.',
-            KEY_NAME,
+            title=self.title,
+            extra='boxd',
+            add_keys=f'Add your boxd API key in /keys as {KEY_NAME}. Make one with boxd api-keys create.',
+            keys=[KEY_NAME],
         )
 
     def _client(self) -> 'boxd.AsyncBoxd':
@@ -82,7 +82,9 @@ class BoxdProvider(ClientProvider['boxd.AsyncBoxd']):
             backend = self._backend(client, secrets=None if secret is None else [secret], desktop=desktop)
             machine = await backend.get_sandbox()
             if github is not None and secret is not None:
-                stand_in = await verify_github_stand_in(backend, secret, github, self.title, 'machine')
+                stand_in = await verify_github_stand_in(
+                    backend, variable=secret, github=github, title=self.title, sandbox='machine'
+                )
                 await client.machines.update_spec(machine.id, {'env': {'GH_TOKEN': stand_in}})
         except BaseException:
             await self._rollback(

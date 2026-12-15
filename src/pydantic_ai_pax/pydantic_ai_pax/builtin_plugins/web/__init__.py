@@ -30,7 +30,7 @@ from pydantic_ai_pax.builtin_plugins.web.server import WebServer
 from pydantic_ai_pax.builtin_plugins.web.service import Observer, WebService
 from pydantic_ai_pax.builtin_plugins.web.workspaces import conversation_switched
 from pydantic_ai_pax.commands import Command
-from pydantic_ai_pax.mcp.settings import LOOPBACK_HOSTS
+from pydantic_ai_pax.net import LOOPBACK_HOSTS
 from pydantic_ai_pax.plugins import (
     CommandEnd,
     ConversationChanged,
