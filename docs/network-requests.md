@@ -39,7 +39,7 @@ It contains:
 - the Python implementation (such as `CPython` or `PyPy`) and version, the operating system, and the machine architecture;
 - the installed Pydantic AI Harness, `genai-prices`, and Pax versions, for those that are installed;
 - how Pydantic AI was installed, when the install records it: `pip`, `uv`, `uvx`, or `uv-tool` for `uv tool install`; and
-- when a coding agent is detected, its name when it's one Pydantic AI recognizes, or the generic `agent` otherwise. A name provided through the environment that Pydantic AI doesn't recognize is never sent.
+- when a coding agent is detected, its name when it's one Pydantic AI recognizes, or the generic `agent` otherwise. A name provided through the environment that Pydantic AI doesn't recognize is never sent. Pax names itself, so Pax's own check and the agents it runs report `agent/pax`.
 
 The response is cached in `pydantic-ai/version-check.json` under the user cache directory: `$XDG_CACHE_HOME` or `~/.cache` on POSIX, and `%LOCALAPPDATA%` or `~/AppData/Local` on Windows. The file holds when the last check was made and the latest versions it found, and is never sent anywhere.
 
