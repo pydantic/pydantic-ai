@@ -305,6 +305,7 @@ def test_existing_pax_branch_does_not_block_worktrees(
 
 
 def test_the_pax_branch_wins_over_a_former_clai_one(repository: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """With both, the `pax-NAME` branch is checked out, not a `clai-NAME` one from before; local Git only, no model request."""
     git(repository, 'branch', 'pax-feature')
     git(repository, 'branch', 'clai-feature')
     monkeypatch.chdir(repository)
