@@ -19,7 +19,7 @@ from typing_extensions import TypedDict, TypeIs
 
 from pydantic_ai import AbstractToolset, RunContext, ToolDefinition, WrapperToolset
 from pydantic_ai.capabilities import AbstractCapability
-from pydantic_ai.durable_exec import DurabilityEngineSpec, DurableRunContext
+from pydantic_ai.durable_exec import DurabilityEngineSpec
 from pydantic_ai.durable_exec._capability_operation import durable_operation_dispatch
 from pydantic_ai.durable_exec._patches import replay_patched
 from pydantic_ai.exceptions import ModelRetry, ToolFailed, ToolRetryError, UsageLimitExceeded, UserError
@@ -865,11 +865,8 @@ def _recording_ctx(ctx: RunContext[AgentDepsT]) -> RunContext[AgentDepsT]:
 
     Always the stand-in, not the capability that owns the call: a `CodeModeToolset` can be registered directly in
     `Agent(toolsets=[...])` with no owner, or returned from any capability's `get_toolset()`, whose namespace
-    isn't this one. The toolset only annotates the tool call span, which records no capability. A durable unit's
-    context records without a capability already.
+    isn't this one. The toolset only annotates the tool call span, which records no capability.
     """
-    if isinstance(ctx, DurableRunContext):
-        return ctx
     return ctx._attributed_to(_STANDALONE_CODE_MODE)  # pyright: ignore[reportPrivateUsage]
 
 

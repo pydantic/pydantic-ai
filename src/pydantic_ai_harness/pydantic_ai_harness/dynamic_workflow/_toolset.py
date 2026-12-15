@@ -27,7 +27,7 @@ from typing_extensions import TypedDict
 from pydantic_ai import AbstractToolset, RunContext, ToolDefinition
 from pydantic_ai.agent.abstract import AbstractAgent
 from pydantic_ai.capabilities import AbstractCapability, WrapperCapability
-from pydantic_ai.durable_exec import BaseDurabilityCapability, DurableRunContext
+from pydantic_ai.durable_exec import BaseDurabilityCapability
 from pydantic_ai.exceptions import ModelRetry, UsageLimitExceeded, UserError
 from pydantic_ai.function_signature import FunctionSignature, _is_python_identifier  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai.messages import (
@@ -766,11 +766,8 @@ def _recording_ctx(ctx: RunContext[AgentDepsT]) -> RunContext[AgentDepsT]:
 
     Always the stand-in, not the capability that owns the call: a `DynamicWorkflowToolset` can be registered directly in
     `Agent(toolsets=[...])` with no owner, or returned from any capability's `get_toolset()`, whose namespace
-    isn't this one. The toolset only annotates the tool call span, which records no capability. A durable unit's
-    context records without a capability already.
+    isn't this one. The toolset only annotates the tool call span, which records no capability.
     """
-    if isinstance(ctx, DurableRunContext):
-        return ctx
     return ctx._attributed_to(_STANDALONE_DYNAMIC_WORKFLOW)  # pyright: ignore[reportPrivateUsage]
 
 
@@ -1381,11 +1378,13 @@ class DynamicWorkflowToolset(AbstractToolset[AgentDepsT]):
                     raise outcome from exc
                 return outcome
         finally:
-            _recording_ctx(ctx).instrumentation.annotate_tool_call(
-                {'pydantic_ai.dynamic_workflow.budget_exhausted': budget_exhausted, **failure_attributes}
-            )
-            _in_workflow.reset(in_workflow_token)
-            await monty.aclose()
+            try:
+                _in_workflow.reset(in_workflow_token)
+                await monty.aclose()
+            finally:
+                _recording_ctx(ctx).instrumentation.annotate_tool_call(
+                    {'pydantic_ai.dynamic_workflow.budget_exhausted': budget_exhausted, **failure_attributes}
+                )
 
         # Monty lets workflow code catch host exceptions. Exhausting the budget or schema-attempt
         # cap remains terminal even if the script catches that error and otherwise finishes normally.

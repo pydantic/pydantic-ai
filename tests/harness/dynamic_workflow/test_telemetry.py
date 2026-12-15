@@ -8,10 +8,11 @@ import pytest
 from opentelemetry.util.types import AttributeValue
 
 from pydantic_ai import Agent
+from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
-from pydantic_ai_harness.dynamic_workflow import DynamicWorkflow
+from pydantic_ai_harness.dynamic_workflow import DynamicWorkflow, DynamicWorkflowToolset
 from tests.harness.conftest import Instrumented
 
 SUB = Agent(TestModel(custom_output_text='ok'), name='sub')
@@ -169,3 +170,33 @@ class TestDynamicWorkflowTelemetry:
         assert await workflow_attributes(
             code, instrumented=instrumented, workflow=DynamicWorkflow[object](agents=[SUB], max_agent_calls=1)
         ) == [('execute_tool run_workflow', {'pydantic_ai.dynamic_workflow.budget_exhausted': True})]
+
+
+@dataclass
+class ContributesDynamicWorkflowToolset(AbstractCapability[object]):
+    """A user's capability that returns a `DynamicWorkflowToolset` from `get_toolset()`, so it owns `run_workflow`."""
+
+    def get_toolset(self) -> DynamicWorkflowToolset[object]:
+        return DynamicWorkflow[object](agents=[SUB]).get_toolset()
+
+
+@pytest.mark.parametrize('owner', ['another-capability', 'no-capability'])
+async def test_a_toolset_without_dynamic_workflow_still_records(owner: str, instrumented: Instrumented) -> None:
+    """Without `DynamicWorkflow` owning the call, the toolset records for its stand-in and the call doesn't fail."""
+    instrumentation, exporter = instrumented(False)
+    model = run_workflow_once('1 / 0')
+    if owner == 'another-capability':
+        agent = Agent(model, capabilities=[ContributesDynamicWorkflowToolset(), instrumentation])
+    else:
+        agent = Agent(
+            model, toolsets=[DynamicWorkflow[object](agents=[SUB]).get_toolset()], capabilities=[instrumentation]
+        )
+
+    result = await agent.run('go')
+
+    assert result.output == 'done'
+    assert [
+        span.attributes.get('pydantic_ai.dynamic_workflow.error_kind')
+        for span in exporter.get_finished_spans()
+        if span.name == 'execute_tool run_workflow' and span.attributes
+    ] == ['runtime']

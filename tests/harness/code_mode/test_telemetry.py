@@ -387,13 +387,15 @@ class ContributesCodeModeToolset(AbstractCapability[object]):
         return CodeModeToolset(FunctionToolset[object](tools=[add]))
 
 
-async def test_a_toolset_from_another_capability_still_records(instrumented: Instrumented) -> None:
-    """The owning capability has no `code_mode` namespace, so the call records for the stand-in and doesn't fail."""
+@pytest.mark.parametrize('owner', ['another-capability', 'no-capability'])
+async def test_a_toolset_without_code_mode_still_records(owner: str, instrumented: Instrumented) -> None:
+    """Without `CodeMode` owning the call, the toolset records for its stand-in and the call doesn't fail."""
     instrumentation, exporter = instrumented(False)
-    agent = Agent(
-        run_code_snippets('1 / 0', 'await add(a=1, b=2)'),
-        capabilities=[ContributesCodeModeToolset(), instrumentation],
-    )
+    model = run_code_snippets('1 / 0', 'await add(a=1, b=2)')
+    if owner == 'another-capability':
+        agent = Agent(model, capabilities=[ContributesCodeModeToolset(), instrumentation])
+    else:
+        agent = Agent(model, toolsets=[ContributesCodeModeToolset().get_toolset()], capabilities=[instrumentation])
 
     result = await agent.run('go')
 

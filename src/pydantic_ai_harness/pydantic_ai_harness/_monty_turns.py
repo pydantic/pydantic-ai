@@ -412,8 +412,6 @@ def exceeded_sandbox_limit(failure: MontyFailure) -> SandboxLimit | None:
     A crashed or disconnected worker is never a limit: a pool's watchdog or a remote turn deadline is
     the transport's own timer, which runs even when `max_duration_seconds` is off.
     """
-    if failure.kind != 'runtime':
-        return None
     message = failure.message
     # Monty's time-limit wording is read first, so a message naming both limits is never `max_memory`.
     mentions_time_limit = SANDBOX_LIMIT_MARKERS['max_duration_seconds'] in message
