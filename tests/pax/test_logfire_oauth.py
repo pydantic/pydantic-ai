@@ -15,7 +15,7 @@ from pydantic import JsonValue
 
 import pydantic_ai_pax.mcp.client as mcp_client
 from pydantic_ai_pax import logfire_oauth
-from pydantic_ai_pax.config.credential_store import save_codex_credentials
+from pydantic_ai_pax.config.credential_store import save_credentials
 from pydantic_ai_pax.logfire_oauth import (
     DeviceAuth,
     LogfireSignIn,
@@ -149,7 +149,7 @@ def stored(*, expires_in: float = 3600, refresh: str | None = 'refresh-1', writa
 
 
 def remember(tokens: Tokens) -> None:
-    save_codex_credentials(value=json.dumps({RESOURCE: tokens.model_dump(mode='json')}), account=logfire_oauth.ACCOUNT)
+    save_credentials(value=json.dumps({RESOURCE: tokens.model_dump(mode='json')}), account=logfire_oauth.ACCOUNT)
 
 
 async def no_wait(seconds: float) -> None:
@@ -581,7 +581,7 @@ class TestLogfireSignIn:
 
 def test_an_unreadable_sign_in_does_not_discard_the_others() -> None:
     other = 'https://other.test/mcp'
-    save_codex_credentials(
+    save_credentials(
         value=json.dumps({RESOURCE: stored().model_dump(mode='json'), other: {'access_token': 'partial'}}),
         account=logfire_oauth.ACCOUNT,
     )
@@ -604,7 +604,7 @@ def test_status_forget_and_unreadable_storage(monkeypatch: pytest.MonkeyPatch) -
     assert status(resource=RESOURCE, read_only=True) == 'expired'
     assert forget() is True
     assert forget() is False
-    save_codex_credentials(value='not json', account=logfire_oauth.ACCOUNT)
+    save_credentials(value='not json', account=logfire_oauth.ACCOUNT)
     assert load(RESOURCE) is None
     assert forget() is True  # Unparsable tokens are deleted too, so they cannot come back.
     assert forget() is False

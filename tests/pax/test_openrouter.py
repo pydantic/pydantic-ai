@@ -127,7 +127,7 @@ async def test_corrupt_connection_recovery(tmp_path: Path, monkeypatch: pytest.M
     def invalid(*, account: str) -> str:
         return 'invalid'
 
-    monkeypatch.setattr(openrouter, 'load_codex_credentials', invalid)
+    monkeypatch.setattr(openrouter, 'load_credentials', invalid)
     with pytest.raises(UserError, match='Stored connection'):
         openrouter.model('openrouter:test')
 
@@ -155,6 +155,6 @@ async def test_broken_manifest_recovery(tmp_path: Path, monkeypatch: pytest.Monk
     async def prompt(*, console: Console) -> None:
         return None
 
-    monkeypatch.setattr(openrouter, 'load_codex_credentials', broken)
+    monkeypatch.setattr(openrouter, 'load_credentials', broken)
     monkeypatch.setattr(openrouter, 'prompt_connection', prompt)
     assert await openrouter.connect(context, [], console=QUIET) == 'Connection cancelled.'
