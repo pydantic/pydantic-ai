@@ -14,6 +14,8 @@ from rich.console import Console
 from rich.style import Style
 from rich.text import Span, Text
 from termflow.ansi.utils import visible_length
+from termflow.live import ScreenBuffer
+from termflow.live.buffer import WIDE_TAIL
 from termflow.themes import PALETTES
 
 from pydantic_ai.messages import TextPart
@@ -156,6 +158,23 @@ def test_wide_character_in_one_column_cannot_scroll_the_replayed_screen() -> Non
     buffer.write('界x')
     assert all(visible_length(row) <= 1 for row in buffer.frame(width=1, height=10).rows)
     assert plain(buffer) == ['界x']
+
+
+def test_zwj_emoji_sequence_is_one_cluster_in_rows_and_cells() -> None:
+    family = '\U0001f468\u200d\U0001f469\u200d\U0001f467'
+    buffer = TranscriptBuffer()
+    buffer.write(f'ab{family}c')
+    rows = buffer.frame(width=3, height=10).rows
+    assert [Text.from_ansi(row).plain for row in rows] == ['ab', f'{family}c']
+    frame = ScreenBuffer(3, 1)
+    assert frame.region().ansi(0, 0, rows[1]) == 3
+    assert frame.chars == [family, WIDE_TAIL, 'c']
+
+
+def test_rows_fit_by_termflow_width_even_where_rich_measures_wider() -> None:
+    buffer = TranscriptBuffer()
+    buffer.write('\u0938\u094d\u0924\u094d\u0930\u0940X')
+    assert plain(buffer, width=3) == ['\u0938\u094d\u0924\u094d\u0930\u0940X']
 
 
 def test_partial_truncation_never_splits_ansi_tokens() -> None:

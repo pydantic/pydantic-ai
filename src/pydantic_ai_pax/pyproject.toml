@@ -67,8 +67,9 @@ dependencies = [
     "fastapi>=0.115.0",
     "uvicorn>=0.38.0",
     "genai-prices>=0.1.7",
-    # 1.0 adds `termflow.live` (ScreenBuffer, render_diff, Widget), which paints the transcript panel.
-    "termflow-md>=1.0.0,<2",
+    # 1.1's `ScreenBuffer` measures grapheme clusters, as the transcript panel's wrapping does with `wcwidth`.
+    "termflow-md>=1.1.0,<2",
+    "wcwidth>=0.3.0",
     "pyfiglet>=1.0.4",
     "prompt-toolkit>=3.0.52",
     "python-dotenv>=1.2.2",
