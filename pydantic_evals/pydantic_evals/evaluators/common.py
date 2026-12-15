@@ -232,6 +232,10 @@ class LLMJudge(Evaluator[object, object, object]):
     If you do not specify a model, it uses the default model for judging. This starts as 'openai:gpt-5.2', but can be
     overridden by calling [`set_default_judge_model`][pydantic_evals.evaluators.llm_as_a_judge.set_default_judge_model].
 
+    A judge score must be between `0.0` and `1.0`. A score outside that range makes the evaluator fail: it is recorded
+    as an [`EvaluatorFailure`][pydantic_evals.evaluators.EvaluatorFailure] and the pass/fail verdict from the same judge
+    call is dropped. With `score=False`, the score is not checked.
+
     A judge whose profile has `supports_text_output=False` returns only the typed pass/fail verdict. Its reason is
     unavailable, and its score is `1.0` for pass or `0.0` for fail.
     """
