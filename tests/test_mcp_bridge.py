@@ -3,6 +3,10 @@
 No server text goes into a tool definition: the bridge's definition is the framework's, and the server's catalog and
 instructions are the capability's instructions, which below `'operator'` are stated in history as framed data on the
 user channel, and restated after the latest message when they change, so the cached prefix holds.
+
+These run against `FunctionModel` rather than a recorded provider: each asserts the tool definitions the model was
+offered (`info.function_tools`), the channel the catalog goes out on, or the history and hook calls a bridge call
+produces, none of which a cassette's request matcher checks.
 """
 
 from __future__ import annotations as _annotations
@@ -16,7 +20,13 @@ import pytest
 from dirty_equals import IsStr
 
 from pydantic_ai import Agent, RunContext
-from pydantic_ai.capabilities import AbstractCapability, HandleDeferredToolCalls, Instrumentation, PrepareTools
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    HandleDeferredToolCalls,
+    Instrumentation,
+    PrepareTools,
+    WrapToolExecuteHandler,
+)
 from pydantic_ai.exceptions import ModelRetry, ToolFailed, UsageLimitExceeded, UserError
 from pydantic_ai.messages import (
     CapabilityInstructionSource,
@@ -530,6 +540,26 @@ async def test_the_bridge_is_as_hidden_from_a_ui_as_the_most_hidden_server_tool(
     assert [[tool.ui_visibility for tool in tools] for tools in received.tools] == [[visibility], [visibility]]
 
 
+async def test_the_bridge_is_sequential_when_a_server_tool_is():
+    """A server tool that can't run beside another makes the bridge, which may call it, sequential too."""
+
+    def make_add_sequential(ctx: RunContext[None], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
+        return [replace(tool_def, sequential=True) if tool_def.name == 'add' else tool_def for tool_def in tool_defs]
+
+    agent, received = bridged_run(PrepareTools(make_add_sequential))
+    await agent.run('hi')
+
+    assert [[tool.sequential for tool in tools] for tools in received.tools] == [[True], [True]]
+
+
+async def test_the_bridge_has_the_servers_retry_budget():
+    toolset = MCPBridgeToolset(MCPToolset(docs_server(), id='docs', max_retries=4), server='docs')
+    ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage())
+
+    [tool] = (await toolset.get_tools(ctx)).values()
+    assert (tool.tool_def.sequential, tool.max_retries) == (False, 4)
+
+
 async def test_the_bridge_is_named_for_the_server_and_its_prefix_names_the_tools():
     """`tool_prefix` customizes the bridge's name and prefixes the server's tools as they'd be natively."""
     received = Received()
@@ -714,7 +744,7 @@ async def test_a_wrapping_hook_sees_the_servers_tool_and_its_arguments():
             call: ToolCallPart,
             tool_def: ToolDefinition,
             args: dict[str, Any],
-            handler: Any,
+            handler: WrapToolExecuteHandler,
         ) -> Any:
             self.seen.append((tool_def.name, args))
             return await handler(args)
@@ -836,7 +866,8 @@ async def test_bridge_calls_made_together_count_toward_tool_calls_limit_before_t
     observer = Observer()
 
     def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        if len(messages) > 1:  # pragma: no cover -- the limit ends the run first.
+        # The limit ends the run first.
+        if len(messages) > 1:  # pragma: no cover
             return ModelResponse(parts=[TextPart('Done.')])
         args = {'tool_name': 'add', 'args_json': '{"a": 1, "b": 2}'}
         return ModelResponse(
@@ -923,5 +954,7 @@ async def test_two_servers_whose_bridge_names_collide_raise_a_user_error_naming_
             MCP(local=docs_server(), id='second').with_authority('none'),
         ],
     )
-    with pytest.raises(UserError, match=r"conflicts with existing tool from the bridge of the MCP server 'first'"):
+    with pytest.raises(UserError) as excinfo:
         await agent.run('hi')
+    assert "The bridge of the MCP server 'second' defines a tool" in str(excinfo.value)
+    assert "conflicts with existing tool from the bridge of the MCP server 'first'" in str(excinfo.value)

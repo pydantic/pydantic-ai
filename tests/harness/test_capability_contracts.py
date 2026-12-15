@@ -69,6 +69,7 @@ from ..capability_cases import (
     Narrows,
     Policy,
     Rejected,
+    lowered,
     shipped_capability_types,
 )
 from ..function_model_prefix import RequestRecorder, patch_models
@@ -132,12 +133,14 @@ async def _run_calls(
     if case.requires is not None:
         pytest.importorskip(case.requires)
     assert case.calls is not None
-    capabilities = await build_calls(case.calls.build, directory)
+    # Lowered, a capability can offer its tools through a different tool, such as `MCP`'s bridge.
+    calls = lowered(case.calls) if authority is not None else case.calls
+    capabilities = await build_calls(calls.build, directory)
     if prefixed:
         capabilities = [capability.prefix_tools(_PREFIX) for capability in capabilities]
     if authority is not None:
         capabilities = [capability.with_authority(authority) for capability in capabilities]
-    model = OneCallPerResponse(case.calls.made, prefix=f'{_PREFIX}_' if prefixed else '').model
+    model = OneCallPerResponse(calls.made, prefix=f'{_PREFIX}_' if prefixed else '').model
     # Streamed, so a tool that emits a capability event has a handler to deliver it to.
     return await Agent(model, deps_type=type(None), capabilities=capabilities).run(
         'go', event_stream_handler=drain_events, usage_limits=usage_limits
@@ -190,7 +193,7 @@ async def _sink_breaks(case: CapabilityCase, directory: Path) -> list[str]:
         return [str(error)]
     # The model answers each call with the next call, `call_{i}`, and the last with 'done': anything else in a
     # response is one the model never returned.
-    made = [(name, args, f'call_{index}') for index, (name, args) in enumerate(case.calls.made)]
+    made = [(name, args, f'call_{index}') for index, (name, args) in enumerate(lowered(case.calls).made)]
     messages = result.all_messages()
     return [
         f'a response the model never returned: {part!r}'
