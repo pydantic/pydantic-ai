@@ -238,7 +238,14 @@ contents: any change to a file unloads its servers until you accept again, and
 a repository cannot trust itself. A stdio server whose `command` is a relative
 path (such as `./scripts/mcp-server`) resolves against the folder holding
 `.mcp.json`, `.pax`, or `.clai`, while its `cwd` stays relative to the session's
-folder; trust covers the project MCP file's bytes, not the programs it invokes.
+folder. Trust also covers the contents of the repository files a stdio server
+runs: its `command` when that is a path inside the project, and each argument
+that names a file there, such as the script in `python scripts/server.py` or
+`uv run server.py`. A change to one unloads the servers the same way. That
+includes a file the server writes, such as `./data.db` in
+`--db-path ./data.db`: keep such a file outside the repository, or pass it in
+one word, as in `--db-path=./data.db`, which names no file and is not checked. In the `/mcp` menu, trust
+covers the bytes you reviewed, not the file as it is when you accept.
 A symlinked project file or `.pax`/`.clai` folder is never trusted, so a
 repository cannot point at a file you trusted elsewhere. `/mcp stop` on a
 project server lasts for the session; edit the project file to change it
@@ -746,20 +753,24 @@ Warnings and spans show the first 1,000 characters of a command.
 A project's table is code from the repository, so it gets the same approval as a
 project's plugins. It is listed in `/plugins` as `project_hooks` (project), off,
 and runs only after `/plugins enable project_hooks`. The approval covers the
-table exactly as it is, and the contents of each program inside the project that
-a list command runs, such as `["./scripts/guard-paths.sh"]`: once the file's
-`hooks` or one of those programs change, they stay off until you enable
-`project_hooks` again, and removing them stops them too. Pax checks such a
-program every time it starts it. One that changed does not start: it is reported
-as a failed command, or for `before_tool` as a blocked one, which stops the call
-instead of letting it through. The check runs just before the start, so a change
-landing between the two is not caught. A string command is approved as written:
-the programs it runs are not checked. Nor does the approval cover a program
-outside the project, such as `sh` or `/usr/bin/python3`, a file such a program
-reads, or a script passed to another program, as in `["python",
-"scripts/check.py"]`; make the script a list command's program to have the
-approval cover it. A table cannot be approved while one of its programs is
-missing or unreadable. Pax remembers one approved project table at a time, and
+table exactly as it is, and the contents of each file inside the project that a
+command runs: a list command's program, such as `["./scripts/guard-paths.sh"]`,
+and each word of a command naming a file there, such as the script in
+`["python", "scripts/check.py"]` or `"sh scripts/check.sh"`. Once the file's
+`hooks` or one of those files change, they stay off until you enable
+`project_hooks` again, and removing them stops them too. Pax checks those files
+every time it starts the command, taking a word from the session's folder; a
+word a tool call's argument filled in is the call's, so it is not checked. A
+file passed as a plain argument, such as `["ruff", "check", "src/app.py"]`, needs
+approving again after every edit too: pass a file the agent edits through a
+`{name}` placeholder or name its folder instead. One that changed, or a file
+that appeared since, does not start: it is reported as a failed command, or for
+`before_tool` as a blocked one, which stops the call instead of letting it
+through. The check runs just before the start, so a change landing between the
+two is not caught. Nor does the approval cover a program outside the project,
+such as `sh` or `/usr/bin/python3`, a file such a program reads without naming
+it, such as a module it imports, or a path a shell string builds at run time. A
+table cannot be approved while one of its programs is missing or unreadable. Pax remembers one approved project table at a time, and
 it runs only in sessions whose project file declares that very table. Headless
 runs use the same approval, so they only run a project table you already
 approved. A project cannot list the hooks plugin's module in its `plugins`,
@@ -1231,10 +1242,9 @@ sign in, runs have no Logfire tools, and the session start says how to sign in.
 #### Saved keys
 
 A saved key's value is read at the start of each run, like a model connection's.
-Replacing it in `/keys` applies from the next turn. `/keys` does not stop you
-deleting or renaming a key that plugin settings name; the plugin's runs then fail
-with the old name and `/plugins configure logfire_mcp` as the fix, until you pick
-a key again.
+Replacing it in `/keys` applies from the next turn. `/keys` refuses to rename a
+key that plugin settings name. Deleting one makes the plugin's runs fail with the
+old name and `/plugins configure logfire_mcp` as the fix, until you pick a key again.
 
 When the key the plugin depends on is missing from `/keys`, the plugin still
 loads, so the menu stays reachable. It prints a warning when the session starts,
@@ -2429,8 +2439,8 @@ The token is looked up on every run. If none is available when the plugin loads
 (no `gh` login for the host, or the named key is missing), the plugin still
 loads, prints a warning, and keeps its settings menu available. Until you sign
 in or save a key, each run fails with an error saying how to fix it, so the agent
-never runs as the wrong account. `/keys` does not stop you renaming or deleting a
-key that a plugin uses. Neither sign-in uses your `/login github-copilot` login,
+never runs as the wrong account. `/keys` refuses to rename the key the plugin's
+`token` names, but does not stop you deleting it. Neither sign-in uses your `/login github-copilot` login,
 and Copilot does not read the `GITHUB_TOKEN` key. The plugin emits no telemetry
 of its own; tool calls appear in core's spans.
 
@@ -2616,8 +2626,8 @@ Tokens are kept out of plugin settings, which are stored in plaintext:
   The name is a `/keys` label only; Pax does not read the environment
   variable. The token is looked up on every run, so replacing it in `/keys`
   reaches the next run, and deleting it makes runs fail with a message until
-  you save it again. Rename, replace, or delete keys in `/keys`. Plugins that
-  name the same key share one value.
+  you save it again. Replace or delete keys in `/keys`; a key Day AI uses
+  cannot be renamed. Plugins that name the same key share one value.
 - **Browser sign-in**, the default. This keeps the tokens in the OS keyring
   (credential `mcp-day_ai`), the way `/mcp` signs in to an OAuth server, so
   later sessions reuse and refresh them. It is saved as `{"auth": "oauth"}` and
@@ -3253,8 +3263,9 @@ the secret on the command line.
 
 Consumers store a key's name, not its value, and look it up each time they
 connect, so replacing a value in `/keys` updates every consumer and a deleted key
-makes them fail with an error. Renaming a key that a compatible server, OpenRouter, or a
-plugin uses is refused until they are pointed at another key. Several
+makes them fail with an error. Renaming a key that a compatible server, OpenRouter, a hosted
+endpoint login (`/login deepinfra` and the like), a model's `api_key`, or a plugin uses is refused
+until they are pointed at another key. Several
 consumers can share one entry: name keys with the conventional variable name for
 the service, such as `LINEAR_API_KEY` or `GITHUB_TOKEN`, and every plugin for that
 service can pick the same entry. The names are labels only; Pax does not export
@@ -3277,9 +3288,8 @@ Key values never appear in the picker or confirmation. Names are labels, not
 exported environment variables. Selecting a saved key stores a reference, not a copy. Discovery and each new
 turn resolve its current value. Replacing a key updates connections that reference
 it. Deleting it makes those connections fail until you restore the same name or
-reconfigure them. Keys referenced by saved connections, including Pylon's, cannot be renamed;
-a key named in plugin settings, such as `logfire_mcp`'s, can, and that plugin's runs then fail
-with the missing name until you pick it again. One named key can serve several connections and
+reconfigure them. Keys referenced by saved connections, `/model settings`, or plugin settings,
+such as Pylon's or `logfire_mcp`'s, cannot be renamed. One named key can serve several connections and
 plugins, so built-in plugins look for conventional labels, such as `LOGFIRE_API_KEY`, that other
 tools can share. A cross-process lock
 serializes key changes and connection saves so concurrent Pax sessions do not

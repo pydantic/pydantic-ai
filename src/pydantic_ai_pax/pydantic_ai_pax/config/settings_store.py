@@ -127,6 +127,10 @@ def read_regular_file(path: Path) -> bytes:
         return file.read()
 
 
+def _approved_key(path: Path, scope: str | None) -> str:
+    return str(path) if scope is None else f'{scope}\0{path}'
+
+
 def file_sha256(path: Path) -> str:
     """The SHA-256 of a file's bytes, as `approve_files` records it; `''` when it is not a regular file Pax can read."""
     try:
@@ -545,18 +549,25 @@ class SettingsStore:
             connection.execute('DELETE FROM plugins WHERE id IN (?, ?)', (current_id, stored_id))
             connection.execute('DELETE FROM plugin_requirements WHERE id IN (?, ?)', (current_id, stored_id))
 
-    def approved_sha256(self, path: Path) -> str | None:
-        """The SHA-256 of the file at `path` as `/plugins enable` last approved it, or `None` if it never did."""
-        with self._connect() as connection:
-            row = connection.execute('SELECT sha256 FROM approved_files WHERE path = ?', (str(path),)).fetchone()
-        return row[0] if row else None
+    def approved_sha256(self, path: Path, scope: str | None = None) -> str | None:
+        """The SHA-256 of the file at `path` as `/plugins enable` last approved it for `scope`, or `None` if it never did.
 
-    def approve_files(self, digests: Mapping[Path, str]) -> None:
-        """Remember each file's SHA-256 as approved now, by its absolute path."""
+        A `scope` falls back to the file's unscoped approval, which hook files had before they got their own scope.
+        """
+        keys = (_approved_key(path, scope), str(path))
+        with self._connect() as connection:
+            rows = dict(connection.execute('SELECT path, sha256 FROM approved_files WHERE path IN (?, ?)', keys))
+        return next((rows[key] for key in keys if key in rows), None)
+
+    def approve_files(self, digests: Mapping[Path, str], scope: str | None = None) -> None:
+        """Remember each file's SHA-256 as approved now, by its absolute path and `scope`.
+
+        A `scope`, such as the hooks plugin's, keeps its approvals apart: they never approve a plugin's own file.
+        """
         with self._connect() as connection:
             connection.executemany(
                 'INSERT INTO approved_files VALUES (?, ?) ON CONFLICT(path) DO UPDATE SET sha256 = excluded.sha256',
-                [(str(path), digest) for path, digest in digests.items()],
+                [(_approved_key(path, scope), digest) for path, digest in digests.items()],
             )
 
     def approved_project_settings(self, root: Path) -> dict[str, str]:
@@ -604,6 +615,12 @@ class SettingsStore:
         with self._connect() as connection:
             row = connection.execute('SELECT settings_json FROM model_settings WHERE model = ?', (model,)).fetchone()
         return _JSON_OBJECT.validate_json(row[0]) if row else {}
+
+    def all_model_settings(self) -> dict[str, dict[str, JsonValue]]:
+        """Saved overrides for every model that has any."""
+        with self._connect() as connection:
+            rows = connection.execute('SELECT model, settings_json FROM model_settings ORDER BY model').fetchall()
+        return {model: _JSON_OBJECT.validate_json(settings) for model, settings in rows}
 
     def save_model_settings(self, model: str, settings: dict[str, JsonValue]) -> None:
         """Replace one model's overrides; an empty dict removes the row."""

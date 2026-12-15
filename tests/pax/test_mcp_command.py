@@ -433,6 +433,7 @@ async def test_project_file_trust(tmp_path: Path) -> None:
 
     project.write_text('{"servers": {"bad_name": {}}}')
     store.trust(project)
+    assert store.trust_state(project) == 'trusted', 'accepted bytes declaring no valid servers run nothing'
     with pytest.raises(ValueError, match=r'mcp_servers.json'):
         await command([])
     project.unlink()
@@ -521,7 +522,7 @@ def test_trust_is_all_or_nothing_when_one_file_is_a_symlink(tmp_path: Path) -> N
     elsewhere.write_text('{"mcpServers": {}}')
     claude = tmp_path / 'repo' / CLAUDE_MCP_FILE
     claude.symlink_to(elsewhere)
-    with pytest.raises(ValueError, match=r'\.mcp\.json: a symlink'):
+    with pytest.raises(ValueError, match=r'\.mcp\.json: A symlink'):
         store.trust(*store.project_files())
     assert store.load().trusted_projects == {}
 
