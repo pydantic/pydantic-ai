@@ -3338,7 +3338,9 @@ What "load" and "unload" mean for your plugin:
 ## Writing plugins
 
 How to write a plugin, everything it can declare, and how to test it: see
-[Writing Pax plugins](docs/writing-plugins.md).
+[Writing Pax plugins](docs/writing-plugins.md). Defining a plugin class checks it: a `scope`
+other than `'session'` or `'process'` raises `ValueError`, and a `Plugin[...]` settings argument
+that is not a pydantic `BaseModel` raises `TypeError`. Every moment's event but `TurnStart` is frozen.
 
 ## OpenAI- and Anthropic-compatible servers
 
@@ -3458,7 +3460,7 @@ validation. A project override takes precedence again on the next startup.
 
 ```python
 from rich.console import Console
-from pydantic_ai_pax import theme
+from pydantic_ai_pax.ui.rendering import theme
 
 Console().print('Ready for your next prompt.', style=theme.color(theme.INFO))
 ```

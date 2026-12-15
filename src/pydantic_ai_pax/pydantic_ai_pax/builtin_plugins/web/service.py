@@ -71,6 +71,7 @@ from pydantic_ai_pax.plugins import (
     LiveSessions,
     PanelView,
     PluginCatalog,
+    PluginError,
     PluginHost,
     PluginInfo,
     SessionCatalog,
@@ -78,7 +79,6 @@ from pydantic_ai_pax.plugins import (
     TaskCatalog,
     TaskProgress,
 )
-from pydantic_ai_pax.plugins.loader import PluginError
 from pydantic_ai_pax.plugins.menus import SettingsMenu
 from pydantic_ai_pax.plugins.process_plugins import LiveRuntime, handling
 from pydantic_ai_pax.runtime.live_runtimes import LiveRuntimes

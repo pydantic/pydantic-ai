@@ -43,6 +43,7 @@ from pydantic_ai_pax.ui.menus.dialogs import TerminalDialogs
 from pydantic_ai_pax.ui.menus.field_menu import (
     SAVE_AND_CLOSE_DETAILS,
     TERMINAL,
+    RowHandlers,
     Runners,
     is_save_and_close,
     save_and_close_item,
@@ -577,13 +578,13 @@ def accounts_settings_menu(
     """`/accounts` as a declared menu: a row per account to sign in, rename, reorder, or sign out, and one to add one.
 
     `sign_in` is `/login`'s handler for one target, `plugins` the loaded plugins' sign-ins, and `forget`
-    drops a cached provider once its account signs out. Reads the accounts, so call it off the loop.
+    drops a cached provider once its account signs out.
     """
     change = partial(_change, store=store, sign_in=sign_in, forget=forget, plugins=plugins, listed=listed)
-    found = accounts(store, listed)
-    actions: dict[str, Action] = {account_key(item): partial(change, key=account_key(item)) for item in found}
-    actions[ADD] = partial(_add, store=store, sign_in=sign_in, plugins=plugins, listed=listed)
-    return SettingsMenu(source=AccountsSource(store, listed), actions=actions, searchable=False)
+    add: Action = partial(_add, store=store, sign_in=sign_in, plugins=plugins, listed=listed)
+    source = AccountsSource(store, listed)
+    actions = RowHandlers[Action](source, lambda key: add if key == ADD else partial(change, key=key))
+    return SettingsMenu(source=source, actions=actions, searchable=False)
 
 
 def choose_account(

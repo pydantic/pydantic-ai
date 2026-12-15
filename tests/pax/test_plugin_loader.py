@@ -34,7 +34,9 @@ from pydantic_ai_pax.plugins import (
     LiveSession,
     NoSettings,
     Plugin,
+    PluginError,
     PluginHost,
+    PluginSettingsError,
     SessionCatalog,
     SessionEnd,
     SessionStart,
@@ -44,7 +46,7 @@ from pydantic_ai_pax.plugins import (
     load_plugin,
     loader as loader_module,
 )
-from pydantic_ai_pax.plugins.loader import TURN_NOTICE, PluginError, PluginLoader, PluginSettingsError
+from pydantic_ai_pax.plugins.loader import TURN_NOTICE, PluginLoader
 from pydantic_ai_pax.plugins.menus import SettingsMenu
 from pydantic_ai_pax.plugins.process_plugins import ProcessPlugins, handling
 
@@ -791,6 +793,16 @@ async def test_plugins_catalog_edits_only_a_declared_menu_one_edit_at_a_time(tmp
     assert menu is not None and menu.source.current(menu.source.rows()[0]) == '7'
     await harness.loader.disable('declared')
     assert harness.loader.settings_menu('declared') is None
+
+
+async def test_an_unknown_plugin_is_a_lookup_error(tmp_path: Path) -> None:
+    harness = Harness(tmp_path)
+    assert harness.loader.settings_menu('missing') is None
+    for change in (harness.loader.enable, harness.loader.disable, harness.loader.reload):
+        with pytest.raises(LookupError, match=r'^Unknown plugin: missing$') as raised:
+            await change('missing')
+        # Still a `ValueError`, as it was, so `/plugins` shows it as a usage error.
+        assert isinstance(raised.value, ValueError)
 
 
 async def test_concurrent_unloads_end_a_plugin_once(tmp_path: Path) -> None:

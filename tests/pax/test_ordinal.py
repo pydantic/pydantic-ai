@@ -56,8 +56,8 @@ from pydantic_ai_pax.config.credential_store import delete_credentials, load_cre
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.mcp import OAuthSignIn, SignIn as MCPSignIn, TokenStore
-from pydantic_ai_pax.plugins import LoadedPlugin, PluginHost, SessionStart, prepare_plugin
-from pydantic_ai_pax.plugins.loader import PluginError, PluginLoader
+from pydantic_ai_pax.plugins import LoadedPlugin, PluginError, PluginHost, SessionStart, prepare_plugin
+from pydantic_ai_pax.plugins.loader import PluginLoader
 from pydantic_ai_pax.plugins.menus import Option, SettingsMenu
 from pydantic_ai_pax.plugins.process_plugins import RETIRED_BUILTINS
 from pydantic_ai_pax.runtime.session_runtime import create_shell

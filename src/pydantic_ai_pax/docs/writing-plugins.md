@@ -126,6 +126,8 @@ Thirteen `async` methods fire outside the agent run, in the shell:
 | `on_install_progress` | `/update now` started installing a newer Pax, uv printed a line, or the install ended | `stage`, `target`, `text` | no |
 | `on_transcript_selection` | the user selected assistant text with the mouse; a handler still running when the session closes is cancelled | `block`, `start`, `end`, `text` | no |
 
+Every event but `TurnStart` is frozen: assigning to its fields raises `FrozenInstanceError`.
+
 `SessionStart.reason` says why the plugin loaded: `startup` with the session; `enabled` by
 `/plugins enable` or `add`, another session's change, or a plugin that included it being
 unloaded; `reloaded` when it was loaded here just before, as with `/plugins reload`, after
@@ -798,7 +800,8 @@ call, say) waits for the first block to exit. Do not nest it inside itself.
 ### Declare your settings: `Plugin[Model]`
 
 The JSON passed to `plugins add` is validated against the model named as the
-class's first type parameter, and the result is `self.settings`:
+class's first type parameter, and the result is `self.settings`. A parameter that is not a
+pydantic `BaseModel` raises `TypeError` when the class is defined:
 
 ```python
 from pydantic import BaseModel
@@ -997,8 +1000,10 @@ A `SettingsMenu` (from `pydantic_ai_pax.plugins`) has:
 - `menus`, for rows that open another `SettingsMenu`, such as each saved model's
   settings in `/model`'s menu: the row's key maps to a zero-argument callable that
   builds it when it opens. Leaving it returns to this menu, in the terminal and in
-  the web UI, which shows it beneath the row. The keys are read as the menu opens, so
-  a row an action adds meanwhile opens its menu once the menu opens again.
+  the web UI, which shows it beneath the row. `actions` and `menus` are looked up each
+  time a row is chosen: a plain `dict` keeps the rows it was built with, so a row an
+  action adds meanwhile opens its menu once the menu is built again, while a `Mapping`
+  that computes its keys when read gives that row its menu at once.
 - `searchable`, whether the terminal list can be filtered (default `True`): `/`
   starts search when the list offers Space cycling; otherwise, typing filters.
 
@@ -1720,7 +1725,8 @@ these rules works the same in both.
 Some things should exist once per process, whatever the number of sessions: one
 server on one port, one global tracing setup, one registry every session shares. Set
 `scope = 'process'` on the class. The built-in `web`, `observability`, and `workspaces`
-plugins are process-scoped. Any other plugin should keep the default, `'session'`.
+plugins are process-scoped. Any other plugin should keep the default, `'session'`. Any other
+value raises `ValueError` when the class is defined.
 
 ```python
 from collections import Counter
