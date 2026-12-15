@@ -49,7 +49,7 @@ TIMING: list[dict[str, Any]] = [
 ]
 REASONING: dict[str, Any] = {'type': 'reasoning', 'id': 'rs', 'summary': [], 'encrypted_content': 'sealed'}
 TIMING_TYPES = {item['type'] for item in TIMING}
-DEADLINE = OpenAIResponsesModelSettings(openai_reasoning_deadline='24h')
+DEADLINE: OpenAIResponsesModelSettings = {'openai_reasoning_deadline': '24h'}
 START = ModelRequest(parts=[UserPromptPart('start')])
 FOLLOW = ModelRequest(parts=[UserPromptPart('continue')])
 
