@@ -30,7 +30,7 @@ from pydantic_ai.messages import (
     UserPromptPart,
 )
 from pydantic_ai.models.function import AgentInfo, FunctionModel
-from pydantic_ai.realtime._utils import InstructionChangeContext
+from pydantic_ai.realtime._utils import InstructionChangeContext, SeededNote
 from pydantic_ai.realtime.codec import (
     InputRejected,
     OutputTranscript,
@@ -382,7 +382,9 @@ async def test_reconnect_replays_changes_as_sent() -> None:
     assert isinstance(last, ModelRequest)
     # Replayed where it was sent: as the first request of a session that opened with none of its own, it's
     # `<system>`-tagged text, as a system prompt sent there with `send()` is.
-    assert last.parts == [UserPromptPart(wrap(SYSTEM_TAG, change.system_prompt), timestamp=IsDatetime())]
+    assert last.parts == [
+        SeededNote(wrap(SYSTEM_TAG, change.system_prompt), timestamp=IsDatetime(), note=change.system_prompt)
+    ]
 
 
 class _SideChannelConnection(FakeRealtimeConnection):
