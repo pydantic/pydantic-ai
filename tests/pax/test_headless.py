@@ -209,12 +209,15 @@ def test_cli_keeps_a_symlinked_database_folder_as_typed(tmp_path: Path, monkeypa
 
 @pytest.mark.parametrize(
     ('handed', 'also_typed'),
-    [(None, []), ('other/config.db', []), ('real/config.db', ['real/config.db'])],
+    [(None, []), ('other/config.db', []), ('real/config.db', ['real/config.db']), ('not-a-json-list', [])],
 )
 def test_cli_normalizes_the_typed_database_path_and_ignores_a_stray_handover(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, handed: str | None, also_typed: list[str]
 ) -> None:
-    """A `..` in `--database` is dropped; a handed-over path joins the typed one only when it names the opened database."""
+    """A `..` in `--database` is dropped; a handed-over path joins the typed one only when it names the opened database.
+
+    A handover that is not a JSON list of paths adds none.
+    """
     (tmp_path / 'real').mkdir()
     (tmp_path / 'link').symlink_to(tmp_path / 'real', target_is_directory=True)
     monkeypatch.chdir(tmp_path)
@@ -222,7 +225,8 @@ def test_cli_normalizes_the_typed_database_path_and_ignores_a_stray_handover(
     monkeypatch.setenv('PAX_RELAUNCH_DATABASE_AS_TYPED', '')
     monkeypatch.delenv('PAX_RELAUNCH_DATABASE_AS_TYPED')
     if handed is not None:
-        monkeypatch.setenv('PAX_RELAUNCH_DATABASE_AS_TYPED', json.dumps([str(tmp_path / handed)]))
+        handover = '{' if handed == 'not-a-json-list' else json.dumps([str(tmp_path / handed)])
+        monkeypatch.setenv('PAX_RELAUNCH_DATABASE_AS_TYPED', handover)
     seen: list[SettingsStore] = []
 
     async def run_headless(*, store: SettingsStore, **_: object) -> int:
