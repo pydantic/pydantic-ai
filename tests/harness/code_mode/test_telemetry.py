@@ -399,4 +399,3 @@ async def test_a_toolset_from_another_capability_still_records(instrumented: Ins
 
     assert result.output == 'done'
     assert code_mode_attributes(exporter) == [run_code_span(error_kind='runtime'), run_code_span()]
-
