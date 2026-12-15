@@ -712,7 +712,10 @@ async def test_a_span_without_a_parent_starts_a_new_trace(instrumented: Instrume
 
 
 async def test_a_decision_with_no_current_span_joins_the_run_trace(instrumented: Instrumented):
-    """Where no span is current, as in a durable unit on another worker, a decision goes under the run's span."""
+    """Where no span is current, as in a durable unit on another worker, a decision goes under the run's span.
+
+    Where a span is current, as in the tool call, the decision stays under it.
+    """
     instrumentation, exporter = instrumented(False)
     contexts: list[RunContext[object]] = []
 
@@ -723,6 +726,7 @@ async def test_a_decision_with_no_current_span_joins_the_run_trace(instrumented:
         def get_toolset(self) -> AbstractToolset[object]:
             def keep(ctx: RunContext[object]) -> str:
                 contexts.append(ctx)
+                ctx.instrumentation.record_decision('example decided in the tool')
                 return 'kept'
 
             return FunctionToolset([keep])
@@ -736,6 +740,11 @@ async def test_a_decision_with_no_current_span_joins_the_run_trace(instrumented:
     assert decided.parent is not None
     assert (format(decided.parent.trace_id, '032x'), format(decided.parent.span_id, '016x')) == span_ids(
         spans['invoke_agent agent']
+    )
+    in_tool = spans['example decided in the tool']
+    assert in_tool.parent is not None
+    assert (format(in_tool.parent.trace_id, '032x'), format(in_tool.parent.span_id, '016x')) == span_ids(
+        spans['execute_tool keep']
     )
 
 
