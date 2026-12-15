@@ -156,21 +156,26 @@ def test_cli_recovers_unsupported_theme_without_losing_unknown_settings(
 def test_sessions_rejects_ignored_arguments(run_cli: CliRunner, args: list[str]) -> None:
     result = run_cli(*args)
     assert result.returncode == 2
-    assert '`sessions` takes only `send` or `compact` and no chat or settings options' in result.stderr
+    assert (
+        '`sessions` takes only `send` or `compact`, and no chat or settings options but `--database` with `compact`'
+        in result.stderr
+    )
 
 
-def test_sessions_compact_stores_old_checkpoints_once(run_cli: CliRunner) -> None:
-    assert 'Compacted 0 step checkpoints' in run_cli('sessions', 'compact').stdout
-    database = config_dir() / 'sessions.db'
+@pytest.mark.parametrize('settings', [None, 'elsewhere/config.db'])
+def test_sessions_compact_stores_old_checkpoints_once(run_cli: CliRunner, tmp_path: Path, settings: str | None) -> None:
+    options = [] if settings is None else ['--database', str(tmp_path / settings)]
+    database = config_dir() / 'sessions.db' if settings is None else tmp_path / 'elsewhere' / 'sessions.db'
+    assert run_cli(*options, 'sessions', 'compact').stdout == 'No step checkpoints to compact.\n'
     asyncio.run(SqliteStepStore(database=database).latest_snapshot(run_id='r1'))
     with closing(sqlite3.connect(database)) as conn, conn:
-        # A checkpoint as Pax saved it before v2.58, with its history inline.
+        # A checkpoint as Pax saved it before 0.58, with its history inline.
         conn.execute(
             'INSERT INTO snapshots (run_id, step_index, timestamp, messages) VALUES (?, ?, ?, ?)',
             ('r1', 0, '2026-01-01T00:00:00+00:00', '[]'),
         )
 
-    result = run_cli('sessions', 'compact')
+    result = run_cli(*options, 'sessions', 'compact')
     assert result.returncode == 0
     assert result.stdout.startswith('Compacted 1 step checkpoints.')
     with closing(sqlite3.connect(database)) as conn:

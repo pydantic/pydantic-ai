@@ -1778,7 +1778,7 @@ class SqliteStepStore:
         )
 
     async def compact_inline_snapshots(self) -> int:
-        """Store the history of snapshots written before v2.58 once, as newer snapshots do; return how many.
+        """Store the history of snapshots written before pydantic-ai-harness 0.58 once, as newer snapshots do; return how many.
 
         Each row is rewritten in its own short transaction, so other writers keep going, and a row
         whose history doesn't parse is left as it is. SQLite keeps the freed space until `VACUUM`.
