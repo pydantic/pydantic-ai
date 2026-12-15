@@ -22,7 +22,7 @@ from pydantic_ai_pax.config.project_settings import ProjectSettings
 @dataclass(kw_only=True)
 class ProjectInstructionsPart(
     DataCapabilityPart[str],
-    namespace='clai2',
+    namespace='pax',
     tag='project_instructions',
     attributes=('path',),
     note=(
@@ -35,6 +35,11 @@ class ProjectInstructionsPart(
 
     path: str
     """The project file's path, named in the frame."""
+
+
+@dataclass(kw_only=True)
+class _FormerProjectInstructionsPart(ProjectInstructionsPart, namespace='clai2', name='project_instructions'):
+    """How histories saved before the `pax` namespace name a `ProjectInstructionsPart`, so they still load as one."""
 
 
 @dataclass

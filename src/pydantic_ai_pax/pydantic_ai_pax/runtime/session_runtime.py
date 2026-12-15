@@ -54,6 +54,7 @@ from pydantic_ai.usage import UsageLimits
 from pydantic_ai_harness._capability_tree import capabilities_of_type
 from pydantic_ai_harness.ask_user import AskUserRequest, AskUserResponse
 from pydantic_ai_harness.plan_mode import plan_approval_ask
+from pydantic_ai_harness.shell import ShellJobWatcher
 from pydantic_ai_harness.step_persistence.conversations import ConversationSummary
 from pydantic_ai_harness.sub_agents import DelegationTask, SubAgents, TaskQuestionAskedEvent
 from pydantic_ai_pax.builtin_plugins.ask_user_menu import TerminalAnswerer, terminal_plan_approver
@@ -632,15 +633,15 @@ def create_shell(
             menu=lambda: settings_menu(context, keys=(PERMISSIONS,), title='Permissions'),
         )
     )
-    commands.register(
-        Command(
-            name='system_prompt',
-            description='View the system prompt and edit your own instructions, sent after the built-in ones',
-            handler=lambda args: system_prompt_command(context, args, history=lambda: session.messages),
-            during_turn=True,
-            menu=lambda: system_prompt_menu(context, history=lambda: session.messages),
-        )
+    system_prompt = Command(
+        name='system-prompt',
+        description='View the system prompt and edit your own instructions, sent after the built-in ones',
+        handler=lambda args: system_prompt_command(context, args, history=lambda: session.messages),
+        during_turn=True,
+        menu=lambda: system_prompt_menu(context, history=lambda: session.messages),
     )
+    commands.register(system_prompt)
+    commands.register(replace(system_prompt, name='system_prompt', description='Deprecated: use /system-prompt'))
     commands.register(
         Command(
             name='model',
@@ -878,12 +879,14 @@ def create_shell(
 
     async def on_conversation_switch() -> None:
         shell.plan_mode.reset()
+        shell.shell_jobs.wake_if_waiting()
         await shell.speculation.close()
 
     footer.on_switch = on_conversation_switch
 
     async def on_delete(event: ConversationDeleted) -> None:
         await shell.plan_mode.clear_conversation(event.conversation_id)
+        shell.shell_jobs.clear(conversation_id=event.conversation_id)
         # Plugins first, so `compaction` stops a running task writing to a log being deleted.
         await loader.fire(event)
         await _delete_conversation_files(event, settings_database=store.path, workspace=Path(session.workspace))
@@ -914,7 +917,7 @@ def create_shell(
     commands.register(
         Command(
             name='fork',
-            description='Fork this session from a chosen point, or run a copy in the background: /fork [@model] PROMPT',
+            description='Fork this session from a chosen point, or run a copy in the background: /fork [$model] PROMPT',
             handler=shell.forks.fork_command,
             complete=shell.forks.complete,
             raw=True,
@@ -1148,6 +1151,8 @@ class SessionRuntime(Generic[DepsT, OutputT]):
     """Whether the terminal redraws this session to show it; see `redrawn`."""
     forks: Forks[DepsT, OutputT] = field(init=False)
     tasks: Tasks = field(init=False)
+    shell_jobs: ShellJobWatcher = field(init=False)
+    """Per-session watcher for background shell jobs launched by this conversation's runs."""
     plan_mode: SessionPlanMode[DepsT] = field(init=False)
     """Per-session plan-mode toggle (`/plan` and `Shift+Tab`), off by default."""
     permissions: tuple[AgentCapability[DepsT], ...] = field(init=False)
@@ -1389,6 +1394,15 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             task_renderers=self.loader.task_renderers,
             delegate_tool=lambda: _delegate_tool(self._existing_capabilities()),
         )
+
+        def wake() -> None:  # the watcher schedules only; `can_wake` above is the gate
+            self.wake()
+
+        self.shell_jobs = ShellJobWatcher(
+            conversation_id=lambda: self.session.summary.id,
+            can_wake=lambda: self.can_wake,
+            wake=wake,
+        )
         self.status.sub_agent = self.tasks.focused
         self.session.runs_task = self.tasks.runs
 
@@ -1407,6 +1421,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             fire=self.loader.fire,
             models=self.context.store.models,
             branch=lambda: fork_conversation(self.session),
+            model_word=self._fork_model,
         )
         self.sessions.quiet = self.forks.quiet
         self.session.on_setup_error = self.capability_failed
@@ -1489,6 +1504,20 @@ class SessionRuntime(Generic[DepsT, OutputT]):
     def capability_failed(self, error: CapabilitySetupError) -> None:
         """Report that a failing settings-built capability is left out of later turns."""
         self.console.print(self.loader.suspend(error), style=theme.color(theme.WARNING), markup=False)
+
+    async def _fork_model(self, word: str) -> str | None:
+        """The model a `/fork $MODEL` word names, resolved as in a prompt; `/fork` has no `+EFFORT`."""
+        found = await parse_prompt_overrides(
+            word,
+            session_model=self.session.model or _model_label(self.agent),
+            expand_model=self.session.expand_model,
+            resolve_model=self.session.resolve_model,
+            settings_model=self.context.settings_model,
+            known_models=lambda: (*self.context.models(), *self.context.plugin_models()),
+        )
+        if found.effort is not None:
+            raise ValueError("/fork takes no +EFFORT: a fork runs at its model's saved effort.")
+        return found.model
 
     async def fork_session(self, model: str | None, history: Sequence[ModelMessage]) -> Session[DepsT, OutputT]:
         """A separately saved session configured like the foreground one, seeded with `history`."""
@@ -1777,9 +1806,10 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         try:
             # Commands and turns run here: a process-scoped plugin's host follows this session meanwhile.
             with handling(self.loader.live_session):
-                async with self.process.tasks.opened(view=self.tasks) as owner:
+                async with self.process.tasks.opened(view=self.tasks) as owner, self.shell_jobs.opened():
                     if isinstance(self.agent, StockAgent):
                         self.session.delegations = owner
+                    self.session.shell_jobs = self.shell_jobs
                     # Reports a task left while no Pax ran are known once the owner opened.
                     if self.editor is not None and self.tasks.waiting(self.session.summary.id):
                         self.editor.wake()
@@ -1791,6 +1821,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
                     return reason
         finally:
             self.session.delegations = None
+            self.session.shell_jobs = None
             await self.forks.close()
             if self.terminal is not None:
                 self.terminal.ended(self, reason)
@@ -1851,7 +1882,12 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         # Input a plugin entered while the editor read for another session, or did not exist yet.
         for entry in self._inbox.take():
             editor.submit(entry)
-        if self._inbox.take_wake() or self._wake_requested or self.tasks.waiting(self.session.summary.id):
+        if (
+            self._inbox.take_wake()
+            or self._wake_requested
+            or self.tasks.waiting(self.session.summary.id)
+            or self.shell_jobs.waiting(self.session.summary.id)
+        ):
             editor.wake()
 
     async def show_live(self, conversation_id: str) -> str | None:
@@ -1966,8 +2002,12 @@ class SessionRuntime(Generic[DepsT, OutputT]):
                 menus.start_soon(self._run_mid_turn, text)
 
     def background_running(self) -> bool:
-        """Whether a background fork or a delegated task of this session runs, using the plugins loaded now."""
-        return any(record.status == 'running' for record in self.forks.records) or self.tasks.running()
+        """Whether a background fork, delegated task or watched shell job of this session runs or awaits delivery."""
+        return (
+            any(record.status == 'running' for record in self.forks.records)
+            or self.tasks.running()
+            or self.shell_jobs.busy(self.session.summary.id)
+        )
 
     def plugins_busy(self, text: str) -> bool:
         """Keep plugin-owned transports alive until all children using them settle."""
@@ -2094,10 +2134,14 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         return 'exit' if exiting else None
 
     async def _automated_turn(self) -> SessionEndReason | None:
-        """Run an automated turn for a waiting task report or plugin wake-up; `'exit'` ends the session."""
+        """Run an automated turn for a waiting task report, shell job, or plugin wake-up; `'exit'` ends the session."""
         wake_requested = self._wake_requested
         self._wake_requested = False
-        if not wake_requested and not self.tasks.waiting(self.session.summary.id):
+        if not (
+            wake_requested
+            or self.tasks.waiting(self.session.summary.id)
+            or self.shell_jobs.waiting(self.session.summary.id)
+        ):
             return None
         with self._handling_input():
             async with self.forks.busy():
