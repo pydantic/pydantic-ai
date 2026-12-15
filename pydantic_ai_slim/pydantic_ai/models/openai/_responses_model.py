@@ -13,7 +13,7 @@ from datetime import datetime, timedelta
 from functools import cached_property
 from random import random
 from types import TracebackType
-from typing import TYPE_CHECKING, Any, Literal, Self, assert_never, cast, overload
+from typing import TYPE_CHECKING, Any, Literal, NotRequired, Self, assert_never, cast, overload
 
 import anyio
 from httpx2 import URL as HTTPX2URL, HTTPStatusError, Timeout as HTTPX2Timeout
@@ -56,7 +56,7 @@ from pydantic_core import to_json
 from typing_extensions import TypedDict
 
 from ... import ModelHTTPError, UnexpectedModelBehavior, _utils, usage
-from ..._file_input import NamedToolFiles
+from ..._file_input import NamedToolFiles, registered_media_type, unsupported_file_input
 from ..._http import to_httpx2_timeout
 from ..._instrumentation import current_model_request_span, get_instructions
 from ..._run_context import RunContext
@@ -73,6 +73,7 @@ from ...durable_exec._operation_backend import in_durable_unit
 from ...exceptions import (
     ModelConnectionError,
     ModelEmptyResponseError,
+    ModelFeatureUnsupportedError,
     SuspendedResponseExpired,
     UnsupportedSettingWarning,
     UserError,
@@ -157,7 +158,7 @@ from .. import (
     get_user_agent,
 )
 from .._decode_errors import check_json_response, map_decode_errors
-from .._history_digest import Hasher, continuation_digest, history_hasher
+from .._history_digest import Hasher, continuation_digest, history_hasher, with_history_digest
 from .._sdk_retries import with_max_retries
 from .._tool_call_ids import stored_tool_call_id
 from .._tool_choice import ResolvedToolChoice, resolve_tool_choice
@@ -200,7 +201,6 @@ from ._errors import (
     response_error_type,
     status_error,
 )
-from ._history_digest import with_history_digest
 from ._model_names import OpenAIModelName
 from ._model_response_streaming import ModelResponseStreamedResponse
 from ._native_tools import (
@@ -357,6 +357,21 @@ def batch_module():
     return _batch
 
 
+class ResponseInputAudioParam(TypedDict):
+    """An `input_audio` content part, from a data URL or an uploaded file. `openai<3.67` doesn't type it."""
+
+    type: Literal['input_audio']
+    audio_url: NotRequired[str]
+    file_id: NotRequired[str]
+
+
+ResponseInputMediaParam = ResponseInputImageContentParam | ResponseInputFileContentParam | ResponseInputAudioParam
+"""A file in a Responses user message or tool result."""
+
+_INPUT_AUDIO_MEDIA_TYPES = frozenset({'audio/wav', 'audio/mpeg', 'audio/mp4', 'audio/webm', 'audio/ogg'})
+"""The audio `input_audio` reads without a `format`. Raw PCM needs a sample rate that a file part doesn't carry."""
+
+
 @dataclass(init=False)
 class OpenAIResponsesModel(Model[AsyncOpenAI]):
     """A model that uses the OpenAI Responses API.
@@ -388,8 +403,9 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
     # post-compaction replies without being re-sent (live-verified).
     compaction_retains_standing_prompt = True
     _honors_compaction_boundaries = True
-    # Audio content goes nowhere the API reads it and video has no input type, so neither is sent.
-    _unsupported_file_inputs = frozenset({'audio', 'video'})
+    # Video has no input type. Audio goes as `input_audio`, on the models the profile says take it.
+    _unsupported_file_inputs = frozenset({'video'})
+    _supported_media_types = {'audio': _INPUT_AUDIO_MEDIA_TYPES}
 
     _model_name: OpenAIModelName = field(repr=False)
     _provider: Provider[AsyncOpenAI] = field(repr=False)
@@ -767,9 +783,16 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
 
         `deprecation` is dropped for an Azure OpenAI client, as Azure retires models on its own schedule.
 
+        Audio files follow `openai_responses_supports_audio_input`.
+
         Every model resolves this, so it reads only the client's type and the provider's identity, never client state
         such as URLs, which a mocked or partly built client may not have yet.
         """
+        # The profile is shared with Chat Completions, which takes audio on other models.
+        profile = merge_profile(
+            profile,
+            ModelProfile(supports_audio_file_input=profile.get('openai_responses_supports_audio_input', False)),
+        )
         if 'deprecation' in profile and is_azure(self._provider.client, self._provider.name):
             profile = merge_profile(profile, ModelProfile(deprecation=None))
         if is_azure(self._provider.client, self._provider.name) or is_gateway_provider(self._provider):
@@ -3182,7 +3205,8 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             item = FunctionCallOutput(
                 type='function_call_output',
                 call_id=call_id,
-                output=output,
+                # The SDK doesn't type `input_audio` in a tool output, which the API reads (live-verified 2026-12-12).
+                output=cast('str | responses.ResponseFunctionCallOutputItemListParam', output),
             )
             context.openai_messages.append(item)
             if (
@@ -3874,10 +3898,12 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
                 text = item if isinstance(item, str) else item.content
                 content.append(responses.ResponseInputTextParam(text=text, type='input_text'))
             elif isinstance(item, UploadedFile):
+                self._check_audio_input(item)
                 content.append(self._map_uploaded_file_to_response_content(item))  # pyright: ignore[reportArgumentType]
             elif isinstance(item, CachePoint):
                 self._map_user_prompt_cache_point(content)
             elif is_multi_modal_content(item):
+                self._check_audio_input(item)
                 content.append(
                     await OpenAIResponsesModel._map_file_to_response_content(
                         item,  # pyright: ignore[reportArgumentType]
@@ -3889,6 +3915,28 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
                 raise RuntimeError(f'Unsupported content type: {type(item)}')  # pragma: no cover
         return responses.EasyInputMessageParam(role='user', content=content)
 
+    def _check_audio_input(self, item: MultiModalContent | UploadedFile) -> None:
+        """Refuse audio this model can't take as `input_audio`, before it's downloaded."""
+        profile = self.profile
+        if isinstance(item, UploadedFile):
+            if not item.media_type.startswith('audio/'):
+                return
+            supported = profile.get('supported_audio_media_types', _INPUT_AUDIO_MEDIA_TYPES)
+            if not profile.get('supports_audio_file_input', True):
+                unsupported = 'audio files'
+            elif registered_media_type(item.media_type) not in supported:
+                unsupported = f'{item.media_type} files'
+            else:
+                return
+        elif isinstance(item, AudioUrl) or (isinstance(item, BinaryContent) and item.is_audio):
+            unsupported = unsupported_file_input(item, profile)
+        else:
+            return
+        if unsupported:
+            raise ModelFeatureUnsupportedError(
+                self.model_name, 'audio_input', f'OpenAI Responses model {self.model_name!r} cannot read {unsupported}.'
+            )
+
     def _map_user_prompt_cache_point(self, content: list[responses.ResponseInputContentParam]) -> None:
         if self.profile.get('openai_supports_prompt_cache_breakpoints', False):
             if not content:
@@ -3898,15 +3946,15 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
     def _map_uploaded_file_to_response_content(
         self,
         item: UploadedFile,
-    ) -> ResponseInputImageContentParam | ResponseInputFileContentParam:
+    ) -> ResponseInputMediaParam:
         """Map an `UploadedFile` to its OpenAI Responses API content param.
 
         Raises `UserError` if the file was uploaded to a different provider (`provider_name != self.system`).
 
         Image uploads (an `image/*` media type) map to `input_image`, carrying `detail` from
-        `vendor_metadata` (default `'auto'`); everything else maps to `input_file`. Opaque OpenAI
-        Files-API ids (e.g. `file-...`) report `application/octet-stream`, so an image referenced by
-        such an id without an explicit `image/*` media type also maps to `input_file`.
+        `vendor_metadata` (default `'auto'`), and audio uploads to `input_audio`; everything else maps to
+        `input_file`. Opaque OpenAI Files-API ids (e.g. `file-...`) report `application/octet-stream`, so an
+        image or audio file referenced by such an id without an explicit media type also maps to `input_file`.
         """
         self._validate_uploaded_file_provider(item)
         return uploaded_file_to_response_content(item)
@@ -3917,7 +3965,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         context: str,
         *,
         model_name: str,
-    ) -> ResponseInputImageContentParam | ResponseInputFileContentParam:
+    ) -> ResponseInputMediaParam:
         """Map a multimodal file item to its OpenAI Responses API content param."""
         if isinstance(item, BinaryContent):
             return binary_content_to_response_content(item, context, model_name=model_name)
@@ -3934,7 +3982,15 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
                 type='input_image',
                 detail=detail,
             )
-        elif isinstance(item, (AudioUrl, DocumentUrl)):
+        elif isinstance(item, AudioUrl):
+            # `input_audio` takes data URLs only. The server's content type can differ from the URL's extension.
+            downloaded = await _download_item(item, data_format='base64_uri')
+            if registered_media_type(downloaded['data_type']) not in _INPUT_AUDIO_MEDIA_TYPES:
+                raise UserError(
+                    f'OpenAI Responses cannot read {downloaded["data_type"]} audio, downloaded from an `AudioUrl`.'
+                )
+            return ResponseInputAudioParam(type='input_audio', audio_url=downloaded['data'])
+        elif isinstance(item, DocumentUrl):
             if item.force_download:
                 downloaded = await _download_item(item, data_format='base64_uri', type_format='extension')
                 return ResponseInputFileContentParam(
@@ -3954,7 +4010,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
     async def _map_tool_return_output(
         self,
         part: ToolReturnPart,
-    ) -> str | list[ResponseInputTextContentParam | ResponseInputImageContentParam | ResponseInputFileContentParam]:
+    ) -> str | list[ResponseInputTextContentParam | ResponseInputMediaParam]:
         """Map a `ToolReturnPart` to OpenAI Responses API output format, supporting multimodal content.
 
         Iterates content directly to preserve order of mixed file/data content.
@@ -3962,14 +4018,14 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         if not part.files:
             return part.model_response_str()
 
-        output: list[
-            ResponseInputTextContentParam | ResponseInputImageContentParam | ResponseInputFileContentParam
-        ] = []
+        output: list[ResponseInputTextContentParam | ResponseInputMediaParam] = []
 
         for item in part.content_items(mode='str'):
             if isinstance(item, UploadedFile):
+                self._check_audio_input(item)
                 output.append(self._map_uploaded_file_to_response_content(item))
             elif is_multi_modal_content(item):
+                self._check_audio_input(item)
                 output.append(
                     await OpenAIResponsesModel._map_file_to_response_content(
                         item,  # pyright: ignore[reportArgumentType]
@@ -4138,19 +4194,21 @@ def split_combined_tool_call_id(combined_id: str) -> tuple[str, str | None]:
 
 def uploaded_file_to_response_content(
     item: UploadedFile,
-) -> ResponseInputImageContentParam | ResponseInputFileContentParam:
+) -> ResponseInputMediaParam:
     """Map an `UploadedFile` whose provider has already been checked to its OpenAI Responses API content param."""
     if item.media_type.startswith('image/'):
         detail: Literal['auto', 'low', 'high'] = 'auto'
         if metadata := item.vendor_metadata:
             detail = metadata.get('detail', 'auto')
         return ResponseInputImageContentParam(type='input_image', file_id=item.file_id, detail=detail)
+    if item.media_type.startswith('audio/'):
+        return ResponseInputAudioParam(type='input_audio', file_id=item.file_id)
     return ResponseInputFileContentParam(type='input_file', file_id=item.file_id)
 
 
 def binary_content_to_response_content(
     item: BinaryContent, context: str, *, model_name: str
-) -> ResponseInputImageContentParam | ResponseInputFileContentParam:
+) -> ResponseInputMediaParam:
     """Map a `BinaryContent` to its OpenAI Responses API content param."""
     if item.is_image:
         detail: Literal['auto', 'low', 'high'] = 'auto'
@@ -4168,9 +4226,7 @@ def binary_content_to_response_content(
             filename=f'filename.{item.format}',
         )
     elif item.is_audio:
-        raise _FeatureUnsupportedNotImplementedError(
-            model_name, 'audio_input', f'BinaryContent with audio is not supported in OpenAI Responses {context}'
-        )
+        return ResponseInputAudioParam(type='input_audio', audio_url=item.data_uri)
     elif item.is_video:
         raise _FeatureUnsupportedNotImplementedError(
             model_name, 'video_input', f'BinaryContent with video is not supported in OpenAI Responses {context}'

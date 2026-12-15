@@ -2,13 +2,14 @@
 
 import asyncio
 import signal
+import socket
 import sys
 import threading
 
 import anyio
 import pytest
 
-from pydantic_ai_pax.ui.prompt.interrupts import Interrupts
+from pydantic_ai_pax.ui.prompt.interrupts import Interrupts, _drain  # pyright: ignore[reportPrivateUsage]
 
 
 def wakeup_fd() -> int:
@@ -57,6 +58,8 @@ async def test_overlapping_runs_give_ctrl_c_back_whichever_ends_first() -> None:
         assert wakeup_fd() != -1
         finish[index].set()
         assert await runs[index]
+        # Ctrl+C cancels whichever run is still going, as long as one is.
+        assert interrupts.active == (index != 1)
     assert signal.getsignal(signal.SIGINT) is original
     assert wakeup_fd() == original_wakeup_fd
 
@@ -203,6 +206,94 @@ async def test_external_cancellation_propagates() -> None:
     with pytest.raises(asyncio.CancelledError):
         await task
     assert cleaned.is_set()
+
+
+async def test_a_nested_run_leaves_the_outer_one_cancellable() -> None:
+    now = 0.0
+    interrupts = Interrupts(clock=lambda: now)
+
+    async def inner() -> None:
+        assert interrupts.elapsed == 0
+
+    async def outer() -> None:
+        nonlocal now
+        now = 1.0
+        assert await interrupts.run(inner())
+        now = 3.0
+        assert interrupts.active
+        assert interrupts.elapsed == 3
+        assert interrupts.cancel(exit_on_repeat=False)
+        await asyncio.Event().wait()
+
+    assert not await interrupts.run(outer())
+    assert not interrupts.active
+    assert interrupts.elapsed == 0
+
+
+async def test_a_wakeup_reader_that_cannot_be_added_restores_the_wakeup_fd(monkeypatch: pytest.MonkeyPatch) -> None:
+    original = wakeup_fd()
+    made: list[socket.socket] = []
+    pair = socket.socketpair
+
+    def recording() -> tuple[socket.socket, socket.socket]:
+        sockets = pair()
+        made.extend(sockets)
+        return sockets
+
+    def refuse(*args: object) -> None:
+        raise RuntimeError('no reader')
+
+    monkeypatch.setattr(socket, 'socketpair', recording)
+    monkeypatch.setattr(asyncio.get_running_loop(), 'add_reader', refuse)
+
+    async def operation() -> None:
+        return
+
+    with pytest.raises(RuntimeError, match='no reader'):
+        await Interrupts().run(operation())
+    assert wakeup_fd() == original
+    assert [sock.fileno() for sock in made] == [-1, -1]
+
+
+def test_a_spurious_wakeup_finds_the_wakeup_socket_empty() -> None:
+    reader, writer = socket.socketpair()
+    reader.setblocking(False)
+    with reader, writer:
+        _drain(reader)
+
+
+async def test_an_overlapping_run_that_ends_first_leaves_the_other_in_charge() -> None:
+    """Run A starts, then B; A ends first: B is the one cancelled and timed, and once it ends `focus` takes nothing."""
+    original = signal.getsignal(signal.SIGINT)
+    original_wakeup_fd = wakeup_fd()
+    now = 0.0
+    interrupts = Interrupts(clock=lambda: now)
+    started = [asyncio.Event(), asyncio.Event()]
+    finish = asyncio.Event()
+
+    async def first() -> None:
+        started[0].set()
+        await finish.wait()
+
+    async def second() -> None:
+        started[1].set()
+        await asyncio.Event().wait()
+
+    one = asyncio.create_task(interrupts.run(first()))
+    await started[0].wait()
+    now = 1.0
+    two = asyncio.create_task(interrupts.run(second()))
+    await started[1].wait()
+    finish.set()
+    assert await one
+    now = 3.0
+    assert interrupts.active
+    assert interrupts.elapsed == 2
+    assert interrupts.cancel(exit_on_repeat=False)
+    assert not await two
+    interrupts.focus(signals=True)
+    assert signal.getsignal(signal.SIGINT) is original
+    assert wakeup_fd() == original_wakeup_fd
 
 
 def test_double_press_window() -> None:
