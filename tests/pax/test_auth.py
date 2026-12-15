@@ -248,12 +248,11 @@ async def test_paste_prompt_shows_under_the_sign_in_url(monkeypatch: pytest.Monk
         pipe.send_text('the-code\r')
         with holding_output(surface.held):
             assert 'connected' in await CodexAuth(console).login([])
+    hint = 'If the browser cannot reach this machine (for example over SSH), paste the URL it ends up on.'
     (screen,) = screens
-    assert screen[-3:] == [
-        'If the browser cannot reach this machine (for example over SSH), paste the URL it ends up on.',
-        'Paste the URL the browser lands on (or finish there):',
-        '[8 characters]',
-    ]
+    assert screen[-1] == hint, 'the answered prompt is erased'
+    painted = terminal.getvalue()
+    assert painted.index(hint) < painted.index('Paste the URL the browser lands on') < painted.index('[8 characters]')
     assert any(line.startswith('https://auth.openai.com/oauth/authorize?') for line in screen)
     assert 'the-code' not in terminal.getvalue(), 'the pasted authorization code is not shown'
 
