@@ -409,28 +409,37 @@ class TestAzureDurableTaskDurability:
         with registered_agent(durable_worker, agent):
             assert run_agent(durable_worker, agent, 'Hi', deps=None).output == 'done'
 
-    def test_tool_activity_traces_with_the_worker_tracer(self, durable_worker: InMemoryWorker) -> None:
-        """A tool in an activity gets the tracer of the worker's instrumented agent, so it can open spans."""
+    @pytest.mark.parametrize('instrumentation', ['none', 'content-off', 'content-on'])
+    def test_tool_activity_traces_with_the_worker_tracer(
+        self, durable_worker: InMemoryWorker, instrumentation: str
+    ) -> None:
+        """A tool in an activity gets the worker agent's tracer, a no-op one when it isn't instrumented.
+
+        It records content only if the worker's instrumentation allows it.
+        """
         exporter = InMemorySpanExporter()
         provider = TracerProvider()
         provider.add_span_processor(SimpleSpanProcessor(exporter))
-        agent = Agent(
-            TestModel(custom_output_text='done'),
-            name='traced_tool',
-            capabilities=[
-                Instrumentation(settings=InstrumentationSettings(tracer_provider=provider)),
-                AzureDurableTaskDurability(),
-            ],
-        )
+        capabilities: list[AbstractCapability[object]] = [AzureDurableTaskDurability()]
+        if instrumentation != 'none':
+            settings = InstrumentationSettings(
+                tracer_provider=provider, include_content=instrumentation == 'content-on'
+            )
+            capabilities.insert(0, Instrumentation(settings=settings))
+        agent = Agent(TestModel(custom_output_text='done'), name='traced_tool', capabilities=capabilities)
+        include_content: list[bool] = []
 
         @agent.tool
         async def lookup(ctx: RunContext[object]) -> str:
+            include_content.append(ctx.trace_include_content)
             with ctx.tracer.start_as_current_span('lookup work'):
                 return 'ok'
 
         with registered_agent(durable_worker, agent):
             assert run_agent(durable_worker, agent, 'Hi', deps=None).output == 'done'
-        assert 'lookup work' in [span.name for span in exporter.get_finished_spans()]
+        assert set(include_content) == {instrumentation == 'content-on'}
+        traced = 'lookup work' in [span.name for span in exporter.get_finished_spans()]
+        assert traced == (instrumentation != 'none')
 
     def test_parallel_tools_are_scheduled_together(self, durable_worker: InMemoryWorker) -> None:
         calls: list[str] = []
