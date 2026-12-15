@@ -17,7 +17,7 @@ from functools import partial
 from typing import Generic, Literal
 
 from anyio import to_thread
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from pydantic_ai.capabilities import AgentCapability
 from pydantic_ai.tools import RunContext
@@ -174,10 +174,11 @@ class DayAISource(ModelFieldSource[DayAISettings], Generic[DepsT]):
         """Browser sign-in keeps no key, so `/keys` can rename the one it used."""
         super().save(settings if settings.auth == 'key' else settings.model_copy(update={'key': None}))
 
-    def parse(self, row: FieldRow, raw: str) -> JsonValue:
-        if row.key == 'auth':
-            return raw if raw == 'browser' else {'name': raw}
-        return super().parse(row, raw)
+    def updated(self, row: FieldRow, raw: str) -> DayAISettings:
+        """The Sign-in row also takes a `/keys` entry's name, as `current` shows it, meaning key sign-in with it."""
+        if row.key != 'auth' or raw in _AUTH.choices:
+            return super().updated(row, raw)
+        return super().updated(row, _KEY).model_copy(update={'key': KeyReference.model_validate({'name': raw})})
 
 
 def _status(settings: DayAISettings) -> str:

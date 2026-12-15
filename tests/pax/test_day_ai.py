@@ -408,6 +408,8 @@ def test_menu_validates_like_saving_would() -> None:
     assert source.problem(auth, '') is not None, 'a key needs a name'
     assert source.apply(auth, 'WORK_DAY_AI') == 'Saved Sign-in.'
     assert source.current(auth) == 'WORK_DAY_AI'
+    assert source.apply(auth, 'key') == 'Saved Sign-in.'
+    assert source.current(auth) == 'WORK_DAY_AI', 'choosing key keeps the chosen key'
 
 
 async def test_add_replacing_the_builtin_opens_the_menu(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

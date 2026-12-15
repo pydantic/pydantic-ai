@@ -111,10 +111,11 @@ class TokenStore:
 
     def adopt(self, old: str) -> None:
         """Move the entries an older build kept under the store name `old` here; this store's own entries win."""
+        if load_credentials(account=account(old)) is None:
+            return  # Already moved, the usual case: no locks taken.
         with _lock(self.name), _lock(old):
-            if moved := _load(old):
-                _save(self.name, {**moved, **_load(self.name)})
-                delete_credentials(account=account(old))
+            _save(self.name, {**_load(old), **_load(self.name)})
+            delete_credentials(account=account(old))
 
     async def _update(self, change: Callable[[Bundle], int]) -> int:
         return await to_thread.run_sync(self._update_now, change)

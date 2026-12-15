@@ -1155,7 +1155,7 @@ the plugin loads again with the new settings.
 | Which Logfire | `url` | Logfire US, or the region you last set up | Logfire US, Logfire EU, or another typed in; see [Which Logfire](#which-logfire). Saved as its MCP URL |
 | Tools | `read_only` | read-only | offer only the tools the server marks read-only; "read and write" also allows tools that change Logfire resources |
 | Server instructions | `include_instructions` | forwarded | whether the server's instructions, query guidance, and current UTC time reach the agent |
-| Browser sign-in | `auth` | when there is no key (`browser`) | use a browser sign-in, made with `/logfire login`, when no key is chosen, set, or saved; the row shows whether you are signed in |
+| Browser sign-in | `auth` | when there is no key (`browser`) | use a browser sign-in, made with `/logfire login`, when no key is chosen, set, or saved; the row shows whether you are signed in. Unlike other plugins, `browser` here is a fallback: a chosen, set, or saved key still wins, and `key` turns the browser sign-in off |
 
 ### Which Logfire
 
