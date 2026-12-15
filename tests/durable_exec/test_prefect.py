@@ -7874,7 +7874,8 @@ async def test_prefect_durability_activation_hooks_fire_at_the_same_points_when_
     """`on_activate` runs at the run's first request and at the model's load, `on_deactivate` at the end, decided from history.
 
     A retried flow replays its recorded tasks, so its hooks fire at the same points: their operations take the recorded
-    results and don't run again.
+    results and don't run again. Not a VCR test: it pins the tasks Prefect records and replays; the model is a
+    `FunctionModel`.
     """
     _activation_hook_calls.clear()
     _activation_executions.clear()
@@ -7912,7 +7913,8 @@ async def test_prefect_per_step_drop_deactivates_at_the_same_step_when_the_flow_
     """A capability a per-step factory drops is deactivated once per execution, at the step that drops it.
 
     The flow fails after the drop, in the tool call of the step that dropped the capability. Its retry takes the
-    recorded tasks from the cache and runs the hooks again, in flow code, at the same steps.
+    recorded tasks from the cache and runs the hooks again, in flow code, at the same steps. Not a VCR test: it pins
+    the tasks Prefect records and replays; the model is a `FunctionModel`.
     """
     hook_calls: list[str] = []
 

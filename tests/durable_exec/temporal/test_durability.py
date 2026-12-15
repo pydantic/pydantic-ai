@@ -3973,7 +3973,10 @@ class ActivationWorkflow:
 
 
 async def test_durability_activation_hooks_fire_at_the_same_points_when_the_workflow_replays(client: Client):
-    """`on_activate` runs at the run's first request and at the model's load, `on_deactivate` at the end, in workflow code decided from history."""
+    """`on_activate` runs at the run's first request and at the model's load, `on_deactivate` at the end, in workflow code decided from history.
+
+    Not a VCR test: it pins the activities Temporal schedules and replays; the model is a `FunctionModel`.
+    """
     async with Worker(
         client,
         task_queue=TASK_QUEUE,
@@ -4061,6 +4064,7 @@ async def test_durability_per_step_drop_deactivates_at_the_same_step_when_the_wo
 
     A worker that recovers the workflow replays its history, past the drop and the tool call after it, and runs the
     hooks again in workflow code at the same steps. Unsandboxed, so the module-level list sees both executions.
+    Not a VCR test: it pins the activities Temporal schedules and replays; the model is a `FunctionModel`.
     """
     _per_step_hook_calls.clear()
     async with Worker(
