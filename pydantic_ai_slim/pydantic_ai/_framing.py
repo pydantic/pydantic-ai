@@ -935,13 +935,12 @@ def copied_data_kinds(text: str) -> list[str]:
     For naming the kind of data a copied frame imitates (`lookalike_frame_note`'s `imitated`). The values are the
     copy's text: only one that equals a kind the conversation's own parts have may be named.
     """
-    kinds: list[str] = []
+    # A dict keeps them in order and checks for repeats in constant time: untrusted text can hold many distinct kinds.
+    kinds: dict[str, None] = {}
     for match in _COPIED_DATA_OPENER.finditer(_comparable(text)):
         if (attribute := _KIND_ATTRIBUTE.search(match.group(1))) is not None:
-            kind = next(value for value in attribute.groups() if value is not None)
-            if kind not in kinds:
-                kinds.append(kind)
-    return kinds
+            kinds.setdefault(next(value for value in attribute.groups() if value is not None))
+    return list(kinds)
 
 
 @dataclass
@@ -959,7 +958,8 @@ class Lookalikes:
         tags = lookalike_tags(text)
         self.tags.extend(tag for tag in tags if tag not in self.tags)
         if CAPABILITY_DATA_TAG in tags:
-            self.kinds.extend(kind for kind in copied_data_kinds(text) if kind not in self.kinds)
+            known = set(self.kinds)
+            self.kinds.extend(kind for kind in copied_data_kinds(text) if kind not in known)
         return bool(tags)
 
 
