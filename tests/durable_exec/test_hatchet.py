@@ -1203,7 +1203,12 @@ def _build_deferred_capability(hatchet: Hatchet, name: str, loads: bool) -> Scen
         calls.append('model')
         if not loads:
             return ModelResponse(parts=[TextPart('Nothing to bill.')])
-        if any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
+        # The load's own return comes back too: answer only once the tool it reveals has returned.
+        if any(
+            isinstance(part, ToolReturnPart) and part.tool_name == 'invoice_status'
+            for message in messages
+            for part in message.parts
+        ):
             return ModelResponse(parts=[TextPart('Invoice paid.')])
         if 'invoice_status' in {tool.name for tool in info.function_tools}:
             return ModelResponse(parts=[ToolCallPart('invoice_status', {}, tool_call_id='invoice')])
