@@ -3789,17 +3789,36 @@ class TestCodeMode:
         direct, nested = seen
         assert nested == snapshot(
             [
-                'first',
+                ['first'],
                 '<system>The accompanying <capability_content> was written by the `plugin` capability, not by the user or the application.</system>',
                 [
                     TextContent(content='<capability_content>'),
                     TextContent(content='page text'),
                     TextContent(content='</capability_content>'),
                 ],
-                'second',
+                ['second'],
             ]
         )
         assert nested[1:3] == direct
+
+    async def test_a_single_nested_calls_str_content_is_stored_as_a_list(self) -> None:
+        """One nested call's `str` `ToolReturn.content` reaches the model as a one-item list, as Code Mode has always stored it."""
+
+        def note(text: str) -> ToolReturnMsg:
+            """Take a note."""
+            return ToolReturnMsg(return_value='ok', content=text)
+
+        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) > 1:
+                return ModelResponse(parts=[TextPart('done')])
+            return ModelResponse(
+                parts=[ToolCallPart(tool_name='run_code', args={'code': "await note(text='A description.')"})]
+            )
+
+        result = await Agent(FunctionModel(model_fn), capabilities=[CodeMode()], tools=[note]).run('Take a note')
+
+        prompts = [part for part in result.all_messages()[2].parts if isinstance(part, UserPromptPart)]
+        assert [part.content for part in prompts] == snapshot([['A description.']])
 
     @pytest.mark.parametrize(
         ('owners', 'expected'),

@@ -296,13 +296,12 @@ async def run_nested_call(tool_manager: ToolManager[AgentDepsT], call_part: Tool
 
 
 def segment_content(content: str | Sequence[UserContent]) -> str | list[UserContent]:
-    """`ToolReturn.content` in the shape the tool returned it, as a direct call keeps it.
+    """`ToolReturn.content` as a list, keeping the capability each tool behind a `ToolBridge` call came from.
 
-    A `str` stays one, as on a direct call, and a sequence becomes a list. Content a `ToolBridge` call returned keeps
-    the capability each tool behind it came from.
+    A `str` becomes a one-item list, as Code Mode has always stored a nested call's content.
     """
     if not isinstance(content, NestedCallContent):
-        return content if isinstance(content, str) else list(content)
+        return [content] if isinstance(content, str) else list(content)
     if not content.matches_segments():
         # Edited in place, as by a hook: `owned_segments()` holds the edit to every capability that contributed to it.
         return content
