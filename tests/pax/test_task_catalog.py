@@ -617,6 +617,8 @@ async def test_a_task_prompt_marks_only_its_own_resumed_task_as_the_users() -> N
     """The prompt reads its own task's follow-up as the user's, and leaves another task's as the delegating agent's.
 
     The session's prompt run resumes only its own task, so another task's event is announced in the run directly.
+    Not a VCR test: it checks how `TaskPrompt`'s event handler sets `task_authority` locally, under `TestModel`, and
+    no provider request carries that.
     """
     resumes = _Resumes(('t1', 't2'))
     script = TaskPrompt(agent_name='worker', task_id='t1', text='hello')
