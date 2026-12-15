@@ -228,6 +228,9 @@ class PerStepDynamicCapability(ResolvedDynamicCapability[AgentDepsT]):
             _check_per_step_capability(resolved)
         # Registered on their own, so they carry the source's authority themselves, as the factory's one capability
         # does through the wrapper that stands in for it once per run.
+        if (run_state := ctx._run_state) is not None:  # pyright: ignore[reportPrivateUsage]
+            # The previous step's copies are gone, so an instance both steps resolved has one live copy again.
+            run_state.retire(self.wrapped)
         self.wrapped = self.source._keep_authority(
             CombinedCapability[AgentDepsT]([resolved] if resolved is not None else [])
         )

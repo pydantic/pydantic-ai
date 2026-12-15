@@ -359,6 +359,8 @@ class CapabilityStateValues:
         self._handles: dict[int, tuple[AbstractCapability[Any], AbstractCapability[Any]]] = {}
         # The values are of the type each `CapabilityState` declares, which a mapping of mixed types can't express.
         self._values: dict[int, tuple[AbstractCapability[Any], dict[CapabilityState[Any], Any]]] = {}
+        # The distinct `for_run` copies each source instance resolved to that are still in the run's tree.
+        self._live_copies: dict[int, dict[int, AbstractCapability[Any]]] = {}
         self._closed = False
 
     def get(self, capability: AbstractCapability[Any], state: CapabilityState[StateT]) -> StateT:
@@ -419,10 +421,26 @@ class CapabilityStateValues:
             return
         handle = self._handle(resolved)
         self._handles[id(source)] = (source, handle)
+        self._live_copies.setdefault(id(source), {})[id(handle)] = handle
         # State read in `for_run`, before the copy existed, moves to it.
         if (moved := self._values.pop(id(source), None)) is not None:
             _, values = self._values.setdefault(id(handle), (handle, {}))
             values.update(moved[1])
+
+    def retire(self, capability: AbstractCapability[Any]) -> None:
+        """Record that `capability` and what it wraps left the run's tree, such as when a per-step capability is replaced."""
+        from .capabilities.combined import CombinedCapability
+        from .capabilities.wrapper import WrapperCapability
+
+        pending = [capability]
+        while pending:
+            node = pending.pop()
+            for copies in self._live_copies.values():
+                copies.pop(id(node), None)
+            if isinstance(node, CombinedCapability):
+                pending.extend(node.capabilities)  # pyright: ignore[reportUnknownMemberType]
+            elif isinstance(node, WrapperCapability):
+                pending.append(node.wrapped)  # pyright: ignore[reportUnknownMemberType]
 
     def drop(self, capability: AbstractCapability[Any], scope: CapabilityStateScope) -> None:
         """Drop `capability`'s values of `scope`, so the next read creates them again."""
@@ -507,5 +525,11 @@ class CapabilityStateValues:
             )
 
     def _handle(self, capability: AbstractCapability[Any]) -> AbstractCapability[Any]:
+        if len(self._live_copies.get(id(capability), ())) > 1:
+            raise UserError(
+                f'`{type(capability).__name__}` is registered more than once in this run, and `for_run` made a copy for '
+                "each, so its `CapabilityState` can't tell which one the original instance means: read it through "
+                "the copy's own `ctx` hooks, or register the instance once."
+            )
         entry = self._handles.get(id(capability))
         return capability if entry is None else entry[1]

@@ -4108,7 +4108,7 @@ def test_cache_key_run_context_projection_is_exhaustive():
     )
 
 
-class _Notes(AbstractCapability[Any]):
+class _Notes(AbstractCapability[None]):
     lines: ClassVar[CapabilityState[list[str]]] = CapabilityState(list[str], tool_access='copy')
 
 

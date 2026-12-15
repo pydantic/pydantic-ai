@@ -7,7 +7,7 @@ which no recorded provider exchange shows, so they drive `Agent.run` with a `Fun
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, NoReturn
+from typing import NoReturn
 
 import anyio
 import anyio.lowlevel
@@ -56,7 +56,7 @@ class _Toolset(FunctionToolset[None]):
         self.log.append(f'{self.name}: toolset enter')
         return await super().__aenter__()
 
-    async def __aexit__(self, *args: Any) -> bool | None:
+    async def __aexit__(self, *args: object) -> bool | None:
         self.log.append(f'{self.name}: toolset exit')
         return await super().__aexit__(*args)
 
