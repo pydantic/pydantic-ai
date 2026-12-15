@@ -167,6 +167,25 @@ def test_a_failed_marker_fails_later_asks_in_the_invocation() -> None:
     assert capability.answers == []
 
 
+def test_a_context_that_cannot_peek_fails_readably() -> None:
+    """A stand-in for `DurableContext` without `_peek_next_checkpoint` gets a clear error, not an `AttributeError`."""
+
+    class CannotPeek:
+        """Everything a `DurableStepContext` has, delegated to a fake, but no checkpoint lookup."""
+
+        def __init__(self) -> None:
+            self._fake = FakeDurableContext()
+
+        def __getattr__(self, name: str) -> object:
+            if name == '_peek_next_checkpoint':
+                raise AttributeError(name)
+            return getattr(self._fake, name)
+
+    agent = _agent(_AsksReplayPatch())
+    with pytest.raises(TypeError, match='CannotPeek has no `_peek_next_checkpoint`'):
+        run_durable(lambda: agent.run('go'), context=CannotPeek())  # pyright: ignore[reportArgumentType]
+
+
 def test_the_sdk_attributes_the_patch_relies_on() -> None:
     """`StepBridge._answer_patch` reads the private `DurableContext._peek_next_checkpoint` and the name of the operation
     it returns.

@@ -147,6 +147,7 @@ class _Checkpoint(Protocol):
     operation: _RecordedOperation | None
 
 
+@runtime_checkable
 class _PeekingContext(DurableStepContext, Protocol):
     """A `DurableContext` that can look up the checkpoint its next operation would replay, which the real one always can."""
 
@@ -601,8 +602,13 @@ class StepBridge:
             raise RuntimeError(f'Recording the answer for replay patch {patch_id!r} failed earlier in this invocation.')
         marker = f'{REPLAY_PATCH_MARKER_PREFIX}{patch_id}'
         # The real `DurableContext` has `_peek_next_checkpoint`. `DurableStepContext` declares only what every
-        # stand-in implements.
-        context = cast(_PeekingContext, self._context)
+        # stand-in implements, so a stand-in without it fails here, readably, rather than deep in the handler thread.
+        context = self._context
+        if not isinstance(context, _PeekingContext):
+            raise TypeError(
+                f'Replay patches need a context that can look up recorded checkpoints, and {type(context).__name__} '
+                'has no `_peek_next_checkpoint`. Pass the `DurableContext` your durable handler received.'
+            )
         recorded = context._peek_next_checkpoint().operation  # pyright: ignore[reportPrivateUsage]
         if recorded is not None and recorded.name != marker:
             answers[patch_id] = False
