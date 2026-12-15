@@ -27,6 +27,7 @@ from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls
 from pydantic_ai_harness.file_system import WRITE_FILE_KIND, EditFileCallPart, WriteFileCallPart
 from pydantic_ai_pax.builtin_plugins.web import changes as changes_module
 from pydantic_ai_pax.builtin_plugins.web.changes import Changes, ChangeScope, session_changes
+from pydantic_ai_pax.runtime import git_diff as git_diff_module
 from pydantic_ai_pax.runtime.session import STEERING
 
 from .test_web_sessions import MakeFleet, make_fleet as make_fleet
@@ -328,6 +329,15 @@ async def test_uncommitted_matches_git_diff_head(repo: Path, monkeypatch: pytest
     capped = await session_changes([], repo, scope='uncommitted')
     assert ([change.path for change in capped.files], capped.omitted) == (['a.py', 'b.py', 'c.py'], 1)
 
+    git(repo, 'config', 'diff.mnemonicPrefix', 'true')
+    monkeypatch.setattr(changes_module, 'MAX_FILES', 300)
+    mnemonic = await session_changes([], repo, scope='uncommitted')
+    assert mnemonic.files[0].diff.diff.startswith('--- a/a.py\n+++ b/a.py\n@@ -1,2 +1,2 @@')
+
+    monkeypatch.setattr(git_diff_module, 'MAX_PATCH_BYTES', 8)
+    byte_capped = await session_changes([], repo, scope='uncommitted')
+    assert byte_capped.files[0].diff.truncated and byte_capped.files[0].note == 'Diff output exceeded size limit.'
+
 
 async def test_uncommitted_lists_untracked_files_as_git_status_does(repo: Path) -> None:
     """New files Git does not track yet are added, as the git chip counts them; ignored ones stay out."""
@@ -382,6 +392,29 @@ async def test_branch_against_its_base(repo: Path) -> None:
     git(repo, 'update-ref', 'refs/remotes/origin/trunk', unrelated_commit)
     unrelated = await session_changes([], repo, scope='branch')
     assert (unrelated.base, unrelated.note) == ('origin/trunk', 'Git could not compare: git merge-base failed')
+
+
+async def test_git_scopes_pin_prefixes_disable_textconv_and_detect_racy_edits(repo: Path) -> None:
+    """Web Changes pins `a/`/`b/` diff prefixes, skips configured textconv helpers, and catches same-second edits."""
+    git(repo, 'config', 'diff.mnemonicPrefix', 'true')
+    git(repo, 'config', 'diff.srcPrefix', 'old/')
+    git(repo, 'config', 'diff.dstPrefix', 'new/')
+    (repo / '.gitattributes').write_text('*.py diff=failconv\n')
+    git(repo, 'config', 'diff.failconv.textconv', 'false')
+    (repo / 'a.py').write_text('def a():\n    return 5\n')
+
+    found = await session_changes([], repo, scope='uncommitted')
+    a_web = next(file for file in found.files if file.path == 'a.py')
+    assert '+    return 5' in a_web.diff.diff
+
+    # Same-size edit with the exact mtime recorded in `.git/index` (racy git) is still detected.
+    git(repo, 'add', '.gitattributes', 'a.py')
+    git(repo, 'commit', '-q', '-m', 'pin a')
+    st = (repo / '.git' / 'index').stat()
+    (repo / 'a.py').write_text('def a():\n    return 6\n')
+    os.utime(repo / 'a.py', ns=(st.st_atime_ns, st.st_mtime_ns))
+    racy = await session_changes([], repo, scope='uncommitted')
+    assert [file.path for file in racy.files] == ['a.py']
 
 
 @pytest.mark.parametrize('scope', ['uncommitted', 'branch'])

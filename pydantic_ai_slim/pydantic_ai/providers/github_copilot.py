@@ -143,6 +143,8 @@ class GitHubCopilotProvider(_OpenAISDKProvider):
     retired GitHub Models API.
     """
 
+    credential_env_vars = ('GITHUB_COPILOT_API_KEY', 'GITHUB_COPILOT_API_TOKEN', 'COPILOT_GITHUB_TOKEN')
+
     @property
     def name(self) -> str:
         return 'github-copilot'
@@ -255,12 +257,7 @@ class GitHubCopilotProvider(_OpenAISDKProvider):
             self._client = openai_client
             return
 
-        api_key = (
-            api_key
-            or os.getenv('GITHUB_COPILOT_API_KEY')
-            or os.getenv('GITHUB_COPILOT_API_TOKEN')
-            or os.getenv('COPILOT_GITHUB_TOKEN')
-        )
+        api_key = api_key or self.credential_from_env()
         if not api_key:
             raise missing_api_key_error(
                 'Set the `GITHUB_COPILOT_API_KEY` environment variable or pass it via'

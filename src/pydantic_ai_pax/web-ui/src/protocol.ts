@@ -85,7 +85,7 @@ export interface Dialog {
 /** A tool call `/permissions` holds until the user approves it. */
 export interface ApprovalInfo {
   tool: string
-  action: 'command' | 'write' | 'tool'
+  action: 'command' | 'write' | 'tool' | (string & {})
   /** The command, the path the call writes, or the tool call and its arguments. */
   subject: string
   /** Why the session's permission mode asks. */
@@ -98,8 +98,10 @@ export interface Questions {
   id: string
   questions: QuestionInfo[]
   asker: string | null
-  /** Set when the question asks to approve a held tool call: answer it with one of its labels, or a reason to deny. */
+  /** Details of a call `/permissions` holds, for its card: answer it with one of its labels, or a reason to deny. */
   approval: ApprovalInfo | null
+  /** Set on every approval the server asks for (a held tool call or a plan), which only the user answers. */
+  needs_user_approval: boolean
 }
 
 export interface SessionInfo {
@@ -287,6 +289,8 @@ export interface LiveEntry {
   busy: boolean
   title: string | null
   workspace: string
+  /** The terminal's, the launch, the default, or one a page shows: archiving or deleting it is refused while idle. */
+  kept: boolean
 }
 
 /** A prompt can steer the running turn; a `/command` or `!` shell line, queued from the terminal, cannot. */

@@ -168,7 +168,7 @@ async def test_a_command_its_menu_and_the_fields_it_changes_nest(exporter: InMem
     assert color.parent == note.parent == opened.context
     assert opened.parent == command.context
     assert all(
-        span.instrumentation_scope and span.instrumentation_scope.name == 'clai2'
+        span.instrumentation_scope and span.instrumentation_scope.name == 'pax'
         for span in exporter.get_finished_spans()
     )
     assert all('logfire.tags' not in attributes(span) for span in exporter.get_finished_spans())
@@ -412,7 +412,7 @@ def test_handled_errors_do_not_need_ui_events(exporter: InMemorySpanExporter, tm
 
 
 async def test_settings_and_keys_record_names_not_secrets(
-    exporter: InMemorySpanExporter, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    exporter: InMemorySpanExporter, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, store: SettingsStore
 ) -> None:
     context = CommandContext(
         settings=Settings(),
@@ -425,7 +425,7 @@ async def test_settings_and_keys_record_names_not_secrets(
     context.set_setting(['display.spinner', 'sk-pasted-secret'])
     save_key(name='OPENAI_API_KEY', value='first-secret')
     save_key(name='OPENAI_API_KEY', value='second-secret')
-    rename_key(name='OPENAI_API_KEY', new_name='RENAMED')
+    rename_key(name='OPENAI_API_KEY', new_name='RENAMED', store=store)
     delete_key(name='RENAMED')
 
     class Typed:

@@ -5,30 +5,41 @@ from typing import TYPE_CHECKING
 from ._warn import HarnessDeprecationWarning, MCPReadOnlyNoToolsWarning
 
 if TYPE_CHECKING:
+    from ._code_tools import FOLD_INTO_CODE_MODE, NATIVE_IN_CODE_MODE
     from .absurd import AbsurdDurability
+    from .adaptive_reasoning import AdaptiveReasoning
     from .advisor import Advisor
     from .announce_current_time import AnnounceCurrentTime
     from .announce_working_directory import AnnounceWorkingDirectory
     from .approval_reviewer import ApprovalReviewer
-    from .artifact_scanning import ArtifactScanner
+    from .artifact_scanning import DEFAULT_ARTIFACT_PATTERNS, ArtifactScanner
     from .ask_user import AskUser
     from .aws_lambda import AWSLambdaDurability
     from .azure_durable_task import AzureDurableTaskDurability
     from .background_tools import BackgroundTools
+    from .bedrock_agentcore_sandbox import BedrockAgentCoreSandbox, BedrockAgentCoreSandboxBackend
     from .boxd_sandbox import BoxdSandbox, BoxdSandboxBackend
     from .boxlite_sandbox import BoxLiteSandbox, BoxLiteSandboxBackend
     from .browser_use import BrowserUse
     from .bubblewrap_sandbox import BubblewrappedWorkspace, BubblewrapWorkspace
     from .capability_creation import CapabilityCreation
-    from .cdp_browser import CDPBrowser, CDPDriver
+    from .cdp_browser import (
+        DEFAULT_ALLOWED_CDP_METHODS as CDP_BROWSER_DEFAULT_ALLOWED_METHODS,
+        DEFAULT_ALLOWLIST_REACH,
+        DEFAULT_RESOLVED_KINDS,
+        CDPBrowser,
+        CDPDriver,
+    )
     from .code_mode import CodeMode
     from .coder import BenchmarkInstructions, Coder
     from .compaction import (
+        DEFAULT_CONTEXT_WINDOW,
         ClampOversizedMessages,
         ClearToolResults,
         CompactOnRequest,
         DeduplicateFileReads,
         FallbackCompaction,
+        InContextCompaction,
         PruneToolResults,
         RelevanceCompaction,
         ReportContextUsage,
@@ -55,7 +66,14 @@ if TYPE_CHECKING:
     from .dynamic_workflow import DynamicWorkflow
     from .e2b_sandbox import E2BSandbox, E2BSandboxBackend
     from .exa import ExaAgent, ExaSearch
-    from .file_system import READ_ONLY_TOOL_NAMES, FileSystem
+    from .file_system import (
+        DEFAULT_TOOL_NAMES as FILE_SYSTEM_DEFAULT_TOOL_NAMES,
+        FILE_SYSTEM_TOOL_NAMES,
+        READ_ONLY_TOOL_NAMES,
+        RIPGREP_TOOL_NAMES,
+        FileSystem,
+    )
+    from .firecrawl import FirecrawlSearch
     from .github import GitHub
     from .goal import Goal, GoalVerifier
     from .google_workspace import GoogleWorkspace
@@ -71,7 +89,13 @@ if TYPE_CHECKING:
         OutputGuardrailFunc,
         StreamGuardrail,
         StreamGuardrailFunc,
+        StreamGuardrailPart,
+        ToolBlocked,
+        ToolCallInfo,
         ToolGuardrail,
+        ToolGuardrailFunc,
+        ToolResultGuardrailFunc,
+        ToolResultInfo,
     )
     from .ipython_code_mode import IPythonCodeMode
     from .keenable import KeenableSearch
@@ -89,12 +113,17 @@ if TYPE_CHECKING:
     from .opensandbox_sandbox import OpenSandbox, OpenSandboxBackend
     from .ordinal import Ordinal
     from .peers import Peers
-    from .permissions import Permissions
+    from .permissions import DEFAULT_ASK_COMMANDS, Permissions
     from .pgtask import PGTaskDurability
     from .pixeltable import Pixeltable
     from .plan_mode import DEFAULT_PLAN_MODE_INSTRUCTIONS, PlanMode, PlanModeGuard
     from .planning import Planning
-    from .playwright import PlaywrightBrowser
+    from .playwright import (
+        DEFAULT_ACTION_TIMEOUT_MS as PLAYWRIGHT_DEFAULT_ACTION_TIMEOUT_MS,
+        DEFAULT_MAX_CONTENT_TOKENS as PLAYWRIGHT_DEFAULT_MAX_CONTENT_TOKENS,
+        DEFAULT_NAVIGATION_TIMEOUT_MS as PLAYWRIGHT_DEFAULT_NAVIGATION_TIMEOUT_MS,
+        PlaywrightBrowser,
+    )
     from .posthog import PostHog
     from .prefect import PrefectDurability
     from .prompt_injection_defender import PromptInjectionDefender
@@ -108,9 +137,14 @@ if TYPE_CHECKING:
     from .report_remaining_budget import ReportRemainingBudget
     from .report_stale_files import ReportStaleFiles
     from .report_tool_errors import ReportToolErrors
-    from .require_verification import DEFAULT_REQUIRE_VERIFICATION_INSTRUCTIONS, RequireVerification
+    from .require_verification import (
+        DEFAULT_EDIT_COMMANDS,
+        DEFAULT_REQUIRE_VERIFICATION_INSTRUCTIONS,
+        DEFAULT_VERIFICATION_COMMANDS,
+        RequireVerification,
+    )
     from .researcher import DEFAULT_RESEARCHER_INSTRUCTIONS, Researcher
-    from .shell import LLM_API_KEY_ENV_PATTERNS, Shell
+    from .shell import LLM_API_KEY_ENV_PATTERNS, RUN_SCOPED_TOOL_NAMES, SHELL_TOOL_NAMES, Shell
     from .skills import Skills
     from .slack import Slack
     from .smart_search import SmartSearch
@@ -121,7 +155,7 @@ if TYPE_CHECKING:
     from .stackone import StackOne
     from .step_persistence import StepPersistence
     from .sub_agents import DelegationReports, SubAgent, SubAgents
-    from .system_reminders import SystemReminders
+    from .system_reminders import RestateChangedInstructions, SystemReminders
     from .temporal import TemporalDurability
     from .timers import Timers
     from .tool_bridge import ToolBridge
@@ -136,6 +170,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     'AbsurdDurability',
+    'AdaptiveReasoning',
     'Advisor',
     'AnnounceCurrentTime',
     'AnnounceWorkingDirectory',
@@ -145,6 +180,8 @@ __all__ = [
     'AWSLambdaDurability',
     'AzureDurableTaskDurability',
     'BackgroundTools',
+    'BedrockAgentCoreSandbox',
+    'BedrockAgentCoreSandboxBackend',
     'BenchmarkInstructions',
     'BoxdSandbox',
     'BoxdSandboxBackend',
@@ -170,6 +207,22 @@ __all__ = [
     'DEFAULT_REQUIRE_VERIFICATION_INSTRUCTIONS',
     'DEFAULT_RESEARCHER_INSTRUCTIONS',
     'DEFAULT_WRAP_UP_PROMPT',
+    'DEFAULT_ARTIFACT_PATTERNS',
+    'DEFAULT_ASK_COMMANDS',
+    'DEFAULT_CONTEXT_WINDOW',
+    'DEFAULT_EDIT_COMMANDS',
+    'DEFAULT_VERIFICATION_COMMANDS',
+    'FOLD_INTO_CODE_MODE',
+    'NATIVE_IN_CODE_MODE',
+    'RIPGREP_TOOL_NAMES',
+    'RUN_SCOPED_TOOL_NAMES',
+    'CDP_BROWSER_DEFAULT_ALLOWED_METHODS',
+    'DEFAULT_ALLOWLIST_REACH',
+    'DEFAULT_RESOLVED_KINDS',
+    'FILE_SYSTEM_DEFAULT_TOOL_NAMES',
+    'PLAYWRIGHT_DEFAULT_ACTION_TIMEOUT_MS',
+    'PLAYWRIGHT_DEFAULT_MAX_CONTENT_TOKENS',
+    'PLAYWRIGHT_DEFAULT_NAVIGATION_TIMEOUT_MS',
     'DayAI',
     'DaytonaSandbox',
     'DaytonaSandboxBackend',
@@ -187,7 +240,9 @@ __all__ = [
     'ExaAgent',
     'ExaSearch',
     'FallbackCompaction',
+    'FILE_SYSTEM_TOOL_NAMES',
     'FileSystem',
+    'FirecrawlSearch',
     'GitHub',
     'Goal',
     'GoalVerifier',
@@ -197,6 +252,7 @@ __all__ = [
     'GuardrailResult',
     'HarnessDeprecationWarning',
     'IPythonCodeMode',
+    'InContextCompaction',
     'InputBlocked',
     'InputGuardrail',
     'InputGuardrailFunc',
@@ -252,10 +308,12 @@ __all__ = [
     'RequireVerification',
     'Researcher',
     'ResetCompaction',
+    'RestateChangedInstructions',
     'Slack',
     'Timers',
     'SSHWorkspace',
     'SSHWorkspaceBackend',
+    'SHELL_TOOL_NAMES',
     'Shell',
     'Skills',
     'SlidingWindowCompaction',
@@ -269,6 +327,7 @@ __all__ = [
     'StepPersistence',
     'StreamGuardrail',
     'StreamGuardrailFunc',
+    'StreamGuardrailPart',
     'SubAgent',
     'SubAgents',
     'SummarizingCompaction',
@@ -277,9 +336,14 @@ __all__ = [
     'TieredCompaction',
     'ToolBridge',
     'ToolBudgets',
+    'ToolBlocked',
+    'ToolCallInfo',
     'ToolCallJudge',
     'ToolGuardrail',
+    'ToolGuardrailFunc',
     'ToolOutputLimits',
+    'ToolResultGuardrailFunc',
+    'ToolResultInfo',
     'TrajectoryJudge',
     'WarnNearLimits',
     'WarnOnCacheBusts',
@@ -292,6 +356,7 @@ __all__ = [
 
 _LAZY_EXPORTS = {
     'AbsurdDurability': 'absurd',
+    'AdaptiveReasoning': 'adaptive_reasoning',
     'Advisor': 'advisor',
     'AnnounceCurrentTime': 'announce_current_time',
     'AnnounceWorkingDirectory': 'announce_working_directory',
@@ -301,6 +366,8 @@ _LAZY_EXPORTS = {
     'AWSLambdaDurability': 'aws_lambda',
     'AzureDurableTaskDurability': 'azure_durable_task',
     'BackgroundTools': 'background_tools',
+    'BedrockAgentCoreSandbox': 'bedrock_agentcore_sandbox',
+    'BedrockAgentCoreSandboxBackend': 'bedrock_agentcore_sandbox',
     'BenchmarkInstructions': 'coder',
     'BoxdSandbox': 'boxd_sandbox',
     'BoxdSandboxBackend': 'boxd_sandbox',
@@ -331,6 +398,17 @@ _LAZY_EXPORTS = {
     'DEFAULT_REQUIRE_VERIFICATION_INSTRUCTIONS': 'require_verification',
     'DEFAULT_RESEARCHER_INSTRUCTIONS': 'researcher',
     'DEFAULT_WRAP_UP_PROMPT': 'wrap_up_at_limits',
+    'DEFAULT_ARTIFACT_PATTERNS': 'artifact_scanning',
+    'DEFAULT_ASK_COMMANDS': 'permissions',
+    'DEFAULT_CONTEXT_WINDOW': 'compaction',
+    'DEFAULT_EDIT_COMMANDS': 'require_verification',
+    'DEFAULT_VERIFICATION_COMMANDS': 'require_verification',
+    'FOLD_INTO_CODE_MODE': '_code_tools',
+    'NATIVE_IN_CODE_MODE': '_code_tools',
+    'RIPGREP_TOOL_NAMES': 'file_system',
+    'DEFAULT_ALLOWLIST_REACH': 'cdp_browser',
+    'DEFAULT_RESOLVED_KINDS': 'cdp_browser',
+    'RUN_SCOPED_TOOL_NAMES': 'shell',
     'DelegationReports': 'sub_agents',
     'DenyUnanswered': 'deny_unanswered',
     'DetectLoops': 'detect_loops',
@@ -343,7 +421,9 @@ _LAZY_EXPORTS = {
     'ExaAgent': 'exa',
     'ExaSearch': 'exa',
     'FallbackCompaction': 'compaction',
+    'FILE_SYSTEM_TOOL_NAMES': 'file_system',
     'FileSystem': 'file_system',
+    'FirecrawlSearch': 'firecrawl',
     'GitHub': 'github',
     'Goal': 'goal',
     'GoalVerifier': 'goal',
@@ -351,6 +431,7 @@ _LAZY_EXPORTS = {
     'Grain': 'grain',
     'GuardrailError': 'guardrails',
     'GuardrailResult': 'guardrails',
+    'InContextCompaction': 'compaction',
     'InputBlocked': 'guardrails',
     'InputGuardrail': 'guardrails',
     'InputGuardrailFunc': 'guardrails',
@@ -406,8 +487,10 @@ _LAZY_EXPORTS = {
     'RequireVerification': 'require_verification',
     'Researcher': 'researcher',
     'ResetCompaction': 'compaction',
+    'RestateChangedInstructions': 'system_reminders',
     'Slack': 'slack',
     'Timers': 'timers',
+    'SHELL_TOOL_NAMES': 'shell',
     'Shell': 'shell',
     'Skills': 'skills',
     'SlidingWindowCompaction': 'compaction',
@@ -423,6 +506,7 @@ _LAZY_EXPORTS = {
     'StepPersistence': 'step_persistence',
     'StreamGuardrail': 'guardrails',
     'StreamGuardrailFunc': 'guardrails',
+    'StreamGuardrailPart': 'guardrails',
     'SubAgent': 'sub_agents',
     'SubAgents': 'sub_agents',
     'SummarizingCompaction': 'compaction',
@@ -431,9 +515,14 @@ _LAZY_EXPORTS = {
     'TieredCompaction': 'compaction',
     'ToolBridge': 'tool_bridge',
     'ToolBudgets': 'tool_budgets',
+    'ToolBlocked': 'guardrails',
+    'ToolCallInfo': 'guardrails',
     'ToolCallJudge': 'tool_call_judge',
     'ToolGuardrail': 'guardrails',
+    'ToolGuardrailFunc': 'guardrails',
     'ToolOutputLimits': 'tool_output_limits',
+    'ToolResultGuardrailFunc': 'guardrails',
+    'ToolResultInfo': 'guardrails',
     'TrajectoryJudge': 'trajectory_judge',
     'WarnNearLimits': 'compaction',
     'WarnOnCacheBusts': 'warn_on_cache_busts',
@@ -459,11 +548,21 @@ _LAZY_EXPORTS = {
 }
 
 
+# Root names for subpackage constants whose own names are ambiguous at the root.
+_RENAMED_EXPORTS = {
+    'CDP_BROWSER_DEFAULT_ALLOWED_METHODS': ('cdp_browser', 'DEFAULT_ALLOWED_CDP_METHODS'),
+    'FILE_SYSTEM_DEFAULT_TOOL_NAMES': ('file_system', 'DEFAULT_TOOL_NAMES'),
+    'PLAYWRIGHT_DEFAULT_ACTION_TIMEOUT_MS': ('playwright', 'DEFAULT_ACTION_TIMEOUT_MS'),
+    'PLAYWRIGHT_DEFAULT_MAX_CONTENT_TOKENS': ('playwright', 'DEFAULT_MAX_CONTENT_TOKENS'),
+    'PLAYWRIGHT_DEFAULT_NAVIGATION_TIMEOUT_MS': ('playwright', 'DEFAULT_NAVIGATION_TIMEOUT_MS'),
+}
+
+
 def __getattr__(name: str) -> object:
-    module_name = _LAZY_EXPORTS.get(name)
+    module_name, attr = _RENAMED_EXPORTS.get(name) or (_LAZY_EXPORTS.get(name), name)
     if module_name is not None:
         from importlib import import_module
 
         module = import_module(f'.{module_name}', __name__)
-        return getattr(module, name)
+        return getattr(module, attr)
     raise AttributeError(f'module {__name__!r} has no attribute {name!r}')

@@ -1,6 +1,5 @@
 from __future__ import annotations as _annotations
 
-import os
 import re
 from typing import overload
 
@@ -42,6 +41,8 @@ _FIREWORKS_P_VERSION_RE = re.compile(r'(?<=\d)p(?=\d)')
 
 class FireworksProvider(_OpenAISDKProvider):
     """Provider for Fireworks AI API."""
+
+    credential_env_vars = ('FIREWORKS_API_KEY',)
 
     @property
     def name(self) -> str:
@@ -119,7 +120,7 @@ class FireworksProvider(_OpenAISDKProvider):
         http_client: _OpenAIHTTPClient | None = None,
     ) -> None:
         api_key = secret_value(api_key)
-        api_key = api_key or os.getenv('FIREWORKS_API_KEY')
+        api_key = api_key or self.credential_from_env()
         if not api_key and openai_client is None:
             raise UserError(
                 'Set the `FIREWORKS_API_KEY` environment variable or pass it via `FireworksProvider(api_key=...)`'

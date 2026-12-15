@@ -59,14 +59,15 @@ From simple typed data extraction to complex, long-running multi-agent collabora
     pip/uv-add pydantic-ai "pydantic-ai-harness[coder]"
     ```
 
-    ```python {test="skip" lint="skip"}
+    ```python {test="skip - uses Coder from pydantic-ai-harness and opens an interactive CLI" lint="skip"}
     from pydantic_ai import Agent
-    from pydantic_ai.capabilities import WebSearch
+    from pydantic_ai.capabilities import LocalWorkspace, WebSearch
     from pydantic_ai_harness import Advisor, Coder
 
     agent = Agent(
         '{{ anthropic:xlarge }}',
         capabilities=[
+            LocalWorkspace('.'),  # or a sandbox: DockerContainer(), E2BSandbox(), ModalSandbox(), ...
             Coder(),  # files, shell, repo context, sub-agents, context management
             WebSearch(),  # look up docs and error messages on the web
             Advisor('{{ openai:medium }}'),  # a second opinion from another model when stuck
@@ -75,11 +76,16 @@ From simple typed data extraction to complex, long-running multi-agent collabora
     agent.to_cli_sync()
     ```
 
+    The agent needs a workspace: without one a run fails at its start. `LocalWorkspace` works in a directory on this
+    machine; swap it for any of the [supported workspaces](workspace.md#supported-workspaces), from a local Docker
+    container or micro-VM to a Modal, E2B, Daytona or Render sandbox, and the agent's commands run there instead.
+
     [`Coder`](https://pydantic.dev/docs/ai/harness/coder/) is a regular [combined capability](capabilities/custom.md#composition-and-middleware-semantics), not a black box: use it whole, or use the blocks it bundles directly; the two are equivalent:
 
-    ```python {test="skip" lint="skip"}
+    ```python {test="skip - fragment: FileSystem and the other blocks come from pydantic-ai-harness" lint="skip"}
     capabilities = [
-        FileSystem('.'), Shell(cwd='.'), RepoContext(), SubAgents(...),
+        LocalWorkspace('.'),
+        FileSystem(), Shell(), RepoContext(), SubAgents(...),
         ClearToolResults(), ToolOutputLimits(), RepairToolArguments(),
     ]
     ```
@@ -181,7 +187,7 @@ From simple typed data extraction to complex, long-running multi-agent collabora
     pip/uv-add "pydantic-ai[openai-realtime]"
     ```
 
-    ```python {test="skip" lint="skip"}
+    ```python {test="skip - voice session with your microphone and speaker; microphone_chunks and play_audio are placeholders" lint="skip"}
     import asyncio
 
     from pydantic_ai import Agent
@@ -407,7 +413,7 @@ Pydantic AI is [OpenTelemetry](https://opentelemetry.io/)-native: the [Instrumen
 
 Even a simple agent with just a handful of tools can result in a lot of back-and-forth with the LLM, making it nearly impossible to be confident of what's going on just from reading the code. To watch the runs above in action, run `uvx logfire-cli wizard --task pydantic-ai` once from your project. It [sets up Logfire](logfire.md#using-logfire) and has your coding agent add the following instrumentation:
 
-```python {title="bank_support_with_logfire.py" hl_lines="6-10" test="skip" lint="skip"}
+```python {title="bank_support_with_logfire.py" hl_lines="6-10" test="skip - abridged with ... from the bank support example" lint="skip"}
 ...
 from pydantic_ai import Agent, RunContext
 
@@ -490,7 +496,7 @@ Or [install Pydantic AI](install.md), choose a model with the [Pydantic AI Model
 Everything you need to ship production-grade AI agents:
 
 - [Pydantic Validation](https://pydantic.dev/docs/validation/latest/): the validation layer underneath all of it
-- [Pydantic AI Harness](https://pydantic.dev/docs/ai/harness/): the official capability library and harness, from single capabilities to complete agents
+- [Pydantic AI Harness](https://pydantic.dev/docs/ai/harness/): the Harness SDK of ready-made capabilities and complete agents
 - [Pydantic Logfire](https://pydantic.dev/logfire): AI-first, full-stack observability
 - [Pydantic AI Gateway](gateway.md): one key for every model, with cost monitoring and spending limits
 - [Pydantic Evals](evals.md): evaluate any Python function, agents included, from final outputs to [tool-call trajectories](evals/evaluators/agentic.md), on datasets or [live traffic](evals/online-evaluation.md) (with [production evals on Logfire](https://pydantic.dev/logfire/evals))

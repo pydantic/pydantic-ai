@@ -15,9 +15,10 @@ exiting or reloading Pax cancels them too.
 
 import asyncio
 import copy
+import logging
 import time
 from collections.abc import AsyncGenerator, Awaitable, Callable, Iterable, Sequence
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from typing import Generic, TypeVar
 
@@ -52,6 +53,10 @@ _STATUS_STYLES: dict[ForkStatus, str] = {
     'cancelled': theme.MUTED,
 }
 _PROMPT_PREVIEW = 60
+_HOOK_TIMEOUT = 5
+"""Seconds a cancelled fork gives each of its `turn_end` and `fork_end` hooks."""
+_CLOSE_TIMEOUT = 4 * _HOOK_TIMEOUT
+"""Seconds `Forks.close` waits for forks to unwind: the model close and both hooks, with room to spare."""
 
 
 @dataclass(kw_only=True)
@@ -100,6 +105,20 @@ def _activity_style(activity: str) -> str:
     if activity == 'responding':
         return theme.sgr(theme.SUCCESS)
     return theme.sgr(theme.MUTED)
+
+
+def _forget_cancellation(task: 'asyncio.Task[None]') -> None:
+    """Let a cancelled fork's task drop the `CancelledError` it keeps, whose traceback holds the fork's session.
+
+    Deferred until its waiters have read it: reading it first loses the message anyio recognizes its cancel scope by.
+    """
+    if task.cancelled():
+        task.get_loop().call_soon(_read_cancellation, task)
+
+
+def _read_cancellation(task: 'asyncio.Task[None]') -> None:
+    with suppress(asyncio.CancelledError):
+        task.exception()
 
 
 def failure_line(error: BaseException) -> str:
@@ -265,6 +284,7 @@ class Forks(Generic[DepsT, OutputT]):
             task=asyncio.create_task(self._run(fork_id, session, prompt), name=f'fork-{fork_id}'),
             progress=progress,
         )
+        record.task.add_done_callback(_forget_cancellation)
         self._records[fork_id] = record
         return (
             f'fork #{fork_id} ({record.model}) started in the background. '
@@ -292,18 +312,28 @@ class Forks(Generic[DepsT, OutputT]):
             return []
 
     async def _run(self, fork_id: int, session: Session[DepsT, OutputT], prompt: str) -> None:
+        # Nothing awaits a fork, and its task would keep a failure's traceback, and so its session, alive.
+        try:
+            await self._run_and_report(fork_id, session, prompt)
+        except Exception:
+            logging.getLogger(__name__).exception('fork #%d failed reporting its end', fork_id)
+
+    async def _run_and_report(self, fork_id: int, session: Session[DepsT, OutputT], prompt: str) -> None:
         with session_context(session.summary.id):
             try:
-                result = await session.prompt(prompt)
-                # A fork gets no next prompt or runtime close, so retry a locked end-of-turn save now.
-                await session.save_unsaved_turn()
+                try:
+                    result = await session.prompt(prompt)
+                    # A fork gets no next prompt or runtime close, so retry a locked end-of-turn save now.
+                    await session.save_unsaved_turn()
+                finally:
+                    await session.close_models()
             except asyncio.CancelledError:
                 record = self._finish(fork_id, 'cancelled', session)
                 self._notify(f'{record.tag} cancelled after {record.elapsed:.1f}s', theme.MUTED)
-                with move_on_after(5, shield=True):
+                with move_on_after(_HOOK_TIMEOUT, shield=True):
                     await self._fire(TurnEnd(text=prompt, outcome='cancelled'))
                 # Its own budget, so a slow `turn_end` handler cannot cost the page the cancelled fork.
-                with move_on_after(5, shield=True):
+                with move_on_after(_HOOK_TIMEOUT, shield=True):
                     await self._fire(ForkEnd(fork=record.info(self._clock())))
                 raise
             except Exception as exc:  # noqa: BLE001 -- a failed fork reports and never reaches the shell.
@@ -400,11 +430,19 @@ class Forks(Generic[DepsT, OutputT]):
         return len(running)
 
     async def close(self) -> None:
-        """Cancel and join every fork task, including ones waiting to print."""
+        """Cancel and join every fork task, including ones waiting to print.
+
+        Shielded, so forks finish their cleanup even when the caller is cancelled, and bounded by `_CLOSE_TIMEOUT`,
+        so a fork that swallows its cancellation cannot hang shutdown.
+        """
         tasks = [record.task for record in self._records.values() if not record.task.done()]
+        if not tasks:
+            # No timer then: a cancelled one keeps its context, and so this session, until it would have fired.
+            return
         for task in tasks:
             task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
+        with move_on_after(_CLOSE_TIMEOUT, shield=True):
+            await asyncio.gather(*tasks, return_exceptions=True)
 
     def status_command(self, args: list[str]) -> str:
         """`/forks`: print the table and return the totals line."""
