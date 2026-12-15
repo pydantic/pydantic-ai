@@ -282,7 +282,7 @@ def test_a_turn_streams_to_the_browser(make_web: 'MakeWeb', monkeypatch: pytest.
         assert [usage.requests for usage in live][-1] == 1, 'the second request reports only once the run ends'
         assert live[-1].input_tokens > 0
         settled, changed = receive_until(socket, SessionsChanged)
-        assert changed.saved_in == str(web_.plugin.service.default().session.workspace)
+        assert changed.saved_in == str(web_.plugin.service.default().session.directory)
         final = [message.status for message in settled if isinstance(message, StatusChanged)][-1]
         assert final.run is None and final.output_tokens == end.usage.output_tokens
         # A browser connecting now sees the finished turn as history, with its usage line.
