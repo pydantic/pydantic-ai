@@ -1785,10 +1785,10 @@ class _FakeParticipant:
         attributes: dict[str, str] | None = None,
         tracks: list[_FakeTrack | None] | None = None,
         *,
-        kind: rtc.ParticipantKind.ValueType = rtc.ParticipantKind.PARTICIPANT_KIND_AGENT,
+        kind: rtc.ParticipantKind.ValueType | None = None,
     ) -> None:
         self.identity = identity
-        self.kind = kind
+        self.kind = rtc.ParticipantKind.PARTICIPANT_KIND_AGENT if kind is None else kind
         self.attributes = attributes or {}
         self.track_publications = {f'pub_{i}': _FakePub(t) for i, t in enumerate(tracks or [])}
         self.published_data: list[tuple[bytes, bool, str]] = []
