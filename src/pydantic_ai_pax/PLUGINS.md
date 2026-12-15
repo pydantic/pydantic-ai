@@ -1374,9 +1374,10 @@ conversation. On `--resume`, Pax restores the group from the saved load or, even
 prompt, from the conversation's plugin modes in the same settings database.
 Reloading it appends what changed; disabling it appends a withdrawal note, which doesn't remove the
 earlier text from the history. Only a capability that contributes instructions alone joins the
-group; one returned as a function, deferred itself, with tools, lowered below operator authority, or
+group; one returned as a function, deferred itself, with tools, declaring a class authority below operator, or
 overriding any hook stays bound as before, since a group member's hooks apply only while the group
-is loaded. Unloading or reloading a plugin loaded before the conversation began still changes the
+is loaded. An instance lowered via `with_authority` can join, but its instructions still arrive
+as framed data. Unloading or reloading a plugin loaded before the conversation began still changes the
 instructions. With `--agent`, an agent that has no on-demand capability gains the `load_capability`
 tool when the first such group is bound, which moves the prefix once.
 

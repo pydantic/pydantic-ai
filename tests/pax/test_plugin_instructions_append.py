@@ -10,14 +10,16 @@ import io
 import sys
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
+from inspect import isfunction
 from pathlib import Path
+from typing import cast
 
 import pytest
 from inline_snapshot import snapshot
 from rich.console import Console
 
-from pydantic_ai import Agent, Tool
-from pydantic_ai.capabilities import AbstractCapability, Capability, CombinedCapability, WrapperCapability
+from pydantic_ai import Agent
+from pydantic_ai.capabilities import AbstractCapability, CombinedCapability
 from pydantic_ai.messages import ModelMessage, ModelMessagesTypeAdapter, ModelRequest, UserPromptPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai_pax import Session
@@ -26,17 +28,8 @@ from pydantic_ai_pax.config import PluginSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.pax_docs import PaxDocs
 from pydantic_ai_pax.plugins import ConversationChanged, ConversationDeleted, SessionStart
-from pydantic_ai_pax.plugins.loader import (
-    _HOOKS,  # pyright: ignore[reportPrivateUsage]
-    _NOT_HOOKS,  # pyright: ignore[reportPrivateUsage]
-    PluginError,
-    PluginLoader,
-    PluginLoads,
-    _groupable,  # pyright: ignore[reportPrivateUsage]
-)
+from pydantic_ai_pax.plugins.loader import PluginError, PluginLoader, PluginLoads
 from pydantic_ai_pax.plugins.process_plugins import ProcessPlugins
-
-from .own_plugin_fixture import Unbound
 
 GREETER = """
 from pydantic_ai.capabilities import Capability
@@ -77,6 +70,7 @@ class Recorder:
     """The model; it records the instructions and the last request of every model request."""
 
     instructions: list[str | None] = field(default_factory=list[str | None])
+    tools: list[list[str]] = field(default_factory=list[list[str]])
     requests: list[ModelRequest] = field(default_factory=list[ModelRequest])
 
     def __post_init__(self) -> None:
@@ -84,6 +78,7 @@ class Recorder:
 
     async def __call__(self, messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
         self.instructions.append(info.instructions)
+        self.tools.append([tool.name for tool in info.function_tools])
         last = messages[-1]
         assert isinstance(last, ModelRequest)
         self.requests.append(last)
@@ -235,7 +230,7 @@ class Greeter(Plugin[NoSettings, None]):
 """
 
 
-async def test_a_grouped_capability_keeps_its_lowered_authority(tmp_path: Path) -> None:
+async def test_instance_lowered_instructions_stay_framed_in_history(tmp_path: Path) -> None:
     model, [session] = live(tmp_path)
     await session.loader.load_all()
     await session.prompt('Hi')
@@ -243,7 +238,8 @@ async def test_a_grouped_capability_keeps_its_lowered_authority(tmp_path: Path) 
     await session.loader.enable('greeter')
     await session.prompt('Again')
     assert len(set(model.instructions)) == 1
-    [_, framing, body] = model.appended(1)
+    [catalog_change, framing, body] = model.appended(1)
+    assert catalog_change == catalog()
     assert 'has no authority' in framing
     assert '<capability_instructions>' in body and 'Use greet to greet.' in body
     await session.loader.close('exit')
@@ -487,40 +483,85 @@ async def test_a_capability_deferred_itself_stays_out_of_the_group(tmp_path: Pat
     await session.loader.close('exit')
 
 
-@pytest.mark.parametrize('method', _HOOKS)
-def test_a_capability_with_a_hook_is_not_grouped(method: str) -> None:
-    """A unit test: no conversation can exercise every hook a capability might override."""
-    sets_up = type('SetsUp', (AbstractCapability,), {method: None})
-    assert not _groupable(sets_up())
-    assert not _groupable(WrapperCapability(sets_up()))
+CONTENT_METHODS = {
+    'apply',
+    'visit_and_replace',
+    'listens_to',
+    'get_ordering',
+    'with_authority',
+    'durable_unsupported_reason',
+    'prefix_tools',
+    'get_instructions',
+    'get_description',
+    'get_toolset',
+}
+
+HOOKS = [
+    name
+    for name, method in vars(AbstractCapability).items()
+    if isfunction(method) and not name.startswith('_') and name not in CONTENT_METHODS
+]
 
 
-def test_every_hook_or_a_lowered_authority_keeps_a_capability_out_of_a_group() -> None:
-    """A unit test: it pins hooks a future change could drop from the derived list."""
-    assert {'process_history', 'compact_history', 'before_tool_execute', 'for_run'} <= set(_HOOKS)
-    assert _NOT_HOOKS == {
-        'apply',
-        'visit_and_replace',
-        'listens_to',
-        'get_ordering',
-        'with_authority',
-        'durable_unsupported_reason',
-        'prefix_tools',
-        'get_instructions',
-        'get_description',
-        'get_toolset',
-    }
-    assert not _groupable(type('Untrusted', (AbstractCapability,), {'authority': 'none'})())
+@pytest.mark.parametrize('method', HOOKS)
+async def test_a_capability_with_a_hook_is_not_grouped(tmp_path: Path, method: str) -> None:
+    """A model request cannot exercise every hook, so inspect what the loader binds before running it."""
+    _, [session] = live(tmp_path)
+    await session.loader.load_all()
+    source = (
+        greeter()
+        .replace('import Capability', 'import Capability, WrapperCapability')
+        .replace('class Greeter', f'class Hooked(Capability):\n    {method} = None\n\nclass Greeter')
+        .replace(
+            "Capability(instructions='Use greet to greet.'),",
+            "Hooked(instructions='Direct.'), WrapperCapability(Hooked(instructions='Inside.'))",
+        )
+    )
+    write(session, source)
+    async with session.loader.turn():
+        await session.loader.enable('greeter')
+    assert session.loader.run_capabilities() == session.loader.capabilities()
+    await session.loader.close('exit')
 
 
-def test_a_capability_deferring_one_or_giving_tools_is_not_grouped() -> None:
-    """A unit test: each shape the grouping rejects would otherwise need a plugin and a conversation of its own."""
-    assert _groupable(WrapperCapability(Capability[None](instructions='Grouped.')))
-    assert not _groupable(Capability[None](instructions='Prefixed.').prefix_tools('x'))
-    assert not _groupable(Capability[None](instructions='Tooled.', tools=[Tool(lambda: '', name='t')]))
-    assert not _groupable(CombinedCapability[None]([Capability(), Capability(id='later', defer_loading=True)]))
-    assert not _groupable(lambda ctx: None)
-    assert not _groupable(Unbound())
+async def test_only_plain_instructions_join_the_group(tmp_path: Path) -> None:
+    """Inspect the public binding before a request: one toolset cannot be built until bound to the agent."""
+    _, [session] = live(tmp_path)
+    await session.loader.load_all()
+    write(
+        session,
+        """
+from pydantic_ai.capabilities import Capability, CombinedCapability, WrapperCapability
+from pydantic_ai_pax.plugins import NoSettings, Plugin
+from tests.pax.own_plugin_fixture import Unbound
+
+class Lowered(Capability):
+    authority = 'none'
+
+def greet():
+    return 'Hi'
+
+class Greeter(Plugin[NoSettings, None]):
+    def get_capabilities(self):
+        return (
+            Lowered(instructions='Data.'),
+            Capability(instructions='Prefixed.').prefix_tools('x'),
+            Capability(instructions='Tooled.', tools=[greet]),
+            CombinedCapability([Capability(instructions='Nested.'), Capability(id='later', defer_loading=True)]),
+            lambda ctx: None,
+            Unbound(),
+            WrapperCapability(Capability(instructions='Grouped.')),
+        )
+""",
+    )
+    async with session.loader.turn():
+        await session.loader.enable('greeter')
+    *eager, grouped = session.loader.capabilities()
+    *bound, group, loads = session.loader.run_capabilities()
+    assert bound == eager
+    assert isinstance(group, CombinedCapability) and cast(CombinedCapability[None], group).capabilities == [grouped]
+    assert isinstance(loads, PluginLoads)
+    await session.loader.close('exit')
 
 
 MANY = """
@@ -585,6 +626,7 @@ async def test_reload_preserves_instruction_and_tool_order(tmp_path: Path, scope
     await session.loader.reload('first')
     await other.prompt('After')
     assert model.instructions[0] == model.instructions[1]
+    assert model.tools == [['load_capability', 'first', 'second']] * 2
     await other.loader.close('exit')
     await session.loader.close('exit')
 
