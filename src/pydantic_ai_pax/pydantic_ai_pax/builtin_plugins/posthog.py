@@ -220,7 +220,7 @@ class PostHogPlugin(Plugin[PostHogSettings]):
         if self.settings.auth == 'browser':
             await warn_if_signed_out(browser(self.settings), self.host.console)
             return
-        usable = _usable_key()
+        usable = await anyio.to_thread.run_sync(_usable_key, abandon_on_cancel=True)
         if isinstance(usable, str):
             # Loading anyway keeps the settings menu available; each run fails closed until a key is chosen.
             self.host.warn(usable)
