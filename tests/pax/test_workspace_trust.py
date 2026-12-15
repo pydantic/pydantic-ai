@@ -41,7 +41,13 @@ from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings, load_project_settings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.runtime.process import PaxProcess
-from pydantic_ai_pax.runtime.session import ConversationWorkspace, Session, folder_authority, run_folder_authority
+from pydantic_ai_pax.runtime.session import (
+    ConversationWorkspace,
+    Session,
+    agent_workspace,
+    folder_authority,
+    run_folder_authority,
+)
 from pydantic_ai_pax.runtime.session_runtime import PINNED_TRUST_NOTE, SessionRuntime, create_shell
 from pydantic_ai_pax.runtime.session_workspace import SessionWorkspace
 from pydantic_ai_pax.runtime.workspace_trust import (
@@ -762,6 +768,24 @@ async def test_stock_agent_deferred_and_unrelated_wrappers_compose_with_trust(tm
         assert probe.seen == ['none', 'operator']
         assert vendor_seen == ['none', 'none']
         assert own.authority == 'operator'
+    finally:
+        await shell.close('exit')
+
+
+def test_run_workspace_is_not_promoted(tmp_path: Path) -> None:
+    own = LocalWorkspace[None](tmp_path)
+    assert agent_workspace([own], tmp_path) is not None
+    assert agent_workspace([own], tmp_path, run_level=[own]) is None
+
+
+async def test_non_default_workspace_keeps_its_authority(tmp_path: Path) -> None:
+    store = SettingsStore(tmp_path / 'config.db')
+    store.set_workspace_trust(tmp_path.resolve(), trusted=True)
+    own = LocalWorkspace[None](tmp_path, authority='user')
+    shell, probe = agent_shell(tmp_path, store, own, agent_folder=tmp_path.resolve())
+    try:
+        await shell.session.prompt('trusted')
+        assert probe.seen == ['user']
     finally:
         await shell.close('exit')
 
