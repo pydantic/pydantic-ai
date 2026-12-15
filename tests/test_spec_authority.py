@@ -459,4 +459,4 @@ def test_an_operator_spec_can_still_name_instrumentation():
     agent = Agent.from_spec(
         {'model': 'test', 'capabilities': [{'Instrumentation': {'include_content': False}}]}, authority='operator'
     )
-    assert any(isinstance(c, Instrumentation) for c in agent._root_capability.capabilities)  # pyright: ignore[reportPrivateUsage]
+    assert any(isinstance(c, Instrumentation) for c in agent.root_capability.capabilities)
