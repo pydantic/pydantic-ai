@@ -88,7 +88,7 @@ Every part of a capability bundle activates together as a single unit:
 
 ### Connecting waits for the load {#connecting-waits-for-the-load}
 
-A deferred capability costs nothing until it's loaded. Its toolsets aren't entered or listed before that, so an [MCP server](mcp.md) isn't connected to, a container or browser a toolset manages isn't started, and a [dynamic toolset](../toolsets.md#dynamically-building-a-toolset)'s function doesn't run. A run that never loads the capability never touches any of it, and a server that is down can't fail that run.
+A deferred capability costs nothing until it's loaded. Its toolsets aren't entered before that, and its tools aren't offered, so an [MCP server](mcp.md) isn't connected to, a container or browser a toolset manages isn't started, and a [dynamic toolset](../toolsets.md#dynamically-building-a-toolset)'s function doesn't run. A run that never loads the capability never touches any of it, and a server that is down can't fail that run. The one exception is a toolset that lists its tools without being entered, such as a function toolset: its tools (and their `prepare` callbacks) are still listed each step to read their tool kinds, though they aren't offered until the load.
 
 The toolsets are entered once, when the capability becomes active, and exit when the run ends:
 
