@@ -5,10 +5,6 @@ an API key, not refresh tokens, and uses PKCE rather than an OAuth state field.
 """
 
 import asyncio
-import base64
-import hashlib
-import secrets
-import webbrowser
 from collections.abc import Callable
 from functools import partial
 from urllib.parse import parse_qs, urlencode, urlparse
@@ -22,7 +18,8 @@ from rich.style import Style
 from rich.text import Text
 
 from pydantic_ai.exceptions import UserError
-from pydantic_ai_pax.auth import ReadLine
+from pydantic_ai_pax.auth import ReadLine, callback_or_paste
+from pydantic_ai_pax.pkce import pkce_pair
 from pydantic_ai_pax.ui.browser import open_browser
 from pydantic_ai_pax.ui.prompt import line_input
 from pydantic_ai_pax.ui.rendering import theme
@@ -71,8 +68,7 @@ class OpenRouterAuth:
 
     async def login(self) -> SecretStr:
         """Return a key without saving it; cancellation leaves existing credentials alone."""
-        verifier = secrets.token_urlsafe(64)
-        challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode('ascii')).digest()).rstrip(b'=').decode()
+        verifier, challenge = pkce_pair()
         code: asyncio.Future[str] = asyncio.get_running_loop().create_future()
         handlers: set[asyncio.Task[None]] = set()
 
@@ -95,7 +91,6 @@ class OpenRouterAuth:
                 'code_challenge_method': 'S256',
             }
         )
-        paste: asyncio.Task[str] | None = None
         try:
             async with server:
                 with fail_after(self.timeout):
@@ -104,28 +99,16 @@ class OpenRouterAuth:
                         style=theme.color(theme.INFO),
                     )
                     self.console.print(Text(url, style=Style(link=url)), highlight=False)
-                    try:
-                        opened = await anyio.to_thread.run_sync(self.open_browser, url, abandon_on_cancel=True)
-                    except webbrowser.Error:
-                        opened = False
-                    if not opened:
+                    if not await anyio.to_thread.run_sync(self.open_browser, url, abandon_on_cancel=True):
                         self.console.print('Open the URL above manually.', style=theme.color(theme.WARNING))
-                    paste = asyncio.create_task(self._paste())
-                    done, _ = await asyncio.wait({code, paste}, return_when=asyncio.FIRST_COMPLETED)
-                    received = code.result() if code in done else paste.result()
+                    received = await callback_or_paste(code, self._paste(), console=self.console)
                     return await self.exchange(code=received, verifier=verifier)
         except TimeoutError:
             raise UserError('OpenRouter login timed out. Connect again through /model add > openrouter.') from None
         finally:
-            code.cancel()
-            tasks: list[asyncio.Task[None] | asyncio.Task[str]] = [*handlers]
-            if paste is not None:
-                tasks.append(paste)
-            for task in tasks:
+            for task in (code, *handlers):
                 task.cancel()
             await asyncio.gather(*handlers, return_exceptions=True)
-            if paste is not None:
-                await asyncio.gather(paste, return_exceptions=True)
             await asyncio.gather(code, return_exceptions=True)
 
     async def _paste(self) -> str:

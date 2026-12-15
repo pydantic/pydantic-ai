@@ -11,6 +11,7 @@ from rich.console import Console
 from pydantic_ai.exceptions import UserError
 from pydantic_ai_pax.models import openrouter
 from pydantic_ai_pax.ui.menus.model_menu import open_add_model_menu
+from tests.pax.dialog_script import Answer, Back, Type, script_command_dialogs
 from tests.pax.menu_script import QUIET, make_context
 
 
@@ -42,25 +43,17 @@ def test_url_and_credentials() -> None:
     assert openrouter.model('openrouter:my/model').model_name == 'my/model'
 
 
-@pytest.mark.parametrize('outcome', ['ok', 'cancel', 'eof', 'args', 'empty'])
+@pytest.mark.parametrize('outcome', ['ok', 'cancel', 'back', 'args', 'empty'])
 async def test_connect(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome: str) -> None:
     context, _ = make_context(tmp_path)
-    values = iter(['' if outcome == 'empty' else 'secret'])
-
-    class Prompt:
-        async def prompt_async(self, label: str, *, is_password: bool = False) -> str:
-            if outcome == 'eof':
-                raise EOFError
-            if 'API key' in label:  # pragma: no branch
-                assert is_password
-            return next(values)
+    answers: dict[str, list[Answer]] = {'back': [Back()], 'args': [], 'empty': [Type(text='  ')]}
+    dialogs = script_command_dialogs(monkeypatch, answers.get(outcome, [Type(text='secret')]))
 
     async def discovery(connection: openrouter.Connection) -> list[str]:
         return ['my/model']
 
     keys = iter(['down', 'enter'])
     monkeypatch.setattr(openrouter, 'menu_key', lambda: next(keys))
-    monkeypatch.setattr(openrouter, 'PromptSession', Prompt)
     monkeypatch.setattr(openrouter, 'discover', discovery)
 
     def choose(names: list[str]) -> str | None:
@@ -70,14 +63,13 @@ async def test_connect(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome:
     if outcome == 'args':
         with pytest.raises(ValueError, match='Usage'):
             await openrouter.connect(context, ['secret'], console=QUIET)
-    elif outcome == 'empty':
-        with pytest.raises(ValueError, match='required'):
-            await openrouter.connect(context, [], console=QUIET)
     else:
         result = await openrouter.connect(context, [], console=QUIET)
         assert result == ('Saved model. Applied.' if outcome == 'ok' else 'Connection cancelled.')
+        assert [asked.secret for asked in dialogs.asked] == [True]
         if outcome == 'ok':
             assert context.settings.model == 'openrouter:my/model'
+            assert openrouter.model('openrouter:my/model').client.api_key == 'secret'
 
 
 @pytest.mark.parametrize('action', ['browse', 'configure', None])

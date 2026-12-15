@@ -10,7 +10,6 @@ plugins panel.
 
 import re
 import threading
-import webbrowser
 from collections.abc import Callable, Sequence
 from dataclasses import replace
 from typing import Generic, Literal
@@ -330,7 +329,7 @@ async def _gh_login(hostname: str, show: Callable[[str], None], messages: list[s
         if not isinstance(login, GhLogin):
             return  # A failure, or `None` once stopped, which nothing awaits by then.
         show(f'Enter {login.code} at {login.url}')
-        await anyio.to_thread.run_sync(_open, login.url, abandon_on_cancel=True)
+        await anyio.to_thread.run_sync(OPEN_BROWSER, login.url, abandon_on_cancel=True)  # The URL is on screen.
         messages.append(await anyio.to_thread.run_sync(login.finish, abandon_on_cancel=True))
     finally:
         stop.set()
@@ -338,13 +337,6 @@ async def _gh_login(hostname: str, show: Callable[[str], None], messages: list[s
             for login in started:
                 if login.process.poll() is None:
                     await anyio.to_thread.run_sync(login.cancel)
-
-
-def _open(url: str) -> None:
-    try:
-        OPEN_BROWSER(url)
-    except webbrowser.Error:
-        pass  # The URL is on screen.
 
 
 async def _pick_host(source: GitHubSource[DepsT], dialogs: Dialogs) -> list[str]:

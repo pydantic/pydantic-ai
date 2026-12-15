@@ -345,7 +345,7 @@ def test_plugins_all_exports_curated_public_surface() -> None:
         'PluginSettingsError': loader.PluginSettingsError,
         'SIGNING_IN': sign_in.SIGNING_IN,
         'SUBCOMMANDS': sign_in.SUBCOMMANDS,
-        'prompt_api_key': api_keys.prompt_api_key,
+        'prompt_api_key': api_keys.prompt_api_key,  # pyright: ignore[reportDeprecated]
         'save_key': api_keys.save_key,
     }
     assert documented.keys() <= set(plugins_module.__all__)

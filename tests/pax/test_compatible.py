@@ -21,6 +21,7 @@ from pydantic_ai_pax.config.credential_store import save_credentials
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.models import compatible
 from pydantic_ai_pax.ui.menus.model_menu import ModelSettingsSource, open_add_model_menu
+from tests.pax.dialog_script import Type, script_command_dialogs
 from tests.pax.menu_script import QUIET, make_context
 
 
@@ -73,15 +74,13 @@ def test_url_and_credentials() -> None:
 @pytest.mark.parametrize('outcome', ['ok', 'cancel', 'eof'])
 async def test_connect(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome: str) -> None:
     context, _ = make_context(tmp_path)
-    values = iter(['http://localhost:8000', 'secret'])
+    script_command_dialogs(monkeypatch, [] if outcome == 'eof' else [Type(text='secret')])
 
     class Prompt:
-        async def prompt_async(self, label: str, *, is_password: bool = False) -> str:
+        async def prompt_async(self, label: str) -> str:
             if outcome == 'eof':
                 raise EOFError
-            if 'Token' in label:
-                assert is_password
-            return next(values)
+            return 'http://localhost:8000'
 
     async def discovery(connection: compatible.Connection, *, provider: str) -> dict[str, int | None]:
         return {'my/model': None}
@@ -97,6 +96,7 @@ async def test_connect(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome:
     assert result == ('Saved model. Applied.' if outcome == 'ok' else 'Connection cancelled.')
     if outcome == 'ok':
         assert context.settings.model == 'openai-compatible:my/model'
+        assert api_keys.load_keys()['OPENAI_COMPATIBLE'].get_secret_value() == 'secret'
 
 
 @pytest.mark.parametrize('action', ['browse', 'configure', None])

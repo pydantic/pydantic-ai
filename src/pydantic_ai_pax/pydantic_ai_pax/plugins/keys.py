@@ -9,15 +9,16 @@ import concurrent.futures
 from collections.abc import Callable, Coroutine
 from dataclasses import dataclass, field
 from functools import partial
-from typing import ClassVar, TypeVar
+from typing import ClassVar, Literal, TypeVar
 
 from anyio import to_thread
-from pydantic import BaseModel, ValidationError
+from pydantic import ValidationError
 
 from pydantic_ai.exceptions import UserError
 from pydantic_ai_pax.config.api_keys import (
     KeyExistsError,
     KeyReference,
+    SavedKeyRef,
     forget_connection,
     load_keys,
     resolve_key,
@@ -37,14 +38,8 @@ __all__ = ('KeySlot', 'browser_sign_in', 'choose_key')
 ResultT = TypeVar('ResultT')
 
 _ENTER = 'enter'
-"""The picker's "type a new one" choice; saved key names are upper case, so none can be this."""
-
-
-class _SavedKeyRef(BaseModel):
-    """The credential-store JSON shape `api_keys.key_users` expects: `{"token": {"name": "..."}}`."""
-
-    token: KeyReference
-    setup: str | None = None
+_NONE = 'none'
+"""The picker's "type a new one" and "no key" choices; saved key names are upper case, so none can be these."""
 
 
 @dataclass(frozen=True)
@@ -76,7 +71,7 @@ class KeySlot:
         if raw is None:
             return None
         try:
-            return _SavedKeyRef.model_validate_json(raw).token
+            return SavedKeyRef.model_validate_json(raw).token
         except ValidationError:
             raise UserError(f'The saved {self.service} key choice is invalid. {self.setup}') from None
 
@@ -93,7 +88,7 @@ class KeySlot:
     def save(self, ref: KeyReference) -> None:
         """Remember `ref` in the credential store under the `/keys` lock so it cannot race a rename. Blocking."""
         setup = None if self._builtin else self.setup
-        payload = _SavedKeyRef(token=ref, setup=setup).model_dump_json(exclude_none=True)
+        payload = SavedKeyRef(token=ref, setup=setup).model_dump_json(exclude_none=True)
         save_key_connection(account=self.storage_account, token=ref, value=payload, setup=setup)
 
     def clear(self) -> None:
@@ -138,12 +133,25 @@ async def choose_key(
     `check` raises `ValueError` for a value the service would reject, whether picked or typed. Replacing an
     existing `name` asks first, because every plugin and connection naming that key would change with it.
     """
+    return await pick_key(name=name, label=label, dialogs=dialogs, check=check) or None
+
+
+async def pick_key(
+    *,
+    name: str,
+    label: str,
+    dialogs: Dialogs,
+    check: Callable[[str], None] = lambda value: None,
+    optional: bool = False,
+) -> KeyReference | Literal[''] | None:
+    """`choose_key`, also offering no key when `optional`; `''` is that answer."""
     # The key's name, not `label`: a caller's label can hold free text, such as the reason a model gave.
     with telemetry.span('key prompt', key_name=name) as span:
-        choice = await _ask(name=name, label=label, dialogs=dialogs)
-        span.set('answer', _answer(choice))
+        placeholder = f'Paste the token; it is saved in /keys as {name}'
+        choice = await ask_key(label=label, dialogs=dialogs, placeholder=placeholder, optional=optional)
+        span.set('answer', answer_kind(choice))
     if not choice:
-        return None
+        return '' if optional and choice is not None else None
     keys = await to_thread.run_sync(load_keys, abandon_on_cancel=True)
     if isinstance(choice, KeyReference):
         if choice.name in keys:  # Deleted since the picker opened: saving the reference reports it.
@@ -166,8 +174,13 @@ async def choose_key(
             return KeyReference(name=name)
 
 
-async def _ask(*, name: str, label: str, dialogs: Dialogs) -> KeyReference | str | None:
-    """A saved key's name, or a typed value; straight to typing when `/keys` is empty. The picker shows only names."""
+async def ask_key(
+    *, label: str, dialogs: Dialogs, placeholder: str = '', optional: bool = False
+) -> KeyReference | str | None:
+    """A saved key's name, a typed value, or `''` for "No API key" when `optional`; nothing is saved.
+
+    The picker shows only names, and goes straight to typing when `/keys` is empty.
+    """
     keys = await to_thread.run_sync(load_keys, abandon_on_cancel=True)
     if keys:
         picked = await dialogs.choose(
@@ -175,19 +188,20 @@ async def _ask(*, name: str, label: str, dialogs: Dialogs) -> KeyReference | str
             options=[
                 *(Option(value=saved, label=saved) for saved in sorted(keys)),
                 Option(value=_ENTER, label='Enter a different API key'),
+                *([Option(value=_NONE, label='No API key')] if optional else []),
             ],
             description='Choose a saved key for this connection. Only key names are displayed.',
         )
         if picked is None:
             return None
+        if picked == _NONE:
+            return ''
         if picked != _ENTER:
             return KeyReference(name=picked)
-    return await dialogs.text(
-        title=label, label='Token', placeholder=f'Paste the token; it is saved in /keys as {name}', secret=True
-    )
+    return await dialogs.text(title=label, label='Token', placeholder=placeholder, secret=True)
 
 
-def _answer(choice: KeyReference | str | None) -> str:
+def answer_kind(choice: KeyReference | str | None) -> str:
     """What kind of answer the key prompt got; never the key's value."""
     if choice is None:
         return 'cancelled'

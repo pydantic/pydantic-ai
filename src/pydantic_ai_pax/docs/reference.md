@@ -1647,8 +1647,11 @@ cannot be renamed. A cross-process lock
 serializes key changes and connection saves so concurrent Pax sessions do not
 overwrite each other's key edits. The lock file contains no credentials.
 
-Existing connections with inline credentials, manually entered connection keys,
-and browser logins remain unchanged. To switch an existing connection to a
+A key typed in `/model add` or `/login` is saved in `/keys` too, under the
+connection's name (`OPENROUTER`, `OPENAI_COMPATIBLE`, `OPENAI_WORK` for
+`openai@work`), after asking before it replaces a key of that name; the connection
+keeps a reference to it. Existing connections with inline credentials and browser
+logins remain unchanged. To switch an existing connection to a
 reference, reconfigure it through `/model add` and select a saved key. Changes do not
 alter an already running request or revoke credentials at the provider.
 

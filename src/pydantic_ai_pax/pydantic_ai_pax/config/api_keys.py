@@ -1,4 +1,4 @@
-"""Named API keys and a shared, name-only picker for credential prompts."""
+"""Named API keys, and the saved connections and plugin slots that reference them by name."""
 
 import json
 import re
@@ -10,10 +10,9 @@ from typing import Protocol
 from anyio import to_thread
 from prompt_toolkit import PromptSession
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, SecretStr, TypeAdapter, ValidationError
-from termflow.tui import MenuBuilder, MenuItem
-from termflow.tui.menu import Menu
+from typing_extensions import deprecated
 
-from pydantic_ai.exceptions import UserError
+from pydantic_ai.exceptions import PydanticAIDeprecationWarning, UserError
 from pydantic_ai_pax.config.credential_store import (
     PLUGIN_KEY_PREFIX,
     credential_lock,
@@ -28,8 +27,7 @@ from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.models import hosted
 from pydantic_ai_pax.models.profiles import KEY_NAME
 from pydantic_ai_pax.ui import telemetry
-from pydantic_ai_pax.ui.menus.menu_worker import menu_key, require_terminal, run_worker
-from pydantic_ai_pax.ui.rendering.rendering import markdown_style
+from pydantic_ai_pax.ui.menus.menu_worker import require_terminal
 
 
 class KeyReference(BaseModel):
@@ -217,7 +215,9 @@ class _Credential(BaseModel):
     token: SecretStr | KeyReference = Field(default_factory=lambda: SecretStr(''))
 
 
-class _PluginSlotCredential(BaseModel):
+class SavedKeyRef(BaseModel):
+    """A `KeySlot`'s credential-store JSON, `{"token": {"name": "..."}}`, that `key_users` recognises."""
+
     token: KeyReference
     setup: str | None = None
 
@@ -236,7 +236,7 @@ def _key_user_entry(*, account: str, is_plugin_slot: bool, name: str) -> _KeyUse
         return None
     if is_plugin_slot:
         try:
-            slot_cred = _PluginSlotCredential.model_validate_json(raw)
+            slot_cred = SavedKeyRef.model_validate_json(raw)
         except ValidationError:
             # One corrupt or stale third-party slot must not wedge `/keys` for every key;
             # `KeySlot.load()` and `resolve()` still fail closed for that plugin.
@@ -363,54 +363,19 @@ async def set_api_key(*, args: list[str]) -> str:
     return await to_thread.run_sync(partial(save_key, name=name, value=value), abandon_on_cancel=True)
 
 
-def build_key_menu(*, names: list[str], label: str, optional: bool) -> Menu:
-    """Build a picker that never receives secret values."""
-    items = [MenuItem(name, value=name) for name in sorted(names)]
-    items.append(MenuItem('Enter a different API key', value='enter'))
-    if optional:
-        items.append(MenuItem('No API key', value='none'))
-    return (
-        MenuBuilder(label)
-        .style(markdown_style())
-        .items(items)
-        .searchable()
-        .preview(lambda item: 'Choose a saved key for this connection. Only key names are displayed.')
-        .footer_hint('Enter selects - Esc closes')
-        .key_source(menu_key)
-        .build()
-    )
-
-
+@deprecated(
+    '`prompt_api_key` is deprecated, use `choose_key` from `pydantic_ai_pax.plugins`.',
+    category=PydanticAIDeprecationWarning,
+)
 async def prompt_api_key(*, prompt: SecretPrompt, label: str, optional: bool = False) -> str | KeyReference | None:
-    """Return a saved-key reference or a masked inline value; None means cancellation."""
+    """Return a saved-key reference or a masked inline value; None means cancellation.
+
+    Asks through the running command's `Dialogs`, so `prompt` is unused.
+    """
+    from pydantic_ai_pax.plugins.keys import answer_kind, ask_key
+    from pydantic_ai_pax.ui.menus.dialogs import command_dialogs
+
     with telemetry.span('key prompt', label=label) as span:
-        choice = await _prompt_api_key(prompt=prompt, label=label, optional=optional)
-        span.set('answer', _answer(choice))
+        choice = await ask_key(label=label, dialogs=command_dialogs(), optional=optional)
+        span.set('answer', answer_kind(choice))
         return choice
-
-
-def _answer(choice: str | KeyReference | None) -> str:
-    """What kind of answer the key prompt got; never the key's value."""
-    if choice is None:
-        return 'cancelled'
-    if isinstance(choice, KeyReference):
-        return 'saved key'
-    return 'typed' if choice else 'no key'
-
-
-async def _prompt_api_key(*, prompt: SecretPrompt, label: str, optional: bool) -> str | KeyReference | None:
-    keys = await to_thread.run_sync(load_keys, abandon_on_cancel=True)
-    if keys:
-        menu = build_key_menu(names=list(keys), label=label, optional=optional)
-        result = await run_worker(lambda: menu.run())
-        if result.cancelled or result.item is None:
-            return None
-        selected = result.item.value
-        if selected == 'none':
-            return ''
-        if isinstance(selected, str) and selected in keys:
-            return KeyReference(name=selected)
-    try:
-        return await prompt.prompt_async(label, is_password=True)
-    except (EOFError, KeyboardInterrupt):
-        return None

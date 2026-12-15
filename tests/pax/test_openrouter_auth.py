@@ -4,7 +4,6 @@ import asyncio
 import base64
 import hashlib
 import threading
-import webbrowser
 from collections.abc import Callable
 from io import StringIO
 from pathlib import Path
@@ -36,9 +35,7 @@ def test_invalid_code(text: str) -> None:
     assert 'secret' not in str(error.value)
 
 
-@pytest.mark.parametrize(
-    'mode', ['callback', 'paste', 'manual', 'browser_error', 'denied', 'declined', 'timeout', 'cancel']
-)
+@pytest.mark.parametrize('mode', ['callback', 'paste', 'manual', 'denied', 'declined', 'timeout', 'cancel'])
 async def test_login(mode: str, monkeypatch: pytest.MonkeyPatch) -> None:
     output = StringIO()
     console = Console(file=output)
@@ -60,8 +57,6 @@ async def test_login(mode: str, monkeypatch: pytest.MonkeyPatch) -> None:
     def browser(url: str) -> bool:
         urls.append(url)
         loop.call_soon_threadsafe(browser_ready.set)
-        if mode == 'browser_error':
-            raise webbrowser.Error('unavailable')
         return mode != 'manual'
 
     lines = iter(['', 'http://127.0.0.1/callback?code=secret-code'])
@@ -69,7 +64,7 @@ async def test_login(mode: str, monkeypatch: pytest.MonkeyPatch) -> None:
     async def read_line(message: str) -> str | None:
         prompt_started.set()
         try:
-            if mode in ('paste', 'manual', 'browser_error'):
+            if mode in ('paste', 'manual'):
                 return next(lines)
             if mode == 'declined':
                 return None
@@ -130,7 +125,7 @@ async def test_login(mode: str, monkeypatch: pytest.MonkeyPatch) -> None:
     assert not server.is_serving()
     assert 'private-api-key' not in output.getvalue()
     assert 'secret-code' not in output.getvalue()
-    if mode in ('manual', 'browser_error'):
+    if mode == 'manual':
         assert 'manually' in output.getvalue()
 
 

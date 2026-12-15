@@ -11,8 +11,9 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 import httpx2
+import keyring
 import pytest
-from keyring.errors import KeyringError
+from keyring.errors import KeyringError, NoKeyringError
 from pydantic import JsonValue, TypeAdapter
 from rich.console import Console
 from starlette.testclient import WebSocketTestSession
@@ -256,16 +257,19 @@ async def test_codex_signs_in_behind_the_waiting_screen(monkeypatch: pytest.Monk
     assert output.getvalue() == '', 'nothing is printed in the terminal'
     assert has_credentials(account='openai-codex@work')
 
-    # A plaintext fallback file says so.
-    plaintext = tmp_path / 'credentials.json'
-    plaintext.write_text('{}')
 
-    def plaintext_path(*, account: str) -> Path:
-        return plaintext
+async def test_codex_sign_in_says_when_credentials_are_saved_in_plaintext(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def exchange(self: OpenAICodexOAuthFlow) -> OpenAICodexCredentials:
+        return CREDENTIALS
 
-    monkeypatch.setattr('pydantic_ai_pax.auth.credentials_path', plaintext_path)
+    def no_keyring(service: str, account: str) -> None:
+        raise NoKeyringError
+
+    monkeypatch.setattr(OpenAICodexOAuthFlow, 'exchange_code_from_callback', exchange)
+    monkeypatch.setattr(keyring, 'get_password', no_keyring)
+    auth = CodexAuth(Console(file=io.StringIO()), read_line=never_pasted)
     fallback = await auth.login([], dialogs=ScriptedDialogs([Finish()]))
-    assert fallback.startswith('Codex connected. No OS keyring is available')
+    assert fallback.startswith('Codex connected. No OS keyring is available; credentials are saved in plaintext at ')
 
 
 async def test_codex_sign_in_cancelled_failed_or_timed_out(monkeypatch: pytest.MonkeyPatch) -> None:

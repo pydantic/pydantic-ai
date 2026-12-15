@@ -3,6 +3,7 @@
 import asyncio
 from collections.abc import Awaitable, Callable, Mapping
 from functools import partial
+from typing import TypeVar
 from urllib.parse import parse_qs, urlparse
 
 import anyio
@@ -22,11 +23,11 @@ from pydantic_ai.providers.openai_codex import (
     OpenAICodexProvider,
 )
 from pydantic_ai_pax.config.credential_store import (
-    credentials_path,
     has_credentials,
     load_credentials,
     replace_credentials,
     save_credentials,
+    storage_summary,
 )
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.models import LOGIN_ALIASES, SignInCancelled, codex as codex_models, github_copilot, login_names
@@ -53,6 +54,40 @@ _NOT_CONNECTED = (
 
 ReadLine = Callable[[str], Awaitable[str | None]]
 """Read one line after showing a prompt; `None` when the user cancels."""
+
+_T = TypeVar('_T')
+
+
+async def callback_or_paste(callback: Awaitable[_T], paste: Awaitable[_T], *, console: Console) -> _T:
+    """Race a browser login's localhost callback against a pasted answer; the first to succeed wins.
+
+    A listener that cannot bind its port (another login, or a second Pax) loses the race
+    instead of ending it: the paste path exists for exactly that case. Anything else either
+    reports, such as a denial in the browser or a cancelled paste, is a real outcome and ends the login.
+    """
+    received = asyncio.ensure_future(callback)
+    pasted = asyncio.ensure_future(paste)
+    pending = {received, pasted}
+    try:
+        while True:
+            done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+            for task in done:
+                if task.exception() is None:
+                    return task.result()
+            failed = pasted if pasted in done else received
+            if failed is received and isinstance(error := received.exception(), OSError):
+                console.print(
+                    f'The local callback is unavailable ({error}). Paste the URL instead.',
+                    style=theme.color(theme.WARNING),
+                    markup=False,
+                    highlight=False,
+                )
+                continue
+            return failed.result()
+    finally:
+        received.cancel()
+        pasted.cancel()
+        await asyncio.gather(received, pasted, return_exceptions=True)
 
 
 async def login_command(
@@ -345,7 +380,9 @@ class CodexAuth:
         browser = asyncio.create_task(launch_browser())
         try:
             with fail_after(self.login_timeout):
-                credentials = await self._receive(flow)
+                credentials = await callback_or_paste(
+                    flow.exchange_code_from_callback(), self._exchange_paste(flow), console=self.console
+                )
             await source.save_login(credentials)
             await self.forget(name)
         except TimeoutError:
@@ -358,10 +395,7 @@ class CodexAuth:
     @staticmethod
     def _connected(name: str, profile: str | None) -> str:
         connected = 'Codex connected.' if profile is None else f'Codex connected as {name}; use {name}:MODEL.'
-        # A keyring save removes the file, so its presence means the fallback was used.
-        if (path := credentials_path(account=name)).exists():
-            return f'{connected} No OS keyring is available, so credentials are saved in plaintext at {path}.'
-        return f'{connected} Credentials saved in the OS credential store.'
+        return f'{connected} {storage_summary(account=name)}'
 
     @staticmethod
     async def _wait(
@@ -387,37 +421,6 @@ class CodexAuth:
         if not await dialogs.wait(title=f'Signing in to {who}', description=description, task=callback):
             return None
         return received[0]
-
-    async def _receive(self, flow: OpenAICodexOAuthFlow) -> OpenAICodexCredentials:
-        """Race the localhost callback against a pasted redirect; the first to succeed wins.
-
-        A listener that cannot bind its port (another login, or a second Pax) loses the race
-        instead of ending it: the paste path exists for exactly that case. Anything else the
-        callback reports, such as a denial in the browser, is a real outcome and ends the login.
-        """
-        callback = asyncio.create_task(flow.exchange_code_from_callback())
-        paste = asyncio.create_task(self._exchange_paste(flow))
-        pending = {callback, paste}
-        try:
-            while True:
-                done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
-                for task in done:
-                    if task.exception() is None:
-                        return task.result()
-                failed = paste if paste in done else callback
-                if failed is callback and isinstance(callback.exception(), OSError):
-                    self.console.print(
-                        f'The local callback is unavailable ({callback.exception()}). Paste the URL instead.',
-                        style=theme.color(theme.WARNING),
-                        markup=False,
-                        highlight=False,
-                    )
-                    continue
-                return failed.result()
-        finally:
-            callback.cancel()
-            paste.cancel()
-            await asyncio.gather(callback, paste, return_exceptions=True)
 
     async def _exchange_paste(self, flow: OpenAICodexOAuthFlow) -> OpenAICodexCredentials:
         """Prompt until something is pasted; Esc or Ctrl+C abandons the login."""

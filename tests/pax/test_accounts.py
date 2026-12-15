@@ -57,7 +57,7 @@ from pydantic_ai_pax.ui.menus.accounts_menu import (
 from pydantic_ai_pax.ui.menus.dialogs import TerminalDialogs, run_settings_menu
 from pydantic_ai_pax.ui.menus.field_menu import SAVE_AND_CLOSE_DETAILS, FieldMenu, Runners, is_save_and_close
 from pydantic_ai_pax.ui.menus.model_menu import ModelMenu, run_model_flow
-from tests.pax.dialog_script import Back, Pick, ScriptedDialogs, Type
+from tests.pax.dialog_script import Back, Pick, ScriptedDialogs, Type, script_command_dialogs
 from tests.pax.menu_script import Script, make_context, pick, typed
 from tests.pax.test_plugin_menu import FakeMenu, unstyled
 
@@ -194,12 +194,7 @@ def test_login_choices_group_and_describe_providers(monkeypatch: pytest.MonkeyPa
 async def test_login_records_accounts_it_signs_in(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     store = store_at(tmp_path)
     codex = CodexAuth(Console(file=io.StringIO()))
-    replies = iter(['sk-work', None])
-
-    async def prompt_api_key(*, prompt: object, label: str) -> str | None:
-        return next(replies)
-
-    monkeypatch.setattr(key_profiles, 'prompt_api_key', prompt_api_key)
+    script_command_dialogs(monkeypatch, [Type(text='sk-work'), Back()])
     assert (await login_command(['openai@work'], codex=codex, store=store)).startswith('openai@work connected')
     # A cancelled prompt saves nothing, so nothing is listed.
     cancelled = await login_command(['openai@side'], codex=codex, store=store)

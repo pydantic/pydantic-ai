@@ -10,15 +10,11 @@ when they expire. A run never starts a sign-in: `DeviceAuth` raises `SignInRequi
 `LogfireSignIn` signs in when the user asks, from `/logfire login` or the settings menu.
 """
 
-import base64
-import hashlib
-import secrets
 import time
-import webbrowser
 from collections.abc import AsyncGenerator, Awaitable, Callable, Generator
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
-from typing import Annotated, Literal, TypeVar
+from typing import Annotated, Literal
 from urllib.parse import urlsplit
 
 import anyio
@@ -44,6 +40,8 @@ from pydantic_ai_pax.config.credential_store import (
     load_credentials,
     save_credentials,
 )
+from pydantic_ai_pax.mcp.client import EitherAuth, RequestT
+from pydantic_ai_pax.pkce import pkce_pair
 from pydantic_ai_pax.plugins.sign_in import SignInRequiredError
 from pydantic_ai_pax.ui.browser import open_browser
 from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
@@ -60,7 +58,6 @@ _REFRESH_MARGIN = 60.0
 
 Announce = Callable[[str], None]
 Sleep = Callable[[float], Awaitable[None]]
-_RequestT = TypeVar('_RequestT', httpx.Request, httpx2.Request)
 
 
 class SignInError(Exception):
@@ -283,19 +280,6 @@ async def _register(http: httpx.AsyncClient, server: _Server, scope: str) -> str
     return _Registered.model_validate_json(response.content).client_id
 
 
-def _pkce() -> tuple[str, str]:
-    verifier = secrets.token_urlsafe(64)
-    challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b'=').decode()
-    return verifier, challenge
-
-
-def _open(url: str) -> bool:
-    try:
-        return open_browser(url)
-    except webbrowser.Error:
-        return False
-
-
 async def sign_in(
     *, resource: str, read_only: bool, announce: Announce, http: httpx.AsyncClient, sleep: Sleep = anyio.sleep
 ) -> Tokens:
@@ -310,7 +294,7 @@ async def sign_in(
         # A client registered for read-only sign-in may not be allowed the write scopes.
         reusable = previous is not None and previous.token_endpoint == server.token_endpoint and not writable
         client_id = previous.client_id if previous is not None and reusable else await _register(http, server, scope)
-        verifier, challenge = _pkce()
+        verifier, challenge = pkce_pair()
         # RFC 8707: the token is issued for this MCP URL only, so no other server can reuse it.
         form = {'scope': scope, 'resource': resource, 'code_challenge': challenge, 'code_challenge_method': 'S256'}
         response = await http.post(server.device_authorization_endpoint, data={**form, 'client_id': client_id})
@@ -325,7 +309,7 @@ async def sign_in(
         announce(f'Sign in to Logfire (new users can sign up there): open {link}')
         announce(f'Enter code: {device.user_code}')
         announce('Approve only the code shown here. You can open the link on another device.')
-        if not await to_thread.run_sync(_open, link):
+        if not await to_thread.run_sync(open_browser, link):
             announce('No browser opened; open the link above yourself.')
         granted = await _poll(
             http, server=server, resource=resource, client_id=client_id, device=device, verifier=verifier, sleep=sleep
@@ -431,10 +415,7 @@ def _http() -> httpx.AsyncClient:
     return httpx.AsyncClient(timeout=httpx.Timeout(30, read=300))
 
 
-# The MCP connection's client is legacy `httpx` under FastMCP 3 and `httpx2` under FastMCP 4, and each
-# rejects another family's `Auth` as an invalid `auth`. The flows below serve either, so be both; the
-# unused `auth_flow` the two declare for their own `Request` is what Pyright objects to.
-class DeviceAuth(httpx.Auth, httpx2.Auth):  # pyright: ignore[reportIncompatibleMethodOverride]
+class DeviceAuth(EitherAuth):
     """Bearer tokens from a stored sign-in, refreshed when they expire; `SignInRequiredError` when there is none."""
 
     def __init__(self, *, resource: str, read_only: bool, http: Callable[[], httpx.AsyncClient] = _http) -> None:
@@ -444,11 +425,11 @@ class DeviceAuth(httpx.Auth, httpx2.Auth):  # pyright: ignore[reportIncompatible
         self._http = http
         self._lock = anyio.Lock()
 
-    def sync_auth_flow(self, request: _RequestT) -> Generator[_RequestT, object, None]:
+    def sync_auth_flow(self, request: RequestT) -> Generator[RequestT, object, None]:
         """Unsupported: signing in waits on the network, and MCP clients are async."""
         raise RuntimeError('Logfire sign-in needs an async client.')
 
-    async def async_auth_flow(self, request: _RequestT) -> AsyncGenerator[_RequestT, httpx.Response | httpx2.Response]:
+    async def async_auth_flow(self, request: RequestT) -> AsyncGenerator[RequestT, httpx.Response | httpx2.Response]:
         """Send the token; on a 401, refresh or sign in again and retry once."""
         tokens = await self._tokens(rejected=None)
         request.headers['Authorization'] = f'Bearer {tokens.access_token}'

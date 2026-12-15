@@ -5,14 +5,15 @@ from pathlib import Path
 import keyring
 import pytest
 from keyring.errors import NoKeyringError
-from termflow.tui.menu import Menu, MenuResult
+from pydantic import SecretStr
 
-from pydantic_ai.exceptions import UserError
+from pydantic_ai.exceptions import PydanticAIDeprecationWarning, UserError
 from pydantic_ai_pax.commands import set_completions
 from pydantic_ai_pax.config import api_keys
 from pydantic_ai_pax.config.credential_store import credentials_path, save_credentials
 from pydantic_ai_pax.models import compatible, openrouter
 from pydantic_ai_pax.ui.menus import set_menu
+from tests.pax.dialog_script import Answer, Back, Pick, Type, script_command_dialogs
 from tests.pax.menu_script import QUIET, make_context
 
 
@@ -99,52 +100,48 @@ async def test_entry_cancel(monkeypatch: pytest.MonkeyPatch, values: list[str | 
     assert not api_keys.load_keys()
 
 
-@pytest.mark.parametrize('value', ['manual', EOFError(), KeyboardInterrupt()])
-async def test_direct_prompt(value: str | BaseException) -> None:
-    prompt = Prompt(values=[value])
-    assert await api_keys.prompt_api_key(prompt=prompt, label='Key: ') == (value if isinstance(value, str) else None)
-    assert prompt.labels == [('Key: ', True)]
+@pytest.mark.parametrize(('answer', 'expected'), [(Type(text='manual'), 'manual'), (Back(), None)])
+async def test_deprecated_prompt_without_saved_keys_asks_for_a_masked_value(
+    monkeypatch: pytest.MonkeyPatch, answer: Answer, expected: str | None
+) -> None:
+    dialogs = script_command_dialogs(monkeypatch, [answer])
+    with pytest.warns(PydanticAIDeprecationWarning, match='use `choose_key`'):
+        assert await api_keys.prompt_api_key(prompt=Prompt(values=[]), label='Key') == expected  # pyright: ignore[reportDeprecated]
+    [asked] = dialogs.asked
+    assert (asked.kind, asked.title, asked.secret) == ('text', 'Key', True)
+    assert not api_keys.load_keys(), 'a typed value is returned, not saved'
 
 
 @pytest.mark.parametrize(
-    ('keys', 'optional', 'expected'),
+    ('answers', 'optional', 'expected'),
     [
-        (['enter'], False, 'saved-secret'),
-        (['down', 'enter'], False, 'manual'),
-        (['down', 'down', 'enter'], True, ''),
-        (['escape'], False, None),
-        (['ctrl-c'], True, None),
+        ([Pick(value='KEY')], False, 'saved-secret'),
+        ([Pick(value='enter'), Type(text='manual')], False, 'manual'),
+        ([Pick(value='none')], True, ''),
+        ([Back()], False, None),
+        ([Pick(value='enter'), Back()], True, None),
     ],
 )
-async def test_picker(monkeypatch: pytest.MonkeyPatch, keys: list[str], optional: bool, expected: str | None) -> None:
+async def test_deprecated_prompt_picks_by_name(
+    monkeypatch: pytest.MonkeyPatch, answers: list[Answer], optional: bool, expected: str | None
+) -> None:
     api_keys.save_key(name='KEY', value='saved-secret')
-    pressed = iter(keys)
-    monkeypatch.setattr(api_keys, 'menu_key', lambda: next(pressed))
-    prompt = Prompt(values=['manual'])
-    result = await api_keys.prompt_api_key(prompt=prompt, label='Key: ', optional=optional)
+    dialogs = script_command_dialogs(monkeypatch, answers)
+    with pytest.warns(PydanticAIDeprecationWarning):
+        result = await api_keys.prompt_api_key(prompt=Prompt(values=[]), label='Key', optional=optional)  # pyright: ignore[reportDeprecated]
     if isinstance(result, api_keys.KeyReference):
         assert result.name == 'KEY'
         result = api_keys.resolve_key(token=result)
     assert result == expected
-    assert bool(prompt.labels) == (expected == 'manual')
-
-
-async def test_empty_menu_result(monkeypatch: pytest.MonkeyPatch) -> None:
-    api_keys.save_key(name='KEY', value='secret')
-
-    def empty(menu: Menu) -> MenuResult:
-        return MenuResult(item=None)
-
-    monkeypatch.setattr(Menu, 'run', empty)
-    assert await api_keys.prompt_api_key(prompt=Prompt(values=[]), label='Key: ') is None
+    offered = [option.value for option in dialogs.asked[0].options]
+    assert offered == ['KEY', 'enter', *(['none'] if optional else [])]
 
 
 @pytest.mark.parametrize('provider', ['openai-compatible', 'openrouter'])
 @pytest.mark.parametrize('cancel', [False, True])
 async def test_provider_saved_key(monkeypatch: pytest.MonkeyPatch, provider: str, cancel: bool) -> None:
     api_keys.save_key(name='MY_KEY', value='saved-secret')
-    pressed = iter(['escape' if cancel else 'enter'])
-    monkeypatch.setattr(api_keys, 'menu_key', lambda: next(pressed))
+    script_command_dialogs(monkeypatch, [Back() if cancel else Pick(value='MY_KEY')])
     if provider == 'openai-compatible':
         prompt = Prompt(values=['http://localhost:8000'])
         monkeypatch.setattr(compatible, 'PromptSession', lambda: prompt)
@@ -152,7 +149,6 @@ async def test_provider_saved_key(monkeypatch: pytest.MonkeyPatch, provider: str
     else:
         method = iter(['down', 'enter'])
         monkeypatch.setattr(openrouter, 'menu_key', lambda: next(method))
-        monkeypatch.setattr(openrouter, 'PromptSession', lambda: Prompt(values=[]))
         connection = await openrouter.prompt_connection(console=QUIET)
     if cancel:
         assert connection is None
@@ -160,3 +156,32 @@ async def test_provider_saved_key(monkeypatch: pytest.MonkeyPatch, provider: str
         assert connection is not None
         assert connection.token == api_keys.KeyReference(name='MY_KEY')
         assert api_keys.resolve_key(token=connection.token) == 'saved-secret'
+
+
+@pytest.mark.parametrize(
+    ('provider', 'name'), [('openai-compatible', 'OPENAI_COMPATIBLE'), ('openrouter', 'OPENROUTER')]
+)
+async def test_provider_typed_key_is_saved_in_keys(monkeypatch: pytest.MonkeyPatch, provider: str, name: str) -> None:
+    script_command_dialogs(monkeypatch, [Type(text=' typed-secret ')])
+    if provider == 'openai-compatible':
+        monkeypatch.setattr(compatible, 'PromptSession', lambda: Prompt(values=['http://localhost:8000']))
+        connection = await compatible.prompt_connection()
+    else:
+        method = iter(['down', 'enter'])
+        monkeypatch.setattr(openrouter, 'menu_key', lambda: next(method))
+        connection = await openrouter.prompt_connection(console=QUIET)
+    assert connection is not None
+    assert connection.token == api_keys.KeyReference(name=name)
+    assert api_keys.load_keys()[name].get_secret_value() == 'typed-secret'
+
+
+@pytest.mark.parametrize('saved', [True, False])
+async def test_compatible_connection_may_have_no_token(monkeypatch: pytest.MonkeyPatch, *, saved: bool) -> None:
+    if saved:
+        api_keys.save_key(name='MY_KEY', value='saved-secret')
+    script_command_dialogs(monkeypatch, [Pick(value='none') if saved else Type(text='')])
+    monkeypatch.setattr(compatible, 'PromptSession', lambda: Prompt(values=['http://localhost:8000']))
+    connection = await compatible.prompt_connection()
+    assert connection is not None
+    assert isinstance(connection.token, SecretStr) and not connection.token.get_secret_value()
+    assert list(api_keys.load_keys()) == (['MY_KEY'] if saved else [])

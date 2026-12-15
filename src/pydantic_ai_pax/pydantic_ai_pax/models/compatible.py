@@ -30,11 +30,13 @@ from pydantic_ai.providers.openai import OpenAIAPIKey
 from pydantic_ai.providers.openai_compatible import OpenAICompatibleProvider
 from pydantic_ai.providers.vllm import VLLMProvider
 from pydantic_ai_pax.cli.command_context import CommandContext
-from pydantic_ai_pax.config.api_keys import KeyReference, prompt_api_key, resolve_key, save_key_connection
+from pydantic_ai_pax.config.api_keys import KeyReference, resolve_key, save_key_connection
 from pydantic_ai_pax.config.credential_store import load_credentials
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.models import COMPATIBLE, DEPRECATED_CONNECTIONS
-from pydantic_ai_pax.models.profiles import parse_model
+from pydantic_ai_pax.models.profiles import key_name, parse_model
+from pydantic_ai_pax.plugins.keys import pick_key
+from pydantic_ai_pax.ui.menus.dialogs import command_dialogs
 from pydantic_ai_pax.ui.menus.menu_worker import menu_key, run_worker
 from pydantic_ai_pax.ui.menus.slash_search import slash_search
 
@@ -264,17 +266,22 @@ def default_context_window(store: SettingsStore, model: str, window: int) -> Non
         store.save_model_settings(model, {**saved, 'context_window': window})
 
 
-async def prompt_connection(provider: str = OPENAI) -> Connection | None:
-    """Collect connection details without recording them in history."""
+async def prompt_connection(provider: str = OPENAI, *, account: str | None = None) -> Connection | None:
+    """Collect the URL without recording it in history, then an optional token, picked or saved in `/keys`.
+
+    A typed token is saved under `account`'s key name, which defaults to `provider`'s.
+    """
     prompt: PromptSession[str] = PromptSession()
     try:
         url = api_url(await prompt.prompt_async(f'{provider} server URL: '))
-        token = await prompt_api_key(prompt=prompt, label='Token (optional, Enter for none): ', optional=True)
     except (EOFError, KeyboardInterrupt):
         return None
+    token = await pick_key(
+        name=key_name(account or provider), label='Token (optional)', dialogs=command_dialogs(), optional=True
+    )
     if token is None:
         return None
-    return Connection(url=url, token=token if isinstance(token, KeyReference) else SecretStr(token))
+    return Connection(url=url, token=token) if token else Connection(url=url)
 
 
 def connection_action(provider: str) -> str | None:  # pragma: no cover -- real terminal.

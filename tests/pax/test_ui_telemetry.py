@@ -27,14 +27,14 @@ from termflow.tui.menu import Menu, MenuResult
 from termflow.tui.textinput import TextInput, TextInputResult
 
 from pydantic_ai import Agent
-from pydantic_ai.exceptions import UserError
+from pydantic_ai.exceptions import PydanticAIDeprecationWarning, UserError
 from pydantic_ai.models.test import TestModel
 from pydantic_ai_harness.step_persistence.conversations import SqliteSessionStore
 from pydantic_ai_pax.cli.command_context import CommandContext
 from pydantic_ai_pax.cli.self_update import Installed, Updates, latest
 from pydantic_ai_pax.commands import Command, Commands
 from pydantic_ai_pax.config import Settings, UpdateChannel
-from pydantic_ai_pax.config.api_keys import delete_key, prompt_api_key, rename_key, save_key
+from pydantic_ai_pax.config.api_keys import delete_key, prompt_api_key, rename_key, save_key  # pyright: ignore[reportDeprecated]
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import PluginError, PluginSettingsError
 from pydantic_ai_pax.plugins.keys import choose_key
@@ -45,7 +45,7 @@ from pydantic_ai_pax.ui.menus.menu_worker import run_worker, worker_stopping
 from pydantic_ai_pax.ui.prompt.image_input import ImageInput
 from pydantic_ai_pax.ui.prompt.interrupts import Interrupts
 from pydantic_ai_pax.ui.prompt.live_prompt import LivePrompt
-from tests.pax.dialog_script import Answer, Back, Pick, ScriptedDialogs, Type
+from tests.pax.dialog_script import Answer, Back, Pick, ScriptedDialogs, Type, script_command_dialogs
 from tests.pax.test_plugin_loader import Harness
 
 Recorded = tuple[str, dict[str, object]]
@@ -428,17 +428,14 @@ async def test_settings_and_keys_record_names_not_secrets(
     rename_key(name='OPENAI_API_KEY', new_name='RENAMED', store=store)
     delete_key(name='RENAMED')
 
-    class Typed:
-        def __init__(self, value: str | None) -> None:
-            self.value = value
-
+    class Unused:
         async def prompt_async(self, label: str, /, *, is_password: bool = False) -> str:
-            if self.value is None:
-                raise EOFError
-            return self.value
+            raise NotImplementedError
 
-    assert await prompt_api_key(prompt=Typed('third-secret'), label='API key value') == 'third-secret'
-    assert await prompt_api_key(prompt=Typed(None), label='API key value') is None
+    script_command_dialogs(monkeypatch, [Type(text='third-secret'), Back()])
+    with pytest.warns(PydanticAIDeprecationWarning):
+        assert await prompt_api_key(prompt=Unused(), label='API key value') == 'third-secret'  # pyright: ignore[reportDeprecated]
+        assert await prompt_api_key(prompt=Unused(), label='API key value') is None  # pyright: ignore[reportDeprecated]
     assert recorded(exporter) == [
         ('setting display.thinking changed', {'setting': 'display.thinking', 'value': False}),
         ('setting sessions.naming_model changed', {'setting': 'sessions.naming_model', 'value': 'null'}),

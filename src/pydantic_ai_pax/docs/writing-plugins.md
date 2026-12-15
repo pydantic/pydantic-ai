@@ -935,14 +935,12 @@ class MyPlugin(Plugin[MySettings]):
 
 `SavedKey` is a capability `auth` function. It looks the key up on every run and
 raises with `setup` when the key is missing, so a deleted key fails closed rather
-than falling back to something else. To let the user choose a key, call `prompt_api_key(prompt=..., label=...)`: it
-returns a `KeyReference` to a saved key, a masked new value for you to
-`save_key(name=..., value=...)`, or `None` when cancelled. Then call
+than falling back to something else. To let the user choose a key, call `choose_key` (below): it
+returns a `KeyReference` to a saved key or to a new one it saved, or `None` when cancelled. Then call
 `self.host.save_settings(settings)` with the new reference. It saves your plugin's
 declaration as `plugins add` would, and `self.current_settings()` (or
 `self.host.settings(Model)`) returns the new
-values from then on. From a settings menu, `choose_key` (below) asks through the
-menu's `Dialogs` and saves the new value for you.
+values from then on. `prompt_api_key` is deprecated in its favour.
 
 ### Offer a settings menu: `def settings_menu(self)`
 
@@ -1073,7 +1071,7 @@ declared menu, as a command can, stays supported. Declare every menu with
 `settings_menu()`; an action can open further dialogs through the `Dialogs` it is given.
 
 Plugin settings are plaintext SQLite. Never save a token, API key, or client
-secret in them: keep it in `/keys` with `prompt_api_key` and `save_key`, save only
+secret in them: keep it in `/keys` with `choose_key` or `save_key`, save only
 its name as a `KeyReference`, and call `resolve_key` when connecting, so a key
 replaced in `/keys` applies and a deleted one fails closed. Name a new key with
 the conventional environment-style label (`GITHUB_TOKEN`, `ORDINAL_ACCESS_TOKEN`)

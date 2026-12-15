@@ -247,3 +247,12 @@ def test_other_browsers_open_through_webbrowser() -> None:
     webbrowser.register('recording', None, Recording(), preferred=True)
     assert open_browser(URL) is True
     assert urls == [URL]
+
+
+def test_a_browser_that_raises_reports_not_opened() -> None:
+    class Broken(webbrowser.BaseBrowser):
+        def open(self, url: str, new: int = 0, autoraise: bool = True) -> bool:
+            raise webbrowser.Error('could not locate runnable browser')
+
+    webbrowser.register('broken', None, Broken(), preferred=True)
+    assert open_browser(URL) is False
