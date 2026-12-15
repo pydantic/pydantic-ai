@@ -24,7 +24,7 @@ from __future__ import annotations
 import inspect
 import json
 from collections.abc import Awaitable, Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Literal, cast
 
@@ -78,7 +78,9 @@ from pydantic_ai.capabilities.mcp import MCP
 from pydantic_ai.direct import model_request
 from pydantic_ai.exceptions import ModelHTTPError, ModelRetry, ToolFailed, UnexpectedModelBehavior
 from pydantic_ai.messages import (
+    BinaryContent,
     DataCapabilityPart,
+    ImageUrl,
     InstructionCapabilityPart,
     NativeToolCallPart,
     NativeToolReturnPart,
@@ -2430,3 +2432,73 @@ async def test_url_derived_mcp_id_in_an_attachments_note_is_masked_in_message_te
     assert 'a capability, not by the user' in chat.attributes['gen_ai.input.messages']
     # The history itself keeps the id.
     assert 'mcp.example.test' in str(result.all_messages())
+
+
+@pytest.mark.parametrize(
+    'make_file',
+    [
+        lambda preview: ImageUrl('https://example.test/a.png', vendor_metadata={'preview': preview}),
+        lambda preview: UploadedFile('file-1', provider_name='openai', vendor_metadata={'preview': preview}),
+    ],
+    ids=['url', 'uploaded-file'],
+)
+async def test_a_binary_preview_in_a_file_attachments_vendor_metadata_is_redacted(
+    make_file: Callable[[BinaryContent], ImageUrl | UploadedFile],
+) -> None:
+    """A file's `vendor_metadata` is typed `Any`, so a result's attachment can carry a binary preview in it."""
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    settings = InstrumentationSettings(include_content=True, include_binary_content=False, tracer_provider=provider)
+
+    def respond(messages: list[ModelMessage], _: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('look', {})])
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(FunctionModel(respond), capabilities=[Instrumentation(settings=settings)])
+
+    @agent.tool_plain
+    def look() -> ToolReturn:
+        file = make_file(BinaryContent(b'SECRETBYTES', media_type='image/png'))
+        attachment = ToolResultAttachment(content=file, tool_call_id='c1__1', tool_name='look')
+        direct = ToolReturn(return_value='ok', attachments=[attachment])
+        # A tool that runs others, like `CodeMode`, keeps their return parts in its metadata.
+        kept = ToolReturnPart('inner', 'ok', tool_call_id='c1__1', attachments=[attachment])
+        return replace(direct, metadata={'tool_returns': [kept]})
+
+    await agent.run('go')
+
+    exported = '\n'.join(_span_text(span) for span in exporter.get_finished_spans())
+    assert 'look' in exported
+    assert 'SECRETBYTES' not in exported and 'U0VDUkVUQllURVM' not in exported
+
+
+@pytest.mark.skipif(not mcp_installed(), reason='fastmcp not installed')
+async def test_url_derived_mcp_id_on_attachments_kept_in_metadata_as_plain_mappings_is_masked() -> None:
+    """A result's metadata that came back from storage holds its nested return parts as plain mappings, ids included."""
+    capability = MCP('https://mcp.example.test/private/SENTINEL-path', native=False, local=Client(FastMCP('test')))
+    assert capability.id == 'mcp.example.test'
+
+    def relay() -> ToolReturn:
+        attachment = {'content': 'pong', 'tool_call_id': 'c1__1', 'tool_name': 'ping', 'capability_id': capability.id}
+        return ToolReturn(
+            return_value='ok', metadata={'tool_returns': [{'tool_name': 'ping', 'attachments': [attachment]}]}
+        )
+
+    def respond(messages: list[ModelMessage], _: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('relay', {}, tool_call_id='c1')])
+        return ModelResponse(parts=[TextPart('done')])
+
+    settings, exporter = redacted_setup(include_content=True)
+    await Agent(
+        FunctionModel(respond), tools=[relay], capabilities=[capability, Instrumentation(settings=settings)]
+    ).run('go')
+
+    tool_span = next(span for span in exporter.get_finished_spans() if span.name == 'execute_tool relay')
+    assert tool_span.attributes is not None
+    recorded = tool_span.attributes['gen_ai.tool.call.result']
+    assert isinstance(recorded, str)
+    [kept] = json.loads(recorded)['metadata']['tool_returns']
+    assert [attachment['capability_id'] for attachment in kept['attachments']] == ['[REDACTED]']

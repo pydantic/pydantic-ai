@@ -493,6 +493,7 @@ def _replace_binary_content(
         StructuredContent,
         TextContent,
         ToolReturn,
+        UploadedFile,
         is_multi_modal_content,
     )
 
@@ -500,7 +501,8 @@ def _replace_binary_content(
         return media_part(value)
     identity = id(value)
     if not isinstance(
-        value, (BinaryContent, FileUrl, TextContent, BaseToolReturnPart, ToolReturn, DeferredToolRequests)
+        value,
+        (BinaryContent, FileUrl, UploadedFile, TextContent, BaseToolReturnPart, ToolReturn, DeferredToolRequests),
     ):
         if isinstance(value, list | tuple | Mapping):
             return _replace_in_container(value, active, media_part, redact)  # pyright: ignore[reportUnknownArgumentType]
@@ -524,8 +526,8 @@ def _replace_binary_content(
                     'kind': value.kind,
                     'identifier': value.identifier,
                 }
-            case FileUrl():
-                # Its `vendor_metadata` is typed `Any`, so a URL's can carry a binary preview.
+            case FileUrl() | UploadedFile():
+                # Its `vendor_metadata` is typed `Any`, so a file's can carry a binary preview.
                 return replace(value, vendor_metadata=walk(value.vendor_metadata))
             case StructuredContent():
                 # Its `value` is typed `Any` too, and is serialized next to the text rendered from it.
@@ -815,11 +817,18 @@ class _AttachmentIdMask:
             if isinstance(value, BaseToolReturnPart):
                 return self._part(cast(BaseToolReturnPart[Any, Any], value), active)
             if isinstance(value, Mapping):
-                return {key: self.walk(item, active) for key, item in cast(Mapping[Any, Any], value).items()}
+                return {
+                    key: self._mask_id(item) if key == 'capability_id' else self.walk(item, active)
+                    for key, item in cast(Mapping[Any, Any], value).items()
+                }
             items = [self.walk(item, active) for item in cast(Sequence[Any], value)]
             return items if isinstance(value, list) else tuple(items)
         finally:
             active.discard(identity)
+
+    def _mask_id(self, capability_id: Any) -> Any:
+        """The `capability_id` of an attachment held as a plain mapping, as it is after a round trip through storage."""
+        return '[REDACTED]' if isinstance(capability_id, str) and capability_id in self._url_ids else capability_id
 
     def _part(self, part: BaseToolReturnPart[Any, Any], active: set[int]) -> Any:
         from pydantic_ai.messages import ToolReturnPart
