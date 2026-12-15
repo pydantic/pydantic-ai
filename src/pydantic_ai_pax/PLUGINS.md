@@ -1242,10 +1242,9 @@ sign in, runs have no Logfire tools, and the session start says how to sign in.
 #### Saved keys
 
 A saved key's value is read at the start of each run, like a model connection's.
-Replacing it in `/keys` applies from the next turn. `/keys` does not stop you
-deleting or renaming a key that plugin settings name; the plugin's runs then fail
-with the old name and `/plugins configure logfire_mcp` as the fix, until you pick
-a key again.
+Replacing it in `/keys` applies from the next turn. `/keys` refuses to rename a
+key that plugin settings name. Deleting one makes the plugin's runs fail with the
+old name and `/plugins configure logfire_mcp` as the fix, until you pick a key again.
 
 When the key the plugin depends on is missing from `/keys`, the plugin still
 loads, so the menu stays reachable. It prints a warning when the session starts,
@@ -2440,8 +2439,8 @@ The token is looked up on every run. If none is available when the plugin loads
 (no `gh` login for the host, or the named key is missing), the plugin still
 loads, prints a warning, and keeps its settings menu available. Until you sign
 in or save a key, each run fails with an error saying how to fix it, so the agent
-never runs as the wrong account. `/keys` does not stop you renaming or deleting a
-key that a plugin uses. Neither sign-in uses your `/login github-copilot` login,
+never runs as the wrong account. `/keys` refuses to rename the key the plugin's
+`token` names, but does not stop you deleting it. Neither sign-in uses your `/login github-copilot` login,
 and Copilot does not read the `GITHUB_TOKEN` key. The plugin emits no telemetry
 of its own; tool calls appear in core's spans.
 
@@ -2627,8 +2626,8 @@ Tokens are kept out of plugin settings, which are stored in plaintext:
   The name is a `/keys` label only; Pax does not read the environment
   variable. The token is looked up on every run, so replacing it in `/keys`
   reaches the next run, and deleting it makes runs fail with a message until
-  you save it again. Rename, replace, or delete keys in `/keys`. Plugins that
-  name the same key share one value.
+  you save it again. Replace or delete keys in `/keys`; a key Day AI uses
+  cannot be renamed. Plugins that name the same key share one value.
 - **Browser sign-in**, the default. This keeps the tokens in the OS keyring
   (credential `mcp-day_ai`), the way `/mcp` signs in to an OAuth server, so
   later sessions reuse and refresh them. It is saved as `{"auth": "oauth"}` and
@@ -3266,8 +3265,9 @@ the secret on the command line.
 
 Consumers store a key's name, not its value, and look it up each time they
 connect, so replacing a value in `/keys` updates every consumer and a deleted key
-makes them fail with an error. Renaming a key that a compatible server, OpenRouter, or a
-plugin uses is refused until they are pointed at another key. Several
+makes them fail with an error. Renaming a key that a compatible server, OpenRouter, a hosted
+endpoint login (`/login deepinfra` and the like), a model's `api_key`, or a plugin uses is refused
+until they are pointed at another key. Several
 consumers can share one entry: name keys with the conventional variable name for
 the service, such as `LINEAR_API_KEY` or `GITHUB_TOKEN`, and every plugin for that
 service can pick the same entry. The names are labels only; Pax does not export
@@ -3290,9 +3290,8 @@ Key values never appear in the picker or confirmation. Names are labels, not
 exported environment variables. Selecting a saved key stores a reference, not a copy. Discovery and each new
 turn resolve its current value. Replacing a key updates connections that reference
 it. Deleting it makes those connections fail until you restore the same name or
-reconfigure them. Keys referenced by saved connections, including Pylon's, cannot be renamed;
-a key named in plugin settings, such as `logfire_mcp`'s, can, and that plugin's runs then fail
-with the missing name until you pick it again. One named key can serve several connections and
+reconfigure them. Keys referenced by saved connections, `/model settings`, or plugin settings,
+such as Pylon's or `logfire_mcp`'s, cannot be renamed. One named key can serve several connections and
 plugins, so built-in plugins look for conventional labels, such as `LOGFIRE_API_KEY`, that other
 tools can share. A cross-process lock
 serializes key changes and connection saves so concurrent Pax sessions do not

@@ -1084,7 +1084,8 @@ stores only the reference under `plugin-key-<account>`, separate from provider
 logins and built-in slots. Pick a lowercase `account` unique to your plugin
 (letters, digits, hyphens, and underscores, such as the plugin's own name) so two
 plugins do not share or clear one slot. `/keys` discovers every slot, refuses to
-rename a key it uses, and shows `setup` in save and rename errors:
+rename a key it uses, and shows `setup` in save and rename errors. A `KeyReference`
+saved in plugin settings is protected from renames the same way:
 
 - `.load()` returns the saved `KeyReference | None`.
 - `.resolve()` returns the key's current value, failing closed with `UserError`
