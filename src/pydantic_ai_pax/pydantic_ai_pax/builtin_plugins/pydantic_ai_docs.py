@@ -19,8 +19,7 @@ from anyio import to_thread
 
 from pydantic_ai.capabilities import AgentCapability
 from pydantic_ai.tools import RunContext
-from pydantic_ai_harness.pydantic_ai_docs import PydanticAIDocs
-from pydantic_ai_harness.pydantic_ai_docs._toolset import _PAGES  # pyright: ignore[reportPrivateUsage]
+from pydantic_ai_harness.pydantic_ai_docs import PydanticAIDocs, PydanticAIDocsTopic
 from pydantic_ai_pax.config.project_settings import repository_directories
 from pydantic_ai_pax.plugins import DepsT, NoSettings, Plugin
 from pydantic_ai_pax.runtime.session import WorkspacelessCapability
@@ -40,7 +39,7 @@ def local_docs(workspace: Path) -> Path | None:
     """
     docs = repository_directories(workspace)[-1] / 'docs'
     # `os.path.isfile` rather than `Path.is_file`: before Python 3.12 an unreadable folder raises there.
-    return docs if all(os.path.isfile(docs / page) for page in _PAGES.values()) else None
+    return docs if all(os.path.isfile(docs / page) for page in (topic.page for topic in PydanticAIDocsTopic)) else None
 
 
 class PydanticAIDocsPlugin(Plugin[NoSettings, DepsT]):

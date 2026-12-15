@@ -19,8 +19,7 @@ from pydantic_ai.capabilities import LocalWorkspace
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
-from pydantic_ai_harness.pydantic_ai_docs import _toolset as docs_toolset
-from pydantic_ai_harness.pydantic_ai_docs._toolset import _PAGES  # pyright: ignore[reportPrivateUsage]
+from pydantic_ai_harness.pydantic_ai_docs import PydanticAIDocsTopic, _toolset as docs_toolset
 from pydantic_ai_pax import DEFAULT_PLUGINS
 from pydantic_ai_pax.builtin_plugins.pydantic_ai_docs import DESCRIPTION
 from pydantic_ai_pax.commands import Commands
@@ -110,7 +109,7 @@ async def test_inside_a_pydantic_ai_checkout_it_reads_the_repository_docs(
     tmp_path: Path, sent: list[httpx2.Request]
 ) -> None:
     """From a folder below the repository root, the root's `docs/` is read and nothing is fetched."""
-    workspace = repository(tmp_path / 'pydantic-ai', pages=tuple(_PAGES.values()))
+    workspace = repository(tmp_path / 'pydantic-ai', pages=tuple(topic.page for topic in PydanticAIDocsTopic))
 
     assert await read_hooks(tmp_path, workspace) == '# Local hooks.md\n'
     assert sent == []

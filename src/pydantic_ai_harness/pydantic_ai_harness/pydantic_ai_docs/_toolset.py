@@ -48,8 +48,8 @@ def _installed_docs_ref() -> str:
 class PydanticAIDocsTopic(str, Enum):  # noqa: UP042
     """A Pydantic AI documentation page that `read_pyai_docs` can return.
 
-    The value is the topic name the model passes. `_PAGES` maps it to the page's
-    path relative to the pydantic-ai `docs/` directory, used for both a local
+    The value is the topic name the model passes; `page` is the page's path
+    relative to the pydantic-ai `docs/` directory, used for both a local
     checkout file and a raw-markdown URL.
     """
 
@@ -59,6 +59,11 @@ class PydanticAIDocsTopic(str, Enum):  # noqa: UP042
     tools_advanced = 'tools-advanced'
     toolsets = 'toolsets'
     agent = 'agent'
+
+    @property
+    def page(self) -> str:
+        """This topic's page, relative to pydantic-ai's `docs/` directory, such as `capabilities/overview.md`."""
+        return _PAGES[self]
 
 
 _PAGES: dict[PydanticAIDocsTopic, str] = {
@@ -119,7 +124,7 @@ class PydanticAIDocsToolset(FunctionToolset[AgentDepsT]):
         if self._cache is not None and topic in self._cache:
             return self._cache[topic]
 
-        markdown = await self._read(ctx, _PAGES[topic])
+        markdown = await self._read(ctx, topic.page)
         # Only pages that use aliases need the alias file, so checkouts from before it existed keep working.
         if _MODEL_ALIAS_RE.search(markdown):
             try:
