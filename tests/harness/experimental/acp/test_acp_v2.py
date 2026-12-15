@@ -1125,13 +1125,15 @@ class TestV2ApprovalsAndCancellation:
             tool_updates = [u for u in client.updates if isinstance(u, v2_schema.SessionToolCallUpdate)]
             assert tool_updates[-1].status == 'cancelled'
 
-            # Start another slow turn plus a queued turn (cancelled before running and while waiting on lock).
+            # Start another slow turn plus a queued turn (cancelled before running and while waiting on lock),
+            # on a fresh session: `sid` now keeps the cancelled shell exchange, after which `TestModel` calls no tool.
             started.clear()
-            await adapter.prompt(session_id=sid, prompt=[_v2_text('two')])
+            sid_close = (await adapter.new_session(cwd='/ws')).session_id
+            await adapter.prompt(session_id=sid_close, prompt=[_v2_text('two')])
             await asyncio.wait_for(started.wait(), timeout=READINESS_WAIT_TIMEOUT)
-            await adapter.prompt(session_id=sid, prompt=[_v2_text('two-queued')])
-            await adapter.close_session(session_id=sid)
-            assert adapter.session_history(sid) is None
+            await adapter.prompt(session_id=sid_close, prompt=[_v2_text('two-queued')])
+            await adapter.close_session(session_id=sid_close)
+            assert adapter.session_history(sid_close) is None
 
             # Also verify a queued turn that already entered `async with state.lock:` cancels cleanly.
             started.clear()
@@ -1188,6 +1190,65 @@ class TestV2ApprovalsAndCancellation:
             for u in stored.v2_updates
         )
         assert any(isinstance(u, v2_schema.SessionToolCallUpdate) and u.status == 'failed' for u in stored.v2_updates)
+
+    async def test_cancel_keeps_the_completed_tool_exchange_for_the_next_turn(self) -> None:
+        """As on v1, a cancelled turn keeps its prompt and finished tool calls; the cut-short call is closed out."""
+        started = asyncio.Event()
+        release = asyncio.Event()
+        calls: list[list[ModelMessage]] = []
+
+        def prompts(messages: list[ModelMessage]) -> list[str]:
+            return [
+                item
+                for m in messages
+                for part in m.parts
+                if isinstance(part, UserPromptPart)
+                for item in ([part.content] if isinstance(part.content, str) else part.content)
+                if isinstance(item, str)
+            ]
+
+        async def stream(messages: list[ModelMessage], _info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+            calls.append(messages)
+            if prompts(messages)[-1] == 'next':
+                yield 'done'
+            elif not any(isinstance(part, ToolReturnPart) for m in messages for part in m.parts):
+                yield {0: DeltaToolCall(name='write', json_args='{}')}
+            else:
+                yield {0: DeltaToolCall(name='slow_tool', json_args='{}')}
+
+        agent = Agent(FunctionModel(stream_function=stream))
+
+        @agent.tool_plain
+        def write() -> str:
+            return 'written'
+
+        @agent.tool_plain
+        async def slow_tool() -> str:
+            started.set()
+            await release.wait()
+            return 'done'  # pragma: no cover - cancelled before returning
+
+        adapter = PydanticAIACPv2Agent(agent)
+        client = V2WireClient()
+        sid = await _start_v2(adapter, client)
+        await adapter.prompt(session_id=sid, prompt=[_v2_text('go')])
+        await asyncio.wait_for(started.wait(), timeout=READINESS_WAIT_TIMEOUT)
+        await adapter.cancel_session(session_id=sid)
+        assert (await client.wait_for_idle()).stop_reason == 'cancelled'
+
+        history = adapter.session_history(sid)
+        assert history is not None and prompts(history) == ['go']
+        returns = [part for m in history for part in m.parts if isinstance(part, ToolReturnPart)]
+        assert [part.tool_name for part in returns] == ['write', 'slow_tool']
+        assert returns[0].content == 'written'
+        assert returns[1].metadata == {'pydantic_ai_synthesized_tool_return': True}
+
+        await adapter.prompt(session_id=sid, prompt=[_v2_text('next')])
+        assert (await client.wait_for_idle(count=2)).stop_reason == 'end_turn'
+        assert prompts(calls[-1]) == ['go', 'next']
+        assert any(
+            isinstance(part, ToolReturnPart) and part.content == 'written' for m in calls[-1] for part in m.parts
+        )
 
 
 class TestV2ModelsAndPersistence:

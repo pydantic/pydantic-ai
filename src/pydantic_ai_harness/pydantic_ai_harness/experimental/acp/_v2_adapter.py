@@ -44,6 +44,7 @@ from pydantic_ai.messages import (
     ToolCallPart,
     ToolReturnPart,
     UserContent,
+    repair_messages,
 )
 from pydantic_ai.models import KnownModelName, Model, known_model_names
 from pydantic_ai.output import OutputDataT
@@ -638,11 +639,24 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
         with anyio.CancelScope(shield=True), contextlib.suppress(Exception):
             await self._conn.session_update(session_id=session_id, update=update)
 
-    async def _abort_cancelled_turn(self, state: V2SessionState[AgentDepsT], turn: _V2TurnState) -> None:
+    async def _abort_cancelled_turn(
+        self, state: V2SessionState[AgentDepsT], turn: _V2TurnState, history: list[ModelMessage]
+    ) -> None:
+        """Commit a cancelled turn's repaired `history` and updates, as v1 and a usage limit do, then go idle.
+
+        Its tools may already have edited files. A session closed or replaced meanwhile, or a turn cancelled
+        before its prompt reached the run, commits nothing.
+        """
         state.active_turn_updates = []
         state.current_state = v2_schema.IdleSessionStateUpdate()
         with anyio.CancelScope(shield=True):
-            await self._fail_outstanding_tool_calls(turn, cancelled=True)
+            await self._fail_outstanding_tool_calls(turn, record=True, cancelled=True)
+            if self._sessions.get(state.session_id) is state and history != state.history:
+                state.history = history
+                state.updated_at = datetime.now(UTC)
+                state.transcript.extend(turn.updates)
+                if self._session_store is not None:
+                    await self._persist(state)
         await self._send_cancelled_idle(state.session_id)
 
     async def _execute_prompt(
@@ -723,10 +737,10 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
                 deferred_results = await self._resolve_approvals(turn, state, output)
                 run_input = None
         except TurnCancelled:
-            await self._abort_cancelled_turn(state, turn)
+            await self._abort_cancelled_turn(state, turn, repair_messages(captured or history))
             return
         except asyncio.CancelledError:
-            await self._abort_cancelled_turn(state, turn)
+            await self._abort_cancelled_turn(state, turn, repair_messages(captured or history))
             raise
         except UsageLimitExceeded as exc:
             with anyio.CancelScope(shield=True):
