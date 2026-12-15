@@ -38,6 +38,7 @@ from pydantic_ai.computer_use import (
 from pydantic_ai.exceptions import ApprovalRequired, ModelRetry, ToolFailed, UserError
 from pydantic_ai.messages import (
     BinaryImage,
+    InstructionPart,
     ModelResponse,
     ToolCallPart,
     ToolReturn,
@@ -81,15 +82,20 @@ the screen.\
 """Sent only to a run that has a tool that runs shell commands."""
 
 
-def _shell_instructions(ctx: RunContext[Any]) -> str | None:
-    """`_SHELL_INSTRUCTIONS`, when the run has a tool that runs shell commands."""
+def _shell_instructions(ctx: RunContext[Any]) -> InstructionPart:
+    """`_SHELL_INSTRUCTIONS`, while the run has a tool that runs shell commands, and nothing otherwise.
+
+    A shell tool can join the run later, for example when the model loads a deferred `Shell`, so the block appends
+    the change to the history instead of rewriting the instructions the conversation started with.
+    """
     # Such a tool names its command argument and that argument's language in its metadata, as `Shell`'s tools do.
     # `Permissions` reads the same fields.
-    for tool in ctx.tools.values():
-        metadata = tool.metadata or {}
-        if metadata.get('code_arg_language') == 'shell' and isinstance(metadata.get('code_arg_name'), str):
-            return _SHELL_INSTRUCTIONS
-    return None
+    has_shell = any(
+        (metadata := tool.metadata or {}).get('code_arg_language') == 'shell'
+        and isinstance(metadata.get('code_arg_name'), str)
+        for tool in ctx.tools.values()
+    )
+    return InstructionPart(_SHELL_INSTRUCTIONS if has_shell else '', dynamic=True, name='shell', on_change='append')
 
 
 _ACTIONS_DESCRIPTION = 'The actions to run, in order.'
