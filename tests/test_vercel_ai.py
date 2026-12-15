@@ -23,7 +23,14 @@ from pydantic_ai._output import build_retried_tool_return
 from pydantic_ai._run_context import RunContext, get_current_run_context
 from pydantic_ai._utils import is_str_dict
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
-from pydantic_ai.capabilities import AbstractCapability, Capability, NativeTool, ProcessHistory, WrapModelRequestHandler
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    Capability,
+    NativeTool,
+    ProcessHistory,
+    RaiseContentFilterError,
+    WrapModelRequestHandler,
+)
 from pydantic_ai.conversation import Conversation
 from pydantic_ai.conversation_store import ConversationEntry, ConversationRecord, InMemoryConversationStore
 from pydantic_ai.durable_exec import JSON_CODEC
@@ -3887,27 +3894,32 @@ async def test_run_stream_error_closes_open_text():
     )
 
 
-@dataclass
-class _RefuseResponses(AbstractCapability[None]):
-    """Mark each response as an Anthropic-style refusal, so a response with no text ends the run in `ContentFilterError`."""
-
-    async def after_model_request(
-        self, ctx: RunContext[None], *, request_context: ModelRequestContext, response: ModelResponse
-    ) -> ModelResponse:
-        return replace(response, finish_reason='content_filter')
-
-
 @pytest.mark.parametrize(
-    'chunks', [[''], [{0: DeltaThinkingPart(content='I should refuse.')}]], ids=['empty', 'thinking-only']
+    'chunks, raised',
+    [
+        ([''], False),
+        ([{0: DeltaThinkingPart(content='I should refuse.')}], False),
+        (['I cannot help with that.'], True),
+    ],
+    ids=['empty', 'thinking-only', 'text-with-raise-capability'],
 )
-async def test_run_stream_refusal_without_text_finishes_with_content_filter(
-    chunks: list[str | dict[int, DeltaThinkingPart]],
+async def test_run_stream_content_filter_error_finishes_with_content_filter(
+    chunks: list[str | dict[int, DeltaThinkingPart]], raised: bool
 ):
-    """A refusal with no text raises `ContentFilterError`; it finishes as `content-filter`, not as an error.
+    """A `ContentFilterError` finishes as `content-filter` with no `error` chunk, whatever raised it.
 
-    Not a VCR test: no provider recording yields an empty or thinking-only refusal on demand, so the refusal is
-    synthesized with a `FunctionModel` and a capability that marks each response `content_filter`.
+    The agent loop raises it for a refusal with no text, and `RaiseContentFilterError` for one with text.
+
+    Not a VCR test: no provider recording yields these refusals on demand, so each is synthesized with a
+    `FunctionModel` and a capability that marks the response `content_filter`.
     """
+
+    @dataclass
+    class MarkContentFilter(AbstractCapability[None]):
+        async def after_model_request(
+            self, ctx: RunContext[None], *, request_context: ModelRequestContext, response: ModelResponse
+        ) -> ModelResponse:
+            return replace(response, finish_reason='content_filter')
 
     async def refuse(
         messages: list[ModelMessage], agent_info: AgentInfo
@@ -3915,7 +3927,10 @@ async def test_run_stream_refusal_without_text_finishes_with_content_filter(
         for chunk in chunks:
             yield chunk
 
-    agent = Agent(model=FunctionModel(stream_function=refuse), deps_type=type(None), capabilities=[_RefuseResponses()])
+    capabilities: list[AbstractCapability[None]] = [MarkContentFilter()]
+    if raised:
+        capabilities.insert(0, RaiseContentFilterError())
+    agent = Agent(model=FunctionModel(stream_function=refuse), deps_type=type(None), capabilities=capabilities)
     request = SubmitMessage(
         id='foo',
         messages=[UIMessage(id='bar', role='user', parts=[TextUIPart(text='Hello')])],
@@ -3930,6 +3945,8 @@ async def test_run_stream_refusal_without_text_finishes_with_content_filter(
     assert 'error' not in event_types
     finish = next(e for e in events if not isinstance(e, str) and e['type'] == 'finish')
     assert finish['finishReason'] == 'content-filter'
+    if 'reasoning-start' in event_types:
+        assert event_types.index('reasoning-end') < event_types.index('finish')
 
 
 async def test_run_stream_error_closes_open_thinking():

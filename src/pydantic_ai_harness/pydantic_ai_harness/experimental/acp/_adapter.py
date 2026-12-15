@@ -904,8 +904,9 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
         have edited files, and rolling the history back would leave the next turn unaware of those
         changes. The interrupted pass has no run result, so its usage is added to `usage` from the
         responses it got before the interruption: those of a run the history does not yet hold.
-        A refusal's own response has no text to keep, and a provider that replays a lone reasoning
-        item or an empty assistant turn can reject it, so the prompt is committed without it.
+        A refusal's own response has no text to keep, and the Anthropic and OpenAI Chat adapters already
+        drop such a response when they replay history, so the prompt is committed without it rather than
+        relying on every provider to accept a lone reasoning item or an empty assistant turn.
         """
         await self._fail_outstanding_tool_calls(turn, record=True)
         if not captured:

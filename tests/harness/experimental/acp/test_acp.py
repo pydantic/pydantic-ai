@@ -849,7 +849,7 @@ class TestStreaming:
 
 @dataclass
 class _RefuseWhenNoText(AbstractCapability[None]):
-    """Mark a response with no text and no tool calls as an Anthropic-style refusal, so the run ends in `ContentFilterError`."""
+    """Mark a response with no text and no tool calls as a refusal, so the run ends in `ContentFilterError`."""
 
     async def after_model_request(
         self, ctx: RunContext[None], *, request_context: ModelRequestContext, response: ModelResponse
@@ -1037,11 +1037,14 @@ class TestStopReason:
 
         agent = Agent(FunctionModel(stream_function=refuse), deps_type=type(None), capabilities=[_RefuseWhenNoText()])
         adapter: PydanticAIACPAgent[None, str] = PydanticAIACPAgent(agent)
-        session_id = await _start(adapter, FakeClient())
+        client = FakeClient()
+        session_id = await _start(adapter, client)
 
         response = await adapter.prompt(prompt=[acp.text_block('go')], session_id=session_id, message_id='m1')
 
         assert response.stop_reason == 'refusal'
+        # The refused response, which the run's error carries, never reaches the client.
+        assert not any('content_filter' in str(update) for update in client.updates)
         # The refused prompt is committed without the refusal, so the session carries on and the model
         # is never sent an empty or reasoning-only assistant turn.
         follow_up = await adapter.prompt(prompt=[acp.text_block('next')], session_id=session_id, message_id='m2')
@@ -1054,7 +1057,7 @@ class TestStopReason:
 
     @pytest.mark.parametrize('after_tool_call', [False, True], ids=['second-turn', 'after-tool-call'])
     async def test_raised_refusal_keeps_the_history_it_did_not_append(self, after_tool_call: bool) -> None:
-        """`RaiseContentFilterError` raises before the refused response reaches history, so nothing is dropped from it."""
+        """`RaiseContentFilterError` raises before the refused response reaches history: nothing is dropped."""
         follow_up_messages: list[ModelMessage] = []
 
         async def stream(
@@ -1064,9 +1067,8 @@ class TestStopReason:
             if prompt == 'three':
                 follow_up_messages.extend(messages)
                 yield 'done'
-            elif (
-                prompt == 'two'
-                or isinstance(messages[-1], ModelRequest)
+            elif prompt == 'two' or (
+                isinstance(messages[-1], ModelRequest)
                 and any(isinstance(part, ToolReturnPart) for part in messages[-1].parts)
             ):
                 yield {0: DeltaThinkingPart(content='I should refuse.')}
@@ -1109,8 +1111,65 @@ class TestStopReason:
         ]
         assert prompts == ([['go'], ['three']] if after_tool_call else [['one'], ['two'], ['three']])
 
+    @pytest.mark.parametrize('response', ['text', 'tool-call'])
+    async def test_raised_refusal_on_a_response_with_content_ends_the_turn_with_refusal(self, response: str) -> None:
+        """`RaiseContentFilterError` ends the turn with `refusal` for a response with text or tool calls too.
+
+        The turn is stored without the response: no orphan tool call, and the refused response and its body
+        never reach the client.
+        """
+        follow_up_messages: list[ModelMessage] = []
+        refusing = True
+
+        async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+            if _last_prompt(messages) == 'next':
+                follow_up_messages.extend(messages)
+                yield 'done'
+            elif response == 'text':
+                yield 'I cannot help with that.'
+            else:
+                yield {0: DeltaToolCall(name='spin', json_args='{}')}
+
+        @dataclass
+        class MarkContentFilter(AbstractCapability[None]):
+            async def after_model_request(
+                self, ctx: RunContext[None], *, request_context: ModelRequestContext, response: ModelResponse
+            ) -> ModelResponse:
+                return replace(response, finish_reason='content_filter') if refusing else response
+
+        agent = Agent(
+            FunctionModel(stream_function=stream),
+            deps_type=type(None),
+            capabilities=[RaiseContentFilterError(), MarkContentFilter()],
+        )
+
+        @agent.tool_plain
+        def spin() -> str:
+            return 'again'  # pragma: no cover - the refusal is raised before the tool call runs
+
+        store = InMemorySessionStore()
+        adapter: PydanticAIACPAgent[None, str] = PydanticAIACPAgent(agent, session_store=store)
+        client = FakeClient()
+        session_id = await _start(adapter, client)
+
+        refused = await adapter.prompt(prompt=[acp.text_block('go')], session_id=session_id, message_id='m1')
+
+        assert refused.stop_reason == 'refusal'
+        assert not any('content_filter' in str(update) for update in client.updates)
+        stored = await store.load(session_id)
+        assert stored is not None
+        assert stored.messages == adapter.session_history(session_id)
+        assert _user_texts(stored.messages) == ['go']
+        assert not any(isinstance(message, ModelResponse) for message in stored.messages)
+
+        refusing = False
+        follow_up = await adapter.prompt(prompt=[acp.text_block('next')], session_id=session_id, message_id='m2')
+        assert follow_up.stop_reason == 'end_turn'
+        assert not any(isinstance(part, ToolCallPart) for m in follow_up_messages for part in m.parts)
+        assert not any(isinstance(m, ModelResponse) for m in follow_up_messages)
+
     async def test_refusal_raised_before_the_request_keeps_the_earlier_response(self) -> None:
-        """A `ContentFilterError` raised before the turn's request is built drops no earlier response, a refusal included."""
+        """A `ContentFilterError` raised before the turn's request is built drops no earlier response."""
         follow_up_messages: list[ModelMessage] = []
         armed = False
 
