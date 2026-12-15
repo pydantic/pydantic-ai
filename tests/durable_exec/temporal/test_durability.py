@@ -3962,6 +3962,7 @@ _activation_agent = Agent(
         _ActivationOperations('ledger', defer_loading=True),
         TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG),
     ],
+    deps_type=type(None),
 )
 
 
@@ -4167,6 +4168,7 @@ _per_step_drop_agent = Agent(
         ),
         TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG),
     ],
+    deps_type=type(None),
 )
 
 
