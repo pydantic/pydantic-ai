@@ -1827,6 +1827,15 @@ class AfterInit(BaseModel):
         """Runs user code after validation, which may read the secret another way."""
 
 
+class CustomInit(BaseModel):
+    model_config = ConfigDict(val_json_bytes='base64')
+    key: SecretBytes
+
+    def __init__(self, **data: Any) -> None:
+        """Runs user code in place of validation, which may read the secret another way."""
+        super().__init__(**data)
+
+
 class Anything(BaseModel):
     model_config = ConfigDict(val_json_bytes='base64')
     key: SecretBytes
@@ -1960,6 +1969,10 @@ def model_post_init_hook(after_init: AfterInit) -> str:
     return 'ok'  # pragma: no cover
 
 
+def custom_init_hook(custom_init: CustomInit) -> str:
+    return 'ok'  # pragma: no cover
+
+
 def any_field(anything: Anything) -> str:
     return 'ok'  # pragma: no cover
 
@@ -2045,6 +2058,12 @@ SHARED_KEY = SecretBytes(b'text')
             {'after_init': {'key': b'text'}},
             {'after_init': {'key': b'text'}},
             id='model-post-init',
+        ),
+        pytest.param(
+            custom_init_hook,
+            {'custom_init': {'key': b'text'}},
+            {'custom_init': {'key': b'text'}},
+            id='custom-init',
         ),
         pytest.param(
             any_field,
