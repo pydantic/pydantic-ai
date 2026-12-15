@@ -588,6 +588,16 @@ async def show_saved_tasks():
 
 With `include_self=True`, `delegate_task` runs outside a durable unit on every engine: delegations to `self` run in the workflow or container so the child's model requests and tool calls are recorded as the parent's own durable units, and delegations to other agents run in the `delegate` capability operation's durable unit, so recovery reuses both. Without `include_self`, `dynamic_agents`, or `task_control`, `delegate_task` itself runs in a durable unit on engines that wrap function tools.
 
+### Shared tool-call limits
+
+How a managed child (`task_control`, `forward_usage=True`) is held to the parent's `tool_calls_limit` depends on the engine:
+
+| Engine | How a managed child's tool-call budget is enforced |
+| --- | --- |
+| None, or DBOS | The child shares the parent's usage, including the tool calls in flight, so the tree stays within the shared limit. |
+| Temporal | Each child runs in its own durable unit on a copy of the parent's usage as of its start, and the parent counts its calls when it returns. The shared limit can be exceeded by up to the number of concurrently running children times the limit remaining at their start, and a child stopped by the limit returns none of its calls to the parent ([#18168](https://github.com/pydantic/pydantic-ai/issues/18168)). |
+| Prefect | No managed children: Prefect refuses `task_control`, and each unmanaged child counts its own usage. |
+
 ### Delegates as child workflows
 
 Without `include_self`, `dynamic_agents`, or `task_control`, a delegation runs in a tool activity on Temporal and inline in the parent workflow on DBOS, so a delegate's own durability does nothing. To keep it, run the delegate tool as a child workflow ([Temporal](../durable_execution/temporal.md#child-workflows), [DBOS](../durable_execution/dbos.md#child-workflows)) with [`SetToolMetadata`][pydantic_ai.capabilities.SetToolMetadata]:
