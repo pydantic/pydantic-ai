@@ -147,7 +147,7 @@ keyword arguments; for a Plugin, it is validated against its settings model:
 
 The coding tools are the built-in plugin coder, listed as
 pydantic_ai_pax.builtin_plugins.coder (built-in): CoderPlugin, harness Coder
-plus Agent Skills, /skill-name commands, session recall, delegate models,
+plus Agent Skills, /skill-name commands, conversation search, sub-agent models,
 Review, and cache notices. Edit it with /plugins configure coder. Never replace
 it with a bare pydantic_ai_harness.coder:Coder, which drops these, or add a
 second Coder. /plugins add coder replaces all its settings, so keep
