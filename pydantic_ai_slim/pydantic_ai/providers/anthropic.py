@@ -184,7 +184,7 @@ _SDK_PROTOCOL_HEADERS = frozenset({'accept', 'anthropic-version', 'content-type'
 """Headers the SDK sets itself that carry no credential, so an `ANTHROPIC_CUSTOM_HEADERS` override of them is kept."""
 
 
-def _without_env_custom_headers(auth: Mapping[str, str]) -> dict[str, str] | None:
+def _without_env_custom_headers(auth: Mapping[str, str]) -> dict[str, str]:
     """`default_headers` that drop the `ANTHROPIC_CUSTOM_HEADERS` the SDK adds, other than protocol headers.
 
     Those headers are meant for Anthropic and may hold its or another service's token, so a client pointed elsewhere
@@ -203,7 +203,7 @@ def _without_env_custom_headers(auth: Mapping[str, str]) -> dict[str, str] | Non
         for name in names
         if name.lower() not in _SDK_PROTOCOL_HEADERS and not name.lower().startswith('x-stainless-')
     }
-    return cast(dict[str, str], headers) or None
+    return cast(dict[str, str], headers)
 
 
 def _is_anthropic_origin(base_url: str) -> bool:

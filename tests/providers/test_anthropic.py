@@ -74,13 +74,14 @@ async def test_anthropic_provider_env_custom_headers(
 ) -> None:
     """`ANTHROPIC_CUSTOM_HEADERS` goes to Anthropic, never to a custom `base_url`, which gets the client's own key header.
 
-    A protocol header such as `anthropic-version` keeps its override everywhere, as it carries no credential.
+    Protocol headers such as `anthropic-version` and `x-stainless-*` keep their override everywhere, as they carry no
+    credential.
 
     Not a cassette test: cassettes scrub `authorization` and `x-` headers, so a mock transport records what was sent.
     """
     monkeypatch.setenv(
         'ANTHROPIC_CUSTOM_HEADERS',
-        'Authorization: Bearer env-token\nx-api-key: other-key\nX-Api-Key: env-key\nX-Tenant: acme\nAnthropic-Version: env',
+        'Authorization: Bearer env-token\nx-api-key: other-key\nX-Api-Key: env-key\nX-Tenant: acme\nAnthropic-Version: env\nUser-Agent: env\nX-Stainless-Lang: env',
     )
     sent: list[httpx2.Headers] = []
 
@@ -98,7 +99,8 @@ async def test_anthropic_provider_env_custom_headers(
     # SDK 1.x sends the key as `X-Api-Key` and 2.x as `Authorization`.
     own = {name.lower(): value for name, value in client.auth_headers.items()}
     expected = {**dict.fromkeys(env), **own} if custom else env
-    assert {name: sent[0].get(name) for name in [*env, 'anthropic-version']} == {**expected, 'anthropic-version': 'env'}
+    protocol = dict.fromkeys(['anthropic-version', 'user-agent', 'x-stainless-lang'], 'env')
+    assert {name: sent[0].get(name) for name in [*env, *protocol]} == {**expected, **protocol}
 
 
 @pytest.mark.parametrize(
