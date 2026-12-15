@@ -28,12 +28,12 @@ from termflow.tui.completion import Completion
 from pydantic_ai.messages import BinaryContent
 from pydantic_ai_pax.config import PluginSettings
 from pydantic_ai_pax.config.hooks import HOOKS_FACTORY, HooksSettings
+from pydantic_ai_pax.config.private_files import read_regular_file
 from pydantic_ai_pax.config.settings_store import (
     SettingsStore,
     canonical_plugin_declarations,
     canonical_plugin_id,
     file_sha256,
-    read_regular_file,
 )
 from pydantic_ai_pax.plugins import (
     Conversation,

@@ -42,6 +42,7 @@ from pydantic_ai_pax.builtin_plugins.settings_rows import (
 from pydantic_ai_pax.commands import Command
 from pydantic_ai_pax.config.api_keys import KeyReference, load_keys
 from pydantic_ai_pax.mcp import OAuthSignIn, http_client
+from pydantic_ai_pax.net import LOOPBACK_HOSTS
 from pydantic_ai_pax.plugins import Plugin, PluginHost, SessionStart
 from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, ModelFieldSource, Option, SettingsMenu
 from pydantic_ai_pax.plugins.sign_in import sign_in_subcommands, status as sign_in_status, warn_if_signed_out
@@ -81,7 +82,6 @@ FEATURE_GROUPS = (
 _RequestT = TypeVar('_RequestT', httpx.Request, httpx2.Request)
 _GROUP = re.compile(r'[a-z][a-z0-9_]*')
 _ID = re.compile(r'[A-Za-z0-9-]+')
-_LOOPBACK = ('localhost', '127.0.0.1', '::1')
 
 
 class PostHogSettings(BaseModel):
@@ -106,7 +106,7 @@ class PostHogSettings(BaseModel):
     @classmethod
     def _endpoint(cls, url: str) -> str:
         parts = urlsplit(url)
-        local = parts.scheme == 'http' and parts.hostname in _LOOPBACK
+        local = parts.scheme == 'http' and parts.hostname in LOOPBACK_HOSTS
         # `?` and `#` are rejected even when empty: the feature filter is appended as the query string.
         if not (parts.scheme == 'https' or local) or not parts.hostname or '?' in url or '#' in url:
             raise ValueError('Use an https:// URL (http:// only for localhost) with no query string.')
@@ -134,6 +134,10 @@ class PostHogSettings(BaseModel):
 
 
 _KEY_SLOT = builtin_key_slot(ACCOUNT, default_name=KEY_NAME, service='PostHog', setup=SETUP)
+_BROWSER = OAuthSignIn(
+    name=TOKENS, renamed_from='posthog_plugin', service='PostHog', setup='/posthog login', url=US_URL
+)
+"""The browser sign-in for the US endpoint; `browser` points it at the one the settings pick."""
 
 
 def saved_key() -> KeyReference | None:
@@ -167,6 +171,8 @@ def _bearer() -> str:
 
 class PostHogPlugin(Plugin[PostHogSettings]):
     """`PostHog` from the saved settings, with a settings menu and `/posthog`."""
+
+    credentials = (_KEY_SLOT, _BROWSER)
 
     def __init__(self, host: PluginHost[None], settings: PostHogSettings) -> None:
         super().__init__(host, settings)
@@ -224,14 +230,7 @@ class PostHogPlugin(Plugin[PostHogSettings]):
 
 def browser(settings: PostHogSettings) -> OAuthSignIn:
     """The browser sign-in for the endpoint `settings` describe; its tokens are the `mcp-plugin_posthog` credential."""
-    return OAuthSignIn(
-        name=TOKENS,
-        renamed_from='posthog_plugin',
-        service='PostHog',
-        setup='/posthog login',
-        url=_url(settings),
-        headers=_headers(settings),
-    )
+    return replace(_BROWSER, url=_url(settings), headers=_headers(settings))
 
 
 def client(settings: PostHogSettings) -> Client[StreamableHttpTransport]:

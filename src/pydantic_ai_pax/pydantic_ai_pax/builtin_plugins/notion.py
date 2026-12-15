@@ -13,16 +13,24 @@ chosen key instead. The sign-in runs only from that menu or `/notion login`, nev
 """
 
 from collections.abc import Sequence
-from typing import Generic, Literal, Self
+from typing import Generic, Literal
 
 import anyio
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    JsonValue,
+    SerializerFunctionWrapHandler,
+    model_serializer,
+    model_validator,
+)
 
 from pydantic_ai import RunContext
 from pydantic_ai.capabilities import AgentCapability
 from pydantic_ai.exceptions import UserError
 from pydantic_ai_harness.notion import Notion
-from pydantic_ai_pax.builtin_plugins.integration_auth import AUTH_FEATURE, older_auth
+from pydantic_ai_pax.builtin_plugins.integration_auth import older_auth
 from pydantic_ai_pax.builtin_plugins.key_slot import builtin_key_slot
 from pydantic_ai_pax.builtin_plugins.settings_rows import choose_sign_in, read_only_row, server_instructions_row
 from pydantic_ai_pax.commands import Command
@@ -67,6 +75,11 @@ class NotionSettings(BaseModel):
         """Earlier builds saved `oauth`, or `null` for an automatic choice; both mean the browser sign-in."""
         return older_auth(data, values={'oauth': 'browser', None: 'browser'})
 
+    @model_serializer(mode='wrap', when_used='json')
+    def _older_builds_read_auth(self, handler: SerializerFunctionWrapHandler) -> dict[str, JsonValue]:
+        """Save `auth` as the `oauth` or `key` older builds read, so they keep the choice."""
+        return {**handler(self), 'auth': 'oauth' if self.auth == 'browser' else 'key'}
+
 
 _KEY_SLOT = builtin_key_slot(ACCOUNT, default_name=KEY_NAME, service='Notion', setup=SETUP)
 
@@ -81,17 +94,10 @@ def select_key(reference: KeyReference) -> None:
     _KEY_SLOT.save(reference)
 
 
-def _requirements(settings: NotionSettings) -> dict[str, list[str]]:
-    return {'auth': [AUTH_FEATURE]} if settings.auth == 'browser' else {}
-
-
 class NotionPlugin(Plugin[NotionSettings, DepsT]):
     """Choose the connection per run, so a new key, a sign-in, or a logout applies without a reload."""
 
-    @classmethod
-    def from_host(cls, host: PluginHost[DepsT]) -> Self:
-        # Older builds accept `key`, so only the new `browser` value is tagged for them to drop.
-        return cls(host, host.settings(NotionSettings, requires=_requirements))
+    credentials = (_KEY_SLOT, SIGN_IN)
 
     def get_capabilities(self) -> Sequence[AgentCapability[DepsT]]:
         settings = self.settings

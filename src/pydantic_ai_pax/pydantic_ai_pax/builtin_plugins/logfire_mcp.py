@@ -114,6 +114,8 @@ class LogfireMCPPlugin(Plugin[LogfireMCPSettings]):
 
     requires = {'auth': [AUTH_FEATURE]}
 
+    credentials = (LogfireSignIn(resource=LogfireMCPSettings().url, read_only=True),)
+
     def __init__(self, host: PluginHost[None], settings: LogfireMCPSettings) -> None:
         super().__init__(host, settings)
         self.capability: LogfireMCP[None] | None = None

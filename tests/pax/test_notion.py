@@ -230,7 +230,7 @@ async def test_reopening_repicks_a_saved_key_and_resets_options_without_reinstal
         await shell.loader.configure('notion')
         == 'Notion no longer uses a saved key and uses the browser sign-in. The key itself stays in /keys.'
     )
-    assert shell.saved() == {'auth': 'browser', 'read_only': True, 'include_instructions': True}
+    assert shell.saved() == {'auth': 'oauth', 'read_only': True, 'include_instructions': True}
     assert await shell.capability() is None, 'without a key or a sign-in, the run gets no Notion tools'
     assert set(api_keys.load_keys()) == {'NOTION_API_KEY', 'TEAM_NOTION'}
 
@@ -392,7 +392,7 @@ async def test_choosing_the_browser_in_the_terminal_menu_signs_in(
     await shell.loader.enable('notion')
     script(monkeypatch, lists=[pick('auth')], choices=[pick('browser'), UNTIL_CLOSED])
     assert await shell.loader.configure('notion') == 'Saved Sign-in.\nSigned in to Notion.'
-    assert shell.saved() == {'auth': 'browser', 'read_only': True, 'include_instructions': True}
+    assert shell.saved() == {'auth': 'oauth', 'read_only': True, 'include_instructions': True}
     assert isinstance((await shell.built()).client, Client)
     assert SignIn.attempts == 1
 

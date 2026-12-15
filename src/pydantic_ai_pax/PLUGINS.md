@@ -155,7 +155,8 @@ readable only by you. Do not put secrets in it: write `$VAR` or `${VAR}` in an
 `env` or `headers` value and Pax fills it from its own environment when it
 connects, so the file holds only the reference; a server whose variable is
 unset shows as `error` until you set it. Stdio server stderr goes to `mcp_logs/NAME.log` next to
-`mcp.json`, which `/mcp logs` reads and `/mcp remove` deletes. The file shape is:
+`mcp.json`, which `/mcp logs` reads and `/mcp remove` deletes. A log over 1 MB moves to `NAME.log.1` when
+the server next starts, replacing the previous one. The file shape is:
 
 ```json
 {"servers": {"local": {"type": "stdio", "command": "uvx", "args": ["my-mcp-server"], "env": {"TOKEN": "$MY_TOKEN"}},
@@ -1096,8 +1097,8 @@ Notion's server has one fixed URL, and the workspace is the one the connected
 account belongs to, so there is no URL or workspace row. The settings JSON uses
 `auth` (`"browser"`, the default, or `"key"`), `read_only`, and `include_instructions`.
 Earlier builds saved `"oauth"`, or `null` for an automatic sign-in; both now mean `"browser"`.
-A saved `"browser"` is tagged `integration-auth`, so an older Pax sharing the settings ignores it
-and uses its default; `"key"`, which older builds read too, is not.
+Pax saves `"browser"` as `"oauth"`, which older builds read, so an older Pax sharing the settings
+keeps your choice.
 For example:
 
 ```text
@@ -2309,7 +2310,8 @@ Pax with a `model` option still load; the option is ignored.
 
 A local path is checked out from that repository. A URL is cloned once into
 `$XDG_STATE_HOME/pydantic-ai-pax/workspaces/clones/` and fetched again for each new workspace, with
-your own Git credentials; a REF names `origin`'s branch first. The new branch tracks nothing, so the
+your own Git credentials; a REF names `origin`'s branch first. Destroying the last workspace checked out
+from a clone deletes the clone, unless a branch, tag, stash or detached `HEAD` there holds commits no remote branch has, or Git cannot tell. The new branch tracks nothing, so the
 first push names its remote branch.
 
 **The registry.** Each workspace has a folder in `$XDG_STATE_HOME/pydantic-ai-pax/workspaces/registry/`
@@ -3148,7 +3150,8 @@ cloud metadata address `169.254.169.254`, `localhost`, and the RFC 1918 ranges,
 also when a hostname resolves to one; so are `file:` URLs. By default, this also
 means the browser cannot open a local development server (see
 `block_private_addresses` below). `allowed_domains`
-narrows it further, to the sites you list and their subdomains:
+narrows it further, to the sites you list and their subdomains (name at least one;
+leave it unset to allow every public host):
 
 ```text
 /plugins add browser pydantic_ai_pax.builtin_plugins.browser '{"allowed_domains": ["example.com"]}'
@@ -3386,7 +3389,7 @@ available only inside a Pax session, since the agent can run `pax` from its shel
 | `/plugins list` | show every plugin and whether it is on |
 | `/plugins add NAME module[:Class] [JSON]` | save it and load it now |
 | `/plugins add GIT_URL` | clone a trusted repository and load its plugin (in a Pax session only); see [where plugins live](#where-plugins-live) |
-| `/plugins remove NAME` | forget an installed declaration, keeping any Git checkout on disk; persistently disable a drop-in (delete its file yourself to remove it); reset a built-in or project-declared plugin to its declaration |
+| `/plugins remove NAME` | forget an installed declaration, keeping any Git checkout on disk; persistently disable a drop-in (delete its file yourself to remove it); reset a built-in or project-declared plugin to its declaration. Removing a built-in, a module declaration (loaded or not), or a loaded Git or project plugin also forgets the key choices and sign-ins its `credentials` lists, which `disable` keeps; a drop-in removal is a disable, so it keeps them |
 | `/plugins enable NAME` / `disable NAME` | load or unload, remembered across restarts; enabling (like `add`) opens the plugin's settings menu if it has one |
 | `/plugins configure NAME` | open a loaded plugin's settings menu, if it has one (in a Pax session only); `enable` and `add` open it too |
 | `/plugins reload NAME` | re-import the file and load it again (in a Pax session only; does not fetch Git updates) |

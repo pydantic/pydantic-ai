@@ -146,6 +146,8 @@ class OrdinalPlugin(Plugin[OrdinalSettings, DepsT]):
 
     requires = {'auth': [AUTH_FEATURE]}
 
+    credentials = (_KEY_SLOT, SIGN_IN)
+
     def __init__(self, host: PluginHost[DepsT], settings: OrdinalSettings) -> None:
         super().__init__(host, settings)
         self.auth = OrdinalAuth[DepsT](settings)
