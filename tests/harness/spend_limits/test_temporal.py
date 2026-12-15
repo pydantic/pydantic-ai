@@ -117,12 +117,13 @@ def _delegating_model(messages: list[ModelRequest | ModelResponse], info: AgentI
     return _priced_model(messages, info)
 
 
+delegating_limits = SpendLimits[None](budgets=[Budget(usd=Decimal('100'), window='day')], price=_fixed_price)
 delegating_agent = Agent(
     FunctionModel(_delegating_model),
     name='spend_delegating_agent',
     deps_type=type(None),
     capabilities=[
-        SpendLimits[None](budgets=[Budget(usd=Decimal('100'), window='day')], price=_fixed_price),
+        delegating_limits,
         SubAgents[None](include_self=True, agent_folders=None),
         TemporalDurability[None](activity_config=BASE_ACTIVITY_CONFIG),
     ],
@@ -240,3 +241,5 @@ async def test_a_self_delegate_in_a_workflow_keeps_its_own_budgets(client: Clien
         )
 
     assert output == 'ok'
+    # The parent's two responses and the delegate's one, charged by the delegate's own `SpendLimits`.
+    assert (await delegating_limits.status())[0].spent.usd == Decimal('6')
