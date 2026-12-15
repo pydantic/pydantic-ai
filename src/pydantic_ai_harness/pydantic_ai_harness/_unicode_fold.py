@@ -5,8 +5,9 @@ from __future__ import annotations
 import re
 import unicodedata
 from array import array
-from bisect import bisect_right
-from functools import lru_cache
+from bisect import bisect_left, bisect_right
+from functools import cache, lru_cache
+from itertools import pairwise
 
 from pydantic_ai.exceptions import UserError
 
@@ -25,6 +26,8 @@ FILLERS = re.compile('[\u115f\u1160\u3164\uffa0]')
 
 _NON_ASCII = re.compile(r'[^\x00-\x7f]+')
 
+_MAX_NON_STARTERS = 30
+
 MAX_ADDED_CHARS = 1_000_000
 """The default `max_added_chars`: how many characters NFKC may add to text the detectors and `ArtifactScanner` match.
 
@@ -41,24 +44,93 @@ def check_max_added_chars(max_added_chars: int) -> None:
 def adds_past(text: str, max_added_chars: int) -> bool:
     """Whether NFKC adds more than `max_added_chars` characters to `text`, normalizing no further than that.
 
-    The NFKC form is measured in 4,096-character slices. It stops early only once the rest of the text could not
-    take the excess back: each composition removes at most one of its characters. Characters cannot compose
-    across a slice edge, so the count can come out a few characters high per edge; never low.
+    The NFKC form of each 4,096-character slice is measured as `fold` takes it, in the Stream-Safe Text Format.
+    It stops early only once the rest of the text could not take the excess back: each composition removes at most
+    one of its characters. Characters cannot compose across a slice edge, so the count can come out a few
+    characters high per edge; never low.
     """
     if text.isascii():
         return False
     added = 0
     for start in range(0, len(text), 4096):
         piece = text[start : start + 4096]
-        added += len(unicodedata.normalize('NFKC', piece)) - len(piece)
+        caps = _caps(piece)
+        added += len(unicodedata.normalize('NFKC', _capped(piece, 0, len(piece), caps))) - len(piece) - len(caps)
         if added - (len(text) - start - len(piece)) > max_added_chars:
             return True
     return added > max_added_chars
 
 
 def fold(text: str) -> str:
-    """NFKC-normalize `text`, read Hangul fillers as spaces, and remove default-ignorable characters."""
-    return HIDDEN.sub('', FILLERS.sub(' ', unicodedata.normalize('NFKC', text)))
+    """NFKC-normalize `text`, read Hangul fillers as spaces, and remove default-ignorable characters.
+
+    NFKC orders and composes a run of non-starters, such as combining marks, in quadratic time, so the text is put
+    in Unicode's Stream-Safe Text Format first (<https://www.unicode.org/reports/tr15/#Stream_Safe_Text_Format>):
+    U+034F, removed again as a hidden character, goes before a mark that would make more than 30 non-starters in a
+    row after decomposition, so that mark does not compose with the base before it.
+    """
+    return HIDDEN.sub('', FILLERS.sub(' ', unicodedata.normalize('NFKC', _stream_safe(text))))
+
+
+def _stream_safe(text: str) -> str:
+    """`text` with U+034F before each non-starter that would make a run of more than 30."""
+    return _capped(text, 0, len(text), _caps(text))
+
+
+def _capped(text: str, start: int, stop: int, caps: list[int]) -> str:
+    """`text[start:stop]` with U+034F at each of `caps` inside it."""
+    inside = caps[bisect_left(caps, start) : bisect_left(caps, stop)]
+    if not inside:
+        return text[start:stop]
+    return '\u034f'.join(text[begin:end] for begin, end in pairwise([start, *inside, stop]))
+
+
+def _caps(text: str) -> list[int]:
+    """Where the Stream-Safe Text Format puts U+034F in `text`."""
+    if text.isascii():
+        return []
+    return [i for run in _decomposing_runs().finditer(text) for i in _run_caps(text, *run.span())]
+
+
+@cache
+def _decomposing_runs() -> re.Pattern[str]:
+    """Runs of two or more characters that may have a non-starter in their NFKD decomposition.
+
+    Only such a run can hold more than 30 non-starters in a row: one character decomposes to at most 18. Every
+    astral character is included, as `re` tests a class listing astral characters one by one, far more slowly.
+    """
+    bmp = ''.join(filter(_has_non_starter, map(chr, range(0x80, 0x10000))))
+    return re.compile(f'[{bmp}\U00010000-\U0010ffff]{{2,}}')
+
+
+def _has_non_starter(char: str) -> bool:
+    return bool(
+        unicodedata.combining(char)
+        or (unicodedata.decomposition(char) and any(map(unicodedata.combining, unicodedata.normalize('NFKD', char))))
+    )
+
+
+def _run_caps(text: str, start: int, stop: int) -> list[int]:
+    """Where the Stream-Safe Text Format puts U+034F in `text[start:stop]`, after a character without non-starters."""
+    caps: list[int] = []
+    run = 0
+    for i in range(start, stop):
+        leading, trailing, size = _non_starters(text[i])
+        if run + leading > _MAX_NON_STARTERS:
+            caps.append(i)
+            run = 0
+        run = run + size if leading == size else trailing
+    return caps
+
+
+@lru_cache(maxsize=4096)
+def _non_starters(char: str) -> tuple[int, int, int]:
+    """The leading and trailing non-starters of `char`'s NFKD decomposition, and its length."""
+    decomposed = unicodedata.normalize('NFKD', char)
+    starters = [i for i, c in enumerate(decomposed) if not unicodedata.combining(c)]
+    if not starters:
+        return len(decomposed), len(decomposed), len(decomposed)
+    return starters[0], len(decomposed) - 1 - starters[-1], len(decomposed)
 
 
 class FoldMap:
@@ -110,30 +182,31 @@ def fold_spans(text: str) -> tuple[str, FoldMap]:
     if text.isascii():
         spans.add(0, len(text), len(text), identity=True)
         return text, spans
+    caps = _caps(text)
     pieces: list[str] = []
     done = 0
     for run in _NON_ASCII.finditer(text):
         i, stop = run.span()
         if i > done and unicodedata.combining(text[i]):
             i -= 1
-        if unicodedata.is_normalized('NFKC', text[i:stop]) and not HIDDEN.search(text, i, stop):
+        if unicodedata.is_normalized('NFKC', _capped(text, i, stop, caps)) and not HIDDEN.search(text, i, stop):
             continue
         pieces.append(text[done:i])
         spans.add(done, i, i - done, identity=True)
-        _fold_run(text, i, stop, pieces, spans)
+        _fold_run(text, i, stop, caps, pieces, spans)
         done = stop
     pieces.append(text[done:])
     spans.add(done, len(text), len(text) - done, identity=True)
     return ''.join(pieces), spans
 
 
-def _fold_run(text: str, i: int, stop: int, pieces: list[str], spans: FoldMap) -> None:
-    """Fold `text[i:stop]` per base character and its combining marks, appending to the outputs."""
+def _fold_run(text: str, i: int, stop: int, caps: list[int], pieces: list[str], spans: FoldMap) -> None:
+    """Fold `text[i:stop]` per base character and its combining marks, capped at `caps`, appending to the outputs."""
     while i < stop:
         j = i + 1
         while j < stop and unicodedata.combining(text[j]):
             j += 1
-        if piece := _fold_piece(text[i:j]):
+        if piece := _fold_piece(_capped(text, i, j, caps)):
             pieces.append(piece)
             spans.add(i, j, len(piece), identity=False)
         else:

@@ -173,7 +173,7 @@ for queue ordering, Save/requeue, and Stop editing.
 
 Type `/` to see every command, or `/help` for the full list.
 
-Pax reads `AGENTS.override.md`, `AGENTS.md`, or `CLAUDE.md` (the first that exists) from the folder you start it in and the folders above
+Pax reads `AGENTS.override.md`, `AGENTS.md`, `CLAUDE.md`, or `.claude/CLAUDE.md` (the first that exists) from the folder you start it in and the folders above
 it, then a subfolder's as it works there, and follows what they say (not yet on Windows). If
 the folder (or a parent) has a `.env` file, Pax loads it at startup.
 
@@ -205,7 +205,7 @@ These are on from the start:
   child still raises). Separately enable a read-only `Review`
   specialist to review another directory; see [sub-agent models](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/docs/reference.md#sub-agent-models-and-review-directory).
 - `ask_user`: questions from the model
-- `repo_context`: reads `AGENTS.override.md`, `AGENTS.md`, or `CLAUDE.md` from the folder, its parents, and subfolders
+- `repo_context`: reads `AGENTS.override.md`, `AGENTS.md`, `CLAUDE.md`, or `.claude/CLAUDE.md` from the folder, its parents, and subfolders
 - `compaction`: summarises older messages, `/compact`, and `/auto-compact`
 - `current_time`: tells the model today's date in your time zone
 - `label_cross_model_history`: tells the model which earlier answers another model wrote, after `/model` or an import
@@ -468,7 +468,7 @@ You can also type a model name directly, such as `/model anthropic:claude-sonnet
 ### Find a new one: `/model add`
 
 `/model add` lists every provider, then that provider's models, with the context size and
-price of each. Type to filter. Press <kbd>Enter</kbd> to use a model, or <kbd>Tab</kbd> to change its
+price of each. Press <kbd>/</kbd> to search. Press <kbd>Enter</kbd> to use a model, or <kbd>Tab</kbd> to change its
 settings first, such as reasoning effort or thinking.
 
 ![/model add showing Anthropic models with context size and prices](https://raw.githubusercontent.com/pydantic/pydantic-ai/main/src/pydantic_ai_pax/docs/images/model-add.png)

@@ -769,6 +769,8 @@ RepoContext()  # loads the ancestors up to the nearest `.git` too
 (`('.git',)`); `None` scans only the working directory; `'all'` walks every ancestor.
 `home_dir` walks up to that ancestor, in place of `walk_up`'s stopping point. It is a workspace path (on E2B, `/home/user`, not `Path.home()`); `~` raises
 `UserError`.
+`exclude_files` names workspace files the walk-up and nested traversal skip (after symlinks), such as a home's
+`.claude/CLAUDE.md` that the application loads as a user-global file instead.
 Use keyword-only `autoload_symlink_roots=()` to authorize shared instruction
 targets for autoload only; the default is empty. Authorize only a directory of
 trusted instructions, not `/` or all of home; repository links can select readable

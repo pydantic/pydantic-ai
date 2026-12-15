@@ -822,9 +822,13 @@ def test_a_windows_shell_string_keeps_backslashes_as_folder_separators(
     assert command_files('python "scripts\\guard.py"', tmp_path, tmp_path) == [script]
 
 
+def test_your_own_table_has_no_project_files() -> None:
+    """Only a project table's commands run repository files: no model request, so no VCR cassette."""
+    assert HooksSettings(turn_end=[HookCommand(command=['./check.sh'])]).project_files() == []
+
+
 def test_a_shell_string_with_an_unclosed_quote_is_split_on_whitespace(tmp_path: Path) -> None:
     """Local shell-word parsing: no model request, so no VCR cassette."""
-    assert HooksSettings(turn_end=[HookCommand(command=['./check.sh'])]).project_files() == [], 'your own table'
     (tmp_path / 'check.sh').touch()
     assert command_files("sh check.sh 'unclosed", tmp_path, tmp_path) == [tmp_path / 'check.sh']
     (tmp_path / 'hook.log').touch()
