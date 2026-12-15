@@ -493,7 +493,7 @@ The working directory is `/remote`.\
         def run(command: str) -> str:
             return command  # pragma: no cover
 
-        async def after_the_first_request(ctx: RunContext[None], tool_def: ToolDefinition) -> ToolDefinition | None:
+        async def after_the_first_request(ctx: RunContext[object], tool_def: ToolDefinition) -> ToolDefinition | None:
             return tool_def if ctx.run_step > 1 else None
 
         shell = Tool(
