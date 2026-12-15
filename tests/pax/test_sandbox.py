@@ -74,6 +74,7 @@ from pydantic_ai_pax import Session
 from pydantic_ai_pax.builtin_plugins import sandbox
 from pydantic_ai_pax.builtin_plugins.sandbox import (
     SANDBOX_AUTHORITY,
+    SandboxCommandPart,
     SandboxPlugin,
     history_sandbox,
 )
@@ -118,7 +119,6 @@ from pydantic_ai_pax.plugins import (
     load_plugin,
 )
 from pydantic_ai_pax.runtime import session_runtime
-from pydantic_ai_pax.runtime.imported_history import imported_kind
 from pydantic_ai_pax.runtime.rewind import rewind_points
 from pydantic_ai_pax.runtime.session import ConversationWorkspace, ShellLineWorkspace
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
@@ -579,7 +579,7 @@ class TestCommand:
         assert isinstance(request, ModelRequest)
         [part] = request.parts
         # Pax's note, not a typed prompt, so `/rewind` never cuts the history back past the sandbox.
-        assert imported_kind(part) == 'sandbox'
+        assert isinstance(part, SandboxCommandPart) and part.content == '/workspace fake'
         # The response only names the sandbox: with no parts, the model is not made to have said anything.
         assert isinstance(response, ModelResponse)
         assert (response.parts, response.workspace_ref) == ([], WorkspaceRef(provider='fake', id='sbx-1'))
@@ -1112,12 +1112,13 @@ async def test_shell_lines_run_in_the_sandbox(checkout: Path, provider: FakeProv
     assert '!! needs this terminal, which the Fake sandbox does not have. Nothing ran.' in text
     cut = f'{"x" * 100_000}\n[Output truncated after 100000 characters]\n'
     assert '\x1b' not in text and '\\x1b]52;c;aGk=\\x07' in text
-    assert saved_prompts(shell)[-3:] == [
-        'The user ran a shell command in the Fake sandbox (not an agent tool call):\n$ pwd -P',
-        "The user ran a shell command in the Fake sandbox (not an agent tool call):\n$ head -c 100001 /dev/zero | tr '\\0' x >&2; exit 3",
-        "The user ran a shell command in the Fake sandbox (not an agent tool call):\n$ printf '\\033]52;c;aGk=\\007'",
-    ]
+    assert saved_prompts(shell) == [], 'no unframed preamble'
     outputs = saved_shell_outputs(shell)
+    assert [part.command for part in outputs] == [
+        'pwd -P',
+        "head -c 100001 /dev/zero | tr '\\0' x >&2; exit 3",
+        "printf '\\033]52;c;aGk=\\007'",
+    ]
     assert all(part.source.authority == 'none' for part in outputs)
     assert '\x1b]52;c;aGk=\x07' in outputs[-1].content
     assert [part.content for part in outputs[-3:-1]] == [
@@ -1169,11 +1170,9 @@ async def test_a_shell_line_reports_a_sandbox_it_cannot_use(
         assert saved_prompts(shell) == saved
     else:
         assert 'Shell error: The Fake sandbox stopped.' in text
-        assert saved_prompts(shell) == [
-            *saved,
-            'The user ran a shell command in the Fake sandbox (not an agent tool call):\n$ pwd',
-        ]
+        assert saved_prompts(shell) == saved
         [output_part] = saved_shell_outputs(shell)
+        assert output_part.command == 'pwd'
         assert output_part.source.authority == 'none'
         assert output_part.content == 'Shell error: The Fake sandbox stopped.\n\nstdout:\n\n\nstderr:\n'
     assert str(checkout.resolve()) not in text
@@ -3079,7 +3078,7 @@ class TestLocalCli:
 class TestCompaction:
     """Compacting a sandboxed conversation must not move it back to this machine."""
 
-    @pytest.mark.parametrize('strategy', ['summarization', 'truncation'])
+    @pytest.mark.parametrize('strategy', ['summarization', 'sliding_window'])
     @pytest.mark.parametrize('trailing', ['! command', 'cancelled turn', 'none'])
     async def test_compact_keeps_the_sandbox(
         self, checkout: Path, provider: FakeProvider, strategy: str, trailing: str

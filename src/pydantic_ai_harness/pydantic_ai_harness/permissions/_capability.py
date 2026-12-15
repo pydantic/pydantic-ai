@@ -44,7 +44,7 @@ from pydantic_ai_harness.file_system._toolset import FileSystemToolset, creates_
 from pydantic_ai_harness.permissions._protected import (
     ProtectedMatch,
     command_locations,
-    names_variable,
+    command_names_variable,
     protected_matches,
     working_dir,
     write_locations,
@@ -652,7 +652,7 @@ class Permissions(AbstractCapability[AgentDepsT]):
                 )
             )
             # This process's `os.path.expandvars` reads `%X%` on a Windows host, whatever the workspace.
-            if found and names_variable(text, posix=False):
+            if found and command_names_variable(text, posix=posix):
                 return ()
         return () if found is None else tuple(found) or None
 

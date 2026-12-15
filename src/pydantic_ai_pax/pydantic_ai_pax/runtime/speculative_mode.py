@@ -146,7 +146,7 @@ determines how fast it runs:
    when its call has all-literal keyword arguments:
 
        hits = await grep(pattern="SpeculationCounters")
-       src = await read_file(path="src/pydantic_ai_pax/speculation.py")
+       src = await read_file(path="src/pydantic_ai_pax/pydantic_ai_pax/runtime/speculation.py")
 
    Each such line runs while you are still writing the lines below it.
    Computing arguments forfeits that speculative head start. Literal
@@ -250,10 +250,10 @@ def guidance(mount: _MountMode | Literal['remote'] | None, *, speculate: bool = 
     return GUIDANCE.format(mode=mode, how=how, workspace=_WORKSPACE_GUIDANCE[mount])
 
 
-def _is_local(workspace: Workspace) -> bool:
+def is_local(workspace: Workspace) -> bool:
     """Whether the run's workspace is a directory on this machine, which a host mount can reach."""
     ref = workspace.ref
-    return ref is not None and ref.provider == 'local'
+    return ref is not None and ref.provider in ('local', 'windows')
 
 
 def _is_capability(capability: AgentCapability[AgentDepsT]) -> TypeGuard[AbstractCapability[AgentDepsT]]:
@@ -425,7 +425,7 @@ async def _workspace_mount(workspace: Workspace, mode: _MountMode | None) -> Mou
     A sandbox plugin's workspace lives elsewhere, so a host mount would hand `pathlib` a different
     filesystem than the one the file tools act on. A read-only workspace is mounted read-only.
     """
-    if mode is None or not _is_local(workspace):
+    if mode is None or not is_local(workspace):
         return None
     directory = await workspace.working_dir()
     return MountDir(virtual_path=directory, host_path=directory, mode='read-only' if workspace.read_only else mode)
@@ -553,7 +553,7 @@ class SpeculativeExecution(AbstractCapability[AgentDepsT]):
             code_mode = next((cap for cap in ctx.capabilities.values() if isinstance(cap, WorkspaceCodeMode)), None)
             effective = _permitted(self.mount if code_mode is None else code_mode.mount_mode, self.permissions, ctx)
             keeps_state = self.repl_states is not None and self.repl_states.keeps(ctx)
-            mount = effective if effective is None or _is_local(ctx.workspace) else 'remote'
+            mount = effective if effective is None or is_local(ctx.workspace) else 'remote'
             text = guidance(mount, speculate=self.speculate, keeps_state=keeps_state)
             return InstructionPart(text, dynamic=True, name='guidance', on_change='append')
 
