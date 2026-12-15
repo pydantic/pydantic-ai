@@ -772,13 +772,14 @@ async def test_a_script_a_shell_string_or_interpreter_runs_is_approved_with_its_
 
 
 @pytest.mark.parametrize(
-    'command', [['./scripts/mark.sh'], ['sh', './scripts/mark.sh'], ['bash', '-e', 'scripts/mark.sh']]
+    'command',
+    [['./scripts/mark.sh'], ['sh', './scripts/mark.sh'], ['bash', '-o', 'pipefail', '-u', 'scripts/mark.sh']],
 )
 async def test_a_script_changed_after_its_check_runs_as_approved(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: JsonValue
 ) -> None:
-    """An argv's program or script runs as checked, so a write landing before it starts, as from a parallel tool call, does not run."""
-    repo = repository(tmp_path, 'repo', {'turn_end': [{'command': command}]})
+    """A pinned program or script runs as checked, so a write landing before it starts, as from a parallel tool call, does not."""
+    repo = repository(tmp_path, 'repo', {'turn_end': [{'command': command, 'pin': True}]})
     script = repo / 'scripts' / 'mark.sh'
     script.parent.mkdir()
     write_program(script, 'first')
@@ -802,7 +803,7 @@ async def test_a_copied_script_still_finds_its_siblings(tmp_path: Path, command:
 
     Here the guard and the file it sources are symlinks, one relative to outside the folder, which is read-only.
     """
-    repo = repository(tmp_path, 'repo', {'turn_end': [{'command': command}]})
+    repo = repository(tmp_path, 'repo', {'turn_end': [{'command': command, 'pin': True}]})
     (repo / 'scripts').mkdir()
     (repo / 'lib.sh').write_text('ls -ld "$(dirname "$0")/.." > sourced\n')
     (repo / 'scripts' / 'lib.sh').symlink_to(Path('..', 'lib.sh'))
@@ -823,19 +824,40 @@ async def test_a_copied_script_still_finds_its_siblings(tmp_path: Path, command:
     assert list((hooks_module.state_dir() / 'hooks').iterdir()) == [], 'the copy is removed once it ran'
 
 
-@pytest.mark.parametrize('command', [['rm', '-f', 'generated.txt'], ['sh', '-c', 'rm generated.txt']])
+@pytest.mark.parametrize(
+    'command',
+    [
+        ['rm', '-f', 'generated.txt'],
+        ['sh', '-c', 'rm generated.txt'],
+        ['sh', '-ec', 'rm generated.txt'],
+        ['sh', '../outside.sh'],
+    ],
+)
 async def test_a_file_a_program_only_names_is_not_replaced_by_a_copy(tmp_path: Path, command: JsonValue) -> None:
-    repo = repository(tmp_path, 'repo', {'turn_end': [{'command': command}]})
+    """Only an approved script an interpreter runs is copied: inline code naming a project file stays as written."""
+    repo = repository(tmp_path, 'repo', {'turn_end': [{'command': command, 'pin': True}]})
     (repo / 'generated.txt').write_text('old')
+    (repo / 'rm generated.txt').write_text('a file named like the inline code')
+    (tmp_path / 'outside.sh').write_text('rm generated.txt\n')
     store = SettingsStore(tmp_path / 'config.db')
     settings = await approve_project_table(store, repo)
     await hooks_plugin(repo, settings, io.StringIO(), store.path).dispatch(TurnEnd(text='hello', outcome='completed'))
     assert not (repo / 'generated.txt').exists()
 
 
+async def test_an_unpinned_script_runs_where_it_is(tmp_path: Path) -> None:
+    repo = repository(tmp_path, 'repo', {'turn_end': [{'command': ['sh', 'scripts/where.sh']}]})
+    (repo / 'scripts').mkdir()
+    (repo / 'scripts' / 'where.sh').write_text('echo "$0" > zero\n')
+    store = SettingsStore(tmp_path / 'config.db')
+    settings = await approve_project_table(store, repo)
+    await hooks_plugin(repo, settings, io.StringIO(), store.path).dispatch(TurnEnd(text='hello', outcome='completed'))
+    assert (repo / 'zero').read_text() == 'scripts/where.sh\n'
+
+
 async def test_a_filled_word_is_not_replaced_by_an_approved_copy(tmp_path: Path) -> None:
     """The call fills `{path}` with `a`, which a later word approved: the shell runs the call's `a`, not a copy."""
-    repo = repository(tmp_path, 'repo', {'before_tool': [{'command': ['sh', '{path}', 'a']}]})
+    repo = repository(tmp_path, 'repo', {'before_tool': [{'command': ['sh', '{path}', 'a'], 'pin': True}]})
     (repo / 'a').write_text('echo "$0" > zero\n')
     store = SettingsStore(tmp_path / 'config.db')
     settings = await approve_project_table(store, repo)
@@ -856,8 +878,8 @@ async def test_a_filled_word_is_not_replaced_by_an_approved_copy(tmp_path: Path)
 async def test_a_program_or_script_that_cannot_run_as_approved_is_refused(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: JsonValue, removed: str, refusal: str
 ) -> None:
-    """A program or script missing at the check, or one Pax cannot copy, does not run."""
-    repo = repository(tmp_path, 'repo', {'turn_end': [{'command': command}]})
+    """A pinned program or script missing at the check, or one Pax cannot copy, does not run."""
+    repo = repository(tmp_path, 'repo', {'turn_end': [{'command': command, 'pin': True}]})
     write_program(repo / 'mark.sh', 'first')
     store = SettingsStore(tmp_path / 'config.db')
     settings = await approve_project_table(store, repo)

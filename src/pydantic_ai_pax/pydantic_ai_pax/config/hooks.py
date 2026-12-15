@@ -76,6 +76,9 @@ class HookCommand(BaseModel):
     """Run only for these tool names; every tool when left out. Tool events only."""
     timeout: float = Field(default=60, gt=0, le=3600, allow_inf_nan=False)
     """Seconds before the command is stopped and reported as failed."""
+    pin: bool = False
+    """In a project's table, run an argv's program or interpreter script from a private copy of the bytes approved,
+    so a write landing just before the start does not run; the script's `$0` or `__file__` is then the copy's path."""
 
 
 class HookTable(BaseModel):

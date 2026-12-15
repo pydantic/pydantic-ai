@@ -738,6 +738,8 @@ Each entry takes:
 - `tools` (tool events only): run only for these tool names; every tool when
   left out.
 - `timeout`: seconds, `60` by default, before the command is stopped.
+- `pin`: in a project's table, run a list command's program or script from a copy of
+  the approved bytes; off by default (see below).
 
 Commands run one after another in the session's folder. A project's list
 command whose program is a relative path containing a `/`, such as
@@ -791,12 +793,15 @@ approving again after every edit too: pass a file the agent edits through a
 `{name}` placeholder or name its folder instead. One that changed or went missing, or a file
 that appeared since, does not start: it is reported as a failed command, or for
 `before_tool` as a blocked one, which stops the call instead of letting it
-through. A list command's program, or else the script a shell, Python, Node,
-Ruby, Perl, PHP, PowerShell or Lua program runs (its first word not starting
-with `-`), runs from a private copy of the bytes checked, made with the rest of
-its folder unless that is the project's top folder, so its `$0` or `__file__` is that copy's path. Any other file the
-check covers, and every file in a shell string, is checked just before the
-start, so a change landing between the two is not caught. Nor does the approval cover a program outside the project,
+through. The check runs just before the start, so a change landing between the
+two is not caught, unless a list command sets `"pin": true`. Its program, or
+else the approved script a shell, Python, Node, Ruby, Perl, PHP, PowerShell or
+Lua program runs (none after an inline-code or module option such as `-c`, `-e`
+or `-m`), then runs from a private copy of the bytes checked, made with the rest
+of its folder unless that is the project's top folder. Its `$0` or `__file__` is
+that copy's path, so a script that finds the project or a top-level sibling
+from its own path, or a program that finds files beside it, such as
+`.venv/bin/python`, breaks when pinned. Nor does the approval cover a program outside the project,
 such as `sh` or `/usr/bin/python3`, a file such a program reads without naming
 it, such as a module it imports, or a path a shell string builds at run time. A
 table cannot be approved while one of its programs is missing or unreadable. Pax remembers one approved project table at a time, and

@@ -60,7 +60,9 @@ _INTERPRETER = re.compile(
     r'(?:(?:ba|da|k|z)?sh|fish|pythonw?[\d.]*|py|node|bun|deno|ruby|perl|php|pwsh|powershell|lua)(?:\.exe)?',
     re.IGNORECASE,
 )
-"""A program whose first word not starting with `-` is a script it runs, which a project hook runs from a copy."""
+"""A program that runs a script it is given, which a pinned project hook runs from a copy."""
+_INLINE = re.compile(r'-\w*[cemp]|-r|--(?:eval|print|command)|-(?:encoded)?command', re.IGNORECASE)
+"""An interpreter option after which no word is a script: inline code or a module, as with `sh -c` or `python -m`."""
 
 HookOutcome = Literal['ok', 'blocked', 'failed', 'timeout']
 
@@ -339,30 +341,38 @@ class HooksPlugin(Plugin[HooksSettings, DepsT]):
             if self.store is None or self.store.approved_sha256(path, HOOKS_FACTORY) != digest:
                 return path
             approved[path] = contents
-        return argv if isinstance(argv, str) else self._pinned(command, argv, approved, root, copies)
+        return argv if isinstance(argv, str) or not command.pin else self._pinned(command, argv, approved, root, copies)
 
     def _pinned(
         self, command: HookCommand, argv: list[str], approved: Mapping[Path, bytes], root: Path, copies: Path
     ) -> Path | list[str]:
         """`argv` running its program or script from a copy of the `approved` bytes, so a later write does not run.
 
-        The script is an `_INTERPRETER` program's first word as written not starting with `-`, and `_copy` puts the
-        copy in the new folder `copies`. A script whose approved file was missing at the check is returned to refuse.
+        The script is an `_INTERPRETER` program's first word as written naming an approved file, before any `_INLINE`
+        option, and `_copy` puts the copy in the new folder `copies`. A script whose approved file was missing at the
+        check is returned to refuse.
         """
-        written = command.command[1:]
-        interpreter = _INTERPRETER.fullmatch(ntpath.basename(argv[0]))
-        script = next((i for i, word in enumerate(written, 1) if not word.startswith('-')), 0) if interpreter else 0
         if Path(argv[0]) in approved:
             index, path = 0, Path(argv[0])
-        elif script and written[script - 1] == argv[script]:
-            index, path = script, self.host.directory / argv[script]
+        elif index := self._script(command.command[1:], argv):
+            path = self.host.directory / argv[index]
         else:
             return argv
         if path not in approved:
-            if self.store is not None and self.store.approved_sha256(path, HOOKS_FACTORY) is not None:
-                return path
-            return argv
+            return path
         return [*argv[:index], str(_copy(path, approved[path], root, copies)), *argv[index + 1 :]]
+
+    def _script(self, written: Sequence[str], argv: list[str]) -> int:
+        """The index in `argv` of the approved script its `_INTERPRETER` program runs, as `_pinned` says; else 0."""
+        if not _INTERPRETER.fullmatch(ntpath.basename(argv[0])):
+            return 0
+        for index, (word, run) in enumerate(zip(written, argv[1:]), 1):
+            if _INLINE.fullmatch(word):
+                return 0
+            path = self.host.directory / word
+            if word == run and self.store is not None and self.store.approved_sha256(path, HOOKS_FACTORY) is not None:
+                return index
+        return 0
 
     def _argv(self, argv: list[str], args: Mapping[str, object]) -> list[str]:
         """The arguments after the program with placeholders filled, so tool arguments never choose the program.
