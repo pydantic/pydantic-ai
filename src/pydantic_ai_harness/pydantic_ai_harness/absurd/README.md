@@ -286,9 +286,10 @@ re-runs.
 ## Migrating from `pydantic-ai-absurd`
 
 Import `AbsurdDurability` and `AbsurdParallelExecutionMode` from `pydantic_ai_harness.absurd`
-instead of `pydantic_ai_absurd`. Step names and checkpoint payloads match
-[`pydantic-ai-absurd`](https://github.com/Kludex/pydantic-ai-absurd) 0.8, so tasks in flight during
-the switch resume without repeating work. A toolset without an `id` now needs one, and adding it
+instead of `pydantic_ai_absurd`. Tasks in flight during the switch from
+[`pydantic-ai-absurd`](https://github.com/Kludex/pydantic-ai-absurd) 0.8 resume without repeating work: step
+names match, and its checkpoints replay as they are. New tool steps also store a hash of the call's arguments, so
+downgrading while a task is in flight isn't supported. A toolset without an `id` now needs one, and adding it
 re-runs that toolset's steps in tasks in flight. `AbsurdAgent`, `AbsurdModel`,
 `AbsurdFunctionToolset`, and `AbsurdMCPToolset` are not ported; move to the capability first.
 

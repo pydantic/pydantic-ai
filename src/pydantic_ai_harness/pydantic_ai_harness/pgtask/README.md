@@ -276,9 +276,10 @@ worker, so the run's spans appear in the same trace as the `enqueue` call.
 ## Migrating from `pydantic-ai-pgtask`
 
 Import `PGTaskDurability`, `PGTaskParallelExecutionMode`, and `CheckpointDecodeError` from
-`pydantic_ai_harness.pgtask` instead of `pydantic_ai_pgtask`. Steps are saved under the same names
-and in the same format as [`pydantic-ai-pgtask`](https://github.com/Kludex/pydantic-ai-pgtask) 0.0.3,
-so tasks that are running when you switch continue without repeating work. `DurableTaskContext` and
+`pydantic_ai_harness.pgtask` instead of `pydantic_ai_pgtask`. Tasks that are running when you switch from
+[`pydantic-ai-pgtask`](https://github.com/Kludex/pydantic-ai-pgtask) 0.0.3 continue without repeating work: steps are
+saved under the same names, and its checkpoints replay as they are. New tool steps also store a hash of the call's
+arguments, so downgrading while a task is running isn't supported. `DurableTaskContext` and
 `current_context` were not carried over.
 
 ## Relation to Step Persistence
