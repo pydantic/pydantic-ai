@@ -29,6 +29,7 @@ import importlib.util
 import tempfile
 import warnings
 from collections.abc import Callable
+from dataclasses import replace
 from functools import cache
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -111,6 +112,7 @@ from pydantic_ai_harness.logfire_mcp import LogfireMCP
 from pydantic_ai_harness.notion import Notion
 from pydantic_ai_harness.peers import InMemoryPeerNetwork, Peers
 from pydantic_ai_harness.plan_mode import PlanModeGuard
+from pydantic_ai_harness.shell import ShellJobWatcher
 from pydantic_ai_harness.skills import Skills
 from pydantic_ai_harness.slack import Slack
 from pydantic_ai_harness.step_persistence import InMemoryStepStore
@@ -192,6 +194,10 @@ def _mcp_steps(toolset_id: str, *, instructions: bool = True) -> DurableSteps:
 def _hosted_calls(cls: Callable[..., AbstractCapability[None]], tool: str) -> Calls:
     """A call to the hosted stand-in's one tool, under the name `cls` gives it."""
     return Calls(((tool, {}),), build=lambda _: [cls(client=hosted_server())])
+
+
+COMPACTED_SIZE_STEP = 'DBOS.patch-pydantic_ai:compacted_size'
+"""The marker DBOS records the first time a run compacts into a request: see `COMPACTED_SIZE_PATCH`."""
 
 
 def _workspace_steps(calls: int) -> tuple[str, ...]:
@@ -455,6 +461,15 @@ _DURABILITY = (
 )
 _EXA_KEY = {'EXA_API_KEY': 'test-key'}
 _YOU_KEY = {'YDC_API_KEY': 'test-key'}
+
+
+_SHELL_JOB_WATCHER_FIRST = ShellJobWatcher(
+    conversation_id=lambda: 'c1', can_wake=lambda: True, wake=lambda: _SHELL_JOB_WATCHER_WAKES.append('first')
+)
+_SHELL_JOB_WATCHER_SECOND = ShellJobWatcher(
+    conversation_id=lambda: 'c1', can_wake=lambda: True, wake=lambda: _SHELL_JOB_WATCHER_WAKES.append('second')
+)
+_SHELL_JOB_WATCHER_WAKES: list[str] = []
 
 
 CASES: dict[str, CapabilityCase] = {
@@ -1001,8 +1016,19 @@ CASES: dict[str, CapabilityCase] = {
         build=lambda _: ClampOversizedMessages(max_part_chars=100_000),
     ),
     'DelegationReports': CapabilityCase(
-        Anonymous('one per task owner and conversation; each delivers only its own reports, so several coexist'),
-        build=lambda tmp_path: DelegationReports(DelegationTasks(directory=tmp_path / 'tasks'), conversation_id='c'),
+        Anonymous('one per task owner and conversation; each delivers only its own reports'),
+        build=lambda tmp_path: DelegationReports(
+            owner=DelegationTasks(directory=tmp_path / 'tasks'), conversation_id='c'
+        ),
+    ),
+    'ShellJobReports': CapabilityCase(
+        Narrows(
+            'one watcher per id; two different watchers disagree, so each needs its own id',
+            lambda cls: (_SHELL_JOB_WATCHER_FIRST.reports(), _SHELL_JOB_WATCHER_SECOND.reports()),
+        ),
+        build=lambda _: ShellJobWatcher(
+            conversation_id=lambda: 'c', can_wake=lambda: False, wake=lambda: None
+        ).reports(),
     ),
     'TaskLink': CapabilityCase(Anonymous('the abstract base of the links below; never attached itself')),
     'LocalTaskLink': CapabilityCase(
@@ -1025,7 +1051,7 @@ CASES: dict[str, CapabilityCase] = {
         build=lambda _: ClearToolResults(keep_pairs=1),
         calls=CALLS['ClearToolResults'],
         moves_cache_prefix=COMPACTION_REWRITES_HISTORY,
-        durable_steps=ECHO_STEPS,
+        durable_steps=replace(ECHO_STEPS, dbos=(COMPACTED_SIZE_STEP,)),
     ),
     'DenyUnanswered': CapabilityCase(Anonymous('a second instance would deny what the first already denied')),
     'DeduplicateFileReads': CapabilityCase(
@@ -1034,7 +1060,7 @@ CASES: dict[str, CapabilityCase] = {
         calls=CALLS['DeduplicateFileReads'],
         moves_cache_prefix=COMPACTION_REWRITES_HISTORY,
         durable_steps=DurableSteps(
-            dbos=_workspace_steps(8),
+            dbos=(*_workspace_steps(8), COMPACTED_SIZE_STEP),
             temporal=('capability__workspace__call', *('toolset__file_system__call_tool',) * 2),
             prefect=('Capability: workspace.call', 'Call Tool: read_file', 'Call Tool: read_file'),
         ),

@@ -162,7 +162,8 @@ async def test_resumed_task_keeps_partial_output_of_its_own_run_only(tmp_path: P
     @child.tool_plain
     async def hang() -> str:
         await asyncio.sleep(WAIT)
-        return 'late'  # pragma: no cover - cancelled by the timeout
+        # Cancelled by the timeout.
+        return 'late'  # pragma: no cover
 
     capability = SubAgents(agents=[SubAgent(child, timeout=0.1, keep_partial_output=True)], agent_folders=None)
     owner = DelegationTasks(directory=tmp_path)
@@ -1835,7 +1836,8 @@ async def test_close_drains_many_children_concurrently(caplog: pytest.LogCapture
         async def save(self, record: DelegationTask) -> None:
             if self.closing:
                 saved.append(record.id)
-                if record.conversation_id == 'old':  # pragma: no cover -- only a drain that re-saves history gets here.
+                # Only a drain that re-saves history gets here.
+                if record.conversation_id == 'old':  # pragma: no cover
                     await anyio.sleep_forever()
                 if len(saved) == 48:
                     all_saving.set()
@@ -1913,6 +1915,106 @@ async def test_child_cost_budget_counts_from_the_spend_at_launch() -> None:
             await parent.run('go', conversation_id='root', usage=usage)
             (record,) = owner.records.values()
             assert record.outcome == 'ok'
+
+
+async def test_child_tool_call_budget_counts_from_the_calls_approved_at_launch() -> None:
+    # The parent's `tool_calls_limit` reserves its in-flight `delegate_task` call against the shared usage;
+    # that call is the parent's, so it doesn't eat into the child's own budget of two calls.
+    owner = DelegationTasks()
+    child = Agent(TestModel(custom_output_text='evidence'), deps_type=object, name='worker')
+
+    @child.tool_plain
+    def first() -> str:
+        return 'one'
+
+    @child.tool_plain
+    def second() -> str:
+        return 'two'
+
+    usage = RunUsage()
+    async with owner.opened():
+        with owner.bind():
+            parent = Agent(
+                parent_model(),
+                capabilities=[
+                    SubAgents(
+                        agents=[SubAgent(child, usage_limits=UsageLimits(tool_calls_limit=2))], agent_folders=None
+                    )
+                ],
+            )
+            await parent.run('go', conversation_id='root', usage=usage, usage_limits=UsageLimits(tool_calls_limit=3))
+            (record,) = owner.records.values()
+            assert record.outcome == 'ok'
+    assert usage.tool_calls == 3
+
+
+async def test_child_tool_call_budget_does_not_count_failed_calls() -> None:
+    # The child's first call asks for a retry, so its budget of one call is still free for the retry.
+    async def child_stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        attempts = sum(isinstance(part, ToolCallPart) for message in messages for part in message.parts)
+        if attempts < 2:
+            yield {0: DeltaToolCall(name='work', json_args='{}', tool_call_id=f'work_{attempts}')}
+        else:
+            yield 'worked'
+
+    child = Agent(FunctionModel(stream_function=child_stream), deps_type=object, name='worker')
+    tries: list[None] = []
+
+    @child.tool_plain
+    def work() -> str:
+        tries.append(None)
+        if len(tries) == 1:
+            raise ModelRetry('try again')
+        return 'done'
+
+    owner = DelegationTasks()
+    usage = RunUsage()
+    async with owner.opened():
+        with owner.bind():
+            parent = Agent(
+                parent_model(),
+                capabilities=[
+                    SubAgents(
+                        agents=[SubAgent(child, usage_limits=UsageLimits(tool_calls_limit=1))], agent_folders=None
+                    )
+                ],
+            )
+            await parent.run('go', conversation_id='root', usage=usage, usage_limits=UsageLimits(tool_calls_limit=10))
+            (record,) = owner.records.values()
+            assert record.outcome == 'ok'
+    assert usage.tool_calls == 2
+
+
+async def test_child_tool_call_budget_refuses_a_batch_over_it_before_any_call_runs() -> None:
+    # The child's budget is an absolute ceiling, so core's whole-batch check enforces it.
+    async def child_stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls]:
+        yield {i: DeltaToolCall(name='work', json_args='{}', tool_call_id=f'work_{i}') for i in range(3)}
+
+    child = Agent(FunctionModel(stream_function=child_stream), deps_type=object, name='worker')
+    ran: list[None] = []
+
+    @child.tool_plain
+    def work() -> str:  # pragma: no cover
+        ran.append(None)
+        return 'done'
+
+    owner = DelegationTasks()
+    async with owner.opened():
+        with owner.bind():
+            parent = Agent(
+                parent_model(),
+                capabilities=[
+                    SubAgents(
+                        agents=[SubAgent(child, usage_limits=UsageLimits(tool_calls_limit=2))], agent_folders=None
+                    )
+                ],
+            )
+            await parent.run(
+                'go', conversation_id='root', usage=RunUsage(), usage_limits=UsageLimits(tool_calls_limit=10)
+            )
+            (record,) = owner.records.values()
+            assert record.outcome == 'budget'
+    assert ran == []
 
 
 @pytest.mark.parametrize('contain_errors', [False, True])

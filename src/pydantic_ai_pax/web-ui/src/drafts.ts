@@ -1,4 +1,4 @@
-const DRAFT_PREFIX = 'clai-draft:'
+const DRAFT_PREFIX = 'pax-draft:'
 /** Keep the most recently edited sessions so closed ones age out on their own. */
 const DRAFT_LIMIT = 50
 /** Cap total stored characters so text drafts stay well within `localStorage`'s budget. */
@@ -67,7 +67,7 @@ function parseDraft(id: string, raw: string | null): StoredDraft | null {
   }
 }
 
-/** Read every valid `clai-draft:<id>` entry currently in `localStorage`, oldest first. */
+/** Read every valid `pax-draft:<id>` entry currently in `localStorage`, oldest first. */
 function readStoredDrafts(): StoredDraft[] | null {
   const found: StoredDraft[] = []
   try {
