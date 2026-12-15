@@ -82,6 +82,7 @@ from pydantic_ai_pax.builtin_plugins.sandbox.computer_use import COMPUTER_USE
 from pydantic_ai_pax.builtin_plugins.sandbox.providers import (
     GITHUB_HOSTS,
     GitHubCredential,
+    base as base_provider,
     boxd as boxd_provider,
     daytona as daytona_provider,
     e2b as e2b_provider,
@@ -1430,7 +1431,7 @@ class TestE2B:
         def not_installed(name: str) -> None:
             return None
 
-        monkeypatch.setattr(e2b_provider, 'find_spec', not_installed)
+        monkeypatch.setattr(base_provider, 'find_spec', not_installed)
         assert e2b.missing() == (
             "E2B support is not installed. Install Pax with it: uv tool install 'pydantic-ai-pax[e2b]'."
         )
@@ -1591,7 +1592,7 @@ class TestBoxd:
         def not_installed(name: str) -> None:
             return None
 
-        monkeypatch.setattr(boxd_provider, 'find_spec', not_installed)
+        monkeypatch.setattr(base_provider, 'find_spec', not_installed)
         assert provider.missing() == (
             "boxd support is not installed. Install Pax with it: uv tool install 'pydantic-ai-pax[boxd]'."
         )
@@ -2023,7 +2024,7 @@ class TestDaytona:
         )
         save_key(name='DAYTONA_API_KEY', value='dtn_key')
         assert provider.missing() is None
-        monkeypatch.setattr(daytona_provider, 'find_spec', not_installed)
+        monkeypatch.setattr(base_provider, 'find_spec', not_installed)
         assert provider.missing() == (
             "Daytona support is not installed. Install Pax with it: uv tool install 'pydantic-ai-pax[daytona]'."
         )
@@ -2232,7 +2233,7 @@ class TestModal:
         monkeypatch.delenv('MODAL_TOKEN_ID')
         config.write_text('[default]\n', encoding='utf-8')
         assert provider.missing() is None
-        monkeypatch.setattr(modal_provider, 'find_spec', not_installed)
+        monkeypatch.setattr(base_provider, 'find_spec', not_installed)
         assert provider.missing() == (
             "Modal support is not installed. Install Pax with it: uv tool install 'pydantic-ai-pax[modal]'."
         )
@@ -2309,7 +2310,7 @@ class TestRender:
         assert provider.missing() == message
         monkeypatch.setenv('RENDER_WORKSPACE_ID', 'tea-1')
         assert provider.missing() is None
-        monkeypatch.setattr(render_provider, 'find_spec', not_installed)
+        monkeypatch.setattr(base_provider, 'find_spec', not_installed)
         assert provider.missing() == (
             "Render support is not installed. Install Pax with it: uv tool install 'pydantic-ai-pax[render]'."
         )
@@ -2413,7 +2414,7 @@ class TestSprites:
         )
         monkeypatch.setenv('SPRITE_TOKEN', 'spr-1')
         assert provider.missing() is None
-        monkeypatch.setattr(sprites_provider, 'find_spec', not_installed)
+        monkeypatch.setattr(base_provider, 'find_spec', not_installed)
         assert provider.missing() == (
             "Sprites support is not installed. Install Pax with it: uv tool install 'pydantic-ai-pax[sprites]'."
         )
@@ -2501,7 +2502,7 @@ class TestOpenSandbox:
         )
         monkeypatch.setenv('OPEN_SANDBOX_DOMAIN', 'https://sandbox.example.com')
         assert provider.missing() is None
-        monkeypatch.setattr(opensandbox_provider, 'find_spec', not_installed)
+        monkeypatch.setattr(base_provider, 'find_spec', not_installed)
         assert provider.missing() == (
             "OpenSandbox support is not installed. Install Pax with it: uv tool install 'pydantic-ai-pax[opensandbox]'."
         )
@@ -2654,7 +2655,7 @@ class TestKubernetes:
         assert provider.missing() is None
         monkeypatch.setattr(kubernetes_provider.shutil, 'which', not_installed)
         assert provider.missing() == 'Install kubectl: Pax reaches the sandbox pods through kubectl port-forward.'
-        monkeypatch.setattr(kubernetes_provider, 'find_spec', not_installed)
+        monkeypatch.setattr(base_provider, 'find_spec', not_installed)
         assert provider.missing() == (
             "Kubernetes support is not installed. Install Pax with it: uv tool install 'pydantic-ai-pax[kubernetes]'."
         )

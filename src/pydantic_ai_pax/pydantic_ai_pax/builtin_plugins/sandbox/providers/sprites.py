@@ -8,22 +8,20 @@ The harness backend sends each command's environment in the exec request's URL, 
 reaches Sprites' API in a URL. The GitHub token does not: it goes by the filesystem API.
 """
 
-from dataclasses import dataclass, field
-from importlib.util import find_spec
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
-from weakref import WeakKeyDictionary
 
-import anyio
 from anyio import to_thread
 
 from pydantic_ai.workspaces import WorkspaceRef
 from pydantic_ai_pax.builtin_plugins.sandbox.providers.base import (
     SANDBOX_ENV,
+    ClientProvider,
     GitHubCredential,
+    check_extra_or_key,
     saved_key,
 )
 from pydantic_ai_pax.builtin_plugins.sandbox.seed import SandboxBackend
-from pydantic_ai_pax.cli.install import install_hint
 
 if TYPE_CHECKING:
     from sprites import AsyncSpritesClient
@@ -34,7 +32,7 @@ KEY_NAME = 'SPRITE_TOKEN'
 
 
 @dataclass(frozen=True)
-class SpritesProvider:
+class SpritesProvider(ClientProvider['AsyncSpritesClient']):
     """[Sprites](https://sprites.dev) by Fly.io, with the token from `/keys` or the `SPRITE_TOKEN` environment variable."""
 
     name: str = 'sprites'
@@ -42,24 +40,24 @@ class SpritesProvider:
     working_dir: str = '/home/sprite/workspace'
     token_in_sandbox: bool = True
     desktop_at_create: bool = False
-    _clients: 'WeakKeyDictionary[SandboxBackend, AsyncSpritesClient]' = field(
-        default_factory=WeakKeyDictionary['SandboxBackend', 'AsyncSpritesClient'], init=False, compare=False, repr=False
-    )
-    """The client made for each backend: `SpritesSandboxBackend` leaves a client it was given open, so `close` closes it."""
 
     def missing(self, *, desktop: bool = False) -> str | None:
         del desktop
-        if find_spec('sprites') is None:
-            return f'Sprites support is not installed. Install Pax with it: {install_hint("sprites")}.'
-        if saved_key(KEY_NAME) is None:
-            return f'Add your Sprites token in /keys as {KEY_NAME}. Make one at https://sprites.dev/account.'
-        return None
+        return check_extra_or_key(
+            self.title,
+            'sprites',
+            f'Add your Sprites token in /keys as {KEY_NAME}. Make one at https://sprites.dev/account.',
+            KEY_NAME,
+        )
 
     def _client(self) -> 'AsyncSpritesClient':
         from sprites import AsyncSpritesClient
 
         # The constructor reads `/proc` on Linux the first time, so async callers run it in a thread.
         return AsyncSpritesClient(token=saved_key(KEY_NAME) or '')
+
+    async def _aclose(self, client: 'AsyncSpritesClient') -> None:
+        await client.aclose()
 
     def _backend(
         self, client: 'AsyncSpritesClient', ref: WorkspaceRef | None = None, *, desktop: bool = False
@@ -73,7 +71,7 @@ class SpritesProvider:
             env=SANDBOX_ENV,
             desktop=desktop,
         )
-        self._clients[backend] = client
+        self._track(backend, client)
         return backend
 
     async def create(
@@ -85,12 +83,7 @@ class SpritesProvider:
             await backend.get_sandbox()
         except BaseException:
             # The Sprite may exist already: the backend makes the working folder in it after creating it.
-            with anyio.CancelScope(shield=True):
-                try:
-                    if backend.ref is not None:
-                        await self._destroy(client, backend.ref)
-                finally:
-                    await self.close(backend)
+            await self._rollback(client, backend)
             raise
         assert backend.ref is not None
         return backend.ref, backend
@@ -99,17 +92,6 @@ class SpritesProvider:
         # Built here, though it reads the key store: the token may be only in `/keys`, which a backend left to
         # open its own client would not read.
         return self._backend(self._client(), ref, desktop=desktop)
-
-    async def close(self, backend: SandboxBackend) -> None:
-        if (client := self._clients.pop(backend, None)) is not None:
-            await client.aclose()
-
-    async def delete(self, ref: WorkspaceRef) -> None:
-        client = await to_thread.run_sync(self._client)
-        try:
-            await self._destroy(client, ref)
-        finally:
-            await client.aclose()
 
     async def _destroy(self, client: 'AsyncSpritesClient', ref: WorkspaceRef) -> None:
         from pydantic_ai_harness.sprites_sandbox import SpritesSandbox

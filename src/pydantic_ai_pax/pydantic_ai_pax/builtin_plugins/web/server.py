@@ -12,7 +12,6 @@ import uvicorn
 
 from pydantic_ai_pax.builtin_plugins.web.app import ASGIApp
 
-LOOPBACK = frozenset({'127.0.0.1', 'localhost', '::1'})
 """Addresses that only this machine reaches."""
 
 
