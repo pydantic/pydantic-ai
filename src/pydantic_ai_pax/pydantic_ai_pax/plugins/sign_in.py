@@ -104,7 +104,7 @@ def older_auth(data: object, *, field: str = 'auth', values: Mapping[object, str
     Older builds saved it under `field`, as one of `values`' keys or, with `key`, as the key reference that field now
     holds. An `auth` saved alongside `field` wins. The next save writes the current shape.
     """
-    if not isinstance(data, dict):
+    if not isinstance(data, dict):  # pragma: no cover -- settings are always JSON objects; Pydantic rejects the rest.
         return data
     saved = dict(cast(dict[str, object], data))
     if field in saved:

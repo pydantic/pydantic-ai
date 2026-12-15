@@ -314,7 +314,10 @@ async def test_oauth_sign_in_for_run(vault: Vault, monkeypatch: pytest.MonkeyPat
 
 
 async def test_tokens_an_older_build_kept_move_to_the_plugin_name(vault: Vault) -> None:
-    """Sign-ins stored under an older plugin token name move to `mcp-plugin_NAME` once, so nobody signs in again."""
+    """Sign-ins stored under an older plugin token name move to `mcp-plugin_NAME` once, so nobody signs in again.
+
+    Not a VCR test: token storage is local keyring state with no provider request.
+    """
     old = TokenStorageAdapter(TokenStore('x_plugin'), server_url=URL)
     current = TokenStorageAdapter(TokenStore('plugin_x'), server_url=URL)
     sign_in = OAuthSignIn(name='plugin_x', renamed_from='x_plugin', service='X', setup='/x login', url=URL)
@@ -337,7 +340,19 @@ async def test_tokens_an_older_build_kept_move_to_the_plugin_name(vault: Vault) 
     assert stored_accounts() == set(), 'signing out clears both names'
 
 
+def test_a_keyring_that_fails_the_move_reads_as_signed_out(vault: Vault, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Not a VCR test: token storage is local keyring state with no provider request."""
+
+    def locked(_self: TokenStore, _old: str) -> None:
+        raise KeyringLocked('locked')
+
+    monkeypatch.setattr(TokenStore, 'adopt', locked)
+    sign_in = OAuthSignIn(name='plugin_x', renamed_from='x_plugin', service='X', setup='/x login', url=URL)
+    assert sign_in.signed_in() is False, 'the move is tried again on the next check'
+
+
 def test_plugin_sign_ins_keep_tokens_under_the_plugin_name() -> None:
+    """Not a VCR test: it checks built-in sign-in names and makes no provider request."""
     from pydantic_ai_pax.builtin_plugins import day_ai, grain, linear, notion, ordinal, posthog, pylon
 
     sign_ins = {

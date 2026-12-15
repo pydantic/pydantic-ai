@@ -594,4 +594,5 @@ class Redraw:
 
 
 def test_key_sign_in_without_a_key_uses_the_conventional_name() -> None:
+    """Not a VCR test: a settings property makes no model request."""
     assert DayAISettings(auth='key').key_name == 'DAY_AI_ACCESS_TOKEN'

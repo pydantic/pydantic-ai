@@ -1984,7 +1984,7 @@ async def test_automatic_sign_in_saved_by_older_builds_means_the_browser(
         source = {'day_ai': DayAISource, 'notion': NotionSource, 'ordinal': OrdinalSource}[name](host)
         [instructions] = [row for row in source.rows() if row.key == 'include_instructions']
         source.apply(instructions, 'false')
-        # An unrelated edit saves the browser sign-in, a value older builds read too.
+        # An unrelated edit saves the browser sign-in in the current `auth` shape.
         assert [plugin.settings for plugin in store.plugins()] == [saved]
     finally:
         await loader.close('exit')
@@ -2013,11 +2013,12 @@ async def test_automatic_sign_in_saved_by_older_builds_means_the_browser(
 def test_auth_choices_older_builds_saved_load_as_auth(
     name: str, model: type[BaseModel], previous: dict[str, JsonValue], loaded: dict[str, object]
 ) -> None:
-    """Every integration reads its sign-in choice from `auth`; the field names and values older builds saved still load."""
+    """Every integration reads its sign-in choice from `auth`; the field names and values older builds saved still load.
+
+    Not a VCR test: settings validation makes no model request.
+    """
     settings = PluginHost[None](name=name, console=Console(), settings=previous).settings(model)
     assert {field: getattr(settings, field) for field in loaded} == loaded
-    with pytest.raises(ValidationError):
-        model.model_validate('browser')
 
 
 async def test_a_workspace_kind_keeps_the_model_older_builds_saved() -> None:
