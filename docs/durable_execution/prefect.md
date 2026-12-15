@@ -217,7 +217,7 @@ flow never share a cached result. A flow retried across the upgrade that introdu
 once instead of reading them from the cache.
 
 !!! warning "Upgrading the model request cache key"
-    A [`ModelResponse`][pydantic_ai.messages.ModelResponse] redacts user info and query values from its [`provider_url`][pydantic_ai.messages.ModelResponse.provider_url] when it's built, including when a recorded one is read back. The model request task's cache key includes the message history, so a flow run started before that change, whose provider URL carried user info or a query string, misses the cache once when it retries after the upgrade and re-executes its model requests live. Let such flow runs finish before upgrading if re-execution matters to you.
+    A [`ModelResponse`][pydantic_ai.messages.ModelResponse] redacts user info and query values from its [`provider_url`][pydantic_ai.messages.ModelResponse.provider_url] when it's built, including when a recorded one is read back. The model request and tool tasks' cache keys include the message history, so when a flow run started before that change, whose provider URL carried user info or a query string, retries after the upgrade, its later model requests and tool calls miss the cache and run again live, tool side effects included. Let such flow runs finish before upgrading if re-execution matters to you.
 
 ### Model Selection at Runtime
 
