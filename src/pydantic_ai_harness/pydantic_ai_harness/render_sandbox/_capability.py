@@ -4,15 +4,15 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from render import RenderAsync
 
-from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai.capabilities import AbstractCapability, WrapRunHandler
 from pydantic_ai.messages import Authority
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.workspaces import WorkspaceBackend, WorkspaceRef
-from pydantic_ai_harness._workspace import with_authority
+from pydantic_ai_harness._workspace import innermost_backend, with_authority
 from pydantic_ai_harness._workspace_provider import (
     check_path_authority,
     check_provider,
@@ -27,6 +27,26 @@ from ._backend import (
     check_sandbox_timeout,
     terminate_sandbox,
 )
+
+if TYPE_CHECKING:
+    from pydantic_ai.agent import AgentRunResult
+
+
+class _SuppliedBackend(RenderSandboxBackend):
+    """The backend `RenderSandbox` built for one run; it keeps one client open until that run ends."""
+
+    def __init__(self, *, run_id: str | None, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.run_id = run_id
+
+    def claim(self) -> None:
+        """Keep the client open across operations until `release`."""
+        self._close_after_operation = False
+
+    async def release(self) -> None:
+        """Close the client once no operation is using it."""
+        self._close_after_operation = True
+        await self._close_if_idle()
 
 
 @dataclass(kw_only=True)
@@ -44,7 +64,7 @@ class RenderSandbox(AbstractCapability[AgentDepsT]):
     client: RenderAsync | None = None
     """A caller-owned `render.RenderAsync`, never closed for you.
 
-    When omitted, credentials come from `RENDER_API_KEY` and `RENDER_WORKSPACE_ID`.
+    When omitted, each run opens one from `RENDER_API_KEY` and `RENDER_WORKSPACE_ID` and closes it when the run ends.
     """
 
     allow_internet_access: bool = True
@@ -137,10 +157,10 @@ class RenderSandbox(AbstractCapability[AgentDepsT]):
 
     def _run_backend(self, ctx: RunContext[AgentDepsT], *, ref: WorkspaceRef | None) -> WorkspaceBackend | None:
         """Supply a new sandbox workspace or attach to a recognized Render reference."""
-        del ctx
         if ref is not None and ref.provider != 'render':
             return None
-        return RenderSandboxBackend(
+        return _SuppliedBackend(
+            run_id=ctx.run_id,
             client=self.client,
             ref=ref,
             allow_internet_access=self.allow_internet_access,
@@ -149,3 +169,16 @@ class RenderSandbox(AbstractCapability[AgentDepsT]):
             env=self.env,
             desktop=self.desktop,
         )
+
+    async def wrap_run(self, ctx: RunContext[AgentDepsT], *, handler: WrapRunHandler) -> AgentRunResult[Any]:
+        # Only the backend this run built: one passed in as `workspace=`, such as a parent run's
+        # handed to a sub-agent, belongs to the run that built it and may still be in use.
+        backend = innermost_backend(ctx.workspace)
+        owned = backend if isinstance(backend, _SuppliedBackend) and backend.run_id == ctx.run_id else None
+        if owned is not None:
+            owned.claim()
+        try:
+            return await handler()
+        finally:
+            if owned is not None:
+                await owned.release()

@@ -209,6 +209,25 @@ async def test_agent_run_works_in_the_sandbox_and_leaves_it_running(workspace_ha
 
 
 @posix_only
+async def test_a_run_uses_one_client_and_closes_it_when_the_run_ends(
+    workspace_harness: WorkspaceHarness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Every new client is a new TLS connection to Render, so reconnecting per tool call made each one slow.
+    use_host_credentials(workspace_harness, monkeypatch)
+    capability = RenderSandbox(working_dir=str(workspace_harness.root))
+    await call_tools(
+        [capability, FileSystem()],
+        [
+            ('write_file', {'path': 'a.txt', 'content': '1'}),
+            ('write_file', {'path': 'b.txt', 'content': '2'}),
+            ('read_file', {'path': 'a.txt'}),
+        ],
+    )
+    assert len(workspace_harness.opened_clients) == 1
+    assert client_is_closed(workspace_harness.opened_clients[0])
+
+
+@posix_only
 async def test_later_runs_reattach_to_the_same_sandbox(workspace_harness: WorkspaceHarness) -> None:
     # Continuing from message history, or passing the stored ref, must reach the first run's sandbox.
     call = ToolCallPart('write_file', {'path': 'note.txt', 'content': 'kept'})

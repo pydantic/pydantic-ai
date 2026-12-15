@@ -14,8 +14,8 @@ import logging
 import posixpath
 import shlex
 import shutil
-from collections.abc import Mapping
-from contextlib import AbstractAsyncContextManager
+from collections.abc import AsyncGenerator, Mapping
+from contextlib import asynccontextmanager
 from functools import partial
 from importlib.resources import files
 from tempfile import gettempdir
@@ -60,7 +60,7 @@ try:
 except ImportError as _import_error:  # pragma: no cover - exercised by the clean-import test
     raise ImportError('Install `pydantic-ai-harness[render]` to use RenderSandbox.') from _import_error
 
-from ._commands import client_scope, prepare_command, run_command
+from ._commands import client_scope, close_client, open_client, prepare_command, run_command
 
 logger = logging.getLogger(__name__)
 
@@ -97,7 +97,8 @@ class RenderSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsFilesyste
 
     Args:
         client: An optional caller-owned `render.RenderAsync`, never closed here. When `None`, credentials
-            come from `RENDER_API_KEY` and `RENDER_WORKSPACE_ID`.
+            come from `RENDER_API_KEY` and `RENDER_WORKSPACE_ID`, and the backend opens its own client, closed
+            when its last operation in flight ends. `RenderSandbox` keeps it open until the run ends.
         ref: Identity of an existing sandbox to attach to on first use.
         allow_internet_access: Whether a newly created sandbox may reach the internet.
         sandbox_timeout: Seconds a newly created sandbox lives before Render terminates it, 1 to 86400.
@@ -128,6 +129,13 @@ class RenderSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsFilesyste
         check_env(env)
         self._client = client
         self._ref = ref
+        # The client this backend opened for itself, when `client` is `None`.
+        self._own_client: RenderAsync | None = None
+        self._client_lock = anyio.Lock()
+        self._operations = 0
+        # Cleared while a run keeps the client open. Otherwise it closes when the last operation ends, so a
+        # backend dropped by a durable task or another event loop leaves no pool behind.
+        self._close_after_operation = True
         self._allow_internet_access = allow_internet_access
         self._sandbox_timeout = sandbox_timeout
         absolute_path('working_dir', working_dir)
@@ -161,11 +169,30 @@ class RenderSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsFilesyste
         """The sandbox's identity: `None` until a fresh one is created, then set for good."""
         return self._ref
 
-    def _operation(self) -> AbstractAsyncContextManager[RenderAsync]:
-        # Without a caller-supplied client, each top-level operation opens its own and closes it when
-        # done, so a backend dropped by a durable task or another event loop leaves no pool behind.
+    @asynccontextmanager
+    async def _operation(self) -> AsyncGenerator[RenderAsync]:
         require_asyncio(_ASYNCIO_ONLY)
-        return client_scope(self._client)
+        if self._client is not None:
+            yield self._client
+            return
+        self._operations += 1
+        try:
+            async with self._client_lock:  # concurrent first operations share one client
+                if self._own_client is None:
+                    # The SDK's constructor reads package metadata from disk for its User-Agent.
+                    self._own_client = await anyio.to_thread.run_sync(open_client)
+                client = self._own_client
+            yield client
+        finally:
+            self._operations -= 1
+            await self._close_if_idle()
+
+    async def _close_if_idle(self) -> None:
+        client = self._own_client
+        if self._operations == 0 and self._close_after_operation and client is not None:
+            # Detached before any await, so an operation starting meanwhile opens its own client.
+            self._own_client = None
+            await run_to_completion(lambda: close_client(client))
 
     async def _create(self, client: RenderAsync) -> None:
         try:
