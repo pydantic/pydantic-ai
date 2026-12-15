@@ -1261,6 +1261,14 @@ class ComposerAnswerer(Protocol):
     ) -> AskUserResponse | None: ...
 
 
+def _no_shell(plugin: str) -> RuntimeError:
+    return RuntimeError(f'Plugin {plugin!r} has no shell to run a prompt in.')
+
+
+def _no_prompt(plugin: str) -> RuntimeError:
+    return RuntimeError(f'Plugin {plugin!r} has no prompt to enter input at.')
+
+
 class PluginHost(Generic[DepsT]):
     """What Pax gives a plugin to talk to: the terminal, the conversation, and its saved settings.
 
@@ -1365,9 +1373,10 @@ class PluginHost(Generic[DepsT]):
 
         Such a plugin is built once for the whole process. Its host's `session_id`, `workspace`, `tasks`,
         `plugins`, `setting`, `send_input`, `submit_prompt`, `append_to_draft`, `transcript_blocks`, `wake`, `can_wake`, `idle`,
-        `interrupt`, `full_screen`, and `ask_in_composer` follow `live.current()`, the session whose moment, command,
-        or run is being handled, else the session that loaded it. Its other attributes, such as `conversation`,
-        `status` and `console`, name the session that loaded it. Once that one has closed, both follow the oldest live
+        `interrupt`, `full_screen`, `ask_in_composer`, `resolve_model`, and `model_settings` follow `live.current()`,
+        the session whose moment, command, or run is being handled, else the session that loaded it. `console`,
+        `conversation`, `status`, `sessions`, `complete`, `command_menu`, `default_model`, `default_model_name`, and
+        `process_idle` name the session that loaded it. Once that one has closed, both follow the oldest live
         session holding the plugin. While none holds it, `console`, `conversation`, `status`, `sessions`, `complete`
         and `command_menu` are detached (output dropped, an empty `Transcript`, no catalog or commands) and the rest act
         on the oldest live session outside a handled one. The next session to load the plugin takes them all back.
@@ -1423,7 +1432,7 @@ class PluginHost(Generic[DepsT]):
         with no shell to run it, such as in a test, unless the host was built with `submit_prompt=`.
         """
         if self._submit_prompt is None:
-            raise RuntimeError(f'Plugin {self.name!r} has no shell to run a prompt in.')
+            raise _no_shell(self.name)
         self._submit_prompt(text)
 
     def transcript_blocks(self) -> Sequence[TranscriptBlock]:
@@ -1460,7 +1469,7 @@ class PluginHost(Generic[DepsT]):
         which take no images, or when the images would exceed the 32 MiB that may wait to be sent.
         """
         if self._send_input is None:
-            raise RuntimeError(f'Plugin {self.name!r} has no prompt to enter input at.')
+            raise _no_prompt(self.name)
         self._send_input(text, images)
 
     @property
@@ -1766,7 +1775,7 @@ class Plugin(Generic[SettingsT, DepsT]):
 
         Called once per load, after `__init__` and before the `get_*` methods, so commands and
         capabilities can depend on what it finds. A failure fails the load. `load_plugin` raises
-        `TypeError` for a plugin that overrides it; a test calls `from_host`, awaits `prepare`, then `collect`.
+        `TypeError` for a plugin that overrides it; a test awaits `prepare_plugin` instead.
         """
 
     def get_capabilities(self) -> Sequence[AgentCapability[DepsT]]:

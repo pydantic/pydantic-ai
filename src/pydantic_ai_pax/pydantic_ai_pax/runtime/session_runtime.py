@@ -48,12 +48,14 @@ from pydantic_ai.messages import (
     TextPart,
 )
 from pydantic_ai.models import Model, infer_model_profile
+from pydantic_ai.models._transport_errors import redact_echoed_header_value
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.usage import UsageLimits
+from pydantic_ai_harness._capability_tree import capabilities_of_type
 from pydantic_ai_harness.ask_user import AskUserRequest, AskUserResponse
 from pydantic_ai_harness.plan_mode import plan_approval_ask
 from pydantic_ai_harness.step_persistence.conversations import ConversationSummary
-from pydantic_ai_harness.sub_agents import DelegationTask, TaskQuestionAskedEvent
+from pydantic_ai_harness.sub_agents import DelegationTask, SubAgents, TaskQuestionAskedEvent
 from pydantic_ai_pax.builtin_plugins.ask_user_menu import TerminalAnswerer, terminal_plan_approver
 from pydantic_ai_pax.builtin_plugins.planning import PLAN_DATABASE
 from pydantic_ai_pax.builtin_plugins.repo_context import active_global_file_paths
@@ -124,6 +126,7 @@ from pydantic_ai_pax.runtime.live_runtimes import Served
 from pydantic_ai_pax.runtime.peer_input import NO_MESSAGES, peer_message
 from pydantic_ai_pax.runtime.permissions import (
     has_approval_handler,
+    is_capability,
     permissions_command,
     session_permissions,
     unattended_only,
@@ -217,6 +220,12 @@ OutputT = TypeVar('OutputT')
 _PLUGIN_ACTIONS = ('list', 'add', 'enable', 'disable', 'remove', 'reload', 'configure')
 _PLUGINS_OFF = 'Plugins are off for this session; saved plugin settings are unchanged.'
 _PLUGINS_WAIT = 'Plugin changes wait for delegated tasks. Stop them in /tasks or wait for completion.'
+
+
+def _delegate_tool(capabilities: Sequence[AgentCapability[DepsT]]) -> str:
+    """The delegate tool name of the first `SubAgents` in `capabilities`, else the default."""
+    found = capabilities_of_type((cap for cap in capabilities if is_capability(cap)), SubAgents)
+    return found[0].tool_name if found else SubAgents.tool_name
 
 
 async def _default_model(
@@ -509,13 +518,11 @@ def create_shell(
         context=context,
         launched=launched,
         namer=process.namer,
-        tasks=process.tasks.owner,
+        tasks=process.tasks,
     )
     commands = Commands(workspace=lambda: Path(session.workspace))
     commands.register_many(
-        git_commands(
-            workspace=lambda: Path(session.workspace), model=session.resolved_model, record_usage=session.record_usage
-        )
+        git_commands(workspace=lambda: Path(session.workspace), conversation=session, record_usage=session.record_usage)
     )
     commands.register(
         Command(
@@ -552,7 +559,11 @@ def create_shell(
     )
     commands.register(
         Command(
-            name='keys', description='Manage saved API keys', handler=keys_command, during_turn=True, menu=keys_menu
+            name='keys',
+            description='Manage saved API keys',
+            handler=partial(keys_command, store=store),
+            during_turn=True,
+            menu=partial(keys_menu, store=store),
         )
     )
     commands.register(
@@ -580,7 +591,9 @@ def create_shell(
         name='set',
         description='Change settings; no arguments opens the menu',
         handler=lambda args: set_command(context, args),
-        complete=lambda args: set_completions(args, plugin_models=context.plugin_models()),
+        complete=lambda args: set_completions(
+            args, plugin_models=context.plugin_models(), saved_models=context.models()
+        ),
         during_turn=True,
         menu=lambda: settings_menu(context),
     )
@@ -679,10 +692,7 @@ def create_shell(
     )
 
     def reset_screen() -> None:
-        console.clear()
-        # Forget the old output too, or a resize or the exit printout would show it again.
-        if shell.terminal is not None:
-            shell.terminal.transcript.clear()
+        _clear_screen(console, shell.transcript)
         print_welcome(project, console)
 
     async def clear(_: list[str]) -> str:
@@ -1024,6 +1034,19 @@ _DROPPED_SHOWN = 20
 _PREVIEW_CHARS = 200
 
 
+def _clear_screen(console: Console, transcript: TranscriptBuffer | None) -> None:
+    """Clear the screen and forget `transcript`, or a resize or the exit printout would show the old output again.
+
+    Rich's clear controls never reach the terminal through the live panel, so it clears itself.
+    """
+    if isinstance(console.file, PromptSurface):
+        console.file.clear()
+        return
+    console.clear()
+    if transcript is not None:
+        transcript.clear()
+
+
 def _preview(text: str) -> str:
     """One line of dropped input, cut to `_PREVIEW_CHARS`."""
     line = ' '.join(terminal_text(text[: _PREVIEW_CHARS * 4]).split())
@@ -1362,8 +1385,9 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             prompt_task=self.prompt_task,
             show_task_models=lambda: self.context.settings.task_models,
             task_renderers=self.loader.task_renderers,
+            delegate_tool=lambda: _delegate_tool(self._existing_capabilities()),
         )
-        self.status.subagent = self.tasks.focused
+        self.status.sub_agent = self.tasks.focused
         self.session.runs_task = self.tasks.runs
 
         # The footer counts what can run: a prompt the terminal edits stays in the queue plugins see, not in the count.
@@ -1568,8 +1592,8 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             return f'Task {record.id[:8]} moved to background.'
         await self.tasks.owner.allow_resume(record.id)
         if self.editor is None:
-            return f'Task {record.id} may now be resumed with delegate_task(resume={record.id!r}).'
-        self.editor.submit(resume_prompt(record))
+            return f'Task {record.id} may now be resumed with {self.tasks.delegate_tool()}(resume={record.id!r}).'
+        self.editor.submit(resume_prompt(record, tool=self.tasks.delegate_tool()))
         return f'Resume requested for task {record.id[:8]}.'
 
     async def prompt_task(self, record: DelegationTask, text: str) -> None:
@@ -1579,7 +1603,8 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         """
         if not self.turning:
             self.session.plugins = self.run_plugins()
-        await self.session.prompt_task(agent_name=record.agent_name, task_id=record.id, text=text)
+        with handling(self.loader.live_session):
+            await self.session.prompt_task(agent_name=record.agent_name, task_id=record.id, text=text)
 
     def append_to_draft(self, text: str) -> bool:
         """Append `text` to the editor's draft; `False` without an editor or when the draft is a command line."""
@@ -2557,7 +2582,12 @@ async def _execute_command(commands: Commands, text: str, *, console: Console) -
             console.print()
     except Exception as exc:  # noqa: BLE001 -- command failures must not exit the interactive shell.
         ended.error = exc
-        console.print(terminal_plain_text(str(exc)), style=theme.color(theme.ERROR), markup=False, highlight=False)
+        console.print(
+            terminal_plain_text(redact_echoed_header_value(str(exc))),
+            style=theme.color(theme.ERROR),
+            markup=False,
+            highlight=False,
+        )
         console.print()
     return ended
 

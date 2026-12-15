@@ -639,14 +639,15 @@ class ProcessPlugins(Generic[DepsT]):
                 found[name] = child / '__init__.py'
         return found
 
-    def project_files(self, name: str, declaration: PluginSettings) -> list[Path]:
+    def project_files(self, name: str, declaration: PluginSettings, workspace: Path | None = None) -> list[Path]:
         """The repository files an approval of `declaration` runs, whose contents `/plugins enable` approves.
 
-        The programs a project's `hooks` table names by path, and a file plugin's own file unless it is in
-        the plugins folder or the built-in declaration names it. Modules that file imports are not among them.
+        The files a project's `hooks` table runs (`HooksSettings.project_files`, from `workspace` too), and a file
+        plugin's own file unless it is in the plugins folder or the built-in declaration names it. Modules that file
+        imports are not among them.
         """
         if declaration.factory == HOOKS_FACTORY:
-            return HooksSettings.model_validate(declaration.settings).project_programs()
+            return HooksSettings.model_validate(declaration.settings).project_files(workspace)
         shipped = self.builtin.get(name)
         if declaration.path is None or (shipped is not None and shipped.path == declaration.path):
             return []
@@ -660,15 +661,16 @@ class ProcessPlugins(Generic[DepsT]):
     def contents_approved(self, name: str, declaration: PluginSettings) -> bool:
         """Whether each of the declaration's `project_files` still has the contents `/plugins enable` approved."""
         files = self.project_files(name, declaration)
-        return all(self.store.approved_sha256(path) == file_sha256(path) for path in files)
+        scope = _scope(declaration)
+        return all(self.store.approved_sha256(path, scope) == file_sha256(path) for path in files)
 
-    def approve(self, name: str, declaration: PluginSettings) -> None:
+    def approve(self, name: str, declaration: PluginSettings, workspace: Path | None = None) -> None:
         """Approve the contents the declaration's `project_files` have now; none, if one of them cannot be read."""
-        digests = {path: file_sha256(path) for path in self.project_files(name, declaration)}
+        digests = {path: file_sha256(path) for path in self.project_files(name, declaration, workspace)}
         if unreadable := [str(path) for path, digest in digests.items() if not digest]:
             raise ValueError(f'Cannot approve {name}: {", ".join(unreadable)} is missing or not a file Pax can read.')
         if digests:
-            self.store.approve_files(digests)
+            self.store.approve_files(digests, _scope(declaration))
 
     def import_module(self, name: str, declaration: PluginSettings, *, fresh: bool) -> ModuleType:
         """The declaration's module: a drop-in file afresh, else the installed module, reloaded when `fresh`.
@@ -780,13 +782,19 @@ class ProcessPlugins(Generic[DepsT]):
         `again` loads it again where it stays loaded, as after new settings or a reload.
         """
         async with self.changing:
-            try:
-                result = await apply()
-            except Exception:
-                await self.follow(name, origin=origin, again=again)
-                raise
+            return await self.followed(name, apply, origin=origin, again=again)
+
+    async def followed(
+        self, name: str, apply: Callable[[], Awaitable[T]], *, origin: 'SessionPlugins[DepsT]', again: bool
+    ) -> T:
+        """`change`, for a caller already holding the change lock."""
+        try:
+            result = await apply()
+        except Exception:
             await self.follow(name, origin=origin, again=again)
-            return result
+            raise
+        await self.follow(name, origin=origin, again=again)
+        return result
 
     async def follow(self, name: str, *, origin: 'SessionPlugins[DepsT]', again: bool) -> None:
         """Have every live session but `origin` catch up with a change `origin` made to `name`."""
@@ -814,10 +822,10 @@ class ProcessPlugins(Generic[DepsT]):
             self._bound.pop(name, None)
 
     async def share(self, name: str, loaded: LoadedPlugin[DepsT], *, origin: 'SessionPlugins[DepsT]') -> None:
-        """Join a process-scoped plugin `origin` just loaded to every other live session."""
+        """Join a process-scoped plugin `origin` just loaded to every other live session that can take it."""
         for session in list(self._sessions):
             if session is not origin:
-                await session.attach(name, loaded)
+                await session.join_shared(name, loaded)
 
     async def unload_shared(self, name: str, *, reason: SessionEndReason, origin: 'SessionPlugins[DepsT]') -> None:
         """Take a process-scoped plugin out of every session, and end it once every running turn is over."""
@@ -858,3 +866,8 @@ class ProcessPlugins(Generic[DepsT]):
                 session.detach(name, loaded)
             if not origin.retire(name, loaded, reason=reason):
                 await origin.end(name, loaded, reason=reason)
+
+
+def _scope(declaration: PluginSettings) -> str | None:
+    """The `approved_files` scope of the declaration's `project_files`: a `hooks` table's files are its own."""
+    return HOOKS_FACTORY if declaration.factory == HOOKS_FACTORY else None

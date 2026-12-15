@@ -157,8 +157,10 @@ def nested(pane_pid: int) -> bool:
         fields = line.split(None, 2)
         if len(fields) >= 2 and fields[0].isdigit() and fields[1].isdigit():
             processes[int(fields[0])] = (int(fields[1]), fields[2] if len(fields) == 3 else '')
-    pid = os.getpid()
-    while pid != pane_pid and pid in processes:
+    pid, seen = os.getpid(), set[int]()
+    # `ps` on macOS and BSD lists PID 0 as its own parent, so stop at the first PID seen twice.
+    while pid != pane_pid and pid in processes and pid not in seen:
+        seen.add(pid)
         pid = processes[pid][0]
         if pid in processes and _is_pax(processes[pid][1]):
             return True
@@ -467,7 +469,14 @@ class AoePlugin(Plugin[AoeSettings]):
             self.reporter.titles = settings.titles
 
     def get_capabilities(self) -> Sequence[AgentCapability[None]]:
-        return () if self.reporter is None else (RunWaitsCapability(self.reporter.waits), _Reporting(self.reporter))
+        return () if self.reporter is None else (self._waits, self._reporting)
+
+    def _waits(self, ctx: RunContext[None]) -> RunWaitsCapability | None:
+        # Per run, as `on_session_start` drops the reporter outside an AoE session.
+        return None if self.reporter is None else RunWaitsCapability(self.reporter.waits)
+
+    def _reporting(self, ctx: RunContext[None]) -> _Reporting | None:
+        return None if self.reporter is None else _Reporting(self.reporter)
 
     async def on_session_start(self, event: SessionStart) -> None:
         reporter, pane = self.reporter, self.pane
