@@ -9,9 +9,10 @@ import anyio
 import pytest
 
 from pydantic_ai import Agent, AgentStreamEvent, ModelRequestContext, PartDeltaEvent, RunContext
-from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai.capabilities import AbstractCapability, NativeCompaction
 from pydantic_ai.exceptions import ModelHTTPError
 from pydantic_ai.messages import (
+    CompactionPart,
     ModelMessage,
     ModelRequest,
     ModelResponse,
@@ -22,6 +23,7 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.profiles import ModelProfile
 from pydantic_ai_harness.code_mode import RunCodeCallPart
 from pydantic_ai_pax import Session
 from pydantic_ai_pax.runtime.session import ClampOversizedParts
@@ -176,3 +178,30 @@ async def test_continue_after_oversized_tool_call_arguments(interrupted: bool) -
     assert seen and max(seen) <= LIMIT
     calls = [part for message in session.messages for part in message.parts if isinstance(part, ToolCallPart)]
     assert calls and all(isinstance(call, RunCodeCallPart) and len(call.args_as_json_str()) <= LIMIT for call in calls)
+
+
+@pytest.mark.usefixtures('small_limit')
+async def test_compact_after_oversized_tool_call_arguments() -> None:
+    """Not a VCR test: it pins the history `/compact` hands the provider's compaction, which no cassette records."""
+    sent: list[int] = []
+
+    class NativeCompacting(TestModel):
+        def __init__(self) -> None:
+            super().__init__(profile=ModelProfile(supports_compaction_on_demand=True))
+
+        async def compact_messages(
+            self, request_context: ModelRequestContext, *, instructions: str | None = None
+        ) -> ModelResponse:
+            sent.extend(
+                len(part.args_as_json_str())
+                for message in request_context.messages
+                for part in message.parts
+                if isinstance(part, ToolCallPart)
+            )
+            return ModelResponse(parts=[CompactionPart(content='gist', provider_name='test')])
+
+    session = Session(Agent(NativeCompacting()), deps=None, message_history=_history(interrupted=False))
+
+    await session.compact_history(capabilities=[NativeCompaction()])
+
+    assert sent and max(sent) <= LIMIT

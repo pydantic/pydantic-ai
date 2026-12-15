@@ -1882,7 +1882,7 @@ class Session(Generic[DepsT, OutputT]):
                 models = await self._models()
                 run_model, run_capabilities = self._bind(models)
                 await self._add_local_workspace(run_capabilities)
-                run_capabilities.extend(capabilities)
+                run_capabilities.extend([*capabilities, ClampOversizedParts[DepsT]()])
                 result = await self.agent.compact_history(
                     self._messages,
                     focus=focus,
