@@ -57,7 +57,7 @@ export const SECTIONS = [
     label: 'System prompt',
     icon: FileIcon,
     hint: "Your own instructions, sent after Pax's, and the full prompt the model last received.",
-    commands: ['system_prompt'],
+    commands: ['system-prompt'],
   },
   {
     id: 'about',
@@ -216,7 +216,7 @@ export function SettingsWindow({
           {section === 'system-prompt' && (
             <div className="settings-card">
               <MenuForm
-                target={{ kind: 'commands', name: 'system_prompt' }}
+                target={{ kind: 'commands', name: 'system-prompt' }}
                 version={settingsVersion}
                 onError={onError}
                 onNotice={onNotice}

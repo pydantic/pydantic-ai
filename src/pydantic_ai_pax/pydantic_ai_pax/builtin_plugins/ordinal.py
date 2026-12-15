@@ -39,10 +39,9 @@ from pydantic_ai_pax.mcp import OAuthSignIn
 from pydantic_ai_pax.plugins import DepsT, Plugin, PluginHost, SessionStart
 from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, ModelFieldSource, Option, SettingsMenu
 from pydantic_ai_pax.plugins.sign_in import (
-    SUBCOMMANDS,
     is_signed_in,
-    run_subcommand,
     sign_in_now,
+    sign_in_subcommands,
     status as sign_in_status,
     warn_if_signed_out,
 )
@@ -146,20 +145,28 @@ class OrdinalPlugin(Plugin[OrdinalSettings, DepsT]):
 
     def __init__(self, host: PluginHost[DepsT], settings: OrdinalSettings) -> None:
         super().__init__(host, settings)
-        if not sys.stdin.isatty() and missing(settings.sign_in):
-            raise UserError(f'Ordinal has no credential for sign-in `{settings.sign_in}` and no terminal. {SETUP}')
         self.auth = OrdinalAuth[DepsT](settings)
+
+    async def prepare(self) -> None:
+        sign_in = self.settings.sign_in
+        if not sys.stdin.isatty() and await to_thread.run_sync(missing, sign_in):
+            raise UserError(f'Ordinal has no credential for sign-in `{sign_in}` and no terminal. {SETUP}')
 
     def get_capabilities(self) -> Sequence[AgentCapability[DepsT]]:
         return (self.auth,)
 
     def get_commands(self) -> Sequence[Command]:
         return (
-            Command(
-                name='ordinal',
-                description='Show how Ordinal signs in, or sign in or out in the browser (/ordinal login|logout).',
-                handler=self._command,
-                complete=lambda args: SUBCOMMANDS if len(args) <= 1 else (),
+            Command.subcommands(
+                'ordinal',
+                'Show how Ordinal signs in, or sign in or out in the browser (/ordinal login|logout).',
+                {
+                    **sign_in_subcommands(SIGN_IN),
+                    'status': lambda: to_thread.run_sync(status, self.settings, abandon_on_cancel=True),
+                },
+                default='status',
+                usage=USAGE,
+                during_turn=True,
             ),
         )
 
@@ -176,12 +183,6 @@ class OrdinalPlugin(Plugin[OrdinalSettings, DepsT]):
             return
         if method == 'browser':
             await warn_if_signed_out(SIGN_IN, self.host.console)
-
-    async def _command(self, args: list[str]) -> str:
-        if args in ([], ['status']):
-            return await to_thread.run_sync(status, self.settings, abandon_on_cancel=True)
-        message = await run_subcommand(SIGN_IN, args)
-        return USAGE if message is None else message
 
 
 def status(settings: OrdinalSettings) -> str:

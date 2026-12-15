@@ -4,13 +4,16 @@ from __future__ import annotations as _annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 import pytest
 
+from .._inline_snapshot import snapshot
 from ..conftest import try_import
 
 with try_import() as imports_successful:
+    from opentelemetry.trace import NoOpTracerProvider, StatusCode
+
     from pydantic_ai import Agent, RunContext
     from pydantic_ai.capabilities.abstract import AbstractCapability, WrapRunHandler
     from pydantic_ai.capabilities.instrumentation import Instrumentation
@@ -19,7 +22,12 @@ with try_import() as imports_successful:
     from pydantic_ai.models.instrumented import InstrumentationSettings
     from pydantic_ai.models.test import TestModel
     from pydantic_ai.run import AgentRunResult
-    from pydantic_evals.evaluators import EvaluationResult, Evaluator, EvaluatorContext, EvaluatorFailure
+    from pydantic_evals.evaluators import (
+        EvaluationResult,
+        Evaluator,
+        EvaluatorContext,
+        EvaluatorFailure,
+    )
     from pydantic_evals.evaluators.evaluator import EvaluatorOutput
     from pydantic_evals.online import (
         OnlineEvalConfig,
@@ -33,6 +41,8 @@ with try_import() as imports_successful:
     )
     from pydantic_evals.online_capability import OnlineEvaluation
     from pydantic_evals.otel.span_tree import SpanTree
+
+    from .utils import QuoteInReason, RaiseQuoting
 
 with try_import() as logfire_import_successful:
     from logfire.testing import CaptureLogfire
@@ -738,3 +748,180 @@ async def test_multiple_capabilities_respect_disable_evaluation_between_them():
 
     assert len(outer.calls) == 1
     assert inner.calls == []
+
+
+PROMPT = 'prompt-sentinel'
+OUTPUT = 'output-sentinel'
+
+
+def evaluation_events(capfire: CaptureLogfire) -> dict[str, dict[str, object]]:
+    """The body and explanation of each `gen_ai.evaluation.result` event, by evaluation name."""
+    events: dict[str, dict[str, object]] = {}
+    for data in capfire.log_exporter.get_finished_logs():
+        attributes = dict(data.log_record.attributes or {})
+        events[str(attributes['gen_ai.evaluation.name'])] = {
+            'body': data.log_record.body,
+            'explanation': attributes.get('gen_ai.evaluation.explanation'),
+        }
+    return events
+
+
+def evaluator_exceptions(capfire: CaptureLogfire) -> list[dict[str, object]]:
+    """The exception events and status description of each `evaluator` span that ended in an error."""
+    return [
+        {
+            'exceptions': [
+                {
+                    'type': attributes.get('exception.type'),
+                    'message': attributes.get('exception.message'),
+                    'has_stacktrace': 'exception.stacktrace' in attributes,
+                }
+                for event in span.events
+                if event.name == 'exception'
+                for attributes in [event.attributes or {}]
+            ],
+            'status': span.status.description,
+        }
+        for span in capfire.exporter.exported_spans
+        if span.name == 'evaluator: {evaluator_name}' and span.status.status_code is StatusCode.ERROR
+    ]
+
+
+@dataclass(frozen=True)
+class Instrumented:
+    """How the evaluated run is instrumented: each field is the `include_content` of that layer's settings, if any."""
+
+    id: str
+    capability: bool | None = None
+    """An `Instrumentation` capability on the agent."""
+    agent: bool | Literal['off'] | None = None
+    """The agent's own `instrument`; `'off'` sets it to `False`."""
+    run: bool | None = None
+    """An `Instrumentation` capability passed to this one run."""
+    instrument_all: bool | None = None
+    """`Agent.instrument_all()`; `None` turns it off."""
+    records_spans: bool = True
+    """`False` gives the `Instrumentation` capability a tracer provider that records nothing."""
+
+
+async def run_evaluated_agent(case: Instrumented) -> list[str | None]:
+    """Run an agent evaluated by `QuoteInReason` and `RaiseQuoting`, and return the reasons and errors its sink got."""
+    received: list[str | None] = []
+
+    def sink(
+        results: Sequence[EvaluationResult], failures: Sequence[EvaluatorFailure], context: EvaluatorContext
+    ) -> None:
+        received.extend(result.reason for result in results)
+        received.extend(failure.error_message for failure in failures)
+
+    Agent.instrument_all(
+        False if case.instrument_all is None else InstrumentationSettings(include_content=case.instrument_all)
+    )
+    evaluation = OnlineEvaluation[object](
+        evaluators=[QuoteInReason(), RaiseQuoting()], config=OnlineEvalConfig(default_sink=sink)
+    )
+    capabilities: list[AbstractCapability[object]] = [evaluation]
+    if case.capability is not None:
+        settings = InstrumentationSettings(
+            include_content=case.capability, tracer_provider=None if case.records_spans else NoOpTracerProvider()
+        )
+        capabilities.append(Instrumentation(settings=settings))
+    agent = Agent(TestModel(custom_output_text=OUTPUT), capabilities=capabilities)
+    if case.agent == 'off':
+        agent.instrument = False
+    elif case.agent is not None:
+        agent.instrument = InstrumentationSettings(include_content=case.agent)
+    run_capabilities: list[AbstractCapability[object]] | None = (
+        [Instrumentation(settings=InstrumentationSettings(include_content=case.run))] if case.run is not None else None
+    )
+    await agent.run(PROMPT, capabilities=run_capabilities)
+    await wait_for_evaluations()
+    return received
+
+
+CONTENT_ALLOWED = [
+    Instrumented(id='not_instrumented'),
+    Instrumented(id='capability_includes_content', capability=True),
+    Instrumented(id='instrument_all_includes_content', instrument_all=True),
+    Instrumented(id='agent_not_instrumented_under_instrument_all_without_content', agent='off', instrument_all=False),
+]
+
+
+@needs_logfire
+@pytest.mark.parametrize('case', [pytest.param(c, id=c.id) for c in CONTENT_ALLOWED])
+async def test_content_exported_where_the_run_allows_it(capfire: CaptureLogfire, case: Instrumented):
+    """A run whose telemetry may include content, or that isn't instrumented, exports what its evaluators said about it.
+
+    Not a VCR test: it checks the telemetry this process emits, and no provider request is made for a cassette to record.
+    """
+    await run_evaluated_agent(case)
+
+    assert evaluation_events(capfire) == snapshot(
+        {
+            'QuoteInReason': {
+                'body': 'evaluation: QuoteInReason=False',
+                'explanation': 'prompt-sentinel gave output-sentinel',
+            },
+            'RaiseQuoting': {
+                'body': 'evaluation: RaiseQuoting failed: ValueError: could not judge prompt-sentinel',
+                'explanation': 'ValueError: could not judge prompt-sentinel',
+            },
+        }
+    )
+    assert evaluator_exceptions(capfire) == snapshot(
+        [
+            {
+                'exceptions': [
+                    {'type': 'ValueError', 'message': 'could not judge prompt-sentinel', 'has_stacktrace': True}
+                ],
+                'status': 'ValueError: could not judge prompt-sentinel',
+            }
+        ]
+    )
+
+
+CONTENT_WITHHELD = [
+    Instrumented(id='capability_without_content', capability=False),
+    Instrumented(id='agent_instrument_without_content', agent=False),
+    Instrumented(id='run_without_content', run=False),
+    Instrumented(id='instrument_all_without_content', instrument_all=False),
+    Instrumented(
+        id='capability_without_content_under_instrument_all_with_content', capability=False, instrument_all=True
+    ),
+    Instrumented(
+        id='capability_without_content_and_a_tracer_that_records_nothing', capability=False, records_spans=False
+    ),
+]
+
+
+@needs_logfire
+@pytest.mark.parametrize('case', [pytest.param(c, id=c.id) for c in CONTENT_WITHHELD])
+async def test_content_withheld_where_the_run_withholds_it(capfire: CaptureLogfire, case: Instrumented):
+    """A run instrumented with `include_content=False` exports its evaluators' scores, not what they said about it.
+
+    Sinks aren't telemetry, so they still get every reason and error message.
+
+    Not a VCR test: it checks the telemetry this process emits, and no provider request is made for a cassette to record.
+    """
+    received = await run_evaluated_agent(case)
+
+    assert evaluation_events(capfire) == snapshot(
+        {
+            'QuoteInReason': {'body': 'evaluation: QuoteInReason=False', 'explanation': None},
+            'RaiseQuoting': {'body': 'evaluation: RaiseQuoting failed', 'explanation': None},
+        }
+    )
+    assert evaluator_exceptions(capfire) == snapshot(
+        [{'exceptions': [{'type': 'ValueError', 'message': None, 'has_stacktrace': False}], 'status': None}]
+    )
+    # Every exported span and log record, as one string to search.
+    exported = '\n'.join(
+        [span.to_json() for span in capfire.exporter.exported_spans]
+        + [
+            f'{data.log_record.body} {dict(data.log_record.attributes or {})}'
+            for data in capfire.log_exporter.get_finished_logs()
+        ]
+    )
+    assert PROMPT not in exported
+    assert OUTPUT not in exported
+    assert received == snapshot(['prompt-sentinel gave output-sentinel', 'ValueError: could not judge prompt-sentinel'])

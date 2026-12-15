@@ -12,8 +12,9 @@ import pydantic
 import pydantic_core
 from pydantic import ValidationError
 
-from . import _usage_attribution, messages as _messages
+from . import _run_user, _tool_call_reservations, _usage_attribution, messages as _messages
 from ._deferred import filter_deferred_results, jsonable_validated_args
+from ._instrumentation import record_denied_tool_call
 from ._output import (
     ObjectOutputProcessor,
     OutputSchema,
@@ -24,7 +25,7 @@ from ._output import (
     run_output_validate_hooks,
 )
 from ._parts_manager import tool_def_ui_visibility
-from ._run_context import AgentDepsT, RunContext
+from ._run_context import AgentDepsT, RunContext, _PermissionLayers, set_current_run_context  # pyright: ignore[reportPrivateUsage]
 from .concurrency import AbstractConcurrencyLimiter, get_concurrency_context
 from .exceptions import (
     ApprovalRequired,
@@ -34,8 +35,8 @@ from .exceptions import (
     SkipToolValidation,
     ToolFailed,
     ToolFailedError,
+    ToolRetriesExceeded,
     ToolRetryError,
-    UnexpectedModelBehavior,
     UserError,
 )
 from .in_flight import external_waits_apply_on_end
@@ -59,6 +60,20 @@ ParallelExecutionMode = Literal['parallel', 'sequential', 'parallel_ordered_even
 _parallel_execution_mode_ctx_var: ContextVar[ParallelExecutionMode] = ContextVar(
     'parallel_execution_mode', default='parallel'
 )
+
+_sequential_run_ctx_var: ContextVar[str | None] = ContextVar('sequential_run', default=None)
+"""The run ID of a run whose tool calls made here run one at a time, leaving other runs started here alone."""
+
+
+@contextmanager
+def run_tool_calls_sequentially(run_id: str | None) -> Generator[None]:
+    """Run the tool calls the run `run_id` makes in this context one at a time, such as a tool's nested calls."""
+    token = _sequential_run_ctx_var.set(run_id)
+    try:
+        yield
+    finally:
+        _sequential_run_ctx_var.reset(token)
+
 
 InlineDeferredRequestsHandler = Callable[[DeferredToolRequests], Awaitable[None]]
 """Internal callback for observing a deferred call before a capability handler is asked to resolve it."""
@@ -410,6 +425,21 @@ class _ToolUnavailable(ModelRetry):
         self.tool = tool
 
 
+def _retry_cause(error: Exception) -> _messages.ToolRetryCause:
+    """Why a tool call has to be retried, given the error that says so."""
+    if isinstance(error, _UnknownTool):
+        return 'unknown_tool'
+    if isinstance(error, _ToolUnavailable):
+        return 'unavailable_tool'
+    if (
+        isinstance(error, ToolRetryError)
+        and isinstance(part := error.tool_retry, _messages.ToolReturnPart)
+        and part.retry is not None
+    ):
+        return part.retry.cause
+    return 'validation_error' if isinstance(error, ValidationError) else 'model_retry'
+
+
 class _ValidationDeferral(Exception):
     """Internal signal that validation requested approval for or deferred the tool call.
 
@@ -592,6 +622,9 @@ class ToolManager(Generic[AgentDepsT]):
         serial (the v1 behavior). Use `parallel_execution_mode('sequential')` to opt the entire
         run into serial execution.
         """
+        sequential_run = _sequential_run_ctx_var.get()
+        if sequential_run is not None and self.ctx is not None and sequential_run == self.ctx.run_id:
+            return 'sequential'
         return _parallel_execution_mode_ctx_var.get()
 
     def acquire_tool_call_capacity(self, tool_name: str) -> AbstractAsyncContextManager[None]:
@@ -621,7 +654,7 @@ class ToolManager(Generic[AgentDepsT]):
         return tool.tool_def if tool is not None else None
 
     def _check_max_retries(self, name: str, max_retries: int, error: Exception) -> int:
-        """Raise UnexpectedModelBehavior if the tool has exceeded its max retries, else return the attempt.
+        """Raise `ToolRetriesExceeded` if the tool has exceeded its max retries, else return the attempt.
 
         The attempt is 1-based: the retry this failure makes, on the count `max_retries` limits.
         """
@@ -630,9 +663,12 @@ class ToolManager(Generic[AgentDepsT]):
         # `>=` rather than `==` so a negative budget raises immediately instead of looping forever
         # (the count starts at 0 and only ever grows, so it would never equal a negative target).
         if retries >= max_retries:
-            raise UnexpectedModelBehavior(
+            raise ToolRetriesExceeded(
                 f'Tool {name!r} exceeded max retries count of {max_retries}. Consider raising the retry '
-                'limit, or see the docs on tool retries: https://pydantic.dev/docs/ai/tools-toolsets/tools-advanced/#tool-retries'
+                'limit, or see the docs on tool retries: https://pydantic.dev/docs/ai/tools-toolsets/tools-advanced/#tool-retries',
+                tool_name=name,
+                max_retries=max_retries,
+                last_cause=_retry_cause(error),
             ) from error
         return retries + 1
 
@@ -645,14 +681,10 @@ class ToolManager(Generic[AgentDepsT]):
         attempt: int | None,
         max_retries: int | None,
     ) -> ToolRetryError:
-        """Convert a ValidationError or ModelRetry to a ToolRetryError with a retried `ToolReturnPart`."""
-        cause = (
-            'unknown_tool'
-            if isinstance(error, _UnknownTool)
-            else 'unavailable_tool'
-            if isinstance(error, _ToolUnavailable)
-            else None
-        )
+        """Convert a ValidationError or ModelRetry to a ToolRetryError with a retried `ToolReturnPart`.
+
+        Its cause comes from `_retry_cause`, as `ToolRetriesExceeded.last_cause` does, so the two agree.
+        """
         return _record_attempt(
             ToolRetryError(
                 build_retried_tool_return(
@@ -661,7 +693,7 @@ class ToolManager(Generic[AgentDepsT]):
                     tool_call_id=call.tool_call_id,
                     tool_kind=call.tool_kind,
                     ui_visibility=call.ui_visibility,
-                    cause=cause,
+                    cause=_retry_cause(error),
                 )
             ),
             attempt=attempt,
@@ -701,11 +733,19 @@ class ToolManager(Generic[AgentDepsT]):
             tool_manager=self,
             tool_name=call.tool_name,
             _dispatched_tool_name=call.tool_name,
+            _dispatched_capability=(
+                None if tool.tool_def.capability_id is None else self.ctx.capabilities.get(tool.tool_def.capability_id)
+            ),
             tool_call_id=call.tool_call_id,
+            _tool_call=call,
             retry=self.ctx.retries.get(call.tool_name, 0),
             max_retries=tool.max_retries,
             tool_call_approved=approved,
             tool_call_metadata=metadata,
+            # Who answered an approval is for that call alone, not the calls a wrapper (`run_code`) dispatches inside it.
+            _answered_by=None,
+            # Each call's own: a layer `Permissions` sets for one call must not reach another's units.
+            _permission_layers=_PermissionLayers(),
             partial_output=allow_partial,
         )
 
@@ -1119,7 +1159,10 @@ class ToolManager(Generic[AgentDepsT]):
         try:
             _name, tool = self._resolve_tool(call)
             ctx = self._build_tool_context(call, tool, allow_partial=False, approved=approved, metadata=metadata)
-            validated_args = await self._run_validate_hooks(call, tool, ctx, allow_partial=False)
+            # The tool call's own context, so the validate hooks, the tool's `args_validator` and code they call
+            # without a `RunContext` find the call they belong to, as in the execute phase.
+            with set_current_run_context(ctx):
+                validated_args = await self._run_validate_hooks(call, tool, ctx, allow_partial=False)
             return self._make_validation_success(call, tool, ctx, validated_args)
         except SkipToolValidation as e:
             assert tool is not None
@@ -1505,11 +1548,15 @@ class ToolManager(Generic[AgentDepsT]):
             raise RuntimeError('External tools cannot be called')
 
         try:
-            tool_result = await self._run_execute_hooks(
-                validated, usage=usage, wrap_validation_errors=wrap_validation_errors
-            )
+            # The tool call's own context, so the execute hooks, the tool and code they call without a
+            # `RunContext` find the call they belong to.
+            with set_current_run_context(validated.ctx):
+                tool_result = await self._run_execute_hooks(
+                    validated, usage=usage, wrap_validation_errors=wrap_validation_errors
+                )
         except SkipToolExecution as e:
             _usage_attribution.record_tool_call(usage)
+            _tool_call_reservations.release_counted_tool_call(validated.call)
             tool_result = e.result
             # Only a call that ran can make the output it submitted the final result.
             # Only a `RunContext` built outside an agent run has no submitter.
@@ -1537,12 +1584,15 @@ class ToolManager(Generic[AgentDepsT]):
         name = validated.call.tool_name
 
         try:
-            tool_result = await self.toolset.call_tool(
-                name,
-                validated.validated_args,
-                validated.ctx,
-                validated.tool,
-            )
+            # Bound per call, so a run a tool starts inherits the run the call belongs to, whichever task or
+            # interleaved run is driving.
+            with _run_user.bind_user_id(validated.ctx.user_id):
+                tool_result = await self.toolset.call_tool(
+                    name,
+                    validated.validated_args,
+                    validated.ctx,
+                    validated.tool,
+                )
         except ToolFailed as e:
             if not wrap_validation_errors:
                 raise
@@ -1556,6 +1606,7 @@ class ToolManager(Generic[AgentDepsT]):
             raise self._wrap_error_as_retry(name, validated.call, e, attempt=attempt, max_retries=max_retries) from e
 
         _usage_attribution.record_tool_call(usage)
+        _tool_call_reservations.release_counted_tool_call(validated.call)
 
         return tool_result
 
@@ -1765,6 +1816,7 @@ class ToolManager(Generic[AgentDepsT]):
             await on_inline_deferred(requests, deferred_results)
 
         if isinstance(tool_call_result, ToolDenied):
+            record_denied_tool_call(executed.ctx, call)
             # Surface the denial as a return value, not an exception. Callers must
             # `isinstance`-check the result of `handle_call` to distinguish a denial
             # from a successful tool return.
@@ -1784,6 +1836,9 @@ class ToolManager(Generic[AgentDepsT]):
                 metadata=call_metadata,
                 wrap_validation_errors=wrap_validation_errors,
             )
+            if (answered_by := deferred_results.answered_by.get(call.tool_call_id)) is not None:
+                # Carried on the call's context for its `execute_tool` span, as on the graph's batch path.
+                validated = replace(validated, ctx=replace(validated.ctx, _answered_by=answered_by))
             return await self.execute_tool_call(validated, wrap_validation_errors=wrap_validation_errors)
         if isinstance(tool_call_result, ModelRetry):
             raise ToolRetryError(

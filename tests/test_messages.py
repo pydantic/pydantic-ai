@@ -4,6 +4,7 @@ import inspect
 import json
 import mimetypes
 import os
+import pickle
 import re
 import subprocess
 import sys
@@ -90,12 +91,16 @@ from pydantic_ai.messages import (
     BaseToolReturnPart,
     CachePoint,
     CapabilityLoadDeltaPart,
+    CompactionKind,
     CompactionPart,
     FileUrl,
     LoadCapabilityCallPart,
     LoadCapabilityReturnPart,
+    ModelSource,
     RealtimeSessionErrorEvent,
     ToolReturnContent,
+    UserSource,
+    _compaction_part_is_wire_boundary,  # pyright: ignore[reportPrivateUsage]
     _file_digest,  # pyright: ignore[reportPrivateUsage]
     is_multi_modal_content,
     narrow_message_parts,
@@ -2295,7 +2300,8 @@ def test_tool_return_saved_before_records_rebuilds_only_sanitized_http_files():
     """History saved before records existed can't tell its files from mappings shaped like them.
 
     A mapping is rebuilt only into what `sanitize_messages` would let a client submit: an HTTP(S) URL with
-    `force_download` reset. A provider file URL or an uploaded file stays a mapping, even one a tool returned.
+    `force_download` reset. A provider file URL, a YouTube URL or an uploaded file stays a mapping, even one a tool
+    returned.
     """
     items: list[FileUrl | UploadedFile] = [
         DocumentUrl('https://example.com/report.txt', force_download='allow-local'),
@@ -2304,6 +2310,7 @@ def test_tool_return_saved_before_records_rebuilds_only_sanitized_http_files():
         UploadedFile('file-1', 'openai'),
         DocumentUrl('https://storage.googleapis.com/bucket/report.pdf'),
         DocumentUrl('https://generativelanguage.googleapis.com/v1beta/files/report', media_type='application/pdf'),
+        VideoUrl('https://www.youtube.com/watch?v=lCdaVNyHtjU'),
     ]
     messages: list[ModelMessage] = [
         ModelRequest(parts=[ToolReturnPart(tool_name='t', content=items, tool_call_id='c')])
@@ -2322,6 +2329,7 @@ def test_tool_return_saved_before_records_rebuilds_only_sanitized_http_files():
             dumped[3],
             dumped[4],
             dumped[5],
+            dumped[6],
         ]
     )
 
@@ -3873,6 +3881,17 @@ def test_speech_part_content():
     assert SpeechPart(speaker='user').content == ''
 
 
+def test_speech_part_source_follows_its_speaker():
+    """What the user said carries the user's authority; what the assistant said is the model's own words.
+
+    Not a VCR test: a part's `source` is read locally, and no request records it.
+    """
+    user, assistant = SpeechPart(speaker='user', transcript='Hi'), SpeechPart(speaker='assistant', transcript='Hello')
+
+    assert user.source == UserSource()
+    assert assistant.source == ModelSource('model')
+
+
 def test_model_response_text_includes_speech_transcript() -> None:
     response = ModelResponse(parts=[SpeechPart(speaker='assistant', transcript='Hello'), TextPart(content=' world')])
     assert response.text == 'Hello world'
@@ -4299,7 +4318,13 @@ def test_tool_availability_delta_otel_message_uses_system_role():
         [
             {
                 'role': 'system',
-                'parts': [{'type': 'text', 'content': 'Tool availability changed: +new_tool'}],
+                'parts': [
+                    {
+                        'type': 'text',
+                        'content': 'Tool availability changed: +new_tool',
+                        'kind': 'tool-availability-delta',
+                    }
+                ],
             }
         ]
     )
@@ -4312,25 +4337,38 @@ def test_capability_load_delta_otel_message_names_the_capability():
     ]
 
     assert InstrumentationSettings().messages_to_otel_messages(messages) == snapshot(
-        [{'role': 'system', 'parts': [{'type': 'text', 'content': 'Loaded capabilities changed: +refunds'}]}]
+        [
+            {
+                'role': 'system',
+                'parts': [
+                    {
+                        'type': 'text',
+                        'content': 'Loaded capabilities changed: +refunds',
+                        'kind': 'capability-load-delta',
+                    }
+                ],
+            }
+        ]
     )
 
 
 def test_capability_load_delta_round_trips_and_leaves_tool_deltas_unchanged():
-    """The part survives serialization under its own `part_kind`, and a tool reveal serializes as before."""
+    """The part survives serialization under its own `part_kind`, an unload included, and a tool reveal serializes as before."""
     messages: list[ModelMessage] = [
         ModelRequest(
             parts=[
                 CapabilityLoadDeltaPart(loaded=['refunds'], tool_call_id='open'),
                 ToolAvailabilityDeltaPart(tools_added=['refund_status'], tool_call_id='open'),
+                CapabilityLoadDeltaPart(unloaded=['policy']),
             ]
         )
     ]
     assert ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json(messages)) == messages
     assert ModelMessagesTypeAdapter.dump_python(messages, mode='json')[0]['parts'] == snapshot(
         [
-            {'loaded': ['refunds'], 'tool_call_id': 'open', 'part_kind': 'capability-load-delta'},
+            {'loaded': ['refunds'], 'unloaded': [], 'tool_call_id': 'open', 'part_kind': 'capability-load-delta'},
             {'tools_added': ['refund_status'], 'tool_call_id': 'open', 'part_kind': 'tool-availability-delta'},
+            {'loaded': [], 'unloaded': ['policy'], 'tool_call_id': None, 'part_kind': 'capability-load-delta'},
         ]
     )
 
@@ -4346,6 +4384,164 @@ def test_post_compaction_window_returns_history_unchanged_without_compaction():
 
     assert window == messages
     assert window is not messages
+
+
+def test_compaction_part_loads_a_legacy_encrypted_payload_into_its_field():
+    """Unit test: a history stored with the payload in `provider_details` loads into `encrypted_content`, keeping
+    the rest; local deserialization, no request is involved.
+    """
+    stored = [
+        {
+            'kind': 'response',
+            'parts': [
+                {
+                    'part_kind': 'compaction',
+                    'content': None,
+                    'id': 'cmp_1',
+                    'provider_name': 'openai',
+                    'provider_details': {
+                        'id': 'cmp_1',
+                        'type': 'compaction',
+                        'encrypted_content': 'encrypted',
+                        'pydantic_ai_standing_prompt_planted': True,
+                    },
+                }
+            ],
+            'provider_name': 'openai',
+        }
+    ]
+
+    messages = ModelMessagesTypeAdapter.validate_json(json.dumps(stored))
+
+    response = messages[0]
+    assert isinstance(response, ModelResponse)
+    assert response.parts == snapshot(
+        [
+            CompactionPart(
+                id='cmp_1',
+                encrypted_content='encrypted',
+                kind='opaque',
+                provider_name='openai',
+                provider_details={
+                    'id': 'cmp_1',
+                    'type': 'compaction',
+                    'encrypted_content': 'encrypted',
+                    'pydantic_ai_standing_prompt_planted': True,
+                },
+            )
+        ]
+    )
+    dumped = ModelMessagesTypeAdapter.dump_python(messages, mode='json')
+    assert dumped[0]['parts'][0] == snapshot(
+        {
+            'content': None,
+            'id': 'cmp_1',
+            'encrypted_content': 'encrypted',
+            'kind': 'opaque',
+            'provider_name': 'openai',
+            'provider_details': {
+                'id': 'cmp_1',
+                'type': 'compaction',
+                'encrypted_content': 'encrypted',
+                'pydantic_ai_standing_prompt_planted': True,
+            },
+            'metadata': None,
+            'part_kind': 'compaction',
+        }
+    )
+    assert ModelMessagesTypeAdapter.validate_python(dumped) == messages
+
+
+def test_compaction_part_encrypted_content_field_wins_over_the_legacy_key():
+    """Unit test: the field is authoritative and the deprecated `provider_details` copy follows it, whichever way
+    it was set; part construction only, no request is involved.
+    """
+    legacy = CompactionPart(None, provider_name='openai', provider_details={'encrypted_content': 'old', 'k': 1})
+    assert (legacy.encrypted_content, legacy.kind) == ('old', 'opaque')
+
+    both = CompactionPart(
+        None, encrypted_content='new', provider_name='openai', provider_details={'encrypted_content': 'old', 'k': 1}
+    )
+    assert both.encrypted_content == 'new'
+    assert both.provider_details == {'encrypted_content': 'new', 'k': 1}
+
+    field_only = CompactionPart('summary', encrypted_content='blob', provider_name='anthropic')
+    assert field_only.provider_details == {'encrypted_content': 'blob'}
+    assert field_only.kind == 'summary'
+    assert replace(field_only, encrypted_content='other').provider_details == {'encrypted_content': 'other'}
+
+
+@pytest.mark.parametrize(
+    ('content', 'kind'),
+    [pytest.param(None, 'opaque', id='openai-opaque'), pytest.param('summary', 'summary', id='anthropic-summary')],
+)
+def test_compaction_part_pickled_before_encrypted_content_existed_loads_into_the_field(
+    content: str | None, kind: CompactionKind
+):
+    """Unit test: a part pickled with the payload only in `provider_details`, as DBOS and Prefect record it,
+    migrates on load; unpickling only, no request is involved.
+    """
+    old = CompactionPart.__new__(CompactionPart)
+    old.__dict__.update(
+        content=content,
+        id='cmp_1',
+        provider_name='openai',
+        provider_details={'encrypted_content': 'blob'},
+        metadata=None,
+        part_kind='compaction',
+    )
+
+    loaded = pickle.loads(pickle.dumps(old))
+
+    assert (loaded.encrypted_content, loaded.kind) == ('blob', kind)
+    response = ModelResponse(parts=[loaded], provider_name='openai')
+    assert _compaction_part_is_wire_boundary(response, loaded, lambda _response, _part: True)
+    assert pickle.loads(pickle.dumps(loaded)) == loaded
+
+
+def test_compaction_part_replace_clears_the_payload_only_with_its_mirror():
+    """Unit test: `replace(encrypted_content=None)` alone reads the payload back from the deprecated mirror and
+    `kind` stays; part construction only, no request is involved.
+    """
+    opaque = CompactionPart(None, encrypted_content='blob', provider_name='openai', provider_details={'k': 1})
+
+    assert replace(opaque, encrypted_content=None).encrypted_content == 'blob'
+    cleared = replace(opaque, encrypted_content=None, provider_details={'k': 1})
+    assert (cleared.encrypted_content, cleared.provider_details) == (None, {'k': 1})
+
+    # `'opaque'` is never derived back to `'summary'`: a part given a summary says so itself.
+    assert replace(opaque, content='summary').kind == 'opaque'
+    assert replace(opaque, content='summary', kind='summary').kind == 'summary'
+
+
+@pytest.mark.parametrize(
+    'part,kind',
+    [
+        pytest.param(CompactionPart('summary'), 'summary', id='summary'),
+        pytest.param(CompactionPart(None, encrypted_content='blob', provider_name='openai'), 'opaque', id='opaque'),
+        pytest.param(
+            CompactionPart('summary', encrypted_content='blob', provider_name='anthropic'), 'summary', id='both'
+        ),
+        pytest.param(CompactionPart(None, provider_name='anthropic'), 'summary', id='failed-summary'),
+        pytest.param(CompactionPart(None, kind='truncation'), 'truncation', id='truncation'),
+        pytest.param(CompactionPart('note', kind='truncation'), 'truncation', id='truncation-note'),
+    ],
+)
+def test_compaction_part_kind(part: CompactionPart, kind: CompactionKind):
+    """Unit test: without an explicit `kind`, a part is `'opaque'` when it only has encrypted content and a
+    truncation is explicit; part construction only, no request is involved.
+    """
+    assert part.kind == kind
+    messages: list[ModelMessage] = [ModelResponse(parts=[part])]
+    assert ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json(messages)) == messages
+
+
+def test_request_side_truncation_round_trips():
+    """Unit test: a request-side truncation part survives serialization; no request is involved."""
+    messages: list[ModelMessage] = [
+        ModelRequest(parts=[CompactionPart('3 messages were left out.', kind='truncation')])
+    ]
+    assert ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json(messages)) == messages
 
 
 def test_post_compaction_window_slices_at_the_latest_compaction_part():
@@ -4580,3 +4776,62 @@ def test_supersedes():
     assert not first.supersedes(first)
     assert not ModelResponseOrigin(run_id='run', run_step=2).supersedes(first)
     assert not ModelResponseOrigin(run_id='other', run_step=1, attempt=2).supersedes(first)
+
+
+CREDENTIAL_URL = 'https://user:s3cret@proxy.example/v1/?key=abc'
+REDACTED_URL = 'https://proxy.example/v1/?key=REDACTED-839e15dc'
+
+
+@pytest.mark.parametrize(
+    ('url', 'recorded'),
+    [
+        pytest.param(CREDENTIAL_URL, REDACTED_URL, id='user-info-and-query'),
+        pytest.param('https://token@proxy.example:8443/v1', 'https://proxy.example:8443/v1', id='user-info'),
+        pytest.param(
+            'https://proxy.example/v1?api-version=1&&abc',
+            'https://proxy.example/v1?api-version=REDACTED-07d17b00&&REDACTED-4c3bf6ce',
+            id='query',
+        ),
+        pytest.param('HTTPS://Proxy.Example:443/v1/', 'HTTPS://Proxy.Example:443/v1/', id='no-credential'),
+        pytest.param(REDACTED_URL, REDACTED_URL, id='already-redacted'),
+        pytest.param('https://user:s3cret@[broken/v1', 'REDACTED', id='malformed'),
+        pytest.param('https://proxy.example/@scope/v1', 'https://proxy.example/@scope/v1', id='at-sign-in-path'),
+    ],
+)
+def test_model_response_records_provider_url_without_credentials(url: str, recorded: str):
+    """Unit test: no recording has a credential or query in its base URL; the end-to-end run is
+    `test_run_with_credential_in_base_url` in `tests/test_server_state.py`."""
+    assert ModelResponse(parts=[TextPart('hi')], provider_url=url).provider_url == recorded
+
+
+def test_model_response_provider_url_digests_equal_values_alike():
+    """Unit test: invalid UTF-8 and lone surrogates are defensive branches of `redact_url`.
+
+    No provider response reaches them.
+    """
+    assert ModelResponse(parts=[], provider_url='https://h/?k=%41').provider_url == (
+        ModelResponse(parts=[], provider_url='https://h/?k=A').provider_url
+    )
+    # Bytes that aren't valid UTF-8 stay apart, and a lone surrogate doesn't raise.
+    assert ModelResponse(parts=[], provider_url='https://h/?k=%fe').provider_url != (
+        ModelResponse(parts=[], provider_url='https://h/?k=%ff').provider_url
+    )
+    lone_surrogate = ModelResponse(parts=[], provider_url='https://h/?k=\ud800').provider_url
+    assert lone_surrogate is not None and lone_surrogate.startswith('https://h/?k=REDACTED-')
+    assert ModelResponse(parts=[], provider_url=lone_surrogate).provider_url == lone_surrogate
+
+
+def test_model_response_provider_url_is_redacted_when_history_is_loaded():
+    """Unit test: only history stored before redaction holds a raw credential URL, which no recording does.
+
+    Loading it redacts it.
+    """
+    stored = ModelMessagesTypeAdapter.dump_json([ModelResponse(parts=[TextPart('hi')], provider_url=REDACTED_URL)])
+    raw_history = stored.replace(REDACTED_URL.encode(), CREDENTIAL_URL.encode())
+    assert CREDENTIAL_URL.encode() in raw_history
+    loaded = ModelMessagesTypeAdapter.validate_json(raw_history)
+    assert isinstance(loaded[0], ModelResponse)
+    assert loaded[0].provider_url == REDACTED_URL
+    dumped = ModelMessagesTypeAdapter.dump_json(loaded)
+    assert b's3cret' not in dumped and b'key=abc' not in dumped
+    assert ModelMessagesTypeAdapter.validate_json(dumped) == loaded

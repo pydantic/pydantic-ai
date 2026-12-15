@@ -11,7 +11,7 @@ from inline_snapshot import snapshot
 from typing_extensions import TypedDict
 
 from pydantic_ai import Agent, Conversation, RunContext
-from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai.capabilities import AbstractCapability, CompactionThreshold
 from pydantic_ai.conversation_store import InMemoryConversationStore
 from pydantic_ai.messages import (
     CompactionPart,
@@ -19,6 +19,7 @@ from pydantic_ai.messages import (
     ModelRequest,
     ModelResponse,
     SystemPromptPart,
+    TextContent,
     TextPart,
     ToolCallPart,
     ToolReturnPart,
@@ -27,7 +28,15 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.models.function import AgentInfo, FunctionModel
-from pydantic_ai_harness.compaction import SummarizingCompaction
+from pydantic_ai.usage import RequestUsage
+from pydantic_ai_harness.compaction import SummarizingCompaction, estimate_context_tokens
+from pydantic_ai_harness.compaction._stored_summaries import (
+    compaction_floor,
+    effective_history,
+    record_compaction,
+    sent_history,
+)
+from pydantic_ai_harness.compaction._summary import SUMMARY_METADATA_KEY
 from tests.function_model_prefix import COMPACTION_REWRITES_HISTORY
 
 pytestmark = pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
@@ -47,6 +56,11 @@ class _Options(TypedDict, total=False):
     incremental: bool
     receipts: bool
     keep_tokens: int
+    keep_user_messages: bool
+    secret: int
+    redact_late: bool
+    """Redact in a hook after `SummarizingCompaction`'s, rather than before."""
+    """The turn whose question mentions a secret, for `redact`."""
 
 
 class _ReplayRecord(TypedDict):
@@ -94,32 +108,58 @@ class _Redact(AbstractCapability[None]):
         return replace(request_context, messages=messages)
 
 
+class _CompactPastSix(AbstractCapability[None]):
+    """Requests compaction past six messages, counting consecutive requests as one, as they're sent."""
+
+    async def prepare_model_request(
+        self, ctx: RunContext[None], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        messages = request_context.messages
+        sent = sum(
+            not (isinstance(message, ModelRequest) and isinstance(before, ModelRequest))
+            for before, message in zip([None, *messages], messages)
+        )
+        if sent > 6:
+            ctx.request_compaction(reason='threshold')
+        return request_context
+
+
 class _Chat:
     """An agent and a summarizer, both `FunctionModel`s, recording every summary prompt and what the agent was sent."""
 
     def __init__(self, options: _Options | None = None, *, redact: bool = False) -> None:
         options = options or {}
         self.tools = options.get('tools', False)
+        self.secret = options.get('secret')
+        late = options.get('redact_late', False)
         self.prompts: list[str] = []
         self.sent: list[list[str]] = []
         compaction = SummarizingCompaction[None](
             FunctionModel(self._summarize),
-            max_messages=6,
             keep_messages=2,
             keep_tokens=options.get('keep_tokens'),
             incremental=options.get('incremental', True),
             receipts=options.get('receipts', False),
+            keep_user_messages=options.get('keep_user_messages', False),
         )
         self.agent = Agent(
             FunctionModel(self._reply),
             deps_type=type(None),
             system_prompt=options.get('system_prompt', ()),
-            capabilities=[_Redact(), compaction] if redact else [compaction],
+            capabilities=[
+                *([_Redact()] if redact and not late else []),
+                compaction,
+                *([_Redact()] if late else []),
+                _CompactPastSix(),
+            ],
         )
 
         @self.agent.tool_plain
         def look_up(query: str) -> str:
             return f'the result for {query}'
+
+    def _question(self, turn: int) -> str:
+        return f'question {turn} with a secret' if turn == self.secret else f'question {turn}'
 
     def _summarize(self, messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         request = messages[-1]
@@ -143,7 +183,7 @@ class _Chat:
         for turn in range(turns):
             conversation = await store.load('chat') or Conversation(conversation_id='chat')
             before = len(self.prompts)
-            result = await self.agent.run(f'question {turn}', conversation=conversation)
+            result = await self.agent.run(self._question(turn), conversation=conversation)
             await store.save(result)
             per_run.append(self.prompts[before:])
         return per_run
@@ -154,7 +194,7 @@ class _Chat:
         per_run: list[list[str]] = []
         for turn in range(turns):
             before = len(self.prompts)
-            result = await self.agent.run(f'question {turn}', message_history=history)
+            result = await self.agent.run(self._question(turn), message_history=history)
             history = result.all_messages()
             per_run.append(self.prompts[before:])
         return per_run
@@ -187,7 +227,10 @@ def _was_summarized_again(chat: _Chat, before: int) -> bool:
         pytest.param(_Options(incremental=False), id='not-incremental'),
         pytest.param(_Options(system_prompt='Be brief.', receipts=True), id='system-prompt-and-receipts'),
         pytest.param(_Options(tools=True, system_prompt='Be brief.'), id='tools'),
-        pytest.param(_Options(tools=True, keep_tokens=60), id='twice-in-a-run'),
+        pytest.param(_Options(keep_user_messages=True), id='keep-user-messages'),
+        pytest.param(_Options(secret=1), id='redacted-in-the-prefix'),
+        pytest.param(_Options(secret=6), id='redacted-in-the-kept-tail'),
+        pytest.param(_Options(secret=1, redact_late=True), id='redacted-after-reading'),
     ],
 )
 async def test_a_store_summarizes_no_more_than_passing_all_messages_back(options: _Options) -> None:
@@ -196,13 +239,35 @@ async def test_a_store_summarizes_no_more_than_passing_all_messages_back(options
     Every run makes the summary requests a run given the previous one's `all_messages()` makes, with the same
     prompts, and the agent is sent the same history.
     """
-    stored, passed = _Chat(options), _Chat(options)
+    redact = 'secret' in options
+    stored, passed = _Chat(options, redact=redact), _Chat(options, redact=redact)
 
-    with_store = await stored.run_with_store(8)
-    with_all_messages = await passed.run_with_all_messages(8)
+    with_store = await stored.run_with_store(9)
+    with_all_messages = await passed.run_with_all_messages(9)
 
     assert with_store == with_all_messages
     assert stored.sent == passed.sent
+
+
+async def test_a_store_compacting_twice_in_a_run_reads_no_more_and_sends_one_summary() -> None:
+    """A store keeps the messages a summary kept ahead of it, so a compaction of the history read from it summarizes
+    up to the first message past them, or core would keep the earlier summary with them: it can keep fewer messages
+    than one of `all_messages()`, but never reads more or sends a summary twice.
+    """
+    options = _Options(tools=True, keep_tokens=60)
+    stored, passed = _Chat(options), _Chat(options)
+
+    with_store = await stored.run_with_store(14)
+    with_all_messages = await passed.run_with_all_messages(14)
+
+    assert max(read for prompts in with_store for read in _read(prompts)) <= max(
+        read for prompts in with_all_messages for read in _read(prompts)
+    )
+    assert all(
+        sum(label.count('summary:') for label in sent) == 1
+        for sent in stored.sent
+        if any('summary:' in label for label in sent)
+    )
 
 
 async def test_a_store_summary_reads_as_many_messages_each_time() -> None:
@@ -211,7 +276,7 @@ async def test_a_store_summary_reads_as_many_messages_each_time() -> None:
 
     per_run = await chat.run_with_store(8)
 
-    assert [_read(prompts) for prompts in per_run] == snapshot([[], [], [], [5], [], [5], [], [5]])
+    assert [_read(prompts) for prompts in per_run] == snapshot([[], [], [], [5], [], [4], [], [4]])
 
 
 def _summary_index(messages: list[ModelMessage]) -> int:
@@ -250,7 +315,6 @@ async def test_a_summary_records_the_history_it_replaced() -> None:
             ],
             'size': 7,
             'left': [
-                {'kind': 'given', 'index': 0, 'digest': '38c892a72a4dee8c7cbfda47190fd8a3'},
                 {'kind': 'summary'},
                 {'kind': 'given', 'index': 5, 'digest': '1dc711cdba2b1d27dd58c092cb201928'},
                 {'kind': 'given', 'index': 6, 'digest': '5e80c84699b907fa2c197a3441ea1643'},
@@ -287,6 +351,18 @@ async def test_a_request_only_redaction_survives_reading_from_the_summary() -> N
         for message in result.all_messages()
         for part in message.parts
     )
+
+
+async def test_compacting_a_stored_history_between_runs_reads_it_from_its_summary() -> None:
+    """`Agent.compact_history` adds a request without parts to compact with, which the history read is sent with."""
+    chat = _Chat()
+    history = await chat.stored_history(5)
+    before = len(chat.prompts)
+
+    await chat.agent.compact_history(history)
+
+    assert chat.prompts[before:]
+    assert not _was_summarized_again(chat, before)
 
 
 def _edited(messages: list[ModelMessage]) -> list[ModelMessage]:
@@ -404,7 +480,9 @@ async def test_a_history_that_doesnt_match_its_summary_is_compacted_as_it_is(
 async def test_sanitized_client_history_has_no_record_to_replay() -> None:
     """A UI client can send summary metadata back, so `sanitize_messages` drops the record and the history is read whole."""
     chat = _Chat()
-    history = sanitize_messages(await chat.stored_history(4))
+    stored = await chat.stored_history(4)
+    with pytest.warns(UserWarning, match='Framework-reserved `__pydantic_ai__` metadata was dropped'):
+        history = sanitize_messages(stored)
     before = len(chat.prompts)
 
     await chat.agent.run('question 4', message_history=history)
@@ -442,3 +520,133 @@ async def test_a_forged_record_cant_drop_the_system_prompt() -> None:
 
     assert any('system-prompt:Be brief.' in label for label in chat.sent[-1])
     assert _was_summarized_again(chat, before)
+
+
+async def test_a_summary_of_a_part_that_does_not_serialize_has_no_record() -> None:
+    """A part whose metadata isn't JSON can't be digested, so the summary is written without a record to replay."""
+    chat = _Chat()
+    history = (await chat.agent.run([TextContent('question 0', metadata=object())])).all_messages()
+    for turn in range(1, 4):
+        history = (await chat.agent.run(f'question {turn}', message_history=history)).all_messages()
+
+    assert chat.prompts
+    assert _RESERVED not in (_summary(history).metadata or {})
+
+
+async def test_the_token_threshold_measures_the_history_read_from_the_summary() -> None:
+    """`CompactionThreshold` measures what the request sends: the history the stored summary left, not every message."""
+    chat = _Chat()
+    # Without reported usage, so both are estimated from their text.
+    history = [
+        replace(message, usage=RequestUsage()) if isinstance(message, ModelResponse) else message
+        for message in await chat.stored_history(4)
+    ]
+    question = ModelRequest(parts=[UserPromptPart('question 4')])
+    view = effective_history(history)
+    assert view is not None
+    sent, whole = estimate_context_tokens([*view, question]), estimate_context_tokens([*history, question])
+    limit = (sent + whole) // 2
+    assert sent < limit < whole
+    agent = Agent(
+        FunctionModel(chat._reply),  # pyright: ignore[reportPrivateUsage]
+        deps_type=type(None),
+        capabilities=[
+            CompactionThreshold(tokens=limit),
+            SummarizingCompaction[None](FunctionModel(chat._summarize), keep_messages=2),  # pyright: ignore[reportPrivateUsage]
+        ],
+    )
+    before = len(chat.prompts)
+
+    await agent.run('question 4', message_history=history)
+
+    assert chat.prompts[before:] == []
+
+
+def _given() -> list[ModelMessage]:
+    return [
+        ModelRequest(parts=[UserPromptPart('question 0')]),
+        ModelResponse(parts=[TextPart('answer 0')]),
+        ModelRequest(parts=[UserPromptPart('question 1')]),
+    ]
+
+
+def _recorded(given: list[ModelMessage], added: ModelRequest) -> CompactionPart:
+    """The summary of a compaction of *given* that kept its last message and added *added* after the summary."""
+    summary = CompactionPart(content='summary', metadata={SUMMARY_METADATA_KEY: True})
+    _, recorded = record_compaction(given, [ModelRequest(parts=[summary]), added, given[-1]], summary, given)
+    return recorded
+
+
+def test_an_added_part_is_read_where_a_store_keeps_it() -> None:
+    """A part the compaction added is read from after the summary, where a store keeps it. Not VCR: no model call."""
+    given = _given()
+    added = ModelRequest(parts=[SystemPromptPart('a note')])
+    stored = [*given, ModelRequest(parts=[_recorded(given, added)]), added, ModelResponse(parts=[TextPart('answer 1')])]
+
+    view = effective_history(stored)
+
+    assert view is not None
+    assert [_label(message) for message in view] == snapshot(
+        [
+            'request(summary:summary)',
+            'request(system-prompt:a note)',
+            'request(user-prompt:question 1)',
+            'response(text:answer 1)',
+        ]
+    )
+
+
+@pytest.mark.parametrize(
+    'part',
+    [
+        pytest.param({'part_kind': 'user-prompt'}, id='not-a-part'),
+        pytest.param({'part_kind': 'user-prompt', 'content': 'another question'}, id='another-part'),
+    ],
+)
+def test_a_kept_part_that_is_not_the_one_recorded_isnt_read(part: dict[str, object]) -> None:
+    """A user turn the record rebuilds has to be the one it names. Not VCR: no model call."""
+    given = _given()
+    recorded = _recorded(given, ModelRequest(parts=[UserPromptPart('question 0, kept')]))
+    assert recorded.metadata is not None
+    [kept] = [item for item in recorded.metadata[_RESERVED][_RECORD]['left'] if item['kind'] == 'kept']
+    kept['part'] = part
+
+    assert effective_history([*given, ModelRequest(parts=[recorded])]) is None
+
+
+def test_a_history_whose_part_does_not_serialize_isnt_read_from_its_summary() -> None:
+    """A part that can't be digested can't be matched, so the history is compacted as it is. Not VCR: no model call."""
+    given = _given()
+    recorded = _recorded(given, ModelRequest(parts=[SystemPromptPart('a note')]))
+    unserializable = ModelRequest(parts=[UserPromptPart([TextContent('question 0', metadata=object())])])
+
+    assert effective_history([unserializable, *given[1:], ModelRequest(parts=[recorded])]) is None
+
+
+def test_a_request_with_added_messages_is_read_as_it_is() -> None:
+    """Messages an earlier hook added can't be told from its changes, so the request is read as sent. Not VCR."""
+    given = _given()
+    added = ModelRequest(parts=[SystemPromptPart('a note')])
+    stored = [*given, ModelRequest(parts=[_recorded(given, added)]), added]
+    reminder = ModelRequest(parts=[UserPromptPart('a reminder')])
+
+    view = sent_history(stored, [*stored, reminder])
+
+    assert view is not None
+    assert view[-1] is reminder
+
+
+def test_a_compaction_summarizes_past_what_the_store_keeps_ahead_of_the_summary() -> None:
+    """A compaction of a history read from its summary summarizes up to the first message sent past what it left
+    out, which it would keep otherwise; with none, it needn't reach past any. Not VCR: no model call.
+    """
+    given = _given()
+    recorded = ModelRequest(parts=[_recorded(given, ModelRequest(parts=[UserPromptPart('question 0, kept')]))])
+    answer = ModelResponse(parts=[TextPart('answer 1')])
+
+    continued = sent_history([*given, recorded, answer], [*given, recorded, answer])
+    ended = sent_history([*given, recorded], [*given, recorded])
+
+    assert continued is not None and ended is not None
+    assert compaction_floor(continued) == len(continued)
+    assert compaction_floor(ended) == 0

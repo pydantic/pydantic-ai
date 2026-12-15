@@ -3,13 +3,18 @@
 from collections.abc import Iterator
 from dataclasses import replace
 from pathlib import Path
+from typing import Literal, get_args, get_origin
 
 import pytest
 from termflow.tui import MenuItem
 from termflow.tui.menu import MenuResult
 from termflow.tui.textinput import TextInputResult
 
+from pydantic_ai.models import known_model_names
+from pydantic_ai_pax.commands import set_completions
+from pydantic_ai_pax.config import SETTING_FIELDS, Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
+from pydantic_ai_pax.models.model_catalog import CODEX_MODELS
 from pydantic_ai_pax.plugins.menus import FieldRow
 from pydantic_ai_pax.ui.menus import field_menu
 from pydantic_ai_pax.ui.menus.field_menu import (
@@ -20,6 +25,7 @@ from pydantic_ai_pax.ui.menus.field_menu import (
     run_flow_async,
     save_and_close_item,
 )
+from pydantic_ai_pax.ui.menus.input_menu import InputSource
 from pydantic_ai_pax.ui.menus.set_menu import SettingsSource, open_settings_menu
 from tests.pax.menu_script import Script, make_context, pick, typed
 
@@ -29,7 +35,7 @@ def test_rows_details_and_validation(tmp_path: Path) -> None:
     menu = FieldMenu(SettingsSource(context))
     keys = [row.key for row in menu.rows]
     assert keys[:3] == ['model', 'run.request_limit', 'display.thinking']
-    assert 'run.instructions' not in keys, '/system_prompt edits them, keeping their line breaks'
+    assert 'run.instructions' not in keys, '/system-prompt edits them, keeping their line breaks'
     items = menu.items()
     assert items[0].label.startswith('model') and 'openai-codex:gpt-6-astra' in items[0].label
     thinking = next(row for row in menu.rows if row.key == 'display.thinking')
@@ -55,6 +61,52 @@ def test_rows_details_and_validation(tmp_path: Path) -> None:
     assert menu.build_choices(model) is not None
     assert menu.build_editor(limit) is not None
     assert menu.reset_marker(object(), items[1]).item is not None
+
+
+def test_every_flag_and_enum_offers_its_choices(tmp_path: Path) -> None:
+    context, _ = make_context(tmp_path)
+    context.store.add_model(name='anthropic:saved-model')
+    context.plugin_models = lambda: ('acme:plugin-model',)
+    context.settings = context.settings.model_copy(
+        update={'chains': {'fast': ['openai:gpt-5', 'anthropic:saved-model']}}
+    )
+    rows = {row.key: row for row in SettingsSource(context).rows()}
+    assert rows['run.permissions'].choices == ('full', 'auto', 'read-only')
+    for key, name in SETTING_FIELDS.items():
+        annotation = Settings.model_fields[name].annotation
+        if annotation is bool:
+            expected: tuple[object, ...] = ('true', 'false')
+        elif get_origin(annotation) is Literal:
+            expected = get_args(annotation)
+        else:
+            continue
+        assert tuple(set_completions([key, ''])) == expected, key
+        assert key == 'run.instructions' or rows[key].choices == expected, key
+    models = rows['model'].choices
+    known = tuple(dict.fromkeys((*CODEX_MODELS, *known_model_names())))
+    assert models == (*known, 'acme:plugin-model', 'anthropic:saved-model', 'chain:fast')
+    context.set_setting(['model', known[-1]])
+    assert SettingsSource(context, keys=['model']).rows()[0].choices == models, 'saving a model keeps its place'
+    completions = tuple(set_completions(['model', ''], saved_models=context.models()))
+    assert {'chain:', 'chain:fast', 'anthropic:saved-model'} <= set(completions)
+
+
+def test_input_rows_show_binding_defaults_and_take_typed_keys(tmp_path: Path) -> None:
+    context, _ = make_context(tmp_path)
+    source = InputSource(context)
+    menu = FieldMenu(source)
+    rows = {row.key: row for row in source.rows()}
+    assert rows['send'].default == 'enter'
+    assert 'current  f4 (default)' in menu.details(MenuItem('Queue', value='queue'))
+    assert source.problem(rows['send'], 'nope') is not None
+    assert source.problem(rows['send'], 'ctrl-s') is None
+    assert source.problem(rows['test'], 'enter') is not None
+    assert source.problem(rows['input.questions'], 'composer') is None
+    source.apply(rows['send'], 'ctrl-s')
+    assert context.settings.input_bindings.send == 'ctrl-s'
+    assert source.apply(rows['send'], 'nope') == f'send: {source.problem(rows["send"], "nope")}'
+    assert context.settings.input_bindings.send == 'ctrl-s'
+    assert source.apply(rows['test'], 'enter') == f'test: {source.problem(rows["test"], "enter")}'
 
 
 def test_flow_edits_resets_and_reports(tmp_path: Path) -> None:
@@ -146,7 +198,9 @@ def test_space_toggles_scrolled_setting_and_save_close_persists(
 
 
 @pytest.mark.parametrize('searchable', [True, False])
-@pytest.mark.parametrize('key', ['model', 'display.theme', 'display.spinner', 'display.tool_calls', 'updates.channel'])
+@pytest.mark.parametrize(
+    'key', ['model', 'display.theme', 'display.spinner', 'display.transcript', 'display.tool_calls', 'updates.channel']
+)
 def test_space_cycles_declared_choices_and_wraps(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, searchable: bool, key: str
 ) -> None:

@@ -19,7 +19,8 @@ from dataclasses import dataclass, field, replace
 from typing import Literal
 from weakref import WeakValueDictionary
 
-from pydantic import TypeAdapter
+from pydantic import TypeAdapter, ValidationError
+from pydantic_core import PydanticSerializationError
 
 from pydantic_ai._capability_parts import effective_authority
 from pydantic_ai._utils import is_str_dict
@@ -30,9 +31,9 @@ from pydantic_ai.messages import (
     ModelRequest,
     ModelRequestPart,
     ModelResponsePart,
-    _merge_consecutive_messages,  # pyright: ignore[reportPrivateUsage]
+    UserPromptPart,
 )
-from pydantic_ai_harness.compaction._receipts import CompactionReceiptPart
+from pydantic_ai_harness.compaction._receipts import CompactionReceiptPart, is_receipt_part
 from pydantic_ai_harness.compaction._summary import is_summary_part
 
 REPLAY_METADATA_KEY = 'pydantic-ai-harness.compaction.summary.replay.v1'
@@ -48,7 +49,9 @@ Its value is a dict:
 - `left`: each part of the history the compaction left, in order: `{'kind': 'summary'}` for the summary itself,
   `{'kind': 'given', 'index': i, 'digest': d}` for part `i` of the full history in its own message,
   `{'kind': 'copy', ...}` for one in a new message, which a store can keep again as a message of its own, and
-  `{'kind': 'added', 'digest': d}` for a part the compaction added, such as a receipt.
+  `{'kind': 'added', 'digest': d}` for a part the compaction added, such as a receipt, and
+  `{'kind': 'kept', 'digest': d, 'part': p, 'message': m}` for a user prompt it added, such as a turn
+  `keep_user_messages` keeps: a store doesn't keep it, so it's rebuilt from `p`, in the `m`th message left.
 
 Metadata never reaches the model. A summary written before this was recorded doesn't have it, so the history it is
 in is compacted as it is.
@@ -94,11 +97,13 @@ class _Entry:
 class _Left:
     """A part of the history a compaction left, as its summary records it."""
 
-    kind: Literal['summary', 'given', 'copy', 'added']
+    kind: Literal['summary', 'given', 'copy', 'added', 'kept']
     index: int = 0
-    """Its position in the full history, for `given` and `copy`."""
+    """Its position in the full history, for `given` and `copy`; the message it's in among those left, for `kept`."""
     digest: str = ''
     """Its digest, for every kind but `summary`."""
+    part: UserPromptPart | None = None
+    """The part itself, for `kept`."""
 
 
 @dataclass(frozen=True)
@@ -112,7 +117,7 @@ class _Record:
 
     def extras(self) -> list[str]:
         """The digests of the parts a store can keep of the left history besides the full one: copies and added."""
-        return [item.digest for item in self.left if item.kind in ('copy', 'added')]
+        return [item.digest for item in self.left if item.kind in ('copy', 'added', 'kept')]
 
 
 def _entries(messages: Sequence[ModelMessage]) -> list[_Entry]:
@@ -133,17 +138,33 @@ def _digest(entry: _Entry) -> str:
 
 
 def record_compaction(
-    given: Sequence[ModelMessage], left: list[ModelMessage], summary: CompactionPart
-) -> list[ModelMessage]:
-    """*left*, with *summary* recording the full history its compaction stood for and *left*, for `effective_history`."""
-    entries = _entries(given)
-    base, tail, size, positions = _full_history(entries, [_digest(entry) for entry in entries])
+    given: Sequence[ModelMessage], left: list[ModelMessage], summary: CompactionPart, history: Sequence[ModelMessage]
+) -> tuple[list[ModelMessage], CompactionPart]:
+    """*left* and *summary*, recording the full history its compaction stood for and *left*, for `effective_history`.
+
+    *given* is a request's version of *history*, the run's: a part it changed is recorded as *history* holds it,
+    which is what a store keeps.
+    """
+    originals = _originals(history, given)
+    entries = [_Entry(originals.get(id(entry.part), entry.part), entry.message) for entry in _entries(given)]
     given_messages = {id(message) for message in given}
-    record: dict[str, object] = {
-        'given': tail,
-        'size': size,
-        'left': [_left_item(entry, summary, positions, given_messages) for entry in _entries(left)],
-    }
+    groups = {id(message): index for index, message in enumerate(left)}
+    try:
+        base, tail, size, positions = _full_history(entries, [_digest(entry) for entry in entries])
+        layout = [
+            _left_item(
+                _Entry(originals.get(id(entry.part), entry.part), entry.message),
+                summary,
+                positions,
+                given_messages,
+                groups,
+            )
+            for entry in _entries(left)
+        ]
+    except PydanticSerializationError:
+        # A part that doesn't serialize, like one whose metadata isn't JSON, can't be digested: no record is kept.
+        return left, summary
+    record: dict[str, object] = {'given': tail, 'size': size, 'left': layout}
     if base is not None:
         record['base'] = base
     metadata = dict(summary.metadata or {})
@@ -151,16 +172,35 @@ def record_compaction(
     metadata[_RESERVED_METADATA_KEY] = {**(namespace if is_str_dict(namespace) else {}), REPLAY_METADATA_KEY: record}
     recorded = replace(summary, metadata=metadata)
     _written[id(recorded)] = recorded
-    return [_with_part(message, summary, recorded) for message in left]
+    return [_with_part(message, summary, recorded) for message in left], recorded
+
+
+def _originals(
+    history: Sequence[ModelMessage], given: Sequence[ModelMessage]
+) -> dict[int, ModelRequestPart | ModelResponsePart]:
+    """The part of *history*, read as `effective_history` reads it, that each part *given*, its request version, changed."""
+    read = effective_history(history) or list(history)
+    if len(read) != len(given):
+        return {}
+    return {
+        id(changed): original
+        for kept, sent in zip(read, given)
+        if len(kept.parts) == len(sent.parts)
+        for original, changed in zip(kept.parts, sent.parts)
+        if original is not changed
+    }
 
 
 def _left_item(
-    entry: _Entry, summary: CompactionPart, positions: dict[int, int], given_messages: set[int]
+    entry: _Entry, summary: CompactionPart, positions: dict[int, int], given_messages: set[int], groups: dict[int, int]
 ) -> dict[str, object]:
     """How the record names *entry*, a part of the history the compaction left: see `REPLAY_METADATA_KEY`."""
     if entry.part is summary:
         return {'kind': 'summary'}
     if (position := positions.get(id(entry.part))) is None:
+        if isinstance(entry.part, UserPromptPart) and not is_receipt_part(entry.part):
+            part = _REQUEST_PART.dump_python(entry.part, mode='json')
+            return {'kind': 'kept', 'digest': _digest(entry), 'part': part, 'message': groups[id(entry.message)]}
         return {'kind': 'added', 'digest': _digest(entry)}
     kind = 'given' if id(entry.message) in given_messages else 'copy'
     return {'kind': kind, 'index': position, 'digest': _digest(entry)}
@@ -258,6 +298,14 @@ def _parse_left(item: object, size: int) -> _Left | None:
         return None
     if kind == 'added':
         return _Left('added', digest=digest)
+    if kind == 'kept' and isinstance(message := item.get('message'), int) and is_str_dict(stored := item.get('part')):
+        try:
+            part = _REQUEST_PART.validate_python(stored)
+        except ValidationError:
+            return None
+        if isinstance(part, UserPromptPart) and _digest(_Entry(part, ModelRequest(parts=[part]))) == digest:
+            return _Left('kept', index=message, digest=digest, part=part)
+        return None
     if kind in ('given', 'copy') and isinstance(index, int) and 0 <= index < size:
         return _Left('given' if kind == 'given' else 'copy', index=index, digest=digest)
     return None
@@ -286,9 +334,81 @@ def _resolve(record: _Record, records: dict[str, _Record]) -> list[str] | None:
     return full
 
 
+_must_compact: WeakValueDictionary[int, ModelRequestPart | ModelResponsePart] = WeakValueDictionary()
+"""A part of the last message of each history `sent_history` sent that a compaction of it has to summarize, by `id`.
+
+A part rather than the message: a request's attempt may hold a copy of the message, with the same parts.
+"""
+
+
+def sent_history(history: Sequence[ModelMessage], sent: Sequence[ModelMessage]) -> list[ModelMessage] | None:
+    """What a request sends instead of *sent*, its version of *history*, when *history* kept what a summary replaced.
+
+    That is `effective_history(history)`, matched as a store keeps it, with the request's changes to what it keeps,
+    such as a redaction. A request an earlier hook added messages to is read as it is.
+
+    The history it reads keeps messages of the one it sends ahead of the summary they follow, which the sent history
+    leaves out. A compaction keeps what a request left out right before the messages it keeps, so it has to summarize
+    every message up to the first one past those, or one would come back into the history (see `compaction_floor`).
+    """
+    if len(sent) != len(history):
+        history = sent
+    if (view := effective_history(history)) is None:
+        return None
+    result = _with_changes(history, sent, view)
+    _note_floor(history, view, result)
+    return result
+
+
+def _with_changes(
+    history: Sequence[ModelMessage], sent: Sequence[ModelMessage], view: list[ModelMessage]
+) -> list[ModelMessage]:
+    """*view*, read from *history*, with the changes *sent*, a request's version of *history*, made to what it keeps."""
+    changed = {id(original): version for original, version in zip(history, sent) if original is not version}
+    parts = {
+        id(original): version
+        for message in history
+        if (request := changed.get(id(message))) is not None and len(request.parts) == len(message.parts)
+        for original, version in zip(message.parts, request.parts)
+    }
+    return [
+        changed[id(message)]
+        if id(message) in changed
+        else replace(message, parts=[parts.get(id(part), part) for part in message.parts])
+        if any(id(part) in parts for part in message.parts)
+        else message
+        for message in view
+    ]
+
+
+def _note_floor(history: Sequence[ModelMessage], view: list[ModelMessage], sent: list[ModelMessage]) -> None:
+    """Note the last message of *sent*, *view* as a request sends it, that a compaction of it has to summarize."""
+    positions = {id(message): index for index, message in enumerate(history)}
+    shown = {id(message) for message in view}
+    last_left_out = max(index for index, message in enumerate(history) if id(message) not in shown)
+    after = next((index for index, message in enumerate(view) if positions.get(id(message), -1) > last_left_out), None)
+    if after is not None and after > 0:
+        # A message sent as it is ends at its own position, so the one past the left-out messages is summarized too.
+        last = sent[after if id(view[after - 1]) in positions else after - 1]
+        _must_compact[id(last.parts[0])] = last.parts[0]
+
+
+def compaction_floor(messages: Sequence[ModelMessage]) -> int:
+    """How many of *messages*, a history `sent_history` sent, a compaction of them has to summarize; 0 for any other."""
+    return next(
+        (
+            index + 1
+            for index, message in enumerate(messages)
+            for part in message.parts
+            if _must_compact.get(id(part)) is part
+        ),
+        0,
+    )
+
+
 def history_to_compact(messages: list[ModelMessage]) -> list[ModelMessage]:
-    """`effective_history(messages)`, or *messages* when they don't stand for another history."""
-    return effective_history(messages) or messages
+    """`sent_history(messages, messages)`, or *messages* when they don't stand for another history."""
+    return sent_history(messages, messages) or messages
 
 
 def effective_history(messages: Sequence[ModelMessage]) -> list[ModelMessage] | None:
@@ -303,6 +423,14 @@ def effective_history(messages: Sequence[ModelMessage]) -> list[ModelMessage] | 
     Anything else returns `None`, so the history is compacted as it is and no message a summary didn't replace is
     left out. That includes a history that is already compacted, as a run's `all_messages()` is.
     """
+    try:
+        return _effective_history(messages)
+    except PydanticSerializationError:
+        # A part that doesn't serialize, like one whose metadata isn't JSON, can't be matched against a record.
+        return None
+
+
+def _effective_history(messages: Sequence[ModelMessage]) -> list[ModelMessage] | None:
     entries = _entries(messages)
     recorded = [(index, record) for index, entry in enumerate(entries) if (record := _record(entry.part)) is not None]
     if not recorded:
@@ -317,19 +445,39 @@ def effective_history(messages: Sequence[ModelMessage]) -> list[ModelMessage] | 
     matched = _match(record, full, candidates, earlier)
     if matched is None or matched.end < summary_index:
         return None
-    left = _left_entries(record, entries[summary_index], matched)
+    summary = entries[summary_index]
+    left = _left_entries(record, summary, matched)
     if _drops_operator_text(candidates[: matched.end], left):
         return None
-    return _merge_consecutive_messages(_messages([*left, *candidates[matched.end :]]))
+    # The summary's request is sent as a copy: the history holds it after parts this view sends after it, so a request
+    # that held the original would show core those parts out of order, and core would leave them out of a compaction.
+    fresh = replace(summary.message, parts=[replace(part) for part in summary.message.parts])
+    copies = {id(part): copy for part, copy in zip(summary.message.parts, fresh.parts)}
+    left = [_Entry(copies[id(entry.part)], fresh) if entry.message is summary.message else entry for entry in left]
+    # A message without parts, like the request `Agent.compact_history` compacts with, holds no entry, so it's kept.
+    empty = len(messages) - next(index for index in range(len(messages), 0, -1) if messages[index - 1].parts)
+    return [*_messages([*left, *candidates[matched.end :]]), *messages[len(messages) - empty :]]
 
 
 def _left_entries(record: _Record, summary: _Entry, matched: _Matched) -> list[_Entry]:
     """The history the compaction that wrote *summary* left, from the parts *matched* found for its *record*."""
     added = iter(matched.added)
-    return [
-        summary if item.kind == 'summary' else next(added) if item.kind == 'added' else matched.given[item.index]
-        for item in record.left
-    ]
+    kept: dict[int, ModelRequest] = {}
+    for item in record.left:
+        if item.part is not None:
+            kept[item.index] = ModelRequest(parts=[*(kept[item.index].parts if item.index in kept else ()), item.part])
+    entries: list[_Entry] = []
+    for item in record.left:
+        if item.kind == 'summary':
+            entries.append(summary)
+        elif item.kind == 'added':
+            entries.append(next(added))
+        elif item.part is not None:
+            message = kept[item.index]
+            entries.append(_Entry(message.parts[sum(entry.message is message for entry in entries)], message))
+        else:
+            entries.append(matched.given[item.index])
+    return entries
 
 
 def _drops_operator_text(replaced: list[_Entry], left: list[_Entry]) -> bool:
@@ -398,7 +546,7 @@ def _match(record: _Record, full: list[str], candidates: list[_Entry], earlier: 
     """
     matched = _Matched(
         full,
-        Counter(item.digest for item in record.left if item.kind == 'copy'),
+        Counter(item.digest for item in record.left if item.kind in ('copy', 'kept')),
         earlier,
         [item.digest for item in record.left if item.kind == 'added'],
     )

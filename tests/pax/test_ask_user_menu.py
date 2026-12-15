@@ -39,7 +39,9 @@ from pydantic_ai_pax.builtin_plugins.ask_user_menu import (
     render_answer,
 )
 from pydantic_ai_pax.plugins import PluginHost, load_plugin
+from pydantic_ai_pax.plugins.loader import plugin_summary
 from pydantic_ai_pax.runtime.sandbox_calls import SandboxCallStartedEvent
+from pydantic_ai_pax.ui.menus import question_menu
 from pydantic_ai_pax.ui.menus.menu_worker import menu_key
 from pydantic_ai_pax.ui.menus.question_menu import QuestionMenu
 from pydantic_ai_pax.ui.prompt.prompt_surface import ENTER, INLINE_OFF, LEAVE, MODES_OFF, PromptSurface
@@ -348,7 +350,7 @@ async def test_plugin_declares_capability_and_renderer() -> None:
     capability, approvals = loaded.capabilities
     assert isinstance(capability, AskUser)
     assert isinstance(approvals, HandleDeferredToolCalls)
-    assert '1 renderer' in loaded.summary()
+    assert '1 renderer' in plugin_summary(loaded)
     assert (
         loaded.plugin.render(AskUserAnsweredEvent(request_id='r', response=AskUserResponse(cancelled=True))) is not None
     )
@@ -915,3 +917,39 @@ async def test_answer_questions_uses_the_answerers_console_by_default() -> None:
     )
     assert response.answers == (AskUserAnswer(header='Approach', selected=('Patch',)),)
     assert 'How should we do it?' in output.getvalue()
+
+
+def test_idle_polls_neither_repaint_nor_build_consoles(monkeypatch: pytest.MonkeyPatch) -> None:
+    console = Console(file=PromptSurface(output=io.StringIO(), size=lambda: (80, 24)))
+    menu = QuestionMenu(question=APPROACH, position=1, total=1)
+    frames: list[int] = []
+    frame = menu.frame
+
+    def counted(*, width: int, height: int) -> tuple[str, ...]:
+        frames.append(1)
+        return frame(width=width, height=height)
+
+    built: list[int] = []
+
+    def console_built() -> Console:
+        built.append(1)
+        return Console()
+
+    monkeypatch.setattr(menu, 'frame', counted)
+    monkeypatch.setattr(question_menu, 'Console', console_built)
+    question_menu._measure.cache_clear()  # pyright: ignore[reportPrivateUsage]
+
+    def keys() -> Generator[str]:
+        yield from ('', '')
+        assert len(frames) == 1, 'idle polls reuse the rows'
+        yield from ('down', '')
+        assert len(frames) == 2, 'a key rebuilds them'
+        console.size = (60, 24)
+        yield from ('', '')
+        assert len(frames) == 3, 'so does a resize'
+        yield 'enter'
+
+    assert menu.run(console=console, key_source=keys().__next__) == ('Patch',)
+    menu.frame(width=80, height=24)
+    assert len(built) == 1, 'wrapping reuses one console'
+    question_menu._measure.cache_clear()  # pyright: ignore[reportPrivateUsage]

@@ -62,7 +62,9 @@ from pydantic_ai_harness._monty_exec import (
     WorkerFailure,
     check_monty_sandbox,
     in_temporal_workflow,
+    replay_safe_limits,
     resolve_limits,
+    unbounded_replay_engine,
     worker_failure,
 )
 from pydantic_ai_harness._monty_turns import MontyFailure
@@ -100,8 +102,10 @@ class WorkflowResourceLimits(TypedDict, total=False):
     step, so time spent awaiting sub-agents does not count against it -- neither a single `await`
     nor a concurrent `asyncio.gather` batch, because during that wait the script is suspended on
     the host, not running sandbox code. There is no default cap. Set one to bound a pure-CPU
-    `while True` loop, which would otherwise burn a core in the sandbox worker (and block the
-    workflow thread under Temporal) -- the one runaway the sub-agent budgets do not catch.
+    `while True` loop, which would otherwise burn a core in the sandbox worker -- the one runaway the
+    sub-agent budgets do not catch. It doesn't apply in Temporal workflow code, where a timer could fire
+    on the run but not on replay; a script that never yields can then hold the worker, and only
+    Temporal's deadlock detector flags it.
     Sleeping is not execution time either, so when set, the script may also sleep for up to this
     long in total."""
 
@@ -393,19 +397,47 @@ class _LambdaBranches:
                     branch.future.set_result(result)
 
 
-def _runs_under_dbos(agent: AbstractAgent[Any, object]) -> bool:
-    """Whether the agent runs under `DBOSDurability` in a workflow.
-
-    DBOS numbers steps in the order they start, so the steps of concurrent sub-agents would
-    interleave by timing, and recovery could replay one sub-agent's results into another call.
-    """
+def _unit_durability(
+    ctx: RunContext[Any], agent: AbstractAgent[Any, object]
+) -> tuple[BaseDurabilityCapability[Any], BaseDurabilityCapability[Any] | None] | None:
+    """The durability a sub-agent runs on durably, and the one of the parent run that names its units, if it does."""
     durability = BaseDurabilityCapability.from_agent(agent)
-    # Only an agent with `DBOSDurability` attached has imported it, so other engines import nothing.
-    if durability is None or 'pydantic_ai.durable_exec.dbos' not in sys.modules:
-        return False
-    from pydantic_ai.durable_exec.dbos import DBOSDurability
+    if durability is None or not durability.in_durable_context:
+        return None
+    parent = BaseDurabilityCapability.from_run_context(ctx)
+    return durability, parent if parent is not None and parent.in_durable_context else None
 
-    return isinstance(durability, DBOSDurability) and durability.in_durable_context
+
+class _SubAgentError(RuntimeError):
+    """A sub-agent's error whose message is safe for the model; the script sees a `RuntimeError`."""
+
+
+def _model_safe_error(
+    agent_name: str, exc: Exception, output_type: type[JsonSchemaValue] | None = None
+) -> RuntimeError:
+    """An error for the script naming the failing sub-agent and the error's type, without host internals.
+
+    File paths, deps and agent reprs and engine diagnostics stay on the host, unless the message is safe for the model.
+    """
+    message = f'sub-agent {agent_name!r} raised {type(exc).__name__}'
+    if isinstance(exc, _MODEL_SAFE_EXCEPTION_MESSAGE_TYPES):
+        message = f'{message}: {exc}'
+    elif output_type is not None and isinstance(exc, UserError) and str(exc) == _OUTPUT_VALIDATOR_CONFLICT:
+        message = f'{message}; it has output validators and cannot take output_schema, so call it without one'
+    return _SubAgentError(message)
+
+
+async def _cannot_run_concurrently(ctx: RunContext[Any], agent: AbstractAgent[Any, object]) -> bool:
+    """Whether the agent runs durably on an engine where concurrent runs could read each other's recorded results.
+
+    So it is when the parent run isn't durable too: its run ID, which names the units, changes on recovery.
+    """
+    if (found := _unit_durability(ctx, agent)) is None:
+        return False
+    durability, parent = found
+    if not durability.engine_spec.steps_identified_by_start_order:
+        return False
+    return parent is None or not await durability.can_scope_concurrent_units(ctx)
 
 
 def _agent_return_schema(agent: AbstractAgent[AgentDepsT, object]) -> dict[str, Any] | None:
@@ -846,6 +878,17 @@ def index_workflow_agents(
     return by_name
 
 
+def _refuse_unbounded_scripts() -> None:
+    """Raise in replayed orchestrator code that nothing bounds, where a script would have no time limit."""
+    if (unbounded := unbounded_replay_engine()) is not None:
+        raise UserError(
+            f"`DynamicWorkflow` can't run scripts in this {unbounded.engine_name} "
+            f'{unbounded.durable_container_noun}: {unbounded.engine_name} replays orchestrator code, so a '
+            'script there has no time limit, and nothing stops one that computes forever. See '
+            'https://github.com/pydantic/pydantic-ai/issues/14974.'
+        )
+
+
 @dataclass(kw_only=True)
 class DynamicWorkflowToolset(AbstractToolset[AgentDepsT]):
     """Single-tool toolset that runs sub-agent orchestration scripts in a Monty sandbox."""
@@ -1100,7 +1143,26 @@ class DynamicWorkflowToolset(AbstractToolset[AgentDepsT]):
             if 'error' in recorded:
                 raise RuntimeError(recorded['error'])
             return recorded['output']
-        return await run()
+        parent = BaseDurabilityCapability.from_run_context(ctx)
+        if parent is None or not parent.in_durable_context:
+            return await run()
+        # A delegate without durability of its own still runs in the parent's container, where tools it calls may
+        # record steps, so it gets a unit of the parent's.
+        found = _unit_durability(ctx, agent)
+        engine = found[0] if found is not None else parent
+        # Named by the parent run, in dispatch order, before the call first waits, so concurrent calls' units keep
+        # their results; the delegate's name keeps different delegates' units apart. A unit shares the parent's live
+        # usage, so limits see every sibling's spending, as without one.
+        key = parent.next_concurrent_unit_key(ctx, f'sub-agent-{agent_name}')
+        try:
+            runner = await engine.dispatch_concurrent_unit(ctx, key)
+            return await (runner(run) if runner is not None else run())
+        except Exception as exc:
+            # The sub-agent's own error, as `_run_sub_agent` raised it, even unpickled from the unit's result, is safe
+            # for the model; the engine's own, such as a checkpoint mismatch naming internal steps, stays on the host.
+            if isinstance(exc, _SubAgentError):
+                raise
+            raise _model_safe_error(agent_name, exc) from exc
 
     async def _run_sub_agent(
         self,
@@ -1142,15 +1204,8 @@ class DynamicWorkflowToolset(AbstractToolset[AgentDepsT]):
             # The script can't check on a request the sub-agent left pending, so it's cancelled.
             await cancel_pending_output(result.output, serving_model)
         except Exception as exc:
-            # Don't leak host internals (file paths, deps/agent reprs) to the model;
-            # surface the failing agent and error type by default.
-            message = f'sub-agent {agent_name!r} raised {type(exc).__name__}'
-            if isinstance(exc, _MODEL_SAFE_EXCEPTION_MESSAGE_TYPES):
-                message = f'{message}: {exc}'
-            elif output_type is not None and isinstance(exc, UserError) and str(exc) == _OUTPUT_VALIDATOR_CONFLICT:
-                message = f'{message}; it has output validators and cannot take output_schema, so call it without one'
-            raise RuntimeError(message) from exc
-        raise RuntimeError(
+            raise _model_safe_error(agent_name, exc, output_type) from exc
+        raise _SubAgentError(
             f'sub-agent {agent_name!r} {reason}; a workflow script cannot resume it, '
             'so do the task another way, or without this sub-agent'
         )
@@ -1202,6 +1257,7 @@ class DynamicWorkflowToolset(AbstractToolset[AgentDepsT]):
     async def call_tool(
         self, name: str, tool_args: dict[str, Any], ctx: RunContext[AgentDepsT], tool: ToolsetTool[AgentDepsT]
     ) -> Any:
+        _refuse_unbounded_scripts()
         code = tool_args['code']
         budget_exhausted = False
         schema_attempts_exhausted = False
@@ -1230,16 +1286,21 @@ class DynamicWorkflowToolset(AbstractToolset[AgentDepsT]):
         in_temporal = in_temporal_workflow()
         bridge = _lambda_bridge()
         branches = _LambdaBranches(bridge, self.tool_name) if bridge is not None else None
-        sequential = any(_runs_under_dbos(w.agent) for w in self._by_name.values())
+        # Without Lambda's branches, concurrent sub-agents on an engine that can't scope their units, such as a DBOS
+        # workflow recorded before units, run one at a time, as they did when it was recorded.
+        sequential = branches is None and any(
+            [await _cannot_run_concurrently(ctx, w.agent) for w in self._by_name.values()]
+        )
         scheduled_dispatch, flush = self._schedule(ctx, dispatch, branches, sequential=sequential)
-        limits = _resolve_resource_limits(self.resource_limits)
+        configured = _resolve_resource_limits(self.resource_limits)
+        limits = replay_safe_limits(configured, replayed=in_temporal)
         capture = PrintCapture()
         type_check_stubs = self._build_type_check_stubs()
         in_workflow_token = _in_workflow.set(True)
         monty = MontyRunState(sandbox=self.monty_sandbox)
         try:
             session = await monty.get_session(
-                type_check=True, type_check_stubs=type_check_stubs, limits=limits, in_temporal_workflow=in_temporal
+                type_check=True, type_check_stubs=type_check_stubs, limits=limits, use_portal=in_temporal
             )
             # `_by_name` is not mutated while a script executes (reveals land in `get_tools`,
             # which does not interleave with `call_tool`), so it is a stable name registry for
@@ -1250,7 +1311,7 @@ class DynamicWorkflowToolset(AbstractToolset[AgentDepsT]):
                 flush=flush,
                 global_sequential=sequential,
                 portal=monty.portal,
-                max_sleep_seconds=limits.get('max_feed_duration_secs'),
+                max_sleep_seconds=configured.get('max_feed_duration_secs'),
             )
             try:
                 completed = await executor.run(partial(session.feed_start, code, print_callback=capture.callback))
