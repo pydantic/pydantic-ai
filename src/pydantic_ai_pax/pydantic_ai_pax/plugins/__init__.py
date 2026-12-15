@@ -36,6 +36,7 @@ from pydantic_ai_pax.commands import Command, Commands
 from pydantic_ai_pax.config.plugin_requirements import Requirements, declared_requirements
 from pydantic_ai_pax.models import LOGIN_ALIASES, LOGINS, PAX_PROVIDERS
 from pydantic_ai_pax.plugins.menus import (
+    NOT_SET,
     Action,
     ChoicePreview,
     CloseMenu,
@@ -57,11 +58,13 @@ from pydantic_ai_pax.ui.rendering.spinners import Spinner, build_spinner
 from pydantic_ai_pax.ui.rendering.status import Status, StatusLink, StatusSegment
 
 if TYPE_CHECKING:
-    from pydantic_ai_pax.config.api_keys import KeyReference, SavedKey, resolve_key
+    from pydantic_ai_pax.config.api_keys import KeyReference, SavedKey, prompt_api_key, resolve_key, save_key
     from pydantic_ai_pax.mcp.tokens import OAuthSignIn
     from pydantic_ai_pax.pkce import PKCESignIn, PublicClient
     from pydantic_ai_pax.plugins.keys import KeySlot, browser_sign_in, choose_key
     from pydantic_ai_pax.plugins.sign_in import (
+        SIGNING_IN,
+        SUBCOMMANDS,
         SignInMethod,
         SignInRequiredError,
         is_signed_in,
@@ -76,6 +79,9 @@ if TYPE_CHECKING:
 
 __all__ = (
     'COMPLETION_LIMIT',
+    'NOT_SET',
+    'SIGNING_IN',
+    'SUBCOMMANDS',
     'AccountUsage',
     'Action',
     'AuxiliaryUsage',
@@ -115,12 +121,14 @@ __all__ = (
     'PanelView',
     'Plugin',
     'PluginCatalog',
+    'PluginError',
     'PluginHost',
     'PluginInfo',
     'PluginLoadFailed',
     'PluginLogin',
     'PluginOrigin',
     'PluginScope',
+    'PluginSettingsError',
     'PluginStatus',
     'PublicClient',
     'QueuedInput',
@@ -162,9 +170,11 @@ __all__ = (
     'is_signed_in',
     'load_plugin',
     'prepare_plugin',
+    'prompt_api_key',
     'read_line',
     'resolve_key',
     'run_subcommand',
+    'save_key',
     'sign_in_command',
     'sign_in_now',
     'sign_in_subcommands',
@@ -180,6 +190,24 @@ SessionEndReason = Literal['exit', 'eof', 'error']
 SessionStartReason = Literal['startup', 'enabled', 'reloaded', 'requested']
 TurnOutcome = Literal['completed', 'failed', 'cancelled']
 ConversationDeletedReason = Literal['deleted', 'reused']
+
+
+class PluginError(Exception):
+    """A plugin failed while loading or while handling an event."""
+
+    def __init__(self, plugin: str, error: BaseException) -> None:
+        """Name the plugin so the user knows which one to fix."""
+        super().__init__(f'Plugin {plugin!r}: {type(error).__name__}: {error}')
+        self.plugin = plugin
+        self.error = error
+
+
+class PluginSettingsError(PluginError, ValueError):
+    """A plugin rejected its settings while activating, so `/plugins add` does not save them.
+
+    A usage error, like other `ValueError`s from a command, so its message, which can quote a pasted secret, is
+    not recorded as a handled error.
+    """
 
 
 class Conversation(Protocol):
@@ -418,7 +446,7 @@ class PluginCatalog(Protocol):
     goes through the prompt, with `PluginHost.send_input`, as does a settings menu that is not declared
     (`/plugins configure NAME`).
     Changes run one at a time, each waiting for one in progress, so never await one from a plugin's
-    own `on_session_start` or `on_session_end`, which a change runs.
+    own `on_session_start` or `on_session_end`, which a change runs. A change naming no plugin raises `LookupError`.
     """
 
     def listing(self) -> list[PluginInfo]:
@@ -645,7 +673,11 @@ class LiveSessions(Protocol):
         ...
 
     def get(self, live_id: str, /) -> LiveSession:
-        """The live session with this `LiveSession.id`; raises `LookupError` when none is live."""
+        """The live session with this `LiveSession.id`; raises `LookupError` when none is live.
+
+        A session still loading is found, so plugins handling its moments can reach it, though `listing`
+        leaves it out and `close` refuses it until it has loaded.
+        """
         ...
 
     def current(self) -> LiveSession | None:
@@ -861,7 +893,7 @@ class Transcript:
         raise LookupError(f'No saved session: {conversation_id}')
 
 
-@dataclass(kw_only=True)
+@dataclass(frozen=True, kw_only=True)
 class SessionStart:
     """Pax is ready for prompts. Each plugin receives this every time it loads; `reason` says why."""
 
@@ -883,7 +915,7 @@ class SessionStart:
     """
 
 
-@dataclass(kw_only=True)
+@dataclass(frozen=True, kw_only=True)
 class ConversationChanged:
     """The shell switched to another conversation, or the current one got a new title.
 
@@ -927,7 +959,7 @@ class HistoryReplaced:
     conversation_id: str
 
 
-@dataclass(kw_only=True)
+@dataclass(frozen=True, kw_only=True)
 class CommandEnd:
     """A `/command` finished, typed at the prompt or entered with `PluginHost.send_input`.
 
@@ -1004,7 +1036,7 @@ class InstallProgress:
     """The line uv printed, for `output`."""
 
 
-@dataclass(kw_only=True)
+@dataclass(frozen=True, kw_only=True)
 class PluginLoadFailed:
     """A plugin failed to load; delivered to loaded plugins after startup loading finishes."""
 
@@ -1060,7 +1092,7 @@ class TranscriptSelection:
         return self.block.part.content[self.start : self.end]
 
 
-@dataclass(kw_only=True)
+@dataclass(frozen=True, kw_only=True)
 class SessionEnd:
     """Pax is quitting, or this plugin is being unloaded."""
 
@@ -1087,7 +1119,7 @@ class TurnStart:
         self.cancel_reason = reason
 
 
-@dataclass(kw_only=True)
+@dataclass(frozen=True, kw_only=True)
 class TurnEnd:
     """The turn finished. `result` is set when it completed, `error` when it failed."""
 
@@ -1757,11 +1789,18 @@ class Plugin(Generic[SettingsT, DepsT]):
     """
 
     def __init_subclass__(cls, **kwargs: object) -> None:
-        """Record the settings model named in `Plugin[SettingsModel, ...]` and validate `requires`."""
+        """Record the settings model named in `Plugin[SettingsModel, ...]`, and validate it, `scope`, and `requires`."""
         super().__init_subclass__(**kwargs)
-        settings = _as_model(_settings_argument(cls))
+        argument = _settings_argument(cls)
+        settings = _as_model(argument)
         if settings is not None:
             cls.settings_type = settings
+        elif not isinstance(argument, TypeVar):
+            raise TypeError(
+                f'{cls.__name__} settings must be a pydantic `BaseModel`, not {getattr(argument, "__name__", argument)}.'
+            )
+        if cls.scope not in get_args(PluginScope):
+            raise ValueError(f"{cls.__name__}.scope must be 'session' or 'process', not {cls.scope!r}.")
         if cls.requires and (settings is not None or not getattr(cls, '__parameters__', ())):
             _validate_requires(cls.settings_type, cls.requires)
         # TODO(1.0): stop calling a subclass's `configure` override and drop this.
@@ -1950,6 +1989,8 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     'OAuthSignIn': ('pydantic_ai_pax.mcp.tokens', 'OAuthSignIn'),
     'PKCESignIn': ('pydantic_ai_pax.pkce', 'PKCESignIn'),
     'PublicClient': ('pydantic_ai_pax.pkce', 'PublicClient'),
+    'SIGNING_IN': ('pydantic_ai_pax.plugins.sign_in', 'SIGNING_IN'),
+    'SUBCOMMANDS': ('pydantic_ai_pax.plugins.sign_in', 'SUBCOMMANDS'),
     'SavedKey': ('pydantic_ai_pax.config.api_keys', 'SavedKey'),
     'SignInMethod': ('pydantic_ai_pax.plugins.sign_in', 'SignInMethod'),
     'SignInRequiredError': ('pydantic_ai_pax.plugins.sign_in', 'SignInRequiredError'),
@@ -1957,9 +1998,11 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     'browser_sign_in': ('pydantic_ai_pax.plugins.keys', 'browser_sign_in'),
     'choose_key': ('pydantic_ai_pax.plugins.keys', 'choose_key'),
     'is_signed_in': ('pydantic_ai_pax.plugins.sign_in', 'is_signed_in'),
+    'prompt_api_key': ('pydantic_ai_pax.config.api_keys', 'prompt_api_key'),
     'read_line': ('pydantic_ai_pax.ui.prompt.line_input', 'read_line'),
     'resolve_key': ('pydantic_ai_pax.config.api_keys', 'resolve_key'),
     'run_subcommand': ('pydantic_ai_pax.plugins.sign_in', 'run_subcommand'),
+    'save_key': ('pydantic_ai_pax.config.api_keys', 'save_key'),
     'sign_in_command': ('pydantic_ai_pax.plugins.sign_in', 'sign_in_command'),
     'sign_in_now': ('pydantic_ai_pax.plugins.sign_in', 'sign_in_now'),
     'sign_in_subcommands': ('pydantic_ai_pax.plugins.sign_in', 'sign_in_subcommands'),
