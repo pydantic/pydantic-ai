@@ -426,6 +426,7 @@ async def _libraries(
     libraries: list[tuple[str, Sequence[FileEntry]]] = []
     skipped: list[SkippedSkill] = []
     seen: set[str] = set()
+    real_paths: set[str] = set()
     confined_root: str | None = None
     for configured in directories:
         library = await workspace.resolve(workspace_path(Path(configured)))
@@ -441,6 +442,12 @@ async def _libraries(
             confined_root=confined_root,
         )
         if children is not None:
+            if confine_to_working_dir:
+                # A library symlinked to an earlier one is read once, so bundled discovery's budget isn't spent twice.
+                real = await workspace.realpath(library)
+                if real in real_paths:
+                    continue
+                real_paths.add(real)
             libraries.append((library, children))
         elif skip is not None:
             skipped.append(skip)

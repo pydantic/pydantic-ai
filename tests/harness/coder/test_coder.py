@@ -541,6 +541,24 @@ async def test_coder_bundled_skills_look_at_a_limited_number_of_skill_directorie
     ]
 
 
+async def test_coder_bundled_skills_read_a_symlinked_library_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    shrink_bundled_skills_budget(monkeypatch, skill_directories=2)
+    for name in ('a', 'b'):
+        _write_skill(tmp_path / '.agents' / 'skills', name, 'A skill.')
+    (tmp_path / '.claude').mkdir()
+    (tmp_path / '.claude' / 'skills').symlink_to(tmp_path / '.agents' / 'skills', target_is_directory=True)
+    [bundled] = _bound_skills(Coder[None]())
+    backend = _ReadRecordingBackend(tmp_path)
+
+    catalog = await bundled.load(backend)
+
+    assert [skill.name for skill in catalog.skills] == ['a', 'b']
+    assert catalog.skipped == ()
+    assert len(backend.read_paths) == 2
+
+
 async def test_coder_bundled_skills_read_a_duplicate_name_once(tmp_path: Path) -> None:
     _write_skill(tmp_path / '.agents' / 'skills', 'review', 'Review.')
     _write_skill(tmp_path / '.claude' / 'skills', 'review', 'Review.')
