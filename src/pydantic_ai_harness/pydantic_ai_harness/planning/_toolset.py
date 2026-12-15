@@ -11,7 +11,6 @@ from typing import TYPE_CHECKING, Any, Generic
 import anyio
 from pydantic import BaseModel
 
-from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.durable_exec import BaseDurabilityCapability
 from pydantic_ai.framing import register_tag, wrap
 from pydantic_ai.messages import ToolReturn
@@ -464,19 +463,12 @@ class _RecordedPlanStore(Generic[AgentDepsT]):
 def run_durability(ctx: RunContext[AgentDepsT]) -> BaseDurabilityCapability[AgentDepsT] | None:
     """The durability capability of this run's agent, under which its tool calls may run in durable units."""
     # A durable unit's context holds the run tree too: an in-process unit gets a copy of the run's context, and one in
-    # another process gets the worker agent's tree attached when its context is restored.
+    # another process gets the worker agent's tree attached when its context is restored. Core's own lookup, so a
+    # durability capability inside a `WrapperCapability` counts, as it does for core.
     root = ctx.root_capability
     if root is None:
         return None
-    found: BaseDurabilityCapability[AgentDepsT] | None = None
-
-    def check(capability: AbstractCapability[AgentDepsT]) -> None:
-        nonlocal found
-        if isinstance(capability, BaseDurabilityCapability):
-            found = capability
-
-    root.apply(check)
-    return found
+    return BaseDurabilityCapability._find_in(root)  # pyright: ignore[reportPrivateUsage]
 
 
 def _runs_function_tools_in_workflow_code(ctx: RunContext[AgentDepsT]) -> bool:
