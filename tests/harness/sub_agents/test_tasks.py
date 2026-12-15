@@ -2039,6 +2039,19 @@ class _SkipToolsInWrap(AbstractCapability[object]):
         raise SkipToolExecution('skipped')
 
 
+class _AnswerInWrap(AbstractCapability[object]):
+    async def wrap_tool_execute(
+        self,
+        ctx: RunContext[object],
+        *,
+        call: ToolCallPart,
+        tool_def: ToolDefinition,
+        args: ValidatedToolArgs,
+        handler: WrapToolExecuteHandler,
+    ) -> object:
+        return 'answered'
+
+
 class _RetryAfterFirstRun(AbstractCapability[object]):
     async def after_tool_execute(
         self,
@@ -2068,21 +2081,22 @@ class _RecoverErrors(AbstractCapability[object]):
 
 
 @pytest.mark.parametrize(
-    ('capability', 'call_ids', 'outcome', 'runs'),
+    ('capability', 'call_ids', 'outcome', 'runs', 'counted'),
     [
-        pytest.param(_SkipTools(), ['work_0', 'work_1'], 'budget', 0, id='skipped'),
-        pytest.param(_SkipToolsInWrap(), ['work_0', 'work_1'], 'budget', 0, id='skipped-without-calling-handler'),
-        pytest.param(_RetryAfterFirstRun(), ['work_0', 'work_1'], 'budget', 1, id='hook-failed-after-it-ran'),
-        pytest.param(_RecoverErrors(), ['work_0', 'work_1'], 'ok', 2, id='error-recovered'),
-        pytest.param(_RecoverErrors(), ['work', 'work', 'work'], 'budget', 2, id='error-recovered-id-reused'),
+        pytest.param(_SkipTools(), ['work_0', 'work_1'], 'budget', 0, 1, id='skipped'),
+        pytest.param(_SkipToolsInWrap(), ['work_0', 'work_1'], 'budget', 0, 1, id='skipped-without-calling-handler'),
+        pytest.param(_AnswerInWrap(), ['work_0', 'work_1'], 'ok', 0, 0, id='answered-without-calling-handler'),
+        pytest.param(_RetryAfterFirstRun(), ['work_0', 'work_1'], 'budget', 1, 1, id='hook-failed-after-it-ran'),
+        pytest.param(_RecoverErrors(), ['work_0', 'work_1'], 'ok', 2, 1, id='error-recovered'),
+        pytest.param(_RecoverErrors(), ['work', 'work', 'work'], 'budget', 2, 1, id='error-recovered-id-reused'),
     ],
 )
 async def test_child_tool_call_budget_counts_calls_core_counts(
-    capability: AbstractCapability[object], call_ids: list[str], outcome: str, runs: int
+    capability: AbstractCapability[object], call_ids: list[str], outcome: str, runs: int, counted: int
 ) -> None:
-    # Core counts a skipped call and one whose tool ran before a later hook failed, so neither is refunded, but
-    # not one whose error a hook recovered, so that one is: the child's second call still fits its budget of one.
-    # A reused call ID is judged by its own execution only.
+    # The budget refunds a call exactly when core doesn't count it: core counts a skipped call and one whose tool
+    # ran before a later hook failed, but not one a hook answered without running it or whose error a hook
+    # recovered. A reused call ID is judged by its own execution only.
     async def child_stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
         attempts = sum(isinstance(part, ToolCallPart) for message in messages for part in message.parts)
         if attempts < len(call_ids):
@@ -2113,12 +2127,13 @@ async def test_child_tool_call_budget_counts_calls_core_counts(
                     )
                 ],
             )
-            await parent.run(
-                'go', conversation_id='root', usage=RunUsage(), usage_limits=UsageLimits(tool_calls_limit=10)
-            )
+            usage = RunUsage()
+            await parent.run('go', conversation_id='root', usage=usage, usage_limits=UsageLimits(tool_calls_limit=10))
             (record,) = owner.records.values()
             assert record.outcome == outcome
     assert len(ran) == runs
+    # The delegating call, plus the child's calls core counted.
+    assert usage.tool_calls == 1 + counted
 
 
 @pytest.mark.parametrize('contain_errors', [False, True])
