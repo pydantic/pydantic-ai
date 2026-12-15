@@ -15,7 +15,7 @@ import anyio
 import pytest
 from rich.console import Console
 
-from pydantic_ai.messages import ModelRequestPart, ToolResultSource, UserPromptPart
+from pydantic_ai.messages import ModelRequestPart, ToolResultSource
 from pydantic_ai_pax.cli.shell_passthrough import run_shell_command
 from pydantic_ai_pax.cli.shell_terminal import PtyRun, Terminal, TerminalText, attached_terminal, ctrl_c_as_key
 from pydantic_ai_pax.runtime.shell_parts import ShellOutputPart
@@ -70,26 +70,22 @@ async def _console_shows(console: io.StringIO, needle: str) -> None:
 
 
 def _assert_captured(parts: list[ModelRequestPart], command: str, status: str, stdout: str, stderr: str) -> None:
-    assert len(parts) == 2
-    assert isinstance(parts[0], UserPromptPart)
-    assert parts[0].content == f'The user ran a local shell command (not an agent tool call):\n$ {command}'
-    assert isinstance(parts[1], ShellOutputPart)
-    assert parts[1].source == ToolResultSource(tool_name='user_shell')
-    assert parts[1].content == f'{status}\n\nstdout:\n{stdout}\n\nstderr:\n{stderr}'
+    [part] = parts
+    assert isinstance(part, ShellOutputPart)
+    assert (part.command, part.source) == (command, ToolResultSource(tool_name='user_shell'))
+    assert part.content == f'{status}\n\nstdout:\n{stdout}\n\nstderr:\n{stderr}'
 
 
 def _assert_interactive(parts: list[ModelRequestPart], command: str, status: str) -> None:
-    assert len(parts) == 1
-    assert isinstance(parts[0], UserPromptPart)
-    assert parts[0].content == (
-        'The user ran an interactive local shell command in the terminal (not an agent tool call); '
-        f'its output was not captured:\n$ {command}\n{status}'
-    )
+    [part] = parts
+    assert isinstance(part, ShellOutputPart) and part.command == command
+    assert part.content == f'{status}\n\nThe command had the terminal, so its output was not captured.'
 
 
 def _output_text(parts: list[ModelRequestPart]) -> str:
-    assert len(parts) == 2 and isinstance(parts[1], ShellOutputPart)
-    return parts[1].content
+    [part] = parts
+    assert isinstance(part, ShellOutputPart)
+    return part.content
 
 
 @contextmanager

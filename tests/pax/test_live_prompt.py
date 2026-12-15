@@ -1110,6 +1110,18 @@ async def test_live_resize_signal_schedules_viewport_clear_without_losing_draft(
         assert live.buffer.text == 'retained during resize signal'
 
 
+@pytest.mark.skipif(sys.platform == 'win32', reason='SIGWINCH is POSIX-only')
+async def test_resize_signal_notifies_the_surface_from_the_event_loop(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The handler can interrupt a paint or selection holding the surface's lock in the same thread."""
+    async with editor() as (live, _, _):
+        notices: list[bool] = []
+        monkeypatch.setattr(live.output, 'resize_notice', lambda: notices.append(True))
+        signal.raise_signal(signal.SIGWINCH)
+        assert notices == []
+        await asyncio.sleep(0)
+        assert notices == [True]
+
+
 async def test_automated_wake_preserves_draft_and_prioritizes_user_input() -> None:
     async with editor() as (live, _, _):
         live.buffer.replace('unfinished pirate hamster prompt')

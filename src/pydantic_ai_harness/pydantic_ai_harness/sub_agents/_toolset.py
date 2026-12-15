@@ -12,13 +12,13 @@ from contextvars import ContextVar
 from dataclasses import KW_ONLY, dataclass, field as dataclass_field, replace
 from functools import partial
 from itertools import pairwise
-from typing import Any, Generic, Literal, TypeVar
+from typing import Any, Generic, Literal, Protocol, TypeVar, cast
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
 import anyio
-from pydantic.json_schema import SkipJsonSchema
 
 from pydantic_ai import AgentStreamEvent, CapabilityEvent, capture_run_messages
+from pydantic_ai._run_context import permission_layers  # Private core waiver, #18151.
 from pydantic_ai.agent import AbstractAgent, AgentRunResult, EventStreamHandler
 from pydantic_ai.capabilities import AbstractCapability, AgentCapability, HookTimeoutError
 from pydantic_ai.durable_exec import BaseDurabilityCapability, DurableRunContext
@@ -56,7 +56,7 @@ from pydantic_ai.tools import (
     ToolDefinition,
     ToolDenied,
 )
-from pydantic_ai.toolsets import AbstractToolset, FunctionToolset
+from pydantic_ai.toolsets import AbstractToolset, FunctionToolset, ToolsetTool
 
 # Private import: pydantic-ai has no public way to tell capability-contributed
 # toolsets apart from the agent's own in `agent.toolsets`.
@@ -82,7 +82,6 @@ from pydantic_ai_harness._usage import run_with_count_tokens_fallback
 from pydantic_ai_harness._warn import positional_args_deprecated, warn_argument_renamed
 from pydantic_ai_harness.deny_unanswered._capability import find_deny_unanswered
 from pydantic_ai_harness.permissions._capability import (
-    CARRIES_MANAGED_LAYER,
     CarriedLayer,
     carrying_managed_layer,
     inherited_managed_permissions,
@@ -379,13 +378,26 @@ class RecordedDelegation:
     outcome: DelegationOutcome = 'ok'
 
 
-RecordDelegation = Callable[
-    [RunContext[Any], str, str, str | None, DynamicAgentSpec | None, int, bool, list[CarriedLayer]],
-    Awaitable[RecordedDelegation],
-]
-"""Runs one delegation in a durable unit of its own: context, agent name, task, model key, created agent's spec, the
-delegating run's level in its delegation tree, whether it is a task, under an owner's usage rules, and the delegating
-run's managed layer."""
+class RecordDelegation(Protocol):
+    """Runs one delegation in a durable unit of its own.
+
+    It takes the context, agent name, task, model key, created agent's spec, the delegating run's level in its
+    delegation tree, whether it is a task, under an owner's usage rules, and the delegating run's managed layer,
+    passed only when there is one so the unit's recorded input is otherwise unchanged.
+    """
+
+    def __call__(
+        self,
+        ctx: RunContext[Any],
+        agent_name: str,
+        task: str,
+        model: str | None,
+        spec: DynamicAgentSpec | None,
+        level: int,
+        managed: bool,
+        managed_layer: list[CarriedLayer] | None = None,
+        /,
+    ) -> Awaitable[RecordedDelegation]: ...
 
 
 @dataclass(frozen=True)
@@ -722,7 +734,6 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
             retries=tool_retries,
             prepare=self._prepare_delegate,
             durable=False if in_workflow else None,
-            metadata={CARRIES_MANAGED_LAYER: True},
         )
         if task_control is not None:
             self.add_function(self.list_tasks, prepare=self._prepare_control, metadata={'temporal': False})
@@ -737,6 +748,14 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
                 prepare=self._prepare_control,
                 metadata={'temporal': False},
             )
+
+    async def call_tool(
+        self, name: str, tool_args: dict[str, Any], ctx: RunContext[AgentDepsT], tool: ToolsetTool[AgentDepsT]
+    ) -> Any:
+        """Run a tool with the managed layer the call carried into its durable unit, if any, in effect."""
+        layers = permission_layers(ctx)
+        with carrying_managed_layer(None if layers is None else cast(list[CarriedLayer], layers)):
+            return await super().call_tool(name, tool_args, ctx, tool)
 
     def _prepare_control(self, ctx: RunContext[AgentDepsT], tool_def: ToolDefinition) -> ToolDefinition | None:
         """Offer a task-control or `create_agent` tool only where the delegate tool is offered."""
@@ -885,7 +904,6 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         resume: str | None = None,
         *,
         working_directory: str | None = None,
-        managed_layer: SkipJsonSchema[list[CarriedLayer] | None] = None,
     ) -> str:
         """Delegate a self-contained task to a named sub-agent and return its result.
 
@@ -904,24 +922,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
             resume: Continue the saved child with this ID, within a task owner.
             working_directory: Start the child in this directory using the configured workspace resolver.
                 On resume, omit it to keep the saved directory, or supply the same resolved directory.
-            managed_layer: Not for the model, which doesn't see it: `Permissions` and `SubAgents` always set it, to the
-                run's managed layer under durable execution, whose units can't see the run's capabilities, and refuse a
-                call whose model-written arguments name it. It's read only inside a unit, where it only adds limits to
-                the agent's own.
         """
-        with carrying_managed_layer(managed_layer):
-            return await self._delegate_task(ctx, agent_name, task, model, background, resume, working_directory)
-
-    async def _delegate_task(
-        self,
-        ctx: RunContext[AgentDepsT],
-        agent_name: str,
-        task: str,
-        model: str | None,
-        background: bool,
-        resume: str | None,
-        working_directory: str | None,
-    ) -> str:
         self._check_child_workflow(ctx)
         owner = DelegationTasks.current()
         if owner is not None:
@@ -1060,7 +1061,8 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
             return None
         created = self._created.get(ctx.run_id or '', {}).get(agent_name)
         spec = created[0] if created else None
-        recorded = await record(ctx, agent_name, task, key, spec, _depth.get(), managed, managed_layer_specs(ctx))
+        layer = managed_layer_specs(ctx)
+        recorded = await record(ctx, agent_name, task, key, spec, _depth.get(), managed, *([layer] if layer else []))
         cause = ModelRetry(recorded.output) if recorded.retry else None
         return _Ended(outcome=recorded.outcome, output=recorded.output, cause=cause)
 

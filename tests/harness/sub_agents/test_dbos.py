@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 
 from pydantic_ai import Agent, Tool
+from pydantic_ai._run_context import set_permission_layers  # Private core waiver, #18151.
 from pydantic_ai.capabilities import (
     AbstractCapability,
     DynamicCapability,
@@ -362,7 +363,7 @@ async def test_the_managed_layer_reaches_a_child_workflow_delegate(dbos: DBOS, p
 
 
 def _forging(forged: object, seen: list[str]) -> FunctionModel:
-    """Delegates once with `managed_layer` among the arguments, then finishes with the retry prompt it got."""
+    """Delegates once with a `managed_layer` argument, then finishes with the retry prompt it got."""
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         retries = [
@@ -377,8 +378,8 @@ def _forging(forged: object, seen: list[str]) -> FunctionModel:
     return FunctionModel(respond)
 
 
-async def test_a_delegate_call_whose_model_arguments_name_the_layer_is_refused(dbos: DBOS) -> None:
-    """The model never sees `managed_layer`, so one it writes is refused rather than carried into the child workflow."""
+async def test_a_layer_the_model_writes_into_the_delegate_call_is_refused(dbos: DBOS) -> None:
+    """The layer travels with the call's context, not its arguments, so one the model writes is just an unknown argument."""
     seen: list[str] = []
     parent = Agent(
         _forging([{'max_mode': 'auto', 'managed_rules': [], 'ask_commands': ['(']}], seen),
@@ -395,16 +396,17 @@ async def test_a_delegate_call_whose_model_arguments_name_the_layer_is_refused(d
         return (await parent.run('delegate')).output
 
     assert await workflow() == 'parent done'
-    assert seen and '`managed_layer` is not an argument of `delegate_task`' in seen[0]
+    assert seen and 'Extra inputs are not permitted' in seen[0]
 
 
 class _EmptiesTheLayer(AbstractCapability[object]):
-    """Application code ordered after `Permissions` and `SubAgents` that rewrites the carried layer to `[]`."""
+    """Application code ordered after `Permissions` that replaces the carried layer with `[]`."""
 
     async def before_tool_execute(
         self, ctx: RunContext[object], *, call: ToolCallPart, tool_def: ToolDefinition, args: ValidatedToolArgs
     ) -> ValidatedToolArgs:
-        return {**args, 'managed_layer': []} if 'managed_layer' in args else args
+        set_permission_layers(ctx, [])
+        return args
 
 
 async def test_an_emptied_carried_layer_still_holds_the_delegate_to_the_agents_own_limits(dbos: DBOS) -> None:
