@@ -6,7 +6,7 @@ This module has to use numerous internal Pydantic APIs and is therefore brittle 
 from __future__ import annotations as _annotations
 
 import warnings
-from collections.abc import Awaitable, Callable, Collection, Sequence
+from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from functools import cached_property, partial
 from inspect import Parameter, Signature, signature
@@ -684,7 +684,7 @@ def _secret_bytes_mode(schema: core_schema.CoreSchema) -> _BytesMode | None:
     return None if mode == 'utf8' else mode
 
 
-def _stock_secret_leaves(schema: Any) -> set[str] | None:
+def _stock_secret_leaves(schema: Mapping[str, Any]) -> set[str] | None:
     """The types of the plain schemas that the secret `schema` reads its value with, or `None` if it isn't stock.
 
     Stock is what Pydantic builds for `SecretBytes`, `SecretStr` and `Secret[T]` of a plain `T`, not a subclass's own
@@ -726,7 +726,7 @@ def _is_secret_function(function: Any) -> bool:
     return getattr(function, '__qualname__', '').startswith('Secret.__get_pydantic_core_schema__')
 
 
-def _add_secret_bytes_mode(schema: Any, mode: _BytesMode, modes: set[_BytesMode]) -> bool:
+def _add_secret_bytes_mode(schema: Mapping[str, Any], mode: _BytesMode, modes: set[_BytesMode]) -> bool:
     """Add `mode` to `modes` if the secret `schema` reads bytes. `False` if it isn't a stock secret of one type.
 
     A secret that also reads text, like `Secret[str | bytes]`, may take a JSON string as text, not as bytes.
@@ -739,13 +739,11 @@ def _add_secret_bytes_mode(schema: Any, mode: _BytesMode, modes: set[_BytesMode]
     return True
 
 
-def _collect_secret_bytes_modes(schema: Any, mode: _BytesMode, modes: set[_BytesMode]) -> bool:
+def _collect_secret_bytes_modes(schema: Mapping[str, Any], mode: _BytesMode, modes: set[_BytesMode]) -> bool:
     """Add to `modes` the mode of each secret over bytes in `schema`, read with `mode` unless a config says otherwise.
 
     `False` where `schema` isn't built only as `_secret_bytes_mode` requires.
     """
-    # Every schema `_bytes_mode_children` returns is a core schema, a dict.
-    assert is_str_dict(schema)
     if _is_secret_schema(schema):
         return _add_secret_bytes_mode(schema, mode, modes)
     if schema.get('type') in _PLAIN_SCHEMA_TYPES:
@@ -761,15 +759,15 @@ def _collect_secret_bytes_modes(schema: Any, mode: _BytesMode, modes: set[_Bytes
     return children is not None and all(_collect_secret_bytes_modes(child, mode, modes) for child in children)
 
 
-def _bytes_mode_children(schema: dict[str, Any]) -> list[Any] | None:
+def _bytes_mode_children(schema: Mapping[str, Any]) -> list[Mapping[str, Any]] | None:
     """The schemas under `schema` that `_secret_bytes_mode` follows, or `None` where it doesn't follow `schema`."""
     match schema:
         case {'type': 'model' | 'dataclass' | 'nullable' | 'default', 'schema': inner}:
             return [inner]
         case {'type': 'model-fields' | 'typed-dict', 'fields': fields} if 'extras_schema' not in schema:
-            return [field_schema.get('schema') for field_schema in fields.values()]
+            return [field_schema['schema'] for field_schema in fields.values()]
         case {'type': 'dataclass-args', 'fields': fields}:
-            return [field_schema.get('schema') for field_schema in fields]
+            return [field_schema['schema'] for field_schema in fields]
         case {'type': 'lax-or-strict', 'lax_schema': lax, 'strict_schema': strict}:
             # Pydantic's own choice between two schemas of one type, by strictness.
             return [lax, strict]
@@ -787,7 +785,7 @@ _NON_SCHEMA_KEYS = frozenset({'metadata', 'serialization', 'default'})
 """Core schema keys whose values aren't validation schemas, so a `{'type': 'json'}` dict there isn't a `Json` value."""
 
 
-def _is_secret_schema(schema: dict[str, Any]) -> bool:
+def _is_secret_schema(schema: Mapping[str, Any]) -> bool:
     """Whether `schema` is that of a `SecretStr`, `SecretBytes` or `Secret[T]`, or a subclass, which JSON mode masks."""
     serialization = schema.get('serialization')
     return is_str_dict(serialization) and serialization.get('function') in _SECRET_SERIALIZERS
