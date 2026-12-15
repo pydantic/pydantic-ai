@@ -6927,6 +6927,11 @@ def test_thinking_only_response_with_finish_reason_length():
 
 
 def test_native_tool_only_response_with_finish_reason_length():
+    """A cut-off response with only native tool parts raises instead of re-prompting, naming the provider finish reason.
+
+    Synthesized: no recorded response is cut off right after a native tool call with a provider finish reason.
+    """
+
     def return_native_tool_only(_: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         return ModelResponse(
             parts=[
