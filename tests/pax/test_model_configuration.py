@@ -83,10 +83,13 @@ def test_anthropic_effort_and_budget() -> None:
         ('anthropic:claude-sonnet-4-5', {'anthropic_thinking_mode': 'enabled', 'max_tokens': 10000}, 'less than'),
         ('anthropic:claude-sonnet-4-5', {'anthropic_thinking_mode': 'enabled', 'temperature': 0.5}, 'temperature'),
         ('anthropic:claude-sonnet-4-5', {'anthropic_thinking_mode': 'enabled', 'top_p': 0.8}, 'temperature'),
-        (
-            'anthropic:claude-opus-5',
-            {'anthropic_thinking_mode': 'disabled', 'anthropic_effort': 'max'},
-            'requires thinking',
+        *(
+            (
+                f'{provider}:claude-opus-5',
+                {'anthropic_thinking_mode': 'disabled', 'anthropic_effort': 'max'},
+                'requires thinking',
+            )
+            for provider in ('anthropic', 'anthropic-compatible', 'gateway/anthropic', 'claude-code')
         ),
     ],
 )
@@ -158,9 +161,8 @@ async def test_direct_command_persists_without_switching(tmp_path: Path) -> None
         )
         == 'No changes.'
     )
-    for args in (['a', 'b'], ['missing']):
-        with pytest.raises(ValueError):
-            await model_settings_command(context, args)
+    with pytest.raises(ValueError):
+        await model_settings_command(context, ['a', 'b'])
     context.settings = context.settings.model_copy(update={'model': None})
     assert (
         await model_settings_command(

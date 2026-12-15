@@ -12,6 +12,7 @@ holding the line shapes a run emits.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import importlib.util
 import json
 import os
@@ -22,8 +23,13 @@ import shutil
 import signal
 import subprocess
 import sys
+import textwrap
 import threading
+import urllib.error
+import urllib.request
 from collections.abc import AsyncIterator, Iterator
+from http.client import HTTPMessage
+from io import BytesIO
 from pathlib import Path
 from types import ModuleType
 from typing import Literal
@@ -60,8 +66,15 @@ requires_pax = pytest.mark.skipif(
     reason='running the launcher requires pydantic-ai-pax',
 )
 
-# The first `node` start on a runner is slow; `started_node` pays it outside every test's budget.
-pytestmark = pytest.mark.usefixtures('started_node')
+# The first `node` start on a runner is slow, and so is the first import of what the generated agent imports;
+# these fixtures pay both outside every test's budget.
+pytestmark = pytest.mark.usefixtures('started_node', 'imported_coder')
+
+
+@pytest.fixture(scope='module')
+def imported_coder() -> None:
+    """Import `Coder` once per worker, so no test is charged for being the first to import the generated agent."""
+    importlib.import_module('pydantic_ai_harness.coder')
 
 
 # Stands in for gh-aw's own helper module, which the harness script requires next to
@@ -312,17 +325,29 @@ def test_install_pins_pax_and_installs_spec_extra_for_yaml_agents() -> None:
     assert requirement == 'pydantic-ai-slim[anthropic,openai,mcp,spec]>=2.59.0'
 
 
-@pytest.mark.parametrize('endpoint', [None, 'https://collector.invalid'], ids=['no-endpoint', 'otlp-endpoint'])
-def test_host_installer_adds_logfire_only_for_an_otlp_endpoint(tmp_path: Path, endpoint: str | None) -> None:
-    """Telemetry packages cost an install only when gh-aw supplies an OTLP endpoint.
+def _preinstall_value(name: str) -> str:
+    match = re.search(rf'^ *{name}=(\S+)$', DEFINITION.read_text(), re.M)
+    assert match is not None
+    return match.group(1)
 
-    `PAI_OTEL_EXPORT_PATH` is agent-only `engine.env`, so this host step never sees it, and the file
-    exporter behind it is the importing repository's own dependency.
+
+def _run_preinstall(
+    tmp_path: Path, env: dict[str, str], *, fetch_exit: int = 0
+) -> tuple[subprocess.CompletedProcess[str], list[tuple[str, list[str]]]]:
+    """Run the preinstall step with `python3` replaced by a recorder.
+
+    The recorder logs each call's arguments and whether it saw `GITHUB_TOKEN`. Given a program on
+    stdin, which is how the step fetches its lock, it writes a placeholder lock to the path it is
+    handed and exits with `fetch_exit`.
     """
     binaries = tmp_path / 'bin'
     binaries.mkdir()
     python = binaries / 'python3'
-    python.write_text('#!/bin/sh\nprintf \'%s\\n\' "$*" >> "$INSTALL_LOG"\n')
+    python.write_text(
+        '#!/bin/bash\n'
+        'printf \'%s\\t%s\\n\' "${GITHUB_TOKEN-unset}" "$(printf \'%q \' "$@")" >> "$INSTALL_LOG"\n'
+        'if [ "$2" = - ]; then cat > /dev/null; printf \'locked\\n\' > "$3"; exit "$FETCH_EXIT"; fi\n'
+    )
     python.chmod(0o755)
     home = tmp_path / 'home'
     cli = home / '.local/bin/pax'
@@ -330,26 +355,189 @@ def test_host_installer_adds_logfire_only_for_an_otlp_endpoint(tmp_path: Path, e
     cli.write_text('#!/bin/sh\nexit 0\n')
     cli.chmod(0o755)
     log = tmp_path / 'installer.log'
-    script = next(step.run for step in definition().pre_agent_steps if 'pip install' in step.run)
-    endpoint_env = {'OTEL_EXPORTER_OTLP_ENDPOINT': endpoint} if endpoint is not None else {}
+    log.touch()
+    (step,) = definition().pre_agent_steps
     completed = subprocess.run(
-        ['bash', '-e', '-c', script],
+        ['bash', '-e', '-c', step.run],
         env={
             'PATH': str(binaries) + os.pathsep + os.environ['PATH'],
             'HOME': str(home),
+            'RUNNER_TEMP': str(tmp_path),
             'INSTALL_LOG': str(log),
-            'GH_AW_ENGINE_VERSION': '0.64.0',
-            **endpoint_env,
+            'FETCH_EXIT': str(fetch_exit),
+            'GITHUB_TOKEN': 'workflow-token',
+            'GITHUB_SERVER_URL': 'https://github.com',
+            **env,
         },
         capture_output=True,
         text=True,
         check=False,
         timeout=30,
     )
+    calls = [line.split('\t', 1) for line in log.read_text().splitlines()]
+    return completed, [(token, shlex.split(arguments)) for token, arguments in calls]
+
+
+@pytest.mark.parametrize('pinned', [True, False], ids=['lock-version', 'no-version'])
+def test_the_runtime_installs_from_the_hash_locked_requirements(tmp_path: Path, pinned: bool) -> None:
+    """Only the lock request reads the token, and pip installs exactly the verified lock."""
+    version = _preinstall_value('lock_version') if pinned else ''
+    completed, calls = _run_preinstall(tmp_path, {'GH_AW_ENGINE_VERSION': version, 'OTEL_EXPORTER_OTLP_ENDPOINT': 'x'})
     assert completed.returncode == 0, completed.stdout + completed.stderr
-    installed = log.read_text()
+    assert '::warning::' not in completed.stdout
+    lock = str(tmp_path / 'pydantic-ai-engine-requirements.txt')
+    assert calls == [
+        ('workflow-token', ['-P', '-', lock, _preinstall_value('lock_blob'), _preinstall_value('lock_sha256')]),
+        (
+            'unset',
+            [
+                *('-P', '-m', 'pip', 'install', '--quiet', '--user', '--disable-pip-version-check'),
+                *('--require-hashes', '--no-deps', '--only-binary', ':all:', '-r', lock),
+            ],
+        ),
+        ('unset', ['-P', '-c', 'from pydantic_ai_harness import Coder']),
+    ]
+
+
+def test_a_failed_lock_request_fails_the_step_before_any_install(tmp_path: Path) -> None:
+    completed, calls = _run_preinstall(
+        tmp_path, {'GH_AW_ENGINE_VERSION': _preinstall_value('lock_version')}, fetch_exit=1
+    )
+    assert completed.returncode == 1
+    assert [arguments[:2] for _, arguments in calls] == [['-P', '-']]
+
+
+@pytest.mark.parametrize('endpoint', [None, 'https://collector.invalid'], ids=['no-endpoint', 'otlp-endpoint'])
+def test_an_engine_version_override_installs_by_name_without_the_token(tmp_path: Path, endpoint: str | None) -> None:
+    """A workflow's own `engine: version:` that the lock does not pin installs the runtime by name.
+
+    Telemetry packages cost an install there only when gh-aw supplies an OTLP endpoint.
+    `PAI_OTEL_EXPORT_PATH` is agent-only `engine.env`, so this host step never sees it. On this path,
+    the file exporter behind it is the importing repository's own dependency; the lock includes it.
+    """
+    endpoint_env = {'OTEL_EXPORTER_OTLP_ENDPOINT': endpoint} if endpoint is not None else {}
+    completed, calls = _run_preinstall(tmp_path, {'GH_AW_ENGINE_VERSION': '0.64.0', **endpoint_env})
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    assert completed.stdout.startswith(f'::warning::engine.version 0.64.0 is not {_preinstall_value("lock_version")}, ')
+    assert {token for token, _ in calls} == {'unset'}
+    assert ['-P', '-'] not in [arguments[:2] for _, arguments in calls]
+    installed = [argument for _, arguments in calls for argument in arguments]
+    assert 'pydantic-ai-harness[coder]==0.64.0' in installed
+    assert '--require-hashes' not in installed
     assert ('logfire>=4.39.0' in installed) == (endpoint is not None)
     assert 'opentelemetry-exporter-otlp-json-file' not in installed
+
+
+class _LockResponse:
+    def __init__(self, status: int, body: bytes) -> None:
+        self.status = status
+        self.body = body
+
+    def __enter__(self) -> _LockResponse:
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        pass
+
+    def read(self) -> bytes:
+        return self.body
+
+
+def _fetch_lock(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, *, response: _LockResponse | Exception, token: str | None
+) -> tuple[list[urllib.request.Request], list[urllib.request.BaseHandler]]:
+    """Run the step's lock request program in this interpreter, against `response`."""
+    program = DEFINITION.read_text().split("<<'PYTHON'\n", 1)[1].split('\n      PYTHON\n', 1)[0]
+    requests: list[urllib.request.Request] = []
+    handlers: list[urllib.request.BaseHandler] = []
+
+    class _Opener:
+        def open(self, request: urllib.request.Request, timeout: float) -> _LockResponse:
+            requests.append(request)
+            if isinstance(response, Exception):
+                raise response
+            return response
+
+    def build_opener(*given: type[urllib.request.BaseHandler]) -> _Opener:
+        handlers.extend(handler() for handler in given)
+        return _Opener()
+
+    monkeypatch.setattr(urllib.request, 'build_opener', build_opener)
+    if token is None:
+        monkeypatch.delenv('GITHUB_TOKEN', raising=False)
+    else:
+        monkeypatch.setenv('GITHUB_TOKEN', token)
+    monkeypatch.setattr(sys, 'argv', ['-', str(tmp_path / 'lock.txt'), 'a' * 40, hashlib.sha256(b'pins').hexdigest()])
+    exec(compile(textwrap.dedent(program), 'preinstall', 'exec'), {'__name__': '__main__'})
+    return requests, handlers
+
+
+def test_the_lock_request_sends_the_token_only_to_its_fixed_url(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    requests, handlers = _fetch_lock(monkeypatch, tmp_path, response=_LockResponse(200, b'pins'), token='t')
+    (request,) = requests
+    assert request.full_url == f'https://api.github.com/repos/pydantic/pydantic-ai/git/blobs/{"a" * 40}'
+    assert request.unredirected_hdrs == {'Authorization': 'Bearer t'}
+    assert 'Authorization' not in request.headers
+    (handler,) = handlers
+    assert isinstance(handler, urllib.request.HTTPRedirectHandler)
+    assert (
+        handler.redirect_request(request, BytesIO(), 302, 'Found', HTTPMessage(), 'https://elsewhere.invalid') is None
+    )
+    assert (tmp_path / 'lock.txt').read_bytes() == b'pins'
+
+
+def test_the_lock_request_goes_unauthenticated_without_a_token(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    requests, _ = _fetch_lock(monkeypatch, tmp_path, response=_LockResponse(200, b'pins'), token=None)
+    (request,) = requests
+    assert request.unredirected_hdrs == {}
+
+
+@pytest.mark.parametrize(
+    ('server_url', 'header'),
+    [
+        ('https://github.com', {'Authorization': 'Bearer workflow-token'}),
+        ('https://ghes.example.com', {}),
+        ('https://octo.ghe.com', {}),
+        ('', {}),
+    ],
+    ids=['github-com', 'ghes', 'ghe-com', 'empty'],
+)
+def test_the_lock_request_sends_the_token_only_on_github_com(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, server_url: str, header: dict[str, str]
+):
+    """`github.token` belongs to the host the run is on, so only a run on github.com sends it to api.github.com.
+
+    The step runs with a recorder for `python3`, then the lock request runs here with the token the recorder saw.
+    """
+    completed, calls = _run_preinstall(
+        tmp_path, {'GH_AW_ENGINE_VERSION': _preinstall_value('lock_version'), 'GITHUB_SERVER_URL': server_url}
+    )
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    (token, arguments), *installs = calls
+    assert arguments[:2] == ['-P', '-']
+    assert {token for token, _ in installs} == {'unset'}
+    requests, _ = _fetch_lock(
+        monkeypatch, tmp_path, response=_LockResponse(200, b'pins'), token=None if token == 'unset' else token
+    )
+    (request,) = requests
+    assert request.unredirected_hdrs == header
+
+
+@pytest.mark.parametrize(
+    ('response', 'message'),
+    [
+        (_LockResponse(200, b'other pins'), 'does not have sha256'),
+        (_LockResponse(203, b'pins'), 'returned HTTP 203'),
+        (urllib.error.HTTPError('https://api.github.com', 302, 'Found', HTTPMessage(), None), 'returned HTTP 302'),
+    ],
+    ids=['digest', 'status', 'http-error'],
+)
+def test_the_lock_request_fails_without_writing_a_lock(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, response: _LockResponse | Exception, message: str
+):
+    with pytest.raises(SystemExit, match=message):
+        _fetch_lock(monkeypatch, tmp_path, response=response, token='t')
+    assert not (tmp_path / 'lock.txt').exists()
 
 
 def test_threat_detection_runs_on_a_built_in_engine() -> None:

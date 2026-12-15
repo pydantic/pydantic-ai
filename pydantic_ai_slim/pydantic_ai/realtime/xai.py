@@ -88,7 +88,7 @@ from ._openai_protocol import (
     tool_def_to_openai,
     turn_detection_config,
 )
-from ._utils import inject_trace_context, resolve_advertised_tools, session_instructions
+from ._utils import inject_trace_context, resolve_advertised_tools, session_instructions, with_long_running_tools_note
 from .codec import (
     CancelResponse,
     ClearAudio,
@@ -519,7 +519,11 @@ class XaiRealtimeConnection(OpenAIRealtimeConnection):
             self._audio_is_latest_input = True
         elif event_type == INPUT_AUDIO_BUFFER_COMMIT_EVENT:
             if self._commit_held or self._audio_uncommitted or self._held_audio:
-                # A commit while one is held extends the same user turn.
+                # A commit while one is held extends the same user turn. Held back, it hasn't reached xAI, but
+                # the next response request takes it along, so it's new to the conversation all the same: a
+                # tool batch's follow-up held behind a response mustn't be skipped as stale (see
+                # `_skip_stale_followup`), or the user's turn would wait for a later request.
+                self._conversation_changed = True
                 self._commit_held = True
                 self._held_audio_committed = len(self._held_audio)
                 self._audio_uncommitted = False
@@ -841,6 +845,7 @@ class XaiRealtimeModel(RealtimeModel):
         advertised_tools, tool_choice = resolve_advertised_tools(tools, model_settings.get('tool_choice'))
         if advertised_tools:
             config['tools'] = [tool_def_to_openai(t) for t in advertised_tools]
+            config['instructions'] = with_long_running_tools_note(instructions, advertised_tools)
         if (max_tokens := model_settings.get('max_tokens')) is not None:
             config['max_output_tokens'] = max_tokens
         if (parallel_tool_calls := model_settings.get('parallel_tool_calls')) is not None:

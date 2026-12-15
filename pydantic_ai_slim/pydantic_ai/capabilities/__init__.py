@@ -11,7 +11,6 @@ from pydantic_ai.native_tools._tool_search import (
 )
 from pydantic_ai.output import OutputContext
 
-from .._telemetry import open_span, record_decision, tool_call_span
 from ..toolsets._tool_search import keywords_search
 from ._dynamic import CapabilityFunc, DynamicCapability
 from ._on_event import on_event
@@ -24,6 +23,7 @@ from .abstract import (
     CapabilityOrdering,
     CapabilityPosition,
     CapabilityRef,
+    DurableTraits,
     ModelSelection,
     ModelSelector,
     NodeResult,
@@ -44,6 +44,7 @@ from .capability import Capability
 from .citations import Citations
 from .combined import CombinedCapability
 from .compaction import CompactionModelRequest, CompactionRequest, CompactionResult
+from .compaction_threshold import CompactionThreshold
 from .content_filter import RaiseContentFilterError
 from .deferred_tool_handler import HandleDeferredToolCalls
 from .durable_operation import durable_operation
@@ -55,6 +56,8 @@ from .instrumentation import Instrumentation
 from .local_workspace import LocalWorkspace
 from .mcp import MCP, MCPAuthorizationTokenFunc
 from .model_fallback import ModelFallback
+from .model_from_credentials import ModelFromCredentials
+from .model_instructions import ModelInstructions, ModelInstructionsFunc
 from .native_compaction import NativeCompaction
 from .native_or_local import NativeOrLocalTool
 from .native_tool import NativeTool
@@ -92,6 +95,7 @@ CAPABILITY_TYPES: dict[str, type[AbstractCapability[Any]]] = {
         BatchModelRequests,
         Caching,
         Citations,
+        CompactionThreshold,
         RaiseContentFilterError,
         FileUnderstanding,
         ImageGeneration,
@@ -100,6 +104,8 @@ CAPABILITY_TYPES: dict[str, type[AbstractCapability[Any]]] = {
         LocalWorkspace,
         MCP,
         ModelFallback,
+        ModelFromCredentials,
+        ModelInstructions,
         NativeCompaction,
         PrefixTools,
         PrepareTools,
@@ -173,6 +179,9 @@ __all__ = [
     'ResolveModelId',
     'RetryOnModelErrors',
     'ModelFallback',
+    'ModelFromCredentials',
+    'ModelInstructions',
+    'ModelInstructionsFunc',
     'SelectModel',
     'SetToolMetadata',
     'SourcedInstruction',
@@ -194,12 +203,11 @@ __all__ = [
     'CompactionModelRequest',
     'CompactionRequest',
     'CompactionResult',
+    'CompactionThreshold',
+    'DurableTraits',
     'NativeCompaction',
     'DynamicCapability',
     'durable_operation',
-    'open_span',
-    'record_decision',
-    'tool_call_span',
     'RequestInput',
     'HandleDeferredToolCalls',
     'HistoryProcessor',

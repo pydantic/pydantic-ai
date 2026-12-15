@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import functools
 import gc
 import itertools
 import json
@@ -21,7 +22,9 @@ import sys
 import warnings
 import weakref
 from collections.abc import Callable, Generator, Sequence
+from contextlib import AsyncExitStack, nullcontext
 from dataclasses import dataclass, replace
+from decimal import Decimal
 from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -40,9 +43,10 @@ from pydantic import BaseModel, ValidationError
 from pydantic_ai import Agent, ConcurrencyLimiter, ToolsetTool, models
 from pydantic_ai._run_context import RunContext, get_current_run_context, set_current_run_context
 from pydantic_ai._utils import BaseExceptionGroup
-from pydantic_ai.capabilities import MCP, Capability
-from pydantic_ai.exceptions import ModelRetry, ToolFailed, UnexpectedModelBehavior, UserError
+from pydantic_ai.capabilities import MCP, Capability, Instrumentation
+from pydantic_ai.exceptions import ModelRetry, ToolFailed, UnexpectedModelBehavior, UsageLimitExceeded, UserError
 from pydantic_ai.messages import (
+    CachePoint,
     InstructionDeltaPart,
     InstructionId,
     InstructionPart,
@@ -70,7 +74,8 @@ from pydantic_ai.toolsets._instruction_collection import (
     flatten_instruction_contributions,
     make_contribution,
 )
-from pydantic_ai.usage import RunUsage
+from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
+from pydantic_graph import End
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.function_model_prefix import INSTRUCTIONS_CHANGE_MID_RUN
 
@@ -79,6 +84,7 @@ from .conftest import IsStr, try_import
 
 with try_import() as logfire_imports_successful:
     import logfire
+    from logfire.testing import CaptureLogfire
 
 with try_import() as imports_successful:
     # From the package root rather than `fastmcp.server`: on FastMCP 3.3.0, importing `fastmcp.prompts` before the
@@ -88,19 +94,21 @@ with try_import() as imports_successful:
     from fastmcp.client.client import CallToolResult
     from fastmcp.client.transports import (
         ClientTransport,
+        FastMCPTransport,
         SSETransport,
         StdioTransport,
         StreamableHttpTransport,
     )
     from fastmcp.client.transports.config import MCPConfigTransport
     from fastmcp.exceptions import McpError, ToolError
-    from fastmcp.prompts import Message
+    from fastmcp.prompts import Message, Prompt as FastMCPPrompt
+    from fastmcp.resources import Resource as FastMCPResource
     from fastmcp.server.dependencies import get_http_request
     from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
     from fastmcp.tools import Tool as FastMCPTool
 
     # `mcp.types` serves either SDK generation: v2 keeps it as an exact re-export of `mcp_types`.
-    from mcp import types as mcp_types
+    from mcp import ClientSession, types as mcp_types
     from starlette.responses import Response
     from starlette.types import ASGIApp, Receive, Scope, Send
 
@@ -121,6 +129,12 @@ with try_import() as imports_successful:
 
     from pydantic_ai import _mcp_compat
     from pydantic_ai._mcp_compat import wire_name
+
+    # A server that registers no `logging/setLevel` handler: the SDK's own high-level server, whose name differs per generation.
+    if _mcp_compat.MCP_SDK_V2:
+        from mcp.server.mcpserver import MCPServer
+    else:  # pragma: lax no cover
+        from mcp.server.fastmcp import FastMCP as MCPServer  # pyright: ignore[reportAttributeAccessIssue, reportUnknownVariableType]
     from pydantic_ai.mcp import (
         _ENV_VAR_PATTERN,  # pyright: ignore[reportPrivateUsage]
         MCPError,
@@ -137,11 +151,13 @@ with try_import() as imports_successful:
         load_mcp_toolsets,
     )
     from pydantic_ai.messages import TextContent
+    from pydantic_ai.tools import ToolAnnotations as PaiToolAnnotations
     from pydantic_ai.toolsets.prefixed import PrefixedToolset
 
     from .mcp_task_server import TASK_SERVER_UNAVAILABLE, TaskConfig, fastmcp_tasks
 
 with try_import() as openai_imports_successful:
+    from pydantic_ai.models.openai import OpenAIChatModel
     from pydantic_ai.providers.openai import OpenAIProvider
 
 
@@ -789,6 +805,70 @@ class TestMCPToolsetIntegration:
         with pytest.raises(ValueError, match='called more times than'):
             await toolset.__aexit__(None, None, None)
 
+    async def test_exit_in_cancelled_scope_closes_session(self, fastmcp_server: FastMCP[None]):
+        """A toolset whose exit runs inside a cancelled scope still closes its session, and a later entry reconnects."""
+        toolset = MCPToolset(fastmcp_server)
+
+        with anyio.CancelScope() as scope:
+            async with toolset:
+                assert toolset.client.is_connected()
+                scope.cancel()
+        assert not toolset.is_running
+        assert not toolset.client.is_connected()
+
+        async with toolset:
+            assert toolset.client.is_connected()
+            assert await toolset.list_tools()
+        assert not toolset.is_running
+        assert not toolset.client.is_connected()
+
+    async def test_run_cancelled_by_scope_closes_session(self, fastmcp_server: FastMCP[None]):
+        """A plain run that a cancelled scope ends still closes its toolset's session, and a later run reconnects."""
+        toolset = MCPToolset(fastmcp_server)
+        scope = anyio.CancelScope()
+        connected_during_run: list[bool] = []
+
+        async def cancel_first_run(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            connected_during_run.append(toolset.client.is_connected())
+            if not scope.cancel_called:
+                scope.cancel()
+                await anyio.sleep_forever()
+            return ModelResponse(parts=[TextPart('done')])
+
+        agent = Agent(FunctionModel(cancel_first_run), toolsets=[toolset])
+
+        with scope:
+            await agent.run('Hello')
+        assert not toolset.is_running
+        assert not toolset.client.is_connected()
+
+        assert (await agent.run('Hello')).output == 'done'
+        assert connected_during_run == [True, True]
+        assert not toolset.is_running
+        assert not toolset.client.is_connected()
+
+    async def test_agent_exit_in_cancelled_scope_cuts_hung_toolset_and_closes_session(
+        self, fastmcp_server: FastMCP[None]
+    ):
+        """A cancelled scope cuts a toolset exit that hangs, and the MCP session beside it still closes.
+
+        Without the cancellation, the agent's exit would wait for the hung toolset for good.
+        """
+
+        class HungExitToolset(FunctionToolset[object]):
+            async def __aexit__(self, *args: object) -> None:
+                await anyio.sleep_forever()
+
+        mcp_toolset = MCPToolset(fastmcp_server)
+        agent = Agent(TestModel(), toolsets=[mcp_toolset, HungExitToolset()])
+
+        async with asyncio.timeout(READINESS_WAIT_TIMEOUT):
+            with anyio.CancelScope() as scope:
+                async with agent:
+                    assert mcp_toolset.is_running
+                    scope.cancel()
+        assert not mcp_toolset.is_running
+
     @pytest.mark.subprocess(reason='connects to `tests.mcp_server` over stdio')
     @pytest.mark.parametrize('entered', [True, False], ids=['entered', 'plain'])
     async def test_stdio_server_stops_once_agent_and_toolset_are_dropped(self, entered: bool):
@@ -801,7 +881,9 @@ class TestMCPToolsetIntegration:
         """
         tasks_before = asyncio.all_tasks()
         toolset = MCPToolset(
-            StdioTransport(command='python', args=['-m', 'tests.mcp_server']), sampling_model=TestModel()
+            StdioTransport(command='python', args=['-m', 'tests.mcp_server']),
+            sampling_model=TestModel(),
+            init_timeout=READINESS_WAIT_TIMEOUT,
         )
         # A name skips the agent's name inference, which reads this frame's `f_locals`. Before Python 3.13, that
         # read leaves a snapshot of the locals on the frame, which would still hold `toolset` after the `del` below.
@@ -881,7 +963,7 @@ class TestMCPToolsetIntegration:
             seen.append(None if run_context is None else run_context.run_id)
 
         transport = make_transport()
-        toolset = MCPToolset(transport, log_handler=log_handler)
+        toolset = MCPToolset(transport, log_handler=log_handler, init_timeout=READINESS_WAIT_TIMEOUT)
         result = await Agent(TestModel(call_tools=[tool_name]), name='stdio_agent', toolsets=[toolset]).run('Hello')
         await transport.close()
         assert seen == [result.run_id if sees_the_run else None]
@@ -950,12 +1032,516 @@ class TestMCPToolsetIntegration:
                 await agent.run('Hello')
         assert limiter.running_count == 0
 
+    @pytest.mark.subprocess(reason='connects to `tests.mcp_log_server` over stdio')
+    @pytest.mark.skipif(not logfire_imports_successful(), reason='logfire not installed')
+    async def test_kept_alive_stdio_sampling_runs_in_the_calling_run(self, capfire: CaptureLogfire):
+        """Sampling on a kept-alive stdio connection runs in the run whose tool call sent it, and counts in its usage.
+
+        Here a first run opened the session and still holds it, and a second run calls the tool before the first one
+        does. The connection task holds neither run's span, so neither span reports a sampling request, and the first
+        run's span doesn't report the second run's.
+        """
+        seen_deps: list[object] = []
+
+        def sample(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            run_context = get_current_run_context()
+            seen_deps.append(run_context.deps if run_context is not None else None)
+            return ModelResponse(parts=[TextPart('hi')], usage=RequestUsage(input_tokens=100, output_tokens=40))
+
+        def call_sample_text(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            usage = RequestUsage(input_tokens=10, output_tokens=5)
+            if len(messages) == 1:
+                return ModelResponse(parts=[ToolCallPart('sample_text', {})], usage=usage)
+            return ModelResponse(parts=[TextPart('done')], usage=usage)
+
+        transport = StdioTransport(command='python', args=['-m', 'tests.mcp_log_server'])
+        # Only a legacy session lets the server send a request in the middle of a tool call.
+        toolset = MCPToolset(make_legacy_client(transport), tool_error_behavior='error')
+        toolset.set_sampling_model(FunctionModel(sample))
+        opening_agent = Agent(
+            FunctionModel(call_sample_text),
+            name='opening',
+            deps_type=str,
+            toolsets=[toolset],
+            capabilities=[Instrumentation()],
+        )
+        calling_agent = Agent(
+            FunctionModel(call_sample_text),
+            name='calling',
+            deps_type=str,
+            toolsets=[toolset],
+            capabilities=[Instrumentation()],
+        )
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            async with opening_agent.iter('Hello', deps='opening run') as opening_run:
+                node = opening_run.next_node
+                assert not isinstance(node, End)
+                await opening_run.next(node)
+                assert toolset.is_running
+                result = await calling_agent.run('Hello', deps='calling run')
+                async for _ in opening_run:
+                    pass
+        await transport.close()
+        assert seen_deps == ['calling run', 'opening run']
+        assert result.usage == RunUsage(requests=3, input_tokens=120, output_tokens=50, tool_calls=1)
+        agent_spans = {
+            span['name']: span['attributes'].get('gen_ai.aggregated_usage.input_tokens')
+            for span in capfire.exporter.exported_spans_as_dict()
+            if span['attributes'].get('gen_ai.operation.name') == 'invoke_agent'
+        }
+        assert agent_spans == snapshot({'invoke_agent opening': 20, 'invoke_agent calling': 20})
+
+    @pytest.mark.subprocess(reason='connects to `tests.mcp_log_server` over stdio')
+    async def test_kept_alive_stdio_sampling_runs_in_the_one_run_making_parallel_calls(self):
+        """Two parallel tool calls of one run are both that run, so each sampling request is served in it, unwarned.
+
+        The server's `sample_text_in_pairs` samples only once both calls are in flight.
+        """
+        seen_deps: list[object] = []
+
+        def sample(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            run_context = get_current_run_context()
+            seen_deps.append(run_context.deps if run_context is not None else None)
+            return ModelResponse(parts=[TextPart('hi')])
+
+        def call_twice(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) == 1:
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart('sample_text_in_pairs', {}, tool_call_id='first'),
+                        ToolCallPart('sample_text_in_pairs', {}, tool_call_id='second'),
+                    ]
+                )
+            return ModelResponse(parts=[TextPart('done')])
+
+        transport = StdioTransport(command='python', args=['-m', 'tests.mcp_log_server'])
+        # Only a legacy session lets the server send a request in the middle of a tool call.
+        toolset = MCPToolset(make_legacy_client(transport), tool_error_behavior='error')
+        toolset.set_sampling_model(FunctionModel(sample))
+        agent = Agent(FunctionModel(call_twice), deps_type=str, toolsets=[toolset])
+        with warnings.catch_warnings(), anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            warnings.simplefilter('error')
+            await agent.run('Hello', deps='only run')
+        await transport.close()
+        assert seen_deps == ['only run', 'only run']
+
+    @pytest.mark.subprocess(reason='connects to `tests.mcp_log_server` over stdio')
+    async def test_kept_alive_stdio_sampling_falls_back_to_the_opening_run_when_several_runs_call_tools(self):
+        """stdio can't tell which of two runs' tool calls sent a sampling request, so the opening run serves both.
+
+        The toolset warns the first time, not for the second request. The server's `sample_text_in_pairs` samples
+        only once both runs' calls are in flight.
+        """
+        seen_deps: list[object] = []
+
+        def sample(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            run_context = get_current_run_context()
+            seen_deps.append(run_context.deps if run_context is not None else None)
+            return ModelResponse(parts=[TextPart('hi')])
+
+        def call_once(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) == 1:
+                return ModelResponse(parts=[ToolCallPart('sample_text_in_pairs', {})])
+            return ModelResponse(parts=[TextPart('done')])
+
+        transport = StdioTransport(command='python', args=['-m', 'tests.mcp_log_server'])
+        toolset = MCPToolset(make_legacy_client(transport), tool_error_behavior='error')
+        toolset.set_sampling_model(FunctionModel(sample))
+        agent = Agent(FunctionModel(call_once), deps_type=str, toolsets=[toolset])
+        with (
+            pytest.warns(UserWarning, match='had requests in flight over one kept-alive stdio connection') as record,
+            anyio.fail_after(READINESS_WAIT_TIMEOUT),
+        ):
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(functools.partial(agent.run, 'Hello', deps='first run'))
+                tg.start_soon(functools.partial(agent.run, 'Hello', deps='second run'))
+        await transport.close()
+        assert len(record) == 1
+        # Both requests were served in whichever run opened the session.
+        assert len(seen_deps) == 2 and seen_deps[0] == seen_deps[1] in {'first run', 'second run'}
+
+    @pytest.mark.subprocess(reason='connects to `tests.mcp_log_server` over stdio')
+    async def test_kept_alive_stdio_sampling_for_the_opening_runs_read_runs_in_it_while_another_run_calls(self):
+        """A resource read by the run that opened the session isn't served in another run whose tool call is in flight.
+
+        stdio can't tell the two runs' requests apart, so the opening run serves it, with a warning. The server's
+        `sampled://text` samples only once `hold_until_sampled` is in flight.
+        """
+        seen_deps: list[object] = []
+
+        def sample(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            run_context = get_current_run_context()
+            seen_deps.append(run_context.deps if run_context is not None else None)
+            return ModelResponse(parts=[TextPart('hi')])
+
+        def call_tool(name: str) -> FunctionModel:
+            def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+                if len(messages) == 1:
+                    return ModelResponse(parts=[ToolCallPart(name, {})])
+                return ModelResponse(parts=[TextPart('done')])
+
+            return FunctionModel(model)
+
+        transport = StdioTransport(command='python', args=['-m', 'tests.mcp_log_server'])
+        # Only a legacy session lets the server send a request in the middle of another request.
+        toolset = MCPToolset(make_legacy_client(transport), tool_error_behavior='error')
+        toolset.set_sampling_model(FunctionModel(sample))
+        reading = anyio.Event()
+        opening_agent = Agent(call_tool('read_sampled_text'), deps_type=str, toolsets=[toolset])
+
+        @opening_agent.tool_plain
+        async def read_sampled_text() -> str:
+            reading.set()
+            return str(await toolset.read_resource('sampled://text'))
+
+        holding_agent = Agent(call_tool('hold_until_sampled'), deps_type=str, toolsets=[toolset])
+        with (
+            pytest.warns(UserWarning, match='had requests in flight over one kept-alive stdio connection'),
+            anyio.fail_after(READINESS_WAIT_TIMEOUT),
+        ):
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(functools.partial(opening_agent.run, 'Hello', deps='opening run'))
+                # The opening run has entered the toolset, so it opened the session.
+                await reading.wait()
+                await holding_agent.run('Hello', deps='holding run')
+        await transport.close()
+        assert seen_deps == ['opening run']
+
+    @pytest.mark.subprocess(reason='connects to `tests.mcp_log_server` over stdio')
+    async def test_kept_alive_stdio_sampling_for_a_read_outside_any_run_runs_outside_any_run_while_a_run_calls(self):
+        """A resource read made outside any run isn't served in a run whose tool call is in flight.
+
+        The session was opened outside any run too, so it serves the read outside any run, with a warning. The
+        server's `sampled://text` samples only once `hold_until_sampled` is in flight.
+        """
+        seen_deps: list[object] = []
+
+        def sample(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            run_context = get_current_run_context()
+            seen_deps.append(run_context.deps if run_context is not None else None)
+            return ModelResponse(parts=[TextPart('hi')])
+
+        def call_hold(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) == 1:
+                return ModelResponse(parts=[ToolCallPart('hold_until_sampled', {})])
+            return ModelResponse(parts=[TextPart('done')])
+
+        transport = StdioTransport(command='python', args=['-m', 'tests.mcp_log_server'])
+        # Only a legacy session lets the server send a request in the middle of another request.
+        toolset = MCPToolset(make_legacy_client(transport), tool_error_behavior='error')
+        toolset.set_sampling_model(FunctionModel(sample))
+        holding_agent = Agent(FunctionModel(call_hold), deps_type=str, toolsets=[toolset])
+        with (
+            pytest.warns(UserWarning, match='had requests in flight over one kept-alive stdio connection'),
+            anyio.fail_after(READINESS_WAIT_TIMEOUT),
+        ):
+            async with toolset, anyio.create_task_group() as tg:
+                tg.start_soon(functools.partial(holding_agent.run, 'Hello', deps='holding run'))
+                await toolset.read_resource('sampled://text')
+        await transport.close()
+        assert seen_deps == [None]
+
+    # The in-process server's sampling request goes through the API that MCP SDK v2 deprecates.
+    @pytest.mark.filterwarnings('ignore:The sampling capability is deprecated')
+    async def test_in_process_sampling_for_a_read_outside_any_run_runs_outside_any_run_while_a_run_calls(self):
+        """An in-process resource read made outside any run isn't served in a run whose tool call is in flight.
+
+        Only a kept-alive stdio session falls back on the runs making requests, so nothing here warns.
+        """
+        server: FastMCP[None] = FastMCP('sampler')
+        hold_in_flight = anyio.Event()
+        resource_sampled = anyio.Event()
+
+        @server.tool()
+        async def hold_until_sampled() -> str:
+            hold_in_flight.set()
+            await resource_sampled.wait()
+            return 'held'
+
+        @server.resource('sampled://text')
+        async def sampled_text(ctx: Context) -> str:
+            await hold_in_flight.wait()
+            message = mcp_types.SamplingMessage(role='user', content=mcp_types.TextContent(type='text', text='Say hi'))
+            # A legacy session's server-initiated sampling request, which the 2026-07-28 protocol deprecates.
+            await ctx.session.create_message([message], max_tokens=5, related_request_id=ctx.request_id)  # pyright: ignore[reportDeprecated]
+            resource_sampled.set()
+            return 'sampled'
+
+        seen_deps: list[object] = []
+
+        def sample(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            run_context = get_current_run_context()
+            seen_deps.append(run_context.deps if run_context is not None else None)
+            return ModelResponse(parts=[TextPart('hi')])
+
+        def call_hold(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) == 1:
+                return ModelResponse(parts=[ToolCallPart('hold_until_sampled', {})])
+            return ModelResponse(parts=[TextPart('done')])
+
+        # Only a legacy session lets the server send a request in the middle of another request.
+        toolset = MCPToolset(make_legacy_client(server), tool_error_behavior='error')
+        toolset.set_sampling_model(FunctionModel(sample))
+        holding_agent = Agent(FunctionModel(call_hold), deps_type=str, toolsets=[toolset])
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            async with toolset, anyio.create_task_group() as tg:
+                tg.start_soon(functools.partial(holding_agent.run, 'Hello', deps='holding run'))
+                await toolset.read_resource('sampled://text')
+        assert seen_deps == [None]
+
+    @pytest.fixture
+    def sampling_server(self) -> FastMCP[None]:
+        """A server whose tool makes three sampling requests, each asking for up to 50 tokens."""
+        server: FastMCP[None] = FastMCP('sampler')
+
+        @server.tool()
+        async def sample_three_times(ctx: Context) -> str:
+            message = mcp_types.SamplingMessage(role='user', content=mcp_types.TextContent(type='text', text='Say hi'))
+            for _ in range(3):
+                # A legacy session's server-initiated sampling request, which the 2026-07-28 protocol deprecates.
+                await ctx.session.create_message([message], max_tokens=50, related_request_id=ctx.request_id)  # pyright: ignore[reportDeprecated]
+            return 'sampled'
+
+        return server
+
+    # The in-process server's sampling request goes through the API that MCP SDK v2 deprecates.
+    @pytest.mark.filterwarnings('ignore:The sampling capability is deprecated')
+    @pytest.mark.parametrize(
+        'usage_limits,error,expected_sampled,expected_usage',
+        [
+            pytest.param(
+                None,
+                None,
+                3,
+                RunUsage(requests=5, input_tokens=320, output_tokens=130, tool_calls=1),
+                id='no-limit',
+            ),
+            pytest.param(
+                UsageLimits(request_limit=2),
+                'The next request would exceed the request_limit of 2',
+                1,
+                RunUsage(requests=2, input_tokens=110, output_tokens=45),
+                id='request-limit',
+            ),
+            pytest.param(
+                UsageLimits(total_tokens_limit=100),
+                r'The next request would exceed the total_tokens_limit of 100 \(total_tokens=155\)',
+                1,
+                RunUsage(requests=2, input_tokens=110, output_tokens=45),
+                id='token-limit',
+            ),
+            pytest.param(
+                UsageLimits(per_request_input_tokens_limit=50),
+                None,
+                1,
+                RunUsage(requests=3, input_tokens=120, output_tokens=50),
+                id='per-request-input-limit',
+            ),
+        ],
+    )
+    async def test_in_process_sampling_counts_in_the_run_usage_and_limits(
+        self,
+        sampling_server: FastMCP[None],
+        usage_limits: UsageLimits | None,
+        error: str | None,
+        expected_sampled: int,
+        expected_usage: RunUsage,
+    ):
+        """A server's sampling requests are the run's own model requests, counted in its usage and checked against its limits.
+
+        A request the limits refuse fails the tool call. A crossed `request_limit` or `total_tokens_limit` also refuses
+        the run's next model request; a per-request limit leaves the run to go on.
+
+        Not a VCR test: the exact token counts and limit crossings that trigger each refusal are set by the `FunctionModel`, and the provider-reported usage path has its own recorded test.
+        """
+        sampled: list[str] = []
+
+        def sample(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            sampled.append('sampled')
+            return ModelResponse(parts=[TextPart('hi')], usage=RequestUsage(input_tokens=100, output_tokens=40))
+
+        def call_sampler(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            usage = RequestUsage(input_tokens=10, output_tokens=5)
+            if len(messages) == 1:
+                return ModelResponse(parts=[ToolCallPart('sample_three_times', {})], usage=usage)
+            return ModelResponse(parts=[TextPart('done')], usage=usage)
+
+        # Only a legacy session lets the server send a request in the middle of a tool call.
+        toolset = MCPToolset(make_legacy_client(sampling_server))
+        toolset.set_sampling_model(FunctionModel(sample))
+        agent = Agent(FunctionModel(call_sampler), toolsets=[toolset])
+        usage = RunUsage()
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            with pytest.raises(UsageLimitExceeded, match=error) if error is not None else nullcontext():
+                await agent.run('Hello', usage_limits=usage_limits, usage=usage)
+        assert len(sampled) == expected_sampled
+        assert usage == expected_usage
+
+    # The in-process server's sampling request goes through the API that MCP SDK v2 deprecates.
+    @pytest.mark.filterwarnings('ignore:The sampling capability is deprecated')
+    @pytest.mark.parametrize(
+        'in_run_context,expected_usage',
+        [
+            pytest.param(False, RunUsage(), id='no-run-context'),
+            pytest.param(
+                True, RunUsage(requests=3, input_tokens=300, output_tokens=120), id='run-context-without-limits'
+            ),
+        ],
+    )
+    async def test_in_process_sampling_from_a_direct_tool_call(
+        self, sampling_server: FastMCP[None], run_context: RunContext, in_run_context: bool, expected_usage: RunUsage
+    ):
+        """A direct tool call's sampling requests count in the current run context's usage, when there is one.
+
+        Outside any run there is no usage to count them in, and a run context without `usage_limits` checks none.
+
+        Not a VCR test: the exact token counts and limit crossings that trigger each refusal are set by the `FunctionModel`, and the provider-reported usage path has its own recorded test.
+        """
+        sampled: list[str] = []
+
+        def sample(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            sampled.append('sampled')
+            return ModelResponse(parts=[TextPart('hi')], usage=RequestUsage(input_tokens=100, output_tokens=40))
+
+        # Only a legacy session lets the server send a request in the middle of a tool call.
+        toolset = MCPToolset(make_legacy_client(sampling_server))
+        toolset.set_sampling_model(FunctionModel(sample))
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT), set_current_run_context(run_context if in_run_context else None):
+            async with toolset:
+                assert await toolset.direct_call_tool('sample_three_times', {}) == 'sampled'
+        assert sampled == ['sampled', 'sampled', 'sampled']
+        assert run_context.usage == expected_usage
+
+    # The in-process server's sampling request goes through the API that MCP SDK v2 deprecates.
+    @pytest.mark.filterwarnings('ignore:The sampling capability is deprecated')
+    async def test_in_process_sampling_past_the_output_token_limit_is_refused(self):
+        """Once a sampling request crosses the run's `output_tokens_limit`, the next one is refused before it is sent.
+
+        The server receives each refusal as an error, so one that catches it and asks again gets no more paid requests.
+
+        Not a VCR test: the exact token counts and limit crossings that trigger each refusal are set by the `FunctionModel`, and the provider-reported usage path has its own recorded test.
+        """
+        server: FastMCP[None] = FastMCP('sampler')
+
+        @server.tool()
+        async def sample_despite_errors(ctx: Context) -> str:
+            message = mcp_types.SamplingMessage(role='user', content=mcp_types.TextContent(type='text', text='Say hi'))
+            outcomes: list[str] = []
+            for _ in range(4):
+                try:
+                    # A legacy session's server-initiated sampling request, which the 2026-07-28 protocol deprecates.
+                    await ctx.session.create_message([message], max_tokens=50, related_request_id=ctx.request_id)  # pyright: ignore[reportDeprecated]
+                    outcomes.append('sampled')
+                except McpError:
+                    outcomes.append('refused')
+            return ','.join(outcomes)
+
+        sampled: list[str] = []
+
+        def sample(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            sampled.append('sampled')
+            return ModelResponse(parts=[TextPart('hi')], usage=RequestUsage(input_tokens=1, output_tokens=40))
+
+        def call_sampler(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            # The output token limit stops the run before its second request.
+            return ModelResponse(
+                parts=[ToolCallPart('sample_despite_errors', {})], usage=RequestUsage(input_tokens=1, output_tokens=1)
+            )
+
+        # Only a legacy session lets the server send a request in the middle of a tool call.
+        toolset = MCPToolset(make_legacy_client(server))
+        toolset.set_sampling_model(FunctionModel(sample))
+        agent = Agent(FunctionModel(call_sampler), toolsets=[toolset])
+        usage = RunUsage()
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            with pytest.raises(UsageLimitExceeded, match='output_tokens_limit of 50'):
+                await agent.run('Hello', usage_limits=UsageLimits(output_tokens_limit=50), usage=usage)
+        assert sampled == snapshot(['sampled', 'sampled'])
+        # The run's own next request is refused too: `check_before_request` reads `output_tokens`.
+        assert usage == snapshot(RunUsage(output_tokens=81, input_tokens=3, requests=3, tool_calls=1))
+
+    # The in-process server's sampling request goes through the API that MCP SDK v2 deprecates.
+    @pytest.mark.filterwarnings('ignore:The sampling capability is deprecated')
+    async def test_in_process_sampling_cost_counts_against_the_cost_limit(self, sampling_server: FastMCP[None]):
+        """A sampling response is priced like the run's own, so its cost counts in the run's usage and `cost_limit`.
+
+        Not a VCR test: the exact token counts and limit crossings that trigger each refusal are set by the `FunctionModel`, and the provider-reported usage path has its own recorded test.
+        """
+        sampled: list[str] = []
+
+        def sample(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            sampled.append('sampled')
+            return ModelResponse(parts=[TextPart('hi')], usage=RequestUsage(input_tokens=100, output_tokens=40))
+
+        def call_sampler(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            # The cost limit stops the run before its second request.
+            return ModelResponse(parts=[ToolCallPart('sample_three_times', {})])
+
+        # Only a legacy session lets the server send a request in the middle of a tool call.
+        toolset = MCPToolset(make_legacy_client(sampling_server))
+        # Named after a priced model, so the sampling responses get a cost.
+        toolset.set_sampling_model(FunctionModel(sample, model_name='gpt-4o'))
+        agent = Agent(FunctionModel(call_sampler), toolsets=[toolset])
+        usage = RunUsage()
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            with pytest.raises(UsageLimitExceeded, match='cost_limit'):
+                await agent.run('Hello', usage_limits=UsageLimits(cost_limit=Decimal('0.001')), usage=usage)
+        assert sampled == snapshot(['sampled', 'sampled'])
+        assert usage.cost == snapshot(Decimal('0.00130'))
+
+    # The in-process server's sampling request goes through the API that MCP SDK v2 deprecates.
+    @pytest.mark.filterwarnings('ignore:The sampling capability is deprecated')
+    @pytest.mark.skipif(not openai_imports_successful(), reason='openai not installed')
+    @pytest.mark.vcr
+    async def test_in_process_sampling_by_a_provider_counts_its_reported_usage_and_cost(
+        self, allow_model_requests: None, openai_api_key: str
+    ):
+        """A provider's sampling response counts in the run's usage with the tokens it reported, priced like the run's own."""
+        server: FastMCP[None] = FastMCP('sampler')
+
+        @server.tool()
+        async def sample_once(ctx: Context) -> str:
+            message = mcp_types.SamplingMessage(role='user', content=mcp_types.TextContent(type='text', text='Say hi'))
+            # A legacy session's server-initiated sampling request, which the 2026-07-28 protocol deprecates.
+            await ctx.session.create_message([message], max_tokens=1000, related_request_id=ctx.request_id)  # pyright: ignore[reportDeprecated]
+            return 'sampled'
+
+        def call_sampler(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            usage = RequestUsage(input_tokens=10, output_tokens=5)
+            if len(messages) == 1:
+                return ModelResponse(parts=[ToolCallPart('sample_once', {})], usage=usage)
+            return ModelResponse(parts=[TextPart('done')], usage=usage)
+
+        # Only a legacy session lets the server send a request in the middle of a tool call.
+        toolset = MCPToolset(make_legacy_client(server))
+        toolset.set_sampling_model(OpenAIChatModel('gpt-5.6-luna', provider=OpenAIProvider(api_key=openai_api_key)))
+        agent = Agent(FunctionModel(call_sampler), toolsets=[toolset])
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            result = await agent.run('Hello')
+        # The agent's own 2 requests and 20 input / 10 output tokens, plus the provider's reported sampling usage.
+        # The agent's `FunctionModel` is unpriced, so the cost is the sampling response's.
+        assert result.usage == snapshot(
+            RunUsage(
+                details={
+                    'accepted_prediction_tokens': 0,
+                    'audio_tokens': 0,
+                    'reasoning_tokens': 0,
+                    'rejected_prediction_tokens': 0,
+                },
+                output_tokens=17,
+                input_tokens=28,
+                requests=3,
+                cost=Decimal('0.0000100'),
+                tool_calls=1,
+            )
+        )
+
     @pytest.mark.subprocess(reason='connects to `tests.mcp_server` over stdio')
     async def test_entered_connection_preserves_the_current_run_context(self, run_context: RunContext):
         """Connecting a kept-alive stdio transport without the run context gives the caller's back afterwards."""
         transport = StdioTransport(command='python', args=['-m', 'tests.mcp_server'])
         with set_current_run_context(run_context):
-            async with MCPToolset(transport):
+            async with MCPToolset(transport, init_timeout=READINESS_WAIT_TIMEOUT):
                 assert get_current_run_context() is run_context
         await transport.close()
 
@@ -1022,6 +1608,140 @@ class TestMCPToolsetIntegration:
             assert in_flight == [['add_tool']]
 
             assert [tool.name for tool in await toolset.list_tools()] == ['add_tool', 'added_tool']
+
+    async def test_prompts_list_changed_during_list_prompts_is_not_lost(self):
+        """A prompts `list_changed` notification that arrives while `prompts/list` is in flight isn't lost.
+
+        The response was produced before the change, so caching it would keep the old prompt list until
+        the next notification. The in-flight caller still gets that response, and the next `list_prompts()`
+        fetches the changed list.
+        """
+        server: FastMCP[None] = FastMCP('list_changed_prompts_server')
+        list_produced = anyio.Event()
+        release_list = anyio.Event()
+
+        class HoldListPrompts(Middleware):
+            async def on_list_prompts(
+                self,
+                context: MiddlewareContext[mcp_types.ListPromptsRequest],
+                call_next: CallNext[mcp_types.ListPromptsRequest, Sequence[FastMCPPrompt]],
+            ) -> Sequence[FastMCPPrompt]:
+                prompts = await call_next(context)
+                # Hold only the first listing: the server also lists its prompts to handle the tool call below.
+                if not list_produced.is_set():
+                    list_produced.set()
+                    await release_list.wait()
+                return prompts
+
+        server.add_middleware(HoldListPrompts())
+
+        @server.prompt
+        def initial_prompt() -> str:
+            return 'initial'
+
+        @server.tool()
+        async def add_prompt(ctx: Context) -> str:
+            @server.prompt
+            async def added_prompt() -> str:
+                """Added while the first listing is in flight."""
+                return 'added'
+
+            await ctx.send_notification(mcp_types.PromptListChangedNotification())
+            return 'done'
+
+        toolset = MCPToolset(server)
+        in_flight: list[list[str]] = []
+
+        async def list_prompts_in_flight() -> None:
+            in_flight.append([prompt.name for prompt in await toolset.list_prompts()])
+
+        async with toolset:
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(list_prompts_in_flight)
+                try:
+                    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                        await list_produced.wait()
+                    assert await toolset.direct_call_tool('add_prompt', {}) == 'done'
+                finally:
+                    # Unblock the held listing even when the test fails, so the task group can drain.
+                    release_list.set()
+            assert in_flight == [['initial_prompt']]
+
+            # `prompts/list` only returns metadata, so render both prompts to run their callbacks.
+            added = await toolset.get_prompt('added_prompt')
+            assert added.messages == [PromptMessage(role='user', content=TextContent(content='added'))]
+            assert (await toolset.get_prompt('initial_prompt')).messages == [
+                PromptMessage(role='user', content=TextContent(content='initial'))
+            ]
+
+            assert [prompt.name for prompt in await toolset.list_prompts()] == ['initial_prompt', 'added_prompt']
+
+    async def test_resources_list_changed_during_list_resources_is_not_lost(self):
+        """A resources `list_changed` notification that arrives while `resources/list` is in flight isn't lost.
+
+        The response was produced before the change, so caching it would keep the old resource list until
+        the next notification. The in-flight caller still gets that response, and the next `list_resources()`
+        fetches the changed list.
+        """
+        server: FastMCP[None] = FastMCP('list_changed_resources_server')
+        list_produced = anyio.Event()
+        release_list = anyio.Event()
+
+        class HoldListResources(Middleware):
+            async def on_list_resources(
+                self,
+                context: MiddlewareContext[mcp_types.ListResourcesRequest],
+                call_next: CallNext[mcp_types.ListResourcesRequest, Sequence[FastMCPResource]],
+            ) -> Sequence[FastMCPResource]:
+                resources = await call_next(context)
+                # Hold only the first listing: the server also lists its resources to handle the tool call below.
+                if not list_produced.is_set():
+                    list_produced.set()
+                    await release_list.wait()
+                return resources
+
+        server.add_middleware(HoldListResources())
+
+        @server.resource('memory://initial_resource')
+        async def initial_resource() -> str:
+            return 'initial content'
+
+        @server.tool()
+        async def add_resource(ctx: Context) -> str:
+            @server.resource('memory://added_resource')
+            async def added_resource() -> str:
+                """Added while the first listing is in flight."""
+                return 'added content'
+
+            await ctx.send_notification(mcp_types.ResourceListChangedNotification())
+            return 'done'
+
+        toolset = MCPToolset(server)
+        in_flight: list[list[str]] = []
+
+        async def list_resources_in_flight() -> None:
+            in_flight.append([resource.name for resource in await toolset.list_resources()])
+
+        async with toolset:
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(list_resources_in_flight)
+                try:
+                    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                        await list_produced.wait()
+                    assert await toolset.direct_call_tool('add_resource', {}) == 'done'
+                finally:
+                    # Unblock the held listing even when the test fails, so the task group can drain.
+                    release_list.set()
+            assert in_flight == [['initial_resource']]
+
+            # `resources/list` only returns metadata, so read both resources to run their callbacks.
+            assert await toolset.read_resource('memory://added_resource') == 'added content'
+            assert await toolset.read_resource('memory://initial_resource') == 'initial content'
+
+            assert [resource.name for resource in await toolset.list_resources()] == [
+                'initial_resource',
+                'added_resource',
+            ]
 
     async def test_get_tools_hides_app_only_tools(self, run_context: RunContext):
         """MCP Apps (SEP-1865) tools whose `_meta.ui.visibility` leaves out `"model"` are hidden from the model."""
@@ -1852,6 +2572,14 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
         assert any(r.name == 'greeting' for r in resources)
         assert resources == cached
 
+    async def test_list_resources_caches_when_enabled(self, fastmcp_server: FastMCP[None]):
+        toolset = MCPToolset(fastmcp_server)
+        async with toolset:
+            first = await toolset.list_resources()
+            assert toolset._cached_resources is not None  # pyright: ignore[reportPrivateUsage]
+            second = await toolset.list_resources()
+        assert first == second
+
     async def test_list_resources_no_caching_when_disabled(self, fastmcp_server: FastMCP[None]):
         toolset = MCPToolset(fastmcp_server, cache_resources=False)
         async with toolset:
@@ -2278,11 +3006,45 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
         # `_map_mcp_tool_result` for ResourceLink returns the URI string.
         assert result == 'resource://greeting.txt'
 
-    async def test_log_level_is_set_after_aenter(self, fastmcp_server: FastMCP[None]):
+    async def test_log_level_is_set_after_aenter(self, fastmcp_server: FastMCP[None], monkeypatch: pytest.MonkeyPatch):
+        levels: list[mcp_types.LoggingLevel] = []
+        original_set_logging_level = ClientSession.set_logging_level  # pyright: ignore[reportDeprecated]
+
+        async def record_set_logging_level(
+            session: ClientSession, level: mcp_types.LoggingLevel
+        ) -> mcp_types.EmptyResult:
+            levels.append(level)
+            return await original_set_logging_level(session, level)
+
+        monkeypatch.setattr(ClientSession, 'set_logging_level', record_set_logging_level)
         client = make_legacy_client(fastmcp_server)
         toolset = MCPToolset(client, log_level='warning')
-        async with toolset:
-            assert toolset.is_running
+        with warnings.catch_warnings():
+            warnings.simplefilter('error')
+            async with toolset:
+                assert toolset.is_running
+        assert levels == ['warning']
+
+    async def test_log_level_warns_but_connects_when_server_has_no_set_level_handler(self):
+        """A server with no `logging/setLevel` handler answers `-32601`; that must not abort setup."""
+        transport = FastMCPTransport(MCPServer('bare'))  # pyright: ignore[reportUnknownArgumentType]
+        toolset = MCPToolset(make_legacy_client(transport), log_level='warning')
+        with pytest.warns(UserWarning, match='`log_level` was not applied'):
+            async with toolset:
+                assert toolset.is_running
+
+    async def test_log_level_error_other_than_method_not_found_raises(
+        self, fastmcp_server: FastMCP[None], monkeypatch: pytest.MonkeyPatch
+    ):
+        # Error injection: a server-side `logging/setLevel` handler is registered differently on each MCP SDK
+        # generation, so patching the client call is the one way to return a non-`-32601` error on both.
+        async def reject(session: ClientSession, level: mcp_types.LoggingLevel) -> mcp_types.EmptyResult:
+            raise make_mcp_error(mcp_types.INTERNAL_ERROR, 'boom')
+
+        monkeypatch.setattr(ClientSession, 'set_logging_level', reject)
+        toolset = MCPToolset(make_legacy_client(fastmcp_server), log_level='warning')
+        with pytest.raises(McpError, match='boom'):
+            await toolset.__aenter__()
 
     async def test_log_level_warns_but_connects_on_modern_session(
         self, fastmcp_server: FastMCP[None], as_modern_mcp_session: None
@@ -2741,6 +3503,42 @@ class TestSamplingMessageMapping:
         assert _mcp.map_from_pai_messages(
             [ModelRequest(parts=[SpeechPart(speaker='user'), ToolAvailabilityDeltaPart(tools_added=['weather'])])]
         ) == ('', [])
+
+    # The in-process server's sampling request goes through the API that MCP SDK v2 deprecates.
+    @pytest.mark.filterwarnings('ignore:The sampling capability is deprecated')
+    async def test_cache_point_in_sampling_prompt_is_dropped(self):
+        """An agent on `MCPSamplingModel` takes a prompt with a `CachePoint`, which other models filter out too.
+
+        The client's sampling model gets the text around it on the user channel, in order.
+        """
+        received: list[ModelMessage] = []
+
+        def sample(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            received.extend(messages)
+            return ModelResponse(parts=[TextPart('sampled')])
+
+        server: FastMCP[None] = FastMCP('sampler')
+
+        @server.tool()
+        async def sample_with_cache_point(ctx: Context) -> str:
+            result = await Agent(MCPSamplingModel(ctx.session)).run(['before', CachePoint(), 'after'])
+            return result.output
+
+        # Only a legacy session lets the server send a request in the middle of a tool call.
+        toolset = MCPToolset(make_legacy_client(server), tool_error_behavior='error')
+        toolset.set_sampling_model(FunctionModel(sample))
+        async with toolset:
+            assert await toolset.direct_call_tool('sample_with_cache_point', {}) == 'sampled'
+
+        user_texts = [
+            content
+            for message in received
+            if isinstance(message, ModelRequest)
+            for part in message.parts
+            if isinstance(part, UserPromptPart)
+            for content in ([part.content] if isinstance(part.content, str) else part.content)
+        ]
+        assert user_texts == ['before', 'after']
 
     async def test_map_handles_image_audio_and_role_transitions(self):
         from pydantic_ai import _mcp as _mcp_helpers
@@ -3384,6 +4182,242 @@ def as_legacy_mcp_session(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(Client, 'initialize_result', property(lambda self: init_result))
 
 
+class TestMCPToolsetKeptTools:
+    """`tools=`: build the tools from a kept list without connecting, and connect lazily at the first call."""
+
+    @pytest.fixture
+    def connections(self, monkeypatch: pytest.MonkeyPatch) -> list[None]:
+        """One entry per session `MCPToolset` opens."""
+        opened: list[None] = []
+        original = MCPToolset._enter_client  # pyright: ignore[reportPrivateUsage]
+
+        async def counting(
+            self: MCPToolset[object], exit_stack: AsyncExitStack
+        ) -> tuple[bool, RunContext[object] | None]:
+            opened.append(None)
+            return await original(self, exit_stack)
+
+        monkeypatch.setattr(MCPToolset, '_enter_client', counting)
+        return opened
+
+    @staticmethod
+    def _tool_calling_agent(toolset: AbstractToolset[None], tool: str = 'echo') -> Agent[None, str]:
+        return Agent(TestModel(call_tools=[tool]), deps_type=type(None), toolsets=[toolset])
+
+    async def test_get_tools_does_not_connect_and_matches_a_live_listing(
+        self, fastmcp_server: FastMCP[None], run_context: RunContext, connections: list[None]
+    ):
+        live = MCPToolset(fastmcp_server)
+        kept_tools = await live.list_tools()
+        assert len(connections) == 1
+        connections.clear()
+
+        toolset = MCPToolset(fastmcp_server, tools=kept_tools)
+        async with toolset:
+            kept = await toolset.get_tools(run_context)
+        assert connections == []
+        assert toolset.is_running is False
+
+        async with live:
+            expected = await live.get_tools(run_context)
+        assert {name: tool.tool_def for name, tool in kept.items()} == {
+            name: tool.tool_def for name, tool in expected.items()
+        }
+        assert set(kept) >= {'echo', 'add'}
+
+    async def test_session_opens_at_the_first_call_and_is_reused(
+        self, fastmcp_server: FastMCP[None], connections: list[None]
+    ):
+        kept_tools = await MCPToolset(fastmcp_server).list_tools()
+        connections.clear()
+
+        toolset = MCPToolset(fastmcp_server, tools=kept_tools)
+        agent = Agent(
+            FunctionModel(_call_echo_twice),
+            toolsets=[toolset],
+        )
+        async with agent:
+            assert connections == []
+            # Entered, but no session is open yet, so what the server reports isn't available.
+            assert toolset.is_running is True
+            with pytest.raises(AttributeError):
+                toolset.server_info
+            with pytest.raises(AttributeError):
+                toolset.capabilities
+            with pytest.raises(AttributeError):
+                toolset.instructions
+            result = await agent.run('go')
+            assert len(connections) == 1
+            # The session outlives the run while the toolset stays entered.
+            assert toolset.capabilities is not None
+            await agent.run('go')
+            assert len(connections) == 1
+        assert result.output == 'done'
+        assert toolset.is_running is False
+
+    async def test_a_run_connects_once_for_several_calls(self, fastmcp_server: FastMCP[None], connections: list[None]):
+        kept_tools = await MCPToolset(fastmcp_server).list_tools()
+        connections.clear()
+
+        agent = Agent(FunctionModel(_call_echo_twice), toolsets=[MCPToolset(fastmcp_server, tools=kept_tools)])
+        result = await agent.run('go')
+        assert result.output == 'done'
+        assert len(connections) == 1
+
+    async def test_a_run_that_calls_no_tool_never_connects(
+        self, fastmcp_server: FastMCP[None], connections: list[None]
+    ):
+        kept_tools = await MCPToolset(fastmcp_server).list_tools()
+        connections.clear()
+
+        def no_tools(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            assert {tool.name for tool in info.function_tools} >= {'echo', 'add'}
+            return ModelResponse(parts=[TextPart('done')])
+
+        agent = Agent(FunctionModel(no_tools), toolsets=[MCPToolset(fastmcp_server, tools=kept_tools)])
+        await agent.run('go')
+        assert connections == []
+
+    async def test_deferred_tools_that_are_never_loaded_do_not_connect(
+        self, fastmcp_server: FastMCP[None], connections: list[None]
+    ):
+        kept_tools = await MCPToolset(fastmcp_server).list_tools()
+        connections.clear()
+
+        def no_tools(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            assert info.function_tools == []
+            return ModelResponse(parts=[TextPart('done')])
+
+        toolset = MCPToolset(fastmcp_server, tools=kept_tools).defer_loading()
+        await Agent(FunctionModel(no_tools), toolsets=[toolset]).run('go')
+        assert connections == []
+
+    async def test_default_connects_when_entered_and_lists_the_server(
+        self, fastmcp_server: FastMCP[None], run_context: RunContext, connections: list[None]
+    ):
+        toolset = MCPToolset(fastmcp_server)
+        async with toolset:
+            assert len(connections) == 1
+            assert toolset.is_running is True
+            assert 'echo' in await toolset.get_tools(run_context)
+        assert len(connections) == 1
+
+    async def test_list_tools_still_lists_the_server_live(self, fastmcp_server: FastMCP[None], connections: list[None]):
+        kept_tools = [tool for tool in await MCPToolset(fastmcp_server).list_tools() if tool.name == 'echo']
+        connections.clear()
+
+        toolset = MCPToolset(fastmcp_server, tools=kept_tools)
+        assert {tool.name for tool in await toolset.list_tools()} > {'echo'}
+        assert len(connections) == 1
+        assert toolset.is_running is False
+
+    async def test_tool_filtering_and_prefixing_wrap_the_kept_list(
+        self, fastmcp_server: FastMCP[None], run_context: RunContext, connections: list[None]
+    ):
+        kept_tools = await MCPToolset(fastmcp_server).list_tools()
+        connections.clear()
+
+        toolset = (
+            MCPToolset(fastmcp_server, tools=kept_tools)
+            .filtered(lambda ctx, tool_def: tool_def.name == 'echo')
+            .prefixed('srv')
+        )
+        async with toolset:
+            assert set(await toolset.get_tools(run_context)) == {'srv_echo'}
+        assert connections == []
+
+        result = await self._tool_calling_agent(toolset, 'srv_echo').run('go')
+        assert result.output == '{"srv_echo":"Echo: a"}'
+        assert len(connections) == 1
+
+    async def test_kept_list_is_a_copy_and_hidden_tools_stay_hidden(
+        self, fastmcp_server: FastMCP[None], run_context: RunContext
+    ):
+        echo = next(tool for tool in await MCPToolset(fastmcp_server).list_tools() if tool.name == 'echo')
+        hidden = echo.model_copy(update={'name': 'hidden', 'meta': {'ui': {'visibility': ['app']}}})
+        kept_tools = [echo, hidden]
+        toolset = MCPToolset(fastmcp_server, tools=kept_tools)
+        kept_tools.clear()
+        assert set(await toolset.get_tools(run_context)) == {'echo'}
+
+    async def test_per_run_auth_connects_the_runs_own_session_at_the_first_call(self, connections: list[None]):
+        server: FastMCP[None] = FastMCP('auth_echo')
+
+        @server.tool
+        async def whoami() -> str:
+            return get_http_request().headers['authorization']
+
+        app = server.http_app(stateless_http=True, json_response=True)
+        client = _asgi_http_client(app)
+        try:
+            async with app.router.lifespan_context(app):
+                kept_tools = await MCPToolset(
+                    'http://testserver/mcp', http_client=client, auth='listing-token'
+                ).list_tools()
+                connections.clear()
+
+                toolset = MCPToolset[str](
+                    'http://testserver/mcp', http_client=client, auth=lambda ctx: ctx.deps, tools=kept_tools
+                )
+                agent = Agent(TestModel(call_tools=['whoami']), deps_type=str, toolsets=[toolset])
+                results = [await agent.run('who', deps=user) for user in ('alice', 'bob')]
+        finally:
+            await client.aclose()
+
+        assert [result.output for result in results] == ['{"whoami":"Bearer alice"}', '{"whoami":"Bearer bob"}']
+        # One session per run, opened at its call, and never on the template.
+        assert len(connections) == 2
+
+    async def test_cannot_be_combined_with_include_instructions(self, fastmcp_server: FastMCP[None]):
+        with pytest.raises(ValueError, match='`tools` and `include_instructions` are mutually exclusive'):
+            MCPToolset(fastmcp_server, tools=[], include_instructions=True)
+
+    async def test_instructions_are_never_added_even_if_enabled_after_construction(
+        self, fastmcp_server: FastMCP[None], run_context: RunContext
+    ):
+        kept_tools = await MCPToolset(fastmcp_server).list_tools()
+        toolset = MCPToolset(fastmcp_server, tools=kept_tools)
+        toolset.include_instructions = True
+        async with toolset:
+            assert await toolset.get_instructions(run_context) is None
+            await toolset.direct_call_tool('echo', {'message': 'a'})
+            assert toolset.instructions == 'You are an MCP test server.'
+            assert await toolset.get_instructions(run_context) is None
+
+    async def test_failed_connection_is_retried_by_the_next_call(
+        self, fastmcp_server: FastMCP[None], monkeypatch: pytest.MonkeyPatch
+    ):
+        kept_tools = await MCPToolset(fastmcp_server).list_tools()
+        toolset = MCPToolset(fastmcp_server, tools=kept_tools)
+        original = MCPToolset._enter_client  # pyright: ignore[reportPrivateUsage]
+        attempts = 0
+
+        async def flaky(self: MCPToolset[object], exit_stack: AsyncExitStack) -> tuple[bool, RunContext[object] | None]:
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise ConnectionError('down')
+            return await original(self, exit_stack)
+
+        monkeypatch.setattr(MCPToolset, '_enter_client', flaky)
+        async with toolset:
+            with pytest.raises(ConnectionError):
+                await toolset.direct_call_tool('echo', {'message': 'a'})
+            assert await toolset.direct_call_tool('echo', {'message': 'a'}) == 'Echo: a'
+        assert attempts == 2
+
+
+def _call_echo_twice(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    if len(messages) == 1:
+        return ModelResponse(
+            parts=[
+                ToolCallPart('echo', {'message': 'a'}, tool_call_id='1'),
+                ToolCallPart('echo', {'message': 'b'}, tool_call_id='2'),
+            ]
+        )
+    return ModelResponse(parts=[TextPart('done')])
+
+
 @pytest.mark.skipif(TASK_SERVER_UNAVAILABLE, reason='fastmcp-tasks not installed')
 class TestMCPToolsetBackgroundTasks:
     """Task-augmented execution across both generations.
@@ -3708,3 +4742,58 @@ class TestMCPToolsetBackgroundTasks:
 
         assert result == 'cached'
         direct_call_tool.assert_not_awaited()
+
+
+class TestMCPToolAnnotations:
+    """`MCPToolset` surfaces each tool's MCP `ToolAnnotations` behavior hints on
+    [`ToolDefinition.annotations`][pydantic_ai.tools.ToolDefinition.annotations] so downstream policy
+    capabilities can reason about tool behavior without pattern-matching tool names."""
+
+    @pytest.fixture
+    async def annotations_server(self) -> FastMCP[None]:
+        server: FastMCP[None] = FastMCP('annotations_server')
+
+        @server.tool(
+            annotations={
+                'readOnlyHint': True,
+                'destructiveHint': False,
+                'idempotentHint': True,
+                'openWorldHint': False,
+            }
+        )
+        async def annotated_tool() -> str:
+            """A tool that declares all four MCP behavior hints."""
+            return 'ok'  # pragma: no cover
+
+        @server.tool()
+        async def unannotated_tool() -> str:
+            """A tool with no annotations at all."""
+            return 'ok'  # pragma: no cover
+
+        return server
+
+    async def test_annotations_are_surfaced(
+        self, annotations_server: FastMCP[None], run_context: RunContext[None]
+    ) -> None:
+        """MCP `ToolAnnotations` map onto the snake-cased `ToolDefinition.annotations` hints."""
+        toolset = MCPToolset(annotations_server)
+        async with toolset:
+            tools = await toolset.get_tools(run_context)
+
+        annotations = tools['annotated_tool'].tool_def.annotations
+        assert annotations == snapshot(
+            PaiToolAnnotations(read_only=True, destructive=False, idempotent=True, open_world=False)
+        )
+        # MCP has no long-running or model-facing hint, so an MCP tool never sets them.
+        assert annotations is not None and annotations.long_running is None
+        assert annotations.model_facing is None
+
+    async def test_unannotated_tool_has_no_annotations(
+        self, annotations_server: FastMCP[None], run_context: RunContext[None]
+    ) -> None:
+        """A tool the server declares without annotations keeps the all-`None` default (`annotations is None`)."""
+        toolset = MCPToolset(annotations_server)
+        async with toolset:
+            tools = await toolset.get_tools(run_context)
+
+        assert tools['unannotated_tool'].tool_def.annotations is None

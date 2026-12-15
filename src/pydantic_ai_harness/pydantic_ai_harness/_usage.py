@@ -6,9 +6,27 @@ from collections.abc import Awaitable, Callable
 from dataclasses import replace
 from typing import TypeVar
 
+from pydantic_ai import RunContext
 from pydantic_ai.usage import RunUsage, UsageLimits
 
 T = TypeVar('T')
+
+
+def has_request_room(ctx: RunContext[object]) -> bool:
+    """Whether `request_limit` leaves room for one more nested request and still one for the model's next turn."""
+    limits = ctx.usage_limits
+    return limits is None or limits.request_limit is None or ctx.usage.requests + 1 < limits.request_limit
+
+
+def leaves_a_turn_after_nested_request(ctx: RunContext[object]) -> bool:
+    """Whether `request_limit` leaves room for a nested request, the pending request it's made for, and one turn after.
+
+    A nested request made from a hook before a model request, such as a compaction's summary, would otherwise spend
+    the request the run needs after that one: the pending request becomes the run's last, after a capability like
+    `WrapUpAtLimits` already decided it isn't, and the run ends at the limit instead of wrapping up.
+    """
+    limits = reserved_usage_limits(ctx.usage_limits)
+    return limits is None or limits.request_limit is None or ctx.usage.requests + 2 <= limits.request_limit
 
 
 def reserved_usage_limits(limits: UsageLimits | None) -> UsageLimits | None:

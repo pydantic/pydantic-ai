@@ -27,7 +27,7 @@ credentials, project, region, or client.
 
 ## Model names
 
-Use a Gemini Live model ID, for example `gemini-3.8-live`, `gemini-3.8-live-extended-thinking`, or
+Use a Gemini Live model ID, for example `gemini-4-live`, `gemini-3.8-live`, or
 `gemini-2.5-flash-native-audio-latest`. Live models differ in thinking, asynchronous tools, and
 output behavior; the profile resolved from the model ID describes what each one supports. Use the
 [official Gemini Live documentation](https://ai.google.dev/gemini-api/docs/live) as the canonical
@@ -42,12 +42,42 @@ the Gemini Developer API:
 | Gemini Developer API | `gemini-3.1-flash-live-preview` | n/a (no location) |
 | Gemini Developer API | `gemini-3.8-live` | n/a (no location) |
 | Gemini Developer API | `gemini-3.8-live-extended-thinking` | n/a (no location) |
+| Gemini Developer API | `gemini-4-live` | n/a (no location) |
 | Vertex AI / gateway | `gemini-live-2.5-flash` | `global` |
 | Vertex AI / gateway | `gemini-live-2.5-flash-native-audio` | `us-central1` |
+
+Vertex AI retires `gemini-live-2.5-flash-native-audio` on 2026-12-13. Google's [model versions table](https://docs.cloud.google.com/vertex-ai/generative-ai/docs/learn/model-versions) names `gemini-3.8-live` as its replacement, but that model isn't offered on Vertex AI yet, so there is no GA Vertex native-audio Live model to move to.
 
 The Developer API IDs are not available on Vertex AI. Configure the matching Vertex location on
 [`GoogleCloudProvider`][pydantic_ai.providers.google_cloud.GoogleCloudProvider] or in the gateway;
 the gateway example below uses `gemini-live-2.5-flash` and therefore requires `global`.
+
+### Gemini 4 Live
+
+`gemini-4-live` is one model with two modes, chosen by its thinking level. Without one (or with `MINIMAL`) it
+answers fast, like `gemini-3.8-live`. With `LOW`, `MEDIUM`, or `HIGH` it reasons in the background like
+`gemini-3.8-live-extended-thinking`: it rejects `BLOCKING` function declarations and function
+response scheduling, and its spoken filler doesn't end the turn (see [Extended thinking](#extended-thinking)).
+Its profile describes the fast mode:
+
+- **The shared [`thinking`](../capabilities/thinking.md) setting only reaches `MINIMAL`**, so it never switches
+  the model into background reasoning behind the profile's back. It rejects a `thinking_budget`, so
+  `thinking=False` sends `MINIMAL` too. To reason in the background, set `google_thinking_config={'thinking_level':
+  'HIGH'}` and correct the profile with
+  [`profile=`](overview.md#provider-support) (`async_tool_call_mode='always'`,
+  `google_supports_async_tool_call_scheduling=False`).
+- **Tool calls run asynchronously when the session asks for it**, as on `gemini-3.8-live`: it defaults to
+  `NON_BLOCKING`, so Pydantic AI declares tools `BLOCKING` unless `async_tool_calls=True` asks otherwise.
+- **Typed turns don't see a frame sent just before them**, so the image is sent again with the question, as on
+  the other Live models (a frame sent a second or more earlier is seen).
+- **Seeded audio isn't heard**, so the transcript is seeded instead, but seeded function calls and results are
+  read, before and after a session-resumption re-dial.
+- Tool results can carry PNG, JPEG, WebP, and text, but not a PDF, which closes the session.
+- It rejects `google_affective_dialog`, code execution, URL context, and the `TEXT` response modality; Google Search
+  grounding works.
+- Text or speech that reaches the model mid-reply cuts the reply off, as on `gemini-3.8-live`.
+
+`gemini-4-live-translate` is a separate product and keeps the default Live profile.
 
 ### Extended thinking
 
@@ -77,7 +107,7 @@ Live models it defaults to asynchronous tool calls, so Pydantic AI declares tool
 
 Both 3.8 models keep proactive audio permanently on, so there's nothing for `google_proactive_audio`
 to turn on and it can be left unset. Gemini rejects an explicit `False`, which Pydantic AI never sends,
-and `True` is accepted too. Neither supports affective dialog, and neither does
+and `True` is accepted too. Neither supports affective dialog, and neither does `gemini-4-live` or
 `gemini-3.1-flash-live-preview`: `google_affective_dialog=True` raises `UserError` when the session connects.
 
 ## Settings
@@ -105,7 +135,7 @@ model = GoogleRealtimeModel('gemini-2.5-flash-native-audio-latest', settings=set
 | Setting | Purpose |
 | --- | --- |
 | `google_voice`, `google_language_code` | Voice and output language. A Live session speaks in one voice: the deprecated `google_multi_speaker` raises when the session connects |
-| `google_affective_dialog` | Emotion-aware delivery, on the 2.5 models (not 3.1 Flash Live or the 3.8 models) |
+| `google_affective_dialog` | Emotion-aware delivery, on the 2.5 models (not 3.1 Flash Live, the 3.8 models, or `gemini-4-live`) |
 | `google_proactive_audio` | Model-decided speech on native-audio models, served on the Developer API's `v1alpha` (see below). Always on for the 3.8 models |
 | `google_vad` | Exact automatic VAD; fully overrides shared [`turn_detection`](turns.md#automatic-turn-detection) |
 | `google_activity_handling`, `google_turn_coverage` | [Interruption](turns.md#barge-in) behavior and which input belongs to a turn |
@@ -161,14 +191,20 @@ the model from calling several tools at once, so `parallel_tool_calls=False` war
 
 ### Asynchronous tool calls
 
-Gemini normally pauses generation while a function tool is outstanding. On the native-audio models and
-`gemini-3.8-live`, set the shared
+Gemini normally pauses generation while a function tool is outstanding. On the native-audio models,
+`gemini-3.8-live`, and `gemini-4-live`, set the shared
 [`async_tool_calls`][pydantic_ai.realtime.RealtimeModelSettings.async_tool_calls] setting to `True` to
 let it keep speaking and answering: tools are then declared `NON_BLOCKING`, and their results are
 returned with `INTERRUPT` scheduling, so each cuts into whatever the model is saying when it arrives.
 This is best for slow tools, since a fast result can cut off speech that barely started. What the model
 says while the tool runs is recorded with the call, ahead of its result: see
 [Transcription and history edge cases](history.md#transcription-and-history-edge-cases).
+
+To make only the slow tools non-blocking, leave the setting unset and mark them
+[`long_running=True`](tools.md#long-running-tools): those tools are declared `NON_BLOCKING` and their results
+cut in, while the other tools still block. A tool call frame with a blocking call in it waits for its results
+as a blocking frame does. An explicit `async_tool_calls=False` asks for blocking calls, so it keeps every tool
+blocking, long-running ones included, and `async_tool_calls=True` already makes every tool non-blocking.
 
 The other Live models accept a `NON_BLOCKING` declaration and then wait for the result anyway, so
 they ignore the setting, and `gemini-3.8-live-extended-thinking`, which has no blocking mode, runs every
@@ -270,7 +306,7 @@ providers.
 
 - What happens to text (or a tool result) that reaches the model while it generates a reply depends on the model:
   - The native-audio models finish the reply, and answer the text in a turn after it.
-  - `gemini-3.1-flash-live-preview`, `gemini-3.8-live`, and Vertex's `gemini-live-2.5-flash` cut the reply off: they
+  - `gemini-3.1-flash-live-preview`, `gemini-3.8-live`, `gemini-4-live`, and Vertex's `gemini-live-2.5-flash` cut the reply off: they
     emit `RealtimeResponseInterruptedEvent`, the partial reply is recorded as interrupted, and the next turn answers
     the text. `gemini-3.1-flash-live-preview` also cancels the tool calls the cut-off turn was waiting on, and makes
     them again.
@@ -279,7 +315,7 @@ providers.
   [`RealtimeTurnCompleteEvent`](events.md#the-turn-boundary) wait for the reply to the text. Where the text went out
   just as a reply began, before the session saw it start, telling which reply answers the text takes the
   `google_input_cuts_off_reply` profile flag: the cut-off reply then answers only what started it. It is on for
-  `gemini-3.1-flash-live-preview` and `gemini-3.8-live`, which report where in the audio the user started speaking,
+  `gemini-3.1-flash-live-preview`, `gemini-3.8-live`, and `gemini-4-live`, which report where in the audio the user started speaking,
   telling a reply the user spoke over apart from one text cut off. It is off for Vertex's `gemini-live-2.5-flash`,
   which reports no speech, and for the native-audio models, so there a wait for such text can end with the reply
   already under way. For a model not covered (`gemini-3.8-live-extended-thinking`, say) that cuts its reply off

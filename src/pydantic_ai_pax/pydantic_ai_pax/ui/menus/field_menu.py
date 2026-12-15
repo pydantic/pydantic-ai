@@ -1,18 +1,27 @@
 """A full-screen editor for a set of named, validated fields. `/set`, `/model add`, and plugin settings use it."""
 
 import json
-from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import Awaitable, Callable, Collection, Iterator, Mapping, Sequence
+from dataclasses import dataclass, field
 from functools import partial
+from typing import TypeVar
 
-from pydantic import JsonValue, ValidationError
+from anyio import to_thread
+from pydantic import JsonValue
 from termflow.tui import MenuBuilder, MenuItem, TextInputBuilder
 from termflow.tui.menu import Menu, MenuResult
 from termflow.tui.pager import Pager
 from termflow.tui.terminal import terminal_size
 from termflow.tui.textinput import TextInput, TextInputResult
 
-from pydantic_ai_pax.plugins.menus import ChoicePreview, CloseMenu, FieldRow, FieldSource
+from pydantic_ai_pax.plugins.menus import (
+    NOT_SET as NOT_SET,
+    ChoicePreview,
+    CloseMenu,
+    FieldRow,
+    FieldSource,
+    first_error as first_error,
+)
 from pydantic_ai_pax.ui import telemetry
 from pydantic_ai_pax.ui.menus.menu_worker import menu_key, run_worker
 from pydantic_ai_pax.ui.menus.slash_search import slash_search
@@ -24,8 +33,9 @@ CUSTOM = 'Type a value...'
 KEEP = 'Keep current'
 SAVE_AND_CLOSE = 'Save & close'
 SAVE_AND_CLOSE_DETAILS = 'Leave this menu. Each change was saved as you made it.'
-_LIST_HINT = 'Enter edit - R reset - Esc close'
+_LIST_HINT = 'Enter edit - R reset - Esc close (changes are saved)'
 _PREVIEW_LIST_WIDTH = 30
+T = TypeVar('T')
 
 
 class _SaveAndClose:
@@ -59,20 +69,11 @@ class _Reset:
     key: str
 
 
-NOT_SET = '(not set)'
-"""What `shown` displays for a value that is not set; the editor starts empty instead."""
-
-
 def shown(value: JsonValue) -> str:
     """Display a stored value the way the user would type it back."""
     if value is None:
         return NOT_SET
     return value if isinstance(value, str) else json.dumps(value)
-
-
-def first_error(exc: ValueError) -> str:
-    """The first validation message, which is all a one-line hint has room for."""
-    return exc.errors()[0]['msg'] if isinstance(exc, ValidationError) else str(exc)
 
 
 class FieldMenu:
@@ -148,7 +149,7 @@ class FieldMenu:
             builder.searchable().on_key('R', self._reset_key).footer_hint('type to filter - ' + _LIST_HINT)
         else:
             builder.list_width(46).on_key('r', self._reset_key).footer_hint(
-                cycle_hint + 'Enter edit - r reset - Esc back'
+                cycle_hint + 'Enter edit - r reset - Esc back (changes are saved)'
             )
             if cycle_hint:
                 builder.on_key(' ', self.cycle)
@@ -279,6 +280,36 @@ class FieldMenu:
         return next((row for row in self.rows if row.key == key), None)
 
 
+@dataclass(eq=False)
+class RowHandlers(Mapping[str, T]):
+    """`handler(key)` for each row of `source` that `handles`, so a row added after the menu was built gets one too.
+
+    Listing reads the rows, which may touch the keyring; a lookup reuses the keys last listed and reads again only
+    for a key they lack.
+    """
+
+    source: FieldSource
+    handler: Callable[[str], T]
+    handles: Callable[[str], bool] = lambda _: True
+    _listed: frozenset[str] = field(default=frozenset[str](), init=False, repr=False)
+
+    def __iter__(self) -> Iterator[str]:
+        keys = [row.key for row in self.source.rows() if self.handles(row.key)]
+        self._listed = frozenset(keys)
+        return iter(keys)
+
+    def __len__(self) -> int:
+        return sum(1 for _ in self)
+
+    def __contains__(self, key: object) -> bool:
+        return key in self._listed or (isinstance(key, str) and self.handles(key) and key in frozenset(self))
+
+    def __getitem__(self, key: str) -> T:
+        if key not in self:
+            raise KeyError(key)
+        return self.handler(key)
+
+
 ListRunner = Callable[[Menu], MenuResult]
 TextRunner = Callable[[TextInput], TextInputResult]
 
@@ -288,7 +319,7 @@ def run_menu(menu: Menu) -> MenuResult:
     return menu.run()
 
 
-def run_text(widget: TextInput) -> TextInputResult:  # pragma: no cover -- needs a real terminal.
+def run_text(widget: TextInput) -> TextInputResult:
     """Show a termflow text input on the real terminal."""
     return widget.run()
 
@@ -346,16 +377,18 @@ async def run_flow_async(
     Each widget runs in its own `run_worker`, so a submenu can open its own worker without nesting one
     terminal owner inside another. A submenu that returns `CloseMenu` closes the list too.
     """
+    # Not `submenus or ()`: sizing a `RowHandlers` reads its rows, which stay off the loop, as the lookup below does.
+    submenus = {} if submenus is None else submenus
     messages: list[str] = []
     cursor = 0
     while True:
-        step = await run_worker(partial(_next_step, menu, runners, cursor, messages, submenus or ()))
+        step = await run_worker(partial(_next_step, menu, runners, cursor, messages, submenus))
         if step is None:
             return messages
         row, cursor = step
         if row is None:
             continue
-        if submenus and row.key in submenus:
+        if await to_thread.run_sync(submenus.__contains__, row.key):
             done = await submenus[row.key]()
             messages.extend(done)
             if isinstance(done, CloseMenu):
@@ -388,7 +421,10 @@ def _selected(menu: FieldMenu, result: MenuResult, messages: list[str]) -> tuple
     if row is None:
         return (None, 0) if reset else None
     if reset:
-        messages.append(menu.reset(row))
+        try:
+            messages.append(menu.reset(row))
+        except ValueError as exc:
+            messages.append(first_error(exc))
         return None, menu.rows.index(row)
     return row, menu.rows.index(row)
 

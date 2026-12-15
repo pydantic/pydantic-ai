@@ -22,9 +22,6 @@ from .test_opensandbox_live import LIVE_IMAGE, live_capability
 
 @pytest.mark.skipif(os.name != 'posix', reason='needs a POSIX host')
 class TestFakeOpenSandboxBackend(WorkspaceBackendSuite):
-    @pytest.mark.skip(reason='the shell filesystem pages a large file at a command per 64 KiB; the live tier runs it')
-    async def test_large_file_round_trip(self, backend: WorkspaceBackend) -> None: ...
-
     @pytest.fixture
     def fresh_backend(self, server: FakeOpenSandbox, working_dir: str) -> Callable[[], WorkspaceBackend]:
         return lambda: OpenSandboxBackend(image='fake-image', connection=server.connection, working_dir=working_dir)
