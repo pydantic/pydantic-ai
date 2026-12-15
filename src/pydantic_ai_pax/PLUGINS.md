@@ -155,7 +155,7 @@ readable only by you. Do not put secrets in it: write `$VAR` or `${VAR}` in an
 `env` or `headers` value and Pax fills it from its own environment when it
 connects, so the file holds only the reference; a server whose variable is
 unset shows as `error` until you set it. Stdio server stderr goes to `mcp_logs/NAME.log` next to
-`mcp.json`, which `/mcp logs` reads. The file shape is:
+`mcp.json`, which `/mcp logs` reads and `/mcp remove` deletes. The file shape is:
 
 ```json
 {"servers": {"local": {"type": "stdio", "command": "uvx", "args": ["my-mcp-server"], "env": {"TOKEN": "$MY_TOKEN"}},
@@ -529,7 +529,7 @@ done
 
 **Conversation.** The current conversation ID goes to `session_id` beside the status
 file, and to `$XDG_STATE_HOME/pydantic-ai-pax/aoe/<id>` (default
-`~/.local/state/pydantic-ai-pax/aoe/<id>`, mode 0600). When AoE restarts the session,
+`~/.local/state/pydantic-ai-pax/aoe/<id>`, mode 0600), which deleting the conversation removes. When AoE restarts the session,
 Pax starts empty, so the plugin resumes the conversation recorded there and shows its
 history, as `/resume ID` does; `--resume`,
 `--continue` when it finds a session, `--session-id`, and `--fork-session` take precedence
@@ -1024,7 +1024,7 @@ With browser sign-in, the key row is hidden. Choosing it signs in right away,
 behind a waiting screen that Esc cancels, unless you are already signed in.
 Tokens belong to one endpoint, so choosing an Access you are not signed in for
 signs in again the same way. `/linear login` signs in again later,
-`/linear logout` signs out, and `/linear` shows whether you are signed in. Tokens
+`/linear logout` signs out, and `/linear` shows how Linear connects, key or sign-in. Tokens
 go to the keyring the way `/mcp` OAuth tokens do. Loading and prompts never open
 the browser: until you sign in, runs have no Linear tools and the session start
 says how to sign in.
@@ -1376,7 +1376,7 @@ The coding tools are a plugin too, and so are asking you multiple-choice
 questions mid-run, reading the repository's instruction file, and keeping the
 conversation inside the context window. These plugins are marked
 `(built-in)`, and the ones below not marked off are enabled unless you say otherwise. Built-ins load first, in
-the order listed below; `compaction` adds no instructions by default (its opt-in `search_history`, which runs only while `coder`'s `session_recall` is off, adds one ahead of `coder`'s), so `coder`'s guidance leads the system prompt; saved,
+the order listed below; `compaction` adds no instructions by default (its opt-in `search_history`, which runs only while `coder`'s `conversation_search` is off, adds one ahead of `coder`'s), so `coder`'s guidance leads the system prompt; saved,
 drop-in, and project plugins follow in name order. Registration order is also the
 order plugin instructions, renderers, and status segments are consulted in.
 `/plugins` and `/plugins list` stay alphabetical for scanning. Pax's plugin
@@ -1425,6 +1425,7 @@ settings using the former import paths are redirected to the new modules.
 | `web` (off until enabled) | `pydantic_ai_pax.builtin_plugins.web` | `{}` | this session in your browser; see [below](#web-this-session-in-your-browser) |
 | `workspaces` (off until enabled) | `pydantic_ai_pax.builtin_plugins.workspaces` | `{}` | checkouts for sessions of their own; see [below](#workspaces-checkouts-for-sessions-of-their-own) |
 | `sandbox` | `pydantic_ai_pax.builtin_plugins.sandbox` | `{}` | `/workspace` (deprecated alias `/sandbox`): runs a new conversation in a sandbox, a VM on this machine (`local smol` or `local boxlite`) or a cloud one, signed in to GitHub as your `gh` login; `/computer-use` lets the model use its desktop; `/workspace bubblewrap on\|off` saves `bubblewrap`, wrapping this folder's commands on Linux; see [Sandboxes](docs/reference.md#sandboxes-workspace), [Bubblewrap](docs/reference.md#bubblewrap-workspace-bubblewrap) and [Computer use](docs/reference.md#computer-use-computer-use) |
+| `spend_limits` (off until enabled) | `pydantic_ai_pax.builtin_plugins.spend_limits` | `{}` | stops a run or conversation once it has spent its budget, and shows the totals in the status row; see [below](#spend_limits-a-budget-per-run-or-conversation) |
 
 The hosted integrations (`github`, `slack`, `linear`, `notion`, `pylon`,
 `google_workspace`, `day_ai`, `ordinal`, `logfire_mcp`, `posthog`, and `grain`)
@@ -1501,7 +1502,10 @@ compatibility. Set `"sub_agents": true` in `/plugins configure coder` to opt in;
 explicit `false` remains an opt-out. **Unrestricted filesystem** in
 `/plugins configure coder` decides whether the file tools reach any path on this
 machine (`true`, the stock default) or only the launch directory (`false`). It
-saves `unrestricted_filesystem` in the `coder` declaration. Supplied agents are not rebuilt: their plugins
+saves `unrestricted_filesystem` in the `coder` declaration. Resetting a row (`R`) in that menu restores
+the launch's built-in value (`unrestricted_filesystem: true`, `agent_folders: ["agents"]`, and `sub_agents`
+as `STOCK_PLUGINS` or `DEFAULT_PLUGINS` sets it), not the model's default; the menu also has **Task control**
+(`task_control`) and **Instructions** (`instructions`) rows; Instructions opens a multi-line editor. Supplied agents are not rebuilt: their plugins
 are still run-level capabilities, so self-delegation requires binding `Coder` and
 the capabilities it should carry when constructing that agent.
 
@@ -1518,7 +1522,7 @@ coder` to keep a plain `delegate_task`. `open_stock_agent` turns it off; pass
 tagged `coder-task-control`, so a Pax build without it ignores a saved value
 instead of failing to load `coder`.
 
-`delegate_models` is an optional mapping from tool-facing keys to objects with `model`, optional
+`sub_agent_models` (saved as `delegate_models`, which older builds read) is an optional mapping from tool-facing keys to objects with `model`, optional
 `description`, and optional `settings` (the fields of `ModelSettingsForm`, except `base_url` and `api_key`, which are
 set in `/model settings`). For example,
 `{"custom": {"model": "chain:my-chain"}}` offers a user-defined `custom` menu option.
@@ -1534,7 +1538,7 @@ wrapped in `ReadOnlyWorkspace`). Sandbox and custom policy wrappers are rejected
 file tools and repository context use the selected directory. It inherits no plugin tools or
 parent history. Review is off by default and does not select a model. The settings are independently
 tagged `coder-delegate-models` and `coder-review-agent`, so older builds ignore them without
-deleting them. The [reference](docs/reference.md#delegate-models-and-review-directory) covers directory
+deleting them. The [reference](docs/reference.md#sub-agent-models-and-review-directory) covers directory
 selection and saved model chains.
 
 `require_verification=true` adds harness `RequireVerification` beside `Coder`, so a turn that
@@ -1545,14 +1549,14 @@ the requests are unchanged. The setting is tagged `coder-require-verification`, 
 ignore it without deleting it. The [reference](docs/reference.md#verifying-edits) covers what
 counts as an edit and a check, and the instruction the model gets.
 
-`session_recall=true` (the default) adds repo-scoped harness `ConversationSearch`
+`conversation_search=true` (the default) adds repo-scoped harness `ConversationSearch`
 (`search_conversation_history`) beside `Coder` in interactive sessions with persistence configured,
 covering this conversation (including messages dropped by compaction) and earlier unarchived saved
 sessions in the same repository and its verified worktrees (or the exact directory outside Git).
 While it is on only by default, earlier sessions are restricted to those held with the current model
 (excluding imported sessions with no recorded model), matching background naming's privacy default;
-saving `session_recall=true` in `/plugins configure coder` opts in to searching across all models in
-the repository, and `session_recall=false` omits the tool and its instructions. The setting is
+saving `conversation_search=true` in `/plugins configure coder` opts in to searching across all models in
+the repository, and `conversation_search=false` omits the tool and its instructions. The setting is
 tagged `coder-session-recall`, so older builds ignore a saved setting without deleting it.
 `open_stock_agent` has no session catalog or step store and leaves the tool out.
 
@@ -1774,7 +1778,7 @@ gets harness's `background_start`: it writes the summary in the background ahead
 when compaction is due; `/compact` without a focus uses a held summary, with a focus drops it, and
 unloading the plugin cancels one still running. With `search_history` on and saved sessions, it also binds harness
 `ConversationSearch(SnapshotHistorySource(<session step store>), scope='conversation')`, so the model
-can search what compaction dropped from the current conversation only; while `coder`'s `session_recall`
+can search what compaction dropped from the current conversation only; while `coder`'s `conversation_search`
 (on by default), another plugin, or a supplied agent already binds `ConversationSearch`, `compaction`
 yields to it via `plugins/compatibility.py` (`YIELDS`), so this setting only takes effect when none of
 those provides it, whatever the strategy. `/plugins disable compaction` turns automatic compaction, `/compact`,
@@ -2231,12 +2235,13 @@ A bare command that declares its menu (`host.command_menu`), such as `/set`, wou
 in a page, so `send` raises `ValueError` for it and nothing runs; send it with arguments instead.
 
 `SessionView(client)` follows the stream as the page does: `items` (the transcript, the running turn
-included), `running`, `questions`, `dialogs`, `notices` (command results), `last_turn` (how it ended,
-with its usage), and `session`. `wait(timeout=)` returns `'idle'` once no turn runs and nothing sent
-through the view is still queued, `'asking'` while a question or dialog waits (question requests whose
-IDs are in `ignoring=` do not count, though the view is not `'idle'` while one is open), `'timeout'`, or
-`'closed'` once the connection ended. `send`, `answer`, and `answer_dialog` go through the view so
-`wait` counts what they started or closed.
+included), `turn_items` (the items since the last turn the view saw start), `running`, `queue` (the
+input the server holds for later), `questions`, `dialogs`, `notices` (command results), `last_turn` (how
+it ended, with its usage), and `session`. `wait(timeout=)` returns `'idle'` once no turn runs, nothing
+sent through the view is still queued, and the server's queue is empty, `'asking'` while a question
+or dialog waits (question requests whose IDs are in `ignoring=` do not count, though the view is not
+`'idle'` while one is open), `'timeout'`, or `'closed'` once the connection ended. `send`, `answer`,
+and `answer_dialog` go through the view so `wait` counts what they started or closed.
 
 ### `workspaces`: checkouts for sessions of their own
 
@@ -2278,7 +2283,8 @@ repository, ref, branch, folder, creation time, teardown, and `conversation`, th
 orchestrator runs there, if any. Every Pax reads the same folders, so a workspace made in one
 session can be destroyed from another. `destroy` removes only a checkout named after the workspace
 directly inside the folder it was made in, through `git worktree remove`, which also refuses
-anything that is not a worktree.
+anything that is not a worktree. A `create` whose record fails to save, or is cancelled, removes its
+checkout and deletes its new branch.
 
 **From another plugin.** `pydantic_ai_pax.builtin_plugins.workspaces` exports `Workspaces`, what
 `/workspaces` calls, built from the kinds: `Workspaces(kinds=settings.kinds)`. Read the user's kinds
@@ -2287,7 +2293,8 @@ from `host.plugins` (the `workspaces` row's `settings`, a `WorkspacesSettings`).
 `base`), `attach(id, conversation)`, which records the session run there, and
 `destroy(id, live=host.live)`, which closes the live sessions in the checkout before it removes it
 (refusing, with none closed, when the session asking is one of them), each returning
-a `Workspace` record. A new backend implements `backend.Backend`: `create` and `destroy`.
+a `Workspace` record. A new backend implements `backend.Backend`: `create` and `destroy(workspace, *, branch=False)`,
+which with `branch=True`, as a failed or cancelled `create` calls it, also deletes the new branch.
 `configured(host.plugins)` builds that `Workspaces` from the loaded plugin's settings, or returns
 `None` while it is off.
 
@@ -2300,7 +2307,7 @@ there, so **New session** in that group starts one in the checkout. A search lis
 The web UI (`/web`, or `pax --web`) has an **Orchestrator** button in the sidebar, right below
 **New session**. It opens the orchestrator chat in the main pane; clicking a session goes back. The
 orchestrator is an agent of its own, separate from the session's: its own conversation, its own
-instructions (manage workspaces, give their agents tasks, watch, steer, report back, ask before
+instructions (manage workspaces, give their agents tasks, watch, follow up, report back, ask before
 destroying one, clean up saved sessions by archiving them), and only the tools below plus
 `ask_user_question`. It has no shell, file, code mode, or other Pax tools, and the session's agent,
 in the terminal or the browser, gets none of these.
@@ -2309,8 +2316,8 @@ It works over the `workspaces` plugin's registry and kinds, so it needs that plu
 off, the chat says so and **Enable workspaces** turns it on. It works for the whole Pax, not one
 session, so it runs on the model a new session starts with (`host.default_model()`: the saved
 default, which `/set model NAME` changes, else the agent's own). One turn runs at a time, with a small
-dot on the sidebar entry meanwhile; the stop button or Esc stops it, keeping what ran so far. **New
-chat** starts over; the workspaces stay.
+dot on the sidebar entry meanwhile. The chat takes no message until it ends; the stop button or Esc
+stops it, keeping what ran so far. **New chat** starts over; the workspaces stay.
 
 Each workspace gets one session, a live session of this Pax started in its checkout, which the
 sidebar lists under its repository with the others; you can open it and type there too. The
@@ -2332,9 +2339,9 @@ neither waits for nor cancels it; a later run that prompts the same workspace ta
 | `workspace_create(kind, repo='', ref='')` | a new workspace; nothing runs in it yet |
 | `workspace_destroy(workspace)` | stop following its session and remove it, closing its sessions when the checkout goes, only once the user confirmed (below) |
 | `session_start(workspace, prompt)` | open its session, starting one in the checkout if it has none, and send `prompt` |
-| `session_send(workspace, text)` | another prompt, queued behind a running turn |
+| `session_send(workspace, text)` | another prompt, queued behind a running turn, never steering it |
 | `session_read(workspace, last=5)` | in short: whether a turn runs, how the last one ended, what is asked, and the last items, each cut to 600 characters |
-| `session_wait(workspace, timeout=300)` | wait, up to an hour, until the turn ends (then its final answer), the session asks something, or an approval first waits for you; also names the other workspaces this run prompted that are still busy |
+| `session_wait(workspace, timeout=300)` | wait, up to an hour, until the turn ends (then its final answer, or its error), the session asks something, or an approval first waits for you; also names the other workspaces this run prompted that are still busy |
 | `session_interrupt(workspace)` | stop the running turn |
 | `session_answer(workspace, request, answers=None)` | answer a question request, not an approval (below); no `answers` declines |
 | `sessions_find(query='', project='', older_than_days=None, include_archived=False, limit=50)` | saved sessions of every project, from `host.sessions`, as a table: ID, title (with `(from Claude Code)` or `(from Codex)` for an imported one), project, worktree, last active, live state (`no` when not live), archived |
@@ -2347,9 +2354,9 @@ session, and archiving removes no folder or worktree; only `workspace_destroy` r
 that of a workspace the orchestrator made. Each change refreshes the sidebar.
 
 **Destroying asks you.** `workspace_destroy` refuses until an `ask_user_question` answer in the
-orchestrator's conversation picked the option `Destroy ID` for that workspace; the model is told to
-ask that way. Its questions show only in the orchestrator chat and only you answer them there,
-never the terminal, so the model cannot give the answer itself.
+orchestrator's current turn picked the option `Destroy ID`, without `Keep ID`, for that workspace;
+the model is told to ask that way. Its questions show only in the orchestrator chat and only you
+answer them there, never the terminal, so the model cannot give the answer itself.
 `session_start` and `session_send` send prompts only: a `/command` would run in the workspace's
 session with no one there to confirm it (`/workspaces destroy` there, for one), and a `!` shell line
 runs only in the terminal, so the tools refuse both before starting a session, and the model asks you
@@ -2358,8 +2365,9 @@ to run it yourself. A settings dialog you open in the page never shows to the or
 **Approving is yours.** An approval a workspace's session asks for waits for you in that
 session's page or the terminal: a tool call `/permissions` holds, a `requires_approval=True` tool's
 call, or a plan to leave plan mode with. `session_read` and `session_wait` report it as waiting for
-your approval, not as a question; `session_wait` returns for it once, then keeps waiting until you
-have answered and the session moves on. `session_answer` checks whether a request is such an approval
+your approval, not as a question, with the tool, action, and command or plan it would allow;
+`session_wait` returns for it once, then keeps waiting until you have answered and the session
+moves on. `session_answer` checks whether a request is such an approval
 and, when it is, returns a message saying only you can give it. The model is told to pass that on to
 you. It still sends the session prompts and reads its output, which can steer that session's model.
 
@@ -2398,6 +2406,7 @@ MCP server, acting as the account behind a token, each named `github_` plus the 
 settings menu. To change the settings later, run `/plugins configure github` or
 press `c` on it in `/plugins`. The same menu opens in the web UI's plugins
 panel, with the sign-in, key, and host steps shown as dialogs in the page.
+`/github` says where the token comes from, or why there is none.
 You never need to reinstall it.
 
 The menu is the [shared field editor](docs/writing-plugins.md#offer-a-settings-menu-def-settings_menuself)
@@ -2483,7 +2492,7 @@ The settings menu is full-screen with one row per setting. Up/Down moves, Space
 cycles eligible choices, Enter edits a row, `r` puts a row back to its default, and
 **Save & close** or Esc leaves. Each change is saved to the plugin's declaration as soon as you make it and applies
 from the next turn, without reloading. Run `/google_workspace` again at any time
-to change a setting or pick a different key. The same rows show in the
+to change a setting or pick a different key; `/google_workspace status` shows the key and options without opening it. The same rows show in the
 [web UI](#web-this-session-in-your-browser)'s plugins panel, where Access token key
 and Products have a **Change…** button: the key picker, the masked token prompt,
 and the products checklist open as dialogs in the page.
@@ -2547,7 +2556,7 @@ in, so only Member and Admin users with Pylon's `MCP Access` role can use it.
 
 Turning the plugin on opens its settings menu, like any plugin with a
 [settings menu](docs/writing-plugins.md#offer-a-settings-menu-def-settings_menuself). `c` in
-`/plugins`, `/plugins configure pylon`, and `/pylon` reopen it at any time to
+`/plugins` and `/plugins configure pylon` reopen it at any time to
 change anything, including the key. Press `/` to search the rows. Outside search,
 Space cycles eligible choices, Enter edits a row, and `R` restores its default.
 **Save & close** leaves the menu; Esc clears a filter first, then leaves. Each
@@ -2564,7 +2573,7 @@ the browser sign-in's waiting screen as dialogs in the page.
 | Read-only tools (`read_only`) | `false` | keep only the tools Pylon's server labels read-only |
 | Server instructions (`include_instructions`) | `true` | pass Pylon's own server instructions to the agent |
 
-`/pylon status` prints the current setup without opening the menu, and
+`/pylon` (or `/pylon status`) prints the current setup without opening the menu, and
 `/pylon key` goes straight to the key picker. A declaration can also carry the
 settings as JSON, since none of them are secret:
 
@@ -2656,7 +2665,7 @@ Tokens are kept out of plugin settings, which are stored in plaintext:
   browser opens right away, behind a waiting screen. Esc
   cancels it, and a failed sign-in is reported in the menu. `/day_ai login`
   signs in the same way at any time, `/day_ai logout` signs out, and `/day_ai`
-  shows whether you are signed in. Loading and prompts never open the browser:
+  shows whether you are signed in, or which key a key setup uses. Loading and prompts never open the browser:
   until you sign in, runs have no Day AI tools and the session start says how to
   sign in. Signing in applies to the next prompt, without a reload.
 
@@ -2736,7 +2745,7 @@ settings is left as it is.
 
 Turning it on (Space in `/plugins`, `/plugins enable slack`, or `/plugins add`),
 or pressing `c` on it in `/plugins`, opens its settings menu. `/plugins configure slack`
-reopens it later, with no reinstall. Press `/` to search. Outside search, Space
+reopens it later, with no reinstall, and `/slack` shows how Slack connects. Press `/` to search. Outside search, Space
 cycles eligible choices, Enter edits the highlighted row, and `R` resets it.
 **Save & close** closes; Esc clears a filter first, then closes. The same menu
 shows in the [web UI](#web-this-session-in-your-browser)'s Plugins panel, where
@@ -2891,7 +2900,7 @@ turning it on (Space in `/plugins`, or `/plugins enable grain`) opens its
 settings menu. Until you have closed the menu in the terminal once, changed a
 setting, or chosen the token source, loading it prints a line pointing there.
 
-`/grain`, `c` in `/plugins`, or `/plugins configure grain` opens the settings
+`c` in `/plugins` or `/plugins configure grain` opens the settings
 menu. Space cycles eligible choices, Enter edits a row, `r` resets it to its default,
 and Esc or **Save & close** leaves the menu. Each change is saved to the plugin's settings at once
 and applies to the next prompt. Reopen it any time to change a setting or pick a
@@ -2939,7 +2948,7 @@ the first of these that applies:
    again. Loading and prompts never open the browser: until you sign in, runs
    have no Grain tools and the session start says how to sign in.
 
-`/grain status` says which of the three this session uses. `/grain logout`
+`/grain` (or `/grain status`) says which of the three this session uses. `/grain logout`
 forgets the browser sign-in, so Grain has no tools until `/grain login`. It cannot revoke `GRAIN_ACCESS_TOKEN` (unset it,
 then `/plugins reload grain`) or a `/keys` entry (pick "No API key").
 
@@ -3050,6 +3059,8 @@ narrows it further, to the sites you list and their subdomains:
 /plugins add browser pydantic_ai_pax.builtin_plugins.browser '{"allowed_domains": ["example.com"]}'
 ```
 
+`/plugins configure browser` edits the same four settings in a menu.
+
 Neither is a security boundary. The allowlist bounds navigation and the requests a
 page's scripts use to send data (`fetch`, XHR, WebSocket, `sendBeacon`), not the
 images, scripts, styles and frames a page loads, so a page can still send data out
@@ -3116,6 +3127,63 @@ The plugin has no settings. To pass `Macroscope` options such as `base`, `comman
 or `timeout`, declare `pydantic_ai_harness.macroscope:Macroscope` under the same id
 (which replaces the built-in and its `/review` command, and is eager unless you add
 `"defer_loading": true`); `/plugins remove macroscope` brings the built-in back.
+
+### `spend_limits`: a budget per run or conversation
+
+`spend_limits` (`pydantic_ai_pax.builtin_plugins.spend_limits`) gives the agent harness's
+[`SpendLimits`](../pydantic_ai_harness/pydantic_ai_harness/spend_limits/README.md) capability,
+built with `SpendLimits.from_spec` from the budgets you save. It starts disabled; turning it on
+(Space in `/plugins`, or `/plugins enable spend_limits`) opens its settings menu, and `c` in
+`/plugins` or `/plugins configure spend_limits` opens it again.
+
+| Row | Setting | Default | Does |
+|---|---|---|---|
+| Budgets | `budgets` | `[]` | a JSON list of budgets, each with a `window` and a `usd` or `tokens` ceiling |
+| Unpriced models | `on_unpriced` | `zero` | what a response from a model with no known price does: `zero` counts it as $0 and marks the total, `raise` stops the run |
+
+Each budget takes these keys:
+
+| Key | Meaning |
+|---|---|
+| `window` | `run` (one prompt, with its tool calls and retries, but not its delegated tasks) or `conversation`; required |
+| `usd` | ceiling in US dollars, as a string or a number |
+| `tokens` | ceiling in total tokens |
+| `name` | tells apart two budgets on one window, such as a strict and a loose one |
+
+A task the model delegates with `delegate_task` runs as its own run and conversation, so it is not
+charged to the prompt or conversation that started it: a `self` delegate gets an allowance of its own,
+and a named agent that doesn't inherit `spend_limits` has none. One prompt that delegates can
+spend past its `run` ceiling. Turn delegation off (`/plugins configure coder`, `sub_agents`) to
+keep every request under one budget.
+
+A budget with neither ceiling only counts. `day`, `month` and `total` windows are refused when you
+save them: Pax keeps the counters in memory, so their counts would start again from zero whenever
+Pax restarts. For the same reason a `conversation` total covers what this live session spent on the
+conversation: resuming it after a restart or after its session closed idle (an hour with no
+activity), or changing these settings, starts its count again.
+Harness's own checks run when you save, too, so two `usd` ceilings on one counter are refused with
+the reason.
+
+```text
+/plugins add spend_limits pydantic_ai_pax.builtin_plugins.spend_limits '{"budgets": [{"usd": "2", "window": "run"}, {"usd": "10", "window": "conversation"}]}'
+```
+
+Prices come from [genai-prices](https://github.com/pydantic/genai-prices), one response at a
+time. Once a recorded response reaches a ceiling, the next model request is refused: the request
+that crossed it completes, so a total can end a little past its ceiling. The turn then fails with
+harness's `SpendLimitExceeded` message, such as `Budget 'default' exhausted for this run: spent
+$2.0125 of $2`, and a line pointing to `/plugins configure spend_limits`. A headless `pax -p` run
+prints the message on stderr and exits with status 1. The next prompt starts a new run, so a `run`
+budget applies to it afresh.
+
+The status row shows each budget's spend in the shown conversation against its ceiling, as
+`spend: run $0.0125/$2.0000, conversation $0.3100/$10.0000`; a token ceiling reads `1,050/5,000
+tokens`. A response with no known price, from a local or custom model, counts as $0 under
+`zero`, so a USD total is marked as a lower bound, `>=$0.0000/$2.0000 (1 unpriced)`; a token count
+is exact either way. With no
+budgets the plugin adds nothing to the row. The row's own [`cost`](docs/reference.md#usage-and-cost) figure is
+the retained history's price, which a rewind or compaction changes; these totals count every
+billed response and never go down.
 
 ## Managing plugins
 
@@ -3673,7 +3741,8 @@ What does not apply under `pax acp`:
 - `get_commands()`, `render()`, `render_task()`, `get_status_segments()`, `get_spinners()`,
   `get_side_panels()`, `get_logins()`, `settings_menu()`, and `configure()`
 - Shell-owned moments (`on_turn_start`, `on_turn_end`, `on_conversation_changed`, `on_conversation_deleted`,
-  `on_command_end`, `on_task_progress`, `on_fork_end`, `on_install_progress`, `on_transcript_selection`), so plugins
+  `on_history_replaced`, `on_command_end`, `on_task_progress`, `on_fork_end`, `on_install_progress`,
+  `on_transcript_selection`), so plugins
   that rely on them (such as `hooks`'s turn hooks, `persistence`, and `notifications`) are inert
 - Project `.pax/settings.json` declarations and overrides, including previously approved `project_hooks`
   (skipped before loading and rejected via `-x project_hooks`)

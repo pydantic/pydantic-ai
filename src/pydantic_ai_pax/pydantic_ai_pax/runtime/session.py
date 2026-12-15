@@ -94,6 +94,7 @@ from pydantic_ai_pax.runtime.capability_guard import CapabilitySetupError, raise
 from pydantic_ai_pax.runtime.git_command import without_api_keys
 from pydantic_ai_pax.runtime.memory import release_freed_memory_soon
 from pydantic_ai_pax.runtime.monty_cells import MONTY_CELL, MontyCell, MontyCellNotes, MontyCellPart
+from pydantic_ai_pax.runtime.peer_input import PeerInput
 from pydantic_ai_pax.runtime.pending_deferred import (
     PendingCheckpoint,
     PendingDeferred,
@@ -1303,6 +1304,10 @@ class Session(Generic[DepsT, OutputT]):
         summary: ConversationSummary | None = None,
     ) -> None:
         self.delegations: DelegationTasks | None = None
+        self.peer_input = PeerInput[DepsT]()
+        """Messages other local processes sent this session, which its runs read as peer data."""
+        self.reads_peer_input = not _would_flatten_group(plugins)
+        """Whether its last run read `peer_input`; one with a sole group capability cannot (#16708)."""
         self.runs_task: Callable[[DelegationTask], bool] = lambda record: record.status == 'running'
         """Whether a task of `delegations` runs for this session, so may run on its models; by default, any running one."""
         self.agent_folder: Path | None = None
@@ -1428,6 +1433,8 @@ class Session(Generic[DepsT, OutputT]):
         """Told the conversation so far, history included, after each model response of a streamed run."""
         self.on_usage_changed: Callable[[], None] | None = None
         """Told when recorded auxiliary usage or between-turn committed history changes, so the footer updates."""
+        self.on_history_replaced: Callable[[], Awaitable[None]] | None = None
+        """Told when the saved history changed other than by a turn adding to its end; the shell fires it to plugins."""
         self.on_context_window: Callable[[int], None] | None = None
         """Told the context window of each streamed request's model, when its profile knows one."""
         self.on_setup_error: Callable[[CapabilitySetupError], None] | None = None
@@ -1637,6 +1644,8 @@ class Session(Generic[DepsT, OutputT]):
             self._checkpoint.reset()
             self._auxiliary_usage.clear()
             self.unread_steering = []
+            # Peer messages were addressed to the conversation this replaces.
+            self.peer_input.pending.clear()
             telemetry.record('conversation cleared', messages=cleared)
             self.summary = ConversationSummary(id=conversation_id or str(uuid4()), workspace=self.workspace)
             if self.write_diffs is not None:
@@ -1704,6 +1713,7 @@ class Session(Generic[DepsT, OutputT]):
                 await to_thread.run_sync(self._copy_write_diffs, source.id, saved.id, copied)
             self._auxiliary_usage.clear()
             self.unread_steering = []
+            self.peer_input.pending.clear()
             if not truncated:
                 await self._copy_repl(source.id, self.summary.id)
             elif self.repl_states is not None:
@@ -1767,8 +1777,13 @@ class Session(Generic[DepsT, OutputT]):
             await self._checkpoint.drop()
         finally:
             self._running = False
+        await self._replaced()
+
+    async def _replaced(self) -> None:
         if self.on_usage_changed is not None:
             self.on_usage_changed()
+        if self.on_history_replaced is not None:
+            await self.on_history_replaced()
 
     async def compact_history(
         self,
@@ -1819,8 +1834,7 @@ class Session(Generic[DepsT, OutputT]):
             self._running = False
             await self._end_turn_models()
         if committed:
-            if self.on_usage_changed is not None:
-                self.on_usage_changed()
+            await self._replaced()
             release_freed_memory_soon()
         return result
 
@@ -1949,6 +1963,7 @@ class Session(Generic[DepsT, OutputT]):
                 await to_thread.run_sync(partial(self.write_diffs.bind_store, self._write_diff_store(), load=True))
             self._auxiliary_usage = {entry.source: entry for entry in loaded_auxiliary}
             self.unread_steering = []
+            self.peer_input.pending.clear()
             self._record_resumed = partial(
                 telemetry.record,
                 'conversation resumed',
@@ -2489,7 +2504,7 @@ class Session(Generic[DepsT, OutputT]):
         model: str | None = None,
         override_active: bool = False,
     ) -> tuple[str | None, Sequence[str], list[AgentCapability[DepsT]], Literal['new'] | None]:
-        """`_bind` for a prompt, plus its task reports and Pax's `LocalWorkspace`, and the run's `workspace`.
+        """`_bind` for a prompt, plus its task reports, peer messages and Pax's `LocalWorkspace`, and the run's `workspace`.
 
         The `workspace` is `'new'` when `previous` last worked in a local directory none of the run's `LocalWorkspace`s
         has as its root. With `usage_limits` (`run.request_limit`), the last request the limits allow answers instead
@@ -2512,6 +2527,7 @@ class Session(Generic[DepsT, OutputT]):
                     priority='asap' if text is None else 'when_idle',
                 )
             )
+        before_workspace = len(capabilities)
         workspace: Literal['new'] | None = None
         roots: set[str] | None = None
         if await self._add_local_workspace(capabilities):
@@ -2521,8 +2537,17 @@ class Session(Generic[DepsT, OutputT]):
         if roots is not None and _stale_local_workspace(previous, roots):
             # A conversation resumed from another directory: work in this session's.
             workspace = 'new'
-        if self.usage_limits is not None and not _would_flatten_group(capabilities):
-            capabilities.append(_FallbackWrapUp[DepsT]())
+        # Beside a sole group, an append makes core flatten it (#16708): such a session takes no peer messages.
+        self.reads_peer_input = not _would_flatten_group(capabilities)
+        if not self.reads_peer_input and (unread := len(self.peer_input.pending)):
+            # Taken while the last run could read them; this one never will, so they are dropped, not held.
+            self.peer_input.pending.clear()
+            logging.getLogger(__name__).warning('Dropped %d peer message(s) this run cannot read (#16708)', unread)
+        if self.reads_peer_input:
+            # Before the workspace, so a sandbox plugin listed earlier still supplies it.
+            capabilities.insert(before_workspace, self.peer_input)
+            if self.usage_limits is not None:
+                capabilities.append(_FallbackWrapUp[DepsT]())
         return run_model, override_models or session_models, capabilities, workspace
 
     async def _save_running_turn(
@@ -2559,9 +2584,32 @@ class Session(Generic[DepsT, OutputT]):
         """
         if self._running:
             raise RuntimeError('A conversation can only run one prompt at a time')
+        previous = self._messages
+        try:
+            result = await self._prompt(text, images=images, model=model, model_settings=model_settings)
+        except BaseException:
+            with move_on_after(5, shield=True):
+                await self._replaced_since(previous)
+            raise
+        await self._replaced_since(previous)
+        return result
+
+    async def _replaced_since(self, previous: Sequence[ModelMessage]) -> None:
+        """Report a turn whose compaction replaced messages it started with."""
+        if self._messages[: len(previous)] != previous:
+            await self._replaced()
+
+    async def _prompt(
+        self,
+        text: str | None,
+        *,
+        images: Sequence[BinaryContent],
+        model: str | None,
+        model_settings: AgentModelSettings[DepsT] | None,
+    ) -> AgentRunResult[OutputT]:
+        # Set synchronously, as `prompt` awaits this at once: an await here would open a window where a second
+        # prompt, `clear()` or `fork()` also sees no turn running and starts beside this one.
         self.typed_prompt = [*([text] if text else []), *images] if images else text
-        # Set synchronously: an await here would open a window where a second prompt, `clear()` or
-        # `fork()` also sees no turn running and starts beside this one.
         self._running = self._in_turn = True
         try:
             if model is not None:
@@ -2829,14 +2877,11 @@ class Session(Generic[DepsT, OutputT]):
     ) -> AsyncIterable[AgentStreamEvent]:
         """`events` as they pass, reported to the observers the shell set.
 
-        `on_usage` hears of each new response, `on_context_usage` of the context size, `on_stream_event` of each event.
+        `on_usage` and `on_context_usage` hear of each new response, `on_stream_event` of each event.
         """
         reported: ModelResponse | None = None
         async for event in events:
-            if self.on_usage is not None:
-                reported = self._report_usage(self.on_usage, ctx.messages, reported)
-            if self.on_context_usage is not None:
-                _report_context_usage(ctx.messages, self.on_context_usage)
+            reported = self._report_new_response(ctx.messages, reported)
             await self._checkpoint.observe(ctx.run_id, ctx.messages, event)
             self._record_write_diff(event)
             if self.on_stream_event is not None:
@@ -2845,15 +2890,15 @@ class Session(Generic[DepsT, OutputT]):
         self._accepting_steering = False
         self._run_context = None
 
-    def _report_usage(
-        self,
-        on_usage: Callable[[Sequence[ModelMessage]], None],
-        messages: list[ModelMessage],
-        reported: ModelResponse | None,
+    def _report_new_response(
+        self, messages: list[ModelMessage], reported: ModelResponse | None
     ) -> ModelResponse | None:
-        """Report a newly-seen latest response to `on_usage`, returning the newest reported response."""
+        """Tell `on_usage` and `on_context_usage` of a newly-seen latest response, returning the newest seen."""
         latest = next((m for m in reversed(messages) if isinstance(m, ModelResponse)), None)
-        if latest is not None and latest is not reported:
-            on_usage(messages)
-            return latest
-        return reported
+        if latest is None or latest is reported:
+            return reported
+        if self.on_usage is not None:
+            self.on_usage(messages)
+        if self.on_context_usage is not None:
+            _report_context_usage(messages, self.on_context_usage)
+        return latest
