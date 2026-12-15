@@ -180,11 +180,16 @@ def _computer_use_profile(model_name: str, profile: ModelProfile | None) -> Anth
     )
 
 
-def _without_env_custom_headers(auth: dict[str, str]) -> dict[str, str] | None:
-    """`default_headers` that drop the `ANTHROPIC_CUSTOM_HEADERS` the SDK adds, except the client's own lowercase `auth`.
+_SDK_PROTOCOL_HEADERS = frozenset({'accept', 'anthropic-version', 'content-type', 'user-agent'})
+"""Headers the SDK sets itself that carry no credential, so an `ANTHROPIC_CUSTOM_HEADERS` override of them is kept."""
+
+
+def _without_env_custom_headers(api_key: str) -> dict[str, str] | None:
+    """`default_headers` that drop the `ANTHROPIC_CUSTOM_HEADERS` the SDK adds, other than protocol headers.
 
     Those headers are meant for Anthropic and may hold its or another service's token, so a client pointed elsewhere
-    must not send them. Each is replaced under its own name, as the SDK's header layering is case-insensitive.
+    must not send them. Each is replaced under its own name, as the SDK's header layering is case-insensitive, and
+    `x-api-key` gets the client's own key back.
 
     The parse mirrors `AsyncAnthropic.__init__` in the SDK's `anthropic/_client.py` (checked against 1.15.0 and 2.21.0),
     which merges these headers under the caller's `default_headers`; keep the two in step on an SDK bump.
@@ -192,7 +197,12 @@ def _without_env_custom_headers(auth: dict[str, str]) -> dict[str, str] | None:
     env = os.environ.get('ANTHROPIC_CUSTOM_HEADERS', '')
     names = [line.partition(':')[0].strip() for line in env.split('\n') if ':' in line]
     # The SDK types `default_headers` as `str` values, but `build_headers` in `anthropic/_base_client.py` drops `omit`.
-    return cast(dict[str, str], {name: auth.get(name.lower(), omit) for name in names}) or None
+    headers = {
+        name: api_key if name.lower() == 'x-api-key' else omit
+        for name in names
+        if name.lower() not in _SDK_PROTOCOL_HEADERS and not name.lower().startswith('x-stainless-')
+    }
+    return cast(dict[str, str], headers) or None
 
 
 def _is_anthropic_origin(base_url: str) -> bool:
@@ -343,9 +353,7 @@ class AnthropicProvider(Provider[AsyncAnthropicClient]):
                 self._own_http_client = http_client
                 self._http_client_factory = create_async_httpx2_client
             default_headers = (
-                None
-                if base_url is None or _is_anthropic_origin(base_url)
-                else _without_env_custom_headers({'x-api-key': api_key})
+                None if base_url is None or _is_anthropic_origin(base_url) else _without_env_custom_headers(api_key)
             )
             self._client = AsyncAnthropic(
                 api_key=api_key, base_url=base_url, http_client=http_client, default_headers=default_headers

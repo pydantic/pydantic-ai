@@ -60,14 +60,20 @@ def test_anthropic_provider_with_env_base_url(monkeypatch: pytest.MonkeyPatch) -
     assert provider.base_url.rstrip('/') == custom_base_url.rstrip('/')
 
 
-_ENV_HEADERS = {'x-api-key': 'env-key', 'authorization': 'Bearer env-token', 'x-tenant': 'acme'}
+_ENV_HEADERS = {
+    'x-api-key': 'env-key',
+    'authorization': 'Bearer env-token',
+    'x-tenant': 'acme',
+    'anthropic-version': 'env',
+}
+_CUSTOM_HEADERS = {'x-api-key': 'api-key', 'authorization': None, 'x-tenant': None, 'anthropic-version': 'env'}
 
 
 @pytest.mark.parametrize(
     ('base_url', 'expected'),
     [
-        ('https://llm.example.com', {'x-api-key': 'api-key', 'authorization': None, 'x-tenant': None}),
-        ('http://api.anthropic.com', {'x-api-key': 'api-key', 'authorization': None, 'x-tenant': None}),
+        ('https://llm.example.com', _CUSTOM_HEADERS),
+        ('http://api.anthropic.com', _CUSTOM_HEADERS),
         ('https://api.anthropic.com:443', _ENV_HEADERS),
         (None, _ENV_HEADERS),
     ],
@@ -77,11 +83,13 @@ async def test_anthropic_provider_env_custom_headers(
 ) -> None:
     """`ANTHROPIC_CUSTOM_HEADERS` goes to Anthropic, never to a custom `base_url`, which gets the key passed in.
 
+    A protocol header such as `anthropic-version` keeps its override everywhere, as it carries no credential.
+
     Not a cassette test: cassettes scrub `authorization` and `x-` headers, so a mock transport records what was sent.
     """
     monkeypatch.setenv(
         'ANTHROPIC_CUSTOM_HEADERS',
-        'Authorization: Bearer env-token\nx-api-key: other-key\nX-Api-Key: env-key\nX-Tenant: acme',
+        'Authorization: Bearer env-token\nx-api-key: other-key\nX-Api-Key: env-key\nX-Tenant: acme\nAnthropic-Version: env',
     )
     sent: list[httpx2.Headers] = []
 
