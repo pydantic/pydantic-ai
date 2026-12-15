@@ -954,7 +954,11 @@ class TestConversationSearch:
             ConversationSearch(source, scope='conversation', search_when='never')  # pyright: ignore[reportArgumentType]
 
     def test_instructions_keep_events_out_of_memory_only_when_search_finds_everything(self, tmp_path: Path) -> None:
-        """An event the model does not save is lost for good when a search cannot reach it."""
+        """An event the model does not save is lost for good when a search cannot reach it.
+
+        Not a VCR test: the instruction text is chosen from the history source's configuration before any model request,
+        so no provider exchange exercises it.
+        """
 
         class WindowedSource:
             async def search(
