@@ -1498,8 +1498,9 @@ async def test_saved_threshold_tokens_loads_in_builds_with_and_without_the_featu
 async def test_a_strategy_chosen_in_the_menu_loads_in_builds_without_reset(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, chosen: str, feature: str | None
 ) -> None:
-    """Choosing `reset` or `sliding_window` tags it as it is saved, so a build without it summarizes instead of
-    failing to load `compaction`; `summarization` is saved untagged."""
+    """Choosing `reset` tags it as it is saved, so a build without it summarizes instead of failing to load
+    `compaction`; `sliding_window` is saved untagged as `truncation`, and `summarization` untagged, so such a build
+    keeps them."""
     store = SettingsStore(tmp_path / 'settings.db')
     with closing(sqlite3.connect(store.path)) as connection, connection:
         connection.execute(
