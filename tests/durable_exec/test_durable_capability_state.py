@@ -22,7 +22,7 @@ from pydantic_ai.capabilities import AbstractCapability, CapabilityState, Valida
 from pydantic_ai.durable_exec import JSON_CODEC
 from pydantic_ai.durable_exec._toolset import CallToolResult, wrap_tool_call_result
 from pydantic_ai.exceptions import ApprovalRequired, CallDeferred, ModelRetry, RunCancelled, ToolFailed, UserError
-from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart
+from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart, ToolCallPart, UserPromptPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.tools import ToolDefinition
 
@@ -362,3 +362,63 @@ async def test_a_replayed_change_to_state_no_capability_of_the_run_declares_rais
     assert str(exc_info.value) == snapshot(
         "A durable unit changed capability state 'recorded:Ledger.entries', but no capability of this run declares it: the worker that ran the unit must be built with the same capabilities, and `id`s, as the run's agent."
     )
+
+
+async def test_a_tool_call_made_inside_a_unit_records_its_changes_in_that_unit():
+    """A unit's tool call through the run's tool manager, as `SubAgents` makes, is recorded in that unit's result.
+
+    So a replay that returns the unit's recorded result without running it has the nested call's state change and
+    message, and a recovery that runs the unit again but takes the nested call's recorded result has them too.
+    """
+    journal: dict[tuple[str, int], object] = {}
+    inner_runs: list[str] = []
+
+    def build(ledger: Ledger) -> Agent[None, str]:
+        agent = _ledger_agent(journal, ledger, FunctionModel(_sequential_calls('outer')))
+
+        @agent.tool
+        async def outer(ctx: RunContext[None]) -> str:
+            ledger.entries(ctx).items.append('outer')
+            assert ctx.tool_manager is not None
+            await ctx.tool_manager.handle_call(ToolCallPart('inner', {}, tool_call_id='nested'))
+            return 'outer done'
+
+        @agent.tool
+        async def inner(ctx: RunContext[None]) -> str:
+            inner_runs.append('inner')
+            ledger.entries(ctx).items.append('inner')
+            ctx.enqueue('noted by inner')
+            return 'inner done'
+
+        return agent
+
+    async def run() -> tuple[list[list[str]], list[object]]:
+        ledger = Ledger()
+        result = await build(ledger).run('Go')
+        queued = [
+            part.content
+            for message in result.all_messages()
+            if isinstance(message, ModelRequest)
+            for part in message.parts
+            if isinstance(part, UserPromptPart) and part.content != 'Go'
+        ]
+        return ledger.reports, queued
+
+    # The nested call starts from the outer unit's change, so the two don't conflict.
+    first = await run()
+    assert first == ([['outer', 'inner']], ['noted by inner'])
+    [outer_key] = [key for key in journal if key[0].endswith('call_tool:outer')]
+    effects = JSON_CODEC.load(CallToolResult, journal[outer_key]).side_effects
+    assert effects is not None
+    assert effects.capability_state == {
+        'Ledger.entries': CapabilityStateWrite(base={'items': []}, value={'items': ['outer', 'inner']})
+    }
+
+    # A replay returns the outer unit's recorded result without running it, or the nested call.
+    assert await run() == first
+    assert inner_runs == ['inner']
+
+    # A recovery that runs the outer unit again takes the nested call's recorded result.
+    del journal[outer_key]
+    assert await run() == first
+    assert inner_runs == ['inner']

@@ -844,6 +844,63 @@ async def test_prefect_durability_copy_capability_state_survives_cached_tool_tas
     assert tool_runs == [1, 2]
 
 
+async def test_prefect_durability_a_tool_call_made_inside_a_task_records_its_state_change_in_that_task() -> None:
+    """A tool task's call through the run's tool manager records its change in that task's result.
+
+    So a flow run that takes the outer task from the cache, without running it or the nested call, has the change. The
+    nested call starts from the outer task's own change, so the two don't conflict on the first run either.
+    """
+    counter = _CopyCalls()
+    inner_runs: list[str] = []
+
+    async def outer(ctx: RunContext[None]) -> str:
+        counter.counts(ctx).append('outer')
+        assert ctx.tool_manager is not None
+        await ctx.tool_manager.handle_call(ToolCallPart('inner', {}, tool_call_id='nested'))
+        return 'outer done'
+
+    async def inner(ctx: RunContext[None]) -> str:
+        inner_runs.append('inner')
+        counter.counts(ctx).append('inner')
+        return 'inner done'
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('outer', {}, tool_call_id='call-outer')])
+        return ModelResponse(parts=[TextPart('done')])
+
+    class _Reports(AbstractCapability[None]):
+        async def after_run(self, ctx: RunContext[None], *, result: AgentRunResult[str]) -> AgentRunResult[str]:
+            reports.append(list(counter.counts(ctx)))
+            return result
+
+    reports: list[list[str]] = []
+    agent = Agent(
+        FunctionModel(model),
+        name='prefect_durability_nested_copy_state',
+        deps_type=type(None),
+        tools=[outer, inner],
+        capabilities=[
+            counter,
+            _Reports(),
+            PrefectDurability(tool_task_config=TaskConfig(cache_policy=PrefectAgentInputs())),
+        ],
+    )
+    prompt = f'Nest {uuid.uuid4()}'
+
+    @flow(name='test_prefect_durability_nested_copy_state')
+    async def run_durable_agent() -> str:
+        return (await agent.run(prompt)).output
+
+    assert await run_durable_agent() == 'done'
+    assert reports == [['outer', 'inner']]
+    assert inner_runs == ['inner']
+    # The second flow run takes the outer task's result from the cache, the nested call's change included.
+    assert await run_durable_agent() == 'done'
+    assert reports == [['outer', 'inner']] * 2
+    assert inner_runs == ['inner']
+
+
 @pytest.mark.parametrize(
     ('rebuilt', 'difference'),
     [
