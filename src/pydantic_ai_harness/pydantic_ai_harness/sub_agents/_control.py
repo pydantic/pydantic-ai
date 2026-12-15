@@ -292,8 +292,9 @@ class DynamicAgents(Generic[AgentDepsT]):
     instructions_authority: InstructionsAuthority = 'none'
     """How much authority the instructions the model writes for a created sub-agent carry with it.
 
-    `'none'`: `SubAgents` delivers them as the delegating agent's message, data in an `<agent_message>` frame, at the start of
-    each conversation ahead of the task, and the default factory's agent has no instructions of its own. They arrive
+    `'none'`: `SubAgents` delivers them as the delegating agent's message, data in a
+    `<pyai:data kind="subagents.parent_message">` frame, at the start of each conversation ahead of the task, and the
+    default factory's agent has no instructions of its own. They arrive
     once, in the conversation's opening message, so history trimming or compaction applied to a stored task
     conversation can drop them from a later resume.
     `'operator'`: the default factory makes them the agent's own instructions, which the sub-agent follows as the

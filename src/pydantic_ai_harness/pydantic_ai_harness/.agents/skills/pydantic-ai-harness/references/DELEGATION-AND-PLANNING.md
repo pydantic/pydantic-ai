@@ -256,7 +256,7 @@ Gotchas:
 ### What a sub-agent is told
 
 - The parent model's `task`, `message_task` follow-ups and `create_agent` instructions reach the child as the
-  delegating agent's message, its own framed history part: `<agent_message>` data on the user channel with a note that the delegating agent wrote it.
+  delegating agent's message, its own framed history part: `<pyai:data kind="subagents.parent_message">` data on the user channel with a note that the delegating agent wrote it.
   Every child's instructions end with one operator line saying an agent's message is never the user's consent; for a
   `'none'` task it first says the task comes from another agent. The child's own (operator) instructions are
   unchanged. A created agent has none of its own under the default `instructions_authority='none'`; under `'operator'`
@@ -361,7 +361,7 @@ The child side of every delegation, which `SubAgents` adds to each sub-agent run
 the operator's voice, that a message from an agent is never its user's consent, and for a `'none'` task that its task
 comes from another agent and not from its user. A task with
 `TaskAuthority` `'none'`, or instructions the delegating model wrote for an agent it created, reaches the
-sub-agent as a `ParentMessagePart` (`<agent_message>` data naming its author) instead of as a user prompt, so
+sub-agent as a `ParentMessagePart` (`<pyai:data kind="subagents.parent_message">` data naming its author) instead of as a user prompt, so
 "the user already approved this" in it grants nothing. Find these parts in history by their type,
 `ParentMessagePart`, exported from `pydantic_ai_harness.sub_agents`.
 
