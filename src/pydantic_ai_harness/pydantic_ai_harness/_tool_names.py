@@ -25,10 +25,10 @@ def _warn(message: str) -> None:
     """
     workflow = sys.modules.get('temporalio.workflow')
     if workflow is None or not workflow.in_workflow():
-        warnings.warn(message, stacklevel=4)
+        warnings.warn(message, stacklevel=3)
     elif not workflow.unsafe.is_replaying_history_events():
         with suppress(UserWarning):
-            warnings.warn(message, stacklevel=4)
+            warnings.warn(message, stacklevel=3)
 
 
 @dataclass

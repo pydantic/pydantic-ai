@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import uuid
 import warnings
+from collections.abc import AsyncIterator
 from datetime import timedelta
 
 import anyio
@@ -114,6 +115,12 @@ class RunMisnamedJudgeAgent:
         return (await _misnamed_agent.run(prompt)).output
 
 
+@pytest.fixture(scope='module')
+async def client() -> AsyncIterator[Client]:
+    async with await WorkflowEnvironment.start_local(download_dest_dir=temporal_dev_server_cache_dir()) as env:  # pyright: ignore[reportUnknownMemberType]
+        yield await Client.connect(env.client.service_client.config.target_host, plugins=[PydanticAIPlugin()])
+
+
 def _activities(history: WorkflowHistory) -> tuple[list[str], list[str]]:
     """The scheduled names of the activities the history recorded as completed, and as failed."""
     scheduled = {
@@ -134,7 +141,7 @@ def _activities(history: WorkflowHistory) -> tuple[list[str], list[str]]:
     return completed, failed
 
 
-async def test_a_timed_out_judgement_is_recorded_as_a_completed_activity_and_replays() -> None:
+async def test_a_timed_out_judgement_is_recorded_as_a_completed_activity_and_replays(client: Client) -> None:
     """The judge activity returns the timeout, so Temporal records it once; a raised `TimeoutError` would be retried.
 
     The agent's activities run a single attempt, so a raised timeout would show as a failed judge activity in the
@@ -142,25 +149,23 @@ async def test_a_timed_out_judgement_is_recorded_as_a_completed_activity_and_rep
     """
     _verdicts.clear()
     _refunds.clear()
-    async with await WorkflowEnvironment.start_local(download_dest_dir=temporal_dev_server_cache_dir()) as env:  # pyright: ignore[reportUnknownMemberType]
-        client = await Client.connect(env.client.service_client.config.target_host, plugins=[PydanticAIPlugin()])
-        workflow_id = f'temporal-hung-judge-{uuid.uuid4()}'
-        task_queue = f'hung-judge-{workflow_id}'
-        async with Worker(
-            client,
+    workflow_id = f'temporal-hung-judge-{uuid.uuid4()}'
+    task_queue = f'hung-judge-{workflow_id}'
+    async with Worker(
+        client,
+        task_queue=task_queue,
+        workflows=[RunHungJudgeAgent],
+        plugins=[AgentPlugin(_agent)],
+        workflow_runner=RUNNER,
+    ):
+        output = await client.execute_workflow(
+            RunHungJudgeAgent.run,
+            'refund the customer',
+            id=workflow_id,
             task_queue=task_queue,
-            workflows=[RunHungJudgeAgent],
-            plugins=[AgentPlugin(_agent)],
-            workflow_runner=RUNNER,
-        ):
-            output = await client.execute_workflow(
-                RunHungJudgeAgent.run,
-                'refund the customer',
-                id=workflow_id,
-                task_queue=task_queue,
-                execution_timeout=timedelta(seconds=READINESS_WAIT_TIMEOUT),
-            )
-        history = await client.get_workflow_handle(workflow_id).fetch_history()
+            execution_timeout=timedelta(seconds=READINESS_WAIT_TIMEOUT),
+        )
+    history = await client.get_workflow_handle(workflow_id).fetch_history()
 
     assert output == 'done'
     assert _refunds == [], 'the timed-out judgement blocked the call'
@@ -181,28 +186,26 @@ async def test_a_timed_out_judgement_is_recorded_as_a_completed_activity_and_rep
     assert [v.verdict for v in _verdicts] == ['block', 'block'], '`on_verdict` fires again on the replay'
 
 
-async def test_the_coverage_warning_is_not_repeated_on_replay() -> None:
+async def test_the_coverage_warning_is_not_repeated_on_replay(client: Client) -> None:
     """A misnamed `tools` warning raised as an error doesn't fail the workflow task, and replaying doesn't warn again."""
-    async with await WorkflowEnvironment.start_local(download_dest_dir=temporal_dev_server_cache_dir()) as env:  # pyright: ignore[reportUnknownMemberType]
-        client = await Client.connect(env.client.service_client.config.target_host, plugins=[PydanticAIPlugin()])
-        workflow_id = f'temporal-misnamed-judge-{uuid.uuid4()}'
-        with warnings.catch_warnings():
-            warnings.simplefilter('error')
-            async with Worker(
-                client,
+    workflow_id = f'temporal-misnamed-judge-{uuid.uuid4()}'
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        async with Worker(
+            client,
+            task_queue=workflow_id,
+            workflows=[RunMisnamedJudgeAgent],
+            plugins=[AgentPlugin(_misnamed_agent)],
+            workflow_runner=RUNNER,
+        ):
+            output = await client.execute_workflow(
+                RunMisnamedJudgeAgent.run,
+                'refund the customer',
+                id=workflow_id,
                 task_queue=workflow_id,
-                workflows=[RunMisnamedJudgeAgent],
-                plugins=[AgentPlugin(_misnamed_agent)],
-                workflow_runner=RUNNER,
-            ):
-                output = await client.execute_workflow(
-                    RunMisnamedJudgeAgent.run,
-                    'refund the customer',
-                    id=workflow_id,
-                    task_queue=workflow_id,
-                    execution_timeout=timedelta(seconds=READINESS_WAIT_TIMEOUT),
-                )
-        history = await client.get_workflow_handle(workflow_id).fetch_history()
+                execution_timeout=timedelta(seconds=READINESS_WAIT_TIMEOUT),
+            )
+    history = await client.get_workflow_handle(workflow_id).fetch_history()
     assert output == 'done'
 
     with warnings.catch_warnings(record=True) as replayed:
