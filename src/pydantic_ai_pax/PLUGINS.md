@@ -739,7 +739,9 @@ Each entry takes:
   left out.
 - `timeout`: seconds, `60` by default, before the command is stopped.
 - `pin`: in a project's table, run a list command's program or script from a copy of
-  the approved bytes; off by default (see below). A string command cannot set it.
+  the approved bytes; off by default (see below). A string command, or your own
+  table, cannot set it, and Pax 0.81 and earlier reject a project table that sets
+  it, so they do not start in that repository.
 
 Commands run one after another in the session's folder. A project's list
 command whose program is a relative path containing a `/`, such as
@@ -802,8 +804,9 @@ subfolders (keep a pinned script in a small folder of its own) unless that is
 the project's top folder. Pinning holds or refuses: a pinned command with no
 such program or script, such as one with an option before its script
 (`["bash", "-e", "guard.sh"]`; use `set -e` inside instead), one that is a
-symlink, or one in your own `hooks` table, does not run: it is refused like a
-changed file. Its `$0` or `__file__` is
+symlink, does not run: it is refused like a changed file. The copies are in
+Pax's state folder under `hooks/`, removed once the command ends; one left by a
+Pax that was killed mid-run can be deleted. Its `$0` or `__file__` is
 that copy's path, so a script that finds the project or a top-level sibling
 from its own path, or a program that finds files beside it, such as
 `.venv/bin/python`, breaks when pinned. Nor does the approval cover a program outside the project,

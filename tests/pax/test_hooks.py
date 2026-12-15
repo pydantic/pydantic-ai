@@ -858,13 +858,11 @@ async def test_a_pinned_command_with_nothing_to_copy_does_not_run(
     assert refusal in ' '.join(output.getvalue().split()) and (repo / 'generated.txt').exists()
 
 
-async def test_pin_needs_a_project_table_and_an_argv(tmp_path: Path) -> None:
+def test_pin_needs_a_project_table_and_an_argv() -> None:
     with pytest.raises(ValidationError, match='`pin` needs an argv list'):
         HookCommand.model_validate({'command': 'sh x.sh', 'pin': True})
-    output = io.StringIO()
-    plugin = hooks_plugin(tmp_path, {'turn_end': [{'command': ['touch', 'ran'], 'pin': True}]}, output)
-    await plugin.dispatch(TurnEnd(text='hello', outcome='completed'))
-    assert "pin works only in a project's hooks table" in output.getvalue() and not (tmp_path / 'ran').exists()
+    with pytest.raises(ValidationError, match="`pin` applies only to a project's `hooks` table"):
+        HooksSettings.model_validate({'turn_end': [{'command': ['sh', 'x.sh'], 'pin': True}]})
 
 
 @pytest.mark.parametrize('script', ['scripts/where.py', 'where.py'])

@@ -122,6 +122,14 @@ class HooksSettings(HookTable):
     """The folder holding `.pax` (or `.clai`) for a project's table. It runs only in sessions under that folder, since
     the approval is saved with your settings, which every repository shares."""
 
+    @model_validator(mode='after')
+    def _pin_only_in_a_project(self) -> 'HooksSettings':
+        if self.project is None and any(
+            command.pin for event in get_args(HookEvent) for command in self.commands(event)
+        ):
+            raise ValueError("`pin` applies only to a project's `hooks` table")
+        return self
+
     def project_files(self, workspace: Path | None = None) -> list[Path]:
         """The project files the table's commands run, by `command_files` from the project folder and `workspace`.
 

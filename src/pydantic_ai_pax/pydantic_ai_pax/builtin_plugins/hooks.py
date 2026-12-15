@@ -317,9 +317,7 @@ class HooksPlugin(Plugin[HooksSettings, DepsT]):
         if (batch := _batch_refusal(command, argv, args)) is not None:
             return HookRun(outcome=refused, stderr=batch)
         if self.root is None:
-            return (
-                HookRun(outcome=refused, stderr="pin works only in a project's hooks table.") if command.pin else argv
-            )
+            return argv
         try:
             checked = await anyio.to_thread.run_sync(self._verified, command, argv, self.root, copies)
         except _Unpinned as exc:
@@ -338,8 +336,8 @@ class HooksPlugin(Plugin[HooksSettings, DepsT]):
     ) -> Path | str | list[str]:
         """The first project file `command`, run as `argv`, runs without the contents `/plugins enable` approved.
 
-        Else what to run, by `_pinned` when pinned, with `copies` set. A word the tool call filled is the call's, such as a file it edits, so only
-        words left as written count.
+        Otherwise the argv to run: `_pinned`'s copy when `copies` is set, else `argv` as it is. A word the tool call
+        filled is the call's, such as a file it edits, so only words left as written count.
         """
         configured = command.command
         if isinstance(configured, list):
