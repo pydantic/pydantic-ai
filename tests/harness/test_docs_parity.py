@@ -214,6 +214,7 @@ _CAPABILITY_PAGE_META = {
     'announce-current-time.md': ('announce_current_time', 'Announce Current Time'),
     'subagents.md': ('sub_agents', 'Sub-agents'),
     'peers.md': ('peers', 'Peers'),
+    'annotations.md': ('annotations', 'Annotations'),
     'timers.md': ('timers', 'Timers'),
     'dynamic-workflow.md': ('dynamic_workflow', 'Dynamic Workflow'),
     'planning.md': ('planning', 'Planning'),
