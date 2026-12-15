@@ -331,10 +331,7 @@ async def test_a_unit_that_ends_with_an_outcome_records_the_state_it_changed(out
         ledger.entries(ctx).items.append('changed')
         raise outcome
 
-    try:
-        await agent.run('Go')
-    except RunCancelled:
-        pass  # The run ends with the cancellation; what matters is what the unit recorded.
+    await agent.run('Go')
 
     [payload] = [payload for (name, _), payload in journal.items() if 'call_tool' in name]
     effects = JSON_CODEC.load(CallToolResult, payload).side_effects

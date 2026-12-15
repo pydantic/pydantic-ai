@@ -363,6 +363,34 @@ async def test_a_per_step_capability_copied_again_on_a_later_step_keeps_one_live
     assert len(seen_by_tool) == 3
 
 
+async def test_a_per_step_wrapper_copied_again_on_a_later_step_keeps_one_live_copy_of_what_it_wraps() -> None:
+    registered = Registered(id='registered', description='Counts requests.', defer_loading=True)
+    wrapper = WrapperCapability[None](wrapped=registered)
+    seen_by_tool: list[int] = []
+
+    def factory(ctx: RunContext[None]) -> AbstractCapability[None] | None:
+        # The wrapper is dropped on the second step and returned again on the third, so what it wraps is copied twice.
+        return None if ctx.run_step == 1 else wrapper
+
+    agent = Agent(
+        FunctionModel(_calls('ping', 3)),
+        capabilities=[DynamicCapability[None](factory, per_run_step=True)],
+        deps_type=type(None),
+    )
+
+    @agent.tool
+    def ping(ctx: RunContext[None]) -> str:
+        requests = registered.requests(ctx)
+        requests.seen += 1
+        seen_by_tool.append(requests.seen)
+        return 'pong'
+
+    await agent.run('hi')
+
+    # No call raised for two live copies: the dropped wrapper's copy of `registered` was retired with it.
+    assert len(seen_by_tool) == 3
+
+
 async def test_reading_state_outside_a_run_raises() -> None:
     counter = CallCounter()
     ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
