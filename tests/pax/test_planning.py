@@ -1,7 +1,6 @@
 """The `planning` built-in keeps one plan per saved conversation and draws it after each change."""
 
 import io
-import sqlite3
 import stat
 from collections.abc import AsyncIterable, AsyncIterator
 from pathlib import Path
@@ -39,7 +38,7 @@ from pydantic_ai_harness.planning import (
     SqlitePlanStore,
     TaskStatus,
 )
-from pydantic_ai_harness.step_persistence.conversations import ConversationSummary, SqliteSessionStore
+from pydantic_ai_harness.step_persistence.conversations import SqliteSessionStore
 from pydantic_ai_pax import DEFAULT_PLUGINS, chat
 from pydantic_ai_pax.app import create_stock_agent
 from pydantic_ai_pax.builtin_plugins.planning import PLAN_DATABASE, PlanningPlugin, PlanPanels, render_plan_panel
@@ -48,13 +47,7 @@ from pydantic_ai_pax.commands import Commands
 from pydantic_ai_pax.config import PluginSettings, Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.plugins import (
-    ConversationDeleted,
-    LoadedPlugin,
-    PluginHost,
-    SessionStart,
-    load_plugin,
-)
+from pydantic_ai_pax.plugins import ConversationDeleted, LoadedPlugin, PluginHost, SessionStart, load_plugin
 from pydantic_ai_pax.plugins.loader import PluginLoader
 from pydantic_ai_pax.runtime.session import Session
 from pydantic_ai_pax.runtime.session_runtime import create_shell
@@ -64,7 +57,6 @@ from pydantic_ai_pax.ui.menus.session_browser import SessionBrowser
 from pydantic_ai_pax.ui.rendering.rendering import StreamRenderer
 
 from .._timeouts import READINESS_WAIT_TIMEOUT
-from .test_plugin_loader import Catalog
 
 REUSED_ID = '0b4f5d8e-3c1a-4e6b-9f2d-7a8c9b0d1e2f'
 
@@ -119,7 +111,7 @@ class Script:
 class Shell:
     """A saved session with the `planning` plugin loaded, drawing what the plugin renders."""
 
-    def __init__(self, tmp_path: Path, script: Script, *, settings_database: Path | None, saved: bool = True) -> None:
+    def __init__(self, tmp_path: Path, script: Script, *, settings_database: Path | None) -> None:
         self.output = io.StringIO()
         self.console = Console(file=self.output, width=60, color_system=None)
         self.session = Session(
@@ -135,7 +127,6 @@ class Shell:
             settings={},
             conversation=self.session,
             settings_database=settings_database,
-            sessions=Catalog() if saved else None,
         )
         self.plugin: LoadedPlugin[None] = load_plugin(PlanningPlugin, host)
         self.session.plugins = self.plugin.capabilities
@@ -706,69 +697,3 @@ async def test_a_plan_event_naming_another_planning_shows_the_runs_own_plan_pane
     await panels.on_event(ctx, event=event)
 
     assert [item.content for item in panels.take('call') or ()] == ['Real step']
-
-
-async def test_plans_of_conversations_deleted_while_planning_was_off_go_at_the_next_start(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Not a VCR test: local SQLite session and plan stores, with no model request."""
-    script = Script()
-    settings_database = tmp_path / 'config.db'
-    shells = [Shell(tmp_path, script, settings_database=settings_database) for _ in range(2)]
-    for shell in shells:
-        await shell.start()
-        await shell.session.prompt('plan')
-    deleted, kept = (shell.session.conversation_id for shell in shells)
-    conversations = SqliteSessionStore(database=tmp_path / 'sessions.db')
-    await conversations.delete(source=(await conversations.get(conversation_id=deleted)).summary)
-
-    await Shell(tmp_path, script, settings_database=settings_database).start()
-    database = str(tmp_path / PLAN_DATABASE)
-    assert await SqlitePlanStore(database, session=deleted).get_items() == []
-    assert len(await SqlitePlanStore(database, session=kept).get_items()) == len(PLAN)
-
-    async def missed(self: SqliteSessionStore, **kwargs: object) -> list[ConversationSummary]:
-        return []
-
-    # A conversation the listing misses, as one saved while it pages, is looked up before its plan goes.
-    monkeypatch.setattr(SqliteSessionStore, 'listing', missed)
-    await Shell(tmp_path, script, settings_database=settings_database).start()
-    assert len(await SqlitePlanStore(database, session=kept).get_items()) == len(PLAN)
-
-
-async def test_a_sweep_that_fails_still_loads_planning(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Not a VCR test: local SQLite session and plan stores, with no model request."""
-    script = Script()
-    settings_database = tmp_path / 'config.db'
-    first = Shell(tmp_path, script, settings_database=settings_database)
-    await first.start()
-    await first.session.prompt('plan')
-
-    async def busy(self: SqliteSessionStore, **kwargs: object) -> list[ConversationSummary]:
-        raise sqlite3.OperationalError('database is locked')
-
-    monkeypatch.setattr(SqliteSessionStore, 'listing', busy)
-    second = Shell(tmp_path, script, settings_database=settings_database)
-    await second.start()
-    await second.session.prompt('read')
-    assert 'No plan yet.' in script.results[-1], 'the plan tools are there'
-
-
-async def test_a_host_that_saves_no_conversations_keeps_every_plan(tmp_path: Path) -> None:
-    """Not a VCR test: local SQLite session and plan stores, with no model request."""
-    script = Script()
-    settings_database = tmp_path / 'config.db'
-    first = Shell(tmp_path, script, settings_database=settings_database)
-    await first.start()
-    await first.session.prompt('plan')
-    unsaved = 'not-saved'
-    database = str(tmp_path / PLAN_DATABASE)
-    await SqlitePlanStore(database, session=unsaved).set_items([PlanItem(id='a', content='Keep')])
-
-    await Shell(tmp_path, script, settings_database=settings_database, saved=False).start()
-    assert len(await SqlitePlanStore(database, session=unsaved).get_items()) == 1, 'it may be a live unsaved one'
-    second = Shell(tmp_path, script, settings_database=settings_database)
-    await second.plugin.dispatch(SessionStart(agent=Agent(TestModel()), reason='reloaded'))
-    assert len(await SqlitePlanStore(database, session=unsaved).get_items()) == 1, 'only a startup sweeps'
-    await second.start()
-    assert await SqlitePlanStore(database, session=unsaved).get_items() == []

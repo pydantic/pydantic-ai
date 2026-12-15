@@ -1184,34 +1184,39 @@ class SessionPlugins(Generic[DepsT]):
             if other != entry.name
         ]
         enabled = [
-            self._credentials(other)
+            self._credentials(other) or ()
             for other in self.entries()
             if other.name != entry.name and other.loaded is None and other.declaration.enabled
         ]
         kept = [_account(credential) for listed in (*loaded, *enabled) for credential in listed]
-        forgotten = [credential for credential in self._credentials(entry) if _account(credential) not in kept]
+        owned = self._credentials(entry)
+        if owned is None:  # The declaration still goes.
+            self._console.print(
+                f'Could not read the sign-ins {entry.name} keeps; sign out of its services yourself.',
+                style=theme.color(theme.WARNING),
+                markup=False,
+            )
+            owned = ()
+        forgotten = [credential for credential in owned if _account(credential) not in kept]
         await to_thread.run_sync(_forget, forgotten)
         return bool(forgotten)
 
-    def _credentials(self, entry: PluginEntry[DepsT]) -> Sequence[KeySlot | SignInMethod]:
+    def _credentials(self, entry: PluginEntry[DepsT]) -> Sequence[KeySlot | SignInMethod] | None:
         """The `Plugin.credentials` remove forgets: a loaded plugin's, or one a module declaration names.
 
-        A drop-in file, a Git checkout or a project's declaration that is not loaded is not imported.
+        A drop-in file, a Git checkout or a project's declaration that is not loaded is not imported. `None` when
+        the declaration no longer imports.
         """
         if entry.loaded is not None:
             return type(entry.loaded.plugin).credentials
         if entry.path is not None or entry.project:
             return ()
         try:
-            module = self._process.import_module(entry.name, entry.declaration, fresh=False)
-            return credentials(module, entry.declaration)
-        except Exception:  # noqa: BLE001 -- a declaration that no longer imports still goes.
-            self._console.print(
-                f'Could not read the sign-ins {entry.name} keeps; sign out of its services yourself.',
-                style=theme.color(theme.WARNING),
-                markup=False,
+            return credentials(
+                self._process.import_module(entry.name, entry.declaration, fresh=False), entry.declaration
             )
-            return ()
+        except Exception:  # noqa: BLE001 -- any import failure: the caller decides what it means.
+            return None
 
     async def _load_released(self, owner: PluginEntry[DepsT]) -> None:
         """Load the enabled plugins `owner` could include that it no longer keeps off."""

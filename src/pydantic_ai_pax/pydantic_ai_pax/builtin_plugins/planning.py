@@ -5,11 +5,9 @@ The built-in `planning` plugin binds harness `Planning` with a `SqlitePlanStore`
 fork start without one. It is off by default, since its tools and guidance go with every request.
 """
 
-import logging
 import os
-import sqlite3
 from collections.abc import Callable, Sequence
-from contextlib import closing, suppress
+from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -30,16 +28,12 @@ from pydantic_ai_harness.planning import (
     SqlitePlanStore,
     TaskStatus,
 )
-from pydantic_ai_harness.step_persistence.conversations import SqliteSessionStore
 from pydantic_ai_pax.plugins import ConversationDeleted, DepsT, NoSettings, Plugin, PluginHost, SessionStart
 from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
 
-_LOGGER = logging.getLogger(__name__)
-
 PLAN_DATABASE = 'plan.db'
 """The plans' database, in the folder that holds the settings database and `sessions.db`."""
-_PAGE = 1000
 
 _MARKS = {
     TaskStatus.pending: ('◻', ''),
@@ -140,32 +134,6 @@ def _create_private(path: Path) -> None:
         os.close(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
 
 
-async def _clear_deleted(database: Path, *, keep: str) -> None:
-    """Clear the plans of conversations deleted from `sessions.db` beside `database` while planning was off."""
-    sessions = database.with_name('sessions.db')
-    planned = await to_thread.run_sync(_planned, database) - {keep}
-    if not planned or not await to_thread.run_sync(sessions.exists):
-        return
-    store = SqliteSessionStore(database=sessions)
-    offset = 0
-    while planned and (page := await store.listing(limit=_PAGE, offset=offset, archived=None, order_by='created_at')):
-        planned -= {summary.id for summary in page}
-        offset += len(page)
-    for conversation_id in planned:
-        # Paging can miss a conversation saved meanwhile, so each one is looked up before its plan goes.
-        try:
-            await store.get(conversation_id=conversation_id)
-        except LookupError:
-            await clear_plan(database, conversation_id)
-
-
-def _planned(database: Path) -> set[str]:
-    with closing(sqlite3.connect(database)) as connection:
-        if not connection.execute("SELECT 1 FROM sqlite_master WHERE name = 'plan_items'").fetchone():
-            return set()  # No plan was saved yet.
-        return {row[0] for row in connection.execute('SELECT DISTINCT session FROM plan_items')}
-
-
 async def clear_plan(database: Path | None, conversation_id: str) -> None:
     """Clear the saved plan for `conversation_id` when `database` exists."""
     if database is not None and await to_thread.run_sync(database.exists):
@@ -186,15 +154,9 @@ class PlanningPlugin(Plugin[NoSettings, DepsT]):
         return (self._planning, self._panels)
 
     async def on_session_start(self, event: SessionStart) -> None:
-        if self._database is None:
-            return
-        await to_thread.run_sync(_create_private, self._database)
-        # Only a session that saves its conversations: an unsaved one's plan would look deleted.
-        if event.reason == 'startup' and self.host.sessions is not None:
-            try:
-                await _clear_deleted(self._database, keep=self.host.conversation.conversation_id)
-            except (sqlite3.Error, ValueError):  # Housekeeping: a busy or unreadable database is tried next start.
-                _LOGGER.warning('Could not clear the plans of deleted conversations.', exc_info=True)
+        del event
+        if self._database is not None:
+            await to_thread.run_sync(_create_private, self._database)
 
     async def on_conversation_deleted(self, event: ConversationDeleted) -> None:
         await clear_plan(self._database, event.conversation_id)
