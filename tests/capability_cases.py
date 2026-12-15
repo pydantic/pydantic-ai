@@ -30,7 +30,7 @@ import warnings
 from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import cached_property
 from pathlib import Path
 from types import ModuleType
@@ -79,7 +79,7 @@ from pydantic_ai.capabilities import (
     conformance,
 )
 from pydantic_ai.capabilities.abstract import AbstractCapability
-from pydantic_ai.capabilities.conformance import CALLS, Calls, ScenarioRun, ToolCall
+from pydantic_ai.capabilities.conformance import CALLS, Calls, ScenarioRun
 from pydantic_ai.durable_exec.conformance import Recovery, Support
 from pydantic_ai.messages import (
     BinaryContent,
@@ -396,18 +396,12 @@ def _mcp_server() -> FastMCP[None]:
     return server
 
 
-@dataclass(frozen=True)
-class LoweredCalls(Calls):
-    """`Calls` for a capability that offers its tools through a different tool when it's lowered to `'none'`."""
-
-    lowered_made: tuple[ToolCall, ...] = ()
-    """The calls that run the same tools when the capability is lowered to `'none'`, such as through `MCP`'s
-    bridge: `made` runs them as they're named natively."""
-
-
-def lowered_made(calls: Calls) -> tuple[ToolCall, ...]:
-    """The calls that run `calls`' tools when their capability is lowered to `'none'`."""
-    return calls.lowered_made if isinstance(calls, LoweredCalls) else calls.made
+def lowered(calls: Calls) -> Calls:
+    """`calls` as they run when their capability is lowered to `'none'`, which can offer its tools through a different
+    tool, such as `MCP`'s bridge: the public `CALLS` run them as they're named natively."""
+    return next(
+        (LOWERED_CALLS[name] for name, public in CALLS.items() if public is calls and name in LOWERED_CALLS), calls
+    )
 
 
 def _lowerable_mcp(_: Path) -> list[AbstractCapability[None]]:
@@ -419,6 +413,17 @@ def _lowerable_mcp(_: Path) -> list[AbstractCapability[None]]:
         return 'extra'
 
     return [MCP(local=MCPToolset(server, id='extra'), id='extra')]
+
+
+LOWERED_CALLS: dict[str, Calls] = {
+    'MCP': replace(
+        CALLS['MCP'],
+        made=(('call_mcp_c8dee78f_tool', {'tool_name': 'extra_tool', 'args_json': '{}'}),),
+        build=_lowerable_mcp,
+    ),
+}
+"""The public calls that run differently once lowered to `'none'`, by capability: the tests' own, so the public `CALLS`
+stay as they are."""
 
 
 def _no_op_tool() -> str:
@@ -719,11 +724,7 @@ CASES: dict[str, CapabilityCase] = {
         ),
         build=lambda _: MCP(local=MCPToolset(_mcp_server())),
         requires='fastmcp',
-        calls=LoweredCalls(
-            CALLS['MCP'].made,
-            build=_lowerable_mcp,
-            lowered_made=(('call_mcp_c8dee78f_tool', {'tool_name': 'extra_tool', 'args_json': '{}'}),),
-        ),
+        calls=CALLS['MCP'],
         # The server's instructions are left out, as `include_instructions` is off by default.
         durable_steps=DurableSteps(
             dbos=('mcp_server__extra.get_tools', 'mcp_server__extra.call_tool'),
