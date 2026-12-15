@@ -147,14 +147,14 @@ def setting_json(value: JsonValue) -> str:
 class SettingsStore:
     """Persist overrides, never credentials or conversation messages."""
 
-    def __init__(self, path: Path | None = None, *, typed_path: Path | None = None) -> None:
+    def __init__(self, path: Path | None = None, *, typed_paths: Iterable[Path] = ()) -> None:
         """Open or initialize a settings database at an explicit or user path.
 
-        `typed_path` is the spelling of `path` a command can name when it differs from `path`, such as a
-        symlinked folder as the user typed it: only `protected_paths` reads it.
+        `typed_paths` are the other spellings of `path` a command can name, such as a symlinked folder as the user
+        typed it: only `protected_paths` reads them.
         """
         self.path: Path = path or config_dir() / 'config.db'
-        self.typed_path: Path = typed_path or self.path
+        self.typed_paths: tuple[Path, ...] = tuple(typed_paths)
         if os.name == 'nt':
             self.path.parent.mkdir(parents=True, exist_ok=True)
         else:
@@ -643,11 +643,6 @@ class SettingsStore:
     def plugins_dir(self) -> Path:
         """Folder scanned for drop-in plugins, next to the settings database."""
         return self.path.parent / 'plugins'
-
-    @property
-    def typed_plugins_dir(self) -> Path:
-        """`plugins_dir` as `typed_path` spells it."""
-        return self.typed_path.parent / 'plugins'
 
 
 def _declared_plugin_id(connection: sqlite3.Connection, plugin_id: str) -> str:

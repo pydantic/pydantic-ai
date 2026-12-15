@@ -1441,7 +1441,7 @@ def test_relaunch_argv(tmp_path: Path) -> None:
         'abc',
     ]
     # `--database` stays the resolved path: the as-typed one travels in the environment and only keeps it protected.
-    linked = _args(database=tmp_path / 'real' / 'c.db', database_as_typed=tmp_path / 'link' / 'c.db')
+    linked = _args(database=tmp_path / 'real' / 'c.db', database_as_typed=(tmp_path / 'link' / 'c.db',))
     assert relaunch_argv(linked, executable='/b/pax', session_id=None) == [
         '/b/pax',
         '--database',

@@ -203,11 +203,11 @@ def test_cli_keeps_a_symlinked_database_folder_as_typed(tmp_path: Path, monkeypa
         cli.run()
     [store] = seen
     assert store.path == tmp_path / 'real' / 'config.db'
-    assert store.typed_path == tmp_path / 'link' / 'config.db'
+    assert tmp_path / 'link' / 'config.db' in store.typed_paths
     assert f'{tmp_path}/link/sessions.db*' in protected_paths(store)
 
 
-@pytest.mark.parametrize('handed', [None, 'other/config.db'])
+@pytest.mark.parametrize('handed', [None, 'other/config.db', 'real/config.db'])
 def test_cli_normalizes_the_typed_database_path_and_ignores_a_stray_handover(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, handed: str | None
 ) -> None:
@@ -230,7 +230,7 @@ def test_cli_normalizes_the_typed_database_path_and_ignores_a_stray_handover(
     with pytest.raises(SystemExit):
         cli.run()
     [store] = seen
-    assert store.typed_path == tmp_path / 'link' / 'config.db'
+    assert tmp_path / 'link' / 'config.db' in store.typed_paths
 
 
 @pytest.mark.parametrize('interrupt', [False, True])

@@ -575,7 +575,7 @@ def _reload_shell(
             usage_limits=usage_limits,
             console=console,
             settings=settings,
-            store=SettingsStore(shell.context.store.path, typed_path=shell.context.store.typed_path),
+            store=SettingsStore(shell.context.store.path, typed_paths=shell.context.store.typed_paths),
             builtin_plugins=(
                 STOCK_PLUGINS if use_stock_defaults else DEFAULT_PLUGINS if use_defaults else builtin_plugins
             ),

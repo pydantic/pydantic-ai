@@ -83,9 +83,9 @@ async def test_reload_keeps_the_database_folder_as_typed(tmp_path: Path, monkeyp
             Agent(TestModel(call_tools=[], custom_output_text='answer')),
             deps=None,
             console=Console(file=StringIO()),
-            store=SettingsStore(tmp_path / 'real' / 'config.db', typed_path=tmp_path / 'link' / 'config.db'),
+            store=SettingsStore(tmp_path / 'real' / 'config.db', typed_paths=[tmp_path / 'link' / 'config.db']),
         )
-    assert [store.typed_path for store in stores if store is not None] == [tmp_path / 'link' / 'config.db'] * 2
+    assert [store.typed_paths for store in stores if store is not None] == [(tmp_path / 'link' / 'config.db',)] * 2
 
 
 def cancel_browser(browser: SessionBrowser) -> str:

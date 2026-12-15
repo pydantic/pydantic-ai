@@ -713,7 +713,7 @@ async def test_auto_asks_before_a_write_through_a_symlinked_database_folder(
     config_home.mkdir(parents=True)
     (tmp_path / 'real').mkdir()
     (tmp_path / 'link').symlink_to(tmp_path / 'real', target_is_directory=True)
-    store = SettingsStore(tmp_path / 'real' / 'config.db', typed_path=tmp_path / 'link' / 'config.db')
+    store = SettingsStore(tmp_path / 'real' / 'config.db', typed_paths=[tmp_path / 'link' / 'config.db'])
     command = f'echo x > {tmp_path}/link/{name}'
     person = await run(tmp_path, ('run_command', {'command': command}), store=store)
     [asked] = person.asked

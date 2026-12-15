@@ -153,7 +153,7 @@ def protected_paths(store: SettingsStore | None = None) -> tuple[str, ...]:
     folder = config_dir()
     directories = [folder.with_name(DIRECTORY_NAME), folder.with_name(LEGACY_DIRECTORY_NAME)]
     if store is not None:
-        directories += [store.plugins_dir, store.typed_plugins_dir]
+        directories += [store.plugins_dir, *(typed.parent / 'plugins' for typed in store.typed_paths)]
     # Git reads these too: `core.hooksPath` set in one points every repository's hooks at any folder.
     directories += [Path.home() / '.gitconfig', folder.parent / 'git' / 'config']
     # So an agent can't hide its own process from `pax sessions` with a plain `rm`.
@@ -177,7 +177,7 @@ def protected_paths(store: SettingsStore | None = None) -> tuple[str, ...]:
 
 def _store_patterns(store: SettingsStore) -> list[str]:
     """The `store`'s settings database and the files Pax keeps beside it, as typed and as resolved."""
-    databases = dict.fromkeys((store.path, store.typed_path))
+    databases = dict.fromkeys((store.path, *store.typed_paths))
     # The database's `-wal`, `-shm`, and `-journal` files too.
     patterns = [f'{form}*' for database in databases for form in _spellings(database)]
     # Named one by one, since the folder `--database` names can be the project's own.

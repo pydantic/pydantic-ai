@@ -556,6 +556,5 @@ def test_an_update_restart_keeps_the_database_folder_as_typed(tmp_path: Path, mo
     assert restarts[0][restarts[0].index('--database') + 1] == str(tmp_path / 'real' / 'config.db')
     monkeypatch.setattr('sys.argv', ['pax', *restarts[0][1:]])
     cli.run()
-    assert [(store.path, store.typed_path) for store in stores] == [
-        (tmp_path / 'real' / 'config.db', tmp_path / 'link' / 'config.db')
-    ] * 2
+    assert [store.path for store in stores] == [tmp_path / 'real' / 'config.db'] * 2
+    assert all(tmp_path / 'link' / 'config.db' in store.typed_paths for store in stores)
