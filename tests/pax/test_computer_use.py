@@ -592,7 +592,7 @@ async def test_the_status_row_links_to_the_desktop_while_it_is_on(
 async def test_computer_use_reads_the_key_store_off_the_event_loop(checkout: Path, linked: LinkedProvider) -> None:
     plugin = plugin_of(load(checkout))
     await plugin.command(['fake'])
-    await plugin.computer_use_command(['on'])
+    await computer_use(plugin, ['on'])
     await anyio.wait_all_tasks_blocked()
     assert len(linked.links) == 1
     # A Pax resuming the conversation reopens the sandbox in the watch link's mint, which a turn starts.
