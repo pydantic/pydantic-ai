@@ -48,6 +48,7 @@ from .._enqueue import (
     PendingMessagePriority,
     PendingMessageQueue,
 )
+from .._file_input import text_file_content
 from .._framing import (
     SYSTEM_TAG,
     LookalikeSource,
@@ -606,6 +607,46 @@ def _user_prompt_text(part: UserPromptPart) -> str | None:
 
 
 _LiveLookalikes: TypeAlias = 'list[tuple[LookalikeSource, list[str], LookalikeNaming]]'
+
+
+def _tool_lookalikes(
+    call_part: ToolCallPart, result_part: ToolReturnPart, user_content: str | Sequence[UserContent] | None
+) -> _LiveLookalikes:
+    """The text in a tool's result that resembles an application frame, as a standard run finds it.
+
+    The tool's own text is the tool's, named by its tool and call; the content it returns for the model beside the
+    result (`ToolReturn.content`) is a user prompt in a standard run, so the user's. Read from what the tool returned,
+    not from the wire content, which holds the frames the session itself wraps a file in.
+    """
+    tool_items = result_part.content_items(mode='str', wrap_if_error=False)
+    user_items = [user_content] if isinstance(user_content, str) else user_content or []
+    # The frame the session wraps a tool's file in names it by identifier, which the tool wrote.
+    tool_texts = [*_item_texts(tool_items), *(file.identifier for file in result_part.files)]
+    found: _LiveLookalikes = []
+    if tags := lookalike_tags('\n\n'.join([*tool_texts, *_file_item_texts(tool_items)])):
+        found.append(
+            ('tool', tags, LookalikeNaming(tool_name=call_part.tool_name, tool_call_id=call_part.tool_call_id))
+        )
+    if tags := lookalike_tags('\n\n'.join(_item_texts(user_items))):
+        found.append(('user', tags, LookalikeNaming()))
+    if tags := lookalike_tags('\n\n'.join(_file_item_texts(user_items))):
+        found.append(('file', tags, LookalikeNaming()))
+    return found
+
+
+def _item_texts(items: Sequence[object]) -> list[str]:
+    """The text of the `str` and `TextContent` items, which is all a lookalike can be in."""
+    return [
+        item.content if isinstance(item, TextContent) else item
+        for item in items
+        if isinstance(item, (str, TextContent))
+    ]
+
+
+def _file_item_texts(items: Sequence[object]) -> list[str]:
+    """The text of the text files among `items`, as a standard run checks them (`text_file_content`)."""
+    texts = (text_file_content(item, inlines_text_file=lambda _: False) for item in items)
+    return [text for text in texts if text is not None]
 
 
 @dataclass(frozen=True)
@@ -2122,17 +2163,22 @@ class RealtimeSession:
 
         The announcement if it's due, then a note for each lookalike. It counts as announced once they are sent.
         """
-        system_role = self._profile.get('supports_system_messages', False)
         ahead: list[RealtimeInput] = []
         announcing = False
         if needs_announcement and (announcement := self._announcement()) is not None:
             ahead.append(announcement)
             announcing = True
-        for source, tags, naming in lookalikes:
-            note = lookalike_frame_note(
+        # The notes go out ahead of the text they describe.
+        ahead.extend(self._system_voice_context(note) for note in self._lookalike_notes(lookalikes, preceding=False))
+        return ahead, announcing
+
+    def _lookalike_notes(self, lookalikes: _LiveLookalikes, *, preceding: bool) -> list[str]:
+        """The note for each lookalike, `preceding` saying whether it comes after the text it describes."""
+        system_role = self._profile.get('supports_system_messages', False)
+        return [
+            lookalike_frame_note(
                 source,
-                # The note goes out ahead of the text it describes.
-                preceding=False,
+                preceding=preceding,
                 tags=tags,
                 system_role=system_role,
                 tool_name=naming.get('tool_name'),
@@ -2140,8 +2186,8 @@ class RealtimeSession:
                 author_name=naming.get('author_name'),
                 frame_tag=naming.get('frame_tag'),
             )
-            ahead.append(self._system_voice_context(note))
-        return ahead, announcing
+            for source, tags, naming in lookalikes
+        ]
 
     def _announcement(self) -> RealtimeInput | None:
         """The announcement of what lookalike notes mean, if the model hasn't had it and the setting allows it.
@@ -3177,16 +3223,19 @@ class RealtimeSession:
             # waited for: the result ends it.
             await self._drain_pending_messages('asap', ending=call_part.tool_call_id if response_continues else None)
         failed = result_part.outcome in ERROR_OUTCOMES
+        lookalikes = _tool_lookalikes(call_part, result_part, user_content)
         # The result asks for the next response, so what the tool changed in the instructions goes out ahead of it.
         await self._refresh_instructions()
         if not tools_added and not isinstance(result_part, ToolSearchReturnPart):
-            await self._send_tool_result(call_part, output, wire_content, failed=failed)
+            await self._send_tool_result(call_part, output, wire_content, failed=failed, lookalikes=lookalikes)
             return result_part, user_content, []
         # So do the tools it revealed, in the same send as the result, so the model never hears of a tool it can't call
         # yet.
         async with self._reveal_lock:
             recorded, update = await self._reveal_tools(call_part, result_part, tools_added, tool_manager)
-            await self._send_tool_result(call_part, output, wire_content, failed=failed, update=update)
+            await self._send_tool_result(
+                call_part, output, wire_content, failed=failed, update=update, lookalikes=lookalikes
+            )
         return result_part, user_content, recorded
 
     async def _advance_tool_manager(self, ctx: RunContext[Any], run_step: int) -> None:
@@ -3294,14 +3343,25 @@ class RealtimeSession:
         *,
         failed: bool = False,
         update: UpdateTools | None = None,
+        lookalikes: _LiveLookalikes | None = None,
     ) -> None:
+        lookalikes = lookalikes or []
+        if lookalikes and not self._profile.get('context_reaches_tool_result_reply', True):
+            # Context sent ahead of the result wouldn't reach the response it asks for, and would wait for the next
+            # turn instead, so the note goes inside the result, after the text it describes. The announcement waits
+            # for the next note sent as context: inside a tool's result, it would be the tool's text.
+            wire_content = [*wire_content, *self._lookalike_notes(lookalikes, preceding=True)]
+            lookalikes = []
         result = ToolResult(
             tool_call_id=call_part.tool_call_id, output=output, content=wire_content or None, failed=failed
         )
-        if update is not None:
-            await self._send_frame(update, result)
-        else:
-            await self._send_frame(result)
+        # The result asks for the next response, so its note goes ahead of it (a standard run puts it after, which
+        # the live channel can't: nothing sent after the result reaches the response it asks for), in the same send.
+        await self._send_frame(
+            *([update] if update is not None else []),
+            result,
+            ahead=lambda: self._notes_ahead(lookalikes, needs_announcement=bool(lookalikes)),
+        )
 
     async def _send_failed_result(
         self, call_part: ToolCallPart, result_part: ToolReturnPart, error: BaseException

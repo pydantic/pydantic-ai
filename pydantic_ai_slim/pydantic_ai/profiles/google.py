@@ -339,8 +339,9 @@ def _google_cloud_supports_penalties(model_name: str) -> bool:
 _GEMINI_IMAGE_MEDIA_TYPES = KNOWN_IMAGE_MEDIA_TYPES | {'image/heic', 'image/heif', 'image/avif', 'image/bmp'}
 """Images Gemini reads, as checked live on the Gemini API and Vertex AI (2026-11-04).
 
-HEIF is documented at https://ai.google.dev/gemini-api/docs/image-understanding. TIFF is left out because the Gemini
-API rejects it; `_with_google_cloud_media_types` adds it back for Vertex AI, which reads it.
+HEIF is documented at https://ai.google.dev/gemini-api/docs/image-understanding. TIFF is left out because the probe
+recorded it only on Google's own APIs: `GoogleProvider` adds it for Gemini 3 on the Gemini API, and
+`_with_google_cloud_media_types` for Vertex AI. Gateways that reuse this profile keep it out.
 """
 
 _OFFICE_DOCUMENT_MEDIA_TYPES = frozenset(
@@ -639,6 +640,11 @@ def google_realtime_model_profile(model_name: str) -> RealtimeModelProfile:
         # Gemini Live takes a tool's return schema natively, as the function declaration's
         # `response` schema (matching the classic `GoogleModel`'s `response_json_schema`).
         'supports_tool_return_schema': True,
+        # Content sent with `send_client_content(turn_complete=False)` ahead of a tool response is invisible to the
+        # generation the response starts (see `GoogleRealtimeConnection._send_tool_result`; checked live 2026-12-14 on
+        # `gemini-2.5-flash-native-audio-preview-09-2025`, whose reply's prompt didn't count a note sent that way), so
+        # a tool result's note goes inside the result instead (`test_framing_notes_ws.py`).
+        'context_reaches_tool_result_reply': False,
     }
     if thinking_levels is not None:
         profile['google_thinking_levels'] = thinking_levels

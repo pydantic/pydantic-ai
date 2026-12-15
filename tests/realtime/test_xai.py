@@ -327,6 +327,8 @@ def test_profile() -> None:
         supports_seeding_images=False,
         supports_seeding_audio=False,
         supports_appending_voice_instructions=False,
+        webrtc_attach_applies_instructions=True,
+        context_reaches_tool_result_reply=True,
         supports_thinking=True,
         # Grok Voice answers the user while a tool call is outstanding (verified live).
         async_tool_call_mode='always',
