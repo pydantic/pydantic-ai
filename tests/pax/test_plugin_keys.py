@@ -78,9 +78,8 @@ def bot_problem(value: str) -> str | None:
 
 
 def reject_bots(value: str) -> None:
-    """A check in the deprecated style, raising instead of returning the problem."""
-    if value.startswith('bot-'):
-        raise ValueError('Bot tokens are refused.')
+    """A check in the deprecated style, raising instead of returning the problem; only given bot tokens."""
+    raise ValueError('Bot tokens are refused.')
 
 
 async def test_with_no_saved_keys_a_masked_value_is_typed_and_saved_under_the_plugins_name() -> None:
