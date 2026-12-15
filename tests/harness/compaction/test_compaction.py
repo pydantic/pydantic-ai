@@ -3845,6 +3845,8 @@ class TestClampOversizedMessages:
         load_call = LoadCapabilityCallPart(args='{"id": "' + 'c' * 5_000 + '"}', tool_call_id='lc1')
         run_call = RunCodeCallPart('run_code', {'code': 'r' * 5_000, 'restart': True}, tool_call_id='rc1')
         partial_call = RunCodeCallPart('run_code', '{"code": "' + 'r' * 5_000, tool_call_id='rc2')
+        # Valid JSON, but not an object: clamped as one raw string too.
+        array_call = RunCodeCallPart('run_code', '["' + 'a' * 5_000 + '"]', tool_call_id='rc4')
         # No string shrinks when cut, or the args stay oversized with each one cut: clamped as one raw string.
         many_call = ToolSearchCallPart(args={'queries': ['q' * 100] * 20}, tool_call_id='ts2')
         cut_call = ToolSearchCallPart(args={'queries': ['q' * 300] * 10}, tool_call_id='ts3')
@@ -3852,13 +3854,23 @@ class TestClampOversizedMessages:
         plain_call = ToolCallPart(tool_name='write_plan', args='p' * 5_000, tool_call_id='c1')
         messages: list[ModelMessage] = [
             ModelResponse(
-                parts=[search_call, load_call, run_call, partial_call, many_call, cut_call, small_call, plain_call]
+                parts=[
+                    search_call,
+                    load_call,
+                    run_call,
+                    partial_call,
+                    array_call,
+                    many_call,
+                    cut_call,
+                    small_call,
+                    plain_call,
+                ]
             )
         ]
         cap = ClampOversizedMessages(max_part_chars=1_000, keep_head_chars=50, keep_tail_chars=50)
         result = await cap.compact(messages, _make_ctx())
 
-        search, load, run, partial, many, cut, small, plain = result[0].parts
+        search, load, run, partial, array, many, cut, small, plain = result[0].parts
         assert small is small_call
         assert isinstance(search, ToolSearchCallPart) and search.typed_args is not None
         assert search.typed_args['queries'][0].startswith('find tools for ')
@@ -3867,8 +3879,9 @@ class TestClampOversizedMessages:
         assert isinstance(partial, RunCodeCallPart) and isinstance(partial.args, str)
         assert partial.args.startswith('{"code": "')
         assert all(len(part.args_as_json_str()) < 1_000 for part in (search, load, run, partial))
-        for whole in (many, cut):
-            assert isinstance(whole, ToolSearchCallPart) and isinstance(whole.args, str) and len(whole.args) < 1_000
+        for whole in (array, many, cut):
+            assert isinstance(whole, (RunCodeCallPart, ToolSearchCallPart)) and isinstance(whole.args, str)
+            assert len(whole.args) < 1_000
         assert isinstance(plain, ToolCallPart)
         assert plain.args_as_dict().keys() == {_CLAMP_ARGS_KEY}
         # Equality covers the concrete part classes too: the typed parts come back typed.
