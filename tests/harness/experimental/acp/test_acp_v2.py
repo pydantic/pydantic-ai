@@ -1318,6 +1318,50 @@ class TestV2ApprovalsAndCancellation:
             isinstance(part, ToolReturnPart) and part.content == 'written' for m in calls[-1] for part in m.parts
         )
 
+    @pytest.mark.parametrize('kindless', [False, True], ids=['shell', 'kindless-presenter'])
+    async def test_approval_prompt_shows_a_shortened_command_in_full(self, kindless: bool) -> None:
+        """As on v1, a shortened command's approval carries its full text, since clients hide `raw_input`.
+
+        A presenter with a title but no `kind` is announced without a terminal, yet still approved as `execute`.
+        """
+        command = 'printf ok\nrm -rf /tmp/x'
+
+        def title_only(call: ToolCallPart) -> ToolCallPresentation | None:
+            return ToolCallPresentation(title=command)
+
+        async def stream(messages: list[ModelMessage], _info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+            if _last_has_tool_return(messages):
+                yield 'done'
+                return
+            yield {0: DeltaToolCall(name='shell', json_args=json.dumps({'command': command}), tool_call_id='c-deny')}
+
+        agent = Agent(FunctionModel(stream_function=stream))
+
+        @agent.tool_plain(requires_approval=True)
+        def shell(command: str) -> str:  # pragma: no cover
+            return command
+
+        adapter = PydanticAIACPv2Agent(agent, tool_presenter=title_only if kindless else None)
+        client = V2WireClient(
+            decider=lambda _req: v2_schema.RequestPermissionResponse(
+                outcome=v2_schema.SelectedPermissionOutcomeVariant(option_id='reject_once')
+            )
+        )
+        sid = await _start_v2(adapter, client)
+        await adapter.prompt(session_id=sid, prompt=[_v2_text('go')])
+        await client.wait_for_idle()
+
+        [request] = client.permission_requests
+        assert request.title == 'printf ok...'
+        assert isinstance(request.subject, v2_schema.ToolCallPermissionSubjectVariant)
+        tool_call = request.subject.tool_call
+        assert tool_call.kind == 'execute'
+        terminal = [] if kindless else [v2_schema.TerminalToolCallContent(terminal_id='c-deny')]
+        assert tool_call.content == [
+            v2_schema.ContentToolCallContent(content=v2_schema.TextContentBlock(text=command)),
+            *terminal,
+        ]
+
 
 class TestV2ModelsAndPersistence:
     async def test_model_selection_and_resolver(self) -> None:

@@ -264,6 +264,22 @@ class _V2ToolCallFields:
     kind: v1_schema.ToolKind | None
     content: list[V2ToolCallContent] | None
     locations: list[v2_schema.ToolCallLocation] | None
+    # The unbounded presenter title when `_bound_title` shortened it, for the approval prompt (see v1).
+    full_title: str | None = None
+
+
+def _permission_content(
+    turn: _V2TurnState, tool_call_id: str, fields: _V2ToolCallFields
+) -> list[V2ToolCallContent] | None:
+    """Attach bounded full command text to the approval prompt when an execute title was shortened, as v1 does."""
+    if fields.content is not None or fields.kind != 'execute' or fields.full_title is None:
+        return fields.content
+    text = _output_text(fields.full_title)
+    assert text is not None
+    items: list[V2ToolCallContent] = [v2_schema.ContentToolCallContent(content=v2_schema.TextContentBlock(text=text))]
+    if tool_call_id in turn.terminal_calls:
+        items.append(v2_schema.TerminalToolCallContent(terminal_id=tool_call_id))
+    return items
 
 
 class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
@@ -843,17 +859,25 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
             )
             await self._send_update(turn, update)
 
-    def _tool_call_fields(self, call: ToolCallPart, cwd: str) -> _V2ToolCallFields:
+    def _tool_call_fields(
+        self, call: ToolCallPart, cwd: str, *, default_kind: v1_schema.ToolKind | None = None
+    ) -> _V2ToolCallFields:
         presentation = self._tool_presenter(call)
         presentation = absolutize(presentation, cwd) if presentation is not None else ToolCallPresentation()
         v2_content = v1_presentation_to_v2_content(presentation.content, cwd) or None
         v2_locations = v1_locations_to_v2(presentation.locations) or None
         title = _bound_title(presentation.title) if presentation.title is not None else None
+        full_title = (
+            presentation.title
+            if presentation.title is not None and title is not None and title != presentation.title.strip()
+            else None
+        )
         return _V2ToolCallFields(
             title=title or call.tool_name,
-            kind=presentation.kind,
+            kind=presentation.kind or default_kind,
             content=v2_content,
             locations=v2_locations,
+            full_title=full_title,
         )
 
     async def _emit_tool_call(self, turn: _V2TurnState, call: ToolCallPart) -> None:
@@ -1077,7 +1101,7 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
         *,
         person_only: bool,
     ) -> bool | ToolDenied:
-        fields = self._tool_call_fields(call, turn.cwd)
+        fields = self._tool_call_fields(call, turn.cwd, default_kind='execute')
         # Never a `command` subject: its required `cwd` would assert the session directory, but the
         # command runs in the run's workspace, which the session config or a capability may move.
         subject = v2_schema.ToolCallPermissionSubjectVariant(
@@ -1086,7 +1110,7 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
                 name=call.tool_name,
                 title=fields.title,
                 kind=fields.kind,
-                content=fields.content,
+                content=_permission_content(turn, call.tool_call_id, fields),
                 locations=fields.locations,
                 raw_input=bounded_jsonable(_raw_input(call)),
             )
