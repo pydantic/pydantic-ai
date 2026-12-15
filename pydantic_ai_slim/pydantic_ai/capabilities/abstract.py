@@ -1326,6 +1326,15 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         Capabilities that become active at the same point are activated first to last, in the order their other hooks
         run, so an outer capability is set up before the ones it wraps.
 
+        For a capability that is always on, or deferred and already loaded in the history, "the run's first model
+        request" is the first step's request preparation, after the first step's node hooks, model selection,
+        per-step `DynamicCapability` factories and tool preparation: `before_node_run` and `wrap_node_run` for the
+        `UserPromptNode` and the first `ModelRequestNode`, model selection (such as `SelectModel`), the factories of a
+        per-step `DynamicCapability`, and `prepare_tools` and dynamic toolset functions can all run on that first
+        step before this does, so they must not depend on what it sets up. Put state those hooks need in
+        [`before_run`][pydantic_ai.capabilities.AbstractCapability.before_run]. A deferred capability loaded mid-run
+        has no such window: its other hooks only run once it's active.
+
         Run it for setup that must also happen for a capability loaded mid-run, which
         [`before_run`][pydantic_ai.capabilities.AbstractCapability.before_run] and
         [`wrap_run`][pydantic_ai.capabilities.AbstractCapability.wrap_run] don't cover: they run once, when the run
