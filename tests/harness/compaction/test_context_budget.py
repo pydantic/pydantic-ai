@@ -559,6 +559,22 @@ class TestLimitWarnerFraction:
 
         assert 'Context window:' in ctx.enqueued[-1].content
 
+    async def test_context_window_overrides_the_models(self, monkeypatch: pytest.MonkeyPatch):
+        """An explicit `context_window` wins over the resolved one.
+
+        At the hook, not VCR: a recorded request can't give a model a deliberately wrong registry window.
+        """
+        _fixed_window(monkeypatch, 10_000_000)
+        capability: WarnNearLimits[None] = WarnNearLimits(
+            max_context_fraction=0.1, context_window=1_000, warning_threshold=0.5
+        )
+        request_context = _request_context([*_history(6), ModelRequest(parts=[UserPromptPart('next')])])
+
+        ctx = _ctx()
+        await capability.before_model_request(ctx, request_context)
+
+        assert 'Context window:' in ctx.enqueued[-1].content
+
     async def test_stays_quiet_below_the_threshold(self, monkeypatch: pytest.MonkeyPatch):
         _fixed_window(monkeypatch, 10_000_000)
         capability: WarnNearLimits[None] = WarnNearLimits(max_context_fraction=0.9)

@@ -172,10 +172,12 @@ An input guard rewrites the prompt in place, so the model receives the broken co
 - `credit_card` matches 13 to 19 digits in any grouping, starting with 2 to 6 and passing Luhn. Some digit runs pass by chance, so a list of numbers can lose a value.
 - `iban` matches a country code and two check digits, allows spaces only where the printed form puts them, and verifies the ISO 7064 mod-97 check digits.
 - An AWS *secret* access key is not in the defaults: forty prefix-less base64 characters would match ordinary base64. Pass a pattern anchored on the name beside it (`aws_secret_access_key = ...`) through `extra=` if keys reach your agent that way.
-- `only=` selects patterns without reordering them: `iban` always runs before `credit_card`, so a spaced account number is not labelled a card.
+- Every pattern matches the input before any redaction, and overlapping matches become one placeholder named for the match that starts first, with list order breaking a tie. A spaced IBAN starts with its country code, so it is labelled `iban`, not `credit_card`. `only=` selects patterns without reordering them. Overlapping `extra=` patterns merge too: `extra={'a': 'ab', 'b': 'bc'}` turns `abc` into one `[redacted:a]`.
 - `private_key` matches real newlines or the escaped `\n` of a JSON or `.env` file, and covers a block pasted without its `END` marker.
 
 **What these do not do.** A regex finds credentials by shape. It does not find prompt injection, which is ordinary language, or understand context, so a redactor will sometimes take a string that only looks like a key. Use detectors as one layer among other controls.
+
+Detectors match text as a reader sees it: NFKC-normalized, with default-ignorable characters such as a zero-width space or a soft hyphen removed, so full-width letters or an invisible character inside a match do not hide it. A redaction replaces the original span, hidden characters included. An encoded value, such as base64 or hex, still gets past any regex.
 
 ## `GuardrailResult`
 
@@ -540,6 +542,7 @@ Adding `StreamGuardrail` makes `run()` and `run_sync()` stream every model reque
 In a durable workflow or flow (Temporal, DBOS, Prefect), each guard chain is a durable operation, checkpointed as `<agent>__capability__<id>.guard` (and `.result_guard` for a `ToolGuardrail` result guard). Replay reuses the recorded verdict, so a classifier is paid for once and cannot decide differently on recovery.
 
 - The guarded value and the verdict cross the engine's serializer, so keep them serializable.
+- An `InputGuardrail(parallel=True)` guard runs in a [unit of its own](../durable_execution/dbos.md#parallel-tool-execution) on DBOS, Absurd and pgtask, which number steps in the order they start, so recovery can't swap its steps with the model request's. On AWS Lambda and Hatchet, which can't, it runs before the model request, as in sequential mode.
 - On a JSON transport such as Temporal, a structured output or tool result (including a `ToolReturn`) reaches the guard as plain JSON data, so serialize it with `pydantic_core.to_json(value)`, not a model method. A replacement of the original value's type is rebuilt as that type.
 - Under Temporal the guard's `RunContext` carries only its serialized fields, without `messages` or `prompt`.
 - `GuardrailError`, `InputBlocked`, `OutputBlocked`, `ToolBlocked`, `ApprovalRequired` and `ModelRetry` raised by a guard reach the run on every engine; only these exact types are carried, not subclasses. Under Temporal any other exception type, including a subclass, fails the activity, which is retried under its retry policy (unbounded by default).
@@ -563,6 +566,8 @@ Tool spans add a `guardrail.tool` attribute. `approve` records `guardrail deferr
 - For a request rebuilt with a new prompt part, only the part sent to the model is rewritten.
 
 `ToolGuardrail` is also `position='innermost'`: last among argument hooks, so it sees arguments after every other capability modified them, and first among result hooks, so it sees the raw result before a capability such as [`ToolOutputLimits`](tool-output-limits.md) truncates or offloads it. Its `result_guard` also screens `ModelRetry` messages from capabilities ordered inside it (such as another `position='innermost'` capability listed after it), except those from their error hooks; retries from capabilities ordered outside it are not screened.
+
+With `defer_loading=True` on its own, `ToolGuardrail` does nothing until the model loads it, and it warns about that. Keep it always on, or defer it inside the `CombinedCapability` of the tools it guards.
 
 ## Relationship to `pydantic-ai-shields`
 

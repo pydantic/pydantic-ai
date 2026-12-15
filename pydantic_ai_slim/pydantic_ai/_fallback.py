@@ -76,6 +76,8 @@ __all__ = (
     'FallbackPredicates',
     'has_no_actionable_output',
     'SpecModelError',
+    'SpecFallbackError',
+    'SPEC_FALLBACK_ERRORS',
     'spec_list',
     'spec_error_types',
     'FallbackChain',
@@ -182,11 +184,20 @@ SpecModelError = Literal[
 Every public `ModelAPIError` class, `ContentFilterError` and `OutputTokenLimitExceeded`.
 """
 
+SpecFallbackError = Literal[SpecModelError, 'UnsupportedSettingWarning']
+"""The exceptions an agent spec can name in a `ModelFallback`'s `fallback_on`: those `RetryOnModelErrors` takes, and
+`UnsupportedSettingWarning`."""
+
 _ExceptionT = TypeVar('_ExceptionT', bound=Exception)
 
 _SPEC_MODEL_ERRORS: dict[str, type[ModelAPIError | ContentFilterError | OutputTokenLimitExceeded]] = {
     name: getattr(_exceptions, name) for name in get_args(SpecModelError)
 }
+
+
+SPEC_FALLBACK_ERRORS: dict[
+    str, type[ModelAPIError | ContentFilterError | OutputTokenLimitExceeded | UnsupportedSettingWarning]
+] = {name: getattr(_exceptions, name) for name in get_args(SpecFallbackError)}
 
 
 def spec_list(value: object, *, owner: str, param: str) -> Sequence[object]:

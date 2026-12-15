@@ -12,7 +12,7 @@ from pydantic_ai import (
     FunctionToolCallEvent,
     RunContext,
 )
-from pydantic_ai.capabilities import AbstractCapability, WrapperCapability
+from pydantic_ai.capabilities import AbstractCapability, ValidatedToolArgs, WrapperCapability
 from pydantic_ai.computer_use import (
     COMPUTER_KIND,
     Click,
@@ -31,28 +31,34 @@ from pydantic_ai.computer_use import (
     Wait,
     Zoom,
 )
-from pydantic_ai.messages import ModelMessage, ModelResponse
+from pydantic_ai.exceptions import SkipToolExecution
+from pydantic_ai.messages import ModelMessage, ModelResponse, ToolCallPart
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai_harness.computer_use import ActionsPerformedEvent, ComputerUse, SupportsDisplay
+from pydantic_ai_pax.runtime.saved_metadata import saved_metadata
 from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.rendering.tool_output import terminal_text, tool_header
 
 _TYPE_PREVIEW_CHARS = 40
 """Maximum characters of a `type_text` action shown in a one-line summary."""
 
-COMPUTER_USE = 'clai2_computer_use'
+COMPUTER_USE = 'pax_computer_use'
 """`ModelResponse.metadata` key of a sandbox with a desktop: `True` while `/computer-use` is on, `False` once off.
 
 Pax's own, never sent to a model. `/workspace` and `/computer-use` save it on the response they record, and every
 later response in the sandbox carries it on, so a recent response says both, even after compaction. A turn cut off
 mid-stream keeps a response without it, as core records that one without `after_model_request`.
 """
+FORMER_COMPUTER_USE = 'clai2_computer_use'
+"""`COMPUTER_USE` in histories saved before the `pax_` name."""
 
 
 def computer_use_state(messages: Sequence[ModelMessage]) -> bool | None:
     """`COMPUTER_USE` on the history's latest response that has it: `None` when its sandbox has no desktop."""
     for message in reversed(messages):
-        if isinstance(message, ModelResponse) and isinstance(state := (message.metadata or {}).get(COMPUTER_USE), bool):
+        if isinstance(message, ModelResponse) and isinstance(
+            state := saved_metadata(message.metadata, COMPUTER_USE, FORMER_COMPUTER_USE), bool
+        ):
             return state
     return None
 
@@ -153,18 +159,21 @@ def render_computer_event(event: AgentStreamEvent) -> RenderableType | None:
 
 @dataclass
 class _FullAccessComputerUse(WrapperCapability[None]):
-    """Harness `ComputerUse` without the `computer` tool in a step that starts after `/permissions` left `full`.
+    """Harness `ComputerUse` that refuses `computer` calls once `/permissions` leaves `full`.
 
-    A turn already running sees that change at its next step.
+    The tool stays declared for the run, so a mid-run change doesn't move the cached tools prefix.
     """
 
     full_access: Callable[[], bool] = field(repr=False)
 
-    async def prepare_tools(self, ctx: RunContext[None], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
-        tool_defs = await super().prepare_tools(ctx, tool_defs)
-        if self.full_access():
-            return tool_defs
-        return [tool_def for tool_def in tool_defs if tool_def.tool_kind != COMPUTER_KIND.id]
+    async def before_tool_execute(
+        self, ctx: RunContext[None], *, call: ToolCallPart, tool_def: ToolDefinition, args: ValidatedToolArgs
+    ) -> ValidatedToolArgs:
+        if tool_def.tool_kind == COMPUTER_KIND.id and not self.full_access():
+            raise SkipToolExecution(
+                'The user left /permissions full, so the computer tool does nothing until they run it again.'
+            )
+        return await super().before_tool_execute(ctx, call=call, tool_def=tool_def, args=args)
 
 
 @dataclass
@@ -175,8 +184,8 @@ class DesktopComputerUse(AbstractCapability[None]):
     """
 
     full_access: Callable[[], bool] = field(repr=False)
-    """Whether `/permissions` is `full`, read at each run and each step: like harness on a read-only workspace, no
-    `computer` tool otherwise, as the screen can change anything."""
+    """Whether `/permissions` is `full`, read at each run and each `computer` call: like harness on a read-only
+    workspace, no `computer` tool in a run that starts outside it, as the screen can change anything."""
     _computer_use: ComputerUse[None] = field(default_factory=ComputerUse[None], init=False, repr=False)
 
     async def for_run(self, ctx: RunContext[None]) -> AbstractCapability[None]:

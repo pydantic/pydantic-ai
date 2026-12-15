@@ -175,7 +175,7 @@ async def test_dbos_uses_custom_id_for_durable_summary(dbos: DBOS) -> None:
 
 
 def _long_history() -> list[ModelMessage]:
-    """Twelve turns, too many for one request to `_chunking_agent`'s 2,000-token summarizer window."""
+    """Twelve turns, too many for one request to `_chunking_agent`'s 2,300-token summarizer window."""
     history: list[ModelMessage] = []
     for index in range(12):
         history += [
@@ -186,7 +186,7 @@ def _long_history() -> list[ModelMessage]:
 
 
 _chunking_agent: Agent[None, str] = Agent(
-    FunctionModel(_respond, profile=ModelProfile(context_window=2_000)),
+    FunctionModel(_respond, profile=ModelProfile(context_window=2_300)),
     name='durable_chunked_summary',
     deps_type=type(None),
     capabilities=[
