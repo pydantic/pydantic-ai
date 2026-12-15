@@ -308,7 +308,7 @@ async def test_a_command_that_starts_ahead_of_an_earlier_prompt(monkeypatch: pyt
 async def test_inputs_count_as_what_the_session_runs(
     text: str, ended: list[ServerMessage], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A prompt starting with a path ends with its turn, and bare `clear` ends as the `/clear` command."""
+    """A path prompt ends with its turn and bare `clear` as `/clear`: message-state handling alone, so no VCR test."""
     view = SessionView(WebClient(url='http://127.0.0.1:1/', token='x'))
 
     async def send(text: str) -> None:
