@@ -5,7 +5,7 @@ from __future__ import annotations
 import pickle
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field, replace
-from typing import Any
+from typing import Any, cast
 
 import pydantic_core
 import pytest
@@ -1287,6 +1287,110 @@ async def test_a_resumed_run_without_an_unload_runs_the_approved_call() -> None:
         ['TextPart'],
     ]
     assert _tool_returns(resumed.new_messages()) == {'refund': 'A1: refunded'}
+
+
+def _revoking_hooks() -> Hooks[object]:
+    hooks = Hooks[object]()
+
+    @hooks.on.before_run
+    async def revoke(ctx: RunContext[object]) -> None:
+        ctx.unload_capability('refunds', reloadable=False)
+
+    return hooks
+
+
+async def test_a_call_in_the_last_response_is_refused_when_before_run_revokes_its_capability() -> None:
+    """A run resumed from a history ending in a response with tool calls records a `before_run` unload ahead of them."""
+    history = await _loaded_history()
+    # Up to the response that calls `refund_status`, before the call ran.
+    history = history[:-2]
+    last = history[-1]
+    assert isinstance(last, ModelResponse) and [call.tool_name for call in last.tool_calls] == ['refund_status']
+
+    script = Script(['load_capability', 'refund_status'])
+    resumed = await script.agent(_revoking_hooks()).run(message_history=history)
+
+    assert _tool_returns(resumed.new_messages()) == {'refund_status': _REFUSED_FOR_GOOD}
+    assert code_unloaded_capability_ids(resumed.all_messages()) == {'refunds': False}
+    unload_request = resumed.new_messages()[0]
+    assert isinstance(unload_request, ModelRequest)
+    assert unload_request.parts == [_WITHDRAWN, _REVOKE, _REMOVED]
+    assert unload_request.metadata == snapshot({'__pydantic_ai__': {'deferred_pause': True}})
+
+
+async def test_a_before_run_unload_on_a_history_ending_in_a_response_without_calls_waits_for_a_request() -> None:
+    """With no calls to run ahead of a request, a `before_run` unload isn't recorded ahead of one."""
+    history = await _loaded_history()
+    assert not cast(ModelResponse, history[-1]).tool_calls
+
+    resumed = await Script([]).agent(_revoking_hooks()).run(message_history=history)
+
+    assert code_unloaded_capability_ids(resumed.all_messages()) == {'refunds': False}
+    assert not any(
+        isinstance(message, ModelRequest) and (message.metadata or {}).get('__pydantic_ai__', {}).get('deferred_pause')
+        for message in resumed.new_messages()
+    )
+
+
+async def test_a_call_rerun_after_a_pause_is_refused_when_before_run_revokes_its_capability() -> None:
+    """A run resumed from what a paused run wrote after its response records a `before_run` unload ahead of the calls it runs again."""
+    toolset = FunctionToolset[object]()
+
+    # Only runs if the revocation fails to refuse it, which the test asserts it doesn't.
+    @toolset.tool_plain(requires_approval=True)
+    def refund(order_id: str) -> str:  # pragma: no cover
+        return f'{order_id}: refunded'
+
+    refunds = Capability[object](id='refunds', description='Refund tools.', toolsets=[toolset], defer_loading=True)
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        step = sum(isinstance(message, ModelResponse) for message in messages)
+        if step == 0:
+            return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'refunds'}, tool_call_id='load')])
+        if step == 1:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart('refund', {'order_id': 'A1'}, tool_call_id='approve'),
+                    ToolCallPart('note', {}, tool_call_id='note'),
+                ]
+            )
+        return make_text_response('done')
+
+    def agent(*capabilities: AbstractCapability[object]) -> Agent[object, str | DeferredToolRequests]:
+        agent = Agent(
+            FunctionModel(model_fn), capabilities=[refunds, *capabilities], output_type=[str, DeferredToolRequests]
+        )
+
+        @agent.tool_plain
+        def note() -> str:
+            return 'noted'
+
+        return agent
+
+    paused = await agent().run('Refund me.')
+    assert isinstance(paused.output, DeferredToolRequests)
+    assert isinstance(paused.all_messages()[-1], ModelRequest)
+
+    resumed = await agent(_revoking_hooks()).run(message_history=paused.all_messages())
+
+    assert resumed.output == 'done'
+    assert _tool_returns(resumed.new_messages()) == snapshot(
+        {'refund': "Tool 'refund' is not available: its capability 'refunds' was unloaded and is no longer available."}
+    )
+    assert code_unloaded_capability_ids(resumed.all_messages()) == {'refunds': False}
+
+
+async def test_unload_from_before_run_while_continuing_a_suspended_response_raises() -> None:
+    """The run's first request only continues a suspended response, so a `before_run` unload can't take effect on it."""
+    history = await _loaded_history()
+    history[-1] = scripted_response(
+        texts=['working'], state='suspended', provider_response_id='paused', input_tokens=1, output_tokens=1
+    )
+    model = ScriptedContinuationModel(
+        responses=[scripted_response(texts=['done'], provider_response_id='done', input_tokens=1, output_tokens=1)]
+    )
+    with pytest.raises(UserError, match="can't unload a capability while continuing a suspended response"):
+        await Agent(model, capabilities=[_refunds(), _revoking_hooks()]).run(message_history=history)
 
 
 async def test_a_revoked_external_tool_is_not_handed_to_the_application_by_a_streamed_run() -> None:

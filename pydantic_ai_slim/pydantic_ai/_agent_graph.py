@@ -1908,6 +1908,7 @@ class UserPromptNode(AgentNode[DepsT, NodeRunEndT]):
                 # deferred ones pause the run again.
                 index = last_response_index(messages)
                 assert index is not None  # `_answered_at_pause` found it.
+                await _record_unloads_before_resumed_calls(ctx)
                 response, _ = await self._adopt_resumed_response(ctx, messages, index)
                 return CallToolsNode[DepsT, NodeRunEndT](response, _answered_calls=answered_at_pause)
             case _messages.ModelRequest() as request if self.user_prompt is None:
@@ -1972,7 +1973,10 @@ class UserPromptNode(AgentNode[DepsT, NodeRunEndT]):
             return ModelRequestNode[DepsT, NodeRunEndT](
                 request=_messages.ModelRequest(parts=[]), _resume_suspended=response
             )
-        response, run_context = await self._adopt_resumed_response(ctx, messages, len(messages) - 1)
+        index = len(messages) - 1
+        if response.tool_calls:
+            await _record_unloads_before_resumed_calls(ctx)
+        response, run_context = await self._adopt_resumed_response(ctx, messages, index)
         if response.tool_calls:
             # Pending tool calls must be processed before any new ModelRequest, regardless
             # of instructions.  Instructions will be applied by ModelRequestNode.run() on
@@ -7107,10 +7111,12 @@ def _reveal_tools_of_loads_before_run(
 async def _record_unloads_before_resumed_calls(
     ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, Any]],
 ) -> None:
-    """Record the unloads `before_run` queued ahead of the calls a run resumed with `deferred_tool_results` runs.
+    """Record the unloads `before_run` queued ahead of the calls of the history's last response a resumed run runs.
 
-    Those calls run before the run's first model request, which would otherwise deliver the unloads, so a call
-    approved before the application unloaded its capability would still run. The unloads are recorded as those
+    That's a run resumed with `deferred_tool_results`, or from a history that ends in a response with tool calls or in
+    what a run that paused for them wrote after it. Those calls run before the run's first model request, which would
+    otherwise deliver the unloads, so a call approved, or made, before the application unloaded its capability would
+    still run. The unloads are recorded as those
     queued as a run pauses are (see `_record_capability_unloads_at_end`): on a request after the paused response,
     marked as part of the pause, with the withdrawal of the instructions they take out of scope and the removal of
     the capability's tools. The calls' tools are then resolved without the capability, so they're refused. Loads

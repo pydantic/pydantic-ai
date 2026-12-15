@@ -657,6 +657,11 @@ def _drop_tool_removals(messages: Sequence[ModelMessage]) -> list[ModelMessage]:
     return result
 
 
+def _revoked_capability_ids(messages: Sequence[ModelMessage]) -> set[str]:
+    """The capabilities the application unloaded for good in `messages`, which neither the model nor a client can load."""
+    return {id_ for id_, reloadable in code_unloaded_capability_ids(messages).items() if not reloadable}
+
+
 def _drop_revoked_capability_loads(
     messages: Sequence[ModelMessage], revoked: set[str], trusted_history: Sequence[ModelMessage] = ()
 ) -> list[ModelMessage]:
@@ -726,7 +731,8 @@ def _take_new_turn(
     the client doesn't own the history they would cut off. See `_drop_compaction_parts`. Nor are
     `CapabilityLoadDeltaPart`s: the stored history has the loads the server recorded, and a client-supplied one would
     load a capability no part of the run loaded, as a client-made `load_capability` exchange would if it weren't
-    dropped with the response it's in.
+    dropped with the response it's in. A client's return for a stored `load_capability` call naming a capability the
+    application unloaded for good is dropped too, so the call stays pending: see `_drop_revoked_capability_loads`.
 
     `waiting_on` is the stored conversation's deferred tool requests, when a conversation store says what
     each pending call is waiting for: a tool result is then kept only for a call waiting on one, not for a
@@ -749,6 +755,7 @@ def _take_new_turn(
             f'or reload the conversation from the server.'
         )
 
+    new_turn = _drop_revoked_capability_loads(new_turn, _revoked_capability_ids(history), history)
     calls = {call.tool_call_id: call for call in pending_tool_calls(history)}
     pending = set(calls)
     answerable = _waiting_for_results(pending, waiting_on)
@@ -1522,13 +1529,7 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
                 # those of a capability the application unloaded for good, which the model can't undo either: a
                 # client can already load a capability it was offered.
                 frontend_messages = _drop_revoked_capability_loads(
-                    frontend_messages,
-                    {
-                        id_
-                        for id_, reloadable in code_unloaded_capability_ids(message_history).items()
-                        if not reloadable
-                    },
-                    message_history,
+                    frontend_messages, _revoked_capability_ids(message_history), message_history
                 )
             # A tool removal is the server's record of an unload, so a client-supplied one is forged, with or without
             # trusted history, as it renders to the model as a system-role notice.

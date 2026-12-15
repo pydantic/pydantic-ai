@@ -370,8 +370,15 @@ class _WrapRunHandoff:
 
     async def do_run(self) -> AgentRunResult[Any]:
         with set_current_run_context(self.run_ctx):
-            # A load from code in `before_run` takes effect on the run's first request.
-            with capability_load_window(self.run_ctx.pending_messages):
+            # A load from code in `before_run` takes effect on the run's first request. When that only continues a
+            # suspended response, an unload can't, as from that request's `before_model_request`.
+            messages = self.run_ctx.messages
+            continues_suspended = (
+                bool(messages)
+                and isinstance(messages[-1], _messages.ModelResponse)
+                and messages[-1].state == 'suspended'
+            )
+            with capability_load_window(self.run_ctx.pending_messages, continues_suspended=continues_suspended):
                 await self.run_capability.before_run(self.run_ctx)
             current_ctx = contextvars.copy_context()
         # Capture context vars set by wrap_run/before_run so they can be propagated to the

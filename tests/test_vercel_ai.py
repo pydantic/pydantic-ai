@@ -14258,6 +14258,65 @@ async def test_client_supplied_loads_of_a_capability_unloaded_for_good_are_dropp
     assert parse_loaded_capabilities(result.all_messages()) == {'extra'}
 
 
+async def test_server_held_history_drops_a_client_return_for_a_load_of_a_capability_unloaded_for_good() -> None:
+    """Under `manage_message_history='server'`, a client can't answer the stored call loading a revoked capability.
+
+    The call stays pending, so the run makes it, and the load is refused, as the model's own would be.
+    """
+    guardrail = Capability[None](id='guardrail', description='Guardrail.', tools=[], defer_loading=True)
+    agent = Agent(FunctionModel(stream_function=_ok_stream), deps_type=type(None), capabilities=[guardrail])
+    stored: list[ModelMessage] = [
+        ModelRequest(parts=[CapabilityLoadDeltaPart(loaded=['guardrail']), UserPromptPart('server context')]),
+        ModelResponse(parts=[TextPart('server reply')]),
+        ModelRequest(parts=[CapabilityLoadDeltaPart(unloaded=['guardrail'], reloadable=False), UserPromptPart('more')]),
+        ModelResponse(parts=[LoadCapabilityCallPart(args={'id': 'guardrail'}, tool_call_id='pending')]),
+    ]
+    client_messages: list[ModelMessage] = [
+        *stored,
+        ModelRequest(parts=[LoadCapabilityReturnPart(content={}, tool_call_id='pending')]),
+    ]
+    request = SubmitMessage(id='chat-1', messages=VercelAIAdapter.dump_messages(client_messages))
+
+    results: list[AgentRunResult[Any]] = []
+    adapter = VercelAIAdapter(agent, request, manage_message_history='server')
+    async for _ in adapter.run_stream(message_history=stored, on_complete=results.append):
+        pass
+
+    [result] = results
+    assert code_unloaded_capability_ids(result.all_messages()) == {'guardrail': False}
+    assert 'guardrail' not in parse_loaded_capabilities(result.all_messages())
+    assert [
+        part.content
+        for message in result.new_messages()
+        for part in message.parts
+        if isinstance(part, ToolReturnPart) and part.tool_call_id == 'pending'
+    ] == ["Capability 'guardrail' was unloaded and is no longer available: do not call `load_capability` for it again."]
+
+
+async def test_server_held_history_loads_a_capability_the_same_with_or_without_a_client_return_for_its_call() -> None:
+    """Under `manage_message_history='server'`, a client's return for a stored `load_capability` call loads nothing extra."""
+    guardrail = Capability[None](id='guardrail', description='Guardrail.', tools=[], defer_loading=True)
+    agent = Agent(FunctionModel(stream_function=_ok_stream), deps_type=type(None), capabilities=[guardrail])
+    stored: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('server context')]),
+        ModelResponse(parts=[LoadCapabilityCallPart(args={'id': 'guardrail'}, tool_call_id='pending')]),
+    ]
+
+    async def loaded(client_messages: list[ModelMessage]) -> set[str]:
+        request = SubmitMessage(id='chat-1', messages=VercelAIAdapter.dump_messages(client_messages))
+        results: list[AgentRunResult[Any]] = []
+        adapter = VercelAIAdapter(agent, request, manage_message_history='server')
+        async for _ in adapter.run_stream(message_history=stored, on_complete=results.append):
+            pass
+        [result] = results
+        return parse_loaded_capabilities(result.all_messages())
+
+    with_client_return = await loaded(
+        [*stored, ModelRequest(parts=[LoadCapabilityReturnPart(content={}, tool_call_id='pending')])]
+    )
+    assert with_client_return == await loaded(stored)
+
+
 async def test_compaction_stream_matches_dumped_data_part() -> None:
     """A streamed compaction uses the same discriminator and faithful payload as dumped history."""
     compaction = CompactionPart(
