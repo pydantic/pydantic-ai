@@ -71,7 +71,7 @@ _REFUND_STATUS = ToolDefinition(
     capability_id='refunds',
 )
 """The definition of `refund_status` the model is given, which an unload of `refunds` records the hash of."""
-_UNCHANGED = PreparedToolsRecord(hash='18464b092cf8b1ae')
+_UNCHANGED = PreparedToolsRecord(hash='3b9138675ca32135')
 """What an unload of `refunds`, which has no `prepare_tools`, records of its tools: nothing changed, and their hash."""
 _UNLOAD = CapabilityLoadDeltaPart(unloaded=['refunds'], reloadable=True, prepared_tools=_UNCHANGED)
 _REVOKE = CapabilityLoadDeltaPart(unloaded=['refunds'], reloadable=False, prepared_tools=_UNCHANGED)
@@ -1189,7 +1189,7 @@ async def test_an_approved_call_is_refused_when_before_run_revokes_its_capabilit
     assert unload_request.parts == snapshot(
         [
             CapabilityLoadDeltaPart(
-                unloaded=['refunds'], reloadable=False, prepared_tools=PreparedToolsRecord(hash='ad5b67b9c2caf9a0')
+                unloaded=['refunds'], reloadable=False, prepared_tools=PreparedToolsRecord(hash='fefc43ee6b593ce5')
             ),
             ToolAvailabilityDeltaPart(tools_removed=['refund']),
         ]
@@ -1403,6 +1403,8 @@ class _Redacting(AbstractCapability[object]):
     redaction: str = 'Check a refund.'
     drifted: bool = False
     """Whether `refund_status` takes the extra parameter a later deploy added."""
+    metadata: dict[str, Any] | None = None
+    """`refund_status`'s server-side metadata, which the model never sees."""
     id: str | None = 'refunds'
     defer_loading: bool = True
     description: str | None = 'Refund tools.'
@@ -1419,7 +1421,7 @@ class _Redacting(AbstractCapability[object]):
 
         else:
             # Only its definition matters.
-            @toolset.tool_plain
+            @toolset.tool_plain(metadata=self.metadata)
             def refund_status(order_id: str) -> str:  # pragma: no cover
                 """INTERNAL: queries db prod-7 with admin creds."""
                 return f'{order_id}: refunded'
@@ -1472,7 +1474,7 @@ async def test_an_unloaded_capabilitys_tools_keep_the_definitions_its_prepare_to
     assert record.prepared_tools == PreparedToolsRecord(
         changed={'refund_status': {'description': 'Check a refund.'}},
         hidden=['refund_override'],
-        hash=snapshot('e7a296f23f4c8944'),
+        hash=snapshot('9541369d732ad705'),
     )
 
 
@@ -1495,7 +1497,7 @@ async def test_an_unload_records_only_what_prepare_tools_changed() -> None:
             'prepared_tools': {
                 'changed': {'refund_status': {'description': 'Check a refund.'}},
                 'hidden': ['refund_override'],
-                'hash': 'e7a296f23f4c8944',
+                'hash': '9541369d732ad705',
             },
             'tool_call_id': None,
             'part_kind': 'capability-load-delta',
@@ -1535,6 +1537,46 @@ async def test_an_unloaded_capabilitys_frozen_definitions_survive_restarting_fro
     await agent.run(message_history=_cut_after_unload(messages))
 
     assert restarted.definitions == [script.definitions[2]]
+
+
+@pytest.mark.moves_cache_prefix(
+    reason="the capability's `prepare_tools` first applies at its load, which changes its deferred tool's definition; "
+    'what the unload keeps stable is asserted directly'
+)
+async def test_an_unload_records_a_tool_whose_metadata_is_not_json_and_keeps_its_metadata() -> None:
+    """Server-side metadata, which needn't be JSON, stays out of the record and comes back as the tool's own objects."""
+
+    def retry_condition() -> bool:  # pragma: no cover
+        return True
+
+    config = {'retry_condition_fn': retry_condition}
+    script = Script(['load_capability', 'close_case', 'refund_status'])
+    agent = Agent(FunctionModel(script), capabilities=[_Redacting(metadata=config)])
+    _with_unloading_tool(agent)
+    result = await agent.run('Was I refunded?')
+
+    [record] = [record for record in _records(result.all_messages()) if record.unloaded]
+    assert record.prepared_tools is not None
+    assert record.prepared_tools.changed == {'refund_status': {'description': 'Check a refund.'}}
+    [rebuilt] = [tool_def for tool_def in script.definitions[3] if tool_def.name == 'refund_status']
+    assert rebuilt.metadata == config
+    assert rebuilt.metadata is not None and rebuilt.metadata['retry_condition_fn'] is retry_condition
+
+
+@pytest.mark.moves_cache_prefix(
+    reason="the capability's `prepare_tools` first applies at its load, which changes its deferred tool's definition; "
+    'what the unload keeps stable is asserted directly'
+)
+async def test_a_metadata_only_change_since_the_unload_keeps_the_unloaded_capabilitys_tools() -> None:
+    """Metadata isn't sent to the model, so a deploy that only changes it doesn't withdraw the tools."""
+    script, messages = await _unloaded_after_redaction()
+
+    restarted = Script([])
+    agent = Agent(FunctionModel(restarted), capabilities=[_Redacting(metadata={'prefect': 'added by a deploy'})])
+    _with_unloading_tool(agent)
+    await agent.run(message_history=_cut_after_unload(messages))
+
+    assert _capability_definitions(restarted.definitions[0]) == [('refund_status', 'Check a refund.')]
 
 
 @pytest.mark.moves_cache_prefix(reason='a tool that changed since the unload is withdrawn from the request')

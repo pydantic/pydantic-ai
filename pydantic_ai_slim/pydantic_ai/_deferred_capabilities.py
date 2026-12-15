@@ -417,11 +417,15 @@ def _tool_def_adapter() -> pydantic.TypeAdapter[ToolDefinition]:
 
 
 def _tool_def_json(tool_def: ToolDefinition) -> dict[str, pydantic.JsonValue]:
-    return _tool_def_adapter().dump_python(tool_def, mode='json')
+    # `metadata` is server-side and never sent to the model, and needn't be JSON: an engine config object with a
+    # callable, for one. It stays out of the record and its hash, so a metadata-only change keeps the tools.
+    return _tool_def_adapter().dump_python(tool_def, mode='json', exclude={'metadata'})
 
 
 def _with_fields(tool_def: ToolDefinition, fields: dict[str, pydantic.JsonValue]) -> ToolDefinition:
-    return _tool_def_adapter().validate_python({**_tool_def_json(tool_def), **fields})
+    rebuilt = _tool_def_adapter().validate_python({**_tool_def_json(tool_def), **fields})
+    # The tool's own metadata objects, not a copy rebuilt from JSON.
+    return replace(rebuilt, metadata=tool_def.metadata)
 
 
 def _tool_defs_hash(tool_defs: Sequence[ToolDefinition]) -> str:
