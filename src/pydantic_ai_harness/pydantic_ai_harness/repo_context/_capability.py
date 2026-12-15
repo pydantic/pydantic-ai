@@ -231,6 +231,14 @@ class RepoContext(AbstractCapability[AgentDepsT]):
     replaces `walk_up`'s stopping point: the walk-up goes to it whatever `walk_up` says.
     """
 
+    walk_up_exclude: Sequence[str | Path] = ()
+    """Workspace files the walk-up treats as absent, so the next of `filenames` in their directory loads instead.
+
+    For a user-global file that is also a directory's instruction file, such as `~/.claude/CLAUDE.md` with
+    `.claude/CLAUDE.md` in `filenames`, which the application loads or leaves out itself. Paths resolve as
+    `home_dir` does, and a file matches after symlinks are followed.
+    """
+
     filenames: Sequence[str] = ('AGENTS.md', 'CLAUDE.md')
     """Instruction filenames to look for. Each directory contributes only the first one that exists there."""
 
@@ -375,6 +383,10 @@ class RepoContext(AbstractCapability[AgentDepsT]):
             raise UserError(
                 f'`RepoContext.nested_exclude` takes a sequence of patterns, e.g. `({self.nested_exclude!r},)`.'
             )
+        if isinstance(self.walk_up_exclude, (str, Path)):
+            raise UserError(
+                f'`RepoContext.walk_up_exclude` takes a sequence of paths, e.g. `({self.walk_up_exclude!r},)`.'
+            )
         if isinstance(self.extra_sources, (str, Path, ContextSource)):
             raise UserError(
                 f'`RepoContext.extra_sources` takes a sequence of paths or `ContextSource`s, '
@@ -504,6 +516,9 @@ class RepoContext(AbstractCapability[AgentDepsT]):
             resolved_extras=resolved_extras,
             autoload_symlink_roots=symlink_roots,
             authority_of=authority_of,
+            walk_up_exclude={
+                Path(await workspace.realpath(workspace_path(Path(path)))) for path in self.walk_up_exclude
+            },
         )
         return discovered, loaded_extra_dirs, autoload_view
 

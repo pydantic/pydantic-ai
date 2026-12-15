@@ -662,6 +662,33 @@ project
         await cap.before_run(ctx)
         assert 'home' in (_render_capability_instructions(cap, ctx) or '')
 
+    async def test_walk_up_exclude_skips_a_file_for_the_next_filename(self, tmp_path: Path) -> None:
+        _write(tmp_path / '.claude' / 'CLAUDE.md', 'global')
+        _write(tmp_path / 'AGENTS.md', 'home')
+        (tmp_path / 'linked').symlink_to(tmp_path / '.claude')
+        _write(tmp_path / 'repo' / '.claude' / 'CLAUDE.md', 'repo')
+        cap = RepoContext[object](
+            home_dir=tmp_path,
+            filenames=('.claude/CLAUDE.md', 'AGENTS.md'),
+            walk_up_exclude=[str(tmp_path / 'linked' / 'CLAUDE.md')],
+            nested_traversal=False,
+        )
+        ctx = _run_context(workspace=Workspace(LocalWorkspaceBackend(tmp_path / 'repo')))
+        await cap.before_run(ctx)
+        assert _render_capability_instructions(cap, ctx) == snapshot("""\
+<context-file path="../AGENTS.md">
+home
+</context-file>
+
+<context-file path=".claude/CLAUDE.md">
+repo
+</context-file>\
+""")
+
+    def test_walk_up_exclude_rejects_a_single_path(self) -> None:
+        with pytest.raises(UserError, match='takes a sequence of paths'):
+            RepoContext[object](walk_up_exclude='~/.claude/CLAUDE.md')
+
     async def test_walk_up_none_scans_only_the_working_dir(self, tmp_path: Path) -> None:
         (tmp_path / '.git').mkdir()
         _write(tmp_path / 'AGENTS.md', 'repo root')

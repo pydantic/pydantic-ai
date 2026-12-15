@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import html
 import re
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Collection, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -352,6 +352,7 @@ async def discover_autoload_files(
     resolved_extras: Sequence[ResolvedExtraSource] = (),
     autoload_symlink_roots: Sequence[Path] = (),
     authority_of: Callable[[Path], Awaitable[Authority]] | None = None,
+    walk_up_exclude: Collection[Path] = (),
 ) -> tuple[list[LoadedContextFile], set[str]]:
     """Collect autoloaded instruction files in precedence order: `'before'` extras, walk-up, then `'after'` extras.
 
@@ -374,7 +375,7 @@ async def discover_autoload_files(
         loaded_extra_dirs=loaded_extra_dirs,
     )
     for directory in directories_up_to(working_dir, home_dir):
-        candidate = await _dir_context_file(workspace, directory, filenames, autoload_symlink_roots)
+        candidate = await _dir_context_file(workspace, directory, filenames, autoload_symlink_roots, walk_up_exclude)
         if candidate is None:
             continue
         target, label = candidate
@@ -406,14 +407,21 @@ async def discover_autoload_files(
 
 
 async def _dir_context_file(
-    workspace: Workspace, directory: Path, filenames: Sequence[str], autoload_symlink_roots: Sequence[Path] = ()
+    workspace: Workspace,
+    directory: Path,
+    filenames: Sequence[str],
+    autoload_symlink_roots: Sequence[Path] = (),
+    exclude: Collection[Path] = (),
 ) -> tuple[Path, Path] | None:
-    """The resolved target and label of the first of `filenames` in `directory` that `_real_file` accepts."""
+    """The resolved target and label of the first of `filenames` in `directory` that `_real_file` accepts.
+
+    A file whose resolved target is in `exclude` counts as absent.
+    """
     for filename in filenames:
         candidate = await _real_file(
             workspace, directory, filename, filenames, autoload_symlink_roots=autoload_symlink_roots
         )
-        if candidate is not None:
+        if candidate is not None and candidate[0] not in exclude:
             return candidate
     return None
 
