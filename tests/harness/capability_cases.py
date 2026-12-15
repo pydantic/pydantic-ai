@@ -131,7 +131,7 @@ from ..capability_cases import (
     Rejected,
     Unbuildable,
 )
-from ..function_model_prefix import COMPACTION_REWRITES_HISTORY
+from ..function_model_prefix import COMPACTION_REWRITES_HISTORY, REQUEST_SCOPED_PROMPT_DROPPED
 from ._counting_clients import (
     ExaAgentRuns,
     ExaClient,
@@ -312,7 +312,7 @@ def _check_planning(merged: Planning[None]) -> None:
 
 
 def _check_spend_limits(merged: SpendLimits[None]) -> None:
-    assert merged.expose_tools is False
+    assert tuple(merged.tools) == ('get_spend',)
 
 
 def _spend_steps(*operations: str, separator: str) -> tuple[str, ...]:
@@ -541,7 +541,7 @@ CASES: dict[str, CapabilityCase] = {
     'SpendLimits': CapabilityCase(
         Combines(
             'one spend authority per agent',
-            lambda: (SpendLimits[None](), SpendLimits[None](expose_tools=False)),
+            lambda: (SpendLimits[None](), SpendLimits[None](tools=['get_spend'])),
             _check_spend_limits,
         ),
         calls=CALLS['SpendLimits'],
@@ -632,6 +632,13 @@ CASES: dict[str, CapabilityCase] = {
             _check_summarizing,
         ),
         build=lambda _: SummarizingCompaction(TestModel(), keep_messages=2),
+        calls=CALLS['SummarizingCompaction'],
+        moves_cache_prefix=COMPACTION_REWRITES_HISTORY,
+        durable_steps=DurableSteps(
+            dbos=('capability__summarizing_compaction.summarize',),
+            temporal=('toolset__echo__call_tool', 'capability__summarizing_compaction__summarize'),
+            requests=('model.unprompted_request',),
+        ),
     ),
     'InContextCompaction': CapabilityCase(
         Combines(
@@ -679,6 +686,10 @@ CASES: dict[str, CapabilityCase] = {
             _check_system_reminders,
         ),
         build=lambda _: SystemReminders(dynamic_reminders=[_time_reminder]),
+        calls=CALLS['SystemReminders'],
+        durable_steps=ECHO_STEPS,
+        # A route that makes a request past the reminder's drops it from that request.
+        moves_cache_prefix=REQUEST_SCOPED_PROMPT_DROPPED,
     ),
     'CompactOnRequest': CapabilityCase(
         Combines(
@@ -707,7 +718,7 @@ CASES: dict[str, CapabilityCase] = {
     ),
     'ToolOutputLimits': CapabilityCase(
         Combines(
-            'one output-limit policy; `tool_filter`/`per_tool` are how one instance varies by tool',
+            'one output-limit policy; `tools`/`per_tool` are how one instance varies by tool',
             lambda: (ToolOutputLimits[None](), ToolOutputLimits[None](strip_ansi=True)),
             _check_tool_output_limits,
         ),
@@ -787,7 +798,8 @@ CASES: dict[str, CapabilityCase] = {
         calls=CALLS['BackgroundTools'],
         durable_steps=ECHO_STEPS,
         # The engines whose support table runs `BackgroundTools.runs_in_background` in the foreground (`limited`)
-        # and run the suite. Not read from the tables, as importing one imports its engine's SDK.
+        # and run the suite. Not read from the tables, as importing one imports its engine's SDK;
+        # `test_foreground_under_agrees_with_the_tables` checks it against them.
         foreground_under=('dbos',),
     ),
     'BenchmarkInstructions': CapabilityCase(
@@ -937,12 +949,20 @@ CASES: dict[str, CapabilityCase] = {
     '_ForwardingWorkerLink': CapabilityCase(
         Anonymous('`SubAgentWorker` attaches one to each task run that forwards its events')
     ),
+    '_StandaloneSubAgents': CapabilityCase(
+        Anonymous(
+            'the hookless stand-in a directly registered `SubAgentToolset` records its spans for; never configured'
+        )
+    ),
     '_CompleteSummary': CapabilityCase(
         Anonymous('`SummarizingCompaction` adds one to each summary run; a second rejects the same truncated summary')
     ),
     'ClearToolResults': CapabilityCase(
         Anonymous('several form an escalation ladder, like `TieredCompaction` tiers'),
         build=lambda _: ClearToolResults(keep_pairs=1),
+        calls=CALLS['ClearToolResults'],
+        moves_cache_prefix=COMPACTION_REWRITES_HISTORY,
+        durable_steps=ECHO_STEPS,
     ),
     'DenyUnanswered': CapabilityCase(Anonymous('a second instance would deny what the first already denied')),
     'DeduplicateFileReads': CapabilityCase(
@@ -981,7 +1001,7 @@ CASES: dict[str, CapabilityCase] = {
         build=lambda _: OutputGuardrail(guard=lambda output: True),
     ),
     'PromptInjectionDefender': CapabilityCase(
-        Anonymous('one per `tool_filter`; several scopes compose'),
+        Anonymous('one per `tools`; several scopes compose'),
         requires='stackone_defender',
         calls=CALLS['PromptInjectionDefender'],
         durable_steps=ECHO_STEPS,
@@ -1047,9 +1067,9 @@ CASES: dict[str, CapabilityCase] = {
         # Not a measure of #14492 (capability instruction ids under Temporal): the calls only read files.
         durable_steps=DurableSteps(
             streams=True,
-            dbos=_workspace_steps(21),
+            dbos=_workspace_steps(27),
             temporal=(
-                *('capability__workspace__call',) * 10,
+                *('capability__workspace__call',) * 16,
                 'toolset__file_system__call_tool',
                 *('capability__workspace__call',) * 7,
             ),
@@ -1058,6 +1078,9 @@ CASES: dict[str, CapabilityCase] = {
     'ReportContextUsage': CapabilityCase(Anonymous('a passive observer; several callbacks compose')),
     'ReportRemainingBudget': CapabilityCase(
         Anonymous('only a hook; each reports the run limits and its own `SpendLimits`')
+    ),
+    'RestateChangedInstructions': CapabilityCase(
+        Anonymous('only a request hook; two would each enqueue the same restatement')
     ),
     'ReportStaleFiles': CapabilityCase(Anonymous('only an event listener and a hook; two would send two notices')),
     'ResetCompaction': CapabilityCase(
@@ -1099,6 +1122,12 @@ CASES: dict[str, CapabilityCase] = {
     'TrajectoryJudge': CapabilityCase(
         Anonymous('each judge independently evaluates and steers the run'),
         build=lambda _: TrajectoryJudge(model=TestModel()),
+        calls=CALLS['TrajectoryJudge'],
+        durable_steps=DurableSteps(
+            dbos=('capability__trajectory_judge.evaluate',),
+            temporal=('toolset__echo__call_tool', 'capability__trajectory_judge__evaluate'),
+            requests=('trajectory_judge.evaluate',),
+        ),
     ),
     'DetectLoops': CapabilityCase(
         Anonymous('only hooks; several detectors with their own thresholds and actions compose')
@@ -1544,7 +1573,9 @@ CASES: dict[str, CapabilityCase] = {
                 ('get_page', {'url': 'https://a.dev'}),
                 ('deep_search', {'question': 'q'}),
             ),
-            build=lambda _: [pydantic_ai_harness.ExaSearch(client=ExaClient(), include_deep_search=True)],
+            build=lambda _: [
+                pydantic_ai_harness.ExaSearch(client=ExaClient(), tools=['web_search', 'get_page', 'deep_search'])
+            ],
         ),
         durable_steps=DurableSteps(
             requests=('exa.search.None', 'exa.get_contents', 'exa.search.deep'),

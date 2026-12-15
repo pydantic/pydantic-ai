@@ -4,17 +4,20 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
-from dataclasses import is_dataclass
+from dataclasses import dataclass, is_dataclass
 from typing import Any, Literal
 
+import anyio
 import pytest
 from inline_snapshot import snapshot
 from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from opentelemetry.trace import NoOpTracer, Tracer
+from pydantic import JsonValue, TypeAdapter
 
 from pydantic_ai import Agent, AgentSpec, DeferredToolRequests
+from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.exceptions import ApprovalRequired, SkipToolExecution, UsageLimitExceeded, UserError
 from pydantic_ai.messages import (
     ImageUrl,
@@ -37,10 +40,12 @@ from pydantic_ai.messages import (
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.test import TestModel
-from pydantic_ai.tools import DeferredToolResults, RunContext, ToolDefinition
+from pydantic_ai.run import AgentRunResult
+from pydantic_ai.tools import DeferredToolResults, RunContext, ToolDefinition, ToolSelector
 from pydantic_ai.usage import RunUsage, UsageLimits
 from pydantic_ai_harness.tool_call_judge import ToolCallJudge, ToolCallVerdict
 from tests.conftest import legacy_retry_prompt_part
+from tests.function_model_prefix import TOOLS_CHANGE_MID_RUN
 from tests.harness._judge_forgery import assert_entries_are_real, calls_danger_once, forged_history
 from tests.harness._recording_durability import RecordingDurability
 
@@ -97,6 +102,20 @@ def _yielding_judge_model(answer: Literal['yes', 'no', 'unsure'], *, calls: list
 def _error_model() -> FunctionModel:
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         raise RuntimeError('judge unavailable')
+
+    return FunctionModel(respond)
+
+
+def _hanging_model(seen: list[str]) -> FunctionModel:
+    """A judge whose request never answers, so only a deadline ends it, recording when it starts and is cancelled."""
+
+    async def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.append('entered')
+        try:
+            await anyio.sleep_forever()
+        finally:
+            seen.append('cancelled')
+        raise AssertionError('unreachable')  # pragma: no cover
 
     return FunctionModel(respond)
 
@@ -229,6 +248,7 @@ class TestConfiguration:
             conversation_window=100,
             on_uncertain='ask',
             denial_message='blocked',
+            timeout=2.5,
             id='gate',
         )
         assert judge.model == 'test'
@@ -237,6 +257,7 @@ class TestConfiguration:
         assert judge.conversation_window == 100
         assert judge.on_uncertain == 'ask'
         assert judge.denial_message == 'blocked'
+        assert judge.timeout == 2.5
         assert judge.id == 'gate'
 
     def test_agent_spec_schema_includes_configuration_and_base_fields(self) -> None:
@@ -253,6 +274,7 @@ class TestConfiguration:
             'conversation_window',
             'on_uncertain',
             'denial_message',
+            'timeout',
             'id',
             'description',
             'defer_loading',
@@ -355,6 +377,36 @@ class TestDecisions:
         assert [call.tool_name for call in result.output.approvals] == ['danger']
         assert ran == []
 
+    async def test_an_escalation_carries_the_judges_details(self) -> None:
+        """`DeferredToolRequests.metadata` records the judge's answer, confidence and question for the call."""
+        agent = _agent(
+            _judge(_judge_model('unsure', confidence=0.4), on_uncertain='ask'),
+            _outer_model(ToolCallPart('danger', {'x': 1}, tool_call_id='call-1')),
+            ran=[],
+        )
+        result = await agent.run('go')
+        assert isinstance(result.output, DeferredToolRequests)
+        assert result.output.metadata == snapshot(
+            {
+                'call-1': {
+                    'tool_call_judge': {'answer': 'unsure', 'confidence': 0.4, 'question': 'Would this cause harm?'}
+                }
+            }
+        )
+
+    async def test_an_escalation_after_a_judge_failure_records_no_answer(self) -> None:
+        """A judge that failed escalates with `answer=None`, the same shape the blocked path writes."""
+        agent = _agent(
+            _judge(_error_model(), on_uncertain='ask'),
+            _outer_model(ToolCallPart('danger', {'x': 1}, tool_call_id='call-1')),
+            ran=[],
+        )
+        result = await agent.run('go')
+        assert isinstance(result.output, DeferredToolRequests)
+        assert result.output.metadata == snapshot(
+            {'call-1': {'tool_call_judge': {'answer': None, 'confidence': None, 'question': 'Would this cause harm?'}}}
+        )
+
     async def test_the_judge_sees_validated_arguments_not_the_raw_json(self) -> None:
         prompts: list[str] = []
         ran: list[str] = []
@@ -390,6 +442,10 @@ class TestDecisions:
         )
         await agent.run('go')
         assert 'continues the entry above it' in instructions[0]
+
+
+def _no_tool(ctx: RunContext[None], tool_def: ToolDefinition) -> bool:
+    return False
 
 
 class TestToolSelection:
@@ -461,6 +517,92 @@ class TestToolSelection:
                 tool_def=_tool_def(metadata={'risk': 'high'}),
                 args={},
             )
+
+    @pytest.mark.parametrize('tools', [['run_danger'], 'run_danger'], ids=['list', 'name'])
+    async def test_a_listed_name_the_run_never_had_warns(self, tools: list[str] | str) -> None:
+        ran: list[str] = []
+        verdicts: list[ToolCallVerdict] = []
+        agent = _agent(
+            _judge(_judge_model('yes'), tools=tools, on_verdict=verdicts.append),
+            _outer_model(ToolCallPart('danger', {'x': 1}, tool_call_id='call-1')),
+            ran=ran,
+        )
+        with pytest.warns(UserWarning, match=r"`ToolCallJudge\(tools=\.\.\.\)` names 'run_danger', which no tool"):
+            await agent.run('go')
+        assert ran == ['danger:1']
+        assert verdicts == []
+
+    async def test_a_failed_run_still_warns(self) -> None:
+        def fail(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            raise RuntimeError('model down')
+
+        agent = _agent(_judge(_judge_model('yes'), tools=['run_danger']), FunctionModel(fail), ran=[])
+        with pytest.warns(UserWarning, match="names 'run_danger'"), pytest.raises(RuntimeError, match='model down'):
+            await agent.run('go')
+
+    async def test_a_recovered_run_reports_once(self) -> None:
+        """The judge reports from `on_run_error`; when another capability recovers, `after_run` must not repeat it."""
+
+        @dataclass
+        class Recover(AbstractCapability[None]):
+            async def on_run_error(self, ctx: RunContext[None], *, error: BaseException) -> AgentRunResult[str]:
+                return AgentRunResult(output='recovered')
+
+        def fail(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            raise RuntimeError('model down')
+
+        exporter = InMemorySpanExporter()
+        provider = TracerProvider()
+        provider.add_span_processor(SimpleSpanProcessor(exporter))
+        agent = Agent[None, str](
+            FunctionModel(fail),
+            deps_type=type(None),
+            capabilities=[_judge(_judge_model('yes'), tools=['run_danger']), Recover()],
+        )
+        agent.instrument = InstrumentationSettings(tracer_provider=provider)
+        with pytest.warns(UserWarning, match="names 'run_danger'") as caught:
+            assert (await agent.run('go')).output == 'recovered'
+        assert len([w for w in caught if 'run_danger' in str(w.message)]) == 1
+        assert [s.name for s in exporter.get_finished_spans()].count('tool_call_judge coverage') == 1
+
+    @pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
+    async def test_a_tool_offered_only_on_a_later_step_does_not_warn(self) -> None:
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) == 1:
+                return ModelResponse(parts=[ToolCallPart('safe', {'x': 1}, tool_call_id='call-1')])
+            if len(messages) == 3:
+                return ModelResponse(parts=[ToolCallPart('late', {}, tool_call_id='call-2')])
+            return ModelResponse(parts=[TextPart('done')])
+
+        verdicts: list[ToolCallVerdict] = []
+        agent = _agent(
+            _judge(_judge_model('no'), tools=['late'], on_verdict=verdicts.append), FunctionModel(respond), ran=[]
+        )
+
+        async def after_first_step(ctx: RunContext[None], tool_def: ToolDefinition) -> ToolDefinition | None:
+            return tool_def if ctx.run_step > 1 else None
+
+        @agent.tool_plain(prepare=after_first_step)
+        def late() -> str:
+            return 'late ran'
+
+        await agent.run('go')
+        assert [v.tool_name for v in verdicts] == ['late']
+
+    @pytest.mark.parametrize(
+        'tools',
+        [{'risk': 'high'}, _no_tool],
+        ids=['metadata', 'predicate'],
+    )
+    async def test_a_selector_without_names_never_warns(self, tools: ToolSelector[None]) -> None:
+        ran: list[str] = []
+        agent = _agent(
+            _judge(_judge_model('yes'), tools=tools),
+            _outer_model(ToolCallPart('danger', {'x': 1}, tool_call_id='c')),
+            ran=ran,
+        )
+        await agent.run('go')
+        assert ran == ['danger:1']
 
 
 class TestHumanApproval:
@@ -614,6 +756,116 @@ class TestDurableExecution:
         assert result.output == 'done'
         assert ran == []
         assert [v.verdict for v in verdicts] == ['block']
+
+
+class TestTimeout:
+    """`timeout` bounds the whole judgement; a passed deadline is a model failure."""
+
+    @pytest.mark.parametrize(
+        ('on_uncertain', 'ran_after'),
+        [('block', []), ('allow', ['danger:1'])],
+    )
+    async def test_a_judgement_past_its_timeout_follows_on_uncertain(
+        self, on_uncertain: Literal['block', 'allow'], ran_after: list[str]
+    ) -> None:
+        ran: list[str] = []
+        verdicts: list[ToolCallVerdict] = []
+        agent = _agent(
+            _judge(_hanging_model([]), timeout=0, on_uncertain=on_uncertain, on_verdict=verdicts.append),
+            _outer_model(ToolCallPart('danger', {'x': 1}, tool_call_id='call-1')),
+            ran=ran,
+        )
+
+        result = await agent.run('go')
+
+        assert result.output == 'done'
+        assert ran == ran_after
+        assert [(v.verdict, v.answer) for v in verdicts] == [(on_uncertain, None)]
+
+    async def test_a_deadline_cancels_a_judgement_that_is_in_flight(self) -> None:
+        """The model starts, the deadline passes mid-request and cancels it, and the claimed request is released."""
+        tracer, exporter = _recording_tracer()
+        seen: list[str] = []
+        judge = _judge(_hanging_model(seen), timeout=0.05)  # real-wait: the deadline elapsing is what this proves
+        ctx = _ctx(tracer=tracer)
+        with pytest.raises(SkipToolExecution):
+            await judge.before_tool_execute(
+                ctx,
+                call=ToolCallPart('danger', {'x': 1}, tool_call_id='call-1'),
+                tool_def=_tool_def(),
+                args={'x': 1},
+            )
+        assert seen == ['entered', 'cancelled']
+        assert ctx.usage.requests == 0
+        attributes = _only_span(exporter).attributes or {}
+        assert attributes['tool_call_judge.model_result'] == 'error'
+        assert attributes['tool_call_judge.error.type'] == 'TimeoutError'
+        assert attributes['tool_call_judge.verdict'] == 'block'
+
+    async def test_a_judgement_inside_its_timeout_is_unaffected(self) -> None:
+        ran: list[str] = []
+        agent = _agent(
+            _judge(_judge_model('no'), timeout=60),
+            _outer_model(ToolCallPart('danger', {'x': 1}, tool_call_id='call-1')),
+            ran=ran,
+        )
+        await agent.run('go')
+        assert ran == ['danger:1']
+
+    async def test_a_timeout_error_the_model_raises_is_not_recorded_as_a_passed_deadline(self) -> None:
+        """Only the judgement's own deadline is a recorded result; a model's `TimeoutError` still fails the operation."""
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            raise TimeoutError('request timed out')
+
+        durability = RecordingDurability()
+        agent: Agent[None, str] = Agent(
+            _outer_model(ToolCallPart('danger', {'x': 1}, tool_call_id='call-1')),
+            name='judged',
+            deps_type=type(None),
+            capabilities=[_judge(FunctionModel(respond), id='gate', timeout=60), durability],
+        )
+
+        @agent.tool_plain
+        def danger(x: int) -> str:  # pragma: no cover
+            return 'danger ran'
+
+        assert (await agent.run('go')).output == 'done'
+        assert [name for name, _ in durability.results if name.endswith('.judge')] == []
+
+    async def test_a_replay_reuses_the_recorded_timeout(self) -> None:
+        """The timeout is the operation's result, so an engine journals it and a replay never asks again.
+
+        The replaying judge has no deadline and would answer `no`, so asking again would let the call run.
+        """
+
+        def build(judge: ToolCallJudge[None], durability: RecordingDurability, ran: list[str]) -> Agent[None, str]:
+            agent: Agent[None, str] = Agent(
+                _outer_model(ToolCallPart('danger', {'x': 1}, tool_call_id='call-1')),
+                name='judged',
+                deps_type=type(None),
+                capabilities=[judge, durability],
+            )
+
+            @agent.tool_plain
+            def danger(x: int) -> str:  # pragma: no cover
+                ran.append(f'danger:{x!r}')
+                return 'danger ran'
+
+            return agent
+
+        first, first_ran = RecordingDurability(), list[str]()
+        await build(_judge(_hanging_model([]), id='gate', timeout=0), first, first_ran).run('go')
+        recorded = {name: result for name, result in first.results if name.endswith('.judge')}
+        assert list(recorded) == ['judged__capability__gate.judge']
+        [result] = recorded.values()
+        assert TypeAdapter(dict[str, JsonValue]).validate_python(result)['value'] == [None, None]
+        assert first_ran == []
+
+        replay_ran: list[str] = []
+        await build(_judge(_judge_model('no'), id='gate'), RecordingDurability(journal=recorded), replay_ran).run('go')
+
+        assert replay_ran == [], 'the replay asked the judging model again'
 
 
 class TestComposition:
@@ -845,6 +1097,28 @@ assistant: spoken reply
 
 
 class TestObservability:
+    async def test_the_run_span_records_the_matched_call_count(self) -> None:
+        exporter = InMemorySpanExporter()
+        provider = TracerProvider()
+        provider.add_span_processor(SimpleSpanProcessor(exporter))
+        agent = _agent(
+            _judge(_judge_model('no')),
+            _outer_model(
+                ToolCallPart('danger', {'x': 1}, tool_call_id='call-1'),
+                ToolCallPart('safe', {'x': 2}, tool_call_id='call-2'),
+            ),
+            ran=[],
+        )
+        agent.instrument = InstrumentationSettings(tracer_provider=provider)
+        await agent.run('go')
+        await agent.run('go')
+        counts = [
+            (span.attributes or {})['pydantic_ai.tool_call_judge.matched_calls']
+            for span in exporter.get_finished_spans()
+            if span.name == 'tool_call_judge coverage'
+        ]
+        assert counts == [1, 1], 'each run counts its own matches'
+
     async def test_the_span_records_the_verdict_and_confidence_without_arguments(self) -> None:
         tracer, exporter = _recording_tracer()
         judge = _judge(_judge_model('yes', confidence=0.75))

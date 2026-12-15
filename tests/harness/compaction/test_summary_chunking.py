@@ -44,7 +44,7 @@ except ImportError:  # pragma: no cover
     logfire_installed = False
 
 
-_WINDOW = 2_000
+_WINDOW = 2_300
 """The summarizer's context window in these tests, far smaller than the histories they summarize."""
 
 
