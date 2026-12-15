@@ -4,6 +4,7 @@ A tool result lists where the file items it holds are, under `file_positions`, a
 as files: a file the tool returned stays a file at any depth, and data stays data whatever its shape. These tests hold
 that for message history, deferred tool results, the durable tool-call result codec and the UI adapters, for dumps
 written before positions existed, and for what `sanitize_messages` lets a file a client supplied be.
+These checks compare stored Python and JSON values before a provider request exists, so VCR cannot observe them.
 """
 
 from __future__ import annotations
@@ -231,6 +232,33 @@ def test_files_and_data_shaped_like_them_side_by_side():
     dumped = json.loads(adapter.dump_json(tool_return))
     assert dumped['file_positions'] == [['return_value', 0], ['content', 1]]
     assert adapter.validate_json(json.dumps(dumped)) == tool_return
+
+
+@pytest.mark.parametrize('kind', ['image-url', 'audio-url', 'video-url', 'document-url', 'uploaded-file'])
+@pytest.mark.parametrize('record', [{}, {'file_positions': [['content']]}])
+def test_custom_keys_keep_a_tool_result_as_data(kind: str, record: dict[str, Any]):
+    item = {**_FILE_SHAPES.get(kind, _FILE_SHAPES['image-url']), 'kind': kind, 'custom': 'retain me'}
+    loaded = ModelMessagesTypeAdapter.validate_json(to_json(_stored_part(item, **record)))
+    assert message_part(loaded, ToolReturnPart).content == item
+
+
+def test_sibling_file_positions_copy_the_container_once():
+    class Rows(list[Any]):
+        copies = 0
+
+        def __iter__(self):
+            self.copies += 1
+            return super().__iter__()
+
+    rows = Rows([_FILE_SHAPES['uploaded-file'], _FILE_SHAPES['image-url']])
+    positions = [['content', 'rows', i] for i in (0, 1, 0, 1)]
+    stored = _stored_part({'rows': rows}, file_positions=positions)
+    loaded = ModelMessagesTypeAdapter.validate_python(stored)
+    assert rows.copies == 1
+    assert rows[0] == _FILE_SHAPES['uploaded-file']
+    assert message_part(loaded, ToolReturnPart).content == {
+        'rows': [_FILES['uploaded-file'], ImageUrl('https://example.com/a.png', media_type='image/png')]
+    }
 
 
 def test_a_listed_path_without_a_file_loads_as_data():

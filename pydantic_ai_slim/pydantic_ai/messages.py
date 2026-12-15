@@ -1574,9 +1574,11 @@ class _RecordsContentFiles:
         # without them, nested in one that lists its own or answering a deferred call, has none.
         payload = {key: item for key, item in mapping.items() if key not in (_FILE_POSITIONS_KEY, _FILE_DIGESTS_KEY)}
         fields = (cls._content_field, 'content') if issubclass(cls, ToolReturn) else (cls._content_field,)
+        positions = _FilePositions()
         for path in _listed_paths(mapping.get(_FILE_POSITIONS_KEY), fields):
-            if path[0] in payload:
-                payload[path[0]] = _load_file_at(payload[path[0]], path[1:])
+            positions.add(payload, path)
+        for name, children in positions.children.items():
+            payload[cast(str, name)] = children.load(payload[cast(str, name)])
         content: Any = None
         if issubclass(cls, ToolReturn):
             content = _tool_return_content_as_data(payload.get('content'))
@@ -1731,41 +1733,49 @@ def _child_key(node: Any, key: str | int) -> str | int | None:
     return None
 
 
-def _replace_at(node: Any, path: Sequence[str | int], replace_item: Callable[[Any], Any]) -> Any:
-    """`node` with the item at `path` in it replaced by `replace_item(item)`, copying each level down.
+@dataclass
+class _FilePositions:
+    """Group paths by their actual keys so each container is copied and each listed item validated at most once."""
 
-    `node` is returned unchanged if `path` names no item.
-    """
-    if not path:
-        return replace_item(node)
-    key = _child_key(node, path[0])
-    if key is None:
-        return node
-    if isinstance(node, list | tuple):
-        items = list(cast(Sequence[Any], node))
-        items[cast(int, key)] = _replace_at(items[cast(int, key)], path[1:], replace_item)
-        return tuple(items) if isinstance(node, tuple) else items
-    mapping = dict(cast(Mapping[Any, Any], node))
-    mapping[key] = _replace_at(mapping[key], path[1:], replace_item)
-    return mapping
+    children: dict[str | int, _FilePositions] = field(default_factory=dict)
+    listed: bool = False
+
+    def add(self, node: Any, path: list[str | int]) -> None:
+        positions = self
+        for part in path:
+            key = _child_key(node, part)
+            if key is None:
+                return
+            node = node[key]
+            positions = positions.children.setdefault(key, _FilePositions())
+        positions.listed = True
+
+    def load(self, node: Any) -> Any:
+        if self.listed and isinstance(node, Mapping):
+            item = cast(Mapping[str, Any], node)
+            if not _has_extra_file_keys(item):
+                try:
+                    return _file_item_ta.validate_python(item)
+                except pydantic.ValidationError:
+                    pass  # A stale position can point at plain data.
+        if not self.children:
+            return node
+        if isinstance(node, list | tuple):
+            items = list(cast(Sequence[Any], node))
+            for key, child in self.children.items():
+                index = cast(int, key)
+                items[index] = child.load(items[index])
+            return tuple(items) if isinstance(node, tuple) else items
+        mapping = dict(cast(Mapping[Any, Any], node))
+        for key, child in self.children.items():
+            mapping[key] = child.load(mapping[key])
+        return mapping
 
 
-def _load_file_at(output: Any, path: Sequence[str | int]) -> Any:
-    """`output`, loaded as data, with the file item a tool result lists at `path` loaded as a file.
-
-    A path that holds no file-shaped mapping, or a mapping that isn't a valid file item, leaves the data as it is.
-    """
-
-    def load(item: Any) -> Any:
-        if not isinstance(item, Mapping):
-            return item
-        try:
-            file = _file_item_ta.validate_python(item)
-        except pydantic.ValidationError:
-            return item
-        return file
-
-    return _replace_at(output, path, load)
+def _has_extra_file_keys(item: Mapping[str, Any]) -> bool:
+    """A file dataclass would silently discard any application fields the tool returned."""
+    kind = item.get('kind')
+    return isinstance(kind, str) and kind in _FILE_ITEM_KEYS and not item.keys() <= _FILE_ITEM_KEYS[kind]
 
 
 def _validate_output(value: Any, handler: pydantic.ValidatorFunctionWrapHandler) -> Any:
@@ -1801,9 +1811,13 @@ def _check_file_provenance(value: Any) -> Any:
     URL stays a mapping.
     """
     record = _loaded_file_digests.get()
-    if record is None or isinstance(record, _RebuildAll) or not isinstance(value, Mapping):
+    if not isinstance(value, Mapping):
         return value
     mapping = cast(Mapping[str, Any], value)
+    if _has_extra_file_keys(mapping):
+        raise PydanticCustomError('extra_file_keys', 'Tool output contains fields outside the file format')
+    if record is None or isinstance(record, _RebuildAll):
+        return value
     if isinstance(record, _Unrecorded):
         url = mapping.get('url')
         if (
@@ -2417,7 +2431,7 @@ def _tool_return_content_as_data(content: Any) -> Any:
 _file_item_ta: pydantic.TypeAdapter[MultiModalContent] = pydantic.TypeAdapter(
     MultiModalContent, config=pydantic.ConfigDict(defer_build=True)
 )
-"""Loads a file item at a position a tool result lists; see `_load_file_at`."""
+"""Loads a file item at a position a tool result lists; see `_FilePositions.load`."""
 
 
 tool_return_content_ta: pydantic.TypeAdapter[ToolReturnContent] = pydantic.TypeAdapter(
