@@ -114,7 +114,7 @@ async def test_dbos_plan_survives_tool_calls_when_the_durability_capability_is_w
     seen: list[bool] = []
     original = Planning._keeps_run_plan  # pyright: ignore[reportPrivateUsage]
 
-    def spy(self: Planning[None], ctx: RunContext[None]) -> bool:
+    def spy(self: Planning[object], ctx: RunContext[object]) -> bool:
         seen.append(original(self, ctx))
         return seen[-1]
 
