@@ -9,7 +9,10 @@ from websockets.uri import parse_uri
 
 
 class RealtimeConnect(connect):
-    """`websockets.connect` that refuses a redirect to another scheme, host or port."""
+    """`websockets.connect` that refuses a redirect to another scheme, host or port.
+
+    It makes the same redirect check as the OpenAI SDK's async `responses.connect`.
+    """
 
     @override
     def process_redirect(self, exc: Exception) -> Exception | str:
