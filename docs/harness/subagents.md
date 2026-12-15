@@ -641,6 +641,7 @@ A definition file at `'user'` authority, such as one in the user's own workspace
 
 - Its name and description are listed in the parent's conversation as a `SubAgentListingPart`, framed data on the user channel attributed to the user's file, rather than in the parent's instructions. The instructions' listing points at them instead.
 - Its body goes in the sub-agent's own conversation as a `SubAgentDefinitionPart`, framed the same way, right before the task the parent passed, rather than in the sub-agent's instructions.
+- Its `tools` aren't passed to the `tool_resolver`, whose toolsets are for the operator's definitions: the sub-agent has no tools of its own, and a definition that names any is loaded with a warning.
 
 A conversation lists each such sub-agent once, again when its listing changes, and again after a compaction drops it. Like all framing, this is best-effort hardening: the models still read the text.
 

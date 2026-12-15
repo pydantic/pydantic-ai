@@ -263,7 +263,9 @@ class SubAgents(AbstractCapability[AgentDepsT]):
     name in a definition's `tools`/`allowed-tools` frontmatter is passed to this
     resolver and the returned toolsets are attached to that agent; an unknown name
     (resolver returns `None`) is skipped with a warning. When unset, the
-    frontmatter tool list is ignored and disk agents have no tools of their own."""
+    frontmatter tool list is ignored and disk agents have no tools of their own.
+    A definition at `'user'` authority never gets the resolver's tools: naming any
+    warns, and the agent has no tools of its own."""
 
     forward_usage: bool = True
     """If `True`, the parent run's `usage` is shared with each sub-agent run, so
@@ -559,8 +561,8 @@ class SubAgents(AbstractCapability[AgentDepsT]):
         override = self.agent_overrides.get(name)
         model = override.model if override is not None else None
         effort = override.effort if override is not None else None
-        toolsets = self._resolve_disk_tools(parsed.tools) if self.tool_resolver is not None else None
         source = definition.source
+        toolsets = self._disk_toolsets(name, parsed.tools, user_level=source is not None)
         # A definition at `'user'` authority states its body in the sub-agent's user turn, never in its instructions,
         # and its description is listed in the parent's conversation, never in the parent's instructions.
         capabilities: list[AbstractCapability[object]] = []
@@ -580,11 +582,25 @@ class SubAgents(AbstractCapability[AgentDepsT]):
         )
         return SubAgent(agent)
 
-    def _resolve_disk_tools(self, tool_names: Sequence[str]) -> list[AgentToolset[object]]:
-        """Map a definition's tool names to toolsets via `tool_resolver`, warning on unknown names."""
+    def _disk_toolsets(
+        self, name: str, tool_names: Sequence[str], *, user_level: bool
+    ) -> list[AgentToolset[object]] | None:
+        """Map a definition's tool names to toolsets via `tool_resolver`, warning on unknown names.
+
+        `None` without a resolver. A definition at `'user'` authority gets none: the resolver's toolsets are for the
+        operator's definitions, so a file the user wrote can't pick them, and naming any warns.
+        """
         resolver = self.tool_resolver
-        if resolver is None:  # pragma: no cover - only called when tool_resolver is set
-            return []
+        if resolver is None:
+            return None
+        if user_level:
+            if tool_names:
+                warnings.warn(
+                    f"Ignoring the tools named by disk sub-agent {name!r}: its definition is at `'user'` authority, "
+                    'and `tool_resolver` gives tools only to definitions at `operator` authority.',
+                    stacklevel=2,
+                )
+            return None
         toolsets: list[AgentToolset[object]] = []
         for tool_name in tool_names:
             resolved = resolver(tool_name)

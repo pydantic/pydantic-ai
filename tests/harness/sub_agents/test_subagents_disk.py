@@ -962,6 +962,41 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
         assert child_request.instructions == 'You research. Cite sources.'
         assert _framed(seen.child[0]) == []
 
+    async def test_a_user_definition_gets_no_tools_from_the_resolver(self, tmp_path: Path) -> None:
+        folder = tmp_path / '.agents' / 'agents'
+        _write_agent(folder, 'helper.md', '---\nname: helper\ntools: search\n---\nHelp out.')
+        _write_agent(folder, 'quiet.md', '---\nname: quiet\n---\nStay quiet.')
+        toolset: FunctionToolset[object] = FunctionToolset()
+
+        @toolset.tool_plain
+        def search() -> str:
+            return 'results'  # pragma: no cover - the user-level sub-agent is never offered it
+
+        asked: list[str] = []
+
+        def resolver(name: str) -> Sequence[AgentToolset[object]] | None:
+            asked.append(name)  # pragma: no cover - not asked for a definition at `'user'` authority
+            return [toolset]  # pragma: no cover
+
+        seen = _Seen()
+        parent, child = _delegating(seen, 'helper')
+        cap: SubAgents[object] = SubAgents(
+            agent_folders='agents', tool_resolver=resolver, agent_overrides={'helper': AgentOverride(model=child)}
+        )
+
+        with pytest.warns(UserWarning, match='Ignoring the tools named by disk sub-agent') as record:
+            result = await Agent(parent, capabilities=[cap, LocalWorkspace(tmp_path, authority='user')]).run('go')
+
+        assert [str(warning.message) for warning in _user_warnings(record)] == snapshot(
+            [
+                "Ignoring the tools named by disk sub-agent 'helper': its definition is at `'user'` authority, and `tool_resolver` gives tools only to definitions at `operator` authority."
+            ]
+        )
+        assert _delegate_returns(result) == ['found it']
+        assert asked == []
+        assert seen.child_tools == []
+        assert toolset not in _built(cap)['helper'].toolsets
+
     async def test_a_user_definition_is_listed_once_per_conversation(self, tmp_path: Path) -> None:
         _write_agent(tmp_path / '.agents' / 'agents', 'helper.md', 'Help out.')
         agent: Agent[None, str] = Agent(

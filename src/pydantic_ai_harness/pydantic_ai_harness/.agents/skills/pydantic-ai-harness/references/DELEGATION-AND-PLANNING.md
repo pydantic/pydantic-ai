@@ -188,7 +188,8 @@ max_calls=None, on_failure=None, contain_errors=None, on_model_error=None)` sets
   can't shadow another one; read operator-owned ones through `workspace=`. One at `'user'` loads, with none of its
   text in the application's voice: its name and description are listed in the parent's conversation as a
   `SubAgentListingPart` (the instructions' listing points there), and its body goes in the child's user turn, before
-  the task, as a `SubAgentDefinitionPart`, not in the child's instructions.
+  the task, as a `SubAgentDefinitionPart`, not in the child's instructions. Its `tools` never reach
+  `tool_resolver` (a warning when it names any), so the child has no tools of its own.
 - `forward_usage=True`: children share the parent's usage, so a parent `usage_limits` bounds the tree.
   A `SubAgent.usage_limits` gives that child isolated accounting (its tokens stop aggregating).
 - `inherit_tools=False`: `True` is deprecated. Bind tools directly to explicit child agents, use
