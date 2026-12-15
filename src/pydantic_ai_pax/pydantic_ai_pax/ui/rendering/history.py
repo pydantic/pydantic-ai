@@ -99,8 +99,8 @@ async def _render_request(request: ModelRequest, *, steered: bool, console: Cons
             case ToolReturnPart():
                 await renderer.on_stream_event(FunctionToolResultEvent(part))
             case ShellOutputPart() | MontyCellPart():
+                await renderer.finish()
                 if isinstance(part, ShellOutputPart):
-                    await renderer.finish()
                     console.print(Text.assemble(('$ ', theme.color(theme.ACCENT)), part.command))
                 console.print(terminal_text(part.content), markup=False, highlight=False)
             case _:

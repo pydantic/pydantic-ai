@@ -4,9 +4,9 @@ A plugin is a Python file that teaches Pax new tricks: react when something
 happens, add a `/command`, give the agent a tool, or change how a tool's output
 is shown on screen.
 
-Everything a plugin can do goes through one object, the `PluginHost`. There is no
-global registry to import and no magic file to name. You get a `host`, you tell it
-what you want, you're done.
+It is a `Plugin` subclass that declares what it contributes: Pax calls its
+`get_*` methods and `on_*` handlers, and `self.host`, a `PluginHost`, reaches the
+session. There is no global registry to import and no magic file to name.
 
 Pax groups its shell implementation into `cli/`, `config/`, `runtime/`,
 `models/`, `plugins/`, and `ui/`. Built-in plugin implementations live in
@@ -879,8 +879,9 @@ Content flags do not suppress all metadata: tool names and definitions may still
 be recorded. Logfire's usual scrubbing is enabled. Set `httpx` to `true` to
 instrument `httpx` and `httpx2` requests process-wide while this plugin is loaded.
 With `include_content=true`, Logfire captures HTTP headers and request and response
-bodies too; with it off, those are not captured. HTTP instrumentation is removed
-on unload unless it was already installed by another owner.
+bodies too; with it off, those are not captured, and a failed request's exception
+keeps only its type, unless HTTPX was already instrumented by another owner. HTTP
+instrumentation is removed on unload unless it was already installed by another owner.
 
 `base_url` is the Logfire to send to: any address [Which Logfire](#which-logfire)
 accepts, saved as its https origin. Unset, the SDK uses `LOGFIRE_BASE_URL`, else
@@ -1385,30 +1386,45 @@ settings using the former import paths are redirected to the new modules.
 | Id | Backed by | Settings | Does |
 |---|---|---|---|
 | `compaction` | `pydantic_ai_pax.builtin_plugins.compaction` | `{}` | automatic summarisation with a truncation fallback, `/compact`, `/auto-compact`, and the context warning |
-| `coder` | `pydantic_ai_pax.builtin_plugins.coder` | `{"unrestricted_filesystem": true, "repo_context": false, "sub_agents": true, "agent_folders": ["agents"]}` | the file and shell tools, task delegation and disk agents, Agent Skills with a `/command` each, and repo-scoped `search_conversation_history` recall over saved sessions |
+| `coder` | `pydantic_ai_pax.builtin_plugins.coder` | `{"unrestricted_filesystem": true, "repo_context": false, "sub_agents": false, "agent_folders": ["agents"]}` | the file and shell tools, task delegation and disk agents, Agent Skills with a `/command` each, and repo-scoped `search_conversation_history` recall over saved sessions; `pax`'s own agent turns on `sub_agents` |
 | `ask_user` | `pydantic_ai_pax.builtin_plugins.ask_user_menu` | `{}` | the `ask_user_question` tool: multiple-choice questions answered from the terminal |
 | `cdp_browser` (off until enabled) | `pydantic_ai_pax.builtin_plugins.cdp_browser` | `{}` | deferred harness `CDPBrowser` (`browser_cdp` tool): drives a local Chrome or Chromium tab with raw DevTools Protocol commands; starts no browser until loaded and used, then keeps one for the session (delegated tasks share its tab, one command at a time); uploads files from the workspace, and asks first, in any mode, for a file outside it; reports a clear error on load if Chrome is missing; enable with `/plugins enable cdp_browser` or configure with `/plugins configure cdp_browser` |
-| `browser` (off until enabled) | `pydantic_ai_pax.builtin_plugins.browser` | `{}` | deferred harness `PlaywrightBrowser`: high-level Playwright tools (`navigate`, `snapshot`, `click`, `type_text`, `screenshot`) driving a Playwright-managed Chromium, refusing private and loopback addresses by default and holding calls outside `full` or in plan mode; needs the `playwright` extra; see [below](#browser-a-headless-chromium-the-model-drives) |
 | `repo_context` | `pydantic_ai_pax.builtin_plugins.repo_context` | `{}` | reads the instruction files (`AGENTS.override.md`, else `AGENTS.md`, else `CLAUDE.md`) of the launch directory and its ancestors into the instructions, and a subdirectory's as the agent works there |
-| `persistence` | `pydantic_ai_pax.runtime.sessions` | `{}` | Harness step checkpoints for interrupted session recovery |
 | `current_time` | `pydantic_ai_pax.builtin_plugins.current_time` | `{}` | harness `AnnounceCurrentTime` in this machine's time zone: today's date, appended to the history when it changes |
 | `label_cross_model_history` | `pydantic_ai_pax.builtin_plugins.label_cross_model_history` | `{}` | harness [`LabelCrossModelHistory`](../../docs/harness/label-cross-model-history.md): once the conversation has answers from another model, as after `/model` or importing a Claude Code or Codex session, tells the model they are not its own; the same model on another account counts as the same |
 | `refinement` | `pydantic_ai_pax.builtin_plugins.refinement` | `{}` | `/refine` (review and revise the last answer) and `/reflect` (propose `AGENTS.md`, skill, hook, or plugin edits from session and repo-history friction) |
+| `memory` (off until enabled) | `pydantic_ai_pax.builtin_plugins.memory` | `{}` | harness [`Memory`](../../docs/harness/memory.md) with a `FileMemoryStore` in Pax's state folder, one per project (a repository's main checkout, so its worktrees share it), and `/memory`, which shows where; none in your home folder or `/`, nor on Windows; see [Memory across sessions](docs/reference.md#memory-across-sessions) |
 | `system_one` | `pydantic_ai_pax.builtin_plugins.system_one` | `{}` | while the `run.decision_model` setting names a decision model, the `system_one` tool and `smart_search` judged by it; nothing while unset; `compaction` reads the same setting on its own; see [A decision model](docs/reference.md#a-decision-model) |
 | `detect_loops` | `pydantic_ai_pax.builtin_plugins.detect_loops` | `{}` | nudges the model to change its approach when it repeats the same tool calls or responses; see [Loop detection](docs/reference.md#loop-detection) |
 | `plugin_loading` | `pydantic_ai_pax.builtin_plugins.plugin_loading` | `{}` | `load_plugin(name)`: loads a drop-in plugin the model wrote, through the `/plugins reload` path, with its tools callable from the next step and its instructions from the next prompt (appended, for a capability with only tools and instructions); asks first unless `/permissions full` with plan mode off, and a headless run denies a call that needs approval; see [Loading a plugin the model wrote](docs/reference.md#loading-a-plugin-the-model-wrote) |
-| `diffs` | `pydantic_ai_pax.builtin_plugins.diffs` | `{}` | `/diffs`: browse Git diffs with review checkpoints and line-anchored notes added to the prompt draft; see [Reviewing diffs](docs/reference.md#reviewing-diffs-diffs) |
 | `planning` (off until enabled) | `pydantic_ai_pax.builtin_plugins.planning` | `{}` | harness `Planning`: a todo plan the model keeps per saved conversation, in `plan.db` beside `sessions.db`, drawn under each plan tool call that changes it; see [Planning](docs/reference.md#planning-a-todo-plan-per-conversation) |
-| `memory` (off until enabled) | `pydantic_ai_pax.builtin_plugins.memory` | `{}` | harness [`Memory`](../../docs/harness/memory.md) with a `FileMemoryStore` in Pax's state folder, one per project (a repository's main checkout, so its worktrees share it), and `/memory`, which shows where; none in your home folder or `/`, nor on Windows; see [Memory across sessions](docs/reference.md#memory-across-sessions) |
+| `persistence` | `pydantic_ai_pax.runtime.sessions` | `{}` | Harness step checkpoints for interrupted session recovery |
+| `timers` | `pydantic_ai_pax.builtin_plugins.timers` | `{}` | harness `Timers`: one-shot or recurring check-ins the agent schedules; see [Scheduled wake-ups](#scheduled-wake-ups) |
+| `diffs` | `pydantic_ai_pax.builtin_plugins.diffs` | `{}` | `/diffs`: browse Git diffs with review checkpoints and line-anchored notes added to the prompt draft; see [Reviewing diffs](docs/reference.md#reviewing-diffs-diffs) |
+| `observability` | `pydantic_ai_pax.builtin_plugins.logfire` | `{}` | traces agent runs to Logfire; see [Observability](#observability-default-agent-tracing) |
+| `notifications` | `pydantic_ai_pax.builtin_plugins.notifications` | `{}` | desktop notifications when a turn ends or waits for you; see [Desktop notifications](#desktop-notifications) |
+| `terminal_status` | `pydantic_ai_pax.builtin_plugins.terminal_status` | `{}` | terminal title, status, and progress escape sequences; see [Terminal status](#terminal-status) |
 | `hooks` | `pydantic_ai_pax.builtin_plugins.hooks` | `{}` | runs your commands before and after tool calls and turns; see [lifecycle hooks](#lifecycle-hooks-commands-from-settings) |
-| `sandbox` | `pydantic_ai_pax.builtin_plugins.sandbox` | `{}` | `/workspace` (deprecated alias `/sandbox`): runs a new conversation in a sandbox, a VM on this machine (`local smol` or `local boxlite`) or a cloud one, signed in to GitHub as your `gh` login; `/computer-use` lets the model use its desktop; `/workspace bubblewrap on\|off` saves `bubblewrap`, wrapping this folder's commands on Linux; see [Sandboxes](docs/reference.md#sandboxes-workspace), [Bubblewrap](docs/reference.md#bubblewrap-workspace-bubblewrap) and [Computer use](docs/reference.md#computer-use-computer-use) |
+| `mcp` | `pydantic_ai_pax.mcp` | `{}` | `/mcp` and the MCP client; see [Connect MCP servers](#connect-mcp-servers) |
+| `github` (off until enabled) | `pydantic_ai_pax.builtin_plugins.github` | `{}` | GitHub's hosted MCP tools; see [below](#github-tools-from-githubs-hosted-mcp-server) |
+| `pylon` (off until enabled) | `pydantic_ai_pax.builtin_plugins.pylon` | `{}` | Pylon support issues and accounts; see [below](#pylon-support-issues-and-accounts-in-pylon) |
+| `google_workspace` (off until enabled) | `pydantic_ai_pax.builtin_plugins.google_workspace` | `{}` | Gmail, Calendar, and Drive tools; see [below](#google_workspace-gmail-calendar-and-drive-tools) |
+| `day_ai` (off until enabled) | `pydantic_ai_pax.builtin_plugins.day_ai` | `{}` | Day AI CRM tools; see [below](#day_ai-day-ai-crm-tools) |
+| `ordinal` (off until enabled) | `pydantic_ai_pax.builtin_plugins.ordinal` | `{}` | Ordinal social posts; see [below](#ordinal-social-posts-in-ordinal) |
+| `notion` (off until enabled) | `pydantic_ai_pax.builtin_plugins.notion` | `{}` | Notion's hosted MCP tools; see [Notion](#notion-workspace-tools) |
 | `slack` (off until enabled) | `pydantic_ai_pax.builtin_plugins.slack` | `{}` | Slack's hosted tools as you, read-only by default; see [below](#slack-your-slack-workspace-as-you) |
+| `logfire_mcp` (off until enabled) | `pydantic_ai_pax.builtin_plugins.logfire_mcp` | `{}` | Logfire's MCP tools to query your telemetry; see [Logfire](#logfire-query-your-telemetry) |
+| `posthog` (off until enabled) | `pydantic_ai_pax.builtin_plugins.posthog` | `{}` | PostHog analytics tools; see [below](#posthog-posthog-analytics-signed-in-for-pax) |
+| `grain` (off until enabled) | `pydantic_ai_pax.builtin_plugins.grain` | `{}` | Grain meeting tools; see [below](#grain-meetings-with-a-saved-sign-in) |
+| `linear` (off until enabled) | `pydantic_ai_pax.builtin_plugins.linear` | `{}` | Linear's hosted MCP tools; see [Linear](#linear-issues-and-projects) |
 | `web_search` (off until enabled) | `pydantic_ai_pax.builtin_plugins.web_search` | `{}` | web search and page reading through [Keenable](https://keenable.ai), with no key; your queries go to Keenable; see [below](#web_search-keyless-web-search-through-keenable) |
+| `browser` (off until enabled) | `pydantic_ai_pax.builtin_plugins.browser` | `{}` | deferred harness `PlaywrightBrowser`: high-level Playwright tools (`navigate`, `snapshot`, `click`, `type_text`, `screenshot`) driving a Playwright-managed Chromium, refusing private and loopback addresses by default and holding calls outside `full` or in plan mode; needs the `playwright` extra; see [below](#browser-a-headless-chromium-the-model-drives) |
 | `macroscope` (off until enabled) | `pydantic_ai_pax.builtin_plugins.macroscope` | `{}` | deferred harness `Macroscope` (`run_macroscope_review` tool, held outside `full` or in plan mode) and `/review`: runs the local `macroscope` CLI on the current branch, uploading its diff to Macroscope; see [below](#macroscope-local-code-review-through-macroscope) |
-
-[`day_ai`](#day_ai-day-ai-crm-tools) and [`grain`](#grain-meetings-with-a-saved-sign-in)
-are built in too, but start disabled because they need your Day AI or Grain
-account.
+| `herdr` | `pydantic_ai_pax.builtin_plugins.herdr` | `{}` | reports status inside a herdr pane; see [Herdr integration](#herdr-integration) |
+| `aoe` (off until enabled) | `pydantic_ai_pax.builtin_plugins.aoe` | `{}` | lets Agent of Empires track Pax; see [Agent of Empires integration](#agent-of-empires-integration) |
+| `web` (off until enabled) | `pydantic_ai_pax.builtin_plugins.web` | `{}` | this session in your browser; see [below](#web-this-session-in-your-browser) |
+| `workspaces` (off until enabled) | `pydantic_ai_pax.builtin_plugins.workspaces` | `{}` | checkouts for sessions of their own; see [below](#workspaces-checkouts-for-sessions-of-their-own) |
+| `sandbox` | `pydantic_ai_pax.builtin_plugins.sandbox` | `{}` | `/workspace` (deprecated alias `/sandbox`): runs a new conversation in a sandbox, a VM on this machine (`local smol` or `local boxlite`) or a cloud one, signed in to GitHub as your `gh` login; `/computer-use` lets the model use its desktop; `/workspace bubblewrap on\|off` saves `bubblewrap`, wrapping this folder's commands on Linux; see [Sandboxes](docs/reference.md#sandboxes-workspace), [Bubblewrap](docs/reference.md#bubblewrap-workspace-bubblewrap) and [Computer use](docs/reference.md#computer-use-computer-use) |
 
 The hosted integrations (`github`, `slack`, `linear`, `notion`, `pylon`,
 `google_workspace`, `day_ai`, `ordinal`, `logfire_mcp`, `posthog`, and `grain`)
@@ -1747,7 +1763,8 @@ whose run the fork kept, copied when the session shows the fork (`on_session_sta
 at its first run in a `before_run` hook for a fork that runs unshown. The source is read from the conversation ID
 the fork's copied messages carry, since no plugin moment reports a fork. The session deletes a
 conversation's log whatever the strategy, also with `compaction` off. A saved `reset` is tagged `compaction-reset` (only that value, so a
-build without it keeps a saved `truncation`). With `summarization` and `native` on (the default, tagged
+build without it keeps the others). `sliding_window` is saved as `truncation`, its earlier name,
+which every build reads. With `summarization` and `native` on (the default, tagged
 `compaction-native`), core `NativeCompaction` leads the chain, and `/compact` without a focus first runs it
 through `host.conversation.compact_history`, so the provider's compaction request reads the conversation's
 prompt cache; it declines on a model without `supports_compaction_on_demand`, a `FallbackModel`, or a focus,
@@ -2162,7 +2179,8 @@ resumes the session; the page says it is restarting, reconnects by itself, and n
 version, and About names the versions it updated from and to. That holds for
 `pax --web`, with its `--port` and `--token-file`, and for `/web` started from a terminal, which
 restarts as a terminal session with the web UI running, though the browser does not open again.
-The port and token go to the new build in the `CLAI_RELAUNCH_WEB` environment variable, which only
+The port and token go to the new build in the `CLAI_RELAUNCH_WEB` environment variable (a build reads
+`PAX_RELAUNCH_WEB` first; the legacy name lets a downgrade take them over), which only
 you can read and Pax removes before anything else runs, never on its command line, which `ps`
 shows every user. Like any command, `/update now` entered while a turn runs waits for the turn to end.
 In a terminal, `/update now` and `/reload` are refused while other live sessions run turns, which
@@ -2297,9 +2315,11 @@ chat** starts over; the workspaces stay.
 Each workspace gets one session, a live session of this Pax started in its checkout, which the
 sidebar lists under its repository with the others; you can open it and type there too. The
 orchestrator follows it in-process as a page would, through `web.local_client.LocalClient`, which
-has `WebClient`'s methods, so the same `SessionView` drives it. A session it is following that
-closes, idle or from the sidebar, opens again from its saved state on the next tool call, and one
-you switch with `/new` or `/resume` is followed into its new conversation. A tool
+has `WebClient`'s methods, so the same `SessionView` drives it. It follows a workspace's session only
+while a tool call uses it or a turn it sent runs, so an idle one can close or be archived; **New chat**
+stops following them all. A session that closed, idle or from the sidebar, opens again from its saved
+state on the next tool call, and one you switch with `/new` or `/resume` is followed into its new
+conversation. A tool
 card that names a workspace has an **Open** button that shows that session in the main pane.
 
 `session_start` and `session_send` track the session's work on the run's `ctx.in_flight` as detached
@@ -3205,9 +3225,9 @@ What "load" and "unload" mean for your plugin:
   `on_session_start`, so a plugin loaded mid-session sees the same first event as
   one loaded at start; its `reason` (`startup`, `enabled`, `reloaded`, or
   `requested`) says which.
-- Unload runs `on_session_end`, then drops everything the plugin declared:
-  commands, capabilities, renderers, status segments, spinners, and model
-  providers. Nothing else is touched.
+- Unload drops everything the plugin declared (commands, capabilities,
+  renderers, status segments, spinners, and model providers), then runs
+  `on_session_end`. Nothing else is touched.
 - `/plugins` can load and unload during a turn. The agent run already in
   progress keeps the capabilities it bound when it started, so a plugin's tools,
   instructions, and hooks join or leave the agent on the next prompt. Everything
@@ -3650,9 +3670,9 @@ What does not apply under `pax acp`:
   `AskUser` capability (including wrapped, combined, or per-run callable capabilities), which are
   stripped; other `HandleDeferredToolCalls` capabilities stay active for external `CallDeferred`
   calls, with `approvals` masked so held writes and commands always reach the ACP client
-- `get_commands()`, `render()`, `get_status_segments()`, `get_spinners()`, `get_side_panels()`,
-  and `configure()`
-- Shell-owned moments (`on_turn_start`, `on_turn_end`, `on_conversation_changed`,
+- `get_commands()`, `render()`, `render_task()`, `get_status_segments()`, `get_spinners()`,
+  `get_side_panels()`, `get_logins()`, `settings_menu()`, and `configure()`
+- Shell-owned moments (`on_turn_start`, `on_turn_end`, `on_conversation_changed`, `on_conversation_deleted`,
   `on_command_end`, `on_task_progress`, `on_fork_end`, `on_install_progress`, `on_transcript_selection`), so plugins
   that rely on them (such as `hooks`'s turn hooks, `persistence`, and `notifications`) are inert
 - Project `.pax/settings.json` declarations and overrides, including previously approved `project_hooks`
