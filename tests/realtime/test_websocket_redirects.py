@@ -26,9 +26,11 @@ with try_import() as imports_successful:
     from pydantic_ai.realtime.openai import OpenAIRealtimeModel
     from pydantic_ai.realtime.openai_live import OpenAILiveModel
 
-    from .test_connect_errors import MESSAGES, MODELS
+    from .test_connect_errors import MESSAGES, MODELS, imports_successful as models_importable
 
-pytestmark = pytest.mark.skipif(not imports_successful(), reason='realtime provider dependencies not installed')
+pytestmark = pytest.mark.skipif(
+    not (imports_successful() and models_importable()), reason='realtime provider dependencies not installed'
+)
 
 Target = Literal['same host', 'another host']
 
