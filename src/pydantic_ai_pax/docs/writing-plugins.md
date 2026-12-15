@@ -1086,8 +1086,9 @@ the `Dialogs` your settings menu action receives, so it asks wherever the menu w
 opened. `check`, if given, works as `Dialogs.text`'s does: it returns why a value
 would be rejected, or `None`. A typed value is checked as it is typed, on every
 edit, so keep `check` cheap and synchronous and validate with the service after
-`choose_key` returns; a picked key it rejects raises `ValueError` with that reason. It saves a new value under `name` only after confirming a
-replacement, and returns a `KeyReference` to persist in place of the secret, or
+`choose_key` returns; a picked key it rejects raises `ValueError` with that
+reason. It saves a new value under `name` only after confirming a replacement,
+and returns a `KeyReference` to persist in place of the secret, or
 `None` when the user backed out. The built-in `slack` plugin is a complete
 example.
 

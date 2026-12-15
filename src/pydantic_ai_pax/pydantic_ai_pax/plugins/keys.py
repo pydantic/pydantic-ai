@@ -166,8 +166,8 @@ async def choose_key(*, name: str, label: str, dialogs: Dialogs, check: _Check |
     """Pick a saved key, or save a new masked value under `name`; `None` means cancelled.
 
     `check` says why a value would be rejected: a typed one is checked as it is typed, on every edit, so keep it
-    cheap and synchronous; a picked one that fails raises `ValueError` with that reason. Replacing an existing `name` asks first, because every plugin
-    and connection naming that key would change with it.
+    cheap and synchronous; a picked one that fails raises `ValueError` with that reason. Replacing an existing
+    `name` asks first, because every plugin and connection naming that key would change with it.
     """
     problem = None if check is None else partial(_problem, check)
     # The key's name, not `label`: a caller's label can hold free text, such as the reason a model gave.

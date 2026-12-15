@@ -97,7 +97,7 @@ def current_runners() -> Runners:
 
 
 RUNNERS: Runners
-"""Deprecated: pass a `Dialogs` through `dialogs=`. Declared only, so reading it goes through `__getattr__`, which warns."""
+"""Deprecated: pass a `Dialogs` through `dialogs=`. Declared only: a read goes through `__getattr__`, which warns."""
 
 
 def __getattr__(name: str) -> Runners:

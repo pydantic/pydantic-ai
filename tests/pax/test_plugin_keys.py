@@ -153,7 +153,7 @@ async def test_check_refuses_a_picked_or_typed_value_the_service_would_reject(mo
     picked_bot = ScriptedDialogs([Pick(value='BOT')])
     with pytest.raises(ValueError, match='Bot tokens are refused'):
         await choose_key(name='DEMO_TOKEN', label='Demo token', dialogs=picked_bot, check=bot_problem)
-    # A typed value is checked as it is typed, as `Dialogs.text` checks it: the dialog stays open until it is acceptable.
+    # A typed value is checked as it is typed, as `Dialogs.text` does: the dialog stays open until it is acceptable.
     typed_bot = ScriptedDialogs([Pick(value='enter'), Type(text='bot-typed')])
     with pytest.raises(AssertionError, match='would not accept'):
         await choose_key(name='DEMO_TOKEN', label='Demo token', dialogs=typed_bot, check=bot_problem)
