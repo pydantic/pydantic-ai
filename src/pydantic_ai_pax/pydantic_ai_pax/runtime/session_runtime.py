@@ -153,6 +153,7 @@ from pydantic_ai_pax.runtime.session import (
     Session,
     StockAgent,
     agent_capabilities,
+    attach_conversation_workspace,
     current_session_id,
     runs_unwrapped,
     shell_line_workspace,
@@ -2238,6 +2239,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         run_level = self.run_plugins()
         configured = [*(agent_capabilities(session.agent) or ()), *run_level]
         try:
+            await attach_conversation_workspace(configured, session.messages)
             with session.shell_line_scope():
                 place = shell_line_workspace(configured, session.messages)
             if place is None:

@@ -3151,7 +3151,8 @@ cloud metadata address `169.254.169.254`, `localhost`, and the RFC 1918 ranges,
 also when a hostname resolves to one; so are `file:` URLs. By default, this also
 means the browser cannot open a local development server (see
 `block_private_addresses` below). `allowed_domains`
-narrows it further, to the sites you list and their subdomains:
+narrows it further, to the sites you list and their subdomains (name at least one;
+leave it unset to allow every public host):
 
 ```text
 /plugins add browser pydantic_ai_pax.builtin_plugins.browser '{"allowed_domains": ["example.com"]}'
