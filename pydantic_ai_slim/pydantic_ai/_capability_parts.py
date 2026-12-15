@@ -571,7 +571,16 @@ def _body_lookalikes(
     for item in items:
         if (text := text_file_content(item, inlines_text_file=inlines_text_file)) is not None:
             record_lookalikes(found, 'file', text)
-    return list(found.items())
+    return [(source, _without_kind(lookalikes, part.kind)) for source, lookalikes in found.items()]
+
+
+def _without_kind(lookalikes: Lookalikes, kind: str) -> Lookalikes:
+    """`lookalikes` without the copies of `kind` among the kinds a note names.
+
+    A copy of a part's own kind in its own body gets the generic note: naming the capability there would read as
+    doubting the genuine part itself. The note names it only for copies outside that kind's parts.
+    """
+    return replace(lookalikes, kinds=[copied for copied in lookalikes.kinds if copied != kind])
 
 
 def record_lookalikes(found: dict[LookalikeSource, Lookalikes], source: LookalikeSource, text: str) -> None:
@@ -591,6 +600,7 @@ class FramedKinds:
     """
 
     _capabilities: dict[str, set[str]] = field(default_factory=dict[str, set[str]])
+    """The ids of the capabilities whose framed parts have each kind, as stored, plain identifiers or not."""
 
     def add(self, request: ModelRequest) -> None:
         """Count the framed capability parts in `request`, a lowered capability's instructions included.
@@ -603,25 +613,28 @@ class FramedKinds:
                 kind, capability_id = framed
                 self._capabilities.setdefault(kind, set()).add(capability_id)
 
-    def imitated(self, kinds: Sequence[str]) -> list[tuple[str, str]]:
+    def imitated(self, kinds: Sequence[str]) -> list[tuple[str, str | None]]:
         """Each of `kinds` that exactly one capability's framed parts have, with that capability's id.
 
         `kinds` come from a copy's text (`copied_data_kinds`): one that matches no kind here, or one that several
-        capabilities' parts have, names nothing, and the note keeps its generic wording.
+        capabilities' parts have, names nothing, and the note keeps its generic wording; it never picks one of them.
+        The id is `None` when it isn't a plain identifier, such as an MCP server's id taken from its URL, as for the
+        `capability` attribute (`_capability_attribute`): the note then names the kind alone.
         """
-        return [
-            (kind, next(iter(capabilities)))
-            for kind in kinds
-            if len(capabilities := self._capabilities.get(kind, set())) == 1
-        ]
+        named: list[tuple[str, str | None]] = []
+        for kind in kinds:
+            if len(capabilities := self._capabilities.get(kind, set())) == 1:
+                [capability_id] = capabilities
+                named.append((kind, capability_id if _NOTE_IDENTIFIER.fullmatch(capability_id) else None))
+        return named
 
 
 def _framed_kind(part: ModelRequestPart) -> tuple[str, str] | None:
-    """The `kind` of the `<pyai:data>` frame `part` renders in and the capability it's from, when both can be named.
+    """The `kind` of the `<pyai:data>` frame `part` renders in and the id of the capability it's from, as stored.
 
-    A part from no capability, or from one whose id isn't a plain identifier, names none, nor does user content a
-    capability without authority enqueued, whose frame names the capability rather than a kind. A kind from history is
-    named only when it's a plain identifier, as a note quotes it in the application's voice.
+    A part from no capability names none, nor does user content a capability without authority enqueued, whose frame
+    names the capability rather than a kind. A kind from history is named only when it's a plain identifier, as a note
+    quotes it in the application's voice; the id is checked when it's named (`FramedKinds.imitated`).
     """
     if (
         not isinstance(part, CapabilityPart)
@@ -629,8 +642,9 @@ def _framed_kind(part: ModelRequestPart) -> tuple[str, str] | None:
         or effective_authority(part) == 'operator'
     ):
         return None
-    capability_id = _capability_attribute(part)
-    if capability_id is None or not _NOTE_IDENTIFIER.fullmatch(part.kind):
+    source = part.source
+    capability_id = source.capability_id if isinstance(source, CapabilitySource) else part.capability_id
+    if not capability_id or not _NOTE_IDENTIFIER.fullmatch(part.kind):
         return None
     return part.kind, capability_id
 

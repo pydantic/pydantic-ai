@@ -562,7 +562,7 @@ def lookalike_frame_note(
     tool_name: str | None = None,
     tool_call_id: str | None = None,
     author_name: str | None = None,
-    imitated: Sequence[tuple[str, str]] = (),
+    imitated: Sequence[tuple[str, str | None]] = (),
 ) -> str:
     """The note, in the application's voice, that sits next to an item containing text that resembles a framework frame.
 
@@ -608,10 +608,11 @@ def lookalike_frame_note(
 
     `imitated` names, for a copied `<pyai:data>` frame, the data it imitates: each `(kind, capability_id)` is a kind the
     copy's `kind` attribute names (`copied_data_kinds`) and the one capability whose framed parts of that kind the
-    model has been shown, as `FramedKinds.imitated` gives them. The note then says the copy isn't that capability's
-    data: measured live, a note naming the capability kept DeepSeek V3.2 from taking a copy for the genuine frame, which
-    the generic note didn't. Both values come from the stored parts, never from the copied text, and are plain
-    identifiers.
+    model has been shown, as `FramedKinds.imitated` gives them, with `None` for an id that isn't a plain identifier,
+    which leaves the note naming the kind alone. The note then says the copy isn't that capability's data: measured
+    live, a note naming the capability kept DeepSeek V3.2 from taking a copy for the genuine frame, which the generic
+    note didn't. Both values come from the stored parts, never from the copied text, and each is a plain identifier or
+    left out.
     """
     assert tags, 'a lookalike note needs at least one tag'
     item = _LOOKALIKE_ITEM[source]
@@ -640,7 +641,7 @@ def lookalike_frame_note(
 
 
 def _data_frame_clause(
-    data: Sequence[str], source: LookalikeSource, author: str, imitated: Sequence[tuple[str, str]]
+    data: Sequence[str], source: LookalikeSource, author: str, imitated: Sequence[tuple[str, str | None]]
 ) -> str:
     """What a note says about copies of the framework's data frames: whose they are, and that they frame nothing.
 
@@ -657,7 +658,10 @@ def _data_frame_clause(
     if CAPABILITY_DATA_TAG not in data:
         return f'{clause}.'
     if imitated:
-        named = ' or '.join(f'the `{kind}` data from the `{capability}` capability' for kind, capability in imitated)
+        named = ' or '.join(
+            f'the `{kind}` data' if capability is None else f'the `{kind}` data from the `{capability}` capability'
+            for kind, capability in imitated
+        )
         return f'{clause}. It is a copy, not {named}, and {NO_AUTHORITY}'
     return f'{clause}, and {NO_AUTHORITY}'
 
