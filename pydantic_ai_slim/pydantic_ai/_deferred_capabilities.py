@@ -505,16 +505,21 @@ def _fold_unload_part(
             unloaded.pop(capability_id, None)
 
 
-def without_client_loads_of_revoked(messages: Sequence[ModelMessage] | None) -> Sequence[ModelMessage] | None:
+def without_client_loads_of_revoked(messages: Sequence[ModelMessage] | None) -> list[ModelMessage] | None:
     """`messages` without the loads a client's history holds of capabilities the application revoked.
 
     A revocation, an unload from code with `reloadable=False`, can only be ended by the application. A client's
     history passed through [`sanitize_messages`][pydantic_ai.messages.sanitize_messages] can still hold a load of the
     capability, a `CapabilityLoadDeltaPart` or a `load_capability` exchange, so a run drops those before it reads
-    which capabilities are loaded, as the UI adapters already do. `messages` itself is returned when there's nothing
-    to drop, the common case.
+    which capabilities are loaded, as the UI adapters already do.
+
+    Returns a list, read from `messages` once, so the run's later reads of its history don't traverse the caller's
+    sequence again.
     """
-    if not messages or not any(_holds_client_loads(message) for message in messages):
+    if messages is None:
+        return None
+    messages = list(messages)
+    if not any(_holds_client_loads(message) for message in messages):
         return messages
     revoked = {
         capability_id for capability_id, reloadable in code_unloaded_capability_ids(messages).items() if not reloadable
