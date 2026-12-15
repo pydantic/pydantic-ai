@@ -63,7 +63,7 @@ def _hinted(target: Callable[..., object]) -> Callable[..., object]:
     return target.__init__ if isinstance(target, type) else target
 
 
-def _hint(function: Callable[..., object], name: str, cls: type | None) -> dict[str, Any]:
+def _hint(function: Callable[..., object], name: str, cls: type | None) -> dict[str, object]:
     """The resolved type hint of parameter `name` of `function`, in the module declaring its field if `cls` is given.
 
     A `@dataclass`-generated `__init__` resolves every annotation in the module of `cls`, which doesn't have the names
