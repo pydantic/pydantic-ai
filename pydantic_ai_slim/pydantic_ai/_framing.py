@@ -947,10 +947,10 @@ def copied_data_kinds(text: str) -> list[str]:
 class Lookalikes:
     """What the texts one author wrote in an item copy of the framework's frames, for that author's lookalike note."""
 
-    tags: list[str] = field(default_factory=list)
+    tags: list[str] = field(default_factory=list[str])
     """The system-voice tags and data frames the copies open (`lookalike_tags`), once each."""
 
-    kinds: list[str] = field(default_factory=list)
+    kinds: list[str] = field(default_factory=list[str])
     """The `kind` attributes the `<pyai:data>` copies among them carry (`copied_data_kinds`), once each."""
 
     def add(self, text: str) -> bool:
