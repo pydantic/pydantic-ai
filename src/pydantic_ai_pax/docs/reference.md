@@ -4814,6 +4814,13 @@ The built-in `refinement` plugin adds `/refine` and `/reflect`:
 - `/reflect` asks the model to inspect friction in this session (and earlier saved sessions in this repository when `search_conversation_history` is available) and propose concrete `AGENTS.md` / `CLAUDE.md`, skill, hook, or plugin edits, waiting for your approval before changing any file. Add words to focus on a topic, such as `/reflect why the tests flaked`. It also runs in a fresh session to reflect across earlier saved sessions in the same repository.
 The built-in `memory` plugin, off until `/plugins enable memory`, lets the model keep notes that
 later sessions in the same project recall; see [Memory across sessions](#memory-across-sessions).
+The disabled built-in `advisor` gives the model an `advisor` tool to consult a second model you
+choose, usually a stronger one. `/plugins enable advisor` opens its settings menu, where you name the
+model as in `/model`; Pax builds it each prompt from your saved keys, sign-ins, accounts, and chains,
+with its saved `/model settings`.
+The advisor usually sees only the question the model writes for it, which goes to the advisor
+model's provider. Its requests count toward `run.request_limit` but not toward `/cost`; see
+[`advisor`](../PLUGINS.md#advisor-consult-a-second-model).
 Other harness capabilities are not listed in `/plugins`; add one on purpose with
 `/plugins add`, see [other harness capabilities](../PLUGINS.md#other-harness-capabilities).
 The disabled built-in `google_workspace` connects Gmail, Calendar, and Drive with a

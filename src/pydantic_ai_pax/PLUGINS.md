@@ -1418,6 +1418,7 @@ settings using the former import paths are redirected to the new modules.
 | `current_time` | `pydantic_ai_pax.builtin_plugins.current_time` | `{}` | harness `AnnounceCurrentTime` in this machine's time zone: today's date, appended to the history when it changes |
 | `label_cross_model_history` | `pydantic_ai_pax.builtin_plugins.label_cross_model_history` | `{}` | harness [`LabelCrossModelHistory`](../../docs/harness/label-cross-model-history.md): once the conversation has answers from another model, as after `/model` or importing a Claude Code or Codex session, tells the model they are not its own; the same model on another account counts as the same |
 | `refinement` | `pydantic_ai_pax.builtin_plugins.refinement` | `{}` | `/refine` (review and revise the last answer) and `/reflect` (propose `AGENTS.md`, skill, hook, or plugin edits from session and repo-history friction) |
+| `advisor` (off until enabled) | `pydantic_ai_pax.builtin_plugins.advisor` | `{}` | an `advisor` tool the model calls to consult a second model you choose, built from your saved keys and sign-ins; see [below](#advisor-consult-a-second-model) |
 | `memory` (off until enabled) | `pydantic_ai_pax.builtin_plugins.memory` | `{}` | harness [`Memory`](../../docs/harness/memory.md) with a `FileMemoryStore` in Pax's state folder, one per project (a repository's main checkout, so its worktrees share it), and `/memory`, which shows where; none in your home folder or `/`, nor on Windows; see [Memory across sessions](docs/reference.md#memory-across-sessions) |
 | `system_one` | `pydantic_ai_pax.builtin_plugins.system_one` | `{}` | while the `run.decision_model` setting names a decision model, the `system_one` tool and `smart_search` judged by it; nothing while unset; `compaction` reads the same setting on its own; see [A decision model](docs/reference.md#a-decision-model) |
 | `detect_loops` | `pydantic_ai_pax.builtin_plugins.detect_loops` | `{}` | nudges the model to change its approach when it repeats the same tool calls or responses; see [Loop detection](docs/reference.md#loop-detection) |
@@ -2986,6 +2987,58 @@ The settings can also be given up front:
 
 ```text
 /plugins add grain pydantic_ai_pax.builtin_plugins.grain '{"read_only": false, "include_instructions": true}'
+```
+
+### `advisor`: consult a second model
+
+`advisor` (`pydantic_ai_pax.builtin_plugins.advisor`) gives the model harness's
+[`Advisor`](../pydantic_ai_harness/pydantic_ai_harness/advisor/README.md): an `advisor` tool it
+calls to ask a second model, usually a stronger one, about a hard or high-impact decision. The
+model decides when to call it; ask for a consultation in your prompt when you want one. It starts
+disabled. Turning it on (Space in `/plugins`, or `/plugins enable advisor`) opens its settings menu,
+and `/plugins configure advisor` (or `c` in `/plugins`) opens it again later.
+
+| Row | Setting | Default | Does |
+|---|---|---|---|
+| Advisor model | `model` | not set | the model to consult, named as in `/model`: `PROVIDER[@ACCOUNT]:MODEL` or `chain:NAME` |
+
+Until a model is set, the plugin adds no tool and loading it prints a line naming
+`/plugins configure advisor`.
+
+Pax builds the advisor model at the start of every prompt the way `/model` builds a model, so
+a `/keys` entry saved for it in `/model settings`, a `/login` sign-in, an account (`@work`), a
+plugin's model prefix, or a saved chain all work, and a change to any of them applies to the next
+prompt. What `/model settings` saved for that model, such as its effort, temperature, or a
+`custom_params` entry like `store: false`, applies to every consultation, beneath the advisor's own
+`max_tokens`. An `anthropic:` or `openrouter:` advisor with no key, endpoint, or account saved for
+it is the exception: Pax leaves that name to core, so the provider's own advisor tool can run, and
+when it is consulted as a separate request instead, its saved settings don't apply yet (#18177).
+A name Pax cannot build, such as a chain that no longer exists, fails the prompt with an error
+that names the model and `/plugins configure advisor`. `/plugins add` with
+`pydantic_ai_harness.advisor:Advisor` would instead build the model from environment variables
+alone.
+
+What the advisor sees, and where it goes:
+
+- Usually the model writes a consultation prompt, and Pax sends only that prompt to the advisor
+  model's provider, with the advisor's own instructions and none of the agent's tools. That prompt
+  can carry anything from the conversation the model chooses to include, so choosing an advisor on
+  another provider sends that text to that provider too.
+- When the advisor is named as `anthropic:MODEL` or `openrouter:MODEL` with no key, endpoint, or
+  account saved for it, and the conversation's model runs on the same service and supports it, that
+  service's own advisor tool runs inside the model's request instead. It sees the whole transcript.
+  On Anthropic, nothing leaves Anthropic; on OpenRouter, the transcript goes through OpenRouter to
+  the advisor model's upstream provider.
+
+A consultation's requests and tokens count toward the run's usage and its `run.request_limit`, as
+the agent's own requests do. `/cost`, `/usage`, and the status row's cost are read from the
+conversation's saved responses, and a consultation's response is not one of them, so they leave
+out what consultations cost.
+
+The setting can also be given up front:
+
+```text
+/plugins add advisor pydantic_ai_pax.builtin_plugins.advisor '{"model": "anthropic:claude-opus-4-8"}'
 ```
 
 ### `web_search`: keyless web search through Keenable
