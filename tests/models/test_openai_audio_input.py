@@ -245,3 +245,17 @@ def test_audio_alias_listed_in_profile_is_supported(media_type: str):
 
     profile = ModelProfile(supported_audio_media_types=frozenset({media_type}))
     assert unsupported_file_input(BinaryContent(b'', media_type='audio/x-m4a'), profile) is None
+
+
+async def test_openai_responses_uploaded_audio_alias(allow_model_requests: None):
+    """Not a VCR test: cassette matching ignores the `input` body, so only the sent kwargs pin the part."""
+
+    mock_client = MockOpenAIResponses.create_mock(response_message([]))
+    model = OpenAIResponsesModel('gpt-6.3-astra', provider=OpenAIProvider(openai_client=mock_client))
+    uploaded = UploadedFile(file_id='file-abc', provider_name='openai', media_type='audio/x-m4a')
+    await model.request([ModelRequest(parts=[UserPromptPart(['Listen', uploaded])])], None, ModelRequestParameters())
+
+    assert get_mock_responses_kwargs(mock_client)[0]['input'][0]['content'][1] == {
+        'type': 'input_audio',
+        'file_id': 'file-abc',
+    }

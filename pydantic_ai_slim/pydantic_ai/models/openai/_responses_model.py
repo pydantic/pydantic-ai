@@ -56,7 +56,7 @@ from pydantic_core import to_json
 from typing_extensions import TypedDict
 
 from ... import ModelHTTPError, UnexpectedModelBehavior, _utils, usage
-from ..._file_input import NamedToolFiles, media_type_supported, registered_media_type, unsupported_file_input
+from ..._file_input import NamedToolFiles, registered_media_type, unsupported_file_input
 from ..._http import to_httpx2_timeout
 from ..._instrumentation import current_model_request_span, get_instructions
 from ..._run_context import RunContext
@@ -3926,7 +3926,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             supported = profile.get('supported_audio_media_types', _INPUT_AUDIO_MEDIA_TYPES)
             if not profile.get('supports_audio_file_input', True):
                 unsupported = 'audio files'
-            elif not media_type_supported(item.media_type, supported):
+            elif registered_media_type(item.media_type) not in supported:
                 unsupported = f'{item.media_type} files'
             else:
                 return
