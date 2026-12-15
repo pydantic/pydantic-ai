@@ -99,28 +99,26 @@ def loads_option_removed(owner: str) -> TypeError:
     )
 
 
-def reject_trigger_fields(*fields: str, removed: Mapping[str, str] | None = None) -> Callable[[_ClassT], _ClassT]:
+def reject_trigger_fields(
+    *fields: str, removed: Mapping[str, str] | None = None, unset: Mapping[str, object] | None = None
+) -> Callable[[_ClassT], _ClassT]:
     """Make a strategy's constructor raise `trigger_fields_removed` for *fields*, its removed trigger fields.
 
     It raises `loads_option_removed` for `preserve_loaded_capabilities` too.
 
-    *removed* maps other removed fields to the message of the `TypeError` they raise. Apply it above
+    *removed* maps other removed fields to the message of the `TypeError` they raise, checked first. *unset* maps a
+    field to the value that counts as not passing it, as the field's old default did. Apply it above
     `positional_args_deprecated`, so it sees the keyword arguments the caller passed.
     """
     others = dict(removed or {})
+    defaults = dict(unset or {})
 
     def decorate(cls: _ClassT) -> _ClassT:
         init = cls.__init__
 
         def __init__(self: object, *args: Any, **kwargs: Any) -> None:
-            if given := [name for name in fields if name in kwargs]:
-                raise trigger_fields_removed(type(self).__name__, given)
-            if 'preserve_loaded_capabilities' in kwargs:
-                raise loads_option_removed(type(self).__name__)
-            for name, message in others.items():
-                if name in kwargs:
-                    raise TypeError(message)
-            init(self, *args, **kwargs)
+            _reject_removed(type(self).__name__, kwargs, fields, others, defaults)
+            init(self, *args, **{name: value for name, value in kwargs.items() if name not in defaults})
 
         functools.update_wrapper(__init__, init)
         register_init_shim(__init__.__code__)
@@ -128,6 +126,23 @@ def reject_trigger_fields(*fields: str, removed: Mapping[str, str] | None = None
         return cls
 
     return decorate
+
+
+def _reject_removed(
+    owner: str,
+    kwargs: Mapping[str, Any],
+    fields: Sequence[str],
+    others: Mapping[str, str],
+    defaults: Mapping[str, object],
+) -> None:
+    passed = {name for name, value in kwargs.items() if name not in defaults or value != defaults[name]}
+    for name, message in others.items():
+        if name in passed:
+            raise TypeError(message)
+    if given := [name for name in fields if name in passed]:
+        raise trigger_fields_removed(owner, given)
+    if 'preserve_loaded_capabilities' in kwargs:
+        raise loads_option_removed(owner)
 
 
 def is_manual(reason: CompactionReason) -> bool:

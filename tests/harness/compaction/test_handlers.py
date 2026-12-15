@@ -49,6 +49,7 @@ from pydantic_ai_harness.compaction import (
     SummarizingCompaction,
     TieredCompaction,
 )
+from pydantic_ai_harness.compaction._context_window import DEFAULT_CONTEXT_WINDOW
 from pydantic_ai_harness.memory import MemorySnapshotPart
 from pydantic_ai_harness.work_log import InMemoryWorkLogStore, WorkLog
 
@@ -148,6 +149,21 @@ class TestRemovedTriggerFields:
             FallbackCompaction(fallback_chain=[ClearToolResults()], fallback_context_window=100)  # pyright: ignore[reportCallIssue]
         with pytest.raises(TypeError, match='background compaction was removed'):
             FallbackCompaction(fallback_chain=[ClearToolResults()], background_start=0.5)  # pyright: ignore[reportCallIssue]
+        with pytest.raises(TypeError, match='background compaction was removed'):
+            FallbackCompaction(fallback_chain=[ClearToolResults()], max_fraction=0.85, background_start=0.85)  # pyright: ignore[reportCallIssue]
+
+    def test_fallback_still_accepts_the_removed_fields_unset(self) -> None:
+        chain = [ClearToolResults()]
+        unset = FallbackCompaction(
+            fallback_chain=chain,
+            max_tokens=None,  # pyright: ignore[reportCallIssue]
+            max_fraction=None,  # pyright: ignore[reportCallIssue]
+            max_messages=None,  # pyright: ignore[reportCallIssue]
+            context_window=None,  # pyright: ignore[reportCallIssue]
+            fallback_context_window=DEFAULT_CONTEXT_WINDOW,  # pyright: ignore[reportCallIssue]
+            background_start=None,  # pyright: ignore[reportCallIssue]
+        )
+        assert unset == FallbackCompaction(fallback_chain=chain)
 
 
 class TestRemovedNames:

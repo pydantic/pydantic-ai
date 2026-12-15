@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from pydantic_ai.capabilities import AbstractCapability, CompactionRequest, CompactionResult
 from pydantic_ai.exceptions import FallbackExceptionGroup, ModelAPIError, UnexpectedModelBehavior
 from pydantic_ai.tools import AgentDepsT, RunContext
+from pydantic_ai_harness.compaction._context_window import DEFAULT_CONTEXT_WINDOW
 from pydantic_ai_harness.compaction._handler import TRIGGER_FIELDS, reject_trigger_fields, traced_compaction
 
 _BACKGROUND_REMOVED = (
@@ -16,7 +17,11 @@ _BACKGROUND_REMOVED = (
 )
 
 
-@reject_trigger_fields(*TRIGGER_FIELDS, removed={'background_start': _BACKGROUND_REMOVED})
+@reject_trigger_fields(
+    *TRIGGER_FIELDS,
+    removed={'background_start': _BACKGROUND_REMOVED},
+    unset={**dict.fromkeys(('background_start', *TRIGGER_FIELDS)), 'fallback_context_window': DEFAULT_CONTEXT_WINDOW},
+)
 @dataclass
 class FallbackCompaction(AbstractCapability[AgentDepsT]):
     """Try compaction strategies in order: the first one that compacts wins, and one that raises falls back.

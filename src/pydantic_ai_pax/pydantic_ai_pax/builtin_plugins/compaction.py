@@ -31,6 +31,7 @@ from pydantic import (
     JsonValue,
     SerializerFunctionWrapHandler,
     model_serializer,
+    model_validator,
 )
 
 from pydantic_ai import ModelMessage, ModelRequestContext, ModelResponse, RunContext
@@ -90,6 +91,8 @@ from pydantic_ai_pax.ui.menus.field_menu import first_error, shown
 from pydantic_ai_pax.ui.menus.menu_worker import require_terminal
 from pydantic_ai_pax.ui.rendering.status import Status
 
+_RETIRED = frozenset({'background_compaction', 'background_start'})
+
 
 class CompactionSettings(BaseModel):
     """What `/plugins add compaction pydantic_ai_pax.builtin_plugins.compaction '{...}'` may override."""
@@ -140,6 +143,12 @@ class CompactionSettings(BaseModel):
         description="Search this conversation's saved history for what compaction dropped. Needs saved sessions; "
         "only takes effect when `coder`'s `session_recall` is off.",
     )
+
+    @model_validator(mode='before')
+    @classmethod
+    def _drop_background(cls, data: object) -> object:
+        """Ignore the retired background-compaction settings, which declarations saved without tags can still hold."""
+        return {key: value for key, value in data.items() if key not in _RETIRED} if isinstance(data, dict) else data  # pyright: ignore[reportUnknownVariableType]
 
     @model_serializer(mode='wrap')
     def _only_chosen(self, handler: SerializerFunctionWrapHandler) -> dict[str, JsonValue]:

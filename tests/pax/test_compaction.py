@@ -1054,6 +1054,14 @@ async def test_threshold_and_protected_tokens_reach_every_strategy(strategy: str
     assert build_threshold(tokens) == CompactionThreshold(tokens=120_000), 'a token count replaces the fraction'
 
 
+def test_a_declaration_with_retired_background_settings_still_loads() -> None:
+    """A declaration saved without requirement tags, or written by hand, can still hold them: they're ignored."""
+    declared = {'threshold': 0.7, 'background_compaction': True, 'background_start': 0.9}
+    settings = CompactionSettings.model_validate(declared)
+    assert settings == CompactionSettings(threshold=0.7)
+    assert settings.model_dump() == {'threshold': 0.7}
+
+
 @pytest.mark.parametrize('strategy', ['summarization', 'truncation'])
 async def test_threshold_tokens_compacts_and_alerts_at_that_count(strategy: str) -> None:
     """Far below 85% of the window, the token count alone triggers compaction and colours the gauge."""
