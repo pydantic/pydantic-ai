@@ -7,7 +7,6 @@ from dataclasses import KW_ONLY, dataclass, field
 from typing import Literal
 
 from pydantic_ai import Agent
-from pydantic_ai._framing import second_model_prompt
 from pydantic_ai.capabilities import (
     AbstractCapability,
     CapabilityOrdering,
@@ -15,6 +14,7 @@ from pydantic_ai.capabilities import (
     durable_operation,
 )
 from pydantic_ai.exceptions import UserError
+from pydantic_ai.framing import second_model_prompt
 from pydantic_ai.messages import ToolCallPart
 from pydantic_ai.models import KnownModelName, Model
 from pydantic_ai.tools import (
@@ -41,7 +41,7 @@ from .._judge import (
 )
 from .._models import is_request_response_model
 from ..cheap_model import cheap_model
-from ..permissions._capability import marks_reviewer_approvals, person_only_request, reviewed_approval_metadata
+from ..permissions._capability import approval_metadata, person_only_request
 
 _REVIEWER_INSTRUCTIONS = """{question}
 
@@ -234,7 +234,7 @@ class ApprovalReviewer(AbstractCapability[AgentDepsT]):
 
         Calls are reviewed one at a time, in the order the model made them. Externally executed
         calls (`requests.calls`) are not approval requests and are left alone, and so are calls
-        `Permissions` holds for one of its `protected_paths` or `protected_commands`.
+        `Permissions` holds for a person only: protected changes, and holds of `managed_rules` or `max_mode`.
         """
         approved: dict[str, bool | DeferredToolApprovalResult] = {}
         for call in requests.approvals:
@@ -247,11 +247,9 @@ class ApprovalReviewer(AbstractCapability[AgentDepsT]):
                 approved[call.tool_call_id] = ToolApproved()
         if not approved:
             return None
-        if not marks_reviewer_approvals(ctx):
-            return DeferredToolResults(approvals=approved)
-        # Marks the approvals as the reviewer's, so `Permissions` asks a person about a protected call anyway.
+        # Recorded as an agent's, so `Permissions` still asks a person about a call only a person may approve.
         return DeferredToolResults(
-            approvals=approved, metadata={call_id: reviewed_approval_metadata() for call_id in approved}
+            approvals=approved, metadata={call_id: approval_metadata('agent') for call_id in approved}
         )
 
     async def _selects(self, ctx: RunContext[AgentDepsT], call: ToolCallPart) -> bool:
