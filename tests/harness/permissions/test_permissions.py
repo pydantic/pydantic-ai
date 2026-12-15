@@ -3106,7 +3106,8 @@ class TestInheritedBySubAgents:
 
     @staticmethod
     async def _durable_delegation(
-        *capabilities: AbstractCapability[object], tool_metadata: dict[str, object] | None = None
+        *capabilities: AbstractCapability[object],
+        tool_metadata: dict[str, object] | None = None,
     ) -> tuple[str, list[str]]:
         """Delegate through a durable unit that rebuilds its context from JSON, as Temporal does; the child calls `check`."""
         observed: list[str] = []

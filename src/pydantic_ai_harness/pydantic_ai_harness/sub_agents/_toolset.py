@@ -378,10 +378,6 @@ class RecordedDelegation:
     outcome: DelegationOutcome = 'ok'
 
 
-_DELEGATE_ARGS = frozenset({'agent_name', 'task', 'model', 'background', 'resume', 'working_directory'})
-"""The validated arguments of `delegate_task`."""
-
-
 class RecordDelegation(Protocol):
     """Runs one delegation in a durable unit of its own.
 
@@ -753,9 +749,9 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
                 metadata={'temporal': False},
             )
 
-    def delegates(self, args: Mapping[str, Any]) -> bool:
-        """Whether `args` are a validated `delegate_task` call, whose durable units take the run's managed layer."""
-        return frozenset(args) == _DELEGATE_ARGS
+    def delegates(self, tool_name: str) -> bool:
+        """Whether `tool_name`, this toolset's own name for a tool, is its delegate tool, whose units take the layer."""
+        return tool_name == self._tool_name
 
     async def call_tool(
         self, name: str, tool_args: dict[str, Any], ctx: RunContext[AgentDepsT], tool: ToolsetTool[AgentDepsT]

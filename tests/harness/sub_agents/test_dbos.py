@@ -307,16 +307,16 @@ def _team_delegator(agent_name: str) -> FunctionModel:
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         if any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
             return ModelResponse(parts=[TextPart('parent done')])
-        name = next(tool.name for tool in info.function_tools if tool.name.endswith('delegate_task'))
+        name = next(tool.name for tool in info.function_tools if tool.name.endswith(('delegate_task', 'hand_off')))
         return ModelResponse(parts=[ToolCallPart(name, {'agent_name': agent_name, 'task': 'clean up'})])
 
     return FunctionModel(respond)
 
 
-@pytest.mark.parametrize('shape', ['capability', 'wrapped', 'dynamic_capability'])
+@pytest.mark.parametrize('shape', ['capability', 'renamed', 'wrapped', 'dynamic_capability'])
 @pytest.mark.parametrize('per_run', [False, True], ids=['agent', 'per_run'])
 async def test_the_managed_layer_reaches_a_child_workflow_delegate(dbos: DBOS, per_run: bool, shape: str) -> None:
-    """The layer is carried in the delegate tool's arguments, which its child workflow or step receives."""
+    """The layer is carried with the delegate tool's call into its child workflow or step."""
     observed: list[str] = []
 
     def run_command(command: str) -> str:
@@ -332,6 +332,8 @@ async def test_the_managed_layer_reaches_a_child_workflow_delegate(dbos: DBOS, p
     sub_agents = SubAgents[object](agents=[SubAgent(child_agent)])
     owner = {
         'capability': sub_agents,
+        # Recognized by its configured tool name, not the default one.
+        'renamed': SubAgents[object](agents=[SubAgent(child_agent)], tool_name='hand_off'),
         'wrapped': PrefixTools[object](wrapped=sub_agents, prefix='team', id='team'),
         'dynamic_capability': DynamicCapability[object](lambda ctx: sub_agents, id='team'),
     }[shape]
