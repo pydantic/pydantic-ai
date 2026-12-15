@@ -223,6 +223,7 @@ Core also ships capabilities for customizing the agent loop itself, mostly for p
 | [Select Model](select-model.md) | Core | Select a static or per-step model with a callable |
 | [Model Instructions](model-instructions.md) | Core | Add instructions per model, matched by name or with a callable |
 | [Model Fallback](model-fallback.md) | Core | Attempt other models when a request fails or its response is rejected |
+| [Model From Credentials](model-from-credentials.md) | Core | Pick the model from the provider credentials set when a run starts, falling back across them |
 | [Retry On Model Errors](retry-on-model-errors.md) | Core | Attempt the same model again when a request fails with a transient error |
 | [Resolve Model ID](resolve-model-id.md) | Core | Resolve custom, application-specific model IDs with a callable |
 | [Prepare Tools / Prepare Output Tools](prepare-tools.md) | Core | Filter or modify function and [output tool][pydantic_ai.output.ToolOutput] definitions per step |
