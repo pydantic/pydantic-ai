@@ -128,7 +128,7 @@ class PydanticAIDocsToolset(FunctionToolset[AgentDepsT]):
         if cache is not None and topic in cache:
             return cache[topic]
 
-        markdown = await self._read(ctx, topic.page)
+        markdown = await self._read(ctx, _PAGES[topic])
         # Only pages that use aliases need the alias file, so checkouts from before it existed keep working.
         if _MODEL_ALIAS_RE.search(markdown):
             try:
@@ -172,7 +172,7 @@ class PydanticAIDocsToolset(FunctionToolset[AgentDepsT]):
         workspace = ctx.workspace
         root = await workspace.realpath(await workspace.resolve(workspace_path(local_docs_path)))
         path = await workspace.realpath(await workspace.resolve(workspace_path(local_docs_path / file)))
-        if workspace.paths.commonpath([root, path]) != root:
+        if not path.startswith(workspace.paths.join(root, '')):
             return None
         try:
             return await workspace.read_text(path)

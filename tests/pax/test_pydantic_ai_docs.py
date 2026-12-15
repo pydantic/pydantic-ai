@@ -75,7 +75,7 @@ def loader(tmp_path: Path, workspace: Path) -> PluginLoader[None]:
         store=store,
         console=Console(file=io.StringIO()),
         commands=Commands(),
-        session_start=lambda: SessionStart(agent=Agent(TestModel()), settings=store.load()),
+        session_start=lambda: SessionStart(agent=Agent(TestModel())),
         builtin=(BUILTIN,),
         workspace=lambda: workspace,
     )
