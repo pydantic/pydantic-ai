@@ -25,6 +25,7 @@ from pydantic_ai.messages import (
     TextPart,
     ThinkingPart,
     ToolCallPart,
+    ToolResultSource,
     ToolReturnPart,
     UserPromptPart,
 )
@@ -33,7 +34,9 @@ from pydantic_ai_harness.step_persistence.conversations import SqliteSessionStor
 from pydantic_ai_pax import chat
 from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.settings_store import SettingsStore
+from pydantic_ai_pax.runtime.monty_cells import MontyCell, MontyCellPart
 from pydantic_ai_pax.runtime.session import Session
+from pydantic_ai_pax.runtime.shell_parts import ShellOutputPart
 from pydantic_ai_pax.ui.prompt.prompt_surface import LEAVE, PromptSurface
 from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.rendering.history import render_history, turn_starts
@@ -133,6 +136,24 @@ async def test_prompts_answers_thinking_and_tool_calls_render_like_a_live_turn()
     assert 'pondering' not in await rendered(messages, thinking=False)
 
 
+async def test_saved_shell_output_is_shown_on_resume() -> None:
+    messages: list[ModelMessage] = [
+        ModelRequest(
+            parts=[
+                ShellOutputPart(
+                    command='git status',
+                    exit_code=0,
+                    content='Exit code 0\n\nstdout:\nchanged\x1b\x07\n\nstderr:\n',
+                    source=ToolResultSource(tool_name='user_shell'),
+                ),
+            ]
+        )
+    ]
+    text = await rendered(messages)
+    assert r'changed\x1b\x07' in text
+    assert text.index('$ git status') < text.index('Exit code 0') < text.index('changed')
+
+
 def saved_prior(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Session[None, str]:
     monkeypatch.chdir(tmp_path)
     return Session(
@@ -141,6 +162,26 @@ def saved_prior(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Session[None
         conversations=SqliteSessionStore(database=tmp_path / 'sessions.db'),
         workspace=tmp_path,
     )
+
+
+async def test_saved_monty_cell_resumes_as_its_part(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A cell sent with a prompt loads back as a `MontyCellPart` and is shown ahead of it; no provider is involved."""
+    prior = saved_prior(tmp_path, monkeypatch)
+    cell = MontyCell(code='x = 1', returned='{"result": 1}').part()
+    prior._monty_notes.append((prior.summary.id, cell))  # pyright: ignore[reportPrivateUsage]
+    await prior.prompt('what is x?')
+    resumed = saved_prior(tmp_path, monkeypatch)
+    await resumed.resume(prior.conversation_id)
+    [loaded] = [
+        part
+        for message in resumed.messages
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, MontyCellPart)
+    ]
+    assert (loaded.code, loaded.content, loaded.source) == (cell.code, cell.content, cell.source)
+    text = await rendered(list(resumed.messages))
+    assert text.index('x = 1') < text.index('-> 1') < text.index('what is x?')
 
 
 async def test_resume_replaces_the_live_panel_with_the_restored_conversation(

@@ -4,29 +4,37 @@ import asyncio
 import io
 import math
 import time
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Sequence
 from contextlib import contextmanager
-from threading import RLock, Thread
+from threading import Thread
 from typing import IO
 
+from termflow.ansi.utils import visible_length
 from termflow.live import Rect, ScreenBuffer, render_diff
 from termflow.tui.layout import truncate
 
+from pydantic_ai_pax.config.input_bindings import KeyboardLabels
 from pydantic_ai_pax.ui.browser import open_browser
+from pydantic_ai_pax.ui.control_hints import ControlHints, scrolled_hint
 from pydantic_ai_pax.ui.prompt.prompt_selection import (
     LEFT,
     WHEEL_DOWN,
     WHEEL_UP,
     PaintedLink,
     Selection,
+    cells_text,
+    flow_rows,
+    in_word,
     link_at,
     mouse_report,
     paint_row,
     url_at,
+    widen,
 )
-from pydantic_ai_pax.ui.prompt.prompt_transcript import MarkdownBlock, Render, TranscriptBuffer
+from pydantic_ai_pax.ui.prompt.prompt_transcript import MarkdownBlock, Render, TranscriptBuffer, TranscriptDecoder
+from pydantic_ai_pax.ui.prompt.source_span import SelectedSpan, source_span
 from pydantic_ai_pax.ui.prompt.text_clipboard import copy_text
-from pydantic_ai_pax.ui.prompt.transcript_view import SCROLLED_HINT, TranscriptView
+from pydantic_ai_pax.ui.prompt.transcript_view import TranscriptView
 from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.terminal_osc import scan_terminal_controls
 
@@ -51,7 +59,9 @@ FRAME_INTERVAL = 1 / 60
 """Writes repaint at most this often; the editor's refresh loop paints what is left."""
 MAX_HELD_OSC = 4096
 """An unterminated control longer than this is malformed and dropped, as the transcript does."""
-TRANSCRIPT_KEYS = frozenset({'pageup', 'pagedown', 'mouse'})
+_PAGE_UP = ControlHints(context='transcript').hint('page-up').keys
+_PAGE_DOWN = ControlHints(context='transcript').hint('page-down').keys
+TRANSCRIPT_KEYS = frozenset({*_PAGE_UP, *_PAGE_DOWN, 'mouse'})
 """Decoded keys that scroll the transcript or select painted text rather than act as widget input."""
 WHEEL_ROWS = 3
 
@@ -81,6 +91,7 @@ class PromptSurface(io.StringIO):
         clock: Callable[[], float] = time.monotonic,
         transcript: TranscriptBuffer | None = None,
         open_url: Callable[[str], object] = open_in_browser,
+        keyboard_labels: Callable[[], KeyboardLabels] = lambda: 'neutral',
     ) -> None:
         """Bind terminal IO and injectable geometry/time sources."""
         super().__init__()
@@ -88,9 +99,10 @@ class PromptSurface(io.StringIO):
         self.size = size
         self.clock = clock
         self.open_url = open_url
+        self.keyboard_labels = keyboard_labels
         self.transcript = transcript if transcript is not None else TranscriptBuffer()
         self.view = TranscriptView(self.transcript)
-        self._lock = RLock()
+        self._lock = self.transcript.lock
         self._rows: tuple[str, ...] = ()
         self._previous: ScreenBuffer | None = None
         self._live = False
@@ -103,6 +115,8 @@ class PromptSurface(io.StringIO):
         """
         self._inline_rows: int = 0
         """How many main-screen rows the inline panel occupies, ending at the cursor's row."""
+        self._wipe = False
+        """`clear` left the inline panel's earlier output on screen; its next erase clears the screen."""
         self._modes = False
         self._holds = 0
         self._dirty = False
@@ -126,7 +140,7 @@ class PromptSurface(io.StringIO):
         Read when the frame paints, since output before the next paint can change the rows.
         """
         self._hint_on_transcript = False
-        """Whether `SCROLLED_HINT` covers the last transcript row, as when no editor rule is pinned."""
+        """Whether the scroll hint covers the last transcript row, as when no editor rule is pinned."""
         self._select_pinned = False
         """Whether a drag or multi-click can also highlight and copy pinned rows, not only the transcript."""
         self._paint_scheduled = False
@@ -140,9 +154,10 @@ class PromptSurface(io.StringIO):
         return self.output.isatty()
 
     def resize_notice(self) -> None:
-        """Repaint every cell next frame; signal handlers must not draw."""
-        self._previous = None
-        self.selection.clear()
+        """Repaint every cell next frame."""
+        with self._lock:
+            self._previous = None
+            self.selection.clear()
 
     @contextmanager
     def held(self, *, leave_screen: bool = True) -> Generator[None]:
@@ -150,8 +165,8 @@ class PromptSurface(io.StringIO):
 
         Full-screen widgets enter the alternate screen themselves and leave it for the main one,
         so the panel steps out first (erasing its inline rows) and paints again on its next frame.
-        An inline widget that paints through this surface keeps it on screen with `leave_screen=False`.
-        Holds nest.
+        An inline widget that paints through this surface keeps it on screen with `leave_screen=False`,
+        and its `release` shows once the last hold ends. Holds nest.
         """
         with self._lock:
             self._holds += 1
@@ -162,6 +177,8 @@ class PromptSurface(io.StringIO):
         finally:
             with self._lock:
                 self._holds -= 1
+                if not leave_screen:
+                    self.refresh()
 
     def write(self, text: str) -> int:
         """Record output and repaint, forwarding palette controls to the terminal.
@@ -234,8 +251,9 @@ class PromptSurface(io.StringIO):
         return expanded
 
     def clear(self, *, keep_current: bool = False) -> None:
-        """Forget the transcript and repaint every cell next frame; see `TranscriptBuffer.clear`."""
+        """Forget the transcript and repaint every cell next frame, clearing the screen under an inline panel; see `TranscriptBuffer.clear`."""
         with self._lock:
+            self._wipe = not self.full_screen
             self.transcript.clear(keep_current=keep_current)
             self.view.follow()
             self._partial = self._partial and keep_current
@@ -261,7 +279,7 @@ class PromptSurface(io.StringIO):
         as text, opens it here; the second click of a double-click selects instead.
         """
         if key != 'mouse':
-            self.scroll(self.page if key == 'pageup' else -self.page)
+            self.scroll(self.page if key in _PAGE_UP else -self.page)
             return None
         report = mouse_report(data)
         if report is None:
@@ -287,8 +305,59 @@ class PromptSurface(io.StringIO):
         self._paint_soon()
         return None
 
+    def selected_spans(self) -> list[SelectedSpan]:
+        """For each assistant text part under the selection, the part and the selected range of its source.
+
+        A part whose selected words cannot be found in its source, or that is still streaming, is left out.
+        """
+        with self._lock:
+            if self._frame is None:
+                return []
+            width = self._frame.width
+            joins = self._selection_joins()
+            span = self.selection.span(self._frame, rows=self._transcript_rows, joins=joins)
+            if not span:
+                return []
+            span = widen(self._frame, span, rows=self._transcript_rows, joins=joins, within=in_word)
+            shown = self.view.shown[: self._transcript_rows]
+            frame_rows: dict[int, list[int]] = {}
+            for row in range(span.start // width, min((span.stop - 1) // width + 1, len(shown))):
+                frame_rows.setdefault(shown[row][0], []).append(row)
+            spans: list[SelectedSpan] = []
+            for item, rows in frame_rows.items():
+                part = self.transcript.part(item)
+                if part is None:
+                    continue
+                top = next(row for row, (shown_item, _) in enumerate(shown) if shown_item == item)
+                start, stop = max(span.start, rows[0] * width), min(span.stop, (rows[-1] + 1) * width)
+                preceding = self._rendered_above(
+                    self._frame, item, row=shown[top][1], through=range(top * width, start), joins=joins
+                )
+                found = source_span(
+                    part.content,
+                    selected=cells_text(self._frame, range(start, stop), joins=joins),
+                    preceding=preceding,
+                )
+                if found is not None:
+                    spans.append((part, *found))
+            return spans
+
+    def _rendered_above(
+        self, frame: ScreenBuffer, item: int, *, row: int, through: range, joins: Sequence[bool]
+    ) -> str:
+        """The text of `item` above its row `row`, then the painted cells of `through` when it starts inside that row."""
+        above = self.transcript.rows(item, width=self.view.width)[:row]
+        wraps = self.transcript.continued(item, width=self.view.width)
+        decoder = TranscriptDecoder()
+        preceding = [decoder.decode_line(text).plain for text in above]
+        flags = list(wraps[: len(above)])
+        if through.stop > through.start:
+            preceding.append(cells_text(frame, through, joins=joins))
+            flags.append(wraps[len(above)] if len(above) < len(wraps) else False)
+        return flow_rows(preceding, flags)
+
     def _selection_joins(self) -> tuple[bool, ...]:
-        """Pinned rows never wrap on, and neither does a row `SCROLLED_HINT` covers."""
+        """Pinned rows never wrap on, and neither does a row the scroll hint covers."""
         return self._joins[: self._transcript_rows - self._hint_on_transcript]
 
     def _url_at(self, cell: tuple[int, int]) -> str | None:
@@ -356,7 +425,7 @@ class PromptSurface(io.StringIO):
                 self.selection.clear()
                 self._dirty = True
             self._select_pinned = select_pinned
-            pinned = tuple(truncate(row, width) for row in rows[-(height - 2) :]) if height > 2 else ()
+            pinned = tuple(truncate(row, width) for row in _fit(rows, height))
             unchanged = (
                 pinned == self._rows
                 and self._modes
@@ -376,7 +445,8 @@ class PromptSurface(io.StringIO):
 
     def _paint_inner(self, *, modes: bool = False) -> None:
         width, height = self._geometry()
-        if not self.full_screen and self._paint_compact(modes=modes, width=width, height=height):
+        moved = self._inline_moved(width=width, height=height)
+        if not self.full_screen and not moved and self._paint_compact(modes=modes, width=width, height=height):
             return
         self.full_screen = True
         parts: list[str] = []
@@ -385,13 +455,16 @@ class PromptSurface(io.StringIO):
                 # The inline panel pushed its modes on the main screen; Kitty keeps a flag stack per screen.
                 parts.append(MODES_OFF)
                 self._modes, modes = False, True
+            if moved:
+                # Only the cursor's row is surely still the panel's.
+                self._inline_rows = 1
             parts.append(self._erase_inline() + ENTER)
             self._screen = True
             self._previous = None
         if modes and not self._modes:
             parts.append(MODES_ON)
             self._modes = True
-        rows = self._rows[-(height - 2) :] if height > 2 else ()
+        rows = _fit(self._rows, height)
         bottom = height - len(rows)
         frame = ScreenBuffer(width, height)
         self.view.draw(frame.region(Rect(0, 0, width, bottom)), False)
@@ -399,7 +472,9 @@ class PromptSurface(io.StringIO):
         for index, row in enumerate(rows):
             paint_row(frame.region(Rect(0, bottom + index, width, 1)), y=0, row=row, links=links)
         # A URL the hint covers part of is not opened.
-        self._hint_on_transcript = self.view.anchor is not None and _show_scrolled_hint(frame, top=bottom)
+        self._hint_on_transcript = self.view.anchor is not None and _show_scrolled_hint(
+            frame, top=bottom, keyboard=self.keyboard_labels()
+        )
         self._joins, self._transcript_rows = self.view.joins(), bottom
         self.selection.highlight(
             frame, rows=height if self._select_pinned else bottom, joins=self._selection_joins(), previous=self._frame
@@ -416,12 +491,10 @@ class PromptSurface(io.StringIO):
 
     def _paint_compact(self, *, modes: bool, width: int, height: int) -> bool:
         """Paint the inline panel, or print a released one, unless it has to move to the alternate screen."""
-        if self._inline_moved(width=width, height=height):
-            return False
         if not self._rows:
             self._print_released(width=width, height=height)
             return True
-        pinned = self._rows[-(height - 2) :] if height > 2 else ()
+        pinned = _fit(self._rows, height)
         if (shown := self._unprinted(width=width, limit=height - len(pinned))) is None:
             return False
         self._paint_inline([*shown, *pinned], modes=modes, width=width, height=height)
@@ -466,7 +539,7 @@ class PromptSurface(io.StringIO):
         A command run meanwhile may write to the terminal itself, so no more rows stay than that line,
         which a later erase would count; a progress line such as a `!` command's dots still shows.
         """
-        parts = [self._erase_inline() + INLINE_OFF] if self._inline_rows else []
+        parts = [erase + INLINE_OFF] if (erase := self._erase_inline()) else []
         if printed := self.transcript.printed(width=width):
             parts.append(printed.replace('\n', '\r\n') if self.output.isatty() else printed)
         if self._partial:
@@ -481,8 +554,11 @@ class PromptSurface(io.StringIO):
         self._painted_as = (width, height, theme.name())
 
     def _erase_inline(self) -> str:
-        """Return to the inline panel's first row and clear it and everything below, or nothing without one."""
+        """Return to the inline panel's first row and clear it and everything below, the whole screen after `clear`, or nothing."""
         rows, self._inline_rows = self._inline_rows, 0
+        if self._wipe:
+            self._wipe = False
+            return '\x1b[0m\x1b[H\x1b[2J'
         if not rows:
             return ''
         return '\x1b[0m\r' + (f'\x1b[{rows - 1}A' if rows > 1 else '') + '\x1b[J'
@@ -496,8 +572,8 @@ class PromptSurface(io.StringIO):
             parts.append(LEAVE)
             self._screen = False
             self._previous = None
-        elif self._inline_rows:
-            parts.append(self._erase_inline() + INLINE_OFF)
+        elif erase := self._erase_inline():
+            parts.append(erase + INLINE_OFF)
         if parts:
             self.output.write(''.join(parts))
             self.output.flush()
@@ -542,8 +618,13 @@ class PromptSurface(io.StringIO):
                 self.output.flush()
 
 
-def _show_scrolled_hint(frame: ScreenBuffer, *, top: int) -> bool:
-    """Paint `SCROLLED_HINT` at the right end of the editor's bottom rule; return whether it went on the transcript.
+def _fit(rows: tuple[str, ...], height: int) -> tuple[str, ...]:
+    """The last pinned rows that leave the transcript at least one row, keeping at least one."""
+    return rows[-max(1, height - 2) :]
+
+
+def _show_scrolled_hint(frame: ScreenBuffer, *, top: int, keyboard: KeyboardLabels) -> bool:
+    """Paint the scroll hint at the right end of the editor's bottom rule; return whether it went on the transcript.
 
     That rule is the last pinned row made only of `─`, so the hint covers no text and stays put
     while the working title above the draft changes. Pinned rows without a rule, such as line input
@@ -551,6 +632,9 @@ def _show_scrolled_hint(frame: ScreenBuffer, *, top: int) -> bool:
     """
     rules = [y for y in range(top, frame.height) if frame.row_text(y) == '─' * frame.width]
     y = rules[-1] if rules else top - 1
-    hint = f'{theme.sgr(theme.MUTED)}\x1b[7m{SCROLLED_HINT[: frame.width]}\x1b[0m'
-    frame.region(Rect(0, y, frame.width, 1)).ansi(max(0, frame.width - len(SCROLLED_HINT)), 0, hint)
+    text = scrolled_hint(width=frame.width, keyboard=keyboard)
+    if not text:
+        return False
+    hint = f'{theme.sgr(theme.MUTED)}\x1b[7m{text}\x1b[0m'
+    frame.region(Rect(0, y, frame.width, 1)).ansi(max(0, frame.width - visible_length(text)), 0, hint)
     return y < top

@@ -21,6 +21,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from pydantic_ai.capabilities import AgentCapability
 from pydantic_ai_harness.cdp_browser import EgressPolicy, EgressRequest
+from pydantic_ai_pax.cli.install import install_hint
 from pydantic_ai_pax.plugins import DepsT, Plugin
 from pydantic_ai_pax.runtime.permissions import ToolHoldGuard, host_permission_mode
 
@@ -137,7 +138,7 @@ class BrowserPlugin(Plugin[BrowserSettings, DepsT]):
         if find_spec('playwright') is None:
             raise ImportError(
                 'The browser needs Playwright, which this Pax was installed without. Install Pax with it: '
-                f"uv tool install 'pydantic-ai-pax[playwright]', then run {install_chromium_command()}."
+                f'{install_hint("playwright")}, then run {install_chromium_command()}.'
             )
         # Imported here: the `playwright` extra is optional, and the check above names the command that installs it.
         from pydantic_ai_harness.playwright import PlaywrightBrowser

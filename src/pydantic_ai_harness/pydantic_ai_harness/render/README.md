@@ -334,6 +334,11 @@ The capability registers definitions for these operations:
 Render's limit of 500 task definitions per workflow service counts the entry task definition and these generated definitions.
 Each definition can produce many chained task runs, which Render schedules and bills individually.
 
+A `DynamicToolset`'s factory is re-resolved in each child task that lists or calls its tools, with that task's run
+context. If the tool it returns for a call has a different argument schema or `kind` than the one it listed, such as
+one that needs approval when the listed one didn't, the call raises a `UserError` instead of running the tool. What a
+`prepare_tools` or other wrapper changes in the listed tool doesn't count.
+
 ## Task names for capability toolsets
 
 Every registered leaf toolset needs a stable `id` because Render uses it in persisted task names. Pydantic AI rejects
@@ -496,6 +501,12 @@ arguments](https://pydantic.dev/docs/ai/capabilities/durable_execution/overview/
 - **Execution attempts:** The Render SDK doesn't tell a running task which attempt it is, so the
   [`execution_attempt`](https://pydantic.dev/docs/ai/api/pydantic-ai/messages/#pydantic_ai.messages.ModelResponseOrigin.execution_attempt) on the
   [`origin`](https://pydantic.dev/docs/ai/core-concepts/agent/#replaced-responses) of a retried model request's events stays `1`.
+- **Approvals and answers mid-run:** Waiting inside a run for an approval or an answer, through a
+  [`HandleDeferredToolCalls`](https://pydantic.dev/docs/ai/capabilities/handle-deferred-tool-calls/#a-handler-that-takes-a-token) handler
+  that takes a token or [`AskUser`](https://pydantic.dev/docs/ai/harness/ask-user/), isn't supported, and the run raises a
+  `UserError`. Render Workflows has no wait, signal or checkpoint a task could
+  resume from, so a wait would hold the task in process, and a retried task would ask the question again. End the run
+  with [`DeferredToolRequests`](https://pydantic.dev/docs/ai/tools-toolsets/deferred-tools/) output instead, and start a new run with the results.
 - **Waits between checks:** Render Workflows has no durable timer, so the waits between checks of a background
   response or a [`BatchModelRequests`](https://pydantic.dev/docs/ai/core-concepts/batch/#durable-execution) batch are plain sleeps in the entry task: it has to stay up for as
   long as the batch takes, within its timeout, and a retried entry task submits a waiting request again in a new
