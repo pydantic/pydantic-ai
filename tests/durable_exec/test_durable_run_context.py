@@ -1637,10 +1637,13 @@ async def test_dump_json_function_args_encodes_secret_bytes_as_their_position_re
 SECRET_BYTES_SCHEMA = TypeAdapter(SecretBytes).core_schema
 
 
-def _typed_dict(inner: core_schema.CoreSchema, ref: str | None = None, **config: Any) -> core_schema.TypedDictSchema:
-    return core_schema.typed_dict_schema(
-        {'k': core_schema.typed_dict_field(inner)}, ref=ref, config=core_schema.CoreConfig(**config) if config else None
-    )
+def _typed_dict(
+    inner: core_schema.CoreSchema,
+    ref: str | None = None,
+    val_json_bytes: Literal['utf8', 'base64', 'hex'] | None = None,
+) -> core_schema.TypedDictSchema:
+    config = core_schema.CoreConfig(val_json_bytes=val_json_bytes) if val_json_bytes else None
+    return core_schema.typed_dict_schema({'k': core_schema.typed_dict_field(inner)}, ref=ref, config=config)
 
 
 @pytest.mark.parametrize(
@@ -1717,7 +1720,11 @@ def _typed_dict(inner: core_schema.CoreSchema, ref: str | None = None, **config:
     ],
 )
 def test_secret_bytes_mode_follows_how_pydantic_core_reads_a_position(
-    schema: Any, root_config: Any, payload: Any, read: Any, mode: Any
+    schema: core_schema.CoreSchema,
+    root_config: core_schema.CoreConfig | None,
+    payload: dict[str, Any],
+    read: dict[str, Any],
+    mode: Literal['base64', 'hex'] | None,
 ):
     """A mode is found only where pydantic-core reads every secret of a schema with one non-UTF-8 mode.
 
@@ -1818,7 +1825,7 @@ class StrippedSecret(SecretBytes):
         return stripped
 
 
-def _to_bytes(value: Any) -> bytes:
+def _to_bytes(value: SecretBytes | str) -> bytes:
     return value.get_secret_value() if isinstance(value, SecretBytes) else value.encode()
 
 
