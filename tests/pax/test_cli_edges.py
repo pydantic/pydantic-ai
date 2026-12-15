@@ -177,7 +177,10 @@ def test_sessions_compact_stores_old_checkpoints_once(run_cli: CliRunner, tmp_pa
 
     result = run_cli(*options, 'sessions', 'compact')
     assert result.returncode == 0
-    assert result.stdout.startswith('Step checkpoints compacted: 1.')
+    assert result.stdout == (
+        'Step checkpoints compacted: 1. To return the freed space to the disk, close every Pax '
+        f"and run `sqlite3 sessions.db 'VACUUM'` in {database.parent}.\n"
+    )
     with closing(sqlite3.connect(database)) as conn:
         assert conn.execute('SELECT messages FROM snapshots').fetchall() == [('{"stored_messages": 0}',)]
 

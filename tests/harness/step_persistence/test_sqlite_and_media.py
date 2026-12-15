@@ -15,8 +15,7 @@ import json
 import logging
 import sqlite3
 import threading
-from collections.abc import Generator
-from contextlib import closing, contextmanager
+from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -47,7 +46,6 @@ from pydantic_ai_harness.step_persistence import (
     StepEvent,
     StepPersistence,
     ToolEffectRecord,
-    _store,
 )
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.harness.step_persistence._histories import growing_histories, history_with_unordered_keys
@@ -1029,30 +1027,32 @@ class TestSqliteStoresEachMessageOnce:
             assert snap is not None
             assert snap.messages == history
 
-    async def test_compact_inline_snapshots_skips_a_row_pruned_meanwhile(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    async def test_compact_inline_snapshots_on_a_caller_connection(self, tmp_path: Path) -> None:
         db = tmp_path / 'runs.db'
-        store = SqliteStepStore(database=db, media_store=None)
-        await store.latest_snapshot(run_id='r1')
-        with closing(sqlite3.connect(db, isolation_level=None)) as conn:
-            conn.execute(
-                'INSERT INTO snapshots (run_id, step_index, timestamp, messages) VALUES (?, ?, ?, ?)',
-                ('r1', 0, '2026-01-01T00:00:00+00:00', '[]'),
-            )
-        atomically = _store._atomically  # pyright: ignore[reportPrivateUsage]
+        conn = sqlite3.connect(db, isolation_level=None, check_same_thread=False)
+        store = SqliteStepStore(connection=conn, media_store=None)
+        await store.latest_snapshot(run_id='r0')
+        row = 'INSERT INTO snapshots (run_id, step_index, timestamp, messages) VALUES (?, 0, ?, ?)'
+        conn.executemany(row, [(run_id, '2026-01-01T00:00:00+00:00', '[]') for run_id in ('r1', 'r2')])
 
-        @contextmanager
-        def pruned_first(conn: sqlite3.Connection, *, store_owned: bool, begin: str) -> Generator[None]:
-            # Another writer prunes the row between the scan and this transaction.
-            with closing(sqlite3.connect(db, isolation_level=None)) as other:
-                other.execute('DELETE FROM snapshots')
-            with atomically(conn, store_owned=store_owned, begin=begin):
-                yield
+        def prune_r1_first(statement: str) -> None:
+            # Another writer prunes `r1` between the scan finding it and its transaction.
+            if statement.startswith('SAVEPOINT'):
+                with closing(sqlite3.connect(db, isolation_level=None)) as other:
+                    other.execute("DELETE FROM snapshots WHERE run_id = 'r1'")
 
-        monkeypatch.setattr(_store, '_atomically', pruned_first)
-        assert await store.compact_inline_snapshots() == 0
-        assert _count(db, 'snapshots') == 0
+        with closing(conn):
+            conn.set_trace_callback(prune_r1_first)
+            assert await store.compact_inline_snapshots() == 1
+            conn.set_trace_callback(None)
+            stored = [('r2', '{"stored_messages": 0}')]
+            assert conn.execute('SELECT run_id, messages FROM snapshots').fetchall() == stored
+            # Compaction joins a transaction the caller has open, so rolling that back keeps the row inline.
+            conn.execute(row, ('r3', '2026-01-01T00:00:00+00:00', '[]'))
+            conn.execute('BEGIN')
+            assert await store.compact_inline_snapshots() == 1
+            conn.execute('ROLLBACK')
+            assert conn.execute('SELECT run_id, messages FROM snapshots').fetchall() == [*stored, ('r3', '[]')]
 
     async def test_externalized_media_round_trips(self, tmp_path: Path) -> None:
         db = tmp_path / 'runs.db'
