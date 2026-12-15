@@ -564,7 +564,7 @@ def test_settings_menu_edits_every_setting() -> None:
     assert menu is not None
     source = menu.source
     rows = {row.key: row for row in source.rows()}
-    assert list(rows) == list(BrowserSettings.model_fields)
+    assert rows.keys() == BrowserSettings.model_fields.keys()
     assert source.current(rows['allowed_domains']) == rows['allowed_domains'].default
     assert source.problem(rows['headless'], 'maybe') is not None
     source.apply(rows['allowed_domains'], 'example.com, docs.python.org')

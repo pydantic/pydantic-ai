@@ -129,6 +129,15 @@ _ROWS = (
         allow_custom=False,
     ),
     FieldRow(
+        key='chromium_sandbox',
+        label='Renderer sandbox',
+        description=_description('chromium_sandbox'),
+        default='true',
+        choices=('true', 'false'),
+        choice_labels={'true': 'on', 'false': 'off'},
+        allow_custom=False,
+    ),
+    FieldRow(
         key='allowed_domains',
         label='Allowed domains',
         description='Comma-separated domains, with their subdomains, that navigation and page data requests may '
@@ -142,15 +151,6 @@ _ROWS = (
         default='true',
         choices=('true', 'false'),
         choice_labels={'true': 'blocked', 'false': 'allowed'},
-        allow_custom=False,
-    ),
-    FieldRow(
-        key='chromium_sandbox',
-        label='Renderer sandbox',
-        description=_description('chromium_sandbox'),
-        default='true',
-        choices=('true', 'false'),
-        choice_labels={'true': 'on', 'false': 'off'},
         allow_custom=False,
     ),
 )
