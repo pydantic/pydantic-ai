@@ -66,6 +66,7 @@ _BYTES_CONFIG = ConfigDict(ser_json_bytes='base64', val_json_bytes='base64')
 
 WorkspaceMethod: TypeAlias = Literal[
     'ensure',
+    'environment',
     'run',
     'read_bytes',
     'write_bytes',
@@ -109,6 +110,7 @@ class WorkspaceCallResult:
     flag: bool = False
     entries: list[FileEntry] = field(default_factory=list[FileEntry])
     command: CommandResult | None = None
+    env: dict[str, str] | None = None
     ref: WorkspaceRef | None = None
     error: WorkspaceCallError | None = None
 
@@ -141,6 +143,8 @@ class WorkspaceCall:
                         'every durable unit can reattach to the same environment.'
                     )
                 return WorkspaceCallResult(text=working_dir, ref=workspace.ref)
+            case 'environment':
+                return WorkspaceCallResult(env=dict(await workspace.environment()))
             case 'run':
                 return WorkspaceCallResult(
                     command=await workspace.run(
@@ -346,6 +350,16 @@ class DurableWorkspace(WrapperWorkspace):
         await self._ensure()
         assert self._working_dir is not None
         return self._working_dir
+
+    async def environment(self) -> Mapping[str, str]:
+        if self._environment is not None:
+            return dict(self._environment)
+        if not self._in_container():
+            env = dict(await self.wrapped.environment())
+        else:
+            env = dict((await self._call(WorkspaceCall(method='environment'))).env or {})
+        self._environment = env
+        return dict(env)
 
     async def run(
         self,

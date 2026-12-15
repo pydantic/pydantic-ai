@@ -229,6 +229,9 @@ class HostWorkspaceBackend(
     def ref(self) -> WorkspaceRef:
         return self._ref
 
+    async def environment(self) -> Mapping[str, str]:
+        return dict(self._env)
+
     def _ensure_alive(self) -> Path:
         root = self._resolved_working_dir or self._working_dir.resolve()
         if not root.is_dir():

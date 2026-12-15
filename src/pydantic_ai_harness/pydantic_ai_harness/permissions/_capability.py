@@ -34,6 +34,7 @@ from pydantic_ai_harness.permissions._protected import (
     command_names_variable,
     protected_matches,
     working_dir,
+    workspace_environment,
     write_locations,
 )
 from pydantic_ai_harness.permissions._rules import (
@@ -536,22 +537,20 @@ class Permissions(AbstractCapability[AgentDepsT]):
             return ()
         if not self.protected_paths:
             return None
-        durable = ctx.durability.active
         if action == 'write':
-            found = protected_matches(await write_locations(ctx.workspace, text), self.protected_paths, posix=posix)
+            _, home = await workspace_environment(ctx.workspace)
+            found = protected_matches(
+                await write_locations(ctx.workspace, text), self.protected_paths, posix=posix, home=home
+            )
         else:
             cwd = await working_dir(ctx.workspace)
-            # Inside a durable run, expanding `~` or a variable from this process's environment could decide
-            # differently on replay: such a command counts as protected.
-            locations = await command_locations(ctx.workspace, text, cwd=cwd, posix=posix, expand=not durable)
+            env, home = await workspace_environment(ctx.workspace)
+            locations = await command_locations(ctx.workspace, text, cwd=cwd, posix=posix, env=env, home=home)
             found = (
                 None
                 if locations is None
-                else protected_matches(
-                    locations, self.protected_paths, posix=posix, pattern=True, home=not durable, cwd=cwd
-                )
+                else protected_matches(locations, self.protected_paths, posix=posix, pattern=True, home=home, cwd=cwd)
             )
-            # This process's `os.path.expandvars` reads `%X%` on a Windows host, whatever the workspace.
             if found and command_names_variable(text, posix=posix):
                 return ()
         return () if found is None else tuple(found) or None

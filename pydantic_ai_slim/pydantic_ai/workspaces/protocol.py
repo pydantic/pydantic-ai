@@ -52,6 +52,7 @@ __all__ = (
     'WorkspaceUnavailableError',
     'SupportsCommands',
     'SupportsCopy',
+    'SupportsEnvironment',
     'SupportsFilesystem',
     'SupportsMove',
     'SupportsPlatform',
@@ -270,6 +271,15 @@ class SupportsCopy(Protocol):
         [`SupportsMove.move`][pydantic_ai.workspaces.SupportsMove.move]. Create missing parents of `dst`.
         Where the environment allows, copy beside `dst` and rename the copy into place, so `dst` changes at once.
         """
+        ...
+
+
+@runtime_checkable
+class SupportsEnvironment(Protocol):
+    """Optional: a backend that reports its default command environment without running a command."""
+
+    async def environment(self) -> Mapping[str, str]:
+        """The environment variables a command in this workspace starts with."""
         ...
 
 

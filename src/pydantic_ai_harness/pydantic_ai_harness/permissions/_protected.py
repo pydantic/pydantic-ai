@@ -7,11 +7,12 @@ import os
 import re
 import shlex
 from bisect import bisect_left
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from fnmatch import fnmatchcase
 from functools import cache
 from typing import NamedTuple
 
+from pydantic_ai.exceptions import UserError
 from pydantic_ai.workspaces import Workspace, WorkspaceError, WorkspacePaths
 from pydantic_ai_harness.permissions._rules import COMMAND_LIMIT, command_segments
 
@@ -163,7 +164,7 @@ def protected_matches(
     *,
     posix: bool,
     pattern: bool = False,
-    home: bool = True,
+    home: str | bool | None = True,
     cwd: str | None = None,
 ) -> list[ProtectedMatch] | None:
     """Each of `globs` that one of `locations` matches by `matched_globs`; `None` when one can't be checked.
@@ -190,7 +191,7 @@ def matched_globs(
     *,
     posix: bool,
     pattern: bool = False,
-    home: bool = True,
+    home: str | bool | None = True,
     cwd: str | None = None,
 ) -> list[str] | None:
     """The `globs` that `location`, or a folder it is in, matches, or a relative one its end; `None` if unchecked.
@@ -203,7 +204,7 @@ def matched_globs(
     With `pattern`, as for a command's word, `location` is a pattern the shell expands, read by `_shell_pattern`: it
     matches when a path it could expand to does, as `.git/hook?/x` does `.git/hooks/*`, and the folder holding a
     protected path matches too, as a copy into it may land on that path, except the working directory `cwd` and the
-    home folder unless `home` is off, as inside a durable run, where this process's home may differ on replay.
+    home folder `home` when given.
     """
     if _too_long(location, pattern=pattern):
         return None
@@ -212,25 +213,30 @@ def matched_globs(
     if shell is None or sum(part.char is None for part in shell) > _WILDCARD_LIMIT:
         return None
     wildcards = shell if any(part.char is None for part in shell) else []
-    folders = (_home(posix=posix) if home else None, cwd) if pattern else ()
+    home_dir = _home_arg(home, posix=posix)
+    folders = (home_dir, cwd) if pattern else ()
     skipped = [_folded(folder, posix=posix) for folder in folders if folder]
     return [
         glob
         for glob in globs
         if any(
             _matches_glob(location, wildcards, form)
-            for form in _glob_forms(glob, posix=posix, parents=pattern, skipped=skipped)
+            for form in _glob_forms(glob, posix=posix, parents=pattern, skipped=skipped, home=home_dir)
         )
     ]
 
 
-def _glob_forms(glob: str, *, posix: bool, parents: bool, skipped: list[str]) -> tuple[str, ...]:
+def _glob_forms(
+    glob: str, *, posix: bool, parents: bool, skipped: list[str], home: str | None = None
+) -> tuple[str, ...]:
     """The `fnmatch` patterns a location matches `glob` by; with `parents`, also the folder holding it.
 
     `parents` is for a command's word, as `cp x .git/` may put a file in that folder, but not for `skipped`, the
     working directory and home folder, which so many commands name that asking about each would make `auto`
     unusable; `_into` checks what lands there instead.
     """
+    if home is not None:
+        glob = _expand_tilde(glob, home, posix=posix)
     # A trailing `/` names a folder, as in `.gitignore`; locations never end in one, so it is dropped.
     folded = (glob if posix else glob.replace('\\', '/')).lower().rstrip('/') or '/'
     # `*` crosses `/` in a glob, so `{glob}/*` covers everything in a matching folder, as `.gitignore` does.
@@ -259,6 +265,36 @@ def _absolute(glob: str, *, posix: bool) -> bool:
 def _home(*, posix: bool) -> str:
     """The user's home folder, as `~` expands, compared as `matched_globs` compares locations."""
     return _folded(os.path.expanduser('~'), posix=posix)
+
+
+def _home_arg(home: str | bool | None, *, posix: bool) -> str | None:
+    if isinstance(home, bool):
+        return _home(posix=posix) if home else None
+    return home or None
+
+
+def _home_from_env(env: Mapping[str, str], *, posix: bool) -> str | None:
+    if posix:
+        return env.get('HOME') or None
+    upper = {k.upper(): v for k, v in env.items()}
+    if home := upper.get('USERPROFILE') or upper.get('HOME'):
+        return home
+    if (drive := upper.get('HOMEDRIVE')) and (path := upper.get('HOMEPATH')):
+        return f'{drive}{path}'
+    return None
+
+
+async def workspace_environment(workspace: Workspace) -> tuple[Mapping[str, str], str | None]:
+    """Return `(env, home)` for `workspace`, falling back to the host process only when no workspace is attached."""
+    if not workspace.attached:
+        env = dict(os.environ)
+        home = _home_from_env(env, posix=workspace.platform != 'windows') or os.path.expanduser('~') or None
+        return env, home
+    try:
+        env = await workspace.environment()
+    except (UserError, WorkspaceError):
+        return {}, None
+    return env, _home_from_env(env, posix=workspace.platform != 'windows')
 
 
 def _folded(location: str, *, posix: bool) -> str:
@@ -472,35 +508,44 @@ async def working_dir(workspace: Workspace) -> str | None:
 
 
 async def command_locations(
-    workspace: Workspace, command: str, *, cwd: str | None, posix: bool, expand: bool = True
+    workspace: Workspace,
+    command: str,
+    *,
+    cwd: str | None,
+    posix: bool,
+    env: Mapping[str, str] | None = None,
+    home: str | None = None,
 ) -> list[str] | None:
     """The paths `command`'s words could name, resolved against the working directory; none for a read-only command.
 
     Words are split as the shell would: quotes and, on POSIX, backslash escapes keep spaces in a word, and on
-    Windows backslashes are separators. `~` and environment variables are expanded as in this process, and on POSIX
-    brace expansions, as `a{b,c}`, too. Every word counts, redirection targets, `--option=value` values and what
-    follows each letter of a short option such as `-o.pax/x` included. The paths may be patterns the shell expands,
-    to match with `matched_globs(..., pattern=True)`. A command made only of programs that read the files they name,
-    such as `cat` or `grep`, run by name rather than path and without redirection, names none.
+    Windows backslashes are separators. `~` and environment variables are expanded from `workspace`'s environment
+    and home directory, and on POSIX brace expansions, as `a{b,c}`, too. Every word counts, redirection targets,
+    `--option=value` values and what follows each letter of a short option such as `-o.pax/x` included. The paths may
+    be patterns the shell expands, to match with `matched_globs(..., pattern=True)`. A command made only of programs
+    that read the files they name, such as `cat` or `grep`, run by name rather than path and without redirection,
+    names none.
 
     `None` when the paths can't be known, which counts as protected: with a word whose braces expand to more than
     `_BRACE_LIMIT` words, words that expand to more than `_EXPANSION_LIMIT` characters in all, a pattern that could
     name `.` or `..`, as `.*` can, which moves where the rest of it leads, or a mention of an option that lets
-    patterns match a leading `.`, such as `dotglob`. With
-    `expand=False`, as inside a durable run, where this process's environment may differ on replay and is not the
-    workspace's, nothing is expanded, and `None` too when a word would need it.
+    patterns match a leading `.`, such as `dotglob`.
     """
     if posix and _only_reads(command):
         return []
     words = _words(command, posix=posix)
     if words is None or _matches_dots(command, words):
         return None
+    if env is None:
+        env, resolved_home = await workspace_environment(workspace)
+        if home is None:
+            home = resolved_home
     paths = workspace.paths
-    expanded = _expanded(words, cwd, posix=posix, expand=expand)
+    expanded = _expanded(words, cwd, posix=posix, env=env, home=home)
     locations = None if expanded is None else _locations(expanded, paths, cwd, posix=posix)
     if locations is None:
         return None
-    folders = [_home(posix=posix) if expand else None, cwd and _folded(cwd, posix=posix)]
+    folders = [home and _folded(home, posix=posix), cwd and _folded(cwd, posix=posix)]
     return locations + [
         joined for folder in folders if folder for joined in _into(locations, folder, paths, posix=posix)
     ]
@@ -658,21 +703,55 @@ def _has_dot_qualifier(word: str) -> bool:
 _PWD = re.compile(r'\$(?:PWD\b|\{PWD\})')
 """`$PWD`, which the shell sets to its working directory, not this process's."""
 
+_POSIX_VAR = re.compile(r'\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))')
+_WINDOWS_VAR = re.compile(
+    r'%([^%]+)%|\$(?:env:([A-Za-z_][A-Za-z0-9_]*)|\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))',
+    re.IGNORECASE,
+)
 
-def _expanded(words: list[str], cwd: str | None, *, posix: bool, expand: bool) -> list[str] | None:
-    """`words` with `~` and variables expanded as in this process, and `$PWD` as the working directory `cwd`.
 
-    A word that expands is also kept as written, since quotes keep the shell from expanding it. Without `expand`,
-    they are kept as they are, or `None` if one needs expanding.
+def _expand_vars(word: str, env: Mapping[str, str], *, posix: bool) -> str:
+    if posix:
+        return _POSIX_VAR.sub(
+            lambda m: value if (value := env.get(m.group(1) or m.group(2))) is not None else m.group(0),
+            word,
+        )
+    upper = {k.upper(): v for k, v in env.items()}
+    return _WINDOWS_VAR.sub(
+        lambda m: (
+            value
+            if (value := upper.get((m.group(1) or m.group(2) or m.group(3) or m.group(4)).upper())) is not None
+            else m.group(0)
+        ),
+        word,
+    )
+
+
+def _expand_tilde(word: str, home: str | None, *, posix: bool) -> str:
+    if home is None:
+        return word
+    if word == '~':
+        return home
+    if word.startswith('~/') or (not posix and word.startswith('~\\')):
+        base = home.rstrip('/') if posix else home.rstrip('/\\')
+        return f'{base}{word[1:]}'
+    return word
+
+
+def _expanded(
+    words: list[str], cwd: str | None, *, posix: bool, env: Mapping[str, str], home: str | None
+) -> list[str] | None:
+    """`words` with `~` and variables expanded from `env` and `home`, and `$PWD` as the working directory `cwd`.
+
+    A word that expands is also kept as written, since quotes keep the shell from expanding it.
     """
-    if expand:
-        if cwd is None and any(_PWD.search(word) for word in words):
-            return None
-        expanded = [os.path.expanduser(os.path.expandvars(_PWD.sub(lambda _: cwd or '', word))) for word in words]
-        return expanded + [word for word, done in zip(words, expanded) if done != word]
-    if any(word.startswith('~') or names_variable(word, posix=posix) for word in words):
+    if cwd is None and any(_PWD.search(word) for word in words):
         return None
-    return words
+    expanded = [
+        _expand_tilde(_expand_vars(_PWD.sub(lambda _: cwd or '', word), env, posix=posix), home, posix=posix)
+        for word in words
+    ]
+    return expanded + [word for word, done in zip(words, expanded) if done != word]
 
 
 def names_variable(text: str, *, posix: bool) -> bool:

@@ -1470,6 +1470,7 @@ async def _held(
     workspace: WorkspaceBackend | None = None,
     paths: Sequence[str] = PROTECTED,
     commands: Sequence[str] = (),
+    ask_commands: Sequence[str] | None = None,
     durable: bool = False,
 ) -> list[str]:
     """Make `calls` in `auto` under `protected_paths=paths`, and say which a person was asked about."""
@@ -1483,7 +1484,11 @@ async def _held(
         tools=[_SHELL_TOOL, _WRITE_TOOL],
         capabilities=[
             *([_DBOSDurability()] if durable and not spoof_durable else []),
-            Permissions('auto', protected_paths=paths, protected_commands=commands),
+            (
+                Permissions('auto', protected_paths=paths, protected_commands=commands)
+                if ask_commands is None
+                else Permissions('auto', protected_paths=paths, protected_commands=commands, ask_commands=ask_commands)
+            ),
             HandleDeferredToolCalls[None](handler=lambda ctx, requests: ask_permissions(requests, person)),
         ],
     )
@@ -1495,33 +1500,71 @@ async def _held(
     return [asked.subject for asked in person.asked]
 
 
-class TestDurableRunsDoNotExpandFromTheProcess:
-    """A replay may run on a worker whose environment differs, so a durable run never expands `~` or a variable."""
+class _ContainerRepo:
+    """A non-local POSIX backend with its own home and environment, independent of the host process."""
+
+    ref: WorkspaceRef | None = WorkspaceRef(provider='container', id='sandbox-1')
+
+    def __init__(self, *, working_dir: str = '/workspace', env: Mapping[str, str] | None = None) -> None:
+        self._working_dir = working_dir
+        self._env = dict(env or {'HOME': '/root'})
+
+    async def working_dir(self) -> str:
+        return self._working_dir
+
+    async def environment(self) -> Mapping[str, str]:
+        return dict(self._env)
+
+
+class _CommandEnvRepo:
+    """A POSIX backend without `SupportsEnvironment` whose environment comes from `SupportsCommands`."""
+
+    ref: WorkspaceRef | None = WorkspaceRef(provider='container', id='sandbox-cmd')
+
+    def __init__(
+        self, *, working_dir: str = '/workspace', env_output: str = 'HOME=/root\0SSH_DIR=/root/.ssh\0'
+    ) -> None:
+        self._working_dir = working_dir
+        self._env_output = env_output
+        self.commands: list[WorkspaceCommand] = []
+
+    async def working_dir(self) -> str:
+        return self._working_dir
+
+    async def run(
+        self,
+        command: WorkspaceCommand,
+        *,
+        shell: bool = False,
+        env: Mapping[str, str] | None = None,
+        timeout: float | None = None,
+    ) -> CommandResult:
+        self.commands.append(command)
+        return CommandResult(exit_code=0, stdout=self._env_output, stderr='')
+
+
+class TestDurableRunsUseWorkspaceEnvironment:
+    """Protected path expansion uses the workspace's own home and env, so plain and durable runs agree."""
 
     CONFIG = ('/home/me/.config/pydantic-ai-pax',)
 
+    @pytest.mark.parametrize('durable', [False, True])
     @pytest.mark.parametrize(
         'command',
         ['echo x > ~/.config/pydantic-ai-pax/config.db', 'cp x $CONFIG_HOME/pydantic-ai-pax/plugins/x.py'],
     )
-    async def test_the_same_command_asks_whatever_the_environment(
-        self, monkeypatch: pytest.MonkeyPatch, command: str
-    ) -> None:
-        decisions: list[list[str]] = []
-        for home in ('/home/me', '/home/elsewhere'):
-            monkeypatch.setenv('HOME', home)
-            monkeypatch.setenv('CONFIG_HOME', f'{home}/.config')
-            decisions.append(await _held(_command(command), paths=self.CONFIG, durable=True))
-        assert decisions == [[command], [command]]
+    async def test_plain_and_durable_runs_make_the_same_decision(self, durable: bool, command: str) -> None:
+        matching_ws = _ContainerRepo(env={'HOME': '/home/me', 'CONFIG_HOME': '/home/me/.config'})
+        other_ws = _ContainerRepo(env={'HOME': '/home/elsewhere', 'CONFIG_HOME': '/home/elsewhere/.config'})
+        assert await _held(_command(command), workspace=matching_ws, paths=self.CONFIG, durable=durable) == [command]
+        assert await _held(_command(command), workspace=other_ws, paths=self.CONFIG, durable=durable) == []
 
-    @pytest.mark.parametrize('command', ['cp x /home/me', 'cp /home/me/staging/.gitconfig /home/me'])
-    async def test_naming_the_home_folder_asks_whatever_the_environment(
-        self, monkeypatch: pytest.MonkeyPatch, command: str
-    ) -> None:
+    @pytest.mark.parametrize('command', ['cp .gitconfig /home/me', 'cp /home/me/staging/.gitconfig /home/me'])
+    async def test_naming_the_home_folder_asks_whatever_the_environment(self, command: str) -> None:
         decisions: list[list[str]] = []
         for home in ('/home/me', '/home/elsewhere'):
-            monkeypatch.setenv('HOME', home)
-            decisions.append(await _held(_command(command), paths=['/home/me/.gitconfig'], durable=True))
+            ws = _ContainerRepo(env={'HOME': home})
+            decisions.append(await _held(_command(command), workspace=ws, paths=['/home/me/.gitconfig'], durable=True))
         assert decisions == [[command], [command]]
 
     async def test_with_only_protected_commands_a_word_to_expand_runs(self) -> None:
@@ -1529,21 +1572,48 @@ class TestDurableRunsDoNotExpandFromTheProcess:
         command = _command('echo x > ~/notes.txt')
         assert await _held(command, paths=(), commands=['pax config'], durable=True) == []
 
-    async def test_outside_a_durable_run_the_environment_is_expanded(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        command = 'echo x > ~/.config/pydantic-ai-pax/config.db'
-        monkeypatch.setenv('HOME', '/home/me')
-        assert await _held(_command(command), paths=self.CONFIG) == [command]
-        monkeypatch.setenv('HOME', '/home/elsewhere')
-        assert await _held(_command(command), paths=self.CONFIG) == []
-
     async def test_reading_and_unexpanded_commands_still_run(self) -> None:
         reading = _command('cat ~/.config/pydantic-ai-pax/config.db')
-        assert await _held(reading, _command('echo x > notes.md'), paths=self.CONFIG, durable=True) == []
+        ws = _ContainerRepo(env={'HOME': '/home/me'})
+        assert await _held(reading, _command('echo x > notes.md'), workspace=ws, paths=self.CONFIG, durable=True) == []
 
-    async def test_a_windows_variable_counts_as_needing_expansion(self) -> None:
+    async def test_workspace_home_and_env_ignore_host_process(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv('HOME', '/Users/alice')
+        monkeypatch.setenv('SSH_DIR', '/Users/alice/.ssh')
+        ws = _ContainerRepo(env={'HOME': '/root', 'SSH_DIR': '/root/.ssh'})
+        protected = ('~/.ssh/**',)
+        commands = [
+            'echo k > /root/.ssh/id_rsa',
+            'echo k > ~/.ssh/id_rsa',
+            'echo k > $SSH_DIR/id_rsa',
+            'echo k > ${SSH_DIR}/id_rsa',
+            'echo k > /Users/alice/.ssh/id_rsa',
+        ]
+        for durable in (False, True):
+            assert (
+                await _held(*map(_command, commands), workspace=ws, paths=protected, ask_commands=(), durable=durable)
+                == commands[:4]
+            )
+
+    async def test_command_env_backend_resolves_workspace_home_and_caches(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv('HOME', '/Users/alice')
+        monkeypatch.setenv('SSH_DIR', '/Users/alice/.ssh')
+        ws = _CommandEnvRepo(env_output='HOME=/root\0SSH_DIR=/root/.ssh\0')
+        commands = ['echo k > /root/.ssh/id_rsa', 'echo k > $SSH_DIR/id_rsa', 'echo k > /Users/alice/.ssh/id_rsa']
+        assert (
+            await _held(*map(_command, commands), workspace=ws, paths=('~/.ssh/**',), ask_commands=()) == commands[:2]
+        )
+        assert len(ws.commands) == 1
+
+    async def test_windows_workspace_expands_windows_variables(self) -> None:
+        ws = _WindowsRepo(env={'USERPROFILE': 'C:\\Users\\sandbox', 'APPDATA': 'C:\\Users\\sandbox\\AppData\\Roaming'})
         command = 'copy x %APPDATA%\\pax'
-        assert await _held(_command(command), workspace=_WindowsRepo(), durable=True) == [command]
-        assert await _held(_command('copy x 100%'), durable=True) == []
+        protected = ('C:\\Users\\sandbox\\AppData\\Roaming\\pax\\*',)
+        for durable in (False, True):
+            assert await _held(_command(command), workspace=ws, paths=protected, durable=durable) == [command]
+            assert await _held(_command('copy x 100%'), workspace=ws, paths=protected, durable=durable) == []
 
 
 class TestProtectedPathMatching:
@@ -2366,8 +2436,14 @@ class _WindowsRepo:
     ref: WorkspaceRef | None = None
     workspace_platform = 'windows'
 
+    def __init__(self, *, env: Mapping[str, str] | None = None) -> None:
+        self._env = dict(env or {})
+
     async def working_dir(self) -> str:
         return 'C:\\Repo'
+
+    async def environment(self) -> Mapping[str, str]:
+        return dict(self._env)
 
 
 class _NoRealpath:

@@ -3,6 +3,7 @@
 from __future__ import annotations as _annotations
 
 import base64
+import json
 import ntpath
 import posixpath
 import shlex
@@ -23,6 +24,7 @@ from .protocol import (
     FileEntry,
     SupportsCommands,
     SupportsCopy,
+    SupportsEnvironment,
     SupportsFilesystem,
     SupportsMove,
     SupportsPlatform,
@@ -34,6 +36,7 @@ from .protocol import (
     WorkspaceOutputLimitError,
     WorkspacePlatform,
     WorkspaceRef,
+    WorkspaceUnavailableError,
     validate_timeout,
 )
 from .unavailable import UnavailableWorkspace
@@ -411,6 +414,7 @@ class Workspace(WorkspaceBackend):
 
     def __init__(self, backend: WorkspaceBackend):
         self._backend = backend
+        self._environment: dict[str, str] | None = None
 
     @property
     def backend(self) -> WorkspaceBackend:
@@ -661,6 +665,45 @@ class Workspace(WorkspaceBackend):
     async def working_dir(self) -> str:
         """The default working directory, which relative paths resolve against."""
         return await self._backend.working_dir()
+
+    async def environment(self) -> Mapping[str, str]:
+        """The default command environment variables for this workspace, cached for the workspace lifetime."""
+        if self._environment is not None:
+            return dict(self._environment)
+        backend = self._backend
+        if isinstance(backend, Workspace):
+            env = dict(await backend.environment())
+        elif isinstance(backend, SupportsEnvironment):
+            env = dict(await backend.environment())
+        elif isinstance(backend, SupportsCommands):
+            env = await self._read_environment()
+        elif not self.attached:
+            assert isinstance(backend, UnavailableWorkspace)
+            raise WorkspaceUnavailableError(backend.reason)
+        else:
+            env = {}
+        self._environment = env
+        return dict(env)
+
+    async def _read_environment(self) -> dict[str, str]:
+        if self.platform == 'windows':
+            result = await self.run(
+                '[System.Environment]::GetEnvironmentVariables() | ConvertTo-Json -Compress',
+                shell=True,
+            )
+            if result.exit_code != 0 or not result.stdout.strip():
+                return {}
+            try:
+                parsed: object = json.loads(result.stdout)
+            except ValueError:
+                return {}
+            if not isinstance(parsed, dict):
+                return {}
+            return {str(k): str(v) for k, v in cast(dict[object, object], parsed).items()}
+        result = await self.run(['sh', '-c', 'env -0 2>/dev/null || env'], shell=False)
+        if result.exit_code != 0:
+            return {}
+        return _parse_posix_env(result.stdout)
 
     async def resolve(self, path: str, *, base: str | None = None) -> str:
         """Join `path` onto `base` (default: the working directory) and normalize it as text.
@@ -1075,6 +1118,17 @@ class WrapperWorkspace(Workspace):
             or cls.remove is not Workspace.remove
             or cls.resolve is not Workspace.resolve
         )
+
+
+def _parse_posix_env(output: str) -> dict[str, str]:
+    entries = output.split('\0') if '\0' in output else output.splitlines()
+    env: dict[str, str] = {}
+    for entry in entries:
+        if '=' in entry:
+            key, _, value = entry.partition('=')
+            if key:
+                env[key] = value
+    return env
 
 
 def workspace_layers(workspace: Workspace) -> list[type[object]]:
