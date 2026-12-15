@@ -38,7 +38,7 @@ pydantic-monty-runtime = false
 pydantic-settings = false
 pytest-xdist = "2026-12-12T00:00:00Z"
 semver = "2026-11-26T10:00:00Z"
-termflow-md = false
+termflow-md = "2026-12-16T00:00:00Z"
 
 [manifest]
 members = [
