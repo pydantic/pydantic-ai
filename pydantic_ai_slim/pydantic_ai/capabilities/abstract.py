@@ -424,6 +424,10 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
     Model settings and lifecycle hooks are registered during run setup, but only
     apply or fire once the capability is loaded.
 
+    A [`get_wrapper_toolset`][pydantic_ai.capabilities.AbstractCapability.get_wrapper_toolset]
+    wrapper applies before the load too, so one that hides or guards the agent's tools keeps
+    doing so; the tools it adds stay hidden until the load.
+
     Requires a stable [`id`][pydantic_ai.capabilities.AbstractCapability.id] so
     message history can identify the capability. A
     [`description`][pydantic_ai.capabilities.AbstractCapability.description] or
@@ -564,6 +568,19 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
     def _can_wrap_toolset(self) -> bool:
         """Whether this capability can wrap the run's toolset: whether it overrides `get_wrapper_toolset`."""
         return type(self).get_wrapper_toolset is not AbstractCapability.get_wrapper_toolset
+
+    @property
+    def _wrapper_toolset_only_relocates_tools(self) -> bool:
+        """Whether `get_wrapper_toolset` only moves the agent's tools behind tools it adds, and restricts none of them.
+
+        Code mode and a tool bridge do: every tool they take off the list stays callable through a tool they add.
+        While such a capability is deferred and not yet loaded, its wrapper is skipped, so the agent's tools are
+        offered as they would be without it. Any other deferred capability's wrapper keeps applying before the
+        load, since it may hide, guard or rename the agent's tools, and only the tools it adds stay hidden.
+
+        Private: a core contract with the harness capabilities that declare it.
+        """
+        return False
 
     @property
     def _has_prepare_model_request(self) -> bool:

@@ -84,8 +84,15 @@ Every part of a capability bundle activates together as a single unit:
 | Model settings (static or per-step) | Not applied | Merged into the run's settings for subsequent requests |
 | Lifecycle [hooks](custom.md#hooking-into-the-lifecycle) | Do not fire, except `prepare_tools` (below) | Fire after the capability is loaded |
 | [Native tools](../native-tools.md) | Not exposed | Exposed on the next request — see [Cache implications](#cache-implications) |
+| [Wrapper toolset](#wrapper-toolsets) | Applied, but the tools it adds are not exposed | Tools it adds exposed on the next request |
 
 A capability's [`prepare_tools`][pydantic_ai.capabilities.AbstractCapability.prepare_tools] shapes its own tools before the load too. Where the deferred definitions are offered before the load (Anthropic, see [Cross-provider behavior](#cross-provider-behavior)), they're the ones the capability exposes once loaded: a tool its `prepare_tools` hides isn't offered and a description it rewrites is the one sent, so nothing it withholds leaks before the load and the definitions don't change when it loads. Before the load, the hook receives only the capability's own tools, with `ctx.capability_active` set to `False`; once loaded, it receives every function tool.
+
+### Wrapper toolsets {#wrapper-toolsets}
+
+A deferred capability's [`get_wrapper_toolset`][pydantic_ai.capabilities.AbstractCapability.get_wrapper_toolset] wrapper applies from the first request, so a wrapper that hides, guards or renames the agent's tools does so before the load too. The tools the wrapper adds, ones the toolset it wraps doesn't have, belong to the capability like the tools it contributes directly: they stay hidden, and a call to one is refused, until the capability loads. Anything else the wrapper does before the load, such as rewriting tool definitions or wrapping tool calls, still applies, so gate that inside the wrapper (with [`ctx.active_capability_ids`][pydantic_ai.tools.RunContext.active_capability_ids]) if it should wait for the load.
+
+The Pydantic AI Harness [`CodeMode`](../harness/code-mode.md), [`IPythonCodeMode`](../harness/ipython-code-mode.md) and [`ToolBridge`](../harness/tool-bridge.md) capabilities are the exception: their wrapper only moves the agent's tools behind tools of its own, such as `run_code`, and restricts none of them. Until one of them loads, its wrapper is skipped, so the agent's tools are offered and called as they would be without it. Once it loads, they move behind its tools on the next request.
 
 ## When to use it
 

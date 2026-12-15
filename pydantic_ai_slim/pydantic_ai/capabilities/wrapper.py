@@ -402,6 +402,14 @@ class WrapperCapability(AbstractCapability[AgentDepsT]):
             or self.wrapped._can_wrap_toolset
         )
 
+    @property
+    def _wrapper_toolset_only_relocates_tools(self) -> bool:
+        # A wrapper of its own may restrict tools, whatever the capability it wraps declares.
+        return (
+            type(self).get_wrapper_toolset is WrapperCapability.get_wrapper_toolset
+            and self.wrapped._wrapper_toolset_only_relocates_tools
+        )
+
     def _realtime_uncalled_hooks(self) -> tuple[str, ...]:
         # Every hook here delegates to `wrapped`, which the session asks for itself.
         return self._realtime_uncalled_hooks_overriding(WrapperCapability)

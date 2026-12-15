@@ -69,6 +69,8 @@ from pydantic_ai.messages import (
     CapabilityPart,
     CapabilitySource,
     DocumentUrl,
+    LoadCapabilityCallPart,
+    LoadCapabilityReturnPart,
     ModelMessagesTypeAdapter,
     ModelRequest,
     ModelResponse,
@@ -4127,6 +4129,17 @@ def _call_every_tool(messages: list[ModelMessage], info: AgentInfo) -> ModelResp
     return ModelResponse(parts=[ToolCallPart(tool.name, {}) for tool in info.function_tools])
 
 
+def _load_group_then_call_every_tool(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    """Load the deferred `group` if there is one, then call every tool once the load's exchange is set aside."""
+    if len(messages) == 1 and any(tool.name == 'load_capability' for tool in info.function_tools):
+        return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'group'})])
+    return _call_every_tool([message for message in messages if not _is_load_exchange(message)], info)
+
+
+def _is_load_exchange(message: ModelMessage) -> bool:
+    return any(isinstance(part, LoadCapabilityCallPart | LoadCapabilityReturnPart) for part in message.parts)
+
+
 class AddsWrapperTool(AbstractCapability[None]):
     """Adds a tool next to the agent's in `get_wrapper_toolset`, in a toolset it builds anew each call."""
 
@@ -4168,9 +4181,12 @@ class FunctionsInContainerDurability(WrapperLeafRecordingDurability):
     )
 
 
-def _wrapper_tool_agent(*capabilities: AbstractCapability[None]) -> Agent[None, str]:
+def _wrapper_tool_agent(
+    *capabilities: AbstractCapability[None],
+    respond: Callable[[list[ModelMessage], AgentInfo], ModelResponse] = _call_every_tool,
+) -> Agent[None, str]:
     return Agent(
-        FunctionModel(_call_every_tool),
+        FunctionModel(respond),
         name='wrapper_leaves',
         deps_type=type(None),
         toolsets=[FunctionToolset([Tool(_where_tool_ran, name='agent_tool')], id='agent-tools')],
@@ -4220,12 +4236,14 @@ async def test_wrapper_toolset_leaf_of_a_nested_capability_runs_in_a_durable_uni
 ) -> None:
     """The hook is called once per branch of the agent's capabilities, and the swap happens outside its wrappers."""
     capabilities = adds()
-    agent = _wrapper_tool_agent(*capabilities, WrapperLeafRecordingDurability())
+    # A deferred group's wrapper tool is offered only once the group is loaded (#16731), so the model loads it first.
+    agent = _wrapper_tool_agent(
+        *capabilities, WrapperLeafRecordingDurability(), respond=_load_group_then_call_every_tool
+    )
     added = [
         capability for capability in leaf_capabilities(agent.root_capability) if isinstance(capability, AddsWrapperTool)
     ]
     assert [capability.wrapper_calls for capability in added] == [1]
-
     await agent.run('go')
 
     assert 'wrapper_leaves__function_toolset__wrapper-tool.call_tool:wrapper_tool' in _units(agent)

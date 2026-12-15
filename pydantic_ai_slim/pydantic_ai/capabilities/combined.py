@@ -31,6 +31,7 @@ from pydantic_ai.tools import (
 )
 from pydantic_ai.toolsets import AbstractToolset, AgentToolset, CombinedToolset
 from pydantic_ai.toolsets._capability_owned import CapabilityOwnedToolset
+from pydantic_ai.toolsets._deferred_wrapper import DeferredWrapperToolset, WrappedToolsMarker
 from pydantic_ai.toolsets._dynamic import DynamicToolset
 from pydantic_ai.workspaces import Workspace, WorkspaceBackend, WorkspaceRef
 
@@ -627,7 +628,21 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
         wrapped = toolset
         any_wrapped = False
         for capability in reversed(self._dispatch):
-            result = capability.get_wrapper_toolset(wrapped)
+            if capability.defer_loading is True:
+                # Unlike a wrapper model, a deferred capability's wrapper keeps applying before it loads: one that
+                # hides or guards the agent's tools must not stop doing so. The gate keeps the tools it adds hidden
+                # until the load, or skips a wrapper that only moves the agent's tools behind its own.
+                marker = WrappedToolsMarker(wrapped)
+                result = capability.get_wrapper_toolset(marker)
+                if result is not None:
+                    result = DeferredWrapperToolset(
+                        result,
+                        capability=capability,
+                        key=marker.key,
+                        skip_until_loaded=capability._wrapper_toolset_only_relocates_tools,
+                    )
+            else:
+                result = capability.get_wrapper_toolset(wrapped)
             if result is not None:
                 wrapped = result
                 any_wrapped = True
