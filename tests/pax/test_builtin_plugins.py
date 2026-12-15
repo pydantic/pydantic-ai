@@ -85,6 +85,7 @@ CURATED = {
     'web',
     'web_search',
     'sandbox',
+    'spend_limits',
     'workspaces',
 }
 OPT_IN = {
@@ -105,6 +106,7 @@ OPT_IN = {
     'posthog',
     'pylon',
     'slack',
+    'spend_limits',
     'web',
     'web_search',
     'workspaces',

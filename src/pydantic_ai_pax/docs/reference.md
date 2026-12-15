@@ -38,7 +38,7 @@ everything it does, in detail. For an overview with screenshots, start with the
 | `/project [approve NAME...\|all \| revoke NAME...\|all]` | Review what `.pax/settings.json` sets, and approve or revoke its keys for this repository |
 | `/trust [yes\|no]` | Show whether you trust this session's folder, or trust it or not; see [Folder trust](#folder-trust) |
 | `/set [KEY [VALUE]]` | Change a setting; no arguments opens the menu (alias `/settings`) |
-| `/config show\|get\|set\|reset` | Read or write saved settings; writes apply at the next start or `/reload` |
+| `/config show\|get\|set\|reset` | Read this session's settings, or write them as `/set` does |
 | `/system_prompt` | View the system prompt and edit your own instructions |
 | `/theme [NAME]` | Pick a colour palette |
 | `/spinner [NAME [SECONDS]]` | Pick the working animation; `/spinner init` writes a starter `spinners.json` |
@@ -99,6 +99,7 @@ Plugins add their own commands, such as `/notion login` or `/google_workspace`. 
 | `pax config show\|get\|set\|reset` | Read or write saved settings from your shell. A change that could let the agent do more, such as a wider `run.permissions`, is refused: make it with `/config` in a session, since the agent can run `pax` too |
 | `pax plugins list` | List saved plugin declarations from your shell; add, enable, disable, and remove them with `/plugins` in a session |
 | `pax sessions` | On Unix, list live sessions by unique ID prefix, folder name, status, title, and workspace |
+| `pax sessions send TARGET TEXT` | On Unix, message a live session as a peer; see [Sessions](#sessions) |
 | `pax acp` | Serve Pax's coding agent to an editor or another Agent Client Protocol client on stdin and stdout; takes `-m`, `--request-limit`, `--database`, `-x`/`--plugin`, and `--stock`; see [Serving it over ACP](#serving-it-over-acp) |
 
 ### Settings
@@ -142,6 +143,7 @@ Change these with `/set KEY VALUE`, or open `/set` to browse them. See
 | `sessions.naming` | `true` | Name saved sessions in the background using a model, at extra cost. By default only sessions held with the current model are named; once saved, even as true, every session from any workspace is. |
 | `sessions.naming_model` | `null` | Naming model override; null uses the current model. |
 | `sessions.import_external` | `true` | List Claude Code and Codex sessions in the /resume browser next to saved ones. Off, /resume claude and /resume codex still import them. |
+| `sessions.accept_messages` | `true` | User-only: let other local processes, such as `pax sessions send` or another agent, message your live sessions. Their messages reach the model as a named peer's words, never as yours. |
 | `run.decision_model` | `null` | Decision model, such as system-one:nimble or typesafe:jev-latest, that judges smart_search and relevance compaction and answers the system_one tool; null turns them off. Its /model settings set its base_url and api_key. Applies at next start or /reload. See [A decision model](#a-decision-model). |
 | `updates.channel` | `stable` | Where /update looks: stable PyPI releases, or main for the newest Pax commit on main. |
 | `repo_context.walk_up_roots` | `["~"]` | User-only JSON list of inclusive stops for instruction autoload when the plugin's `walk_up` is on; the nearest one containing the workspace applies, and with none the walk stops at the repository root. |
@@ -658,11 +660,11 @@ run right away instead of queueing:
   `/auto-compact`, and the `/google_workspace` settings menu.
 - Read-only status commands: `/help` (with or without arguments), `/usage`,
   `/cost`, `/forks`, `/cd`, `/workspace`, `/trust`, `/project` (and
-  `/project list`), `/workspaces` (and `/workspaces list`), and bare sign-in
-  status commands (`/linear`, `/day_ai`, `/notion`, `/posthog`, `/logfire`,
-  `/logfire_mcp`, `/ordinal`).
+  `/project list`), `/config` (and `/config show`), `/workspaces` (and
+  `/workspaces list`), and bare sign-in status commands (`/linear`, `/day_ai`,
+  `/notion`, `/posthog`, `/logfire`, `/logfire_mcp`, `/ordinal`).
 - Quick controls (with or without arguments): `/theme`, `/spinner`, `/timers`,
-  `/effort`, `/fast`, `/config`, `/web`, `/permissions`, `/plan`, `/input`, and
+  `/effort`, `/fast`, `/web`, `/permissions`, `/plan`, `/input`, and
   `/diffs`.
 
 The turn keeps running: its output is held while a full-screen menu is open
@@ -731,6 +733,7 @@ A field name is usually the last part of its `/set` key (`display.thinking` is `
 | `sessions.naming` | `session_namer` |
 | `sessions.naming_model` | `session_namer_model` |
 | `sessions.import_external` | `session_import_external` |
+| `sessions.accept_messages` | `session_accept_messages` |
 | `updates.channel` | `update_channel` |
 | `worktrees.remove_commands` | `worktree_remove_commands` |
 | `input.questions` | `question_placement` |
@@ -800,9 +803,8 @@ turns it off until you enable it again (Pax checks such a file each time it
 starts the command), and removing the table stops
 its commands (the listing keeps `project_hooks` until you remove it).
 
-The project file is read-only from inside Pax. `/set KEY VALUE` writes your user
-settings and applies for the current session; `/config set` writes your user
-settings and applies at the next start or `/reload`. Either way the project value returns at the
+The project file is read-only from inside Pax. `/set KEY VALUE` and `/config set` write your user
+settings and apply for the current session; the project value returns at the
 next start. In the `/set` menu a value the project
 sets carries a muted `project` mark after it, and the details panel names the
 origin. Pax prints the file it found when it starts.
@@ -1292,7 +1294,7 @@ and preserve conversation history; splash changes apply at next startup.
 
 Precedence is defaults, SQLite overrides, the project file, `PAX_MODEL`, then
 explicit CLI flags. Settings are validated before writes. `/set` updates the
-active settings snapshot; legacy `/config` writes apply at the next start or `/reload`; plugin
+active settings snapshot, as `/config set` does; plugin
 changes apply on the next prompt. `--request-limit` controls the full prompt's
 model-request budget.
 
@@ -1546,8 +1548,8 @@ machine, set `accounts.list` and `models.chains`, with `/set` or in [project set
 - A chain here runs as `chain:NAME`, is listed in `/model`, and replaces a saved chain of the same name.
   Change or delete it in the setting, not the picker. Its models name accounts as any model does, so
   `openai-codex@work:gpt-6-astra` and `openai-codex@*:gpt-6-astra` pick one account or the pool.
-- A sub-agent picks its account the same way: a **Delegate models** entry names a model on an account, a
-  pool, or a chain from either place ([Delegate models](#delegate-models-and-review-directory)).
+- A sub-agent picks its account the same way: a **Sub-agent models** entry names a model on an account, a
+  pool, or a chain from either place ([Sub-agent models](#sub-agent-models-and-review-directory)).
 
 ### Long subscription retry waits
 
@@ -1670,8 +1672,8 @@ When there is no price data (a local model, `openrouter` and compatible-server m
 does not list, or an unreleased model), the cost cell reads `unknown` rather
 than zero, the line under the table names the model, and only the cost total
 excludes those responses. Their requests and tokens remain in the usage totals. Cost is shown to four decimal places; a nonzero amount below that
-reads `<$0.0001`. There is no spending cap here; use the agent's `UsageLimits`
-for that.
+reads `<$0.0001`. There is no spending cap here; the built-in `spend_limits` plugin
+adds one, per run or per conversation (see [Built-in plugins at a glance](#built-in-plugins-at-a-glance)).
 
 `run.request_limit` caps the model requests of one prompt, its delegated tasks'
 included. The last request the limit allows asks the model to answer with what it
@@ -2627,7 +2629,7 @@ All other choices come from Termflow's bundled registry, including
 no new palettes. `/theme NAME` and `/set display.theme NAME` apply the same
 validated preference immediately and save it for future sessions. Tab completes
 these names. The `/set` theme row also lets you reset immediately;
-`/config reset display.theme` removes the saved override for the next start or `/reload`.
+`/config reset display.theme` does the same.
 
 For a bundled palette, Markdown and newly opened menus use Termflow's
 `to_render_style()`, and shell roles use its colours. Where a role or code colour
@@ -2770,7 +2772,8 @@ tools become synchronous functions inside the kernel (no `await`), while
 `write_file` and `edit_file` stay native and `shell` still folds in. The kernel
 runs full CPython on this machine with your local permissions (not a sandbox),
 requires `/permissions full`, keeps state in memory across `run_code` calls and
-prompts for the live session, and is shut down on `/new`, `/resume`, or exit.
+prompts for the live session, and is shut down on `/new`, `/resume`, exit, or at
+the next prompt after code mode is turned off or switched to Monty.
 Read-only, bubblewrapped, remote, and VM `/workspace` sandboxes refuse the
 IPython backend, and Monty-only features (eager and speculative execution,
 saved `sessions.repl/` state, workspace mounts, and `/monty`) do not apply.
@@ -2963,7 +2966,7 @@ Outside `full`, a change to Pax's own settings always asks, and only you can app
 folder `--database` names, to any `.pax/` or `.clai/` folder, to `~/.gitconfig` or `$XDG_CONFIG_HOME/git/config`, or to a
 repository's `.git/hooks/`, `.git/config` or worktree `config.worktree`, or a submodule's `config`, `config.worktree` or `hooks/` under `.git/modules/` or `.git/worktrees/*/modules/` (where `core.hooksPath` can move the hooks); a shell command
 that names one of these in an argument or redirection, unless it only reads them with a program such as `cat` or
-`grep`; `pax config set` or `reset`, `pax --login`, and `pax plugins add`, `enable`, `disable`, or `remove`; and `git config`,
+`grep`; `pax config set` or `reset`, `pax --login`, `pax plugins add`, `enable`, `disable`, or `remove`, and `pax sessions send`, which can start a turn in another session; and `git config`,
 which can set `core.hooksPath` (reads such as `git config --get` ask too, as does any `git` command with a later
 `config` word, such as `git add config`), `git init`, which can copy a template's hooks in, `git remote add` or `set-url`, which change where a push goes, `git --config-env` and a `GIT_CONFIG_COUNT` setting, which set config such as an alias that runs `git config`, and `git apply --unsafe-paths`, which writes where the patch says. Under `auto`, Code Mode's `run_code`
 mounts the workspace read-only, so `pathlib` can't make such a change unasked. A session no one
@@ -3183,13 +3186,13 @@ Compaction replaces older messages with a summary, or drops them, so an exact de
 path, a value, or a decision can leave the conversation. Saved sessions still hold the originals:
 each turn's steps are recorded before the next compaction.
 
-In Pax's default setup, the built-in `coder` plugin's `session_recall` (on by default) already
+In Pax's default setup, the built-in `coder` plugin's `conversation_search` (on by default) already
 searches both the current conversation's saved steps and earlier sessions in the same repository.
-When `coder` or its `session_recall` is off (for example, when you want current-conversation-only
+When `coder` or its `conversation_search` is off (for example, when you want current-conversation-only
 search without cross-session recall), setting `search_history` to `true` (in
 `/plugins configure compaction`) gives the model harness
 [`ConversationSearch`](../../../docs/harness/conversation-search.md)'s `search_conversation_history`
-tool and its instruction line over this conversation's records only. While `coder`'s `session_recall`,
+tool and its instruction line over this conversation's records only. While `coder`'s `conversation_search`,
 another plugin, or a supplied agent already binds `ConversationSearch`, `compaction` yields to it and
 `search_history` has no effect.
 
@@ -3203,7 +3206,7 @@ before.
 
 When active, the tool and its instruction line are part of every request, whether or not the
 conversation has compacted yet, so turning `search_history` on or off changes the requests that
-follow (while `coder`'s `session_recall` is on, toggling `search_history` leaves requests unchanged).
+follow (while `coder`'s `conversation_search` is on, toggling `search_history` leaves requests unchanged).
 It is off by default. A turn that runs more than eight steps keeps only its latest eight checkpoints,
 so what that turn said in earlier steps and then compacted within the same turn may not be found.
 
@@ -3378,7 +3381,7 @@ you cancel waits for your next prompt.
 Task rows use the selected `/theme`: foreground and background modes, running
 activity, and failures each have their own role colour.
 
-#### Delegate models and review directory
+#### Sub-agent models and review directory
 
 With **Sub-agents** on and a saved model besides the active one, `delegate_task` takes an optional `model` argument,
 and the model can pick any model `/model` lists, by its `/model` name (`anthropic:claude-haiku-5-5`,
@@ -3386,9 +3389,9 @@ and the model can pick any model `/model` lists, by its `/model` name (`anthropi
 setting for this. Omitting `model` keeps the delegate's existing default, and with no other saved model nothing changes. A
 sub-agent sends its task and any files it reads to the provider of the model it runs on. The
 list is read when Pax starts or the plugin reloads, in name order, so it changes only when your saved models
-do: `/reload` after `/model add` offers a new one. It carries no descriptions; use **Delegate models** for those.
+do: `/reload` after `/model add` offers a new one. It carries no descriptions; use **Sub-agent models** for those.
 
-To offer named choices of your own instead, or to restrict which models delegation can use, configure **Delegate models**
+To offer named choices of your own instead, or to restrict which models delegation can use, configure **Sub-agent models**
 in `/plugins configure coder`. A configured mapping replaces the `/model` list. An empty mapping uses the saved
 `/model` list, or keeps model inheritance unchanged when no other model is saved. Each entry names a model
 (`PROVIDER[@ACCOUNT]:MODEL`) or saved chain, with an optional description and model settings:
@@ -3680,7 +3683,7 @@ including idle sessions and those waiting for an answer.
 | `Title` | The saved conversation's title |
 | `Workspace` | The folder the session works in |
 
-The command never opens, resumes, messages, or controls a session, and never starts a turn.
+Listing never opens, resumes, messages, or controls a session, and never starts a turn.
 It prints `No live sessions.` when none are reachable. If a process has too much session
 data to list, it reports an error instead of omitting that process silently; close some idle
 sessions and try again. On Windows, it reports that Unix sockets are required and exits
@@ -3692,6 +3695,24 @@ you can still remove its own process from the listing with a command that builds
 when it runs.
 
 Saved conversations that are not open remain available through `/resume`.
+
+`pax sessions send TARGET TEXT` messages a live session from another terminal, script, or
+agent. `TARGET` is an ID prefix from `pax sessions` or a conversation ID, and `-` as `TEXT`
+reads the message from stdin. The model reads it as a `<peer_message>` from the name `--as`
+gives (default `cli`), never as your words, so it cannot run a `/command` or `!` line, answer
+an open question or approval, or carry your approvals. It prints how the session took it:
+
+- `started`: the session was idle, and starts a turn on it.
+- `queued`: a turn runs, and reads it before it ends, without touching your queued input
+  or draft. While the turn waits for you, it adds what it waits for. One that arrives too
+  late for a turn that completes starts the next; after a failed or interrupted turn it
+  waits for your next turn instead. `/clear`, `/new`, `/fork` and `/resume` drop unread
+  messages, as closing the session does, which lists them.
+- `steered`: with `--steer`, the running turn reads it at its next model request.
+
+A line-mode or headless session, and every session while the user-only
+`sessions.accept_messages` is off, refuses messages. Any process running as you can send one,
+as it can type into your terminal. Outside `full`, the agent asks before running it from its shell.
 
 ### Saved sessions and `/resume`
 
@@ -4761,8 +4782,8 @@ in PowerShell; Pax does not provide repository context or skills there yet.
 [Conversation Search](../../../docs/harness/conversation-search.md) (`search_conversation_history`)
 scoped to the current conversation and earlier unarchived saved sessions in the same repository
 (including verified linked and removed worktrees) or directory outside Git, so the model can recall
-turns compaction dropped or prior decisions without reaching other repositories. While **Session
-recall** (`session_recall`, on by default) is unsaved, earlier sessions are restricted to those held
+turns compaction dropped or prior decisions without reaching other repositories. While **Conversation
+search** (`conversation_search`, saved as `session_recall`; on by default) is unsaved, earlier sessions are restricted to those held
 with the current model (excluding imported sessions whose model is unknown); saving `true` in
 `/plugins configure coder` searches across all models in the repository, and `false` turns recall off.
 Pax sends every tool, MCP tool, and output tool that leaves `strict` unset with strict mode off,
@@ -4803,6 +4824,13 @@ Logfire, tools, and a key picked from `/keys`, never stored in plugin settings;
 otherwise browser sign-in, which also signs new users up and works over SSH:
 `/logfire login`). Reopen it with `/plugins configure logfire_mcp`; see
 [Logfire](../PLUGINS.md#logfire-query-your-telemetry).
+The disabled built-in `spend_limits` stops a run or a conversation once it has spent the
+budget you set, such as `{"budgets": [{"usd": "2", "window": "run"}]}`, and shows each
+budget's spend in the status row (`spend: run $0.0125/$2.0000`). It keeps its counters in
+memory, one set per live session, so it offers `run` and `conversation` windows and refuses `day`,
+`month` and `total`; a conversation reopened in a new live session counts from zero. A delegated
+task is not charged to the budget of the prompt that started it; see
+[`spend_limits`](../PLUGINS.md#spend_limits-a-budget-per-run-or-conversation).
 Hosted integrations such as `github`, `slack`, `linear`, `logfire_mcp`, and
 `web_search`, and the `cdp_browser`, `browser`, and `macroscope` plugins, load on demand: the model
 sees one catalog line for each enabled one and loads its tools with `load_capability`
@@ -5560,7 +5588,7 @@ After editing `pydantic_ai_pax` source, run `/reload` without arguments. It uses
 and session with the updated code. The Python process, agent, dependencies passed
 to `chat`, conversation messages, and the settings the session runs with, `/set`
 changes included, are kept. A setting saved since the session applied it, with
-`/config set`, `pax config set`, or `/set model` or `/set run.*` in another live
+`pax config set`, or `/set model` or `/set run.*` in another live
 session, applies as it would at a restart: a launch flag such as `--model`, or the
 project file, still wins. `/reload` keeps the project settings file it read at
 launch; a restart reads it again.
