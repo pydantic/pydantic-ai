@@ -13,10 +13,10 @@ from typing import TYPE_CHECKING, Generic, Literal, TypeAlias, TypeGuard
 
 from pydantic_ai import Agent
 from pydantic_ai._capability_parts import check_operator_text, render_capability_part
-from pydantic_ai._framing import neutralize_tags, second_model_prompt
 from pydantic_ai._utils import is_str_dict
 from pydantic_ai.capabilities import AbstractCapability, CapabilityOrdering, durable_operation
 from pydantic_ai.capabilities._internal_agent import parent_instrumentation
+from pydantic_ai.framing import neutralize_tags, second_model_prompt
 from pydantic_ai.messages import (
     CompactionPart,
     DataCapabilityPart,

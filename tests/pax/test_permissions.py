@@ -37,6 +37,7 @@ from pydantic_ai_harness.permissions import (
     PermissionDecision,
     PermissionMode as HarnessPermissionMode,
     PermissionRequest,
+    approved_by,
 )
 from pydantic_ai_harness.shell import Shell
 from pydantic_ai_harness.sub_agents import SubAgents
@@ -77,7 +78,7 @@ from pydantic_ai_pax.runtime.permissions import (
     wait_for_approval,
     without_interactive_handlers,
 )
-from pydantic_ai_pax.runtime.process import ClaiProcess
+from pydantic_ai_pax.runtime.process import PaxProcess
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from pydantic_ai_pax.runtime.speculation import SpeculationCounters
 from pydantic_ai_pax.runtime.speculative_mode import speculative_capabilities
@@ -137,7 +138,7 @@ def runtime(
         project=ProjectSettings(),
         headless=True,
         workspace=tmp_path,
-        process=ClaiProcess.open(SettingsStore(tmp_path / 'config.db')),
+        process=PaxProcess.open(SettingsStore(tmp_path / 'config.db')),
         signals=False,
     )
     return shell, output
@@ -884,6 +885,7 @@ async def test_ask_call_approvals_leaves_the_calls_permissions_holds_to_it() -> 
     results = await ask_call_approvals(requests, approve)
     assert results is not None and asked == ['plain']
     assert list(results.approvals) == ['plain']
+    assert approved_by(results.metadata['plain']) == 'person'
     assert await ask_call_approvals(DeferredToolRequests(approvals=[held], metadata=requests.metadata), approve) is None
 
 
@@ -1100,7 +1102,7 @@ async def test_tool_guardrail_plugin_blocks_stock_shell_alongside_permissions(
         project=ProjectSettings(),
         headless=True,
         workspace=workspace,
-        process=ClaiProcess.open(store, builtin_plugins=coder_only),
+        process=PaxProcess.open(store, builtin_plugins=coder_only),
         signals=False,
     )
     with warnings.catch_warnings(record=True) as caught:

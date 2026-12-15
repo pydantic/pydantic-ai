@@ -25,7 +25,7 @@ judge model, and have the agent revise its answer before the run ends. All are
 | Detect indirect prompt injection in emails/web pages returned by tools | `PromptInjectionDefender` |
 | Keep injected instructions, exfiltration commands, hidden text out of memory and skills | `Memory(scanner=ArtifactScanner())`, `Skills(..., scanner=ArtifactScanner())` |
 | Ask a second model whether each selected tool call should run | `ToolCallJudge(model, question=..., tools=...)` |
-| Let a second model approve low-risk calls that need approval, and ask a person about the rest | `ApprovalReviewer(model, question=..., tools=...)` |
+| Let a second model approve low-risk calls that need approval, and ask a person about the rest | `ApprovalReviewer(question=..., tools=...)` |
 | Ask a person before file writes and commands, by permission mode (full, auto, read-only) | `Permissions(mode)` with core `HandleDeferredToolCalls(approval_ask(approver))` |
 | Allow, ask about, or deny tool calls and shell commands by rule | `Permissions(rules=[PermissionRule(...)])` |
 | Always ask a person before changes to the agent's own settings | `Permissions(protected_paths=[...], protected_commands=[...])` |
@@ -213,6 +213,8 @@ where a redactor would redact: `guard=lambda text: redact_secrets(text).action !
 - `redact_secrets` = `secret_data()`: vendor API keys (Anthropic, OpenAI, AWS access key id,
   GitHub, Slack, Stripe, Google), JWTs, private-key blocks. Placeholder `[redacted:{name}]`.
 - `redact_personal_data` = `personal_data()`: `email`, `credit_card` (Luhn), `iban` (mod-97), `us_ssn`.
+- Matching covers the text as written and its NFKC fold with default-ignorable characters removed;
+  overlapping redactions merge into one placeholder named for the earliest match.
 - Factories: `secret_data(only=[...], extra={'name': regex}, placeholder=...)`, same for
   `personal_data`; `blocked_keywords(keywords, case_sensitive=False, whole_words=False, message=None)`.
 - Adapters: `for_text(detector, on_other='raise')` for outputs that may not be `str`;
@@ -287,7 +289,10 @@ extra; catches text under unrecognised fields), `tools='all'` (names, `'all'`, o
 `ToolSelector`), `on_detection` (sync/async; raising fails the run), `blocked_message` (supports
 `{tool_name}` and `{risk_level}` only), `id` (none by default; required on durable agents).
 
-Gotchas: `defense` plus `block_high_risk` or `semantic_detection` raises `UserError`; so does
+Gotchas: `tools=[...]` names must match the names the agent exposes, including any toolset or MCP
+prefix; a run that never had a listed name ends with a `UserWarning` naming it, and every run with a
+`prompt_injection coverage` span carrying `pydantic_ai.prompt_injection.matched_calls`.
+`defense` plus `block_high_risk` or `semantic_detection` raises `UserError`; so does
 `semantic_detection=True` without ONNX Runtime. Importing the module without the extra raises
 `ImportError`. Not scanned: provider-native tools, externally supplied deferred results,
 `ModelRetry` messages, `ToolReturn.metadata`, mapping keys, media. A withheld result carries
@@ -369,6 +374,11 @@ timeout bounds each request instead); `on_verdict` receives a `ToolCallVerdict`.
 
 Gotchas:
 
+- `tools=[...]` names must match the names the agent exposes, including any toolset or MCP prefix
+  (`Shell`'s are `run_command`, `start_command` and the rest of `SHELL_TOOL_NAMES`, not `run_shell`).
+  A run that never had a listed name ends with a
+  `UserWarning` naming it, and every run with a `tool_call_judge coverage` span carrying
+  `pydantic_ai.tool_call_judge.matched_calls`.
 - The default sends only the tool name and validated arguments. `include_conversation=True` adds a
   recent transcript but widens the judge's prompt-injection surface.
 - Selected calls and their arguments leave the process for the judge provider, including calls the
@@ -391,6 +401,11 @@ Answers approval requests before a person sees them. For each call to a selected
 approval (`requires_approval=True` or a raised `ApprovalRequired`), a second model answers one yes/no
 risk question: `no` approves the call and it runs in the same run step; `yes`, `unsure`, a model
 failure, or a budget that cannot fit the review leaves the call for the person.
+
+Without a `model`, the reviewer runs on a small model of the run's provider (Anthropic Haiku, OpenAI
+`gpt-6-luna`, Google `gemini-3.1-flash-lite`), on the same provider instance and gateway route, keeping the run's data-handling settings only;
+other providers and servers, a `FallbackModel` and wrappers other than `InstrumentedModel` review on the run's own model. A durable run or a realtime session needs an explicit `model`. The table is `pydantic_ai_harness.cheap_model.CHEAP_MODELS`
+and `cheap_model(ctx)` builds the sibling for any capability.
 
 ```python {test="skip"}
 from pydantic_ai import Agent, DeferredToolRequests
@@ -461,6 +476,14 @@ and the request is `person_only`: `ApprovalReviewer` never reviews it and `remem
 for a command, the location may be the folder holding a protected path or where a copied file would land.
 A deny rule still refuses it. It is checked best effort, by the command's
 text. Writes through a `CodeMode` mount aren't checked against `protected_paths` in `'full'` or `'auto'`.
+
+`max_mode` and `managed_rules` are limits from whoever configures the agent for the people who run it, such as an
+organization's managed settings. `mode_for()` is the stricter of `mode` and `max_mode`. Managed rules are checked
+before `rules`, and every deny (managed or not) before any ask, so a managed deny refuses even an approved call and a
+managed ask holds what `rules` allows. Only a managed allow skips a `'read-only'` `max_mode`'s blanket ask, and it
+never loosens the person's own `rules` or `mode`. What a managed rule or `max_mode` holds is `person_only`: it runs
+only on an approval recorded as the person's, `approval_metadata('person')`, as `ask_permissions` records; an
+`ApprovalReviewer` records its own as an agent's. A sub-agent is held to them only when the `Permissions` reaches it through `SubAgents(shared_capabilities=[...])`.
 
 ```python {test="skip"}
 from pydantic_ai import Agent
@@ -656,6 +679,10 @@ print(agent.run_sync('Set up storage').output)
   Notes reach the user channel in `answer_note` frames and remain user turns during compaction.
   See [Adding notes to an answer](https://pydantic.dev/docs/ai/harness/ask-user/#adding-notes-to-an-answer)
   for supported content, validation and provenance; annotate tool results with `AskUserResult` from `pydantic_ai_harness.ask_user`.
+- Answer from another agent: `AskUserResponse(answering_agent='the orchestrating agent', ...)`. The answer, or the decline,
+  comes back in an `<agent_answer answering_agent="...">` frame with a note that it is from an agent, not the user; notes are
+  rejected on such a response. The name is a nonblank single line of at most 100 printable characters; its tags are
+  neutralized. The default `None` means the user answered.
 - An answer that does not fit (unknown header/label, several picks on single-select, missing
   answer) raises `ValueError` and fails the run; call `check_response(request, response)` (from
   `pydantic_ai_harness.ask_user`) first.

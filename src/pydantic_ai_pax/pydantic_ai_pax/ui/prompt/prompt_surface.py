@@ -6,7 +6,7 @@ import math
 import time
 from collections.abc import Callable, Generator, Sequence
 from contextlib import contextmanager
-from threading import RLock, Thread
+from threading import Thread
 from typing import IO
 
 from termflow.ansi.utils import visible_length
@@ -102,7 +102,7 @@ class PromptSurface(io.StringIO):
         self.keyboard_labels = keyboard_labels
         self.transcript = transcript if transcript is not None else TranscriptBuffer()
         self.view = TranscriptView(self.transcript)
-        self._lock = RLock()
+        self._lock = self.transcript.lock
         self._rows: tuple[str, ...] = ()
         self._previous: ScreenBuffer | None = None
         self._live = False
@@ -115,6 +115,8 @@ class PromptSurface(io.StringIO):
         """
         self._inline_rows: int = 0
         """How many main-screen rows the inline panel occupies, ending at the cursor's row."""
+        self._wipe = False
+        """`clear` left the inline panel's earlier output on screen; its next erase clears the screen."""
         self._modes = False
         self._holds = 0
         self._dirty = False
@@ -152,9 +154,10 @@ class PromptSurface(io.StringIO):
         return self.output.isatty()
 
     def resize_notice(self) -> None:
-        """Repaint every cell next frame; signal handlers must not draw."""
-        self._previous = None
-        self.selection.clear()
+        """Repaint every cell next frame."""
+        with self._lock:
+            self._previous = None
+            self.selection.clear()
 
     @contextmanager
     def held(self, *, leave_screen: bool = True) -> Generator[None]:
@@ -162,8 +165,8 @@ class PromptSurface(io.StringIO):
 
         Full-screen widgets enter the alternate screen themselves and leave it for the main one,
         so the panel steps out first (erasing its inline rows) and paints again on its next frame.
-        An inline widget that paints through this surface keeps it on screen with `leave_screen=False`.
-        Holds nest.
+        An inline widget that paints through this surface keeps it on screen with `leave_screen=False`,
+        and its `release` shows once the last hold ends. Holds nest.
         """
         with self._lock:
             self._holds += 1
@@ -174,6 +177,8 @@ class PromptSurface(io.StringIO):
         finally:
             with self._lock:
                 self._holds -= 1
+                if not leave_screen:
+                    self.refresh()
 
     def write(self, text: str) -> int:
         """Record output and repaint, forwarding palette controls to the terminal.
@@ -246,8 +251,9 @@ class PromptSurface(io.StringIO):
         return expanded
 
     def clear(self, *, keep_current: bool = False) -> None:
-        """Forget the transcript and repaint every cell next frame; see `TranscriptBuffer.clear`."""
+        """Forget the transcript and repaint every cell next frame, clearing the screen under an inline panel; see `TranscriptBuffer.clear`."""
         with self._lock:
+            self._wipe = not self.full_screen
             self.transcript.clear(keep_current=keep_current)
             self.view.follow()
             self._partial = self._partial and keep_current
@@ -419,7 +425,7 @@ class PromptSurface(io.StringIO):
                 self.selection.clear()
                 self._dirty = True
             self._select_pinned = select_pinned
-            pinned = tuple(truncate(row, width) for row in rows[-(height - 2) :]) if height > 2 else ()
+            pinned = tuple(truncate(row, width) for row in _fit(rows, height))
             unchanged = (
                 pinned == self._rows
                 and self._modes
@@ -439,7 +445,8 @@ class PromptSurface(io.StringIO):
 
     def _paint_inner(self, *, modes: bool = False) -> None:
         width, height = self._geometry()
-        if not self.full_screen and self._paint_compact(modes=modes, width=width, height=height):
+        moved = self._inline_moved(width=width, height=height)
+        if not self.full_screen and not moved and self._paint_compact(modes=modes, width=width, height=height):
             return
         self.full_screen = True
         parts: list[str] = []
@@ -448,13 +455,16 @@ class PromptSurface(io.StringIO):
                 # The inline panel pushed its modes on the main screen; Kitty keeps a flag stack per screen.
                 parts.append(MODES_OFF)
                 self._modes, modes = False, True
+            if moved:
+                # Only the cursor's row is surely still the panel's.
+                self._inline_rows = 1
             parts.append(self._erase_inline() + ENTER)
             self._screen = True
             self._previous = None
         if modes and not self._modes:
             parts.append(MODES_ON)
             self._modes = True
-        rows = self._rows[-(height - 2) :] if height > 2 else ()
+        rows = _fit(self._rows, height)
         bottom = height - len(rows)
         frame = ScreenBuffer(width, height)
         self.view.draw(frame.region(Rect(0, 0, width, bottom)), False)
@@ -481,12 +491,10 @@ class PromptSurface(io.StringIO):
 
     def _paint_compact(self, *, modes: bool, width: int, height: int) -> bool:
         """Paint the inline panel, or print a released one, unless it has to move to the alternate screen."""
-        if self._inline_moved(width=width, height=height):
-            return False
         if not self._rows:
             self._print_released(width=width, height=height)
             return True
-        pinned = self._rows[-(height - 2) :] if height > 2 else ()
+        pinned = _fit(self._rows, height)
         if (shown := self._unprinted(width=width, limit=height - len(pinned))) is None:
             return False
         self._paint_inline([*shown, *pinned], modes=modes, width=width, height=height)
@@ -531,7 +539,7 @@ class PromptSurface(io.StringIO):
         A command run meanwhile may write to the terminal itself, so no more rows stay than that line,
         which a later erase would count; a progress line such as a `!` command's dots still shows.
         """
-        parts = [self._erase_inline() + INLINE_OFF] if self._inline_rows else []
+        parts = [erase + INLINE_OFF] if (erase := self._erase_inline()) else []
         if printed := self.transcript.printed(width=width):
             parts.append(printed.replace('\n', '\r\n') if self.output.isatty() else printed)
         if self._partial:
@@ -546,8 +554,11 @@ class PromptSurface(io.StringIO):
         self._painted_as = (width, height, theme.name())
 
     def _erase_inline(self) -> str:
-        """Return to the inline panel's first row and clear it and everything below, or nothing without one."""
+        """Return to the inline panel's first row and clear it and everything below, the whole screen after `clear`, or nothing."""
         rows, self._inline_rows = self._inline_rows, 0
+        if self._wipe:
+            self._wipe = False
+            return '\x1b[0m\x1b[H\x1b[2J'
         if not rows:
             return ''
         return '\x1b[0m\r' + (f'\x1b[{rows - 1}A' if rows > 1 else '') + '\x1b[J'
@@ -561,8 +572,8 @@ class PromptSurface(io.StringIO):
             parts.append(LEAVE)
             self._screen = False
             self._previous = None
-        elif self._inline_rows:
-            parts.append(self._erase_inline() + INLINE_OFF)
+        elif erase := self._erase_inline():
+            parts.append(erase + INLINE_OFF)
         if parts:
             self.output.write(''.join(parts))
             self.output.flush()
@@ -605,6 +616,11 @@ class PromptSurface(io.StringIO):
             if printed := self.transcript.printed(width=width):
                 self.output.write(printed.replace('\n', '\r\n') if self.output.isatty() else printed)
                 self.output.flush()
+
+
+def _fit(rows: tuple[str, ...], height: int) -> tuple[str, ...]:
+    """The last pinned rows that leave the transcript at least one row, keeping at least one."""
+    return rows[-max(1, height - 2) :]
 
 
 def _show_scrolled_hint(frame: ScreenBuffer, *, top: int, keyboard: KeyboardLabels) -> bool:

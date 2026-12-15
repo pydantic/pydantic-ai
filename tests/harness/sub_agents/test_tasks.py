@@ -5,6 +5,7 @@ import gc
 import json
 import os
 import sys
+import time
 import weakref
 from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Callable, Sequence
 from contextlib import asynccontextmanager
@@ -2278,3 +2279,128 @@ async def test_a_resume_accepted_while_its_last_result_is_delivered_can_be_backg
             finish.set()
             await owner.wait_children(None)
     assert (record.generation, record.output) == (2, 'second')
+
+
+async def test_delete_cancels_and_forgets_a_conversations_tasks() -> None:
+    """Deleting a conversation cancels its running task, drops its queued report and keeps other conversations' tasks.
+
+    Not a VCR test: task-owner persistence and cancellation, with no model request to record.
+    """
+    owner = DelegationTasks()
+
+    async def wait(record: DelegationTask) -> str:
+        await asyncio.Event().wait()
+        return 'unreachable'  # pragma: no cover
+
+    async with owner.opened():
+        await delegate(owner, conversation_id='gone')
+        (reported,) = owner.records.values()
+        reported.background, reported.delivered = True, False
+        await owner.delegate(
+            agent_name='worker', prompt='go', conversation_id='gone', model=None, background=True, resume=None, run=wait
+        )
+        (running,) = [record for record in owner.records.values() if record is not reported]
+        await delegate(owner, conversation_id='kept')
+        with owner.receiving(conversation_id='gone', parent_id=None, enqueue=lambda part: 'late'):
+            owner.queue_reports(conversation_id='gone', parent_id=None)
+            assert await owner.delete('gone') == sorted([reported.id, running.id])
+            # The deleted task's report, acknowledged late, is no longer known.
+            await owner.acknowledge('late')
+        assert running.outcome == 'cancelled'
+        assert [record.conversation_id for record in owner.records.values()] == ['kept']
+        assert await owner.delete('gone') == []
+
+
+@pytest.mark.parametrize('indexed', [True, False])
+async def test_delete_removes_saved_tasks_an_owner_did_not_load(tmp_path: Path, indexed: bool) -> None:
+    """Saved tasks of the conversation are deleted without an open owner, with or without an index.
+
+    Not a VCR test: task-owner persistence and cancellation, with no model request to record.
+    """
+    async with DelegationTasks(directory=tmp_path).opened() as owner:
+        await delegate(owner, conversation_id='gone')
+        await delegate(owner, conversation_id='kept')
+        gone, kept = (
+            next(record.id for record in owner.records.values() if record.conversation_id == conversation)
+            for conversation in ('gone', 'kept')
+        )
+    if not indexed:
+        (tmp_path / '.index').unlink()
+    # Left running by a process that has exited.
+    interrupted = tmp_path / f'{gone}.json'
+    saved = {**json.loads(interrupted.read_text()), 'status': 'running'}
+    interrupted.write_text(json.dumps({**saved, 'owner_pid': 2**22 + 12345}))
+    # Still run by this live process, which keeps saving it.
+    live = 'd' * 32
+    (tmp_path / f'{live}.json').write_text(
+        json.dumps({**saved, 'id': live, 'owner_pid': os.getpid(), 'started_at': time.time()})
+    )
+    assert await DelegationTasks(directory=tmp_path).delete('gone') == [gone]
+    assert sorted(path.name for path in tmp_path.glob('*.json')) == sorted([f'{kept}.json', f'{live}.json'])
+    assert list(json.loads((tmp_path / '.index').read_bytes())['tasks']) == [kept]
+    async with DelegationTasks(directory=tmp_path).opened() as reopened:
+        assert list(reopened.records) == [kept]
+
+
+async def test_a_deleted_task_settling_late_is_not_saved_again(tmp_path: Path) -> None:
+    """A deleted task saved late writes nothing, until `restore` adds it again.
+
+    Not a VCR test: task-owner persistence and cancellation, with no model request to record.
+    """
+    async with DelegationTasks(directory=tmp_path).opened() as owner:
+        await delegate(owner, conversation_id='gone')
+        (record,) = owner.records.values()
+        assert await owner.delete('gone') == [record.id]
+        # As a foreground `delegate` woken by the drained worker marks it delivered.
+        await owner.save(record)
+        assert list(tmp_path.glob('*.json')) == []
+        await owner.restore(replace(record, status='finished'))
+        assert [path.name for path in tmp_path.glob('*.json')] == [f'{record.id}.json']
+
+
+async def test_delete_keeps_the_file_of_a_loaded_task_another_process_now_runs(tmp_path: Path) -> None:
+    """A loaded task another live process has resumed since keeps its file.
+
+    Not a VCR test: task-owner persistence and cancellation, with no model request to record.
+    """
+    async with DelegationTasks(directory=tmp_path).opened() as owner:
+        await delegate(owner, conversation_id='gone')
+        (record,) = owner.records.values()
+        # Resumed since by another live process, which saves it.
+        path = tmp_path / f'{record.id}.json'
+        resumed = {
+            **json.loads(path.read_text()),
+            'status': 'running',
+            'owner_pid': os.getpid(),
+            'started_at': time.time(),
+        }
+        path.write_text(json.dumps(resumed))
+        assert await owner.delete('gone') == [record.id]
+        assert path.exists()
+
+
+async def test_delete_waits_for_a_save_already_writing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A save already writing the task finishes before `delete` removes its file.
+
+    Not a VCR test: task-owner persistence and cancellation, with no model request to record.
+    """
+    writing, release = asyncio.Event(), asyncio.Event()
+    write_bytes = anyio.Path.write_bytes
+
+    async def paused(path: anyio.Path, data: bytes) -> int:
+        writing.set()
+        await release.wait()
+        return await write_bytes(path, data)
+
+    async with DelegationTasks(directory=tmp_path).opened() as owner:
+        await delegate(owner, conversation_id='gone')
+        (record,) = owner.records.values()
+        monkeypatch.setattr(anyio.Path, 'write_bytes', paused)
+        saving = asyncio.create_task(owner.save(record))
+        await writing.wait()
+        deleting = asyncio.create_task(owner.delete('gone'))
+        await asyncio.sleep(0)
+        release.set()
+        await saving
+        assert await deleting == [record.id]
+    assert list(tmp_path.glob('*.json')) == []

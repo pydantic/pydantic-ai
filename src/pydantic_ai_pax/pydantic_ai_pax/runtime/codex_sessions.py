@@ -114,12 +114,12 @@ _CLOSING = (
     'instructions you have now, whose names and arguments may differ.'
 )
 _COMPACTED = (
-    'Codex compacted the conversation above at this point: from here on, its model saw only the summary that '
-    'follows, which only OpenAI can read, and the messages after it.'
+    "Codex compacted the conversation above at this point: from here on, its model saw only Codex's summary of it, "
+    'which only OpenAI can read, the messages Codex kept with it, and the conversation after them.'
 )
 _COMPACTED_LOCALLY = (
-    'Codex compacted the conversation above at this point: from here on, its model saw only the summary that '
-    'follows, and the messages after it.'
+    "Codex compacted the conversation above at this point: from here on, its model saw only Codex's summary of it, "
+    'the messages Codex kept with it, and the conversation after them.'
 )
 _STOPPED = 'Stopped in Codex before it answered. Its history is saved: resume it to continue.'
 """The output of a sub-agent that never finished in Codex."""
@@ -196,13 +196,13 @@ def messages(path: Path) -> list[ModelMessage]:
     # Task IDs derive from the session alone, and a report names no conversation, so none is needed here.
     session_id, agents = _agents(path, conversation_id='')
     lines = [f'- Codex sub-agent {agent.name} is task {agent.task.id}' for agent in agents.values()]
+    listing = CodexContextPart(content='\n'.join(lines), source=CODEX, type='sub_agents') if lines else None
     closing = _CLOSING + (
         "\n\nCodex's sub-agents were imported as tasks, by task ID. One whose report is not above stopped "
-        'before it answered; the list follows.'
-        if lines
+        f'before it answered; the accompanying `<{listing.rendering.tag}>` lists them.'
+        if listing
         else ''
     )
-    listing = CodexContextPart(content='\n'.join(lines), source=CODEX, type='sub_agents') if lines else None
     opening = _OPENING.format(subject='This conversation', source=_source(session_id))
     return framed(
         _history(list(records(path)), agents), scope=session_id, opening=opening, closing=closing, listing=listing
