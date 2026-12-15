@@ -126,7 +126,7 @@ class Spawn(Plugin):
     async def spawn(self, args: list[str]) -> str:
         live = self.host.live
         assert live is not None
-        session = await live.new(workspace=self.folder)
+        session = await live.new(directory=self.folder)
         session.send_input('go')
         await until(live, lambda: bool(session.conversation.messages) and not session.running)
         self.spawned.append(session.conversation.conversation_id)

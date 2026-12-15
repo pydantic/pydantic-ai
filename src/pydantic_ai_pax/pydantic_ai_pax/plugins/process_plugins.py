@@ -41,6 +41,7 @@ from pydantic_ai_pax.plugins import (
     ForkInfo,
     LiveSession,
     LoadedPlugin,
+    MessageDelivery,
     PluginHost,
     QueuedInput,
     SessionCatalog,
@@ -50,6 +51,7 @@ from pydantic_ai_pax.plugins import (
 from pydantic_ai_pax.plugins.factories import forget_file, import_file
 from pydantic_ai_pax.plugins.menus import SettingsMenu
 from pydantic_ai_pax.plugins.user_waits import UserWaits
+from pydantic_ai_pax.runtime.peer_input import NO_MESSAGES
 from pydantic_ai_pax.ui.prompt.prompt_queue import NOT_QUEUED
 from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.rendering.status import Status
@@ -153,6 +155,8 @@ class PromptInputs(Protocol):
 
     def steer(self, text: str) -> bool: ...
 
+    def send_message(self, text: str, *, sender: str, steer: bool) -> MessageDelivery: ...
+
     @property
     def handling(self) -> bool:
         """Whether the prompt handles an input now: a turn, a command, or a rewind."""
@@ -222,9 +226,9 @@ class LiveRuntime:
         return self._host.session_id
 
     @property
-    def workspace(self) -> Path:
+    def directory(self) -> Path:
         """The directory the session works in."""
-        return self._host.workspace
+        return self._host.directory
 
     @property
     def conversation(self) -> Conversation:
@@ -315,6 +319,12 @@ class LiveRuntime:
         """Send `text` to the running turn now; `False` when nothing takes it."""
         inputs = self._inputs()
         return inputs is not None and inputs.steer(text)
+
+    def send_message(self, text: str, /, *, sender: str, steer: bool = False) -> MessageDelivery:
+        """Deliver `text` from the peer `sender` as its words, never as typed input."""
+        if (inputs := self._inputs()) is None:
+            raise RuntimeError(NO_MESSAGES)
+        return inputs.send_message(text, sender=sender, steer=steer)
 
     @property
     def watchers(self) -> int:
@@ -414,7 +424,7 @@ class JoinedSessions:
     async def open(self, conversation_id: str, /) -> LiveSession:
         raise RuntimeError(_OPENS_NONE)
 
-    async def new(self, *, workspace: Path | None = None) -> LiveSession:
+    async def new(self, *, directory: Path | None = None) -> LiveSession:
         raise RuntimeError(_OPENS_NONE)
 
     async def close(self, live_id: str, /) -> None:

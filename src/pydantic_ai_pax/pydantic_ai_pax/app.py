@@ -243,6 +243,7 @@ async def chat(
         async with AsyncExitStack() as stack:
             stack.push_async_callback(lambda: shell.process.aclose())
             await stack.enter_async_context(agent)
+            stack.callback(lambda: _stop_warming(warming))
             while True:
                 reason: SessionEndReason = 'error'
                 completed = False
@@ -312,7 +313,6 @@ async def chat(
                         )
                 assert warming is not None, 'a finished run started warming'
                 if not last.reload_requested:
-                    warming.stop()
                     break
                 last.reload_requested = False
                 warming.join()
@@ -345,6 +345,12 @@ async def chat(
             if (relaunch := last.relaunch(web=served)) is not None:
                 raise relaunch
             _report_resumable(last, on_resumable_exit)
+
+
+def _stop_warming(warming: warm_imports.Warming | None) -> None:
+    """Stop the import warm-up however the run ends, so exiting waits only for the module being imported."""
+    if warming is not None:
+        warming.stop()
 
 
 def _report_resumable(shell: SessionRuntime[DepsT, OutputT], report: Callable[[str, Path], None] | None) -> None:
@@ -546,7 +552,7 @@ def _reload_shell(
 ) -> SessionRuntime[DepsT, OutputT]:
     """Reload Pax's modules and rebuild the session Pax started with from `last`, the session shown last.
 
-    A setting saved since `last` applied it, such as with `/config set`, takes the value `settings_for` starts
+    A setting saved since `last` applied it, such as with `pax config set`, takes the value `settings_for` starts
     Pax with, where launch flags and the project file still win; without `settings_for`, `last` keeps its own.
     """
     settings, usage_limits, project = last.context.settings, last.session.usage_limits, last.context.project

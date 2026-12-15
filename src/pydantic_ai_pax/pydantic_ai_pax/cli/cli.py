@@ -108,6 +108,69 @@ def _list_live_sessions() -> None:
         print('No live sessions.')
 
 
+async def _live_target(target: str) -> tuple[Path, str]:
+    """The socket of the one live session `target` names by ID prefix or conversation ID, and the ID to send to.
+
+    A conversation ID stays the target, so a session that resumed another conversation meanwhile refuses it.
+    """
+    from pydantic_ai_pax.runtime.live_registry import ControlProtocolError, listing
+
+    matches = [
+        (record, session)
+        for record in await listing()
+        for session in record.sessions
+        if target and (session.id.startswith(target) or session.conversation_id == target)
+    ]
+    if len(matches) != 1:
+        raise ControlProtocolError(
+            f'{"Several live sessions match" if matches else "No live session matches"} {target!r}'
+        )
+    record, session = matches[0]
+    return Path(record.socket), target if target == session.conversation_id else session.id
+
+
+def _sender(name: str) -> str:
+    if not 1 <= len(name) <= 64:
+        raise argparse.ArgumentTypeError('a sender name is 1-64 characters')
+    return name
+
+
+def _send_to_live_session(arguments: list[str]) -> None:
+    """`pax sessions send TARGET TEXT`: message a live session, whose model reads it as a peer's words."""
+    from pydantic_ai_pax.runtime.live_registry import ControlProtocolError, SendRequest, request
+    from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
+
+    parser = argparse.ArgumentParser(
+        prog='pax sessions send',
+        description="Message a live session. Its model reads the message as a peer's words, never as its user's.",
+    )
+    parser.add_argument('target', help='A session ID prefix, as `pax sessions` lists it, or its conversation ID')
+    parser.add_argument('text', help='The message; - reads it from stdin')
+    parser.add_argument('--steer', action='store_true', help='Deliver it to a running turn at its next model request')
+    parser.add_argument(
+        '--as',
+        dest='sender',
+        default='cli',
+        type=_sender,
+        help='The name the message is from, 1-64 characters (default: cli)',
+    )
+    args = parser.parse_args(arguments)
+    if sys.platform == 'win32':
+        raise SystemExit('`pax sessions` requires Unix sockets.')
+    text = sys.stdin.read().rstrip('\n') if args.text == '-' else args.text
+
+    async def send() -> str:
+        socket, target = await _live_target(args.target)
+        frame = SendRequest(session=target, text=text, sender=args.sender, steer=args.steer)
+        reply = await request(socket, frame)
+        return reply.delivered if reply.waiting_for is None else f'{reply.delivered}, waiting for {reply.waiting_for}'
+
+    try:
+        print(terminal_text(asyncio.run(send()), keep=''))
+    except (ControlProtocolError, OSError, ValueError) as exc:
+        raise SystemExit(terminal_text(str(exc), keep='')) from exc
+
+
 def _unique_prefixes(identifiers: set[str]) -> dict[str, str]:
     """The shortest prefix of each ID, from eight characters up, that no other ID shares."""
     prefixes: dict[str, str] = {}
@@ -249,7 +312,10 @@ def run(*, splash: Splash | None = None, launcher_env: dict[str, str | None] | N
     _resume_source(args)
     _validate_args(args, parser)
     if args.command == 'sessions':
-        _list_live_sessions()
+        if args.arguments:
+            _send_to_live_session(args.arguments[1:])
+        else:
+            _list_live_sessions()
         return
     _launch(args, parser, splash, launcher_env=launcher_env)
 
@@ -335,10 +401,8 @@ def _launch(
             print(_run_command(args, store))
             return
         if args.update:
-            settings = _settings_for(store, model=None, request_limit=None)(
-                load_project_settings(Path.cwd(), store=store)
-            )
-            raise SystemExit(asyncio.run(_update(settings.update_channel)))
+            # `updates.channel` is user-only, so the project file here is not read.
+            raise SystemExit(asyncio.run(_update(store.load().update_channel)))
         agent_folder = _agent_folder(args)
         # Where the shell that runs the resume command is, also after `/update` restarted Pax elsewhere.
         launch_folder = os.environ.pop(_RELAUNCH_LAUNCH_FOLDER, str(Path.cwd().resolve()))
@@ -1044,7 +1108,7 @@ def _resume_source(args: argparse.Namespace) -> None:
 
 def _validate_session_listing(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
     if args.command == 'sessions' and (
-        args.arguments
+        args.arguments[:1] not in ([], ['send'])
         or args.model is not None
         or args.prompt is not None
         or args.request_limit is not None
@@ -1053,7 +1117,7 @@ def _validate_session_listing(args: argparse.Namespace, parser: argparse.Argumen
         or args.port is not None
         or args.token_file is not None
     ):
-        parser.error('`sessions` does not accept arguments or chat/settings options')
+        parser.error('`sessions` takes only `send` and no chat or settings options')
 
 
 def _validate_acp_args(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
