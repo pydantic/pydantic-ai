@@ -1089,7 +1089,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
             return None
         created = self._created.get(ctx.run_id or '', {}).get(agent_name)
         spec = created[0] if created else None
-        overrides = {} if task_authority is None else {'task_authority': task_authority}
+        overrides: dict[str, TaskAuthority] = {} if task_authority is None else {'task_authority': task_authority}
         recorded = await record(ctx, agent_name, task, key, spec, _depth.get(), managed, **overrides)
         cause = ModelRetry(recorded.output) if recorded.retry else None
         return _Ended(outcome=recorded.outcome, output=recorded.output, cause=cause)
