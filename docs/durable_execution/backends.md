@@ -107,14 +107,6 @@ result = agent.run_sync('hello')
 assert result.output == 'success (no tool calls)'
 ```
 
-An engine that looks a durable unit up by name and position, rather than by its inputs, can't tell a replayed
-tool call with other arguments from the one it recorded. To check, also declare
-`args_as_sent: Mapping[str, Any] | None = None` on `execute`. For a tool call, it's the call's arguments as the model or
-a dispatcher such as Code Mode sent them, before validation filled in defaults, so a tool gaining an optional parameter
-doesn't change them. They can hold secrets, so store a digest of them rather than the arguments: Absurd and pgtask
-store a sha256 of their canonical JSON and fail a replay whose digest differs. An `execute` that doesn't declare it
-isn't passed it.
-
 The public [`DurabilityEngineSpec`][pydantic_ai.durable_exec.DurabilityEngineSpec] groups the
 declarative engine surface in one immutable object. Its required fields name the engine, durable
 unit, and durable container. Its optional fields select the codec, wrapped toolset kinds, lifecycle

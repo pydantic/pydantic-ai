@@ -55,6 +55,8 @@ class PGTaskCodec(DurabilityCodec):
 class PGTaskOperationBackend(JournalCallableOperationBackend[None]):
     """Runs each durable operation as one `task.step(...)` checkpoint."""
 
+    _receives_args_as_sent = True
+
     def __init__(self, *, agent_name: str, default_model_id: str | None) -> None:
         super().__init__(agent_name=agent_name, default_model_id=default_model_id, config=_NO_CONFIG)
 

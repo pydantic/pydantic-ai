@@ -145,6 +145,8 @@ def _retry_after_limits(task_ctx: AsyncTaskContext) -> tuple[int | None, float]:
 
 
 class AbsurdOperationBackend(JournalCallableOperationBackend[None]):
+    _receives_args_as_sent = True
+
     def __init__(self, *, agent_name: str, default_model_id: str | None) -> None:
         super().__init__(agent_name=agent_name, default_model_id=default_model_id, config=_NO_CONFIG)
 
