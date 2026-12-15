@@ -890,11 +890,11 @@ class _DefaultUIVisibility(AbstractCapability[AgentDepsT]):
     stream sent.
     """
 
+    visibility: ToolUIVisibility
+
     # It adds no toolsets or durable operations, so a durable workflow has nothing to register for it.
     def durable_traits(self) -> DurableTraits:
         return DurableTraits(safe_at_runtime=True)
-
-    visibility: ToolUIVisibility
 
     async def prepare_tools(self, ctx: RunContext[AgentDepsT], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
         return [
