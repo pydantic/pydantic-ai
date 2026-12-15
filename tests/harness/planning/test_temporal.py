@@ -283,3 +283,17 @@ async def test_overlapping_plan_calls_of_a_run_recorded_before_the_patch_keep_th
     assert re.fullmatch(
         r'Current plan:\n1\. \[ \] \[\w+\] step (one|two)\n\nSummary: 0 completed, 0 in progress, 1 pending', output
     ), output
+
+
+async def test_the_patch_is_not_asked_when_the_run_executes_tool_calls_one_at_a_time() -> None:
+    """A run in `'sequential'` mode already runs plan tools alone, so no patch marker is recorded for it.
+
+    Not a VCR test: it pins what the durable engine records; the model is a `FunctionModel`.
+    """
+    output, history = await _run_two_adds('sequential')
+
+    assert SEQUENTIAL_PLAN_TOOLS_PATCH not in _patch_ids(history)
+    assert re.fullmatch(
+        r'Current plan:\n1\. \[ \] \[\w+\] step one\n2\. \[ \] \[\w+\] step two\n\nSummary: 0 completed, 0 in progress, 2 pending',
+        output,
+    ), output

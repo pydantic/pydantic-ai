@@ -88,6 +88,26 @@ async def test_dbos_plan_survives_tool_calls_and_recovery(dbos: DBOS) -> None:
     assert await handle.get_result(polling_interval_sec=0.01) == output
 
 
+@pytest.mark.skipif(not dbos_imports(), reason='dbos not installed')
+async def test_dbos_does_not_ask_the_replay_patch_where_plan_tools_already_run_alone(
+    dbos: DBOS, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """DBOS runs function tools in workflow code, where plan tools already run alone, so no patch is asked or recorded.
+
+    Not a VCR test: it pins which steps DBOS records; the model is a `FunctionModel`.
+    """
+    asked: list[str] = []
+
+    async def record(ctx: object, patch_id: str) -> bool:  # pragma: no cover
+        asked.append(patch_id)
+        return True
+
+    monkeypatch.setattr('pydantic_ai_harness.planning._capability.replay_patched', record)
+    with SetWorkflowID(str(uuid.uuid4())):
+        _assert_plan_in_progress(await _dbos_workflow())
+    assert asked == []
+
+
 @pytest.mark.xdist_group(name='prefect')
 @pytest.mark.skipif(not prefect_imports(), reason='prefect not installed')
 async def test_prefect_plan_survives_tool_tasks_and_cached_results(prefect_test_server: None, tmp_path: Path) -> None:

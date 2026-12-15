@@ -21,6 +21,7 @@ from pydantic_ai.messages import (
     UserPromptPart,
     post_compaction_window,
 )
+from pydantic_ai.tool_manager import _parallel_execution_mode_ctx_var  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.toolsets import AgentToolset
 from pydantic_ai_harness._background_completion import BackgroundToolResultPart
@@ -213,8 +214,13 @@ class Planning(AbstractCapability[AgentDepsT]):
         replays, so its replay finds its recorded units where it recorded them. Such a run also keeps the outcome of two
         plan calls that overlap: the last one to finish replaces the plan, as it did before the plan was kept in the
         run's capability state, rather than raising.
+
+        It's asked only where the answer changes the scheduling: not where the engine runs function tools in workflow
+        code, nor where the run executes tool calls one at a time, which already run the plan tools alone.
         """
         if not self._keeps_run_plan(ctx):
+            return
+        if ctx.durability.runs_function_tools_inline or _parallel_execution_mode_ctx_var.get() == 'sequential':
             return
         self._sequential_plan_tools = await replay_patched(ctx, _SEQUENTIAL_PLAN_TOOLS_PATCH)
         if not self._sequential_plan_tools:
