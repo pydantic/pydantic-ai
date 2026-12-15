@@ -926,7 +926,7 @@ def test_archiving_and_deleting_close_an_idle_session_a_browser_keeps(make_fleet
         kept = {entry.id: entry.kept for entry in fleet.service.live_message().sessions}
         assert kept == {a: True, b: False, c: False, e: False, t: True, d: True}, "the launch, terminal's, and default"
         rows = {line.split(' | ')[0][2:]: line for line in fleet.portal.call(tools.sessions_find).splitlines()[3:]}
-        assert [each for each in rows if '(current session) |' in rows[each]] == [d, t, a]
+        assert [each for each in rows if '(kept open) |' in rows[each]] == [d, t, a]
         assert '| idle | no |' in rows[b]
         assert fleet.post(f'/api/sessions/{t}/archive').status_code == 400
         assert fleet.client.delete(f'/api/sessions/{t}', headers={HEADER: TOKEN}).status_code == 400
