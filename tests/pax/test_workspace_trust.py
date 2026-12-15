@@ -33,6 +33,7 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai.workspaces import LocalWorkspaceBackend, WorkspaceBackend, WorkspaceRef
 from pydantic_ai.workspaces.workspace import workspace_layers
 from pydantic_ai_harness.bubblewrap_sandbox import BubblewrappedWorkspace, BubblewrapWorkspace
+from pydantic_ai_harness.sub_agents import DelegationTasks
 from pydantic_ai_pax.app import _decide_trust, create_stock_agent  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai_pax.cli import cli, headless, web
 from pydantic_ai_pax.commands import config_command
@@ -404,6 +405,20 @@ async def test_an_agents_wrapped_launch_workspace_gets_the_trust_answer_and_keep
         await shell.close('exit')
 
 
+async def test_task_and_monty_lower_wrapped_workspace(tmp_path: Path) -> None:
+    store = SettingsStore(tmp_path / 'config.db')
+    store.set_workspace_trust(tmp_path.resolve(), trusted=False)
+    shell, probe = agent_shell(tmp_path, store, WrapperCapability[None](LocalWorkspace[None](tmp_path)))
+    try:
+        await shell.session.run_in_monty('x = 1')
+        async with DelegationTasks().opened() as shell.session.delegations:
+            with pytest.raises(ValueError):
+                await shell.session.prompt_task(agent_name='self', task_id='a' * 32, text='hello')
+        assert probe.seen == ['none', 'none']
+    finally:
+        await shell.close('exit')
+
+
 async def test_compaction_lowers_wrapped_launch_workspace(tmp_path: Path) -> None:
     store = SettingsStore(tmp_path / 'config.db')
     store.set_workspace_trust(tmp_path.resolve(), trusted=False)
@@ -710,10 +725,15 @@ async def test_stock_agent_deferred_and_unrelated_wrappers_compose_with_trust(tm
 
     class VendorProbe(AbstractCapability[None]):
         async def before_run(self, ctx: RunContext[None]) -> None:
+            assert ctx.root_capability is not None
+            caps: list[AbstractCapability[None]] = []
+            ctx.root_capability.apply(caps.append)
+            assert any(cap is unrelated_wrapper for cap in caps)
+            assert any(cap is deferred_cap for cap in caps)
             vendor_seen.append(await ctx.workspace.authority_of('vendor/AGENTS.md'))
 
     own = LocalWorkspace[None](launch, read_only=True, path_authority={'vendor': 'none'})
-    deferred_cap = Capability[None](id='deferred_cap', defer_loading=True)
+    deferred_cap = CombinedCapability[None]([Capability[None](id='child')], id='deferred_cap', defer_loading=True)
     unrelated_wrapper = WrapperCapability[None](LocalWorkspace[None](other, id='other'))
     shell = create_shell(
         create_stock_agent(TestModel(call_tools=[])),
@@ -760,7 +780,11 @@ async def test_only_non_promotable_workspaces_require_an_override(
 
     bare_own = LocalWorkspace[None](launch)
     shell, probe = agent_shell(launch, store, bare_own, agent_folder=launch.resolve())
-    monkeypatch.setattr(shell.session.agent, 'override', lambda **_: pytest.fail('bare workspace entered override'))
+
+    def unexpected_override(**_: object) -> NoReturn:
+        pytest.fail('bare workspace entered override')
+
+    monkeypatch.setattr(shell.session.agent, 'override', unexpected_override)
     try:
         await shell.session.prompt('untrusted')
         await shell.commands.execute_async('/trust yes')
@@ -780,13 +804,8 @@ async def test_only_non_promotable_workspaces_require_an_override(
         await wrapped_shell.close('exit')
 
 
-async def test_opaque_agent_still_lowers_caller_plugin_and_conversation_workspace_short_circuits(
-    tmp_path: Path,
-) -> None:
-    """An `AbstractAgent` without `root_capability` still lowers caller plugins; a supplying `ConversationWorkspace` short-circuits."""
-    launch, other = tmp_path / 'launch', tmp_path / 'other'
-    launch.mkdir()
-    other.mkdir()
+async def test_opaque_agent_refuses_untrusted_runs_even_with_a_caller_workspace(tmp_path: Path) -> None:
+    launch = tmp_path
     store = SettingsStore(tmp_path / 'config.db')
     store.set_workspace_trust(launch.resolve(), trusted=False)
 
@@ -811,12 +830,31 @@ async def test_opaque_agent_still_lowers_caller_plugin_and_conversation_workspac
         workspace=launch,
     )
     try:
-        await shell.session.prompt('opaque-untrusted')
-        assert probe.seen == ['none']
+        with pytest.raises(UserError, match='cannot inspect'):
+            await shell.session.prompt('opaque-untrusted')
+        assert not probe.seen
+        await shell.commands.execute_async('/trust yes')
+        await shell.session.prompt('opaque-trusted')
+        assert probe.seen == ['operator']
     finally:
         await shell.close('exit')
 
+
+async def test_conversation_workspace_skips_launch_workspace_setup(tmp_path: Path) -> None:
+    launch, other = tmp_path / 'launch', tmp_path / 'other'
+    launch.mkdir()
+    other.mkdir()
+    store = SettingsStore(tmp_path / 'config.db')
+    store.set_workspace_trust(launch.resolve(), trusted=False)
+    own = LocalWorkspace[None](launch)
+
     class ActiveSandbox(ConversationWorkspace[None]):
+        async def before_run(self, ctx: RunContext[None]) -> None:
+            assert ctx.root_capability is not None
+            caps: list[AbstractCapability[None]] = []
+            ctx.root_capability.apply(caps.append)
+            assert any(cap is own for cap in caps)
+
         def supplies(self, messages: Sequence[ModelMessage]) -> bool:
             return True
 
@@ -825,7 +863,7 @@ async def test_opaque_agent_still_lowers_caller_plugin_and_conversation_workspac
 
     sandbox_probe = AuthorityProbe()
     sandbox_shell = create_shell(
-        Agent(TestModel(call_tools=[]), deps_type=type(None), output_type=str, capabilities=[LocalWorkspace(launch)]),
+        Agent(TestModel(call_tools=[]), deps_type=type(None), output_type=str, capabilities=[own]),
         deps=None,
         plugins=(ActiveSandbox(), sandbox_probe),
         usage_limits=None,
