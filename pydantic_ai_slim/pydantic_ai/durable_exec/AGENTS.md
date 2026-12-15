@@ -204,7 +204,8 @@ removed or renamed core file for all of its entries; `touched_entries` in the ge
 To list the touched entries, run
 `uv run python scripts/durable_exec_contract.py --touched <owner/repo> <pr> <base sha> <head sha>`.
 
-A durable-exec reviewer with write access signs off by commenting the marker line that
+A durable-exec reviewer with write access signs off on the `area-review:durable-exec` review by
+commenting the marker line that
 `uv run python scripts/durable_exec_contract.py --signoff-marker <owner/repo> <pr> <base sha> <head sha>`
 prints, on a line of its own. Run it from a checkout of the current base branch, with that branch's
 tip as `<base sha>`, so it uses the base branch's manifest, and with the head you reviewed as
@@ -215,7 +216,8 @@ another fingerprint. Merging the base branch in keeps it, unless a manifest chan
 there gives a core file the pull request changes its first touched gating entry or takes away its
 last, which changes the set of files fingerprinted. The fingerprint covers the
 text and order of those lines, not where they are, so moving a changed line to another definition in
-the same file keeps it. A core file GitHub shows no patch for cannot be signed off.
+the same file keeps it. A core file GitHub shows no patch for cannot be signed off. A durable change
+needs Douwe's review only when it adds new public API.
 
 `tests/durable_exec/test_durable_exec_contract_manifest.py` fails when the manifest is stale.
 Regenerate it with `uv run python scripts/durable_exec_contract.py --write` and commit the diff.
