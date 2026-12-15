@@ -18,6 +18,7 @@ from termflow.tui.textinput import TextInput
 from pydantic_ai_pax.plugins.menus import Action, Dialogs, Option, SettingsMenu
 from pydantic_ai_pax.ui.control_hints import ControlAction, ControlHints, HintContext
 from pydantic_ai_pax.ui.menus.field_menu import TERMINAL, FieldMenu, RowHandlers, Runners, run_flow_async
+from pydantic_ai_pax.ui.menus.frame import pane_width
 from pydantic_ai_pax.ui.menus.menu_worker import full_terminal, menu_key, remote_dialogs, run_worker
 from pydantic_ai_pax.ui.prompt.prompt_selection import URL, trim_url
 from pydantic_ai_pax.ui.rendering.cells import cell_breaks
@@ -200,13 +201,8 @@ class TerminalDialogs:
 
 
 def preview_width() -> int:
-    """The width of the preview pane termflow lays out beside a list of its default width.
-
-    This mirrors `Menu._frame` and `layout.two_columns` in termflow-md 1.0.0, which pass the preview no
-    width; `test_wait_folds_urls_to_the_pane_termflow_draws` paints a real frame to catch a change.
-    """
-    columns = max(10, terminal_size()[0] - 1)
-    return max(1, columns - max(20, columns // 2) - 3)
+    """The width of the preview pane termflow lays out beside a list of its default width."""
+    return pane_width(terminal_size()[0])
 
 
 def _linked(text: str, *, width: int) -> str:

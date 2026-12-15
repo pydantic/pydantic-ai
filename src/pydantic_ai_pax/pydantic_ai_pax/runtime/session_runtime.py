@@ -507,13 +507,6 @@ def create_shell(
     models.settings = lambda: context.settings
     models.select_default = partial(_select_default, context)
 
-    def effort_menu() -> SettingsMenu:
-        # Model settings load provider SDKs; keep them off the startup path.
-        from pydantic_ai_pax.ui.menus.model_menu import model_settings_menu
-
-        model = session.model or _model_label(agent)
-        return model_settings_menu(store, model, settings_as=context.settings_model(model))
-
     sessions = Sessions(
         session=session,
         store=conversations,
@@ -523,6 +516,197 @@ def create_shell(
         tasks=process.tasks,
     )
     commands = Commands(workspace=lambda: Path(session.workspace))
+
+    def reset_screen() -> None:
+        _clear_screen(console, shell.transcript)
+        print_welcome(project, console)
+
+    updates = _register_builtin_commands(
+        commands,
+        session=session,
+        sessions=sessions,
+        context=context,
+        models=models,
+        agent=agent,
+        console=console,
+        reset_screen=reset_screen,
+        shell=lambda: shell,
+    )
+    screen = Screen()
+
+    async def ask_in_composer(
+        request: AskUserRequest, /, *, approval: bool, preamble: RenderableType | None
+    ) -> AskUserResponse | None:
+        return await shell.ask_in_composer(request, approval=approval, preamble=preamble)
+
+    status = Status(
+        fields=lambda: context.settings.footer_fields,
+        permissions=lambda: context.settings.permissions,
+        unwrapped=lambda: shell.runs_unwrapped(),
+    )
+    _attach_trust(session, trust, process=process, status=status, commands=commands)
+    status.restore_text_age(session.messages)
+    loader = SessionPlugins[DepsT](
+        process=process.plugins,
+        console=console,
+        commands=commands,
+        session_start=lambda: SessionStart(agent=agent, conversation_chosen=sessions.chosen),
+        full_screen=screen.full,
+        project=tuple(PluginSettings.model_validate(plugin.model_dump()) for plugin in project.plugins),
+        conversation=session,
+        session_id=lambda: shell.session_id,
+        status=status,
+        enabled=load_plugins,
+        kept=kept_plugins,
+        agent_includes=agent_included(agent_capabilities(agent) or ()),
+        agent_yields=agent_yielded(agent_capabilities(agent) or ()),
+        submit_prompt=lambda text: shell.submit_prompt(text),
+        send_input=lambda text, images: shell.send_input(text, images=images),
+        wake=None if headless else (lambda: shell.wake()),
+        can_wake=None if headless else (lambda: shell.can_wake),
+        idle=lambda: shell.idle,
+        interrupt=lambda: shell.interrupts.cancel(exit_on_repeat=False),
+        sessions=sessions,
+        setting=context.setting,
+        tasks=lambda: shell.tasks if shell.session.delegations is not None else None,
+        workspace=lambda: Path(session.workspace),
+        running=lambda: shell.turning,
+        default_model=partial(_default_model, store=store, models=models, fallback=agent.model),
+        default_model_name=partial(_default_model_name, store=store, fallback=agent.model),
+        resolve_model=models.resolve,
+        model_settings=context.model_settings,
+        composer=ask_in_composer,
+        append_to_draft=lambda text: shell.append_to_draft(text),
+        transcript_blocks=lambda: shell.transcript_blocks(),
+        inputs=lambda: shell,
+        forks=lambda: shell.forks.listing(),
+        title_state=lambda: shell.terminal.title_state if shell.terminal is not None else None,
+    )
+    footer = _ConversationFooter(
+        status=status,
+        fire=loader.fire,
+        shown=session.conversation_id,
+        history=lambda: session.messages,
+        refresh_cost=lambda: _refresh_status_cost(status, session.messages, session),
+    )
+    session.on_change = footer.changed
+    session.on_history_replaced = lambda: loader.fire(HistoryReplaced(conversation_id=session.conversation_id))
+    updates.report = lambda: loader.fire if loader.handles(InstallProgress) else None
+    # Only a page has no terminal to watch uv in; elsewhere uv keeps drawing its progress there.
+    updates.capture = lambda: web_serving(loader) is not None
+    updates.serving = lambda: web_serving(loader)
+    # Deliberately no `--session-id` for an unsaved conversation, unlike `relaunch`: it has nothing to resume yet.
+    updates.resume = lambda: saved_id(shell.session)
+    models.plugins = loader.model_providers
+    models.logins = loader.logins
+    context.plugin_models = loader.model_names
+    context.settings_model = lambda model: loader.settings_model(chain_settings_model(context.chains(), model))
+    session.untrusted_paths = lambda: context.settings.workspace_untrusted_paths
+    session.global_instruction_files = lambda: active_global_file_paths(loader.loaded_plugins())
+    spinners = Spinners(selected=lambda: context.settings.spinner, registered=loader.spinners)
+    commands.register(
+        Command(
+            name='spinner',
+            description='Select the working animation; no arguments opens the picker',
+            handler=lambda args: spinner_command(context, spinners, args),
+            complete=lambda args: spinner_completions(spinners, args),
+            during_turn=True,
+            args_during_turn=True,
+            menu=lambda: settings_menu(context, keys=('display.spinner',), title='Working animation'),
+        )
+    )
+    commands.register(
+        Command(
+            name='plugins',
+            description='Manage plugins; no arguments opens the menu',
+            handler=lambda args: (
+                _PLUGINS_OFF if not loader.enabled else loader.command(args) if args else open_plugins_menu(loader)
+            ),
+            complete=lambda args: _PLUGIN_ACTIONS if len(args) <= 1 else (entry.name for entry in loader.entries()),
+            during_turn=True,
+            args_during_turn=True,
+        )
+    )
+    for plugin in plugins:
+        if isinstance(plugin, CommandProvider):
+            commands.register_many(plugin.get_commands(context))
+    shell = SessionRuntime(
+        process=process,
+        agent=agent,
+        session=session,
+        plugins=tuple(plugins),
+        loader=loader,
+        commands=commands,
+        console=console,
+        context=context,
+        status=status,
+        interrupts=Interrupts(signals=signals),
+        screen=screen,
+        sessions=sessions,
+        speculation=Speculation(
+            context=context,
+            console=console,
+            repl_states=session.repl_states,
+            session_id=lambda: session.summary.id,
+        ),
+        session_settings=session_settings,
+        spinners=spinners,
+        updates=updates,
+    )
+
+    async def on_conversation_switch() -> None:
+        shell.plan_mode.reset()
+        shell.shell_jobs.wake_if_waiting()
+        await shell.speculation.close()
+
+    footer.on_switch = on_conversation_switch
+
+    async def on_delete(event: ConversationDeleted) -> None:
+        await shell.plan_mode.clear_conversation(event.conversation_id)
+        shell.shell_jobs.clear(conversation_id=event.conversation_id)
+        # Plugins first, so `compaction` stops a running task writing to a log being deleted.
+        await loader.fire(event)
+        await _delete_conversation_files(event, settings_database=store.path, workspace=Path(session.workspace))
+
+    session.on_delete = on_delete
+    _register_session_commands(commands, shell)
+
+    async def show_resumed(messages: Sequence[ModelMessage]) -> None:
+        # The live panel swaps to the restored conversation; startup output above it stays.
+        if shell.editor is not None:
+            reset_screen()
+        renderer = _stream_renderer(console, settings=context.settings, renderers=loader.renderers(), smooth=False)
+        await render_history(messages, console=console, renderer=renderer)
+
+    sessions.on_resume = show_resumed
+    sessions.show_live = shell.show_live
+    shell.session.claim = lambda conversation_id: process.live.claim(conversation_id, holder=shell.live_session)
+    _go_live(shell, transcript=transcript, headless=headless, settings_for=settings_for)
+    return shell
+
+
+def _register_builtin_commands(
+    commands: Commands,
+    *,
+    session: Session[DepsT, OutputT],
+    sessions: Sessions[DepsT, OutputT],
+    context: CommandContext,
+    models: ModelResolver,
+    agent: AbstractAgent[DepsT, OutputT],
+    console: Console,
+    reset_screen: Callable[[], None],
+    shell: Callable[[], 'SessionRuntime[DepsT, OutputT]'],
+) -> Updates:
+    """Register the commands that need no session runtime yet (`shell` returns it later); return `/update`'s `Updates`."""
+    store = context.store
+
+    def effort_menu() -> SettingsMenu:
+        # Model settings load provider SDKs; keep them off the startup path.
+        from pydantic_ai_pax.ui.menus.model_menu import model_settings_menu
+
+        model = session.model or _model_label(agent)
+        return model_settings_menu(store, model, settings_as=context.settings_model(model))
+
     commands.register_many(
         git_commands(workspace=lambda: Path(session.workspace), conversation=session, record_usage=session.record_usage)
     )
@@ -693,10 +877,6 @@ def create_shell(
         )
     )
 
-    def reset_screen() -> None:
-        _clear_screen(console, shell.transcript)
-        print_welcome(project, console)
-
     async def clear(_: list[str]) -> str:
         await session.clear()
         reset_screen()
@@ -732,14 +912,14 @@ def create_shell(
         Command(
             name='update',
             description='Show whether a newer Pax is out on updates.channel (stable or main); /update now installs it',
-            handler=lambda args: shell.update(args),
+            handler=lambda args: shell().update(args),
             complete=lambda args: ('now',) if len(args) <= 1 else (),
             menu=lambda: update_menu(
                 context,
                 updates,
                 # Whichever session's page asks, the install runs in the session Pax restarts from.
-                run=lambda text: shell.restarter().send_input(text),
-                refusal=lambda: shell.restarter().restart_refusal(),
+                run=lambda text: shell().restarter().send_input(text),
+                refusal=lambda: shell().restarter().restart_refusal(),
                 # Every `host.command_menu('update')` caller is a remote UI; the terminal builds its own menu.
                 raise_refusal=True,
             ),
@@ -755,143 +935,11 @@ def create_shell(
             during_turn_subcommands=('show',),
         )
     )
-    screen = Screen()
+    return updates
 
-    async def ask_in_composer(
-        request: AskUserRequest, /, *, approval: bool, preamble: RenderableType | None
-    ) -> AskUserResponse | None:
-        return await shell.ask_in_composer(request, approval=approval, preamble=preamble)
 
-    status = Status(
-        fields=lambda: context.settings.footer_fields,
-        permissions=lambda: context.settings.permissions,
-        unwrapped=lambda: shell.runs_unwrapped(),
-    )
-    _attach_trust(session, trust, process=process, status=status, commands=commands)
-    status.restore_text_age(session.messages)
-    loader = SessionPlugins[DepsT](
-        process=process.plugins,
-        console=console,
-        commands=commands,
-        session_start=lambda: SessionStart(agent=agent, conversation_chosen=sessions.chosen),
-        full_screen=screen.full,
-        project=tuple(PluginSettings.model_validate(plugin.model_dump()) for plugin in project.plugins),
-        conversation=session,
-        session_id=lambda: shell.session_id,
-        status=status,
-        enabled=load_plugins,
-        kept=kept_plugins,
-        agent_includes=agent_included(agent_capabilities(agent) or ()),
-        agent_yields=agent_yielded(agent_capabilities(agent) or ()),
-        submit_prompt=lambda text: shell.submit_prompt(text),
-        send_input=lambda text, images: shell.send_input(text, images=images),
-        wake=None if headless else (lambda: shell.wake()),
-        can_wake=None if headless else (lambda: shell.can_wake),
-        idle=lambda: shell.idle,
-        interrupt=lambda: shell.interrupts.cancel(exit_on_repeat=False),
-        sessions=sessions,
-        setting=context.setting,
-        tasks=lambda: shell.tasks if shell.session.delegations is not None else None,
-        workspace=lambda: Path(session.workspace),
-        running=lambda: shell.turning,
-        default_model=partial(_default_model, store=store, models=models, fallback=agent.model),
-        default_model_name=partial(_default_model_name, store=store, fallback=agent.model),
-        resolve_model=models.resolve,
-        model_settings=context.model_settings,
-        composer=ask_in_composer,
-        append_to_draft=lambda text: shell.append_to_draft(text),
-        transcript_blocks=lambda: shell.transcript_blocks(),
-        inputs=lambda: shell,
-        forks=lambda: shell.forks.listing(),
-        title_state=lambda: shell.terminal.title_state if shell.terminal is not None else None,
-    )
-    footer = _ConversationFooter(
-        status=status,
-        fire=loader.fire,
-        shown=session.conversation_id,
-        history=lambda: session.messages,
-        refresh_cost=lambda: _refresh_status_cost(status, session.messages, session),
-    )
-    session.on_change = footer.changed
-    session.on_history_replaced = lambda: loader.fire(HistoryReplaced(conversation_id=session.conversation_id))
-    updates.report = lambda: loader.fire if loader.handles(InstallProgress) else None
-    # Only a page has no terminal to watch uv in; elsewhere uv keeps drawing its progress there.
-    updates.capture = lambda: web_serving(loader) is not None
-    updates.serving = lambda: web_serving(loader)
-    # Deliberately no `--session-id` for an unsaved conversation, unlike `relaunch`: it has nothing to resume yet.
-    updates.resume = lambda: saved_id(shell.session)
-    models.plugins = loader.model_providers
-    models.logins = loader.logins
-    context.plugin_models = loader.model_names
-    context.settings_model = lambda model: loader.settings_model(chain_settings_model(context.chains(), model))
-    session.untrusted_paths = lambda: context.settings.workspace_untrusted_paths
-    session.global_instruction_files = lambda: active_global_file_paths(loader.loaded_plugins())
-    spinners = Spinners(selected=lambda: context.settings.spinner, registered=loader.spinners)
-    commands.register(
-        Command(
-            name='spinner',
-            description='Select the working animation; no arguments opens the picker',
-            handler=lambda args: spinner_command(context, spinners, args),
-            complete=lambda args: spinner_completions(spinners, args),
-            during_turn=True,
-            args_during_turn=True,
-            menu=lambda: settings_menu(context, keys=('display.spinner',), title='Working animation'),
-        )
-    )
-    commands.register(
-        Command(
-            name='plugins',
-            description='Manage plugins; no arguments opens the menu',
-            handler=lambda args: (
-                _PLUGINS_OFF if not loader.enabled else loader.command(args) if args else open_plugins_menu(loader)
-            ),
-            complete=lambda args: _PLUGIN_ACTIONS if len(args) <= 1 else (entry.name for entry in loader.entries()),
-            during_turn=True,
-            args_during_turn=True,
-        )
-    )
-    for plugin in plugins:
-        if isinstance(plugin, CommandProvider):
-            commands.register_many(plugin.get_commands(context))
-    shell = SessionRuntime(
-        process=process,
-        agent=agent,
-        session=session,
-        plugins=tuple(plugins),
-        loader=loader,
-        commands=commands,
-        console=console,
-        context=context,
-        status=status,
-        interrupts=Interrupts(signals=signals),
-        screen=screen,
-        sessions=sessions,
-        speculation=Speculation(
-            context=context,
-            console=console,
-            repl_states=session.repl_states,
-            session_id=lambda: session.summary.id,
-        ),
-        session_settings=session_settings,
-        spinners=spinners,
-        updates=updates,
-    )
-
-    async def on_conversation_switch() -> None:
-        shell.plan_mode.reset()
-        shell.shell_jobs.wake_if_waiting()
-        await shell.speculation.close()
-
-    footer.on_switch = on_conversation_switch
-
-    async def on_delete(event: ConversationDeleted) -> None:
-        await shell.plan_mode.clear_conversation(event.conversation_id)
-        shell.shell_jobs.clear(conversation_id=event.conversation_id)
-        # Plugins first, so `compaction` stops a running task writing to a log being deleted.
-        await loader.fire(event)
-        await _delete_conversation_files(event, settings_database=store.path, workspace=Path(session.workspace))
-
-    session.on_delete = on_delete
+def _register_session_commands(commands: Commands, shell: 'SessionRuntime[DepsT, OutputT]') -> None:
+    """Register the commands `shell` handles itself."""
     commands.register(
         Command(
             name='plan',
@@ -943,19 +991,6 @@ def create_shell(
             live=True,
         )
     )
-
-    async def show_resumed(messages: Sequence[ModelMessage]) -> None:
-        # The live panel swaps to the restored conversation; startup output above it stays.
-        if shell.editor is not None:
-            reset_screen()
-        renderer = _stream_renderer(console, settings=context.settings, renderers=loader.renderers(), smooth=False)
-        await render_history(messages, console=console, renderer=renderer)
-
-    sessions.on_resume = show_resumed
-    sessions.show_live = shell.show_live
-    shell.session.claim = lambda conversation_id: process.live.claim(conversation_id, holder=shell.live_session)
-    _go_live(shell, transcript=transcript, headless=headless, settings_for=settings_for)
-    return shell
 
 
 def _go_live(
