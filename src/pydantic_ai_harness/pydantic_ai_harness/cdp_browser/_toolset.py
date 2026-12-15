@@ -114,8 +114,8 @@ class OutsideUpload:
     """The file Chrome would read, symlinks followed; `None` for a network path, which is never resolved."""
 
 
-async def uploads_outside(method: str, params: object, *, root: Path) -> list[OutsideUpload]:
-    """The files a `browser_cdp` call uploads from outside `root`.
+async def uploads_outside(method: str, params: object, *, root: Path | None) -> list[OutsideUpload]:
+    """The files a `browser_cdp` call uploads from outside `root`, or every file it uploads when `root` is `None`.
 
     Symlinks are followed. A network path (UNC, like `//server/share`) counts as outside without being resolved, since
     resolving it would contact its server.
@@ -135,10 +135,11 @@ async def uploads_outside(method: str, params: object, *, root: Path) -> list[Ou
         (network if file[:2].replace('/', '\\') == '\\\\' else local).append(file)
     if relative := [file for file in local if not Path(file).is_absolute()]:
         raise ModelRetry(f'Upload files by absolute path, got {", ".join(relative)}')
-    workspace = await anyio.Path(root).resolve()
+    workspace = None if root is None else await anyio.Path(root).resolve()
     outside = [OutsideUpload(file, None) for file in network]
     for file in local:
-        if not (resolved := Path(await anyio.Path(file).resolve())).is_relative_to(workspace):
+        resolved = Path(await anyio.Path(file).resolve())
+        if workspace is None or not resolved.is_relative_to(workspace):
             outside.append(OutsideUpload(file, resolved))
     return outside
 
@@ -269,7 +270,7 @@ returning the whole HTML. Prefer one JavaScript expression that returns structur
 so if what you need is missing, wait briefly and evaluate again.
 
 `Page.captureScreenshot` returns the image itself. Page dialogs (`alert`, `confirm`, `prompt`) are dismissed.
-{reach}: {hosts}. A refused request fails with `net::ERR_BLOCKED_BY_CLIENT`.\
+{reach}: {hosts}. A refused URL or request returns the policy's refusal or fails with `net::ERR_BLOCKED_BY_CLIENT` or `net::ERR_SOCKS_CONNECTION_FAILED`; a refused WebSocket fails to connect.\
 """
 
 DRIVE_INSTRUCTIONS = """

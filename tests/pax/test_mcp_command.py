@@ -37,10 +37,11 @@ from pydantic_ai_pax.plugins import PluginHost, collect
 from pydantic_ai_pax.runtime.processes import program_executable
 from pydantic_ai_pax.ui.menus import text_editor
 from pydantic_ai_pax.ui.menus.dialogs import TerminalDialogs
+from pydantic_ai_pax.ui.menus.text_editor import editor_command
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.pax.dialog_script import Back, Pick, ScriptedDialogs, Type
 from tests.pax.menu_script import Script, pick, typed
-from tests.pax.planted_programs import plant_programs
+from tests.pax.planted_programs import plant_programs, which_in_working_directory
 
 ESC = MenuResult(cancelled=True)
 
@@ -151,7 +152,7 @@ def test_form_rows_preview_and_examples(tmp_path: Path) -> None:
         'Server Type: stdio',
         'Command: npx -y @modelcontextprotocol/server-filesystem /path/to/dir',
         'On demand: on',
-        'Description: (from the server)',
+        'Description: (server name)',
         'JSON Configuration (valid)',
         'Load example for stdio',
         'Save & Install',
@@ -260,6 +261,61 @@ async def test_missing_program_is_reported(tmp_path: Path, monkeypatch: pytest.M
     assert 'npx is not on PATH' in await command(['install'])
 
 
+@pytest.mark.parametrize(
+    ('value', 'expected'),
+    [
+        (r'C:\Windows\notepad.exe --wait', ['C:\\Windows\\notepad.exe', '--wait']),
+        (r'"C:\Program Files\x.exe" --wait', ['C:\\Program Files\\x.exe', '--wait']),
+        (r"'C:\Program Files\x.exe' --wait", ['C:\\Program Files\\x.exe', '--wait']),
+        ('code --wait', ['code', '--wait']),
+        ("'code' --wait", ['code', '--wait']),
+        ('--user-data-dir="C:/My Profile" --wait', ['--user-data-dir=C:/My Profile', '--wait']),
+        (r'C:\\Windows\\notepad.exe --wait', ['C:\\Windows\\notepad.exe', '--wait']),
+        (r'C:/Program\ Files/x.exe -w', ['C:/Program Files/x.exe', '-w']),
+        (r'--title="say \"hi\""', ['--title=say "hi"']),
+        ('C:/My\u00a0Tools/edit.exe --wait', ['C:/My\u00a0Tools/edit.exe', '--wait']),
+        (r"'\\server\share\ed.exe' -w", ['\\\\server\\share\\ed.exe', '-w']),
+        ('', []),
+    ],
+)
+def test_editor_command_on_windows_keeps_backslashes(
+    value: str, expected: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv('EDITOR', raising=False)
+    monkeypatch.setenv('VISUAL', value)
+    assert editor_command(windows=True) == expected
+
+
+@pytest.mark.parametrize(
+    ('value', 'message'),
+    [('code "unclosed', 'No closing quotation'), ('code C:\\dir\\', 'No escaped character')],
+)
+def test_editor_command_on_windows_rejects_what_a_shell_could_not_split(
+    value: str, message: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv('VISUAL', value)
+    with pytest.raises(ValueError, match=message):
+        editor_command(windows=True)
+
+
+def test_editor_command_on_posix_still_reads_backslashes_as_escapes(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv('VISUAL', r'C:\Windows\notepad.exe "a b" --wait')
+    assert editor_command(windows=False) == ['C:Windowsnotepad.exe', 'a b', '--wait']
+
+
+def test_the_form_hints_at_a_missing_command_by_the_lookup_that_starts_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """On Windows a program only in the working directory is not started, so the form must say it is not on `PATH`."""
+    plant_programs(tmp_path, monkeypatch, 'tool.exe')
+    monkeypatch.setenv('PATH', os.pathsep.join(('', '.')))
+    monkeypatch.setattr(mcp_form, 'program_executable', partial(program_executable, windows=True))
+    monkeypatch.setattr(mcp_form.shutil, 'which', which_in_working_directory)
+    store = MCPStore(tmp_path / 'config', workspace=tmp_path / 'repo')
+    form = ServerForm(store)
+    assert 'tool is not on PATH' in mcp_form.saved_message(form, stdio('tool'))
+
+
 async def test_edit_prefills_renames_and_cancels(tmp_path: Path) -> None:
     script = Script(lists=[], choices=[pick('name'), pick('json'), pick('save'), ESC], texts=[typed('renamed')])
     command, store = make(tmp_path, script, edits=[json.dumps({'command': 'uvx', 'args': ['new'], 'timeout': 5})])
@@ -320,13 +376,14 @@ def test_editor_round_trip(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> N
     assert edit_in_editor('{}') is None, 'a blank editor does too'
 
 
+@pytest.mark.parametrize('program', ['edit', 'C:edit'])
 def test_the_editor_on_windows_comes_from_path_never_the_working_directory(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, program: str
 ) -> None:
     """Windows starts a bare `$EDITOR` from the current directory before `PATH`, so a repository could supply it.
 
     Simulated on POSIX: the lookup runs as on Windows, and the editor call records the command it is handed instead
-    of starting a process.
+    of starting a process. A drive alone is no folder: `C:edit` is read from that drive's working directory.
     """
     _, trusted = plant_programs(tmp_path, monkeypatch, 'edit.exe')
     handed: list[list[str]] = []
@@ -335,9 +392,9 @@ def test_the_editor_on_windows_comes_from_path_never_the_working_directory(
         handed.append(argv[:-1])
         return 0
 
-    monkeypatch.setenv('VISUAL', 'edit --wait')
+    monkeypatch.setenv('VISUAL', f'{program} --wait')
     monkeypatch.setattr(mcp_form, 'program_executable', partial(program_executable, windows=True))
-    monkeypatch.setattr(text_editor.subprocess, 'call', call)
+    monkeypatch.setattr(text_editor, 'launch_editor', call)
     assert edit_in_editor('{}') == '{}'
     assert handed == [[str(trusted.resolve() / 'edit.exe'), '--wait']], 'the arguments after the program are kept'
     monkeypatch.setenv('PATH', os.pathsep.join(('', '.')))
@@ -376,6 +433,7 @@ async def test_project_file_trust(tmp_path: Path) -> None:
 
     project.write_text('{"servers": {"bad_name": {}}}')
     store.trust(project)
+    assert store.trust_state(project) == 'trusted', 'accepted bytes declaring no valid servers run nothing'
     with pytest.raises(ValueError, match=r'mcp_servers.json'):
         await command([])
     project.unlink()
@@ -464,7 +522,7 @@ def test_trust_is_all_or_nothing_when_one_file_is_a_symlink(tmp_path: Path) -> N
     elsewhere.write_text('{"mcpServers": {}}')
     claude = tmp_path / 'repo' / CLAUDE_MCP_FILE
     claude.symlink_to(elsewhere)
-    with pytest.raises(ValueError, match=r'\.mcp\.json: a symlink'):
+    with pytest.raises(ValueError, match=r'\.mcp\.json: A symlink'):
         store.trust(*store.project_files())
     assert store.load().trusted_projects == {}
 

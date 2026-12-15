@@ -1,6 +1,6 @@
 """Profiles for providers that sign in with an API key or a connection, not a subscription.
 
-`/login openrouter@work` and `/login vllm@lab` save a connection the way `/model add` does, under the
+`/login openrouter@work` and `/login openai-compatible@lab` save a connection the way `/model add` does, under the
 profile's account. `/login openai@work` saves a key (or a `/keys` reference) for any Pydantic AI
 provider that takes `api_key`; `openai@work:gpt-5` then runs with it. Models without a profile keep
 their existing setup: `/model add` connections, or core's environment variables. Any core model with
@@ -24,14 +24,11 @@ from pydantic_ai.exceptions import UserError
 from pydantic_ai.models import Model
 from pydantic_ai.providers import Provider, infer_provider_class
 from pydantic_ai_pax.config.api_keys import KeyReference, load_keys, prompt_api_key, resolve_key, save_key_connection
-from pydantic_ai_pax.config.credential_store import credentials_path, load_codex_credentials
-from pydantic_ai_pax.models import SignInCancelled, hosted
+from pydantic_ai_pax.config.credential_store import credentials_path, load_credentials
+from pydantic_ai_pax.models import COMPATIBLE, CONNECTIONS, DEPRECATED_CONNECTIONS, SignInCancelled, hosted
 from pydantic_ai_pax.models.profiles import account, parse_model
 from pydantic_ai_pax.plugins.keys import choose_key
 from pydantic_ai_pax.plugins.menus import Dialogs
-
-CONNECTIONS = ('openrouter', 'vllm')
-"""Providers whose profile is a full connection, signed in the way `/model add` connects them."""
 
 
 class KeyConnection(BaseModel):
@@ -68,12 +65,13 @@ KEY_VARIABLES = {
     'litellm': (),  # LiteLLM reads the key of the provider it routes to.
     'heroku': ('HEROKU_INFERENCE_KEY',),
     'huggingface': ('HF_TOKEN',),
+    'openrouter-decisions': ('OPENROUTER_API_KEY',),
     'vercel': ('VERCEL_AI_GATEWAY_API_KEY', 'VERCEL_OIDC_TOKEN'),
     'voyageai': ('VOYAGE_API_KEY',),
 }
 """Providers whose API key variables are not just `PROVIDER_API_KEY`."""
 
-KEYED_ELSEWHERE = ('openrouter', 'vllm', 'github-copilot', 'openai-codex')
+KEYED_ELSEWHERE = (*CONNECTIONS, 'github-copilot', 'openai-codex')
 """Providers Pax builds with the key `/model add` or `/login` saved, or a Codex sign-in, never a model's `api_key`."""
 
 
@@ -147,12 +145,12 @@ async def _connect(*, provider: str, name: str, console: Console) -> bool:
             return False
         await to_thread.run_sync(partial(openrouter.save_connection, connection, account=name))
         return True
-    from pydantic_ai_pax.models import vllm
+    from pydantic_ai_pax.models import compatible
 
-    server = await vllm.prompt_connection()
+    server = await compatible.prompt_connection(DEPRECATED_CONNECTIONS.get(provider, provider))
     if server is None:
         return False
-    await to_thread.run_sync(partial(vllm.save_connection, server, account=name))
+    await to_thread.run_sync(partial(compatible.save_connection, server, account=name))
     return True
 
 
@@ -200,7 +198,7 @@ def model(name: str, *, base_url: str | None = None, api_key: str | None = None)
     if key is not None:
         provider = build_provider(ref.provider, key=key, base_url=base_url)
         return hosted.model(f'{ref.provider}:{ref.name}', provider_factory=lambda _: provider)
-    raw = load_codex_credentials(account=ref.account)
+    raw = load_credentials(account=ref.account)
     if raw is None:
         if ref.profile is None and ref.provider in hosted.ENDPOINTS:
             return hosted.model(name, provider_factory=partial(build_provider, base_url=base_url))
@@ -237,7 +235,7 @@ def build_provider(provider: str, *, key: str | None = None, base_url: str | Non
 
 def takes_endpoint(provider: str) -> bool:
     """Whether `build_provider` can send `provider:` models to a `base_url`, as plugin providers' cannot."""
-    if provider.startswith('gateway/'):
+    if provider.startswith('gateway/') or provider in (*COMPATIBLE, *DEPRECATED_CONNECTIONS):
         return True
     try:
         return keyed_provider(provider, _url_argument(provider)) is not None

@@ -3,7 +3,7 @@
 The built-in `posthog` plugin: PostHog's hosted MCP server through harness `PostHog`.
 
 The personal API key is never kept in plugin settings, which are plaintext SQLite. It lives in `/keys`, and the
-plugin saves only the key's name, in the credential store beside the `vllm` and `openrouter` connections, so `/keys`
+plugin saves only the key's name, in the credential store beside the `openai-compatible` and `openrouter` connections, so `/keys`
 refuses to rename a key PostHog uses. The name is resolved on every request, so replacing the key in `/keys` reaches
 the next turn, and a deleted key fails the run instead of connecting without it.
 
@@ -220,7 +220,7 @@ class PostHogPlugin(Plugin[PostHogSettings]):
         if self.settings.auth == 'browser':
             await warn_if_signed_out(browser(self.settings), self.host.console)
             return
-        usable = _usable_key()
+        usable = await anyio.to_thread.run_sync(_usable_key, abandon_on_cancel=True)
         if isinstance(usable, str):
             # Loading anyway keeps the settings menu available; each run fails closed until a key is chosen.
             self.host.warn(usable)

@@ -179,6 +179,7 @@ class Terminal(Generic[DepsT, OutputT]):
             toolbar=lambda: self._shown().status.toolbar(width=self.console.width),
             steer=lambda text: self._shown().steer(text),
             run_now=lambda text: self._shown().run_now(text),
+            selected=lambda spans: self._shown().select(spans),
             transcript=self.transcript,
             chords={
                 'ctrl-x ctrl-s': lambda: self._shown().speculation.toggle(),

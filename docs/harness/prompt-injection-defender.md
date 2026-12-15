@@ -88,8 +88,10 @@ replaces the rejected result before the model sees it.
 - `semantic_detection`: add local ML classification beyond known patterns. This
   requires the `prompt-injection-defender-ml` extra. On Python 3.15 that extra
   installs pattern detection only, until ONNX Runtime publishes Python 3.15 wheels.
-- `tool_filter`: classify all tools, selected tool names, or tools accepted by a
-  [`ToolSelector`][pydantic_ai.tools.ToolSelector].
+- `tools`: classify all tools, selected tool names, or tools accepted by a
+  [`ToolSelector`][pydantic_ai.tools.ToolSelector]. `tool_filter` is its
+  deprecated name and still works, with a warning.
+  A run that never had a tool named in a `tools` list warns when it ends, naming it, as a typo or a toolset prefix would otherwise leave those calls unscanned with no sign.
 - `on_detection`: run a sync or async callback for each flagged verdict. A
   `ToolReturn` can produce separate verdicts for its return value and additional
   content items. An exception from the callback fails the run.
@@ -197,6 +199,8 @@ zero-duration `prompt_injection flagged` span, with or without `on_detection` an
   the instrumentation includes content
 
 The tool result text is not recorded. Clean results emit no span.
+
+Each run, whether it succeeds or fails, ends with a `prompt_injection coverage` span whose `pydantic_ai.prompt_injection.matched_calls` is how many tool results `tools` matched in that run.
 
 ## Scope and limitations
 

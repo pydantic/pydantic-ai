@@ -429,6 +429,16 @@ compacted history, and retention may delete older ones.
   replay-suppression keys through snapshot pruning; `{table}_tool_effects`
   upserts per `(run_id, tool_call_id)`. Timestamps and JSON are `TEXT`.
 
+`from_spec(backend='file')` and `from_spec(backend='sqlite')` default to
+`.pydantic-ai-harness/step-persistence` and
+`.pydantic-ai-harness/step-persistence.db`, which `FileSystem`'s default
+read-only patterns cover (see its [security
+model](https://pydantic.dev/docs/ai/harness/filesystem/#security-model));
+`Shell` can still write there. It is git-ignored only once another harness
+capability has created `.pydantic-ai-harness/.gitignore`. A store at the old
+`.step-persistence` or `.step-persistence.db` default stays in use until the new
+one exists.
+
 All implement the async `StepStore` protocol. File and SQLite I/O runs through
 `anyio.to_thread`, so hooks never block the event loop; Mongo and Postgres are
 natively async.
