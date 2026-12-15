@@ -704,6 +704,8 @@ class SessionPlugins(Generic[DepsT]):
         binding = process_plugins.bind(name, self) if process else HostBinding(self)
 
         overrides = self._settings_overrides.get(name)
+        # Pax's own declaration only: a repository's is not the user's to trust as a default.
+        shipped = self._process.builtin.get(name)
 
         def save(settings: dict[str, JsonValue]) -> None:
             assert host is not None, 'settings are saved once the plugin is built'
@@ -734,6 +736,9 @@ class SessionPlugins(Generic[DepsT]):
             name=entry.name,
             console=self._console,
             settings=declaration.settings,
+            default_settings=shipped.settings
+            if shipped is not None and shipped.factory == declaration.factory
+            else None,
             full_screen=(lambda: here().full_screen()) if process else self._full_screen,
             conversation=self._conversation,
             settings_database=self._process.store.path,

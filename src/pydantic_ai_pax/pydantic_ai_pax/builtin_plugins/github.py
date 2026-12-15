@@ -22,6 +22,7 @@ from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator
 from pydantic_ai.capabilities import AgentCapability
 from pydantic_ai.exceptions import UserError
 from pydantic_ai_harness.github import GITHUB_MCP_URL, GitHub
+from pydantic_ai_pax.commands import Command
 from pydantic_ai_pax.config.api_keys import KeyReference, SavedKey, load_keys
 from pydantic_ai_pax.gh_cli import GhLogin, GhToken, gh_host, gh_token, start_login
 from pydantic_ai_pax.plugins import DepsT, Plugin, PluginHost, SessionStart
@@ -92,6 +93,26 @@ class GitHubPlugin(Plugin[GitHubSettings, DepsT]):
                 include_instructions=settings.include_instructions,
             ),
         )
+
+    def get_commands(self) -> Sequence[Command]:
+        return (
+            Command.subcommands(
+                'github',
+                'Show where GitHub gets its token (/github status); settings: /plugins configure github.',
+                {'status': self._status},
+                default='status',
+                during_turn=True,
+            ),
+        )
+
+    async def _status(self) -> str:
+        settings = self.current_settings()
+        problem = await anyio.to_thread.run_sync(_token_problem, settings, abandon_on_cancel=True)
+        if problem is not None:
+            return f'GitHub has no token: {problem} {SETUP}'
+        if settings.login == 'key':
+            return f'GitHub uses {settings.token.name} from /keys.'
+        return f'GitHub uses the GitHub CLI login for {gh_host(settings.url)}.'
 
     def settings_menu(self) -> SettingsMenu:
         source = GitHubSource(self.host)
