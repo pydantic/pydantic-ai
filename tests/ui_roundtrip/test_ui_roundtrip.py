@@ -29,8 +29,10 @@ the app the saved entries' ids without adding them to its messages, and its retr
 `test_conversation_store_regenerate_after_reload` retries from a client hydrated with `dump_messages()`, as after a
 page reload, and checks that the retry still replaces the stored turn.
 
-Properties 1 and 2 compare histories after the adapter's `sanitize_messages()`, so parts the server owns and
-never trusts from a client (its system prompt, by default) count as kept. The projection drops only part fields
+Properties 1 and 2 compare histories after the adapter's `sanitize_messages()`. A server-owned system prompt that a
+client sends back is lowered to framed user-level data there, and a stream doesn't return it to the client at all, so
+those two cases are listed as known gaps (`_SERVER_OWN_SYSTEM_PROMPT`, `_SERVER_ENQUEUED_PROMPT_LOWERED`) rather than
+counted as kept. The projection drops only part fields
 that never reach the model, `timestamp` and `metadata`, and the message-level ids and timestamps a reload re-mints.
 
 Python ports of the client reducers are no substitute: one ignored an event the real AG-UI client handles,
