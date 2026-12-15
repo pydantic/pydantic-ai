@@ -823,19 +823,22 @@ async def test_shell_checks_supplied_capabilities_with_an_opaque_agent(tmp_path:
     await shell.loader.close('exit')
 
 
-async def test_failed_shared_attach_rolls_back_the_follower(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize('shared', [False, True])
+async def test_failed_mode_write_restores_displaced_commands(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, shared: bool
+) -> None:
     """A local persistence failure triggers the rollback, not a provider response."""
-    _, [owner, follower] = live(tmp_path, sessions=2)
+    _, [owner, target] = live(tmp_path, sessions=2)
     await owner.loader.load_all()
-    await follower.loader.load_all()
-    await follower.prompt('Before')
+    await target.loader.load_all()
+    await target.prompt('Before')
     original = Command(name='hello', description='Original', handler=lambda _: '', overridable=True)
-    follower.commands.register(original)
+    target.commands.register(original)
     write(
-        owner,
+        owner if shared else target,
         greeter()
-        + """
-    scope = 'process'
+        + f"""
+    scope = '{'process' if shared else 'session'}'
     def get_commands(self):
         from pydantic_ai_pax.commands import Command
         return (Command(name='hello', description='Replacement', handler=lambda _: ''),)
@@ -846,15 +849,20 @@ async def test_failed_shared_attach_rolls_back_the_follower(tmp_path: Path, monk
         raise OSError('Cannot persist mode')
 
     monkeypatch.setattr(owner.store, 'defer_plugin', fail)
-    await owner.loader.enable('greeter')
-    shared = owner.loader.loaded('greeter')
-    assert shared is not None
-    assert follower.loader.loaded('greeter') is None
-    assert not follower.loader.run_capabilities()
-    assert follower.commands.get('hello') is original
-    with pytest.raises(PluginError, match='Cannot persist mode'):
-        await follower.loader.attach('greeter', shared)
-    await follower.loader.close('exit')
+    if shared:
+        await owner.loader.enable('greeter')
+        loaded = owner.loader.loaded('greeter')
+        assert loaded is not None
+        assert target.loader.loaded('greeter') is None
+        with pytest.raises(PluginError, match='Cannot persist mode'):
+            await target.loader.attach('greeter', loaded)
+    else:
+        with pytest.raises(PluginError, match='Cannot persist mode'):
+            await target.loader.enable('greeter')
+    assert target.loader.loaded('greeter') is None
+    assert not target.loader.run_capabilities()
+    assert target.commands.get('hello') is original
+    await target.loader.close('exit')
     await owner.loader.close('exit')
 
 

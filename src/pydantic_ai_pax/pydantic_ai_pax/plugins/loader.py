@@ -35,7 +35,7 @@ from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import RunContext
 from pydantic_ai.toolsets import AbstractToolset, CombinedToolset, FunctionToolset
 from pydantic_ai_harness.ask_user import AskUserRequest, AskUserResponse
-from pydantic_ai_pax.commands import SESSION_PLUGINS_USAGE, Commands, added_plugin
+from pydantic_ai_pax.commands import SESSION_PLUGINS_USAGE, Command, Commands, added_plugin
 from pydantic_ai_pax.config import PluginSettings
 from pydantic_ai_pax.config.features import CAPABILITY_REQUIREMENTS
 from pydantic_ai_pax.config.plugin_requirements import (
@@ -866,6 +866,7 @@ class SessionPlugins(Generic[DepsT]):
         plugin: Plugin[BaseModel, DepsT] | None = None
         loaded: LoadedPlugin[DepsT] | None = None
         module: ModuleType | None = None
+        displaced: list[Command] = []
         try:
             with handling(self.live_session):
                 module = self._process.import_module(name, entry.declaration, fresh=fresh)
@@ -880,7 +881,7 @@ class SessionPlugins(Generic[DepsT]):
                 activating = False
                 await plugin.prepare()
                 loaded = collect(plugin)
-                self._register(loaded)
+                displaced = self._register(loaded)
                 entry.loaded = loaded
                 self._loaded[name] = loaded
                 if process:
@@ -888,10 +889,10 @@ class SessionPlugins(Generic[DepsT]):
                 await loaded.dispatch(replace(self._session_start(), reason=reason))
                 self._note_mode(name)
         except asyncio.CancelledError:
-            await self._failed_load(entry, plugin, loaded, module)
+            await self._failed_load(entry, plugin, loaded, module, displaced)
             raise
         except Exception as exc:
-            await self._failed_load(entry, plugin, loaded, module)
+            await self._failed_load(entry, plugin, loaded, module, displaced)
             entry.error = f'{type(exc).__name__}: {exc}'
             if activating and isinstance(exc, ValidationError | CapabilitySettingsError):
                 raise PluginSettingsError(name, exc) from exc
@@ -981,14 +982,22 @@ class SessionPlugins(Generic[DepsT]):
         )
         return host
 
-    def _register(self, loaded: LoadedPlugin[DepsT]) -> None:
+    def _register(self, loaded: LoadedPlugin[DepsT]) -> list[Command]:
         """Add the plugin's commands to this session's, warning about any an earlier command hides."""
+        names = {command.name for command in loaded.commands}
+        displaced = [command for command in self._commands if command.name in names]
         for hidden in self._commands.register_many(loaded.commands):
             self._console.print(
                 f'/{hidden.name} ({hidden.description}) is hidden by another /{hidden.name} command.',
                 style=theme.color(theme.WARNING),
                 markup=False,
             )
+
+        return displaced
+
+    def _rollback(self, entry: PluginEntry[DepsT], displaced: list[Command]) -> None:
+        self._drop(entry)
+        self._commands.register_many(command for command in displaced if command.name not in self._commands)
 
     async def _unload_included(self, entry: PluginEntry[DepsT], loaded: LoadedPlugin[DepsT]) -> None:
         included = _includes(entry.declaration.factory, loaded)
@@ -1006,15 +1015,14 @@ class SessionPlugins(Generic[DepsT]):
         entry = next((entry for entry in self.entries() if entry.name == name), None)
         if entry is None or entry.loaded is not None:
             return
-        previous = tuple(self._commands)
+        displaced: list[Command] = []
         try:
-            self._register(loaded)
+            displaced = self._register(loaded)
             entry.loaded = loaded
             self._loaded[name] = loaded
             self._note_mode(name)
         except Exception as exc:
-            self._drop(entry)
-            self._commands.register_many(command for command in previous if command.name not in self._commands)
+            self._rollback(entry, displaced)
             entry.error = f'{type(exc).__name__}: {exc}'
             raise PluginError(name, exc) from exc
         entry.error = None
@@ -1088,6 +1096,7 @@ class SessionPlugins(Generic[DepsT]):
         plugin: Plugin[BaseModel, DepsT] | None,
         loaded: LoadedPlugin[DepsT] | None,
         module: ModuleType | None,
+        displaced: list[Command],
     ) -> None:
         """Give a plugin that was built the `session_end` it would get on unload, then drop it and its drop-in `module`."""
         try:
@@ -1107,7 +1116,7 @@ class SessionPlugins(Generic[DepsT]):
                 if (error := cleanup.result()) is not None:
                     self._report(entry.name, error, SessionEnd)
         finally:
-            self._drop(entry)
+            self._rollback(entry, displaced)
             self._process.forget_shared(entry.name, loaded=loaded)
             forget_file(module)
         await checkpoint()
