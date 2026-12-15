@@ -7,13 +7,17 @@ import ntpath
 import posixpath
 import shlex
 import uuid
-from collections.abc import Mapping, Sequence
-from contextlib import suppress
+from collections.abc import Generator, Mapping, Sequence
+from contextlib import contextmanager, suppress
 from typing import Literal, Protocol, cast
 
 import anyio
+from opentelemetry.trace import INVALID_SPAN, Span
+from opentelemetry.util.types import AttributeValue
 from typing_extensions import get_protocol_members
 
+from pydantic_ai._run_context import get_current_run_context
+from pydantic_ai._telemetry import open_core_span
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import Authority
 
@@ -624,6 +628,24 @@ class Workspace(WorkspaceBackend):
         backend = self._backend
         if not isinstance(backend, SupportsCommands):
             raise UserError('This workspace does not support command execution.')
+        content: dict[str, AttributeValue] = (
+            {'process.command_line': command} if isinstance(command, str) else {'process.command_args': list(command)}
+        )
+        with self._span('run', content=content) as span:
+            result = await self._run_on_backend(backend, command, shell=shell, env=env, timeout=timeout, cwd=cwd)
+            span.set_attribute('process.exit.code', result.exit_code)
+            return result
+
+    async def _run_on_backend(
+        self,
+        backend: SupportsCommands,
+        command: WorkspaceCommand,
+        *,
+        shell: bool,
+        env: Mapping[str, str] | None,
+        timeout: float | None,
+        cwd: str | None,
+    ) -> CommandResult:
         if cwd is None:
             return await backend.run(command, shell=shell, env=env, timeout=timeout)
         if isinstance(backend, Workspace):
@@ -685,29 +707,67 @@ class Workspace(WorkspaceBackend):
         paths = self.paths
         return paths.isabs(path) and (self.platform == 'posix' or paths.splitdrive(path)[0] != '')
 
+    @contextmanager
+    def _span(self, operation: str, *, content: Mapping[str, AttributeValue]) -> Generator[Span]:
+        """Open `workspace {operation}` on the tracer of the run making the call.
+
+        Only the innermost layer, the one that calls the backend, opens it, so wrappers around it add no copies. The
+        run is the current run context: the run whose hook or tool made the call, also when several runs share the
+        workspace. A call outside a run, such as on `result.workspace` after it, records nothing.
+        """
+        backend = self._backend
+        run = get_current_run_context()
+        if run is None or isinstance(backend, Workspace | UnavailableWorkspace):
+            yield INVALID_SPAN
+            return
+        with open_core_span(run, f'workspace {operation}', content=content) as span:
+            try:
+                yield span
+            finally:
+                # Read at the end: a sandbox backend creates its environment, and gets its ref, on its first call.
+                if span.is_recording() and (ref := backend.ref) is not None:
+                    span.set_attributes(
+                        {'pydantic_ai.workspace.provider': ref.provider, 'pydantic_ai.workspace.id': ref.id}
+                    )
+
     async def read_bytes(self, path: str) -> bytes:
         """Read a file's contents as bytes."""
-        return await self._filesystem.read_bytes(await self.resolve(path))
+        path = await self.resolve(path)
+        with self._span('read_bytes', content={'file.path': path}) as span:
+            data = await self._filesystem.read_bytes(path)
+            span.set_attribute('file.size', len(data))
+            return data
 
     async def write_bytes(self, path: str, data: bytes) -> None:
         """Write bytes to a file, creating missing parents and replacing existing contents."""
-        await self._filesystem.write_bytes(await self.resolve(path), data)
+        path = await self.resolve(path)
+        with self._span('write_bytes', content={'file.path': path}) as span:
+            span.set_attribute('file.size', len(data))
+            await self._filesystem.write_bytes(path, data)
 
     async def stat(self, path: str) -> FileEntry:
         """Return metadata for a file or directory."""
-        return await self._filesystem.stat(await self.resolve(path))
+        path = await self.resolve(path)
+        with self._span('stat', content={'file.path': path}):
+            return await self._filesystem.stat(path)
 
     async def list_dir(self, path: str) -> Sequence[FileEntry]:
         """List the entries of a directory (non-recursive)."""
-        return await self._filesystem.list_dir(await self.resolve(path))
+        path = await self.resolve(path)
+        with self._span('list_dir', content={'file.path': path}):
+            return await self._filesystem.list_dir(path)
 
     async def make_dir(self, path: str) -> None:
         """Create a directory, including missing parents."""
-        await self._filesystem.make_dir(await self.resolve(path))
+        path = await self.resolve(path)
+        with self._span('make_dir', content={'file.path': path}):
+            await self._filesystem.make_dir(path)
 
     async def remove(self, path: str) -> None:
         """Remove a file, or a directory and its contents."""
-        await self._filesystem.remove(await self.resolve(path))
+        path = await self.resolve(path)
+        with self._span('remove', content={'file.path': path}):
+            await self._filesystem.remove(path)
 
     async def move(self, src: str, dst: str) -> None:
         """Move or rename a file or directory to `dst`, replacing a file there.
@@ -1009,7 +1069,9 @@ class Workspace(WorkspaceBackend):
 
     async def exists(self, path: str) -> bool:
         """Whether a file or directory exists at the path."""
-        return await self._filesystem.exists(await self.resolve(path))
+        path = await self.resolve(path)
+        with self._span('exists', content={'file.path': path}):
+            return await self._filesystem.exists(path)
 
     async def realpath(self, path: str) -> str:
         """Follow every symlink in `path` in the environment, like `os.path.realpath(path, strict=False)`.
@@ -1028,11 +1090,14 @@ class Workspace(WorkspaceBackend):
             # Joined, not normalized: `link/..` must climb from the link's target, not cancel out.
             path = paths.join(await self.working_dir(), path)
         backend = self._backend
-        if isinstance(backend, SupportsRealpath):
+        if isinstance(backend, Workspace):
             return await backend.realpath(path)
-        if isinstance(backend, SupportsCommands):
-            return await _ShellFilesystem(backend).realpath(path)
-        return paths.normpath(path)
+        with self._span('realpath', content={'file.path': path}):
+            if isinstance(backend, SupportsRealpath):
+                return await backend.realpath(path)
+            if isinstance(backend, SupportsCommands):
+                return await _ShellFilesystem(backend).realpath(path)
+            return paths.normpath(path)
 
     async def read_text(self, path: str, *, encoding: str = 'utf-8') -> str:
         """Read a file as text; undecodable bytes raise `UnicodeDecodeError`."""

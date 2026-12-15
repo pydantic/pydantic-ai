@@ -1,7 +1,7 @@
-"""Spans for workspace operations, and for the shell commands behind file operations on command-only backends.
+"""Spans for calls on a run's workspace.
 
-These are unit tests, not VCR tests: what they check is span attributes and the `INVALID_SPAN` branches,
-which no provider response can show, so the runs use `TestModel`.
+These are unit tests, not VCR tests: what they check is span attributes and the cases that record nothing, which no
+provider response can show, so the runs use `TestModel`.
 """
 
 from __future__ import annotations
@@ -17,7 +17,7 @@ from inline_snapshot import snapshot
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import AbstractCapability, LocalWorkspace
 from pydantic_ai.models.test import TestModel
-from pydantic_ai.workspaces import LocalWorkspaceBackend, Workspace
+from pydantic_ai.workspaces import LocalWorkspaceBackend, ReadOnlyWorkspace, Workspace
 
 from .conftest import Instrumented, try_import
 from .workspace_fakes import RunOnlyWorkspaceBackend
@@ -31,7 +31,7 @@ pytestmark = pytest.mark.skipif(not otel_sdk_installed(), reason='opentelemetry-
 
 
 def workspace_spans(exporter: InMemorySpanExporter, root: Path) -> list[dict[str, object]]:
-    """The workspace spans in start order, indented under the operation that ran them, with `root` written as `<root>`.
+    """The workspace spans in start order, indented under the workspace span they ran in, with `root` as `<root>`.
 
     The workspace's identity is left out: `test_operations_are_traced` checks it once.
     """
@@ -66,11 +66,13 @@ def file_agent(capabilities: Sequence[AbstractCapability[object]] = ()) -> Agent
 
     @agent.tool
     async def use_files(ctx: RunContext[object]) -> str:
-        await ctx.workspace.write_text('notes.txt', 'hello')
-        text = await ctx.workspace.read_text('notes.txt')
+        await ctx.workspace.make_dir('docs')
+        await ctx.workspace.write_text('docs/notes.txt', 'hello')
+        text = await ctx.workspace.read_text('docs/notes.txt')
+        await ctx.workspace.list_dir('docs')
+        await ctx.workspace.realpath('docs')
         assert not await ctx.workspace.exists('missing.txt')
-        with pytest.raises(FileNotFoundError):
-            await ctx.workspace.stat('missing.txt')
+        await ctx.workspace.remove('docs')
         result = await ctx.workspace.run(['sh', '-c', 'exit 3'])
         await ctx.workspace.run('exit 4', shell=True)
         return f'{text} {result.exit_code}'
@@ -84,17 +86,23 @@ async def test_operations_are_traced(tmp_path: Path, include_content: bool, inst
     await file_agent(capabilities=[LocalWorkspace(tmp_path), instrumentation]).run('go')
 
     expected = {True: snapshot([
-        {'name': 'workspace write_bytes', 'status': 'UNSET', 'file.size': 5, 'file.path': '<root>/notes.txt'},
-        {'name': 'workspace read_bytes', 'status': 'UNSET', 'file.path': '<root>/notes.txt', 'file.size': 5},
+        {'name': 'workspace make_dir', 'status': 'UNSET', 'file.path': '<root>/docs'},
+        {'name': 'workspace write_bytes', 'status': 'UNSET', 'file.path': '<root>/docs/notes.txt', 'file.size': 5},
+        {'name': 'workspace read_bytes', 'status': 'UNSET', 'file.path': '<root>/docs/notes.txt', 'file.size': 5},
+        {'name': 'workspace list_dir', 'status': 'UNSET', 'file.path': '<root>/docs'},
+        {'name': 'workspace realpath', 'status': 'UNSET', 'file.path': '<root>/docs'},
         {'name': 'workspace exists', 'status': 'UNSET', 'file.path': '<root>/missing.txt'},
-        {'name': 'workspace stat', 'status': 'UNSET', 'file.path': '<root>/missing.txt'},
+        {'name': 'workspace remove', 'status': 'UNSET', 'file.path': '<root>/docs'},
         {'name': 'workspace run', 'status': 'UNSET', 'process.command_args': ('sh', '-c', 'exit 3'), 'process.exit.code': 3},
         {'name': 'workspace run', 'status': 'UNSET', 'process.command_line': 'exit 4', 'process.exit.code': 4},
     ]), False: snapshot([
+        {'name': 'workspace make_dir', 'status': 'UNSET'},
         {'name': 'workspace write_bytes', 'status': 'UNSET', 'file.size': 5},
         {'name': 'workspace read_bytes', 'status': 'UNSET', 'file.size': 5},
+        {'name': 'workspace list_dir', 'status': 'UNSET'},
+        {'name': 'workspace realpath', 'status': 'UNSET'},
         {'name': 'workspace exists', 'status': 'UNSET'},
-        {'name': 'workspace stat', 'status': 'UNSET'},
+        {'name': 'workspace remove', 'status': 'UNSET'},
         {'name': 'workspace run', 'status': 'UNSET', 'process.exit.code': 3},
         {'name': 'workspace run', 'status': 'UNSET', 'process.exit.code': 4},
     ])}  # fmt: skip
@@ -110,42 +118,29 @@ async def test_operations_are_traced(tmp_path: Path, include_content: bool, inst
     } == {('local', str(tmp_path))}
 
 
-async def test_shell_filesystem_commands_are_traced_without_their_text(
-    tmp_path: Path, instrumented: Instrumented
-) -> None:
-    """A command-only backend's file operation shows each command it ran, but never the command, which carries the data.
-
-    Even with content on: the command can hold the file's contents.
-    """
+async def test_wrappers_and_shell_commands_add_no_spans(tmp_path: Path, instrumented: Instrumented) -> None:
+    """One span per call: a wrapper around the workspace, and the shell commands a command-only backend runs for a
+    file operation, add none, so no command text, which can carry the file's contents, is recorded."""
     instrumentation, exporter = instrumented(True)
     agent = Agent(TestModel(call_tools=['read_large_file']), capabilities=[instrumentation])
     data = 'x' * 70_000
+    (tmp_path / 'large.txt').write_text(data)
 
     @agent.tool
     async def read_large_file(ctx: RunContext[object]) -> int:
-        await ctx.workspace.write_text('large.txt', data)
         return len(await ctx.workspace.read_text('large.txt'))
 
-    await agent.run('go', workspace=RunOnlyWorkspaceBackend(LocalWorkspaceBackend(tmp_path)))
+    await agent.run(
+        'go', workspace=ReadOnlyWorkspace(Workspace(RunOnlyWorkspaceBackend(LocalWorkspaceBackend(tmp_path))))
+    )
 
-    spans = workspace_spans(exporter, tmp_path)
-    assert [{k: v for k, v in span.items() if k in ('name', 'pydantic_ai.workspace.command.step')} for span in spans] == snapshot([
-        {'name': 'workspace write_bytes'},
-        {'name': '  workspace run', 'pydantic_ai.workspace.command.step': 'realpath'},
-        {'name': '  workspace run', 'pydantic_ai.workspace.command.step': 'write_chunk'},
-        {'name': '  workspace run', 'pydantic_ai.workspace.command.step': 'write_chunk'},
-        {'name': '  workspace run', 'pydantic_ai.workspace.command.step': 'commit'},
-        {'name': 'workspace read_bytes'},
-        {'name': '  workspace run', 'pydantic_ai.workspace.command.step': 'stat'},
-        {'name': '  workspace run', 'pydantic_ai.workspace.command.step': 'read_chunk'},
-        {'name': '  workspace run', 'pydantic_ai.workspace.command.step': 'read_chunk'},
-    ])  # fmt: skip
-    assert not any(key.startswith('process.command') for span in spans for key in span)
+    assert workspace_spans(exporter, tmp_path) == snapshot(
+        [{'name': 'workspace read_bytes', 'status': 'UNSET', 'file.path': '<root>/large.txt', 'file.size': 70000}]
+    )
     assert all(data[:100] not in str(span.attributes) for span in exporter.get_finished_spans())
 
 
-async def test_a_failed_run_is_an_error(tmp_path: Path, instrumented: Instrumented) -> None:
-    """Only file lookups treat a missing file as an answer: a command that never started is a failure."""
+async def test_a_failed_call_is_an_error_without_its_message(tmp_path: Path, instrumented: Instrumented) -> None:
     instrumentation, exporter = instrumented(False)
     agent = Agent(TestModel(call_tools=['fail']), capabilities=[LocalWorkspace(tmp_path), instrumentation])
 
@@ -157,17 +152,23 @@ async def test_a_failed_run_is_an_error(tmp_path: Path, instrumented: Instrument
 
     await agent.run('go')
 
-    [span] = [span for span in exporter.get_finished_spans() if span.name == 'workspace run']
-    assert span.status.status_code.name == 'ERROR'
-    [event] = [event for event in span.events if event.name == 'exception']
-    assert str((event.attributes or {})['exception.type']).endswith('FileNotFoundError')
-    assert 'exception.message' not in (event.attributes or {})
+    # The missing `cwd` is found by a `stat` inside the `run` call.
+    assert workspace_spans(exporter, tmp_path) == snapshot(
+        [
+            {'name': 'workspace run', 'status': 'ERROR', 'error.type': 'FileNotFoundError'},
+            {'name': '  workspace stat', 'status': 'ERROR', 'error.type': 'FileNotFoundError'},
+        ]
+    )
+    for span in exporter.get_finished_spans():
+        for event in span.events:
+            assert 'exception.message' not in (event.attributes or {})
 
 
 async def test_nothing_is_traced_without_instrumentation_or_outside_the_run(
     tmp_path: Path, instrumented: Instrumented
 ) -> None:
-    """A sub-agent without instrumentation emits nothing, even inside an instrumented run, and neither does the workspace afterwards."""
+    """A sub-agent without instrumentation records nothing, even inside an instrumented run, and neither does the
+    workspace after the run."""
     instrumentation, exporter = instrumented(False)
     sub_agent = file_agent()
     agent = Agent(TestModel(call_tools=['delegate']), capabilities=[instrumentation])
@@ -175,18 +176,17 @@ async def test_nothing_is_traced_without_instrumentation_or_outside_the_run(
     @agent.tool
     async def delegate(ctx: RunContext[object]) -> str:
         await sub_agent.run('go', workspace=ctx.workspace)
-        assert await ctx.workspace.exists('notes.txt')
+        assert not await ctx.workspace.exists('docs')
         return 'done'
 
     result = await agent.run('go', workspace=LocalWorkspaceBackend(tmp_path))
-    assert await result.workspace.exists('notes.txt')
-    await Workspace(LocalWorkspaceBackend(tmp_path)).read_text('notes.txt')
+    assert not await result.workspace.exists('docs')
 
     assert [span['name'] for span in workspace_spans(exporter, tmp_path)] == ['workspace exists']
 
 
 async def test_concurrent_runs_sharing_a_workspace_trace_separately(tmp_path: Path, instrumented: Instrumented) -> None:
-    """Two runs with their own providers, interleaving calls on one `Workspace`, each record only their own."""
+    """Two runs with their own tracers, interleaving calls on one `Workspace`, each record only their own."""
     workspace = Workspace(LocalWorkspaceBackend(tmp_path))
     exporters: list[InMemorySpanExporter] = []
 

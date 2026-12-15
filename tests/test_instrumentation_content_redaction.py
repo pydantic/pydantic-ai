@@ -160,6 +160,8 @@ SECRETS = {
     'tool_return_metadata': 'SENTINEL-metadata-note',
     'nested_tool_return': 'SENTINEL-nested-tool-return',
     'nested_tool_return_metadata': 'SENTINEL-nested-metadata-note',
+    'workspace_path': 'SENTINEL-workspace-path',
+    'workspace_command': 'SENTINEL-workspace-command',
 }
 
 
@@ -206,6 +208,26 @@ async def test_workspace_identity_is_recorded_without_content(tmp_path: Path) ->
     assert attributes is not None
     assert attributes['pydantic_ai.workspace.provider'] == 'local'
     assert attributes['pydantic_ai.workspace.id'] == str(tmp_path)
+
+
+@pytest.mark.parametrize('include_content', [True, False])
+async def test_no_content_reaches_telemetry_from_workspace_calls(tmp_path: Path, include_content: bool) -> None:
+    """The file path and command of a call on the run's workspace."""
+    settings, exporter = redacted_setup(include_content)
+    agent = Agent(
+        TestModel(call_tools=['use_workspace']),
+        capabilities=[LocalWorkspace(tmp_path), Instrumentation(settings=settings)],
+    )
+
+    @agent.tool
+    async def use_workspace(ctx: RunContext[object]) -> str:
+        await ctx.workspace.write_text(SECRETS['workspace_path'], 'data')
+        await ctx.workspace.run(f'true {SECRETS["workspace_command"]}', shell=True)
+        return 'done'
+
+    await agent.run('go')
+
+    check(exporter, include_content, {'workspace_path', 'workspace_command'})
 
 
 async def test_span_metadata_keys_copy_only_the_named_keys_without_content() -> None:
