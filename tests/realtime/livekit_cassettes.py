@@ -28,6 +28,7 @@ from .ws_cassettes import realtime_cassette_plan, scrub_cassette_value
 
 with try_import() as imports_successful:
     import yaml
+    from livekit import rtc
 
     from pydantic_ai.realtime.fishaudio_agents import (
         FishAudioAgentsRealtimeModel,
@@ -35,6 +36,7 @@ with try_import() as imports_successful:
         _AudioChunkEvent,  # pyright: ignore[reportPrivateUsage]
         _DataEvent,  # pyright: ignore[reportPrivateUsage]
         _DisconnectEvent,  # pyright: ignore[reportPrivateUsage]
+        _LiveKitRoomTransport,  # pyright: ignore[reportPrivateUsage]
         _LiveKitTransport,  # pyright: ignore[reportPrivateUsage]
         _ReconnectEvent,  # pyright: ignore[reportPrivateUsage]
         _TranscriptionEvent,  # pyright: ignore[reportPrivateUsage]
@@ -124,7 +126,10 @@ class _LiveKitRecordingTransport:
 
     async def publish_data(self, payload: bytes, *, topic: str) -> None:
         data = scrub_cassette_value(json.loads(payload.decode('utf-8')))
-        self._interactions.append({'direction': 'sent', 'kind': 'data', 'topic': topic, 'payload': data})
+        entry: dict[str, Any] = {'direction': 'sent', 'kind': 'data', 'topic': topic, 'payload': data}
+        if isinstance(self._inner, _LiveKitRoomTransport) and self._inner.agent_identity is not None:
+            entry['destination_identities'] = [_AGENT_IDENTITY_PLACEHOLDER]
+        self._interactions.append(entry)
         await self._inner.publish_data(payload, topic=topic)
 
     async def send_audio(self, pcm: bytes) -> None:
@@ -182,11 +187,13 @@ class _LiveKitRecordingTransport:
         self._saved = True
         dest = anyio.Path(self._cassette_path)
         await dest.parent.mkdir(parents=True, exist_ok=True)
-        document = {
+        document: dict[str, Any] = {
             'version': 1,
             'local_identity': _LOCAL_IDENTITY_PLACEHOLDER,
             'interactions': self._interactions,
         }
+        if isinstance(self._inner, _LiveKitRoomTransport) and self._inner.agent_kind is not None:
+            document['agent_kind'] = rtc.ParticipantKind.Name(self._inner.agent_kind)
         await dest.write_text(
             yaml.safe_dump(document, sort_keys=False, allow_unicode=True),
             encoding='utf-8',
@@ -202,9 +209,12 @@ class _LiveKitRecordingTransport:
 class _LiveKitReplayTransport:
     """Replay a recorded LiveKit transport cassette, validating outbound sends as they occur."""
 
-    def __init__(self, *, local_identity: str, interactions: list[dict[str, Any]]) -> None:
+    def __init__(
+        self, *, local_identity: str, interactions: list[dict[str, Any]], agent_kind: str | None = None
+    ) -> None:
         self._local_identity = local_identity
         self._interactions = list(interactions)
+        self._agent_kind = agent_kind
         self._position = 0
         self._remaining_count = 0
         self._condition = asyncio.Condition()
@@ -212,11 +222,19 @@ class _LiveKitReplayTransport:
         self._reconnecting = False
         self._closed = False
 
+    @property
+    def agent_kind(self) -> str | None:
+        return self._agent_kind
+
     @classmethod
     async def from_path(cls, cassette_path: Path) -> _LiveKitReplayTransport:
         text = await anyio.Path(cassette_path).read_text(encoding='utf-8')
         raw = yaml.safe_load(text)
-        return cls(local_identity=raw['local_identity'], interactions=raw['interactions'])
+        return cls(
+            local_identity=raw['local_identity'],
+            interactions=raw['interactions'],
+            agent_kind=raw.get('agent_kind'),
+        )
 
     @property
     def local_identity(self) -> str:

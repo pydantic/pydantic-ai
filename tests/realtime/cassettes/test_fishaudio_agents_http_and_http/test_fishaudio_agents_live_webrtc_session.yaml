@@ -10,14 +10,11 @@ interactions:
 - direction: received
   kind: audio
   pcm_b64: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
-  count: 48
-- direction: received
-  kind: agent_state
-  state: speaking
+  count: 59
 - direction: received
   kind: transcription
   participant_identity: agent_remote
-  segment_id: SG_57f507da-f61
+  segment_id: SG_aa326597-b91
   text: Hello!
   is_final: false
   is_delta: true
@@ -25,12 +22,18 @@ interactions:
   stream_closed: false
 - direction: received
   kind: audio
+  pcm_b64: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQA=
+- direction: received
+  kind: agent_state
+  state: speaking
+- direction: received
+  kind: audio
   pcm_b64: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
   count: 52
 - direction: received
   kind: transcription
   participant_identity: agent_remote
-  segment_id: SG_57f507da-f61
+  segment_id: SG_aa326597-b91
   text: ' Ready'
   is_final: false
   is_delta: true
@@ -38,12 +41,12 @@ interactions:
   stream_closed: false
 - direction: received
   kind: audio
-  pcm_b64: SAouDKYNzw6UD6oP0Q7tDD4KTgfJBBMDQQIjAhgCOgE=
+  pcm_b64: +dBgwHSziqixnneWWpKYlBGeoq3KwILV8um7/NMMmhk=
   count: 26
 - direction: received
   kind: transcription
   participant_identity: agent_remote
-  segment_id: SG_57f507da-f61
+  segment_id: SG_aa326597-b91
   text: ' to'
   is_final: false
   is_delta: true
@@ -51,12 +54,12 @@ interactions:
   stream_closed: false
 - direction: received
   kind: audio
-  pcm_b64: VgCGAKcAxQDkAAcBIQEoASYBKQE5AVsBgQGfAbEBvQE=
+  pcm_b64: cN+m5qvrCu8W8+H5twPnDqwYKx9BIhcjKyMxIyUjviI=
   count: 26
 - direction: received
   kind: transcription
   participant_identity: agent_remote
-  segment_id: SG_57f507da-f61
+  segment_id: SG_aa326597-b91
   text: ' help.'
   is_final: false
   is_delta: true
@@ -65,7 +68,7 @@ interactions:
 - direction: received
   kind: transcription
   participant_identity: agent_remote
-  segment_id: SG_57f507da-f61
+  segment_id: SG_aa326597-b91
   text: Hello! Ready to help.
   is_final: true
   is_delta: false
@@ -73,8 +76,605 @@ interactions:
   stream_closed: true
 - direction: received
   kind: audio
-  pcm_b64: +P/1//r/BQAJAAcAAAD4//b//f8JABAACgABAPX/8/8=
-  count: 179
+  pcm_b64: A9NQ007Vzth63b3iQegp7qb0qfujAgQJkg5iE0oXdBo=
+  count: 195
+- direction: received
+  kind: agent_state
+  state: listening
+- direction: sent
+  kind: audio
+  pcm_b64: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+- direction: received
+  kind: audio
+  pcm_b64: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+- direction: sent
+  kind: audio
+  pcm_b64: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+  count: 2
+- direction: received
+  kind: audio
+  pcm_b64: AAAAAAAAAAAAAAAAAAAAAAAAAAABAAEAAQAAAAAAAAA=
+- direction: sent
+  kind: audio
+  pcm_b64: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+  count: 5
+- direction: sent
+  kind: audio
+  pcm_b64: +f/x/wQABwAEAPf/9v/z/+b/9/8KAAQACgAcACcAGgA=
+- direction: sent
+  kind: audio
+  pcm_b64: 9//o/+b/9/8JAAsA+v/r/+z/+/8DAAMA/f/9/woAHQA=
+- direction: sent
+  kind: audio
+  pcm_b64: FQBiAE4A6v+z/w0AKwD4/9f/xP/d/+7/u/+n//v/SwA=
+- direction: received
+  kind: audio
+  pcm_b64: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+  count: 9
+- direction: sent
+  kind: audio
+  pcm_b64: HAAyAPn/6P/2/xEAAgD0//X/6f8NABoA+//x/+T/DwA=
+- direction: received
+  kind: audio
+  pcm_b64: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+  count: 10
+- direction: sent
+  kind: audio
+  pcm_b64: 9P8GAB8AFwAAAPj/EgAoABcAFAAIABAAJgAbAAUA+P8=
+- direction: received
+  kind: audio
+  pcm_b64: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+  count: 10
+- direction: sent
+  kind: audio
+  pcm_b64: AgAFAAEA///7//z/+//7//z//P/6//z///8BAAAAAQA=
+- direction: received
+  kind: audio
+  pcm_b64: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+  count: 10
+- direction: sent
+  kind: audio
+  pcm_b64: BwAEAPT//P/7/wIACQASABIAAQD8/+3/9v/3//r/FQA=
+- direction: received
+  kind: audio
+  pcm_b64: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+  count: 10
+- direction: sent
+  kind: audio
+  pcm_b64: AQABAPb/+P8EAAEAAAAAAAAA//8BAAAAAQABAAQABgA=
+- direction: received
+  kind: audio
+  pcm_b64: AAAAAAAAAAAAAAAAAAD/////AAAAAAAAAAAAAAAAAAA=
+  count: 10
+- direction: sent
+  kind: audio
+  pcm_b64: ///3//r//P/7//z/AwADAAAABQAFAAEAAAD//wAAAAA=
+- direction: received
+  kind: audio
+  pcm_b64: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+  count: 10
+- direction: sent
+  kind: audio
+  pcm_b64: eABtAOb/kv/D/yoASADz/7P/9f9ZAFgA9f+Z/7X/PAA=
+- direction: received
+  kind: audio
+  pcm_b64: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+  count: 10
+- direction: sent
+  kind: audio
+  pcm_b64: AfW/5KraEt4k50jrHfZoBEwMORctIJAhjSJXFxv64uA=
+- direction: received
+  kind: audio
+  pcm_b64: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+  count: 10
+- direction: sent
+  kind: audio
+  pcm_b64: kiKaGlL+wuDt1kbm7gM4GfwT/Pg43ejVuumeCHwckBo=
+- direction: received
+  kind: audio
+  pcm_b64: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD/////AAA=
+  count: 10
+- direction: sent
+  kind: audio
+  pcm_b64: YPGW9uryXuqI5HDlPu2j+A0BZAHz+zX3Afdu/H4GGBA=
+- direction: received
+  kind: audio
+  pcm_b64: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+  count: 10
+- direction: sent
+  kind: audio
+  pcm_b64: jAIAAnMA6v5P/rb+b/+O/wn/5v3e/Cj9Ov4o/7X/Wv8=
+- direction: received
+  kind: audio
+  pcm_b64: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQAAAAAAAAA=
+  count: 10
+- direction: sent
+  kind: audio
+  pcm_b64: N/5A/y8AKgCZ/zv/Yf/W/6UAoQHhASAB9v8p/+v+nv8=
+- direction: received
+  kind: audio
+  pcm_b64: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+  count: 10
+- direction: sent
+  kind: audio
+  pcm_b64: VP8yADMB+AFiAngCEwJ2AcMAIwC0/2H/Lv8g/1f/pf8=
+- direction: received
+  kind: audio
+  pcm_b64: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+  count: 10
+- direction: sent
+  kind: audio
+  pcm_b64: HfiP/IECbwcWCnsLtwzLDowSNBWbFP4QWAstBs4DeQQ=
+- direction: received
+  kind: audio
+  pcm_b64: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+  count: 10
+- direction: sent
+  kind: audio
+  pcm_b64: c6GAqNqxZri8up28TMh535v8AxW4Iccf+xLPCQEH/go=
+- direction: received
+  kind: audio
+  pcm_b64: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+  count: 10
+- direction: sent
+  kind: audio
+  pcm_b64: F//hAf8Bvf9H/Gn6AvwvALgDXwQIAiP9SfiX9Xn1Pvc=
+- direction: received
+  kind: audio
+  pcm_b64: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+  count: 11
+- direction: sent
+  kind: audio
+  pcm_b64: /gQw67LkaPFkC3ocHBFw8NjJya8DsKPFoOC98qv2+e4=
+- direction: received
+  kind: audio
+  pcm_b64: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+  count: 9
+- direction: sent
+  kind: audio
+  pcm_b64: xvEM8QLxPfDn8xH82QCQAkcDUwFgAfAHNxALFeMWdBU=
+- direction: received
+  kind: audio
+  pcm_b64: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+  count: 10
+- direction: sent
+  kind: audio
+  pcm_b64: hv+j+s/53vuW/hf/lvw0+S332/Zc9xT3zfQn8rrxvvQ=
+- direction: received
+  kind: audio
+  pcm_b64: AAAAAAAA//8AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+  count: 10
+- direction: sent
+  kind: audio
+  pcm_b64: Pv1u/Yn9vv3P/b790P35/T/+uf49/6f/FwCDANAAEwE=
+- direction: received
+  kind: audio
+  pcm_b64: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+  count: 10
+- direction: sent
+  kind: audio
+  pcm_b64: BwANABQAFwAZABsAGwAWAA8ACQAGAAIAAQD8//v/+/8=
+- direction: received
+  kind: audio
+  pcm_b64: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+  count: 10
+- direction: sent
+  kind: audio
+  pcm_b64: vf8qAD0A2v9O/zL/nP8NAAYAsv9m/3H/7f9NAE8ACgA=
+- direction: received
+  kind: audio
+  pcm_b64: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA//8AAAAAAAA=
+  count: 10
+- direction: sent
+  kind: audio
+  pcm_b64: NAMwB+UGOwPQ/yL/aQDNA6MIdAsUDboQzxVpGhgdVhs=
+- direction: received
+  kind: audio
+  pcm_b64: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+  count: 10
+- direction: sent
+  kind: audio
+  pcm_b64: WQbg7NnrTQyAEd0EHP6d8YryMAXZEhEMbfUF7qH62QI=
+- direction: received
+  kind: audio
+  pcm_b64: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+  count: 10
+- direction: sent
+  kind: audio
+  pcm_b64: uxDqDaUJVAaFBrMKUhFYF7oapRoMGM4UAhKlD4sMawg=
+- direction: received
+  kind: audio
+  pcm_b64: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+  count: 10
+- direction: sent
+  kind: audio
+  pcm_b64: GABL/dH8wPrD92n5NvxB/q/5Dfe4/bQCOgHX/sv67/I=
+- direction: received
+  kind: audio
+  pcm_b64: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+  count: 7
+- direction: received
+  kind: transcription
+  participant_identity: user_local
+  segment_id: SG_7f3dea78-28d
+  text: Hello.
+  is_final: false
+  is_delta: false
+  stream_started: false
+  stream_closed: true
+- direction: received
+  kind: audio
+  pcm_b64: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA//8AAAAAAAA=
+  count: 2
+- direction: received
+  kind: transcription
+  participant_identity: user_local
+  segment_id: SG_7f3dea78-28d
+  text: Hello.
+  is_final: false
+  is_delta: false
+  stream_started: false
+  stream_closed: true
+- direction: received
+  kind: audio
+  pcm_b64: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+- direction: sent
+  kind: audio
+  pcm_b64: pQIJ/1YEWf8G/BIAiQGiAbH+zf8dAikAnP99Abr+WP8=
+- direction: received
+  kind: audio
+  pcm_b64: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+  count: 7
+- direction: received
+  kind: transcription
+  participant_identity: user_local
+  segment_id: SG_7f3dea78-28d
+  text: Hello.
+  is_final: false
+  is_delta: false
+  stream_started: false
+  stream_closed: true
+- direction: received
+  kind: audio
+  pcm_b64: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+  count: 3
+- direction: sent
+  kind: audio
+  pcm_b64: w/P29N36HgFQBPECI/8t/dD/ogTvBqcD9Po88oXux/A=
+- direction: received
+  kind: audio
+  pcm_b64: AAAAAAAAAAD///////8AAP////8BAAAAAAAAAAAAAAA=
+  count: 6
+- direction: received
+  kind: transcription
+  participant_identity: user_local
+  segment_id: SG_7f3dea78-28d
+  text: Hello,シノマ。
+  is_final: false
+  is_delta: false
+  stream_started: false
+  stream_closed: true
+- direction: received
+  kind: audio
+  pcm_b64: AAAAAAAA//8AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+  count: 4
+- direction: sent
+  kind: audio
+  pcm_b64: VP1v+737I/1d/jH/Yf9XAI8BCgLbAdQB7wIHBJ0EQQQ=
+- direction: received
+  kind: transcription
+  participant_identity: user_local
+  segment_id: SG_7f3dea78-28d
+  text: Hello, my
+  is_final: false
+  is_delta: false
+  stream_started: false
+  stream_closed: true
+- direction: received
+  kind: audio
+  pcm_b64: AAAAAAAAAAD///////8AAP////8BAAAAAAAAAAAAAAA=
+  count: 10
+- direction: sent
+  kind: audio
+  pcm_b64: +v/3//f/9//4//z/+v/3//b/9v/4//r/+v/8//3/+v8=
+- direction: received
+  kind: audio
+  pcm_b64: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+  count: 10
+- direction: sent
+  kind: audio
+  pcm_b64: CAAHAAYABQAEAAIAAAD///7//v/+//3//P/6//j/+f8=
+- direction: received
+  kind: audio
+  pcm_b64: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+  count: 10
+- direction: sent
+  kind: audio
+  pcm_b64: AAAAAAAA///+//7//v///wAAAQABAAEAAAAAAP//AAA=
+- direction: received
+  kind: audio
+  pcm_b64: /////wAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+  count: 10
+- direction: sent
+  kind: audio
+  pcm_b64: AAAAAAEAAQABAAAAAAAAAAAAAAAAAP//////////AAA=
+- direction: received
+  kind: audio
+  pcm_b64: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+  count: 10
+- direction: sent
+  kind: audio
+  pcm_b64: ///////////+////AAAAAAAAAAAAAAIAAQAAAAEAAQA=
+- direction: received
+  kind: audio
+  pcm_b64: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+- direction: received
+  kind: transcription
+  participant_identity: user_local
+  segment_id: SG_7f3dea78-28d
+  text: Hello, my name...
+  is_final: false
+  is_delta: false
+  stream_started: false
+  stream_closed: true
+- direction: received
+  kind: audio
+  pcm_b64: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+  count: 9
+- direction: sent
+  kind: audio
+  pcm_b64: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+- direction: received
+  kind: audio
+  pcm_b64: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+  count: 10
+- direction: sent
+  kind: audio
+  pcm_b64: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+- direction: received
+  kind: audio
+  pcm_b64: AAAAAAAAAAAAAAAA//8AAAAAAAAAAAAAAAAAAAAAAAA=
+  count: 10
+- direction: sent
+  kind: audio
+  pcm_b64: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+- direction: received
+  kind: audio
+  pcm_b64: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+  count: 10
+- direction: sent
+  kind: audio
+  pcm_b64: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+- direction: received
+  kind: audio
+  pcm_b64: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+  count: 10
+- direction: received
+  kind: transcription
+  participant_identity: user_local
+  segment_id: SG_7f3dea78-28d
+  text: Hello, my name is Mar-
+  is_final: false
+  is_delta: false
+  stream_started: false
+  stream_closed: true
+- direction: sent
+  kind: audio
+  pcm_b64: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+- direction: received
+  kind: audio
+  pcm_b64: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+  count: 10
+- direction: sent
+  kind: audio
+  pcm_b64: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+- direction: received
+  kind: audio
+  pcm_b64: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+  count: 10
+- direction: sent
+  kind: audio
+  pcm_b64: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+- direction: received
+  kind: audio
+  pcm_b64: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+  count: 10
+- direction: sent
+  kind: audio
+  pcm_b64: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+- direction: received
+  kind: audio
+  pcm_b64: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+  count: 10
+- direction: sent
+  kind: audio
+  pcm_b64: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+- direction: received
+  kind: audio
+  pcm_b64: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+  count: 10
+- direction: sent
+  kind: audio
+  pcm_b64: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+- direction: received
+  kind: audio
+  pcm_b64: AAAAAAAAAAAAAAAAAAAAAAAA//8AAAAAAAAAAP////8=
+  count: 5
+- direction: received
+  kind: transcription
+  participant_identity: user_local
+  segment_id: SG_7f3dea78-28d
+  text: Hello, my name is Marcelo.
+  is_final: false
+  is_delta: false
+  stream_started: false
+  stream_closed: true
+- direction: received
+  kind: audio
+  pcm_b64: AAAAAAAAAAAAAAAAAAAAAAAAAAD/////AAAAAAAAAAA=
+- direction: received
+  kind: transcription
+  participant_identity: user_local
+  segment_id: SG_7f3dea78-28d
+  text: Hello, my name is Marcelo.
+  is_final: false
+  is_delta: false
+  stream_started: false
+  stream_closed: true
+- direction: received
+  kind: audio
+  pcm_b64: AAAAAAAAAAAAAAAA//8AAAAAAAAAAAAAAAAAAAAAAAA=
+  count: 3
+- direction: received
+  kind: transcription
+  participant_identity: user_local
+  segment_id: SG_7f3dea78-28d
+  text: Hello, my name is Marcelo.
+  is_final: false
+  is_delta: false
+  stream_started: false
+  stream_closed: true
+- direction: received
+  kind: audio
+  pcm_b64: AAAAAAAA//8AAAAAAAD///////8AAAAAAAAAAAAAAAA=
+- direction: sent
+  kind: audio
+  pcm_b64: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+- direction: received
+  kind: audio
+  pcm_b64: AAAAAAAAAAAAAAAA////////////////AAAAAAAAAAA=
+  count: 10
+- direction: sent
+  kind: audio
+  pcm_b64: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+- direction: received
+  kind: audio
+  pcm_b64: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+  count: 10
+- direction: sent
+  kind: audio
+  pcm_b64: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+- direction: received
+  kind: audio
+  pcm_b64: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+  count: 10
+- direction: sent
+  kind: audio
+  pcm_b64: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+- direction: received
+  kind: audio
+  pcm_b64: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+  count: 10
+- direction: sent
+  kind: audio
+  pcm_b64: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+- direction: received
+  kind: audio
+  pcm_b64: AAAAAAAAAAAAAAAA//8AAAAAAAAAAAAAAAAAAAAAAAA=
+  count: 5
+- direction: received
+  kind: transcription
+  participant_identity: user_local
+  segment_id: SG_7f3dea78-28d
+  text: Hello, my name is Marcelo.
+  is_final: false
+  is_delta: false
+  stream_started: false
+  stream_closed: true
+- direction: received
+  kind: audio
+  pcm_b64: /////wAAAAAAAP///f///wAAAQAAAAAAAgD/////AAA=
+- direction: received
+  kind: transcription
+  participant_identity: user_local
+  segment_id: SG_7f3dea78-28d
+  text: Hello, my name is Marcelo.
+  is_final: true
+  is_delta: false
+  stream_started: false
+  stream_closed: true
+- direction: received
+  kind: agent_state
+  state: thinking
+- direction: received
+  kind: audio
+  pcm_b64: AwABAAIAAQAAAAMAAgACAAIA/////////v8AAAEAAgA=
+  count: 4
+- direction: sent
+  kind: audio
+  pcm_b64: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+- direction: received
+  kind: audio
+  pcm_b64: /f/9//3//f////3////9//r//v8BAAQAAQACAAAAAAA=
+  count: 10
+- direction: sent
+  kind: audio
+  pcm_b64: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+- direction: received
+  kind: audio
+  pcm_b64: EyWiLfg04jpKPrg8BzcKLxAnjiF8HokcQBoOF0YSbQs=
+  count: 9
+- direction: received
+  kind: transcription
+  participant_identity: agent_remote
+  segment_id: SG_1844b448-78e
+  text: Hello,
+  is_final: false
+  is_delta: true
+  stream_started: true
+  stream_closed: false
+- direction: received
+  kind: audio
+  pcm_b64: kfxu+Af2lvXx9pv5Kf0HAWoEnQYnBxYG9wO7AU4ABwA=
+- direction: sent
+  kind: audio
+  pcm_b64: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+- direction: received
+  kind: audio
+  pcm_b64: 4xpaHpcf6hz8FS4MBwLj+bL0ivKe8kbzMvPk8aXvIO0=
+- direction: received
+  kind: agent_state
+  state: speaking
+- direction: received
+  kind: audio
+  pcm_b64: H/yy+4f7wPuE/Nj9af+fABYBvgD//17/Lf9g/6b/4v8=
+  count: 9
+- direction: sent
+  kind: audio
+  pcm_b64: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+- direction: received
+  kind: audio
+  pcm_b64: ZgEfADv/HP+c/3cAmQHvAiAEmATJA5ABev6++5b6mfs=
+  count: 10
+- direction: sent
+  kind: audio
+  pcm_b64: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+- direction: received
+  kind: audio
+  pcm_b64: ruLF2yLVStO4127i9fGRAwAUAyCTJoIo5ycZJhwjLx4=
+  count: 32
+- direction: received
+  kind: transcription
+  participant_identity: agent_remote
+  segment_id: SG_1844b448-78e
+  text: ' Marcelo.'
+  is_final: false
+  is_delta: true
+  stream_started: false
+  stream_closed: false
+- direction: received
+  kind: transcription
+  participant_identity: agent_remote
+  segment_id: SG_1844b448-78e
+  text: Hello, Marcelo.
+  is_final: true
+  is_delta: false
+  stream_started: false
+  stream_closed: true
+- direction: received
+  kind: audio
+  pcm_b64: 8v/i/9j/2v/s/wgAGgAWAP//4v/Q/9n/9v8ZAC0AHAA=
+  count: 376
 - direction: received
   kind: agent_state
   state: listening
@@ -84,6 +684,8 @@ interactions:
   payload:
     type: user.message
     text: What is the weather in Tokyo?
+  destination_identities:
+  - agent_remote
 - direction: received
   kind: audio
   pcm_b64: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
@@ -93,14 +695,14 @@ interactions:
   state: thinking
 - direction: received
   kind: audio
-  pcm_b64: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
-  count: 102
+  pcm_b64: //8AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+  count: 90
 - direction: received
   kind: data
   topic: agent-event
   payload:
     type: tool.started
-    callId: tool_bc58d7cd-7342-4b6a-b58d-6b241981e67c
+    callId: tool_6aaf8d76-4579-42e4-b09b-c36638c22c59
     toolName: get_weather
     toolSource: client
     nodeId: main
@@ -110,56 +712,57 @@ interactions:
   topic: agent-event
   payload:
     type: client_tool.call
-    callId: 6e1c48cc-b5a4-4839-9b28-a9b681f8ba86
+    callId: 57b93170-973b-440e-a735-d2e344edc087
     toolName: get_weather
     params:
       city: Tokyo
     expectsResponse: true
-- direction: sent
-  kind: data
-  topic: client-event
-  payload:
-    type: client_tool.result
-    callId: 6e1c48cc-b5a4-4839-9b28-a9b681f8ba86
-    result: Sunny and 22C in Tokyo.
-- direction: received
-  kind: audio
-  pcm_b64: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
-  count: 4
 - direction: received
   kind: transcription
   participant_identity: agent_remote
-  segment_id: SG_b5d1ea23-446
+  segment_id: SG_ed641e23-e9f
   text: Let
   is_final: false
   is_delta: true
   stream_started: true
   stream_closed: false
 - direction: received
+  kind: audio
+  pcm_b64: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+- direction: received
   kind: agent_state
   state: speaking
+- direction: sent
+  kind: data
+  topic: client-event
+  payload:
+    type: client_tool.result
+    callId: 57b93170-973b-440e-a735-d2e344edc087
+    result: Sunny and 22C in Tokyo.
+  destination_identities:
+  - agent_remote
 - direction: received
   kind: audio
   pcm_b64: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
-  count: 18
+  count: 20
 - direction: received
   kind: data
   topic: agent-event
   payload:
     type: tool.completed
-    callId: tool_bc58d7cd-7342-4b6a-b58d-6b241981e67c
+    callId: tool_6aaf8d76-4579-42e4-b09b-c36638c22c59
     toolName: get_weather
     toolSource: client
     nodeId: main
     output: Sunny and 22C in Tokyo.
 - direction: received
   kind: audio
-  pcm_b64: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
-  count: 8
+  pcm_b64: AQD+//7//f/8/////v8AAAAA//8DAAYABwADAP3//P8=
+  count: 4
 - direction: received
   kind: transcription
   participant_identity: agent_remote
-  segment_id: SG_b5d1ea23-446
+  segment_id: SG_ed641e23-e9f
   text: ' me'
   is_final: false
   is_delta: true
@@ -167,12 +770,12 @@ interactions:
   stream_closed: false
 - direction: received
   kind: audio
-  pcm_b64: xwO8A6sDlgN/A2YDRgMdA+8CvwKNAlkCIwLnAaYBYQE=
-  count: 26
+  pcm_b64: AgAEAAYACAAGAAMA///9//3//f/+/wEAAAABAAAAAQA=
+  count: 27
 - direction: received
   kind: transcription
   participant_identity: agent_remote
-  segment_id: SG_b5d1ea23-446
+  segment_id: SG_ed641e23-e9f
   text: ' check'
   is_final: false
   is_delta: true
@@ -180,12 +783,12 @@ interactions:
   stream_closed: false
 - direction: received
   kind: audio
-  pcm_b64: Q/+m/4AAQQGuAeQB6AGXAbUAWf8Z/r/9qf45AEABzAA=
-  count: 27
+  pcm_b64: 4POU8gDzFfVH+KH7J/4z/6T+HP2k+xz7/vs5/i8BAAQ=
+  count: 26
 - direction: received
   kind: transcription
   participant_identity: agent_remote
-  segment_id: SG_b5d1ea23-446
+  segment_id: SG_ed641e23-e9f
   text: ' the'
   is_final: false
   is_delta: true
@@ -193,12 +796,12 @@ interactions:
   stream_closed: false
 - direction: received
   kind: audio
-  pcm_b64: +v/5/wMAEgAhACsAKQAiABQACQAOABYAJQA1AD4AQgA=
+  pcm_b64: Nv2w/Cz9t/4gAfcDowa4CPYJXAotCuMJ6AmGCs8Lig0=
   count: 26
 - direction: received
   kind: transcription
   participant_identity: agent_remote
-  segment_id: SG_b5d1ea23-446
+  segment_id: SG_ed641e23-e9f
   text: ' current'
   is_final: false
   is_delta: true
@@ -206,12 +809,12 @@ interactions:
   stream_closed: false
 - direction: received
   kind: audio
-  pcm_b64: BQD//wUABgANABcAFgAWAA4AAwD2/+v/5//m/+z/9/8=
+  pcm_b64: TQBAADUALQAoACkAKgAvACwAJgAfABYADwABAO3/3P8=
   count: 52
 - direction: received
   kind: transcription
   participant_identity: agent_remote
-  segment_id: SG_b5d1ea23-446
+  segment_id: SG_ed641e23-e9f
   text: ' conditions.'
   is_final: false
   is_delta: true
@@ -220,7 +823,7 @@ interactions:
 - direction: received
   kind: transcription
   participant_identity: agent_remote
-  segment_id: SG_b5d1ea23-446
+  segment_id: SG_ed641e23-e9f
   text: Let me check the current conditions.
   is_final: true
   is_delta: false
@@ -228,39 +831,163 @@ interactions:
   stream_closed: true
 - direction: received
   kind: audio
-  pcm_b64: BgMRAxYDCwP6AuQCzAKzApQCcgJLAh8C7gHGAZwBcwE=
-  count: 83
+  pcm_b64: fgC0AaQCNQQAByYLOBAPFWcYkRnTGAUXPRVrFOYUSBY=
+  count: 103
 - direction: received
   kind: agent_state
   state: thinking
+- direction: received
+  kind: audio
+  pcm_b64: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+  count: 92
+- direction: received
+  kind: transcription
+  participant_identity: agent_remote
+  segment_id: SG_fd3409d9-335
+  text: It’s
+  is_final: false
+  is_delta: true
+  stream_started: true
+  stream_closed: false
+- direction: received
+  kind: audio
+  pcm_b64: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+- direction: received
+  kind: agent_state
+  state: speaking
+- direction: received
+  kind: audio
+  pcm_b64: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+  count: 25
+- direction: received
+  kind: transcription
+  participant_identity: agent_remote
+  segment_id: SG_fd3409d9-335
+  text: ' sunny'
+  is_final: false
+  is_delta: true
+  stream_started: false
+  stream_closed: false
+- direction: received
+  kind: audio
+  pcm_b64: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+  count: 52
+- direction: received
+  kind: transcription
+  participant_identity: agent_remote
+  segment_id: SG_fd3409d9-335
+  text: ' and'
+  is_final: false
+  is_delta: true
+  stream_started: false
+  stream_closed: false
+- direction: received
+  kind: audio
+  pcm_b64: VADp/v79Qv6p/1ABOgLeAaAAbf/7/k7/5v86ACoADwA=
+  count: 26
+- direction: received
+  kind: transcription
+  participant_identity: agent_remote
+  segment_id: SG_fd3409d9-335
+  text: ' twenty-two'
+  is_final: false
+  is_delta: true
+  stream_started: false
+  stream_closed: false
+- direction: received
+  kind: audio
+  pcm_b64: PQBi9E/VyqrmiXGBK4iqiJ+PDqRlyX7kKOeo6lX3dAc=
+  count: 79
+- direction: received
+  kind: transcription
+  participant_identity: agent_remote
+  segment_id: SG_fd3409d9-335
+  text: ' degrees'
+  is_final: false
+  is_delta: true
+  stream_started: false
+  stream_closed: false
+- direction: received
+  kind: audio
+  pcm_b64: fRFZEUkRRBFJEVMRZBFpEUoR9xB8EAkQrQ98D2UPQg8=
+  count: 52
+- direction: received
+  kind: transcription
+  participant_identity: agent_remote
+  segment_id: SG_fd3409d9-335
+  text: ' Celsius'
+  is_final: false
+  is_delta: true
+  stream_started: false
+  stream_closed: false
+- direction: received
+  kind: audio
+  pcm_b64: TQJxAogCkwKSAooChwKLApYCmwKXAoQCWgIlAvABvgE=
+  count: 52
+- direction: received
+  kind: transcription
+  participant_identity: agent_remote
+  segment_id: SG_fd3409d9-335
+  text: ' in'
+  is_final: false
+  is_delta: true
+  stream_started: false
+  stream_closed: false
+- direction: received
+  kind: audio
+  pcm_b64: lP+b/5D/bf9U/2b/sf8PAFEAVwApAPz/7f8AABUAFQA=
+  count: 26
+- direction: received
+  kind: transcription
+  participant_identity: agent_remote
+  segment_id: SG_fd3409d9-335
+  text: ' Tokyo.'
+  is_final: false
+  is_delta: true
+  stream_started: false
+  stream_closed: false
+- direction: received
+  kind: audio
+  pcm_b64: Zwi3CTYKHgreCOMEz/ug7L/YfcRLtb+uTrH+uVTESMw=
+- direction: received
+  kind: transcription
+  participant_identity: agent_remote
+  segment_id: SG_fd3409d9-335
+  text: It’s sunny and twenty-two degrees Celsius in Tokyo.
+  is_final: true
+  is_delta: false
+  stream_started: false
+  stream_closed: true
+- direction: received
+  kind: audio
+  pcm_b64: UrD5tlXAqsebyhjJu8QewOW9Y8C+yCbWG+Zk9ZgBsQo=
+  count: 339
+- direction: received
+  kind: agent_state
+  state: listening
 - direction: sent
   kind: data
   topic: client-event
   payload:
     type: user.message
     text: Count slowly out loud from 1 to 20, saying each number as a full word.
-- direction: received
-  kind: audio
-  pcm_b64: AAAAAAAAAAAAAAAAAAD/////AAABAAEAAAABAAAAAAA=
-  count: 21
-- direction: received
-  kind: agent_state
-  state: listening
+  destination_identities:
+  - agent_remote
 - direction: received
   kind: audio
   pcm_b64: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
-  count: 2
+  count: 20
 - direction: received
   kind: agent_state
   state: thinking
 - direction: received
   kind: audio
   pcm_b64: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
-  count: 144
+  count: 88
 - direction: received
   kind: transcription
   participant_identity: agent_remote
-  segment_id: SG_b2461b8f-a98
+  segment_id: SG_634e3ce2-563
   text: One.
   is_final: false
   is_delta: true
@@ -271,34 +998,45 @@ interactions:
   topic: client-event
   payload:
     type: user.interrupt
+  destination_identities:
+  - agent_remote
 - direction: sent
   kind: data
   topic: client-event
   payload:
     type: user.message
     text: Stop counting and just say done.
+  destination_identities:
+  - agent_remote
+- direction: received
+  kind: audio
+  pcm_b64: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
 - direction: received
   kind: agent_state
   state: speaking
 - direction: received
   kind: audio
-  pcm_b64: //8AAAAAAAAAAP////8AAAAAAAAAAAAAAAAAAAAAAAA=
-  count: 20
+  pcm_b64: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD/////AAA=
+  count: 18
 - direction: received
   kind: transcription
   participant_identity: agent_remote
-  segment_id: SG_b2461b8f-a98
+  segment_id: SG_634e3ce2-563
   text: One.
   is_final: true
   is_delta: false
   stream_started: false
   stream_closed: true
 - direction: received
+  kind: audio
+  pcm_b64: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+  count: 2
+- direction: received
   kind: agent_state
   state: listening
 - direction: received
   kind: audio
-  pcm_b64: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+  pcm_b64: AAAAAAAA//8AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
   count: 2
 - direction: received
   kind: agent_state
@@ -306,11 +1044,11 @@ interactions:
 - direction: received
   kind: audio
   pcm_b64: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
-  count: 145
+  count: 127
 - direction: received
   kind: transcription
   participant_identity: agent_remote
-  segment_id: SG_e7d83e9f-d68
+  segment_id: SG_360afe3c-d36
   text: Done.
   is_final: false
   is_delta: true
@@ -319,7 +1057,7 @@ interactions:
 - direction: received
   kind: transcription
   participant_identity: agent_remote
-  segment_id: SG_e7d83e9f-d68
+  segment_id: SG_360afe3c-d36
   text: Done.
   is_final: true
   is_delta: false
@@ -327,14 +1065,14 @@ interactions:
   stream_closed: true
 - direction: received
   kind: audio
-  pcm_b64: AAAAAAAAAAAAAAAA/////wAAAAD/////AAAAAAAAAAA=
+  pcm_b64: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA//8=
 - direction: received
   kind: agent_state
   state: speaking
 - direction: received
   kind: audio
   pcm_b64: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
-  count: 2209
+  count: 1968
 - direction: received
   kind: agent_state
   state: listening
@@ -343,3 +1081,6 @@ interactions:
   topic: client-event
   payload:
     type: user.hangup
+  destination_identities:
+  - agent_remote
+agent_kind: PARTICIPANT_KIND_AGENT

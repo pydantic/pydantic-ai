@@ -85,7 +85,7 @@ pytestmark = [
 # Purpose-built test agent ids used when recording the HTTP and LiveKit cassettes; not secrets,
 # and pin the recorded REST paths for offline replay.
 AGENT_ID = os.environ.get('FISHAUDIO_TEST_AGENT_ID', 'ebeb52dd22d34ea3b046ced8017a2975')
-LIVE_WEBRTC_AGENT_ID = os.environ.get('FISHAUDIO_TEST_LIVE_WEBRTC_AGENT_ID', '60d8a6573d0c4f3ab81e824dbd55da6f')
+LIVE_WEBRTC_AGENT_ID = os.environ.get('FISHAUDIO_TEST_LIVE_WEBRTC_AGENT_ID', '0dd63d1f7383433a968b124307ba858a')
 LIVEKIT_CASSETTES_DIR = Path(__file__).parent / 'cassettes' / 'test_fishaudio_agents_http_and_http'
 
 
@@ -401,10 +401,11 @@ async def test_fishaudio_agents_sync_update_in_place_and_end_on_join_failure(
 
 async def test_fishaudio_agents_live_webrtc_session(
     fishaudio_api_key: str,
+    assets_path: Path,
     request_capture: RequestCapture,
     request: pytest.FixtureRequest,
 ) -> None:
-    """Record and replay an end-to-end Fish Audio LiveKit WebRTC session (fixed opener, tool call, interrupt, follow-up)."""
+    """Record and replay an end-to-end Fish Audio LiveKit WebRTC session (fixed opener, spoken user audio, tool call, interrupt, follow-up)."""
     record_mode = request.config.getoption('record_mode')
     cassette_path = LIVEKIT_CASSETTES_DIR / 'test_fishaudio_agents_live_webrtc_session.yaml'
 
@@ -458,9 +459,14 @@ async def test_fishaudio_agents_live_webrtc_session(
                 elif isinstance(event, RealtimeTurnCompleteEvent):
                     turns += 1
                     if turns == 1:
-                        # Opener completed; now ask a tool-calling question.
-                        await session.send('What is the weather in Tokyo?')
+                        # Opener completed; send a spoken user turn (24 kHz mono PCM16 + 1s trailing silence).
+                        pcm = assets_path.joinpath('marcelo_24khz.pcm').read_bytes() + bytes(48_000)
+                        for start in range(0, len(pcm), 4800):
+                            await session.send_audio(pcm[start : start + 4800])
                     elif turns == 2:
+                        # Spoken turn completed; now ask a tool-calling question.
+                        await session.send('What is the weather in Tokyo?')
+                    elif turns == 3:
                         counting_sent = True
                         await session.send('Count slowly out loud from 1 to 20, saying each number as a full word.')
                     else:
@@ -469,8 +475,8 @@ async def test_fishaudio_agents_live_webrtc_session(
         messages = session.all_messages()
         usage = session.usage
 
-    # Parity-matrix history invariants: opener response first, then alternating request/response, paired tools, JSON round-trip.
-    assert turns == 3
+    # Parity-matrix history invariants: opener response first, spoken user request/response, tool pair, JSON round-trip.
+    assert turns == 4
     assert interrupted_sent is True
     assert messages[0].kind == 'response'
     opener_speech = [p for p in messages[0].parts if isinstance(p, SpeechPart)]
@@ -479,23 +485,20 @@ async def test_fishaudio_agents_live_webrtc_session(
     assert opener_speech[0].audio is not None
     after_opener = messages[1:]
     assert [m.kind for m in after_opener] == ['request', 'response'] * (len(after_opener) // 2)
-    tool_pairs = [
-        (
-            sorted(p.tool_call_id for p in msg.parts if isinstance(p, ToolCallPart)),
-            sorted(p.tool_call_id for p in messages[idx + 1].parts if isinstance(p, ToolReturnPart)),
-        )
-        for idx, msg in enumerate(messages)
-        if any(isinstance(p, ToolCallPart) for p in msg.parts)
-    ]
-    assert len(tool_pairs) == 1
-    assert tool_pairs[0][0] == tool_pairs[0][1]
-    assert any(
-        p.tool_name == 'get_weather'
-        for msg in messages
-        if isinstance(msg, ModelResponse)
-        for p in msg.parts
-        if isinstance(p, ToolCallPart)
+    spoken_user = [p for p in messages[1].parts if isinstance(p, SpeechPart) and p.speaker == 'user']
+    assert len(spoken_user) == 1
+    assert 'marcelo' in (spoken_user[0].transcript or '').lower()
+    tool_call_indices = [idx for idx, msg in enumerate(messages) if any(isinstance(p, ToolCallPart) for p in msg.parts)]
+    assert len(tool_call_indices) == 1
+    tool_idx = tool_call_indices[0]
+    assert [p.tool_name for p in messages[tool_idx].parts if isinstance(p, ToolCallPart)] == ['get_weather']
+    assert sorted(p.tool_call_id for p in messages[tool_idx].parts if isinstance(p, ToolCallPart)) == sorted(
+        p.tool_call_id for p in messages[tool_idx + 1].parts if isinstance(p, ToolReturnPart)
     )
+    weather_answer = ' '.join(
+        p.transcript or '' for p in messages[tool_idx + 2].parts if isinstance(p, SpeechPart)
+    ).lower()
+    assert 'sunny' in weather_answer and 'tokyo' in weather_answer
     assert ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json(messages)) == messages
 
     responses = [m for m in messages if isinstance(m, ModelResponse)]
@@ -513,13 +516,16 @@ async def test_fishaudio_agents_live_webrtc_session(
     # Replay the recording's inbound frames directly through `FishAudioAgentsRealtimeConnection` and
     # verify the codec lifecycle contract with `LifecycleChecker`.
     replay = await _LiveKitReplayTransport.from_path(cassette_path)
+    assert replay.agent_kind == 'PARTICIPANT_KIND_AGENT'
     inbound = [entry for entry in replay._interactions if entry['direction'] == 'received']  # pyright: ignore[reportPrivateUsage]
-    inputs_sent = sum(
-        1
+    sent_data = [
+        entry
         for entry in replay._interactions  # pyright: ignore[reportPrivateUsage]
-        if entry['direction'] == 'sent'
-        and entry['kind'] == 'data'
-        and entry['payload'].get('type') in ('user.message', 'client_tool.result')
+        if entry['direction'] == 'sent' and entry['kind'] == 'data'
+    ]
+    assert sent_data and all(entry.get('destination_identities') == ['agent_remote'] for entry in sent_data)
+    inputs_sent = sum(
+        1 for entry in sent_data if entry['payload'].get('type') in ('user.message', 'client_tool.result')
     )
     await replay.close()
 

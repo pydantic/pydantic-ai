@@ -2,7 +2,7 @@ version: 1
 interactions:
 - request:
     method: GET
-    uri: https://api.fish.audio/v1/agent/agents/60d8a6573d0c4f3ab81e824dbd55da6f
+    uri: https://api.fish.audio/v1/agent/agents/0dd63d1f7383433a968b124307ba858a
     headers:
       accept:
       - "*/*"
@@ -32,7 +32,7 @@ interactions:
     body:
       type: json
       content:
-        agent_id: 60d8a6573d0c4f3ab81e824dbd55da6f
+        agent_id: 0dd63d1f7383433a968b124307ba858a
         workspace_id: scrubbed
         name: pydantic-ai-live-webrtc-record-tmp
         description: ""
@@ -46,13 +46,13 @@ interactions:
         - first_message
         avatar: null
         template: null
-        created_at: 2026-12-14T20:37:44.088000Z
-        updated_at: 2026-12-14T20:37:45.422000Z
-  recorded_at: 2026-12-14T20:38:03.582198+00:00
+        created_at: 2026-12-15T00:28:01.905000Z
+        updated_at: 2026-12-15T00:28:02.934000Z
+  recorded_at: 2026-12-15T00:28:19.188494+00:00
 - request:
     method: GET
     uri: >-
-      https://api.fish.audio/v1/agent/agents/60d8a6573d0c4f3ab81e824dbd55da6f/versions/1
+      https://api.fish.audio/v1/agent/agents/0dd63d1f7383433a968b124307ba858a/versions/1
     headers:
       accept:
       - "*/*"
@@ -83,13 +83,13 @@ interactions:
       type: json
       content:
         version_number: 1
-        version_title: v1
+        version_title: null
         version_description: null
         config_hash: sha256:6d5705f7529b1e4af1fd621d7181f916303db2d38a83a7f26df7b61e14c7e473
-        published_at: 2026-12-14T20:37:45.422000Z
+        published_at: 2026-12-15T00:28:02.934000Z
         is_live: true
         config:
-          agent_id: 60d8a6573d0c4f3ab81e824dbd55da6f
+          agent_id: 0dd63d1f7383433a968b124307ba858a
           config_hash: sha256:6d5705f7529b1e4af1fd621d7181f916303db2d38a83a7f26df7b61e14c7e473
           mode: pipeline
           prompt:
@@ -204,12 +204,12 @@ interactions:
           variables:
             defaults: {}
             on_missing: keep
-          updated_at: 2026-12-14T20:37:45.422000Z
-  recorded_at: 2026-12-14T20:38:04.015444+00:00
+          updated_at: 2026-12-15T00:28:02.934000Z
+  recorded_at: 2026-12-15T00:28:19.633330+00:00
 - request:
     method: GET
     uri: >-
-      https://api.fish.audio/v1/agent/agents/60d8a6573d0c4f3ab81e824dbd55da6f/versions?page_size=100
+      https://api.fish.audio/v1/agent/agents/0dd63d1f7383433a968b124307ba858a/versions?page_size=100
     headers:
       accept:
       - "*/*"
@@ -241,15 +241,15 @@ interactions:
       content:
         versions:
         - version_number: 1
-          version_title: v1
+          version_title: null
           version_description: null
           config_hash: sha256:6d5705f7529b1e4af1fd621d7181f916303db2d38a83a7f26df7b61e14c7e473
-          published_at: 2026-12-14T20:37:45.422000Z
+          published_at: 2026-12-15T00:28:02.934000Z
           is_live: true
         has_more: false
         next_cursor: null
         total: null
-  recorded_at: 2026-12-14T20:38:03.829404+00:00
+  recorded_at: 2026-12-15T00:28:19.470893+00:00
 - request:
     method: GET
     uri: https://api.fish.audio/v1/agent/tools/c0c87bbdb8be489184a319bf02057d81
@@ -320,7 +320,7 @@ interactions:
           secret_created_at: null
           previous_secret_expires_at: null
         warnings: []
-  recorded_at: 2026-12-14T20:38:04.175614+00:00
+  recorded_at: 2026-12-15T00:28:19.854992+00:00
 - request:
     method: POST
     uri: https://api.fish.audio/v1/agent/sessions
@@ -340,7 +340,7 @@ interactions:
     body:
       type: json
       content:
-        agent_id: 60d8a6573d0c4f3ab81e824dbd55da6f
+        agent_id: 0dd63d1f7383433a968b124307ba858a
         overrides:
           system_prompt: >-
             You are a helpful voice assistant. Always call get_weather when asked about
@@ -371,10 +371,10 @@ interactions:
     body:
       type: json
       content:
-        session_id: sess_aa7de531-c5c2-45b7-97f3-1ba944806b11
-        expires_at: 2026-12-14T20:43:06.660Z
+        session_id: sess_8b7419e4-5d9e-4073-a4ca-632de3410d36
+        expires_at: 2026-12-15T00:33:20.194Z
         max_duration_seconds: 1800
         transport: livekit
         livekit_url: wss://livekit.example
         token: scrubbed
-  recorded_at: 2026-12-14T20:38:07.031147+00:00
+  recorded_at: 2026-12-15T00:28:20.485373+00:00

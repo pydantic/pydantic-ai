@@ -575,6 +575,17 @@ class _LiveKitRoomTransport:
         self._closed = False
         self._close_task: asyncio.Task[None] | None = None
         self._local_identity = ''
+        self._agent_identity: str | None = None
+        self._agent_kind: rtc.ParticipantKind.ValueType | None = None
+        self._agent_state_emitted = False
+
+    @property
+    def agent_identity(self) -> str | None:
+        return self._agent_identity
+
+    @property
+    def agent_kind(self) -> rtc.ParticipantKind.ValueType | None:
+        return self._agent_kind
 
     def _enqueue(self, event: _TransportEvent) -> None:
         with contextlib.suppress(anyio.ClosedResourceError, anyio.BrokenResourceError):
@@ -706,11 +717,37 @@ class _LiveKitRoomTransport:
         on('disconnected', self._on_disconnected)
         self._room.register_text_stream_handler(_TRANSCRIPTION_TOPIC, self._on_transcription_stream)
 
+    def _is_pinned_agent(self, participant: rtc.Participant | None) -> bool:
+        """Accept and pin the first remote `PARTICIPANT_KIND_AGENT`; ignore all other participants."""
+        if participant is None:
+            return False
+        identity = participant.identity
+        if not identity or identity == self._resolve_local_identity():
+            return False
+        if participant.kind != rtc.ParticipantKind.PARTICIPANT_KIND_AGENT:
+            return False
+        if self._agent_identity is None:
+            self._agent_identity = identity
+            self._agent_kind = participant.kind
+            return True
+        return identity == self._agent_identity
+
+    def _has_pinned_agent(self) -> bool:
+        if self._agent_identity is None:
+            return bool(self._room.remote_participants)
+        return any(
+            p.identity == self._agent_identity and p.kind == rtc.ParticipantKind.PARTICIPANT_KIND_AGENT
+            for p in self._room.remote_participants.values()
+        )
+
     def _inspect_remote_participant(self, participant: rtc.RemoteParticipant) -> None:
+        if not self._is_pinned_agent(participant):
+            return
         self._agent_joined.set()
         if _AGENT_READY_ATTR in participant.attributes:
             self._agent_ready.set()
-        if (state := participant.attributes.get(_AGENT_STATE_ATTR)) is not None:
+        if not self._agent_state_emitted and (state := participant.attributes.get(_AGENT_STATE_ATTR)) is not None:
+            self._agent_state_emitted = True
             self._enqueue(_AgentStateEvent(state=state))
         for publication in participant.track_publications.values():
             if (track := publication.track) is not None and track.kind == rtc.TrackKind.KIND_AUDIO:
@@ -730,7 +767,7 @@ class _LiveKitRoomTransport:
         # Wait one event-loop tick so a concurrent full reconnect (which also clears remote_participants)
         # marks `_reconnecting` before we treat an empty roster as an unannounced agent hangup.
         await anyio.lowlevel.checkpoint()
-        if self.is_connected and not self._reconnecting and not self._room.remote_participants:
+        if self.is_connected and not self._reconnecting and not self._has_pinned_agent():
             self._connected = False
             self._disconnected_event.set()
             self._enqueue(_DisconnectEvent(reason='agent_hangup'))
@@ -759,20 +796,25 @@ class _LiveKitRoomTransport:
             self._enqueue(_DisconnectEvent(reason=f'background task error: {exc}'))
 
     def _on_data_received(self, packet: rtc.DataPacket) -> None:
+        if not self._is_pinned_agent(packet.participant):
+            return
         self._enqueue(_DataEvent(topic=packet.topic, payload=packet.data))
 
     def _on_attributes_changed(self, changed: dict[str, str], participant: rtc.Participant) -> None:
-        if participant.identity == self._resolve_local_identity():
+        if not self._is_pinned_agent(participant):
             return
         self._agent_joined.set()
         if _AGENT_READY_ATTR in changed:
             self._agent_ready.set()
         if _AGENT_STATE_ATTR in changed:
+            self._agent_state_emitted = True
             self._enqueue(_AgentStateEvent(state=changed[_AGENT_STATE_ATTR]))
 
     def _on_track_subscribed(
-        self, track: rtc.Track, _publication: rtc.RemoteTrackPublication, _participant: rtc.RemoteParticipant
+        self, track: rtc.Track, _publication: rtc.RemoteTrackPublication, participant: rtc.RemoteParticipant
     ) -> None:
+        if not self._is_pinned_agent(participant):
+            return
         if track.kind == rtc.TrackKind.KIND_AUDIO:
             self._start_audio_stream(track)
 
@@ -824,6 +866,8 @@ class _LiveKitRoomTransport:
         attrs = reader.info.attributes or {}
         segment_id = attrs.get(_SEGMENT_ID_ATTR)
         is_user = participant_identity == self._resolve_local_identity()
+        if not is_user and (self._agent_identity is None or participant_identity != self._agent_identity):
+            return
         if is_user:
             await self._read_user_transcription(reader, participant_identity, segment_id)
         else:
@@ -916,11 +960,12 @@ class _LiveKitRoomTransport:
         for stream in stale_streams:
             self._spawn(self._close_audio_stream(stream))
         self._enqueue(_ReconnectEvent(phase='reconnected'))
-        if not self._room.remote_participants:
+        if not self._has_pinned_agent():
             self._connected = False
             self._disconnected_event.set()
             self._enqueue(_DisconnectEvent(reason='agent_hangup'))
         else:
+            self._agent_state_emitted = False
             self._seed_existing_participants()
 
     def _on_disconnected(self, reason: Any = None) -> None:
@@ -941,8 +986,17 @@ class _LiveKitRoomTransport:
             raise _LiveKitTransportError(
                 'LiveKit data channel is unavailable while disconnected or reconnecting (Fish Audio does not replay dropped data-channel messages).'
             )
+        if self._agent_identity is None:
+            raise _LiveKitTransportError(
+                'LiveKit data channel cannot publish before a Fish Audio agent participant has been pinned.'
+            )
         try:
-            await self._room.local_participant.publish_data(payload, reliable=True, topic=topic)
+            await self._room.local_participant.publish_data(
+                payload,
+                reliable=True,
+                destination_identities=[self._agent_identity],
+                topic=topic,
+            )
         except (PublishDataError, rtc.StreamError, OSError, RuntimeError) as e:
             raise _LiveKitTransportError(f'Failed to publish data on topic {topic!r}: {e}') from e
 
@@ -1838,6 +1892,9 @@ class FishAudioAgentsRealtimeConnection(RealtimeConnection):
         self._abandoned_agent_segments: set[str] = set()
         self._transcript_tail_deadline: float | None = None
         self._unspoken_reply_deadline: float | None = None
+        self._pending_tool_results: set[str] = set()
+        self._awaiting_post_tool_reply = False
+        self._post_filler_thinking = False
         self._session_ended = False
         self._hangup_sent = False
 
@@ -1867,6 +1924,9 @@ class FishAudioAgentsRealtimeConnection(RealtimeConnection):
         # so a tool call must not split the active `SpeechPart` mid-sentence.
         return True
 
+    def _tool_call_unanswered(self, tool_call_id: str) -> None:
+        self._pending_tool_results.discard(tool_call_id)
+
     async def send(self, content: RealtimeInput) -> Sequence[LifecycleEvent]:
         """Send audio, text turns, interrupts, or client tool results to the Fish Audio agent."""
         with self._lifecycle.sending(content) as input_id:
@@ -1885,9 +1945,11 @@ class FishAudioAgentsRealtimeConnection(RealtimeConnection):
             if self._text_output:
                 payload['audio'] = False
             await self._publish_client_event(payload)
+            self._awaiting_post_tool_reply = False
             return True
         if isinstance(content, CancelResponse):
             await self._publish_client_event({'type': 'user.interrupt'})
+            self._awaiting_post_tool_reply = False
             if self._response_open:
                 self._turn_interrupted = True
             return True
@@ -1922,6 +1984,9 @@ class FishAudioAgentsRealtimeConnection(RealtimeConnection):
                 f'({len(encoded)} bytes > {_MAX_TOOL_RESULT_PAYLOAD_BYTES} bytes).'
             )
         await self._transport.publish_data(encoded, topic=_CLIENT_EVENT_TOPIC)
+        self._pending_tool_results.discard(content.tool_call_id)
+        if not self._text_output and not self._response_open and not self._pending_tool_results:
+            self._awaiting_post_tool_reply = True
         return True
 
     def _render_tool_output(self, result: ToolResult) -> Any:
@@ -2140,7 +2205,11 @@ class FishAudioAgentsRealtimeConnection(RealtimeConnection):
         self._turn_interrupted = False
         self._transcript_tail_deadline = None
         self._unspoken_reply_deadline = None
-        if not call.expects_response:
+        self._awaiting_post_tool_reply = False
+        self._post_filler_thinking = False
+        if call.expects_response:
+            self._pending_tool_results.add(call.call_id)
+        else:
             self._fire_and_forget_tool_call_ids.add(call.call_id)
         assert isinstance(call.params, str)
         args = call.params
@@ -2152,14 +2221,22 @@ class FishAudioAgentsRealtimeConnection(RealtimeConnection):
     @staticmethod
     def _native_tool_name(tool_source: str, tool_name: str) -> str:
         if tool_source == 'mcp':
-            return f'{MCPServerTool.kind}:{tool_name}'
+            return MCPServerTool.kind
         return f'{tool_source}:{tool_name}' if tool_source else tool_name
+
+    @staticmethod
+    def _native_tool_args(tool_source: str, tool_name: str, raw_input: str | None) -> Any:
+        empty: dict[str, Any] = {}
+        parsed_input: Any = _parse_json_or_str(raw_input) or empty
+        if tool_source == 'mcp':
+            return {'action': 'call_tool', 'tool_name': tool_name, 'tool_args': parsed_input}
+        return parsed_input
 
     def _map_tool_started(self, event: _ToolStartedEvent) -> list[RealtimeCodecEvent]:
         self._native_calls.add(event.call_id)
         part = NativeToolCallPart(
             tool_name=self._native_tool_name(event.tool_source, event.tool_name),
-            args=_parse_json_or_str(event.input) or {},
+            args=self._native_tool_args(event.tool_source, event.tool_name, event.input),
             tool_call_id=event.call_id,
             provider_name='fishaudio',
         )
@@ -2167,7 +2244,7 @@ class FishAudioAgentsRealtimeConnection(RealtimeConnection):
 
     def _map_tool_completed(self, event: _ToolCompletedEvent) -> list[RealtimeCodecEvent]:
         tool_name = self._native_tool_name(event.tool_source, event.tool_name)
-        events = self._ensure_native_call(event.call_id, tool_name, event.input)
+        events = self._ensure_native_call(event.call_id, event.tool_source, event.tool_name, event.input)
         return_part = NativeToolReturnPart(
             tool_name=tool_name,
             content=_parse_json_or_str(event.output),
@@ -2179,7 +2256,7 @@ class FishAudioAgentsRealtimeConnection(RealtimeConnection):
 
     def _map_tool_failed(self, event: _ToolFailedEvent) -> list[RealtimeCodecEvent]:
         tool_name = self._native_tool_name(event.tool_source, event.tool_name)
-        events = self._ensure_native_call(event.call_id, tool_name, event.input)
+        events = self._ensure_native_call(event.call_id, event.tool_source, event.tool_name, event.input)
         return_part = NativeToolReturnPart(
             tool_name=tool_name,
             content=event.error or 'Tool execution failed',
@@ -2189,14 +2266,16 @@ class FishAudioAgentsRealtimeConnection(RealtimeConnection):
         )
         return [*events, *self._native_part(return_part)]
 
-    def _ensure_native_call(self, call_id: str, tool_name: str, raw_input: str | None) -> list[RealtimeCodecEvent]:
+    def _ensure_native_call(
+        self, call_id: str, tool_source: str, raw_tool_name: str, raw_input: str | None
+    ) -> list[RealtimeCodecEvent]:
         if call_id in self._native_calls:
             self._native_calls.discard(call_id)
             return []
         # Missed `tool.started` (e.g. after reconnect with no replay): synthesize call part from terminal fields.
         call_part = NativeToolCallPart(
-            tool_name=tool_name,
-            args=_parse_json_or_str(raw_input) or {},
+            tool_name=self._native_tool_name(tool_source, raw_tool_name),
+            args=self._native_tool_args(tool_source, raw_tool_name, raw_input),
             tool_call_id=call_id,
             provider_name='fishaudio',
         )
@@ -2208,12 +2287,27 @@ class FishAudioAgentsRealtimeConnection(RealtimeConnection):
         self._native_part_index += 1
         return [PartStartEvent(index=index, part=part), PartEndEvent(index=index, part=part)]
 
+    def _flush_calls_before_agent_speech(self, *, spoke: bool, has_content: bool = True) -> list[RealtimeCodecEvent]:
+        if not self._calls_open or self._response_open:
+            return []
+        if self._pending_tool_results:
+            # While any client tool result is still unsent, incoming agent output is pre-tool filler
+            # for the same response rather than the post-tool reply; keep it with the open calls.
+            if has_content:
+                self._calls_batch_deadline = None
+                if spoke:
+                    self._response_open = True
+                    self._response_spoke = True
+                    self._unspoken_reply_deadline = None
+            return []
+        return self._end_calls()
+
     def _handle_audio_chunk(self, event: _AudioChunkEvent) -> RealtimeFrame:
         # LiveKit's remote agent audio track continuously emits silent PCM frames while idle, listening,
         # or thinking; gate playback on `lk.agent.state == 'speaking'` so idle silence never opens a turn.
         if self._text_output or self._agent_state != 'speaking' or not event.data:
             return []
-        ended = self._end_calls() if self._calls_open and not self._response_open else []
+        ended = self._flush_calls_before_agent_speech(spoke=True)
         self._response_open = True
         self._response_spoke = True
         self._unspoken_reply_deadline = None
@@ -2228,6 +2322,11 @@ class FishAudioAgentsRealtimeConnection(RealtimeConnection):
         ended: list[RealtimeCodecEvent] = []
         if self._calls_open and not self._response_open:
             ended.extend(self._end_calls())
+        self._awaiting_post_tool_reply = False
+        if self._post_filler_thinking:
+            self._post_filler_thinking = False
+            self._abandon_active_segments()
+            ended.extend(self._finish_open_turn(interrupted=self._turn_interrupted))
         # Fish Audio's LiveKit protocol emits no wire-level voice-barge-in marker (checked live:
         # voice barge-in and normal completion close `lk.transcription` and flip `lk.agent.state`
         # identically, while agent transcripts can run ahead of audio playback). Never infer an
@@ -2247,7 +2346,7 @@ class FishAudioAgentsRealtimeConnection(RealtimeConnection):
             if event.stream_closed:
                 self._abandoned_agent_segments.discard(segment_key)
             return []
-        ended = self._end_calls() if self._calls_open and not self._response_open else []
+        ended = self._flush_calls_before_agent_speech(spoke=False, has_content=bool(event.text))
         if event.stream_started:
             self._active_agent_segments.add(segment_key)
         if event.stream_closed:
@@ -2323,12 +2422,38 @@ class FishAudioAgentsRealtimeConnection(RealtimeConnection):
     def _finished_reply(self, previous: str | None, state: str) -> bool:
         if previous == 'speaking' and state in ('listening', 'idle', 'thinking'):
             return True
-        return self._text_output and previous == 'thinking' and state in ('listening', 'idle')
+        return (
+            (self._text_output or self._post_filler_thinking)
+            and previous == 'thinking'
+            and state in ('listening', 'idle')
+        )
+
+    def _close_reply_on_state_change(self, previous: str | None, state: str) -> list[RealtimeCodecEvent]:
+        if not self._response_open or not self._finished_reply(previous, state):
+            return []
+        if (
+            state == 'thinking'
+            and self._awaiting_post_tool_reply
+            and not self._calls_open
+            and not self._turn_interrupted
+        ):
+            # Audio-mode `client_tool.result` sent before pre-tool filler arrived: the filler finishes
+            # with `speaking -> thinking` while the post-tool answer is prepared, so keep the turn
+            # open until `'listening'`/`'idle'` instead of closing the filler as a solo turn.
+            self._awaiting_post_tool_reply = False
+            self._post_filler_thinking = True
+            return []
+        self._post_filler_thinking = False
+        if self._active_agent_segments and not self._starting_new_reply(state):
+            self._transcript_tail_deadline = asyncio.get_running_loop().time() + _TRANSCRIPT_TAIL_GRACE
+            return []
+        self._abandon_active_segments()
+        return self._finish_open_turn(interrupted=self._turn_interrupted)
 
     def _handle_agent_state(self, event: _AgentStateEvent) -> RealtimeFrame:
         previous = self._agent_state
         self._agent_state = event.state
-        ended = self._end_calls() if self._calls_open and not self._response_open and event.state == 'speaking' else []
+        ended = self._flush_calls_before_agent_speech(spoke=True) if event.state == 'speaking' else []
         if self._transcript_tail_deadline is not None and self._starting_new_reply(event.state):
             # New reply starting before an earlier hung transcript segment closed: close the previous turn now
             # so the old deadline cannot fire mid-speech and split the new turn.
@@ -2337,12 +2462,8 @@ class FishAudioAgentsRealtimeConnection(RealtimeConnection):
         if self._response_open and event.state == 'speaking':
             self._response_spoke = True
             self._unspoken_reply_deadline = None
-        if self._response_open and self._finished_reply(previous, event.state):
-            if self._active_agent_segments and not self._starting_new_reply(event.state):
-                self._transcript_tail_deadline = asyncio.get_running_loop().time() + _TRANSCRIPT_TAIL_GRACE
-                return self._frame(ended) if ended else []
-            self._abandon_active_segments()
-            ended.extend(self._finish_open_turn(interrupted=self._turn_interrupted))
+            self._post_filler_thinking = False
+        ended.extend(self._close_reply_on_state_change(previous, event.state))
         return self._frame(ended) if ended else []
 
     def _handle_session_ended(self, event: _SessionEndedEvent) -> RealtimeFrame:
@@ -2388,6 +2509,7 @@ class FishAudioAgentsRealtimeConnection(RealtimeConnection):
         self._turn_interrupted = False
         self._transcript_tail_deadline = None
         self._unspoken_reply_deadline = None
+        self._post_filler_thinking = False
         self._native_part_index = 0
         return [SessionUsage(usage=RequestUsage(unmeasured_requests=1), response_scoped=True)]
 
@@ -2400,6 +2522,8 @@ class FishAudioAgentsRealtimeConnection(RealtimeConnection):
         self._calls_batch_deadline = None
         self._transcript_tail_deadline = None
         self._unspoken_reply_deadline = None
+        self._awaiting_post_tool_reply = False
+        self._post_filler_thinking = False
         if not self._response_open:
             return []
         self._response_open = False
@@ -2423,6 +2547,9 @@ class FishAudioAgentsRealtimeConnection(RealtimeConnection):
         self._unspoken_reply_deadline = None
         self._active_agent_segments.clear()
         self._abandoned_agent_segments.clear()
+        self._pending_tool_results.clear()
+        self._awaiting_post_tool_reply = False
+        self._post_filler_thinking = False
         self._native_calls.clear()
         self._native_part_index = 0
 

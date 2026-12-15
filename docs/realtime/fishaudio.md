@@ -285,9 +285,12 @@ Look up the session's transcript, duration, and tool-call record afterwards via
   (with an 8 s fallback for older runtimes) before yielding the session, so early `send()` calls are not
   dropped.
 - **Room trust boundary**: Fish Audio's session response does not identify the agent participant, so
-  Pydantic AI treats all non-local participants in the LiveKit room as the hosted agent across data
-  packets (`client_tool.call`, `session.ended`, `tool.*`), audio tracks, participant attributes, and
-  `lk.transcription` streams. Keep room join tokens confined to your backend and authorize every local
+  Pydantic AI accepts inbound data packets (`client_tool.call`, `session.ended`, `tool.*`), participant
+  attributes, audio tracks, and remote `lk.transcription` streams only from the first remote
+  `PARTICIPANT_KIND_AGENT` participant (dropping frames from non-agent participants, additional agents, or
+  unattributed packets) and sends outbound `client-event` frames (`user.message`, `client_tool.result`,
+  `user.hangup`) with `destination_identities` set to that pinned agent identity. Keep room join tokens
+  confined to your server-side session so no untrusted party can join the room, and authorize every local
   client tool against trusted [`deps`](../dependencies.md).
 - **No-replay reconnects**: if LiveKit drops into a `reconnecting` state, outbound data-channel and audio
   sends fail explicitly rather than silently disappearing, and a transport-level reconnect emits

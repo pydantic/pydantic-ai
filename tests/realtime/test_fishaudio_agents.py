@@ -1338,6 +1338,24 @@ async def test_client_tools_parallel_fire_and_forget_failure_and_native_tools(mo
         )
         transport.push_agent_event(
             {
+                'type': 'tool.started',
+                'callId': 'mcp_ok',
+                'toolName': 'docs_search',
+                'toolSource': 'mcp',
+                'input': '{"q": "rag"}',
+            }
+        )
+        transport.push_agent_event(
+            {
+                'type': 'tool.completed',
+                'callId': 'mcp_ok',
+                'toolName': 'docs_search',
+                'toolSource': 'mcp',
+                'output': '{"hits": 2}',
+            }
+        )
+        transport.push_agent_event(
+            {
                 'type': 'tool.failed',
                 'callId': 'mcp_1',
                 'toolName': 'calendar',
@@ -1413,11 +1431,17 @@ async def test_client_tools_parallel_fire_and_forget_failure_and_native_tools(mo
     native_returns = [p for p in all_parts if isinstance(p, NativeToolReturnPart)]
     assert {(p.tool_name, p.tool_call_id) for p in native_calls} == {
         ('webhook:crm_fetch', 'wh_1'),
-        ('mcp_server:calendar', 'mcp_1'),
+        ('mcp_server', 'mcp_ok'),
+        ('mcp_server', 'mcp_1'),
     }
-    assert {(p.tool_name, p.outcome) for p in native_returns} == {
-        ('webhook:crm_fetch', 'success'),
-        ('mcp_server:calendar', 'failed'),
+    assert {p.tool_call_id: p.args for p in native_calls if p.tool_name == 'mcp_server'} == {
+        'mcp_ok': {'action': 'call_tool', 'tool_name': 'docs_search', 'tool_args': {'q': 'rag'}},
+        'mcp_1': {'action': 'call_tool', 'tool_name': 'calendar', 'tool_args': {'day': 'mon'}},
+    }
+    assert {(p.tool_name, p.tool_call_id, p.outcome) for p in native_returns} == {
+        ('webhook:crm_fetch', 'wh_1', 'success'),
+        ('mcp_server', 'mcp_ok', 'success'),
+        ('mcp_server', 'mcp_1', 'failed'),
     }
     assert any(isinstance(p, ToolCallPart) and p.tool_call_id == 'c1' for p in all_parts)
     assert any(isinstance(p, ToolReturnPart) and p.tool_call_id == 'c1' for p in all_parts)
@@ -1760,21 +1784,33 @@ class _FakeParticipant:
         identity: str,
         attributes: dict[str, str] | None = None,
         tracks: list[_FakeTrack | None] | None = None,
+        *,
+        kind: rtc.ParticipantKind.ValueType = rtc.ParticipantKind.PARTICIPANT_KIND_AGENT,
     ) -> None:
         self.identity = identity
+        self.kind = kind
         self.attributes = attributes or {}
         self.track_publications = {f'pub_{i}': _FakePub(t) for i, t in enumerate(tracks or [])}
         self.published_data: list[tuple[bytes, bool, str]] = []
+        self.published_destinations: list[list[str]] = []
         self.published_tracks: list[
             tuple[rtc.LocalAudioTrack | tuple[str, str, _FakeAudioSource], rtc.TrackPublishOptions | None]
         ] = []
         self.fail_data = False
         self.fail_publish = False
 
-    async def publish_data(self, payload: bytes, *, reliable: bool = True, topic: str = '') -> None:
+    async def publish_data(
+        self,
+        payload: bytes,
+        *,
+        reliable: bool = True,
+        destination_identities: list[str] | None = None,
+        topic: str = '',
+    ) -> None:
         if self.fail_data:
             raise PublishDataError('data error')
         self.published_data.append((payload, reliable, topic))
+        self.published_destinations.append(list(destination_identities or []))
 
     async def publish_track(
         self,
@@ -1834,7 +1870,7 @@ class _FakeRoom:
     ) -> None:
         self.handlers: dict[str, Callable[..., Any]] = {}
         self.text_handlers: dict[str, Callable[..., Any]] = {}
-        self.local_participant = _FakeParticipant('user_1')
+        self.local_participant = _FakeParticipant('user_1', kind=rtc.ParticipantKind.PARTICIPANT_KIND_STANDARD)
         self.remote_participants = (
             remote_participants
             if remote_participants is not None
@@ -1908,9 +1944,10 @@ async def test_livekit_room_transport_wrapper_unit(monkeypatch: pytest.MonkeyPat
     ev2 = await transport.next_event()
     assert {type(ev1), type(ev2)} == {_AgentStateEvent, _AudioChunkEvent}
 
-    # Publish data & send audio.
+    # Publish data & send audio (targeted solely at the pinned agent identity).
     await transport.publish_data(b'{"type":"user.activity"}', topic='client-event')
     assert fake_room.local_participant.published_data == [(b'{"type":"user.activity"}', True, 'client-event')]
+    assert fake_room.local_participant.published_destinations == [['agent_1']]
     await transport.send_audio(PCM_CHUNK)
     await transport.send_audio(b'')  # no-op
     with pytest.raises(UserError, match='even number of bytes'):
@@ -1918,7 +1955,15 @@ async def test_livekit_room_transport_wrapper_unit(monkeypatch: pytest.MonkeyPat
 
     # Wire callbacks: data, attributes, text streams (user & agent), reconnecting/reconnected, disconnected.
     fake_room.handlers['data_received'](
-        type('Pkt', (), {'topic': 'agent-event', 'data': b'{"type":"error","code":"x"}'})()
+        type(
+            'Pkt',
+            (),
+            {
+                'topic': 'agent-event',
+                'data': b'{"type":"error","code":"x"}',
+                'participant': fake_room.remote_participants['agent_1'],
+            },
+        )()
     )
     assert await transport.next_event() == _DataEvent(topic='agent-event', payload=b'{"type":"error","code":"x"}')
 
@@ -2348,10 +2393,11 @@ async def test_livekit_room_transport_stream_errors_and_lazy_audio(monkeypatch: 
     await transport.connect('wss://lk.test', 'tok', connect_timeout=5.0)
 
     # Local attribute change ignored; video track ignored; audio track starts stream.
+    agent_participant = room.remote_participants['agent_1']
     room.handlers['participant_attributes_changed']({'lk.agent.state': 'speaking'}, room.local_participant)
-    room.handlers['track_subscribed'](_FakeTrack(rtc.TrackKind.KIND_VIDEO), None, None)
+    room.handlers['track_subscribed'](_FakeTrack(rtc.TrackKind.KIND_VIDEO), None, agent_participant)
     audio_track = _FakeTrack(rtc.TrackKind.KIND_AUDIO)
-    room.handlers['track_subscribed'](audio_track, None, None)
+    room.handlers['track_subscribed'](audio_track, None, agent_participant)
     await stream_started.wait()
     transport._closed = True  # pyright: ignore[reportPrivateUsage]
     stream_release.set()
@@ -2372,7 +2418,7 @@ async def test_livekit_room_transport_stream_errors_and_lazy_audio(monkeypatch: 
     assert isinstance(ev_close, _TranscriptionEvent) and ev_close.stream_closed and not ev_close.is_final
 
     # Audio stream runtime error surfaces as a terminal `_DisconnectEvent`.
-    room.handlers['track_subscribed'](_FakeTrack(rtc.TrackKind.KIND_AUDIO, sid='TR_fail'), None, None)
+    room.handlers['track_subscribed'](_FakeTrack(rtc.TrackKind.KIND_AUDIO, sid='TR_fail'), None, agent_participant)
     assert await transport.next_event() == _DisconnectEvent(reason='audio stream error: decoder failed')
 
     # Lazy microphone publish failure, then success, then close cancels active stream & blocks further sends.
@@ -2383,7 +2429,7 @@ async def test_livekit_room_transport_stream_errors_and_lazy_audio(monkeypatch: 
     await transport.send_audio(PCM_CHUNK)
 
     stream_started.clear()
-    room.handlers['track_subscribed'](audio_track, None, None)
+    room.handlers['track_subscribed'](audio_track, None, agent_participant)
     await stream_started.wait()
     await transport.close()
 
@@ -3510,6 +3556,297 @@ async def test_client_tool_call_mid_filler_keeps_speech_part_and_waits_for_post_
     assert [p.transcript for p in final_response.parts if isinstance(p, SpeechPart)] == ['Sunny and 22C in Tokyo.']
 
 
+async def test_client_tool_call_while_thinking_keeps_subsequent_pre_tool_filler() -> None:
+    """Filler arriving after `client_tool.call` (before `ToolResult`) stays attached to the tool-call turn."""
+
+    async def _run_case(mode: str) -> list[Any]:
+        rest = FakeFishRest()
+        transport = FakeLiveKitTransport()
+        filler_delivered = anyio.Event()
+        orig_next = transport.next_event
+
+        async def _watched_next() -> _TransportEvent:
+            ev = await orig_next()
+            if isinstance(ev, _AudioChunkEvent):
+                filler_delivered.set()
+            return ev
+
+        transport.next_event = _watched_next
+        agent = Agent()
+
+        @agent.tool_plain
+        async def get_weather(city: str) -> str:
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                await filler_delivered.wait()
+            return f'Sunny and 22C in {city}.'
+
+        model = _make_model(rest, transport, settings={'fishaudio_agents_tool_sync': 'off'})
+        async with agent.realtime(model).session(audio_retention='output_audio') as session:
+            await session.send('What is the weather in Tokyo?')
+            transport.push(_AgentStateEvent(state='speaking' if mode == 'speaking_before_call' else 'thinking'))
+            transport.push_agent_event(
+                {
+                    'type': 'client_tool.call',
+                    'callId': 'call_after_think',
+                    'toolName': 'get_weather',
+                    'params': {'city': 'Tokyo'},
+                    'expectsResponse': True,
+                }
+            )
+            # Empty keepalive marker before real filler must not split the open tool-call batch.
+            transport.push(
+                _TranscriptionEvent(
+                    participant_identity='agent_1',
+                    segment_id='seg_filler',
+                    text='',
+                    is_final=False,
+                    is_delta=True,
+                    stream_started=True,
+                )
+            )
+            if mode == 'speaking_before_call':
+                transport.push(_AudioChunkEvent(data=PCM_CHUNK))
+            elif mode == 'speaking_first':
+                transport.push(_AgentStateEvent(state='speaking'))
+                transport.push(_AudioChunkEvent(data=PCM_CHUNK))
+            else:
+                transport.push(
+                    _TranscriptionEvent(
+                        participant_identity='agent_1',
+                        segment_id='seg_filler',
+                        text='Let',
+                        is_final=False,
+                        is_delta=True,
+                    )
+                )
+                transport.push(_AgentStateEvent(state='speaking'))
+                transport.push(_AudioChunkEvent(data=PCM_CHUNK))
+
+            async for event in session:
+                if isinstance(event, FunctionToolResultEvent):
+                    transport.push(
+                        _TranscriptionEvent(
+                            participant_identity='agent_1',
+                            segment_id='seg_filler',
+                            text=' me check.' if mode == 'transcript_first' else 'Let me check.',
+                            is_final=True,
+                            is_delta=False,
+                            stream_closed=True,
+                        )
+                    )
+                    transport.push(_AgentStateEvent(state='thinking'))
+                    transport.push(_AgentStateEvent(state='speaking'))
+                    transport.push(_AudioChunkEvent(data=PCM_CHUNK))
+                    transport.push(
+                        _TranscriptionEvent(
+                            participant_identity='agent_1',
+                            segment_id='seg_answer',
+                            text='Sunny in Tokyo.',
+                            is_final=True,
+                            is_delta=False,
+                            stream_started=True,
+                            stream_closed=True,
+                        )
+                    )
+                    transport.push(_AgentStateEvent(state='listening'))
+                    transport.push_agent_event({'type': 'session.ended', 'reason': 'agent_hangup'})
+
+            return list(session.all_messages())
+
+    for mode in ('transcript_first', 'speaking_first', 'speaking_before_call'):
+        messages = await _run_case(mode)
+        assert [m.kind for m in messages] == ['request', 'response', 'request', 'response']
+        tool_resp = messages[1]
+        assert isinstance(tool_resp, ModelResponse)
+        assert tool_resp.finish_reason == 'tool_call'
+        assert [p.tool_name for p in tool_resp.parts if isinstance(p, ToolCallPart)] == ['get_weather']
+        assert [p.transcript for p in tool_resp.parts if isinstance(p, SpeechPart)] == ['Let me check.']
+        answer_resp = messages[3]
+        assert isinstance(answer_resp, ModelResponse)
+        assert [p.transcript for p in answer_resp.parts if isinstance(p, SpeechPart)] == ['Sunny in Tokyo.']
+
+
+async def test_post_tool_filler_after_early_tool_result_and_unanswered_cleanup() -> None:
+    """Early `ToolResult` before filler merges `speaking -> thinking -> speaking`, while `_tool_call_unanswered` releases pending hold."""
+    # Case 1: fast tool sends `ToolResult` before filler starts (`speaking -> thinking` holds turn until final answer).
+    rest = FakeFishRest()
+    transport = FakeLiveKitTransport()
+    agent = Agent()
+
+    @agent.tool_plain
+    def get_weather(city: str) -> str:
+        return f'Sunny and 22C in {city}.'
+
+    model = _make_model(rest, transport, settings={'fishaudio_agents_tool_sync': 'off'})
+    turn_completes = 0
+    async with agent.realtime(model).session(audio_retention='output_audio') as session:
+        await session.send('What is the weather in Tokyo?')
+        transport.push(_AgentStateEvent(state='thinking'))
+        transport.push_agent_event(
+            {
+                'type': 'client_tool.call',
+                'callId': 'call_fast',
+                'toolName': 'get_weather',
+                'params': {'city': 'Tokyo'},
+                'expectsResponse': True,
+            }
+        )
+        async for event in session:
+            if isinstance(event, FunctionToolResultEvent):
+                transport.push(
+                    _TranscriptionEvent(
+                        participant_identity='agent_1',
+                        segment_id='seg_filler_late',
+                        text='Let me check.',
+                        is_final=True,
+                        is_delta=False,
+                        stream_started=True,
+                        stream_closed=True,
+                    )
+                )
+                transport.push(_AgentStateEvent(state='speaking'))
+                transport.push(_AudioChunkEvent(data=PCM_CHUNK))
+                transport.push(_AgentStateEvent(state='thinking'))
+                transport.push(_AgentStateEvent(state='speaking'))
+                transport.push(_AudioChunkEvent(data=PCM_CHUNK))
+                transport.push(
+                    _TranscriptionEvent(
+                        participant_identity='agent_1',
+                        segment_id='seg_answer_late',
+                        text='Sunny in Tokyo.',
+                        is_final=True,
+                        is_delta=False,
+                        stream_started=True,
+                        stream_closed=True,
+                    )
+                )
+                transport.push(_AgentStateEvent(state='listening'))
+                transport.push_agent_event({'type': 'session.ended', 'reason': 'agent_hangup'})
+            elif isinstance(event, RealtimeTurnCompleteEvent):
+                turn_completes += 1
+        messages = session.all_messages()
+
+    assert turn_completes == 1
+    assert [m.kind for m in messages] == ['request', 'response', 'request', 'response']
+    final_resp = messages[3]
+    assert isinstance(final_resp, ModelResponse)
+    assert [p.transcript for p in final_resp.parts if isinstance(p, SpeechPart)] == [
+        'Let me check.',
+        'Sunny in Tokyo.',
+    ]
+
+    # Case 2: if a filler pauses `speaking -> thinking` and finishes `thinking -> listening` with no follow-up speech,
+    # the held turn finalizes cleanly instead of hanging.
+    t_silent = FakeLiveKitTransport()
+    conn_silent = FishAudioAgentsRealtimeConnection(t_silent, session_id='sess_post_think_idle')
+    t_silent.push(_AgentStateEvent(state='thinking'))
+    t_silent.push_agent_event(
+        {'type': 'client_tool.call', 'callId': 'c_idle', 'toolName': 't', 'params': {}, 'expectsResponse': True}
+    )
+    t_silent.push(_AgentStateEvent(state='speaking'))
+    t_silent.push(_AudioChunkEvent(data=PCM_CHUNK))
+    t_silent.push(
+        _TranscriptionEvent(
+            participant_identity='agent_1',
+            segment_id='seg_hold',
+            text='Hold on.',
+            is_final=True,
+            is_delta=False,
+            stream_started=True,
+            stream_closed=True,
+        )
+    )
+    t_silent.push(_AgentStateEvent(state='thinking'))
+    t_silent.push(_AgentStateEvent(state='listening'))
+    t_silent.push_agent_event({'type': 'session.ended', 'reason': 'user_hangup'})
+    silent_flat: list[Any] = []
+    sent_result = False
+    async for frame in conn_silent.frames():
+        silent_flat.extend(frame)
+        if not sent_result and any(isinstance(ev, rt_fish.ToolCall) for ev in frame):
+            sent_result = True
+            await conn_silent.send(ToolResult(tool_call_id='c_idle', output='ok'))
+    assert any(isinstance(ev, rt_fish.ResponseDone) and not ev.interrupted for ev in silent_flat)
+
+    # Case 3: user transcription while paused in `_post_filler_thinking` finalizes the filler before user speech.
+    t_usr = FakeLiveKitTransport()
+    conn_usr = FishAudioAgentsRealtimeConnection(t_usr, session_id='sess_usr_mid_think')
+    t_usr.push(_AgentStateEvent(state='thinking'))
+    t_usr.push_agent_event(
+        {'type': 'client_tool.call', 'callId': 'c_usr', 'toolName': 't', 'params': {}, 'expectsResponse': True}
+    )
+    t_usr.push(_AgentStateEvent(state='speaking'))
+    t_usr.push(_AudioChunkEvent(data=PCM_CHUNK))
+    t_usr.push(
+        _TranscriptionEvent(
+            participant_identity='agent_1',
+            segment_id='seg_hold_2',
+            text='Hold on.',
+            is_final=True,
+            is_delta=False,
+            stream_started=True,
+            stream_closed=True,
+        )
+    )
+    t_usr.push(_AgentStateEvent(state='thinking'))
+    t_usr.push(
+        _TranscriptionEvent(
+            participant_identity='user_local',
+            segment_id='u_cut',
+            text='Never mind',
+            is_final=True,
+            is_delta=False,
+            stream_closed=True,
+        )
+    )
+    t_usr.push_agent_event({'type': 'session.ended', 'reason': 'user_hangup'})
+    usr_flat: list[Any] = []
+    did_send = False
+    async for frame in conn_usr.frames():
+        usr_flat.extend(frame)
+        for ev in frame:
+            if isinstance(ev, rt_fish.ToolCall) and ev.tool_call_id == 'c_usr' and not did_send:
+                did_send = True
+                await conn_usr.send(ToolResult(tool_call_id='c_usr', output='ok'))
+    done_idx = next(i for i, ev in enumerate(usr_flat) if isinstance(ev, rt_fish.ResponseDone))
+    usr_idx = next(i for i, ev in enumerate(usr_flat) if isinstance(ev, rt_fish.InputTranscript))
+    assert done_idx < usr_idx
+
+    # Case 4: through `Agent.realtime`, a failed tool whose error result cannot be sent invokes `_tool_call_unanswered`
+    # and settles the exchange without keeping subsequent speech held as pre-tool filler.
+    t_unans = FakeLiveKitTransport()
+    orig_publish = t_unans.publish_data
+
+    async def _fail_tool_result_publish(payload: bytes, *, topic: str) -> None:
+        if topic == 'client-event' and b'"client_tool.result"' in payload:
+            raise _LiveKitTransportError('data channel unavailable')
+        await orig_publish(payload, topic=topic)
+
+    t_unans.publish_data = _fail_tool_result_publish
+    unans_agent = Agent()
+
+    @unans_agent.tool_plain
+    def fail_tool() -> str:
+        raise RuntimeError('tool crashed')
+
+    unans_model = _make_model(FakeFishRest(), t_unans, settings={'fishaudio_agents_tool_sync': 'off'})
+    with pytest.raises(RuntimeError, match='tool crashed'):
+        async with unans_agent.realtime(unans_model).session() as session:
+            await session.send('Run tool')
+            t_unans.push(_AgentStateEvent(state='thinking'))
+            t_unans.push_agent_event(
+                {
+                    'type': 'client_tool.call',
+                    'callId': 'c_unans',
+                    'toolName': 'fail_tool',
+                    'params': {},
+                    'expectsResponse': True,
+                }
+            )
+            async for _event in session:
+                pass
+
+
 async def test_failed_or_cancelled_livekit_join_ends_pending_session() -> None:
     """Failed or cancelled LiveKit joins call best-effort `POST /v1/agent/sessions/{id}/end`."""
     rest = FakeFishRest()
@@ -4056,7 +4393,7 @@ async def test_livekit_transport_reconnect_refreshes_identity_and_ends_empty_ros
     await transport.connect('wss://lk.test', 'tok', connect_timeout=5.0)
     assert streams_created == 1
 
-    room.local_participant = _FakeParticipant('user_reconnected')
+    room.local_participant = _FakeParticipant('user_reconnected', kind=rtc.ParticipantKind.PARTICIPANT_KIND_STANDARD)
     room.handlers['reconnecting']()
     room.handlers['reconnected']()
     assert transport.local_identity == 'user_reconnected'
@@ -4090,6 +4427,118 @@ async def test_livekit_transport_agent_departure_emits_agent_hangup(monkeypatch:
     room.handlers['participant_disconnected'](departed)
     assert await transport.next_event() == _DisconnectEvent(reason='agent_hangup')
     await transport.close()
+
+
+async def test_livekit_transport_pins_first_agent_kind_and_drops_others(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Only the first `PARTICIPANT_KIND_AGENT` is pinned; unattributed, non-agent, and second agents are dropped."""
+    monkeypatch.setattr(rt_fish, '_AGENT_READY_FALLBACK', 0.05)
+    streams_started = 0
+
+    def _from_track(**_kwargs: Any) -> _FakeAudioStream:
+        nonlocal streams_started
+        streams_started += 1
+        return _FakeAudioStream([PCM_CHUNK])
+
+    observer = _FakeParticipant(
+        'client_other',
+        kind=rtc.ParticipantKind.PARTICIPANT_KIND_STANDARD,
+        attributes={'fish.agent.ready': '1', 'lk.agent.state': 'speaking'},
+        tracks=[_FakeTrack(rtc.TrackKind.KIND_AUDIO, sid='tr_observer')],
+    )
+    blank_agent = _FakeParticipant(
+        '',
+        kind=rtc.ParticipantKind.PARTICIPANT_KIND_AGENT,
+        attributes={'fish.agent.ready': '1'},
+    )
+    primary_agent = _FakeParticipant(
+        'agent_primary',
+        kind=rtc.ParticipantKind.PARTICIPANT_KIND_AGENT,
+        attributes={'fish.agent.ready': '1', 'lk.agent.state': 'listening'},
+    )
+    second_agent = _FakeParticipant(
+        'agent_secondary',
+        kind=rtc.ParticipantKind.PARTICIPANT_KIND_AGENT,
+        attributes={'fish.agent.ready': '1', 'lk.agent.state': 'speaking'},
+        tracks=[_FakeTrack(rtc.TrackKind.KIND_AUDIO, sid='tr_second_agent')],
+    )
+
+    room = _FakeRoom(remote_participants={'client_other': observer})
+    _patch_livekit_sdk(monkeypatch, room, _from_track)
+    transport = _LiveKitRoomTransport(input_sample_rate=24000, output_sample_rate=24000, publish_audio=False)
+    try:
+        # `publish_data` refuses to broadcast while no `PARTICIPANT_KIND_AGENT` is pinned.
+        transport._connected = True  # pyright: ignore[reportPrivateUsage]
+        with pytest.raises(_LiveKitTransportError, match='before a Fish Audio agent participant has been pinned'):
+            await transport.publish_data(b'{}', topic='client-event')
+        transport._connected = False  # pyright: ignore[reportPrivateUsage]
+
+        async def _join_sequence() -> None:
+            await anyio.lowlevel.checkpoint()
+            # Non-agent attributes/data/tracks and empty-identity agents never satisfy readiness or pin.
+            room.handlers['participant_connected'](blank_agent)
+            room.handlers['participant_attributes_changed']({'lk.agent.state': 'speaking'}, observer)
+            room.handlers['data_received'](
+                type('Pkt', (), {'topic': 'agent-event', 'data': b'{"type":"client_tool.call"}', 'participant': None})()
+            )
+            room.handlers['data_received'](
+                type(
+                    'Pkt', (), {'topic': 'agent-event', 'data': b'{"type":"client_tool.call"}', 'participant': observer}
+                )()
+            )
+            room.handlers['track_subscribed'](_FakeTrack(rtc.TrackKind.KIND_AUDIO, sid='tr_obs_sub'), None, observer)
+            room.text_handlers['lk.transcription'](_FakeReader(['spoof'], {'lk.segment_id': 's_obs'}), 'client_other')
+            assert transport.agent_identity is None
+            assert streams_started == 0
+
+            # Pin the first real `PARTICIPANT_KIND_AGENT`.
+            room.remote_participants['agent_primary'] = primary_agent
+            room.handlers['participant_connected'](primary_agent)
+
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(_join_sequence)
+            await transport.connect('wss://lk.test', 'tok', connect_timeout=5.0)
+
+        assert transport.agent_identity == 'agent_primary'
+        assert transport.agent_kind == rtc.ParticipantKind.PARTICIPANT_KIND_AGENT
+        assert await transport.next_event() == _AgentStateEvent(state='listening')
+
+        # Second `PARTICIPANT_KIND_AGENT` cannot hijack state, data, audio, or transcriptions.
+        room.remote_participants['agent_secondary'] = second_agent
+        room.handlers['participant_connected'](second_agent)
+        room.handlers['participant_attributes_changed']({'lk.agent.state': 'speaking'}, second_agent)
+        room.handlers['data_received'](
+            type(
+                'Pkt',
+                (),
+                {'topic': 'agent-event', 'data': b'{"type":"client_tool.call","id":"2"}', 'participant': second_agent},
+            )()
+        )
+        room.handlers['track_subscribed'](_FakeTrack(rtc.TrackKind.KIND_AUDIO, sid='tr_sec_sub'), None, second_agent)
+        room.text_handlers['lk.transcription'](_FakeReader(['spoof2'], {'lk.segment_id': 's_sec'}), 'agent_secondary')
+        assert streams_started == 0
+
+        # Pinned agent data still arrives, and outbound data targets only `['agent_primary']`.
+        room.handlers['data_received'](
+            type(
+                'Pkt', (), {'topic': 'agent-event', 'data': b'{"type":"user.activity"}', 'participant': primary_agent}
+            )()
+        )
+        assert await transport.next_event() == _DataEvent(topic='agent-event', payload=b'{"type":"user.activity"}')
+        await transport.publish_data(b'{"type":"client_tool.result"}', topic='client-event')
+        assert room.local_participant.published_destinations == [['agent_primary']]
+
+        # Observer leaving keeps the call alive; pinned agent leaving emits `agent_hangup` even while observer stays.
+        room.remote_participants.pop('client_other')
+        room.handlers['participant_disconnected'](observer)
+        await anyio.lowlevel.checkpoint()
+        assert transport.is_connected is True
+
+        room.remote_participants['client_other'] = observer
+        room.remote_participants.pop('agent_primary')
+        room.handlers['participant_disconnected'](primary_agent)
+        assert await transport.next_event() == _DisconnectEvent(reason='agent_hangup')
+    finally:
+        await transport.close()
 
 
 @pytest.mark.parametrize(
@@ -4161,7 +4610,11 @@ async def test_livekit_transport_close_drains_on_native_cancel(monkeypatch: pyte
     with no_leaked_tasks():
         transport = _LiveKitRoomTransport(input_sample_rate=24000, output_sample_rate=24000, publish_audio=False)
         await transport.connect('wss://lk.test', 'tok', connect_timeout=5.0)
-        room.handlers['track_subscribed'](_FakeTrack(rt_fish.rtc.TrackKind.KIND_AUDIO, sid='tr_native'), None, None)
+        room.handlers['track_subscribed'](
+            _FakeTrack(rt_fish.rtc.TrackKind.KIND_AUDIO, sid='tr_native'),
+            None,
+            room.remote_participants['agent_1'],
+        )
         with anyio.fail_after(READINESS_WAIT_TIMEOUT):
             await pump_started.wait()
         (owned_task,) = tuple(transport._tasks)  # pyright: ignore[reportPrivateUsage]
