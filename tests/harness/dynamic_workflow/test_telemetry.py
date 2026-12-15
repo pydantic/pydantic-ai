@@ -34,7 +34,7 @@ async def workflow_attributes(
     instrumented: Instrumented,
     workflow: DynamicWorkflow[object] | None = None,
 ) -> list[tuple[str, dict[str, AttributeValue]]]:
-    """Each span with `dynamic_workflow.*` attributes after running `code`, as its name and those attributes."""
+    """Each span with `pydantic_ai.dynamic_workflow.*` attributes after running `code`, as its name and those attributes."""
     instrumentation, exporter = instrumented(False)
     workflow = workflow or DynamicWorkflow[object](agents=[SUB])
 
@@ -43,7 +43,11 @@ async def workflow_attributes(
     found = [
         (
             span.name,
-            {key: value for key, value in (span.attributes or {}).items() if key.startswith('dynamic_workflow.')},
+            {
+                key: value
+                for key, value in (span.attributes or {}).items()
+                if key.startswith('pydantic_ai.dynamic_workflow.')
+            },
         )
         for span in exporter.get_finished_spans()
     ]
@@ -61,21 +65,33 @@ class CrashedError(Exception):
     timed_out: bool
 
 
+@dataclass
+class DisconnectError(Exception):
+    """Stands in for `MontyDisconnectError`, which Python cannot construct."""
+
+    cause: str | None
+
+
 class TestDynamicWorkflowTelemetry:
     async def test_a_completed_script_records_only_the_budget(self, instrumented: Instrumented):
         assert await workflow_attributes("await sub(task='x')", instrumented=instrumented) == [
-            ('execute_tool run_workflow', {'dynamic_workflow.budget_exhausted': False})
+            ('execute_tool run_workflow', {'pydantic_ai.dynamic_workflow.budget_exhausted': False})
         ]
 
     @pytest.mark.parametrize(
         ('code', 'workflow', 'expected'),
         [
-            pytest.param('await sub(1)', None, {'dynamic_workflow.error_kind': 'type_check'}, id='type_check'),
-            pytest.param('1 / 0', None, {'dynamic_workflow.error_kind': 'runtime'}, id='runtime'),
+            pytest.param(
+                'await sub(1)', None, {'pydantic_ai.dynamic_workflow.error_kind': 'type_check'}, id='type_check'
+            ),
+            pytest.param('1 / 0', None, {'pydantic_ai.dynamic_workflow.error_kind': 'runtime'}, id='runtime'),
             pytest.param(
                 'x = [0] * 50_000_000',
                 DynamicWorkflow[object](agents=[SUB], resource_limits={'max_memory': 8 * 1024 * 1024}),
-                {'dynamic_workflow.error_kind': 'resource_limit', 'dynamic_workflow.limit': 'max_memory'},
+                {
+                    'pydantic_ai.dynamic_workflow.error_kind': 'resource_limit',
+                    'pydantic_ai.dynamic_workflow.limit': 'max_memory',
+                },
                 id='max_memory',
             ),
         ],
@@ -88,18 +104,29 @@ class TestDynamicWorkflowTelemetry:
         instrumented: Instrumented,
     ):
         assert await workflow_attributes(code, instrumented=instrumented, workflow=workflow) == [
-            ('execute_tool run_workflow', {**expected, 'dynamic_workflow.budget_exhausted': False})
+            ('execute_tool run_workflow', {**expected, 'pydantic_ai.dynamic_workflow.budget_exhausted': False})
         ]
 
     @pytest.mark.parametrize(
         ('error', 'expected'),
         [
-            pytest.param(CrashedError(timed_out=False), {'dynamic_workflow.error_kind': 'crashed'}, id='crashed'),
+            pytest.param(
+                CrashedError(timed_out=False), {'pydantic_ai.dynamic_workflow.error_kind': 'crashed'}, id='crashed'
+            ),
             # The pool's watchdog is the transport's timer, not `max_duration_seconds`, which is off by default.
             pytest.param(
-                CrashedError(timed_out=True), {'dynamic_workflow.error_kind': 'crashed'}, id='worker-timed-out'
+                CrashedError(timed_out=True),
+                {'pydantic_ai.dynamic_workflow.error_kind': 'crashed'},
+                id='worker-timed-out',
             ),
-            pytest.param(PanicException('sandbox aborted'), {'dynamic_workflow.error_kind': 'panic'}, id='panic'),
+            pytest.param(
+                DisconnectError(cause=None),
+                {'pydantic_ai.dynamic_workflow.error_kind': 'disconnected'},
+                id='disconnected',
+            ),
+            pytest.param(
+                PanicException('sandbox aborted'), {'pydantic_ai.dynamic_workflow.error_kind': 'panic'}, id='panic'
+            ),
         ],
     )
     async def test_a_sandbox_failure_is_recorded_by_kind(
@@ -109,8 +136,8 @@ class TestDynamicWorkflowTelemetry:
         expected: dict[str, str],
         instrumented: Instrumented,
     ):
-        monkeypatch.setattr('pydantic_ai_harness.dynamic_workflow._toolset.MontyCrashedError', CrashedError)
         monkeypatch.setattr('pydantic_ai_harness._monty_turns.MontyCrashedError', CrashedError)
+        monkeypatch.setattr('pydantic_ai_harness._monty_turns.MontyDisconnectError', DisconnectError)
 
         async def fail(self: object, feed_start: object) -> object:
             raise error
@@ -118,7 +145,7 @@ class TestDynamicWorkflowTelemetry:
         monkeypatch.setattr('pydantic_ai_harness._monty_exec.MontyExecutor.run', fail)
 
         assert await workflow_attributes('1 + 1', instrumented=instrumented) == [
-            ('execute_tool run_workflow', {**expected, 'dynamic_workflow.budget_exhausted': False})
+            ('execute_tool run_workflow', {**expected, 'pydantic_ai.dynamic_workflow.budget_exhausted': False})
         ]
 
     async def test_a_script_that_fails_on_the_budget_records_both(self, instrumented: Instrumented):
@@ -129,7 +156,10 @@ class TestDynamicWorkflowTelemetry:
         ) == [
             (
                 'execute_tool run_workflow',
-                {'dynamic_workflow.error_kind': 'runtime', 'dynamic_workflow.budget_exhausted': True},
+                {
+                    'pydantic_ai.dynamic_workflow.error_kind': 'runtime',
+                    'pydantic_ai.dynamic_workflow.budget_exhausted': True,
+                },
             )
         ]
 
@@ -138,4 +168,4 @@ class TestDynamicWorkflowTelemetry:
 
         assert await workflow_attributes(
             code, instrumented=instrumented, workflow=DynamicWorkflow[object](agents=[SUB], max_agent_calls=1)
-        ) == [('execute_tool run_workflow', {'dynamic_workflow.budget_exhausted': True})]
+        ) == [('execute_tool run_workflow', {'pydantic_ai.dynamic_workflow.budget_exhausted': True})]

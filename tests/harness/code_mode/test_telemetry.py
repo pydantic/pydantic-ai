@@ -19,6 +19,7 @@ from opentelemetry.util.types import AttributeValue
 from pydantic_ai import Agent, RunContext, Tool
 from pydantic_ai.capabilities import Instrumentation
 from pydantic_ai.exceptions import ModelRetry, UsageLimitExceeded
+from pydantic_ai.in_flight import InFlightRegistry
 from pydantic_ai.messages import (
     ModelMessage,
     ModelResponse,
@@ -41,9 +42,12 @@ MONTY_EXECUTOR_RUN = 'pydantic_ai_harness._monty_exec.MontyExecutor.run'
 
 
 def code_mode_attributes(exporter: InMemorySpanExporter) -> list[tuple[str, dict[str, AttributeValue]]]:
-    """Each span with `code_mode.*` attributes, as its name and those attributes, in the order the spans ended."""
+    """Each span with `pydantic_ai.code_mode.*` attributes, as its name and those attributes, in the order the spans ended."""
     found = [
-        (span.name, {key: value for key, value in (span.attributes or {}).items() if key.startswith('code_mode.')})
+        (
+            span.name,
+            {key: value for key, value in (span.attributes or {}).items() if key.startswith('pydantic_ai.code_mode.')},
+        )
         for span in exporter.get_finished_spans()
     ]
     return [(name, attributes) for name, attributes in found if attributes]
@@ -131,7 +135,8 @@ async def diverged_prefix_attributes(
         pending_messages=[],
         tracer=tracer,
         trace_include_content=settings.include_content,
-    )
+        _in_flight=InFlightRegistry([]),
+    ).attributed_to(capability)
     # The hand-built calls run inside a real instrumented run's `host` tool. Only the dispatch given the host
     # run's id records on `execute_tool host`, the tool call span `Instrumentation` has open there.
     host_agent = Agent(TestModel(call_tools=['host']), capabilities=[Instrumentation(settings=settings)])
@@ -163,6 +168,8 @@ async def diverged_prefix_attributes(
             exec_ctx = dataclasses.replace(ctx, tool_call_id='c1', tool_name='run_code', run_id=host_ctx.run_id)
             with pytest.raises(ModelRetry, match='no longer matches'):
                 await toolset.call_tool('run_code', {'code': rewritten}, exec_ctx, run_code)
+            # There is no run to close the registry, which is what cancels the eager pumps, so close it here.
+            await ctx.in_flight._aclose(raise_callback_errors=False)  # pyright: ignore[reportPrivateUsage]
         return 'done'
 
     await host_agent.run('go')
@@ -170,9 +177,9 @@ async def diverged_prefix_attributes(
 
 
 def run_code_span(*, budget_exhausted: bool = False, **failure: str | bool) -> tuple[str, dict[str, AttributeValue]]:
-    """An `execute_tool run_code` span as `code_mode_attributes` lists it, with `failure` as `code_mode.*` keys."""
-    attributes = {f'code_mode.{key}': value for key, value in failure.items()}
-    return ('execute_tool run_code', {'code_mode.budget_exhausted': budget_exhausted, **attributes})
+    """An `execute_tool run_code` span as `code_mode_attributes` lists it, with `failure` as `pydantic_ai.code_mode.*` keys."""
+    attributes = {f'pydantic_ai.code_mode.{key}': value for key, value in failure.items()}
+    return ('execute_tool run_code', {'pydantic_ai.code_mode.budget_exhausted': budget_exhausted, **attributes})
 
 
 class TestRunCodeFailureTelemetry:
@@ -224,6 +231,12 @@ class TestRunCodeFailureTelemetry:
                 CodeMode[object](resource_limits={'max_suspensions': 1}),
                 [run_code_span(error_kind='resource_limit', limit='max_suspensions')],
                 id='max_suspensions',
+            ),
+            pytest.param(
+                ('def f(n):\n    return f(n + 1)\nf(0)',),
+                CodeMode[object](resource_limits={'max_recursion_depth': 10}),
+                [run_code_span(error_kind='resource_limit', limit='max_recursion_depth')],
+                id='max_recursion_depth',
             ),
             pytest.param(
                 ('await add(a=1, b=2)\nawait add(a=3, b=4)',),
@@ -349,7 +362,7 @@ class TestRunCodeFailureTelemetry:
             await agent.run('go', usage_limits=UsageLimits(tool_calls_limit=2))
 
         assert code_mode_attributes(exporter) == snapshot(
-            [('execute_tool run_code', {'code_mode.budget_exhausted': False})]
+            [('execute_tool run_code', {'pydantic_ai.code_mode.budget_exhausted': False})]
         )
 
     async def test_a_diverged_prefix_records_only_the_budget(self):
@@ -360,4 +373,4 @@ class TestRunCodeFailureTelemetry:
             ready=lambda: 1,
             sync_code='None',
             capability=CodeMode[None](eager=True),
-        ) == [{'code_mode.budget_exhausted': False}]
+        ) == [{'pydantic_ai.code_mode.budget_exhausted': False}]

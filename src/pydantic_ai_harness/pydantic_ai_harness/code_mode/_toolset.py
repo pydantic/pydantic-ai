@@ -18,8 +18,8 @@ from pydantic_core import to_json, to_jsonable_python
 from typing_extensions import TypedDict, TypeIs
 
 from pydantic_ai import AbstractToolset, RunContext, ToolDefinition, WrapperToolset
-from pydantic_ai.capabilities import AbstractCapability, tool_call_span
-from pydantic_ai.durable_exec import DurabilityEngineSpec
+from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai.durable_exec import DurabilityEngineSpec, DurableRunContext
 from pydantic_ai.durable_exec._capability_operation import durable_operation_dispatch
 from pydantic_ai.durable_exec._patches import replay_patched
 from pydantic_ai.exceptions import ModelRetry, ToolFailed, ToolRetryError, UsageLimitExceeded, UserError
@@ -115,6 +115,7 @@ from pydantic_ai_harness.guardrails._exceptions import OutputBlocked
 
 if TYPE_CHECKING:
     from anyio.from_thread import BlockingPortal
+    from opentelemetry.util.types import AttributeValue
 
     from pydantic_ai_harness.code_mode._speculation import SpeculationCoordinator, SpeculativeCall
 
@@ -135,8 +136,6 @@ CodeModeMount = MountDir | list[MountDir]
 _RETRY_VALUE_PREVIEW_CHARS = 120
 _RETRY_PREVIEW_ITEMS = 5
 _RETRY_SUMMARY_MAX_CHARS = 2000
-
-
 
 
 _DURABLE_TURNS_PATCH = 'pydantic_ai_harness.code_mode.durable_turns'
@@ -849,7 +848,32 @@ class _RunCodeTool(ToolsetTool[AgentDepsT]):
 RunCodeErrorKind = Literal[
     'syntax', 'type_check', 'runtime', 'resource_limit', 'crashed', 'disconnected', 'panic', 'host'
 ]
-"""What ended a failed `run_code` call, as recorded in `code_mode.error_kind`."""
+"""What ended a failed `run_code` call, as recorded in `pydantic_ai.code_mode.error_kind`."""
+
+
+class _StandaloneCodeMode(AbstractCapability[Any]):
+    """Stands in as the capability a `CodeModeToolset` call records for when no capability owns it."""
+
+    telemetry_namespace = 'code_mode'
+
+
+_STANDALONE_CODE_MODE = _StandaloneCodeMode()
+
+
+def _recording_ctx(ctx: RunContext[AgentDepsT]) -> RunContext[AgentDepsT]:
+    """`ctx` as a capability's, so `ctx.instrumentation` records with it.
+
+    A `CodeModeToolset` used without a registered `CodeMode`, such as one registered directly in
+    `Agent(toolsets=[...])` or called directly, has no owning capability, so it records for a stand-in in the
+    same namespace. A durable unit's context records without a capability already.
+    """
+    if (
+        isinstance(ctx, DurableRunContext)
+        or ctx._own_capability() is not None  # pyright: ignore[reportPrivateUsage]
+        or ctx._calling_capability_id() is not None  # pyright: ignore[reportPrivateUsage]
+    ):
+        return ctx
+    return ctx._attributed_to(_STANDALONE_CODE_MODE)  # pyright: ignore[reportPrivateUsage]
 
 
 @dataclass(frozen=True)
@@ -914,15 +938,14 @@ class RunCodeExecution:
         """Whether the snippet submitted an output that was accepted."""
         return self.output_submission == 'accepted'
 
-    def record_outcome(self, ctx: RunContext[object]) -> None:
+    def record_outcome(self, ctx: RunContext[Any]) -> None:
         """Put how this call ended (budget, error kind, limit) on its `execute_tool` span."""
-        span = tool_call_span(ctx)
-        span.set_attribute('code_mode.budget_exhausted', self.budget_exhausted)
-        if self.failure is None:
-            return
-        span.set_attribute('code_mode.error_kind', self.failure.kind)
-        if self.failure.limit is not None:
-            span.set_attribute('code_mode.limit', self.failure.limit)
+        attributes: dict[str, AttributeValue] = {'pydantic_ai.code_mode.budget_exhausted': self.budget_exhausted}
+        if self.failure is not None:
+            attributes['pydantic_ai.code_mode.error_kind'] = self.failure.kind
+            if self.failure.limit is not None:
+                attributes['pydantic_ai.code_mode.limit'] = self.failure.limit
+        _recording_ctx(ctx).instrumentation.annotate_tool_call(attributes)
 
     def next_tool_call_id(self, *, max_tool_calls: int) -> str:
         """Reserve nested-call budget and return the next stable child call ID."""

@@ -26,8 +26,8 @@ from typing_extensions import TypedDict
 
 from pydantic_ai import AbstractToolset, RunContext, ToolDefinition
 from pydantic_ai.agent.abstract import AbstractAgent
-from pydantic_ai.capabilities import AbstractCapability, WrapperCapability, tool_call_span
-from pydantic_ai.durable_exec import BaseDurabilityCapability
+from pydantic_ai.capabilities import AbstractCapability, WrapperCapability
+from pydantic_ai.durable_exec import BaseDurabilityCapability, DurableRunContext
 from pydantic_ai.exceptions import ModelRetry, UsageLimitExceeded, UserError
 from pydantic_ai.function_signature import FunctionSignature, _is_python_identifier  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai.messages import (
@@ -749,7 +749,32 @@ def _completed_workflow_result(
 
 
 WorkflowErrorKind = Literal['type_check', 'syntax', 'runtime', 'resource_limit', 'crashed', 'disconnected', 'panic']
-"""What ended a failed `run_workflow` script, as recorded in `dynamic_workflow.error_kind`."""
+"""What ended a failed `run_workflow` script, as recorded in `pydantic_ai.dynamic_workflow.error_kind`."""
+
+
+class _StandaloneDynamicWorkflow(AbstractCapability[Any]):
+    """Stands in as the capability a `DynamicWorkflowToolset` call records for when no capability owns it."""
+
+    telemetry_namespace = 'dynamic_workflow'
+
+
+_STANDALONE_DYNAMIC_WORKFLOW = _StandaloneDynamicWorkflow()
+
+
+def _recording_ctx(ctx: RunContext[AgentDepsT]) -> RunContext[AgentDepsT]:
+    """`ctx` as a capability's, so `ctx.instrumentation` records with it.
+
+    A `DynamicWorkflowToolset` used without a registered `DynamicWorkflow`, such as one registered directly in
+    `Agent(toolsets=[...])` or called directly, has no owning capability, so it records for a stand-in in the
+    same namespace. A durable unit's context records without a capability already.
+    """
+    if (
+        isinstance(ctx, DurableRunContext)
+        or ctx._own_capability() is not None  # pyright: ignore[reportPrivateUsage]
+        or ctx._calling_capability_id() is not None  # pyright: ignore[reportPrivateUsage]
+    ):
+        return ctx
+    return ctx._attributed_to(_STANDALONE_DYNAMIC_WORKFLOW)  # pyright: ignore[reportPrivateUsage]
 
 
 def _failure_attributes(failure: MontyFailure) -> dict[str, str]:
@@ -760,13 +785,16 @@ def _failure_attributes(failure: MontyFailure) -> dict[str, str]:
             kind = 'type_check'
         case 'runtime':
             if (limit := exceeded_sandbox_limit(failure)) is not None:
-                return {'dynamic_workflow.error_kind': 'resource_limit', 'dynamic_workflow.limit': limit}
+                return {
+                    'pydantic_ai.dynamic_workflow.error_kind': 'resource_limit',
+                    'pydantic_ai.dynamic_workflow.limit': limit,
+                }
             kind = 'runtime'
         case 'syntax' | 'crashed' | 'disconnected' | 'panic':
             kind = failure.kind
         case 'other' | 'not_stored':  # pragma: no cover - re-raised, or never from a script's own session
             raise AssertionError(f'unexpected workflow failure: {failure.kind}')
-    return {'dynamic_workflow.error_kind': kind}
+    return {'pydantic_ai.dynamic_workflow.error_kind': kind}
 
 
 def _dispatched_call(
@@ -1280,8 +1308,6 @@ class DynamicWorkflowToolset(AbstractToolset[AgentDepsT]):
     ) -> Any:
         _refuse_unbounded_scripts()
         code = tool_args['code']
-        # Taken before the script runs, so this is the `execute_tool run_workflow` span, not a sub-agent's.
-        span = tool_call_span(ctx)
         failure_attributes: dict[str, str] = {}
         budget_exhausted = False
         schema_attempts_exhausted = False
@@ -1358,7 +1384,9 @@ class DynamicWorkflowToolset(AbstractToolset[AgentDepsT]):
                     raise outcome from exc
                 return outcome
         finally:
-            span.set_attributes({'dynamic_workflow.budget_exhausted': budget_exhausted, **failure_attributes})
+            _recording_ctx(ctx).instrumentation.annotate_tool_call(
+                {'pydantic_ai.dynamic_workflow.budget_exhausted': budget_exhausted, **failure_attributes}
+            )
             _in_workflow.reset(in_workflow_token)
             await monty.aclose()
 

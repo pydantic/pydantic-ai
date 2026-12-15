@@ -62,6 +62,8 @@ class DynamicWorkflow(AbstractCapability[AgentDepsT]):
     construction.
     """
 
+    telemetry_namespace = 'dynamic_workflow'
+
     _catalog: list[WorkflowAgent[AgentDepsT]] = field(init=False, repr=False)
     """Normalized catalog passed by reference to toolsets."""
 
