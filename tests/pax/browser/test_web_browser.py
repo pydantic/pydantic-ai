@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 from anyio.from_thread import start_blocking_portal
-from playwright.async_api import Dialog, Error as PlaywrightError, Page, Route, expect
+from playwright.async_api import Browser, Dialog, Error as PlaywrightError, Page, Route, expect
 
 from pydantic_ai import Agent, ModelRetry, models
 from pydantic_ai.messages import (
@@ -29,6 +29,7 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai_harness.step_persistence.conversations import ConversationSummary
 from pydantic_ai_pax.builtin_plugins.web.app import HEADER, ASGIApp, create_app
+from pydantic_ai_pax.builtin_plugins.web.protocol import Item, OrchestratorMessage, OrchestratorState
 from pydantic_ai_pax.builtin_plugins.web.server import WebServer
 from pydantic_ai_pax.plugins import InstallProgress
 from pydantic_ai_pax.plugins.menus import Option
@@ -297,7 +298,7 @@ async def test_hostile_markdown_and_external_links(page: Page, web_ui: WebUI) ->
     assert await opened.evaluate('window.opener === null')
     assert len(requests) == 1
     assert 'referer' not in requests[0]
-    assert 'x-clai-token' not in requests[0]
+    assert 'x-pax-token' not in requests[0] and 'x-clai-token' not in requests[0]
 
 
 async def test_single_line_breaks_survive_like_the_tui(page: Page, web_ui: WebUI) -> None:
@@ -332,7 +333,7 @@ async def test_browser_token_host_and_websocket_origin(page: Page, web_ui: WebUI
     assert await page.evaluate("fetch('/api/state').then(response => response.status)") == 403
     assert (
         await page.evaluate(
-            "fetch('/api/state', {headers: {'x-clai-token': 'wrong'}}).then(response => response.status)"
+            "fetch('/api/state', {headers: {'x-pax-token': 'wrong'}}).then(response => response.status)"
         )
         == 403
     )
@@ -644,6 +645,41 @@ async def test_removed_worktrees_fold_after_live_ones_and_archive_as_a_group(pag
     await expect(sidebar.get_by_role('button', name='Archive all in gone')).to_be_disabled()
 
 
+async def test_archive_and_delete_follow_what_pax_keeps_open(page: Page, chromium: Browser, web_ui: WebUI) -> None:
+    """An idle live session can be archived or deleted; the open one, and one another page shows, cannot."""
+    await page.goto(f'{web_ui.url}/?token={TOKEN}')
+    sidebar = page.locator('.sidebar')
+    await sidebar.get_by_text('Browser Beta', exact=True).click()
+    await expect(page.locator('.session.current .session-title')).to_have_text('Browser Beta')
+    archive = sidebar.get_by_role('button', name='Archive', exact=True)
+    delete = sidebar.get_by_role('button', name='Delete', exact=True)
+
+    async def actions(title: str) -> None:
+        await page.keyboard.press('Escape')
+        row = sidebar.locator('.session').filter(has_text=title).first
+        await row.hover()
+        await row.get_by_role('button', name='Session actions').click()
+
+    await actions('Browser Lines')
+    await expect(archive).to_be_enabled()
+    await expect(delete).to_be_enabled()
+    await actions('Browser Beta')
+    await expect(archive).to_be_disabled()
+    await expect(archive).to_have_attribute('title', 'The open session cannot be archived')
+    await expect(delete).to_have_attribute('title', 'The open session cannot be deleted')
+    async with await chromium.new_context() as context:
+        other = await context.new_page()
+        await other.goto(f'{web_ui.url}/?token={TOKEN}')
+        await other.locator('.sidebar').get_by_text('Browser Lines', exact=True).click()
+        await expect(other.locator('.session.current .session-title')).to_have_text('Browser Lines')
+        await actions('Browser Lines')
+        await expect(archive).to_be_disabled()
+        await expect(delete).to_be_disabled()
+        await expect(delete).to_have_attribute(
+            'title', re.compile(r'^Pax keeps this session open .* cannot be deleted$')
+        )
+
+
 async def test_row_menus_open_from_the_keyboard_and_by_right_click(page: Page, web_ui: WebUI) -> None:
     """Tab reaches a heading's `…` button, which shows on focus, and right-click opens the same menu."""
     await page.goto(f'{web_ui.url}/?token={TOKEN}')
@@ -777,7 +813,9 @@ async def test_side_panels_replace_each_other(page: Page, web_ui: WebUI) -> None
         'note': 'Set up Logfire to see traces.',
         'embed': False,
     }
-    await page.route('**/api/panels', lambda route: route.fulfill(json=[logfire]))
+    # Only the shown session's route offers it, so a page asking the legacy default route shows none.
+    await page.route('**/api/panels', lambda route: route.fulfill(json=[]))
+    await page.route('**/api/sessions/*/panels', lambda route: route.fulfill(json=[logfire]))
     await page.set_viewport_size({'width': 1280, 'height': 800})
     await page.goto(f'{web_ui.url}/?token={TOKEN}')
     await page.locator('.sidebar').get_by_text('Browser Beta', exact=True).click()
@@ -808,6 +846,35 @@ async def test_side_panels_replace_each_other(page: Page, web_ui: WebUI) -> None
     await only(plugin)
     await page.get_by_role('button', name=re.compile(r'^Hide Logfire')).click()
     await expect(toggles.and_(page.locator('[aria-pressed="true"]'))).to_have_count(0)
+
+
+async def test_a_running_orchestrator_takes_no_message(page: Page, web_ui: WebUI) -> None:
+    """The orchestrator refuses a message while its turn runs, so its composer offers only Interrupt and Enter queues nothing."""
+    fleet = web_ui.fleet
+    item = Item(id='orchestrator-prompt', kind='user', text='Run the workspaces')
+
+    def show(*, running: bool) -> None:
+        state = OrchestratorState(enabled=True, running=running, model=None, items=[item], questions=[])
+        fleet.portal.call(lambda: fleet.service.hub.publish(OrchestratorMessage(message=state)))
+
+    sent: list[str] = []
+    page.on('request', lambda request: sent.append(request.url) if '/api/orchestrator/input' in request.url else None)
+    await page.goto(f'{web_ui.url}/?token={TOKEN}')
+    await page.get_by_title('Orchestrator: an agent that runs workspaces for you').click()
+    await expect(page.locator('.topbar-title .title')).to_have_text('Orchestrator')
+    show(running=True)
+    composer = page.get_by_role('combobox', name='Message the orchestrator')
+    await expect(composer).to_have_attribute('placeholder', 'The orchestrator is working…')
+    await composer.fill('Do more')
+    await composer.press('Enter')
+    await expect(page.get_by_role('button', name='Interrupt')).to_be_visible()
+    await expect(page.get_by_title('Queue for after this turn (Enter)')).to_have_count(0)
+    await expect(composer).to_have_value('Do more')
+
+    show(running=False)
+    await expect(composer).to_have_attribute('placeholder', 'Ask for more')
+    await expect(page.get_by_title('Send (Enter)')).to_be_enabled()
+    assert sent == []
 
 
 async def test_composer_recalls_sent_prompts(page: Page, web_ui: WebUI) -> None:
@@ -1027,7 +1094,7 @@ async def test_a_watched_session_switching_conversation_in_the_background_stays_
     async with page.expect_response(f'**/api/sessions/{web_ui.alpha}/input') as sent:
         await page.evaluate(
             """([id, token]) => fetch(`/api/sessions/${id}/input`, {
-              method: 'POST', headers: {'x-clai-token': token, 'content-type': 'application/json'},
+              method: 'POST', headers: {'x-pax-token': token, 'content-type': 'application/json'},
               body: JSON.stringify({text: '/new'}),
             })""",
             [web_ui.alpha, TOKEN],
@@ -1484,7 +1551,7 @@ async def send(page: Page, conversation: str, text: str) -> None:
     async with page.expect_response(f'**/api/sessions/{conversation}/input') as sent:
         await page.evaluate(
             """([id, token, text]) => fetch(`/api/sessions/${id}/input`, {
-              method: 'POST', headers: {'x-clai-token': token, 'content-type': 'application/json'},
+              method: 'POST', headers: {'x-pax-token': token, 'content-type': 'application/json'},
               body: JSON.stringify({text}),
             })""",
             [conversation, TOKEN, text],
@@ -1519,7 +1586,7 @@ async def test_sidebar_rows_keep_their_places(page: Page, web_ui: WebUI) -> None
 
     response = await page.evaluate(
         """([id, token]) => fetch(`/api/sessions/${id}/rename`, {
-          method: 'POST', headers: {'x-clai-token': token, 'content-type': 'application/json'},
+          method: 'POST', headers: {'x-pax-token': token, 'content-type': 'application/json'},
           body: JSON.stringify({title: 'Browser Delta renamed'}),
         }).then(response => response.status)""",
         [web_ui.delta, TOKEN],
@@ -1546,7 +1613,7 @@ async def test_sidebar_rows_keep_their_places(page: Page, web_ui: WebUI) -> None
     )
     await page.evaluate(
         """([id, token]) => fetch(`/api/sessions/${id}/rename`, {
-          method: 'POST', headers: {'x-clai-token': token, 'content-type': 'application/json'},
+          method: 'POST', headers: {'x-pax-token': token, 'content-type': 'application/json'},
           body: JSON.stringify({title: 'Browser Delta'}),
         })""",
         [web_ui.delta, TOKEN],
@@ -1656,14 +1723,45 @@ async def test_sidebar_keyboard(page: Page, web_ui: WebUI) -> None:
 async def test_sidebar_ignores_saved_state_of_another_shape(page: Page, web_ui: WebUI, cache: str) -> None:
     """A cached list, view, or folding of the wrong shape, as another version might leave, does not break the page."""
     await page.add_init_script(f"""
-      localStorage.setItem('clai-sidebar-cache', {json.dumps(cache)});
-      localStorage.setItem('clai-sidebar-view', JSON.stringify('nonsense'));
-      localStorage.setItem('clai-sidebar-collapsed', JSON.stringify([1, 2]));
+      localStorage.setItem('pax-sidebar-cache', {json.dumps(cache)});
+      localStorage.setItem('pax-sidebar-view', JSON.stringify('nonsense'));
+      localStorage.setItem('pax-sidebar-collapsed', JSON.stringify([1, 2]));
     """)
     await page.goto(f'{web_ui.url}/?token={TOKEN}')
     sidebar = page.locator('.sidebar')
     await expect(sidebar.get_by_role('button', name='Projects', exact=True)).to_have_attribute('aria-pressed', 'true')
     await expect(sidebar.get_by_text('Browser Alpha', exact=True)).to_be_visible()
+
+
+async def test_storage_that_refuses_the_move_keeps_its_state_and_the_page_starts(page: Page, web_ui: WebUI) -> None:
+    """Full or blocked storage leaves the `clai-*` key where it is instead of stopping the page from loading."""
+    await page.add_init_script("""
+      localStorage.setItem('clai-probe', 'old');
+      const setItem = Storage.prototype.setItem;
+      Storage.prototype.setItem = function (key, value) {
+        if (key === 'pax-probe') throw new DOMException('full', 'QuotaExceededError');
+        return setItem.call(this, key, value);
+      };
+    """)
+    await page.goto(f'{web_ui.url}/?token={TOKEN}')
+    await expect(page.locator('.sidebar').get_by_text('Browser Alpha', exact=True)).to_be_visible()
+    assert await page.evaluate("() => localStorage.getItem('clai-probe')") == 'old'
+
+
+async def test_page_state_saved_under_former_names_moves_to_pax_names(page: Page, web_ui: WebUI) -> None:
+    """What a page from before the `pax` name kept under `clai-*` keys is read under `pax-*` ones, never over them."""
+    await page.add_init_script("""
+      for (const storage of [localStorage, sessionStorage]) {
+        storage.setItem('clai-probe', 'old');
+        storage.setItem('clai-kept', 'old');
+        storage.setItem('pax-kept', 'new');
+      }
+    """)
+    await page.goto(f'{web_ui.url}/?token={TOKEN}')
+    keys = ['pax-probe', 'clai-probe', 'pax-kept', 'clai-kept']
+    for storage in ('localStorage', 'sessionStorage'):
+        stored = await page.evaluate(f'(keys) => keys.map((key) => {storage}.getItem(key))', keys)
+        assert stored == ['old', None, 'new', None], storage
 
 
 def git(*args: str) -> str:
@@ -1893,10 +1991,10 @@ async def _saved_drafts(page: Page) -> dict[str, str]:
             const drafts = {};
             for (let i = 0; i < localStorage.length; i++) {
                 const key = localStorage.key(i);
-                if (!key?.startsWith('clai-draft:')) continue;
+                if (!key?.startsWith('pax-draft:')) continue;
                 try {
                     const parsed = JSON.parse(localStorage.getItem(key) ?? '');
-                    if (parsed && typeof parsed.text === 'string') drafts[key.slice('clai-draft:'.length)] = parsed.text;
+                    if (parsed && typeof parsed.text === 'string') drafts[key.slice('pax-draft:'.length)] = parsed.text;
                 } catch {}
             }
             return drafts;
@@ -1906,7 +2004,7 @@ async def _saved_drafts(page: Page) -> dict[str, str]:
 
 async def _expect_no_saved_drafts(page: Page) -> None:
     """Wait until no draft is saved: an accepted send clears its draft just after the server replies."""
-    await page.wait_for_function("() => !Object.keys(localStorage).some((key) => key.startsWith('clai-draft:'))")
+    await page.wait_for_function("() => !Object.keys(localStorage).some((key) => key.startsWith('pax-draft:'))")
 
 
 async def _seed_drafts(page: Page, entries: list[tuple[str, str, int]]) -> None:
@@ -1915,7 +2013,7 @@ async def _seed_drafts(page: Page, entries: list[tuple[str, str, int]]) -> None:
         """entries => {
             const base = Date.now() - 60_000;
             for (const [id, text, at] of entries) {
-                localStorage.setItem(`clai-draft:${id}`, JSON.stringify({ at: base + at, text }));
+                localStorage.setItem(`pax-draft:${id}`, JSON.stringify({ at: base + at, text }));
             }
         }""",
         entries,
@@ -2135,10 +2233,10 @@ async def test_corrupt_draft_storage_is_ignored_while_healthy_drafts_persist(pag
     await _open_draft_session(page, 'Browser Beta')
     await page.evaluate(
         """([betaId, gammaId]) => {
-            localStorage.setItem(`clai-draft:${betaId}`, '{not json');
-            localStorage.setItem('clai-draft:wrong', '{"wrong": 1}');
-            localStorage.setItem('clai-draft:bad-types', '{"at": "bad", "text": 42}');
-            localStorage.setItem(`clai-draft:${gammaId}`, JSON.stringify({ at: Date.now(), text: 'Gamma intact' }));
+            localStorage.setItem(`pax-draft:${betaId}`, '{not json');
+            localStorage.setItem('pax-draft:wrong', '{"wrong": 1}');
+            localStorage.setItem('pax-draft:bad-types', '{"at": "bad", "text": 42}');
+            localStorage.setItem(`pax-draft:${gammaId}`, JSON.stringify({ at: Date.now(), text: 'Gamma intact' }));
         }""",
         [web_ui.beta, web_ui.gamma],
     )
@@ -2171,7 +2269,7 @@ async def test_blocked_draft_storage_keeps_in_memory_editing_available(
             const getItem = Storage.prototype.getItem;
             const setItem = Storage.prototype.setItem;
             const removeItem = Storage.prototype.removeItem;
-            window.__readDraft = (id) => getItem.call(localStorage, `clai-draft:${id}`);
+            window.__readDraft = (id) => getItem.call(localStorage, `pax-draft:${id}`);
             Object.defineProperty(Storage.prototype, 'length', {
                 configurable: true,
                 get() { throw new DOMException('Blocked', 'SecurityError'); },
@@ -2180,15 +2278,15 @@ async def test_blocked_draft_storage_keeps_in_memory_editing_available(
                 throw new DOMException('Blocked', 'SecurityError');
             };
             Storage.prototype.getItem = function(key) {
-                if (key.startsWith('clai-draft:')) throw new DOMException('Blocked', 'SecurityError');
+                if (key.startsWith('pax-draft:')) throw new DOMException('Blocked', 'SecurityError');
                 return getItem.call(this, key);
             };
             Storage.prototype.setItem = function(key, value) {
-                if (key.startsWith('clai-draft:')) throw new DOMException('Blocked', 'SecurityError');
+                if (key.startsWith('pax-draft:')) throw new DOMException('Blocked', 'SecurityError');
                 return setItem.call(this, key, value);
             };
             Storage.prototype.removeItem = function(key) {
-                if (key.startsWith('clai-draft:')) throw new DOMException('Blocked', 'SecurityError');
+                if (key.startsWith('pax-draft:')) throw new DOMException('Blocked', 'SecurityError');
                 return removeItem.call(this, key);
             };
             """
@@ -2198,7 +2296,7 @@ async def test_blocked_draft_storage_keeps_in_memory_editing_available(
             """
             const setItem = Storage.prototype.setItem;
             Storage.prototype.setItem = function(key, value) {
-                if (key.startsWith('clai-draft:')) throw new DOMException('Full', 'QuotaExceededError');
+                if (key.startsWith('pax-draft:')) throw new DOMException('Full', 'QuotaExceededError');
                 return setItem.call(this, key, value);
             };
             """
@@ -2383,3 +2481,124 @@ async def test_prompt_recall_preserves_saved_draft_until_edited(page: Page, web_
     await expect(composer).to_have_value(f'{anchor} edited')
     await page.reload()
     await expect(composer).to_have_value(f'{anchor} edited')
+
+
+async def _attach_images(page: Page, count: int, first: int = 0) -> None:
+    """Drop `count` distinct PNGs, from the `first`th, on the composer and wait for their previews."""
+    await page.get_by_role('combobox', name='Message Pax').evaluate(
+        """async (area, [first, count]) => {
+            const transfer = new DataTransfer();
+            for (let i = first; i < first + count; i++) {
+                const canvas = new OffscreenCanvas(4, 4);
+                const context = canvas.getContext('2d');
+                context.fillStyle = `rgb(${i}, 0, 0)`;
+                context.fillRect(0, 0, 4, 4);
+                const blob = await canvas.convertToBlob({ type: 'image/png' });
+                transfer.items.add(new File([blob], `red-${i}.png`, { type: 'image/png' }));
+            }
+            area.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: transfer }));
+        }""",
+        [first, count],
+    )
+    await expect(page.get_by_role('button', name=re.compile(r'^Remove red-'))).to_have_count(count)
+
+
+async def test_attached_images_close_their_bitmaps(page: Page, web_ui: WebUI) -> None:
+    """A decoded image is closed even when it needs no redrawing."""
+    await page.add_init_script(
+        """{
+            const create = window.createImageBitmap;
+            window.claiTestBitmaps = [];
+            window.createImageBitmap = async (...args) => {
+                const bitmap = await create(...args);
+                window.claiTestBitmaps.push(bitmap);
+                return bitmap;
+            };
+        }"""
+    )
+    await page.goto(f'{web_ui.url}/?token={TOKEN}')
+    await _open_draft_session(page, 'Browser Beta')
+    await _attach_images(page, 1)
+    assert await page.evaluate('window.claiTestBitmaps.map(bitmap => bitmap.width)') == [0]
+    await page.get_by_role('button', name='Remove red-0.png').click()
+
+
+async def test_fetched_prompt_images_are_cached_within_a_bound(page: Page, web_ui: WebUI) -> None:
+    """The page keeps the 32 most recently shown prompt images, fetching an evicted one again."""
+    fetched: list[str] = []
+    page.on(
+        'request', lambda request: fetched.append(request.url.rsplit('/', 1)[-1]) if '/images/' in request.url else None
+    )
+    await page.goto(f'{web_ui.url}/?token={TOKEN}')
+    await _open_draft_session(page, 'Browser Beta')
+    composer = page.get_by_role('combobox', name='Message Pax')
+    prompts = page.locator('.user-images')
+    sent = await prompts.count()
+
+    async def show(first: int, count: int) -> list[str]:
+        """Send images `first` onwards, and the IDs this fetched."""
+        nonlocal sent
+        before = len(fetched)
+        await _attach_images(page, count, first)
+        await composer.press('Enter')
+        sent += 1
+        await expect(prompts).to_have_count(sent)
+        await expect(prompts.last.locator('img')).to_have_count(count)
+        return fetched[before:]
+
+    older = await show(0, 16)
+    newer = await show(16, 16)
+    assert len(set(older + newer)) == 32
+    # Showing the older half again fetches nothing, and makes the newer half the least recently shown.
+    assert await show(0, 16) == []
+    assert len(await show(32, 1)) == 1
+    assert await show(0, 16) == []
+    # Only images of the newer half were pushed out.
+    evicted = await show(16, 16)
+    assert evicted
+    assert set(evicted) <= set(newer)
+
+
+async def test_deleting_a_session_drops_its_unsent_draft_and_images(page: Page, web_ui: WebUI) -> None:
+    """A deleted session's composer text and images leave the page too, not only its saved draft."""
+
+    async def accept(dialog: Dialog) -> None:
+        await dialog.accept()
+
+    async def fake_delete(route: Route) -> None:
+        if route.request.method == 'DELETE':
+            await route.fulfill(status=204)
+        else:
+            await route.fallback()
+
+    await page.goto(f'{web_ui.url}/?token={TOKEN}')
+    # Moved, saved in Gamma's folder, opens live while Gamma is the default session.
+    await _open_draft_session(page, 'Browser Gamma')
+    await _open_draft_session(page, 'Browser Moved')
+    composer = page.get_by_role('combobox', name='Message Pax')
+    await composer.fill('moved draft')
+    await _attach_images(page, 1)
+    # Showing five others stops the page watching Moved, so Pax closes it as it archives it, and its row can be deleted.
+    for title in ('Browser Beta', 'Browser Gamma', 'Browser Delta', 'Browser Epsilon', 'Browser Lines'):
+        await _open_draft_session(page, title)
+    response = web_ui.fleet.post(f'/api/sessions/{web_ui.moved}/archive')
+    assert response.status_code == 204, response.text
+    sidebar = page.locator('.sidebar')
+    await sidebar.get_by_role('button', name='Archived', exact=True).click()
+    page.on('dialog', accept)
+    await page.route(f'**/api/sessions/{web_ui.moved}', fake_delete)
+    try:
+        row = sidebar.locator('.session').filter(has=page.get_by_text('Browser Moved', exact=True))
+        await row.hover()
+        await row.get_by_role('button', name='Session actions').click()
+        async with page.expect_response(f'**/api/sessions/{web_ui.moved}'):
+            await row.get_by_role('menu').get_by_role('button', name='Delete').click()
+    finally:
+        page.remove_listener('dialog', accept)
+        await page.unroute(f'**/api/sessions/{web_ui.moved}', fake_delete)
+    assert web_ui.fleet.post(f'/api/sessions/{web_ui.moved}/unarchive').status_code == 204
+    await sidebar.get_by_role('button', name='Projects', exact=True).click()
+    await _open_draft_session(page, 'Browser Gamma')
+    await _open_draft_session(page, 'Browser Moved')
+    await expect(composer).to_have_value('')
+    await expect(page.get_by_role('button', name=re.compile(r'^Remove red-'))).to_have_count(0)

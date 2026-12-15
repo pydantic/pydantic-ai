@@ -47,11 +47,11 @@ class History:
         self,
         prompt: str,
         *calls: Call,
-        steering: bool = False,
+        steering: bool | str = False,
         outcome: Literal['success', 'failed', 'denied', 'interrupted', 'retried'] = 'success',
         at: datetime | None = None,
     ) -> None:
-        metadata = {STEERING: True} if steering else None
+        metadata = {steering if isinstance(steering, str) else STEERING: True} if steering else None
         prompt_part = UserPromptPart(prompt, timestamp=at or datetime.now(UTC))
         self.messages.append(ModelRequest(parts=[prompt_part], metadata=metadata))
         for part, name, args in calls:
@@ -144,13 +144,14 @@ async def test_edits_of_a_file_the_session_did_not_create_are_undone_from_the_di
     assert listed(await session_changes(history.messages, tmp_path, scope='turn')) == []
 
 
-async def test_replacements_and_steering_stay_in_their_turn(tmp_path: Path) -> None:
+@pytest.mark.parametrize('steering', [True, 'clai2_steering'], ids=['pax', 'saved-before-pax'])
+async def test_replacements_and_steering_stay_in_their_turn(tmp_path: Path, steering: bool | str) -> None:
     (tmp_path / 'main.py').write_text('x = 3\ny = 4\n')
     history = History()
     history.turn('one', edit('main.py', 'x = 1', 'x = 2'))
     replacements = [{'old_text': 'x = 2', 'new_text': 'x = 3'}, {'old_text': 'y = 1', 'new_text': 'y = 4'}]
     history.turn('two', (EditFileCallPart, 'edit_file', {'path': 'main.py', 'replacements': replacements}))
-    history.turn('more', steering=True)
+    history.turn('more', steering=steering)
 
     assert listed(await session_changes(history.messages, tmp_path, scope='turn')) == [('main.py', 'M', 2, 2)]
 

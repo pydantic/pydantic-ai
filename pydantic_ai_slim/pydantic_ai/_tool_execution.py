@@ -13,7 +13,7 @@ from collections.abc import (
     Mapping,
     Sequence,
 )
-from contextlib import aclosing
+from contextlib import aclosing, nullcontext
 from copy import deepcopy
 from functools import partial
 from itertools import chain
@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING, Any, Generic, Literal, assert_never, cast
 
 from typing_extensions import TypeVar
 
+from pydantic_ai._instrumentation import record_denied_tool_call
 from pydantic_ai._run_context import EventStreamBuffer
 from pydantic_ai._utils import cancel_and_drain
 from pydantic_ai.tool_manager import ParallelExecutionMode, ToolManager, ValidatedToolCall
@@ -31,6 +32,7 @@ from . import _output, exceptions, messages as _messages, result
 from ._deferred import jsonable_validated_args
 from ._deferred_capabilities import LoadCapabilityCallPart
 from ._enqueue import run_queue, within_ceiling
+from ._tool_call_reservations import ToolCallReservation, reserved_tool_calls
 from ._tool_status import (
     DEFERRED_CALL_FINAL_ALREADY_PROCESSED,
     FINAL_RESULT_PROCESSED,
@@ -328,6 +330,30 @@ def tool_bound_retry_part(error: ToolRetryError) -> _messages.ToolReturnPart:
     return part
 
 
+def output_tool_retries_exceeded(
+    error: exceptions.UnexpectedModelBehavior, tool_name: str, max_retries: int
+) -> exceptions.UnexpectedModelBehavior:
+    """The error an output tool call ends the run with once the tool manager refuses to retry it.
+
+    The tool manager counts an output tool's retries like any other tool's, so it reports them as
+    `ToolRetriesExceeded`; to the caller they are output retries, so it becomes `OutputRetriesExceeded`.
+    Any other `UnexpectedModelBehavior` isn't a retry limit and stays a plain one. Both keep the message
+    output-tool exhaustion has always had.
+    """
+    if isinstance(error, exceptions.ToolRetriesExceeded):
+        # The message and the field take the count from the same place.
+        wrapped = exceptions.OutputRetriesExceeded(
+            f'Exceeded maximum output retries ({error.max_retries})',
+            tool_name=tool_name,
+            max_retries=error.max_retries,
+            last_cause=error.last_cause,
+        )
+    else:
+        wrapped = exceptions.UnexpectedModelBehavior(f'Exceeded maximum output retries ({max_retries})')
+    wrapped.__cause__ = error.__cause__ or error
+    return wrapped
+
+
 @dataclasses.dataclass(frozen=True)
 class PendingOutput:
     """What an output can't be used without: `'drain'` work still running, or content queued for the model."""
@@ -611,6 +637,27 @@ async def process_tool_calls(
         output_final_result.append(processor.final_result)
 
 
+def _record_supplied_denials(
+    tool_manager: ToolManager[DepsT],
+    tool_calls: list[_messages.ToolCallPart],
+    tool_call_results: dict[str, DeferredToolResult],
+) -> None:
+    """Record the denial of every call in a batch that its supplied result denies.
+
+    The results supplied with the batch — on resume, or from an inline
+    `HandleDeferredToolCalls` handler — are the decisions for these calls, and they
+    are applied before any call in the batch runs. Record each denial now: a denied
+    call never executes, so nothing later would record it, and recording after the
+    batch would let a sibling's failure drop the event and would timestamp it only
+    once the other calls had finished.
+    """
+    run_ctx = tool_manager.ctx
+    assert run_ctx is not None  # A step's tool manager is always bound to the run.
+    for call in tool_calls:
+        if isinstance(tool_call_results.get(call.tool_call_id), ToolDenied):
+            record_denied_tool_call(run_ctx, call)
+
+
 @dataclasses.dataclass
 class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
     """Executes one model response's tool calls for a single step, honoring the `end_strategy`.
@@ -675,6 +722,8 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
     # The validated calls whose tool deferred them as questions, so an answer given during the run
     # passes the tool's result hooks, as it did when the tool waited for the answer itself.
     question_calls: dict[str, ValidatedToolCall[DepsT]] = dataclasses.field(init=False)
+    # The function calls approved against `tool_calls_limit` that are still running or yet to run.
+    tool_call_reservation: ToolCallReservation | None = dataclasses.field(default=None, init=False)
 
     def __post_init__(self) -> None:
         self.final_result_was_set_externally = self.final_result is not None
@@ -754,14 +803,28 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
     def is_executable_function(self, index: int) -> bool:
         return self.call_kinds[index] in self.executable_function_kinds and self._is_resume_eligible(index)
 
+    def _reserve_tool_calls(self, calls: Sequence[_messages.ToolCallPart]) -> None:
+        """Raise if running `calls` would exceed `tool_calls_limit`, before any of them runs, else reserve them.
+
+        The check also counts the calls other runs sharing this usage (delegates, or the run that delegated to
+        this one) have reserved but not finished.
+        """
+        if self.ctx.deps.usage_limits.tool_calls_limit is None or not calls:
+            return
+        usage = self.ctx.state.usage
+        if self.tool_call_reservation is None:
+            self.tool_call_reservation = ToolCallReservation(usage)
+        self.tool_call_reservation.release_calls(calls)
+        projected_usage = deepcopy(usage)
+        # usage-attribution: a deepcopy, projected forward to check a limit before the calls run
+        projected_usage.tool_calls += reserved_tool_calls(usage) + len(calls)
+        self.ctx.deps.usage_limits.check_before_tool_call(projected_usage)
+        self.tool_call_reservation.hold(calls)
+
     async def run(self) -> AsyncGenerator[_messages.AgentStreamEvent, None]:
         """Run the configured strategy, then apply retry-wins and resolve deferred calls."""
         # Check tool-call usage limits up front for the full count of function-kind calls.
-        if self.ctx.deps.usage_limits.tool_calls_limit is not None and self.function_indices:
-            projected_usage = deepcopy(self.ctx.state.usage)
-            # usage-attribution: a deepcopy, projected forward to check a limit before the calls run
-            projected_usage.tool_calls += len(self.function_indices)
-            self.ctx.deps.usage_limits.check_before_tool_call(projected_usage)
+        self._reserve_tool_calls([self.tool_calls[i] for i in self.function_indices])
 
         try:
             async with aclosing(self._run_strategy()) as events:
@@ -786,6 +849,8 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
             await self._refuse_output_while_pending()
             self.ctx.deps.in_flight._record_refusal(self.refused_for)  # pyright: ignore[reportPrivateUsage]
         finally:
+            if self.tool_call_reservation is not None:
+                self.tool_call_reservation.release_all()
             # Each submission is taken by the call that made it. Drop any a call made without settling
             # (it raised, or a sibling did), so a later step can't mistake them for its own. Not done
             # up front: Code Mode's eager execution submits while the response is still streaming.
@@ -855,8 +920,7 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
             # Defensive: an output tool is always present in the toolset, so the `None` fallback to
             # the agent-level budget isn't expected in normal operation.
             max_retries = tool.max_retries if tool is not None else max_output_retries
-            wrapped = exceptions.UnexpectedModelBehavior(f'Exceeded maximum output retries ({max_retries})')
-            wrapped.__cause__ = e.__cause__ or e
+            wrapped = output_tool_retries_exceeded(e, call.tool_name, max_retries)
             return _OutputCallResult(call=call, args_valid=False, raise_exc=wrapped)
 
         if not validated.args_valid:
@@ -880,8 +944,7 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
             result_data: Any = await self.tool_manager.execute_output_tool_call(validated, schema=self.schema)
         except exceptions.UnexpectedModelBehavior as e:
             max_retries = validated.tool.max_retries if validated.tool else max_output_retries
-            wrapped = exceptions.UnexpectedModelBehavior(f'Exceeded maximum output retries ({max_retries})')
-            wrapped.__cause__ = e.__cause__ or e
+            wrapped = output_tool_retries_exceeded(e, call.tool_name, max_retries)
             return _OutputCallResult(call=call, args_valid=True, raise_exc=wrapped)
         except ToolRetryError as e:
             self.output_retries_increment += 1
@@ -1001,6 +1064,11 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
         ):
             raise exceptions.IncompleteToolCall(_output.incomplete_tool_call_message(self.ctx.state.last_max_tokens))
 
+    def _release_unrun_call(self, call: _messages.ToolCallPart) -> None:
+        """Release `call`'s reservation once it's settled without running, so other runs sharing the usage stop counting it."""
+        if self.tool_call_reservation is not None:
+            self.tool_call_reservation.release(call.tool_call_id)
+
     def _skip_function_call(self, call: _messages.ToolCallPart) -> Iterator[_messages.HandleResponseEvent]:
         """Record a 'not executed' stub for a call skipped because a final result was already processed.
 
@@ -1008,6 +1076,7 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
         `_record_output_part` does for a skipped output tool, so event-stream consumers (e.g. UI adapters)
         see the same result the message history records.
         """
+        self._release_unrun_call(call)
         part = _messages.ToolReturnPart(
             tool_name=call.tool_name,
             content=TOOL_SKIPPED_FINAL_ALREADY_PROCESSED,
@@ -1144,6 +1213,8 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
         else:
             validated = None
             call = tool_call
+        if not isinstance(tool_call_result, ToolApproved | None):
+            self._release_unrun_call(call)
 
         tool_result: Any
         try:
@@ -1287,6 +1358,7 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
         deferred_metadata: dict[str, dict[str, Any]],
         deferred_validated_args: dict[str, dict[str, Any]],
     ) -> AsyncGenerator[_messages.AgentStreamEvent, None]:
+        _record_supplied_denials(self.tool_manager, tool_calls, tool_call_results)
         results = _CallResults()
         mode = self.tool_manager.get_parallel_execution_mode()
         ordered_events = mode == 'parallel_ordered_events'
@@ -1662,8 +1734,10 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
 
     async def _execute_tool_call(self, validated: ValidatedToolCall[DepsT]) -> Any:
         """Execute a validated call, remembering it when its tool defers it as a question."""
+        reservation = self.tool_call_reservation
         try:
-            return await self.tool_manager.execute_tool_call(validated)
+            with reservation.running(validated.call) if reservation is not None else nullcontext():
+                return await self.tool_manager.execute_tool_call(validated)
         except exceptions.CallDeferred as e:
             if e.kind == 'question':
                 self.question_calls[validated.call.tool_call_id] = validated
@@ -1776,6 +1850,12 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
                 # validation path above; naturally triggered there, not here.
                 yield _messages.FunctionToolCallEvent(call, args_valid=False)
                 raise
+
+        # The calls the handler approved run now, so they count against `tool_calls_limit` up front, as they do
+        # when approved on resume.
+        self._reserve_tool_calls(
+            [call for call in resolved_calls if isinstance(handler_tool_call_results[call.tool_call_id], ToolApproved)]
+        )
 
         async with aclosing(
             self._call_tools(
@@ -1965,6 +2045,7 @@ class _ExhaustiveProcessor(_ToolCallProcessor[DepsT, NodeRunEndT]):
         ordered_events = mode == 'parallel_ordered_events'
         task_indices = sorted(set(executable_indices) - results.output_results.keys())
         segments = self._segment_calls(task_indices, self.tool_calls, mode=mode)
+        _record_supplied_denials(self.tool_manager, self.tool_calls, self.calls_to_run_results)
 
         try:
             for segment in segments:

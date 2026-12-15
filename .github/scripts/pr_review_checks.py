@@ -105,7 +105,7 @@ SPECIALIST_CHECKS: tuple[SpecialistCheck, ...] = (
             r'pydantic_ai_slim/pydantic_ai/ui/.*'
             r'|src/pydantic_ai_pax/(web-ui/.*|pydantic_ai_pax/builtin_plugins/web/.*|pydantic_ai_pax/cli/(web|acp)\.py'
             r'|pydantic_ai_pax/runtime/live_registry\.py'
-            r'|clai2_web_README\.md|scripts/check_web_assets\.py)'
+            r'|WEB_UI\.md|scripts/check_web_assets\.py)'
             r'|docs/(ui/.*|input\.md|web\.md|harness/pax\.md)'
             r'|tests/(test_vercel_ai|test_ag_ui|test_ui|test_ui_web)\.py|tests/pax/(test_web[^/]*\.py|browser/.*)'
         ),
@@ -124,8 +124,6 @@ SPECIALIST_CHECKS: tuple[SpecialistCheck, ...] = (
         ),
         diff_tokens=re.compile(r'otel_|include_content|gen_ai\.|set_attribute|record_exception|span_name'),
         token_paths=re.compile(r'pydantic_ai_slim/pydantic_ai/(messages\.py|durable_exec/.*)'),
-        # The gh-aw provider-health controller exports its decisions as spans; the general check keeps owning it.
-        joint_paths=re.compile(r'\.github/scripts/agent_provider_health\.py'),
     ),
     SpecialistCheck(
         name='sandboxes',

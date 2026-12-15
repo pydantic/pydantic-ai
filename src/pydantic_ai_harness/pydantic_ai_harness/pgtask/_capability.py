@@ -11,18 +11,17 @@ except ImportError as _import_error:
     ) from _import_error
 
 from collections.abc import Mapping
-from contextlib import ExitStack
 from dataclasses import dataclass
 from typing import Any, ClassVar, Literal
 
 from pydantic_ai.agent import EventStreamHandler, ParallelExecutionMode
 from pydantic_ai.capabilities import WrapRunHandler
 from pydantic_ai.durable_exec import BaseDurabilityCapability, DurabilityEngineSpec, conversation_id_from_run_id
-from pydantic_ai.external_events import external_event_scope
 from pydantic_ai.models import Model
 from pydantic_ai.run import AgentRunResult
 from pydantic_ai.tools import AgentDepsT, RunContext
 
+from .._replay_divergence import ReplayDivergenceError
 from ._context import ENGINE_NAME, TaskSuspended, current_task_steps
 from ._external_events import PGTaskExternalEventWaiter
 from ._operation_backend import PGTaskCodec, PGTaskOperationBackend
@@ -75,6 +74,10 @@ class PGTaskDurability(BaseDurabilityCapability[AgentDepsT]):
         # Steps are numbered as they start, and a durable sleep, like a model error's `retry_after` wait,
         # suspends the task by ending the run.
         _steps_identified_by_start_order=True,
+        # A signal wait or a durable sleep raises `TaskSuspended`, which ends the run until pgtask wakes the task.
+        _suspends_by_ending_run=True,
+        # A replayed tool step whose arguments differ from the recorded call's fails the run.
+        nondeterminism_error_types=(ReplayDivergenceError,),
     )
     # pgtask has no non-retryable error type, so a serialization failure retries until `max_attempts` runs out.
 
@@ -130,11 +133,12 @@ class PGTaskDurability(BaseDurabilityCapability[AgentDepsT]):
         return PGTaskOperationBackend(agent_name=self.name, default_model_id=self.default_model_id)
 
     async def wrap_run(self, ctx: RunContext[AgentDepsT], *, handler: WrapRunHandler) -> AgentRunResult[Any]:
-        """Apply the configured parallel-execution mode to every run, and wait for external events durably in a task."""
+        """Apply the configured parallel-execution mode to every run."""
         agent = self.agent
         assert agent is not None
-        with ExitStack() as stack:
-            stack.enter_context(agent.parallel_tool_call_execution_mode(self._parallel_execution_mode))
-            if self.in_durable_context:
-                stack.enter_context(external_event_scope(PGTaskExternalEventWaiter(self.name)))
+        with agent.parallel_tool_call_execution_mode(self._parallel_execution_mode):
             return await super().wrap_run(ctx, handler=handler)
+
+    def external_event_waiter(self) -> PGTaskExternalEventWaiter:
+        """Wait for external events durably in a task, with a pgtask signal that suspends it until it arrives."""
+        return PGTaskExternalEventWaiter(self.name)
