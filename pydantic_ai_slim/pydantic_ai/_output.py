@@ -1514,22 +1514,21 @@ class UnionOutputProcessor(BaseObjectOutputProcessor[OutputDataT]):
             # Type mismatch — hook returned a different union member than validation resolved.
             # Fall through to resolve-by-type so we reach the right inner processor.
         match = self._resolve_inner_for_value(semantic)
-        if match is None and kind is not None and self._accepts_any_value(self._processors[kind]):
-            # `Any` matches every value, so it only matches for the picked member and only once no other member does.
-            match = _UnionValidatedOutput(kind=kind, data=semantic)
+        if match is None and kind is not None:
+            picked = self._processors[kind]
+            picked_schema = picked._function_schema  # pyright: ignore[reportPrivateUsage]
+            if (
+                picked_schema is not None
+                and picked_schema.single_field_name is not None
+                and typing_objects.is_any(_utils.unwrap_annotated(picked.output_type))
+            ):
+                # `Any` matches every value, so it only matches for the picked member and only once no other member does.
+                match = _UnionValidatedOutput(kind=kind, data=semantic)
         if match is not None:
             return await self.call(match, run_context=run_context, wrap_validation_errors=wrap_validation_errors)
         # Value doesn't match any union member — pass through unmodified. The output function
         # (if any) doesn't run. Users hitting this should inspect their hook return type.
         return semantic
-
-    @staticmethod
-    def _accepts_any_value(inner: ObjectOutputProcessor[Any]) -> bool:
-        """Whether `inner` is a single-argument output function whose argument is typed `Any`."""
-        fn_schema = inner._function_schema  # pyright: ignore[reportPrivateUsage]
-        if fn_schema is None or fn_schema.single_field_name is None:
-            return False
-        return typing_objects.is_any(_utils.unwrap_annotated(inner.output_type))
 
     @staticmethod
     def _semantic_matches_inner(inner: ObjectOutputProcessor[Any], semantic: Any) -> bool:
