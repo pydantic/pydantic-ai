@@ -2136,6 +2136,37 @@ async def test_child_tool_call_budget_counts_calls_core_counts(
     assert usage.tool_calls == 1 + counted
 
 
+async def test_child_tool_call_budget_refuses_a_batch_over_it_before_any_call_runs() -> None:
+    async def child_stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls]:
+        yield {i: DeltaToolCall(name='work', json_args='{}', tool_call_id=f'work_{i}') for i in range(3)}
+
+    child = Agent(FunctionModel(stream_function=child_stream), deps_type=object, name='worker')
+    ran: list[None] = []
+
+    @child.tool_plain
+    def work() -> str:  # pragma: no cover
+        ran.append(None)
+        return 'done'
+
+    owner = DelegationTasks()
+    async with owner.opened():
+        with owner.bind():
+            parent = Agent(
+                parent_model(),
+                capabilities=[
+                    SubAgents(
+                        agents=[SubAgent(child, usage_limits=UsageLimits(tool_calls_limit=2))], agent_folders=None
+                    )
+                ],
+            )
+            await parent.run(
+                'go', conversation_id='root', usage=RunUsage(), usage_limits=UsageLimits(tool_calls_limit=10)
+            )
+            (record,) = owner.records.values()
+            assert record.outcome == 'budget'
+    assert ran == []
+
+
 @pytest.mark.parametrize('contain_errors', [False, True])
 async def test_child_drops_inherited_token_counting_its_model_cannot_do(tmp_path: Path, contain_errors: bool) -> None:
     # The fallback runs ahead of containment, so the child completes instead of becoming a contained crash.

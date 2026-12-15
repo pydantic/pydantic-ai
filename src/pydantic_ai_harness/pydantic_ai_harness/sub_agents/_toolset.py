@@ -17,7 +17,7 @@ from uuid import NAMESPACE_URL, uuid4, uuid5
 
 import anyio
 
-from pydantic_ai import AgentStreamEvent, CapabilityEvent, capture_run_messages
+from pydantic_ai import AgentStreamEvent, CallToolsNode, CapabilityEvent, capture_run_messages
 from pydantic_ai.agent import AbstractAgent, AgentRunResult, EventStreamHandler
 from pydantic_ai.capabilities import (
     AbstractCapability,
@@ -26,6 +26,7 @@ from pydantic_ai.capabilities import (
     HookTimeoutError,
     WrapToolExecuteHandler,
 )
+from pydantic_ai.capabilities.abstract import AgentNode
 from pydantic_ai.durable_exec import BaseDurabilityCapability, DurableRunContext
 from pydantic_ai.exceptions import (
     ApprovalRequired,
@@ -2183,8 +2184,9 @@ class _ChildToolCallOutcome(AbstractCapability[Any]):
 class _ChildToolCallBudget(AbstractCapability[Any]):
     """Hold a managed child sharing its parent's usage to its own `tool_calls_limit`, counting only its own calls.
 
-    A call counts from when it starts, as the shared limit counts calls in flight, and is refunded unless core
-    counted it. Outermost, so it also keeps a call any other capability skipped, which core counts.
+    Like core's own limit, it refuses a response whose calls would exceed it before any of them runs. A call then
+    counts from when it starts, as the shared limit counts calls in flight, and is refunded unless core counted it.
+    Outermost, so it also keeps a call any other capability skipped, which core counts.
     """
 
     limit: int
@@ -2193,6 +2195,19 @@ class _ChildToolCallBudget(AbstractCapability[Any]):
 
     def get_ordering(self) -> CapabilityOrdering:
         return CapabilityOrdering(position='outermost')
+
+    async def before_node_run(self, ctx: RunContext[Any], *, node: AgentNode[Any]) -> AgentNode[Any]:
+        if isinstance(node, CallToolsNode) and node.tool_call_results is None and ctx.tool_manager is not None:
+            tools = ctx.tool_manager
+            batch = sum(
+                (tool_def := tools.get_tool_def(call.tool_name)) is None or tool_def.kind == 'function'
+                for call in node.model_response.tool_calls
+            )
+            self._check(batch)
+        return node
+
+    def _check(self, calls: int) -> None:
+        UsageLimits(tool_calls_limit=self.limit).check_before_tool_call(RunUsage(tool_calls=self.calls + calls))
 
     async def wrap_tool_execute(
         self,
@@ -2203,7 +2218,7 @@ class _ChildToolCallBudget(AbstractCapability[Any]):
         args: dict[str, Any],
         handler: WrapToolExecuteHandler,
     ) -> Any:
-        UsageLimits(tool_calls_limit=self.limit).check_before_tool_call(RunUsage(tool_calls=self.calls + 1))
+        self._check(1)
         self.calls += 1
         skipped = False
         try:
