@@ -5,7 +5,7 @@ result comes back from the engine's durable unit as the same data it is in proce
 call holds it unchanged, with no file part in it, and no file is downloaded. Where the engine's harness can replay the
 run from its record, the replayed run's messages are checked the same way.
 
-`TestDBOS` and `TestTemporal` run the scenario with the rest of the suite. Hatchet's is in
+`TestDBOS`, `TestTemporal` and `TestPrefect` run the scenario with the rest of the suite. Hatchet's is in
 `tests/durable_exec/test_hatchet.py`, with that engine's harness. Each engine's support table lists the cell.
 """
 
@@ -33,11 +33,6 @@ from ..capability_cases import (
     refusing_file_downloads,
 )
 from ..conftest import try_import
-
-with try_import() as prefect_imports:
-    from prefect import flow
-
-    from pydantic_ai.durable_exec.prefect import PrefectDurability
 
 with try_import() as aws_lambda_imports:
     import aws_durable_execution_sdk_python  # noqa: F401  # pyright: ignore[reportUnusedImport]
@@ -137,19 +132,6 @@ async def test_in_process() -> None:
     result = await _agent(None).run('go')
     assert result.output == FILE_SHAPED_DATA_KEPT
     assert file_shaped_data_verdict(result.all_messages()) == FILE_SHAPED_DATA_KEPT
-
-
-@pytest.mark.xdist_group(name='prefect')
-@pytest.mark.skipif(not prefect_imports(), reason='prefect not installed')
-async def test_prefect(prefect_test_server: None) -> None:
-    agent = _agent(PrefectDurability[None]())
-
-    @flow
-    async def run_flow() -> list[str]:
-        result = await agent.run('go')
-        return [result.output, file_shaped_data_verdict(result.all_messages())]
-
-    _assert_kept('prefect', await run_flow())
 
 
 @pytest.mark.skipif(not aws_lambda_imports(), reason='aws-durable-execution-sdk-python not installed')

@@ -556,7 +556,7 @@ class DiffBrowser:
         )[:budget]
         notice = self._status_bar(width)
         footer = self.footer(width=width)
-        return [truncate(line, width) for line in [header, '', *body, notice, footer]][:height]
+        return [truncate(line, width) for line in [*[header, '', *body, notice][: height - 1], footer]]
 
     def _header_line(self, width: int) -> str:
         tabs = [self._tab_label(scope) for scope in _SCOPES]

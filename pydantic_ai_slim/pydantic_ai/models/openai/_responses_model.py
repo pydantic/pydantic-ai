@@ -218,6 +218,7 @@ from ._native_tools import (
     map_web_search_tool_param,
     web_search_results_for_replay,
 )
+from ._persistent import add_clock, persistent_reasoning, timing_input, timing_part
 from ._reasoning import (
     drop_sampling_params_for_reasoning,
     map_reasoning_item,
@@ -1353,6 +1354,8 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         items: list[ModelResponsePart] = []
         for item in response.output:
             match item:
+                case _ if timing := timing_part(item, self.system):
+                    items.append(timing)
                 case responses.ResponseReasoningItem():
                     items.extend(map_reasoning_item(item, self.system))
                 case responses.ResponseOutputMessage():
@@ -1664,6 +1667,8 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         tools: list[responses.ToolParam] = (
             self._get_native_tools(wire_request_parameters) + list(extra_native_tools) + function_tools
         )
+        if model_settings.get('openai_reasoning_deadline'):
+            add_clock(tools)
         if not tools and not history_declared_tool_names:
             tool_choice = None
 
@@ -2416,7 +2421,15 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             )
 
         reasoning: Reasoning = {}
-        if reasoning_effort:
+        if deadline := model_settings.get('openai_reasoning_deadline'):
+            # The deadline replaces effort, so an explicit effort would be dropped from the request.
+            if model_settings.get('openai_reasoning_effort') is not None:
+                raise UserError('`openai_reasoning_effort` cannot be combined with `openai_reasoning_deadline`.')
+            # A stateless continuation replays the reasoning by its IDs; without them it would lose the turn's state.
+            if model_settings.get('openai_send_reasoning_ids') is False:
+                raise UserError('`openai_reasoning_deadline` needs `openai_send_reasoning_ids` to replay its history.')
+            reasoning = persistent_reasoning(deadline)
+        elif reasoning_effort:
             reasoning['effort'] = reasoning_effort
         if reasoning_mode and self.profile.get('openai_responses_supports_reasoning_mode', False):
             reasoning['mode'] = reasoning_mode
@@ -2438,14 +2451,16 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
 
     def _settings_overriding_thinking(self, model_settings: Mapping[str, object]) -> tuple[str, ...]:
         # `_translate_thinking` sends an explicit effort instead of the one unified `thinking` maps to.
-        return ('openai_reasoning_effort',) if model_settings.get('openai_reasoning_effort') is not None else ()
+        return tuple(
+            k for k in ('openai_reasoning_effort', 'openai_reasoning_deadline') if model_settings.get(k) is not None
+        )
 
     def _settings_overriding_thinking_summary(self, model_settings: Mapping[str, object]) -> tuple[str, ...]:
         # `_translate_thinking` sends an explicit summary instead of the one `thinking_summary` asks for.
         return ('openai_reasoning_summary',) if model_settings.get('openai_reasoning_summary') else ()
 
     def _overrides_unified_effort(self, model_settings: Mapping[str, object]) -> bool:
-        return model_settings.get('openai_reasoning_effort') is not None
+        return bool(self._settings_overriding_thinking(model_settings))
 
     def _get_responses_tool_choice(
         self,
@@ -3043,6 +3058,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         context = _ResponsesMapMessagesContext(
             messages=messages,
             model_request_parameters=model_request_parameters,
+            persistent=bool(model_settings.get('openai_reasoning_deadline')),
             send_item_ids=model_settings.get(
                 'openai_send_reasoning_ids', profile.get('openai_supports_encrypted_reasoning_content', False)
             ),
@@ -3308,6 +3324,14 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         from_same_provider = self._from_same_provider(
             response_context.message, item, same_endpoint=response_context.same_endpoint
         )
+        if isinstance(item, (ThinkingPart, NativeToolCallPart, NativeToolReturnPart)) and (
+            timing := timing_input(item.provider_details)
+        ):
+            # OpenAI's guide only describes timing items inside a persistent turn; dropping them without the
+            # deadline is our choice, so the model doesn't see a stale clock, not a documented API rejection.
+            if from_same_provider and context.persistent:
+                context.openai_messages.append(timing)
+            return
         # Two distinct gates. For native tool items whose state lives server-side
         # (web search, code interpreter, image generation, MCP), the item ID *is*
         # the replay payload, so `should_send_item_id` decides whether those items
@@ -4023,6 +4047,7 @@ class _ResponsesMapMessagesContext:
     messages: list[ModelMessage]
     model_request_parameters: ModelRequestParameters
     send_item_ids: bool
+    persistent: bool
     store_disabled: bool
     client_tool_search_active: bool
     client_replay_call_ids: set[str] = field(default_factory=set[str])

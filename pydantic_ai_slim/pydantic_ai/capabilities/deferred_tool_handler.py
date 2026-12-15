@@ -7,7 +7,7 @@ from collections.abc import Awaitable
 from dataclasses import KW_ONLY, dataclass
 from datetime import timedelta
 from functools import partial
-from typing import TYPE_CHECKING, ClassVar, Protocol, overload
+from typing import TYPE_CHECKING, Protocol, overload
 
 from pydantic import JsonValue, TypeAdapter
 from typing_extensions import TypeIs
@@ -23,7 +23,7 @@ from pydantic_ai.external_events import (
 from pydantic_ai.messages import DeferredToolCallsWaitEndEvent, DeferredToolCallsWaitStartEvent
 from pydantic_ai.tools import AgentDepsT, DeferredToolRequests, DeferredToolResults, RunContext, ToolDenied
 
-from .abstract import AbstractCapability, CapabilityOrdering, DeferLoading
+from .abstract import AbstractCapability, CapabilityOrdering, DeferLoading, DurableTraits
 from .durable_operation import durable_operation
 
 _RESULTS_ADAPTER = TypeAdapter(DeferredToolResults)
@@ -104,7 +104,8 @@ class HandleDeferredToolCalls(AbstractCapability[AgentDepsT]):
 
     # An id-less instance binds no operation, and its `ask` runs inside the wait's durable unit as before, so it
     # stays durable. Giving it an `id` runs the handler as this capability's own durable operation instead.
-    _durable_operations_need_id: ClassVar[bool] = False
+    def durable_traits(self) -> DurableTraits:
+        return DurableTraits(operations_need_id=False)
 
     handler: _Handler[AgentDepsT] | _TokenHandler[AgentDepsT]
     """Resolves the pending calls, or hands them and the resume token to whoever will.

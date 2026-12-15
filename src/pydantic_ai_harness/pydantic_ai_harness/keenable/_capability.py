@@ -142,6 +142,10 @@ class KeenableSearch(AbstractCapability[AgentDepsT]):
         """Keenable's `web_search` on its own, configured from this capability, to pass as `WebSearch(local=...)`."""
         return Tool[AgentDepsT](self.get_toolset().web_search, name='web_search')
 
+    def web_fetch_tool(self) -> Tool[AgentDepsT]:
+        """Keenable's `get_page` as a `web_fetch` tool, configured from this capability, to pass as `WebFetch(local=...)`."""
+        return Tool[AgentDepsT](self.get_toolset().get_page, name='web_fetch')
+
     @durable_operation('web_search')
     async def _web_search(self, query: str) -> ToolReturn[str] | RetryRequest:
         return await retry_as_result(self._requests.web_search(query))

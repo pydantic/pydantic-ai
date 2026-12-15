@@ -7,13 +7,19 @@ from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from datetime import timedelta
 from functools import partial
-from typing import TYPE_CHECKING, Any, ClassVar, overload
+from typing import TYPE_CHECKING, Any, overload
 
 from pydantic import JsonValue, TypeAdapter, ValidationError
 from typing_extensions import TypeIs
 
 from pydantic_ai._run_context import set_current_run_context
-from pydantic_ai.capabilities import AbstractCapability, CapabilityOrdering, HandleDeferredToolCalls, durable_operation
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    CapabilityOrdering,
+    DurableTraits,
+    HandleDeferredToolCalls,
+    durable_operation,
+)
 from pydantic_ai.capabilities.abstract import DeferLoading
 from pydantic_ai.exceptions import ModelRetry, UserError
 from pydantic_ai.external_events import ExternalEventError, wait_for_external_event
@@ -89,7 +95,8 @@ class AskUser(AbstractCapability[AgentDepsT]):
 
     # An id-less instance binds no operation, and its `ask` runs inside the wait's durable unit as before, so it
     # stays durable. With an `id`, the answerer runs as this capability's own durable operation instead.
-    _durable_operations_need_id: ClassVar[bool] = False
+    def durable_traits(self) -> DurableTraits:
+        return DurableTraits(operations_need_id=False)
 
     answerer: AnyAnswerer[AgentDepsT] | None
     """Presents each `AskUserRequest` to the user and returns their `AskUserResponse`.
