@@ -688,8 +688,8 @@ class RelevanceCompaction(AbstractCapability[AgentDepsT]):
         """Judge every step, concurrently, reusing judgements of the same step under the same task.
 
         One durable operation for the whole set, so a replay reuses the recorded judgements. The judge
-        requests of one compaction count as one request of the run, checked against its limits like the
-        summary request, and their tokens and cost come back with the judgements, for the compaction's usage.
+        requests of one compaction count as one request of the run, plus each retry, checked against its limits
+        like the summary request, and their tokens and cost come back with the judgements, for the compaction's usage.
         The return type keeps the list an earlier version recorded, so a durable run started before it replays.
         """
         keys = [_cache_key(task, step) for step in steps]
@@ -702,11 +702,13 @@ class RelevanceCompaction(AbstractCapability[AgentDepsT]):
         usage = RunUsage()
         gate = anyio.Semaphore(self.judge_concurrency)
         error: Exception | None = None
+        started = 0
 
         async def judge(index: int, cancel: anyio.CancelScope) -> None:
-            nonlocal error
+            nonlocal error, started
             try:
                 async with gate:
+                    started += 1
                     with second_model_prompt():
                         result = await self._judge_agent.run(
                             _judge_prompt(task, context, steps[index]),
@@ -728,10 +730,10 @@ class RelevanceCompaction(AbstractCapability[AgentDepsT]):
         async with anyio.create_task_group() as group:
             for index in pending:
                 group.start_soon(judge, index, group.cancel_scope)
-        # The set counts as one request of the run, and settles like a summary's usage.
+        # The set counts as one request of the run, plus each retry, and settles like a summary's usage.
         counted = nested_usage(ctx)
         counted.usage.incr(usage)
-        counted.usage.requests = counted.baseline.requests + 1
+        counted.usage.requests = counted.baseline.requests + 1 + max(usage.requests - started, 0)
         if error is not None:
             count_failed_nested_usage(ctx, counted)
             raise error

@@ -714,6 +714,28 @@ Say more.
 
         assert usage == RunUsage(requests=1, input_tokens=30, output_tokens=6)
 
+    async def test_judge_retries_count_toward_the_run_usage(self) -> None:
+        calls: list[str] = []
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            calls.append(info.output_tools[0].name)
+            if len(calls) == 1:
+                # Text instead of the output tool, so the judge request retries.
+                return ModelResponse(parts=[TextPart('relevant')])
+            return ModelResponse(parts=[ToolCallPart(calls[0], {'needed_verbatim': 0.9, 'still_matters': 0.9})])
+
+        usage = RunUsage()
+
+        await compact_now(
+            RelevanceCompaction(FunctionModel(respond), keep_tokens=10),
+            _history('KEEP a ', 'last b '),
+            model=TestModel(),
+            usage=usage,
+        )
+
+        assert len(calls) == 2
+        assert usage.requests == 2
+
     async def test_judges_more_steps_than_a_run_allows_requests(self) -> None:
         judge = _Judge()
         compaction = RelevanceCompaction(judge.model, keep_tokens=1)

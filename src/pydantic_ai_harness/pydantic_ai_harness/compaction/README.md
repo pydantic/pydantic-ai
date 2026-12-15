@@ -676,7 +676,7 @@ instance by task and step content, so a later compaction with the same task judg
 `summarization_capabilities`); the outer agent's capabilities do not run on judge requests, and because
 the judge agent is built once at construction, changing `judge_capabilities` afterward has no
 effect. A compaction's judge requests count as one request against a `UsageLimits` request limit,
-checked before any is sent; their tokens are the compaction's usage, added to run usage and checked
+plus each retry of one, checked before any is sent; their tokens are the compaction's usage, added to run usage and checked
 against token and cost limits. Like `SummarizingCompaction`, it declines an automatic compaction (any reason but `'manual'` or `'context_overflow'`)
 whose judge or summary request would leave no request after the one it precedes under
 `request_limit`, recording `compaction.skipped='request_limit'`. A long history's first compaction sends many judge requests, so with a
