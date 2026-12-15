@@ -99,6 +99,7 @@ Plugins add their own commands, such as `/notion login` or `/google_workspace`. 
 | `pax config show\|get\|set\|reset` | Read or write saved settings from your shell. A change that could let the agent do more, such as a wider `run.permissions`, is refused: make it with `/config` in a session, since the agent can run `pax` too |
 | `pax plugins list` | List saved plugin declarations from your shell; add, enable, disable, and remove them with `/plugins` in a session |
 | `pax sessions` | On Unix, list live sessions by unique ID prefix, folder name, status, title, and workspace |
+| `pax sessions send TARGET TEXT` | On Unix, message a live session as a peer; see [Sessions](#sessions) |
 | `pax acp` | Serve Pax's coding agent to an editor or another Agent Client Protocol client on stdin and stdout; takes `-m`, `--request-limit`, `--database`, `-x`/`--plugin`, and `--stock`; see [Serving it over ACP](#serving-it-over-acp) |
 
 ### Settings
@@ -142,6 +143,7 @@ Change these with `/set KEY VALUE`, or open `/set` to browse them. See
 | `sessions.naming` | `true` | Name saved sessions in the background using a model, at extra cost. By default only sessions held with the current model are named; once saved, even as true, every session from any workspace is. |
 | `sessions.naming_model` | `null` | Naming model override; null uses the current model. |
 | `sessions.import_external` | `true` | List Claude Code and Codex sessions in the /resume browser next to saved ones. Off, /resume claude and /resume codex still import them. |
+| `sessions.accept_messages` | `true` | User-only: let other local processes, such as `pax sessions send` or another agent, message your live sessions. Their messages reach the model as a named peer's words, never as yours. |
 | `run.decision_model` | `null` | Decision model, such as system-one:nimble or typesafe:jev-latest, that judges smart_search and relevance compaction and answers the system_one tool; null turns them off. Its /model settings set its base_url and api_key. Applies at next start or /reload. See [A decision model](#a-decision-model). |
 | `updates.channel` | `stable` | Where /update looks: stable PyPI releases, or main for the newest Pax commit on main. |
 | `repo_context.walk_up_roots` | `["~"]` | User-only JSON list of inclusive stops for instruction autoload when the plugin's `walk_up` is on; the nearest one containing the workspace applies, and with none the walk stops at the repository root. |
@@ -731,6 +733,7 @@ A field name is usually the last part of its `/set` key (`display.thinking` is `
 | `sessions.naming` | `session_namer` |
 | `sessions.naming_model` | `session_namer_model` |
 | `sessions.import_external` | `session_import_external` |
+| `sessions.accept_messages` | `session_accept_messages` |
 | `updates.channel` | `update_channel` |
 | `worktrees.remove_commands` | `worktree_remove_commands` |
 | `input.questions` | `question_placement` |
@@ -2962,7 +2965,7 @@ Outside `full`, a change to Pax's own settings always asks, and only you can app
 folder `--database` names, to any `.pax/` or `.clai/` folder, to `~/.gitconfig` or `$XDG_CONFIG_HOME/git/config`, or to a
 repository's `.git/hooks/`, `.git/config` or worktree `config.worktree`, or a submodule's `config`, `config.worktree` or `hooks/` under `.git/modules/` or `.git/worktrees/*/modules/` (where `core.hooksPath` can move the hooks); a shell command
 that names one of these in an argument or redirection, unless it only reads them with a program such as `cat` or
-`grep`; `pax config set` or `reset`, `pax --login`, and `pax plugins add`, `enable`, `disable`, or `remove`; and `git config`,
+`grep`; `pax config set` or `reset`, `pax --login`, `pax plugins add`, `enable`, `disable`, or `remove`, and `pax sessions send`, which can start a turn in another session; and `git config`,
 which can set `core.hooksPath` (reads such as `git config --get` ask too, as does any `git` command with a later
 `config` word, such as `git add config`), `git init`, which can copy a template's hooks in, `git remote add` or `set-url`, which change where a push goes, `git --config-env` and a `GIT_CONFIG_COUNT` setting, which set config such as an alias that runs `git config`, and `git apply --unsafe-paths`, which writes where the patch says. Under `auto`, Code Mode's `run_code`
 mounts the workspace read-only, so `pathlib` can't make such a change unasked. A session no one
@@ -3679,7 +3682,7 @@ including idle sessions and those waiting for an answer.
 | `Title` | The saved conversation's title |
 | `Workspace` | The folder the session works in |
 
-The command never opens, resumes, messages, or controls a session, and never starts a turn.
+Listing never opens, resumes, messages, or controls a session, and never starts a turn.
 It prints `No live sessions.` when none are reachable. If a process has too much session
 data to list, it reports an error instead of omitting that process silently; close some idle
 sessions and try again. On Windows, it reports that Unix sockets are required and exits
@@ -3691,6 +3694,24 @@ you can still remove its own process from the listing with a command that builds
 when it runs.
 
 Saved conversations that are not open remain available through `/resume`.
+
+`pax sessions send TARGET TEXT` messages a live session from another terminal, script, or
+agent. `TARGET` is an ID prefix from `pax sessions` or a conversation ID, and `-` as `TEXT`
+reads the message from stdin. The model reads it as a `<peer_message>` from the name `--as`
+gives (default `cli`), never as your words, so it cannot run a `/command` or `!` line, answer
+an open question or approval, or carry your approvals. It prints how the session took it:
+
+- `started`: the session was idle, and starts a turn on it.
+- `queued`: a turn runs, and reads it before it ends, without touching your queued input
+  or draft. While the turn waits for you, it adds what it waits for. One that arrives too
+  late for a turn that completes starts the next; after a failed or interrupted turn it
+  waits for your next turn instead. `/clear`, `/new`, `/fork` and `/resume` drop unread
+  messages, as closing the session does, which lists them.
+- `steered`: with `--steer`, the running turn reads it at its next model request.
+
+A line-mode or headless session, and every session while the user-only
+`sessions.accept_messages` is off, refuses messages. Any process running as you can send one,
+as it can type into your terminal. Outside `full`, the agent asks before running it from its shell.
 
 ### Saved sessions and `/resume`
 
