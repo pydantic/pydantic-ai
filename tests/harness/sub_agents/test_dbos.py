@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 
 from pydantic_ai import Agent
-from pydantic_ai.capabilities import SetToolMetadata
+from pydantic_ai.capabilities import LocalWorkspace, SetToolMetadata
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
@@ -256,3 +256,46 @@ async def test_delegation_to_self_alongside_other_agents_survives_recovery(dbos:
     handle = await DBOS.fork_workflow_async(workflow_id, len(steps) + 1)
     assert await handle.get_result(polling_interval_sec=0.01) == 'lead got: from the worker, from the child'
     assert calls == [], 'recovery ran the delegated agents again'
+
+
+async def test_user_disk_agent_is_refused_before_the_workflow_records_anything(dbos: DBOS, tmp_path: Path) -> None:
+    """`agent_folders` adds the delegate toolset at run time, which DBOS refuses as the run is prepared.
+
+    So a definition file at `'user'` authority is never read in a workflow and no step is recorded: a workflow can't
+    be recorded with or without such a read, and has nothing to replay.
+    """
+    folder = tmp_path / '.agents' / 'agents'
+    folder.mkdir(parents=True)
+    (folder / 'researcher.md').write_text(
+        '---\nname: researcher\ndescription: Researches topics.\n---\nYou research.', encoding='utf-8'
+    )
+    calls: list[str] = []
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        calls.append('model')  # pragma: no cover
+        return ModelResponse(parts=[TextPart('done')])  # pragma: no cover
+
+    agent = Agent(
+        FunctionModel(model),
+        name='subagents_user_disk',
+        deps_type=type(None),
+        capabilities=[
+            LocalWorkspace(tmp_path, authority='user'),
+            SubAgents[None](agent_folders='agents'),
+            # A run with a workspace is sequential on DBOS; saying so keeps it from warning.
+            DBOSDurability[None](parallel_execution_mode='sequential'),
+        ],
+    )
+
+    @DBOS.workflow(name='subagents_user_disk')
+    async def workflow() -> str:
+        return (await agent.run('go')).output
+
+    workflow_id = str(uuid.uuid4())
+    with (
+        SetWorkflowID(workflow_id),
+        pytest.raises(UserError, match='DynamicToolset cannot be added at runtime with DBOS'),
+    ):
+        await workflow()
+    assert await dbos.list_workflow_steps_async(workflow_id) == []
+    assert calls == []
