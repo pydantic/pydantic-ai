@@ -71,7 +71,14 @@ recovery waits again).
 Override the private `_patched(patch_id)` with the engine's versioning when it replays container code: a
 change that adds or removes durable units asks it through `await ctx.durability.replay_patched(patch_id)`
 so a run recorded before the change keeps its old path on replay. An engine with
-no deterministic way to tell a run recorded before the change apart keeps the base answer, `True`. Where each
+no deterministic way to tell a run recorded before the change apart keeps the base answer, `True`.
+
+A capability whose `for_run` asks a patch declares it in `DurableTraits.replay_patches`: the run asks each
+declared patch once, in `apply` order, before the `for_run` gather, so the first ask comes at the same point on
+every execution and never races another durable unit. Declare only patches first asked at the start of a run, or
+new ones: moving an already-released patch that is asked later in a run there changes where recorded runs asked
+it, so it needs its own change, tested against a run recorded before it. Leaves a capability function or a
+`DynamicCapability` returns aren't known before `for_run`, so their patches aren't asked up front. Where each
 engine stands:
 
 - Temporal answers with `workflow.patched`, and DBOS with `DBOS.patch_async` (`dbos/_function_toolset.py`'s
@@ -84,7 +91,8 @@ engine stands:
   workspace calls in a run share one counter. So when a flow in flight retries on code that adds or removes
   workspace calls, every later workspace call's ordinal shifts: the call runs again, or, if its parameters
   match those of the call recorded at its new ordinal, reuses that call's result.
-- AWS Lambda, Azure Durable Task, Hatchet and pgtask replay container code but answer `True` for
+- AWS Lambda checks the recorded checkpoint at the next position.
+- Azure Durable Task, Hatchet and pgtask replay container code but answer `True` for
   now: a run they recorded before a gated change replays along the new path.
 
 [#17467](https://github.com/pydantic/pydantic-ai/issues/17467) tracks answering the hook on the engines that

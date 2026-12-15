@@ -30,6 +30,7 @@ from pydantic_ai.agent.abstract import AbstractAgent
 from pydantic_ai.capabilities import SetToolMetadata
 from pydantic_ai.capabilities.abstract import AbstractCapability, WrapRunHandler
 from pydantic_ai.durable_exec._base import (
+    MODEL_FALLBACK_STREAMED_JUDGING_PATCH,
     REJECTED_EVENT_DISPATCH_PATCH,
     RUN_STREAM_DEFERRED_HANDLERS_PATCH,
     BaseDurabilityCapability,
@@ -324,7 +325,7 @@ class DBOSDurability(BaseDurabilityCapability[AgentDepsT]):
         return not self.in_durable_context or await refuses_output_while_pending(in_tool=ctx.tool_call_id is not None)
 
     async def _patched(self, patch_id: str) -> bool:
-        # `RunDurability._patched` only asks from workflow code. `DBOS.patch_async` looks at the step position the
+        # `RunDurability.replay_patched` only asks from workflow code. `DBOS.patch_async` looks at the step position the
         # marker would take: in a workflow recorded before the patch another step is there, so it answers `False`
         # and records nothing. The workflow's runs share the answer, as with Temporal's `workflow.patched`.
         return await patch_taken(patch_id)
@@ -544,6 +545,10 @@ class DBOSDurability(BaseDurabilityCapability[AgentDepsT]):
                 await event_operation.call_reserved(reservation, EventStreamHandlerParams(event, run_context=ctx))
                 return
         await super()._dispatch_event_stream_event(ctx, event)
+
+    async def _model_fallback_judges_streamed_responses(self) -> bool:
+        # Probed once per workflow execution, as the other patches are, and only once a rejection asks.
+        return await patch_taken(MODEL_FALLBACK_STREAMED_JUDGING_PATCH)
 
     def _rolls_up_child_workflow_usage(self) -> bool:
         return rolls_up_child_workflow_usage()
