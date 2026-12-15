@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import json
+import re
 import time
+import unicodedata
 from collections.abc import Callable
+from typing import Literal
 
 import pytest
 from pydantic import BaseModel
@@ -28,7 +31,6 @@ from pydantic_ai.messages import (
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.tools import RunContext
 from pydantic_ai_harness import GuardrailResult, InputGuardrail, OutputBlocked, OutputGuardrail
-from pydantic_ai_harness._unicode_fold import fold, fold_spans
 from pydantic_ai_harness.guardrails import ToolGuardrail, ToolResultInfo
 from pydantic_ai_harness.guardrails.detectors import (
     DEFAULT_PII_PATTERNS,
@@ -558,6 +560,33 @@ class TestBlockedKeywords:
 _ANTHROPIC_KEY = 'sk-ant-api03-' + 'A' * 40
 
 
+class _RecordedNormalization:
+    """`unicodedata`, recording the text each NFKC normalization or check is given."""
+
+    def __init__(self) -> None:
+        self.inputs: list[str] = []
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(unicodedata, name)
+
+    def normalize(self, form: Literal['NFC', 'NFD', 'NFKC', 'NFKD'], text: str) -> str:
+        if form == 'NFKC':
+            self.inputs.append(text)
+        return unicodedata.normalize(form, text)
+
+    def is_normalized(self, form: Literal['NFC', 'NFD', 'NFKC', 'NFKD'], text: str) -> bool:
+        self.inputs.append(text)
+        return unicodedata.is_normalized(form, text)
+
+
+def _longest_non_starter_run(text: str) -> int:
+    longest = run = 0
+    for char in unicodedata.normalize('NFKD', text):
+        run = run + 1 if unicodedata.combining(char) else 0
+        longest = max(longest, run)
+    return longest
+
+
 class TestUnicodeEvasion:
     """Detectors match text as a reader sees it, and a redaction takes the original span (#17742).
 
@@ -648,18 +677,16 @@ class TestUnicodeEvasion:
         assert redact_personal_data('mail ann\u200b@example.com').replacement == 'mail [redacted:email]'
 
     @pytest.mark.parametrize('marks', ['\u0301\u0316', '\u0f73'], ids=['combining-marks', 'decomposing-to-marks'])
-    def test_a_long_run_of_combining_marks_is_folded_in_linear_time(self, marks: str):
-        """NFKC orders and composes a run of non-starters in quadratic time, so folding caps the run first (#18284).
-
-        A time bound, as in `test_a_run_of_header_lines_is_scanned_in_linear_time`. Uncapped, this run takes over a
-        second.
-        """
-        text = 'a' + marks * (40_000 // len(marks))
-        start = time.perf_counter()
+    def test_nfkc_never_gets_more_than_30_non_starters_in_a_row(self, marks: str, monkeypatch: pytest.MonkeyPatch):
+        """NFKC orders and composes a run of non-starters in quadratic time, so folding caps each run first (#18284)."""
+        normalized = _RecordedNormalization()
+        monkeypatch.setattr('pydantic_ai_harness._unicode_fold.unicodedata', normalized)
+        text = 'a' + marks * 50
         redact_secrets(text)
         blocked_keywords(['Atlas'])(text)
 
-        assert time.perf_counter() - start < 0.5
+        assert normalized.inputs
+        assert max(map(_longest_non_starter_run, normalized.inputs)) <= 30
 
     def test_a_keyword_before_a_long_run_of_combining_marks_is_found_and_redacted_with_them(self):
         text = '\uff21\uff54\u200b\uff4c\uff41\uff53' + '\u0316' * 40 + ' ships'
@@ -672,10 +699,12 @@ class TestUnicodeEvasion:
         text = 'cafe' + '\u0316' * marks + '\u0301'
         assert blocked_keywords(['caf\u00e9'])(text).action == action
 
-    def test_folding_with_spans_caps_a_run_where_folding_does(self):
-        """U+0F73 decomposes to two non-starters, so the run is capped before its last mark, not 30 marks after U+0F73."""
+    def test_a_redaction_sees_the_run_capped_where_matching_does(self):
+        """U+0F73 decomposes to two non-starters, so the cap goes before U+0316, which therefore stays last."""
         text = 'x\u0334\u0f73' + '\u0301' * 27 + '\u0316'
-        assert fold_spans(text)[0] == fold(text)
+        folded = 'x\u0334\u0f71\u0f72' + '\u0301' * 27 + '\u0316'
+        assert blocked_keywords([folded])(text).action == 'block'
+        assert secret_data(only=[], extra={'run': re.escape(folded)})(text).replacement == '[redacted:run]'
 
 
 class TestForText:
