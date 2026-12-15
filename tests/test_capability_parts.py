@@ -696,8 +696,9 @@ def test_neutralizing_lookalike_frames_reads_ascii_text_as_it_does_with_a_non_as
     assert neutralize_lookalike_frames(f'&amp; {text}') == f'&amp; {neutralize_lookalike_frames(text)}'
 
 
-def test_neutralizing_lookalike_frames_in_a_long_run_of_candidates_leaves_them_as_written() -> None:
-    text = '<' * 100_000 + '\u00e9' + '<' * 100_000
+def test_neutralizing_lookalike_frames_in_a_run_of_candidates_leaves_them_as_written() -> None:
+    """A run of `<` that opens no frame is left as written; the pass count is pinned by the test below."""
+    text = '<' * 50 + '\u00e9' + '<' * 50
     assert neutralize_lookalike_frames(text) == text
 
 
