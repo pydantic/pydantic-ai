@@ -28,7 +28,7 @@ from pydantic_graph import End
 
 from .conftest import Instrumented, try_import
 
-with try_import():
+with try_import() as otel_sdk_installed:
     from opentelemetry.sdk.trace import ReadableSpan
 
 
@@ -321,7 +321,7 @@ def build_step_agent(probe: StepProbe) -> Agent[str, str]:
     return agent
 
 
-async def _stream_step(agent_run: AgentRun[str, str], node: Any) -> Any:
+async def _stream_step(agent_run: AgentRun[str, str], node: AgentNode[str]) -> NodeResult[str]:
     """Stream the node's events, if it has any, then run it."""
     if Agent.is_model_request_node(node) or Agent.is_call_tools_node(node):
         async with node.stream(agent_run.ctx) as events:
@@ -337,11 +337,11 @@ async def test_each_step_sees_its_own_run_context_with_two_runs_advanced_from_on
     agent = build_step_agent(probe)
     async with agent.iter('a', deps='A') as run_a, agent.iter('b', deps='B') as run_b:
         runs: list[AgentRun[str, str]] = [run_a, run_b]
-        nodes: list[Any] = [run_a.next_node, run_b.next_node]
+        nodes: list[NodeResult[str]] = [run_a.next_node, run_b.next_node]
         while not all(isinstance(node, End) for node in nodes):
             for index, agent_run in enumerate(runs):
-                if not isinstance(nodes[index], End):
-                    nodes[index] = await _stream_step(agent_run, nodes[index])
+                if not isinstance(node := nodes[index], End):
+                    nodes[index] = await _stream_step(agent_run, node)
     assert run_a.result is not None and run_b.result is not None
 
     assert {seen.location for seen in probe.seen} == {
@@ -402,29 +402,40 @@ async def test_a_run_iterated_from_a_tool_sees_its_own_context_at_each_step():
     assert inner_probe.seen and [seen for seen in inner_probe.seen if not seen.sees_its_own_run] == []
 
 
-async def test_a_value_a_step_sets_without_restoring_is_undone_as_the_step_ends():
-    """The values `wrap_run` set are applied again for each step: a hook that changes one without restoring it
-    changes it for the rest of its own step only."""
-    seen: list[tuple[str, str | None]] = []
+async def test_a_value_a_step_sets_carries_to_its_own_runs_later_steps():
+    """A hook that changes a value `wrap_run` set, without restoring it, changes it for the rest of its own run: its
+    later steps and `after_run` see the change, and another run advanced from the same task never does."""
+    seen: list[tuple[str, str, str | None]] = []
 
     @dataclass
     class Changes(StepProbe):
         async def before_node_run(self, ctx: RunContext[str], *, node: AgentNode[str]) -> AgentNode[str]:
-            seen.append(('before_node_run', STEP_VAR.get()))
-            STEP_VAR.set('changed')
+            seen.append((ctx.deps, 'before_node_run', STEP_VAR.get()))
+            STEP_VAR.set(f'changed-{ctx.deps}')
             return node
 
-        async def after_node_run(
-            self, ctx: RunContext[str], *, node: AgentNode[str], result: NodeResult[str]
-        ) -> NodeResult[str]:
-            seen.append(('after_node_run', STEP_VAR.get()))
+        async def after_run(self, ctx: RunContext[str], *, result: AgentRunResult[Any]) -> AgentRunResult[Any]:
+            seen.append((ctx.deps, 'after_run', STEP_VAR.get()))
             return result
 
     agent = Agent(TestModel(), deps_type=str, capabilities=[Changes()])
-    await agent.run('go', deps='A')
-    assert seen and all(value == ('A' if location == 'before_node_run' else 'changed') for location, value in seen)
+    async with agent.iter('a', deps='A') as run_a, agent.iter('b', deps='B') as run_b:
+        runs: list[AgentRun[str, str]] = [run_a, run_b]
+        nodes: list[NodeResult[str]] = [run_a.next_node, run_b.next_node]
+        while not all(isinstance(node, End) for node in nodes):
+            for index, agent_run in enumerate(runs):
+                if not isinstance(node := nodes[index], End):
+                    nodes[index] = await agent_run.next(node)
+
+    for deps in ('A', 'B'):
+        values = [value for run, _, value in seen if run == deps]
+        assert values[0] == deps
+        assert values[1:] and set(values[1:]) == {f'changed-{deps}'}
+    assert ('A', 'after_run', 'changed-A') in seen
+    assert ('B', 'after_run', 'changed-B') in seen
 
 
+@pytest.mark.skipif(not otel_sdk_installed(), reason='opentelemetry-sdk not installed')
 async def test_each_steps_spans_are_under_its_own_runs_span_with_two_runs_advanced_from_one_task(
     instrumented: Instrumented,
 ):
@@ -439,11 +450,11 @@ async def test_each_steps_spans_are_under_its_own_runs_span_with_two_runs_advanc
 
     async with agent.iter('prompt-a', deps='prompt-a') as run_a, agent.iter('prompt-b', deps='prompt-b') as run_b:
         runs: list[AgentRun[str, str]] = [run_a, run_b]
-        nodes: list[Any] = [run_a.next_node, run_b.next_node]
+        nodes: list[NodeResult[str]] = [run_a.next_node, run_b.next_node]
         while not all(isinstance(node, End) for node in nodes):
             for index, agent_run in enumerate(runs):
-                if not isinstance(nodes[index], End):
-                    nodes[index] = await agent_run.next(nodes[index])
+                if not isinstance(node := nodes[index], End):
+                    nodes[index] = await agent_run.next(node)
 
     def run_of(span: ReadableSpan) -> str:
         """Which run a span is for, from the content it records: the prompt, or the deps the tool returns."""
@@ -459,18 +470,23 @@ async def test_each_steps_spans_are_under_its_own_runs_span_with_two_runs_advanc
     spans = exporter.get_finished_spans()
     by_id = {span.context.span_id: span for span in spans if span.context is not None}
     steps = [span for span in spans if span.name in ('chat test', 'execute_tool tool')]
-    parents = {
-        (span.name, run_of(span)): (by_id[span.parent.span_id].name, run_of(by_id[span.parent.span_id]))
-        for span in steps
-        if span.parent is not None
-    }
-    assert len(steps) == 6
-    assert parents == {
-        ('chat test', 'prompt-a'): ('invoke_agent agent', 'prompt-a'),
-        ('execute_tool tool', 'prompt-a'): ('invoke_agent agent', 'prompt-a'),
-        ('chat test', 'prompt-b'): ('invoke_agent agent', 'prompt-b'),
-        ('execute_tool tool', 'prompt-b'): ('invoke_agent agent', 'prompt-b'),
-    }
+    parents: list[tuple[str, str, str | None, str | None]] = []
+    for span in steps:
+        parent = by_id[span.parent.span_id] if span.parent is not None else None
+        if parent is None:
+            parents.append((span.name, run_of(span), None, None))
+        else:
+            parents.append((span.name, run_of(span), parent.name, run_of(parent)))
+    parents.sort()
+    # Every model request and tool span, two requests and one tool call per run, under its own run's span.
+    assert parents == [
+        ('chat test', 'prompt-a', 'invoke_agent agent', 'prompt-a'),
+        ('chat test', 'prompt-a', 'invoke_agent agent', 'prompt-a'),
+        ('chat test', 'prompt-b', 'invoke_agent agent', 'prompt-b'),
+        ('chat test', 'prompt-b', 'invoke_agent agent', 'prompt-b'),
+        ('execute_tool tool', 'prompt-a', 'invoke_agent agent', 'prompt-a'),
+        ('execute_tool tool', 'prompt-b', 'invoke_agent agent', 'prompt-b'),
+    ]
 
 
 NO_DEFAULT_VAR: ContextVar[str] = ContextVar('test_current_run_context.no_default_var')

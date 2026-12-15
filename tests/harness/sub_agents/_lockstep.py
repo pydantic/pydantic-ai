@@ -4,10 +4,10 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
-from typing import Any
 
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import AbstractCapability, on_event
+from pydantic_ai.capabilities.abstract import NodeResult
 from pydantic_ai.messages import (
     CapabilityEvent,
     ModelMessage,
@@ -67,10 +67,10 @@ async def run_in_lockstep(agent: Agent[str, str]) -> tuple[AgentRunResult[str], 
     """Run `prompt-a` (deps `A`) and `prompt-b` (deps `B`) from this task, one step of each in turn."""
     async with agent.iter('prompt-a', deps='A') as run_a, agent.iter('prompt-b', deps='B') as run_b:
         runs = [run_a, run_b]
-        nodes: list[Any] = [run_a.next_node, run_b.next_node]
+        nodes: list[NodeResult[str]] = [run_a.next_node, run_b.next_node]
         while not all(isinstance(node, End) for node in nodes):
             for index, agent_run in enumerate(runs):
-                if not isinstance(nodes[index], End):
-                    nodes[index] = await agent_run.next(nodes[index])
+                if not isinstance(node := nodes[index], End):
+                    nodes[index] = await agent_run.next(node)
     assert run_a.result is not None and run_b.result is not None
     return run_a.result, run_b.result
