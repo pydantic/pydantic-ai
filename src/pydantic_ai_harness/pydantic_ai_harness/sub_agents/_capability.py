@@ -634,6 +634,9 @@ class SubAgents(AbstractCapability[AgentDepsT]):
             )
         if not definitions:
             return
+        # An operator definition wins a name clash over a user one, whatever folder each is in, so a file the user
+        # controls can't displace an agent the operator configured: the user one is shadowed with a warning.
+        definitions = [d for d in definitions if d.source is None] + [d for d in definitions if d.source is not None]
         self._build_roster(self._disk_agents(definitions))
         self._user_listings = KeptParts(
             [

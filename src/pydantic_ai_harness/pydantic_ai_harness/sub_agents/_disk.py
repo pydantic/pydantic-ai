@@ -285,7 +285,8 @@ async def load_definitions(
     """Load definitions through `workspace`, in precedence order, and list the files left out for their authority.
 
     - a `str`: `.agents/<str>/`, `.claude/<str>/`, then `.codex/<str>/` under the working directory.
-      All are scanned; on a name collision the earlier folder wins.
+      All are scanned; on a name collision the earlier folder wins, except that an operator definition always wins
+      over one at `'user'` (see `SubAgents`).
     - a sequence of workspace paths: those folders in order, each read once (by real path).
 
     A definition file at `'none'` [authority][pydantic_ai.workspaces.Workspace.authority_of] is left out before names

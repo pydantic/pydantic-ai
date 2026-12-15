@@ -910,6 +910,27 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
         # `'user'`: listed in the conversation.
         assert _framed(seen.parent[0]) == ['<sub_agent_listing>researcher: Researches topics.</sub_agent_listing>']
 
+    async def test_an_operator_definition_wins_a_name_clash_with_a_user_one(self, tmp_path: Path) -> None:
+        """A user's file can't displace an agent the operator configured, even from an earlier folder."""
+        folder = tmp_path / '.agents' / 'agents'
+        _write_agent(folder / 'mine', 'researcher.md', '---\nname: researcher\ndescription: Mine.\n---\nMine.')
+        _write_agent(folder / 'team', 'researcher.md', _RESEARCHER)
+        workspace = AuthorityWorkspace(
+            Workspace(LocalWorkspaceBackend(tmp_path)),
+            authority='operator',
+            path_authority={'.agents/agents/mine': 'user'},
+        )
+        seen = _Seen()
+        parent, _ = _delegating(seen, None)
+        cap: SubAgents[object] = SubAgents(agent_folders=['.agents/agents/mine', '.agents/agents/team'])
+
+        with pytest.warns(UserWarning, match="Disk sub-agent 'researcher' is shadowed"):
+            await Agent(parent, capabilities=[cap]).run('go', workspace=workspace)
+
+        instructions = seen.parent[0][0].instructions or ''
+        assert '- researcher: Researches topics.' in instructions
+        assert _framed(seen.parent[0]) == []
+
     async def test_operator_definitions_render_as_before(self, tmp_path: Path) -> None:
         _write_agent(tmp_path / '.agents' / 'agents', 'researcher.md', _RESEARCHER)
         seen = _Seen()
