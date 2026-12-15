@@ -1122,7 +1122,7 @@ def _validate_session_listing(args: argparse.Namespace, parser: argparse.Argumen
         or args.token_file is not None
     ):
         parser.error(
-            '`sessions` takes only `send` or `compact`, and no chat or settings options but `--database` with `compact`'
+            '`sessions` takes only `send` or `compact`, with no chat or settings options (`compact` accepts `--database`)'
         )
 
 

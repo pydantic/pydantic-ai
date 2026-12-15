@@ -157,7 +157,7 @@ def test_sessions_rejects_ignored_arguments(run_cli: CliRunner, args: list[str])
     result = run_cli(*args)
     assert result.returncode == 2
     assert (
-        '`sessions` takes only `send` or `compact`, and no chat or settings options but `--database` with `compact`'
+        '`sessions` takes only `send` or `compact`, with no chat or settings options (`compact` accepts `--database`)'
         in result.stderr
     )
 

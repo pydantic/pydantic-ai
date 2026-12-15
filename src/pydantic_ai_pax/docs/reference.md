@@ -4052,6 +4052,7 @@ and can need free disk of up to twice the file's size.
 Step checkpoints saved before Pax 0.58 each hold their whole conversation. `pax sessions compact`
 stores those messages once, as newer checkpoints do, while sessions keep running; run `VACUUM`
 afterwards to shrink the file.
+Pax builds before 0.58 can't read the compacted checkpoints.
 
 ### Forking a conversation: `/fork`
 
