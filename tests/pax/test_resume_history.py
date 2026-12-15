@@ -385,6 +385,7 @@ async def test_saved_user_output_follows_the_tool_call_group_before_it(saved: Sh
 
 
 async def test_resumed_peer_messages_show_with_their_sender() -> None:
+    """Not a VCR test: renders synthetic saved history and makes no model request."""
     messages: list[ModelMessage] = [
         *turn(0),
         ModelRequest(parts=[peer_message('look at\nthis', sender='reviewer', recipient='x')], run_id='peer'),

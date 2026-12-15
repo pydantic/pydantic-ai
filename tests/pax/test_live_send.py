@@ -40,7 +40,8 @@ from pydantic_ai_pax.runtime.live_registry import (
 from pydantic_ai_pax.runtime.peer_input import NO_MESSAGES, PeerInput, peer_message
 from pydantic_ai_pax.runtime.session import Session
 from pydantic_ai_pax.runtime.session_runtime import create_shell
-from pydantic_ai_pax.ui.rendering.rendering import StreamRenderer
+from pydantic_ai_pax.ui.rendering import theme
+from pydantic_ai_pax.ui.rendering.rendering import StreamRenderer, peer_message_row
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.pax.test_host_input import remote_shell
 from tests.pax.test_live_runtimes import RECORDER, Fleet, Gate, until
@@ -427,3 +428,5 @@ async def test_the_transcript_shows_each_delivered_message_with_its_sender() -> 
         'message from bob: then this',
         'message from carol: at the end',
     ]
+    (row,) = peer_message_row(peer_message('hi', sender='bob', recipient='x')).renderables
+    assert isinstance(row, Text) and row.style == theme.color(theme.MUTED)
