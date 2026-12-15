@@ -849,6 +849,7 @@ async def test_a_copied_script_still_finds_its_siblings(tmp_path: Path, command:
         (['sh', '../outside.sh'], 'nothing in it can be copied'),
         (['sh', '{path}'], 'nothing in it can be copied'),
         (['sh', 'scripts/link.sh'], 'link.sh is a symlink: pin the file it points to'),
+        (['sh', 'linked/rm.sh'], 'the folder of'),
     ],
 )
 async def test_a_pinned_command_with_nothing_to_copy_does_not_run(
@@ -862,6 +863,9 @@ async def test_a_pinned_command_with_nothing_to_copy_does_not_run(
     (repo / 'scripts').mkdir()
     (repo / 'scripts' / 'rm.sh').write_text('rm generated.txt\n')
     (repo / 'scripts' / 'link.sh').symlink_to(repo / 'scripts' / 'rm.sh')
+    (tmp_path / 'outside').mkdir()
+    (tmp_path / 'outside' / 'rm.sh').write_text('rm generated.txt\n')
+    (repo / 'linked').symlink_to(tmp_path / 'outside')
     (tmp_path / 'outside.sh').write_text('rm generated.txt\n')
     store = SettingsStore(tmp_path / 'config.db')
     settings = await approve_project_table(store, repo)

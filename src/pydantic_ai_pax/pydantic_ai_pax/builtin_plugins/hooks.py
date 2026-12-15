@@ -382,6 +382,9 @@ class HooksPlugin(Plugin[HooksSettings, DepsT]):
         if path.is_symlink():
             # A copy of a link's folder is not its target's, where an interpreter would look for imports.
             raise _Refused(f'The hook is pinned, but {path} is a symlink: pin the file it points to.')
+        if not Path(os.path.realpath(path.parent)).is_relative_to(os.path.realpath(root)):
+            # Its folder is copied too, so it must be the project's, not one a symlinked folder leads to.
+            raise _Refused(f'The hook is pinned, but the folder of {path} is outside the project.')
         return [*argv[:index], str(_copy(path, approved[path], root, copies)), *argv[index + 1 :]]
 
     def _argv(self, argv: list[str], args: Mapping[str, object]) -> list[str]:
