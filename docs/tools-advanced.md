@@ -718,6 +718,8 @@ The `args_validator` parameter lets you define custom validation that runs after
 
 The validator receives [`RunContext`][pydantic_ai.tools.RunContext] as its first argument, followed by the same parameters as the tool function. Return `None` on success, raise [`ModelRetry`][pydantic_ai.exceptions.ModelRetry] to ask the model to correct the arguments and try again, raise [`ToolFailed`][pydantic_ai.exceptions.ToolFailed] to report a terminal failure the model should adapt to instead of retrying, or raise [`ApprovalRequired`][pydantic_ai.exceptions.ApprovalRequired] / [`CallDeferred`][pydantic_ai.exceptions.CallDeferred] to [defer the call](deferred-tools.md) (see below).
 
+When the tool has positional-only or `*args` parameters, the validator can declare them the same way and is called the way the tool function is, unless it can take every argument by keyword (as through `**kwargs`). Then it gets them all by keyword, the `*args` one under its name.
+
 ```python {title="args_validator_approval.py"}
 from pydantic_ai import Agent, DeferredToolRequests, ModelRetry, RunContext
 

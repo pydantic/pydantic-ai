@@ -17,8 +17,11 @@ DEFAULT_PLUGINS: tuple[PluginSettings, ...] = (
     PluginSettings(id='ask_user', factory='pydantic_ai_pax.builtin_plugins.ask_user_menu'),
     PluginSettings(id='cdp_browser', factory='pydantic_ai_pax.builtin_plugins.cdp_browser', enabled=False),
     PluginSettings(id='repo_context', factory='pydantic_ai_pax.builtin_plugins.repo_context'),
+    PluginSettings(id='current_time', factory='pydantic_ai_pax.builtin_plugins.current_time'),
     PluginSettings(id='label_cross_model_history', factory='pydantic_ai_pax.builtin_plugins.label_cross_model_history'),
     PluginSettings(id='refinement', factory='pydantic_ai_pax.builtin_plugins.refinement'),
+    PluginSettings(id='advisor', factory='pydantic_ai_pax.builtin_plugins.advisor', enabled=False),
+    PluginSettings(id='memory', factory='pydantic_ai_pax.builtin_plugins.memory', enabled=False),
     PluginSettings(id='system_one', factory='pydantic_ai_pax.builtin_plugins.system_one'),
     PluginSettings(id='detect_loops', factory='pydantic_ai_pax.builtin_plugins.detect_loops'),
     PluginSettings(id='plugin_loading', factory='pydantic_ai_pax.builtin_plugins.plugin_loading'),
@@ -48,8 +51,9 @@ DEFAULT_PLUGINS: tuple[PluginSettings, ...] = (
     PluginSettings(id='herdr', factory='pydantic_ai_pax.builtin_plugins.herdr'),
     PluginSettings(id='aoe', factory='pydantic_ai_pax.builtin_plugins.aoe', enabled=False),
     PluginSettings(id='web', factory='pydantic_ai_pax.builtin_plugins.web', enabled=False),
-    PluginSettings(id='workspaces', factory='pydantic_ai_pax.builtin_plugins.workspaces', enabled=False),
-    PluginSettings(id='sandbox', factory='pydantic_ai_pax.builtin_plugins.sandbox'),
+    PluginSettings(id='worktrees', factory='pydantic_ai_pax.builtin_plugins.workspaces', enabled=False),
+    PluginSettings(id='workspace', factory='pydantic_ai_pax.builtin_plugins.sandbox'),
+    PluginSettings(id='spend_limits', factory='pydantic_ai_pax.builtin_plugins.spend_limits', enabled=False),
 )
 """Built-in declarations. `remove` restores their defaults.
 

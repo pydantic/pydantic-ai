@@ -21,6 +21,7 @@ from termflow.ansi.utils import visible_length
 from termflow.diff import DiffLine
 from termflow.tui.completion import CompleteEvent, Document
 from termflow.tui.keys import Key
+from termflow.tui.layout import truncate
 
 from pydantic_ai import Agent
 from pydantic_ai.messages import ModelResponse, TextPart, WorkspaceRef
@@ -1685,6 +1686,16 @@ async def test_open_diff_browser_decodes_bracketed_paste_end_to_end(
     assert '\x1b[?2004h' in painted and '\x1b[?2004l' in painted
 
 
+def test_an_editor_closed_by_stopping_skips_the_refresh(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr('pydantic_ai_pax.ui.menus.diff_browser.worker_stopping', lambda: True)
+    (tmp_path / 'notes.py').write_text('x = 1\n')
+    ran: list[list[str]] = []
+    browser, events = make_browser(tmp_path, editor_cmd=['nvim'], ran_editors=ran)
+    browser.launch_editor(OpenInEditor(command=('nvim',), path=tmp_path / 'notes.py', line=1))
+    assert ran == [['nvim', '+1', str(tmp_path / 'notes.py')]]
+    assert events == []
+
+
 def test_an_editor_that_would_misread_the_file_name_is_not_run(tmp_path: Path) -> None:
     (tmp_path / 'src').mkdir()
     (tmp_path / 'src' / 'a:1.py').write_text('')
@@ -1703,3 +1714,20 @@ def test_an_editor_that_would_misread_the_file_name_is_not_run(tmp_path: Path) -
     browser.launch_editor(action)
     assert ran == []
     assert "hx would read the ':' in a:1.py as a line number." == browser.notice
+
+
+def test_note_input_windows_wide_characters_by_cells(tmp_path: Path) -> None:
+    browser, _ = make_browser(tmp_path)
+    browser.handle_key('ctrl-n')
+    for ch in '\u754c' * 30:
+        browser.handle_key(ch)
+    frame = browser.frame(width=40, height=14)
+    status = next(line for line in frame if '\u258c' in line)
+    assert visible_length(status) <= 40
+    assert Text.from_ansi(status).plain.rstrip().endswith('\u754c\u258c')
+
+
+def test_a_four_row_frame_keeps_the_footer(tmp_path: Path) -> None:
+    """Not a VCR test: frame layout is local rendering with no model request."""
+    browser, _ = make_browser(tmp_path)
+    assert browser.frame(width=80, height=4)[-1] == truncate(browser.footer(width=79), 79)

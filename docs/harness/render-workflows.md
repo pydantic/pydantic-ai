@@ -492,6 +492,12 @@ arguments](../durable_execution/overview.md#secrets-in-tool-arguments).
 - **Execution attempts:** The Render SDK doesn't tell a running task which attempt it is, so the
   [`execution_attempt`][pydantic_ai.messages.ModelResponseOrigin.execution_attempt] on the
   [`origin`](../agent.md#replaced-responses) of a retried model request's events stays `1`.
+- **Approvals and answers mid-run:** Waiting inside a run for an approval or an answer, through a
+  [`HandleDeferredToolCalls`](../capabilities/handle-deferred-tool-calls.md#a-handler-that-takes-a-token) handler
+  that takes a token or [`AskUser`](ask-user.md), isn't supported, and the run raises a
+  [`UserError`][pydantic_ai.exceptions.UserError]. Render Workflows has no wait, signal or checkpoint a task could
+  resume from, so a wait would hold the task in process, and a retried task would ask the question again. End the run
+  with [`DeferredToolRequests`](../deferred-tools.md) output instead, and start a new run with the results.
 - **Waits between checks:** Render Workflows has no durable timer, so the waits between checks of a background
   response or a [`BatchModelRequests`](../batch.md#durable-execution) batch are plain sleeps in the entry task: it has to stay up for as
   long as the batch takes, within its timeout, and a retried entry task submits a waiting request again in a new

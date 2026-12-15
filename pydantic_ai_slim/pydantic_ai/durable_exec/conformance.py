@@ -280,6 +280,10 @@ class DurableEngineSuite:
     def model_request_unit(self, name: str) -> str | None:
         """The unit the engine records for a model request of the case `name`, which `expected_units` leaves out.
 
+        A unit counts as a model request when it is this name or starts with this name and a `:`, so an engine that
+        names its unit after the model returns the name without it: under `ModelFallback`, the fallback model's
+        request then counts as a model request too, rather than as one of the case's own units.
+
         A run streams its requests when a capability listens for events, which can rename the unit. Pinning needs it.
         """
         return None
@@ -384,13 +388,17 @@ class DurableEngineSuite:
                 pytrace=False,
             )
         breaks: list[str] = []
-        requests = run.units.count(model_request)
+
+        def is_request(unit: str) -> bool:
+            return unit == model_request or unit.startswith(f'{model_request}:')
+
+        requests = sum(map(is_request, run.units))
         if requests != len(calls.made) + calls.follow_ups + 1:
             breaks.append(
                 f'the run recorded {requests} `{model_request}` units, not one per call, one per follow-up and '
                 'one to answer'
             )
-        recorded = tuple(unit for unit in run.units if unit != model_request)
+        recorded = tuple(unit for unit in run.units if not is_request(unit))
         if recorded != tuple(expected):
             breaks.append(
                 f'the calls record {recorded!r}, not {tuple(expected)!r}. A recorded name is what a run from an '
