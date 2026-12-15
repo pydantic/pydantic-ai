@@ -640,6 +640,17 @@ class TestFromLogfireConfiguration:
         with pytest.raises(UserError, match='service_name'):
             LogfireHistorySource(FakeClient(), service_name='')
 
+    async def test_a_given_client_follows_the_configured_environment(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        client = FakeClient()
+        monkeypatch.setattr(
+            logfire, 'DEFAULT_LOGFIRE_INSTANCE', self._instance(service_name='s', environment='staging')
+        )
+        await LogfireHistorySource(client, service_name='svc', agents='all').list_runs()
+        assert client.environments == [['staging']]
+        monkeypatch.setattr(logfire, 'DEFAULT_LOGFIRE_INSTANCE', self._instance(service_name='s'))
+        await LogfireHistorySource(client, service_name='svc', agents='all').list_runs()
+        assert client.environments[-1] is None
+
     async def test_a_given_client_keeps_its_own_scope(self) -> None:
         client = FakeClient()
         instance = self._instance(service_name='support', environment='prod')

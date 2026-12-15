@@ -282,7 +282,9 @@ class LogfireHistorySource:
             service_name: Only runs from this service (`service_name` in Logfire) are searched. Defaults to the
                 Logfire instance's service name.
             environment: Only runs from this deployment environment, or these environments, are searched. Defaults to
-                the Logfire instance's environment; when it has none, every environment is searched.
+                the Logfire instance's environment; when it has none, only runs recorded without an environment. With
+                a `client` and no `logfire_instance`, defaults to the environment `logfire.configure()` set, and when
+                there is none, every environment is searched: pass `environment` when that project holds several.
             agents: Whose runs are searched, by `gen_ai.agent.name`. `'self'` (the default) searches the searching
                 agent's own runs, under its `name` (`'agent'` when it has none, as its traces record it), so two agents
                 in one service don't read each other's runs. `'all'` searches every agent in the service; a list of
@@ -397,10 +399,13 @@ class LogfireHistorySource:
 
     def _environments(self) -> list[str] | None:
         if self._environment is None:
+            configured = _configured_environment(self._logfire_instance)
             if self._client is not None and self._logfire_instance is None:
-                return None
+                # A given client may read another project, so only an environment `logfire.configure()` set narrows
+                # it: having none says nothing about the runs there.
+                return [configured] if configured else None
             # '' matches runs recorded with no environment, like this agent's own.
-            return [_configured_environment(self._logfire_instance) or '']
+            return [configured or '']
         return [self._environment] if isinstance(self._environment, str) else list(self._environment)
 
     def _where(self, conversation_id: str | None, run_id: str | None) -> str:
