@@ -15985,7 +15985,9 @@ async def test_responses_count_tokens_merges_extra_body_over_input_and_tools(all
 
     await model.count_tokens([ModelRequest.user_text_prompt('hi')], settings, ModelRequestParameters())
 
-    assert mock_client.count_kwargs[0]['extra_body'] == snapshot({'input': 'override', 'other': 1})
+    assert cast(MockOpenAIResponses, mock_client).count_kwargs[0]['extra_body'] == snapshot(
+        {'input': 'override', 'other': 1}
+    )
 
 
 async def test_responses_usage_limit_exceeded(allow_model_requests: None, openai_api_key: str) -> None:
