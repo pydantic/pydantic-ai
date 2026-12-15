@@ -875,8 +875,8 @@ def delegated_spend_limits(
     """The run's `SpendLimits`, for a run of `agent` it delegates to, charging the run that started the delegation.
 
     A copy keeps its `id` where the delegate holds the same `SpendLimits` under it, so a `self` delegate counts
-    once rather than twice. Where the delegate, or a `shared` capability, holds another one under that `id`, the
-    copy is renamed so both apply. One without an `id` cannot be told apart from the delegate's own, and a durable
+    once rather than twice. Otherwise it is renamed, so a `SpendLimits` the delegate has of its own, on the agent,
+    in `shared`, or supplied per run, still applies. One without an `id` cannot be told apart from the delegate's own, and a durable
     run registers its capabilities when the agent is built, so neither is passed on.
     """
     found = [spend for spend in find_capabilities(ctx, SpendLimits) if spend.id is not None]
@@ -904,8 +904,12 @@ def _held(agent: AbstractAgent[Any, Any], shared: Sequence[AgentCapability[Any]]
 
 
 def _copy_ids(found: Sequence[SpendLimits[Any]], held: Mapping[str | None, object]) -> list[str | None]:
-    """Each copy's `id`: its own where the delegate holds nothing or the same one under it, else one nothing holds."""
-    kept = {spend.id for spend in found if held.get(spend.id) in (None, spend._source or spend)}  # pyright: ignore[reportPrivateUsage]
+    """Each copy's `id`: its own where the delegate holds the same `SpendLimits` under it, else one nothing holds.
+
+    One the delegate holds nothing under is renamed too: a capability function or `Agent.override` can supply a
+    namesake that `held` cannot see, which a copy under the same `id` would replace.
+    """
+    kept = {spend.id for spend in found if held.get(spend.id) is (spend._source or spend)}  # pyright: ignore[reportPrivateUsage]
     taken = {*held, *kept}
     ids: list[str | None] = []
     for spend in found:

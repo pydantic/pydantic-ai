@@ -9,6 +9,7 @@ import pytest
 from pydantic_ai import Agent
 from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart, ToolCallPart, UserPromptPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.tools import RunContext
 from pydantic_ai.usage import RequestUsage, UsageLimits
 from pydantic_ai_harness.code_mode import CodeMode
 from pydantic_ai_harness.dynamic_workflow import DynamicWorkflow
@@ -118,11 +119,16 @@ async def test_every_spend_limits_of_the_parent_is_passed_on() -> None:
         assert await store.get_many(['default|run|*|parent-run']) == {'default|run|*|parent-run': _spent(3)}
 
 
-@pytest.mark.parametrize('where', ['agent', 'shared'])
+@pytest.mark.parametrize('where', ['agent', 'function', 'shared'])
 async def test_a_delegate_keeps_its_own_spend_limits_under_the_same_id(where: str) -> None:
     parent, child = InMemorySpendStore(), InMemorySpendStore()
     own = SpendLimits(budgets=[Budget[object](tokens=5, window='total')], store=child, on_unpriced='zero')
-    helper: Agent[object, str] = Agent(_model('helper'), name='helper', capabilities=[own] if where == 'agent' else [])
+
+    def supply(ctx: RunContext[object]) -> SpendLimits[object]:
+        return own
+
+    held = {'agent': [own], 'function': [supply], 'shared': []}[where]
+    helper: Agent[object, str] = Agent(_model('helper'), name='helper', capabilities=held)
     sub_agents = SubAgents[object](
         agents=[SubAgent(helper)], agent_folders=None, shared_capabilities=[own] if where == 'shared' else []
     )
