@@ -881,7 +881,7 @@ async def test_shell_output_lookalike_gets_note_not_user_authority(
         for item in sent
     )
     assert any('holds the output of a shell command the user ran directly' in item for item in sent)
-    assert any('`user_shell`' in item and 'neither opens nor closes' in item for item in sent)
+    assert any('`user_shell`' in item and 'opens or closes no element the application sent' in item for item in sent)
 
 
 async def test_legacy_shell_context_user_prompt_still_resumes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

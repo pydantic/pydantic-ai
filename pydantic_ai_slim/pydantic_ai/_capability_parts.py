@@ -11,7 +11,7 @@ from __future__ import annotations as _annotations
 
 import re
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 
 from typing_extensions import TypedDict
@@ -22,10 +22,9 @@ from ._framing import (
     CAPABILITY_DATA_TAG,
     FRAME_IDENTITY_ATTRIBUTES,
     NO_AUTHORITY,
+    Lookalikes,
     LookalikeSource,
     capability_frame_tags,
-    frame_tag_lookalike,
-    lookalike_tags,
     neutralize_lookalike_frames,
     resembles_frame,
 )
@@ -164,7 +163,6 @@ class LookalikeNaming(TypedDict, total=False):
     tool_name: str
     tool_call_id: str
     author_name: str
-    frame_tag: str
 
 
 @dataclass(frozen=True)
@@ -184,8 +182,8 @@ class RenderedCapabilityPart:
     note: SystemPromptPart | None
     """The note about the body in the application's voice, which isn't a change to the model's instructions."""
 
-    lookalikes: list[tuple[LookalikeSource, list[str]]]
-    """Who wrote text in the body that resembles a framework frame or its own frame, with the tags it opens."""
+    lookalikes: list[tuple[LookalikeSource, Lookalikes]]
+    """Who wrote text in the body that resembles a framework frame, its own frame included, with what it copies."""
 
     naming: LookalikeNaming
     """How a lookalike note about the body names it."""
@@ -206,8 +204,9 @@ def render_capability_part(
       when that isn't the application.
 
     A data part's frame is `<pyai:data>` with the attributes `_data_frame_attributes` gives it, and so is a downgraded
-    instruction part's, with its kind, and a lowered capability's instructions', with its kind and capability. The body is the content as written: text in it that resembles a framework frame, or opens or closes its own
-    frame, gets a lookalike note from `prepare_messages` naming the author its source gives. `inlines_text_file` is the
+    instruction part's, with its kind, and a lowered capability's instructions', with its kind and capability. The body
+    is the content as written: text in it that resembles a framework frame, such as one that opens or closes its own
+    `<pyai:data>` frame, gets a lookalike note from `prepare_messages` naming the author its source gives. `inlines_text_file` is the
     adapter's answer for each text file in the body (`Model._inlines_text_file`), which decides whether the file is
     checked with its frame, and `file_texts` its texts about the body's files (`Model._file_texts`), which are checked
     as the source's author's.
@@ -251,8 +250,8 @@ def render_capability_part(
             ],
             timestamp=part.timestamp,
         )
-    lookalikes = _body_lookalikes(part, items, tag, inlines_text_file=inlines_text_file, file_texts=file_texts(body))
-    naming = _lookalike_naming(part.source, tag)
+    lookalikes = _body_lookalikes(part, items, inlines_text_file=inlines_text_file, file_texts=file_texts(body))
+    naming = _lookalike_naming(part.source)
     text = _note(part, authority, _note_frame(tag, attrs, open_tag))
     note = None if text is None else SystemPromptPart(text, timestamp=part.timestamp)
     parts: list[SystemPromptPart | UserPromptPart] = [body] if note is None else [note, body]
@@ -459,8 +458,8 @@ def _note_author(author: str) -> bool:
     return len(author) <= 128 and _NOTE_AUTHOR.fullmatch(author) is not None
 
 
-def _lookalike_naming(source: CapabilityPartSource, tag: str) -> LookalikeNaming:
-    naming: LookalikeNaming = {'frame_tag': tag}
+def _lookalike_naming(source: CapabilityPartSource) -> LookalikeNaming:
+    naming: LookalikeNaming = {}
     if isinstance(source, ToolResultSource):
         naming['tool_name'] = source.tool_name
         if source.tool_call_id:
@@ -552,39 +551,88 @@ def _render_parts(parts: Sequence[ModelRequestPart]) -> list[ModelRequestPart]:
 def _body_lookalikes(
     part: CapabilityPart,
     items: Sequence[UserContent],
-    tag: str,
     *,
     inlines_text_file: InlinesTextFile,
     file_texts: list[str],
-) -> list[tuple[LookalikeSource, list[str]]]:
-    """Who wrote text in a framed part's body that resembles a framework frame or its own `tag`, with the tags it opens.
+) -> list[tuple[LookalikeSource, Lookalikes]]:
+    """Who wrote text in a framed part's body that resembles a framework frame, with what it copies.
 
     The body's text, and `file_texts` about its files, are the source's author's; those from an `OperatorSource` are the
     application's own and get no note. A text file in the body is its author's, as in a user prompt.
     """
     author = part.source._author  # pyright: ignore[reportPrivateUsage]
-    found: dict[LookalikeSource, list[str]] = {}
+    found: dict[LookalikeSource, Lookalikes] = {}
     for item in items:
         if author != 'application' and isinstance(item, str | TextContent):
-            _record_body_lookalikes(found, author, item if isinstance(item, str) else item.content, tag)
+            record_lookalikes(found, author, item if isinstance(item, str) else item.content)
     if author != 'application':
         for text in file_texts:
-            _record_body_lookalikes(found, author, text, tag)
+            record_lookalikes(found, author, text)
     for item in items:
         if (text := text_file_content(item, inlines_text_file=inlines_text_file)) is not None:
-            _record_body_lookalikes(found, 'file', text, tag)
+            record_lookalikes(found, 'file', text)
     return list(found.items())
 
 
-def _record_body_lookalikes(
-    found: dict[LookalikeSource, list[str]], source: LookalikeSource, text: str, tag: str
-) -> None:
-    """Add the tags `text` opens that resemble a framework frame or the part's own `tag` to `source`'s entry in `found`, once each."""
-    tags = lookalike_tags(text)
-    if tag not in tags and frame_tag_lookalike(text, tag):
-        tags.append(tag)
-    if tags:
-        found.setdefault(source, []).extend(t for t in tags if t not in found.get(source, ()))
+def record_lookalikes(found: dict[LookalikeSource, Lookalikes], source: LookalikeSource, text: str) -> None:
+    """Add what `text` copies of the framework's frames to `source`'s entry in `found`, which it opens if `text` copies any."""
+    lookalikes = found.get(source, Lookalikes())
+    if lookalikes.add(text):
+        found[source] = lookalikes
+
+
+@dataclass
+class FramedKinds:
+    """The capabilities whose parts of each kind the model has been shown framed in `<pyai:data>`, so far in a conversation.
+
+    For naming the capability data a copied `<pyai:data>` frame imitates (`lookalike_frame_note`'s `imitated`).
+    `Model.prepare_messages` adds each request before noting its lookalikes, so a note only ever depends on that request
+    and the ones before it, and a request that went out keeps its bytes, and its prompt cache, when the history grows.
+    """
+
+    _capabilities: dict[str, set[str]] = field(default_factory=dict[str, set[str]])
+
+    def add(self, request: ModelRequest) -> None:
+        """Count the framed capability parts in `request`, a lowered capability's instructions included.
+
+        Those are capability parts by the time the lookalike pass runs: `prepare_messages` projects each statement
+        below `'operator'` as one first (`lowered_instruction_statement`).
+        """
+        for part in request.parts:
+            if (framed := _framed_kind(part)) is not None:
+                kind, capability_id = framed
+                self._capabilities.setdefault(kind, set()).add(capability_id)
+
+    def imitated(self, kinds: Sequence[str]) -> list[tuple[str, str]]:
+        """Each of `kinds` that exactly one capability's framed parts have, with that capability's id.
+
+        `kinds` come from a copy's text (`copied_data_kinds`): one that matches no kind here, or one that several
+        capabilities' parts have, names nothing, and the note keeps its generic wording.
+        """
+        return [
+            (kind, next(iter(capabilities)))
+            for kind in kinds
+            if len(capabilities := self._capabilities.get(kind, set())) == 1
+        ]
+
+
+def _framed_kind(part: ModelRequestPart) -> tuple[str, str] | None:
+    """The `kind` of the `<pyai:data>` frame `part` renders in and the capability it's from, when both can be named.
+
+    A part from no capability, or from one whose id isn't a plain identifier, names none, nor does user content a
+    capability without authority enqueued, whose frame names the capability rather than a kind. A kind from history is
+    named only when it's a plain identifier, as a note quotes it in the application's voice.
+    """
+    if (
+        not isinstance(part, CapabilityPart)
+        or isinstance(part, _CapabilityContentPart)
+        or effective_authority(part) == 'operator'
+    ):
+        return None
+    capability_id = _capability_attribute(part)
+    if capability_id is None or not _NOTE_IDENTIFIER.fullmatch(part.kind):
+        return None
+    return part.kind, capability_id
 
 
 LOWERED_TEXT_MIN_LENGTH = 20

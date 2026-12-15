@@ -61,10 +61,12 @@ from typing_inspection.introspection import get_literal_values
 from .. import _utils
 from .._canonical_system import accepts_stateless_artifact
 from .._capability_parts import (
+    FramedKinds,
     LookalikeNaming,
     is_downgraded_request_scoped,
     lowered_instruction_statement,
     lowered_text_in_system_voice,
+    record_lookalikes,
     render_capability_part,
     render_capability_parts,
 )
@@ -81,12 +83,12 @@ from .._file_input import (
 )
 from .._framing import (
     CONVERSATION_SUMMARY_TAG,
+    Lookalikes,
     LookalikeSource,
     frame,
     in_second_model_prompt,
     lookalike_frame_note,
     lookalike_note_announcement,
-    lookalike_tags,
     neutralize_tags,
     system_frame,
 )
@@ -2660,17 +2662,26 @@ class Model(AbstractModel, Generic[InterfaceClient]):
         first_request_index = next((i for i, m in enumerate(messages) if isinstance(m, ModelRequest)), None)
         new_messages: list[ModelMessage] = []
         changed = False
+        framed_kinds = FramedKinds()
         for index, (message, original) in enumerate(zip(messages, authored)):
             if not isinstance(message, ModelRequest):
                 new_messages.append(message)
                 continue
             assert isinstance(original, ModelRequest)
+            # Only this request and the ones before it, so a note never changes once its request has gone out.
+            framed_kinds.add(message)
             parts, frame_at = self._request_with_lookalike_notes(
-                original, message, first_request=index == first_request_index, file_texts=file_texts
+                original,
+                message,
+                first_request=index == first_request_index,
+                file_texts=file_texts,
+                framed_kinds=framed_kinds,
             )
             following = messages[index + 1 : index + 2]
             earlier = _replies_noted_later(messages, index)
-            tool_output_notes = self._carried_tool_output_notes(message, _replies_since_request(messages, index))
+            tool_output_notes = self._carried_tool_output_notes(
+                message, _replies_since_request(messages, index), framed_kinds=framed_kinds
+            )
             frame_at = self._frame_index_with_carried_content(
                 parts, frame_at, following=[*following, *earlier], tool_output_notes=tool_output_notes
             )
@@ -2682,7 +2693,9 @@ class Model(AbstractModel, Generic[InterfaceClient]):
                     timestamp=message.timestamp or _utils.now_utc(),
                 )
                 parts.insert(frame_at, announcement)
-            parts.extend(self._carried_thinking_notes(message, following=following, earlier=earlier))
+            parts.extend(
+                self._carried_thinking_notes(message, following=following, earlier=earlier, framed_kinds=framed_kinds)
+            )
             parts.extend(tool_output_notes)
             if _parts_changed(parts, message.parts):
                 message = replace(message, parts=parts)
@@ -2697,6 +2710,7 @@ class Model(AbstractModel, Generic[InterfaceClient]):
         *,
         first_request: bool,
         file_texts: _FileTexts,
+        framed_kinds: FramedKinds,
     ) -> tuple[list[ModelRequestPart], int | None]:
         """`request`'s parts with lookalike notes added, and where the announcement goes if this request carries it.
 
@@ -2711,7 +2725,8 @@ class Model(AbstractModel, Generic[InterfaceClient]):
 
         Each [`CapabilityPart`][pydantic_ai.messages.CapabilityPart] is rendered here, in place: its system parts are
         the application's, its framed body is a frame to announce, and the lookalike notes for its body name the
-        author its source gives (`render_capability_part`).
+        author its source gives (`render_capability_part`). A note on a copied `<pyai:data>` frame names the capability
+        data it imitates where `framed_kinds` knows it (`FramedKinds.imitated`).
         """
         inline_system = self.profile.get('supports_inline_system_prompts', False)
         # With a system role, a tool's note goes right after the tool results even where the API takes it ahead of
@@ -2741,6 +2756,7 @@ class Model(AbstractModel, Generic[InterfaceClient]):
                         genuine_change=genuine_change,
                         relocated=self._moves_tool_files(part),
                         file_texts=file_texts,
+                        framed_kinds=framed_kinds,
                     )
                 )
                 if self._moves_tool_files(part):
@@ -2758,6 +2774,7 @@ class Model(AbstractModel, Generic[InterfaceClient]):
                 genuine_change=genuine_change,
                 naming=part.naming if isinstance(part, _RenderedCapabilityBody) else LookalikeNaming(),
                 request_scoped=isinstance(part, _RenderedCapabilityBody) and part.request_scoped,
+                framed_kinds=framed_kinds,
             )
             framed.extend(notes)
             parts.extend([part, *notes] if after else [*notes, part])
@@ -2772,11 +2789,12 @@ class Model(AbstractModel, Generic[InterfaceClient]):
         self,
         request: ModelRequest,
         part: ToolReturnPart | RetryPromptPart,  # pyright: ignore[reportDeprecated]
-        sources: list[tuple[LookalikeSource, list[str]]],
+        sources: _LookalikeSources,
         *,
         preceding: bool,
         genuine_change: bool,
         file_texts: _FileTexts,
+        framed_kinds: FramedKinds,
         relocated: bool = False,
     ) -> list[_FrameworkNote]:
         """The notes for tool result `part`'s lookalikes in `request`, naming its tool and call id.
@@ -2786,47 +2804,50 @@ class Model(AbstractModel, Generic[InterfaceClient]):
         own worded "following", and one in the result's own text keeps `preceding`.
         """
         if relocated and isinstance(part, ToolReturnPart):
-            in_text, in_files = _tool_result_lookalike_tags(
+            in_text, in_files = _tool_result_lookalikes(
                 part, inlines_text_file=self._inlines_text_file, file_texts=file_texts
             )
-            located = [(tags, preceding) for tags in (in_text,) if tags] + [
-                (tags, False) for tags in (in_files,) if tags
+            located = [(found, preceding) for found in (in_text,) if found.tags] + [
+                (found, False) for found in (in_files,) if found.tags
             ]
             return [
                 self._lookalike_note(
                     request,
                     'tool',
-                    tags,
+                    found,
                     preceding=at,
                     genuine_change=genuine_change,
+                    framed_kinds=framed_kinds,
                     tool_name=part.tool_name,
                     tool_call_id=part.tool_call_id,
                 )
-                for tags, at in located
+                for found, at in located
             ]
         return [
             self._lookalike_note(
                 request,
                 'tool',
-                tags,
+                found,
                 preceding=preceding,
                 genuine_change=genuine_change,
+                framed_kinds=framed_kinds,
                 tool_name=part.tool_name,
                 tool_call_id=part.tool_call_id,
             )
-            for _, tags in sources
+            for _, found in sources
         ]
 
     def _item_lookalike_notes(
         self,
         request: ModelRequest,
-        sources: list[tuple[LookalikeSource, list[str]]],
+        sources: _LookalikeSources,
         *,
         preceding: bool,
         has_genuine: bool,
         genuine_change: bool,
         naming: LookalikeNaming,
         request_scoped: bool,
+        framed_kinds: FramedKinds,
     ) -> list[_FrameworkNote]:
         """The notes for a user prompt's lookalikes in `request`, one per author.
 
@@ -2839,14 +2860,15 @@ class Model(AbstractModel, Generic[InterfaceClient]):
                 self._lookalike_note(
                     request,
                     source,
-                    tags,
+                    found,
                     preceding=preceding,
                     genuine_change=has_genuine if source == 'user' else genuine_change,
+                    framed_kinds=framed_kinds,
                     naming=naming,
                 ),
                 request_scoped=request_scoped,
             )
-            for source, tags in sources
+            for source, found in sources
         ]
 
     def _system_prompts_placed_for_notes(
@@ -2888,24 +2910,26 @@ class Model(AbstractModel, Generic[InterfaceClient]):
         self,
         request: ModelRequest,
         source: LookalikeSource,
-        tags: list[str],
+        found: Lookalikes,
         *,
         preceding: bool,
         genuine_change: bool,
+        framed_kinds: FramedKinds,
         tool_name: str | None = None,
         tool_call_id: str | None = None,
         naming: LookalikeNaming | None = None,
     ) -> _FrameworkNote:
-        """The note for a lookalike that `source` wrote in `request`, worded for this model (`lookalike_frame_note`).
+        """The note for the lookalikes `found` that `source` wrote in `request`, worded for this model (`lookalike_frame_note`).
 
-        `naming` names a capability part's body and its author (`render_capability_part`).
+        `naming` names a capability part's body and its author (`render_capability_part`), and `framed_kinds` the capability
+        data a copied `<pyai:data>` frame imitates.
         """
         naming = naming or LookalikeNaming()
         return _FrameworkNote(
             content=lookalike_frame_note(
                 source,
                 preceding=preceding,
-                tags=tags,
+                tags=found.tags,
                 system_role=self.profile.get('supports_inline_system_prompts', False),
                 genuine_change=genuine_change,
                 sealed=source != 'tool' and self._seals_system_blocks,
@@ -2913,7 +2937,7 @@ class Model(AbstractModel, Generic[InterfaceClient]):
                 tool_name=naming.get('tool_name', tool_name),
                 tool_call_id=naming.get('tool_call_id', tool_call_id),
                 author_name=naming.get('author_name'),
-                frame_tag=naming.get('frame_tag'),
+                imitated=framed_kinds.imitated(found.kinds),
             ),
             timestamp=request.timestamp or _utils.now_utc(),
         )
@@ -2979,7 +3003,12 @@ class Model(AbstractModel, Generic[InterfaceClient]):
         ]
 
     def _carried_thinking_notes(
-        self, request: ModelRequest, *, following: list[ModelMessage], earlier: list[ModelMessage]
+        self,
+        request: ModelRequest,
+        *,
+        following: list[ModelMessage],
+        earlier: list[ModelMessage],
+        framed_kinds: FramedKinds,
     ) -> list[_FrameworkNote]:
         """The notes `request` gets for lookalikes in reasoning this adapter replays in a user turn.
 
@@ -2996,11 +3025,20 @@ class Model(AbstractModel, Generic[InterfaceClient]):
         # once the next reply exists, so it goes after, keeping what was sent a prefix.
         for replies, preceding in ((earlier, True), (following, follows_turn)):
             # One note covers all of a reply's reasoning, which goes out in one user turn.
-            if tags := [tag for part in self._carried_thinking(replies) for tag in lookalike_tags(part.content)]:
-                notes.append(self._lookalike_note(request, 'thinking', tags, preceding=preceding, genuine_change=False))
+            found = Lookalikes()
+            for part in self._carried_thinking(replies):
+                found.add(part.content)
+            if found.tags:
+                notes.append(
+                    self._lookalike_note(
+                        request, 'thinking', found, preceding=preceding, genuine_change=False, framed_kinds=framed_kinds
+                    )
+                )
         return notes
 
-    def _carried_tool_output_notes(self, request: ModelRequest, replies: list[ModelMessage]) -> list[_FrameworkNote]:
+    def _carried_tool_output_notes(
+        self, request: ModelRequest, replies: list[ModelMessage], *, framed_kinds: FramedKinds
+    ) -> list[_FrameworkNote]:
         """The notes `request` gets for lookalikes in native tool results that `replies` send back as a tool's output.
 
         `replies` are the replies since the request before `request`. A note goes in the request after its reply, never
@@ -3010,16 +3048,17 @@ class Model(AbstractModel, Generic[InterfaceClient]):
             self._lookalike_note(
                 request,
                 'tool',
-                tags,
+                found,
                 preceding=True,
                 genuine_change=False,
+                framed_kinds=framed_kinds,
                 tool_name=call.tool_name,
                 tool_call_id=call.tool_call_id,
             )
             for response in replies
             if isinstance(response, ModelResponse)
             for call, text in self._native_results_as_tool_output(response)
-            if (tags := lookalike_tags(text))
+            if (found := Lookalikes()).add(text)
         ]
 
     def _native_results_as_tool_output(self, response: ModelResponse) -> list[tuple[NativeToolCallPart, str]]:
@@ -5598,7 +5637,7 @@ def _leading_system_prompt_count(request: ModelRequest) -> int:
     return next((i for i, p in enumerate(request.parts) if not isinstance(p, SystemPromptPart)), len(request.parts))
 
 
-def _has_user_lookalike(all_sources: list[list[tuple[LookalikeSource, list[str]]]]) -> bool:
+def _has_user_lookalike(all_sources: list[_LookalikeSources]) -> bool:
     """Whether any part's lookalike text was written by the user."""
     return any(source == 'user' for sources in all_sources for source, _ in sources)
 
@@ -5695,7 +5734,7 @@ class _RenderedCapabilityBody(UserPromptPart):
     """Whether its part is downgraded and request-scoped, so the next request won't send it."""
 
 
-_LookalikeSources: TypeAlias = list[tuple[LookalikeSource, list[str]]]
+_LookalikeSources: TypeAlias = list[tuple[LookalikeSource, Lookalikes]]
 
 
 _FileTexts: TypeAlias = Callable[[ToolReturnPart | UserPromptPart], list[str]]
@@ -5750,7 +5789,7 @@ def _rendered_capability_part(
 
 def _lookalike_sources(
     part: ModelRequestPart, *, inlines_text_file: InlinesTextFile, file_texts: _FileTexts
-) -> list[tuple[LookalikeSource, list[str]]]:
+) -> _LookalikeSources:
     """Who wrote the text in `part` that resembles a framework frame, with the system-voice tags and data frames it opens.
 
     A user prompt's text and its text files are checked separately, so each gets a note naming its author. A tool
@@ -5763,27 +5802,26 @@ def _lookalike_sources(
     # TODO(v3): remove `RetryPromptPart`
     if isinstance(part, RetryPromptPart):  # pyright: ignore[reportDeprecated]
         part = _translate_legacy_retry_part(part)
-    found: dict[LookalikeSource, list[str]] = {}
+    found: dict[LookalikeSource, Lookalikes] = {}
     for source, text in _lookalike_texts(part, inlines_text_file=inlines_text_file, file_texts=file_texts):
-        if text is not None and (tags := lookalike_tags(text)):
-            known = found.setdefault(source, [])
-            known.extend(tag for tag in tags if tag not in known)
+        if text is not None:
+            record_lookalikes(found, source, text)
     return list(found.items())
 
 
-def _tool_result_lookalike_tags(
+def _tool_result_lookalikes(
     part: ToolReturnPart, *, inlines_text_file: InlinesTextFile, file_texts: _FileTexts
-) -> tuple[list[str], list[str]]:
-    """The system-voice tags and data frames lookalikes open in tool result `part`: in its own text, and in its text files."""
-    in_text: list[str] = []
-    in_files: list[str] = []
+) -> tuple[Lookalikes, Lookalikes]:
+    """What lookalikes in tool result `part` copy of the framework's frames: in its own text, and in its text files."""
+    in_text = Lookalikes()
+    in_files = Lookalikes()
     for item in part.content_items(mode='str', wrap_if_error=False):
         file_text = text_file_content(item, inlines_text_file=inlines_text_file)
         found, text = (in_text, _text_of(item)) if file_text is None else (in_files, file_text)
         if text is not None:
-            found.extend(tag for tag in lookalike_tags(text) if tag not in found)
+            found.add(text)
     for text in file_texts(part):
-        in_text.extend(tag for tag in lookalike_tags(text) if tag not in in_text)
+        in_text.add(text)
     return in_text, in_files
 
 
