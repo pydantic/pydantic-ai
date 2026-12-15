@@ -560,11 +560,15 @@ async def test_a_runs_steps_after_a_run_opened_in_it_closes_see_its_latest_value
 
     agent = Agent(TestModel(), deps_type=str, capabilities=[Counts()])
     async with agent.iter('a', deps='A') as run_a:
-        node_a = await run_a.next(run_a.next_node)
+        first_a = run_a.next_node
+        assert not isinstance(first_a, End)
+        node_a = await run_a.next(first_a)
         async with agent.iter('b', deps='B') as run_b:
             assert not isinstance(node_a, End)
             node_a = await run_a.next(node_a)
-            await run_b.next(run_b.next_node)
+            first_b = run_b.next_node
+            assert not isinstance(first_b, End)
+            await run_b.next(first_b)
         expected = [value for run, value in seen if run == 'A']
         last_set = f'A-{max(index for index, (run, _) in enumerate(seen, 1) if run == "A")}'
         assert not isinstance(node_a, End)
