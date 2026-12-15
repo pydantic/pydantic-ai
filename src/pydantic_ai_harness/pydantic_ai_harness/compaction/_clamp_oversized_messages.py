@@ -28,9 +28,6 @@ _CLAMP_MARKER = '\n[clamped: removed {removed} of {original} characters]\n'
 """Inserted between the head and tail slices of a clamped part. `{removed}` and `{original}`
 are filled with character counts."""
 
-_CLAMP_ITEMS_MARKER = '[clamped: removed {removed} of {original} items]'
-"""Put in place of the items cut from the middle of a list of strings in a typed call's args."""
-
 _CLAMP_ARGS_KEY = '_clamped'
 """Key of the single-entry object a clamped `ToolCallPart`'s args are replaced with.
 
@@ -61,8 +58,9 @@ class ClampOversizedMessages(AbstractCapability[AgentDepsT]):
       giant tool-call payload). The args are replaced with a small JSON object so they stay
       valid function arguments; the original call already executed, so this only shrinks the
       history copy. A typed subclass (`RunCodeCallPart`, `ToolSearchCallPart`, ...) keeps its
-      args' shape, with each long string in them clamped, then each long list if needed, so it
-      survives the `ModelMessagesTypeAdapter` round-trip that persistence relies on.
+      args' shape, with each long string in them clamped, so it survives the
+      `ModelMessagesTypeAdapter` round-trip that persistence relies on; one that would still be
+      oversized is left as it is.
 
     Request-side parts (user prompts, tool returns, system prompts) are out of scope: user
     input should not be silently rewritten, and oversized tool *returns* are the job of
@@ -152,32 +150,15 @@ class ClampOversizedMessages(AbstractCapability[AgentDepsT]):
         """Return the clamped form of oversized *text*, or `None` if it is not oversized or would not shrink."""
         return self._cut(text) if self._is_oversized(text) else None
 
-    def _cut_json(self, value: JsonValue, *, lists: bool, marker: bool) -> JsonValue:
-        """*value* with every string in it that a cut shrinks clamped, and with `lists` each long list too."""
+    def _cut_strings(self, value: JsonValue) -> JsonValue:
+        """*value* with every string in it that a cut shrinks clamped, keeping its shape."""
         if isinstance(value, str):
             return self._cut(value) or value
         if isinstance(value, dict):
-            return {key: self._cut_json(item, lists=lists, marker=marker) for key, item in value.items()}
+            return {key: self._cut_strings(item) for key, item in value.items()}
         if isinstance(value, list):
-            items = [self._cut_json(item, lists=lists, marker=marker) for item in value]
-            return self._cut_list(items, marker=marker) if lists else items
+            return [self._cut_strings(item) for item in value]
         return value
-
-    def _cut_list(self, items: list[JsonValue], *, marker: bool) -> list[JsonValue]:
-        """*items* cut to the leading and trailing items that fit the head and tail budgets.
-
-        With `marker`, a list of strings gets one in place of the removed items.
-        """
-        sizes = [len(to_json(item).decode()) for item in items]
-        head = _fitting(sizes, self.keep_head_chars)
-        tail = _fitting(sizes[head:][::-1], self.keep_tail_chars)
-        removed = len(items) - head - tail
-        if not removed:
-            return items
-        note: list[JsonValue] = []
-        if marker and all(isinstance(item, str) for item in items):
-            note = [_CLAMP_ITEMS_MARKER.format(removed=removed, original=len(items))]
-        return [*items[:head], *note, *items[len(items) - tail :]]
 
     def _clamp_args(self, part: ToolCallPart) -> str | dict[str, JsonValue] | None:
         """The clamped args of an oversized call, or `None` if it is not clamped."""
@@ -186,9 +167,9 @@ class ClampOversizedMessages(AbstractCapability[AgentDepsT]):
             return None if clamped is None else {_CLAMP_ARGS_KEY: clamped}
         # A typed subclass (`RunCodeCallPart`, `ToolSearchCallPart`, ...) narrows `args` to a shape that
         # `ModelMessagesTypeAdapter` validates when persisted history is restored (e.g. a `StepPersistence`
-        # resume), so its args keep their shape: the strings in them are cut, then, if that isn't enough, the
-        # lists in them too. Only args that aren't a JSON object (a call cut off mid-stream), or that stay
-        # oversized even so, are cut as one raw string.
+        # resume), so its args keep their shape and only the strings in them are cut. Args that aren't a JSON
+        # object (a call cut off mid-stream) are cut as one raw string. Valid args that stay oversized are left
+        # as they are: cutting them any further would break their shape or hide what the call did (#18312).
         raw = part.args_as_json_str()
         if not self._is_oversized(raw):
             return None
@@ -197,17 +178,14 @@ class ClampOversizedMessages(AbstractCapability[AgentDepsT]):
             args: dict[str, JsonValue] = part.args_as_dict(raise_if_invalid=True)
         except (ValueError, AssertionError):
             return self._cut(raw)
-        # A marker entry can break a list the tool constrains (`list[Literal[...]]`), so without one is the fallback.
-        for lists, marker in ((False, False), (True, True), (True, False)):
-            clamped = self._cut_json(args, lists=lists, marker=marker)
-            if (
-                isinstance(clamped, dict)
-                and clamped != args
-                and not self._is_oversized(to_json(clamped).decode())
-                and replace(part, args=clamped).typed_args is not None
-            ):
-                return clamped
-        return self._cut(raw)
+        clamped = self._cut_strings(args)
+        if (
+            isinstance(clamped, dict)
+            and not self._is_oversized(to_json(clamped).decode())
+            and replace(part, args=clamped).typed_args is not None
+        ):
+            return clamped
+        return None
 
     def _clamp_part(self, part: ModelResponsePart) -> ModelResponsePart | None:
         """The clamped copy of *part*, or `None` if it is not clamped."""
@@ -272,13 +250,3 @@ class ClampOversizedMessages(AbstractCapability[AgentDepsT]):
             return request_context
         # Not recorded: clamping's own reclaim has never fed the usage-reporter correction.
         return replace(request_context, messages=compacted)
-
-
-def _fitting(sizes: list[int], budget: int) -> int:
-    """How many of the leading `sizes` fit in `budget` together."""
-    used = 0
-    for count, size in enumerate(sizes):
-        used += size
-        if used > budget:
-            return count
-    return len(sizes)
