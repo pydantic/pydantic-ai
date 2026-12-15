@@ -53,6 +53,7 @@ from pydantic_ai_harness.sub_agents._events import (
     TaskSteeredEvent,
 )
 from pydantic_ai_harness.sub_agents._models import ModelOption
+from pydantic_ai_harness.sub_agents._parts import SubAgentDefinitionPart, SubAgentListingPart
 from pydantic_ai_harness.sub_agents._tasks import (
     DelegationReports,
     DelegationSnapshot,
@@ -109,6 +110,8 @@ __all__ = [
     'SavedTaskProblem',
     'SavedTasks',
     'SubAgent',
+    'SubAgentDefinitionPart',
+    'SubAgentListingPart',
     'SubAgentMessageEvent',
     'SubAgentToolset',
     'SubAgentTransport',

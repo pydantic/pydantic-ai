@@ -635,7 +635,14 @@ orchestrator = Agent(
 
 Definitions are read at the start of every run from the run's [workspace](../workspace.md), so a sandbox's agent files are found and nothing is read from your home directory. To read them from elsewhere, such as definitions that ship with your application, pass `workspace=LocalWorkspaceBackend('/app')`.
 
-A definition file below `'operator'` [authority](../workspace-custom.md#workspace-authority) in the workspace it's read from, such as one in a repository the operator doesn't control, is not loaded, and the run warns naming it: a definition's body becomes a delegate's instructions, and its description is listed in the parent's. It's left out before names are compared, so it can't shadow an operator's definition of the same name. Read the folders from a workspace the operator controls with `workspace=` instead.
+A definition file at `'none'` [authority](../workspace-custom.md#workspace-authority) in the workspace it's read from, such as one in a repository the operator doesn't control, is not loaded, and the run warns naming it: nobody on the application's side wrote it. It's left out before names are compared, so it can't shadow a definition of the same name. Read the folders from a workspace the operator controls with `workspace=` instead.
+
+A definition file at `'user'` authority, such as one in the user's own workspace (`LocalWorkspace(..., authority='user')` or a `path_authority` entry of `'user'`), is loaded, but none of its text goes in the application's voice:
+
+- Its name and description are listed in the parent's conversation as a `SubAgentListingPart`, framed data on the user channel attributed to the user's file, rather than in the parent's instructions. The instructions' listing points at them instead.
+- Its body goes in the sub-agent's own conversation as a `SubAgentDefinitionPart`, framed the same way, right before the task the parent passed, rather than in the sub-agent's instructions.
+
+A conversation lists each such sub-agent once, again when its listing changes, and again after a compaction drops it. Like all framing, this is best-effort hardening: the models still read the text.
 
 `agent_folders` controls which folders are read:
 
@@ -745,6 +752,10 @@ When a name appears in more than one source, the higher-precedence one wins and 
 ::: pydantic_ai_harness.sub_agents.ModelOption
 
 ::: pydantic_ai_harness.sub_agents.AgentOverride
+
+::: pydantic_ai_harness.sub_agents.SubAgentListingPart
+
+::: pydantic_ai_harness.sub_agents.SubAgentDefinitionPart
 
 ::: pydantic_ai_harness.sub_agents.DelegationStartedEvent
 

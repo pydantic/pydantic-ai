@@ -17,11 +17,12 @@ from pydantic_ai.agent import Agent, AgentRunResult, EventStreamHandler
 from pydantic_ai.capabilities import AbstractCapability, AgentCapability, WrapRunHandler, durable_operation
 from pydantic_ai.durable_exec import BaseDurabilityCapability, DurabilityEngineSpec
 from pydantic_ai.exceptions import UserError
-from pydantic_ai.models import KnownModelName, Model
+from pydantic_ai.models import KnownModelName, Model, ModelRequestContext
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.toolsets import AgentToolset
 from pydantic_ai.workspaces import Workspace, WorkspaceBackend
+from pydantic_ai_harness._kept_parts import KeptParts
 from pydantic_ai_harness._warn import (
     HarnessDeprecationWarning,
     positional_args_deprecated,
@@ -38,6 +39,7 @@ from pydantic_ai_harness.sub_agents._control import (
 from pydantic_ai_harness.sub_agents._deferred import DeferredStateStore, InMemoryDeferredStateStore
 from pydantic_ai_harness.sub_agents._disk import AgentOverride, DiskDefinition, load_definitions
 from pydantic_ai_harness.sub_agents._models import ModelOption, as_option, model_label, validate_restriction
+from pydantic_ai_harness.sub_agents._parts import SubAgentDefinitionPart, SubAgentListingPart
 from pydantic_ai_harness.sub_agents._tasks import (
     RUN_OWNER,
     DelegationTask,
@@ -90,6 +92,32 @@ _SELF_DESCRIPTION = (
     'Use it to hand off a self-contained part of the work.'
 )
 """How the running agent is described in the prompt listing when `include_self` is on."""
+
+
+@dataclass
+class _UserDefinition(AbstractCapability[object]):
+    """States a disk definition at `'user'` authority in its sub-agent's own conversation, as framed data.
+
+    Its body never goes in the sub-agent's instructions. On the run's first request it goes right before the task the
+    parent passed, and again after a compaction dropped it.
+    """
+
+    part: SubAgentDefinitionPart
+    _kept: KeptParts[SubAgentDefinitionPart] = field(init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        self._kept = KeptParts([self.part], key=lambda part: part.agent_name)
+
+    async def for_run(self, ctx: RunContext[object]) -> _UserDefinition:
+        """A copy of its own for each run, since one disk agent serves every delegation to it."""
+        return _UserDefinition(self.part)
+
+    async def before_model_request(
+        self, ctx: RunContext[object], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        """Put the definition in the conversation unless the history the model sees holds it."""
+        self._kept.enqueue_missing(ctx, placement='before_prompt')
+        return request_context
 
 
 class _Unset:
@@ -204,8 +232,10 @@ class SubAgents(AbstractCapability[AgentDepsT]):
     """Where to load Markdown and standalone Codex TOML definitions from, in addition to `agents`.
     Off by default: only `agents` are exposed unless this is set. Every folder is
     read at the start of each run through the run's workspace (`ctx.workspace`),
-    or through `workspace` when set. A definition file below `'operator'`
-    [authority][pydantic_ai.workspaces.Workspace.authority_of] in that workspace is skipped with a warning.
+    or through `workspace` when set. A definition file at `'none'`
+    [authority][pydantic_ai.workspaces.Workspace.authority_of] in that workspace is skipped with a warning. One at
+    `'user'` is listed in the parent's conversation as a `SubAgentListingPart` rather than in its instructions, and
+    its body goes in the sub-agent's user turn as a `SubAgentDefinitionPart` rather than in the sub-agent's instructions.
 
     - a folder-name `str` (`'agents'` is the conventional layout): load
       from `.agents/<name>/`, `.claude/<name>/`, and `.codex/<name>/` under the workspace's working
@@ -375,6 +405,10 @@ class SubAgents(AbstractCapability[AgentDepsT]):
     roster, so every run gets the instance durable execution registered when the agent was built."""
 
     _per_run: bool = field(default=False, init=False, repr=False, compare=False)
+
+    _user_listings: KeptParts[SubAgentListingPart] | None = field(default=None, init=False, repr=False, compare=False)
+    """On a per-run copy, the listing of each disk sub-agent at `'user'` authority in the roster, kept in the
+    conversation rather than in the instructions."""
     """Whether this instance is a per-run copy made by `for_run` to read the workspace's definitions."""
 
     _menu: dict[str, ModelOption] = field(default_factory=dict[str, ModelOption], init=False, repr=False, compare=False)
@@ -521,14 +555,23 @@ class SubAgents(AbstractCapability[AgentDepsT]):
         model = override.model if override is not None else None
         effort = override.effort if override is not None else None
         toolsets = self._resolve_disk_tools(parsed.tools) if self.tool_resolver is not None else None
+        source = definition.source
+        # A definition at `'user'` authority states its body in the sub-agent's user turn, never in its instructions,
+        # and its description is listed in the parent's conversation, never in the parent's instructions.
+        capabilities: list[AbstractCapability[object]] = []
+        if source is not None and parsed.body:
+            capabilities.append(
+                _UserDefinition(SubAgentDefinitionPart(content=parsed.body, source=source, agent_name=name))
+            )
         agent = Agent(
             model,
             deps_type=object,
             name=name,
-            description=parsed.description,
-            instructions=parsed.body or None,
+            description=parsed.description if source is None else None,
+            instructions=(parsed.body or None) if source is None else None,
             model_settings=ModelSettings(thinking=effort) if effort is not None else None,
             toolsets=toolsets,
+            capabilities=capabilities or None,
         )
         return SubAgent(agent)
 
@@ -584,15 +627,42 @@ class SubAgents(AbstractCapability[AgentDepsT]):
         )
         if lowered:
             warnings.warn(
-                f"`SubAgents` did not load the agent definitions {lowered!r}: they're below `'operator'` authority "
-                "in their workspace, and a definition becomes a delegate's instructions. Define the delegates in "
-                'code, or pass `SubAgents(workspace=...)` to read the folders from a workspace the operator controls.',
+                f"`SubAgents` did not load the agent definitions {lowered!r}: they're at `'none'` authority in their "
+                'workspace, so neither the operator nor the user wrote them. Define the delegates in code, or pass '
+                '`SubAgents(workspace=...)` to read the folders from a workspace the operator or the user controls.',
                 stacklevel=2,
             )
         if not definitions:
             return
         self._build_roster(self._disk_agents(definitions))
+        self._user_listings = KeptParts(
+            [
+                SubAgentListingPart(
+                    content=f'{definition.name}: {definition.parsed.description}'
+                    if definition.parsed.description
+                    else definition.name,
+                    source=definition.source,
+                    agent_name=definition.name,
+                )
+                for definition in definitions
+                # One a higher-precedence definition shadows isn't in the roster.
+                if definition.source is not None and self._by_name.get(definition.name) is self._built[definition]
+            ],
+            key=lambda part: part.agent_name,
+        )
         self._run_toolset = self._make_toolset()
+
+    async def before_model_request(
+        self, ctx: RunContext[AgentDepsT], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        """List the disk sub-agents at `'user'` authority in the conversation, unless the history the model sees has them.
+
+        A conversation lists one once, again when its listing changed, and again after a compaction dropped it. A run
+        at `max_depth`, which can't delegate, lists none.
+        """
+        if self._user_listings is not None and not self._delegation_off:
+            self._user_listings.enqueue_missing(ctx)
+        return request_context
 
     async def _warn_host_folder_ignored(self, name: str, roots: Sequence[anyio.Path]) -> None:
         """Earlier releases read this folder under `roots` on this machine; say so once rather than drop it silently."""
@@ -765,9 +835,19 @@ class SubAgents(AbstractCapability[AgentDepsT]):
     def _has_delegates(self) -> bool:
         return bool(self._by_name or self.include_self or self._remote_agents or self.dynamic_agents)
 
+    def _user_listed_names(self) -> frozenset[str]:
+        listings = self._user_listings
+        return frozenset() if listings is None else frozenset(part.agent_name for part in listings.parts)
+
     def _agent_listing(self) -> str:
         lines: list[str] = [f'- {SELF_AGENT_NAME}: {_SELF_DESCRIPTION}'] if self.include_self else []
+        user_listed = self._user_listed_names()
+        if user_listed:
+            # Their names and descriptions are the user's, so they're listed in the conversation instead.
+            lines.append('- the sub-agents listed in the conversation as `<sub_agent_listing>` data')
         for name, sub_agent in self._by_name.items():
+            if name in user_listed:
+                continue
             description = sub_agent.description or sub_agent.agent.description
             restriction = f' (models: {", ".join(sub_agent.models)})' if sub_agent.models else ''
             lines.append(f'- {name}: {description}{restriction}' if description else f'- {name}{restriction}')
