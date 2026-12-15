@@ -146,7 +146,7 @@ Some sites ask automated clients to sign their requests. [Web Bot Auth](https://
 
 Pass a function as `per_request_headers` instead. The tool calls it before each request it sends, redirects included, with an [`OutgoingRequest`][pydantic_ai.models.OutgoingRequest] whose URL names the request's host, and adds the headers it returns to that request only. The function can be sync or async.
 
-This one signs each request with Web Bot Auth, using an Ed25519 key whose public half you serve in a key directory:
+This one signs each request with Web Bot Auth, using an Ed25519 key whose public half you serve in a key directory. Install `cryptography`, and set `WEB_BOT_AUTH_PRIVATE_KEY` to the key's hex-encoded private bytes and `WEB_BOT_AUTH_KEY_ID` to its JWK thumbprint:
 
 ```py {title="web_bot_auth.py" test="skip - needs a private key and a hosted key directory"}
 import base64

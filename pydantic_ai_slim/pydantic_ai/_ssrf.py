@@ -12,7 +12,7 @@ import re
 import socket
 import zlib
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import KW_ONLY, dataclass
 from types import MappingProxyType
 from typing import TypeAlias
 from urllib.parse import unquote, urljoin, urlparse, urlunparse
@@ -222,6 +222,8 @@ async def _read_body(response: httpx2.Response) -> None:
 class OutgoingRequest:
     """A request that `safe_download` is about to send, as passed to a `per_request_headers` function."""
 
+    _: KW_ONLY
+
     method: str
     """The request method."""
 
@@ -233,7 +235,11 @@ class OutgoingRequest:
     """
 
     headers: Mapping[str, str]
-    """The headers the request carries before the function adds its own, `Host` included."""
+    """The headers the request carries before the function adds its own, `Host` included.
+
+    Names are matched case-sensitively as sent: `Host` and `Accept-Encoding` are spelled as the tool
+    sets them, and a header you passed in keeps the case you gave it.
+    """
 
 
 PerRequestHeadersFunc: TypeAlias = Callable[

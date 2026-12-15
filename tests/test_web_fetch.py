@@ -2006,6 +2006,18 @@ class TestWebFetchToolFactory:
         with pytest.raises(KeyError):
             await tool('https://example.com/')
 
+        def sign_with_unreachable_service(request: OutgoingRequest) -> dict[str, str]:
+            raise httpx2.ConnectError('key service unreachable')
+
+        tool = WebFetchLocalTool(
+            max_content_length=None,
+            allow_local_urls=False,
+            timeout=30,
+            per_request_headers=sign_with_unreachable_service,
+        )
+        with pytest.raises(ModelRetry, match=r'Failed to fetch https://example\.com/: key service unreachable'):
+            await tool('https://example.com/')
+
     async def test_per_request_headers_reach_the_request(self, monkeypatch: pytest.MonkeyPatch):
         """`web_fetch_tool(per_request_headers=...)` adds the headers the function computes to the request it sends.
 
