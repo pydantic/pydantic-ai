@@ -147,7 +147,10 @@ def _require_full_permissions(
     """
     if permission_mode is not None and (mode := permission_mode()) != 'full':
         _refuse_permissions(mode)
-    on_run = permissions_in(capability_leaves(list(ctx.capabilities.values())) or ())
+    leaves = capability_leaves(list(ctx.capabilities.values()))
+    if leaves is None:  # pragma: no cover -- a run's registry holds capabilities, so this fails closed only defensively
+        raise UserError('IPython code mode cannot audit the capabilities of this run.')
+    on_run = permissions_in(leaves)
     for permission in [*permissions, *on_run]:
         if (mode := permission.mode_for(ctx)) != 'full':
             _refuse_permissions(mode)
