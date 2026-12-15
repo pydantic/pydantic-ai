@@ -67,7 +67,7 @@ class NotionSettings(BaseModel):
         return 'oauth' if value is None else value
 
 
-KEY_SLOT = builtin_key_slot(ACCOUNT, default_name=KEY_NAME, service='Notion', setup=SETUP)
+_KEY_SLOT = builtin_key_slot(ACCOUNT, default_name=KEY_NAME, service='Notion', setup=SETUP)
 
 
 class NotionPlugin(Plugin[NotionSettings, DepsT]):
@@ -110,7 +110,7 @@ class NotionPlugin(Plugin[NotionSettings, DepsT]):
             await warn_if_signed_out(SIGN_IN, self.host.console)
             return
         try:
-            reference = await anyio.to_thread.run_sync(KEY_SLOT.load, abandon_on_cancel=True)
+            reference = await anyio.to_thread.run_sync(_KEY_SLOT.load, abandon_on_cancel=True)
         except UserError:
             return  # Each run reports the invalid selection.
         if reference is None:
@@ -118,7 +118,7 @@ class NotionPlugin(Plugin[NotionSettings, DepsT]):
 
     async def _connect_key(self, _: RunContext[DepsT]) -> Notion[DepsT]:
         settings = self.settings
-        token = await anyio.to_thread.run_sync(KEY_SLOT.resolve, abandon_on_cancel=True)
+        token = await anyio.to_thread.run_sync(_KEY_SLOT.resolve, abandon_on_cancel=True)
         if token is None:
             raise UserError(f'No Notion key is selected. {SETUP}')
         return Notion[DepsT](
@@ -129,12 +129,12 @@ class NotionPlugin(Plugin[NotionSettings, DepsT]):
         )
 
     async def _logout(self) -> str:
-        await anyio.to_thread.run_sync(KEY_SLOT.clear, abandon_on_cancel=True)
+        await anyio.to_thread.run_sync(_KEY_SLOT.clear, abandon_on_cancel=True)
         return f'{await sign_out_now(SIGN_IN)} Cleared the selected key; the key itself stays in /keys.'
 
     async def _status(self) -> str:
         if self.settings.auth == 'key':
-            reference = await anyio.to_thread.run_sync(KEY_SLOT.load, abandon_on_cancel=True)
+            reference = await anyio.to_thread.run_sync(_KEY_SLOT.load, abandon_on_cancel=True)
             if reference is None:
                 return f'No Notion key is selected. {SETUP}'
             return f'Notion connects with {reference.name} from /keys.'
@@ -200,7 +200,7 @@ class NotionSource(ModelFieldSource[NotionSettings], Generic[DepsT]):
         """The value as the user would type it."""
         if row.key == 'key':
             try:
-                reference = KEY_SLOT.load()
+                reference = _KEY_SLOT.load()
             except UserError:
                 return '(invalid; choose again)'
             return reference.name if reference else row.default
@@ -209,7 +209,7 @@ class NotionSource(ModelFieldSource[NotionSettings], Generic[DepsT]):
     def reset(self, row: FieldRow) -> str:
         """Restore one option's default, or forget the chosen key (the key itself stays in `/keys`)."""
         if row.key == 'key':
-            KEY_SLOT.clear()
+            _KEY_SLOT.clear()
             if self.settings.auth == 'key':
                 self.apply(_AUTH, 'oauth')
             return 'Notion no longer uses a saved key and uses the browser sign-in. The key itself stays in /keys.'
@@ -217,7 +217,7 @@ class NotionSource(ModelFieldSource[NotionSettings], Generic[DepsT]):
 
     async def pick_key(self, dialogs: Dialogs) -> list[str]:
         """The Key row: pick a saved key or save a new one in `/keys`, then switch Sign-in to key only."""
-        reference = await KEY_SLOT.choose(dialogs, label=KEY_LABEL)
+        reference = await _KEY_SLOT.choose(dialogs, label=KEY_LABEL)
         if reference is None:
             return []
         messages = [f'Notion uses the saved key {reference.name}. Manage it in /keys.']
