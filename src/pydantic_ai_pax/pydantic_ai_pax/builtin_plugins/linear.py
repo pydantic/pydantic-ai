@@ -30,7 +30,14 @@ from pydantic_ai_pax.config.api_keys import KeyReference, SavedKey, load_keys
 from pydantic_ai_pax.mcp import OAuthSignIn
 from pydantic_ai_pax.plugins import DepsT, Plugin, PluginHost, SessionStart
 from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, ModelFieldSource, Option, SettingsMenu
-from pydantic_ai_pax.plugins.sign_in import is_signed_in, older_auth, sign_in_command, sign_in_now, warn_if_signed_out
+from pydantic_ai_pax.plugins.sign_in import (
+    AUTH_FEATURE,
+    is_signed_in,
+    older_auth,
+    sign_in_command,
+    sign_in_now,
+    warn_if_signed_out,
+)
 
 KEY_NAME = 'LINEAR_API_KEY'
 """The `/keys` label a new Linear key is saved under, and the one used until the menu picks another."""
@@ -83,6 +90,8 @@ _KEY_SLOT = builtin_key_slot(
 
 class LinearPlugin(Plugin[LinearSettings, DepsT]):
     """`Linear` and its settings menu; a missing key is reported on load and fails each run until one is chosen."""
+
+    requires = {'auth': [AUTH_FEATURE]}
 
     def __init__(self, host: PluginHost[DepsT], settings: LinearSettings) -> None:
         super().__init__(host, settings)

@@ -26,6 +26,7 @@ from pydantic_ai_pax.ui.menus.field_menu import TERMINAL, Runners
 from pydantic_ai_pax.ui.rendering import theme
 
 __all__ = (
+    'AUTH_FEATURE',
     'SIGNING_IN',
     'SUBCOMMANDS',
     'SignInMethod',
@@ -44,6 +45,9 @@ __all__ = (
     'warn_if_signed_out',
 )
 
+
+AUTH_FEATURE = 'integration-auth'
+"""Tags the shared `auth` field in `Plugin.requires`, so builds from before it drop a saved `auth` for its default."""
 
 SIGNING_IN = 'a sign-in'
 """The user wait a sign-in reports on its session while its waiting screen is open."""

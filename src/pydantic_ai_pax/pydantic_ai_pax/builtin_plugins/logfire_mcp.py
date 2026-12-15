@@ -42,7 +42,13 @@ from pydantic_ai_pax.mcp import http_client
 from pydantic_ai_pax.plugins import Plugin, PluginHost, SessionStart
 from pydantic_ai_pax.plugins.keys import choose_key
 from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, ModelFieldSource, SettingsMenu
-from pydantic_ai_pax.plugins.sign_in import is_signed_in, older_auth, sign_in_subcommands, warn_if_signed_out
+from pydantic_ai_pax.plugins.sign_in import (
+    AUTH_FEATURE,
+    is_signed_in,
+    older_auth,
+    sign_in_subcommands,
+    warn_if_signed_out,
+)
 
 KEY_NAME = 'LOGFIRE_API_KEY'
 """The conventional `/keys` label, matching the variable `LogfireMCP` reads, so other tools can share one key."""
@@ -91,6 +97,8 @@ class LogfireMCPSettings(BaseModel):
 
 class LogfireMCPPlugin(Plugin[LogfireMCPSettings]):
     """The settings menu and `/logfire` are there on load; the connection is chosen at session start, off the loop."""
+
+    requires = {'auth': [AUTH_FEATURE]}
 
     def __init__(self, host: PluginHost[None], settings: LogfireMCPSettings) -> None:
         super().__init__(host, settings)

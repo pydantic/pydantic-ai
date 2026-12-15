@@ -1050,7 +1050,9 @@ behind a waiting screen that Esc cancels, unless you are already signed in.
 Tokens belong to one endpoint, so choosing an Access you are not signed in for
 signs in again the same way. `/linear login` signs in again later,
 `/linear logout` signs out, and `/linear` shows how Linear connects, key or sign-in. Tokens
-go to the keyring the way `/mcp` OAuth tokens do. Loading and prompts never open
+go to the keyring the way `/mcp` OAuth tokens do, as `mcp-plugin_linear`; a sign-in earlier
+builds kept as `mcp-linear_plugin` moves there on the first check, so an older Pax sharing the
+keyring has to sign in again. Loading and prompts never open
 the browser: until you sign in, runs have no Linear tools and the session start
 says how to sign in.
 
@@ -2696,7 +2698,8 @@ A key named in `key` that is missing from `/keys` never falls back to the
 browser, and the menu marks it "missing from /keys". Earlier builds offered an
 **automatic** choice, saved as `{"auth": null}`; it now means browser sign-in.
 Their `{"auth": "oauth"}` and `{"auth": {"name": ...}}` still load, and a sign-in
-they kept under `mcp-day_ai` moves to `mcp-plugin_day_ai` the first time Pax checks it.
+they kept under `mcp-day_ai` moves to `mcp-plugin_day_ai` the first time Pax checks it, so an
+older Pax sharing the keyring has to sign in again.
 
 If you enabled `day_ai` from the earlier harness catalog, your saved
 `pydantic_ai_harness.day_ai:DayAI` declaration still takes precedence and reads
@@ -2906,7 +2909,8 @@ never open the browser: until you sign in, runs have no PostHog tools and the
 session start says how to sign in. The tokens go to the keyring (the
 `mcp-plugin_posthog` entry under `pydantic-ai-pax`), the same storage `/mcp` uses
 for OAuth servers, so the sign-in lasts across turns and launches. A sign-in
-earlier builds kept under `mcp-posthog_plugin` moves there when Pax first checks it. Pick the EU
+earlier builds kept under `mcp-posthog_plugin` moves there when Pax first checks it, so an older
+Pax sharing the keyring has to sign in again. Pick the EU
 region if your account is on the EU instance.
 
 `/posthog` shows the key or sign-in in use; `/posthog logout` forgets the browser

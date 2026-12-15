@@ -39,6 +39,7 @@ from pydantic_ai_pax.mcp import OAuthSignIn
 from pydantic_ai_pax.plugins import DepsT, Plugin, PluginHost, SessionStart
 from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, ModelFieldSource, Option, SettingsMenu
 from pydantic_ai_pax.plugins.sign_in import (
+    AUTH_FEATURE,
     is_signed_in,
     older_auth,
     sign_in_now,
@@ -143,6 +144,8 @@ class OrdinalAuth(Generic[DepsT]):
 
 class OrdinalPlugin(Plugin[OrdinalSettings, DepsT]):
     """`Ordinal` and its settings menu; without a terminal, refuses to load when its chosen key is missing."""
+
+    requires = {'auth': [AUTH_FEATURE]}
 
     def __init__(self, host: PluginHost[DepsT], settings: OrdinalSettings) -> None:
         super().__init__(host, settings)

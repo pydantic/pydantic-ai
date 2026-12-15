@@ -29,6 +29,7 @@ from pydantic_ai_pax.mcp import OAuthSignIn
 from pydantic_ai_pax.plugins import DepsT, Plugin, PluginHost, SessionStart
 from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, ModelFieldSource, Option, SettingsMenu
 from pydantic_ai_pax.plugins.sign_in import (
+    AUTH_FEATURE,
     is_signed_in,
     older_auth,
     sign_in_now,
@@ -84,6 +85,8 @@ def select_key(reference: KeyReference) -> None:
 
 class NotionPlugin(Plugin[NotionSettings, DepsT]):
     """Choose the connection per run, so a new key, a sign-in, or a logout applies without a reload."""
+
+    requires = {'auth': [AUTH_FEATURE]}
 
     def get_capabilities(self) -> Sequence[AgentCapability[DepsT]]:
         settings = self.settings

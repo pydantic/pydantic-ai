@@ -28,7 +28,7 @@ from pydantic_ai_pax.gh_cli import GhLogin, GhToken, gh_host, gh_token, start_lo
 from pydantic_ai_pax.plugins import DepsT, Plugin, PluginHost, SessionStart
 from pydantic_ai_pax.plugins.keys import choose_key
 from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, ModelFieldSource, Option, SettingsMenu
-from pydantic_ai_pax.plugins.sign_in import older_auth
+from pydantic_ai_pax.plugins.sign_in import AUTH_FEATURE, older_auth
 from pydantic_ai_pax.ui.browser import open_browser
 
 KEY_NAME = 'GITHUB_TOKEN'
@@ -82,6 +82,8 @@ class GitHubSettings(BaseModel):
 
 class GitHubPlugin(Plugin[GitHubSettings, DepsT]):
     """`GitHub` with a token resolved from `gh` or `/keys` on every run, and a settings menu."""
+
+    requires = {'auth': [AUTH_FEATURE]}
 
     def get_capabilities(self) -> Sequence[AgentCapability[DepsT]]:
         settings = self.settings

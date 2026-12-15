@@ -1984,8 +1984,11 @@ async def test_automatic_sign_in_saved_by_older_builds_means_the_browser(
         source = {'day_ai': DayAISource, 'notion': NotionSource, 'ordinal': OrdinalSource}[name](host)
         [instructions] = [row for row in source.rows() if row.key == 'include_instructions']
         source.apply(instructions, 'false')
-        # An unrelated edit saves the browser sign-in in the current `auth` shape.
+        # An unrelated edit saves the browser sign-in in the current `auth` shape, tagged so older builds drop it.
         assert [plugin.settings for plugin in store.plugins()] == [saved]
+        requirements = stored_requirements(store.plugin_requirements(name), saved)
+        older = apply_requirements(saved, requirements, defaults={}, supported=frozenset())
+        assert older.settings == {key: value for key, value in saved.items() if key not in ('auth', 'key')}
     finally:
         await loader.close('exit')
 

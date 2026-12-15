@@ -29,6 +29,7 @@ from pydantic_ai_pax.plugins import DepsT, Plugin, PluginHost, SessionStart
 from pydantic_ai_pax.plugins.keys import choose_key
 from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, ModelFieldSource, Option, SettingsMenu
 from pydantic_ai_pax.plugins.sign_in import (
+    AUTH_FEATURE,
     is_signed_in,
     older_auth,
     sign_in_command,
@@ -79,6 +80,8 @@ class DayAISettings(BaseModel):
 
 class DayAIPlugin(Plugin[DayAISettings, DepsT]):
     """`DayAI` with a browser sign-in made from the menu or `/day-ai login`, or a `/keys` token resolved per run."""
+
+    requires = {'auth': [AUTH_FEATURE], 'key': [AUTH_FEATURE]}
 
     def __init__(self, host: PluginHost[DepsT], settings: DayAISettings) -> None:
         super().__init__(host, settings)
