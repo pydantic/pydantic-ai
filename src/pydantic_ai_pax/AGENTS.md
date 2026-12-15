@@ -135,8 +135,10 @@ Plugins load and unload while Pax runs. The rules that make that safe:
   declarations, staged `/plugins add` settings, open settings menus, the change
   lock, and imports. `enable`, `disable`, `remove`, and `reload` run in the session
   they came from under that lock (`ProcessPlugins.change`), then every other live
-  session `follow`s them, also when the origin failed; `/plugins add` and settings
-  edits are followed once saved. Each session follows under the `turn()` rule above.
+  session `follow`s them, also when the origin failed. `/plugins add` (a Git add once
+  its clone is done) and the reload after a settings menu take the lock too
+  (`ProcessPlugins.followed`), and are followed once saved. Each session follows under
+  the `turn()` rule above.
   The exception is `reload_here`, the model's `load_plugin`: it reloads under the lock
   in its own session only, with no `follow`, and refuses a process-scoped plugin
   (`_session_only`) before it is registered or shared.
@@ -149,7 +151,7 @@ Plugins load and unload while Pax runs. The rules that make that safe:
   once, when unloaded (after every running turn that bound it) or when the last
   session closes; sessions load a name one at a time, so it is built once.
   Its host's `session_id`, `directory`, `tasks`, `plugins`, `setting`, `send_input`,
-  `submit_prompt`, `append_to_draft`, `transcript_blocks`, `interrupt`, `full_screen`, and `ask_in_composer` follow the session being handled (moments,
+  `submit_prompt`, `wake`, `can_wake`, `idle`, `append_to_draft`, `transcript_blocks`, `interrupt`, `full_screen`, and `ask_in_composer` follow the session being handled (moments,
   commands, and runs set it); its other attributes are the loading session's,
   then, once it closes, the oldest live session's that holds the plugin (`ProcessPlugins.leave`); while none does, `console`, `conversation`,
   `status`, `sessions`, and commands are detached (dropped output, empty `Transcript`, no catalog or commands) and the

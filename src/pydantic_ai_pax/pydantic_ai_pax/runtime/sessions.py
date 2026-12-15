@@ -28,7 +28,6 @@ from pydantic_ai_harness.step_persistence.conversations import (
     ensure_inactive,
 )
 from pydantic_ai_harness.step_persistence.recovery import inspect_recovery
-from pydantic_ai_harness.sub_agents import DelegationTasks
 from pydantic_ai_pax.cli.command_context import CommandContext
 from pydantic_ai_pax.plugins import Plugin
 from pydantic_ai_pax.runtime.imported_sessions import (
@@ -43,8 +42,10 @@ from pydantic_ai_pax.runtime.imported_sessions import (
     source_of,
 )
 from pydantic_ai_pax.runtime.launch import launch_session_id
+from pydantic_ai_pax.runtime.pending_deferred import PAUSED_OUTCOMES
 from pydantic_ai_pax.runtime.session import Session, fork_summary, interrupted_history
 from pydantic_ai_pax.runtime.session_naming import NamingClient, NamingResult, SessionNamer, generate_name
+from pydantic_ai_pax.runtime.tasks import TaskRouter
 from pydantic_ai_pax.runtime.write_diffs import SqliteWriteDiffs, WriteDiff
 from pydantic_ai_pax.ui.menus.menu_worker import run_worker
 from pydantic_ai_pax.ui.menus.session_browser import SessionBrowser
@@ -66,12 +67,13 @@ class Sessions(Generic[DepsT, OutputT]):
         context: CommandContext,
         launched: str | None = None,
         namer: SessionNamer | None = None,
-        tasks: DelegationTasks | None = None,
+        tasks: TaskRouter | None = None,
     ) -> None:
         """Bind services to the active shell and its validated settings.
 
         `namer` is the process's naming worker, shared with its other sessions; without one, it gets its own.
-        `tasks` is the process's task owner, which an imported session's sub-agents are saved to, open or not.
+        `tasks` is the process's task router, whose owner an imported session's sub-agents are saved to, open or not,
+        and which a deleted conversation's tasks are deleted from.
         """
         self.session = session
         session.on_resumed = self.show_resumed
@@ -257,6 +259,7 @@ class Sessions(Generic[DepsT, OutputT]):
         session_id: str | None = None,
         fork: bool = False,
         defer_notify: bool = False,
+        unattended: bool = False,
     ) -> str:
         """Apply the launch options and return the notice to show.
 
@@ -266,7 +269,8 @@ class Sessions(Generic[DepsT, OutputT]):
         Claude Code would refuse, before changing anything.
         A named `resume` is not shown yet: the caller records and shows it once plugins have loaded.
         `defer_notify=True` holds back `ConversationDeleted(reason='reused')` for an explicit `session_id`
-        until `finish_start()` runs after startup plugins load.
+        until `finish_start()` runs after startup plugins load. `unattended=True` (headless) words a restored
+        pending pause as denied.
         """
         session_id = launch_session_id(resume=resume, session_id=session_id, fork=fork)
         if resume:
@@ -274,13 +278,15 @@ class Sessions(Generic[DepsT, OutputT]):
                 # The launch already started in its directory, if it could: a startup restore never moves.
                 resume = await self.import_session(resume_from, resume, follow=False)
             # A fork continues in the copy, so an archived original stays archived.
-            notice = await self.session.resume(resume, record=False, unarchive=not fork)
+            notice = await self.session.resume(
+                resume, record=False, unarchive=not fork, unattended=unattended, fork=fork
+            )
         elif resume is not None:
             notice = await self.command([resume_from] if resume_from else [], unarchive=not fork)
         else:
             notice = ''
         if fork and notice:
-            # Keep the resume notice: it warns about an interrupted session, which the copy no longer records.
+            # Keep the resume notice: with `fork`, `resume` already worded it as interrupted (it drops any pending pause), which the copy no longer records.
             source = self.session.summary
             forked = await self.session.fork(session_id, notify=not defer_notify)
             notice = f'{notice}\nForked {source.title} ({source.id}) into {forked.id}.'
@@ -313,7 +319,7 @@ class Sessions(Generic[DepsT, OutputT]):
         imported = await run_sync(find_import, source, native_id)
         if not follow or await self._follower(imported.summary.workspace) is None:
             self.session.check_workspace(imported.summary.workspace)
-        return await save_import(self.store, imported, delegations=self.tasks)
+        return await save_import(self.store, imported, delegations=self.tasks.owner if self.tasks is not None else None)
 
     async def listing(
         self,
@@ -498,7 +504,9 @@ class Sessions(Generic[DepsT, OutputT]):
         if not selected:
             return ''
         if (imported := imports.get(selected)) is not None:
-            selected = await save_import(self.store, imported, delegations=self.tasks)
+            selected = await save_import(
+                self.store, imported, delegations=self.tasks.owner if self.tasks is not None else None
+            )
         # Another session can be shown while this one runs a turn: that turn goes on.
         if (notice := await self.show_live(selected)) is not None:
             return notice
@@ -555,11 +563,15 @@ class Sessions(Generic[DepsT, OutputT]):
         return entries if archived else [entry for entry in entries if entry.archived_at is None]
 
     async def _delete(self, source: ConversationSummary) -> None:
-        """Delete a saved session, then its auxiliary usage, write diffs and `run_code` REPL; one another live session holds is refused."""
+        """Delete a saved session, then its auxiliary usage, write diffs, delegated tasks and `run_code` REPL; one another live session holds is refused."""
         with self.session.claim(source.id):
             await self.store.delete(source=source)
         await self.namer.auxiliary_usage.delete(source.id)
+        if self.session.pending_deferred_store is not None:
+            await self.session.pending_deferred_store.delete(source.id)
         await run_sync(SqliteWriteDiffs(database=self.store.database, conversation_id=source.id).delete)
+        if self.tasks is not None:
+            await self.tasks.delete(source.id)
         if self.session.repl_states is not None:
             await run_sync(self.session.repl_states.delete, source.id)
 
@@ -573,7 +585,22 @@ class Sessions(Generic[DepsT, OutputT]):
             saved = SavedConversation(summary=imported.summary, messages=await run_sync(imported.messages))
         meta = saved.summary
         effects = ''
-        if self.session.step_store and meta.run_id and meta.outcome in ('running', 'failed', 'cancelled'):
+        # Only a pause in this folder is continued on resume (`Session._restore_messages`); elsewhere it is interrupted.
+        here = meta.workspace == self.session.workspace
+        if here and meta.run_id and meta.outcome in PAUSED_OUTCOMES and self.session.pending_deferred_store is not None:
+            pending = await self.session.pending_deferred_store.get(conversation_id)
+            if pending is not None and pending.run_id == meta.run_id and not pending.cancelled:
+                saved.messages = pending.messages
+                effects = (
+                    f'Pending approvals: {len(pending.requests.approvals)}. '
+                    f'Pending questions: {len(pending.requests.calls)}.\n'
+                )
+        if (
+            not effects
+            and self.session.step_store
+            and meta.run_id
+            and meta.outcome in ('running', 'failed', 'cancelled')
+        ):
             recovery = await inspect_recovery(store=self.session.step_store, run_id=meta.run_id)
             unknown = ', '.join(f'{e.tool_name} ({e.tool_call_id})' for e in recovery.unresolved) or 'none recorded'
             effects = (

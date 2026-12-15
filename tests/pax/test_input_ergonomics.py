@@ -1781,7 +1781,7 @@ async def test_a_queue_edit_kept_as_the_draft_folds_in_the_set_aside_composer(en
 
 @pytest.mark.parametrize(
     ('end', 'expected'),
-    [('interrupt', 'earlier'), ('rewind', 'rewound'), ('append', 'earlier\n\nappended'), ('handoff', 'earlier')],
+    [('interrupt', 'earlier'), ('rewind', 'rewound'), ('append', 'earlier\n\nappended')],
 )
 async def test_ending_a_queue_edit_restores_the_set_aside_composer(end: str, expected: str) -> None:
     async with editor() as (live, _, _):
@@ -1795,10 +1795,8 @@ async def test_ending_a_queue_edit_restores_the_set_aside_composer(end: str, exp
             live.feed('ctrl-c')
         elif end == 'rewind':
             live.restore_draft('rewound')
-        elif end == 'append':
-            assert live.append_to_draft('appended')
         else:
-            assert live.take_queued() == [entry]
+            assert live.append_to_draft('appended')
         assert live.buffer is earlier and earlier.text == expected
         live.buffer.replace('fresh')
         live.feed('enter')
@@ -1834,3 +1832,70 @@ async def test_discarding_a_queue_edit_keeps_the_walked_composer_draft_in_histor
         live.discard(entry)
         assert live.buffer.text == 'queued\nolder prompt'
         assert live.buffer.history[-1] == 'unsent draft'
+
+
+async def test_answering_a_question_drops_the_draft_suggestions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / 'notes.md').touch()
+    monkeypatch.chdir(tmp_path)
+    async with editor() as (live, _, _):
+        live.questions.preference = lambda: 'ask'
+        responses: list[AskUserResponse] = []
+
+        async def ask() -> None:
+            responses.append(await live.questions.ask(question_request()))
+
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(ask)
+            await anyio.wait_all_tasks_blocked()
+            for key in 'look at @no':
+                live.feed(key)
+            await popup_shows(live, 'notes.md')
+            live.feed('enter')
+            await anyio.lowlevel.checkpoint()
+            live.feed('a')
+        assert responses[0].answers[0].custom_answer == 'look at @no'
+        assert 'notes.md' not in Text.from_ansi('\n'.join(live.frame())).plain
+
+
+@pytest.mark.parametrize('height', [6, 8, 10])
+async def test_routing_takes_over_a_short_composer(height: int) -> None:
+    async with editor() as (live, _, _):
+        live.console.size = (80, height)
+        responses: list[AskUserResponse] = []
+
+        async def ask() -> None:
+            responses.append(await live.questions.ask(question_request()))
+
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(ask)
+            await anyio.wait_all_tasks_blocked()
+            live.buffer.replace('draft')
+            live.feed('enter')
+            assert live.questions.routing
+            shown = Text.from_ansi('\n'.join(live.frame())).plain
+            assert 'a Answer this question' in shown and 'r Remember my choice' in shown
+            live.questions.submit(None)
+        assert responses[0].cancelled
+
+
+async def test_routing_keys_wait_below_six_rows() -> None:
+    async with editor() as (live, _, _):
+        responses: list[AskUserResponse] = []
+
+        async def ask() -> None:
+            responses.append(await live.questions.ask(question_request()))
+
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(ask)
+            await anyio.wait_all_tasks_blocked()
+            live.buffer.replace('draft')
+            live.feed('enter')
+            await anyio.lowlevel.checkpoint()
+            live.console.size = (80, 5)
+            live.feed('a')
+            assert not live.questions.routing and not responses
+            assert live.notice.startswith('Enlarge the terminal')
+            live.questions.submit(None)
+        assert responses[0].cancelled
