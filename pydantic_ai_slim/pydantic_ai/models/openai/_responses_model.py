@@ -56,7 +56,7 @@ from pydantic_core import to_json
 from typing_extensions import TypedDict
 
 from ... import ModelHTTPError, UnexpectedModelBehavior, _utils, usage
-from ..._file_input import NamedToolFiles, registered_media_type, unsupported_file_input
+from ..._file_input import NamedToolFiles, media_type_supported, registered_media_type, unsupported_file_input
 from ..._http import to_httpx2_timeout
 from ..._instrumentation import current_model_request_span, get_instructions
 from ..._run_context import RunContext
@@ -370,11 +370,6 @@ ResponseInputMediaParam = ResponseInputImageContentParam | ResponseInputFileCont
 
 _INPUT_AUDIO_MEDIA_TYPES = frozenset({'audio/wav', 'audio/mpeg', 'audio/mp4', 'audio/webm', 'audio/ogg'})
 """The audio `input_audio` reads without a `format`. Raw PCM needs a sample rate that a file part doesn't carry."""
-
-
-def _audio_data_url(media_type: str, data: str) -> str:
-    """An `input_audio` data URL under the registered media type, the spelling `_INPUT_AUDIO_MEDIA_TYPES` lists."""
-    return f'data:{registered_media_type(media_type)};base64,{data}'
 
 
 @dataclass(init=False)
@@ -3931,7 +3926,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             supported = profile.get('supported_audio_media_types', _INPUT_AUDIO_MEDIA_TYPES)
             if not profile.get('supports_audio_file_input', True):
                 unsupported = 'audio files'
-            elif registered_media_type(item.media_type) not in supported:
+            elif not media_type_supported(item.media_type, supported):
                 unsupported = f'{item.media_type} files'
             else:
                 return
@@ -3998,7 +3993,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
                     f'OpenAI Responses cannot read {downloaded["data_type"]} audio, downloaded from an `AudioUrl`.'
                 )
             return ResponseInputAudioParam(
-                type='input_audio', audio_url=_audio_data_url(media_type, downloaded['data'])
+                type='input_audio', audio_url=f'data:{media_type};base64,{downloaded["data"]}'
             )
         elif isinstance(item, DocumentUrl):
             if item.force_download:
@@ -4236,7 +4231,9 @@ def binary_content_to_response_content(
             filename=f'filename.{item.format}',
         )
     elif item.is_audio:
-        return ResponseInputAudioParam(type='input_audio', audio_url=_audio_data_url(item.media_type, item.base64))
+        # `input_audio` reads the registered media type, such as `audio/wav` for `audio/x-wav`.
+        media_type = registered_media_type(item.media_type)
+        return ResponseInputAudioParam(type='input_audio', audio_url=f'data:{media_type};base64,{item.base64}')
     elif item.is_video:
         raise _FeatureUnsupportedNotImplementedError(
             model_name, 'video_input', f'BinaryContent with video is not supported in OpenAI Responses {context}'

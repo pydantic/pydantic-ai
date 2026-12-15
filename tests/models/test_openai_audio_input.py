@@ -18,6 +18,7 @@ from pydantic_ai import (
     UserError,
     UserPromptPart,
 )
+from pydantic_ai._file_input import unsupported_file_input
 from pydantic_ai.models import ModelRequestParameters
 from pydantic_ai.profiles import ModelProfile
 
@@ -129,20 +130,21 @@ async def test_openai_responses_audio_url_downloaded_alias(
     }
 
 
-async def test_openai_responses_binary_audio_alias(allow_model_requests: None):
+@pytest.mark.parametrize(('media_type', 'sent_type'), [('audio/x-wav', 'audio/wav'), ('audio/x-m4a', 'audio/mp4')])
+async def test_openai_responses_binary_audio_alias(allow_model_requests: None, media_type: str, sent_type: str):
     """Not a VCR test: cassette matching ignores the `input` body, so only the sent kwargs pin the data URL."""
 
     mock_client = MockOpenAIResponses.create_mock(response_message([]))
     model = OpenAIResponsesModel('gpt-6.3-astra', provider=OpenAIProvider(openai_client=mock_client))
     await model.request(
-        [ModelRequest(parts=[UserPromptPart(['Listen', BinaryContent(b'RIFF', media_type='audio/x-wav')])])],
+        [ModelRequest(parts=[UserPromptPart(['Listen', BinaryContent(b'RIFF', media_type=media_type)])])],
         None,
         ModelRequestParameters(),
     )
 
     assert get_mock_responses_kwargs(mock_client)[0]['input'][0]['content'][1] == {
         'type': 'input_audio',
-        'audio_url': 'data:audio/wav;base64,UklGRg==',
+        'audio_url': f'data:{sent_type};base64,UklGRg==',
     }
 
 
@@ -235,3 +237,11 @@ async def test_openai_responses_audio_input_user_opt_out(allow_model_requests: N
             None,
             ModelRequestParameters(),
         )
+
+
+@pytest.mark.parametrize('media_type', ['audio/x-m4a', 'audio/mp4'])
+def test_audio_alias_listed_in_profile_is_supported(media_type: str):
+    """Not a VCR test: a profile check makes no request."""
+
+    profile = ModelProfile(supported_audio_media_types=frozenset({media_type}))
+    assert unsupported_file_input(BinaryContent(b'', media_type='audio/x-m4a'), profile) is None

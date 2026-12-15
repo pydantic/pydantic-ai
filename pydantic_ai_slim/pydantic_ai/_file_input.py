@@ -65,6 +65,11 @@ def registered_media_type(media_type: str) -> str:
     return _MEDIA_TYPE_ALIASES.get(media_type, media_type)
 
 
+def media_type_supported(media_type: str, supported: frozenset[str]) -> bool:
+    """Whether `supported` lists `media_type` as given or under its registered name."""
+    return media_type in supported or registered_media_type(media_type) in supported
+
+
 def unsupported_file_input(item: SendableFile, profile: ModelProfile) -> str | None:
     """What `item` is that the model cannot read, such as `'audio files'` or `'image/heic files'`, or `None`.
 
@@ -127,7 +132,7 @@ def _unsupported_media_type(media_type: str, kind: FileInputKind, supported: fro
     elif not judged_as.startswith(f'{kind}/'):
         # Of another kind, such as an `ImageUrl` given as a PDF, which the adapter sends as what it downloads as.
         return None
-    return None if judged_as in supported else f'{media_type} files'
+    return None if media_type_supported(media_type, supported) else f'{media_type} files'
 
 
 def unsupported_file_note(item: SendableFile, unsupported: str) -> str:
