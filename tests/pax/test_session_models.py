@@ -24,7 +24,9 @@ from pydantic_ai_pax.app import create_stock_agent
 from pydantic_ai_pax.config import PluginSettings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
+from pydantic_ai_pax.runtime import session_runtime
 from pydantic_ai_pax.runtime.process import PaxProcess
+from pydantic_ai_pax.runtime.prompt_overrides import PromptOverrides
 from pydantic_ai_pax.runtime.session import Session
 from pydantic_ai_pax.runtime.session_runtime import create_shell
 
@@ -357,6 +359,18 @@ async def test_a_task_another_session_runs_keeps_none_of_this_sessions_models(tm
         assert build.closed == [True]
         del router.owner.records[task]
     await other.close('exit')
+    await shell.close('exit')
+
+
+async def test_a_fork_refuses_an_inline_effort(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    async def with_effort(text: str, **kwargs: object) -> PromptOverrides:
+        return PromptOverrides(text='', model='a:x', effort_key='effort', effort='high')
+
+    monkeypatch.setattr(session_runtime, 'parse_prompt_overrides', with_effort)
+    shell = _shell(tmp_path, _Builder())
+    with pytest.raises(ValueError, match=r'^/fork takes no \+EFFORT'):
+        await shell.commands.execute_async('/fork $a:x+high hello')
+    assert shell.forks.records == ()
     await shell.close('exit')
 
 

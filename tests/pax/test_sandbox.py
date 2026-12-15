@@ -2117,8 +2117,8 @@ class TestDaytona:
         # Each secret names its sandbox, so another's, a teammate's or a `create` still running, is never taken for it.
         assert account.descriptions == {'sec-1': kept.id, 'sec-2': gone.id}
         account.secrets['sec-other'] = ('CLAI_GITHUB_OTHER', 'gho_y', [])
-        # The second was made before the `pax` name, so its name has the former prefix.
-        account.secrets['sec-2'] = ('CLAI_GITHUB_' + '0' * 32, *account.secrets['sec-2'][1:])
+        # The second was made before the `pax` name, so its name has the former prefix, and it lists after another's.
+        account.secrets['sec-2'] = ('CLAI_GITHUB_' + '0' * 32, *account.secrets.pop('sec-2')[1:])
         # Daytona deleted the second sandbox itself, as on an auto-delete timer, so only its secret is left,
         # on a later page than the first's.
         fake.purge(fake.sandboxes[1])
