@@ -453,7 +453,8 @@ The status blocks merge only while the `main` ruleset lists `PR Review Checks` a
 - The `area-labeler` check runs on every head with a changed file, content-only changes included, and
   claims the review areas the pull request touches. `review_areas.py` is the one table of the 15 areas, with
   their ids, scopes, doc paths and path floors, and the gate later reads the same table. The model answers
-  `areas` as `{area, evidence}` pairs and is told to include an area when unsure. Its findings and private
+  `areas` as `{area, evidence}` pairs and is told to include an area when unsure, except `security-boundary`,
+  whose scope tells it to leave out a change it isn't sure widens access. Its findings and private
   report are discarded in the review job. `publish` accepts only an id that equals a table id, adds
   `area-review:<id>` for each, and adds each area the changed paths, or a renamed file's previous path, put in
   the path floor. It only adds: no code path removes an `area-review:*` label, a label already present is left
@@ -465,7 +466,7 @@ The status blocks merge only while the `main` ruleset lists `PR Review Checks` a
   is posted on a best-effort basis. Model text is untrusted data, so evidence is length-limited, flattened to
   one line and stripped of mentions, tags, code spans and links; a floor path is shown in a code span. A
   label `publish` adds that does not exist yet is created by GitHub with a default color, so a maintainer
-  creates the 14 labels first to give them one.
+  creates the 15 labels first to give them one.
 - A `User` with write access applies `pr-review-checks:accepted` to pass the current head despite its
   findings. Every event that reviews the head again, a push included, removes the label; apply it
   again after that review.
