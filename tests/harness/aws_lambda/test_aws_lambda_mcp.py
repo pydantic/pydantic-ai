@@ -346,7 +346,9 @@ class TestDeferredCapabilityServer:
         agent = deferred_billing(loading, FunctionModel(load_then_invoice))
         result = run_durable(lambda: agent.run('Was my invoice paid?'), context=FakeDurableContext())
         assert result.output == 'Invoice paid.'
-        assert loading.enter_count > 0
+        # The load enters the server once, in the handler; each of the later steps that uses the server (listing its
+        # tools, its instructions twice, and the tool call) enters it again in its own step.
+        assert loading.enter_count == 5
 
     def test_a_connect_that_fails_at_the_load_fails_the_invocation_instead_of_the_load(self) -> None:
         """The handler's code runs again on a reinvocation, where the connect may succeed. A failed load the

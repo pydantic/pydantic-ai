@@ -507,7 +507,7 @@ class TestReplay:
         await run_in_task(pgtask_db, run_quiet)
         assert toolset.enters == 0
         await run_in_task(pgtask_db, run_loading)
-        assert toolset.enters > 0
+        assert toolset.enters == 1
 
     async def test_a_load_that_fails_to_connect_fails_the_attempt_and_the_retry_loads(
         self, pgtask_db: PGTaskDatabase

@@ -4864,7 +4864,7 @@ def _never_load_model(messages: list[ModelMessage], info: AgentInfo) -> ModelRes
 
 
 async def test_prefect_durability_deferred_capability_toolset_is_entered_at_the_load() -> None:
-    """A deferred capability's toolset isn't entered by a run that never loads it, and is when the model does.
+    """A deferred capability's toolset isn't entered by a run that never loads it, and is entered once when the model does.
 
     Not a VCR test: it pins how many times the capability's toolset is entered; the model is a `FunctionModel`, and a
     recorded provider exchange can't show that.
@@ -4893,7 +4893,7 @@ async def test_prefect_durability_deferred_capability_toolset_is_entered_at_the_
     assert await run_quiet() == 'Nothing to bill.'
     assert toolset.enters == 0
     assert await run_loading() == 'Invoice paid.'
-    assert toolset.enters > 0
+    assert toolset.enters == 1
 
 
 async def test_prefect_durability_load_capability_from_tool_hook() -> None:

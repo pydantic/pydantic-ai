@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 from datetime import date, timedelta
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, TypeVar, cast
+from typing import Any, Self, TypeVar, cast
 from uuid import uuid4
 
 import anyio
@@ -1179,6 +1179,49 @@ def _build_strict_deps(hatchet: Hatchet, name: str, *, deps_type_on_capability: 
     return _scenario(hatchet, agent, durability, calls, deps=StrictDeps(day=date(2026, 1, 1)))
 
 
+def _build_deferred_capability(hatchet: Hatchet, name: str, loads: bool) -> Scenario:
+    """A deferred capability's toolset, which the model loads in `loads` runs and ignores in the others.
+
+    Its `calls` are, in order, the model requests (`model`), the toolset being entered (`enter`) and its tool running.
+    """
+    calls: list[str] = []
+
+    class BillingToolset(FunctionToolset[None]):
+        def __init__(self) -> None:
+            super().__init__(id='billing-tools')
+
+            @self.tool_plain
+            def invoice_status() -> str:
+                calls.append('invoice_status')
+                return 'Invoice paid.'
+
+        async def __aenter__(self) -> Self:
+            calls.append('enter')
+            return await super().__aenter__()
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        calls.append('model')
+        if not loads:
+            return ModelResponse(parts=[TextPart('Nothing to bill.')])
+        if any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
+            return ModelResponse(parts=[TextPart('Invoice paid.')])
+        if 'invoice_status' in {tool.name for tool in info.function_tools}:
+            return ModelResponse(parts=[ToolCallPart('invoice_status', {}, tool_call_id='invoice')])
+        return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'billing'}, tool_call_id='load')])
+
+    durability = HatchetDurability[None](hatchet)
+    agent = Agent(
+        FunctionModel(respond),
+        name=name,
+        deps_type=type(None),
+        capabilities=[
+            Capability[None](id='billing', description='Billing.', toolsets=[BillingToolset()], defer_loading=True),
+            durability,
+        ],
+    )
+    return _scenario(hatchet, agent, durability, calls)
+
+
 def _build_scenarios(hatchet: Hatchet, workspace_dir: Path) -> dict[str, Scenario]:
     continuation, continuation_model = _build_continuation(hatchet)
     CONTINUATION_MODELS.append(continuation_model)
@@ -1206,6 +1249,8 @@ def _build_scenarios(hatchet: Hatchet, workspace_dir: Path) -> dict[str, Scenari
         'retry_after': _build_retry_after(hatchet),
         'durable_sleep': _build_durable_sleep(hatchet),
         'anonymous_capability': _build_anonymous_capability(hatchet),
+        'deferred_quiet': _build_deferred_capability(hatchet, 'deferred_quiet', loads=False),
+        'deferred_loading': _build_deferred_capability(hatchet, 'deferred_loading', loads=True),
         'json_argument': _build_json_argument(hatchet),
         'file_shaped_data': _build_file_shaped_data(hatchet),
         'unencodable_model_error': _build_unencodable_model_error(hatchet),
@@ -2183,6 +2228,37 @@ async def test_tools_of_capability_without_id_replay(app: App):
         outputs = await app.hatchet.runs.get_run_ref(ref.workflow_run_id).aio_result()
     assert outputs['pydantic_ai_test_anonymous_capability'] == first == {'output': '{"note":"noted"}'}
     assert scenario.calls == ['note']
+
+
+async def _child_task_count(app: App, scenario: Scenario) -> int:
+    """How many child tasks a run of `scenario`'s durable task started, from the durable task's event log."""
+    ref = await _trigger(scenario)
+    await _finished_in_olap(app.hatchet, ref.workflow_run_id)
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        await ref.aio_result()
+    details = await app.hatchet.runs.aio_get_details(ref.workflow_run_id)
+    (task_run,) = details.task_runs.values()
+    log = await _durable_event_log(app.hatchet, task_run.external_id)
+    return sum(entry.kind.value == 'RUN' for entry in log)
+
+
+async def test_deferred_capability_toolset_is_entered_and_run_in_tasks_only_once_loaded(app: App):
+    """A run that never loads a deferred capability starts no task for its toolset and never enters it; one that does, at the load."""
+    quiet, loading = app.scenarios['deferred_quiet'], app.scenarios['deferred_loading']
+
+    # Only the model request, as a child task: nothing was listed, entered or run for the unloaded toolset.
+    assert await _child_task_count(app, quiet) == 1
+    assert quiet.calls == ['model']
+
+    loading_tasks = await _child_task_count(app, loading)
+    # The request that loads the capability comes before the toolset is entered or listed, and the tool, which only the
+    # load makes visible, runs after it.
+    assert loading.calls[0] == 'model'
+    assert loading.calls.count('invoice_status') == 1
+    assert 'enter' in loading.calls
+    assert loading.calls.index('enter') < loading.calls.index('invoice_status')
+    # Three model requests (the load, the tool call, the answer) and the tool call's task, which the quiet run has none of.
+    assert loading_tasks >= 4
 
 
 async def test_run_cancelled_from_outside_publishes_no_outcome(app: App):
