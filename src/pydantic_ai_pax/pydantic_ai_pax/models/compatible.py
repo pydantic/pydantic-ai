@@ -209,10 +209,10 @@ def model(name: str, *, base_url: str | None = None) -> 'OpenAIChatModel | Anthr
         # The Anthropic SDK adds `/v1` itself; the key placeholder keeps `ANTHROPIC_API_KEY` from being sent.
         root = (base_url or api_url(connection.url)).rstrip('/').removesuffix('/v1')
         return AnthropicModel(ref.name, provider=CompatibleProvider(base_url=root, api_key=key))
-    # A deprecated `vllm:` model keeps its provider name, which decides what its saved history sends back.
-    openai = RetryingProvider(
-        ref.provider, base_url=base_url or api_url(connection.url), api_key=key, profile=VLLMProvider.model_profile
-    )
+    # A deprecated `vllm:` model keeps its provider name, which decides what its saved history sends back, and vLLM's
+    # profile; any other server gets core's OpenAI-compatible defaults.
+    profile = VLLMProvider.model_profile if ref.provider in DEPRECATED_CONNECTIONS else None
+    openai = RetryingProvider(ref.provider, base_url=base_url or api_url(connection.url), api_key=key, profile=profile)
     return OpenAIChatModel(ref.name, provider=openai)
 
 
