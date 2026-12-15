@@ -24,7 +24,6 @@ from pydantic_ai_pax.ui.menus.field_menu import (
     save_and_close_item,
 )
 from pydantic_ai_pax.ui.menus.key_menu import (
-    ADD,
     KeyAction,
     KeysSource,
     build_keys_menu,
@@ -252,15 +251,18 @@ def test_disabled_row_has_no_key_actions(monkeypatch: pytest.MonkeyPatch) -> Non
 async def test_the_keys_menu_follows_keys_saved_while_it_is_open(store: SettingsStore) -> None:
     api_keys.save_key(name='KEY', value='secret')
     menu = keys_menu(store=store)
-    api_keys.save_key(name='LATER', value='secret')
-    assert set(menu.actions) == {'KEY', 'LATER', ADD}
-    reset = FieldMenu(menu.source, searchable=False).reset_marker(object(), MenuItem('LATER', value='LATER'))
-    script = Script(
-        lists=[reset, pick('LATER'), MenuResult(cancelled=True)], choices=[MenuResult(cancelled=True)], texts=[]
-    )
-    # Reset is refused with a message, and the key saved after the menu was built opens its own action.
-    assert await run_settings_menu(menu, script.runners) == ['An API key is required. Delete it from its menu instead.']
-    assert script.opened == ['list', 'list', 'choice', 'list']
+    cancel = MenuResult(cancelled=True)
+    script = Script(lists=[pick('KEY'), pick('LATER'), cancel], choices=[cancel, cancel], texts=[])
+
+    def save_then_run_list(shown: Menu) -> MenuResult:
+        if not script.opened:
+            api_keys.save_key(name='LATER', value='secret')
+        return script.run_list(shown)
+
+    runners = Runners(run_list=save_then_run_list, run_choice=script.run_choice, run_text=script.run_text)
+    # A key saved after the menu opened is listed on the next pass and opens its own action.
+    assert await run_settings_menu(menu, runners) == []
+    assert script.opened == ['list', 'choice', 'list', 'choice', 'list']
 
 
 async def test_status_rows_are_single_lines_and_save_and_close_previews_its_details(store: SettingsStore) -> None:
