@@ -1556,7 +1556,7 @@ def _dispatch_tree(capability: AbstractCapability[AgentDepsT]) -> Iterator[Abstr
     if isinstance(capability, WrapperCapability):
         yield from _dispatch_tree(capability.wrapped)
     elif isinstance(capability, CombinedCapability):
-        for child in capability._dispatch:
+        for child in capability._dispatch:  # pyright: ignore[reportPrivateUsage]
             yield from _dispatch_tree(child)
 
 
