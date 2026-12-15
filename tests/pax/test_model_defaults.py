@@ -79,7 +79,7 @@ def test_saved_anthropic_cache_settings_still_apply(tmp_path: Path, provider: st
     """Native Anthropic cache settings are no longer defaults, but saved ones still reach the run."""
     context, _ = make_context(tmp_path)
     model = f'{provider}:claude-sonnet-4-6'
-    assert context.model_settings(model) == {'cache': True}
+    assert context.model_settings(model) == {'cache': True, 'thinking': True}
     native: dict[str, JsonValue] = {
         'anthropic_cache': False,
         'anthropic_cache_instructions': '1h',
@@ -92,7 +92,7 @@ def test_saved_anthropic_cache_settings_still_apply(tmp_path: Path, provider: st
         assert row is not None
         assert source.current(row) == '(not set)'
     context.store.save_model_settings(model, native)
-    assert context.model_settings(model) == {'cache': True, **native}
+    assert context.model_settings(model) == {'cache': True, 'thinking': True, **native}
 
 
 @pytest.mark.parametrize(
@@ -149,6 +149,9 @@ async def test_cache_defaults_reach_anthropic_request(
     else:
         assert request['cache_control']['type'] == 'ephemeral'
     assert model.resolve_cache_retention(None) is None  # Library defaults remain opt-in.
+    # The thinking default is adaptive, at Anthropic's own default effort.
+    assert request['thinking'] == {'type': 'adaptive', 'display': 'summarized'}
+    assert request['output_config'] is OMIT
 
 
 def test_bare_identity_and_override_reset(tmp_path: Path) -> None:
@@ -280,7 +283,7 @@ def test_chat_compatible_reasoning_defaults_can_be_overridden(tmp_path: Path, na
 
 @pytest.mark.parametrize('model', ['azure:o3', 'azure:gpt-5'])
 def test_azure_without_family_defaults_keeps_generic_rows(model: str) -> None:
-    """Only the GPT-6 and GPT-5.6 families get Chat Completions rows on Azure, for the defaults clai2 sends."""
+    """Only the GPT-6 and GPT-5.6 families get Chat Completions rows on Azure, for the defaults Pax sends."""
     assert set(model_options(model=model)) == {
         'max_tokens',
         'thinking',
@@ -295,3 +298,57 @@ def test_azure_without_family_defaults_keeps_generic_rows(model: str) -> None:
 @pytest.mark.parametrize('model', ['custom:gpt-6', 'custom:o3'])
 def test_unknown_provider_does_not_claim_chat_protocol_support(model: str) -> None:
     assert set(model_options(model=model)) == {'max_tokens', 'thinking', 'custom_params', 'cache', 'context_window'}
+
+
+@pytest.mark.parametrize(
+    ('model', 'expected'),
+    [
+        ('anthropic:claude-opus-5-5', {'thinking': True}),
+        ('anthropic@work:claude-opus-5-5', {'thinking': True}),
+        ('gateway/anthropic:claude-sonnet-5-5', {'thinking': True}),
+        ('claude-code:claude-sonnet-4-6', {'thinking': True}),
+        ('anthropic:claude-haiku-4-5', {}),
+        ('openrouter:anthropic/claude-opus-5-5', {}),
+        ('bedrock:us.anthropic.claude-opus-5-5', {}),
+    ],
+)
+def test_claude_thinking_default_follows_adaptive_support(model: str, expected: dict[str, JsonValue]) -> None:
+    """Adaptive-capable Claude models on Anthropic's own APIs default to generic thinking, under any profile.
+
+    Not a VCR test: `model_defaults` makes no provider request.
+    """
+    assert model_defaults(model=model) == {'cache': True, **expected}
+
+
+def test_claude_thinking_default_has_an_editable_row(tmp_path: Path) -> None:
+    """The Claude thinking default shows in `/model settings`, and a saved `thinking: false` replaces it.
+
+    Not a VCR test: the editor and settings merging make no provider request.
+    """
+    context, _ = make_context(tmp_path)
+    model = 'anthropic:claude-opus-5-5'
+    source = ModelSettingsSource(context.store, model)
+    row = FieldMenu(source, searchable=False).row_for('thinking')
+    assert row is not None
+    assert source.current(row) == 'true'
+    assert source.apply(row, 'false').startswith('Saved')
+    assert context.model_settings(model) == {'cache': True, 'thinking': False}
+    source.reset(row)
+    assert source.current(row) == 'true'
+    assert FieldMenu(ModelSettingsSource(context.store, 'anthropic:claude-haiku-4-5')).row_for('thinking') is None
+
+
+def test_saved_claude_thinking_mode_kept_beside_default(tmp_path: Path) -> None:
+    """A saved native mode and effort are merged beside the generic thinking default.
+
+    Not a VCR test: settings merging makes no provider request.
+    """
+    context, _ = make_context(tmp_path)
+    model = 'anthropic:claude-opus-5-5'
+    context.store.save_model_settings(model, {'anthropic_thinking_mode': 'disabled', 'anthropic_effort': 'low'})
+    assert context.model_settings(model) == {
+        'cache': True,
+        'thinking': True,
+        'anthropic_effort': 'low',
+        'anthropic_thinking': {'type': 'disabled'},
+    }
