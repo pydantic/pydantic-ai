@@ -801,6 +801,13 @@ def _plain_echo() -> tuple[object, ...]:
     return _as_the_model_sees_it(echo_toolset().tools[ECHO[0][0]].tool_def)
 
 
+def _offers_only_the_stand_in(parameters: ModelRequestParameters, *, echo: bool) -> bool:
+    """Whether the model was offered exactly the tools the case itself supplies: the `echo` stand-in, if it calls it."""
+    offered = sorted([*parameters.function_tools, *parameters.output_tools], key=lambda tool: tool.name)
+    expected = [_plain_echo()] if echo else []
+    return [_as_the_model_sees_it(tool) for tool in offered] == expected and not parameters.native_tools
+
+
 @dataclass(frozen=True)
 class _Sent:
     """What a run sent: the streams that map to a channel, and the parts no channel covers."""
@@ -810,18 +817,18 @@ class _Sent:
     """The type and authority of each part the run didn't contribute itself and that no channel covers."""
 
 
-async def _sent(requests: Sequence[RecordedRequest], messages: Sequence[ModelMessage]) -> _Sent:
+async def _sent(requests: Sequence[RecordedRequest], messages: Sequence[ModelMessage], *, echo: bool = False) -> _Sent:
     """Every stream a run sent, read from what its model received and what it added to the history.
 
     What the run contributes itself is left out: its prompt, the model's responses, and the `echo` tool `with_echo`
     adds, the case's stand-in rather than a stream of the capability beside it, unless the capability changed how
-    the model sees its definition. Every other part either maps to a channel or is `unclaimed`, so a part type no
+    the model sees its definition. `echo` says the case's calls use that stand-in. Every other part either maps to a channel or is `unclaimed`, so a part type no
     stream covers fails C7 instead of going unseen.
     """
     sent = _Sent(set(), set())
     rendered = await _rendered_capability_text(messages)
     for request in requests:
-        _read_request(request, sent, rendered)
+        _read_request(request, sent, rendered, echo=echo)
     for message in messages:
         if isinstance(message, ModelRequest):
             for part in message.parts:
@@ -829,7 +836,9 @@ async def _sent(requests: Sequence[RecordedRequest], messages: Sequence[ModelMes
     return sent
 
 
-def _read_request(request: RecordedRequest, sent: _Sent, rendered: AbstractSet[str] = frozenset()) -> None:
+def _read_request(
+    request: RecordedRequest, sent: _Sent, rendered: AbstractSet[str] = frozenset(), *, echo: bool = False
+) -> None:
     """Add what `request`'s parameters and the text a hook or history processor added to it say it sent."""
     parameters = request.model_request_parameters
     for instruction in parameters.instruction_parts or []:
@@ -838,7 +847,7 @@ def _read_request(request: RecordedRequest, sent: _Sent, rendered: AbstractSet[s
             instruction.id.source, (CapabilityInstructionSource, ToolsetInstructionSource)
         ):
             sent.streams.add(('instructions', 'operator', 'operator'))
-    if any(_as_the_model_sees_it(tool) != _plain_echo() for tool in parameters.function_tools):
+    if not _offers_only_the_stand_in(parameters, echo=echo):
         sent.streams.add(('tool_definitions', 'operator', 'operator'))
     # The model gets a capability part as framed user text, which the history says the kind of. Text it got that is
     # neither the run's prompt nor framed that way was added by a hook or a history processor, with no part to
@@ -938,6 +947,10 @@ def _stream_breaks(
     return breaks
 
 
+def _calls_echo(case: CapabilityCase) -> bool:
+    return case.calls is not None and any(name == ECHO[0][0] for name, _ in case.calls.made)
+
+
 async def _run_for_streams(
     name: str, case: CapabilityCase, directory: Path, monkeypatch: pytest.MonkeyPatch
 ) -> tuple[list[RecordedRequest], list[ModelMessage]]:
@@ -959,7 +972,7 @@ async def _run_for_streams(
     return [r for r in recorder.requests if r.model is recorder.requests[-1].model], result.all_messages()
 
 
-@pytest.mark.parametrize('name', _cases(SENDS_ONLY_ITS_STREAMS))
+@pytest.mark.parametrize('name', _cases(SENDS_ONLY_ITS_STREAMS, runs_calls=True))
 async def test_a_capability_sends_only_the_streams_it_declares(
     name: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -967,9 +980,8 @@ async def test_a_capability_sends_only_the_streams_it_declares(
     assert case.streams is not None
     _prepare(name, case, monkeypatch)
     requests, messages = await _run_for_streams(name, case, tmp_path / 'run', monkeypatch)
-    _assert_holds(
-        SENDS_ONLY_ITS_STREAMS, name, _stream_breaks(PUBLIC[name].load(), case.streams, await _sent(requests, messages))
-    )
+    sent = await _sent(requests, messages, echo=_calls_echo(case))
+    _assert_holds(SENDS_ONLY_ITS_STREAMS, name, _stream_breaks(PUBLIC[name].load(), case.streams, sent))
 
 
 async def test_a_capability_that_changes_the_stand_in_tool_sends_tool_definitions(
@@ -979,7 +991,7 @@ async def test_a_capability_that_changes_the_stand_in_tool_sends_tool_definition
     case = CASES['IncludeToolReturnSchemas']
     _prepare('IncludeToolReturnSchemas', case, monkeypatch)
     requests, messages = await _run_for_streams('IncludeToolReturnSchemas', case, tmp_path / 'run', monkeypatch)
-    assert ('tool_definitions', 'operator', 'operator') in (await _sent(requests, messages)).streams
+    assert ('tool_definitions', 'operator', 'operator') in (await _sent(requests, messages, echo=True)).streams
 
 
 @dataclass(kw_only=True)
@@ -1041,7 +1053,7 @@ async def test_a_system_prompt_only_the_request_carries_breaks_c7(
         streams=(),
     )
     requests, messages = await _run_for_streams('_RequestOnlySystemPrompt', case, tmp_path / 'run', monkeypatch)
-    sent = await _sent(requests, messages)
+    sent = await _sent(requests, messages, echo=True)
     assert not any(
         isinstance(part, SystemPromptPart) for m in messages if isinstance(m, ModelRequest) for part in m.parts
     )
@@ -1058,7 +1070,7 @@ async def test_user_text_that_only_looks_framed_breaks_c7(tmp_path: Path, monkey
         streams=(),
     )
     requests, messages = await _run_for_streams('_RequestOnlyFramedText', case, tmp_path / 'run', monkeypatch)
-    assert _stream_breaks(_RequestOnlyFramedText, (), await _sent(requests, messages)) == [
+    assert _stream_breaks(_RequestOnlyFramedText, (), await _sent(requests, messages, echo=True)) == [
         "it sends a `UserPromptPart` with 'user' authority, which no channel covers"
     ]
 
@@ -1076,7 +1088,7 @@ async def test_a_stream_that_is_undeclared_or_above_its_authority_breaks_c7(
         )
         directory = tmp_path / str(len(list(tmp_path.iterdir())))
         requests, messages = await _run_for_streams('_Notifier', case, directory, monkeypatch)
-        return _stream_breaks(_Notifier, streams, await _sent(requests, messages))
+        return _stream_breaks(_Notifier, streams, await _sent(requests, messages, echo=True))
 
     operator = Stream('capability_parts', 'operator', 'operator', None)
     assert await breaks(OperatorSource(), operator) == []
