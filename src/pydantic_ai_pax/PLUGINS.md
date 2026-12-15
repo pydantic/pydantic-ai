@@ -265,7 +265,7 @@ instructions. An on-demand server below `"operator"` is listed in the catalog as
 `Tools from the NAME MCP server.`, not by its `description` or its own instructions.
 An unrecognized value is an error. At `"none"`, the server's tool
 names and descriptions don't reach the model as tool definitions either: it gets
-one `call_NAME_tool` bridge tool and the server's tools as a catalog sent as data.
+one `call_mcp_<hash>_tool` bridge tool (named by a hash of the server id, which stays out of tool definitions) and the server's tools as a catalog sent as data.
 
 Where a server is configured only caps its `authority`, and never raises it. Your
 own servers and plugin-settings servers are capped at `"operator"`, so omitted, the
