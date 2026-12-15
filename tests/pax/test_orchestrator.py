@@ -661,6 +661,10 @@ def test_a_later_keep_takes_back_an_earlier_destroy() -> None:
     assert not tools_module.confirmed([answer('Destroy w'), answer('Keep w')], 'w', answers)
     assert tools_module.confirmed([answer('Keep w'), answer('Destroy w')], 'w', answers)
     assert not tools_module.confirmed([answer('Destroy other')], 'w', answers)
+    reused = ModelRequest(parts=[ToolReturnPart(tool_name='workspace_list', content='', tool_call_id='Destroy w')])
+    assert not tools_module.confirmed([answer('Destroy w'), answer('Keep w'), reused], 'w', answers), (
+        'a later result of another tool under the same call ID is no answer'
+    )
     assert not tools_module.confirmed([answer('Destroy w')], 'w', {}), (
         'an answer this process never saw counts for nothing'
     )

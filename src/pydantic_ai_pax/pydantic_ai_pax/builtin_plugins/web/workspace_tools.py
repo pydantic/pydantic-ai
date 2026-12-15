@@ -124,7 +124,7 @@ def confirmed(messages: Sequence[ModelMessage], workspace_id: str, answers: Mapp
     approved = False
     parts = (part for message in messages if isinstance(message, ModelRequest) for part in message.parts)
     for part in parts:
-        if not isinstance(part, ToolReturnPart):
+        if not isinstance(part, ToolReturnPart) or part.tool_name != ASK_USER_TOOL:
             continue
         for labels in answers.get(part.tool_call_id, {}).values():
             if destroy in labels:

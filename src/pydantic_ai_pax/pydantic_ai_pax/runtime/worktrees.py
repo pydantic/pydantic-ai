@@ -197,17 +197,12 @@ def is_linked_worktree(*, path: Path) -> bool:
     """Whether `git worktree list` shows `path` as a linked worktree, on any branch or none."""
     try:
         common = _common_directory(path=path)
-        listing = _git('-C', str(common), 'worktree', 'list', '--porcelain')
+        listing = _git('-C', str(common), 'worktree', 'list', '--porcelain', '-z')
     except (OSError, subprocess.CalledProcessError):
         return False
-    target = os.path.realpath(path)
     # The first entry is the repository's own checkout, which is not a linked worktree.
-    return any(
-        os.path.realpath(line.removeprefix('worktree ')) == target
-        for entry in listing.split('\n\n')[1:]
-        for line in entry.splitlines()
-        if line.startswith('worktree ')
-    )
+    linked = [field.removeprefix('worktree ') for field in listing.split('\0') if field.startswith('worktree ')][1:]
+    return os.path.realpath(path) in map(os.path.realpath, linked)
 
 
 def _check_out(*, path: Path, name: str) -> Worktree:
