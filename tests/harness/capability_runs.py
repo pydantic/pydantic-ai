@@ -37,7 +37,7 @@ from pydantic_ai_harness.background_tools import BackgroundToolResultPart
 
 from .. import capability_cases as core
 from ..append_only import OneCallPerResponse, build_calls, discover_capabilities, drain_events
-from ..capability_cases import CORE_CAPABILITY_PACKAGES, CapabilityCase
+from ..capability_cases import CORE_CAPABILITY_PACKAGES, CapabilityCase, lowered_made
 from .capability_cases import CASES as HARNESS_CASES, HARNESS_CAPABILITY_PACKAGES
 
 CASES: dict[str, CapabilityCase] = {**core.CASES, **HARNESS_CASES}
@@ -220,7 +220,7 @@ async def run_native(calls: Calls, directory: Path) -> RouteRun:
     """What `calls` do as plain tool calls."""
     capabilities, observer = await build_lowered(calls, directory)
     agent = Agent(
-        OneCallPerResponse(calls.lowered_made or calls.made).model,
+        OneCallPerResponse(lowered_made(calls)).model,
         deps_type=type(None),
         capabilities=[*capabilities, observer],
     )

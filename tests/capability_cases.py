@@ -32,6 +32,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from functools import cached_property
+from pathlib import Path
 from types import ModuleType
 from typing import Any, Literal, TypeGuard, assert_never, cast, get_args
 from unittest.mock import patch
@@ -78,7 +79,7 @@ from pydantic_ai.capabilities import (
     conformance,
 )
 from pydantic_ai.capabilities.abstract import AbstractCapability
-from pydantic_ai.capabilities.conformance import CALLS, Calls, ScenarioRun
+from pydantic_ai.capabilities.conformance import CALLS, Calls, ScenarioRun, ToolCall
 from pydantic_ai.durable_exec.conformance import Recovery, Support
 from pydantic_ai.messages import (
     BinaryContent,
@@ -395,6 +396,31 @@ def _mcp_server() -> FastMCP[None]:
     return server
 
 
+@dataclass(frozen=True)
+class LoweredCalls(Calls):
+    """`Calls` for a capability that offers its tools through a different tool when it's lowered to `'none'`."""
+
+    lowered_made: tuple[ToolCall, ...] = ()
+    """The calls that run the same tools when the capability is lowered to `'none'`, such as through `MCP`'s
+    bridge: `made` runs them as they're named natively."""
+
+
+def lowered_made(calls: Calls) -> tuple[ToolCall, ...]:
+    """The calls that run `calls`' tools when their capability is lowered to `'none'`."""
+    return calls.lowered_made if isinstance(calls, LoweredCalls) else calls.made
+
+
+def _lowerable_mcp(_: Path) -> list[AbstractCapability[None]]:
+    """`CALLS['MCP']`'s server, with the capability `id` that names its bridge tool at `'none'`."""
+    server: FastMCP[None] = FastMCP('extra', instructions='Extra server instructions.')
+
+    @server.tool()
+    def extra_tool() -> str:
+        return 'extra'
+
+    return [MCP(local=MCPToolset(server, id='extra'), id='extra')]
+
+
 def _no_op_tool() -> str:
     """Do nothing."""
     return 'ok'  # pragma: no cover
@@ -693,7 +719,11 @@ CASES: dict[str, CapabilityCase] = {
         ),
         build=lambda _: MCP(local=MCPToolset(_mcp_server())),
         requires='fastmcp',
-        calls=CALLS['MCP'],
+        calls=LoweredCalls(
+            CALLS['MCP'].made,
+            build=_lowerable_mcp,
+            lowered_made=(('call_mcp_c8dee78f_tool', {'tool_name': 'extra_tool', 'args_json': '{}'}),),
+        ),
         # The server's instructions are left out, as `include_instructions` is off by default.
         durable_steps=DurableSteps(
             dbos=('mcp_server__extra.get_tools', 'mcp_server__extra.call_tool'),
