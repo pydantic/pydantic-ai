@@ -3029,8 +3029,8 @@ applies, but `pax config show` warns that it is not locked down.
 ```
 
 - **`requirements.max_permission_mode`**: the widest `/permissions` mode (`full`, `auto`, or `read-only`). A stored
-  mode that is wider applies clamped to it, and the footer and `/permissions` show the mode runs follow, marked
-  `(managed)`. Every sub-agent is held to it too.
+  mode that is wider applies clamped to it: the footer shows the mode runs follow, marked `(managed)`, and
+  `/permissions` shows it with a line naming the managed file and its ceiling. Every sub-agent is held to it too.
 - **`requirements.permission_rules`**: [`Permissions`](../../../docs/harness/permissions.md#limits-from-outside-the-run)
   managed rules, as `Tool(pattern)` strings by verdict. A `deny` refuses a call even when approved. An `ask`
   holds it for you to answer, one call at a time: the question offers no **Approve for this session**, and nothing

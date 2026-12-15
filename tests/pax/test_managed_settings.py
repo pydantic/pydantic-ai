@@ -162,8 +162,7 @@ def test_no_file_means_nothing_applies(tmp_path: Path, store: SettingsStore) -> 
     (tmp_path / 'file').write_text('')
     assert load_managed_settings(tmp_path / 'file' / 'managed-settings.json') is None
     store.set('run.request_limit', 7)
-    assert layer_settings(store=store.overrides(), project={}).settings == Settings(request_limit=7)
-    assert layer_settings(store={}, project={}).set_by == {}
+    assert layer_settings(store=store.overrides(), project={}) == Settings(request_limit=7)
 
 
 def test_a_valid_file_loads_with_a_fingerprint(tmp_path: Path) -> None:
@@ -333,25 +332,15 @@ def test_each_layer_beats_the_one_below(tmp_path: Path) -> None:
         implied={'run.code_mode': False},
         managed=managed,
     )
-    settings = layered.settings
+    settings = layered
     assert (settings.request_limit, settings.shell_lines, settings.grep_lines) == (200, 31, 32)
     assert (settings.tool_retries, settings.model, settings.code_mode) == (5, 'openai:gpt-5.5', False)
-    assert layered.set_by == {
-        'display.theme': 'managed',
-        'run.request_limit': 'store',
-        'display.shell_lines': 'project',
-        'display.grep_lines': 'project',
-        'run.tool_retries': 'managed',
-        'model': 'flag',
-        'run.code_mode': 'flag',
-    }
 
 
 def test_a_managed_default_sits_under_everything_else(tmp_path: Path) -> None:
     managed = loaded(tmp_path, {'defaults': {'run.request_limit': 100}})
-    assert layer_settings(store={}, project={}, managed=managed).settings.request_limit == 100
-    assert layer_settings(store={}, project={}, managed=managed).set_by == {'run.request_limit': 'managed'}
-    assert layer_settings(store={'run.request_limit': 5}, project={}, managed=managed).settings.request_limit == 5
+    assert layer_settings(store={}, project={}, managed=managed).request_limit == 100
+    assert layer_settings(store={'run.request_limit': 5}, project={}, managed=managed).request_limit == 5
 
 
 def test_a_launch_option_cannot_move_a_locked_key_but_a_flag_naming_one_refuses(tmp_path: Path) -> None:
@@ -363,13 +352,13 @@ def test_a_launch_option_cannot_move_a_locked_key_but_a_flag_naming_one_refuses(
         },
     )
     # `--agent` implies code mode off; the lock wins.
-    assert layer_settings(store={}, project={}, implied={'run.code_mode': False}, managed=managed).settings.code_mode
+    assert layer_settings(store={}, project={}, implied={'run.code_mode': False}, managed=managed).code_mode
     with pytest.raises(
         ManagedSettingsError, match=rf'--request-limit.*locked by your organization.*{managed.path.name}'
     ):
         layer_settings(store={}, project={}, flags={'run.request_limit': 3}, managed=managed)
     # A model is only a default, so `-m` and `--agent`'s own model are not refused.
-    assert layer_settings(store={}, project={}, flags={'model': 'x:y'}, managed=managed).settings.model == 'x:y'
+    assert layer_settings(store={}, project={}, flags={'model': 'x:y'}, managed=managed).model == 'x:y'
 
 
 @pytest.mark.usefixtures('served')
@@ -386,7 +375,6 @@ def test_a_launch_uses_the_same_merge(run_cli: CliRunner, request: pytest.Fixtur
 def test_launch_settings_keep_the_agent_model_unset(store: SettingsStore) -> None:
     launch = LaunchSettings(store=store, agent_model=True, flags={'model': 'openai:gpt-5.5'})
     assert launch(ProjectSettings()).model is None
-    assert launch.set_by(ProjectSettings()) == {'model': 'flag'}
 
 
 def test_a_project_file_cannot_set_a_locked_key(tmp_path: Path, point_at: PointAt) -> None:
@@ -409,17 +397,6 @@ def test_a_project_file_loads_as_before_without_a_managed_file(tmp_path: Path, m
     (project / '.git').mkdir()
     (project / '.pax' / 'settings.json').write_text('{"request_limit": 5}')
     assert load_project_settings(project).pending == {'run.request_limit': 5}
-
-
-def test_the_context_reports_the_layer_of_each_key(tmp_path: Path, store: SettingsStore) -> None:
-    managed = loaded(tmp_path, {'defaults': {'run.tool_retries': 5}})
-    store.set('run.request_limit', 7)
-    shown = context(store, managed)
-    assert shown.set_by('run.tool_retries') == 'managed'
-    assert shown.set_by('run.request_limit') == 'store'
-    assert shown.set_by('model') is None
-    shown.settings_for = LaunchSettings(store=store, flags={'model': 'x:y'}, managed=managed)
-    assert shown.set_by('model') == 'flag'
 
 
 def test_the_context_adopts_a_project_file_with_the_managed_layers(tmp_path: Path, store: SettingsStore) -> None:

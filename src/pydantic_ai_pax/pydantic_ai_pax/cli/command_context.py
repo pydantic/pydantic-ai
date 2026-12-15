@@ -20,7 +20,7 @@ from pydantic_ai_pax.config import (
     Settings,
     parse_setting_text,
 )
-from pydantic_ai_pax.config.managed import LaunchSettings, LoadedManaged, SetBy, layer_settings, load_managed_settings
+from pydantic_ai_pax.config.managed import LoadedManaged, layer_settings, load_managed_settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings, repository_directories, with_current_approvals
 from pydantic_ai_pax.config.settings_store import SettingsStore, setting_json
 from pydantic_ai_pax.ui import telemetry
@@ -75,14 +75,6 @@ class CommandContext:
     def from_project(self, key: str) -> bool:
         """Whether the project file sets `key`, so a saved value only lasts for this session."""
         return key in self.project.overrides
-
-    def set_by(self, key: str) -> SetBy | None:
-        """The layer that sets `key` here, or `None` when nothing does and Pax's default applies."""
-        if isinstance(self.settings_for, LaunchSettings):
-            return self.settings_for.set_by(self.project).get(key)
-        return layer_settings(
-            store=self.store.overrides(), project=self.project.overrides, managed=self.managed
-        ).set_by.get(key)
 
     def effective_permissions(self) -> PermissionMode:
         """The `run.permissions` mode a run follows: the stored one, held to the managed ceiling."""
@@ -164,7 +156,7 @@ class CommandContext:
         starting = (
             self.settings_for(project)
             if self.settings_for is not None
-            else layer_settings(store=self.store.overrides(), project=project.overrides, managed=self.managed).settings
+            else layer_settings(store=self.store.overrides(), project=project.overrides, managed=self.managed)
         )
         for key in changed:
             field = SETTING_FIELDS[key]

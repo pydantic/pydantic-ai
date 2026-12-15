@@ -48,7 +48,6 @@ if TYPE_CHECKING:
     from pydantic_ai_pax.config.project_settings import ProjectSettings
     from pydantic_ai_pax.config.settings_store import SettingsStore
 
-SetBy = Literal['managed', 'store', 'project', 'flag']
 """The layer that set a setting's value; a setting nothing set is absent, and reads as Pax's default."""
 FILE_NAME: Final = 'managed-settings.json'
 MODEL_SETTING: Final = 'model'
@@ -282,14 +281,6 @@ FLAG_NAMES: Final = {'run.request_limit': '--request-limit'}
 """The launch flags that set a setting, by `/set` key, for the message that refuses one."""
 
 
-@dataclass(frozen=True)
-class LayeredSettings:
-    """The settings Pax starts with, and the layer that set each key it sets."""
-
-    settings: Settings
-    set_by: dict[str, SetBy]
-
-
 def layer_settings(
     *,
     store: Mapping[str, JsonValue],
@@ -297,8 +288,8 @@ def layer_settings(
     flags: Mapping[str, JsonValue] | None = None,
     implied: Mapping[str, JsonValue] | None = None,
     managed: LoadedManaged | None = None,
-) -> LayeredSettings:
-    """Merge the layers, lowest to highest, with the layer that set each key.
+) -> Settings:
+    """Merge the layers, lowest to highest.
 
     `Settings()` defaults, the managed `defaults`, the user `store`, the `project` file's approved keys, the launch
     `flags`, then the managed `locked` keys, from `defaults`. `implied` are values a launch option such as `--agent`
@@ -307,32 +298,26 @@ def layer_settings(
     """
     flags = flags or {}
     implied = implied or {}
-    layers: list[tuple[SetBy, Mapping[str, JsonValue]]] = [
-        ('store', store),
-        ('project', project),
-        ('flag', {**implied, **flags}),
-    ]
+    layers: list[Mapping[str, JsonValue]] = [store, project, {**implied, **flags}]
     if managed is not None:
         for key in flags.keys() & managed.locked:
             raise ManagedSettingsError(
                 f"{FLAG_NAMES.get(key, key)} sets {key}, which is locked by your organization's managed settings "
                 f'({managed.path}).'
             )
-        layers.insert(0, ('managed', managed.defaults))
-        layers.append(('managed', {key: managed.defaults[key] for key in managed.locked}))
+        layers.insert(0, managed.defaults)
+        layers.append({key: managed.defaults[key] for key in managed.locked})
     overrides: dict[str, JsonValue] = {}
-    set_by: dict[str, SetBy] = {}
-    for name, values in layers:
+    for values in layers:
         overrides |= values
-        set_by |= dict.fromkeys(values, name)
-    return LayeredSettings(resolve_settings(overrides, stored=True), set_by)
+    return resolve_settings(overrides, stored=True)
 
 
 @dataclass(frozen=True)
 class LaunchSettings:
     """The settings Pax starts with beside a project file: the user's store, the project's, launch flags, then the managed layers.
 
-    Call it with the `ProjectSettings` to resolve the `Settings`; `set_by` names the layer of each key.
+    Call it with the `ProjectSettings` to resolve the `Settings`.
     """
 
     store: 'SettingsStore'
@@ -344,20 +329,12 @@ class LaunchSettings:
     agent_model: bool = False
     """The agent supplies its own model, so `model` stays unset."""
 
-    def layers(self, project: 'ProjectSettings') -> LayeredSettings:
-        """The merged settings and where each key came from."""
-        return layer_settings(
+    def __call__(self, project: 'ProjectSettings') -> Settings:
+        settings = layer_settings(
             store=self.store.overrides(),
             project=project.overrides,
             flags=self.flags,
             implied=self.implied,
             managed=self.managed,
         )
-
-    def __call__(self, project: 'ProjectSettings') -> Settings:
-        settings = self.layers(project).settings
         return settings.model_copy(update={'model': None}) if self.agent_model else settings
-
-    def set_by(self, project: 'ProjectSettings') -> dict[str, SetBy]:
-        """The layer that set each key a layer sets."""
-        return self.layers(project).set_by
