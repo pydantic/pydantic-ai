@@ -8062,7 +8062,10 @@ def _strip_tail_responses(
 def _without_unresolved_tool_calls(
     response: ModelResponse, resolved_tool_call_ids: set[str], dangling_names: list[str]
 ) -> list[ModelResponsePart]:
-    """The parts of `response` without its tool calls that aren't in `resolved_tool_call_ids`, naming those in `dangling_names`."""
+    """The parts of `response` without its tool calls that aren't in `resolved_tool_call_ids`.
+
+    Each dropped tool call's name is appended to `dangling_names`.
+    """
     kept_parts: list[ModelResponsePart] = []
     for part in response.parts:
         if isinstance(part, ToolCallPart) and part.tool_call_id not in resolved_tool_call_ids:
@@ -8114,16 +8117,14 @@ def _sanitize_request_parts(
     """Sanitize the parts of an untrusted [`ModelRequest`][pydantic_ai.messages.ModelRequest].
 
     `disallowed_schemes`, `reset_force_download_values`, `dropped_uploaded_file_providers`, and
-    `dropped_provider_file_urls` are
-    updated in place with any non-allowlisted file URL schemes, `force_download` values, and dropped
-    uploaded file providers and provider file URLs encountered, and `stripped_text_metadata` with the user prompt
-    [`TextContent`][pydantic_ai.messages.TextContent] items whose metadata was dropped and the tool
-    return ones whose reserved `__pydantic_ai__` metadata key was dropped.
-    Returns the kept parts, whether any part carrying the system voice (a
-    [`SystemPromptPart`][pydantic_ai.messages.SystemPromptPart] or an instruction record) was stripped, whether a
-    [`SystemPromptPart`][pydantic_ai.messages.SystemPromptPart] was lowered to `max_authority`, and whether a
-    [`CapabilityPart`][pydantic_ai.messages.CapabilityPart] was dropped. Retry feedback is kept, in a form that can't carry client-written system text; see
-    `_client_safe_retry_feedback`.
+    `dropped_provider_file_urls` are updated in place with any non-allowlisted file URL schemes, `force_download`
+    values, and dropped uploaded file providers and provider file URLs encountered, and `stripped_text_metadata` with
+    the user prompt [`TextContent`][pydantic_ai.messages.TextContent] items whose metadata was dropped and the tool
+    return ones whose reserved `__pydantic_ai__` metadata key was dropped. Returns the kept parts, whether any part
+    carrying the system voice (a [`SystemPromptPart`][pydantic_ai.messages.SystemPromptPart] or an instruction record)
+    was stripped, whether a [`SystemPromptPart`][pydantic_ai.messages.SystemPromptPart] was lowered to `max_authority`,
+    and whether a [`CapabilityPart`][pydantic_ai.messages.CapabilityPart] was dropped. Retry feedback is kept, in a form
+    that can't carry client-written system text; see `_client_safe_retry_feedback`.
 
     `strip_system_prompts` is the deprecated option: `True` drops system prompts and instruction records, `False`
     keeps them, and `None` lowers system prompts above `max_authority` and drops instruction records, which are
@@ -8187,8 +8188,8 @@ def _bounded_system_voice(
 
     What speaks in the system voice is capped at `max_authority`: a system prompt above it is lowered, and `'no_output'`
     feedback becomes fenced user text. An instruction record is a fact the framework acts on, which a ceiling below
-    `'operator'` doesn't make safe, so it's stripped there. `strip_system_prompts` is the deprecated option: `True` drops system prompts too, and `False`
-    keeps everything as it is.
+    `'operator'` doesn't make safe, so it's stripped there. `strip_system_prompts` is the deprecated option: `True`
+    drops system prompts too, and `False` keeps everything as it is.
     """
     if isinstance(part, InstructionDeltaPart | InstructionBaselinePart):
         # The trusted ceiling and the deprecated `False` keep them: nothing is stripped that `False` kept.
