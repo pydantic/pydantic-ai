@@ -880,10 +880,11 @@ Available sub-agents:
 A later <pyai:context> element with the same id replaces the earlier one and stays in effect until replaced again.\
 """)
         assert _framed(seen.parent[-1]) == ['<sub_agent_listing>researcher: Researches topics.</sub_agent_listing>']
-        # The sub-agent gets its definition framed in its user turn, ahead of the task, and no instructions.
+        # The sub-agent gets its definition framed in its user turn, ahead of the task, and only the operator's note
+        # that every delegated task gets as instructions.
         [child_request] = seen.child[0]
         assert isinstance(child_request, ModelRequest)
-        assert child_request.instructions is None
+        assert child_request.instructions == AGENT_TASK_INSTRUCTIONS
         assert _framed(seen.child[0]) == ['<agent_definition>You research. Cite sources.</agent_definition>']
         assert [part.content for part in child_request.parts if isinstance(part, UserPromptPart)][-1] == 'Look up X.'
         [listing] = _parts_of(result.all_messages(), SubAgentListingPart)
@@ -963,7 +964,7 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
         assert _parts_of(result.all_messages(), SubAgentListingPart) == []
         [child_request] = seen.child[0]
         assert isinstance(child_request, ModelRequest)
-        assert child_request.instructions == 'You research. Cite sources.'
+        assert child_request.instructions == f'You research. Cite sources.\n\n{AGENT_TASK_INSTRUCTIONS}'
         assert _framed(seen.child[0]) == []
 
     async def test_a_user_definition_gets_no_tools_from_the_resolver(self, tmp_path: Path) -> None:
