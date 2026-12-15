@@ -2538,7 +2538,12 @@ def test_database_from_before_folder_trust_keeps_its_settings_and_trusts_nothing
     store = SettingsStore(path)
     assert store.workspace_trust(tmp_path) is None
     store.set_workspace_trust(tmp_path, trusted=True)
+    assert not store.deferred_plugins('chat')
+    store.defer_plugin('chat', 'greeter')
     reopened = SettingsStore(path)
+    assert reopened.deferred_plugins('chat') == {'greeter'}
+    reopened.delete_plugin('greeter')
+    assert not store.deferred_plugins('chat')
     assert reopened.workspace_trust(tmp_path) is True
     assert reopened.overrides() == {'model': 'test'}
     with closing(sqlite3.connect(path)) as connection:

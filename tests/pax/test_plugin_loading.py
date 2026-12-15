@@ -9,6 +9,7 @@ import io
 import json
 import sys
 from collections.abc import AsyncIterator, Callable
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
@@ -21,7 +22,14 @@ from rich.console import Console
 
 from pydantic_ai import Agent, DeferredToolRequests, DeferredToolResults, RunContext
 from pydantic_ai.agent import AbstractAgent
-from pydantic_ai.capabilities import AbstractCapability, AgentCapability, Capability, HandleDeferredToolCalls, on_event
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    AgentCapability,
+    Capability,
+    CombinedCapability,
+    HandleDeferredToolCalls,
+    on_event,
+)
 from pydantic_ai.exceptions import ApprovalRequired
 from pydantic_ai.messages import (
     InstructionPart,
@@ -50,6 +58,7 @@ from pydantic_ai_pax.config import PermissionMode, PluginSettings, Settings
 from pydantic_ai_pax.config.builtins import STOCK_PLUGINS
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
+from pydantic_ai_pax.pax_docs import PaxDocs
 from pydantic_ai_pax.plugins import LoadedPlugin, PluginHost, SessionStart, load_plugin
 from pydantic_ai_pax.plugins.appended_instructions import AppendedInstructions
 from pydantic_ai_pax.plugins.loader import PluginLoader, PluginSettingsError
@@ -285,6 +294,7 @@ async def converse(
     rules: tuple[PermissionRule[None], ...] = (),
     crash_beside_load: bool = False,
     follow_up: bool = True,
+    live: bool = False,
 ) -> tuple[Script, Session[None, str], PluginLoader[None]]:
     store = SettingsStore(tmp_path / 'config.db')
     store.plugins_dir.mkdir(exist_ok=True)
@@ -303,8 +313,16 @@ async def converse(
         script.plugin_file.symlink_to(link)
         script.source = link.read_text(encoding='utf-8')
     tools = [write_file, *([crash] if crash_beside_load else [])]
-    agent = Agent(FunctionModel(stream_function=script), instructions='You are Pax.', tools=tools)
+    agent = Agent(
+        FunctionModel(stream_function=script),
+        deps_type=type(None),
+        instructions='You are Pax.',
+        tools=tools,
+        capabilities=[PaxDocs()] if live else [],
+    )
+    session = Session(agent, deps=None, workspace=tmp_path)
     loader = loader_type(
+        conversation=session if live else None,
         store=store,
         console=Console(file=io.StringIO()),
         commands=Commands(),
@@ -332,8 +350,9 @@ async def converse(
         HandleDeferredToolCalls[None](approve),
         *(() if planning is None else (PlanModeGuard[None](),)),
     )
-    session = Session(agent, deps=None, plugins=[*drop_ins(loader), loading, *extra], workspace=tmp_path)
-    await session.prompt('Build me a greeting tool and use it.')
+    session.plugins = [*drop_ins(loader), loading, *extra]
+    async with loader.turn() if live else nullcontext():
+        await session.prompt('Build me a greeting tool and use it.')
     if not follow_up:
         return script, session, loader
     # Between turns the shell binds the session's plugins again, as `SessionRuntime.run_plugins` does.
@@ -1310,3 +1329,15 @@ def test_forgetting_a_failed_start_keeps_the_plugin_another_load_shared(tmp_path
     process.register_shared('shared', loaded=shared)
     process.forget_shared('shared', loaded=failed)
     assert process.shared_plugins() == [('shared', shared)]
+
+
+async def test_model_loaded_instructions_use_only_the_deferred_group(tmp_path: Path) -> None:
+    script, _, loader = await converse(tmp_path, live=True, source=GREETER.replace(', tools=[greet]', ''))
+    assert len(set(script.instructions)) == 1
+    assert 'capability:plugin_greeter"' in str(script.requests[-1].parts)
+    group, _ = drop_ins(loader)
+    assert isinstance(group, CombinedCapability)
+    assert not any(
+        isinstance(member, AppendedInstructions) for member in cast(CombinedCapability[None], group).capabilities
+    )
+    await loader.close('exit')

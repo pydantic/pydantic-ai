@@ -45,6 +45,7 @@ from pydantic_ai_pax.plugins import (
     ComposerAnswerer,
     Conversation,
     ConversationChanged,
+    ConversationDeleted,
     DepsT,
     ForkInfo,
     FullScreen,
@@ -551,9 +552,9 @@ class SessionPlugins(Generic[DepsT]):
         self, name: str, raw: list[AgentCapability[DepsT]]
     ) -> tuple[list[AgentCapability[DepsT]], CombinedCapability[DepsT] | None]:
         """`name`'s capabilities guarded, with those that can join it in a deferred group if `name` is deferred."""
-        capabilities = [self._appended(name, c, self._guarded(name, c)) for c in raw]
+        capabilities = [self._guarded(name, c) for c in raw]
         if name not in self._deferred:
-            return capabilities, None
+            return self._ungrouped(name, raw, capabilities), None
         kept = self._groups.get(name)
         if kept is None or len(kept[0]) != len(raw) or any(a is not b for a, b in zip(kept[0], raw)):
             # Judged unguarded: a guard only reports setup errors, and a groupable capability sets nothing up.
@@ -574,8 +575,19 @@ class SessionPlugins(Generic[DepsT]):
             kept = self._groups[name] = (raw, members, group)
         _, members, group = kept
         if group is None:
-            return capabilities, None
-        return [c for c in capabilities if not any(c is m for m in members)], group
+            return self._ungrouped(name, raw, capabilities), None
+        return self._ungrouped(name, raw, capabilities, members), group
+
+    def _ungrouped(
+        self,
+        name: str,
+        raw: list[AgentCapability[DepsT]],
+        guarded: list[AgentCapability[DepsT]],
+        members: Sequence[AbstractCapability[DepsT]] = (),
+    ) -> list[AgentCapability[DepsT]]:
+        return [
+            self._appended(name, c, bound) for c, bound in zip(raw, guarded) if not any(bound is m for m in members)
+        ]
 
     def _restore_modes(self) -> None:
         self._deferred.clear()
@@ -1218,6 +1230,10 @@ class SessionPlugins(Generic[DepsT]):
 
         Process-scoped plugins get it as this session's, with `host.live.current()` naming it.
         """
+        if isinstance(event, ConversationDeleted):
+            self._process.store.clear_deferred_plugins(event.conversation_id)
+            if event.conversation_id == self._moded_for:
+                self._restore_modes()
         if isinstance(event, ConversationChanged) and event.conversation_id != self._moded_for:
             self._moded_for = event.conversation_id
             self._restore_modes()

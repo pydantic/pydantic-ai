@@ -25,7 +25,7 @@ from pydantic_ai_pax.commands import Commands
 from pydantic_ai_pax.config import PluginSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.pax_docs import PaxDocs
-from pydantic_ai_pax.plugins import ConversationChanged, SessionStart
+from pydantic_ai_pax.plugins import ConversationChanged, ConversationDeleted, SessionStart
 from pydantic_ai_pax.plugins.loader import (
     _HOOKS,  # pyright: ignore[reportPrivateUsage]
     _NOT_HOOKS,  # pyright: ignore[reportPrivateUsage]
@@ -604,3 +604,36 @@ async def test_only_surviving_groups_load_after_capabilities_merge() -> None:
     async with agent.run_stream('Hi') as result:
         await result.get_output()
     assert 'Shared instructions.' in ''.join(model.appended(-1))
+
+
+@pytest.mark.parametrize('action', ['delete', 'disable', 'remove'])
+async def test_pending_modes_are_cleared(tmp_path: Path, action: str) -> None:
+    _, [session] = live(tmp_path)
+    await session.loader.load_all()
+    await session.prompt('Before')
+    write(session, greeter())
+    await session.loader.enable('greeter')
+    conversation = session.session.conversation_id
+    assert session.store.deferred_plugins(conversation) == {'greeter'}
+    if action == 'delete':
+        await session.loader.fire(ConversationDeleted(conversation_id=conversation))
+    elif action == 'disable':
+        await session.loader.disable('greeter')
+    else:
+        await session.loader.remove('greeter')
+    assert not session.store.deferred_plugins(conversation)
+    await session.loader.close('exit')
+
+
+async def test_reusing_a_conversation_id_discards_stale_pending_modes(tmp_path: Path) -> None:
+    model, [session] = live(tmp_path)
+    write(session, greeter())
+    await session.loader.enable('greeter')
+    await session.prompt('Original')
+    conversation = session.session.conversation_id
+    session.store.defer_plugin(conversation, 'greeter')
+    await session.loader.load_all()
+    await session.loader.fire(ConversationDeleted(conversation_id=conversation, reason='reused'))
+    await session.prompt('Fork')
+    assert model.instructions[0] == model.instructions[1]
+    await session.loader.close('exit')

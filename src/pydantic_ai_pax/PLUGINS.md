@@ -1367,7 +1367,7 @@ which can retain globals removed from source; initialize plugin state explicitly
 
 A plugin loaded before a conversation's first request, at startup or by `/plugins enable` before you
 have sent anything, is part of the instructions every request carries. One that loads once the
-conversation has begun (`/plugins enable`, `/plugins reload`, or another live session's change) is
+conversation has begun (`/plugins enable`, `/plugins reload`, `load_plugin`, or another live session's change) is
 bound as an [on-demand capability](https://pydantic.dev/docs/ai/capabilities/on-demand/) group,
 `plugin_<name>`, that Pax loads from code on the next prompt: its instructions are appended to the
 conversation. On `--resume`, Pax restores the group from the saved load or, even before the next
