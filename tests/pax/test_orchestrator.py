@@ -44,6 +44,7 @@ from pydantic_ai_pax.builtin_plugins.web.client import SessionView, WaitOutcome
 from pydantic_ai_pax.builtin_plugins.web.local_client import LocalClient
 from pydantic_ai_pax.builtin_plugins.web.orchestrator import Orchestrator
 from pydantic_ai_pax.builtin_plugins.web.protocol import (
+    DialogClosed,
     DialogOpened,
     Item,
     ItemAdded,
@@ -414,6 +415,70 @@ async def test_a_runs_session_turns_are_its_in_flight_work(
         assert blocking.state == 'cancelled' and tools.links == {}, 'no longer tracked'
 
 
+async def test_an_idle_workspace_session_is_no_longer_followed(tmp_path: Path, repository: Path) -> None:
+    """Once its turn settles, a workspace's session is no longer watched, so it can close when idle or be archived."""
+    async with parent(tmp_path) as made:
+        tools, orchestrator = made.tools, made.orchestrator
+        workspace = await created(tools, repository)
+
+        def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) == 1:
+                return ModelResponse(parts=[ToolCallPart('session_start', {'workspace': workspace, 'prompt': 'block'})])
+            return ModelResponse(parts=[TextPart('Started.')])
+
+        agent = orchestrator.agent()
+        with agent.override(model=FunctionModel(model)):
+            await agent.run('go')
+        await made.blocked.wait()
+        [session] = made.sessions_in((await tools.workspaces().get(workspace)).path)
+        assert session.watchers == 1, 'followed while its turn runs'
+        await orchestrator.clear()
+        assert session.watchers == 0, 'a new chat stops following it'
+
+        assert await tools.session_interrupt(workspace) == 'Interrupted.'
+        assert 'is idle' in await tools.session_wait(made.ctx, workspace, timeout=10)
+        assert (tools.links, session.watchers) == ({}, 0)
+        assert 'idle' in await tools.session_read(workspace)
+        assert (tools.links, session.watchers) == ({}, 0), 'followed only while read'
+
+        await tools.session_send(made.ctx, workspace, 'say hi')
+        [turn], link = made.ctx.in_flight.live(), tools.links[workspace]
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            await turn.wait()
+            await asyncio.gather(link.task, return_exceptions=True)
+        assert (tools.links, session.watchers) == ({}, 0), 'released once settled, with no tool call'
+        assert 'Last turn: completed.' in await tools.session_read(workspace), 'kept while nothing ran since'
+
+        # A turn run in the page meanwhile, which a snapshot does not say how it ended, leaves the earlier one out.
+        channel = made.service.channel(session)
+        with made.service.hub.subscribe() as page:
+            made.service.watch(page, [channel.id])
+            await channel.send('fail')
+            await published(page.queue, TurnEnded)
+            made.service.unwatch(page)
+        assert 'Last turn:' not in await tools.session_read(workspace)
+
+
+async def test_a_switched_conversation_keeps_no_earlier_turn(tmp_path: Path, repository: Path) -> None:
+    """A conversation the page switched to while unfollowed, as long as the earlier one, shows no earlier outcome."""
+    async with parent(tmp_path) as made:
+        tools = made.tools
+        workspace = await created(tools, repository)
+        await tools.session_start(made.ctx, workspace, 'say hi')
+        assert 'last turn: completed' in await tools.session_wait(made.ctx, workspace, timeout=10)
+        [session] = made.sessions_in((await tools.workspaces().get(workspace)).path)
+        channel = made.service.channel(session)
+        with made.service.hub.subscribe() as page:
+            made.service.watch(page, [channel.id])
+            for text in ('/new', 'fail', 'fail'):
+                await channel.send(text)
+            for _ in range(2):
+                await published(page.queue, TurnEnded)
+            made.service.unwatch(page)
+        read = await tools.session_read(workspace)
+        assert 'Last 2 of 2 items:' in read and 'Last turn:' not in read
+
+
 async def test_a_sessions_turn_outlives_the_run_that_started_it(
     tmp_path: Path, repository: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -640,6 +705,8 @@ async def test_the_user_alone_answers_a_workspace_sessions_approvals(
         )
         view.apply(QuestionClosed(id='task'))
         assert await tools.session_wait(made.ctx, workspace, timeout=0) == still
+        await tools.close()
+        assert await tools.session_wait(made.ctx, workspace, timeout=10) == held, 'a new chat is told again'
 
         returned_waits: list[str] = []
 
@@ -849,10 +916,16 @@ async def test_the_pages_dialogs_are_not_a_sessions(tmp_path: Path, repository: 
         assert view.dialogs == {}
 
         # A bare command that opens a menu in the page is no input for a session.
+        client = LocalClient(service, made.sessions_in((await tools.workspaces().get(workspace)).path)[0].id)
         with pytest.raises(ValueError, match='/set opens a menu in the page'):
-            await LocalClient(service, made.sessions_in((await tools.workspaces().get(workspace)).path)[0].id).send(
-                '/set'
-            )
+            await client.send('/set')
+
+        # Nor does a dialog reach it.
+        async with client.messages() as messages:
+            assert isinstance(await anext(messages), Snapshot)
+            service.hub.publish(DialogClosed(id='settings'))
+            service.hub.publish(SessionsChanged())
+            assert isinstance(await anext(messages), SessionsChanged)
 
 
 async def test_without_the_workspaces_plugin(tmp_path: Path) -> None:
