@@ -38,7 +38,7 @@ Each rule names its source. A PR that changes one changes documented behavior an
 
 ### Names, values and versions
 
-- A changed value on telemetry already emitted ships behind a new, non-default version; additive changes go to every version; the default version moves only at a major (#7582, following #4661 and #4219; `TODO(v3)` in `models/instrumented.py`).
+- Correcting a value that was wrong ships on every instrumentation version, in a minor release. A deliberate redesign of names or shapes ships behind a new, non-default version (#7582, following #4661 and #4219). Additive changes go to every version; the default version moves only at a major (`TODO(v3)` in `models/instrumented.py`).
 - A renamed attribute keeps the old name, marked deprecated, until a major (#15453).
 - A `gen_ai.*` name is used only once it's in a released semantic-conventions package (#16194 added `gen_ai.usage.reasoning.output_tokens` from 0.66b2 and deferred `gen_ai.request.reasoning.level`, #6559). `_otel_*.py` modules implement only spec-defined features ([pydantic_ai/AGENTS.md](../pydantic_ai_slim/pydantic_ai/AGENTS.md)).
 - What semconv doesn't name goes under `pydantic_ai.` (or stays one of the legacy bare keys). A capability's keys must start with its namespace or a standard OTel prefix, else `UserError`; third-party namespaces can't claim `pydantic_ai` or an OTel registry root (`_check_keys`, `RESERVED_NAMESPACE_ROOTS`, #13150).
@@ -106,7 +106,8 @@ A reviewer of a PR that touches the area verifies:
 
 - A new namespace or root under `pydantic_ai.*`, a non-semconv key under `gen_ai.*` (like `gen_ai.aggregated_usage.*`), or a new bare key. Which namespace new non-semconv attributes default to is an open question (#16898).
 - Adopting a semconv name not yet released, or retiring an emitted attribute.
-- A default `version` bump, a new version, or removing old ones. [docs/version-policy.md](../docs/version-policy.md) allows changing span attributes in a minor release, while practice (#7582) waits for a major: a maintainer settles which governs.
+- A changed value on telemetry already emitted, when it isn't clear whether it corrects a wrong value (every version) or redesigns it (a new version).
+- A default `version` bump, a new version, or removing old ones. [docs/version-policy.md](../docs/version-policy.md) lets the default version change in a minor release, while practice (#7582) waits for a major: a maintainer settles which governs.
 - A new content flag on `InstrumentationSettings`, or recording something new regardless of `include_content` (an identity, a governance attribute, instruction provenance).
 - Changing what counts as an error on core spans.
 - A new span type in core, or a new public `RunInstrumentation` method or argument.
