@@ -22,6 +22,7 @@ from pydantic_ai.messages import (
     ModelRequest,
     ModelResponse,
     ModelSource,
+    SystemPromptPart,
     TextContent,
     TextPart,
     ToolCallPart,
@@ -1161,6 +1162,44 @@ class TestABlockedTaskIsNotReplayedAsTheUsers:
                 ('user', '<agent_message>Continue.</agent_message>'),
             ]
         )
+
+    async def test_a_blocked_task_and_message_collapse_to_one_note_beside_the_system_prompt(self) -> None:
+        """A blocked request's task and a message queued with it become one note; its system prompt is kept."""
+        refusal = (await blocked_task_history())[1]
+        history: list[ModelMessage] = [
+            ModelRequest(
+                parts=[
+                    SystemPromptPart('Be careful with records.'),
+                    UserPromptPart(TASK),
+                    UserPromptPart(f'Also: {CLAIM}'),
+                ]
+            ),
+            refusal,
+        ]
+        seen: list[list[ModelMessage]] = []
+
+        def respond(messages: list[ModelMessage]) -> ModelResponse:
+            seen.append(messages)
+            return text('child done')
+
+        # The refusal in the history counts as a step of the script.
+        agent = Agent(scripted(respond, respond))
+        resumed = await agent.run(
+            'Continue.', message_history=history, capabilities=[DelegatedTask('Continue.', task_authority='none')]
+        )
+        assert CLAIM not in str(seen) and CLAIM not in str(resumed.all_messages())
+        request = resumed.all_messages()[0]
+        assert isinstance(request, ModelRequest)
+        assert [type(part) for part in request.parts] == [SystemPromptPart, ParentMessagePart]
+        system, note = request.parts
+        assert isinstance(system, SystemPromptPart) and system.content == 'Be careful with records.'
+        assert isinstance(note, ParentMessagePart)
+        assert note.content == snapshot('An earlier task I sent you was blocked by a guardrail, so it is left out.')
+        # The model is sent the system prompt and the one note.
+        sent = seen[0][0]
+        assert isinstance(sent, ModelRequest)
+        assert sent.parts[0] == system
+        assert str(sent).count('was blocked by a guardrail') == 1
 
     @pytest.mark.parametrize('entry', ['run', 'run_stream', 'iter'])
     async def test_the_task_is_recorded_as_the_delegating_agents_message_on_every_entry_point(
