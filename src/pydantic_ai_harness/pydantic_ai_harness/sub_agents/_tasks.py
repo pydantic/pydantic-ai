@@ -10,7 +10,7 @@ import os
 import re
 import sys
 import time
-from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Mapping, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Collection, Generator, Mapping, Sequence
 from contextlib import asynccontextmanager, contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field, fields, replace
@@ -401,6 +401,13 @@ def _update_index(directory: Path, entry: _IndexEntry) -> None:
     _write_index(directory, entries)
 
 
+def _unlink_saved(directory: Path, task_ids: Collection[str], entries: dict[str, _IndexEntry]) -> None:
+    """Delete the saved files of `task_ids`, then save `entries` as the index."""
+    for task_id in task_ids:
+        (directory / f'{task_id}.json').unlink(missing_ok=True)
+    _write_index(directory, entries)
+
+
 @dataclass(kw_only=True)
 class _IndexedReader:
     """Reads an owner's saved tasks, taking a settled task from `index` while its file is unchanged since indexed.
@@ -441,6 +448,17 @@ def _ancestry_loops(record: DelegationTask, tasks: Mapping[str, DelegationTask])
         ancestors.add(parent)
         parent = tasks[parent].parent_id
     return False
+
+
+async def _running_elsewhere(record: DelegationTask) -> bool:
+    """Whether a saved `running` task's process may still be running and saving it."""
+    return (
+        record.status == 'running'
+        and record.owner_pid is not None
+        and await to_thread.run_sync(
+            partial(process_running, record.owner_pid, since=datetime.fromtimestamp(record.started_at, UTC))
+        )
+    )
 
 
 async def _discover(directory: Path, *, read: Callable[[anyio.Path], Awaitable[DelegationTask]]) -> SavedTasks:
@@ -532,6 +550,8 @@ class DelegationTasks:
         self._index_lock = anyio.Lock()
         self._holding: set[str] = set()
         """Settling tasks whose history `save` keeps in memory until their observers have been told."""
+        self._deleted: set[str] = set()
+        """Tasks `delete` forgot, which a run still settling must not save again."""
         self._history_on_disk: dict[str, bytes] = {}
         """Each settled task whose history is kept in its saved file only, so idle histories don't fill memory.
 
@@ -646,9 +666,7 @@ class DelegationTasks:
             )
         for record in saved.tasks.values():
             if record.status == 'running':
-                if record.owner_pid is not None and await to_thread.run_sync(
-                    partial(process_running, record.owner_pid, since=datetime.fromtimestamp(record.started_at, UTC))
-                ):
+                if await _running_elsewhere(record):
                     # Its process still runs it and saves it, so this owner neither shows nor writes it.
                     continue
                 await self._settle_interrupted(record)
@@ -746,8 +764,10 @@ class DelegationTasks:
         """Atomically replace one child's persisted history.
 
         Once a settled task is saved, its history is kept in the file only: `history` reads it from there, and
-        a resume loads it back first.
+        a resume loads it back first. A task `delete` forgot is not saved again.
         """
+        if record.id in self._deleted:
+            return
         await self._write(record)
         if record.id not in self._holding:
             self._release(record)
@@ -795,7 +815,7 @@ class DelegationTasks:
 
     def _release(self, record: DelegationTask) -> None:
         """Keep a settled, saved task's history in its file only."""
-        if self.directory is not None and record.status == 'finished':
+        if self.directory is not None and record.status == 'finished' and record.id not in self._deleted:
             record.messages = []
             self._history_on_disk[record.id] = _digest(record)
 
@@ -820,6 +840,7 @@ class DelegationTasks:
         if self.directory is not None:
             await anyio.Path(self.directory).mkdir(parents=True, exist_ok=True)
         self.records[record.id] = record
+        self._deleted.discard(record.id)
         # Observers are told with its history, which it then keeps in the file only.
         with self._holding_history(record):
             await self.save(record)
@@ -1073,6 +1094,7 @@ class DelegationTasks:
             backgroundable=backgroundable,
         )
         self.records[record.id] = record
+        self._deleted.discard(record.id)
         return record
 
     def check_resume(self, task_id: str, *, conversation_id: str, agent_name: str) -> DelegationTask:
@@ -1174,6 +1196,48 @@ class DelegationTasks:
             await self.save(record)
         if cleanup.cancel_called:
             raise RuntimeError(f'Task {task_id} did not finish cancellation cleanup')
+
+    async def delete(self, conversation_id: str) -> list[str]:
+        """Cancel, drain and forget a deleted conversation's tasks, deleting their saved files; returns their IDs.
+
+        Its saved tasks this owner hasn't loaded are deleted too, except one another process is running.
+        """
+        records = [record for record in self.records.values() if record.conversation_id == conversation_id]
+        for record in records:
+            if record.status == 'running':
+                await self.cancel(record.id, user=False)
+        # A worker still settling its record would save it again.
+        await asyncio.gather(
+            *(worker for record in records if (worker := self._workers.get(record.id)) is not None),
+            return_exceptions=True,
+        )
+        task_ids = {record.id for record in records}
+        self._deleted |= task_ids
+        for task_id in task_ids:
+            del self.records[task_id]
+            self._history_on_disk.pop(task_id, None)
+        self._queued = {enqueue_id: queued for enqueue_id, queued in self._queued.items() if queued[0] not in task_ids}
+        if self.directory is not None:
+            for task_id in task_ids:
+                # A save already under way, which takes the lock before it yields, finishes first.
+                if (lock := self._save_locks.get(task_id)) is not None:
+                    async with lock:
+                        pass
+            async with self._index_lock:
+                task_ids |= await self._delete_saved(self.directory, conversation_id, task_ids)
+        return sorted(task_ids)
+
+    @staticmethod
+    async def _delete_saved(directory: Path, conversation_id: str, task_ids: set[str]) -> set[str]:
+        """Delete the saved files of `task_ids` and of `conversation_id`'s saved tasks no live process runs, returning the latter."""
+        reader = _IndexedReader(index=await to_thread.run_sync(_read_index, directory))
+        saved = await _discover(directory, read=reader)
+        live = {task_id for task_id, record in saved.tasks.items() if await _running_elsewhere(record)}
+        found = {task_id for task_id, record in saved.tasks.items() if record.conversation_id == conversation_id} - live
+        deleted = (task_ids | found) - live
+        entries = {task_id: entry for task_id, entry in reader.entries.items() if task_id not in deleted}
+        await to_thread.run_sync(_unlink_saved, directory, deleted, entries)
+        return found
 
     def reports(self, *, conversation_id: str, parent_id: str | None = None) -> list[DelegationTask]:
         """Settled background reports awaiting delivery to their own parent only."""

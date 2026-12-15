@@ -222,7 +222,8 @@ These are on from the start:
 - `observability`: traces to [Logfire](https://pydantic.dev/logfire), when you set a token
 
 Turn on more when you need them, such as `planning` (a todo list the model keeps for the
-conversation), `github`, `linear`, `notion`, `slack`, `google_workspace`, `logfire_mcp`,
+conversation), `memory` (notes the model keeps for later sessions in the
+same project), `github`, `linear`, `notion`, `slack`, `google_workspace`, `logfire_mcp`,
 `web_search` (keyless web search; your queries go to [Keenable](https://keenable.ai)),
 `browser` (a headless Chromium the model drives; it needs the `playwright` extra),
 and `macroscope` (local Macroscope code review with `/review`).

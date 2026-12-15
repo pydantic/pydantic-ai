@@ -13,6 +13,7 @@ from collections.abc import AsyncIterator
 from pathlib import Path
 
 import acp
+import httpx2
 import pytest
 from acp import schema
 from anyio import to_thread
@@ -36,6 +37,7 @@ from tests.conftest import IsStr
 from tests.harness.experimental.acp._acp_clients import RecordingClientBase
 from tests.harness.experimental.acp._wire import wire_agent
 from tests.pax.cli_runner import CliRunner
+from tests.pax.function_models import EnteredModel
 
 
 class ApprovingClient(RecordingClientBase):
@@ -1052,6 +1054,37 @@ async def test_acp_sub_agents_setting_controls_coder_delegation(tmp_path: Path) 
     assert 'SPARSE_CODER_RULE' in seen_instructions[2]
 
 
+async def test_acp_enters_and_closes_resolved_models(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A model Pax builds for the session's name is entered once for its turns and closed with the session.
+
+    Not a VCR test: a cassette records the requests sent, not whether the model was entered and closed.
+    """
+    built: list[EnteredModel] = []
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        yield 'done'
+
+    async def resolve(self: object, name: str) -> EnteredModel:
+        built.append(EnteredModel(stream_function=stream, model_name=name))
+        return built[-1]
+
+    monkeypatch.setattr(ModelResolver, 'resolve', resolve)
+    workspace = tmp_path / 'work'
+    workspace.mkdir()
+    store = SettingsStore(tmp_path / 'config.db')
+    store.set_workspace_trust(workspace, trusted=True)
+    async with open_acp_agent(
+        workspace=workspace, model='acme:gpt-5.6', store=store, usage_limits=UsageLimits()
+    ) as adapter:
+        async with wire_agent(adapter, ApprovingClient()) as (conn, _client):
+            await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
+            session = await conn.new_session(cwd=str(workspace), mcp_servers=[])
+            for _ in range(2):
+                await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('hi')])
+            assert [(model.entered, model.open) for model in built] == [(1, 1)]
+    assert [(model.entered, model.open) for model in built] == [(1, 0)]
+
+
 async def test_acp_resolves_plugin_model_provider_and_saved_model_settings(tmp_path: Path) -> None:
     """Plugin model providers apply, saved `/model settings` beat plugin capabilities, and `host.setting` sees ACP overrides."""
     workspace = tmp_path / 'work'
@@ -1252,6 +1285,8 @@ async def test_acp_strips_plugin_approval_handlers_so_client_approves_writes(tmp
 
 async def test_acp_session_holds_codex_provider(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Not a VCR test: entering and exiting the session's model sends no requests."""
+    # Bypass `track_httpx_clients`' per-test client cache so each provider gets its own distinct HTTP client.
+    monkeypatch.setattr('pydantic_ai.providers._oauth_provider.create_async_httpx2_client', httpx2.AsyncClient)
     store = SettingsStore(tmp_path / 'config.db')
     store.set_workspace_trust(tmp_path, trusted=True)
     store.plugins_dir.mkdir(parents=True)
@@ -1280,6 +1315,12 @@ async def test_acp_session_holds_codex_provider(tmp_path: Path, monkeypatch: pyt
             client = resolver.codex_providers['openai-codex'].client
             async with model:
                 pass
+            assert not client.is_closed()
+            work = await resolver.resolve('openai-codex@work:gpt-5')
+            assert isinstance(work, OpenAICodexModel)
+            work_client = resolver.codex_providers['openai-codex@work'].client
+            await resolver.codex_auth().forget('openai-codex@work')
+            assert work_client.is_closed()
             assert not client.is_closed()
             await conn.close_session(session_id=session.session_id)
             assert client.is_closed()

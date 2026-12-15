@@ -278,12 +278,17 @@ class _CommandRule(NamedTuple):
     loose: list[str]
 
 
-def _as_data(rule: PermissionRule[Any] | None) -> PermissionRule[Any] | None:
-    """`rule` for a match inside quoted text, which may only be data such as a commit message: a deny asks instead."""
-    return replace(rule, verdict='ask') if rule is not None and rule.verdict == 'deny' else rule
+def _as_data(rule: PermissionRule[Any] | None, *, strict: bool) -> PermissionRule[Any] | None:
+    """`rule` for a match inside quoted text, which may only be data such as a commit message: a deny asks instead.
+
+    A `strict` deny stays a deny, so that no approval can run what it refuses.
+    """
+    return replace(rule, verdict='ask') if rule is not None and rule.verdict == 'deny' and not strict else rule
 
 
-def _segment_rule(rules: Sequence[_CommandRule], segment: _Segment, *, assigned: bool) -> PermissionRule[Any] | None:
+def _segment_rule(
+    rules: Sequence[_CommandRule], segment: _Segment, *, assigned: bool, strict: bool
+) -> PermissionRule[Any] | None:
     """The strictest rule matching one simple command: allow rules by prefix, others in its words or a quoted one.
 
     With `assigned`, also in its words with each `name=value` split, as `_assigned` does.
@@ -293,12 +298,12 @@ def _segment_rule(rules: Sequence[_CommandRule], segment: _Segment, *, assigned:
     quoted = [_loose([word]) for word in segment.words if _LOOSE_SPLIT.search(word)]
     if assigned and any('=' in word for word in segment.words):
         quoted.append(_assigned(segment.words))
-    matched = (_match(parsed, segment, readings, quoted) for parsed in rules)
+    matched = (_match(parsed, segment, readings, quoted, strict=strict) for parsed in rules)
     return _strictest(rule for rule in matched if rule is not None)
 
 
 def _match(
-    parsed: _CommandRule, segment: _Segment, readings: Iterable[list[str]], quoted: Iterable[list[str]]
+    parsed: _CommandRule, segment: _Segment, readings: Iterable[list[str]], quoted: Iterable[list[str]], *, strict: bool
 ) -> PermissionRule[Any] | None:
     """What `parsed` makes of one simple command: its rule, the rule as for data, or `None`."""
     if parsed.rule.verdict == 'allow':
@@ -307,7 +312,7 @@ def _match(
     if any(_contains(reading, parsed.words) for reading in readings):
         return parsed.rule
     if any(_contains(parts, parsed.loose) for parts in quoted):
-        return _as_data(parsed.rule)
+        return _as_data(parsed.rule, strict=strict)
     return None
 
 
@@ -339,7 +344,13 @@ def _globbed_name(segments: Iterable[_Segment]) -> bool:
 
 
 def _unsplittable_rule(
-    rules: Sequence[PermissionRule[Any]], command: str, *, expands: bool, assigned: bool, posix: bool = True
+    rules: Sequence[PermissionRule[Any]],
+    command: str,
+    *,
+    expands: bool,
+    assigned: bool,
+    strict: bool,
+    posix: bool = True,
 ) -> PermissionRule[Any] | None:
     """Match a command too complex to split word by word, quotes removed; no rule allows it.
 
@@ -358,24 +369,46 @@ def _unsplittable_rule(
             rule for rule, rule_words in restrictive if any(_contains(reading, rule_words) for reading in readings)
         )
 
-    everywhere = _as_data(strictest_in(re.sub(r'[\'"\\]', '', command)))
+    everywhere = _as_data(strictest_in(re.sub(r'[\'"\\]', '', command)), strict=strict)
     found = _strictest(rule for rule in (strictest_in(_unquoted(command)), everywhere) if rule is not None)
     return found or (_UNSPLITTABLE_RULE if expands else None)
 
 
+_OVERSIZED_DENY_RULE = PermissionRule[Any](
+    'deny', reason='The command is too long to check against the managed deny rules; shorter commands can be checked.'
+)
+
+
+def _oversized_rule(rules: Sequence[PermissionRule[Any]], *, strict: bool) -> PermissionRule[Any] | None:
+    """The rule deciding a command too long to split: it asks under ask or deny rules, and a `strict` deny refuses.
+
+    A person asked about it might not see the denied program, so no approval can run what a `strict` deny names.
+    """
+    if not _restricts(rules):
+        return None
+    if strict and any(rule.verdict == 'deny' for rule in rules):
+        return _OVERSIZED_DENY_RULE
+    return _UNSPLITTABLE_RULE
+
+
 def _command_rule(
-    rules: Sequence[PermissionRule[Any]], command: str, *, posix: bool, assigned: bool = False
+    rules: Sequence[PermissionRule[Any]], command: str, *, posix: bool, assigned: bool = False, strict: bool = False
 ) -> PermissionRule[Any] | None:
-    """The rule deciding a shell command: the strictest any simple command matches, `'allow'` only if all do."""
+    """The rule deciding a shell command: the strictest any simple command matches, `'allow'` only if all do.
+
+    With `strict`, a deny matched only inside quoted text stays a deny instead of asking.
+    """
     if len(command) > COMMAND_LIMIT:
-        return _UNSPLITTABLE_RULE if _restricts(rules) else None
+        return _oversized_rule(rules, strict=strict)
     segments = _segments(command) if posix else None
     if segments is None:
-        return _unsplittable_rule(rules, command, expands=_expands(command), assigned=assigned, posix=posix)
+        return _unsplittable_rule(
+            rules, command, expands=_expands(command), assigned=assigned, strict=strict, posix=posix
+        )
     if _globbed_name(segments):
-        return _unsplittable_rule(rules, command, expands=True, assigned=assigned)
+        return _unsplittable_rule(rules, command, expands=True, assigned=assigned, strict=strict)
     parsed = [_CommandRule(rule, words := _words(rule.command or ''), _loose(words)) for rule in rules]
-    deciders = [_segment_rule(parsed, segment, assigned=assigned) for segment in segments]
+    deciders = [_segment_rule(parsed, segment, assigned=assigned, strict=strict) for segment in segments]
     restrictive = _strictest(rule for rule in deciders if rule is not None and rule.verdict != 'allow')
     if restrictive is not None or None in deciders:
         return restrictive
@@ -408,8 +441,11 @@ def decide(
     command_arg: str | None,
     args: Mapping[str, Any],
     posix: bool,
+    strict: bool = False,
 ) -> PermissionRule[Any] | None:
     """The rule deciding a call to a tool `rules` all apply to, or `None` when no rule does.
+
+    With `strict`, as for managed rules, a deny matched only inside quoted text in `command` stays a deny.
 
     An allow rule that globs the shell command argument (`command_arg`) is skipped: only `command` splits a command.
     With `posix=False`, for a Windows workspace, a command is never split, since PowerShell quotes differently.
@@ -423,7 +459,7 @@ def decide(
     found = [rule for rule in applicable if rule.command is None]
     command_rules = [rule for rule in applicable if rule.command is not None]
     if command is not None and command_rules:
-        decided = _command_rule(command_rules, command, posix=posix)
+        decided = _command_rule(command_rules, command, posix=posix, strict=strict)
         if decided is not None:
             found.append(decided)
     return _strictest(found)
