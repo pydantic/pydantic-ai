@@ -19,7 +19,7 @@ from pydantic_ai_pax.config.api_keys import KeyReference, resolve_key, save_key_
 from pydantic_ai_pax.config.credential_store import load_credentials
 from pydantic_ai_pax.models.profiles import key_name, parse_model
 from pydantic_ai_pax.openrouter_auth import OpenRouterAuth
-from pydantic_ai_pax.plugins.keys import choose_key
+from pydantic_ai_pax.plugins.keys import pick_key
 from pydantic_ai_pax.ui.menus.dialogs import command_dialogs
 from pydantic_ai_pax.ui.menus.menu_worker import menu_key, run_worker
 from pydantic_ai_pax.ui.menus.slash_search import slash_search
@@ -133,9 +133,11 @@ async def prompt_connection(*, console: Console, account: str = 'openrouter') ->
         return None
     if method.item.value == 'browser':
         return Connection(token=await OpenRouterAuth(console=console).login())
-    token = await choose_key(
+    token = await pick_key(
         name=key_name(account), label='OpenRouter API key (https://openrouter.ai/keys)', dialogs=command_dialogs()
     )
+    if token == '':
+        raise ValueError('An OpenRouter API key is required.')
     return None if token is None else Connection(token=token)
 
 

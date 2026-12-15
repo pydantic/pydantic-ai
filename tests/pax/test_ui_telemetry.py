@@ -433,7 +433,7 @@ async def test_settings_and_keys_record_names_not_secrets(
             raise NotImplementedError
 
     script_command_dialogs(monkeypatch, [Type(text='third-secret'), Back()])
-    with pytest.warns(PydanticAIDeprecationWarning):
+    with pytest.warns(PydanticAIDeprecationWarning, match=r'`prompt_api_key` is deprecated, use `choose_key`'):
         assert await prompt_api_key(prompt=Unused(), label='API key value') == 'third-secret'  # pyright: ignore[reportDeprecated]
         assert await prompt_api_key(prompt=Unused(), label='API key value') is None  # pyright: ignore[reportDeprecated]
     assert recorded(exporter) == [

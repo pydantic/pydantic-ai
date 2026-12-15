@@ -144,14 +144,14 @@ async def pick_key(
     check: Callable[[str], None] = lambda value: None,
     optional: bool = False,
 ) -> KeyReference | Literal[''] | None:
-    """`choose_key`, also offering no key when `optional`; `''` is that answer."""
+    """`choose_key`, also offering no key when `optional`; `''` is that answer, or an empty typed value."""
     # The key's name, not `label`: a caller's label can hold free text, such as the reason a model gave.
     with telemetry.span('key prompt', key_name=name) as span:
         placeholder = f'Paste the token; it is saved in /keys as {name}'
         choice = await ask_key(label=label, dialogs=dialogs, placeholder=placeholder, optional=optional)
         span.set('answer', answer_kind(choice))
     if not choice:
-        return '' if optional and choice is not None else None
+        return None if choice is None else ''
     keys = await to_thread.run_sync(load_keys, abandon_on_cancel=True)
     if isinstance(choice, KeyReference):
         if choice.name in keys:  # Deleted since the picker opened: saving the reference reports it.

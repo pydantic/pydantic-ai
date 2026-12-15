@@ -16,6 +16,8 @@ from pydantic_ai_pax.ui.menus import set_menu
 from tests.pax.dialog_script import Answer, Back, Pick, Type, script_command_dialogs
 from tests.pax.menu_script import QUIET, make_context
 
+DEPRECATED = r'`prompt_api_key` is deprecated, use `choose_key`'
+
 
 class Prompt:
     def __init__(self, *, values: list[str | BaseException]) -> None:
@@ -105,7 +107,7 @@ async def test_deprecated_prompt_without_saved_keys_asks_for_a_masked_value(
     monkeypatch: pytest.MonkeyPatch, answer: Answer, expected: str | None
 ) -> None:
     dialogs = script_command_dialogs(monkeypatch, [answer])
-    with pytest.warns(PydanticAIDeprecationWarning, match='use `choose_key`'):
+    with pytest.warns(PydanticAIDeprecationWarning, match=DEPRECATED):
         assert await api_keys.prompt_api_key(prompt=Prompt(values=[]), label='Key') == expected  # pyright: ignore[reportDeprecated]
     [asked] = dialogs.asked
     assert (asked.kind, asked.title, asked.secret) == ('text', 'Key', True)
@@ -127,7 +129,7 @@ async def test_deprecated_prompt_picks_by_name(
 ) -> None:
     api_keys.save_key(name='KEY', value='saved-secret')
     dialogs = script_command_dialogs(monkeypatch, answers)
-    with pytest.warns(PydanticAIDeprecationWarning):
+    with pytest.warns(PydanticAIDeprecationWarning, match=DEPRECATED):
         result = await api_keys.prompt_api_key(prompt=Prompt(values=[]), label='Key', optional=optional)  # pyright: ignore[reportDeprecated]
     if isinstance(result, api_keys.KeyReference):
         assert result.name == 'KEY'

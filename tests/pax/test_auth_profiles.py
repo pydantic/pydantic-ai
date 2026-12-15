@@ -30,7 +30,7 @@ from pydantic_ai_pax.app import create_stock_agent
 from pydantic_ai_pax.auth import CodexAuth, CodexCredentials, login_command
 from pydantic_ai_pax.cli.command_context import CommandContext
 from pydantic_ai_pax.config import Settings
-from pydantic_ai_pax.config.api_keys import KeyReference, key_users, save_key, save_key_connection
+from pydantic_ai_pax.config.api_keys import KeyReference, key_users, load_keys, save_key, save_key_connection
 from pydantic_ai_pax.config.credential_store import (
     credentials_path,
     load_credentials,
@@ -171,9 +171,15 @@ async def test_a_core_provider_profile_saves_a_key(
         'empty': [Pick(value='enter'), Type(text=' ')],
     }
     dialogs = script_command_dialogs(monkeypatch, replies[answer])
-    message = await login_command(['openai@work'], codex=CodexAuth(Console(file=io.StringIO())))
+    codex = CodexAuth(Console(file=io.StringIO()))
+    if answer == 'empty':
+        with pytest.raises(ValueError, match='An API key is required for openai@work'):
+            await login_command(['openai@work'], codex=codex)
+        assert load_credentials(account='openai@work') is None
+        return
+    message = await login_command(['openai@work'], codex=codex)
     assert dialogs.asked[0].title == 'openai API key for openai@work'
-    if answer in ('cancel', 'empty'):
+    if answer == 'cancel':
         assert message == 'Sign-in cancelled.'
         assert isinstance(message, SignInCancelled)
         assert load_credentials(account='openai@work') is None
@@ -268,6 +274,31 @@ async def test_connection_profiles_reuse_the_connection_prompt(
     assert built.model_name == 'openai/x'
     assert isinstance(built.client, AsyncAnthropic | AsyncOpenAI)
     assert built.client.api_key == ('or-key' if provider == 'openrouter' else 'lab-key')
+
+
+@pytest.mark.parametrize('provider', ['openrouter', 'openai-compatible'])
+async def test_a_connection_profiles_typed_key_is_saved_under_its_own_name(
+    monkeypatch: pytest.MonkeyPatch, provider: str
+) -> None:
+    script_command_dialogs(monkeypatch, [Type(text='lab-key')])
+    if provider == 'openrouter':
+        method = iter(['down', 'enter'])
+        monkeypatch.setattr(openrouter, 'menu_key', lambda: next(method))
+    else:
+
+        class Prompt:
+            async def prompt_async(self, label: str) -> str:
+                return 'http://lab:8000/v1'
+
+        monkeypatch.setattr(compatible, 'PromptSession', Prompt)
+    message = await login_command([f'{provider}@lab'], codex=CodexAuth(Console(file=io.StringIO())))
+    assert message.startswith(f'{provider}@lab connected')
+    name = f'{provider.replace("-", "_").upper()}_LAB'
+    assert load_keys()[name].get_secret_value() == 'lab-key'
+    build = openrouter.model if provider == 'openrouter' else compatible.model
+    built = build(f'{provider}@lab:openai/x')
+    assert isinstance(built.client, AsyncOpenAI)
+    assert built.client.api_key == 'lab-key'
 
 
 @pytest.mark.parametrize('provider', ['openrouter', 'openai-compatible', 'anthropic-compatible', 'vllm'])

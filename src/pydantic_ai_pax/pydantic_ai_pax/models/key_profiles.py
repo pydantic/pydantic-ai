@@ -24,7 +24,7 @@ from pydantic_ai_pax.config.api_keys import KeyReference, load_keys, resolve_key
 from pydantic_ai_pax.config.credential_store import load_credentials, storage_summary
 from pydantic_ai_pax.models import COMPATIBLE, CONNECTIONS, DEPRECATED_CONNECTIONS, SignInCancelled, hosted
 from pydantic_ai_pax.models.profiles import account, key_name, parse_model
-from pydantic_ai_pax.plugins.keys import choose_key
+from pydantic_ai_pax.plugins.keys import pick_key
 from pydantic_ai_pax.plugins.menus import Dialogs
 from pydantic_ai_pax.ui.menus.dialogs import command_dialogs
 
@@ -121,9 +121,11 @@ async def login(*, provider: str, profile: str | None, console: Console, dialogs
             raise ValueError(f'Connect {name} in the terminal: /login {name}.')
         saved = await _connect(provider=provider, name=name, console=console)
     else:
-        token = await choose_key(
+        token = await pick_key(
             name=key_name(name), label=f'{provider} API key for {name}', dialogs=dialogs or command_dialogs()
         )
+        if token == '':
+            raise ValueError(f'An API key is required for {name}.')
         saved = token is not None and await _save_token(provider=provider, name=name, token=token)
     if not saved:
         return SignInCancelled('Sign-in cancelled.')

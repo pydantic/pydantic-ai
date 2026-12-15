@@ -63,6 +63,9 @@ async def test_connect(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome:
     if outcome == 'args':
         with pytest.raises(ValueError, match='Usage'):
             await openrouter.connect(context, ['secret'], console=QUIET)
+    elif outcome == 'empty':
+        with pytest.raises(ValueError, match='An OpenRouter API key is required'):
+            await openrouter.connect(context, [], console=QUIET)
     else:
         result = await openrouter.connect(context, [], console=QUIET)
         assert result == ('Saved model. Applied.' if outcome == 'ok' else 'Connection cancelled.')
