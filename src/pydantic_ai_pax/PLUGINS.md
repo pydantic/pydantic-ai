@@ -2987,8 +2987,9 @@ prompt. What `/model settings` saved for that model, such as its effort, tempera
 `custom_params` entry like `store: false`, applies to every consultation, beneath the advisor's own
 `max_tokens`. An `anthropic:` or `openrouter:` advisor with no key, endpoint, or account saved for
 it is the exception: Pax leaves that name to core, so the provider's own advisor tool can run, and
-when it is consulted as a separate request instead, its saved settings don't apply yet (#18177). A name Pax cannot build, such as a chain that no longer exists, fails the prompt with an
-error that names the model and `/plugins configure advisor`. `/plugins add` with
+when it is consulted as a separate request instead, its saved settings don't apply yet (#18177).
+A name Pax cannot build, such as a chain that no longer exists, fails the prompt with an error
+that names the model and `/plugins configure advisor`. `/plugins add` with
 `pydantic_ai_harness.advisor:Advisor` would instead build the model from environment variables
 alone.
 

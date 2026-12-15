@@ -16,7 +16,7 @@ from dataclasses import dataclass
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from pydantic_ai.capabilities import AgentCapability
+from pydantic_ai.capabilities import AbstractCapability, AgentCapability
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.models import Model
 from pydantic_ai.models.wrapper import WrapperModel
@@ -26,7 +26,6 @@ from pydantic_ai_harness.advisor import Advisor
 from pydantic_ai_pax.models.profiles import parse_model
 from pydantic_ai_pax.plugins import DepsT, Plugin, SessionStart
 from pydantic_ai_pax.plugins.menus import FieldRow, ModelFieldSource, SettingsMenu
-from pydantic_ai_pax.runtime.session import WorkspacelessCapability
 from pydantic_ai_pax.ui.menus.field_menu import shown
 from pydantic_ai_pax.ui.rendering import theme
 
@@ -63,10 +62,10 @@ class AdvisorPlugin(Plugin[AdvisorSettings, DepsT]):
     def get_capabilities(self) -> Sequence[AgentCapability[DepsT]]:
         if self.settings.model is None:
             return ()
-        return (WorkspacelessCapability[DepsT](self._for_run),)
+        return (_RunAdvisor[DepsT](self),)
 
-    async def _for_run(self, _ctx: RunContext[DepsT]) -> Advisor[DepsT]:
-        # Resolved per run, so a key or sign-in changed in `/keys` or `/login` reaches the next prompt.
+    async def advisor(self) -> Advisor[DepsT]:
+        """Harness `Advisor` on the model resolved now, so a key or sign-in changed in `/keys` or `/login` reaches the next prompt."""
         name = self.settings.model
         assert name is not None, '`get_capabilities` binds nothing without a model'
         try:
@@ -83,6 +82,20 @@ class AdvisorPlugin(Plugin[AdvisorSettings, DepsT]):
     async def on_session_start(self, event: SessionStart) -> None:
         if self.settings.model is None:
             self.host.console.print(NO_MODEL, style=theme.color(theme.WARNING), markup=False)
+
+
+@dataclass
+class _RunAdvisor(AbstractCapability[DepsT]):
+    """`AdvisorPlugin.advisor` for each run.
+
+    Code mode can't see what this builds before the run and trusts it, so it must bind no `FileSystem`,
+    `Permissions` or tool guard.
+    """
+
+    plugin: AdvisorPlugin[DepsT]
+
+    async def for_run(self, ctx: RunContext[DepsT]) -> AbstractCapability[DepsT]:
+        return await (await self.plugin.advisor()).for_run(ctx)
 
 
 @dataclass(init=False)

@@ -4,6 +4,7 @@ Not VCR tests: every model is a `FunctionModel` or `TestModel`, so nothing reach
 """
 
 import io
+from collections.abc import AsyncIterator
 from pathlib import Path
 
 import pytest
@@ -28,8 +29,12 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.usage import RequestUsage
 from pydantic_ai_pax import DEFAULT_PLUGINS
+from pydantic_ai_pax.app import STOCK_PLUGINS, create_stock_agent
 from pydantic_ai_pax.builtin_plugins.advisor import NO_MODEL, AdvisorPlugin, AdvisorSettings
+from pydantic_ai_pax.cli import headless
 from pydantic_ai_pax.commands import Commands
+from pydantic_ai_pax.config import Settings
+from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.models.resolver import ModelResolver
 from pydantic_ai_pax.plugins import ModelProvider, PluginHost, SessionStart, load_plugin
@@ -151,6 +156,29 @@ async def test_the_advisor_model_s_saved_settings_reach_each_consultation() -> N
     await Agent(FunctionModel(consulting), deps_type=type(None), capabilities=capabilities).run('Fix the bug')
 
     assert seen == [{'temperature': 0.2, 'timeout': 30, 'extra_body': {'store': False}}]
+
+
+@pytest.mark.parametrize('code_mode', [False, True], ids=['tools', 'code-mode'])
+async def test_the_advisor_tool_reaches_the_model_in_code_mode_too(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, code_mode: bool
+) -> None:
+    """Code mode mounts only guards and trusted capabilities beside its own tools; the advisor must still reach the model."""
+    tools: list[str] = []
+
+    async def respond(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        tools.extend(tool.name for tool in info.function_tools)
+        yield 'ok'
+
+    coder = next(plugin for plugin in STOCK_PLUGINS if plugin.id == 'coder')
+    advisor = DECLARATION.model_copy(update={'enabled': True, 'settings': {'model': 'test:wise'}})
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(headless, 'create_agent', lambda: create_stock_agent(FunctionModel(stream_function=respond)))
+    monkeypatch.setattr(headless, 'STOCK_PLUGINS', (coder, advisor))
+    store = SettingsStore(tmp_path / 'config.db')
+    store.set_workspace_trust(tmp_path, trusted=True)
+    settings = Settings(model=None, code_mode=code_mode)
+    assert await headless.run_headless(text='Hi', settings=settings, store=store, project=ProjectSettings()) == 0
+    assert 'advisor' in tools
 
 
 async def test_a_name_pax_leaves_to_core_stays_a_name() -> None:
