@@ -1815,7 +1815,7 @@ A `LiveSession` is one live session:
 | `watchers` | how many `watch()` calls have not stopped yet |
 | `watch()` | count a watcher, such as a browser showing it, until you call the function it returns; a watched session is never closed for being idle |
 | `send_input(text, images=())` | enter `text` at its prompt, with `images` attached, as its `host.send_input` does |
-| `send_message(text, sender=, steer=False)` | deliver `text` as the peer `sender`'s words with no authority, never as typed input: `'started'` on an idle session, else `'queued'` until its run would end, or `'steered'` into its next model request. Raises `RuntimeError` where it takes no messages (a line prompt, or `sessions.accept_messages` off) and `ValueError` for blank or oversized text or a full queue |
+| `send_message(text, sender=, steer=False)` | deliver `text` as the peer `sender`'s words with no authority, never as typed input: `'started'` on an idle session, else `'queued'` until its run would end, or `'steered'` into its next model request. Raises `RuntimeError` where it takes no messages (a line-mode or headless prompt, or `sessions.accept_messages` off) and `ValueError` for blank or oversized text or a full queue |
 | `interrupt()` | cancel its running turn or command; `False` when nothing was running |
 | `await complete(text)` | what Tab offers at its prompt for `text` |
 

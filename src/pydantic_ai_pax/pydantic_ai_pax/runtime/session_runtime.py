@@ -1686,13 +1686,13 @@ class SessionRuntime(Generic[DepsT, OutputT]):
 
     @property
     def can_wake(self) -> bool:
-        """Whether this runtime can wake an idle prompt loop (`False` when reading a line-mode prompt)."""
+        """Whether this runtime can wake an idle prompt loop (`False` for a line-mode or headless prompt)."""
         if self.terminal is not None and self.terminal.lines:
             return False
         return not (self.prompt is not None and self.editor is None)
 
     def wake(self) -> bool:
-        """Wake an idle prompt loop for an automated turn; `False` when reading a line-mode prompt."""
+        """Wake an idle prompt loop for an automated turn; `False` for a line-mode or headless prompt."""
         if not self.can_wake:
             return False
         self._wake_requested = True
