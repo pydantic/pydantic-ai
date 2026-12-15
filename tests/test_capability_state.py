@@ -6,6 +6,7 @@ shows, so they drive `Agent.run` with a `FunctionModel`.
 
 from __future__ import annotations
 
+import contextvars
 import inspect
 import itertools
 import threading
@@ -19,7 +20,13 @@ import anyio.lowlevel
 import pytest
 
 from pydantic_ai import Agent, AgentRunResult, RunContext
-from pydantic_ai.capabilities import AbstractCapability, CapabilityState, CombinedCapability, WrapperCapability
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    CapabilityState,
+    CombinedCapability,
+    DynamicCapability,
+    WrapperCapability,
+)
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     ModelMessage,
@@ -64,7 +71,7 @@ def _calls(tool_name: str, times: int):
 
 
 @dataclass
-class CallCounter(AbstractCapability[Any]):
+class CallCounter(AbstractCapability[None]):
     """Counts the tool calls of each run, and reports the count when the run ends."""
 
     reports: dict[str, int] = field(default_factory=dict[str, int])
@@ -76,14 +83,14 @@ class CallCounter(AbstractCapability[Any]):
     counts: ClassVar[CapabilityState[Counts]] = CapabilityState(Counts)
 
     async def after_tool_execute(
-        self, ctx: RunContext[Any], *, call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, Any], result: Any
+        self, ctx: RunContext[None], *, call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, Any], result: Any
     ) -> Any:
         counts = self.counts(ctx)
         assert_type(counts, CallCounter.Counts)
         counts.calls += 1
         return result
 
-    async def after_run(self, ctx: RunContext[Any], *, result: AgentRunResult[Any]) -> AgentRunResult[Any]:
+    async def after_run(self, ctx: RunContext[None], *, result: AgentRunResult[str]) -> AgentRunResult[str]:
         assert isinstance(ctx.prompt, str)
         self.reports[ctx.prompt] = self.counts(ctx).calls
         return result
@@ -131,7 +138,7 @@ async def test_concurrent_runs_of_one_agent_have_their_own_state() -> None:
 
 
 @dataclass
-class Tally(AbstractCapability[Any]):
+class Tally(AbstractCapability[None]):
     """Counts its activations in run-scoped and activation-scoped state, logging what each hook reads."""
 
     log: list[str] = field(default_factory=list[str])
@@ -144,7 +151,7 @@ class Tally(AbstractCapability[Any]):
     run_counts: ClassVar[CapabilityState[Counts]] = CapabilityState(Counts)
     activation_counts: ClassVar[CapabilityState[Counts]] = CapabilityState(Counts, scope='activation')
 
-    async def on_activate(self, ctx: RunContext[Any]) -> None:
+    async def on_activate(self, ctx: RunContext[None]) -> None:
         run, activation = self.run_counts(ctx), self.activation_counts(ctx)
         run.activations += 1
         activation.activations += 1
@@ -153,10 +160,10 @@ class Tally(AbstractCapability[Any]):
             self.fail_activate -= 1
             raise RuntimeError(f'{self.id} cannot activate')
 
-    async def on_deactivate(self, ctx: RunContext[Any]) -> None:
+    async def on_deactivate(self, ctx: RunContext[None]) -> None:
         self.log.append(f'{self.id}: deactivate activation={self.activation_counts(ctx).activations}')
 
-    async def after_run(self, ctx: RunContext[Any], *, result: AgentRunResult[Any]) -> AgentRunResult[Any]:
+    async def after_run(self, ctx: RunContext[None], *, result: AgentRunResult[str]) -> AgentRunResult[str]:
         run, activation = self.run_counts(ctx), self.activation_counts(ctx)
         self.log.append(f'{self.id}: after_run run={run.activations} activation={activation.activations}')
         return result
@@ -181,7 +188,7 @@ async def test_activation_state_starts_fresh_when_a_capability_is_loaded_again()
     Run-scoped state carries on, so a limit kept there can't be reset by unloading and reloading.
     """
     log: list[str] = []
-    group = CombinedCapability[Any](
+    group = CombinedCapability[None](
         [Tally(log=log, id='one'), Tally(log=log, id='two', fail_activate=1)],
         id='group',
         description='A group.',
@@ -227,7 +234,7 @@ async def test_a_wrapped_capability_drops_its_activation_state_when_the_wrapper_
 
 
 @dataclass
-class Copying(AbstractCapability[Any]):
+class Copying(AbstractCapability[None]):
     """A capability whose `for_run` copy keeps the toolset it was built with, which holds the original instance."""
 
     @dataclass
@@ -238,23 +245,23 @@ class Copying(AbstractCapability[Any]):
     requests: ClassVar[CapabilityState[Requests]] = CapabilityState(Requests)
 
     def __post_init__(self) -> None:
-        self.toolset = FunctionToolset[Any](id='copying')
+        self.toolset = FunctionToolset[None](id='copying')
         capability = self
 
         @self.toolset.tool
-        def requests_seen(ctx: RunContext[Any]) -> str:
+        def requests_seen(ctx: RunContext[None]) -> str:
             requests = capability.requests(ctx)
             return f'seen={requests.seen} seeded={requests.seeded}'
 
-    def get_toolset(self) -> FunctionToolset[Any]:
+    def get_toolset(self) -> FunctionToolset[None]:
         return self.toolset
 
-    async def for_run(self, ctx: RunContext[Any]) -> Copying:
+    async def for_run(self, ctx: RunContext[None]) -> Copying:
         self.requests(ctx).seeded = True
         return copy(self)
 
     async def before_model_request(
-        self, ctx: RunContext[Any], request_context: ModelRequestContext
+        self, ctx: RunContext[None], request_context: ModelRequestContext
     ) -> ModelRequestContext:
         self.requests(ctx).seen += 1
         return request_context
@@ -269,6 +276,85 @@ async def test_a_for_run_copy_and_the_instance_it_was_made_from_share_state() ->
     assert result.output == 'seen=2 seeded=True'
 
 
+@dataclass
+class Registered(AbstractCapability[None]):
+    """A capability whose `for_run` makes a copy, so registering one instance twice makes two."""
+
+    @dataclass
+    class Requests:
+        seen: int = 0
+
+    requests: ClassVar[CapabilityState[Requests]] = CapabilityState(Requests)
+
+    reports: list[int] = field(default_factory=list[int])
+
+    async def for_run(self, ctx: RunContext[None]) -> Registered:
+        return copy(self)
+
+    async def before_model_request(
+        self, ctx: RunContext[None], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        self.requests(ctx).seen += 1
+        return request_context
+
+    async def after_run(self, ctx: RunContext[None], *, result: AgentRunResult[str]) -> AgentRunResult[str]:
+        self.reports.append(self.requests(ctx).seen)
+        return result
+
+
+async def test_reading_state_through_an_instance_registered_twice_raises_while_two_copies_are_live() -> None:
+    registered = Registered()
+    agent = Agent(FunctionModel(_calls('by_original', 1)), capabilities=[registered, registered])
+
+    @agent.tool
+    def by_original(ctx: RunContext[None]) -> str:
+        return str(registered.requests(ctx).seen)
+
+    with pytest.raises(UserError) as exc_info:
+        await agent.run('hi')
+    assert str(exc_info.value) == snapshot(
+        "`Registered` is registered more than once in this run, and `for_run` made a copy for each, so its `CapabilityState` can't tell which one the original instance means: read it through the copy's own `ctx` hooks, or register the instance once."
+    )
+
+
+async def test_each_copy_of_an_instance_registered_twice_reads_its_own_state() -> None:
+    registered = Registered()
+    agent = Agent(FunctionModel(_calls('ping', 1)), capabilities=[registered, registered])
+
+    @agent.tool_plain
+    def ping() -> str:
+        return 'pong'
+
+    await agent.run('hi')
+
+    # Each copy counted the two model requests itself, and reported them from its own hook.
+    assert registered.reports == [2, 2]
+
+
+async def test_a_per_step_capability_copied_again_on_a_later_step_keeps_one_live_copy() -> None:
+    registered = Registered(id='registered', description='Counts requests.', defer_loading=True)
+    seen_by_tool: list[int] = []
+
+    def factory(ctx: RunContext[None]) -> AbstractCapability[None] | None:
+        # Dropped on the second step and returned again on the third, so `for_run` copies it twice.
+        return None if ctx.run_step == 1 else registered
+
+    agent = Agent(FunctionModel(_calls('ping', 3)), capabilities=[DynamicCapability[None](factory, per_run_step=True)])
+
+    @agent.tool
+    def ping(ctx: RunContext[None]) -> str:
+        # Through the original instance, which the copy of the current step stands in for.
+        requests = registered.requests(ctx)
+        requests.seen += 1
+        seen_by_tool.append(requests.seen)
+        return 'pong'
+
+    await agent.run('hi')
+
+    # No call raised for two live copies: only one exists at a time.
+    assert len(seen_by_tool) == 3
+
+
 async def test_reading_state_outside_a_run_raises() -> None:
     counter = CallCounter()
     ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
@@ -278,11 +364,11 @@ async def test_reading_state_outside_a_run_raises() -> None:
 
 
 async def test_reading_state_after_the_run_ended_raises() -> None:
-    contexts: list[RunContext[Any]] = []
+    contexts: list[RunContext[None]] = []
 
     @dataclass
     class Keeper(CallCounter):
-        async def before_run(self, ctx: RunContext[Any]) -> None:
+        async def before_run(self, ctx: RunContext[None]) -> None:
             contexts.append(ctx)
 
     keeper = Keeper()
@@ -297,19 +383,19 @@ async def test_for_run_outside_a_run_needs_no_state() -> None:
 
     A unit test: inside a run the context always holds the run's state.
     """
-    capability = CombinedCapability[Any]([Copying(), CallCounter()])
+    capability = CombinedCapability[None]([Copying(), CallCounter()])
     ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
 
     with pytest.raises(UserError, match=r'`Copying.requests` is only available during an agent run'):
         await capability.for_run(ctx)
-    assert await CombinedCapability[Any]([CallCounter()]).for_run(ctx) is not None
+    assert await CombinedCapability[None]([CallCounter()]).for_run(ctx) is not None
 
 
 def test_state_must_be_declared_as_a_class_var() -> None:
     with pytest.raises(RuntimeError) as exc_info:
 
         @dataclass
-        class Misdeclared(AbstractCapability[Any]):
+        class Misdeclared(AbstractCapability[None]):
             counts: CapabilityState[int] = CapabilityState(int)
 
     # Python 3.11 wraps an error raised in `__set_name__` in a `RuntimeError`.
@@ -333,7 +419,7 @@ def test_state_is_not_configuration() -> None:
 
 
 @dataclass
-class Notebook(AbstractCapability[Any]):
+class Notebook(AbstractCapability[None]):
     """Tools write in `pages` and `margins`, which each tool call changes on its own copy; a hook reports them."""
 
     reports: list[tuple[list[str], list[str], int]] = field(default_factory=list[tuple[list[str], list[str], int]])
@@ -346,7 +432,7 @@ class Notebook(AbstractCapability[Any]):
     margins: ClassVar[CapabilityState[Lines]] = CapabilityState(Lines, tool_access='copy')
     shared: ClassVar[CapabilityState[Lines]] = CapabilityState(Lines)
 
-    async def after_run(self, ctx: RunContext[Any], *, result: AgentRunResult[Any]) -> AgentRunResult[Any]:
+    async def after_run(self, ctx: RunContext[None], *, result: AgentRunResult[str]) -> AgentRunResult[str]:
         self.reports.append((self.pages(ctx).lines, self.margins(ctx).lines, len(self.shared(ctx).lines)))
         return result
 
@@ -378,22 +464,32 @@ class _AllStarted:
 
 
 async def test_a_tool_call_changes_copy_state_on_its_own_copy() -> None:
-    notebook = Notebook()
-    seen_by_hook: list[list[str]] = []
+    run_contexts: list[RunContext[None]] = []
+
+    @dataclass
+    class Capturing(Notebook):
+        async def before_run(self, ctx: RunContext[None]) -> None:
+            run_contexts.append(ctx)
+
+    notebook = Capturing()
+    seen_by_tool: list[list[str]] = []
+    seen_by_run_during_call: list[list[str]] = []
     agent = Agent(FunctionModel(_calls('write', 2)), capabilities=[notebook])
 
     @agent.tool
-    async def write(ctx: RunContext[Any]) -> str:
+    async def write(ctx: RunContext[None]) -> str:
         page = notebook.pages(ctx)
         page.lines.append(f'line {len(page.lines)}')
-        # The run's value doesn't change until the call finishes.
-        seen_by_hook.append(list(notebook.pages(ctx).lines))
+        seen_by_tool.append(list(notebook.pages(ctx).lines))
+        # The run's own value, read outside this call's scope, doesn't change while the call works on its copy.
+        seen_by_run_during_call.append(contextvars.Context().run(lambda: list(notebook.pages(run_contexts[0]).lines)))
         return 'written'
 
     await agent.run('write')
 
-    # Each call started from the value the previous one wrote back.
-    assert seen_by_hook == [['line 0'], ['line 0', 'line 1']]
+    # Each call started from the value the previous one wrote back, once it returned.
+    assert seen_by_tool == [['line 0'], ['line 0', 'line 1']]
+    assert seen_by_run_during_call == [[], ['line 0']]
     assert notebook.reports == [(['line 0', 'line 1'], [], 0)]
 
 
@@ -403,13 +499,13 @@ async def test_parallel_tool_calls_changing_the_same_copy_state_raise() -> None:
     all_started = _AllStarted(2)
 
     @agent.tool
-    async def first(ctx: RunContext[Any]) -> str:
+    async def first(ctx: RunContext[None]) -> str:
         notebook.pages(ctx).lines.append('first')
         await all_started.wait()
         return 'first'
 
     @agent.tool
-    async def second(ctx: RunContext[Any]) -> str:
+    async def second(ctx: RunContext[None]) -> str:
         notebook.pages(ctx).lines.append('second')
         await all_started.wait()
         return 'second'
@@ -427,25 +523,25 @@ async def test_parallel_tool_calls_changing_different_states_or_only_reading_don
     all_started = _AllStarted(5)
 
     @agent.tool
-    async def page(ctx: RunContext[Any]) -> str:
+    async def page(ctx: RunContext[None]) -> str:
         notebook.pages(ctx).lines.append('page')
         await all_started.wait()
         return 'page'
 
     @agent.tool
-    async def margin(ctx: RunContext[Any]) -> str:
+    async def margin(ctx: RunContext[None]) -> str:
         notebook.margins(ctx).lines.append('margin')
         await all_started.wait()
         return 'margin'
 
     @agent.tool
-    async def look(ctx: RunContext[Any]) -> str:
+    async def look(ctx: RunContext[None]) -> str:
         await all_started.wait()
         read.append(list(notebook.pages(ctx).lines))
         return 'look'
 
     @agent.tool
-    async def tally(ctx: RunContext[Any]) -> str:
+    async def tally(ctx: RunContext[None]) -> str:
         # `tool_access='refuse'` state isn't copied: parallel calls change the run's value, as before.
         notebook.shared(ctx).lines.append('tally')
         await all_started.wait()
@@ -474,29 +570,29 @@ async def test_parallel_sync_tools_reading_state_first_get_one_value() -> None:
         return []
 
     @dataclass
-    class Quota(AbstractCapability[Any]):
+    class Quota(AbstractCapability[None]):
         reports: list[list[str]] = field(default_factory=list[list[str]])
 
         allowance: ClassVar[CapabilityState[list[str]]] = CapabilityState(new_allowance)
 
-        async def after_run(self, ctx: RunContext[Any], *, result: AgentRunResult[Any]) -> AgentRunResult[Any]:
+        async def after_run(self, ctx: RunContext[None], *, result: AgentRunResult[str]) -> AgentRunResult[str]:
             self.reports.append(sorted(self.allowance(ctx)))
             return result
 
     quota = Quota()
     agent = Agent(FunctionModel(_in_parallel('first', 'second')), capabilities=[quota])
 
-    def take(ctx: RunContext[Any], name: str) -> str:
+    def take(ctx: RunContext[None], name: str) -> str:
         quota.allowance(ctx).append(name)
         first_read.set()
         return name
 
     @agent.tool
-    def first(ctx: RunContext[Any]) -> str:
+    def first(ctx: RunContext[None]) -> str:
         return take(ctx, 'first')
 
     @agent.tool
-    def second(ctx: RunContext[Any]) -> str:
+    def second(ctx: RunContext[None]) -> str:
         return take(ctx, 'second')
 
     await agent.run('take')
@@ -535,7 +631,7 @@ async def test_copy_state_of_two_capabilities_of_one_class_needs_distinct_ids() 
         agent = Agent(FunctionModel(_calls('write', 1)), capabilities=list(notebooks))
 
         @agent.tool
-        async def write(ctx: RunContext[Any]) -> str:
+        async def write(ctx: RunContext[None]) -> str:
             for notebook in notebooks:
                 notebook.pages(ctx).lines.append(notebook.id or '')
             return 'written'
@@ -552,7 +648,7 @@ async def test_copy_state_of_two_capabilities_of_one_class_needs_distinct_ids() 
     # The same when a hook read both before the call, so the run holds both values as the call starts.
     @dataclass
     class ReadsFirst(Notebook):
-        async def before_run(self, ctx: RunContext[Any]) -> None:
+        async def before_run(self, ctx: RunContext[None]) -> None:
             self.pages(ctx)
 
     with pytest.raises(UserError) as exc_info:
