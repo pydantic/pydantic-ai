@@ -201,6 +201,9 @@ class SessionChannel:
             self._queue_sent = queue
             self.publish(QueueChanged(queue=queue))
 
+    def publish_snapshot(self) -> None:
+        self.service.hub.publish_session(self.snapshot(), session=self.id)
+
     def publish_status(self) -> None:
         self._status_sent = time.monotonic()
         self.publish(StatusChanged(status=self.status()))
@@ -388,8 +391,6 @@ class SessionChannel:
         except (ValueError, RuntimeError):
             await conversation.commit_messages(messages)
             raise
-        finally:
-            self.service.hub.publish_session(self.snapshot(), session=self.id)
 
     def switch(self, key: Switch, on: bool) -> None:
         """Flip a run switch as `/set` typed at the prompt does; a running turn keeps the tools it started with."""

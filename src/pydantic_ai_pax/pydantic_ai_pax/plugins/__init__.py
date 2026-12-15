@@ -96,6 +96,7 @@ __all__ = (
     'ForkInfo',
     'ForkStatus',
     'FullScreen',
+    'HistoryReplaced',
     'HostEvent',
     'InstallProgress',
     'KeyReference',
@@ -915,6 +916,17 @@ class ConversationDeleted:
     """The deleted conversation's common Git directory as saved, which outlives a removed worktree. `None` if unknown."""
 
 
+@dataclass(frozen=True, kw_only=True)
+class HistoryReplaced:
+    """The current conversation's saved history changed other than by a turn adding to its end.
+
+    Fires after `/compact`, a turn whose compaction replaced older messages, the terminal's rewind, a terminal `!`
+    line, and any other `Conversation.commit_messages`.
+    """
+
+    conversation_id: str
+
+
 @dataclass(kw_only=True)
 class CommandEnd:
     """A `/command` finished, typed at the prompt or entered with `PluginHost.send_input`.
@@ -1233,6 +1245,7 @@ HostEvent = (
     | TurnEnd
     | ConversationChanged
     | ConversationDeleted
+    | HistoryReplaced
     | CommandEnd
     | PluginLoadFailed
     | TaskProgress
@@ -1886,6 +1899,9 @@ class Plugin(Generic[SettingsT, DepsT]):
     async def on_conversation_deleted(self, event: ConversationDeleted) -> None:
         """A saved conversation was deleted, or a new conversation claimed an explicit unused ID."""
 
+    async def on_history_replaced(self, event: HistoryReplaced) -> None:
+        """The current conversation's saved history changed other than by a turn adding to its end."""
+
     async def on_command_end(self, event: CommandEnd) -> None:
         """A `/command` finished, with the text the shell showed for it."""
 
@@ -1917,6 +1933,7 @@ _HANDLERS: dict[type[HostEvent], str] = {
     TurnEnd: 'on_turn_end',
     ConversationChanged: 'on_conversation_changed',
     ConversationDeleted: 'on_conversation_deleted',
+    HistoryReplaced: 'on_history_replaced',
     CommandEnd: 'on_command_end',
     PluginLoadFailed: 'on_plugin_load_failed',
     TaskProgress: 'on_task_progress',

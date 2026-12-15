@@ -97,6 +97,7 @@ from pydantic_ai_pax.plugins import (
     CommandEnd,
     ConversationChanged,
     ConversationDeleted,
+    HistoryReplaced,
     InstallProgress,
     MessageDelivery,
     QueuedInput,
@@ -810,6 +811,7 @@ def create_shell(
         refresh_cost=lambda: _refresh_status_cost(status, session.messages, session),
     )
     session.on_change = footer.changed
+    session.on_history_replaced = lambda: loader.fire(HistoryReplaced(conversation_id=session.conversation_id))
     updates.report = lambda: loader.fire if loader.handles(InstallProgress) else None
     # Only a page has no terminal to watch uv in; elsewhere uv keeps drawing its progress there.
     updates.capture = lambda: web_serving(loader) is not None
