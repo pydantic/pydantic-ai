@@ -1565,7 +1565,8 @@ class _StartOrderDurability(RecordingDurability):
 
     engine_spec = replace(RecordingDurability.engine_spec, steps_identified_by_start_order=True)
 
-    async def can_scope_concurrent_units(self, ctx: RunContext[object]) -> bool:
+    async def can_scope_concurrent_units(self, ctx: RunContext[object]) -> bool:  # pragma: no cover
+        # Never asked under a plain orchestrator, which rules out overlap first; if it were, it would allow it.
         return True
 
 
