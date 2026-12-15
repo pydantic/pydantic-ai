@@ -963,7 +963,9 @@ async def test_an_on_activate_that_suspends_durably_suspends_the_load_instead_of
         return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'waits'})])
 
     waits = WaitsDurably(id='waits', description='Waits on activation.', defer_loading=True)
-    agent = Agent(FunctionModel(respond), name='suspends', capabilities=[waits, SuspendingDurability()])
+    agent = Agent(
+        FunctionModel(respond), name='suspends', capabilities=[waits, SuspendingDurability()], deps_type=type(None)
+    )
 
     with pytest.raises(_Suspended, match='waiting for an external event'):
         await agent.run('go')
@@ -1007,7 +1009,12 @@ async def test_a_per_step_drop_deactivates_at_the_same_step_when_the_run_recover
         factory = DynamicCapability[None](
             lambda ctx: billing if ctx.run_step <= 1 else None, per_run_step=True, id='per-step'
         )
-        agent = Agent(FunctionModel(respond), name='drops', capabilities=[factory, ReplayingJournalDurability(journal)])
+        agent = Agent(
+            FunctionModel(respond),
+            name='drops',
+            capabilities=[factory, ReplayingJournalDurability(journal)],
+            deps_type=type(None),
+        )
 
         @agent.tool_plain
         def checkpoint() -> str:
