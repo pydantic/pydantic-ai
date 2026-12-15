@@ -227,6 +227,7 @@ def _groupable(capability: AgentCapability[DepsT]) -> TypeGuard[AbstractCapabili
         return False
     return not any(
         part.defer_loading
+        or part.has_on_event
         or part.authority != 'operator'
         or any(getattr(type(part), method) not in _PASS_THROUGH for method in _HOOKS)
         or (type(part).get_toolset not in _PASS_THROUGH and _gives_tools(part))

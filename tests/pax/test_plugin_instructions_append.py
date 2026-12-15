@@ -537,9 +537,15 @@ async def test_only_plain_instructions_join_the_group(tmp_path: Path) -> None:
     write(
         session,
         """
-from pydantic_ai.capabilities import Capability, CombinedCapability, WrapperCapability
+from pydantic_ai.capabilities import Capability, CombinedCapability, WrapperCapability, on_event
+from pydantic_ai.messages import PartStartEvent
 from pydantic_ai_pax.plugins import NoSettings, Plugin
 from tests.pax.own_plugin_fixture import Unbound
+
+class Listening(Capability):
+    @on_event(PartStartEvent)
+    async def watch(self, ctx, event):
+        pass
 
 class Lowered(Capability):
     authority = 'none'
@@ -551,6 +557,7 @@ class Greeter(Plugin[NoSettings, None]):
     def get_capabilities(self):
         return (
             Lowered(instructions='Data.'),
+            Listening(instructions='Listen.'),
             Capability(instructions='Prefixed.').prefix_tools('x'),
             Capability(instructions='Tooled.', tools=[greet]),
             CombinedCapability([Capability(instructions='Nested.'), Capability(id='later', defer_loading=True)]),
@@ -565,7 +572,8 @@ class Greeter(Plugin[NoSettings, None]):
     *eager, grouped = session.loader.capabilities()
     *bound, group, loads = session.loader.run_capabilities()
     assert bound == eager
-    assert isinstance(group, CombinedCapability) and cast(CombinedCapability[None], group).capabilities == [grouped]
+    assert isinstance(group, CombinedCapability)
+    assert cast(CombinedCapability[None], group).capabilities == [grouped]
     assert isinstance(loads, PluginLoads)
     await session.loader.close('exit')
 
