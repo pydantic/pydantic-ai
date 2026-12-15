@@ -27,7 +27,6 @@ from pydantic_ai_pax.models.profiles import parse_model
 from pydantic_ai_pax.plugins import DepsT, Plugin, SessionStart
 from pydantic_ai_pax.plugins.menus import FieldRow, ModelFieldSource, SettingsMenu
 from pydantic_ai_pax.ui.menus.field_menu import shown
-from pydantic_ai_pax.ui.rendering import theme
 
 CONFIGURE = '/plugins configure advisor'
 NO_MODEL = f'Advisor: no model is set, so the model has no advisor to consult. Choose one with {CONFIGURE}.'
@@ -81,7 +80,7 @@ class AdvisorPlugin(Plugin[AdvisorSettings, DepsT]):
 
     async def on_session_start(self, event: SessionStart) -> None:
         if self.settings.model is None:
-            self.host.console.print(NO_MODEL, style=theme.color(theme.WARNING), markup=False)
+            self.host.warn(NO_MODEL)
 
 
 @dataclass
