@@ -3048,7 +3048,7 @@ async def test_removing_each_builtin_forgets_its_credentials(tmp_path: Path) -> 
         for account in accounts:
             save_credentials(value='{}', account=account)
         message = await harness.loader.command(['remove', declaration.id])
-        assert 'signed out and forgot the keys it chose' in message
+        assert 'and forgot its sign-ins and key choices' in message
         assert not any(map(saved, accounts)), declaration.id
     assert sorted(with_credentials) == snapshot(
         [

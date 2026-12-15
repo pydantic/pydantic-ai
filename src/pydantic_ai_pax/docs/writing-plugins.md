@@ -1201,7 +1201,7 @@ from the class a module declaration names (a built-in, or one added with
 or a project's declaration that is not loaded is never imported, so removing it
 forgets nothing and, while it is enabled, it keeps nothing; run `/NAME logout`
 first. Removing a drop-in file only disables it, so it keeps them. Removing a
-built-in resets it, so it stays and is signed out.
+built-in resets it, so it stays, and forgets them all the same.
 
 ```python
 class ExamplePlugin(Plugin):
