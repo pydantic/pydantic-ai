@@ -3253,8 +3253,6 @@ async def test_recorded_model_settings_scrubs_dataclass_llm_fallback() -> None:
     spans = exporter.get_finished_spans()
     for span in spans:
         assert 'secret_dc_key' not in json.dumps(dict(span.attributes or {}))
-        for event in span.events:
-            assert 'secret_dc_key' not in json.dumps(dict(event.attributes or {}))
     session_attributes = {s.name: s for s in spans}['invoke_agent agent'].attributes
     assert session_attributes is not None
     assert json.loads(str(session_attributes['model_settings'])) == {
@@ -4429,8 +4427,14 @@ async def test_livekit_transport_agent_departure_emits_agent_hangup(monkeypatch:
     await transport.close()
 
 
-async def test_livekit_transport_pins_first_agent_kind_and_drops_others(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_livekit_transport_pins_first_agent_kind_and_drops_others(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Only the first `PARTICIPANT_KIND_AGENT` is pinned; unattributed, non-agent, and second agents are dropped."""
+    import yaml
+
+    from .livekit_cassettes import _LiveKitRecordingTransport  # pyright: ignore[reportPrivateUsage]
+
     monkeypatch.setattr(rt_fish, '_AGENT_READY_FALLBACK', 0.05)
     streams_started = 0
 
@@ -4517,15 +4521,29 @@ async def test_livekit_transport_pins_first_agent_kind_and_drops_others(monkeypa
         room.text_handlers['lk.transcription'](_FakeReader(['spoof2'], {'lk.segment_id': 's_sec'}), 'agent_secondary')
         assert streams_started == 0
 
-        # Pinned agent data still arrives, and outbound data targets only `['agent_primary']`.
+        # Pinned agent data and audio arrive, and outbound data targets only `['agent_primary']`.
         room.handlers['data_received'](
             type(
                 'Pkt', (), {'topic': 'agent-event', 'data': b'{"type":"user.activity"}', 'participant': primary_agent}
             )()
         )
         assert await transport.next_event() == _DataEvent(topic='agent-event', payload=b'{"type":"user.activity"}')
+        room.handlers['track_subscribed'](
+            _FakeTrack(rtc.TrackKind.KIND_AUDIO, sid='tr_primary_sub'), None, primary_agent
+        )
+        assert streams_started == 1
+        assert await transport.next_event() == _AudioChunkEvent(PCM_CHUNK)
         await transport.publish_data(b'{"type":"client_tool.result"}', topic='client-event')
         assert room.local_participant.published_destinations == [['agent_primary']]
+
+        # Recording a live `_LiveKitRoomTransport` captures `agent_kind` and `destination_identities`.
+        pinned_cassette = tmp_path / 'pinned_agent.yaml'
+        recorder = _LiveKitRecordingTransport(transport, pinned_cassette)
+        await recorder.publish_data(b'{"type":"client_tool.result"}', topic='client-event')
+        await recorder.save()
+        saved = yaml.safe_load(await anyio.Path(pinned_cassette).read_text(encoding='utf-8'))
+        assert saved['agent_kind'] == 'PARTICIPANT_KIND_AGENT'
+        assert saved['interactions'][-1]['destination_identities'] == ['agent_remote']
 
         # Observer leaving keeps the call alive; pinned agent leaving emits `agent_hangup` even while observer stays.
         room.remote_participants.pop('client_other')

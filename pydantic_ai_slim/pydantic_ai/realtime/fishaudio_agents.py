@@ -733,8 +733,6 @@ class _LiveKitRoomTransport:
         return identity == self._agent_identity
 
     def _has_pinned_agent(self) -> bool:
-        if self._agent_identity is None:
-            return bool(self._room.remote_participants)
         return any(
             p.identity == self._agent_identity and p.kind == rtc.ParticipantKind.PARTICIPANT_KIND_AGENT
             for p in self._room.remote_participants.values()

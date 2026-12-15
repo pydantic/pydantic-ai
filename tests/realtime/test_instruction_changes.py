@@ -621,7 +621,8 @@ async def test_a_loaded_capability_below_operator_authority_is_left_out_of_a_ses
 async def test_instruction_refresh_respects_supports_context_input() -> None:
     """When `supports_context_input` is `False`, mid-session instruction refreshes warn once and skip; when `True`, they deliver.
 
-    Unit test pinning both sides of `RealtimeModelProfile.supports_context_input` on `RealtimeSession`.
+    Unit test using synthetic `FakeRealtimeModel` profiles (cannot use a VCR cassette because no provider cassette
+    exposes both `supports_context_input=False` and `True` on the same test model).
     """
     agent, state = _changing_agent()
 
