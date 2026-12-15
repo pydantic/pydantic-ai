@@ -691,7 +691,10 @@ async def test_close_releases_every_server_when_one_fails(tmp_path: Path, monkey
 
 
 def test_project_files_are_read_in_binary_mode(monkeypatch: pytest.MonkeyPatch) -> None:
-    """On Windows, a text-mode descriptor would turn CRLF into LF and stop at Ctrl+Z, changing the trusted digest."""
+    """On Windows, a text-mode descriptor would turn CRLF into LF and stop at Ctrl+Z, changing the trusted digest.
+
+    Not a VCR test: the open flags are local state with no model request.
+    """
     binary = 1 << 24
     monkeypatch.setattr(os, 'O_BINARY', binary, raising=False)
     spec = importlib.util.spec_from_file_location('isolated_mcp_store', mcp_store.__file__)

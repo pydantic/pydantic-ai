@@ -227,7 +227,10 @@ def test_tool_calls_results_shell_output_and_diffs() -> None:
 
 
 def test_a_write_diff_follows_its_root_dir() -> None:
-    """One call writing the same relative path under two roots shows each root's diff."""
+    """One call writing the same relative path under two roots shows each root's diff.
+
+    Not a VCR test: event translation is in-process with no model request.
+    """
     translate = EventTranslator().translate
     for root in ('/a', '/b'):
         request = FileChangeRequestedEvent(

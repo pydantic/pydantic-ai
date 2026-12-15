@@ -1735,5 +1735,6 @@ def test_a_four_row_frame_keeps_the_footer(tmp_path: Path) -> None:
 
 
 def test_fit_hints_measures_terminal_cells() -> None:
+    """Not a VCR test: footer hint layout is local rendering with no model request."""
     assert _fit_hints(['表示 view', 'Esc close'], 20) == 'Esc close'
     assert _fit_hints(['view', '閉じる close'], 4) == '閉じ'
