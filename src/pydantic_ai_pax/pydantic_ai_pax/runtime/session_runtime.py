@@ -464,6 +464,7 @@ def create_shell(
         store=store,
         codex_providers=process.codex_providers,
         hold_codex_provider=process.hold_codex_provider,
+        release_codex_provider=process.release_codex_provider,
     )
     session.resolve_model = models.resolve
     session.expand_model = models.expand
@@ -510,9 +511,7 @@ def create_shell(
     )
     commands = Commands(workspace=lambda: Path(session.workspace))
     commands.register_many(
-        git_commands(
-            workspace=lambda: Path(session.workspace), model=session.resolved_model, record_usage=session.record_usage
-        )
+        git_commands(workspace=lambda: Path(session.workspace), conversation=session, record_usage=session.record_usage)
     )
     commands.register(
         Command(
@@ -577,7 +576,9 @@ def create_shell(
         name='set',
         description='Change settings; no arguments opens the menu',
         handler=lambda args: set_command(context, args),
-        complete=lambda args: set_completions(args, plugin_models=context.plugin_models()),
+        complete=lambda args: set_completions(
+            args, plugin_models=context.plugin_models(), saved_models=context.models()
+        ),
         during_turn=True,
         menu=lambda: settings_menu(context),
     )
@@ -1575,7 +1576,8 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         """
         if not self.turning:
             self.session.plugins = self.run_plugins()
-        await self.session.prompt_task(agent_name=record.agent_name, task_id=record.id, text=text)
+        with handling(self.loader.live_session):
+            await self.session.prompt_task(agent_name=record.agent_name, task_id=record.id, text=text)
 
     def append_to_draft(self, text: str) -> bool:
         """Append `text` to the editor's draft; `False` without an editor or when the draft is a command line."""
@@ -1781,9 +1783,12 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         # Question focus never outlives the screen it was taken on: a key read later must not answer unseen.
         self.questions.focused = self.questions.routing = False
         if self.editor is not None and editor is None:
-            # Prompts queued for this session stay its own while the terminal shows another.
-            for entry in self.editor.take_queued():
+            # Prompts queued for this session, and its wakeup, stay its own while the terminal shows another.
+            queued, woken = self.editor.hand_off()
+            for entry in queued:
                 self._inbox.put(entry)
+            if woken:
+                self._inbox.wake()
         self.editor = editor
         self.screen.editor = editor.suspended if editor is not None else None
         self.tasks.wake = editor.wake if editor is not None else None
@@ -2008,24 +2013,40 @@ class SessionRuntime(Generic[DepsT, OutputT]):
     async def _read_loop(self) -> SessionEndReason:
         while True:
             self._retain_images()
-            try:
-                self.show_model()
-                self.status.workspace = self.session.workspace
-                self._show_status_segments()
-                text = await self._next_input()
-            except PromptRewind:
-                await self._rewind()
-                continue
-            except PromptWakeup:
-                reason = await self._automated_turn()
-            except KeyboardInterrupt:
-                reason = self._input_interrupted()
-            except EOFError:
-                return 'eof'
-            else:
-                reason = await self._handle_submission(text)
+            self.show_model()
+            self.status.workspace = self.session.workspace
+            self._show_status_segments()
+            reason = await self._resume_pending() if self._has_resumable_pending() else await self._read_once()
             if reason is not None:
                 return reason
+
+    async def _read_once(self) -> SessionEndReason | None:
+        try:
+            text = await self._next_input()
+        except PromptRewind:
+            await self._rewind()
+            return None
+        except PromptWakeup:
+            return await self._automated_turn()
+        except KeyboardInterrupt:
+            return self._input_interrupted()
+        except EOFError:
+            return 'eof'
+        return await self._handle_submission(text)
+
+    def _has_resumable_pending(self) -> bool:
+        return self.session.pending_deferred is not None and (
+            self.session.model is not None or self.agent.model is not None
+        )
+
+    async def _resume_pending(self) -> SessionEndReason | None:
+        """Re-ask pending approvals or questions left by a resumed session and continue its turn."""
+        with self._handling_input():
+            async with self.forks.busy():
+                exiting = await self._turn(None)
+        if self.session.pending_deferred is not None:
+            await self.session.dismiss_pending_deferred()
+        return 'exit' if exiting else None
 
     async def _automated_turn(self) -> SessionEndReason | None:
         """Run an automated turn for a waiting task report or plugin wake-up; `'exit'` ends the session."""
@@ -2233,6 +2254,8 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         started = time.monotonic()
         completed = await self.interrupts.run(run_turn())
         if not completed:
+            # An interrupt is the final answer to a waiting approval or question; closing the session is not.
+            await self.session.settle_pending_checkpoint()
             for record in self.tasks.records():
                 if (
                     (record.id, record.generation) not in previous_tasks
