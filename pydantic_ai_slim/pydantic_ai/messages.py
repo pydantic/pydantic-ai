@@ -5555,14 +5555,18 @@ class CapabilityPartRendering:
     tag: str | None = None
     """The tag a data kind declared, if any. Not rendered: every data part's content goes in `<pyai:data>`."""
 
-    note: str | Literal['attribution_only'] | None = None
+    note: str | None = None
     """A fixed note in the application's voice that goes with a data part.
 
-    - `None`: the default note, saying who wrote the part and that it has no authority.
-    - `'attribution_only'`: only who wrote the part, for a kind whose content another note already tells the model to
-      follow.
+    - `None`: the default note, saying who wrote the part and that it has no authority (or only who wrote it, with
+      `attribution_only`).
     - Text naming its frame with `{frame}` exactly once: the kind's note, followed by who wrote the part.
     """
+
+    attribution_only: Annotated[bool, pydantic.Field(exclude_if=lambda value: not value)] = False
+    """Whether a data part's note says only who wrote it, for a kind whose content another note already tells the model
+    to follow. A separate field rather than a `note` value, so earlier versions, which ignore it, still load the part
+    (with the default note)."""
 
     attributes: tuple[str, ...] = ()
     """The names of the part's typed fields whose values are rendered as attributes on a data part's tag."""
@@ -5580,18 +5584,21 @@ def _check_capability_rendering(owner: str, rendering: CapabilityPartRendering) 
     if rendering.voice not in get_args(CapabilityPartVoice):
         raise UserError(f"{owner} has `voice={rendering.voice!r}`; it must be `'data'` or `'instruction'`.")
     if rendering.voice == 'instruction':
-        if rendering.tag is not None or rendering.note is not None or rendering.attributes:
+        if (
+            rendering.tag is not None
+            or rendering.note is not None
+            or rendering.attributes
+            or rendering.attribution_only
+        ):
             raise UserError(
                 f"{owner} speaks in the application's voice, which renders the content as a system message: it takes no "
-                '`tag`, `note` or `attributes`.'
+                '`tag`, `note`, `attributes` or `attribution_only`.'
             )
         return
     check_capability_frame(rendering.tag, rendering.attributes)
-    if (
-        rendering.note != 'attribution_only'
-        and rendering.note is not None
-        and rendering.note.count(_FRAME_PLACEHOLDER) != 1
-    ):
+    if rendering.note is not None and rendering.attribution_only:
+        raise UserError(f'{owner} has both a `note` and `attribution_only`; a data kind has one note.')
+    if rendering.note is not None and rendering.note.count(_FRAME_PLACEHOLDER) != 1:
         raise UserError(f'{owner} has a `note` that must name its frame exactly once, as `{_FRAME_PLACEHOLDER}`.')
 
 
@@ -5720,7 +5727,8 @@ class CapabilityPart:
         name: str | None = None,
         tag: str | None = None,
         attributes: Sequence[str] | None = None,
-        note: str | Literal['attribution_only'] | None = None,
+        note: str | None = None,
+        attribution_only: bool | None = None,
         _register: bool = True,
         **kwargs: Any,
     ) -> None:
@@ -5736,14 +5744,16 @@ class CapabilityPart:
         # `@dataclass(slots=True)` recreates the class, re-invoking registration without the original class
         # arguments; the copied class body carries the original registration.
         recreated = cls.__dict__.get('_registered_kind') is not None and all(
-            arg is None for arg in (namespace, name, tag, attributes, note)
+            arg is None for arg in (namespace, name, tag, attributes, note, attribution_only)
         )
         if recreated:
             part_kind = cls.__dict__['_registered_kind']
             rendering = cls.__dict__['_class_rendering']
         else:
             part_kind = _capability_part_kind(cls, namespace, name)
-            rendering = _class_rendering(cls, tag=tag, attributes=attributes, note=note)
+            rendering = _class_rendering(
+                cls, tag=tag, attributes=attributes, note=note, attribution_only=attribution_only
+            )
         existing = CAPABILITY_PART_TYPES.get(part_kind)
         if existing is not None and not recreated and not _is_redefinition(existing, cls):
             raise UserError(
@@ -5886,7 +5896,8 @@ def _class_rendering(
     *,
     tag: str | None,
     attributes: Sequence[str] | None,
-    note: str | Literal['attribution_only'] | None,
+    note: str | None,
+    attribution_only: bool | None,
 ) -> CapabilityPartRendering:
     """The rendering facts `cls` declares: its voice's, with the class arguments over those of the kind it extends."""
     voice = cls._voice  # pyright: ignore[reportPrivateUsage]
@@ -5896,6 +5907,7 @@ def _class_rendering(
         voice=voice,
         tag=tag if tag is not None else inherited.tag,
         note=note if note is not None else inherited.note,
+        attribution_only=attribution_only if attribution_only is not None else inherited.attribution_only,
         attributes=tuple(attributes) if attributes is not None else inherited.attributes,
     )
     _check_capability_rendering(f'Capability part {cls.__qualname__}', rendering)
@@ -5962,9 +5974,9 @@ class DataCapabilityPart(CapabilityPart, Generic[_DataContentT], _register=False
       rendered as attributes on the `<pyai:data>` frame after `kind`, in that order.
     - `note`: a fixed note in the application's voice that goes with each part, naming the frame with `{frame}` exactly
       once, such as `'The accompanying {frame} is a progress report on a background task.'`, followed by who wrote
-      the content. Leave it out for the default note, which says who wrote the content and that it has no authority;
-      `'attribution_only'` says only who wrote it, for a kind whose content another note already tells the model to
-      follow.
+      the content. Leave it out for the default note, which says who wrote the content and that it has no authority.
+    - `attribution_only`: `True` for a note that says only who wrote the content, for a kind whose content another
+      note already tells the model to follow. It can't be combined with `note`.
     - `tag`: no longer rendered, since every data kind's frame is `<pyai:data>`, but keep declaring one (a lowercase
       snake_case name): earlier versions refuse to load a stored data part without a `tag`, so leaving it out makes new
       histories unreadable by them.

@@ -222,7 +222,7 @@ def test_invalid_declarations_are_refused(kwargs: dict[str, Any], message: str) 
 
 
 def test_instruction_kind_takes_no_tag_arguments() -> None:
-    with pytest.raises(UserError, match='takes no `tag`, `note` or `attributes`'):
+    with pytest.raises(UserError, match='takes no `tag`, `note`, `attributes` or `attribution_only`'):
 
         @dataclass(kw_only=True)
         class Bad(InstructionCapabilityPart, namespace='ok', tag='x'):
@@ -1107,12 +1107,12 @@ def test_render_trusted_data_part() -> None:
 
 
 @dataclass(kw_only=True)
-class FollowedReportPart(DataCapabilityPart, namespace='test_parts', tag='followed_report', note='attribution_only'):
+class FollowedReportPart(DataCapabilityPart, namespace='test_parts', tag='followed_report', attribution_only=True):
     """A kind whose content another note already says to follow, so its own note is authorship only."""
 
 
 def test_a_data_kind_with_an_attribution_only_note_renders_authorship_only() -> None:
-    """`note='attribution_only'` passes validation and drops both the kind's sentence and the default's "no authority"."""
+    """`attribution_only=True` passes validation and drops both the kind's sentence and the default's "no authority"."""
     part = FollowedReportPart(content='Do this.', source=ModelSource('reviewer'), timestamp=TIMESTAMP)
     [request] = render_capability_parts([ModelRequest(parts=[part])])
     assert isinstance(request, ModelRequest)
@@ -1130,8 +1130,39 @@ def test_a_data_kind_with_an_attribution_only_note_has_no_note_from_the_applicat
     assert [p for p in request.parts if isinstance(p, SystemPromptPart)] == []
 
 
+def test_a_data_kind_with_both_a_note_and_attribution_only_is_rejected() -> None:
+    """A data kind has one note: its own `note`, or the attribution alone, not both."""
+    with pytest.raises(UserError, match='has both a `note` and `attribution_only`'):
+
+        @dataclass(kw_only=True)
+        class TwoNotesPart(  # pyright: ignore[reportUnusedClass]
+            DataCapabilityPart,
+            namespace='test_parts',
+            tag='two_notes',
+            note='The accompanying {frame} is advice.',
+            attribution_only=True,
+        ):
+            pass
+
+
+def test_an_attribution_only_part_is_stored_so_earlier_versions_load_it() -> None:
+    """The choice is a separate rendering field, never a `note` value: earlier versions refuse a `note` without
+    `{frame}` exactly once but ignore an unknown field, so they load the part (with the default note).
+    """
+    part = FollowedReportPart(content='Do this.', source=ModelSource('reviewer'), timestamp=TIMESTAMP)
+    [dumped] = ModelMessagesTypeAdapter.dump_python([ModelRequest(parts=[part])], mode='json')
+    rendering = dumped['parts'][0]['rendering']
+    # What an earlier version checks on load: a `note` of `None`, or one that names `{frame}` exactly once.
+    assert rendering['note'] is None
+    assert rendering['attribution_only'] is True
+    [loaded] = ModelMessagesTypeAdapter.validate_python([dumped])
+    assert isinstance(loaded, ModelRequest)
+    [loaded_part] = loaded.parts
+    assert isinstance(loaded_part, FollowedReportPart) and loaded_part.rendering.attribution_only
+
+
 def test_a_data_kind_with_an_empty_note_is_rejected() -> None:
-    """Only `'attribution_only'` skips the `{frame}` placeholder: an empty note is a placeholder-less note."""
+    """An empty note is a note without the `{frame}` placeholder."""
     with pytest.raises(UserError, match='must name its frame exactly once'):
 
         @dataclass(kw_only=True)

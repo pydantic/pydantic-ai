@@ -131,12 +131,12 @@ class JudgeFeedbackPart(
     name='feedback',
     tag='judge_feedback',
     attributes=('judge', 'ref'),
-    note='attribution_only',
+    attribution_only=True,
 ):
     """A trajectory judge's course correction, as the judge model wrote it.
 
     Data on the user channel in a `<pyai:data kind="trajectory_judge.feedback" judge="..." ref="...">` frame, with a
-    note saying the judge wrote it, not the user or the application (`'attribution_only'`, since the
+    note saying the judge wrote it, not the user or the application (`attribution_only`, since the
     steering note already says to follow it). Find them in history by this type.
     """
 
@@ -493,7 +493,7 @@ def _steering_parts(
     """
     feedback = JudgeFeedbackPart(content=message, source=_JUDGE_SOURCE, judge=judge, ref=ref)
     if lowered:
-        return (replace(feedback, rendering=replace(feedback.rendering, note=None)),)
+        return (replace(feedback, rendering=replace(feedback.rendering, attribution_only=False)),)
     return (
         JudgeSteeringPart(content=OperatorText(_steering_note(ref)), source=OperatorSource(), judge=judge, ref=ref),
         feedback,

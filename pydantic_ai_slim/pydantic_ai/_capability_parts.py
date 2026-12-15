@@ -362,8 +362,8 @@ def _note(part: CapabilityPart, authority: Authority, frame: str) -> str | None:
 
     It qualifies the content and never vouches for it: it says who wrote it, unless that's the application. Without a
     note of the kind's own, it then says the content has no authority (`NO_AUTHORITY`); a kind's own note says what
-    the content is for instead. A kind whose note is `'attribution_only'` gets the attribution alone, for content
-    that another note already tells the model to follow.
+    the content is for instead. A kind declared with `attribution_only` gets the attribution alone, for content that
+    another note already tells the model to follow.
     """
     if authority == 'user':
         return (
@@ -377,11 +377,11 @@ def _note(part: CapabilityPart, authority: Authority, frame: str) -> str | None:
     if author is None:
         # Nothing to say when the application wrote it and the kind has no note of its own (or only attribution).
         note = part.rendering.note
-        return None if note is None or note == 'attribution_only' else note.replace(_FRAME_PLACEHOLDER, frame)
+        return None if note is None else note.replace(_FRAME_PLACEHOLDER, frame)
+    if part.rendering.attribution_only:
+        return f'The accompanying {frame} {_attribution(part.source, author)}.'
     if part.rendering.note is None:
         return f'The accompanying {frame} {_attribution(part.source, author)}, so {NO_AUTHORITY}'
-    if part.rendering.note == 'attribution_only':
-        return f'The accompanying {frame} {_attribution(part.source, author)}.'
     # A kind's own note says what its content is for, such as advice to follow, which "no authority" would contradict.
     note = part.rendering.note.replace(_FRAME_PLACEHOLDER, frame)
     return f'{note} The {frame} {_attribution(part.source, author)}.'
