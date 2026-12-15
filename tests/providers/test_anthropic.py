@@ -75,7 +75,10 @@ _ENV_HEADERS = {'x-api-key': 'env-key', 'authorization': 'Bearer env-token', 'x-
 async def test_anthropic_provider_env_custom_headers(
     monkeypatch: pytest.MonkeyPatch, base_url: str | None, expected: dict[str, str | None]
 ) -> None:
-    """`ANTHROPIC_CUSTOM_HEADERS` goes to Anthropic, never to a custom `base_url`, which gets the key passed in."""
+    """`ANTHROPIC_CUSTOM_HEADERS` goes to Anthropic, never to a custom `base_url`, which gets the key passed in.
+
+    Not a cassette test: cassettes scrub `authorization` and `x-` headers, so a mock transport records what was sent.
+    """
     monkeypatch.setenv(
         'ANTHROPIC_CUSTOM_HEADERS',
         'Authorization: Bearer env-token\nx-api-key: other-key\nX-Api-Key: env-key\nX-Tenant: acme',

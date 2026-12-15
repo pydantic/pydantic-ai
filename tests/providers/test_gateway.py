@@ -593,7 +593,11 @@ async def test_anthropic_gateway_provider_rejects_legacy_httpx_client():
 
 @pytest.mark.vcr(ignore_hosts=['*'])
 async def test_anthropic_gateway_provider_drops_env_custom_headers(monkeypatch: pytest.MonkeyPatch):
-    """`ANTHROPIC_CUSTOM_HEADERS` is meant for Anthropic, so the gateway gets only its own key."""
+    """`ANTHROPIC_CUSTOM_HEADERS` is meant for Anthropic, so the gateway gets only its own key.
+
+    Not a cassette test: cassettes scrub `authorization` and `x-` headers, so `ignore_hosts` lets the request reach a
+    mock transport that records what was sent.
+    """
     monkeypatch.setenv('ANTHROPIC_CUSTOM_HEADERS', 'Authorization: Bearer env-token\nX-Tenant: acme')
     sent: list[httpx2.Headers] = []
 
