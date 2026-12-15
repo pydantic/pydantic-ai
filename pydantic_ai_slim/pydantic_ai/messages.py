@@ -5838,13 +5838,13 @@ def _narrowed_content_type(cls: type[CapabilityPart]) -> Any:
 
 
 def _check_instruction_kind_tag(owner: str, kind: str) -> None:
-    """Raise unless the name in `kind` can frame an instruction part downgraded onto the user channel."""
+    """Raise unless the name in `kind` works as a data tag, as earlier versions frame a downgraded part in it."""
     try:
         check_capability_frame(kind.rpartition('.')[2], ())
     except UserError as e:
         raise UserError(
-            f"{owner} is in the application's voice, and a part downgraded from it is framed in a tag named after its "
-            f'kind, so the name must work as a data tag: {e}'
+            f"{owner} is in the application's voice, and earlier versions frame a part downgraded from it in a tag "
+            f'named after its kind, so the name must work as a data tag: {e}'
         ) from e
 
 
@@ -5869,13 +5869,14 @@ def _capability_part_kind(cls: type[CapabilityPart], namespace: str | None, name
             'must be lowercase snake_case.'
         )
     if cls._voice == 'instruction':  # pyright: ignore[reportPrivateUsage]
-        # A downgraded instruction part is framed in a tag named after its kind.
+        # Earlier versions frame a downgraded instruction part in a tag named after its kind, and refuse to load one
+        # whose name can't be, so a history this version writes stays readable by them.
         try:
             check_capability_frame(part_name, ())
         except UserError as e:
             raise UserError(
-                f'Capability part {cls.__qualname__} is named {part_name!r}, which a part downgraded from the '
-                f"application's voice is framed in, so it must work as a data tag: {e} Pass another `name`."
+                f'Capability part {cls.__qualname__} is named {part_name!r}, which earlier versions frame a part '
+                f"downgraded from the application's voice in, so it must work as a data tag: {e} Pass another `name`."
             ) from e
     return f'{namespace}.{part_name}'
 
@@ -5990,8 +5991,9 @@ class InstructionCapabilityPart(CapabilityPart, _register=False):
     That takes a source with `'operator'` [authority][pydantic_ai.messages.Authority]. With less, the part is
     downgraded rather than refused: from a [`UserSource`][pydantic_ai.messages.UserSource] it goes in the user's turn,
     labelled as attached on the user's behalf, and from a source with no authority it's framed data, with a note naming
-    who wrote it. Either way it's framed in a tag named after the kind, which is why a kind's name must work as one:
-    lowercase snake_case, and not a system-voice tag like `system` or `context`.
+    who wrote it. Either way it's framed in `<pyai:data kind="namespace.name">`. A kind's name must still work as a
+    tag (lowercase snake_case, and not a system-voice tag like `system` or `context`): earlier versions frame a
+    downgraded part in a tag named after its kind, and refuse to load one whose name can't be.
 
     Content [`ctx.enqueue`][pydantic_ai.tools.RunContext.enqueue] would send in the application's voice can't contain
     something that looks like a framework frame, such as a `<system>` tag, which is usually data interpolated into it:

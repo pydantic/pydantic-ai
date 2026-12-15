@@ -205,15 +205,13 @@ def render_capability_part(
     - `'none'`: the content framed on the user channel, behind its kind's note, which also names who wrote the content
       when that isn't the application.
 
-    A data part's frame is `<pyai:data>` with the attributes `_data_frame_attributes` gives it, and so is a lowered
-    capability's instructions', with its kind and capability; any other downgraded instruction part's is its kind's
-    name. The body is the content as written: text in it that resembles a framework frame, or opens or closes its own
+    A data part's frame is `<pyai:data>` with the attributes `_data_frame_attributes` gives it, and so is a downgraded
+    instruction part's, with its kind, and a lowered capability's instructions', with its kind and capability. The body is the content as written: text in it that resembles a framework frame, or opens or closes its own
     frame, gets a lookalike note from `prepare_messages` naming the author its source gives. `inlines_text_file` is the
     adapter's answer for each text file in the body (`Model._inlines_text_file`), which decides whether the file is
     checked with its frame, and `file_texts` its texts about the body's files (`Model._file_texts`), which are checked
     as the source's author's.
     """
-    rendering = part.rendering
     content = part.model_content()
     authority = effective_authority(part)
     if authority == 'operator':
@@ -221,16 +219,13 @@ def render_capability_part(
         assert isinstance(content, str)
         system = SystemPromptPart(content, timestamp=part.timestamp, scope=part.scope)
         return RenderedCapabilityPart(parts=[system], body=None, note=None, lookalikes=[], naming=LookalikeNaming())
-    if isinstance(part, _CapabilityInstructionsPart):
-        # A lowered capability's instructions are framework data like any other: `kind` says what they are.
-        tag = CAPABILITY_DATA_TAG
-        attrs: dict[str, str | None] = _capability_instructions_attributes(part)
-    elif rendering.voice == 'instruction':
-        tag = part.kind.rpartition('.')[2]
-        attrs = {}
-    else:
-        tag = CAPABILITY_DATA_TAG
-        attrs = _data_frame_attributes(part)
+    # A downgraded instruction part is data like any other: `kind` says what it is.
+    tag = CAPABILITY_DATA_TAG
+    attrs = (
+        _capability_instructions_attributes(part)
+        if isinstance(part, _CapabilityInstructionsPart)
+        else _data_frame_attributes(part)
+    )
     # TODO(#11029): deliver content from a source the operator doesn't control on the tool channel instead, as a
     # framework-inserted read and its result, rebuilding #11837.
     open_tag, close_tag = capability_frame_tags(tag, attrs=attrs)

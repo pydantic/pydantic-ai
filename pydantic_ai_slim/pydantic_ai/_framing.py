@@ -353,7 +353,7 @@ def check_capability_frame(tag: str | None, attribute_names: Iterable[str]) -> N
     kind's `tag` is no longer rendered, but one a kind declares is still checked as before: lowercase snake_case, not
     ending in the reserved `_diff`, and not one of the system-voice tags the lookalike check looks for, such as `system`
     or `pyai:context`. It isn't registered with `register_tag`.
-    An instruction kind's name is checked as a tag too, since a downgraded instruction part is framed in it.
+    An instruction kind's name is checked as a tag too: earlier versions frame a downgraded instruction part in it.
     """
     if tag is not None:
         _check_capability_tag(tag)
@@ -392,7 +392,7 @@ def _check_capability_tag(tag: str) -> None:
 
 
 def capability_frame_tags(tag: str, /, *, attrs: Mapping[str, str | None]) -> tuple[str, str]:
-    """The opening and closing tags of a capability part's frame: `<pyai:data>` or a downgraded instruction kind's name.
+    """The opening and closing tags of a capability part's frame, `<pyai:data>`, with the attributes `attrs`.
 
     Like [`frame_tags`][pydantic_ai._framing.frame_tags], for a tag that `check_capability_frame` has checked or that
     is the framework's own, and that nothing registers.
