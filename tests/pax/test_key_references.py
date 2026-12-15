@@ -9,7 +9,7 @@ from pydantic import SecretStr
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.models.openai import OpenAIChatModel
 from pydantic_ai_pax.config import api_keys
-from pydantic_ai_pax.config.credential_store import load_codex_credentials
+from pydantic_ai_pax.config.credential_store import load_credentials
 from pydantic_ai_pax.models import compatible, openrouter
 
 
@@ -21,7 +21,7 @@ async def test_reference_lifecycle(provider: str) -> None:
         compatible.save_connection(compatible.Connection(url='http://localhost:8000', token=reference))
     else:
         openrouter.save_connection(openrouter.Connection(token=reference))
-    raw = load_codex_credentials(account=provider)
+    raw = load_credentials(account=provider)
     assert raw is not None
     assert json.loads(raw)['token'] == {'name': 'SHARED'}
     assert 'old-secret' not in raw

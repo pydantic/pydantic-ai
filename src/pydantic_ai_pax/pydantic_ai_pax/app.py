@@ -29,7 +29,7 @@ from pydantic_ai_pax.plugins import SessionEndReason
 from pydantic_ai_pax.plugins.loader import SessionPlugins, plugin_summary, plugin_tool_names
 from pydantic_ai_pax.runtime.imported_sessions import ImportSource
 from pydantic_ai_pax.runtime.launch import launch_session_id
-from pydantic_ai_pax.runtime.reloading import reload_clai
+from pydantic_ai_pax.runtime.reloading import reload_pax
 from pydantic_ai_pax.runtime.session import StockAgent
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell, saved_id
 from pydantic_ai_pax.runtime.stock_agent import open_configured_stock_agent
@@ -566,8 +566,9 @@ def _reload_shell(
         # A caller's own cap stays unless the reload changes the limit.
         if settings.request_limit != last.context.settings.request_limit:
             usage_limits = replace(usage_limits or UsageLimits(), request_limit=settings.request_limit)
-    return reload_clai(
-        lambda shell=last: create_shell(
+
+    def rebuild(shell: SessionRuntime[DepsT, OutputT] = last) -> SessionRuntime[DepsT, OutputT]:
+        rebuilt = create_shell(
             rebuild_stock(()) if rebuild_stock is not None else agent,
             deps=deps,
             plugins=plugins,
@@ -593,7 +594,11 @@ def _reload_shell(
             # A reload keeps the decision, also one held for the session only, as in your home folder.
             trust=shell.session.trust,
         )
-    )
+        # The same saved conversation: keep the diffs its earlier writes recorded.
+        rebuilt.session.track_write_diffs(shell.session.write_diff_entries())
+        return rebuilt
+
+    return reload_pax(rebuild)
 
 
 def _continued_conversation(

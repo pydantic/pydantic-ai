@@ -10,6 +10,7 @@ from pydantic_ai_pax.cli import cli
 from pydantic_ai_pax.commands import (
     Command,
     Commands,
+    added_plugin,
     config_command,
     config_completions,
     is_command_input,
@@ -83,6 +84,22 @@ def test_command_boundaries(tmp_path: Path) -> None:
         plugins_command(store, ['bad'])
     with pytest.raises(ValueError):
         store.reset('missing')
+
+
+def test_runs_live_needs_a_slash_command() -> None:
+    """The registry alone decides this, with no model request, so no VCR test."""
+    commands = Commands()
+    commands.register(Command(name='monty', description='Monty', handler=lambda _: 'ok', live=True))
+    assert commands.runs_live('/monty print(1)')
+    assert not commands.runs_live('monty print(1)')
+    assert not commands.runs_live('/monty/script.py')
+
+
+def test_a_bad_plugins_add_shows_the_session_usage() -> None:
+    """Argument validation alone, with no model request, so no VCR test."""
+    with pytest.raises(ValueError, match=r'^Usage: /plugins \[list\|add GIT_URL\|') as raised:
+        added_plugin(['add', 'only-an-id'])
+    assert 'inside a Pax session' not in str(raised.value)
 
 
 def test_command_availability_is_live() -> None:

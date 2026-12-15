@@ -52,6 +52,8 @@ class StavProvider(_OpenAISDKProvider):
     (for example `deepseek-ai/deepseek-v4-flash-0731`), and can keep compute inside a chosen region.
     """
 
+    credential_env_vars = ('STAV_API_KEY',)
+
     @property
     def name(self) -> str:
         return 'stav'
@@ -123,7 +125,7 @@ class StavProvider(_OpenAISDKProvider):
             self._base_url = str(openai_client.base_url)
             return
 
-        api_key = secret_value(api_key) or os.getenv('STAV_API_KEY')
+        api_key = secret_value(api_key) or self.credential_from_env()
         if not api_key:
             raise UserError(
                 'Set the `STAV_API_KEY` environment variable or pass it via `StavProvider(api_key=...)` '

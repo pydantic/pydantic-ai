@@ -45,13 +45,14 @@ from pydantic_ai_pax.config import PluginSettings, Settings
 from pydantic_ai_pax.config.builtins import DEFAULT_PLUGINS
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.plugins import Plugin, PluginHost, collect, load_plugin
+from pydantic_ai_pax.plugins import Plugin, PluginHost, collect, load_plugin, prepare_plugin
 from pydantic_ai_pax.plugins.loader import TURN_NOTICE
 from pydantic_ai_pax.runtime.session_runtime import create_shell
 from pydantic_ai_pax.runtime.session_settings import SessionSettings
 from pydantic_ai_pax.runtime.session_workspace import SessionWorkspace
 from pydantic_ai_pax.ui.menus import dialogs
 from pydantic_ai_pax.ui.menus.field_menu import FieldMenu
+from pydantic_ai_pax.ui.menus.key_menu import KeysSource
 from pydantic_ai_pax.ui.menus.menu_worker import holding_output, run_worker
 from pydantic_ai_pax.ui.menus.model_menu import ModelSettingsSource
 from pydantic_ai_pax.ui.prompt.prompt_surface import PromptSurface
@@ -97,6 +98,7 @@ def _host(name: str, settings: dict[str, JsonValue] | None = None) -> PluginHost
 
 
 async def test_key_login_resume_and_plugin_settings_menus_open_mid_turn(tmp_path: Path) -> None:
+    store = SettingsStore(tmp_path / 'other.db')
     shell = create_shell(
         Agent(TestModel()),
         deps=None,
@@ -104,17 +106,21 @@ async def test_key_login_resume_and_plugin_settings_menus_open_mid_turn(tmp_path
         usage_limits=None,
         console=Console(file=io.StringIO()),
         settings=Settings(model='test'),
-        store=SettingsStore(tmp_path / 'config.db'),
+        store=store,
         builtin_plugins=(),
         project=ProjectSettings(),
         headless=True,
     )
     assert all(shell.commands.runs_during_turn(text) for text in ('/keys', '/login', '/resume'))
+    keys = shell.commands.get('keys')
+    assert keys is not None and keys.menu is not None
+    source = keys.menu().source
+    assert isinstance(source, KeysSource) and source.store is store
     assert not any(shell.commands.runs_during_turn(text) for text in ('/login openai-codex', '/resume ID'))
 
     for name, loaded in (
         ('google_workspace', load_plugin(GoogleWorkspacePlugin, _host('google_workspace'))),
-        ('grain', load_plugin(GrainPlugin, _host('grain'))),
+        ('grain', await prepare_plugin(GrainPlugin, _host('grain'))),
         ('pylon', load_plugin(PylonPlugin, _host('pylon'))),
     ):
         assert loaded.commands.runs_during_turn(f'/{name}')
@@ -855,7 +861,7 @@ async def test_non_blocking_commands_run_during_turn(tmp_path: Path) -> None:
         (('notion',), load_plugin(NotionPlugin, _host('notion'))),
         (('posthog',), load_plugin(PostHogPlugin, _host('posthog'))),
         (('logfire', 'logfire_mcp'), load_plugin(LogfireMCPPlugin, _host('logfire_mcp'))),
-        (('ordinal',), load_plugin(OrdinalPlugin, _host('ordinal'))),
+        (('ordinal',), await prepare_plugin(OrdinalPlugin, _host('ordinal'))),
     ):
         for name in names:
             assert loaded.commands.runs_during_turn(f'/{name}')

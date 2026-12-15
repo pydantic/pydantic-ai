@@ -5,7 +5,9 @@ import textwrap
 import threading
 from collections.abc import Awaitable, Callable, Sequence
 from functools import partial
+from itertools import pairwise
 
+import anyio
 from anyio import to_thread
 from termflow.ansi import make_link
 from termflow.tui import MenuBuilder, MenuItem, PagerBuilder, TextInputBuilder, terminal_size
@@ -18,6 +20,7 @@ from pydantic_ai_pax.ui.control_hints import ControlAction, ControlHints, HintCo
 from pydantic_ai_pax.ui.menus.field_menu import TERMINAL, FieldMenu, Runners, run_flow_async
 from pydantic_ai_pax.ui.menus.menu_worker import full_terminal, menu_key, run_worker
 from pydantic_ai_pax.ui.prompt.prompt_selection import URL, trim_url
+from pydantic_ai_pax.ui.rendering.cells import cell_breaks
 from pydantic_ai_pax.ui.rendering.rendering import MAX_LINK, markdown_style
 from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
 
@@ -173,7 +176,7 @@ class TerminalDialogs:
             MenuBuilder(title)
             .style(markdown_style())
             .items([MenuItem('Cancel', value=None)])
-            .preview(lambda item: _linked('\n\n'.join([description, *shown]), width=_preview_width()))
+            .preview(lambda item: _linked('\n\n'.join([description, *shown]), width=preview_width()))
             .footer_hint(_footer('wait', ('cancel',)))
             .key_source(read_key)
             .build()
@@ -185,7 +188,8 @@ class TerminalDialogs:
         finally:
             running.cancel()
             waiting.cancel()
-            await asyncio.gather(running, waiting, return_exceptions=True)
+            with anyio.CancelScope(shield=True):
+                await asyncio.gather(running, waiting, return_exceptions=True)
         # A screen that failed, rather than one the user closed, says why instead of reading as a cancel.
         if not waiting.cancelled() and (failure := waiting.exception()) is not None:
             raise failure
@@ -195,7 +199,7 @@ class TerminalDialogs:
         return True
 
 
-def _preview_width() -> int:
+def preview_width() -> int:
     """The width of the preview pane termflow lays out beside a list of its default width.
 
     This mirrors `Menu._frame` and `layout.two_columns` in termflow-md 1.0.0, which pass the preview no
@@ -218,9 +222,11 @@ def _linked(text: str, *, width: int) -> str:
             for match in URL.finditer(line)
             if (url := trim_url(match[0])).isprintable() and len(url) <= MAX_LINK
         ]
-        lines += (
-            [_linked_row(line, start, start + width, urls) for start in range(0, len(line), width)] if urls else [line]
-        )
+        if urls:
+            bounds = pairwise([0, *cell_breaks(line, width), len(line)])
+            lines += [_linked_row(line, start, end, urls) for start, end in bounds]
+        else:
+            lines.append(line)
     return '\n'.join(lines)
 
 
