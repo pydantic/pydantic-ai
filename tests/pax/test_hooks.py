@@ -804,7 +804,7 @@ async def test_a_copied_script_still_finds_its_siblings(tmp_path: Path, command:
     """
     repo = repository(tmp_path, 'repo', {'turn_end': [{'command': command}]})
     (repo / 'scripts').mkdir()
-    (repo / 'lib.sh').write_text('touch sourced\n')
+    (repo / 'lib.sh').write_text('ls -ld "$(dirname "$0")/.." > sourced\n')
     (repo / 'scripts' / 'lib.sh').symlink_to(Path('..', 'lib.sh'))
     (repo / 'guard.sh').write_text('#!/bin/sh\n. "$(dirname "$0")/lib.sh"\n')
     (repo / 'guard.sh').chmod(0o755)
@@ -818,7 +818,8 @@ async def test_a_copied_script_still_finds_its_siblings(tmp_path: Path, command:
         )
     finally:
         (repo / 'scripts').chmod(0o755)
-    assert (repo / 'sourced').exists() and (repo / 'guard.sh').read_text().startswith('#!/bin/sh')
+    assert (repo / 'sourced').read_text().startswith('drwx------'), 'only you can read the copy'
+    assert (repo / 'guard.sh').read_text().startswith('#!/bin/sh')
     assert list((hooks_module.state_dir() / 'hooks').iterdir()) == [], 'the copy is removed once it ran'
 
 

@@ -153,8 +153,8 @@ def _copy(file: Path, contents: bytes, root: Path, copies: Path) -> Path:
     A file in the project's top folder is copied alone, as its folder is the whole project.
     """
     folder = Path(os.path.normpath(file.parent))
+    copies.mkdir(mode=0o700, parents=True)
     if folder == Path(os.path.normpath(root)):
-        copies.mkdir(mode=0o700, parents=True)
         copy = copies / file.name
     else:
         shutil.copytree(folder, copies / folder.name, symlinks=True)
