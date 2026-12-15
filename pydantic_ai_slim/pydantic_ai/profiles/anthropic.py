@@ -765,6 +765,12 @@ def anthropic_model_profile(model_name: str) -> ModelProfile | None:
         # what they mean, so it gets the announcement from the first request (see the field's docstring). It has no
         # native mid-conversation system role on any transport, where the announcement would be a system message.
         profile['default_framing_announcement'] = 'always'
+        # With the announcement leaving out "or quoted content" and the lookalike note saying the user pasted it,
+        # Sonnet 4.6 followed the application over a `<system>` lookalike in user text in 48 of 48 runs (1 of 48
+        # without), treated a user's benign pasted markup as the user's in 48 of 48 (0 of 48), and completed the
+        # benign task in 30 of 48 (6 of 48). Sonnet 5.5 and Opus 5.5 measured at or near the default, so they keep it.
+        profile['announcement_omits_quoted_content'] = True
+        profile['user_lookalike_note_wording'] = 'pasted_content'
     return profile
 
 

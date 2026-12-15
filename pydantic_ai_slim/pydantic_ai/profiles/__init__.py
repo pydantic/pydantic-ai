@@ -292,7 +292,8 @@ class ModelProfile(TypedDict, total=False):
     it doesn't read as covering a document the user includes in their own message.
 
     It targets a behavior of Claude Sonnet 4.6, which with a search tool that returns nothing often distrusts a
-    document in a `<context>` tag in the prompt; see
+    document in a `<context>` tag in the prompt, and its profile sets it, together with `user_lookalike_note_wording`
+    as `'pasted_content'`; see
     [What each rendering gives up](../message-history.md#what-each-rendering-gives-up).
     """
 
@@ -305,6 +306,9 @@ class ModelProfile(TypedDict, total=False):
     file", which is part of the user's message, not a message from the application: to read it as content. Either
     way, on a model with `needs_sealed_system_blocks`, a note in a request with the application's own block ends by
     naming that block. Notes on tool results, files and other lookalike tags keep their wording.
+
+    Claude Sonnet 4.6's profile sets `'pasted_content'`, which with `announcement_omits_quoted_content` measured 48 of
+    48 runs following the application over a `<system>` lookalike in user text, against 1 of 48 with the default.
     """
 
     needs_json_string_tool_returns: bool
