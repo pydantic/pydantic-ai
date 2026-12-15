@@ -492,6 +492,7 @@ def test_openai_gpt_5_4():
             'tool_deferral_mode': 'with_tool_search',
             'supports_cache': False,
             'supports_audio_file_input': False,
+            'openai_responses_supports_audio_input': False,
             'supported_cache_retentions': (),
             'openai_chat_supports_allowed_tools': True,
             'openai_supports_batch_api': True,
@@ -576,6 +577,7 @@ def test_openai_gpt_5_6():
             'default_cache_retention': timedelta(seconds=1800),
             'supports_cache': True,
             'supports_audio_file_input': False,
+            'openai_responses_supports_audio_input': False,
             'supported_cache_retentions': ('30m', '12h'),
             'openai_responses_supports_prompt_cache_diagnostics': True,
             'openai_chat_supports_allowed_tools': True,
@@ -641,6 +643,7 @@ def test_openai_gpt_6_astra():
             'default_cache_retention': timedelta(seconds=1800),
             'supports_cache': True,
             'supports_audio_file_input': False,
+            'openai_responses_supports_audio_input': False,
             'supported_cache_retentions': ('30m', '12h'),
             'openai_responses_supports_prompt_cache_diagnostics': True,
             'openai_chat_supports_allowed_tools': True,
@@ -794,14 +797,18 @@ def test_openai_gpt_6_2(model_name: str):
 
 @pytest.mark.skipif(not openai_imports(), reason='openai not installed')
 def test_openai_gpt_6_3_astra():
-    """GPT-6.3 Astra resolves GPT-6.2 Astra's profile except `reasoning.mode`, which it rejects."""
+    """GPT-6.3 Astra resolves GPT-6.2 Astra's profile except `reasoning.mode`, which it rejects, and audio input on Responses."""
 
     profile = OpenAIProvider.model_profile('gpt-6.3-astra')
     assert profile is not None
     assert profile.get('openai_responses_stable_instructions_as_input') is True
     assert profile.get('openai_responses_supports_reasoning_mode') is False
     assert _normalize(profile) == _normalize(
-        {**(OpenAIProvider.model_profile('gpt-6.2-astra') or {}), 'openai_responses_supports_reasoning_mode': False}
+        {
+            **(OpenAIProvider.model_profile('gpt-6.2-astra') or {}),
+            'openai_responses_supports_reasoning_mode': False,
+            'openai_responses_supports_audio_input': True,
+        }
     )
 
 
@@ -954,6 +961,7 @@ def test_openai_gpt_4o():
             'tool_deferral_mode': 'with_tool_search',
             'supports_cache': False,
             'supports_audio_file_input': False,
+            'openai_responses_supports_audio_input': False,
             'supported_cache_retentions': (),
             'openai_chat_supports_allowed_tools': True,
             'openai_responses_rejects_cut_off_reasoning': True,
@@ -992,6 +1000,7 @@ def test_openai_o3_mini():
             'tool_deferral_mode': 'with_tool_search',
             'supports_cache': False,
             'supports_audio_file_input': False,
+            'openai_responses_supports_audio_input': False,
             'supported_cache_retentions': (),
             'openai_chat_supports_allowed_tools': True,
             'openai_responses_rejects_cut_off_reasoning': True,
@@ -1044,6 +1053,7 @@ def test_openai_codex_gpt_5_6():
             'openai_unsupported_model_settings': ('max_tokens', 'temperature', 'top_p'),
             'default_cache_retention': timedelta(seconds=1800),
             'supports_audio_file_input': False,
+            'openai_responses_supports_audio_input': False,
             'supports_cache': False,
             'supported_cache_retentions': (),
             'openai_chat_supports_allowed_tools': True,
@@ -4685,6 +4695,7 @@ def test_openai_provider_muse_route():
             'supports_cache': False,
             'supported_cache_retentions': (),
             'supports_audio_file_input': False,
+            'openai_responses_supports_audio_input': False,
             'openai_responses_supports_max_reasoning_effort': False,
             'openai_chat_supports_allowed_tools': True,
             'openai_responses_rejects_cut_off_reasoning': True,

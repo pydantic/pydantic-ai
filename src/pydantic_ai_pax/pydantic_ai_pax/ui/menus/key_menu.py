@@ -17,6 +17,7 @@ from termflow.tui.menu import Menu, MenuResult
 from pydantic_ai.exceptions import UserError
 from pydantic_ai_pax.config import api_keys
 from pydantic_ai_pax.config.credential_store import credentials_path
+from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins.menus import Action, Dialogs, FieldRow, Option, SettingsMenu
 from pydantic_ai_pax.ui.menus.dialogs import TerminalDialogs
 from pydantic_ai_pax.ui.menus.field_menu import (
@@ -57,17 +58,19 @@ def storage() -> str:
     return 'Storage: OS keyring preferred; private plaintext fallback if unavailable.'
 
 
-def _used_by(name: str) -> str:
+def _used_by(name: str, *, store: SettingsStore) -> str:
     try:
-        users = api_keys.key_users(name=name)
+        users = api_keys.key_users(name=name, store=store)
     except UserError as exc:
         return str(exc)
     return f'Used by {", ".join(users)}.' if users else 'No saved connection uses it.'
 
 
+@dataclass(frozen=True, kw_only=True)
 class KeysSource:
-    """The saved keys' names, with where each is used, and a row to add one; never their values."""
+    """The saved keys' names, with where each is used in credentials and `store`, and a row to add one; never their values."""
 
+    store: SettingsStore
     title = 'API keys'
 
     def names(self) -> list[str]:
@@ -77,7 +80,8 @@ class KeysSource:
     def rows(self) -> list[FieldRow]:
         """A masked row per key, then the row that adds one."""
         rows = [
-            FieldRow(key=name, description=_used_by(name), default='(hidden)', secret=True) for name in self.names()
+            FieldRow(key=name, description=_used_by(name, store=self.store), default='(hidden)', secret=True)
+            for name in self.names()
         ]
         add = FieldRow(
             key=ADD, label='Add an API key', description=f'Save a key under a name.\n{storage()}', default=''
@@ -145,14 +149,14 @@ async def ask_key_value(name: str, dialogs: Dialogs, *, replace: bool = True) ->
     return await to_thread.run_sync(partial(api_keys.save_key, name=name, value=value, replace=replace))
 
 
-async def rename_key(name: str, dialogs: Dialogs) -> str:
+async def rename_key(name: str, dialogs: Dialogs, *, store: SettingsStore) -> str:
     """Ask for a new name for `name` and rename it; a key a connection uses cannot be renamed."""
     new_name = await dialogs.text(
         title=f'Rename {name} (automatically uppercased)', label='Name', initial=name, check=_name_problem
     )
     if not new_name:
         return ''
-    return await to_thread.run_sync(partial(api_keys.rename_key, name=name, new_name=new_name))
+    return await to_thread.run_sync(partial(api_keys.rename_key, name=name, new_name=new_name, store=store))
 
 
 def _name_problem(text: str) -> str | None:
@@ -175,24 +179,22 @@ async def delete_key(name: str, dialogs: Dialogs) -> str:
     return await to_thread.run_sync(partial(api_keys.delete_key, name=name))
 
 
-_CHANGES: dict[str, tuple[str, Callable[[str, Dialogs], Awaitable[str]]]] = {
-    'replace': ('Replace the value...', ask_key_value),
-    'rename': ('Rename...', rename_key),
-    'delete': ('Delete...', delete_key),
-}
-
-
-async def change_key(name: str, dialogs: Dialogs) -> str:
+async def change_key(name: str, dialogs: Dialogs, *, store: SettingsStore) -> str:
     """Ask whether to replace, rename, or delete `name`, then do it; empty when backed out of."""
-    users = await to_thread.run_sync(_used_by, name)
+    changes: dict[str, tuple[str, Callable[[str, Dialogs], Awaitable[str]]]] = {
+        'replace': ('Replace the value...', ask_key_value),
+        'rename': ('Rename...', partial(rename_key, store=store)),
+        'delete': ('Delete...', delete_key),
+    }
+    users = await to_thread.run_sync(partial(_used_by, name, store=store))
     picked_change = await dialogs.choose(
         title=name,
-        options=[Option(value=value, label=label) for value, (label, _) in _CHANGES.items()],
+        options=[Option(value=value, label=label) for value, (label, _) in changes.items()],
         description=users,
     )
     if picked_change is None:
         return ''
-    return await _CHANGES[picked_change][1](name, dialogs)
+    return await changes[picked_change][1](name, dialogs)
 
 
 def _failure(exc: Exception) -> str:
@@ -215,14 +217,15 @@ def key_action(change: Callable[[Dialogs], Awaitable[str]]) -> Action:
     return action
 
 
-def keys_menu() -> SettingsMenu:
+def keys_menu(*, store: SettingsStore) -> SettingsMenu:
     """`/keys` as a declared menu: a row per saved key that replaces, renames, or deletes it, and one that adds one.
 
     Reads the saved names, so call it off the loop.
     """
-    actions: dict[str, Action] = {name: key_action(partial(change_key, name)) for name in KeysSource().names()}
+    source = KeysSource(store=store)
+    actions: dict[str, Action] = {name: key_action(partial(change_key, name, store=store)) for name in source.names()}
     actions[ADD] = key_action(add_key)
-    return SettingsMenu(source=KeysSource(), actions=actions, searchable=False)
+    return SettingsMenu(source=source, actions=actions, searchable=False)
 
 
 def build_keys_menu(*, names: list[str], message: str = '') -> Menu:
@@ -256,12 +259,12 @@ def build_keys_menu(*, names: list[str], message: str = '') -> Menu:
     return slash_search(builder, footer=footer, key_source=menu_key, hotkeys=hotkeys)
 
 
-async def _act(value: object, dialogs: Dialogs) -> str:
+async def _act(value: object, dialogs: Dialogs, *, store: SettingsStore) -> str:
     if isinstance(value, KeyAction):
         if value.action == 'delete':
             return await delete_key(value.name, dialogs)
         if value.action == 'rename':
-            return await rename_key(value.name, dialogs)
+            return await rename_key(value.name, dialogs, store=store)
         return await add_key(dialogs)
     if isinstance(value, str):
         return await ask_key_value(value, dialogs)
@@ -275,9 +278,9 @@ def _listing(source: KeysSource) -> tuple[list[str], str]:
         return [], 'Cannot read API keys. Check your credential backend.'
 
 
-async def run_keys_flow(*, runners: Runners = TERMINAL) -> None:
+async def run_keys_flow(*, store: SettingsStore, runners: Runners = TERMINAL) -> None:
     """Apply each action immediately and reopen the list with feedback inside it."""
-    source = KeysSource()
+    source = KeysSource(store=store)
     dialogs = TerminalDialogs(runners)
     message = ''
     with full_terminal():
@@ -288,16 +291,16 @@ async def run_keys_flow(*, runners: Runners = TERMINAL) -> None:
             if item is None:
                 return
             try:
-                message = await _act(item.value, dialogs)
+                message = await _act(item.value, dialogs, store=store)
             except (ValueError, UserError, OSError, KeyringError) as exc:
                 message = _failure(exc)
 
 
-async def keys_command(args: list[str]) -> str:
+async def keys_command(args: list[str], *, store: SettingsStore) -> str:
     """Open the manager, or forget an orphaned third-party plugin key slot (`/keys forget SLOT`)."""
     match args:
         case []:
-            await run_keys_flow()
+            await run_keys_flow(store=store)
             return ''
         case ['forget', slot]:
             return await to_thread.run_sync(partial(api_keys.forget_plugin_slot, account=slot))

@@ -7,13 +7,14 @@ pytest.importorskip('pydantic_monty')
 import io
 import json
 import re
-from collections.abc import AsyncIterable, AsyncIterator, Sequence
+from collections.abc import AsyncIterable, AsyncIterator, Callable, Sequence
+from contextlib import AsyncExitStack
 from dataclasses import replace
 from pathlib import Path
-from typing import Literal
+from typing import Literal, cast
 
 import anyio
-from pydantic import JsonValue
+from pydantic import BaseModel, JsonValue
 from rich.console import Console
 
 from pydantic_ai import Agent, AgentRunResultEvent, ModelRetry, PartStartEvent, RunContext, Tool
@@ -36,6 +37,7 @@ from pydantic_ai.messages import (
     ModelMessage,
     ModelRequest,
     ModelResponse,
+    OperatorSource,
     RetryFeedbackPart,
     TextPart,
     ToolCallPart,
@@ -55,28 +57,39 @@ from pydantic_ai_harness.code_mode import (
     SpeculativeCallMissedEvent,
 )
 from pydantic_ai_harness.coder import Coder
+from pydantic_ai_harness.compaction import ResetNoticePart
 from pydantic_ai_harness.file_system import FileSystem
 from pydantic_ai_harness.guardrails import GuardrailResult, ToolGuardrail
 from pydantic_ai_harness.permissions import PermissionMode, PermissionRule, Permissions
+from pydantic_ai_harness.repo_context import RepoContext
 from pydantic_ai_harness.shell import Shell
+from pydantic_ai_harness.timers import Timers
 from pydantic_ai_harness.tool_call_judge import ToolCallJudge
+from pydantic_ai_harness.work_log import WorkLog
 from pydantic_ai_pax import Session, StreamRenderer
 from pydantic_ai_pax.app import create_stock_agent
+from pydantic_ai_pax.builtin_plugins.compaction import CompactionPlugin
 from pydantic_ai_pax.builtin_plugins.hooks import HooksPlugin
+from pydantic_ai_pax.builtin_plugins.repo_context import RepoContextPlugin
+from pydantic_ai_pax.builtin_plugins.timers import TimersPlugin
 from pydantic_ai_pax.cli.command_context import CommandContext
+from pydantic_ai_pax.config.builtins import STOCK_PLUGINS
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
+from pydantic_ai_pax.mcp import MCPPlugin
 from pydantic_ai_pax.pax_docs import PaxDocs
-from pydantic_ai_pax.plugins import PluginHost, load_plugin
+from pydantic_ai_pax.plugins import Plugin, PluginHost, load_plugin, prepare_plugin
 from pydantic_ai_pax.runtime.eager_timing import EagerExecutionCompletedEvent
 from pydantic_ai_pax.runtime.sandbox_calls import SandboxCallFinishedEvent, SandboxCallStartedEvent
 from pydantic_ai_pax.runtime.session_runtime import create_shell
 from pydantic_ai_pax.runtime.speculation import Speculation, SpeculationCounters
 from pydantic_ai_pax.runtime.speculative_mode import (
+    HOST_GUARDED_TOOLS,
     NATIVE_TOOLS,
     ShowSandboxCalls,
     SpeculativeExecution,
     WorkspaceCodeMode,
+    guarded_tools,
     guidance,
     speculative_capabilities,
 )
@@ -536,6 +549,15 @@ class OpaqueAgent(WrapperAgent[None, str]):
         raise NotImplementedError
 
 
+def is_a(kind: type[AbstractCapability[None]]) -> Callable[[AbstractCapability[None]], bool]:
+    return lambda leaf: isinstance(leaf, kind)
+
+
+def on_demand_docs(leaf: AbstractCapability[None]) -> bool:
+    """The on-demand `docs` server's own deferred `Toolset`, not `MCPPlugin`'s static one."""
+    return isinstance(leaf, Toolset) and leaf.id == 'mcp_docs' and leaf.defer_loading
+
+
 def mount(granted: Sequence[AgentCapability[None]]) -> str | None:
     """The mount the sandbox gets beside `granted`, as its guidance describes it."""
     [speculative] = [
@@ -855,6 +877,91 @@ class TestWorkspaceMount:
         coder = Coder[None](unrestricted_filesystem=True, repo_context=False)
         assert mount([coder, *plugin.capabilities]) == expected
 
+    @pytest.mark.parametrize(
+        ('plugin_type', 'settings', 'built'),
+        [
+            (CompactionPlugin, {}, is_a(WorkLog)),
+            (CompactionPlugin, {'strategy': 'reset'}, is_a(WorkLog)),
+            (RepoContextPlugin, {}, is_a(RepoContext)),
+            (MCPPlugin, {'servers': {'docs': {'type': 'stdio', 'command': 'unused'}}}, on_demand_docs),
+            (TimersPlugin, {}, is_a(Timers)),
+        ],
+        ids=['compaction', 'compaction_reset', 'repo_context', 'mcp', 'timers'],
+    )
+    async def test_default_plugins_keep_the_mount(
+        self,
+        tmp_path: Path,
+        plugin_type: type[Plugin[BaseModel, None]],
+        settings: dict[str, JsonValue],
+        built: Callable[[AbstractCapability[None]], bool],
+    ) -> None:
+        """Default plugins whose capabilities resolve per run cost no mount, and what they resolve to guards nothing.
+
+        Code mode trusts what their `for_run` builds, so this resolves it too. No model request is made: the mount is
+        computed from the capabilities before any, so there is nothing for a cassette to record.
+        """
+        host = PluginHost[None](
+            name='plugin',
+            console=Console(file=io.StringIO()),
+            settings=settings,
+            session_id=lambda: 'session-1',
+            workspace=lambda: tmp_path,
+            wake=lambda: True,
+        )
+        plugin = await prepare_plugin(plugin_type, host)
+        coder = Coder[None](unrestricted_filesystem=True, repo_context=False)
+        assert mount([coder, *plugin.capabilities]) == 'read-write'
+
+        # A history an earlier `reset` cleared, so compaction binds its work log.
+        notice = ResetNoticePart(content='Cleared.', source=OperatorSource(), number=1, work_log=None, kept_responses=0)
+        ctx = RunContext[None](
+            deps=None,
+            model=TestModel(),
+            usage=RunUsage(),
+            messages=[ModelRequest(parts=[notice])],
+            conversation_id=host.conversation.conversation_id,
+            workspace=Workspace(LocalWorkspaceBackend(tmp_path)),
+        )
+        leaves: list[AbstractCapability[None]] = []
+        async with AsyncExitStack() as stack:
+            if isinstance(plugin.plugin, TimersPlugin):
+                await stack.enter_async_context(plugin.plugin.timers.opened())
+            for capability in plugin.capabilities:
+                assert isinstance(capability, AbstractCapability)
+                (await cast('AbstractCapability[None]', capability).for_run(ctx)).apply(leaves.append)
+        assert any(built(leaf) for leaf in leaves)
+        assert not any(isinstance(leaf, FileSystem | Permissions | DynamicCapability) for leaf in leaves)
+        assert not guarded_tools(leaves, HOST_GUARDED_TOOLS)
+
+    async def test_stock_plugins_keep_the_mount(self, tmp_path: Path) -> None:
+        """Stock Pax binds every default plugin beside the sandbox, and still mounts its workspace.
+
+        No model request is made: the mount is computed before any, so there is nothing for a cassette to record.
+        """
+        store = SettingsStore(tmp_path / 'config.db')
+        store.set('run.code_mode', True)
+        shell = create_shell(
+            Agent(TestModel(), deps_type=type(None)),
+            deps=None,
+            plugins=(),
+            usage_limits=None,
+            console=Console(file=io.StringIO()),
+            settings=store.load(),
+            store=store,
+            builtin_plugins=STOCK_PLUGINS,
+            project=ProjectSettings(),
+            headless=True,
+            workspace=tmp_path,
+        )
+        try:
+            await shell.loader.load_all()
+            mounts = [
+                capability.mount for capability in shell.run_plugins() if isinstance(capability, SpeculativeExecution)
+            ]
+            assert mounts == ['read-write']
+        finally:
+            await shell.close('exit')
+
     @pytest.mark.parametrize(('mode', 'seen'), [('read-only', 'original PermissionError'), ('auto', 'original')])
     async def test_one_permissions_passed_directly_limits_the_mount(
         self, tmp_path: Path, mode: PermissionMode, seen: str
@@ -950,6 +1057,23 @@ class TestWorkspaceMount:
         assert returned == ['FileNotFoundError FileNotFoundError']
         assert secret.read_text() == 'original'
         assert guidance('remote').strip() in (instructions[0] or '')
+
+    async def test_windows_workspace_is_mounted(self, tmp_path: Path) -> None:
+        """A `'windows'` workspace is this machine too, so the guidance describes its mount, not a remote one.
+
+        A function model reads the guidance: it is local instructions, which no provider response changes.
+        """
+        instructions: list[str | None] = []
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            instructions.append(info.instructions)
+            return ModelResponse(parts=[TextPart('done')])
+
+        file_system = FileSystem(read_only_patterns=[])
+        sandbox = speculative_capabilities(SpeculationCounters(), (file_system,))
+        capabilities: list[AbstractCapability[object]] = [WindowsPlugin(tmp_path), file_system, *sandbox]
+        await Agent(streamed(respond), capabilities=capabilities).run('go')
+        assert guidance('read-write').strip() in (instructions[0] or '')
 
     @pytest.mark.parametrize(
         ('rule', 'expected'),
@@ -1193,6 +1317,24 @@ class SandboxPlugin(AbstractCapability[object]):
 
     def get_workspace(self, ctx: RunContext[object], *, ref: WorkspaceRef | None) -> WorkspaceBackend:
         return Sandbox(self.root)
+
+
+class WindowsHere(LocalWorkspaceBackend):
+    """A backend on this machine that names the `'windows'` provider, as `WindowsWorkspace` does."""
+
+    @property
+    def ref(self) -> WorkspaceRef:
+        return WorkspaceRef(provider='windows', id='C:\\project')
+
+
+class WindowsPlugin(AbstractCapability[object]):
+    """A plugin that supplies a `'windows'` workspace on this machine."""
+
+    def __init__(self, root: Path) -> None:
+        self.root = root
+
+    def get_workspace(self, ctx: RunContext[object], *, ref: WorkspaceRef | None) -> WorkspaceBackend:
+        return WindowsHere(self.root)
 
 
 def claimed(*, ready: bool, elapsed_ms: float, launch_id: str = 'l') -> SpeculativeCallClaimedEvent:
@@ -1521,6 +1663,12 @@ async def test_run_code_multiline_shell_command_keyword_raw_string_runs(tmp_path
         for message in messages
         for part in message.parts
     )
+
+
+def test_guidance_example_reads_a_real_file() -> None:
+    """The speculative example's `read_file` path exists in the repository; no model is called, so not a VCR test."""
+    [path] = re.findall(r'read_file\(path="([^"]+)"\)', guidance('read-only'))
+    assert (Path(__file__).parents[2] / path).is_file()
 
 
 async def test_a_permissions_change_between_runs_appends_the_mount_guidance(tmp_path: Path) -> None:
