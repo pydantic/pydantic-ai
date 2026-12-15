@@ -742,7 +742,11 @@ class TestAdvisor:
                 return ModelResponse(parts=[ToolCallPart('advisor', {'prompt': 'question'})])
             return ModelResponse(parts=[TextPart('done')])
 
-        advisor = Advisor(_ProviderFunctionModel('anthropic', advisor_model), max_uses=lambda _ctx: None)
+        # Typed to return an `int`, but a callable that returns `None` at runtime leaves consultations unlimited.
+        advisor = Advisor(
+            _ProviderFunctionModel('anthropic', advisor_model),
+            max_uses=lambda _ctx: None,  # pyright: ignore[reportArgumentType]
+        )
         agent = Agent(FunctionModel(executor), capabilities=[advisor])
 
         await agent.run('Ask twice.')

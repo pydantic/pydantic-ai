@@ -46,9 +46,9 @@ from pydantic_ai_harness.sub_agents import (
 from ..file_system.test_windows_paths import DriveBackend
 
 
-def delegating(toolset: object) -> SubAgentToolset[object]:
+def delegating(toolset: AbstractToolset[object] | None) -> SubAgentToolset[object]:
     """The `SubAgentToolset` behind `SubAgents.get_toolset()`, which wraps it to count `max_calls`."""
-    assert isinstance(toolset, AbstractToolset)
+    assert toolset is not None
     leaves: list[AbstractToolset[object]] = []
     toolset.apply(leaves.append)
     (leaf,) = (leaf for leaf in leaves if isinstance(leaf, SubAgentToolset))
