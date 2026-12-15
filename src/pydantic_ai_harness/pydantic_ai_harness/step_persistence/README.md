@@ -795,8 +795,11 @@ read `None` until their next save sets it to the previous `updated_at`.
 Naming has its own metadata version: `name(source=..., title=..., ...)` cannot
 overwrite a newer content revision, newer name, or manual title, and leaves the
 activity timestamp alone. `delete(source=...)` atomically removes the
-conversation and its run records from the same SQLite database, keeping shared
-media; it is not secure erasure. A live local PID marks an unfinished
+conversation and its run records, including the delegated runs below them
+(linked by `parent_run_id`), from the same SQLite database, keeping shared
+media; it is not secure erasure. `prune_runs(finished_before=...)` deletes the
+step data of every run whose `run_completed` or `run_failed` event is older than
+the cutoff, in small transactions, and keeps conversation heads. A live local PID marks an unfinished
 conversation busy. This is not a distributed lease: don't share the database
 between hosts. On Linux, a process started after the last save means the PID was
 reused, so the conversation is not busy; elsewhere PID reuse is conservatively

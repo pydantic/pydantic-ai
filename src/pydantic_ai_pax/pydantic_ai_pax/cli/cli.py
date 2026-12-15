@@ -168,6 +168,31 @@ def _send_to_live_session(arguments: list[str]) -> None:
         raise SystemExit(terminal_text(str(exc), keep='')) from exc
 
 
+def _prune_sessions(arguments: list[str]) -> None:
+    """`pax sessions prune --older-than DAYS`: delete the step data of runs that finished more than DAYS ago."""
+    from datetime import UTC, datetime, timedelta
+
+    from pydantic_ai_harness.step_persistence.conversations import SqliteSessionStore
+    from pydantic_ai_pax.paths import config_dir
+
+    parser = argparse.ArgumentParser(
+        prog='pax sessions prune',
+        description='Delete the step checkpoints, events and tool effects of runs, delegated ones included, '
+        'that finished more than DAYS ago. Saved conversations stay resumable.',
+    )
+    parser.add_argument('--older-than', metavar='DAYS', type=_days, required=True)
+    args = parser.parse_args(arguments)
+    store = SqliteSessionStore(database=config_dir() / 'sessions.db')
+    pruned = asyncio.run(store.prune_runs(finished_before=datetime.now(UTC) - timedelta(days=args.older_than)))
+    print(f'Deleted the step data of {pruned} finished runs. Run `VACUUM` with every Pax closed to shrink the file.')
+
+
+def _days(value: str) -> int:
+    if not value.isdigit():
+        raise argparse.ArgumentTypeError('DAYS is a whole number of days, 0 or more')
+    return int(value)
+
+
 def _unique_prefixes(identifiers: set[str]) -> dict[str, str]:
     """The shortest prefix of each ID, from eight characters up, that no other ID shares."""
     prefixes: dict[str, str] = {}
@@ -308,7 +333,9 @@ def run(*, splash: Splash | None = None, launcher_env: dict[str, str | None] | N
     _resume_source(args)
     _validate_args(args, parser)
     if args.command == 'sessions':
-        if args.arguments:
+        if args.arguments[:1] == ['prune']:
+            _prune_sessions(args.arguments[1:])
+        elif args.arguments:
             _send_to_live_session(args.arguments[1:])
         else:
             _list_live_sessions()
@@ -1081,7 +1108,7 @@ def _resume_source(args: argparse.Namespace) -> None:
 
 def _validate_session_listing(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
     if args.command == 'sessions' and (
-        args.arguments[:1] not in ([], ['send'])
+        args.arguments[:1] not in ([], ['send'], ['prune'])
         or args.model is not None
         or args.prompt is not None
         or args.request_limit is not None
@@ -1090,7 +1117,7 @@ def _validate_session_listing(args: argparse.Namespace, parser: argparse.Argumen
         or args.port is not None
         or args.token_file is not None
     ):
-        parser.error('`sessions` takes only `send` and no chat or settings options')
+        parser.error('`sessions` takes only `send` or `prune` and no chat or settings options')
 
 
 def _validate_acp_args(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:

@@ -10,6 +10,7 @@ import sys
 import threading
 from collections.abc import Coroutine
 from contextlib import closing
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -17,10 +18,12 @@ import pytest
 import pydantic_ai_pax.ui.rendering.splash
 from pydantic_ai.models import infer_model_profile
 from pydantic_ai.profiles import ModelProfile
+from pydantic_ai_harness.step_persistence import RunRecord, SqliteStepStore, StepEvent
 from pydantic_ai_pax.__main__ import main
 from pydantic_ai_pax.cli import cli, self_update
 from pydantic_ai_pax.cli.self_update import Installed
 from pydantic_ai_pax.config.settings_store import SettingsStore
+from pydantic_ai_pax.paths import config_dir
 from pydantic_ai_pax.runtime import session_runtime
 from pydantic_ai_pax.ui.rendering.splash import Splash
 from tests._timeouts import READINESS_WAIT_TIMEOUT
@@ -154,7 +157,27 @@ def test_cli_recovers_unsupported_theme_without_losing_unknown_settings(
 def test_sessions_rejects_ignored_arguments(run_cli: CliRunner, args: list[str]) -> None:
     result = run_cli(*args)
     assert result.returncode == 2
-    assert '`sessions` takes only `send` and no chat or settings options' in result.stderr
+    assert '`sessions` takes only `send` or `prune` and no chat or settings options' in result.stderr
+
+
+def test_sessions_prune_deletes_runs_finished_before_the_cutoff(run_cli: CliRunner) -> None:
+    """Not a VCR test: local SQLite state, with no model request."""
+    steps = SqliteStepStore(database=config_dir() / 'sessions.db')
+
+    async def finish(run_id: str, age: int) -> None:
+        await steps.register_run(RunRecord(run_id=run_id))
+        at = datetime.now(UTC) - timedelta(days=age)
+        await steps.append_event(StepEvent(run_id=run_id, kind='run_completed', step_index=0, timestamp=at))
+
+    asyncio.run(finish('old', 31))
+    asyncio.run(finish('new', 29))
+    result = run_cli('sessions', 'prune', '--older-than', '30')
+    assert result.returncode == 0
+    assert 'Deleted the step data of 1 finished runs.' in result.stdout
+    assert [run.run_id for run in asyncio.run(steps.list_runs())] == ['new']
+    result = run_cli('sessions', 'prune', '--older-than', '-1')
+    assert result.returncode == 2
+    assert 'DAYS is a whole number of days, 0 or more' in result.stderr
 
 
 def test_cli_startup_interrupt(tmp_path: Path, run_cli: CliRunner, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -273,7 +273,7 @@ class _Written:
 class SqliteSessionStore:
     """Local conversation heads with atomic compare-and-swap writes.
 
-    Messages share the step store's media format. Deletion removes associated top-level run records and checkpoints but leaves shared blobs; only explicitly catalogued conversations are browsable.
+    Messages share the step store's media format. Deletion removes its runs, delegated ones included, and their checkpoints but leaves shared blobs; only explicitly catalogued conversations are browsable.
     Connections are short-lived and all SQL runs off the caller's event loop.
     """
 
@@ -634,17 +634,53 @@ class SqliteSessionStore:
             deleted = conn.execute('DELETE FROM conversations WHERE id=? AND revision=?', (source.id, source.revision))
             if deleted.rowcount != 1:
                 raise SessionConflict('Session changed or was deleted. Refresh the browser.')
-            tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-            if 'runs' in tables:
-                for table in ('events', 'snapshots', 'snapshot_idempotency_keys', 'tool_effects'):
-                    if table in tables:
-                        # Fixed internal table names, never user input. Keep the catalog and
-                        # its run data deletion in the same SQLite transaction.
-                        conn.execute(
-                            f'DELETE FROM {table} WHERE run_id IN (SELECT run_id FROM runs WHERE conversation_id=?)',
-                            (source.id,),
-                        )
-                conn.execute('DELETE FROM runs WHERE conversation_id=?', (source.id,))
+            if 'runs' in _tables(conn):
+                # Its runs and the delegated runs below them, which are saved under their task's ID.
+                runs = conn.execute(
+                    'WITH RECURSIVE tree(run_id) AS (SELECT run_id FROM runs WHERE conversation_id=? '
+                    'UNION SELECT runs.run_id FROM runs JOIN tree ON runs.parent_run_id = tree.run_id) '
+                    'SELECT run_id FROM tree',
+                    (source.id,),
+                ).fetchall()
+                _delete_runs(conn, runs)
+
+    async def prune_runs(self, *, finished_before: datetime) -> int:
+        """Delete the step data of runs, delegated ones included, that finished before `finished_before`.
+
+        Conversation heads are kept. Runs are deleted in small transactions, so other processes keep writing.
+        Returns how many runs were deleted.
+        """
+        return await run_sync(self._prune_runs, finished_before)
+
+    def _prune_runs(self, finished_before: datetime) -> int:
+        with self._connection() as conn:
+            if not {'runs', 'events'} <= _tables(conn):
+                return 0
+            runs = conn.execute(
+                "SELECT DISTINCT run_id FROM events WHERE kind IN ('run_completed', 'run_failed') AND timestamp < ?",
+                (finished_before.astimezone(UTC).isoformat(),),
+            ).fetchall()
+        for start in range(0, len(runs), _PRUNE_BATCH):
+            with self._connection() as conn:
+                _delete_runs(conn, runs[start : start + _PRUNE_BATCH])
+        return len(runs)
+
+
+_PRUNE_BATCH = 100
+"""Runs `prune_runs` deletes per transaction."""
+
+
+def _tables(conn: sqlite3.Connection) -> set[str]:
+    return {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+
+
+def _delete_runs(conn: sqlite3.Connection, runs: list[tuple[str]]) -> None:
+    """Delete `runs` and their step data in the caller's transaction."""
+    tables = _tables(conn)
+    for table in ('events', 'snapshots', 'snapshot_idempotency_keys', 'tool_effects', 'runs'):
+        if table in tables:
+            # Fixed internal table names, never user input.
+            conn.executemany(f'DELETE FROM {table} WHERE run_id=?', runs)
 
 
 if TYPE_CHECKING:
