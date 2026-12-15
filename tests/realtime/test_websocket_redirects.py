@@ -19,6 +19,7 @@ from ..conftest import try_import
 with try_import() as imports_successful:
     from websockets.asyncio.server import ServerConnection, serve
     from websockets.datastructures import Headers
+    from websockets.exceptions import InvalidStatus
     from websockets.http11 import Request, Response
 
     from pydantic_ai.providers.openai import OpenAIProvider
@@ -32,7 +33,7 @@ pytestmark = pytest.mark.skipif(
     not (imports_successful() and models_importable()), reason='realtime provider dependencies not installed'
 )
 
-Target = Literal['same host', 'another host']
+Target = Literal['same host', 'another host', 'none']
 
 
 @dataclass
@@ -45,6 +46,8 @@ class RedirectServer:
         if request.path.startswith('/landed'):
             self.landed.append(request.path)
             return None
+        if self.target == 'none':
+            return Response(403, 'Forbidden', Headers(), b'')
         host = '127.0.0.1' if self.target == 'same host' else 'localhost'
         return Response(307, 'Redirect', Headers([('Location', f'ws://{host}:{self.port}/landed')]), b'')
 
@@ -110,3 +113,11 @@ async def test_sideband_follows_a_redirect_only_within_the_same_host(
                 pass  # pragma: no cover
     assert server.landed == (['/landed'] if target == 'same host' else [])
     assert ('redirects to another host' in str(exc_info.value)) == (target == 'another host')
+
+
+async def test_a_rejected_upgrade_is_raised_as_it_is(server: RedirectServer) -> None:
+    server.target = 'none'
+    with pytest.raises(InvalidStatus) as exc_info:
+        async with _websocket.RealtimeConnect(f'ws://127.0.0.1:{server.port}/start'):
+            pass  # pragma: no cover
+    assert exc_info.value.response.status_code == 403
