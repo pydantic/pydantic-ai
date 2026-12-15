@@ -879,7 +879,9 @@ class SubAgents(AbstractCapability[AgentDepsT]):
     ) -> RecordedDelegation:
         """Record a delegation; one under a managed layer in a unit of its own, so the plain one's input is unchanged."""
         if managed_layer:
-            return await self._delegate_managed(ctx, agent_name, task, model, spec, level, managed, managed_layer)
+            return await self._delegate_with_permissions(
+                ctx, agent_name, task, model, spec, level, managed, managed_layer
+            )
         return await self._delegate(ctx, agent_name, task, model, spec, level, managed)
 
     @durable_operation('delegate')
@@ -896,8 +898,8 @@ class SubAgents(AbstractCapability[AgentDepsT]):
         """Run a delegation in a durable unit of its own, so recovery reuses its result."""
         return await self._run_recorded(ctx, agent_name, task, model, spec, level, managed, ())
 
-    @durable_operation('delegate_managed')
-    async def _delegate_managed(
+    @durable_operation('delegate_with_permissions')
+    async def _delegate_with_permissions(
         self,
         ctx: RunContext[AgentDepsT],
         agent_name: str,

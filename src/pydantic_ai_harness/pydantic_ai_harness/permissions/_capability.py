@@ -11,7 +11,7 @@ from dataclasses import KW_ONLY, dataclass, field, replace
 from typing import Any, ClassVar, Literal, NamedTuple, Protocol, cast, runtime_checkable
 
 from opentelemetry.trace import NoOpTracer, get_current_span
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, TypeAdapter, ValidationError
 from typing_extensions import TypedDict
 
 from pydantic_ai._run_context import set_permission_layers  # Private core waiver, #18151.
@@ -860,6 +860,12 @@ class CarriedLayer(TypedDict):
 
 
 _carried: ContextVar[Sequence[CarriedLayer] | None] = ContextVar('_carried_managed_layer', default=None)
+_CARRIED_LAYERS = TypeAdapter(list[CarriedLayer])
+
+
+def carried_layers(data: object) -> list[CarriedLayer]:
+    """The managed layer a durable unit received, validated, so a malformed journal entry fails closed here."""
+    return _CARRIED_LAYERS.validate_python(data)
 
 
 def managed_layer_specs(ctx: RunContext[Any]) -> list[CarriedLayer]:
@@ -871,7 +877,7 @@ def managed_layer_specs(ctx: RunContext[Any]) -> list[CarriedLayer]:
     layers = inherited_managed_permissions(ctx)
     return [
         CarriedLayer(
-            max_mode=cast(PermissionMode, layer.max_mode),
+            max_mode=_read(layer.max_mode, ctx),
             managed_rules=[_rule_spec(rule) for rule in layer.managed_rules],
             ask_commands=list(layer.ask_commands),
         )
@@ -901,7 +907,7 @@ def _carry_layer(ctx: RunContext[Any], call: ToolCallPart) -> None:
     every call without a layer, as before. A private core field (waiver, #18151).
     """
     if ctx.durability.active and _delegates(ctx, call) and (layers := managed_layer_specs(ctx)):
-        set_permission_layers(ctx, cast(list[dict[str, Any]], layers))
+        set_permission_layers(ctx, _CARRIED_LAYERS.dump_python(layers))
 
 
 def _delegates(ctx: RunContext[Any], call: ToolCallPart) -> bool:
@@ -921,17 +927,22 @@ def _delegates(ctx: RunContext[Any], call: ToolCallPart) -> bool:
 def _rule_spec(rule: PermissionRule[Any]) -> PermissionRuleSpec:
     """`rule` as data that matches the same tools after a durable engine's JSON round trip."""
     tools = rule.tools
+    selector: SerializableToolSelector | None
     if isinstance(tools, str):
-        tools = tools if tools == 'all' else [tools]
+        selector = tools if tools == 'all' else [tools]
+    elif callable(tools):
+        selector = None
     elif isinstance(tools, Sequence):
-        tools = list(cast(Sequence[str], tools))
-    elif callable(tools) or json.loads(json.dumps(tools, default=repr)) != tools:
+        selector = list(tools)
+    else:
+        selector = tools if json.loads(json.dumps(tools, default=repr)) == tools else None
+    if selector is None:
         raise UserError(
             'A `managed_rules` rule whose `tools` is a predicate, or a metadata match JSON would change, such as one '
             'holding a tuple, cannot be carried into a durable unit, such as a `SubAgents` delegation: name the tools, '
             'or match metadata with JSON values.'
         )
-    spec = PermissionRuleSpec(verdict=rule.verdict, tools=cast(SerializableToolSelector, tools), args=dict(rule.args))
+    spec = PermissionRuleSpec(verdict=rule.verdict, tools=selector, args=dict(rule.args))
     if rule.command is not None:
         spec['command'] = rule.command
     if rule.reason is not None:
