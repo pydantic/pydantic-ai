@@ -31,10 +31,6 @@ from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.toolsets import AbstractToolset, DynamicToolset, FunctionToolset
 
 from ._inline_snapshot import snapshot
-from .conftest import try_import
-
-with try_import() as mcp_imports_successful:
-    from pydantic_ai.mcp import MCPToolset
 
 
 class _Probe(FunctionToolset[object]):
@@ -103,13 +99,13 @@ async def test_a_deferred_capability_that_is_never_loaded_is_never_entered() -> 
     assert (probe.enters, probe.exits, probe.fail_enters) == (0, 0, 1)
 
 
-@pytest.mark.skipif(not mcp_imports_successful(), reason='mcp not installed')
 async def test_an_unreachable_mcp_server_in_a_deferred_capability_does_not_fail_a_run_that_never_loads_it() -> None:
-    """The repro in #15346."""
-    server = MCPToolset('http://127.0.0.1:1/mcp', init_timeout=1)
+    """The repro in #15346, with a toolset whose entry raises `ConnectionError` in place of an unreachable MCP server."""
+    server = _Probe(fail_enters=1, error=ConnectionError('All connection attempts failed'))
     agent = Agent(FunctionModel(_never_loads), capabilities=[_billing(server)])
 
     assert (await agent.run('hi')).output == 'done'
+    assert (server.enters, server.fail_enters) == (0, 1)
 
     # Loaded, the same server fails the load, readably, and the run goes on.
     result = await Agent(FunctionModel(_loads_then_calls), capabilities=[_billing(server)]).run('hi')
@@ -621,3 +617,32 @@ async def test_a_load_does_not_reveal_a_tool_an_always_on_prepare_tools_filter_r
         if isinstance(part, ToolAvailabilityDeltaPart)
     ]
     assert reveals == [['lookup']]
+
+
+async def test_a_load_from_a_request_hook_does_not_rerun_a_per_step_dynamic_toolset_factory() -> None:
+    """Admitting a capability the hook loaded re-resolves the step's tools within the step: the factory isn't re-run."""
+    runs = 0
+
+    def factory(ctx: RunContext[object]) -> FunctionToolset[object]:
+        nonlocal runs
+        runs += 1
+        return FunctionToolset[object]()
+
+    hooks = Hooks[object]()
+
+    @hooks.on.before_model_request
+    async def load(ctx: RunContext[object], request_context: ModelRequestContext) -> ModelRequestContext:
+        ctx.load_capability('billing')
+        return request_context
+
+    seen: list[list[str]] = []
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.append([tool.name for tool in info.function_tools])
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(FunctionModel(model_fn), capabilities=[_billing(_Probe()), hooks], toolsets=[DynamicToolset(factory)])
+    await agent.run('hi')
+
+    assert seen == [['load_capability', 'lookup']]
+    assert runs == 1

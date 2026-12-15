@@ -912,7 +912,11 @@ async def test_available_capability_ids_is_a_deprecated_alias_for_active_capabil
 
 
 async def test_unknown_tool_names_are_charged_when_a_capability_is_unloaded_and_the_budget_is_zero() -> None:
-    """A model can't keep a run going by calling a fresh unknown name each turn: the free refusal isn't per name."""
+    """A model can't keep a run going by calling a fresh unknown name each turn: the free refusal isn't per name.
+
+    Not a VCR test: it pins refusal retry accounting against a `FunctionModel`'s scripted tool calls, which a provider
+    cassette doesn't record.
+    """
     calls = 0
 
     def fresh_name_each_turn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -931,6 +935,11 @@ async def test_unknown_tool_names_are_charged_when_a_capability_is_unloaded_and_
 
 
 async def test_the_free_refusal_of_unknown_tool_names_is_spent_once_per_run() -> None:
+    """The free refusal is spent by the first unknown name, not once per name.
+
+    Not a VCR test: it pins refusal retry accounting against a `FunctionModel`'s scripted tool calls, which a provider
+    cassette doesn't record.
+    """
     names = ['bogus_a', 'bogus_a', 'bogus_b', 'bogus_b']
     calls = 0
 

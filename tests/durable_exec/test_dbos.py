@@ -3546,7 +3546,11 @@ def _never_load_model(messages: list[ModelMessage], info: AgentInfo) -> ModelRes
 
 
 async def test_dbos_durability_deferred_capability_toolset_is_entered_at_the_load(dbos: DBOS) -> None:
-    """A deferred capability's toolset isn't entered by a run that never loads it, and is when the model does."""
+    """A deferred capability's toolset isn't entered by a run that never loads it, and is when the model does.
+
+    Not a VCR test: it pins when DBOS enters the capability's toolset; the model is a `FunctionModel`, and a provider
+    recording can't show a toolset being entered.
+    """
     toolset = _EnterCountingToolset()
     billing = Capability[object](id='billing', description='Billing.', toolsets=[toolset], defer_loading=True)
     quiet = Agent(

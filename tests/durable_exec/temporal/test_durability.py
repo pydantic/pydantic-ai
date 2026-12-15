@@ -8663,7 +8663,11 @@ class DeferredBillingWorkflow:
 
 
 async def test_durability_deferred_capability_toolset_is_listed_by_an_activity_only_once_loaded(client: Client):
-    """A run that never loads a deferred dynamic toolset's capability schedules nothing for it; one that does, at the load, and replays."""
+    """A run that never loads a deferred dynamic toolset's capability schedules nothing for it; one that does, at the load, and replays.
+
+    Not a VCR test: it pins the activity history and replay of a `FunctionModel` workflow, which a provider cassette
+    can't show.
+    """
     async with Worker(
         client,
         task_queue=TASK_QUEUE,
