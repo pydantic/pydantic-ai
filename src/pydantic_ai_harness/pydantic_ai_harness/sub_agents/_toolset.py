@@ -213,6 +213,12 @@ def _backgroundable(workspace: Workspace) -> bool:
     return not workspace.attached or isinstance(workspace.backend, LocalWorkspaceBackend)
 
 
+def _check_backgroundable(background: bool, workspace: Workspace) -> None:
+    """Refuse a `background` delegation whose workspace can't outlive the tool call."""
+    if background and not _backgroundable(workspace):
+        raise ModelRetry(NOT_BACKGROUNDABLE)
+
+
 def _vetoed_reply(what: str, event: ParentMessageEvent | AgentCreatedEvent) -> str:
     """What the model is told when a listener vetoed `event`: `what` happened, and why."""
     return f'{what}: {event.veto_reason or "a policy refused it"}.'
@@ -1094,6 +1100,8 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
 
         if (exhausted := self._call_budget_message(ctx, agent_name, sub_agent)) is not None:
             return exhausted
+        # Refused before the child starts, as `_delegate_controlled` does, so the call keeps no `max_calls` slot.
+        _check_backgroundable(background, workspace)
         _mark_started()
         if owner is not None:
             background, in_flight = _in_flight(ctx, background)

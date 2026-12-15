@@ -53,6 +53,7 @@ from pydantic_ai.workspaces import (
     ReadOnlyWorkspace,
     UnavailableWorkspace,
     Workspace,
+    WorkspaceBackend,
     WorkspaceReadOnlyError,
     WorkspaceUnavailableError,
 )
@@ -1411,6 +1412,39 @@ steer: decide\
         # The mark that carried the refusal back to `SubAgents` stays out of the history.
         assert [part.metadata for part in retries] == [None]
         assert _delegate_returns(result) == ['W']
+
+    async def test_a_background_call_the_workspace_cannot_outlive_does_not_use_a_max_calls_slot(self) -> None:
+        class SandboxWorkspace(WorkspaceBackend):
+            """A workspace like a sandbox the run owns, which a background task can't outlive."""
+
+            @property
+            def ref(self) -> None:
+                return None
+
+            async def working_dir(self) -> str:
+                raise AssertionError('the workspace was touched')  # pragma: no cover
+
+        worker = Agent(TestModel(custom_output_text='W'), name='worker')
+        args = [
+            {'agent_name': 'worker', 'task': 't', 'background': True},
+            {'agent_name': 'worker', 'task': 't'},
+        ]
+
+        def parent_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            step = (len(messages) - 1) // 2
+            if step < len(args):
+                return ModelResponse(parts=[ToolCallPart('delegate_task', args[step], tool_call_id=f'c{step}')])
+            return ModelResponse(parts=[TextPart('all done')])
+
+        parent: Agent[object, str] = Agent(
+            FunctionModel(parent_fn), capabilities=[SubAgents(agents=[SubAgent(worker, max_calls=1)])]
+        )
+        async with DelegationTasks().opened() as owner:
+            with owner.bind():
+                result = await parent.run('go', workspace=SandboxWorkspace())
+        # The refusal comes before the child starts, so the next delegation still has the slot.
+        [returned] = _delegate_returns(result)
+        assert returned.endswith('(ok):\nW')
 
     async def test_a_replayed_refusal_gives_the_max_calls_slot_back(self) -> None:
         """A durable engine replays a tool call from its recorded result without running the tool again.
