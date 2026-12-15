@@ -854,17 +854,22 @@ async def open_acp_router(
     # One Codex provider per account for the whole server, so concurrent sessions refresh its rotating tokens once.
     codex = CodexProviderHold({})
 
-    async def close_session(session_id: str) -> None:
-        retired.forget(session_id)
+    async def close_resources(session_id: str) -> None:
         if (entry := sessions.pop(session_id, None)) is not None:
             _agent, resources, _preview = entry
             with CancelScope(shield=True):
                 await resources.close('exit')
 
+    async def close_session(session_id: str) -> None:
+        with CancelScope(shield=True):
+            async with retired.locks.setdefault(session_id, Lock()):
+                await close_resources(session_id)
+            retired.forget(session_id)
+
     async def build_session(session: ACPSession | ACPv2Session) -> ACPSessionConfig[None]:
         async with retired.rebuilding(session, sessions):
             if not isinstance(session, ACPv2Session):
-                await close_session(session.session_id)
+                await close_resources(session.session_id)
             session_agent, resources, config, preview_target = await _open_session_agent(
                 session,
                 process=process,

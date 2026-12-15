@@ -1363,6 +1363,59 @@ async def test_v2_resumes_without_a_prompt_close_the_resources_they_replace(
     assert closed == ['exit'] * 4
 
 
+async def test_v2_a_close_during_a_resume_closes_the_rebuilt_resources(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A `session/close` sent while a resume rebuilds the session closes what that rebuild opens.
+
+    Not a VCR test: no model request is made.
+    """
+    closed: list[SessionEndReason] = []
+    close = SessionPlugins.close
+
+    async def counting_close(self: SessionPlugins[None], reason: SessionEndReason) -> None:
+        closed.append(reason)
+        await close(self, reason)
+
+    rebuilding = asyncio.Event()
+    release = asyncio.Event()
+    open_session_agent = pax_acp._open_session_agent  # pyright: ignore[reportPrivateUsage]
+
+    async def gated_open(*args: object, **kwargs: object) -> object:
+        if not rebuilding.is_set():
+            rebuilding.set()
+            await release.wait()
+        return await open_session_agent(*args, **kwargs)  # pyright: ignore[reportArgumentType]
+
+    closing = asyncio.Event()
+    harness_close = pax_acp.PaxACPv2Agent.close_session
+
+    async def signalling_close(self: pax_acp.PaxACPv2Agent, session_id: str, **kwargs: object) -> object:
+        response = await harness_close(self, session_id, **kwargs)
+        closing.set()
+        return response
+
+    monkeypatch.setattr(SessionPlugins, 'close', counting_close)
+    store = SettingsStore(tmp_path / 'config.db')
+    async with open_acp_router(workspace=tmp_path, model='test', store=store, usage_limits=UsageLimits()) as router:
+        async with wire_router_v2(router) as (conn, _client):
+            await conn.initialize(protocol_version=2, info=v2_schema.Implementation(name='zed', version='1.0.0'))
+            session = await conn.new_session(cwd=str(tmp_path))
+            monkeypatch.setattr(pax_acp, '_open_session_agent', gated_open)
+            monkeypatch.setattr(pax_acp.PaxACPv2Agent, 'close_session', signalling_close)
+            resume = asyncio.create_task(conn.resume_session(session_id=session.session_id, cwd=str(tmp_path)))
+            await asyncio.wait_for(rebuilding.wait(), timeout=READINESS_WAIT_TIMEOUT)
+            close_task = asyncio.create_task(conn.close_session(session_id=session.session_id))
+            await asyncio.wait_for(closing.wait(), timeout=READINESS_WAIT_TIMEOUT)
+            release.set()
+            with pytest.raises(acp.RequestError) as exc:
+                await resume
+            assert exc.value.code == -32002
+            await close_task
+            assert closed == ['exit', 'exit']
+    assert closed == ['exit', 'exit']
+
+
 async def test_acp_resolves_plugin_model_provider_and_saved_model_settings(tmp_path: Path) -> None:
     """Plugin model providers apply, saved `/model settings` beat plugin capabilities, and `host.setting` sees ACP overrides."""
     workspace = tmp_path / 'work'
