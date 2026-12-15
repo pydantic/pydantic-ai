@@ -1,8 +1,9 @@
 """Persistent reasoning on OpenAI Responses: `openai_reasoning_deadline`, the hosted clock and timing item replay.
 
-`test_persistent_reasoning_live` records GPT-6.3 Astra. The others are mocked, as openai-python parses these beta
-timing items as messages: they pin the item shapes from https://developers.openai.com/api/docs/guides/persistent-reasoning
-and the paths a recording can't reach, such as expiry, background retrieval and the refused settings.
+`test_persistent_reasoning_live` and `test_persistent_reasoning_background_live` record GPT-6.3 Astra. The others are
+mocked, as openai-python parses these beta timing items as messages: they pin the item shapes from
+https://developers.openai.com/api/docs/guides/persistent-reasoning and the paths a recording can't reach, such as expiry
+and the refused settings.
 """
 
 from __future__ import annotations as _annotations
