@@ -61,7 +61,7 @@ class Recorder(Plugin):
     ended: ClassVar[list[tuple[str, SessionEndReason]]] = []
 
     async def on_session_end(self, event: SessionEnd) -> None:
-        Recorder.ended.append((self.host.workspace.name, event.reason))
+        Recorder.ended.append((self.host.directory.name, event.reason))
 
 
 RECORDER = PluginSettings(id='recorder', factory=f'{__name__}:Recorder')
@@ -74,7 +74,7 @@ class Gate(Plugin):
     release: ClassVar[anyio.Event] = anyio.Event()
 
     async def on_session_end(self, event: SessionEnd) -> None:
-        if self.host.workspace.name == 'held':
+        if self.host.directory.name == 'held':
             Gate.ending.set()
             await Gate.release.wait()
 
@@ -180,7 +180,7 @@ async def test_registry_tracks_open_sessions(
     """The real session lifecycle advertises fresh sessions without rewriting process discovery metadata."""
     fleet = Fleet(tmp_path)
     async with fleet.live.serving():
-        home = await fleet.live.new(workspace=fleet.folder('home'))
+        home = await fleet.live.new(directory=fleet.folder('home'))
         records = await live_listing()
         assert len(records) == 1
         assert [(session.id, session.name) for session in records[0].sessions] == [(home.id, 'home')]
@@ -202,7 +202,7 @@ async def test_registry_tracks_open_sessions(
         await anyio.to_thread.run_sync(cli.run)
         assert (
             capsys.readouterr().out
-            == f'ID\tName\tStatus\tTitle\tWorkspace\n{home.id[:8]}\thome\tidle\t\t{home.workspace}\n'
+            == f'ID\tName\tStatus\tTitle\tWorkspace\n{home.id[:8]}\thome\tidle\t\t{home.directory}\n'
         )
         host = PluginHost[None](name='observer', console=Console(file=io.StringIO()), settings={}, live=fleet.live)
         live = host.live
@@ -242,7 +242,7 @@ async def test_cli_session_id_prefixes_are_unique_across_processes(
 ) -> None:
     def session(identifier: str) -> LiveRuntime:
         host = PluginHost[None](
-            name='peer', console=Console(file=io.StringIO()), settings={}, workspace=lambda: tmp_path / name
+            name='peer', console=Console(file=io.StringIO()), settings={}, directory=lambda: tmp_path / name
         )
         return LiveRuntime(live_id=identifier, host=host, running=lambda: False)
 
@@ -291,7 +291,7 @@ async def test_unsafe_socket_folder_does_not_stop_chat(tmp_path: Path, monkeypat
     monkeypatch.setenv('XDG_RUNTIME_DIR', str(runtime))
     fleet = Fleet(tmp_path)
     async with fleet.live.serving():
-        home = await fleet.live.new(workspace=fleet.folder('home'))
+        home = await fleet.live.new(directory=fleet.folder('home'))
         assert home.id in [session.id for session in fleet.live.listing()]
         await fleet.live.close(home.id)
 
@@ -339,7 +339,7 @@ async def test_question_status_follows_answer_and_turn_end(tmp_path: Path, cance
     fleet.agents['home'] = Agent(FunctionModel(stream_function=respond), capabilities=[AskUser(answerer=answer)])
     with anyio.fail_after(20):
         async with fleet.live.serving():
-            home = await fleet.live.new(workspace=fleet.folder('home'))
+            home = await fleet.live.new(directory=fleet.folder('home'))
             home.send_input('go')
             await until(fleet.live, lambda: home.running)
             await started.wait()
@@ -380,7 +380,7 @@ async def test_programmatic_approval_does_not_report_a_user_wait(tmp_path: Path)
     )
     with anyio.fail_after(READINESS_WAIT_TIMEOUT):
         async with fleet.live.serving():
-            home = await fleet.live.new(workspace=fleet.folder('home'))
+            home = await fleet.live.new(directory=fleet.folder('home'))
             home.send_input('go')
             await until(fleet.live, lambda: home.running)
             await started.wait()
@@ -401,7 +401,7 @@ async def test_asked_approval_status_follows_decision_and_turn_end(tmp_path: Pat
     fleet.agents['home'] = removing_agent(tmp_path, ran)
     with anyio.fail_after(READINESS_WAIT_TIMEOUT):
         async with fleet.live.serving():
-            home = await fleet.live.new(workspace=fleet.folder('home'))
+            home = await fleet.live.new(directory=fleet.folder('home'))
             runtime = fleet.runtimes[home.id]
             (web,) = [entry.loaded.plugin for entry in runtime.loader.entries() if entry.loaded and entry.name == 'web']
             assert isinstance(web, WebPlugin)
@@ -434,11 +434,11 @@ async def test_sessions_stream_at_once_and_an_interrupt_stops_only_its_own(tmp_p
     launched_in = Path.cwd()
     with anyio.fail_after(20):
         async with fleet.live.serving():
-            a = await fleet.live.new(workspace=fleet.folder('a'))
-            b = await fleet.live.new(workspace=fleet.folder('b'))
+            a = await fleet.live.new(directory=fleet.folder('a'))
+            b = await fleet.live.new(directory=fleet.folder('b'))
             assert [session.id for session in fleet.live.listing()] == [a.id, b.id]
             assert fleet.live.get(b.id) is b
-            assert (a.workspace, b.workspace) == ((tmp_path / 'a').resolve(), (tmp_path / 'b').resolve())
+            assert (a.directory, b.directory) == ((tmp_path / 'a').resolve(), (tmp_path / 'b').resolve())
             a.send_input('go')
             b.send_input('go')
             await started['a'].wait()
@@ -490,7 +490,7 @@ async def test_a_conversation_is_live_in_one_session(tmp_path: Path) -> None:
             assert await fleet.live.open(saved.id) is first
             assert fleet.live.holding(saved.id) is first
             assert first.conversation.conversation_id == saved.id
-            assert first.workspace == (tmp_path / 'a').resolve()
+            assert first.directory == (tmp_path / 'a').resolve()
             assert fleet.runtimes[first.id].session.messages == history
 
             other = await fleet.live.new()
@@ -576,7 +576,7 @@ async def test_opening_and_closing_refuse_what_they_cannot_do(tmp_path: Path, ca
         with pytest.raises(ValueError, match='does not exist'):
             await fleet.live.open(gone.id)
         with pytest.raises(ValueError, match='does not exist'):
-            await fleet.live.new(workspace=tmp_path / 'missing')
+            await fleet.live.new(directory=tmp_path / 'missing')
         with pytest.raises(LookupError):
             await fleet.live.close('unknown')
         with pytest.raises(ValueError, match='runs under its own driver'):
@@ -638,11 +638,11 @@ async def test_a_session_that_fails_leaves_the_others_running(
     with anyio.fail_after(20):
         async with fleet.live.serving():
             with pytest.raises(RuntimeError, match='early broke'):
-                await fleet.live.new(workspace=fleet.folder('early'))
-            await fleet.live.new(workspace=fleet.folder('late'))
+                await fleet.live.new(directory=fleet.folder('early'))
+            await fleet.live.new(directory=fleet.folder('late'))
             await until(fleet.live, lambda: not fleet.live.listing())
             fleet.live.build = build
-            survivor = await fleet.live.new(workspace=fleet.folder('survivor'))
+            survivor = await fleet.live.new(directory=fleet.folder('survivor'))
             survivor.send_input('hello')
             await until(fleet.live, lambda: bool(fleet.runtimes[survivor.id].session.messages))
     assert 'late broke' in caplog.text
@@ -671,7 +671,7 @@ async def test_each_session_works_in_its_own_folder(tmp_path: Path) -> None:
     launched_in = Path.cwd()
     with anyio.fail_after(20):
         async with fleet.live.serving():
-            sessions = [await fleet.live.new(workspace=fleet.folder(name)) for name in ('alpha', 'beta')]
+            sessions = [await fleet.live.new(directory=fleet.folder(name)) for name in ('alpha', 'beta')]
             for session in sessions:
                 session.send_input('read the rules')
             await until(fleet.live, lambda: len(seen) == 2 and all(fleet.runtimes[s.id].idle for s in sessions))
@@ -694,7 +694,7 @@ async def test_idle_sessions_close_after_the_timeout(tmp_path: Path) -> None:
     with anyio.fail_after(20):
         async with fleet.live.serving():
             idle, watched, busy, focused = [
-                await fleet.live.new(workspace=fleet.folder(name)) for name in ('idle', 'watched', 'busy', 'focused')
+                await fleet.live.new(directory=fleet.folder(name)) for name in ('idle', 'watched', 'busy', 'focused')
             ]
             idle.send_input('hello')
             await until(
@@ -742,8 +742,8 @@ async def test_a_session_that_ends_while_another_closes_is_skipped(tmp_path: Pat
     fleet.live.idle_after = 10
     with anyio.fail_after(20):
         async with fleet.live.serving():
-            await fleet.live.new(workspace=fleet.folder('held'))
-            other = await fleet.live.new(workspace=fleet.folder('other'))
+            await fleet.live.new(directory=fleet.folder('held'))
+            other = await fleet.live.new(directory=fleet.folder('other'))
             now[0] = 11
             async with anyio.create_task_group() as group:
                 group.start_soon(fleet.live.close_idle)
@@ -848,9 +848,9 @@ async def test_a_session_runs_as_the_one_being_handled(tmp_path: Path, monkeypat
     fleet.live.build = recording
     with anyio.fail_after(20):
         async with fleet.live.serving():
-            opener = await fleet.live.new(workspace=fleet.folder('opener'))
+            opener = await fleet.live.new(directory=fleet.folder('opener'))
             with handling(fleet.runtimes[opener.id].live_session):
-                opened = await fleet.live.new(workspace=fleet.folder('opened'))
+                opened = await fleet.live.new(directory=fleet.folder('opened'))
     assert current == [opener, opened]
 
 
@@ -935,8 +935,8 @@ async def test_a_closed_session_is_freed(tmp_path: Path) -> None:
     fleet = Fleet(tmp_path, builtin=(), load_plugins=False)
     with anyio.fail_after(20):
         async with fleet.live.serving():
-            kept = await fleet.live.new(workspace=fleet.folder('kept'))
-            closed = await fleet.live.new(workspace=fleet.folder('closed'))
+            kept = await fleet.live.new(directory=fleet.folder('kept'))
+            closed = await fleet.live.new(directory=fleet.folder('closed'))
             runtime = weakref.ref(fleet.runtimes.pop(closed.id))
             assert len(fleet.process.namer.listeners) == 2
             await fleet.live.close(closed.id)
@@ -954,7 +954,7 @@ async def test_the_idle_check_runs_on_its_own(tmp_path: Path) -> None:
     fleet.live.idle_after = fleet.live.check_every = 0
     with anyio.fail_after(20):
         async with fleet.live.serving():
-            await fleet.live.new(workspace=fleet.folder('brief'))
+            await fleet.live.new(directory=fleet.folder('brief'))
             await until(fleet.live, lambda: not fleet.live.listing())
     assert Recorder.ended == [('brief', 'exit')]
 
@@ -1028,8 +1028,8 @@ async def test_run_web_opens_more_sessions_in_their_own_folders(
             await output.ready.wait()
             live = shells[0].process.live
             here = await live.new()
-            there = await live.new(workspace=other)
-            assert (here.workspace, there.workspace) == (launch.resolve(), other.resolve())
+            there = await live.new(directory=other)
+            assert (here.directory, there.directory) == (launch.resolve(), other.resolve())
             assert [session.id for session in live.listing()] == [shells[0].live_session.id, here.id, there.id]
             there.send_input('hello')
             await until(live, lambda: not there.running and bool(there.conversation.messages))
@@ -1197,8 +1197,8 @@ async def test_a_closing_session_forgets_its_naming_and_closes_once_torn_down(tm
     namer = fleet.process.namer
     with anyio.fail_after(READINESS_WAIT_TIMEOUT):
         async with fleet.live.serving():
-            kept = await fleet.live.new(workspace=fleet.folder('kept'))
-            closed = await fleet.live.new(workspace=fleet.folder('closed'))
+            kept = await fleet.live.new(directory=fleet.folder('kept'))
+            closed = await fleet.live.new(directory=fleet.folder('closed'))
             runtime = fleet.runtimes[closed.id]
             assert namer.submit('queued', client=runtime.sessions.naming)
             assert namer.submit('kept', client=fleet.runtimes[kept.id].sessions.naming)

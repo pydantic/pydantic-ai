@@ -60,6 +60,7 @@ from pydantic_ai_pax.builtin_plugins.web.sidebar import project_folder, project_
 from pydantic_ai_pax.builtin_plugins.web.workers import task_entry
 from pydantic_ai_pax.builtin_plugins.web.workspaces import checkouts
 from pydantic_ai_pax.cli.self_update import installed
+from pydantic_ai_pax.config.settings_store import canonical_plugin_id
 from pydantic_ai_pax.config.theme_names import names as theme_names
 from pydantic_ai_pax.plugins import (
     CommandEnd,
@@ -71,6 +72,7 @@ from pydantic_ai_pax.plugins import (
     LiveSessions,
     PanelView,
     PluginCatalog,
+    PluginError,
     PluginHost,
     PluginInfo,
     SessionCatalog,
@@ -78,7 +80,6 @@ from pydantic_ai_pax.plugins import (
     TaskCatalog,
     TaskProgress,
 )
-from pydantic_ai_pax.plugins.loader import PluginError
 from pydantic_ai_pax.plugins.menus import SettingsMenu
 from pydantic_ai_pax.plugins.process_plugins import LiveRuntime, handling
 from pydantic_ai_pax.runtime.live_runtimes import LiveRuntimes
@@ -216,7 +217,7 @@ class WebService:
                     state=self._state(channel),
                     busy=channel.session.busy,
                     title=channel.session.conversation.title,
-                    workspace=str(channel.session.workspace),
+                    workspace=str(channel.session.directory),
                     kept=self._kept(channel),
                 )
                 for channel in self.channels()
@@ -340,15 +341,15 @@ class WebService:
         if workspace is not None:
             directory = await to_thread.run_sync(workspace_directory, workspace)
         else:
-            directory = None if (shown := self._default()) is None else shown.session.workspace
+            directory = None if (shown := self._default()) is None else shown.session.directory
         try:
-            session = await self.live.new(workspace=directory)
+            session = await self.live.new(directory=directory)
         except RuntimeError:
             # With no session live there is no default to start it in: `LookupError`.
             default = self.default()
-            if directory != default.session.workspace:
+            if directory != default.session.directory:
                 if not self.catalog.follows_workspace:
-                    raise ValueError(f'This Pax works in {default.session.workspace}. Start Pax in {directory}.')
+                    raise ValueError(f'This Pax works in {default.session.directory}. Start Pax in {directory}.')
                 default.session.send_input(f'/cd {directory}')
             else:
                 default.session.send_input('/new')
@@ -470,7 +471,8 @@ class WebService:
         return [self._plugin_row(info) for info in self.plugin_catalog.listing()]
 
     def _plugin(self, name: str) -> PluginInfo:
-        found = next((info for info in self.plugin_catalog.listing() if info.name == name), None)
+        current = canonical_plugin_id(name)
+        found = next((info for info in self.plugin_catalog.listing() if info.name == current), None)
         if found is None:
             raise LookupError(f'Unknown plugin: {name}')
         return found
@@ -495,6 +497,7 @@ class WebService:
 
     async def plugin_action(self, name: str, action: PluginAction) -> None:
         """Turn a plugin on or off, or reload it, as `/plugins` does; a plugin's own menu stays closed."""
+        name = canonical_plugin_id(name)
         if name == self.host.name and action != 'enable':
             raise ValueError(SERVING)
         catalog = self.plugin_catalog
@@ -511,6 +514,7 @@ class WebService:
 
         The rest keep their saved values. Raises `ValidationError` naming each setting its model rejects.
         """
+        name = canonical_plugin_id(name)
         if name == self.host.name:
             # Loading it again stops this server and starts one with a new token, which this page lacks.
             raise ValueError(SERVING)
@@ -565,6 +569,7 @@ class WebService:
         self, name: str, edit: Callable[[SettingsMenu], Awaitable[list[str]]], path: Sequence[str]
     ) -> MenuEdited:
         """One edit, after which the plugin loads again if it saved new settings; shown here and in the terminal."""
+        name = canonical_plugin_id(name)
         if name == self.host.name:
             raise ValueError(SERVING)
         catalog = self.plugin_catalog
@@ -750,7 +755,7 @@ class WebService:
         entries = await self.catalog.listing(
             query=query, archived=None if include_archived else False, order_by='created_at'
         )
-        workspace = str(self.default().session.workspace)
+        workspace = str(self.default().session.directory)
         empty = [] if query else await checkouts(self.host.plugins)
         workspaces = {entry.workspace for entry in entries} | {workspace} | set(empty)
         known = dict(self._identities)
@@ -825,7 +830,7 @@ class WebService:
 
     async def _continuable(self, workspace: str) -> bool:
         """Whether a session saved in `workspace` can be opened: here, or there while Pax follows sessions."""
-        here, follows = str(self.default().session.workspace), self.catalog.follows_workspace
+        here, follows = str(self.default().session.directory), self.catalog.follows_workspace
         # Checking its folder stats it, so off the event loop.
         return await to_thread.run_sync(lambda: continuable(workspace, here=here, follows=follows))
 

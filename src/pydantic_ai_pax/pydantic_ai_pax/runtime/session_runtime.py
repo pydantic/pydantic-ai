@@ -100,6 +100,7 @@ from pydantic_ai_pax.plugins import (
     HistoryReplaced,
     InstallProgress,
     MessageDelivery,
+    PluginError,
     QueuedInput,
     Renderer,
     SessionEndReason,
@@ -112,7 +113,7 @@ from pydantic_ai_pax.plugins import (
     bare_screen,
 )
 from pydantic_ai_pax.plugins.compatibility import agent_included, agent_yielded
-from pydantic_ai_pax.plugins.loader import PluginError, SessionPlugins
+from pydantic_ai_pax.plugins.loader import SessionPlugins
 from pydantic_ai_pax.plugins.menus import SettingsMenu
 from pydantic_ai_pax.plugins.process_plugins import LiveRuntime, handling
 from pydantic_ai_pax.runtime import image_codec
@@ -396,7 +397,7 @@ async def _trust_command(session: Session[DepsT, OutputT], process: PaxProcess[D
 async def _delete_conversation_files(event: ConversationDeleted, *, settings_database: Path, workspace: Path) -> None:
     """Delete a conversation's work logs and `/diffs` checkpoint ref, whether or not their plugins are loaded."""
     await delete_work_logs(settings_database.with_name(WORK_LOGS), event.conversation_id)
-    for folder in {event.workspace, event.repository, workspace}:
+    for folder in {event.directory, event.repository, workspace}:
         if folder is not None:
             await delete_checkpoint(folder, event.conversation_id)
 
@@ -631,15 +632,15 @@ def create_shell(
             menu=lambda: settings_menu(context, keys=(PERMISSIONS,), title='Permissions'),
         )
     )
-    commands.register(
-        Command(
-            name='system_prompt',
-            description='View the system prompt and edit your own instructions, sent after the built-in ones',
-            handler=lambda args: system_prompt_command(context, args, history=lambda: session.messages),
-            during_turn=True,
-            menu=lambda: system_prompt_menu(context, history=lambda: session.messages),
-        )
+    system_prompt = Command(
+        name='system-prompt',
+        description='View the system prompt and edit your own instructions, sent after the built-in ones',
+        handler=lambda args: system_prompt_command(context, args, history=lambda: session.messages),
+        during_turn=True,
+        menu=lambda: system_prompt_menu(context, history=lambda: session.messages),
     )
+    commands.register(system_prompt)
+    commands.register(replace(system_prompt, name='system_prompt', description='Deprecated: use /system-prompt'))
     commands.register(
         Command(
             name='model',
@@ -913,7 +914,7 @@ def create_shell(
     commands.register(
         Command(
             name='fork',
-            description='Fork this session from a chosen point, or run a copy in the background: /fork [@model] PROMPT',
+            description='Fork this session from a chosen point, or run a copy in the background: /fork [$model] PROMPT',
             handler=shell.forks.fork_command,
             complete=shell.forks.complete,
             raw=True,
@@ -1406,6 +1407,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             fire=self.loader.fire,
             models=self.context.store.models,
             branch=lambda: fork_conversation(self.session),
+            model_word=self._fork_model,
         )
         self.sessions.quiet = self.forks.quiet
         self.session.on_setup_error = self.capability_failed
@@ -1495,6 +1497,20 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         """Report that a failing settings-built capability is left out of later turns."""
         self.console.print(self.loader.suspend(error), style=theme.color(theme.WARNING), markup=False)
 
+    async def _fork_model(self, word: str) -> str | None:
+        """The model a `/fork $MODEL` word names, resolved as in a prompt; `/fork` has no `+EFFORT`."""
+        found = await parse_prompt_overrides(
+            word,
+            session_model=self.session.model or _model_label(self.agent),
+            expand_model=self.session.expand_model,
+            resolve_model=self.session.resolve_model,
+            settings_model=self.context.settings_model,
+            known_models=lambda: (*self.context.models(), *self.context.plugin_models()),
+        )
+        if found.effort is not None:
+            raise ValueError("/fork takes no +EFFORT: a fork runs at its model's saved effort.")
+        return found.model
+
     async def fork_session(self, model: str | None, history: Sequence[ModelMessage]) -> Session[DepsT, OutputT]:
         """A separately saved session configured like the foreground one, seeded with `history`."""
         child = Session(
@@ -1511,6 +1527,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         child.tool_retries = self.session.tool_retries
         child.instructions = self.session.instructions
         child.trust = self.session.trust
+        child.resolve_trust = self.session.resolve_trust
         child.folder_trust = self.session.folder_trust
         child.track_write_diffs(self.session.write_diff_entries())
         child.agent_folder = self.session.agent_folder
@@ -2580,16 +2597,14 @@ def _report_muted(text: str, console: Console) -> None:
 
 async def _execute_command(commands: Commands, text: str, *, console: Console) -> CommandEnd:
     """Run a command and show its result; the caller tells plugins, outside the scope that Esc cancels."""
-    ended = CommandEnd(text=text)
     try:
         result = await commands.execute_async(text)
         # The echoed command already ends in a blank line; a menu closed without changes adds nothing.
-        if not is_silent(result):
-            ended.output = result
-            console.print(linkify_text(terminal_plain_text(result)), highlight=False)
-            console.print()
+        if is_silent(result):
+            return CommandEnd(text=text)
+        console.print(linkify_text(terminal_plain_text(result)), highlight=False)
+        console.print()
     except Exception as exc:  # noqa: BLE001 -- command failures must not exit the interactive shell.
-        ended.error = exc
         console.print(
             terminal_plain_text(redact_echoed_header_value(str(exc))),
             style=theme.color(theme.ERROR),
@@ -2597,7 +2612,8 @@ async def _execute_command(commands: Commands, text: str, *, console: Console) -
             highlight=False,
         )
         console.print()
-    return ended
+        return CommandEnd(text=text, error=exc)
+    return CommandEnd(text=text, output=result)
 
 
 def _select_default(context: CommandContext, model: str) -> bool:

@@ -224,8 +224,10 @@ conversation), `memory` (notes the model keeps for later sessions in the
 same project), `github`, `linear`, `notion`, `slack`, `google_workspace`, `logfire_mcp`,
 `web_search` (keyless web search; your queries go to [Keenable](https://keenable.ai)),
 `browser` (a headless Chromium the model drives; it needs the `playwright` extra),
-`macroscope` (local Macroscope code review with `/review`), and `spend_limits`, which caps what
-a run or a conversation spends.
+`macroscope` (local Macroscope code review with `/review`), `spend_limits`, which caps what
+a run or a conversation spends, `advisor`, which lets the model consult a second model you
+choose, and `pydantic_ai_docs` (Pydantic AI's docs on demand, from your checkout's `docs/` when
+you work on Pydantic AI itself).
 `pax --minimal` starts with only `coder`, `ask_user`, and `persistence`, for one launch. At
 startup, Pax names each plugin it doesn't ship and the tools it adds.
 
@@ -341,13 +343,13 @@ press Space to step through the levels, or type it: `/auto-compact 70%` or `/aut
 
 ![/usage table, /cost line, and /compact reporting the tokens it saved](https://raw.githubusercontent.com/pydantic/pydantic-ai/main/src/pydantic_ai_pax/docs/images/usage.png)
 
-### Your own instructions: `/system_prompt`
+### Your own instructions: `/system-prompt`
 
-`/system_prompt` shows what the model is told: Pax's instructions, your project's
+`/system-prompt` shows what the model is told: Pax's instructions, your project's
 `AGENTS.md`, and what your plugins add. Add instructions of your own and Pax sends them
 with every prompt, in this and later sessions.
 
-![The /system_prompt menu](https://raw.githubusercontent.com/pydantic/pydantic-ai/main/src/pydantic_ai_pax/docs/images/system-prompt.png)
+![The /system-prompt menu](https://raw.githubusercontent.com/pydantic/pydantic-ai/main/src/pydantic_ai_pax/docs/images/system-prompt.png)
 
 ## Sessions
 

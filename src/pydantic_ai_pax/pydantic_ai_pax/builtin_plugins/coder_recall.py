@@ -333,7 +333,7 @@ def recall_capabilities(host: PluginHost[DepsT], *, cross_model: bool = False) -
         source = RepoHistorySource(
             step_store=snapshot_store,
             sessions=host.sessions,
-            workspace=lambda: host.workspace,
+            workspace=lambda: host.directory,
             conversation_id=lambda: host.conversation.conversation_id,
             active_model=lambda: m if isinstance((m := host.conversation.model), str) else None,
             cross_model=cross_model,

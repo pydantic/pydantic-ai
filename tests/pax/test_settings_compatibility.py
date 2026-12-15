@@ -319,7 +319,7 @@ def test_upgrade_legacy_database_preserves_data(tmp_path: Path, version: int, ha
     assert store.load().permissions == 'auto'
     # Older databases show the model in delegated-task rows unless the user turns it off.
     assert store.load().task_models is True
-    # Databases from before `/system_prompt` add no instructions of the user's own.
+    # Databases from before `/system-prompt` add no instructions of the user's own.
     assert store.load().instructions == ''
     assert store.load().repo_context_walk_up_roots == ['~']
     assert store.load().repo_context_autoload_symlink_roots == []
@@ -1798,9 +1798,9 @@ async def test_saving_mcp_settings_tags_the_servers_being_saved(
             plugin.host.save_settings(settings)
         assert (plugin not in this_build.loaded_plugins()) is reloads
 
-    # A save writes every field, so even a server that sets neither on-demand key is stored with both.
+    # A save writes every field, so even a server that sets none of the on-demand keys is stored with all of them.
     await save(MCPSettings(servers={'docs': StdioServer(type='stdio', command='docs')}))
-    assert store.plugin_requirements('mcp') == {'servers': ['mcp-defer-loading']}
+    assert store.plugin_requirements('mcp') == {'servers': ['mcp-authority', 'mcp-defer-loading']}
     with monkeypatch.context() as patched:
         patched.setattr(features, 'SUPPORTED_FEATURES', features.SUPPORTED_FEATURES - {'mcp-defer-loading'})
         older = loader()

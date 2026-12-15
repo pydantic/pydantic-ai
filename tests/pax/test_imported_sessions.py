@@ -2130,7 +2130,7 @@ async def test_terminal_resume_moves_into_the_imported_project(
     await shell.loader.load_all()
     copy = await save_import(shell.sessions.store, await run_sync(find_import, source, native_id))
     # A plugin's `host.conversation.resume` continues it here instead, as it documents.
-    await shell.session.resume(copy, allow_other_workspace=True)
+    await shell.session.resume(copy, allow_other_directory=True)
     assert shell.session.workspace == str(other)
     await shell.session.clear()
     monkeypatch.setattr(SessionBrowser, 'run', pick_first)
