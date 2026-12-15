@@ -504,7 +504,7 @@ class _ClaudeAPIJsonSchemaTransformer(AnthropicJsonSchemaTransformer):  # pyrigh
                 targets[name] = target
             moved: JsonSchema = deepcopy({**outside, '$defs': defs})
             for node, name, rest in self._refs_into_definitions(moved, definitions):
-                escaped = targets[name].replace('~', '~0').replace('/', '~1')
+                escaped = targets[name].replace('%', '%25').replace('~', '~0').replace('/', '~1')
                 node['$ref'] = f'#/$defs/{escaped}{rest}'
             # The move is best effort. When the moved schema fails, because a moved entry isn't a schema the walk can
             # take or one `transform_schema()` can type (such as `{}`), or a subclass takes other constructor

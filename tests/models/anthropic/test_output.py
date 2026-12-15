@@ -577,6 +577,57 @@ def test_draft07_definitions_moved_by_percent_encoded_ref():
     )
 
 
+def test_draft07_definitions_moved_with_a_literal_percent_in_the_name():
+    """A moved `definitions` entry whose name holds a literal `%` gets a `$ref` that decodes back to that name.
+
+    A unit test: what's under test is the schema the request is prepared with.
+    """
+    model = AnthropicModel(
+        'claude-sonnet-4-0',
+        provider=AnthropicProvider(api_key='x'),
+        profile=ModelProfile(supports_json_schema_output=True),
+    )
+    tool = ToolDefinition(
+        name='save_page',
+        parameters_json_schema={
+            'type': 'object',
+            'properties': {'page': {'$ref': '#/definitions/a%2520b'}},
+            'required': ['page'],
+            'definitions': {
+                'a%20b': {'type': 'object', 'properties': {'n': {'type': 'integer'}}, 'required': ['n']},
+                'a b': {'type': 'object', 'properties': {'s': {'type': 'string'}}, 'required': ['s']},
+            },
+        },
+        strict=True,
+    )
+
+    _, prepared = model.prepare_request(None, ModelRequestParameters(function_tools=[tool]))
+
+    [prepared_tool] = prepared.function_tools
+    assert prepared_tool.parameters_json_schema == snapshot(
+        {
+            '$defs': {
+                'a%20b': {
+                    'type': 'object',
+                    'properties': {'n': {'type': 'integer'}},
+                    'additionalProperties': False,
+                    'required': ['n'],
+                },
+                'a b': {
+                    'type': 'object',
+                    'properties': {'s': {'type': 'string'}},
+                    'additionalProperties': False,
+                    'required': ['s'],
+                },
+            },
+            'type': 'object',
+            'properties': {'page': {'$ref': '#/$defs/a%2520b'}},
+            'additionalProperties': False,
+            'required': ['page'],
+        }
+    )
+
+
 def test_draft07_definitions_kept_by_another_transformer():
     """A profile that sets its own `json_schema_transformer` keeps it, from the provider's profile and the user's.
 
