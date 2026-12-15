@@ -149,6 +149,14 @@ def _history(*, interrupted: bool) -> list[ModelMessage]:
     ]
 
 
+async def test_oversized_tool_call_arguments_are_rejected_without_the_clamp() -> None:
+    """Not a VCR test: `_openai_codex` replays OpenAI's 400 body, the failure the session's clamp prevents."""
+    agent = Agent(FunctionModel(stream_function=_openai_codex))
+    with pytest.raises(ModelHTTPError, match='string_above_max_length'):
+        async with agent.run_stream('continue', message_history=_history(interrupted=False)):
+            pass
+
+
 @pytest.mark.usefixtures('small_limit')
 @pytest.mark.parametrize('interrupted', [False, True])
 async def test_continue_after_oversized_tool_call_arguments(interrupted: bool) -> None:

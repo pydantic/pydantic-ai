@@ -530,9 +530,12 @@ It clamps two kinds of part in each `ModelResponse`:
   runaway `write_plan`. The args become `{"_clamped": "<head>...<tail>"}` so they stay valid
   function arguments; the call already executed, so only the history copy shrinks. Set
   `clamp_tool_call_args=False` to clamp response text only. A typed call (`run_code`,
-  `search_tools`, `load_capability`, ...) keeps its args' shape with each long string in them
-  clamped, since its args are validated when persisted history is restored (for example a
-  `StepPersistence` resume), which the `_clamped` object would fail.
+  `search_tools`, `load_capability`, ...) keeps its args' shape, since its args are validated when
+  persisted history is restored (for example a `StepPersistence` resume), which the `_clamped`
+  object would fail: each long string in them is clamped, then, if the args are still oversized,
+  each long list keeps its leading and trailing items (a list of strings with a `[clamped: removed
+  N of M items]` entry between them). Only args that aren't a JSON object, or that stay oversized
+  even so, are cut as one raw string.
 
 Request-side parts (user prompts, tool *returns*, system prompts) are out of scope: user input
 should not be rewritten, and oversized tool returns are for
