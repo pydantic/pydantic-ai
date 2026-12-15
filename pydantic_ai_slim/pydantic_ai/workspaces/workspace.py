@@ -724,17 +724,27 @@ class Workspace(WorkspaceBackend):
         if run is None or _IN_TRACED_CALL.get() or isinstance(backend, UnavailableWorkspace):
             yield INVALID_SPAN
             return
+        missing: FileNotFoundError | None = None
         token = _IN_TRACED_CALL.set(True)
-        with open_core_span(run, f'workspace {operation}', content=content) as span:
-            try:
-                yield span
-            finally:
-                _IN_TRACED_CALL.reset(token)
-                # Read at the end: a sandbox backend creates its environment, and gets its ref, on its first call.
-                if span.is_recording() and (ref := backend.ref) is not None:
-                    span.set_attributes(
-                        {'pydantic_ai.workspace.provider': ref.provider, 'pydantic_ai.workspace.id': ref.id}
-                    )
+        try:
+            with open_core_span(run, f'workspace {operation}', content=content) as span:
+                try:
+                    yield span
+                except FileNotFoundError as error:
+                    # A missing file is an answer, often to a probe for a file that may not exist, not a failure:
+                    # it leaves the status unset, like a non-zero exit code.
+                    span.set_attribute('error.type', 'FileNotFoundError')
+                    missing = error
+                finally:
+                    # Read at the end: a sandbox backend creates its environment, and gets its ref, on its first call.
+                    if span.is_recording() and (ref := backend.ref) is not None:
+                        span.set_attributes(
+                            {'pydantic_ai.workspace.provider': ref.provider, 'pydantic_ai.workspace.id': ref.id}
+                        )
+        finally:
+            _IN_TRACED_CALL.reset(token)
+        if missing is not None:
+            raise missing
 
     async def read_bytes(self, path: str) -> bytes:
         """Read a file's contents as bytes."""

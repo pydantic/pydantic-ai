@@ -169,20 +169,27 @@ async def test_copy_and_move_through_file_calls_are_one_span_each(tmp_path: Path
 
 
 async def test_a_failed_call_is_an_error_without_its_message(tmp_path: Path, instrumented: Instrumented) -> None:
+    """A missing file is an answer and leaves the status unset; another exception is an error."""
     instrumentation, exporter = instrumented(False)
     agent = Agent(TestModel(call_tools=['fail']), capabilities=[LocalWorkspace(tmp_path), instrumentation])
+    (tmp_path / 'folder').mkdir()
 
     @agent.tool
     async def fail(ctx: RunContext[object]) -> str:
         with pytest.raises(FileNotFoundError):
             await ctx.workspace.run(['true'], cwd='missing')
+        with pytest.raises(IsADirectoryError):
+            await ctx.workspace.read_bytes('folder')
         return 'failed'
 
     await agent.run('go')
 
     # The `stat` that finds the missing `cwd` adds no span of its own.
     assert workspace_spans(exporter, tmp_path) == snapshot(
-        [{'name': 'workspace run', 'status': 'ERROR', 'error.type': 'FileNotFoundError'}]
+        [
+            {'name': 'workspace run', 'status': 'UNSET', 'error.type': 'FileNotFoundError'},
+            {'name': 'workspace read_bytes', 'status': 'ERROR', 'error.type': 'IsADirectoryError'},
+        ]
     )
     for span in exporter.get_finished_spans():
         assert span.status.description is None

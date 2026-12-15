@@ -614,7 +614,7 @@ The span goes on the tracer of the run that made the call, also when several run
 | `file.path` | On file calls, the source for `move` and `copy`, only with `include_content=True` |
 | `file.size` | On `read_bytes` and `write_bytes` |
 
-An exception, a missing file included, sets an error status and `error.type`.
+An exception sets `error.type`, and an error status unless it is a `FileNotFoundError`: a missing file is an answer, often to a check for a file that may not exist, so it leaves the status unset.
 
 ### Adding Custom Metadata
 
