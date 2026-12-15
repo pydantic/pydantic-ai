@@ -121,8 +121,10 @@ async def test_delegation_to_self_alongside_other_agents(prefect_test_server: No
     assert worker_tasks == ['Capability: sub_agents.delegate']
 
 
-async def test_parallel_children_each_keep_their_own_tool_call_budget(prefect_test_server: None) -> None:
-    """Each child runs its one call and stops on its own `tool_calls_limit`.
+async def test_parallel_children_tool_call_budgets_start_after_the_delegations_in_flight(
+    prefect_test_server: None,
+) -> None:
+    """Each child runs its one call within its own `tool_calls_limit`.
 
     Unmanaged: Prefect refuses `task_control`, as it doesn't run tools in workflow code.
     """
@@ -139,5 +141,5 @@ async def test_parallel_children_each_keep_their_own_tool_call_budget(prefect_te
         return (await agent.run('go')).output
 
     output = await run()
-    assert output.count('reached its usage budget') == 2
+    assert output.count('worked') == 2
     assert works == ['work', 'work']

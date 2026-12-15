@@ -17,6 +17,7 @@ from . import _utils
 from ._gateway_cost import gateway_reported_cost
 from ._genai_prices import iter_provider_references
 from ._removed_names import removed_names_getattr
+from ._tool_call_reservations import reserved_tool_calls
 from ._warnings import (
     CostNotFoundWarning,
     PydanticAIDeprecationWarning,
@@ -25,7 +26,7 @@ from ._warnings import (
 )
 from .exceptions import UsageLimitExceeded
 
-__all__ = 'RequestUsage', 'RunUsage', 'UsageLimits'
+__all__ = 'RequestUsage', 'RunUsage', 'UsageLimits', 'reserved_tool_calls'
 
 _FIRST_CLASS_TOKEN_DETAIL_KEYS = frozenset({'input_tokens', 'output_tokens'})
 """`details` keys whose names collide with the first-class `gen_ai.usage.{input,output}_tokens`

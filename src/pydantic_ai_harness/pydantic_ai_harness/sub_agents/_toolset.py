@@ -17,16 +17,9 @@ from uuid import NAMESPACE_URL, uuid4, uuid5
 
 import anyio
 
-from pydantic_ai import AgentStreamEvent, CallToolsNode, CapabilityEvent, capture_run_messages
+from pydantic_ai import AgentStreamEvent, CapabilityEvent, capture_run_messages
 from pydantic_ai.agent import AbstractAgent, AgentRunResult, EventStreamHandler
-from pydantic_ai.capabilities import (
-    AbstractCapability,
-    AgentCapability,
-    CapabilityOrdering,
-    HookTimeoutError,
-    WrapToolExecuteHandler,
-)
-from pydantic_ai.capabilities.abstract import AgentNode
+from pydantic_ai.capabilities import AbstractCapability, AgentCapability, HookTimeoutError
 from pydantic_ai.durable_exec import BaseDurabilityCapability, DurableRunContext
 from pydantic_ai.exceptions import (
     ApprovalRequired,
@@ -67,7 +60,7 @@ from pydantic_ai.toolsets import AbstractToolset, FunctionToolset
 # Private import: pydantic-ai has no public way to tell capability-contributed
 # toolsets apart from the agent's own in `agent.toolsets`.
 from pydantic_ai.toolsets._capability_owned import CapabilityOwnedToolset
-from pydantic_ai.usage import RunUsage, UsageLimits
+from pydantic_ai.usage import RunUsage, UsageLimits, reserved_tool_calls
 from pydantic_ai.workspaces import (
     AuthorityWorkspace,
     LocalWorkspaceBackend,
@@ -787,8 +780,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         `CapabilityOwnedToolset`.
         """
         agent = ctx.agent
-        # The running agent is always set during a run.
-        if agent is None:  # pragma: no cover
+        if agent is None:  # pragma: no cover - the running agent is always set during a run
             return None
         # Capability toolsets surface as `CombinedToolset(CapabilityOwnedToolset(...))`
         # entries, so ownership is detected by walking each tree. Only core's capability
@@ -1105,8 +1097,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         """
         if self._is_self(agent_name):
             agent = ctx.agent
-            # The running agent is always set during a run.
-            if agent is None:  # pragma: no cover
+            if agent is None:  # pragma: no cover - the running agent is always set during a run
                 raise UserError('Delegating to the running agent requires `RunContext.agent`.')
             return SubAgent(agent, name=SELF_AGENT_NAME)
         owner = DelegationTasks.current()
@@ -1641,10 +1632,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         toolsets = self._inherited_toolsets(ctx) if inherit_tools else None
         serving_model = ServingModelRecorder()
         capabilities = self._child_capabilities(ctx, owner, record, serving_model, extra_capabilities)
-        own_budget, child_usage, usage_limits, budget = self._child_budget(
-            ctx, sub_agent, managed=managed or owner is not None
-        )
-        capabilities = [*capabilities, *budget]
+        own_budget, child_usage, usage_limits = self._child_budget(ctx, sub_agent, managed=managed or owner is not None)
 
         run_model, settings = self._run_model(ctx, sub_agent, key=key, is_self=is_self)
         messages: list[ModelMessage] = []
@@ -1747,14 +1735,12 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
 
     def _child_budget(
         self, ctx: RunContext[AgentDepsT], sub_agent: SubAgent[AgentDepsT], *, managed: bool
-    ) -> tuple[bool, RunUsage | None, UsageLimits | None, list[AbstractCapability[AgentDepsT]]]:
+    ) -> tuple[bool, RunUsage | None, UsageLimits | None]:
         """Whether the child has its own budget, the usage it counts into (`None`: the parent's), and its limits.
 
-        Also the capabilities holding a managed child to its own `tool_calls_limit`, if any.
         `managed` applies an owner's usage rules.
         """
         usage_limits: UsageLimits | None
-        budget: list[AbstractCapability[AgentDepsT]] = []
         if sub_agent.usage_limits is not None:
             # Isolated accounting so the per-child budget counts only this child.
             own_budget = True
@@ -1762,19 +1748,13 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
             usage_limits = sub_agent.usage_limits
             if managed and self._forward_usage:
                 child_usage = None
-                # The child's own tool calls are counted by `_ChildToolCallBudget`, not against the shared usage.
-                tool_calls_limit = sub_agent.usage_limits.tool_calls_limit
-                usage_limits = _managed_limits(
-                    ctx.usage, parent=ctx.usage_limits, child=replace(sub_agent.usage_limits, tool_calls_limit=None)
-                )
-                if tool_calls_limit is not None:
-                    budget = [child_budget := _ChildToolCallBudget(tool_calls_limit), child_budget.outcome]
+                usage_limits = _managed_limits(ctx.usage, parent=ctx.usage_limits, child=sub_agent.usage_limits)
         else:
             own_budget = False
             child_usage = None if self._forward_usage else RunUsage()
             # Shared usage is checked against the parent's limits, so they bound the whole tree.
             usage_limits = ctx.usage_limits if managed or self._forward_usage else None
-        return own_budget, child_usage, usage_limits, budget
+        return own_budget, child_usage, usage_limits
 
     def _run_model(
         self, ctx: RunContext[AgentDepsT], sub_agent: SubAgent[AgentDepsT], *, key: str | None, is_self: bool
@@ -2137,106 +2117,13 @@ def _unsettled_output_call(response: ModelResponse, request: ModelMessage, outpu
     return any(call.tool_name in output_tools and call.tool_call_id not in answered for call in response.tool_calls)
 
 
-@dataclass
-class _ChildToolCallOutcome(AbstractCapability[Any]):
-    """Note which of a managed child's calls core counted for `_ChildToolCallBudget`.
-
-    Innermost, so it sees a tool's outcome before any other capability recovers or fails it: core counts a call
-    whose tool returned, even if a later hook fails, but not one whose error a hook recovered.
-    """
-
-    ran: set[str] = dataclass_field(default_factory=set[str])
-    failed: set[str] = dataclass_field(default_factory=set[str])
-
-    def get_ordering(self) -> CapabilityOrdering:
-        return CapabilityOrdering(position='innermost')
-
-    def settle(self, call: ToolCallPart) -> bool:
-        """Whether core counted the call's execution, forgetting it so a reused call ID starts fresh."""
-        counted = call.tool_call_id in self.ran and call.tool_call_id not in self.failed
-        self.ran.discard(call.tool_call_id)
-        self.failed.discard(call.tool_call_id)
-        return counted
-
-    async def on_tool_execute_error(
-        self,
-        ctx: RunContext[Any],
-        *,
-        call: ToolCallPart,
-        tool_def: ToolDefinition,
-        args: dict[str, Any],
-        error: Exception,
-    ) -> Any:
-        self.failed.add(call.tool_call_id)
-        try:
-            raise error
-        finally:
-            del error
-
-    async def after_tool_execute(
-        self, ctx: RunContext[Any], *, call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, Any], result: Any
-    ) -> Any:
-        self.ran.add(call.tool_call_id)
-        return result
-
-
-@dataclass
-class _ChildToolCallBudget(AbstractCapability[Any]):
-    """Hold a managed child sharing its parent's usage to its own `tool_calls_limit`, counting only its own calls.
-
-    Like core's own limit, it refuses a response whose calls would exceed it before any of them runs. A call then
-    counts from when it starts, as the shared limit counts calls in flight, and is refunded unless core counted it.
-    Outermost, so it also keeps a call any other capability skipped, which core counts.
-    """
-
-    limit: int
-    calls: int = 0
-    outcome: _ChildToolCallOutcome = dataclass_field(default_factory=_ChildToolCallOutcome)
-
-    def get_ordering(self) -> CapabilityOrdering:
-        return CapabilityOrdering(position='outermost')
-
-    async def before_node_run(self, ctx: RunContext[Any], *, node: AgentNode[Any]) -> AgentNode[Any]:
-        if isinstance(node, CallToolsNode) and node.tool_call_results is None and ctx.tool_manager is not None:
-            tools = ctx.tool_manager
-            batch = sum(
-                (tool_def := tools.get_tool_def(call.tool_name)) is None or tool_def.kind == 'function'
-                for call in node.model_response.tool_calls
-            )
-            self._check(batch)
-        return node
-
-    def _check(self, calls: int) -> None:
-        UsageLimits(tool_calls_limit=self.limit).check_before_tool_call(RunUsage(tool_calls=self.calls + calls))
-
-    async def wrap_tool_execute(
-        self,
-        ctx: RunContext[Any],
-        *,
-        call: ToolCallPart,
-        tool_def: ToolDefinition,
-        args: dict[str, Any],
-        handler: WrapToolExecuteHandler,
-    ) -> Any:
-        self._check(1)
-        self.calls += 1
-        skipped = False
-        try:
-            return await handler(args)
-        except SkipToolExecution:
-            skipped = True
-            raise
-        finally:
-            if not self.outcome.settle(call) and not skipped:
-                self.calls -= 1
-
-
 def _managed_limits(usage: RunUsage, *, parent: UsageLimits | None, child: UsageLimits) -> UsageLimits:
     """Cap shared accounting by both budgets, including concurrent sibling spend.
 
     Managed children never hide usage in a private counter until completion. A child's
     relative budget becomes an absolute ceiling at launch; concurrent spend can reach it
-    earlier, but cannot bypass the parent's ceiling.
+    earlier, but cannot bypass the parent's ceiling. Tool calls already in flight at launch,
+    like the one running the child, are inside its starting point.
     """
     parent = parent or UsageLimits(request_limit=None)
 
@@ -2252,7 +2139,9 @@ def _managed_limits(usage: RunUsage, *, parent: UsageLimits | None, child: Usage
         cost = absolute_cost if cost is None else min(cost, absolute_cost)
     return UsageLimits(
         request_limit=limit(parent.request_limit, child.request_limit, usage.requests),
-        tool_calls_limit=limit(parent.tool_calls_limit, child.tool_calls_limit, usage.tool_calls),
+        tool_calls_limit=limit(
+            parent.tool_calls_limit, child.tool_calls_limit, usage.tool_calls + reserved_tool_calls(usage)
+        ),
         input_tokens_limit=limit(parent.input_tokens_limit, child.input_tokens_limit, usage.input_tokens),
         output_tokens_limit=limit(parent.output_tokens_limit, child.output_tokens_limit, usage.output_tokens),
         total_tokens_limit=limit(parent.total_tokens_limit, child.total_tokens_limit, usage.total_tokens),

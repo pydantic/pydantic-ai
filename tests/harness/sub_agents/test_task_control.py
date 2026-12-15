@@ -4657,10 +4657,10 @@ class TestDelegationTasksConcurrency:
         assert sum(isinstance(event.event, TaskCancelledEvent) for event in observed) == 1
 
 
-async def test_parallel_managed_children_each_keep_their_own_tool_call_budget() -> None:
-    """Each managed child runs its one call and stops on its own `tool_calls_limit`, as under the durable engines."""
+async def test_parallel_managed_children_tool_call_budgets_start_after_the_delegations_in_flight() -> None:
+    """Each managed child's budget starts after the delegations in flight at launch, as under the durable engines."""
     works: list[str] = []
     agent = Agent(delegate_in_parallel('worker', 2), deps_type=type(None), capabilities=[budgeted_children(works)])
     result = await agent.run('go')
-    assert result.output.count('reached its usage budget') == 2
+    assert result.output.count('worked') == 2
     assert works == ['work', 'work']

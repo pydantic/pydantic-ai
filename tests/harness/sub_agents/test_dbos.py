@@ -196,8 +196,8 @@ async def test_background_task_runs_in_the_foreground_and_survives_recovery(dbos
     assert calls == ['worker'], 'recovery ran the task again'
 
 
-async def test_parallel_children_each_keep_their_own_tool_call_budget(dbos: DBOS) -> None:
-    """Each managed child runs its one call and stops on its own `tool_calls_limit`, also on recovery."""
+async def test_parallel_children_tool_call_budgets_start_after_the_delegations_in_flight(dbos: DBOS) -> None:
+    """Each managed child's budget starts after the delegations in flight at launch, also on recovery."""
     works: list[str] = []
     agent = Agent(
         delegate_in_parallel('worker', 2),
@@ -213,14 +213,14 @@ async def test_parallel_children_each_keep_their_own_tool_call_budget(dbos: DBOS
     workflow_id = str(uuid.uuid4())
     with SetWorkflowID(workflow_id):
         output = await workflow()
-    assert output.count('reached its usage budget') == 2
+    assert output.count('worked') == 2
     assert works == ['work', 'work']
 
     # Re-execute the workflow function from its last step, the way recovery does.
     steps = await dbos.list_workflow_steps_async(workflow_id)
     handle = await DBOS.fork_workflow_async(workflow_id, len(steps))
     recovered = await handle.get_result(polling_interval_sec=0.01)
-    assert recovered.count('reached its usage budget') == 2
+    assert recovered.count('worked') == 2
 
 
 async def test_parent_deny_unanswered_reaches_a_durable_child_in_the_workflow(dbos: DBOS) -> None:

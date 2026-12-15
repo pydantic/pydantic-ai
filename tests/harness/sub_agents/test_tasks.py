@@ -23,9 +23,8 @@ from pydantic import TypeAdapter
 from typing_extensions import TypedDict
 
 from pydantic_ai import Agent, AgentRunResult, RunContext
-from pydantic_ai.capabilities import AbstractCapability, ReinjectSystemPrompt, WrapToolExecuteHandler
-from pydantic_ai.capabilities.abstract import ValidatedToolArgs
-from pydantic_ai.exceptions import ModelRetry, SkipToolExecution
+from pydantic_ai.capabilities import ReinjectSystemPrompt
+from pydantic_ai.exceptions import ModelRetry
 from pydantic_ai.messages import (
     INTERRUPTED_TOOL_RETURN_CONTENT,
     AgentStreamEvent,
@@ -46,7 +45,6 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.realtime import RealtimeModel, RealtimeModelProfile, RealtimeModelSettings
 from pydantic_ai.realtime.codec import RealtimeCodecEvent, RealtimeConnection, RealtimeInput, ResponseDone
-from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
 from pydantic_ai_harness.step_persistence import FileStepStore, StepPersistence
 from pydantic_ai_harness.sub_agents import (
@@ -1946,8 +1944,9 @@ async def test_child_tool_call_budget_counts_from_the_calls_approved_at_launch()
     assert usage.tool_calls == 3
 
 
-async def test_parallel_children_each_get_their_own_tool_call_budget() -> None:
-    # Both delegations are in flight when each child launches, so neither eats into the other's budget of one call.
+async def test_parallel_children_tool_call_budgets_start_after_the_delegations_in_flight() -> None:
+    # Both `delegate_task` calls are reserved when each child launches, so they're inside its starting point: each
+    # child's budget of two covers its own call plus its sibling's, but not the two delegations as well.
     def parent_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         if len(messages) == 1:
             return ModelResponse(
@@ -1974,7 +1973,7 @@ async def test_parallel_children_each_get_their_own_tool_call_budget() -> None:
                 FunctionModel(parent_fn),
                 capabilities=[
                     SubAgents(
-                        agents=[SubAgent(child, usage_limits=UsageLimits(tool_calls_limit=1))], agent_folders=None
+                        agents=[SubAgent(child, usage_limits=UsageLimits(tool_calls_limit=2))], agent_folders=None
                     )
                 ],
             )
@@ -2020,124 +2019,8 @@ async def test_child_tool_call_budget_does_not_count_failed_calls() -> None:
     assert usage.tool_calls == 2
 
 
-class _SkipTools(AbstractCapability[object]):
-    async def before_tool_execute(
-        self, ctx: RunContext[object], *, call: ToolCallPart, tool_def: ToolDefinition, args: ValidatedToolArgs
-    ) -> ValidatedToolArgs:
-        raise SkipToolExecution('skipped')
-
-
-class _SkipToolsInWrap(AbstractCapability[object]):
-    async def wrap_tool_execute(
-        self,
-        ctx: RunContext[object],
-        *,
-        call: ToolCallPart,
-        tool_def: ToolDefinition,
-        args: ValidatedToolArgs,
-        handler: WrapToolExecuteHandler,
-    ) -> object:
-        raise SkipToolExecution('skipped')
-
-
-class _AnswerInWrap(AbstractCapability[object]):
-    async def wrap_tool_execute(
-        self,
-        ctx: RunContext[object],
-        *,
-        call: ToolCallPart,
-        tool_def: ToolDefinition,
-        args: ValidatedToolArgs,
-        handler: WrapToolExecuteHandler,
-    ) -> object:
-        return 'answered'
-
-
-class _RetryAfterFirstRun(AbstractCapability[object]):
-    async def after_tool_execute(
-        self,
-        ctx: RunContext[object],
-        *,
-        call: ToolCallPart,
-        tool_def: ToolDefinition,
-        args: ValidatedToolArgs,
-        result: object,
-    ) -> object:
-        if call.tool_call_id == 'work_0':
-            raise ModelRetry('again')
-        return result  # pragma: no cover
-
-
-class _RecoverErrors(AbstractCapability[object]):
-    async def on_tool_execute_error(
-        self,
-        ctx: RunContext[object],
-        *,
-        call: ToolCallPart,
-        tool_def: ToolDefinition,
-        args: ValidatedToolArgs,
-        error: Exception,
-    ) -> object:
-        return 'recovered'
-
-
-@pytest.mark.parametrize(
-    ('capability', 'call_ids', 'outcome', 'runs', 'counted'),
-    [
-        pytest.param(_SkipTools(), ['work_0', 'work_1'], 'budget', 0, 1, id='skipped'),
-        pytest.param(_SkipToolsInWrap(), ['work_0', 'work_1'], 'budget', 0, 1, id='skipped-without-calling-handler'),
-        pytest.param(_AnswerInWrap(), ['work_0', 'work_1'], 'ok', 0, 0, id='answered-without-calling-handler'),
-        pytest.param(_RetryAfterFirstRun(), ['work_0', 'work_1'], 'budget', 1, 1, id='hook-failed-after-it-ran'),
-        pytest.param(_RecoverErrors(), ['work_0', 'work_1'], 'ok', 2, 1, id='error-recovered'),
-        pytest.param(_RecoverErrors(), ['work', 'work', 'work'], 'budget', 2, 1, id='error-recovered-id-reused'),
-    ],
-)
-async def test_child_tool_call_budget_counts_calls_core_counts(
-    capability: AbstractCapability[object], call_ids: list[str], outcome: str, runs: int, counted: int
-) -> None:
-    # The budget refunds a call exactly when core doesn't count it: core counts a skipped call and one whose tool
-    # ran before a later hook failed, but not one a hook answered without running it or whose error a hook
-    # recovered. A reused call ID is judged by its own execution only.
-    async def child_stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
-        attempts = sum(isinstance(part, ToolCallPart) for message in messages for part in message.parts)
-        if attempts < len(call_ids):
-            yield {0: DeltaToolCall(name='work', json_args='{}', tool_call_id=call_ids[attempts])}
-        else:
-            yield 'worked'
-
-    child = Agent(
-        FunctionModel(stream_function=child_stream), deps_type=object, name='worker', capabilities=[capability]
-    )
-    ran: list[None] = []
-
-    @child.tool_plain
-    def work() -> str:
-        ran.append(None)
-        if len(ran) == 1 and isinstance(capability, _RecoverErrors):
-            raise RuntimeError('broken')
-        return 'done'
-
-    owner = DelegationTasks()
-    async with owner.opened():
-        with owner.bind():
-            parent = Agent(
-                parent_model(),
-                capabilities=[
-                    SubAgents(
-                        agents=[SubAgent(child, usage_limits=UsageLimits(tool_calls_limit=1))], agent_folders=None
-                    )
-                ],
-            )
-            usage = RunUsage()
-            await parent.run('go', conversation_id='root', usage=usage, usage_limits=UsageLimits(tool_calls_limit=10))
-            (record,) = owner.records.values()
-            assert record.outcome == outcome
-    assert len(ran) == runs
-    # The delegating call, plus the child's calls core counted.
-    assert usage.tool_calls == 1 + counted
-
-
 async def test_child_tool_call_budget_refuses_a_batch_over_it_before_any_call_runs() -> None:
+    # The child's budget is an absolute ceiling, so core's whole-batch check enforces it.
     async def child_stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls]:
         yield {i: DeltaToolCall(name='work', json_args='{}', tool_call_id=f'work_{i}') for i in range(3)}
 

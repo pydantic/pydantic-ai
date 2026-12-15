@@ -399,8 +399,8 @@ class BudgetedChildrenWorkflow:
         return (await budgeted_children_agent.run(prompt)).output
 
 
-async def test_parallel_children_each_keep_their_own_tool_call_budget(client: Client) -> None:
-    """Each managed child runs its one call and stops on its own `tool_calls_limit`, and the run replays."""
+async def test_parallel_children_tool_call_budgets_start_after_the_delegations_in_flight(client: Client) -> None:
+    """Each managed child's budget starts after the delegations in flight at launch, and the run replays."""
     BUDGETED_WORKS.clear()
     workflow_id = 'test_subagents_temporal_budgeted_children'
     async with Worker(
@@ -417,7 +417,7 @@ async def test_parallel_children_each_keep_their_own_tool_call_budget(client: Cl
             task_queue=TASK_QUEUE,
             execution_timeout=timedelta(seconds=60),
         )
-    assert output.count('reached its usage budget') == 2
+    assert output.count('worked') == 2
     assert BUDGETED_WORKS == ['work', 'work']
 
     history = await client.get_workflow_handle(workflow_id).fetch_history()

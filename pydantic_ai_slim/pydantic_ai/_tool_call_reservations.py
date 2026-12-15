@@ -62,7 +62,12 @@ Each call runs in its own task, so concurrent calls each see their own.
 
 
 def reserved_tool_calls(usage: RunUsage) -> int:
-    """How many approved calls on `usage` have not been counted in `usage.tool_calls`, or found not to be, yet."""
+    """How many tool calls runs sharing `usage` have approved but not yet counted in `usage.tool_calls`.
+
+    Only runs with a `tool_calls_limit` reserve their calls. A run that gives a delegate its own budget on top of
+    `usage` starts that budget from `usage.tool_calls + reserved_tool_calls(usage)`, so the calls already in flight,
+    like the one running the delegate, don't come out of it.
+    """
     return _reserved.get(id(usage), 0)
 
 

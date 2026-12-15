@@ -78,20 +78,24 @@ def delegate_in_parallel(agent_name: str, count: int) -> FunctionModel:
 
 
 def budgeted_children(works: list[str], *, managed: bool = True) -> SubAgents[None]:
-    """`SubAgents` whose `worker` may make one tool call but tries two, appending `'work'` to `works` per call.
+    """`SubAgents` whose `worker` makes one tool call on a budget of two, appending `'work'` to `works` per call.
 
     `managed` gives it a `TaskControl`, so each child shares the parent's usage instead of counting its own.
 
-    Each delegation should run exactly one call and end with the `budget` outcome, however many run at once.
+    Two delegations in parallel each fit: their own call and their sibling's, but not also the two `delegate_task`
+    calls in flight when they launched, which their budgets start after.
     """
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        calls_made = sum(isinstance(part, ToolCallPart) for message in messages for part in message.parts)
-        return ModelResponse(parts=[ToolCallPart('work', tool_call_id=f'work_{calls_made}')])
+        if any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
+            return ModelResponse(parts=[TextPart('worked')])
+        return ModelResponse(parts=[ToolCallPart('work', tool_call_id='work')])
 
-    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls]:
-        calls_made = sum(isinstance(part, ToolCallPart) for message in messages for part in message.parts)
-        yield {0: DeltaToolCall(name='work', json_args='{}', tool_call_id=f'work_{calls_made}')}
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        if any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
+            yield 'worked'
+        else:
+            yield {0: DeltaToolCall(name='work', json_args='{}', tool_call_id='work')}
 
     # Task runs stream their requests; a delegation that isn't a task makes them plainly.
     child = Agent(FunctionModel(respond, stream_function=stream), name='worker')
@@ -102,7 +106,7 @@ def budgeted_children(works: list[str], *, managed: bool = True) -> SubAgents[No
         return 'done'
 
     return SubAgents[None](
-        agents=[SubAgent(child, usage_limits=UsageLimits(tool_calls_limit=1))],
+        agents=[SubAgent(child, usage_limits=UsageLimits(tool_calls_limit=2))],
         task_control=TaskControl() if managed else None,
         agent_folders=None,
     )
