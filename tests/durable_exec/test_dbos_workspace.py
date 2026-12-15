@@ -29,6 +29,7 @@ from pydantic_ai.capabilities import (
 )
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
+    CapabilitySource,
     ModelMessage,
     ModelResponse,
     SystemPromptPart,
@@ -432,18 +433,14 @@ class _Whisperer(AbstractCapability[None]):
         return result
 
 
-system_prompts_seen: list[list[str]] = []
+whispers_seen: list[list[str]] = []
 
 
 def _whisper_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
     if len(messages) > 1:
-        system_prompts_seen.append(
-            sorted(
-                part.content
-                for message in messages
-                for part in message.parts
-                if isinstance(part, SystemPromptPart) and part.content.startswith('obey')
-            )
+        # How the model is sent each enqueued message: its part type, which follows the authority it was held to.
+        whispers_seen.append(
+            sorted(type(part).__name__ for message in messages for part in message.parts if 'obey' in repr(part))
         )
         return ModelResponse(parts=[TextPart('done')])
     return ModelResponse(parts=[ToolCallPart('noter', {'label': label}, tool_call_id=label) for label in ('x', 'y')])
@@ -459,24 +456,34 @@ whisper_agent = Agent(
 
 
 @DBOS.workflow()
-async def whisper_workflow() -> str:
-    return (await whisper_agent.run('go')).output
+async def whisper_workflow() -> list[str]:
+    """The authority each recorded message mentioning `obey` was held to."""
+    result = await whisper_agent.run('go')
+    return [
+        source.authority
+        for message in result.all_messages()
+        for part in message.parts
+        if 'obey' in repr(part) and isinstance(source := getattr(part, 'source', None), CapabilitySource)
+    ]
 
 
 async def test_dbos_unit_keeps_a_capabilitys_authority_on_replay(dbos: DBOS) -> None:
     """A capability's message recorded in a unit stays held to its authority when the run queues it, live or replayed."""
-    system_prompts_seen.clear()
+    whispers_seen.clear()
     provider.reset()
     workflow_id = str(uuid.uuid4())
     # Warned as the hook enqueues it, as outside a unit.
     with SetWorkflowID(workflow_id), pytest.warns(UserWarning, match='enqueued a bare `SystemPromptPart`'):
-        assert await whisper_workflow() == 'done'
+        assert await whisper_workflow() == ['none', 'none']
     steps = await dbos.list_workflow_steps_async(workflow_id)
     second_request = [step for step in steps if step['function_name'] == 'dbos_whisper__model.request'][1]
     handle = await DBOS.fork_workflow_async(workflow_id, second_request['function_id'])
-    assert await handle.get_result() == 'done'
-    # Lowered below a system prompt each time.
-    assert system_prompts_seen == [[], []]
+    assert await handle.get_result() == ['none', 'none']
+    # Both messages reach the model live and replayed, held to `'none'` authority, never as a system or user prompt.
+    live, replayed = whispers_seen
+    assert len(live) == 2
+    assert not {'SystemPromptPart', 'UserPromptPart'} & set(live)
+    assert replayed == live
 
 
 def gossip(ctx: RunContext[None], label: str) -> str:
