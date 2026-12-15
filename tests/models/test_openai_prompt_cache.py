@@ -1408,11 +1408,19 @@ async def test_openai_responses_cache_instructions_skipped_with_explicit_previou
     assert request['input'] == [{'role': 'user', 'content': 'Where is order 1234?'}]
 
 
-async def test_openai_responses_cache_instructions_not_relocated_after_compaction(allow_model_requests: None):
+@pytest.mark.parametrize(
+    'model_name, settings',
+    [
+        ('gpt-5.6-sol', OpenAIResponsesModelSettings(openai_cache_instructions=True)),
+        ('gpt-6.2-sol', OpenAIResponsesModelSettings(openai_previous_response_id='auto')),
+    ],
+)
+async def test_openai_responses_cache_instructions_not_relocated_after_compaction(
+    allow_model_requests: None, model_name: str, settings: OpenAIResponsesModelSettings
+) -> None:
     """The compaction item retains the leading input messages, so relocating would send them twice."""
     mock_client = MockOpenAIResponses.create_mock(responses_completion())
-    model = OpenAIResponsesModel('gpt-5.6-sol', provider=OpenAIProvider(openai_client=mock_client))
-    settings = OpenAIResponsesModelSettings(openai_cache_instructions=True)
+    model = OpenAIResponsesModel(model_name, provider=OpenAIProvider(openai_client=mock_client))
     messages: list[ModelMessage] = [
         ModelRequest.user_text_prompt('Where is order 1234?'),
         ModelResponse(
@@ -2306,6 +2314,25 @@ async def test_openai_responses_auto_chain_resends_history_when_instruction_plac
     second_request = get_mock_responses_kwargs(mock_client)[1]
     assert 'previous_response_id' not in second_request
     assert [item.get('role') for item in second_request['input']] == expected_roles
+
+
+async def test_openai_responses_auto_chain_after_local_summary(allow_model_requests: None) -> None:
+    """A local summary starts a new chain whose first input must carry the stable instructions."""
+    mock_client = MockOpenAIResponses.create_mock([responses_completion('first'), responses_completion('second')])
+    model = OpenAIResponsesModel('gpt-6.2-sol', provider=OpenAIProvider(openai_client=mock_client))
+    settings = OpenAIResponsesModelSettings(openai_previous_response_id='auto')
+    agent = Agent(model, instructions='Support policies.', model_settings=settings)
+
+    history = [ModelRequest(parts=[CompactionPart(content='The customer asked about order 1234.')])]
+    first = await agent.run('Has it shipped?', message_history=history)
+    await agent.run('And order 5678?', message_history=first.all_messages())
+
+    initial, follow_up = get_mock_responses_kwargs(mock_client)
+    assert 'instructions' not in initial
+    assert initial['input'][0] == {'role': 'system', 'content': 'Support policies.'}
+    assert 'instructions' not in follow_up
+    assert follow_up['previous_response_id'] == first.response.provider_response_id
+    assert follow_up['input'] == [{'role': 'user', 'content': 'And order 5678?'}]
 
 
 async def test_openai_responses_auto_chain_compaction_resends_the_window(allow_model_requests: None):

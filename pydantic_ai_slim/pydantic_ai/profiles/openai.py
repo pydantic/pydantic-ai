@@ -651,7 +651,7 @@ class OpenAIModelProfile(ModelProfile, total=False):
     in the top-level `instructions` field, and with
     [`openai_cache_instructions`][pydantic_ai.models.openai.OpenAIResponsesModelSettings.openai_cache_instructions]
     too. All of them stay there on a request that sets a concrete `openai_previous_response_id` or
-    `openai_conversation_id`, continues a compacted history, has a dynamic system prompt, or uses the `'user'` system
+    `openai_conversation_id`, includes a provider compaction item, has a dynamic system prompt, or uses the `'user'` system
     prompt role. With `openai_previous_response_id='auto'` (which `openai_transport='websocket'` sets by default), they
     lead the input when the chain starts or resends the history, and are left out while it continues: each response's
     history digest records them, so a request with different ones resends the history.

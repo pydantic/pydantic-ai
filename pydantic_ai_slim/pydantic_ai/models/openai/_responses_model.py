@@ -1582,6 +1582,16 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             streamed_response.provider_details = {**(streamed_response.provider_details or {}), 'background': True}
         return streamed_response
 
+    @staticmethod
+    def _has_response_compaction(messages: Sequence[ModelMessage]) -> bool:
+        """A provider compaction can retain leading items. A request-side summary is just user text."""
+        return any(
+            isinstance(part, CompactionPart)
+            for message in messages
+            if isinstance(message, ModelResponse)
+            for part in message.parts
+        )
+
     def _effort_delta_request(
         self,
         messages: list[ModelRequest | ModelResponse],
@@ -1611,12 +1621,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
                 self._overrides_unified_effort(model_settings)
                 or model_settings.get('openai_truncation') == 'auto'
                 or model_settings.get('openai_context_management')
-                or any(
-                    isinstance(part, CompactionPart)
-                    for message in messages
-                    if isinstance(message, ModelResponse)
-                    for part in message.parts
-                )
+                or self._has_response_compaction(messages)
             )
         ):
             if baseline is not None and isinstance(model_request_parameters.thinking, str):
@@ -1868,15 +1873,15 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         On a model whose profile sends the instructions that keep the prefix stable as leading input messages, a request
         that starts the chain or resends the history sends them there, and a request that continues it leaves them out.
         Each response's history digest records them, so a request only continues while it would send the same ones.
-        Empty where they stay in the top-level field: see `_instructions_stay_top_level`, and a compacted history,
-        whose compaction item keeps the window's leading system items.
+        Empty where they stay in the top-level field: see `_instructions_stay_top_level`, and a provider
+        compaction item, which keeps the window's leading system items.
         """
         profile = self.profile
         if (
             model_settings.get('openai_previous_response_id') != 'auto'
             or not profile.get('openai_responses_stable_instructions_as_input', False)
             or self._instructions_stay_top_level(profile.get('openai_system_prompt_role', None) or 'system', messages)
-            or any(isinstance(part, CompactionPart) for message in messages for part in message.parts)
+            or self._has_response_compaction(messages)
         ):
             return []
         stable, _ = split_stable_instructions(self._get_instruction_parts(messages, model_request_parameters) or [])
