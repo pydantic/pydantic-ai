@@ -774,8 +774,8 @@ def test_prepare_messages_fits_tool_call_ids_to_restricted_characters():
     """With `restricts_tool_call_id_characters`, IDs outside `[a-zA-Z0-9_-]` are replaced, consistently.
 
     A unit test because the edge cases (`.` and `:`, a non-ASCII letter, the empty ID, a `tool_call_id_length` set
-    too) are about which IDs count as fitting, which the Anthropic VCR test only samples. The empty ID is kept, so the
-    adapter still generates one for it, and `tool_call_id_length` takes precedence when both are set.
+    too) are about which IDs count as fitting, which the Anthropic VCR test only samples. The empty ID is hashed, so its
+    call and result keep pairing, and `tool_call_id_length` takes precedence when both are set.
     """
     tool_call_ids = [
         'toolu_01A09q90qw90lq917835lq9',
@@ -802,13 +802,13 @@ def test_prepare_messages_fits_tool_call_ids_to_restricted_characters():
             ('ToolCallPart', 'sdWAZVXccWJ1QFpqHo7xL1ic', None),
             ('ToolCallPart', 'CxFlQMzsucA9W6BzTpwFQFHP', None),
             ('ToolCallPart', '8Rc3Tm7nbjVZ2Ay2e9S11jNj', None),
-            ('ToolCallPart', '', None),
+            ('ToolCallPart', '5IxLHpeEWjUSnpuggYAkGEii', None),
             ('ToolReturnPart', 'toolu_01A09q90qw90lq917835lq9', 'success'),
             ('ToolReturnPart', 'call_abc-123', 'success'),
             ('ToolReturnPart', 'sdWAZVXccWJ1QFpqHo7xL1ic', 'success'),
             ('ToolReturnPart', 'CxFlQMzsucA9W6BzTpwFQFHP', 'success'),
             ('ToolReturnPart', '8Rc3Tm7nbjVZ2Ay2e9S11jNj', 'success'),
-            ('ToolReturnPart', '', 'success'),
+            ('ToolReturnPart', '5IxLHpeEWjUSnpuggYAkGEii', 'success'),
         ]
     )
     assert _tool_call_ids(model.prepare_messages(messages)) == _tool_call_ids(prepared)

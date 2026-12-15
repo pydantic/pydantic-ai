@@ -5383,6 +5383,10 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
                 # frontier, so its tool calls must not get synthesized returns.
                 messages = _merge_consecutive_messages(model.prepare_messages(list(messages), model_request_parameters))
                 request_context.messages = messages
+            else:
+                # A continuation that skips `prepare_messages` still needs its tool call IDs fitted to the profile.
+                messages = models._fit_tool_call_ids(messages, model.profile)  # pyright: ignore[reportPrivateUsage]
+                request_context.messages = messages
 
         # The limits were checked at the start of the step, before the first attempt. A later attempt is checked
         # against token and cost limits again: an earlier attempt's rejected response has been counted since.

@@ -3118,7 +3118,8 @@ class Model(AbstractModel, Generic[InterfaceClient]):
         """The model profile.
 
         Resolution order (later layers override earlier ones):
-          1. `DEFAULT_PROFILE` — base values for every key in `ModelProfile` but the image, audio and video media-type sets.
+          1. `DEFAULT_PROFILE` — base values for every key in `ModelProfile` but the image, audio and video media-type sets
+             and `restricts_tool_call_id_characters`, which stay unset unless a later layer sets them.
           2. The provider's `model_profile(model_name)` result — provider-specific defaults
              for this model — or what `_provider_model_profile()` returns in its place.
           3. A best-effort `context_window` value from
@@ -6292,10 +6293,11 @@ def _order_tool_results_by_call(messages: list[ModelMessage]) -> list[ModelMessa
     return new_messages if changed else messages
 
 
-_RESTRICTED_TOOL_CALL_ID = re.compile(r'[a-zA-Z0-9_-]*')
+_RESTRICTED_TOOL_CALL_ID = re.compile(r'[a-zA-Z0-9_-]+')
 """A tool call ID that fits the profile's `restricts_tool_call_id_characters`.
 
-The empty ID fits too, so the adapter still generates one for it, as it does without the flag.
+The empty ID doesn't fit: it's replaced with the same stable hash on its call and its result, where an adapter
+would generate a different one for each.
 """
 
 
