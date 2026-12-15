@@ -29,6 +29,8 @@ import httpx
 class CohereProvider(Provider[AsyncClientV2]):
     """Provider for Cohere API."""
 
+    credential_env_vars = ('CO_API_KEY',)
+
     @property
     def name(self) -> str:
         return 'cohere'
@@ -87,7 +89,7 @@ class CohereProvider(Provider[AsyncClientV2]):
             self._client = cohere_client
             self._v1_client = None
         else:
-            api_key = api_key or os.getenv('CO_API_KEY')
+            api_key = api_key or self.credential_from_env()
             if not api_key:
                 raise UserError(
                     'Set the `CO_API_KEY` environment variable or pass it via `CohereProvider(api_key=...)`'
