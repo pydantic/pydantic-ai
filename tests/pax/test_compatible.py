@@ -75,7 +75,7 @@ def test_url_and_credentials() -> None:
 @pytest.mark.parametrize('outcome', ['ok', 'cancel', 'eof'])
 async def test_connect(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome: str) -> None:
     context, _ = make_context(tmp_path)
-    script_command_dialogs(monkeypatch, [] if outcome == 'eof' else [Type(text='secret')])
+    dialogs = script_command_dialogs(monkeypatch, [] if outcome == 'eof' else [Type(text='secret')])
 
     class Prompt:
         async def prompt_async(self, label: str) -> str:
@@ -95,6 +95,7 @@ async def test_connect(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome:
     monkeypatch.setattr(compatible, 'choose', choose)
     result = await compatible.connect(context, 'openai-compatible')
     assert result == ('Saved model. Applied.' if outcome == 'ok' else 'Connection cancelled.')
+    assert [asked.secret for asked in dialogs.asked] == ([] if outcome == 'eof' else [True])
     if outcome == 'ok':
         assert context.settings.model == 'openai-compatible:my/model'
         assert api_keys.load_keys()['OPENAI_COMPATIBLE'].get_secret_value() == 'secret'
