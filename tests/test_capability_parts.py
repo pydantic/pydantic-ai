@@ -913,7 +913,7 @@ def test_stored_part_declaring_a_frame_identity_attribute_loads_and_the_framewor
     )
 
 
-def _with_kind(rendered: list[Any], kind: str) -> list[Any]:
+def _with_kind(rendered: Sequence[object], kind: str) -> list[object]:
     """`rendered`, a render of `test_parts.task_report` parts, as it reads with those parts stored under `kind`."""
     return json.loads(json.dumps(rendered).replace('test_parts.task_report', kind))
 
