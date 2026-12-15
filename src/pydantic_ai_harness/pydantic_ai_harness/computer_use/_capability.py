@@ -85,8 +85,9 @@ the screen.\
 def _shell_instructions(ctx: RunContext[Any]) -> InstructionPart:
     """`_SHELL_INSTRUCTIONS`, while the run has a tool that runs shell commands, and nothing otherwise.
 
-    A shell tool can join the run later, for example when the model loads a deferred `Shell`, so the block appends
-    the change to the history instead of rewriting the instructions the conversation started with.
+    A shell tool can join the run later, for example a tool whose `prepare` adds it after the first request, or a
+    toolset that grows, so the block appends the change to the history instead of rewriting the instructions the
+    conversation started with.
     """
     # Such a tool names its command argument and that argument's language in its metadata, as `Shell`'s tools do.
     # `Permissions` reads the same fields.
