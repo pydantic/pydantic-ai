@@ -84,6 +84,8 @@ def select_key(reference: KeyReference) -> None:
 class NotionPlugin(Plugin[NotionSettings, DepsT]):
     """Choose the connection per run, so a new key, a sign-in, or a logout applies without a reload."""
 
+    credentials = (_KEY_SLOT, SIGN_IN)
+
     def get_capabilities(self) -> Sequence[AgentCapability[DepsT]]:
         settings = self.settings
         if settings.auth == 'oauth':

@@ -682,6 +682,9 @@ queue like any other (for example, `/set KEY VALUE`, `/model NAME`,
 `/cd DIR`, `/trust yes`, `/project approve`, `/workspace ...`,
 `/auto-compact VALUE`, and `/NAME login|logout`).
 
+`/plugins remove NAME` on a loaded or built-in plugin also signs out of its services and forgets which `/keys`
+entries it uses (the keys stay). `/plugins disable NAME` keeps both, so turning it on again needs no new sign-in.
+
 `/plugins` runs right away during a turn too, with or without arguments, so
 `/plugins disable NAME` does not wait behind the turn or your queued messages.
 Commands, status segments, and model providers change at once. The running turn
@@ -3048,7 +3051,8 @@ so every request carries them; that is why it starts off. Each plan tool that ch
 model sees its latest plan in the conversation.
 
 The plan belongs to the saved conversation. Pax keeps it in `plan.db`, beside `sessions.db`, so `/resume` and
-`--resume` bring it back; deleting a conversation while `planning` is enabled removes its plan, and reusing an
+`--resume` bring it back; deleting a conversation removes its plan, at once while `planning` is enabled and otherwise
+the next time it loads, and reusing an
 explicit `--session-id` clears any stale plan left under that ID. `/new` starts with no plan, and so does
 a fork (`/fork`, `--fork-session`, or a busy conversation resumed as a copy); the model is told on its next request
 that it has no plan. A run under another conversation, such as a delegated task, keeps its plan in memory for that

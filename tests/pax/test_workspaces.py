@@ -2,6 +2,7 @@
 
 import json
 import os
+import sqlite3
 import stat
 import subprocess
 import threading
@@ -9,6 +10,7 @@ from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field, replace
 from io import StringIO
 from pathlib import Path
+from typing import NoReturn
 
 import anyio
 import pytest
@@ -21,6 +23,7 @@ from pydantic_ai_pax.builtin_plugins.workspaces import (
     WorkspacesPlugin,
     WorkspacesSettings,
     WorktreeKind,
+    backend,
     describe,
 )
 from pydantic_ai_pax.builtin_plugins.workspaces.backend import is_url, repo_slug
@@ -35,7 +38,14 @@ from pydantic_ai_pax.plugins import LoadedPlugin, PluginHost, load_plugin
 from pydantic_ai_pax.plugins.loader import plugin_summary
 from pydantic_ai_pax.plugins.menus import Option
 from pydantic_ai_pax.runtime import worktrees
-from pydantic_ai_pax.runtime.worktrees import add_worktree, clone_or_fetch, commit_of, remove_worktree, repository_root
+from pydantic_ai_pax.runtime.worktrees import (
+    add_worktree,
+    clone_or_fetch,
+    commit_of,
+    has_linked_worktrees,
+    remove_worktree,
+    repository_root,
+)
 from tests.pax.dialog_script import Back, Confirm, Pick, ScriptedDialogs, Type
 
 pytestmark = pytest.mark.anyio
@@ -128,6 +138,11 @@ def loaded(
     return plugin
 
 
+def clones(directory: Path) -> list[Path]:
+    """The clones Pax keeps, without their lock files."""
+    return [path for path in (directory / 'clones').iterdir() if path.is_dir()]
+
+
 async def run(plugin: LoadedPlugin[None], text: str) -> str:
     return await plugin.commands.execute_async(text)
 
@@ -202,7 +217,7 @@ async def test_a_workspace_from_a_clone(directory: Path, repository: Path, tmp_p
     git(repository, 'add', '.')
     git(repository, 'commit', '-m', 'Second')
     second = await workspaces.create(kind='clones', ref='main')
-    [clone] = (directory / 'clones').iterdir()
+    [clone] = clones(directory)
     assert clone.name.startswith('my-repo-')
     assert first.repo == url and first.root == (tmp_path / 'checkouts').resolve()
     assert first.path.parent == second.path.parent == first.root
@@ -423,6 +438,7 @@ def test_git_helpers_report_failures(repository: Path, tmp_path: Path, monkeypat
         remove_worktree(path=repository)
     with pytest.raises(ValueError, match='Cannot fetch x: no git'):
         clone_or_fetch(url='x', path=tmp_path / 'clone')
+    assert has_linked_worktrees(repository), 'a clone Git cannot read is kept'
 
 
 def test_branch_prefixes_git_refuses() -> None:
@@ -497,3 +513,27 @@ async def test_a_save_cancelled_mid_write_keeps_the_record_and_checkout(
     [workspace] = await workspaces.listing()
     assert workspace.path.exists()
     assert git(repository, 'branch', '--list', workspace.branch)
+
+
+async def test_destroying_the_last_workspace_of_a_clone_deletes_the_clone(directory: Path, repository: Path) -> None:
+    workspaces = workspaces_in(directory, clones=WorktreeKind(repo=repository.as_uri()))
+    first = await workspaces.create(kind='clones')
+    second = await workspaces.create(kind='clones')
+    [clone] = clones(directory)
+    await workspaces.destroy(first.id)
+    assert (clone / '.git').is_dir(), 'another workspace still uses the clone'
+    await workspaces.destroy(second.id)
+    assert not clone.exists()
+    assert (await workspaces.create(kind='clones')).path.is_dir(), 'the next workspace clones it again'
+
+
+async def test_a_clone_another_pax_holds_too_long_is_refused(
+    directory: Path, repository: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def busy(path: Path) -> NoReturn:
+        raise sqlite3.OperationalError('database is locked')
+
+    monkeypatch.setattr(backend, 'file_lock', busy)
+    workspaces = workspaces_in(directory, clones=WorktreeKind(repo=repository.as_uri()))
+    with pytest.raises(ValueError, match=r'Another Pax is using .*my-repo-'):
+        await workspaces.create(kind='clones')

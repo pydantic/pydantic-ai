@@ -327,13 +327,28 @@ def _socket_path(directory: Path, pid: int) -> tuple[Path, int | None]:
     """The process's socket path, with the inode of an owned socket already there."""
     _private_directory(directory)
     path = _socket_directory() / f'{pid}.sock'
-    if len(os.fsencode(path)) >= 104:
+    if len(os.fsencode(_staged(path))) >= 104:
         raise OSError('Pax control socket path is too long')
     if not path.exists() and not path.is_symlink():
         return path, None
     if not _owned_socket(path):
         raise PermissionError(f'Unsafe Pax socket {path}')
     return path, path.lstat().st_ino
+
+
+def _staged(path: Path) -> Path:
+    """A name beside `path` that only this bind uses, so a failure before the socket is in place removes only it."""
+    return path.with_name(f'{path.name}.{secrets.token_hex(4)}')
+
+
+def _put_in_place(staged: Path, path: Path) -> int:
+    """Link the socket bound at `staged` to `path`, failing as binding there would if one is there; its inode."""
+    try:
+        inode = staged.lstat().st_ino
+        os.link(staged, path)
+    finally:
+        staged.unlink(missing_ok=True)
+    return inode
 
 
 def _unlink_abandoned(path: Path, inode: int) -> None:
@@ -485,17 +500,18 @@ class LiveRegistry:
             else:
                 raise OSError(f'Pax socket already active at {path}')
         self.socket_path = path
+        staged = _staged(path)
         listener = socket.socket(socket.AF_UNIX)
         try:
             # The umask is process-wide, so it only changes while no other task can run.
             previous_umask = os.umask(0o077)
             try:
-                listener.bind(str(path))
+                listener.bind(str(staged))
             finally:
                 os.umask(previous_umask)
             # Shielded so no cancellation lands between binding and knowing which inode to remove.
             with _shielded():
-                socket_inode = (await to_thread.run_sync(path.lstat)).st_ino
+                socket_inode = await to_thread.run_sync(_put_in_place, staged, path)
         except BaseException:
             listener.close()
             raise

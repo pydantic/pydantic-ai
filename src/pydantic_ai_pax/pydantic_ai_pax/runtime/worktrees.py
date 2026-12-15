@@ -195,6 +195,15 @@ def remove_worktree(*, path: Path, branch: str | None = None) -> None:
         raise ValueError(f'Cannot remove worktree {path}: {exc}') from exc
 
 
+def has_linked_worktrees(repo: Path) -> bool:
+    """Whether `repo` has linked worktrees, after forgetting those whose folders are gone; `True` when Git fails."""
+    try:
+        _git('-C', str(repo), 'worktree', 'prune')
+        return '\nworktree ' in _git('-C', str(repo), 'worktree', 'list', '--porcelain')
+    except (OSError, subprocess.CalledProcessError):
+        return True
+
+
 def _check_out(*, path: Path, name: str) -> Worktree:
     """Add the checkout on `pax-NAME`, or an existing `clai-NAME` from before, creating `pax-NAME` from `HEAD` if neither exists."""
     # Flat on purpose: Git refs are paths, so a nested `pax/NAME` cannot coexist with a user's `pax` branch.

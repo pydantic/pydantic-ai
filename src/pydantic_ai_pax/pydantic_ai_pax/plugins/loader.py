@@ -91,11 +91,13 @@ from pydantic_ai_pax.plugins.describe import describe
 from pydantic_ai_pax.plugins.factories import (
     CapabilitySettingsError,
     build,
+    credentials,
     forget_file,
     scope,
     settings_capability,
 )
 from pydantic_ai_pax.plugins.git import ADD_USAGE, CHECKOUTS_DIR, checkout_dir, install_git_plugin
+from pydantic_ai_pax.plugins.keys import KeySlot
 from pydantic_ai_pax.plugins.menus import SettingsMenu
 from pydantic_ai_pax.plugins.process_plugins import (
     DeclaredPlugin,
@@ -105,6 +107,7 @@ from pydantic_ai_pax.plugins.process_plugins import (
     PromptInputs,
     handling,
 )
+from pydantic_ai_pax.plugins.sign_in import SignInMethod
 from pydantic_ai_pax.runtime.capability_guard import CapabilitySetupError, PluginGuard
 from pydantic_ai_pax.ui import telemetry
 from pydantic_ai_pax.ui.rendering import theme
@@ -1125,6 +1128,7 @@ class SessionPlugins(Generic[DepsT]):
         _requested('remove', name)
         requires = self._requirements(entry)
         was_loaded = entry.loaded is not None
+        owned = self._credentials(entry)
         await self.unload(name)
         # Removed on purpose, like a disable: a session started later in this launch doesn't load it again.
         self._process.launch -= {name}
@@ -1145,6 +1149,8 @@ class SessionPlugins(Generic[DepsT]):
                 await self._load_released(entry)
                 return f'Disabled {name}. Delete {entry.path} to remove the plugin itself.'
         self._process.store.delete_plugin(name)
+        kept = [credential for loaded in self._loaded.values() for credential in type(loaded.plugin).credentials]
+        await to_thread.run_sync(_forget, [credential for credential in owned if credential not in kept])
         shipped = self._project.get(name) or self._process.builtin.get(name)
         # Read the restored entry, not `shipped`: a `--minimal` launch shows it disabled until `/plugins enable`.
         if shipped is not None and (restored := self._entry(name)).declaration.enabled and restored.included_in is None:
@@ -1159,6 +1165,14 @@ class SessionPlugins(Generic[DepsT]):
         return (
             f'{name} is {origin}; restored its defaults. Use /plugins disable {name} to turn it off.{checkout_notice}'
         )
+
+    def _credentials(self, entry: PluginEntry[DepsT]) -> Sequence[KeySlot | SignInMethod]:
+        """The `Plugin.credentials` remove forgets: a loaded plugin's, or a built-in's; nothing else is imported."""
+        if entry.loaded is not None:
+            return type(entry.loaded.plugin).credentials
+        if not entry.builtin:
+            return ()
+        return credentials(self._process.import_module(entry.name, entry.declaration, fresh=False), entry.declaration)
 
     async def _load_released(self, owner: PluginEntry[DepsT]) -> None:
         """Load the enabled plugins `owner` could include that it no longer keeps off."""
@@ -1598,6 +1612,14 @@ def _info(entry: PluginEntry[DepsT], *, yielded_to: str | None = None) -> Plugin
         settings_model=None if settings is None else model,
         settings=settings,
     )
+
+
+def _forget(owned: Sequence[KeySlot | SignInMethod]) -> None:
+    for credential in owned:
+        if isinstance(credential, KeySlot):
+            credential.clear()
+        else:
+            credential.sign_out()
 
 
 def _requested(action: str, name: str) -> None:

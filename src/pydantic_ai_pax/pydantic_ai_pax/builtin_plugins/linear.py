@@ -77,6 +77,8 @@ _KEY_SLOT = builtin_key_slot(
 class LinearPlugin(Plugin[LinearSettings, DepsT]):
     """`Linear` and its settings menu; a missing key is reported on load and fails each run until one is chosen."""
 
+    credentials = (_KEY_SLOT, sign_in(read_only=True))
+
     def __init__(self, host: PluginHost[DepsT], settings: LinearSettings) -> None:
         super().__init__(host, settings)
         self._oauth_for_run = sign_in(settings.read_only).for_run(

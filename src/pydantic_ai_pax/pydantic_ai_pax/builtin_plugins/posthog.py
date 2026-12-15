@@ -135,6 +135,8 @@ class PostHogSettings(BaseModel):
 
 
 _KEY_SLOT = builtin_key_slot(ACCOUNT, default_name=KEY_NAME, service='PostHog', setup=SETUP)
+_BROWSER = OAuthSignIn(name=TOKENS, service='PostHog', setup='/posthog login', url=US_URL)
+"""The browser sign-in for the US endpoint; `browser` points it at the one the settings pick."""
 
 
 def saved_key() -> KeyReference | None:
@@ -168,6 +170,8 @@ def _bearer() -> str:
 
 class PostHogPlugin(Plugin[PostHogSettings]):
     """`PostHog` from the saved settings, with a settings menu and `/posthog`."""
+
+    credentials = (_KEY_SLOT, _BROWSER)
 
     def __init__(self, host: PluginHost[None], settings: PostHogSettings) -> None:
         super().__init__(host, settings)
@@ -228,9 +232,7 @@ class PostHogPlugin(Plugin[PostHogSettings]):
 
 def browser(settings: PostHogSettings) -> OAuthSignIn:
     """The browser sign-in for the endpoint `settings` describe; its tokens are the `mcp-posthog_plugin` credential."""
-    return OAuthSignIn(
-        name=TOKENS, service='PostHog', setup='/posthog login', url=_url(settings), headers=_headers(settings)
-    )
+    return replace(_BROWSER, url=_url(settings), headers=_headers(settings))
 
 
 def client(settings: PostHogSettings) -> Client[StreamableHttpTransport]:

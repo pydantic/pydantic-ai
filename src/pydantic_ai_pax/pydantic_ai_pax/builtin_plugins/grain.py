@@ -148,6 +148,8 @@ class GrainConnection:
 class GrainPlugin(Plugin[GrainSettings]):
     """`Grain`, authenticated by `GRAIN_ACCESS_TOKEN`, a named `/keys` entry, or a browser sign-in."""
 
+    credentials = (_KEY_SLOT, SIGN_IN)
+
     def __init__(self, host: PluginHost[None], settings: GrainSettings) -> None:
         super().__init__(host, settings)
         self.connection = GrainConnection(host)

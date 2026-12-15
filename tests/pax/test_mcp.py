@@ -686,3 +686,23 @@ async def test_close_releases_every_server_when_one_fails(tmp_path: Path, monkey
     with pytest.raises(RuntimeError, match='cannot stop broken'):
         await servers.close()
     assert released == ['broken', 'later', 'fine']
+
+
+@pytest.mark.subprocess(reason='starts a stdio MCP server command that exits immediately')
+async def test_a_large_log_moves_aside_when_its_server_starts(tmp_path: Path) -> None:
+    store = MCPStore(tmp_path / 'config', workspace=tmp_path)
+    servers = MCPServers(store)
+    store.put('broken', StdioServer(type='stdio', command=sys.executable, args=['-c', 'raise SystemExit(3)']))
+    log = servers.log_path('broken')
+    previous = log.with_name('broken.log.1')
+    log.parent.mkdir(parents=True)
+    log.write_text('small\n')
+    previous.write_text('older')
+    await servers.start('broken')
+    assert log.read_text().startswith('small\n'), 'a small log stays'
+    log.write_text('x' * 1_000_001)
+    await servers.start('broken')
+    assert previous.read_text() == 'x' * 1_000_001
+    assert not log.read_text().startswith('x')
+    await servers.remove('broken')
+    assert not log.exists() and not previous.exists()

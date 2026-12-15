@@ -29,7 +29,9 @@ from pydantic_ai_pax import DEFAULT_PLUGINS
 from pydantic_ai_pax.builtin_plugins.repo_context import RepoContextPlugin
 from pydantic_ai_pax.commands import Command, Commands
 from pydantic_ai_pax.config import SETTING_FIELDS, PluginSettings
+from pydantic_ai_pax.config.credential_store import load_credentials, save_credentials
 from pydantic_ai_pax.config.settings_store import SettingsStore
+from pydantic_ai_pax.mcp.tokens import OAuthSignIn
 from pydantic_ai_pax.plugins import (
     LiveSession,
     NoSettings,
@@ -46,6 +48,7 @@ from pydantic_ai_pax.plugins import (
     load_plugin,
     loader as loader_module,
 )
+from pydantic_ai_pax.plugins.keys import KeySlot
 from pydantic_ai_pax.plugins.loader import TURN_NOTICE, PluginLoader
 from pydantic_ai_pax.plugins.menus import SettingsMenu
 from pydantic_ai_pax.plugins.process_plugins import ProcessPlugins, handling
@@ -2869,3 +2872,51 @@ async def test_a_cancelled_load_wait_leaves_no_lock(tmp_path: Path) -> None:
             await anyio.wait_all_tasks_blocked()
             scope.cancel()
     assert process._loading == {}  # pyright: ignore[reportPrivateUsage]
+
+
+OWN_SLOT = KeySlot('removed-own', default_name='OWN_KEY', service='Own', setup='Run /own.')
+SHARED_SLOT = KeySlot('removed-shared', default_name='SHARED_KEY', service='Shared', setup='Run /shared.')
+
+
+SIGN_IN = OAuthSignIn(name='removed', service='Removed', setup='/removed login', url='https://example.com/mcp')
+
+
+class Owner(Plugin):
+    credentials = (OWN_SLOT, SHARED_SLOT, SIGN_IN)
+
+
+class Sharer(Plugin):
+    credentials = (SHARED_SLOT,)
+
+
+ACCOUNTS = (OWN_SLOT.storage_account, SHARED_SLOT.storage_account, 'mcp-removed')
+
+
+def save() -> None:
+    for account in ACCOUNTS:
+        save_credentials(value='{}', account=account)
+
+
+def saved(account: str) -> bool:
+    return load_credentials(account=account) is not None
+
+
+async def test_remove_forgets_the_credentials_no_other_loaded_plugin_lists(tmp_path: Path) -> None:
+    builtin = PluginSettings(id='shipped', factory=f'{__name__}:Owner', enabled=False)
+    harness = Harness(tmp_path, builtin=(builtin,))
+    await harness.loader.load_all()
+    save()
+    await harness.loader.command(['remove', 'shipped'])
+    assert not any(map(saved, ACCOUNTS)), 'a built-in that is off is imported to read them'
+
+    save()
+    for name, factory in (('owner', 'Owner'), ('sharer', 'Sharer')):
+        await harness.loader.command(['add', name, f'{__name__}:{factory}'])
+    await harness.loader.command(['disable', 'owner'])
+    assert all(map(saved, ACCOUNTS)), 'disabling keeps them'
+    await harness.loader.command(['enable', 'owner'])
+    assert await harness.loader.command(['remove', 'owner']) == 'Removed owner.'
+    assert [saved(account) for account in ACCOUNTS] == [False, True, False], 'another loaded plugin lists one'
+    await harness.loader.command(['disable', 'sharer'])
+    assert await harness.loader.command(['remove', 'sharer']) == 'Removed sharer.'
+    assert saved(SHARED_SLOT.storage_account), 'a plugin that is not loaded is not imported to read them'

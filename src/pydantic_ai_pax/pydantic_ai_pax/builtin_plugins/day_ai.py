@@ -71,6 +71,8 @@ class DayAISettings(BaseModel):
 class DayAIPlugin(Plugin[DayAISettings, DepsT]):
     """`DayAI` with a browser sign-in made from the menu or `/day-ai login`, or a `/keys` token resolved per run."""
 
+    credentials = (SIGN_IN,)
+
     def __init__(self, host: PluginHost[DepsT], settings: DayAISettings) -> None:
         super().__init__(host, settings)
         self._oauth_for_run = SIGN_IN.for_run(

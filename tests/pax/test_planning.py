@@ -697,3 +697,20 @@ async def test_a_plan_event_naming_another_planning_shows_the_runs_own_plan_pane
     await panels.on_event(ctx, event=event)
 
     assert [item.content for item in panels.take('call') or ()] == ['Real step']
+
+
+async def test_plans_of_conversations_deleted_while_planning_was_off_go_at_the_next_start(tmp_path: Path) -> None:
+    script = Script()
+    settings_database = tmp_path / 'config.db'
+    shells = [Shell(tmp_path, script, settings_database=settings_database) for _ in range(2)]
+    for shell in shells:
+        await shell.start()
+        await shell.session.prompt('plan')
+    deleted, kept = (shell.session.conversation_id for shell in shells)
+    conversations = SqliteSessionStore(database=tmp_path / 'sessions.db')
+    await conversations.delete(source=(await conversations.get(conversation_id=deleted)).summary)
+
+    await Shell(tmp_path, script, settings_database=settings_database).start()
+    database = str(tmp_path / PLAN_DATABASE)
+    assert await SqlitePlanStore(database, session=deleted).get_items() == []
+    assert len(await SqlitePlanStore(database, session=kept).get_items()) == len(PLAN)

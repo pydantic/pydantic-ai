@@ -190,6 +190,8 @@ class MCPServers:
             connection.error = signed_out
             await to_thread.run_sync(self.log, name, f'start failed: {connection.error}')
             return connection.error
+        if isinstance(connection.server, StdioServer):
+            await to_thread.run_sync(self.store.rotate_log, name)
         stack = AsyncExitStack()
         try:
             await stack.enter_async_context(connection.toolset)

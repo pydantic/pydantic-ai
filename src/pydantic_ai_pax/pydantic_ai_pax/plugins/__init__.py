@@ -1797,6 +1797,13 @@ class Plugin(Generic[SettingsT, DepsT]):
     session, with `host.live.current()` naming that session.
     """
 
+    credentials: ClassVar[Sequence['KeySlot | SignInMethod']] = ()
+    """The key choices and sign-ins the plugin keeps: `/plugins remove` forgets them, `/plugins disable` keeps them.
+
+    One another loaded plugin also lists stays. Removing a plugin that is neither loaded nor built in imports
+    nothing, so it forgets none.
+    """
+
     def __init_subclass__(cls, **kwargs: object) -> None:
         """Record the settings model named in `Plugin[SettingsModel, ...]`, and validate it, `scope`, and `requires`."""
         super().__init_subclass__(**kwargs)

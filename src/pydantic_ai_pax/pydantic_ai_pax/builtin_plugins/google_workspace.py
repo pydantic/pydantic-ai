@@ -204,6 +204,8 @@ class SettingsSource(ModelFieldSource[GoogleWorkspaceSettings], Generic[DepsT]):
 class GoogleWorkspacePlugin(Plugin[GoogleWorkspaceSettings, DepsT]):
     """Load without a token so `/google-workspace` is available to supply one; every run needs it."""
 
+    credentials = (_KEY_SLOT,)
+
     def get_capabilities(self) -> Sequence[AgentCapability[DepsT]]:
         async def token(ctx: RunContext[DepsT]) -> str:
             # `GoogleWorkspace` drops the tools for a run whose token is empty; failing says why instead.

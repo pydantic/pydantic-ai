@@ -143,6 +143,8 @@ class OrdinalAuth(Generic[DepsT]):
 class OrdinalPlugin(Plugin[OrdinalSettings, DepsT]):
     """`Ordinal` and its settings menu; without a terminal, refuses to load when its chosen key is missing."""
 
+    credentials = (_KEY_SLOT, SIGN_IN)
+
     def __init__(self, host: PluginHost[DepsT], settings: OrdinalSettings) -> None:
         super().__init__(host, settings)
         self.auth = OrdinalAuth[DepsT](settings)
