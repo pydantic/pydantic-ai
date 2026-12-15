@@ -1053,6 +1053,28 @@ class TestNameClashAuthority:
         ]
         assert 'an artifact scan flagged it' in str(caught[0].message)
 
+    @pytest.mark.parametrize('lowered', ['.agents/skills', '.claude/skills'])
+    async def test_an_operator_skill_wins_in_coders_bundled_folders(self, tmp_path: Path, lowered: str) -> None:
+        """`Coder` reads `.agents/skills` then `.claude/skills`, keeping the first: an operator skill wins in either.
+
+        Not a VCR test: it loads skill files directly and makes no model request.
+        """
+        folders = ('.agents/skills', '.claude/skills')
+        for folder in folders:
+            _write_skill(tmp_path / folder, 'review', description=f'From {folder}.')
+        workspace = AuthorityWorkspace(
+            Workspace(LocalWorkspaceBackend(tmp_path)), authority='operator', path_authority={lowered: 'user'}
+        )
+        [bundled] = [capability for capability in Coder().capabilities if isinstance(capability, Skills)]
+
+        catalog = await bundled.load(workspace)
+
+        [operator] = [folder for folder in folders if folder != lowered]
+        assert [(skill.name, skill.description) for skill in catalog.skills] == [('review', f'From {operator}.')]
+        assert [(skipped.reason, skipped.path) for skipped in catalog.skipped] == [
+            ('duplicate_name', f'{tmp_path.resolve()}/{lowered}/review/SKILL.md')
+        ]
+
     @pytest.mark.parametrize('combine', [False, True], ids=['one_configuration', 'combined'])
     @pytest.mark.parametrize('second', ['user', 'none'])
     async def test_a_clash_below_operator_is_settled_as_before(
