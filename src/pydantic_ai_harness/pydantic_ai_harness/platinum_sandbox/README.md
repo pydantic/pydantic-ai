@@ -9,7 +9,7 @@ Run your agent's commands and file edits in an isolated [Platinum](https://www.p
 ```mermaid
 flowchart TB
     accTitle: Platinum Sandbox: your agent's commands run in a Platinum microVM
-    accDescr: On your machine, the model calls Coder, Shell or FileSystem tools such as run_command. PlatinumSandbox's get_workspace hands the run a Platinum sandbox, a Cloud Hypervisor microVM, as ctx.workspace over the Platinum API with PT_TOKEN. It keeps running until auto_stop_minutes stops it or destroy(ref) deletes it, and later runs reattach with the WorkspaceRef in the message history or result.workspace.ref, starting it if stopped.
+    accDescr: On your machine, the model calls Coder, Shell or FileSystem tools such as run_command. PlatinumSandbox's get_workspace hands the run a Platinum sandbox, a Cloud Hypervisor microVM, as ctx.workspace over the Platinum API with PT_TOKEN. It keeps running until idle_timeout stops it or destroy(ref) deletes it, and later runs reattach with the WorkspaceRef in the message history or result.workspace.ref, starting it if stopped.
     subgraph machine["Your machine"]
         model(["model"])
         tools["Coder, Shell or<br/>FileSystem tools,<br/>such as run_command"]
@@ -57,7 +57,7 @@ result = agent.run_sync('Write a Python script that prints the first ten primes,
 `Coder`'s shell and file tools now run in the sandbox. For a narrower agent, use [`Shell`](https://pydantic.dev/docs/ai/harness/shell/), [`FileSystem`](https://pydantic.dev/docs/ai/harness/filesystem/) or your own tools on [`ctx.workspace`](https://pydantic.dev/docs/ai/core-concepts/workspace/#using-the-workspace-in-tools).
 
 - `Coder` creates it when the run starts, to load the repository's instructions, even if no tool is called. Pass `Coder(repo_context=False)` to wait for the first tool call.
-- It keeps running, and billing, until you stop or delete it: a Platinum sandbox has no lifetime deadline. Set `auto_stop_minutes=` to stop it when idle. See [Clean up](#clean-up).
+- It keeps running, and billing, until you stop or delete it: a Platinum sandbox has no lifetime deadline. Set `idle_timeout=`, in seconds, to stop it when idle. See [Clean up](#clean-up).
 - Commands run as `root` in `/workspace`, which is created on first use. Pass `working_dir='/workspace/project'` to give the agent another directory.
 - The default template, `pt-base`, has Python 3.12 but no git, curl, Node or `rg`. A template is the image a new sandbox boots from. Build one with the tools your agent needs, as in [Bring git, Node or other tools](#bring-git-node-or-other-tools), and pass `template='agent-tools'`. An unknown template fails on first use with `WorkspaceUnavailableError`.
 - It can reach the internet. Pass `allow_internet_access=False` to give a new sandbox no route out, except to the hosts of its [`secrets`](#keep-an-api-key-out-of-the-sandbox).
@@ -184,7 +184,7 @@ agent = Agent('anthropic:claude-opus-5-5', capabilities=[PlatinumSandbox(), Code
 
 A sandbox you don't delete keeps running until something stops it:
 
-- Set `auto_stop_minutes=` to have Platinum stop a new sandbox after that many idle minutes. A stopped sandbox bills only its disk, and the next run that attaches starts it again.
+- Set `idle_timeout=` in seconds, a multiple of 60, to have Platinum stop a new sandbox after that many idle seconds. A stopped sandbox bills only its disk, and the next run that attaches starts it again.
 - By default Platinum archives a sandbox that has been stopped for 7 days, and never deletes one. A run that attaches to an archived sandbox starts it again too. See [Platinum's retention timers](https://www.platinum.dev/docs/sandboxes#retention).
 
 ### Find a lost sandbox
@@ -239,7 +239,7 @@ The agent's commands send requests to `api.example.com` with any placeholder key
 | `cpu` | vCPUs of a new sandbox. Default: `None`, the template's default. |
 | `ram_mb` | Memory of a new sandbox, in MiB. Default: `None`, the template's default. |
 | `disk_gb` | Disk of a new sandbox, in GB. Default: `None`, the template's default. |
-| `auto_stop_minutes` | Idle minutes before Platinum stops a new sandbox. Default: `None`, Platinum's default, which never stops it. |
+| `idle_timeout` | Idle seconds, a whole number of minutes, before Platinum stops a new sandbox. `0` disables it. Default: `None`, Platinum's default, which never stops it. |
 | `allow_internet_access` | Whether a new sandbox can reach the internet. Default: `True`. `False` blocks outbound connections, except to the hosts of its `secrets`. |
 | `secrets` | Names of organization secrets a new sandbox may spend. Default: `None`. An attached sandbox keeps the ones it was created with. See [Keep an API key out of the sandbox](#keep-an-api-key-out-of-the-sandbox). |
 | `working_dir` | Absolute directory commands start in and relative paths resolve against, created if it is missing. Default: `'/workspace'`. `None` uses the template's own, `/` on `pt-base`. |

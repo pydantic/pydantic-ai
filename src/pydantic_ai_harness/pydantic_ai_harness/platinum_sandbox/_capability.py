@@ -53,7 +53,7 @@ class PlatinumSandbox(AbstractCapability[AgentDepsT]):
 
     A run with no reference creates a fresh sandbox on first use; pass a `WorkspaceRef` to attach to an existing
     one, which is started if it is stopped. Ending a run does not delete the sandbox: it keeps running, and
-    billing, until you delete it or `auto_stop_minutes` stops it. Commands run under `sh -c` as the template's
+    billing, until you delete it or `idle_timeout` stops it. Commands run under `sh -c` as the template's
     user, `root` on Platinum's default template.
 
     This capability supplies the workspace only. Compose it with capabilities that use it, such
@@ -78,9 +78,10 @@ class PlatinumSandbox(AbstractCapability[AgentDepsT]):
     disk_gb: int | None = None
     """Disk of a newly created sandbox, in GB; the template's default when `None`."""
 
-    auto_stop_minutes: int | None = None
-    """Idle minutes before Platinum stops a newly created sandbox. `None` keeps Platinum's default, `0`, which
-    never stops it. A stopped sandbox keeps its memory and disk, and the next operation starts it again."""
+    idle_timeout: int | None = None
+    """Idle seconds before Platinum stops a newly created sandbox, a whole number of minutes; `0` disables it, and
+    `None` keeps Platinum's default, which never stops it. A stopped sandbox keeps its memory and disk, and the next
+    operation starts it again."""
 
     allow_internet_access: bool = True
     """Whether a newly created sandbox may reach the internet. `False` applies a deny-all egress policy
@@ -116,7 +117,9 @@ class PlatinumSandbox(AbstractCapability[AgentDepsT]):
         check_path_authority(self.path_authority)
         for name, value in (('cpu', self.cpu), ('ram_mb', self.ram_mb), ('disk_gb', self.disk_gb)):
             check_integer(name, value, optional=True)
-        check_integer('auto_stop_minutes', self.auto_stop_minutes, minimum=0, optional=True)
+        check_integer('idle_timeout', self.idle_timeout, minimum=0, optional=True)
+        if self.idle_timeout is not None and self.idle_timeout % 60:
+            raise UserError('Platinum stops idle sandboxes in whole minutes: pass `idle_timeout` as a multiple of 60.')
         if isinstance(self.secrets, str):
             raise UserError(f'`secrets` takes a list of secret names, such as [{self.secrets!r}], not a string.')
         try:
@@ -135,7 +138,7 @@ class PlatinumSandbox(AbstractCapability[AgentDepsT]):
         cpu: int | None = None,
         ram_mb: int | None = None,
         disk_gb: int | None = None,
-        auto_stop_minutes: int | None = None,
+        idle_timeout: int | None = None,
         allow_internet_access: bool = True,
         secrets: Sequence[str] | None = None,
         working_dir: str | None = DEFAULT_WORKING_DIR,
@@ -157,7 +160,7 @@ class PlatinumSandbox(AbstractCapability[AgentDepsT]):
             cpu=cpu,
             ram_mb=ram_mb,
             disk_gb=disk_gb,
-            auto_stop_minutes=auto_stop_minutes,
+            idle_timeout=idle_timeout,
             allow_internet_access=allow_internet_access,
             secrets=secrets,
             working_dir=working_dir,
@@ -194,7 +197,7 @@ class PlatinumSandbox(AbstractCapability[AgentDepsT]):
             cpu=self.cpu,
             ram_mb=self.ram_mb,
             disk_gb=self.disk_gb,
-            auto_stop_minutes=self.auto_stop_minutes,
+            auto_stop_minutes=None if self.idle_timeout is None else self.idle_timeout // 60,
             allow_internet_access=self.allow_internet_access,
             secrets=self.secrets,
             working_dir=self.working_dir,

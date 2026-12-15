@@ -45,7 +45,11 @@ def test_capability_repr_hides_command_environment() -> None:
         ({'cpu': 0}, 'cpu must be an integer of at least 1 or None'),
         ({'ram_mb': True}, 'ram_mb must be an integer of at least 1 or None'),
         ({'disk_gb': 1.5}, 'disk_gb must be an integer of at least 1 or None'),
-        ({'auto_stop_minutes': -1}, 'auto_stop_minutes must be an integer of at least 0 or None'),
+        ({'idle_timeout': -1}, 'idle_timeout must be an integer of at least 0 or None'),
+        (
+            {'idle_timeout': 90},
+            r'^Platinum stops idle sandboxes in whole minutes: pass `idle_timeout` as a multiple of 60\.$',
+        ),
         ({'defer_loading': True, 'id': 'sandbox'}, 'does not support `defer_loading=True`'),
         (
             {'secrets': 'search-api'},
@@ -61,11 +65,14 @@ def test_invalid_settings_fail_at_construction(settings: dict[str, Any], message
         PlatinumSandbox(**settings)
 
 
-async def test_capability_is_lazy_and_shapes_the_new_sandbox(fake_platinum: FakePlatinum, work: Path) -> None:
+@pytest.mark.parametrize(('idle_timeout', 'auto_stop_minutes'), [(1800, 30), (0, 0), (None, None)])
+async def test_capability_is_lazy_and_shapes_the_new_sandbox(
+    fake_platinum: FakePlatinum, work: Path, idle_timeout: int | None, auto_stop_minutes: int | None
+) -> None:
     capability = PlatinumSandbox[None](
         template='agent-tools',
         cpu=4,
-        auto_stop_minutes=0,
+        idle_timeout=idle_timeout,
         allow_internet_access=False,
         secrets=['search-api'],
         working_dir=str(work),
@@ -80,7 +87,7 @@ async def test_capability_is_lazy_and_shapes_the_new_sandbox(fake_platinum: Fake
     assert {key: create.body.get(key) for key in ('template', 'cpu', 'auto_stop_minutes', 'secrets', 'env')} == {
         'template': 'agent-tools',
         'cpu': 4,
-        'auto_stop_minutes': 0,
+        'auto_stop_minutes': auto_stop_minutes,
         'secrets': ['search-api'],
         'env': {'A': 'b'},
     }
@@ -232,13 +239,13 @@ def test_agent_spec_schema_publishes_the_spec_expressible_fields() -> None:
     assert sorted(definitions['spec_params_PlatinumSandbox']['properties']) == [
         'allow_internet_access',
         'authority',
-        'auto_stop_minutes',
         'cpu',
         'defer_loading',
         'description',
         'disk_gb',
         'env',
         'id',
+        'idle_timeout',
         'path_authority',
         'ram_mb',
         'secrets',
@@ -255,7 +262,7 @@ def test_from_spec_forwards_the_spec_fields() -> None:
         'cpu': 2,
         'ram_mb': 2048,
         'disk_gb': 20,
-        'auto_stop_minutes': 15,
+        'idle_timeout': 900,
         'allow_internet_access': False,
         'secrets': ['search-api'],
         'working_dir': '/work',
