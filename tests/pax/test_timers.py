@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
 from io import StringIO
 from pathlib import Path
 
@@ -539,3 +540,27 @@ async def test_a_runner_cancelled_elsewhere_ends_the_session_cleanly() -> None:
         await plugin.on_session_end(SessionEnd(reason='exit'))
     assert not plugin.timers.is_open
     assert not plugin.timers.has_active(conversation_id=conversation_id)
+
+
+async def test_a_headless_session_starts_no_timer_task() -> None:
+    loaded = load_plugin(TimersPlugin, PluginHost[None](name='timers', console=Console(file=StringIO()), settings={}))
+    await loaded.dispatch(SessionStart(agent=Agent(TestModel())))
+    assert not any(task.get_name() == 'pax-timers' for task in asyncio.all_tasks())
+    await loaded.dispatch(SessionEnd(reason='exit'))
+
+
+async def test_a_registry_that_fails_to_open_fails_session_start(monkeypatch: pytest.MonkeyPatch) -> None:
+    plugin = load_plugin(
+        TimersPlugin, PluginHost[None](name='timers', console=Console(file=StringIO()), settings={}, wake=lambda: True)
+    ).plugin
+    assert isinstance(plugin, TimersPlugin)
+
+    @asynccontextmanager
+    async def broken() -> AsyncGenerator[None]:
+        raise RuntimeError('cannot open')
+        yield
+
+    monkeypatch.setattr(plugin.timers, 'opened', broken)
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT), pytest.raises(RuntimeError, match='cannot open'):
+        await plugin.on_session_start(SessionStart(agent=Agent(TestModel())))
+    await plugin.on_session_end(SessionEnd(reason='exit'))
