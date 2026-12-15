@@ -1971,6 +1971,10 @@ def reordering_serializer(reordered: Reordered) -> str:
     return 'ok'  # pragma: no cover
 
 
+def reordering_serializer_in_kwargs(**extra: Reordered) -> str:
+    return 'ok'  # pragma: no cover
+
+
 SHARED_KEY = SecretBytes(b'text')
 
 
@@ -2058,6 +2062,12 @@ SHARED_KEY = SecretBytes(b'text')
             {'reordered': {'keys': {'a': b'a', 'b': b'b'}}},
             {'reordered': {'keys': {'b': b'b', 'a': b'a'}}},
             id='serializer-that-reorders',
+        ),
+        pytest.param(
+            reordering_serializer_in_kwargs,
+            {'spare': {'keys': {'a': b'a', 'b': b'b'}}},
+            {'spare': {'keys': {'b': b'b', 'a': b'a'}}},
+            id='serializer-that-reorders-in-kwargs',
         ),
     ],
 )
