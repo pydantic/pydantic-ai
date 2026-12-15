@@ -490,16 +490,32 @@ class LivePrompt:
             self.images.paste_failed(exc, clock=self.clock)
         finally:
             # Also after an unexpected error, so no key typed meanwhile is lost; closing the editor drops them.
-            keys, self._pasted_keys = self._pasted_keys or [], None
-            self.refresh_completions()
-            for key, data in keys:
-                self.feed(key, data)
+            if asyncio.current_task() is self._paste:
+                self._release_pasted_keys()
         self.paint()
+
+    def _release_pasted_keys(self) -> None:
+        keys, self._pasted_keys = self._pasted_keys or [], None
+        self.refresh_completions()
+        for key, data in keys:
+            self.feed(key, data)
+
+    def _held_by_paste(self, key: str, data: str) -> bool:
+        """Hold a key that edits the draft while a paste reads its images; Ctrl+C and Esc drop the paste instead."""
+        if self._pasted_keys is None or key in TRANSCRIPT_KEYS:
+            return False
+        if key not in ('ctrl-c', 'escape'):
+            self._pasted_keys.append((key, data))
+            return True
+        assert self._paste is not None
+        self._paste.cancel()
+        self._paste = None
+        self._release_pasted_keys()
+        return False
 
     def feed(self, key: str, data: str = '') -> None:
         """Route editing, completion and interrupts without rendering a widget tree."""
-        if self._pasted_keys is not None:
-            self._pasted_keys.append((key, data))
+        if self._held_by_paste(key, data):
             return
         if self.calibration.feed(key, data, draft=self.buffer):
             self.paint()

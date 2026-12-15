@@ -444,6 +444,53 @@ async def test_clipboard_images_are_read_off_the_event_loop(monkeypatch: pytest.
         assert live.images.resolve(sent) == ('ab', [image])
 
 
+@pytest.mark.parametrize('key', ['ctrl-c', 'escape'])
+async def test_interrupt_and_transcript_keys_pass_a_pending_image_paste(
+    monkeypatch: pytest.MonkeyPatch, key: str
+) -> None:
+    """A slow clipboard read leaves the turn interruptible and the transcript scrollable; the interrupt drops the paste."""
+    async with editor() as (live, _, _):
+        reading, release, returned = ThreadEvent(), ThreadEvent(), ThreadEvent()
+
+        def slow() -> list[BinaryContent]:
+            reading.set()
+            assert release.wait(READINESS_WAIT_TIMEOUT), 'the event loop waited for the clipboard'
+            returned.set()
+            return [BinaryContent(data=b'png', media_type='image/png')]
+
+        scrolled: list[str] = []
+
+        def transcript_key(key: str, data: str = '') -> None:
+            scrolled.append(key)
+
+        monkeypatch.setattr(live.output, 'transcript_key', transcript_key)
+        monkeypatch.setattr('pydantic_ai_pax.ui.prompt.live_prompt.clipboard_images', slow)
+        started, done = anyio.Event(), anyio.Event()
+
+        async def run() -> None:
+            assert not await live.interrupts.run(started.set() or anyio.sleep_forever())
+            done.set()
+
+        try:
+            async with anyio.create_task_group() as tasks:
+                tasks.start_soon(run)
+                await started.wait()
+                live.feed('ctrl-v')
+                live.feed('a', 'a')
+                live.feed('mouse', '\x1b[<64;1;1M')
+                assert scrolled == ['mouse']
+                await in_worker(reading.wait)
+                live.feed(key)
+                await done.wait()
+        finally:
+            release.set()
+        await in_worker(returned.wait)
+        await anyio.wait_all_tasks_blocked()
+        assert live.buffer.text == 'a'
+        live.feed('b', 'b')
+        assert live.buffer.text == 'ab'
+
+
 async def test_empty_paste_reads_the_clipboard_image(monkeypatch: pytest.MonkeyPatch) -> None:
     """Windows Terminal sends an empty bracketed paste when its clipboard holds only an image."""
     async with editor() as (live, _, _):
