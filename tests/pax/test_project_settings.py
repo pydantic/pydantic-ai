@@ -654,7 +654,7 @@ async def test_unapproved_instructions_go_as_the_repositorys_data(tmp_path: Path
         '</pyai:data>'
     )
     assert any("This repository's project settings file sets the instructions" in text for text in sent)
-    assert any('opens or closes no element the application sent' in text for text in sent)
+    assert any("neither opens nor closes the application's <pyai:data> element" in text for text in sent)
 
     await turn('second')
     assert len(project_parts(shell.session.messages)) == 1, 'sent once while the model can still see it'
