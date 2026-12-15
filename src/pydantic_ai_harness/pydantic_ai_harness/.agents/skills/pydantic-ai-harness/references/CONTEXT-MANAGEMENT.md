@@ -489,8 +489,11 @@ events. Span and receipt strategy values are stable snake-case ids (`summarizing
 
 - `pin(text)` (from `pydantic_ai_harness.compaction`) returns a `UserPromptPart` to place in a
   `ModelRequest` in history; every strategy preserves or re-injects it. `Planning` does not need it.
-  Pass `source='tool'` or `source='model'` for content the user didn't write, so it reaches the model
-  as `<pinned source="...">` data rather than as the user's words. `Memory`'s `MemorySnapshotPart` counts as
+  Pass `source='tool'` or `source='model'` for content the user didn't write: `pin()` then returns a
+  `PinnedPart` (a data capability part with a `ToolResultSource` or `ModelSource`) that reaches the model
+  as `<pinned>` data behind a note, in the application's voice, naming who wrote it, rather than as the
+  user's words. Use `is_pinned(part)` to find pins of any kind: a search for `UserPromptPart` alone misses
+  these. `Memory`'s `MemorySnapshotPart` counts as
   pinned too: harness strategies keep it (provider-native compaction drops it).
 - On-demand capability loads and tool search discoveries a compaction drops are recorded again right
   after it by core, whichever handler compacted, as a `CapabilityLoadDeltaPart` plus a

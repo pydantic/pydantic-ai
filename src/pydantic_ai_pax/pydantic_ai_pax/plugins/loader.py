@@ -49,11 +49,13 @@ from pydantic_ai_pax.plugins import (
     ModelProvider,
     NoSettings,
     Plugin,
+    PluginError,
     PluginHost,
     PluginInfo,
     PluginLoadFailed,
     PluginLogin,
     PluginOrigin,
+    PluginSettingsError,
     PluginStatus,
     Renderer,
     ResultT,
@@ -115,24 +117,6 @@ _LOGGER = logging.getLogger(__name__)
 FAILED_SESSION_END_TIMEOUT = 5.0
 """Seconds a plugin that failed to load may spend in `on_session_end` before loading continues without it."""
 TURN_NOTICE = 'The running turn keeps the plugins it started with; the agent sees the change on the next prompt.'
-
-
-class PluginError(Exception):
-    """A plugin failed while loading or while handling an event."""
-
-    def __init__(self, plugin: str, error: BaseException) -> None:
-        """Name the plugin so the user knows which one to fix."""
-        super().__init__(f'Plugin {plugin!r}: {type(error).__name__}: {error}')
-        self.plugin = plugin
-        self.error = error
-
-
-class PluginSettingsError(PluginError, ValueError):
-    """A plugin rejected its settings while activating, so `/plugins add` does not save them.
-
-    A usage error, like other `ValueError`s from a command, so its message, which can quote a pasted secret, is
-    not recorded as a handled error.
-    """
 
 
 @dataclass(kw_only=True)
@@ -334,7 +318,7 @@ class SessionPlugins(Generic[DepsT]):
             setting=setting,
             plugins=self,
             tasks=tasks,
-            workspace=workspace,
+            directory=workspace,
             default_model=default_model,
             default_model_name=default_model_name,
             resolve_model=resolve_model,
@@ -445,7 +429,7 @@ class SessionPlugins(Generic[DepsT]):
     def _entry(self, name: str) -> PluginEntry[DepsT]:
         entry = {entry.name: entry for entry in self.entries()}.get(name)
         if entry is None:
-            raise ValueError(f'Unknown plugin: {name}')
+            raise _UnknownPlugin(f'Unknown plugin: {name}')
         return entry
 
     def loaded_plugins(self) -> tuple[Plugin[BaseModel, DepsT], ...]:
@@ -720,6 +704,8 @@ class SessionPlugins(Generic[DepsT]):
         binding = process_plugins.bind(name, self) if process else HostBinding(self)
 
         overrides = self._settings_overrides.get(name)
+        # Pax's own declaration only: a repository's is not the user's to trust as a default.
+        shipped = self._process.builtin.get(name)
 
         def save(settings: dict[str, JsonValue]) -> None:
             assert host is not None, 'settings are saved once the plugin is built'
@@ -750,6 +736,9 @@ class SessionPlugins(Generic[DepsT]):
             name=entry.name,
             console=self._console,
             settings=declaration.settings,
+            default_settings=shipped.settings
+            if shipped is not None and shipped.factory == declaration.factory
+            else None,
             full_screen=(lambda: here().full_screen()) if process else self._full_screen,
             conversation=self._conversation,
             settings_database=self._process.store.path,
@@ -769,7 +758,7 @@ class SessionPlugins(Generic[DepsT]):
             setting=(lambda key: here().setting(key)) if process else self._setting,
             plugins=_HerePlugins(here_plugins) if process else self,
             tasks=(lambda: here().tasks) if process else self._tasks,
-            workspace=(lambda: here().workspace) if process else self._workspace,
+            directory=(lambda: here().directory) if process else self._workspace,
             live=self._process.live if process else None,
             default_model=(lambda: binding.session._base.default_model()) if process else self._default_model,
             default_model_name=(lambda: binding.session._base.default_model_name())
@@ -1000,7 +989,7 @@ class SessionPlugins(Generic[DepsT]):
     async def restart(self, *, project: Sequence[PluginSettings]) -> None:
         """Load every session-scoped plugin again, with `project` as the project file's declarations.
 
-        As Pax starting in another directory would: what a plugin read from `host.workspace`
+        As Pax starting in another directory would: what a plugin read from `host.directory`
         is read again. Process-scoped plugins, which no session's directory decides, stay loaded
         (so `web` keeps its page, and `observability` what it read at launch, such as the Git email),
         and their capabilities come after the others'.
@@ -1306,7 +1295,7 @@ class SessionPlugins(Generic[DepsT]):
 
     def settings_menu(self, name: str) -> SettingsMenu | None:
         """A loaded plugin's declared settings menu, for `host.plugins`; see `PluginCatalog`."""
-        loaded = self._entry(name).loaded
+        loaded = self._loaded.get(name)
         return None if loaded is None else loaded.plugin.settings_menu()
 
     def side_panels(self) -> dict[str, tuple[SidePanel, ...]]:
@@ -1490,6 +1479,10 @@ class _HerePlugins(Generic[DepsT]):
         return await self._here().edit_settings(name, edit)
 
 
+class _UnknownPlugin(LookupError, ValueError):
+    """No plugin has the name: a `LookupError`, as in the other catalogs, and a `ValueError`, as it was."""
+
+
 class _SharedOnly(ValueError):
     """`reload_here` refused a process-scoped plugin, which only the user reloads."""
 
@@ -1646,6 +1639,10 @@ def plugin_summary(loaded: LoadedPlugin[DepsT]) -> str:
         (len(loaded.capabilities), 'capability', 'capabilities'),
         (int(has_render), 'renderer', 'renderers'),
         (len(loaded.status_segments), 'status segment', 'status segments'),
+        (len(loaded.spinners), 'spinner', 'spinners'),
+        (len(loaded.model_providers), 'model provider', 'model providers'),
+        (len(loaded.logins), 'login', 'logins'),
+        (len(loaded.side_panels), 'side panel', 'side panels'),
     )
     parts = [f'{count} {one if count == 1 else many}' for count, one, many in counts if count]
     return ', '.join(parts) or 'nothing yet'

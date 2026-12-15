@@ -33,6 +33,7 @@ SUPPORTED_FEATURES: frozenset[str] = frozenset(
         'compaction-reset',
         'compaction-native',
         'mcp-defer-loading',
+        'mcp-authority',
         'aoe-titles',
         'sandbox-bubblewrap',
         'repo-context-global-files',
