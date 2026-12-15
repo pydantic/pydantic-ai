@@ -28,7 +28,12 @@ from pydantic_ai_harness.deny_unanswered import DenyUnanswered
 from pydantic_ai_harness.permissions import PermissionDecision, PermissionMode, PermissionRequest, Permissions
 from pydantic_ai_harness.plan_mode import PlanMode
 from pydantic_ai_pax import DEFAULT_PLUGINS
-from pydantic_ai_pax.builtin_plugins.browser import DESCRIPTION, BrowserPlugin, install_chromium_command
+from pydantic_ai_pax.builtin_plugins.browser import (
+    DESCRIPTION,
+    BrowserPlugin,
+    BrowserSettings,
+    install_chromium_command,
+)
 from pydantic_ai_pax.commands import Commands
 from pydantic_ai_pax.config import PERMISSIONS_SETTING, PluginSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
@@ -550,3 +555,29 @@ async def test_file_and_non_http_urls_are_refused_even_with_block_private_addres
         'Error: file: URLs are not allowed: file:///etc/passwd',
         'Error: unsupported URL scheme: javascript: javascript:alert(1)',
     ]
+
+
+def test_settings_menu_edits_every_setting() -> None:
+    """Not a VCR test: it pins local settings-menu rows and edits, with no model or network call."""
+    host = _host()
+    menu = BrowserPlugin[None].from_host(host).settings_menu()
+    assert menu is not None
+    source = menu.source
+    rows = {row.key: row for row in source.rows()}
+    assert list(rows) == list(BrowserSettings.model_fields)
+    assert source.current(rows['allowed_domains']) == rows['allowed_domains'].default
+    assert source.problem(rows['headless'], 'maybe') is not None
+    source.apply(rows['allowed_domains'], 'example.com, docs.python.org')
+    assert source.current(rows['allowed_domains']) == 'example.com, docs.python.org'
+    source.apply(rows['block_private_addresses'], 'false')
+    source.apply(rows['headless'], 'false')
+    source.apply(rows['chromium_sandbox'], 'false')
+    assert host.settings(BrowserSettings) == BrowserSettings(
+        headless=False,
+        chromium_sandbox=False,
+        allowed_domains=['example.com', 'docs.python.org'],
+        block_private_addresses=False,
+    )
+    for row in rows.values():
+        source.reset(row)
+    assert host.settings(BrowserSettings) == BrowserSettings()
