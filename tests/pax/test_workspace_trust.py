@@ -1273,7 +1273,7 @@ def test_trust_prompt_idle_polls_do_not_repaint(monkeypatch: pytest.MonkeyPatch)
     frames: list[int] = []
     frame = prompt.frame
 
-    def counted(*, width: int) -> tuple[str, str]:
+    def counted(*, width: int) -> tuple[str, ...]:
         frames.append(1)
         return frame(width=width)
 
