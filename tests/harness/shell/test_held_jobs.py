@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import anyio
+import pytest
 
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 
 from ._context import bounded_until, kill_jobs
 from .test_persistent import shell
+
+pytestmark = pytest.mark.skipif(os.name == 'nt', reason='POSIX shell commands and process groups')
 
 
 async def test_a_wait_past_its_deadline_ends_without_its_condition() -> None:
