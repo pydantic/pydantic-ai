@@ -34,6 +34,7 @@ from pydantic_ai.workspaces import (
     AuthorityWorkspace,
     LocalWorkspaceBackend,
     ReadOnlyWorkspace,
+    WindowsWorkspaceBackend,
     Workspace,
     WorkspaceError,
 )
@@ -102,7 +103,7 @@ async def review_workspace(ctx: RunContext[object], request: DelegationWorkspace
         raise ModelRetry('Only Review accepts `working_directory`; omit it for other delegates.')
     # `backend` unwraps policy layers; replacing it must not discard a sandbox.
     if any(
-        layer not in (LocalWorkspaceBackend, ReadOnlyWorkspace, AuthorityWorkspace)
+        layer not in (LocalWorkspaceBackend, WindowsWorkspaceBackend, ReadOnlyWorkspace, AuthorityWorkspace)
         for layer in workspace_layers(ctx.workspace)
     ):
         raise ModelRetry(
@@ -112,7 +113,10 @@ async def review_workspace(ctx: RunContext[object], request: DelegationWorkspace
     if not directory.strip() or '\x00' in directory:
         raise ModelRetry('Choose an existing directory for Review.')
     path = Path(directory).expanduser()
-    workspace = Workspace(LocalWorkspaceBackend(await ctx.workspace.resolve(path.as_posix())))
+    local = (
+        WindowsWorkspaceBackend if isinstance(ctx.workspace.backend, WindowsWorkspaceBackend) else LocalWorkspaceBackend
+    )
+    workspace = Workspace(local(await ctx.workspace.resolve(path.as_posix())))
     try:
         await workspace.working_dir()
     except (OSError, WorkspaceError) as exc:
@@ -239,18 +243,23 @@ class TaskRouter:
         finally:
             with anyio.CancelScope(shield=True):
                 await view.stop_prompts()
+                # Held while this session's tasks cancel, so the last session closes the owner only after them.
                 async with self._lock:
                     self._users -= 1
-                    last = not self._users
-                    if last:
+                    # The owner's drain timeout: a task that ignores cancellation must not crash Pax.
+                    if self._users:
+                        for record in [record for record in self.owner.records.values() if view.runs(record)]:
+                            try:
+                                await self.owner.cancel(record.id, user=False)
+                            except RuntimeError:
+                                logging.getLogger(__name__).exception(
+                                    'Delegated task %s did not cancel cleanly', record.id
+                                )
+                    else:
                         try:
                             await self._stack.aclose()
                         except RuntimeError:
-                            # The owner's drain timeout: a task that ignores cancellation must not crash Pax.
                             logging.getLogger(__name__).exception('Delegated tasks did not close cleanly')
-                if not last:
-                    for record in [record for record in self.owner.records.values() if view.runs(record)]:
-                        await self.owner.cancel(record.id, user=False)
 
     async def observe(self, update: DelegationTaskEvent) -> None:
         """Record the task's progress, then tell the session holding its conversation."""
@@ -281,6 +290,14 @@ class TaskRouter:
             self.started.pop(record.id, None)
         if view is not None:
             await view.deliver(update)
+
+    async def delete(self, conversation_id: str) -> None:
+        """Delete a deleted conversation's tasks, with the progress kept for them."""
+        for task_id in await self.owner.delete(conversation_id):
+            self.progress.pop(task_id, None)
+            self.partial.pop(task_id, None)
+            self.partial_truncated.discard(task_id)
+            self.started.pop(task_id, None)
 
     def _observe_partial(self, record: DelegationTask, event: AgentStreamEvent | None) -> None:
         """Keep the last 64 KiB of the text `record` streams, until its part ends or it finishes."""
@@ -360,7 +377,8 @@ class Tasks:
 
     def close(self) -> None:
         """Leave the router's views once the session closes, so it is neither routed to nor kept alive."""
-        self.router.views.remove(self)
+        if self in self.router.views:
+            self.router.views.remove(self)
 
     @property
     def owner(self) -> DelegationTasks:

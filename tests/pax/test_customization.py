@@ -1,6 +1,5 @@
 """Pax lists its docs as one deferred capability, then reads them only on demand."""
 
-import inspect
 from collections.abc import AsyncIterator
 from importlib.resources import files
 from io import StringIO
@@ -68,12 +67,12 @@ async def test_workspace_defaults_follow_platform_support(supported: bool, monke
     if not supported:
         assert loaded.capabilities == ()
         return
-    # A plain capability function: core asks the workspace it might supply before any `for_run`.
-    factory, _sentences = loaded.capabilities
-    assert not isinstance(factory, AbstractCapability)
-    capability = factory(RunContext(deps=None, model=TestModel(), usage=RunUsage()))
-    assert inspect.isawaitable(capability)
-    assert isinstance(await capability, RepoContext)
+    per_run, _sentences = loaded.capabilities
+    assert isinstance(per_run, AbstractCapability)
+    run = await cast('AbstractCapability[None]', per_run).for_run(
+        RunContext(deps=None, model=TestModel(), usage=RunUsage())
+    )
+    assert isinstance(run, RepoContext)
 
 
 def tool_returns(messages: list[ModelMessage]) -> list[object]:

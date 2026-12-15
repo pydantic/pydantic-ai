@@ -4,13 +4,14 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import KW_ONLY, dataclass, field
-from typing import Annotated, Any, TypeVar
+from typing import Annotated, Any, TypeVar, assert_never
 
 from pydantic import GetPydanticSchema
 from pydantic_core import core_schema
 
 from pydantic_ai.agent.abstract import AgentInstructions
 from pydantic_ai.capabilities import AbstractCapability, durable_operation
+from pydantic_ai.exceptions import UserError
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.toolsets import AgentToolset
 from pydantic_ai_harness._combine import one_per_id
@@ -22,29 +23,18 @@ from pydantic_ai_harness.conversation_search._toolset import (
     SCOPE_DEFAULT_CHANGE_IMPACT,
     ConversationSearchToolset,
     SearchScope,
+    SearchWhen,
     check_scope,
+    check_search_when,
 )
 
-_INSTRUCTIONS_PREFIX = (
-    'A `search_conversation_history` tool can retrieve exact details from persisted history: '
-    'earlier turns that context compaction has since dropped from the live context, and past '
+_WHOLE_HISTORY_NOTE = (
+    'What happened and what was decided in past conversations stays searchable, so there is no need to save events, '
+    'decisions or one-off details to memory.'
 )
-_INSTRUCTIONS_SUFFIX = ' Reach for it when the current context, or a compaction summary, lacks a detail you need.'
-
-_CONVERSATION_INSTRUCTIONS = f'{_INSTRUCTIONS_PREFIX}runs in the same conversation.{_INSTRUCTIONS_SUFFIX}'
-"""Instruction text under `scope='conversation'`, where the corpus stops at the conversation."""
-
-_ALL_INSTRUCTIONS = f'{_INSTRUCTIONS_PREFIX}runs persisted in the same store.{_INSTRUCTIONS_SUFFIX}'
-"""Instruction text under `scope='all'`. Naming the conversation boundary here would talk the
-model out of the cross-conversation recall that opting into `all` exists to enable."""
-
-_WHOLE_HISTORY_INSTRUCTIONS = (
-    f'{_ALL_INSTRUCTIONS} What happened and what was decided in past conversations stays searchable, so there is no '
-    'need to save events, decisions or one-off details to memory.'
-)
-"""Instruction text under `scope='all'` when the source keeps and searches the whole history. Elsewhere the added
-sentence could lose an event for good: a `HistorySource` search skips messages beyond `max_scanned_messages`, and
-another `SearchableHistorySource` may stop at a time window or a retention period."""
+"""Added under `scope='all'` when the source keeps and searches the whole history. Elsewhere this sentence could lose
+an event for good: a `HistorySource` search skips messages beyond `max_scanned_messages`, and another
+`SearchableHistorySource` may stop at a time window or a retention period."""
 
 
 ToolsetT = TypeVar('ToolsetT', bound=ConversationSearchToolset[Any])
@@ -158,9 +148,24 @@ class ConversationSearch(AbstractCapability[AgentDepsT]):
     Applies to a `HistorySource` only."""
 
     add_instructions: bool = True
-    """Emit a short instruction telling the model the recall tool exists."""
+    """Emit a short instruction telling the model when to search earlier turns and past runs."""
 
     _: KW_ONLY
+    search_when: SearchWhen = 'when_needed'
+    """How readily the model is told to search earlier turns and past runs.
+
+    `when_needed` tells it to search when the task depends on earlier work, and, even when the task looks fully
+    specified, to check first if it names someone or something there's history with. `always` tells it to search
+    before acting, which costs more per task. With `add_instructions=False` no instruction is emitted, but `domain`
+    still requires `always`.
+    """
+
+    domain: str | None = None
+    """What the app's past runs are about, such as `'customer support'`, to name in the `always` instruction.
+
+    Setting it with `search_when='when_needed'` raises a `UserError`.
+    """
+
     max_scanned_messages: int = DEFAULT_MAX_SCANNED_MESSAGES
     """How many of the newest in-scope messages one search scores. Must be positive.
 
@@ -186,6 +191,9 @@ class ConversationSearch(AbstractCapability[AgentDepsT]):
     `ConversationSearchToolset` used directly still warns once per instance.
     """
 
+    _toolset: _OperationToolset[AgentDepsT] | None = field(default=None, init=False, repr=False, compare=False)
+    """The one search toolset, so a run that re-collects toolsets returns the leaf durable execution registered."""
+
     def __post_init__(self) -> None:
         if self.scope is None:
             warn_default_changed(
@@ -196,6 +204,11 @@ class ConversationSearch(AbstractCapability[AgentDepsT]):
                 impact=SCOPE_DEFAULT_CHANGE_IMPACT,
             )
         check_scope(self.effective_scope)
+        check_search_when(self.search_when)
+        if self.domain is not None and self.search_when != 'always':
+            raise UserError("`domain` is only used with `search_when='always'`.")
+        if self.domain is not None and not self.domain.strip():
+            raise UserError('`domain` must name what the past runs are about, not be blank.')
 
     @classmethod
     def combine(cls, capabilities: Sequence[AbstractCapability[AgentDepsT]]) -> AbstractCapability[AgentDepsT]:
@@ -208,10 +221,11 @@ class ConversationSearch(AbstractCapability[AgentDepsT]):
         return 'conversation' if self.scope is None else self.scope
 
     def get_toolset(self) -> AgentToolset[AgentDepsT] | None:
-        """Provide the `search_conversation_history` tool over the source."""
-        toolset = self._build_toolset(_OperationToolset[AgentDepsT])
-        toolset.operation = self._search
-        return toolset
+        """Provide the `search_conversation_history` tool over the source, built once."""
+        if self._toolset is None:
+            self._toolset = self._build_toolset(_OperationToolset[AgentDepsT])
+            self._toolset.operation = self._search
+        return self._toolset
 
     @durable_operation('search')
     async def _search(self, ctx: RunContext[AgentDepsT], query: str, run_id: str | None) -> str:
@@ -232,10 +246,11 @@ class ConversationSearch(AbstractCapability[AgentDepsT]):
             bm25_b=self.bm25_b,
             scope=self.effective_scope,
             max_scanned_messages=self.max_scanned_messages,
+            search_when=self.search_when,
         )
 
     def get_instructions(self) -> AgentInstructions[AgentDepsT] | None:
-        """Tell the model the recall tool exists, unless `add_instructions` is false.
+        """Tell the model when to search earlier turns and past runs, unless `add_instructions` is false.
 
         The wording follows `scope` so it never describes a corpus narrower than the
         one configured. When a search covers every past conversation, it also tells the model
@@ -243,9 +258,27 @@ class ConversationSearch(AbstractCapability[AgentDepsT]):
         """
         if not self.add_instructions:
             return None
-        if self.effective_scope == 'conversation':
-            return _CONVERSATION_INSTRUCTIONS
+        runs = 'past runs' if self.domain is None else f'past {self.domain} runs'
+        if self.effective_scope == 'all':
+            sources = f'earlier turns, {runs} and saved conversations in the same store'
+        else:
+            sources = f'earlier turns and {runs} of this conversation'
+        corpus = f'{sources}, including what compaction dropped from your context'
+        if self.search_when == 'when_needed':
+            text = (
+                f'The `search_conversation_history` tool searches {corpus}. Search them when the task '
+                'depends on earlier work. Even when a task looks fully specified, check first if it names someone '
+                "or something there's history with."
+            )
+        elif self.search_when == 'always':
+            text = f'Before acting, use `search_conversation_history` to search {corpus}, for what earlier work taught you.'
+        else:
+            assert_never(self.search_when)
         source = self.source
-        if isinstance(source, SqliteIndexedHistorySource) and source._keeps_whole_history:  # pyright: ignore[reportPrivateUsage]
-            return _WHOLE_HISTORY_INSTRUCTIONS
-        return _ALL_INSTRUCTIONS
+        if (
+            self.effective_scope == 'all'
+            and isinstance(source, SqliteIndexedHistorySource)
+            and source._keeps_whole_history  # pyright: ignore[reportPrivateUsage]
+        ):
+            text = f'{text} {_WHOLE_HISTORY_NOTE}'
+        return text

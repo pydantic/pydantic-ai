@@ -28,6 +28,7 @@ from pydantic_core import to_json
 from .. import _model_errors, _utils
 from .._http import AsyncHTTPClient, legacy_httpx
 from ..exceptions import ModelHTTPError, UnexpectedModelBehavior
+from ..models._transport_errors import redact_echoed_header_value
 from .model import RealtimeClientSecret, WebRTCAnswer, WebRTCSession
 
 if TYPE_CHECKING:
@@ -172,7 +173,7 @@ async def hang_up_call(
             if not retries_left:
                 # As the SDK's own errors are mapped on OpenAI's path.
                 raise _model_errors.connection_error(
-                    model_name, str(e), e, timeout=isinstance(e, _TIMEOUT_ERRORS)
+                    model_name, redact_echoed_header_value(str(e)), e, timeout=isinstance(e, _TIMEOUT_ERRORS)
                 ) from e
         else:
             if response.status_code < 500 or not retries_left:

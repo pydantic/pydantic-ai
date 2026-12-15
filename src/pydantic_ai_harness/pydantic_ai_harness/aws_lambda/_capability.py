@@ -33,7 +33,6 @@ from pydantic import JsonValue
 from pydantic_core import from_json, to_json
 
 from pydantic_ai.agent import EventStreamHandler
-from pydantic_ai.capabilities import WrapRunHandler
 from pydantic_ai.durable_exec import (
     JSON_CODEC,
     BaseDurabilityCapability,
@@ -42,12 +41,10 @@ from pydantic_ai.durable_exec import (
     ExternalEventError,
     ExternalEventWaiter,
     conversation_id_from_run_id,
-    external_event_scope,
 )
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.models import Model
-from pydantic_ai.run import AgentRunResult
-from pydantic_ai.tools import AgentDepsT, RunContext
+from pydantic_ai.tools import AgentDepsT
 
 from ._bridge import ENGINE_NAME as _ENGINE_NAME, current_bridge, in_durable_context
 from ._operation_backend import TOOL_CONFIG_KEY as _TOOL_CONFIG_KEY, AWSLambdaOperationBackend, AWSLambdaOperationConfig
@@ -114,6 +111,8 @@ class AWSLambdaDurability(BaseDurabilityCapability[AgentDepsT]):
         control_flow_error_types=(SuspendExecution,),
         # Steps are keyed by sequence, and a callback wait or a durable sleep ends the invocation.
         _steps_identified_by_start_order=True,
+        # A callback wait or a durable sleep raises `SuspendExecution`, which ends the invocation and with it the run.
+        _suspends_by_ending_run=True,
         # Raised by SDK 2.0 and later only; SDK 1.x does not check a replayed step's identity.
         nondeterminism_error_types=(NonDeterministicExecutionError,),
     )
@@ -174,13 +173,9 @@ class AWSLambdaDurability(BaseDurabilityCapability[AgentDepsT]):
             config=self._operation_config,
         )
 
-    async def wrap_run(self, ctx: RunContext[AgentDepsT], *, handler: WrapRunHandler) -> AgentRunResult[Any]:
+    def external_event_waiter(self) -> ExternalEventWaiter:
         """Let the run wait for external events, such as `HandleDeferredToolCalls` answers, through Lambda callbacks."""
-        if not in_durable_context():
-            return await super().wrap_run(ctx, handler=handler)
-        waiter = _CallbackWaiter(agent_name=self.name, ask_config=self._operation_config.base_step_config)
-        with external_event_scope(waiter):
-            return await super().wrap_run(ctx, handler=handler)
+        return _CallbackWaiter(agent_name=self.name, ask_config=self._operation_config.base_step_config)
 
 
 class _CallbackWaiter(ExternalEventWaiter):
