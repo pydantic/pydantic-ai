@@ -59,7 +59,7 @@ class Served(Protocol):
         """Enter `text` as Enter at its prompt does."""
         ...
 
-    def restarts_clai(self) -> bool:
+    def restarts_pax(self) -> bool:
         """Whether `/reload` and `/update` restart Pax from it."""
         ...
 
@@ -132,7 +132,7 @@ class LiveRuntimes(JoinedSessions):
 
     def restarter(self) -> Served | None:
         """The live session Pax restarts from; `None` while none does, as while the terminal shows one not listed."""
-        return next((live.runtime for live in self._live.values() if live.ready and live.runtime.restarts_clai()), None)
+        return next((live.runtime for live in self._live.values() if live.ready and live.runtime.restarts_pax()), None)
 
     def add(self, runtime: Served) -> None:
         """Count `runtime` among the live sessions, following the settings the others save; once is enough."""
@@ -350,7 +350,7 @@ class LiveRuntimes(JoinedSessions):
         for live in list(self._live.values()):
             if live.runtime is not origin:
                 try:
-                    live.runtime.context.adopt(key, origin.context.settings)
+                    live.runtime.context.adopt(key)
                 except Exception:
                     # Saved and applied where it was set; one session failing to follow must not undo that.
                     _LOGGER.exception('Live session %s did not follow %s', live.runtime.live_session.id, key)

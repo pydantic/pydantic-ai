@@ -586,6 +586,21 @@ Tag names are lowercase snake_case. `register_tag` raises a [`UserError`][pydant
 
 `wrap`, `open_tag` and `close_tag` take data tags only, and raise for `'system'`: the framework's voice tag is rendered only by Pydantic AI, from a [`SystemPromptPart`][pydantic_ai.messages.SystemPromptPart] on a model with no mid-conversation system role. Put instructions you wrote in a `SystemPromptPart`, and frame everything else in a data tag.
 
+A capability that runs a second model over the conversation, such as a judge or summarizer given a flattened transcript, runs it inside [`second_model_prompt()`][pydantic_ai.framing.second_model_prompt], so its requests get no [lookalike notes or announcement](../message-history.md#framework-frames-and-content-fidelity) meant for the conversation's own model:
+
+```python {title="framing_second_model.py"}
+from pydantic_ai import Agent
+from pydantic_ai.framing import second_model_prompt
+from pydantic_ai.models.test import TestModel
+
+judge = Agent(TestModel(custom_output_text='yes'), instructions='Did the assistant finish the task? Answer yes or no.')
+
+with second_model_prompt():
+    verdict = judge.run_sync('user: Rename the file.\nassistant: Renamed it.')
+print(verdict.output)
+#> yes
+```
+
 `register_tag` is the low-level primitive: an API that declares a tag for you is expected to call it when its class or module is defined, which is just as import-time and deterministic.
 
 !!! warning "Register tags before the first request"
@@ -904,6 +919,8 @@ A short-circuiting wrapper skips `before_*`, including policy hooks. Put mandato
     A run is cancelled — via [`RunContext.cancel()`][pydantic_ai.tools.RunContext.cancel], a [`CancellationToken`][pydantic_ai.CancellationToken], an `asyncio.wait_for` timeout, or an enclosing task group — by cancelling the single asyncio task that drives it. Work the run `await`s inline receives the `CancelledError` automatically; a task you start yourself with `asyncio.create_task(...)` runs on a **different** task and does **not**, so a capability that spawns tasks must tear them down itself.
 
     Prefer structured concurrency ([`anyio.create_task_group()`](https://anyio.readthedocs.io/en/stable/tasks.html) with `async with`): the run's cancellation flows through the `async with` and children are cancelled on scope exit, with no manual cleanup. If you keep raw tasks, cancel and drain them in a `try`/`finally` in `wrap_run` (issue every `task.cancel()` first, then a single `await asyncio.gather(*tasks, return_exceptions=True)`), and wrap that teardown in `anyio.CancelScope(shield=True)` so it still completes when the run is already being cancelled. A raw `task.cancel()` can pierce even a shielded scope, so for work that must finish regardless, keep it on its own task and protect it with [`asyncio.shield()`](https://docs.python.org/3/library/asyncio-task.html#asyncio.shield) (holding a strong reference to the task) — awaiting the task directly would not help, since cancelling the run's task propagates the `CancelledError` into the task it's awaiting. A sub-agent run you launch on a background task is likewise yours to cancel and drain — only sub-agents you `await` inline are torn down for you.
+
+    A [`wrap_model_request`][pydantic_ai.capabilities.AbstractCapability.wrap_model_request] that runs its handler in a task of its own should forward cancellation to that task, with a task group or with `task.cancel()` in a `finally`. When a consumer stops a streamed request, the `wrap_model_request` hooks of the capabilities nested inside it then see `CancelledError`.
 
 !!! note "Observing cancellation"
     A cancellation reaches a capability as an `asyncio.CancelledError`: through a `wrap_*` hook's `handler()` await (catch it around `await handler(...)`), or at the run's terminal funnel [`on_run_error`][pydantic_ai.capabilities.AbstractCapability.on_run_error], whose `error` is a `BaseException`. It does **not** reach the recovery-oriented `Exception`-typed hooks — [`on_tool_execute_error`][pydantic_ai.capabilities.AbstractCapability.on_tool_execute_error], [`on_node_run_error`][pydantic_ai.capabilities.AbstractCapability.on_node_run_error], [`on_model_request_error`][pydantic_ai.capabilities.AbstractCapability.on_model_request_error] — because a cancellation is a terminal control signal, not a failure of that step you could recover from.
