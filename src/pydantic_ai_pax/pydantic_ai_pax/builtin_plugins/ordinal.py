@@ -146,9 +146,12 @@ class OrdinalPlugin(Plugin[OrdinalSettings, DepsT]):
 
     def __init__(self, host: PluginHost[DepsT], settings: OrdinalSettings) -> None:
         super().__init__(host, settings)
-        if not sys.stdin.isatty() and missing(settings.sign_in):
-            raise UserError(f'Ordinal has no credential for sign-in `{settings.sign_in}` and no terminal. {SETUP}')
         self.auth = OrdinalAuth[DepsT](settings)
+
+    async def prepare(self) -> None:
+        sign_in = self.settings.sign_in
+        if not sys.stdin.isatty() and await to_thread.run_sync(missing, sign_in):
+            raise UserError(f'Ordinal has no credential for sign-in `{sign_in}` and no terminal. {SETUP}')
 
     def get_capabilities(self) -> Sequence[AgentCapability[DepsT]]:
         return (self.auth,)

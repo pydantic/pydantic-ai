@@ -3,8 +3,10 @@
 import asyncio
 import gc
 import io
+import threading
 import weakref
 from collections.abc import Callable
+from functools import partial
 from typing import SupportsIndex
 
 import pytest
@@ -22,6 +24,8 @@ from pydantic_ai_pax.ui.prompt.prompt_selection import REPEAT_INTERVAL, MouseRep
 from pydantic_ai_pax.ui.prompt.prompt_surface import (
     ENTER,
     FRAME_INTERVAL,
+    INLINE_OFF,
+    KEYS_ON,
     LEAVE,
     MAX_HELD_OSC,
     MODES_OFF,
@@ -30,7 +34,7 @@ from pydantic_ai_pax.ui.prompt.prompt_surface import (
     PromptSurface,
     open_in_browser,
 )
-from pydantic_ai_pax.ui.prompt.prompt_transcript import TranscriptBuffer
+from pydantic_ai_pax.ui.prompt.prompt_transcript import MarkdownBlock, TranscriptBuffer
 from pydantic_ai_pax.ui.prompt.transcript_view import TranscriptView
 from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.terminal_osc import scan_terminal_controls
@@ -950,6 +954,22 @@ def test_multi_clicks_on_an_unselectable_row_select_nothing() -> None:
     assert clicks(screen, 3, 4, 2) == 'last', 'the transcript row itself still selects'
 
 
+def test_a_drag_on_unselectable_rows_selects_nothing() -> None:
+    """A drag that starts and ends below the transcript must not clamp onto its last cell.
+
+    Not a VCR test: mouse selection over locally painted cells makes no provider request.
+    """
+    screen = Screen(width=10, height=8)
+    screen.surface.paint(ROWS)
+    screen.write(''.join(f'row {index}\n' for index in range(9)) + 'last words')
+    assert screen.lines()[3:6] == ['last words', 'TOP', 'DRAFT']
+    for report in (press(1, 5), drag(3, 6)):
+        screen.surface.transcript_key('mouse', report)
+    assert highlighted(screen.surface) == []
+    assert screen.surface.transcript_key('mouse', release(3, 6)) is None
+    assert Selection(anchor=(0, 0), head=(0, 1)).span(ScreenBuffer(4, 1), rows=0, joins=()) == range(0)
+
+
 def test_a_soft_wrap_before_a_double_width_character_copies_no_padding() -> None:
     """A double-width character that does not fit wraps to the next row, leaving the last cell blank."""
     screen = Screen(width=5, height=8)
@@ -1120,6 +1140,20 @@ def test_clicking_a_url_wrapped_across_rows_opens_all_of_it() -> None:
     assert click(screen, 10, 2) == [url]
     assert click(screen, 2, 3) == [url]
     assert click(screen, 2, 4) == []
+
+
+def test_clicking_a_url_wrapped_before_a_double_width_character_opens_all_of_it() -> None:
+    """Not a VCR test: a click over locally painted cells makes no provider request."""
+    url = 'https://ex.com/日本語'
+    screen = Screen(width=16, height=10)
+    screen.surface.paint(ROWS)
+    screen.write(f'{url}\nnext\n')
+    assert screen.lines()[:3] == ['https://ex.com/', '日本語', 'next']
+    assert click(screen, 3, 1) == [url]
+    assert click(screen, 1, 2) == [url]
+    assert click(screen, 6, 2) == [url], 'the right half of the last character'
+    assert click(screen, 7, 2) == []
+    assert click(screen, 16, 1) == [], 'the blank left by the wrap'
 
 
 @pytest.mark.parametrize('after', ['next', 'API_KEY=secret'])
@@ -1491,5 +1525,98 @@ def test_releasing_the_inline_panel_mid_turn_moves_it_to_full_screen() -> None:
     assert screen.lines()[0] == 'streamed'
 
 
+def test_releasing_an_inline_widget_under_its_hold_erases_its_rows_once_the_hold_ends() -> None:
+    """`ask_user` releases the panel inside the hold that kept it on screen."""
+    screen = Screen(width=40, height=10, inline=True)
+    screen.surface.paint(ROWS)
+    screen.surface.release()
+    with screen.surface.held(leave_screen=False):
+        screen.surface.paint(('Question?', '> answer'))
+        screen.surface.release()
+    assert not any(row in screen.lines() for row in ('Question?', '> answer'))
+    assert screen.terminal.getvalue().endswith(INLINE_OFF), 'the cursor shows and lines wrap again'
+
+
+@pytest.mark.parametrize('inline', [True, False])
+def test_a_two_row_terminal_keeps_the_last_pinned_row(inline: bool) -> None:
+    screen = Screen(width=40, height=2, inline=inline)
+    screen.surface.paint(ROWS)
+    assert 'FOOTER' in screen.lines()
+    assert KEYS_ON in screen.terminal.getvalue()
+    start = len(screen.terminal.getvalue())
+    screen.surface.paint(ROWS)
+    assert screen.terminal.getvalue()[start:] == '', 'an unchanged panel is not painted again'
+
+
+def test_a_shorter_terminal_moves_the_inline_panel_without_erasing_earlier_output() -> None:
+    """Rows pushed off the top are not where a count would erase from."""
+    screen = Screen(width=40, height=10, inline=True)
+    screen.terminal.write(''.join(f'shell {index}\r\n' for index in range(5)))
+    screen.surface.paint(ROWS)
+    assert screen.lines()[:5] == [f'shell {index}' for index in range(5)]
+    screen.terminal.resize(width=40, height=8)
+    screen.surface.paint(ROWS)
+    assert screen.terminal.main is not None
+    assert [''.join(row).rstrip() for row in screen.terminal.main[0]][:5] == [f'shell {index}' for index in range(5)]
+
+
+def test_clearing_the_inline_panel_clears_earlier_output_on_screen() -> None:
+    """Ctrl+L and `/clear` leave a clean screen, as on the alternate one."""
+    screen = Screen(width=40, height=10, inline=True)
+    screen.terminal.write('$ clai2\r\n')
+    screen.surface.paint(ROWS)
+    screen.write('answer\n')
+    screen.surface.clear()
+    screen.surface.paint(ROWS)
+    assert not screen.terminal.alternate
+    assert screen.lines() == ['', *ROWS, *[''] * 5]
+    screen.write('after\n')
+    assert screen.lines()[:3] == ['after', '', 'TOP']
+
+
 def test_an_empty_transcript_view_has_one_unjoined_row_boundary() -> None:
     assert TranscriptView(TranscriptBuffer()).joins() == (False,)
+
+
+def _never_rendered(*, source: str, width: int) -> str:
+    raise NotImplementedError
+
+
+@pytest.mark.parametrize(
+    'change',
+    [
+        partial(MarkdownBlock.extend, markdown='more'),
+        partial(MarkdownBlock.write, text='more\n'),
+        MarkdownBlock.end,
+        MarkdownBlock.freeze,
+        MarkdownBlock.abort,
+        MarkdownBlock.invalidate,
+        MarkdownBlock.clear,
+    ],
+)
+@pytest.mark.parametrize('reloaded', [False, True])
+def test_markdown_changes_hold_the_lock_that_paints_take(
+    change: Callable[[MarkdownBlock], object], reloaded: bool
+) -> None:
+    """Line input and menus paint from a worker thread while a turn changes its parts on the event loop.
+
+    Not a VCR test: this is an in-process lock invariant, with no provider request to record.
+    """
+    surface = PromptSurface(output=io.StringIO(), size=lambda: (80, 24))
+    block = surface.markdown(render=_never_rendered, width=80, streaming=True)
+    block.write('streamed\n')
+    if reloaded:
+        # A block retained from before the reload has no lock of its own.
+        del block.lock
+        TranscriptBuffer.rebind(surface.transcript)
+    lock = surface._lock  # pyright: ignore[reportPrivateUsage]
+    free: list[bool] = []
+
+    def changed() -> None:
+        thread = threading.Thread(target=lambda: free.append(lock.acquire(blocking=False)))
+        thread.start()
+        thread.join()
+
+    surface.transcript.changed = changed
+    change(block)
+    assert free and not any(free), 'a paint on another thread could run mid-change'

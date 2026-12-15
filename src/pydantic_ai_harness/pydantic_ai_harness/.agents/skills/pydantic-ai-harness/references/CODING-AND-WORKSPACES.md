@@ -126,6 +126,8 @@ is passed to `SubAgents(task_control=...)`; it requires `sub_agents=True`, and b
 are passed on the `SubAgents` instance instead when supplying one), `caching=True`,
 `strict=False`, `max_image_side=1024`, `detect_loops=True`, `wrap_up_at_limits=True`.
 
+- **From a spec:** `Agent.from_file(..., custom_capability_types=[Coder])` sets the same options, lists a workspace capability next to `Coder`, and only turns `repo_context`, `sub_agents`, `detect_loops` and `wrap_up_at_limits` on or off. A configured part or a `task_control` needs Python.
+
 - **Bind `Coder` on the `Agent`**: passing it to `run(capabilities=...)` raises `UserError` unless
   `sub_agents=False`. Delegates re-run the bound agent (same model, workspace, and neighbouring
   capabilities such as approval gates), up to 3 levels deep.
