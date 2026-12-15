@@ -1151,13 +1151,18 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         )
 
         extra_headers, timeout = self._build_request_options(settings)
+        # The SDK types `count`'s `input` and `tools` as narrower unions than `create`'s (no media user message,
+        # no `clock` tool), but the endpoint accepts the `clock` tool of a persistent reasoning request, which
+        # `tests/models/test_openai_responses.py::test_responses_count_tokens_with_clock` pins. Sending both in the
+        # body keeps the request identical to what `create` sends; the user's `extra_body` still wins.
+        body: dict[str, object] = {'input': request_params.input}
+        if not isinstance(request_params.tools, Omit):
+            body['tools'] = request_params.tools
         with map_api_errors(self.model_name, self._provider.model_id_namespace), map_decode_errors(self.model_name):
             response = await with_max_retries(self.client, settings).responses.input_tokens.count(
                 model=request_params.model,
-                input=request_params.input,
                 instructions=request_params.instructions,
                 parallel_tool_calls=request_params.parallel_tool_calls,
-                tools=request_params.tools,
                 tool_choice=request_params.tool_choice,
                 previous_response_id=request_params.previous_response_id,
                 conversation=request_params.conversation,
@@ -1165,7 +1170,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
                 text=request_params.text,
                 truncation=request_params.truncation,
                 extra_headers=extra_headers,
-                extra_body=settings.get('extra_body'),
+                extra_body=body | user_body if _is_str_dict(user_body := settings.get('extra_body')) else body,
                 timeout=timeout,
             )
 

@@ -15952,6 +15952,19 @@ async def test_responses_count_tokens_with_tools(allow_model_requests: None, ope
     assert result.input_tokens == snapshot(51)
 
 
+async def test_responses_count_tokens_with_clock(allow_model_requests: None, openai_api_key: str) -> None:
+    """The count endpoint accepts the `clock` tool of a persistent reasoning request, though the SDK doesn't type it."""
+    model = OpenAIResponsesModel('gpt-6.3-astra', provider=OpenAIProvider(api_key=openai_api_key))
+
+    result = await model.count_tokens(
+        [ModelRequest.user_text_prompt('What time is it?')],
+        OpenAIResponsesModelSettings(openai_reasoning_deadline='24h'),
+        ModelRequestParameters(),
+    )
+
+    assert result.input_tokens == snapshot(270)
+
+
 async def test_responses_usage_limit_exceeded(allow_model_requests: None, openai_api_key: str) -> None:
     model = OpenAIResponsesModel('gpt-4.1-mini', provider=OpenAIProvider(api_key=openai_api_key))
     agent = Agent(model)
