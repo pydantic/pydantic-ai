@@ -32,6 +32,7 @@ from pydantic_ai_pax.runtime.speculative_mode import (
     ShowSandboxCalls,
     capability_leaves,
     guarded_tools,
+    is_local,
     sandboxed_tool,
 )
 
@@ -92,10 +93,7 @@ def _has_prior_code(messages: Sequence[ModelMessage], prior_call_ids: frozenset[
 
 def _is_local_or_unconfigured(workspace: Workspace) -> bool:
     """Whether `workspace` is on this machine (or unconfigured), rather than a remote or VM sandbox."""
-    if isinstance(workspace.backend, UnavailableWorkspace):
-        return True
-    ref = workspace.ref
-    return ref is not None and ref.provider in ('local', 'windows')
+    return isinstance(workspace.backend, UnavailableWorkspace) or is_local(workspace)
 
 
 def _is_bubblewrapped(workspace: Workspace) -> bool:

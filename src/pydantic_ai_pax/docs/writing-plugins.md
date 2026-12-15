@@ -1215,14 +1215,14 @@ Resuming the conversation already held only shows its history again. An in-memor
 `Transcript` has nothing saved, so its `resume` raises `LookupError`.
 
 A captured `!command` runs locally or in the conversation's `/workspace` sandbox. It appends a
-`ModelRequest` with two parts: a `UserPromptPart` with the header and `$ command`, and a
-`ShellOutputPart` (`pax.shell_output`) with the completion status, stdout and stderr. Match
+`ModelRequest` with one `ShellOutputPart` (`pax.shell_output`) holding the completion status,
+stdout and stderr. Match
 `ShellOutputPart` from `pydantic_ai_pax.runtime.shell_parts` to read the output from `host.conversation`. Its `command` and `exit_code`
 fields identify the run, and its source is `ToolResultSource(tool_name='user_shell')`.
 On the next prompt the model receives the output as framed, untrusted data, not user text.
 
 Commands that take over the terminal (`!!command` or a full-screen program such as `!vim`)
-save only the command and completion status in a single `UserPromptPart`. Neither kind of shell
+save the same part with only the completion status. Neither kind of shell
 line starts an agent turn or fires turn hooks.
 
 `host.session_id` is the current saved conversation ID, following `/clear` and
@@ -1444,8 +1444,9 @@ and hyphens. It cannot be one Pydantic AI or Pax already runs, aliases included
 wins. Unloading the plugin removes the prefix; a saved model under it stays in
 `/model`, and runs with it fail as an unknown provider until the plugin is enabled
 again. Users can remove an unused model and its saved settings with **Ctrl+D** or **Delete** in
-`/model`, after confirmation. The current model and saved default are protected;
-select another model or change the default with `/set model NAME` first. Deleting
+`/model`, after confirmation. The current model, the saved default, and models
+`sessions.naming_model` or `run.decision_model` names are protected; select another
+model or change the setting with `/set KEY VALUE` first. Deleting
 a model does not unload its plugin or delete provider credentials.
 
 `/model settings` offers generic controls (max tokens, temperature, custom
@@ -1743,7 +1744,9 @@ What changes for a process-scoped plugin:
   end it.
 - **Its contributions join every session.** Its capabilities, commands, status
   segments, and renderers are in every live session. Turning it off, reloading it, or
-  changing its settings applies to all of them at once.
+  changing its settings applies to all of them at once. A session where another plugin
+  already has one of its commands leaves it out: that session reports the error once,
+  and `/plugins` shows the plugin as failed there.
 - **Other moments come once per session.** `on_turn_start`, `on_turn_end`,
   `on_conversation_changed`, `on_command_end`, `on_task_progress`, and the rest reach it
   each time any session fires them. `self.host.live.current()` names that session.
