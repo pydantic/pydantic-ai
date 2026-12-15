@@ -72,7 +72,7 @@ YIELDS: Mapping[str, Binds] = {
 """Factory of a plugin, to the capability classes it drops when another loaded plugin factory already binds them.
 
 Used when two plugins still run together and only one optional capability overlaps (for example,
-`compaction`'s `search_history` yields to `coder`'s `session_recall` `ConversationSearch`).
+`compaction`'s `search_history` yields to `coder`'s `conversation_search` `ConversationSearch`).
 """
 
 

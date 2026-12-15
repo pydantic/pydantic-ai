@@ -157,7 +157,7 @@ async def test_cross_workspace_and_bad_id_leave_active_session_unchanged(tmp_pat
     with pytest.raises(ValueError, match='belongs to'):
         await second.resume(first.summary.id)
     assert second.messages == []
-    await second.resume(first.summary.id, allow_other_workspace=True)
+    await second.resume(first.summary.id, allow_other_directory=True)
     assert second.workspace == str((tmp_path / 'elsewhere').resolve())
     assert second.summary.workspace == first.workspace
     previous = second.messages
@@ -760,7 +760,7 @@ async def test_resume_from_another_directory_runs_in_this_session_directory(tmp_
     first = Session(agent, deps=None, conversations=conversations, workspace=original)
     await first.prompt('first')
     second = Session(agent, deps=None, conversations=conversations, workspace=elsewhere)
-    await second.resume(first.summary.id, allow_other_workspace=True)
+    await second.resume(first.summary.id, allow_other_directory=True)
     await second.prompt('second')
     await second.prompt('third')
     assert working_dirs == [str(original.resolve()), str(elsewhere.resolve()), str(elsewhere.resolve())]
@@ -787,7 +787,7 @@ async def test_a_session_saved_in_a_git_checkout_records_it(tmp_path: Path) -> N
 
     # Elsewhere it keeps the checkout it saved; outside Git, a session records none.
     elsewhere = Session(agent, deps=None, conversations=conversations, workspace=plain)
-    await elsewhere.resume(session.conversation_id, allow_other_workspace=True)
+    await elsewhere.resume(session.conversation_id, allow_other_directory=True)
     await elsewhere.prompt('second')
     assert elsewhere.summary.checkout == checkout
     await elsewhere.clear()
@@ -1210,7 +1210,7 @@ async def test_session_fork_at_earlier_point_keeps_original_and_diverges_indepen
     explicit_repl = session.repl_states.path(explicit_id)
     assert explicit_repl is not None and explicit_repl.read_bytes() == b'branch-b-repl'
     assert replayed == 1
-    assert deletes == [ConversationDeleted(conversation_id=explicit_id, reason='reused', workspace=tmp_path.resolve())]
+    assert deletes == [ConversationDeleted(conversation_id=explicit_id, reason='reused', directory=tmp_path.resolve())]
 
     # Out-of-range message counts fail fast; forks with `repl_states = None` and no `on_resumed` work.
     with pytest.raises(ValueError, match='out of range'):

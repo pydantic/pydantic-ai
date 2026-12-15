@@ -67,7 +67,7 @@ async def run_web(
     moves there, and `/cd DIRECTORY` starts a new session in another one (see `SessionWorkspace`).
 
     `port` replaces the saved port for this launch. `token` replaces the token `web` makes, for a launcher
-    that keeps it, such as the `workspaces` plugin: Pax then listens on 127.0.0.1 whatever the saved
+    that keeps it, such as the `worktrees` plugin: Pax then listens on 127.0.0.1 whatever the saved
     address, prints the address without the token as `Web UI running at http://127.0.0.1:PORT/`, which
     is how a launcher that passed port 0 learns the port, and opens no browser.
 
