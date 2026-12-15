@@ -39,7 +39,7 @@ methods, each defaulting to nothing; Pax calls them once when the plugin loads.
   parameter, `Plugin[MySettings]`, and read self.settings.
 - Offer a settings menu: return SettingsMenu(source=ModelFieldSource(self.host, MySettings,
   title=..., rows=...), actions=...) from settings_menu() (subclass for custom rows); actions
-  ask via Dialogs (choose, text, confirm, wait). Override async configure() for terminal-only menus.
+  ask via Dialogs (choose, text, confirm, wait). Declare menus with settings_menu(); overriding configure() is deprecated.
 - Use a custom model/provider: return ModelProvider(prefix=..., resolve=...,
   models=...) from get_model_providers, where resolve returns a Pydantic AI
   Model, or supply a Pydantic AI Agent to chat from a Python launcher.
@@ -65,7 +65,7 @@ methods, each defaulting to nothing; Pax calls them once when the plugin loads.
 
 Use the user-only `worktrees.remove_commands` setting to replace confirmed
 exit-time cleanup, not a plugin contribution. Automatic removal
-and `/workspaces destroy` stay on Git. See the [worktree removal reference](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/docs/reference.md#register-a-worktree-removal-command)
+and `/worktrees destroy` stay on Git. See the [worktree removal reference](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/docs/reference.md#register-a-worktree-removal-command)
 for repository-scoped argv configuration, placeholders, and shell functions.
 The exit picker defaults to keeping the checkout. **No, don't ask again for this
 worktree** saves that choice for this checkout in the settings database; a new
@@ -137,7 +137,7 @@ class. For a bare capability class, the optional JSON supplies constructor
 keyword arguments; for a Plugin, it is validated against its settings model:
 
 ```text
-/plugins add coder pydantic_ai_harness.coder:Coder '{"unrestricted_filesystem": true}'
+/plugins add search my_package.search
 /plugins list
 /plugins disable search
 /plugins enable search
@@ -145,31 +145,32 @@ keyword arguments; for a Plugin, it is validated against its settings model:
 /plugins remove search
 ```
 
-The coding tools are themselves the built-in plugin named coder, shown by
-/plugins list as pydantic_ai_harness.coder:Coder (built-in). Do not add a
-second Coder under another name. To change its options, declare coder again
-with the same name and different JSON; that replaces the built-in. Keep
-"repo_context": false in that JSON: the second built-in, repo_context
-(pydantic_ai_pax.builtin_plugins.repo_context), already reads AGENTS.md or CLAUDE.md from the
-launch directory, and Coder's bundled RepoContext would load it again. Pax
-enables task delegation in the stock Coder plugin. When the active plugin
-capabilities change, Pax rebuilds its stock agent before the next prompt with
-those capabilities bound to it. A delegated task gets a fresh conversation with
-the same plugin tools, instructions, and guardrails. Supplied agents are unchanged
-and still receive plugins per run; self-delegation on them requires capabilities
-bound at agent construction. Saved Coder declarations that omit "sub_agents"
-still default to false; set "sub_agents": true in /plugins configure coder to
-opt in. An explicit false remains an opt-out. To run without coding tools,
-/plugins disable coder; to stop reading the instruction file,
-/plugins disable repo_context. /plugins remove coder resets the
-built-in to its defaults rather than removing it. A repository's
+The coding tools are the built-in plugin coder, listed as
+pydantic_ai_pax.builtin_plugins.coder (built-in): CoderPlugin, harness Coder
+plus Agent Skills, /skill-name commands, conversation search, sub-agent models,
+Review, and cache notices. Edit it with /plugins configure coder. Never replace
+it with a bare pydantic_ai_harness.coder:Coder, which drops these, or add a
+second Coder. /plugins add coder replaces all its settings, so keep
+"repo_context": false there; the repo_context built-in already reads the
+instruction files from the launch directory, and Coder's bundled RepoContext
+would load it again. Pax enables task delegation in the stock Coder plugin. When
+the active plugin capabilities change, Pax rebuilds its stock agent before the
+next prompt with those capabilities bound to it. A delegated task gets a fresh
+conversation with the same plugin tools, instructions, and guardrails. Supplied
+agents are unchanged and still receive plugins per run; self-delegation on them
+requires capabilities bound at agent construction. Old
+pydantic_ai_harness.coder:Coder declarations that omit "sub_agents" keep
+delegation off; /plugins configure coder turns it on. To run without coding
+tools, /plugins disable coder; to stop reading the instruction file,
+/plugins disable repo_context. /plugins remove coder resets the built-in to its
+defaults rather than removing it. A repository's
 .pax/settings.json (or .clai/) declares plugins; they show as (project), rank
 above built-ins, and stay off until /plugins enable NAME. Its "hooks" table
 (commands run before and after tool calls and as a turn starts and ends) is the
 project plugin project_hooks, approved the same way; any change to the table,
-or to a program inside the project that a list command runs, such as
-["./scripts/check.sh"],
-needs approval again (a string command is approved as written), and so does
+or to a file inside the project that a command runs, such as
+["./scripts/check.sh"] or "sh scripts/check.sh",
+needs approval again, and so does
 any change to a project plugin's file. The user's own table is the settings of
 the built-in hooks plugin (pydantic_ai_pax.builtin_plugins.hooks). Outside a session,
 pax plugins only lists declarations, since the agent can run pax too.
@@ -216,12 +217,11 @@ never approve tools. Approvals require explicit focus before choosing an
 approval option. The live composer uses one input reader for all these controls;
 standalone answerers keep their exclusive picker handoff.
 
-/input configures send, steer, newline, question and queue bindings and Mac/PC/neutral labels.
-Labels do not detect key transport or recover modifiers lost over SSH. /input test
-shows decoded keys/actions without submitting, interrupting, or
-showing draft/paste contents. Ctrl+G closes testing. Ctrl+J is the newline
-fallback in the composer and custom answers, never question confirmation, except
-on Windows, where Ctrl+Enter and Ctrl+J steer.
+/input sets send, steer, newline, question and queue keys and Mac/PC/neutral labels.
+Labels cannot recover modifiers lost over SSH. /input test shows decoded keys and actions
+without submitting, interrupting or revealing drafts or pastes. Ctrl+G exits the test.
+Ctrl+J inserts a newline in the composer and custom answers, never confirms questions,
+and steers on Windows like Ctrl+Enter. Alt+M steers (Option+M needs Option as Alt).
 F4 (configurable) shows the queue's Edit, Remove and Steer actions. See the reference's
 Keyboard setup and Prompt area sections for the complete controls.
 
@@ -254,7 +254,7 @@ and OTEL_SERVICE_VERSION do not change it.
 
 Other options are service_name (default pydantic-ai-pax), send_to_logfire
 (default "if-token-present", or false), token (the name of a /keys entry
-holding a Logfire write token, as {"name": "CLAI2_LOGFIRE_TOKEN"}, whose project
+holding a Logfire write token, as {"name": "PAX_LOGFIRE_TOKEN"}, whose project
 then receives the telemetry), variables_key (the name of a /keys entry holding a
 Logfire API key with the project:read_variables scope, used instead of
 LOGFIRE_API_KEY when a capability reads managed variables through this plugin's
@@ -319,7 +319,7 @@ Use `/reload` after editing `pydantic_ai_pax` itself, not just a plugin. It uses
 `importlib.reload` and rebuilds the prompt loop, commands, and session without
 restarting Python. Conversation history, the agent and its dependencies, and the
 settings the session runs with, `/set` changes included, are kept. A setting saved
-since the session applied it, such as with `/config set`, applies as it would at a
+since the session applied it, such as with `pax config set`, applies as it would at a
 restart: a launch flag or the project file still wins. Enabled plugins unload and
 load again against the refreshed shell types; disabled and unapproved project
 plugins stay off. Plugin instances and their contributions are recreated, but
@@ -345,12 +345,12 @@ The Pax moments are async methods returning None:
 
 | Method | Event | Use |
 | --- | --- | --- |
-| on_session_start | SessionStart(agent, conversation_chosen) | Initialize session resources |
+| on_session_start | SessionStart(agent, conversation_chosen, reason) | Set up; fires each load |
 | on_session_end | SessionEnd(reason) | Clean up; reason is exit, eof, or error |
 | on_turn_start | TurnStart(text, automated) | Rewrite event.text or event.cancel() |
 | on_turn_end | TurnEnd(text, outcome, result, error) | Observe completion or failure |
 | on_conversation_changed | ConversationChanged(conversation_id, title) | Follow /new, /clear, /resume, and retitles |
-| on_conversation_deleted | ConversationDeleted(conversation_id, reason) | Drop state (`deleted` or `reused`) |
+| on_conversation_deleted | ConversationDeleted(conversation_id, reason, directory, repository) | Drop state (`deleted`/`reused`) |
 | on_command_end | CommandEnd(text, output, error) | Show a /command's result somewhere else |
 | on_task_progress | TaskProgress(task, event) | Follow a delegated task's run, as /tasks does |
 
@@ -450,25 +450,24 @@ SUPPORTED_FEATURES: frozenset[str] = frozenset({'stock-bound-delegation'})
 ### Tag the setting
 
 A Plugin subclass declares tags on the class with `requires`. `Plugin.from_host` passes
-them to `host.settings(...)` automatically so requirements are recorded before the plugin
-is built. Keys are the saved names, aliases included:
+them to `host.settings(...)`, which records them before the plugin is built. Keys are the
+saved names, aliases included:
 
 ```python
 class Fancy(Plugin[Options]):
     requires = {'mode': ['fancy-mode']}
 ```
 
-When tags depend on the saved settings themselves, override `from_host` and call
-`host.settings(Options, requires=...)` directly.
+When tags depend on the saved values, override `from_host` and pass a function of the settings,
+`host.settings(Options, requires=tags)`: every save calls it again. A dict is fixed at load.
 
 A capability class declared as module:Class has no Plugin subclass, so list its tags in
 CAPABILITY_REQUIREMENTS in config/features.py, keyed by the factory string.
 
-That is all. Writers attach the tags for you: host.save_settings, /plugins add, /plugins
-enable and disable, and the settings menus all store them beside the declaration, in a separate
-plugin_requirements table. Never put tags in the settings JSON or in PluginSettings: builds
-before this feature pass settings to the plugin and validate declarations strictly, so an
-unknown key would break their plugin loading.
+Writers attach the tags for you: host.save_settings, /plugins add, enable and disable, and the
+settings menus store them beside the declaration, in the plugin_requirements table. Never put
+tags in the settings JSON or in PluginSettings: builds before this feature pass settings to the
+plugin and validate declarations strictly, so an unknown key would break their plugin loading.
 
 ### What each build does with a tag
 
@@ -570,7 +569,7 @@ from pydantic_ai_pax.plugins import Plugin, StatusSegment
 
 class Where(Plugin):
     def get_status_segments(self) -> Sequence[StatusSegment]:
-        return (lambda: self.host.workspace.name,)
+        return (lambda: self.host.directory.name,)
 ```
 
 Fragments form the main footer's `plugins` group and are painted muted. Users
@@ -680,8 +679,8 @@ without checking that it exists; a wrong name fails on the next prompt with the
 provider's error. Bare `/model` picks from previously added models, and its Tab
 suggestions are the `add` and `settings` subcommands plus saved models.
 In `/model`, Ctrl+D or Delete removes a saved model and its per-model settings
-after confirmation. The current model and saved default are protected; select
-another model or change the default with `/set model NAME` first. Provider
+after confirmation, except the current model and those `model`,
+`sessions.naming_model` or `run.decision_model` saves; change those first. Provider
 credentials and plugins are left alone.
 Adding a model also selects it and saves it for later sessions. Install optional provider dependencies in the same environment as Pax
 and supply credentials via the provider's supported environment variables.
@@ -719,7 +718,7 @@ pydantic_ai_pax, which supplies the stock coder and ask_user plugins and lets
 /plugins manage them. A fully custom protocol belongs in a Pydantic AI Model and
 Provider implementation, not a terminal plugin. See
 https://pydantic.dev/docs/ai/models/overview/ and inspect installed core abstract
-classes for required methods. Supply that Model instance to Agent as above.
+classes for required methods. Supply that Model to Agent.
 To run an existing Agent without a launcher, pass pax --agent MODULE:ATTR (or
 -a), e.g. pax --agent pydantic_ai.main:my_cool_agent, or a .yaml/.yml/.json
 agent spec (https://pydantic.dev/docs/ai/core-concepts/agent-spec/). ATTR names
@@ -731,9 +730,9 @@ or deps_schema and no deps is refused at launch. For that session only (without
 changing saved settings), Pax loads no plugins (no built-in Coder/ask_user,
 user, or project plugins) and /plugins reports them off. The agent keeps its
 model unless -m or PAX_MODEL/CLAI_MODEL overrides it (saved/project models do
-not). Code mode starts off until /set run.code_mode true. -p and --resume work
-as usual; --worktree, config and plugins reject --agent. Use a launcher to pass
-plugins or builtin_plugins. Pax adds no workspace: use LocalWorkspace('.').
+not). Code mode starts off until /set run.code_mode true. --worktree/config/
+plugins reject --agent. Use a launcher to pass plugins/builtin_plugins.
+Pax adds no workspace: use LocalWorkspace('.').
 
 chat preserves a supplied agent's model when no settings override selects another
 one. /model or /set model changes subsequent turns to the selected core model
@@ -769,12 +768,12 @@ followed by lowercase letters, digits, and hyphens. A prefix Pydantic AI or
 Pax runs (openai-chat, deepinfra, orcarouter, refuseless, synthetic) raises
 ValueError.
 
-`/effort` shows the active model's configured reasoning effort and supported values.
-`/effort high` (or another listed value) saves it for that model; `/effort reset`
-removes the native effort override. Custom parameters stay unchanged: remove any
-that override effort with `/model settings` first. Models without an effort
-control say so. Both `/effort` and `/fast` run mid-turn and apply to the active
-model's next request.
+`/effort` shows the model's reasoning effort and options. `/effort high` saves
+it for that model; `/effort reset` removes it. Custom parameters stay
+unchanged: remove any that override effort with `/model settings` first.
+Models without one say so. Both `/effort` and `/fast` run mid-turn and apply
+to the active model's next request. `$MODEL[+EFFORT]` or a bare `+EFFORT`
+applies to that turn only. See the reference's Models and accounts section.
 
 `/commit [MESSAGE]` stages and commits every change in the session's directory;
 without MESSAGE the session's model drafts one from the changes. `/push` runs

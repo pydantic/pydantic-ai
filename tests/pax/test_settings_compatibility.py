@@ -2,6 +2,7 @@
 
 import io
 import json
+import os
 import sqlite3
 from contextlib import closing
 from pathlib import Path
@@ -24,8 +25,9 @@ from pydantic_ai_pax.builtin_plugins.compaction import CompactionPlugin
 from pydantic_ai_pax.builtin_plugins.day_ai import DayAISource
 from pydantic_ai_pax.builtin_plugins.logfire import LogfireAccount, LogfireSettings, LogfireSource
 from pydantic_ai_pax.builtin_plugins.logfire_mcp import LogfireMCPSettings
-from pydantic_ai_pax.builtin_plugins.notion import NotionSource
+from pydantic_ai_pax.builtin_plugins.notion import NotionSettings, NotionSource
 from pydantic_ai_pax.builtin_plugins.ordinal import OrdinalSource
+from pydantic_ai_pax.builtin_plugins.pylon import PylonSettings
 from pydantic_ai_pax.builtin_plugins.workspaces import WorkspacesSettings, WorkspacesSource
 from pydantic_ai_pax.cli.cli import _settings_for  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai_pax.cli.command_context import CommandContext
@@ -37,15 +39,18 @@ from pydantic_ai_pax.config import (
     PluginSettings,
     Settings,
     features,
+    settings_store,
 )
 from pydantic_ai_pax.config.api_keys import KeyReference
 from pydantic_ai_pax.config.input_bindings import InputBindings
 from pydantic_ai_pax.config.plugin_requirements import apply_requirements, stored_requirements
 from pydantic_ai_pax.config.project_settings import PROJECT_FILE, load_project_settings
 from pydantic_ai_pax.config.settings_store import SettingsStore, StoredAccount
+from pydantic_ai_pax.mcp import MCPSettings, StdioServer
 from pydantic_ai_pax.models.model_settings import model_settings_from_json
 from pydantic_ai_pax.plugins import PluginHost, SessionStart
 from pydantic_ai_pax.plugins.loader import PluginLoader
+from pydantic_ai_pax.plugins.menus import SettingsMenu
 from pydantic_ai_pax.ui.menus.field_menu import FieldMenu
 from pydantic_ai_pax.ui.menus.footer_menu import FOOTER_SETTING
 from pydantic_ai_pax.ui.menus.input_menu import input_menu
@@ -628,6 +633,21 @@ def test_session_import_is_on_for_databases_from_before_the_setting(tmp_path: Pa
         connection.execute("INSERT INTO settings VALUES ('sessions.import_external', 'false')")
     loaded = SettingsStore(path).load()
     assert loaded.session_import_external is False and loaded.session_namer is False
+
+
+def test_sessions_accept_messages_is_on_for_databases_from_before_the_setting(tmp_path: Path) -> None:
+    """Older databases have no `sessions.accept_messages` row, so live sessions take messages; a saved `false` holds.
+
+    Not a VCR test: settings persistence and validation make no model request.
+    """
+    path = tmp_path / 'config.db'
+    store = SettingsStore(path)
+    store.set('sessions.naming', False)
+    assert store.load().session_accept_messages is True
+    store.set('sessions.accept_messages', False)
+    store.set('sessions.import_external', False)
+    loaded = SettingsStore(path).load()
+    assert loaded.session_accept_messages is False and loaded.session_namer is False
 
 
 def test_transcript_display_defaults_to_full_and_persists_compact(tmp_path: Path) -> None:
@@ -1266,6 +1286,44 @@ def test_existing_observability_rows_are_coalesced(tmp_path: Path, with_legacy: 
         )
 
 
+def test_saving_observability_keeps_the_tags_of_the_row_it_reads(tmp_path: Path) -> None:
+    """Tags on the `observability` row that `plugins()` prefers survive saving it back under `logfire`."""
+    store = SettingsStore(tmp_path / 'config.db')
+    current = PluginSettings(id='observability', factory='custom_tracing', settings={'mode': 'fancy', 'color': 'red'})
+    legacy = PluginSettings(id='logfire', factory='pydantic_clai2.builtin_plugins.logfire', enabled=False)
+    with closing(sqlite3.connect(store.path)) as connection, connection:
+        for plugin in (current, legacy):
+            connection.execute('INSERT INTO plugins VALUES (?, ?)', (plugin.id, plugin.model_dump_json()))
+        connection.execute('INSERT INTO plugin_requirements VALUES (?, ?)', (current.id, '{"mode":["fancy-mode"]}'))
+    assert store.plugin_requirements('observability') == {'mode': ['fancy-mode']}
+    store.update_plugin_requirements(current, requires={'color': frozenset({'color-mode'})})
+    expected = {'mode': ['fancy-mode'], 'color': ['color-mode']}
+    assert store.plugin_requirements('observability') == expected
+    store.save_plugin(current.model_copy(update={'enabled': False}))
+    assert store.plugin_requirements('observability') == expected
+    with closing(sqlite3.connect(store.path)) as connection:
+        assert connection.execute('SELECT id FROM plugin_requirements').fetchall() == [('logfire',)]
+
+
+@pytest.mark.parametrize('overwrite', [True, False])
+def test_save_plugin_reads_and_writes_in_one_immediate_transaction(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, overwrite: bool
+) -> None:
+    """A deferred read-modify-write would fail at once with `SQLITE_BUSY` on its write, or merge stale tags."""
+    store = SettingsStore(tmp_path / 'config.db')
+    statements: list[str] = []
+    connect = sqlite3.connect
+
+    def traced(database: Path, timeout: float) -> sqlite3.Connection:
+        connection = connect(database, timeout=timeout)
+        connection.set_trace_callback(statements.append)
+        return connection
+
+    monkeypatch.setattr(sqlite3, 'connect', traced)
+    store.save_plugin(PluginSettings(id='p', factory='p'), overwrite=overwrite)
+    assert statements[0] == 'BEGIN IMMEDIATE'
+
+
 def test_plugin_alias_coalescing_rolls_back_on_failure(tmp_path: Path) -> None:
     store = SettingsStore(tmp_path / 'config.db')
     plugin = PluginSettings(id='observability', factory='custom_tracing')
@@ -1487,22 +1545,15 @@ async def test_saved_threshold_tokens_loads_in_builds_with_and_without_the_featu
 
 
 @pytest.mark.parametrize(
-    ('stored', 'supported', 'expected'),
-    [
-        ('{"threshold": 0.7}', True, False),
-        ('{"threshold": 0.7, "search_history": true}', True, True),
-        ('{"threshold": 0.7, "search_history": true}', False, False),
-    ],
-    ids=['saved-before-search-history', 'this-build', 'build-without-search-history'],
+    ('chosen', 'feature'),
+    [('reset', 'compaction-reset'), ('sliding_window', None), ('summarization', None)],
 )
-async def test_saved_search_history_loads_in_builds_with_and_without_the_feature(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    stored: str,
-    supported: bool,
-    expected: bool,
+async def test_a_strategy_chosen_in_the_menu_loads_in_builds_without_reset(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, chosen: str, feature: str | None
 ) -> None:
-    """A build lacking the feature drops a saved `search_history` and keeps the saved row intact."""
+    """Choosing `reset` tags it as it is saved, so a build without it summarizes instead of failing to load
+    `compaction`; `sliding_window` is saved untagged as `truncation`, and `summarization` untagged, so such a build
+    keeps them."""
     store = SettingsStore(tmp_path / 'settings.db')
     with closing(sqlite3.connect(store.path)) as connection, connection:
         connection.execute(
@@ -1510,14 +1561,85 @@ async def test_saved_search_history_loads_in_builds_with_and_without_the_feature
             (
                 'compaction',
                 '{"id": "compaction", "factory": "pydantic_clai2.builtin_plugins.compaction", "enabled": true, '
-                f'"settings": {stored}}}',
+                '"settings": {}}',
             ),
         )
-    if 'search_history' in stored:
-        store.save_plugin(store.plugins()[0], requires={'search_history': frozenset({'compaction-search-history'})})
+
+    def build() -> PluginLoader[None]:
+        return PluginLoader(
+            store=store,
+            console=Console(file=io.StringIO(), width=200),
+            commands=Commands(),
+            session_start=lambda: SessionStart(agent=Agent(TestModel())),
+        )
+
+    async def choose(menu: SettingsMenu) -> str:
+        [row] = [row for row in menu.source.rows() if row.key == 'strategy']
+        return menu.source.apply(row, chosen)
+
+    this_build = build()
+    await this_build.load_all()
+    assert await this_build.edit_settings('compaction', choose) == 'Saved Strategy.'
+    [entry] = [entry for entry in this_build.entries() if entry.name == 'compaction']
+    assert entry.loaded is not None and isinstance(entry.loaded.plugin, CompactionPlugin)
+    assert entry.loaded.plugin.settings.strategy == chosen
+    assert stored_requirements(store.plugin_requirements('compaction'), {'strategy': chosen}) == (
+        {'strategy': frozenset({feature})} if feature else {}
+    )
+    await this_build.close('exit')
+    saved = store.plugins()
+    [stored] = [plugin for plugin in saved if plugin.id == 'compaction']
+    assert stored.settings['strategy'] == ('truncation' if chosen == 'sliding_window' else chosen)
+
+    monkeypatch.setattr(features, 'SUPPORTED_FEATURES', features.SUPPORTED_FEATURES - {'compaction-reset'})
+    older_build = build()
+    await older_build.load_all()
+
+    [entry] = [entry for entry in older_build.entries() if entry.name == 'compaction']
+    assert entry.loaded is not None and isinstance(entry.loaded.plugin, CompactionPlugin)
+    assert entry.loaded.plugin.settings.strategy == ('summarization' if feature else chosen)
+    assert entry.ignored == (
+        f'compaction: ignored saved strategy (needs {feature}); using defaults.' if feature else None
+    )
+    assert store.plugins() == saved
+    await older_build.close('exit')
+
+
+@pytest.mark.parametrize(
+    ('setting', 'feature', 'chosen'),
+    [('search_history', 'compaction-search-history', True), ('native', 'compaction-native', False)],
+)
+@pytest.mark.parametrize(
+    ('saved_it', 'supported'),
+    [(False, True), (True, True), (True, False)],
+    ids=['saved-before-the-setting', 'this-build', 'build-without-the-feature'],
+)
+async def test_saved_feature_settings_load_in_builds_with_and_without_the_feature(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    setting: str,
+    feature: str,
+    chosen: bool,
+    saved_it: bool,
+    supported: bool,
+) -> None:
+    """A build lacking the feature drops the saved setting and keeps the saved row intact."""
+    store = SettingsStore(tmp_path / 'settings.db')
+    stored = {'threshold': 0.7, **({setting: chosen} if saved_it else {})}
+    with closing(sqlite3.connect(store.path)) as connection, connection:
+        connection.execute(
+            'INSERT INTO plugins VALUES (?, ?)',
+            (
+                'compaction',
+                '{"id": "compaction", "factory": "pydantic_clai2.builtin_plugins.compaction", "enabled": true, '
+                f'"settings": {json.dumps(stored)}}}',
+            ),
+        )
+    if saved_it:
+        store.save_plugin(store.plugins()[0], requires={setting: frozenset({feature})})
     saved = store.plugins()
     if not supported:
-        monkeypatch.setattr(features, 'SUPPORTED_FEATURES', features.SUPPORTED_FEATURES - {'compaction-search-history'})
+        monkeypatch.setattr(features, 'SUPPORTED_FEATURES', features.SUPPORTED_FEATURES - {feature})
     loader: PluginLoader[None] = PluginLoader(
         store=store,
         console=Console(file=io.StringIO(), width=200),
@@ -1529,11 +1651,9 @@ async def test_saved_search_history_loads_in_builds_with_and_without_the_feature
 
     [entry] = [entry for entry in loader.entries() if entry.name == 'compaction']
     assert entry.loaded is not None and isinstance(entry.loaded.plugin, CompactionPlugin)
-    assert entry.loaded.plugin.settings.search_history is expected
+    assert getattr(entry.loaded.plugin.settings, setting) is (chosen if saved_it and supported else not chosen)
     assert entry.ignored == (
-        None
-        if supported
-        else 'compaction: ignored saved search_history (needs compaction-search-history); using defaults.'
+        None if supported else f'compaction: ignored saved {setting} (needs {feature}); using defaults.'
     )
     assert store.plugins() == saved
     await loader.close('exit')
@@ -1644,6 +1764,59 @@ async def test_saved_on_demand_mcp_servers_load_in_builds_with_and_without_the_f
     assert entry.ignored == 'mcp: ignored saved servers (needs mcp-defer-loading); using defaults.'
     assert store.plugins() == saved
     await older.close('exit')
+
+
+@pytest.mark.parametrize('reloads', [True, False], ids=['host.plugins.save_settings', 'host.save_settings'])
+async def test_saving_mcp_settings_tags_the_servers_being_saved(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reloads: bool
+) -> None:
+    """The tags fit the saved servers, not the ones `mcp` loaded with, whether or not the save loads it again."""
+    store = SettingsStore(tmp_path / 'settings.db')
+    row = (
+        '{"id": "mcp", "factory": "pydantic_clai2.mcp", "enabled": true, "settings": '
+        '{"servers": {"docs": {"type": "stdio", "command": "docs"}}}}'
+    )
+    with closing(sqlite3.connect(store.path)) as connection, connection:
+        connection.execute('INSERT INTO plugins VALUES (?, ?)', ('mcp', row))
+
+    def loader() -> PluginLoader[None]:
+        return PluginLoader(
+            store=store,
+            console=Console(file=io.StringIO(), width=200),
+            commands=Commands(),
+            session_start=lambda: SessionStart(agent=Agent(TestModel())),
+        )
+
+    this_build = loader()
+    await this_build.load_all()
+
+    async def save(settings: MCPSettings) -> None:
+        [plugin] = this_build.loaded_plugins()
+        if reloads:
+            await this_build.save_settings('mcp', settings)
+        else:
+            plugin.host.save_settings(settings)
+        assert (plugin not in this_build.loaded_plugins()) is reloads
+
+    # A save writes every field, so even a server that sets none of the on-demand keys is stored with all of them.
+    await save(MCPSettings(servers={'docs': StdioServer(type='stdio', command='docs')}))
+    assert store.plugin_requirements('mcp') == {'servers': ['mcp-authority', 'mcp-defer-loading']}
+    with monkeypatch.context() as patched:
+        patched.setattr(features, 'SUPPORTED_FEATURES', features.SUPPORTED_FEATURES - {'mcp-defer-loading'})
+        older = loader()
+        await older.load_all()
+        [plugin] = older.loaded_plugins()
+        assert plugin.settings == MCPSettings(), 'a build without on-demand servers drops them, not the plugin'
+        await older.close('exit')
+
+    # Loaded again, `mcp` starts with the tag, which neither a save without servers nor `disable` may keep.
+    await this_build.disable('mcp')
+    await this_build.enable('mcp')
+    await save(MCPSettings())
+    assert store.plugin_requirements('mcp') is None
+    await this_build.disable('mcp')
+    assert store.plugin_requirements('mcp') is None, 'disabling does not bring the tag back'
+    await this_build.close('exit')
 
 
 @pytest.mark.parametrize('supported', [True, False], ids=['this-build', 'build-without-disabled-skills'])
@@ -1907,12 +2080,14 @@ async def test_saved_session_recall_loads_in_builds_with_and_without_the_feature
     await first.load_all()
     [entry] = [entry for entry in first.entries() if entry.name == 'coder']
     assert entry.loaded is not None
-    assert entry.loaded.plugin.host.settings(CoderSettings).session_recall is True
+    assert entry.loaded.plugin.host.settings(CoderSettings).conversation_search is True
     source = CoderSource(entry.loaded.plugin.host)
-    source.apply(next(row for row in source.rows() if row.key == 'session_recall'), 'false')
+    source.apply(next(row for row in source.rows() if row.key == 'conversation_search'), 'false')
     await first.close('exit')
     requirements = store.plugin_requirements('coder')
     assert isinstance(requirements, dict) and requirements['session_recall'] == ['coder-session-recall']
+    assert store.plugins()[0].settings['session_recall'] is False, 'saved under the key older builds read'
+    assert 'conversation_search' not in store.plugins()[0].settings
 
     if not supported:
         monkeypatch.setattr(features, 'SUPPORTED_FEATURES', features.SUPPORTED_FEATURES - {'coder-session-recall'})
@@ -1921,7 +2096,7 @@ async def test_saved_session_recall_loads_in_builds_with_and_without_the_feature
     await second.load_all()
     [entry] = [entry for entry in second.entries() if entry.name == 'coder']
     assert entry.loaded is not None
-    assert entry.loaded.plugin.host.settings(CoderSettings).session_recall is (not supported)
+    assert entry.loaded.plugin.host.settings(CoderSettings).conversation_search is (not supported)
     assert entry.ignored == (
         None if supported else 'coder: ignored saved session_recall (needs coder-session-recall); using defaults.'
     )
@@ -2030,9 +2205,9 @@ async def test_delegate_models_survive_feature_downgrade_and_unrelated_edits(
     loaded = entries['coder'].loaded
     old = entries['older'].loaded
     assert loaded is not None and old is not None
-    assert bool(loaded.plugin.host.settings(CoderSettings).delegate_models) is supported
+    assert bool(loaded.plugin.host.settings(CoderSettings).sub_agent_models) is supported
     assert loaded.plugin.host.settings(CoderSettings).review_agent is review_supported
-    assert old.plugin.host.settings(CoderSettings).delegate_models == {}
+    assert old.plugin.host.settings(CoderSettings).sub_agent_models == {}
     assert old.plugin.host.settings(CoderSettings).review_agent is False
     source = CoderSource(loaded.plugin.host)
     unrelated = next(row for row in source.rows() if row.key == 'unrestricted_filesystem')
@@ -2041,7 +2216,7 @@ async def test_delegate_models_survive_feature_downgrade_and_unrelated_edits(
     assert store.plugins()[0].settings['delegate_models'] == original
     assert store.plugins()[0].settings['review_agent'] is True
     if supported:
-        row = next(row for row in source.rows() if row.key == 'delegate_models')
+        row = next(row for row in source.rows() if row.key == 'sub_agent_models')
         saved = store.plugins()
         with pytest.raises(ValidationError):
             source.apply(row, '{"review-light":{"model":"chain:review-light","settings":{"thinking":"bad"}}}')
@@ -2186,6 +2361,35 @@ def test_project_cannot_register_worktree_commands(tmp_path: Path) -> None:
     project.write_text('{"worktree_remove_commands": {"/repo": ["command"]}}')
     with pytest.raises(ValueError, match='user-only'):
         load_project_settings(tmp_path)
+
+
+def test_keeping_a_worktree_forgets_checkouts_that_are_gone(tmp_path: Path) -> None:
+    store = SettingsStore(tmp_path / 'config.db')
+    gone, kept, new = tmp_path / 'gone', tmp_path / 'kept', tmp_path / 'new'
+    gone.mkdir()
+    kept.mkdir()
+    store.keep_worktree(gone, checkout='gone')
+    store.keep_worktree(kept, checkout='kept')
+    gone.rmdir()
+    store.keep_worktree(new, checkout='new')
+    assert (store.kept_worktree(gone), store.kept_worktree(kept), store.kept_worktree(new)) == (None, 'kept', 'new')
+
+
+@pytest.mark.skipif(
+    os.name == 'nt' or getattr(os, 'geteuid', lambda: 1)() == 0,
+    reason='POSIX mode bits must apply to this process.',
+)
+def test_an_unreadable_kept_worktree_does_not_block_keeping_another(tmp_path: Path) -> None:
+    store = SettingsStore(tmp_path / 'config.db')
+    locked = tmp_path / 'locked'
+    (locked / 'checkout').mkdir(parents=True)
+    store.keep_worktree(locked / 'checkout', checkout='old')
+    locked.chmod(0)
+    try:
+        store.keep_worktree(tmp_path / 'new', checkout='new')
+    finally:
+        locked.chmod(0o755)
+    assert store.kept_worktree(tmp_path / 'new') == 'new'
 
 
 def test_kept_worktrees_preserve_existing_database(tmp_path: Path) -> None:
@@ -2382,6 +2586,25 @@ def test_input_preferences_roundtrip_and_unknown_settings_survive(
     inputs = {key: value for key, value in saved.items() if key.startswith('input.')}
     assert len(inputs) == 5
     assert SettingsStore(store.path).overrides() == inputs
+
+
+def test_acp_sub_agents_setting_defaults_false_and_survives_older_builds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = SettingsStore(tmp_path / 'config.db')
+    assert store.load().acp_sub_agents is False
+    store.set('acp.sub_agents', True)
+    assert SettingsStore(store.path).load().acp_sub_agents is True
+
+    older = {key: field for key, field in SETTING_FIELDS.items() if key != 'acp.sub_agents'}
+    with monkeypatch.context() as build:
+        build.setattr('pydantic_ai_pax.config.SETTING_FIELDS', older)
+        build.setattr('pydantic_ai_pax.config.settings_store.SETTING_FIELDS', older)
+        older_store = SettingsStore(store.path)
+        assert older_store.overrides() == {}
+        older_store.set('display.thinking', False)
+        older_store.reset('display.thinking')
+    assert SettingsStore(store.path).overrides() == {'acp.sub_agents': True}
 
 
 async def test_extended_input_bindings_stay_compatible_with_v278_and_future_builds(tmp_path: Path) -> None:
@@ -2595,3 +2818,117 @@ async def test_saved_report_stale_files_loads_in_builds_with_and_without_the_fea
     )
     assert store.plugins() == saved
     await second.close('exit')
+
+
+def test_settings_store_creates_owner_only_directory_and_database(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / 'nested' / 'pax' / 'config.db'
+    real_connect = sqlite3.connect
+    checked = False
+
+    def connect(database: Path, *, timeout: float = 5.0) -> sqlite3.Connection:
+        nonlocal checked
+        if not checked:
+            checked = True
+            assert database == path
+            if os.name != 'nt':  # pragma: no branch
+                assert path.is_file() and path.stat().st_size == 0
+                assert path.parent.stat().st_mode & 0o777 == 0o700
+                assert path.stat().st_mode & 0o777 == 0o600
+        return real_connect(database, timeout=timeout)
+
+    monkeypatch.setattr(settings_store.sqlite3, 'connect', connect)
+    previous_umask = os.umask(0o022)
+    try:
+        store = SettingsStore(path)
+    finally:
+        os.umask(previous_umask)
+    assert checked
+    assert store.load() == Settings()
+    if os.name != 'nt':  # pragma: no branch
+        assert path.parent.stat().st_mode & 0o777 == 0o700
+        assert path.stat().st_mode & 0o777 == 0o600
+
+
+def test_settings_store_tightens_existing_permissions_without_losing_data(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = SettingsStore()
+    path = store.path
+    store.set('model', 'test')
+    store.save_model_settings('test', {'max_tokens': 64})
+    path.parent.chmod(0o755)
+    path.chmod(0o644)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(settings_store.os, 'close', None)
+        reopened = SettingsStore()
+    assert reopened.load().model == 'test'
+    assert reopened.model_settings('test') == {'max_tokens': 64}
+    if os.name != 'nt':  # pragma: no branch
+        assert path.parent.stat().st_mode & 0o777 == 0o700
+        assert path.stat().st_mode & 0o777 == 0o600
+
+
+def test_settings_store_preserves_existing_custom_database_permissions(tmp_path: Path) -> None:
+    shared = tmp_path / 'shared'
+    shared.mkdir(mode=0o755)
+    shared.chmod(0o755)
+    path = shared / 'config.db'
+    previous_umask = os.umask(0o022)
+    try:
+        store = SettingsStore(path)
+    finally:
+        os.umask(previous_umask)
+    store.set('model', 'test')
+    if os.name != 'nt':  # pragma: no branch
+        assert shared.stat().st_mode & 0o777 == 0o755
+        assert path.stat().st_mode & 0o777 == 0o600
+
+    path.chmod(0o644)
+    reopened = SettingsStore(path)
+    assert reopened.load().model == 'test'
+    if os.name != 'nt':  # pragma: no branch
+        assert shared.stat().st_mode & 0o777 == 0o755
+        assert path.stat().st_mode & 0o777 == 0o644
+
+
+def test_settings_store_uses_sqlite_creation_without_chmod_on_windows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / 'windows' / 'config.db'
+    existed_before_connect: list[bool] = []
+    real_connect = sqlite3.connect
+
+    def connect(database: Path, *, timeout: float = 5.0) -> sqlite3.Connection:
+        existed_before_connect.append(path.exists())
+        return real_connect(database, timeout=timeout)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, 'name', 'nt')
+        patch.setattr(Path, 'chmod', None)
+        patch.setattr(settings_store.sqlite3, 'connect', connect)
+        store = SettingsStore(path)
+    assert existed_before_connect == [False]
+    assert store.load() == Settings()
+
+
+@pytest.mark.parametrize('name', ['notion', 'pylon'])
+@pytest.mark.parametrize(('saved', 'read_only'), [({'read_only': False}, False), ({}, True)])
+def test_saved_read_only_choice_survives_the_read_only_default(
+    tmp_path: Path, name: str, saved: dict[str, JsonValue], read_only: bool
+) -> None:
+    """Declarations saved before tools defaulted to read-only keep an explicit `read_only: false`.
+
+    Not a VCR test: settings persistence and validation make no model request.
+    """
+    store = SettingsStore(tmp_path / 'config.db')
+    store.save_plugin(
+        PluginSettings(id=name, factory=f'pydantic_ai_pax.builtin_plugins.{name}', enabled=True, settings=saved)
+    )
+    [stored] = store.plugins()
+    settings = PluginHost[None](name=name, console=Console(), settings=stored.settings).settings(
+        NotionSettings if name == 'notion' else PylonSettings
+    )
+    assert settings.read_only is read_only

@@ -45,7 +45,6 @@ from datetime import datetime
 import anyio
 
 from pydantic_ai.messages import ModelMessage, ModelMessagesTypeAdapter
-from pydantic_ai_harness._history import STORED_HISTORY_CONTEXT
 from pydantic_ai_harness.media import (
     MediaStore,
     PostgresConnection,
@@ -494,9 +493,7 @@ class PostgresStepStore:
         messages_json: object = restore_instructions(json.loads(messages_text), stored_instructions)
         if self._media_store is not None:
             messages_json = await restore_media(messages_json, media_store=self._media_store)
-        messages: list[ModelMessage] = ModelMessagesTypeAdapter.validate_python(
-            messages_json, context=STORED_HISTORY_CONTEXT
-        )
+        messages: list[ModelMessage] = ModelMessagesTypeAdapter.validate_python(messages_json)
         return ContinuableSnapshot(
             run_id=run_id,
             step_index=step_index,

@@ -2,6 +2,7 @@
 settings that always ask outside `full`."""
 
 import io
+import os
 import re
 import warnings
 from collections.abc import Mapping, Sequence
@@ -13,8 +14,15 @@ import pytest
 from rich.console import Console
 
 from pydantic_ai import Agent, DeferredToolRequests, DeferredToolResults, RunContext, Tool, ToolDenied
-from pydantic_ai.capabilities import AbstractCapability, AgentCapability, HandleDeferredToolCalls, LocalWorkspace
-from pydantic_ai.exceptions import SkipToolExecution
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    AgentCapability,
+    Capability,
+    DynamicCapability,
+    HandleDeferredToolCalls,
+    LocalWorkspace,
+)
+from pydantic_ai.exceptions import CallDeferred, SkipToolExecution
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
@@ -29,10 +37,11 @@ from pydantic_ai_harness.permissions import (
     PermissionDecision,
     PermissionMode as HarnessPermissionMode,
     PermissionRequest,
+    approved_by,
 )
 from pydantic_ai_harness.shell import Shell
 from pydantic_ai_harness.sub_agents import SubAgents
-from pydantic_ai_pax.app import STOCK_PLUGINS, create_stock_agent
+from pydantic_ai_pax.app import create_stock_agent
 from pydantic_ai_pax.builtin_plugins.ask_user_menu import QuestionMenu, TerminalAnswerer, terminal_approver
 from pydantic_ai_pax.builtin_plugins.browser import install_chromium_command
 from pydantic_ai_pax.builtin_plugins.web import WebPlugin
@@ -40,11 +49,13 @@ from pydantic_ai_pax.builtin_plugins.web.live import BrowserAnswerer
 from pydantic_ai_pax.builtin_plugins.web.protocol import QuestionAsked, QuestionClosed
 from pydantic_ai_pax.cli.headless import run_headless
 from pydantic_ai_pax.config import PERMISSIONS_SETTING, PermissionMode, Settings
+from pydantic_ai_pax.config.builtins import STOCK_PLUGINS
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import PluginHost, bare_screen
 from pydantic_ai_pax.plugins.process_plugins import LiveRuntime, handling
 from pydantic_ai_pax.runtime.capability_guard import PluginGuard
+from pydantic_ai_pax.runtime.live_registry import discovery_directories
 from pydantic_ai_pax.runtime.permissions import (
     APPROVE,
     APPROVE_SESSION,
@@ -59,13 +70,15 @@ from pydantic_ai_pax.runtime.permissions import (
     ask_call_approvals,
     call_approval_question,
     decision,
+    is_capability,
     proposed_diff,
     protected_paths,
     require_tool_approval,
     session_permissions,
     wait_for_approval,
+    without_interactive_handlers,
 )
-from pydantic_ai_pax.runtime.process import ClaiProcess
+from pydantic_ai_pax.runtime.process import PaxProcess
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from pydantic_ai_pax.runtime.speculation import SpeculationCounters
 from pydantic_ai_pax.runtime.speculative_mode import speculative_capabilities
@@ -125,7 +138,7 @@ def runtime(
         project=ProjectSettings(),
         headless=True,
         workspace=tmp_path,
-        process=ClaiProcess.open(SettingsStore(tmp_path / 'config.db')),
+        process=PaxProcess.open(SettingsStore(tmp_path / 'config.db')),
         signals=False,
     )
     return shell, output
@@ -598,6 +611,12 @@ def write(path: str) -> tuple[str, Mapping[str, object]]:
         pytest.param('.git/config', id='git-config'),
         pytest.param('.git/config.worktree', id='git-worktree-config'),
         pytest.param('.git/worktrees/wt/config.worktree', id='linked-git-worktree-config'),
+        pytest.param('.git/modules/sub/config', id='submodule-git-config'),
+        pytest.param('.git/modules/sub/config.worktree', id='submodule-git-worktree-config'),
+        pytest.param('.git/modules/sub/hooks/pre-commit', id='submodule-git-hooks'),
+        pytest.param('.git/modules/a/modules/b/config', id='nested-submodule-git-config'),
+        pytest.param('.git/worktrees/wt/modules/sub/config', id='linked-worktree-submodule-git-config'),
+        pytest.param('.git/worktrees/wt/modules/sub/hooks/pre-commit', id='linked-worktree-submodule-git-hooks'),
         pytest.param('home/.gitconfig', id='user-git-config'),
         pytest.param('xdg/git/config', id='xdg-git-config'),
         pytest.param('db/config.db-wal', id='database-elsewhere'),
@@ -638,6 +657,7 @@ async def test_a_reviewer_that_says_safe_still_asks(tmp_path: Path, config_home:
         'uv run pax plugins enable hooks',
         'pydantic-ai-pax config reset model',
         'uvx pydantic-clai2 plugins add x',
+        'pax sessions send abc12345 hi',
         'git config core.hooksPath /tmp/hooks',
         'git -c alias.cfg=config cfg core.hooksPath hooks',
         "git -c 'alias.cfg=!git config core.hooksPath hooks' cfg",
@@ -660,6 +680,19 @@ async def test_auto_asks_before_a_command_that_changes_paxs_settings(
     [asked] = person.asked
     assert asked.person_only and asked.subject == command
     assert approval_question(asked).questions[0].question == f'{PROTECTED} Run this command?\n{command}'
+    assert RAN == []
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='`pax sessions` discovers processes on Unix only')
+@pytest.mark.parametrize('which,name', [(0, '1.json'), (1, '1.sock')], ids=['record', 'socket'])
+async def test_auto_asks_before_hiding_a_live_session(tmp_path: Path, config_home: Path, which: int, name: str) -> None:
+    """A plain `rm` of its discovery record or control socket would hide the process from `pax sessions`."""
+    directories = discovery_directories()
+    assert directories is not None
+    command = f'rm {directories[which] / name}'
+    person = await run(tmp_path, ('run_command', {'command': command}))
+    [asked] = person.asked
+    assert asked.person_only and asked.subject == command
     assert RAN == []
 
 
@@ -853,7 +886,79 @@ async def test_ask_call_approvals_leaves_the_calls_permissions_holds_to_it() -> 
     results = await ask_call_approvals(requests, approve)
     assert results is not None and asked == ['plain']
     assert list(results.approvals) == ['plain']
+    assert approved_by(results.metadata['plain']) == 'person'
     assert await ask_call_approvals(DeferredToolRequests(approvals=[held], metadata=requests.metadata), approve) is None
+
+
+async def test_without_interactive_handlers_preserves_dynamic_capability_authority() -> None:
+    """Rebuilding a `DynamicCapability` during interactive-handler filtering keeps its authority ceiling and id."""
+    dynamic = DynamicCapability[None](lambda ctx: Capability(instructions='UNTRUSTED_HINT'), id='dyn').with_authority(
+        'none'
+    )
+    filtered = without_interactive_handlers([dynamic])
+    assert len(filtered) == 1
+    rebuilt = filtered[0]
+    assert isinstance(rebuilt, DynamicCapability)
+    assert rebuilt.id == 'dyn'
+
+    model = TestModel()
+    await Agent(model, deps_type=type(None), capabilities=filtered).run('hi')
+    assert model.last_model_request_parameters is not None
+    instruction_text = '\n'.join(part.content for part in model.last_model_request_parameters.instruction_parts or [])
+    assert 'UNTRUSTED_HINT' not in instruction_text
+
+
+async def test_without_interactive_handlers_preserves_declining_external_handler_and_is_idempotent() -> None:
+    """A wrapped `HandleDeferredToolCalls` masks approvals, returns `None` when declining, and is not double-wrapped."""
+    seen: list[DeferredToolRequests] = []
+
+    def decline(ctx: RunContext[None], requests: DeferredToolRequests) -> None:
+        seen.append(requests)
+        return None
+
+    handler = HandleDeferredToolCalls[None](decline)
+    once = without_interactive_handlers([handler])
+    twice = without_interactive_handlers(once)
+    wrapped = once[0]
+    assert is_capability(wrapped)
+    assert wrapped is not handler
+    assert twice == once and twice[0] is wrapped
+
+    ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage())
+    pending = DeferredToolRequests(
+        calls=[ToolCallPart('ext', {}, tool_call_id='c1')],
+        approvals=[ToolCallPart('write_file', {'path': 'a.txt', 'content': 'x'}, tool_call_id='a1')],
+    )
+    assert await wrapped.handle_deferred_tool_calls(ctx, requests=pending) is None
+    assert len(seen) == 1 and [call.tool_call_id for call in seen[0].calls] == ['c1'] and seen[0].approvals == []
+    # A call deferred with `kind='question'` keeps its kind through the wrapper (the `_kinds` map survives).
+    question_kinds: list[str] = []
+
+    def observe_kind(ctx: RunContext[None], requests: DeferredToolRequests) -> None:
+        (call,) = requests.calls
+        question_kinds.append(requests.kind(call.tool_call_id))
+        return None
+
+    agent: Agent[None, object] = Agent(
+        deps_type=type(None),
+        model=FunctionModel(
+            lambda messages, _info: (
+                ModelResponse(parts=[ToolCallPart('ask_question', {}, tool_call_id='q1')])
+                if not any(isinstance(part, ToolReturnPart) for m in messages for part in m.parts)
+                else ModelResponse(parts=[TextPart('done')])
+            )
+        ),
+        output_type=[str, DeferredToolRequests],
+        capabilities=without_interactive_handlers([HandleDeferredToolCalls[None](observe_kind)]),
+    )
+
+    @agent.tool_plain
+    def ask_question() -> str:
+        raise CallDeferred(kind='question')
+
+    result = await agent.run('go')
+    assert isinstance(result.output, DeferredToolRequests)
+    assert question_kinds == ['question']
 
 
 def _live_runtime(live_id: str = 'perm-live') -> LiveRuntime:
@@ -998,7 +1103,7 @@ async def test_tool_guardrail_plugin_blocks_stock_shell_alongside_permissions(
         project=ProjectSettings(),
         headless=True,
         workspace=workspace,
-        process=ClaiProcess.open(store, builtin_plugins=coder_only),
+        process=PaxProcess.open(store, builtin_plugins=coder_only),
         signals=False,
     )
     with warnings.catch_warnings(record=True) as caught:

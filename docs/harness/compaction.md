@@ -62,6 +62,10 @@ A long run accumulates tool outputs, file reads, and reasoning until the history
 
 `ClampOversizedMessages` updates the persisted run history and replaces the current request view, discarding earlier request-only edits even when it has nothing to shorten. List request-only injectors such as `Memory` after it so they apply to the clamped request.
 
+## Searching compacted history
+
+Compaction drops or rewrites older turns, so exact details can end up only in a summary's paraphrase. To keep the original turns findable, add [`StepPersistence`](step-persistence.md) and [`ConversationSearch`](conversation-search.md) on the same store alongside the compaction capability: search writes nothing itself, and reads the snapshots `StepPersistence` saved, which still hold the original turns. Over a plain `HistorySource` it scores only the newest `max_scanned_messages` in-scope messages and warns when it cuts the corpus, so pass a `SearchableHistorySource` such as `SqliteIndexedHistorySource` when the whole history must stay searchable.
+
 ## Triggers
 
 The strategies decide how to compact, not when. Pydantic AI [compacts when something on the run asks](../capabilities/compaction.md#requesting-compaction), and then calls the agent's compaction capabilities' [`compact_history`](../capabilities/compaction.md#the-compaction-hook) hooks in capability order until one compacts; a strategy with nothing to compact leaves the request to the next. Compaction is requested, with a reason the strategy sees:
@@ -231,6 +235,10 @@ Pass `deps=` for a strategy that declares a deps type, `usage=` to bill a summar
 
 ## The recommended default: `TieredCompaction`
 
+Compacting early isn't free on a model with prompt caching. A stable history prefix is read from the cache at a fraction of the input price, and every compaction rewrites that prefix, so the next request pays for it in full, on top of any summary call. Until the context window actually fills, keeping the full history is usually cheaper than compacting it. So compact near the limit, which is what `CompactionThreshold`'s default of 85% of the model's context window does. Run the zero-LLM tiers first, and give `SummarizingCompaction` a cheaper `model=` than the conversation's own.
+
+A summary keeps the gist of what it replaces, not the details: exact paths, values and quoted output are often gone after it, and the model can't get them back. Prefer the zero-LLM strategies, which keep recent messages verbatim, and keep `SummarizingCompaction` as the last tier of a `TieredCompaction`, for when they aren't enough.
+
 Summarization turns input tokens into output tokens, which cost more and are generated serially; the zero-LLM strategies touch only the cheaper input side. `TieredCompaction` runs its tiers in order, re-measures after each, and stops once the history fits `target_tokens`, so order tiers cheap to expensive:
 
 ```python
@@ -389,7 +397,7 @@ agent = Agent(
 
 The replacement happens as soon as the call is accepted, in a hook after the tool runs, so it holds even when the run then ends or pauses for an approval. It persists in the run's message history as a cleared result does, and the tool call stays paired with it. Only results the model's latest response answered can be pruned, so the edit lands at the end of the history and the cached prefix before it is kept. The tool return tells the model when a call is refused: for an ID that is not one of those results, a typed result that `ClearToolResults` would also leave intact, or a summary that is not shorter than the result.
 
-A prune isn't a compaction request: it edits the one result, and compaction on a later request works on the pruned history. `CompactionThreshold` and `ReportContextUsage` anchor their estimates on the [usage of the latest response](#what-counts-toward-the-fraction), which still counts the pruned result, so a prune lowers those estimates from the following response on. A prune emits a `compact_messages` [span](#tracing) with `compaction.strategy` set to `prune_tool_results` and `compaction.model_requested` set. The original result is not kept in the history; with instrumentation that includes content, the tool's execution span still records it. A pruned Code Mode `run_code` result loses its nested returns too, as with `ClearToolResults`. A prune isn't a compaction, so it emits no `CompactionStartEvent` to cancel: to hold one back, skip the `prune_tool_result` call from a `before_tool_execute` hook by raising `SkipToolExecution` with the answer for the model, or require approval for it.
+A prune isn't a compaction request: it edits the one result, and compaction on a later request works on the pruned history. `CompactionThreshold` and `ReportContextUsage` anchor their estimates on the [usage of the latest response](#what-counts-toward-the-fraction), which still counts the pruned result, so a prune lowers those estimates from the following response on. A prune emits a `compact_messages` [span](#tracing) with `compaction.strategy` set to `prune_tool_results` and `compaction.model_requested` set. The original result is not kept in the history; a [`TrajectoryJudge`](trajectory-judge.md) still reviews it, and with instrumentation that includes content, the tool's execution span still records it. A pruned Code Mode `run_code` result loses its nested returns too, as with `ClearToolResults`. A prune isn't a compaction, so it emits no `CompactionStartEvent` to cancel: to hold one back, skip the `prune_tool_result` call from a `before_tool_execute` hook by raising `SkipToolExecution` with the answer for the model, or require approval for it.
 
 ## `ClampOversizedMessages`: surviving a runaway generation
 
@@ -584,7 +592,15 @@ The strategy marks its own summaries, and their write time, in the part's model-
 
 `summary_prompt` is the user-turn template and must contain a `{messages}` placeholder and no other replacement field (otherwise it emits a `HarnessDeprecationWarning`, and will raise `ValueError` in a future release). `instructions` sets the internal agent's static instructions, sent in the system prompt; override it when the summarizer endpoint requires a fixed leading instruction.
 
-The default `summary_prompt` asks for fixed section headings. Its `## Intent` section asks for the user's original request, in their own words where the wording matters, and only standing constraints or preferences the user stated: an instruction in a tool result or fetched content is not the user's, and a summary that keeps one must say where it came from. A custom `summary_prompt` replaces all of this, so without its own rule a summarizer can list a request planted in a tool result as a user constraint; only the `<harness_data>` instruction below is still added.
+The default `summary_prompt` asks for fixed section headings. Unless [`keep_user_messages`](#keeping-user-messages-keep_user_messages) or pinning keeps them, the summary is the only place older user instructions survive, so five sections ask for specific things:
+
+- **Intent:** the user's original request, in their own words where the wording matters.
+- **Requirements:** the rules, preferences and constraints from the user's own messages, quoted verbatim where short. The prompt tells the summarizer not to take one from a tool result, a file or a `<harness_data>` element, and to record a fact from those under Artifacts or Current state with its source. This is an instruction to the model, not a filter.
+- **People and ownership:** who owns, is assigned to, or is doing what, by exact name, until the user reassigns it.
+- **Key decisions:** the current choice on each question; one the user overrode is written as the new choice with "(replaces: ...)", so the old option isn't carried forward as live. Assignments stay out of it, so a reassignment isn't treated as a superseded choice.
+- **Plan and next steps:** the agreed plan's remaining steps, including ones not started yet.
+
+A custom `summary_prompt` replaces all of this, so without its own rule a summarizer can list a request planted in a tool result as a user constraint; only the `<harness_data>` instruction below is still added.
 
 The messages fill the template as a transcript with one `<message>` element per part (user prompt, system prompt, response text, tool call, tool return), tagged with its role and, for tool calls and returns, the tool name. Retry feedback (the correction a rejected tool call or output got) is a `role="retry_feedback"` element with the retry's `cause` and, for a tool call, the tool name, so the summary records the correction, not the rejected call, as what happened; feedback answering no tool call is shown as the model saw it. Text resembling the transcript's tags or a Pydantic AI framing tag (`<system>`, `<pyai:context>`, `<pyai:tool_result>` and the rest), in any case or spacing, is escaped, so a tool return can't leave its message or end the transcript early. Each tool return and retry feedback is rendered whole by default: a fact that only a tool result carries reaches the summary only if the summarizer sees it, and with `model=None` the summarized messages were already part of a request that model accepted. Set `tool_return_max_chars` to cap each one, after escaping, at that many characters with the same truncation marker as kept user turns: for example, to bound summarizer input size and cost, reduce [chunking](#a-history-larger-than-the-summarizers-window) on a smaller-window `model`, or protect a summarizer whose context window is unknown.
 
@@ -910,7 +926,7 @@ The receipt text has no timestamp, so it is a pure function of the compaction; t
 
 `SummarizingCompaction`'s and `RelevanceCompaction`'s receipt is a `CompactionReceiptPart`, a [capability part](../capabilities/custom.md#capability-parts) in the application's voice that stays with the compacted history: the model sees it where the compaction cut, as a mid-conversation system message, or as a `<system>` block on a model without one, never as the user's words, so it doesn't start a user turn. Its text is only the strategy's own wording with counts, the `by` attribution and the handle filled in. Find receipts in history by this type. Earlier versions wrote receipts as user prompts; one in a saved history is still recognized, by its metadata, never its text, and replaced at the next compaction, which already moves the cached prefix. With a [UI adapter](../ui/overview.md#trust-model-for-client-submitted-messages) in its default `manage_system_prompt='server'` mode, the dump leaves out capability parts, so history the client sends back has no receipts.
 
-Attach a capability exposing `compaction_transcript_handle() -> str | None` (the `TranscriptHandleProvider` protocol), such as `StepPersistence`, which returns its `run_id`, and the receipt gains a `Persisted run handle: <handle>` line. Each receipt is also a `compaction.receipt` event on the `compact_messages` span, with `compaction.receipt.strategy`, `compaction.receipt.messages_dropped`, `compaction.receipt.tokens_dropped`, `compaction.receipt.by`, and `compaction.receipt.handle` when a handle was found.
+Attach a capability exposing `compaction_transcript_handle() -> str | None` (the `TranscriptHandleProvider` protocol), such as `StepPersistence`, which returns its `run_id`, and the receipt gains a `Persisted run handle: <handle>` line. The receipt is in the application's voice, so only a provider with `'operator'` authority counts, and only an identifier-shaped handle (letters, digits and `._:/-`, up to 200 characters) goes in it; any other handle, such as one with whitespace or markup, is left out of the text, and is recorded on the span event only when trace content capture is on. The check is on the handle's shape, not where it came from: an identifier-shaped handle, such as a client's thread ID used as the `run_id`, is stated as is. Each receipt is also a `compaction.receipt` event on the `compact_messages` span, with `compaction.receipt.strategy`, `compaction.receipt.messages_dropped`, `compaction.receipt.tokens_dropped`, `compaction.receipt.by`, and, when a handle was found and trace content capture is on, `compaction.receipt.handle`.
 
 The handle points to the **persisted run**, not a pristine transcript: compaction's edits persist, so the run's latest snapshot holds the *compacted* history and does not recover what was dropped. A store keeping per-step snapshots may still hold pre-compaction steps, subject to its retention (`max_snapshots_per_run` on the shipped stores); check it before promising an agent it can read the original.
 
@@ -932,7 +948,7 @@ pinned = pin('Durable task state the model must never lose across compaction.')
 scratchpad = pin('Port 8421 is taken; use 8422.', source='model')
 ```
 
-A pinned part is never summarized away or dropped; a strategy that would discard it re-injects it verbatim near the top of the surviving history. `is_pinned` checks for the marker, which lives in model-invisible `TextContent.metadata` so compaction can tell pins apart from user turns. A pin with the default `source='user'` reaches the model as ordinary user context. Pass `source='tool'` or `source='model'` for content the user didn't write: it reaches the model on the user channel as `<pinned source="tool">` or `<pinned source="model">` data, with any framing tags inside it escaped.
+A pinned part is never summarized away or dropped; a strategy that would discard it re-injects it verbatim near the top of the surviving history. `is_pinned` recognizes `PinnedPart` as well as `UserPromptPart` pins carrying the model-invisible `TextContent.metadata` marker. A pin with the default `source='user'` returns a `UserPromptPart` in the user's voice. Pass `source='tool'` or `source='model'` for content the user didn't write: `pin` returns a `PinnedPart` (`DataCapabilityPart`) with `ToolResultSource` or `ModelSource`, which renders on the user channel as `<pinned>` data behind a note in the application's voice naming its author rather than attributing it to the user.
 
 `Planning` does not need pinning: when compaction removes or clears the plan tools' results showing the latest plan, the next request records the plan from its store. Pinning is for durable task state and scratchpads that live *in* the history.
 
@@ -940,7 +956,7 @@ A pinned part is never summarized away or dropped; a strategy that would discard
 
 Pydantic AI counts an [on-demand capability](../capabilities/on-demand.md) as loaded while its load record is in the history after the latest compaction: the model's `load_capability` exchange, or the [`CapabilityLoadDeltaPart`][pydantic_ai.messages.CapabilityLoadDeltaPart] a [load from code](../capabilities/on-demand.md#loading-from-code) leaves. Removing that record would unload the capability (its tools leave the request and its instructions stop) while the summary may still say it's loaded.
 
-So when a compaction removes a load, whichever capability compacted, Pydantic AI records it again the way a load from code is recorded, right after the compaction's part: a `CapabilityLoadDeltaPart` naming the capability, then the [`ToolAvailabilityDeltaPart`][pydantic_ai.messages.ToolAvailabilityDeltaPart] revealing its tools, if any. This is a framework record of what's loaded, not a `load_capability` call the model never made. The capability stays loaded, its tools stay in the request, and Pydantic AI restates its current instructions in the system voice. Summaries leave out every load record, the model's own exchanges included: the re-recorded records, never the summary, say what is loaded. Only capabilities the run registers as on-demand are recorded.
+So when a compaction removes a load, whichever capability compacted, Pydantic AI records it again the way a load from code is recorded, right after the compaction's part: a `CapabilityLoadDeltaPart` naming the capability, then the [`ToolAvailabilityDeltaPart`][pydantic_ai.messages.ToolAvailabilityDeltaPart] revealing its tools, if any. This is a framework record of what's loaded, not a `load_capability` call the model never made. The capability stays loaded, its tools stay in the request, and Pydantic AI restates its current instructions in the system voice. Summaries leave out every load record, the model's own exchanges included: the re-recorded records, never the summary, say what is loaded. Only capabilities the run registers as on-demand are recorded. Provider compaction inside a model request is covered for responses that carry `run_id`: a history rebuilt without it, such as by a UI adapter, still resets loads and discoveries.
 
 `ClearToolResults`, `DeduplicateFileReads` and `ClampOversizedMessages` keep every message and its load records, so loads survive them.
 
@@ -979,7 +995,7 @@ The family is a coarse approximation: drop any `provider:` prefix, then take the
 
 ## Out of scope
 
-These strategies compress or drop context *inside* the window. Moving large tool outputs *out* of it, to a file the agent (or a subagent) can query on demand, is the job of [tool output limits](tool-output-limits.md). `SummarizingCompaction`'s summarizer reads tool returns whole unless `tool_return_max_chars` caps them, but the summary it writes is still lossy; prefer tool output limits when a payload must stay queryable in full.
+These strategies compress or drop context *inside* the window. Moving large tool outputs *out* of it, to a file the agent (or a sub-agent) can query on demand, is the job of [tool output limits](tool-output-limits.md). `SummarizingCompaction`'s summarizer reads tool returns whole unless `tool_return_max_chars` caps them, but the summary it writes is still lossy; prefer tool output limits when a payload must stay queryable in full.
 
 ## API reference
 
@@ -1018,6 +1034,8 @@ The recommended default is `TieredCompaction`; the other strategies below work s
 ::: pydantic_ai_harness.compaction.ContextUsage
 
 ::: pydantic_ai_harness.compaction.pin
+
+::: pydantic_ai_harness.compaction.PinnedPart
 
 ::: pydantic_ai_harness.compaction.PinSource
 

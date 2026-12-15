@@ -97,6 +97,26 @@ async def test_clear_returns_to_the_start_screen(tmp_path: Path, monkeypatch: py
     assert printed.index('/new starts a session') < printed.index('Goodbye.')
 
 
+async def test_clear_in_the_compact_panel_clears_the_screen(tmp_path: Path) -> None:
+    """The compact panel prints the conversation into scrollback, so `/clear` must clear the screen too."""
+    terminal = SurfaceTerminal(width=80, height=24)
+    with (
+        create_pipe_input() as pipe,
+        create_app_session(input=pipe, output=DummyOutput()),
+        anyio.fail_after(READINESS_WAIT_TIMEOUT),
+    ):
+        pipe.send_text('hello\r/clear\r/exit\r')
+        await chat(
+            Agent(TestModel()),
+            deps=None,
+            console=Console(file=terminal, force_terminal=True, width=80, height=24),
+            store=SettingsStore(tmp_path / 'config.db'),
+        )
+    assert not terminal.alternate
+    assert not any('hello' in line for line in [*terminal.history, *terminal.lines()])
+    assert any('Goodbye.' in line for line in terminal.lines())
+
+
 @pytest.mark.parametrize('full_screen', [False, True])
 async def test_the_editor_starts_compact_unless_the_setting_asks_for_full_screen(
     tmp_path: Path, full_screen: bool

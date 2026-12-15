@@ -1,14 +1,18 @@
 """`/fork` and `/forks`: parsing, history snapshots, cancellation, and status."""
 
 import asyncio
+import gc
 import io
+import json
+import logging
 import signal
 import sqlite3
+import weakref
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import closing
 from functools import partial
 from pathlib import Path
-from typing import Generic, TypeVar
+from typing import ClassVar, Generic, TypeVar
 
 import anyio
 import pytest
@@ -21,17 +25,31 @@ from rich.console import Console
 from rich.text import Text
 from termflow.tui.menu import MenuResult
 
-from pydantic_ai import Agent
-from pydantic_ai.messages import CompactionPart, ModelMessage, ModelRequest, ModelResponse, TextPart, UserPromptPart
-from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai import Agent, RunContext
+from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai.messages import (
+    AgentStreamEvent,
+    CompactionPart,
+    FunctionToolResultEvent,
+    ModelMessage,
+    ModelRequest,
+    ModelResponse,
+    TextPart,
+    ToolReturnPart,
+    UserPromptPart,
+)
+from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
+from pydantic_ai_harness.file_system import FileSystem
 from pydantic_ai_harness.step_persistence import conversations as conversations_store
 from pydantic_ai_harness.step_persistence.conversations import ConversationSummary
 from pydantic_ai_pax import chat
 from pydantic_ai_pax.commands import Command, Commands
+from pydantic_ai_pax.config import PluginSettings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.plugins import ForkEnd, ForkInfo, HostEvent, TurnEnd, TurnStart
+from pydantic_ai_pax.plugins import ForkEnd, ForkInfo, HostEvent, Plugin, TurnEnd, TurnStart
+from pydantic_ai_pax.runtime import forks as forks_module
 from pydantic_ai_pax.runtime.forks import USAGE, Forks, parse_fork_args
 from pydantic_ai_pax.runtime.rewind import ForkPoint, fork_points
 from pydantic_ai_pax.runtime.session import Session
@@ -71,6 +89,12 @@ class Model:
         if prompt == 'block':
             self.started.set()
             await self.release.wait()
+        if prompt == 'stubborn':
+            self.started.set()
+            try:
+                await anyio.sleep_forever()
+            except asyncio.CancelledError:
+                await anyio.sleep_forever()
         if prompt == 'explode':
             raise RuntimeError('provider down\nsecond line')
         if prompt == 'cancel me':
@@ -528,6 +552,79 @@ class Script:
         monkeypatch.setattr('pydantic_ai_pax.ui.prompt.terminal.PromptSession', Prompt)
 
 
+async def test_a_background_fork_save_cannot_prune_the_foreground_pending_write_diff(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A fork saving mid-turn must not prune the foreground's pending write: its reloaded turn still carries the diff.
+
+    Not a VCR test: `FunctionModel` drives the turn, with no provider request to record.
+    """
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / 'a.py').write_text('b\n', encoding='utf-8')
+    output = io.StringIO()
+
+    async def turns(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        if any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
+            yield 'Done.'
+        else:
+            yield {
+                0: DeltaToolCall(
+                    name='write_file', json_args=json.dumps({'path': 'a.py', 'content': 'z\n'}), tool_call_id='w1'
+                )
+            }
+
+    class ForkSave(AbstractCapability[None]):
+        async def on_event(self, ctx: RunContext[None], *, event: AgentStreamEvent) -> None:
+            # The fork's save lands once the foreground has recorded the write, before it commits it.
+            if isinstance(event, FunctionToolResultEvent) and self.child and self.child.write_diffs:
+                self.child.write_diffs.commit(self.child.messages)
+
+        child: Session[None, str] | None = None
+
+    listener = ForkSave()
+    shell = create_shell(
+        Agent(
+            FunctionModel(stream_function=turns),
+            deps_type=type(None),
+            capabilities=[FileSystem(root_dir=tmp_path), listener],
+        ),
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=Console(file=output, width=200),
+        settings=None,
+        store=SettingsStore(tmp_path / 'config.db'),
+        builtin_plugins=(),
+        project=ProjectSettings(),
+        headless=True,
+    )
+    listener.child = await shell.fork_session(None, [])
+    shell.session.plugins = shell.run_plugins()
+    result = await shell.session.prompt('overwrite a.py')
+    # Forking after the write turn: a full fork keeps the committed diff, a truncated one drops the write.
+    assert shell.session.write_diffs is not None
+    committed = shell.session.write_diffs.committed_entries()
+    assert 'w1' in committed
+    full = await shell.fork_session(None, list(shell.session.messages))
+    assert full.write_diffs is not None
+    assert full.write_diffs.committed_entries() == committed, 'a full fork keeps the committed write diffs'
+    truncated = await shell.fork_session(None, list(shell.session.messages)[:2])
+    assert truncated.write_diffs is not None
+    assert truncated.write_diffs.committed_entries() == {}, 'a fork without the write drops its diff'
+    [return_part] = [
+        part
+        for message in result.all_messages()
+        for part in message.parts
+        if isinstance(part, ToolReturnPart) and part.tool_call_id == 'w1'
+    ]
+    # The live result carries no diff; the committed entries hold it for transcripts.
+    assert return_part.metadata is None
+    assert shell.session.write_diffs is not None
+    assert 'w1' in shell.session.write_diffs.committed_entries()
+    assert listener.child.write_diffs is not None
+    assert listener.child.write_diffs.committed_entries() == {}
+
+
 async def test_cancelled_turn_takes_forks_down(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     model, output = Model(), io.StringIO()
 
@@ -555,14 +652,16 @@ async def test_shell_passthrough_holds_fork_output(tmp_path: Path, monkeypatch: 
         await model.started.wait()
         return '!make test'
 
-    async def run_shell_command(command: str, *, console: Console, interrupts: object, cwd: Path) -> str:
+    async def run_shell_command(
+        command: str, *, console: Console, interrupts: object, cwd: Path
+    ) -> list[UserPromptPart]:
         # The fork finishes while the command owns the terminal; its output must wait.
         model.release.set()
         for _ in range(20):
             await asyncio.sleep(0.01)
         assert 'FORK #1' not in output.getvalue()
         console.print(f'ran {command}')
-        return f'ran {command}'
+        return [UserPromptPart(f'ran {command}')]
 
     monkeypatch.setattr('pydantic_ai_pax.runtime.session_runtime.run_shell_command', run_shell_command)
 
@@ -774,5 +873,130 @@ async def test_slash_fork_command_end_to_end_and_without_terminal(
         assert shell.session.conversation_id == forked_id
         assert len(shell.session.messages) == 4
         assert shell.session.messages[:2] == original_messages[:2]
+    finally:
+        await shell.close('exit')
+
+
+@pytest.mark.parametrize(
+    ('prompt', 'failing_hook'),
+    [('block', None), ('draft', ForkEnd), ('explode', TurnEnd)],
+    ids=['cancelled', 'fork-end-hook-failed', 'turn-end-hook-failed-after-a-failed-prompt'],
+)
+async def test_an_ended_fork_closes_its_models_and_keeps_no_session_alive(
+    prompt: str,
+    failing_hook: type[HostEvent] | None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Not a VCR test: it checks what an ended fork still keeps alive, which a cassette cannot show."""
+    model = Model()
+    sessions: list[weakref.ref[Session[None, str]]] = []
+    closed: list[str] = []
+
+    async def spawn(_: str | None, history: Sequence[ModelMessage]) -> Session[None, str]:
+        session = Session(Agent(FunctionModel(stream_function=model.respond)), deps=None)
+        sessions.append(weakref.ref(session))
+        close = session.close_models
+
+        async def close_models() -> None:
+            closed.append(prompt)
+            await close()
+
+        monkeypatch.setattr(session, 'close_models', close_models)
+        return session
+
+    async def fire(event: HostEvent) -> None:
+        if failing_hook is not None and isinstance(event, failing_hook):
+            raise RuntimeError('hook broke')
+
+    forks = Forks(console=Console(file=io.StringIO()), history=lambda: [], spawn=spawn, fire=fire)
+    await forks.fork_command([prompt])
+    (record,) = forks.records
+    if prompt == 'block':
+        await model.started.wait()
+        forks.cancel('1')
+    # Recorded without the exception: a captured log record would keep its traceback, and so the session.
+    logged: list[str] = []
+
+    def log(message: str, *args: object) -> None:
+        logged.append(message % args)
+
+    monkeypatch.setattr(logging.getLogger(forks_module.__name__), 'exception', log)
+    await asyncio.gather(record.task, return_exceptions=True)
+    assert logged == ([] if failing_hook is None else ['fork #1 failed reporting its end'])
+    monkeypatch.undo()
+    gc.collect()
+    assert sessions[0]() is None
+    assert closed == [prompt]
+
+
+class SlowForkEnd(Plugin):
+    """Yields once during each `fork_end`, as a plugin saving state would."""
+
+    ends: ClassVar[list[ForkEnd]] = []
+
+    async def on_fork_end(self, event: ForkEnd) -> None:
+        await anyio.lowlevel.checkpoint()
+        self.ends.append(event)
+
+
+@pytest.mark.parametrize(
+    ('prompt', 'fork_ends'),
+    [
+        ('block', ['cancelled']),
+        pytest.param('stubborn', [], id='close timeout cuts off a fork that swallows cancellation'),
+    ],
+)
+async def test_cancelled_loop_lets_forks_finish_their_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, prompt: str, fork_ends: list[str]
+) -> None:
+    """A cancelled `SessionRuntime.loop` lets forks run `fork_end` and `terminal.ended`, bounded by `_CLOSE_TIMEOUT`.
+
+    Not VCR: in-process cancellation of a `FunctionModel` fork, with no provider request to record.
+    """
+    if not fork_ends:
+        monkeypatch.setattr('pydantic_ai_pax.runtime.forks._CLOSE_TIMEOUT', 0)
+    monkeypatch.setattr(SlowForkEnd, 'ends', [])
+    model, output = Model(), io.StringIO()
+    shell = create_shell(
+        Agent(FunctionModel(stream_function=model.respond)),
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=Console(file=output, width=200),
+        settings=None,
+        store=SettingsStore(tmp_path / 'config.db'),
+        builtin_plugins=[PluginSettings(id='slow', factory='tests.pax.test_forks:SlowForkEnd')],
+        project=ProjectSettings(),
+        headless=True,
+    )
+    try:
+        await shell.loader.load_all()
+        await shell.commands.execute_async(f'/fork {prompt}')
+        await model.started.wait()
+        (record,) = shell.forks.records
+
+        reading = anyio.Event()
+
+        async def read_until_cancelled() -> str:
+            reading.set()
+            await anyio.sleep_forever()
+            raise AssertionError  # pragma: no cover
+
+        ended: list[str] = []
+
+        class Ended:
+            def ended(self, runtime: object, reason: str) -> None:
+                ended.append(reason)
+
+        monkeypatch.setattr(shell, '_read_loop', read_until_cancelled)
+        monkeypatch.setattr(shell, 'terminal', Ended())
+        with anyio.CancelScope() as scope:
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(shell.loop)
+                await reading.wait()
+                scope.cancel()
+        assert record.task.done() and record.status == 'cancelled'
+        assert [end.fork.status for end in SlowForkEnd.ends] == fork_ends
+        assert ended == ['error']
     finally:
         await shell.close('exit')

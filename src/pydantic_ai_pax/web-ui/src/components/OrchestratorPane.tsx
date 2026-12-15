@@ -18,16 +18,17 @@ interface Props {
   /** Shows a live session, by its conversation ID, in place of the chat. */
   onOpenSession: (id: string) => void
   onError: (message: string) => void
+  /** Kept by the owner, so switching to a session and back keeps it. */
+  draft: string
+  onDraft: (text: string) => void
 }
 
 const CHAT = { send: orchestrator.send, interrupt: orchestrator.interrupt }
 
 /** The orchestrator chat: its own agent and conversation, which makes workspaces and runs a session in each for you. */
-export function OrchestratorPane({ view, model, connected, onShowSidebar, onOpenSession, onError }: Props) {
+export function OrchestratorPane({ view, model, connected, onShowSidebar, onOpenSession, onError, draft, onDraft }: Props) {
   const { chat, enabled } = view
   const [enabling, setEnabling] = useState(false)
-  // `Composer` leaves its draft to its owner.
-  const [draft, setDraft] = useState('')
   const report = useCallback((error: unknown) => onError(error instanceof Error ? error.message : String(error)), [onError])
   const openWorkspace = useCallback(
     (id: string) =>
@@ -41,7 +42,7 @@ export function OrchestratorPane({ view, model, connected, onShowSidebar, onOpen
   const enable = async () => {
     setEnabling(true)
     try {
-      await api.plugin('workspaces', 'enable')
+      await api.plugin('worktrees', 'enable')
     } catch (error) {
       report(error)
     } finally {
@@ -64,13 +65,14 @@ export function OrchestratorPane({ view, model, connected, onShowSidebar, onOpen
       model={model}
       disabled={!connected}
       placeholder={
-        chat.running ? 'The orchestrator is working…' : fresh ? 'Describe the work for your workspaces' : 'Ask for more, or steer it'
+        chat.running ? 'The orchestrator is working…' : fresh ? 'Describe the work for your workspaces' : 'Ask for more'
       }
       chat={CHAT}
       commands={false}
+      queues={false}
       label="Message the orchestrator"
       draft={draft}
-      onDraft={setDraft}
+      onDraft={onDraft}
       onError={onError}
     />
   )
@@ -106,8 +108,8 @@ export function OrchestratorPane({ view, model, connected, onShowSidebar, onOpen
           </span>
           <h1>The orchestrator runs workspaces</h1>
           <p className="hero-hint">
-            It makes checkouts of a repository, starts a session in each, gives their agents tasks, watches and steers
-            them, and reports back. It needs the workspaces plugin.
+            It makes checkouts of a repository, starts a session in each, gives their agents tasks, watches them, and
+            reports back. It needs the worktrees plugin.
           </p>
           {enableButton}
         </div>
@@ -129,7 +131,7 @@ export function OrchestratorPane({ view, model, connected, onShowSidebar, onOpen
               composer
             ) : (
               <div className="orchestrator-off-bar">
-                <span>The workspaces plugin is off, so the orchestrator cannot work.</span>
+                <span>The worktrees plugin is off, so the orchestrator cannot work.</span>
                 {enableButton}
               </div>
             )}

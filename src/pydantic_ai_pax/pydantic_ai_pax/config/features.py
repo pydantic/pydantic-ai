@@ -29,10 +29,14 @@ SUPPORTED_FEATURES: frozenset[str] = frozenset(
         'compaction-background',
         'compaction-threshold-tokens',
         'compaction-search-history',
+        'compaction-reset',
+        'compaction-native',
         'mcp-defer-loading',
+        'mcp-authority',
         'aoe-titles',
         'sandbox-bubblewrap',
         'repo-context-global-files',
+        'terminal-status-osc',
     }
 )
 """Feature names this build implements. Add a name in the change that adds the code behind it."""

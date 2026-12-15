@@ -29,6 +29,7 @@ from pydantic_ai.messages import (
     post_compaction_window,
 )
 from pydantic_ai.tools import AgentDepsT, RunContext, ToolDefinition, ToolSelector
+from pydantic_ai_harness._code_tools import check_native_capabilities
 from pydantic_ai_harness._combine import one_per_id
 
 # From `_monty_exec`, whose guarded import names the `code-mode` extra when `pydantic-monty` is missing.
@@ -51,7 +52,6 @@ from pydantic_ai_harness.code_mode._toolset import (
     as_os_handler,
     check_external_modules,
     downgrade_read_write_mounts,
-    in_durable_execution,
     monty_sandbox_from_url,
 )
 from pydantic_ai_harness.tool_bridge import ToolBridge
@@ -100,7 +100,8 @@ class CodeMode(AbstractCapability[AgentDepsT]):
 
     Pass a list of tool names or a callable predicate to `tools` to split the
     toolset: matching tools become callables inside the sandbox, and the rest
-    stay visible to the model as normal tool calls.
+    stay visible to the model as normal tool calls. List capability classes in
+    `native_capabilities` to keep all of their tools native without naming them.
 
     ```python
     from pydantic_ai import Agent
@@ -152,6 +153,14 @@ class CodeMode(AbstractCapability[AgentDepsT]):
     """
 
     _: KW_ONLY
+    native_capabilities: Sequence[type[AbstractCapability[Any]]] = ()
+    """Capability classes whose tools stay regular tool calls, whatever `tools` selects.
+
+    A tool matches when the capability that contributed it, or one it wraps (as `PrefixTools` does), is an
+    instance of a listed class. A deferred `CombinedCapability` contributes its children's tools itself, so
+    list the group's own class to keep them native. Takes classes, so an agent spec can't set it.
+    """
+
     max_retries: int = 3
     """Maximum number of retries for the `run_code` tool (syntax errors count as retries)."""
 
@@ -224,8 +233,8 @@ class CodeMode(AbstractCapability[AgentDepsT]):
 
     `None` applies a 30-second execution and 256 MiB heap backstop. `max_duration_seconds` is per
     snippet: no single `run_code` snippet runs longer than it, and it is not a run-wide budget.
-    `'unlimited'` removes the time and memory caps, but Monty's finite suspension budget still
-    applies. Set `max_suspensions` to bound cumulative host interactions across consecutive snippets.
+    `'unlimited'` removes the time and memory caps, but Monty's finite suspension and recursion
+    caps still apply. Set `max_suspensions` to bound cumulative host interactions across consecutive snippets.
     """
 
     allow_final_output: bool = False
@@ -351,6 +360,7 @@ class CodeMode(AbstractCapability[AgentDepsT]):
                 f"`speculate` accepts a list of tool names or the string 'declared', not {self.speculate!r}. "
                 'To allowlist one tool, pass a one-element list.'
             )
+        check_native_capabilities(self.native_capabilities)
 
     @classmethod
     def from_spec(
@@ -431,7 +441,8 @@ class CodeMode(AbstractCapability[AgentDepsT]):
         if self.eager:
             return EagerCodeModeToolset(
                 wrapped=toolset,
-                tool_selector=self.tools,
+                tools=self.tools,
+                native_capabilities=self.native_capabilities,
                 max_retries=self.max_retries,
                 max_tool_calls=self.max_tool_calls,
                 resource_limits=self.resource_limits,
@@ -448,7 +459,8 @@ class CodeMode(AbstractCapability[AgentDepsT]):
             )
         return CodeModeToolset(
             wrapped=toolset,
-            tool_selector=self.tools,
+            tools=self.tools,
+            native_capabilities=self.native_capabilities,
             max_retries=self.max_retries,
             max_tool_calls=self.max_tool_calls,
             resource_limits=self.resource_limits,
@@ -518,7 +530,7 @@ class CodeMode(AbstractCapability[AgentDepsT]):
         execution, where overlapping non-deterministic work with the stream has no place in a
         replayed workflow.
         """
-        toolset = None if in_durable_execution(ctx) else CodeModeToolset.from_run_context(ctx)
+        toolset = None if ctx.durability.active else CodeModeToolset.from_run_context(ctx)
         async for event in stream:
             yield event
             if toolset is not None:

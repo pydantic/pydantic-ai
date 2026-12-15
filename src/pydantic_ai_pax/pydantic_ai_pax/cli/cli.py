@@ -105,6 +105,69 @@ def _list_live_sessions() -> None:
         print('No live sessions.')
 
 
+async def _live_target(target: str) -> tuple[Path, str]:
+    """The socket of the one live session `target` names by ID prefix or conversation ID, and the ID to send to.
+
+    A conversation ID stays the target, so a session that resumed another conversation meanwhile refuses it.
+    """
+    from pydantic_ai_pax.runtime.live_registry import ControlProtocolError, listing
+
+    matches = [
+        (record, session)
+        for record in await listing()
+        for session in record.sessions
+        if target and (session.id.startswith(target) or session.conversation_id == target)
+    ]
+    if len(matches) != 1:
+        raise ControlProtocolError(
+            f'{"Several live sessions match" if matches else "No live session matches"} {target!r}'
+        )
+    record, session = matches[0]
+    return Path(record.socket), target if target == session.conversation_id else session.id
+
+
+def _sender(name: str) -> str:
+    if not 1 <= len(name) <= 64:
+        raise argparse.ArgumentTypeError('a sender name is 1-64 characters')
+    return name
+
+
+def _send_to_live_session(arguments: list[str]) -> None:
+    """`pax sessions send TARGET TEXT`: message a live session, whose model reads it as a peer's words."""
+    from pydantic_ai_pax.runtime.live_registry import ControlProtocolError, SendRequest, request
+    from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
+
+    parser = argparse.ArgumentParser(
+        prog='pax sessions send',
+        description="Message a live session. Its model reads the message as a peer's words, never as its user's.",
+    )
+    parser.add_argument('target', help='A session ID prefix, as `pax sessions` lists it, or its conversation ID')
+    parser.add_argument('text', help='The message; - reads it from stdin')
+    parser.add_argument('--steer', action='store_true', help='Deliver it to a running turn at its next model request')
+    parser.add_argument(
+        '--as',
+        dest='sender',
+        default='cli',
+        type=_sender,
+        help='The name the message is from, 1-64 characters (default: cli)',
+    )
+    args = parser.parse_args(arguments)
+    if sys.platform == 'win32':
+        raise SystemExit('`pax sessions` requires Unix sockets.')
+    text = sys.stdin.read().rstrip('\n') if args.text == '-' else args.text
+
+    async def send() -> str:
+        socket, target = await _live_target(args.target)
+        frame = SendRequest(session=target, text=text, sender=args.sender, steer=args.steer)
+        reply = await request(socket, frame)
+        return reply.delivered if reply.waiting_for is None else f'{reply.delivered}, waiting for {reply.waiting_for}'
+
+    try:
+        print(terminal_text(asyncio.run(send()), keep=''))
+    except (ControlProtocolError, OSError, ValueError) as exc:
+        raise SystemExit(terminal_text(str(exc), keep='')) from exc
+
+
 def _unique_prefixes(identifiers: set[str]) -> dict[str, str]:
     """The shortest prefix of each ID, from eight characters up, that no other ID shares."""
     prefixes: dict[str, str] = {}
@@ -118,7 +181,7 @@ def _unique_prefixes(identifiers: set[str]) -> dict[str, str]:
     return prefixes
 
 
-def run(*, splash: Splash | None = None) -> None:
+def run(*, splash: Splash | None = None, launcher_env: dict[str, str | None] | None = None) -> None:
     """Parse explicit overrides without replacing persisted preferences."""
     parser = argparse.ArgumentParser(description='Pax: streaming Pydantic AI terminal')
     _add_resume_flags(parser)
@@ -221,6 +284,11 @@ def run(*, splash: Splash | None = None) -> None:
         metavar='NAME[@PROFILE]',
         help='Sign in to NAME, or pick a sign-in, then exit; also after acp, which ACP clients run to sign in',
     )
+    parser.add_argument(
+        '--stock',
+        action='store_true',
+        help='With acp, serve the stock agent alone without saved or drop-in plugins',
+    )
     parser.add_argument('--version', action='store_true', help='Print the installed Pax version and exit')
     parser.add_argument('--request-limit', type=int)
     parser.add_argument('--database', type=Path, help='Settings database location')
@@ -240,9 +308,12 @@ def run(*, splash: Splash | None = None) -> None:
     _resume_source(args)
     _validate_args(args, parser)
     if args.command == 'sessions':
-        _list_live_sessions()
+        if args.arguments:
+            _send_to_live_session(args.arguments[1:])
+        else:
+            _list_live_sessions()
         return
-    _launch(args, parser, splash)
+    _launch(args, parser, splash, launcher_env=launcher_env)
 
 
 def _only_plugins(args: argparse.Namespace, *, handed_over: str | None) -> frozenset[str] | None:
@@ -278,7 +349,22 @@ def _import_agent(args: argparse.Namespace) -> 'tuple[AbstractAgent[object, obje
     return imported.agent, imported.deps, imported.spec_model
 
 
-def _launch(args: argparse.Namespace, parser: argparse.ArgumentParser, splash: Splash | None) -> None:
+def _restore_acp_config_dir_env(args: argparse.Namespace, launcher_env: dict[str, str | None] | None) -> None:
+    """Restore launcher config-directory variables before `pax acp` builds its settings store."""
+    if args.command != 'acp' or launcher_env is None:
+        return
+    from pydantic_ai_pax.cli import config_env
+
+    config_env.restore_config_dir_env(launcher_env)
+
+
+def _launch(
+    args: argparse.Namespace,
+    parser: argparse.ArgumentParser,
+    splash: Splash | None,
+    *,
+    launcher_env: dict[str, str | None] | None = None,
+) -> None:
     """Run the parsed command, or start the session it asks for."""
     try:
         with _frozen_imports(enabled=splash is not None):
@@ -292,6 +378,7 @@ def _launch(args: argparse.Namespace, parser: argparse.ArgumentParser, splash: S
     finally:
         if splash is not None:
             splash.stop()
+    _restore_acp_config_dir_env(args, launcher_env)
     _resolve_paths(args)
     _held = hold_environment()  # Open until exit, so `/update` elsewhere does not replace the code this one runs.
     # Popped so tools and later launches never see them, and the model never reads the web token.
@@ -310,10 +397,8 @@ def _launch(args: argparse.Namespace, parser: argparse.ArgumentParser, splash: S
             print(_run_command(args, store))
             return
         if args.update:
-            settings = _settings_for(store, model=None, request_limit=None)(
-                load_project_settings(Path.cwd(), store=store)
-            )
-            raise SystemExit(asyncio.run(_update(settings.update_channel)))
+            # `updates.channel` is user-only, so the project file here is not read.
+            raise SystemExit(asyncio.run(_update(store.load().update_channel)))
         agent_folder = _agent_folder(args)
         # Where the shell that runs the resume command is, also after `/update` restarted Pax elsewhere.
         launch_folder = os.environ.pop(_RELAUNCH_LAUNCH_FOLDER, str(Path.cwd().resolve()))
@@ -535,9 +620,10 @@ def _ran_without_a_session(args: argparse.Namespace, store: 'SettingsStore') -> 
 
 
 def _serve_acp(args: argparse.Namespace, store: 'SettingsStore') -> None:
-    """`pax acp`: serve the stock agent over ACP on stdio, on the model `-m`, `PAX_MODEL`, or your settings name it.
+    """`pax acp`: serve Pax over ACP on stdio, on the model `-m`, `PAX_MODEL` (or `CLAI_MODEL`), or your settings name it.
 
-    Like `open_stock_agent`, it reads no `.pax/settings.json`: each ACP session opens a folder of its own.
+    Reads no `.pax/settings.json`: each ACP session opens a folder of its own.
+    With `--stock`, serves `open_stock_agent` without saved or drop-in plugins.
     """
     from pydantic_ai.usage import UsageLimits
     from pydantic_ai_pax.cli.acp import serve_acp
@@ -549,15 +635,20 @@ def _serve_acp(args: argparse.Namespace, store: 'SettingsStore') -> None:
     settings = _settings_for(store, model=model, request_limit=args.request_limit)(ProjectSettings())
     if settings.model is None:
         raise ValueError('Choose a model with -m PROVIDER:NAME')
-    if chain_name(settings.model) is not None:
+    if args.stock and chain_name(settings.model) is not None:
         # `open_stock_agent` resolves models without your settings database, where chains are saved.
-        raise ValueError(f'{command_name()} acp cannot run {settings.model}; choose a model with -m PROVIDER:NAME')
+        raise ValueError(
+            f'{command_name()} acp --stock cannot run {settings.model}; choose a model with -m PROVIDER:NAME'
+        )
     asyncio.run(
         serve_acp(
             workspace=Path.cwd(),
             model=settings.model,
             store=store,
             usage_limits=UsageLimits(request_limit=settings.request_limit),
+            settings=settings,
+            stock=args.stock,
+            launch_plugins=args.plugin,
         )
     )
 
@@ -990,7 +1081,7 @@ def _resume_source(args: argparse.Namespace) -> None:
 
 def _validate_session_listing(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
     if args.command == 'sessions' and (
-        args.arguments
+        args.arguments[:1] not in ([], ['send'])
         or args.model is not None
         or args.prompt is not None
         or args.request_limit is not None
@@ -999,11 +1090,13 @@ def _validate_session_listing(args: argparse.Namespace, parser: argparse.Argumen
         or args.port is not None
         or args.token_file is not None
     ):
-        parser.error('`sessions` does not accept arguments or chat/settings options')
+        parser.error('`sessions` takes only `send` and no chat or settings options')
 
 
 def _validate_acp_args(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
-    """`pax acp` takes the model, request limit, and settings database; the client opens and runs every session."""
+    """`pax acp` takes the model, request limit, settings database, `--plugin`, and `--stock`."""
+    if args.stock and args.command != 'acp':
+        parser.error('--stock can only be combined with acp')
     if args.command == 'acp' and (
         args.prompt is not None
         or args.web
@@ -1014,17 +1107,18 @@ def _validate_acp_args(args: argparse.Namespace, parser: argparse.ArgumentParser
         or args.fork_session
         or args.worktree is not None
         or args.agent is not None
-        or args.plugin
         or args.minimal
     ):
         parser.error(
             '`acp` cannot be combined with --prompt, --web, --update, --resume, --continue, --session-id, '
-            '--fork-session, --worktree, --agent, --plugin, or --minimal'
+            '--fork-session, --worktree, --agent, or --minimal'
         )
+    if args.stock and args.plugin:
+        parser.error('--plugin cannot be combined with --stock')
 
 
 def _validate_login_args(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
-    """`--login` alone, or after `acp`, whose `-m` and `--request-limit` it ignores, as a client may append it."""
+    """`--login` alone, or after `acp`, whose options it ignores, as a client may append it."""
     if args.login is not None and (
         args.command not in (None, 'acp')
         or args.prompt is not None
@@ -1036,11 +1130,12 @@ def _validate_login_args(args: argparse.Namespace, parser: argparse.ArgumentPars
         or args.fork_session
         or args.worktree is not None
         or args.agent is not None
-        or args.plugin
+        or (args.plugin and args.command != 'acp')
         or args.minimal
     ):
         parser.error(
-            '--login can only be combined with acp, --model, --request-limit, and --database: it signs in and exits'
+            '--login can only be combined with acp (with --stock or --plugin), --model, --request-limit, and'
+            ' --database: it signs in and exits'
         )
 
 
@@ -1054,15 +1149,19 @@ def _validate_args(args: argparse.Namespace, parser: argparse.ArgumentParser) ->
     _validate_login_args(args, parser)
     _validate_acp_args(args, parser)
     _validate_session_listing(args, parser)
-    if args.command and (
-        args.resume is not None
-        or args.continue_session
-        or args.worktree is not None
-        or args.agent is not None
-        or args.session_id is not None
-        or args.fork_session
-        or args.minimal
-        or args.plugin
+    if (
+        args.command
+        and args.command != 'acp'
+        and (
+            args.resume is not None
+            or args.continue_session
+            or args.worktree is not None
+            or args.agent is not None
+            or args.session_id is not None
+            or args.fork_session
+            or args.minimal
+            or args.plugin
+        )
     ):
         parser.error(
             '--resume, --continue, --session-id, --fork-session, --worktree, --agent, --minimal, and --plugin cannot be'

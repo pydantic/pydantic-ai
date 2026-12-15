@@ -324,21 +324,38 @@ def test_support_agent():
 A [UI adapter](ui/overview.md) turns a request from your frontend into an agent run and streams its text, thinking and tool calls back over the [AG-UI](ui/ag-ui.md) or [Vercel AI](ui/vercel-ai.md) protocol, from FastAPI or any Starlette app:
 
 ```python {title="production_frontend.py"}
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from starlette.requests import Request
 from starlette.responses import Response
 
 from pydantic_ai import Agent
+from pydantic_ai.conversation_store import InMemoryConversationStore
 from pydantic_ai.ui.vercel_ai import VercelAIAdapter
 
 agent = Agent('{{ anthropic:medium }}')
 app = FastAPI()
+store = InMemoryConversationStore()  # use a database-backed store in production
+
+
+def authenticated_user_id(request: Request) -> str:
+    """Replace with your own authentication: return the signed-in user's stable ID, or reject the request."""
+    raise HTTPException(status_code=401)
 
 
 @app.post('/chat')
 async def chat(request: Request) -> Response:
-    return await VercelAIAdapter.dispatch_request(request, agent=agent)
+    user_id = authenticated_user_id(request)  # the signed-in user, never an ID the client sends
+    return await VercelAIAdapter.dispatch_request(
+        request,
+        agent=agent,
+        conversation_store=store,  # (1)!
+        conversation_scope=user_id,
+    )
 ```
+
+1. The default `request_limit` of 50 counts model requests across the whole conversation, not each turn, and a failed run isn't saved, so a conversation that reaches it can't continue. Pass `usage_limits` sized for a whole chat; see [Usage limits](ui/overview.md#saving-to-a-conversation-store). Whether the default should cap a whole stored conversation is an open question: [#16915](https://github.com/pydantic/pydantic-ai/issues/16915).
+
+The `conversation_store` keeps the history on the server, which we recommend: the client then only supplies its new turn, instead of a whole history it could have edited.
 
 Approvals for [deferred tools](#approval) travel over the same stream. The adapter endpoint is not an authentication boundary: run it inside your own authenticated route, as the [trust model for client-submitted messages](ui/overview.md#trust-model-for-client-submitted-messages) explains. For a durable run or a background job, the endpoint starts the run elsewhere and [streams its events back](ui/overview.md#running-the-agent-elsewhere). [Interfaces](interfaces.md) lists every other way to serve an agent; the built-in [web chat UI](web.md) is for local development, not production.
 

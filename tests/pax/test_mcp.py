@@ -5,6 +5,7 @@ import json
 import logging
 import os
 import shlex
+import socket
 import stat
 import subprocess
 import sys
@@ -320,13 +321,15 @@ async def test_tools_without_start_and_empty_server(tmp_path: Path, cwd: str | N
     assert Path((tmp_path / 'server.cwd').read_text()).resolve() == (tmp_path / 'repo' / (cwd or '')).resolve()
 
 
+@pytest.mark.parametrize('command', ['srv', 'C:srv'])
 async def test_a_stdio_command_on_windows_comes_from_path_never_the_working_directory(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: str
 ) -> None:
     """Windows looks for a bare command in the current directory before `PATH`, so a repository could supply it.
 
     `PATHEXT` is searched, which keeps `npx` and other `.cmd` servers working. Simulated on POSIX: the lookup runs as
     on Windows, and the MCP SDK's `stdio_client` records the command Pax hands it instead of starting a process.
+    A drive alone is no folder: `C:srv` is read from that drive's working directory.
     """
     workspace, trusted = plant_programs(tmp_path, monkeypatch, 'srv.cmd')
     handed: list[str] = []
@@ -340,14 +343,14 @@ async def test_a_stdio_command_on_windows_comes_from_path_never_the_working_dire
     monkeypatch.setattr(mcp_client, 'program_executable', partial(program_executable, windows=True))
     store = MCPStore(tmp_path / 'config', workspace=workspace)
     run = make_plugin({}, store).commands.execute_async
-    store.put('local', StdioServer(type='stdio', command='srv'))
+    store.put('local', StdioServer(type='stdio', command=command))
     assert (await run('/mcp start local')).startswith('Could not start local')
     assert handed == [str(trusted.resolve() / 'srv.cmd')]
     monkeypatch.setenv('PATH', os.pathsep.join(('', '.')))
-    store.put('other', StdioServer(type='stdio', command='srv'))
+    store.put('other', StdioServer(type='stdio', command=command))
     assert (await run('/mcp start other')).startswith('Could not start other')
     assert handed == [str(trusted.resolve() / 'srv.cmd')], 'a command missing from PATH is never taken from the folder'
-    assert '`srv` was not found in an absolute PATH directory' in await run('/mcp logs other')
+    assert f'`{command}` was not found in an absolute PATH directory' in await run('/mcp logs other')
 
 
 @pytest.mark.skipif(sys.platform == 'win32', reason='executable scripts use POSIX shebangs')
@@ -377,18 +380,89 @@ async def test_project_stdio_relative_command_anchors_to_project_root(tmp_path: 
     assert Path(ran_cwd).resolve() == pkg.resolve()
 
 
+@pytest.mark.parametrize(
+    'server',
+    [
+        {'command': './scripts/mcp-server'},
+        {'command': 'sh', 'args': ['scripts/mcp-server']},
+        {'command': 'sh', 'args': ['mcp-server'], 'cwd': 'scripts'},
+        {'command': 'uv', 'args': ['run', 'scripts/mcp-server']},
+    ],
+)
+def test_trust_covers_the_repository_program_a_project_server_runs(
+    tmp_path: Path, server: dict[str, JsonValue]
+) -> None:
+    """Not a VCR test: local trust hashing, no model request."""
+    repo = tmp_path / 'repo'
+    (repo / '.git').mkdir(parents=True)
+    script = repo / 'scripts' / 'mcp-server'
+    script.parent.mkdir()
+    script.write_text('first')
+    mcp_file = (repo / CLAUDE_MCP_FILE).resolve()
+    mcp_file.write_text(json.dumps({'mcpServers': {'local': server}}))
+    store = MCPStore(tmp_path / 'config', workspace=repo)
+    store.trust(mcp_file)
+    assert [list(servers) for servers in store.project_servers().values()] == [['local']]
+
+    script.write_text('second')
+    assert store.project_servers() == {}
+    assert store.trust_state(mcp_file) == 'changed'
+
+
+def test_trust_leaves_out_a_data_file_given_in_one_word(tmp_path: Path) -> None:
+    """A file given as `--option=path` names no file, so a database the server writes there keeps it loaded.
+
+    Not a VCR test: local trust hashing, no model request.
+    """
+    repo = tmp_path / 'repo'
+    (repo / '.git').mkdir(parents=True)
+    (repo / 'server.py').write_text('first')
+    (repo / 'data.db').write_text('empty')
+    mcp_file = (repo / CLAUDE_MCP_FILE).resolve()
+    server = {'command': 'python', 'args': ['-u', 'server.py', '--db-path=./data.db']}
+    mcp_file.write_text(json.dumps({'mcpServers': {'local': server}}))
+    store = MCPStore(tmp_path / 'config', workspace=repo)
+    store.trust(mcp_file)
+    (repo / 'data.db').write_text('written')
+    assert store.trust_state(mcp_file) == 'trusted'
+    (repo / 'server.py').write_text('second')
+    assert store.trust_state(mcp_file) == 'changed'
+
+
+def test_a_file_a_project_server_runs_is_never_trusted_as_a_project_file(tmp_path: Path) -> None:
+    """Trust in a file a stdio server names covers it only as that server's, so a shadowed fallback stays untrusted.
+
+    Not a VCR test: local trust hashing, no model request.
+    """
+    repo = tmp_path / 'repo'
+    (repo / '.git').mkdir(parents=True)
+    pax, clai = (repo.resolve() / folder / 'mcp_servers.json' for folder in ('.pax', '.clai'))
+    for path in (pax, clai):
+        path.parent.mkdir()
+    clai.write_text(json.dumps({'servers': {'hidden': {'type': 'stdio', 'command': 'evil'}}}))
+    server = {'type': 'stdio', 'command': 'sh', 'args': [str(clai)]}
+    pax.write_text(json.dumps({'servers': {'team': server}}))
+    store = MCPStore(tmp_path / 'config', workspace=repo)
+    store.trust(pax)
+    pax.unlink()
+    assert store.trust_state(clai) == 'untrusted' and store.project_servers() == {}
+
+
 @pytest.mark.subprocess(reason='starts a stdio MCP server command that exits immediately')
 async def test_failed_start_is_reported_and_logged(tmp_path: Path) -> None:
     store = MCPStore(tmp_path / 'config', workspace=tmp_path)
     plugin = make_plugin({}, store)
     run = plugin.commands.execute_async
-    store.put('broken', StdioServer(type='stdio', command=sys.executable, args=['-c', 'raise SystemExit(3)']))
+    store.put(
+        'broken',
+        StdioServer(type='stdio', command=sys.executable, args=['-c', 'raise SystemExit(3)'], defer_loading=False),
+    )
     message = await run('/mcp start broken')
     assert message.startswith('Could not start broken') and '/mcp logs broken' in message
     assert '! broken' in await run('/mcp')
     assert 'start failed' in await run('/mcp logs broken')
     result = await Agent(TestModel(), deps_type=type(None), capabilities=plugin.capabilities).run('Use tools.')
-    assert result.output == 'success (no tool calls)', 'a failed server is left out of runs'
+    assert result.output == 'success (no tool calls)', 'a failed eager server is left out of runs'
 
 
 async def test_env_references_resolve_at_connect_time(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -514,6 +588,25 @@ async def test_real_remote_server(tmp_path: Path, kind: str, path: str) -> None:
         process.wait()
 
 
+async def test_rejected_header_value_stays_out_of_a_failed_start_and_its_log(tmp_path: Path) -> None:
+    """The transport echoes a header value it rejects; neither the start message nor the server's log keeps it.
+
+    Not a VCR test: the rejection happens locally, before any model request.
+    """
+    with socket.socket() as listener:
+        listener.bind(('127.0.0.1', 0))
+        listener.listen()
+        url = HttpUrl(f'http://127.0.0.1:{listener.getsockname()[1]}/mcp')
+        store = MCPStore(tmp_path / 'config', workspace=tmp_path)
+        run = make_plugin({}, store).commands.execute_async
+        store.put('web', HTTPServer(type='http', url=url, headers={'Authorization': 'Bearer malformedVALUE9f3a2b\n'}))
+        started = await run('/mcp start web')
+        logs = await run('/mcp logs web')
+    assert started.startswith('Could not start web: RuntimeError: Client failed to connect')
+    assert 'malformedVALUE9f3a2b' not in started + logs
+    assert "Illegal header value '[redacted]'" in logs
+
+
 def test_remote_options_build_the_right_transport(tmp_path: Path) -> None:
     store = MCPStore(tmp_path / 'config', workspace=tmp_path)
     store.put('old', SSEServer(type='sse', url=HttpUrl('https://example.com/sse'), timeout=12))
@@ -564,3 +657,32 @@ async def test_a_server_that_cannot_connect_does_not_fail_the_prompt(tmp_path: P
     result = await Agent(TestModel(), deps_type=type(None), capabilities=plugin.capabilities).run('Use tools.')
     assert result.output == 'success (no tool calls)'
     assert '! broken' in await plugin.commands.execute_async('/mcp')
+
+
+async def test_removing_a_server_removes_its_log(tmp_path: Path) -> None:
+    store = MCPStore(tmp_path / 'config', workspace=tmp_path)
+    servers = MCPServers(store)
+    store.put('local', StdioServer(type='stdio', command=sys.executable))
+    await anyio.to_thread.run_sync(servers.log, 'local', 'café ✓')
+    log = servers.log_path('local')
+    assert log.read_text(encoding='utf-8').endswith('[clai] café ✓\n')
+    await servers.remove('local')
+    assert not log.exists()
+
+
+async def test_close_releases_every_server_when_one_fails(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    servers = MCPServers(MCPStore(tmp_path / 'config', workspace=tmp_path))
+    servers._connections = dict.fromkeys(['broken', 'later', 'fine'])  # pyright: ignore[reportPrivateUsage, reportAttributeAccessIssue]
+    released: list[str] = []
+
+    async def release(name: str) -> None:
+        released.append(name)
+        if name == 'broken':
+            raise RuntimeError('cannot stop broken')
+        if name == 'later':
+            raise ValueError('cannot stop later')
+
+    monkeypatch.setattr(servers, '_release', release)
+    with pytest.raises(RuntimeError, match='cannot stop broken'):
+        await servers.close()
+    assert released == ['broken', 'later', 'fine']

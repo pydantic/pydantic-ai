@@ -3314,18 +3314,53 @@ def test_tool_call_result_nested_return_cannot_widen_the_record(nested_record: s
         assert type(loaded.result.return_value[0]) is dict
 
 
-def test_journal_written_before_records_loads_completely():
-    """A journal entry an earlier worker wrote has no record, and still decodes with every file it held.
+@pytest.mark.parametrize('shape', ['top-level', 'list', 'nested'])
+def test_journal_written_before_records_loads_like_any_other_history(shape: str):
+    """A journal entry an earlier worker wrote has no record, and decodes as history saved before records does.
 
-    The application's own worker wrote it, so a run in flight across an upgrade keeps its tool results.
+    Only an HTTP(S) URL is rebuilt as a file, with `force_download` reset. A provider file URL or an
+    uploaded file comes back as the mapping it was journaled as.
     """
+    local = ImageUrl('https://example.com/chart.png', force_download='allow-local', media_type='image/png')
+    others: list[FileUrl | UploadedFile] = [
+        DocumentUrl('s3://bucket/report.pdf'),
+        DocumentUrl('gs://bucket/report.pdf'),
+        UploadedFile('file-1', 'openai'),
+    ]
+    content = {
+        'top-level': local,
+        'list': [local, *others],
+        'nested': {'outer': {'files': [local, *others]}},
+    }[shape]
+    journaled = _CALL_TOOL_RESULT_ADAPTER.dump_python(_ToolReturn(result=content), mode='json')
+    assert journaled['content_file_digests']
+    del journaled['content_file_digests']
+
+    loaded = JSON_CODEC.load(CallToolResult, journaled).result
+
+    expected_local = ImageUrl('https://example.com/chart.png', media_type='image/png', identifier=local.identifier)
+    if shape == 'top-level':
+        assert loaded == expected_local
+        assert loaded.force_download is False
+        return
+    files = loaded if shape == 'list' else loaded['outer']['files']
+    assert files == [expected_local, *(_dumped_file(item) for item in others)]
+    assert files[0].force_download is False
+    assert [type(item) for item in files[1:]] == [dict, dict, dict]
+
+
+def test_journal_with_a_record_keeps_its_files():
+    """A journal entry written with its record decodes every file it held, and its file-shaped data as data."""
     files: list[FileUrl | UploadedFile] = [
         UploadedFile('file-1', 'openai'),
         DocumentUrl('s3://bucket/report.pdf'),
-        ImageUrl('https://example.com/chart.png', force_download=True),
+        ImageUrl('https://example.com/chart.png', force_download='allow-local'),
     ]
-    result = _ToolReturn(result=files)
-    journaled = _CALL_TOOL_RESULT_ADAPTER.dump_python(result, mode='json')
-    del journaled['content_file_digests']
+    lookalike = _dumped_file(UploadedFile('file-2', 'openai'))
+    result = _ToolReturn(result={'files': files, 'rows': [lookalike]})
 
-    assert JSON_CODEC.load(CallToolResult, journaled) == result
+    loaded = JSON_CODEC.load(CallToolResult, JSON_CODEC.dump(CallToolResult, result))
+
+    assert loaded == result
+    assert loaded.result['files'][2].force_download == 'allow-local'
+    assert type(loaded.result['rows'][0]) is dict

@@ -28,12 +28,17 @@ from pydantic_ai_harness.deny_unanswered import DenyUnanswered
 from pydantic_ai_harness.permissions import PermissionDecision, PermissionMode, PermissionRequest, Permissions
 from pydantic_ai_harness.plan_mode import PlanMode
 from pydantic_ai_pax import DEFAULT_PLUGINS
-from pydantic_ai_pax.builtin_plugins.browser import DESCRIPTION, BrowserPlugin, install_chromium_command
+from pydantic_ai_pax.builtin_plugins.browser import (
+    DESCRIPTION,
+    BrowserPlugin,
+    BrowserSettings,
+    install_chromium_command,
+)
 from pydantic_ai_pax.commands import Commands
 from pydantic_ai_pax.config import PERMISSIONS_SETTING, PluginSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.plugins import PluginHost, SessionStart, load_plugin
-from pydantic_ai_pax.plugins.loader import PluginError, PluginLoader
+from pydantic_ai_pax.plugins import PluginError, PluginHost, SessionStart, load_plugin
+from pydantic_ai_pax.plugins.loader import PluginLoader
 from pydantic_ai_pax.runtime.permissions import TOOL_UNANSWERED, approval_handler, session_permissions, unattended_only
 from tests.conftest import try_import
 from tests.function_model_prefix import TOOLS_CHANGE_MID_RUN
@@ -199,6 +204,27 @@ async def test_without_the_extra_enabling_names_the_install_command_and_the_laun
     assert install in output.getvalue()
     assert relaunched.capabilities() == []
     await relaunched.close('exit')
+
+
+async def test_the_install_command_keeps_the_extras_pax_was_installed_with(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def not_installed(name: str) -> None:
+        return None
+
+    monkeypatch.setattr(browser_module, 'find_spec', not_installed)
+    environment = tmp_path / 'pydantic-ai-pax'
+    environment.mkdir()
+    (environment / 'uv-receipt.toml').write_text(
+        '[tool]\nrequirements = [{ name = "pydantic-ai-pax", extras = ["groq"] }]\n', encoding='utf-8'
+    )
+    monkeypatch.setattr(sys, 'prefix', str(environment))
+    plugins = loader(tmp_path, io.StringIO())
+    await plugins.load_all()
+    with pytest.raises(PluginError, match='needs Playwright') as raised:
+        await plugins.enable('browser')
+    assert "uv tool install 'pydantic-ai-pax[groq,playwright]'" in str(raised.value)
+    await plugins.close('exit')
 
 
 @needs_playwright
@@ -529,3 +555,29 @@ async def test_file_and_non_http_urls_are_refused_even_with_block_private_addres
         'Error: file: URLs are not allowed: file:///etc/passwd',
         'Error: unsupported URL scheme: javascript: javascript:alert(1)',
     ]
+
+
+def test_settings_menu_edits_every_setting() -> None:
+    """Not a VCR test: it pins local settings-menu rows and edits, with no model or network call."""
+    host = _host()
+    menu = BrowserPlugin[None].from_host(host).settings_menu()
+    assert menu is not None
+    source = menu.source
+    rows = {row.key: row for row in source.rows()}
+    assert list(rows) == list(BrowserSettings.model_fields)
+    assert source.current(rows['allowed_domains']) == rows['allowed_domains'].default
+    assert source.problem(rows['headless'], 'maybe') is not None
+    source.apply(rows['allowed_domains'], 'example.com, docs.python.org')
+    assert source.current(rows['allowed_domains']) == 'example.com, docs.python.org'
+    source.apply(rows['block_private_addresses'], 'false')
+    source.apply(rows['headless'], 'false')
+    source.apply(rows['chromium_sandbox'], 'false')
+    assert host.settings(BrowserSettings) == BrowserSettings(
+        headless=False,
+        chromium_sandbox=False,
+        allowed_domains=['example.com', 'docs.python.org'],
+        block_private_addresses=False,
+    )
+    for row in rows.values():
+        source.reset(row)
+    assert host.settings(BrowserSettings) == BrowserSettings()
