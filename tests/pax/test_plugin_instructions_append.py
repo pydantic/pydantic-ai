@@ -859,6 +859,7 @@ async def test_failed_shared_attach_rolls_back_the_follower(tmp_path: Path, monk
 
 
 async def test_settings_setup_failure_suspends_a_mid_conversation_plugin(tmp_path: Path) -> None:
+    """The injected setup error suspends the plugin before the next request, so a cassette cannot reproduce it."""
     _, [session] = live(tmp_path)
     await session.loader.load_all()
     await session.prompt('Before')
