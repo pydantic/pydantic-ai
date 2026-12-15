@@ -377,6 +377,28 @@ Instructions are recorded under `gen_ai.system_instructions` as one text part pe
 ]
 ```
 
+A part a capability enqueued, a [`CapabilityPart`][pydantic_ai.messages.CapabilityPart], carries `pydantic_ai.part` on each message part it renders to, saying who it came from:
+
+- its `kind`
+- the `capability_id` of the capability that enqueued it, or `null` if the application created it
+- its `source`: the `source_kind`, plus the `tool_name` and `tool_call_id` of a tool result, the `capability_id` of a capability source, or the `harness` of an imported one
+- the `authority` it reached the model with, the lower of its source's and the one its kind asks for
+
+It holds ids rather than text, so it's recorded whether or not `include_content` is enabled. A workspace file's `path` and a model source's `author` can quote content, so they're added to `source` only with `include_content`. The id of an MCP server derived from its URL is replaced with `[REDACTED]`. It's on the stored history in `pydantic_ai.all_messages`. A model request span's `gen_ai.input.messages` records the history as sent, where a capability part has usually been rendered into plain prompt parts that don't carry it.
+
+```json
+{
+  "type": "text",
+  "pydantic_ai.part": {
+    "part_kind": "capability",
+    "kind": "system_reminders.reminder",
+    "capability_id": "system_reminders",
+    "source": {"source_kind": "operator"},
+    "authority": "operator"
+  }
+}
+```
+
 An agent run span records the run's conversation under `pydantic_ai.all_messages`, and `pydantic_ai.new_message_index` marks where the run's own messages start in it: for a run that completes, `all_messages[new_message_index:]` is its [`new_messages()`][pydantic_ai.agent.AgentRunResult.new_messages] in the same format. The index counts `pydantic_ai.all_messages` entries, not [`ModelMessage`][pydantic_ai.messages.ModelMessage]s: a request becomes one entry per role, so a system prompt and a user prompt are two. The attribute is left out when the index would be 0. A run that fails records the last request it sent as `pydantic_ai.all_messages`, or the history it was given if it failed before its first request, and the index marks where the run's own messages start in it. For a run that fails, the index can miss where the run's own messages start when a [history processor](message-history.md#processing-message-history) both changes how many messages come before the run's own and drops or replaces some of the run's messages.
 
 #### Version 2 (deprecated)
@@ -488,7 +510,7 @@ Agent.instrument_all(instrumentation_settings)
 
 For privacy and security reasons, you may want to monitor your agent's behavior and performance without exposing sensitive user data or proprietary prompts in your observability platform. Pydantic AI allows you to exclude the actual content from telemetry while preserving the structural information needed for debugging and monitoring.
 
-When `include_content=False` is set, Pydantic AI will exclude sensitive content from telemetry, including user prompts and model completions, tool call arguments and responses, and any other message content. Exceptions recorded on agent run, model request, model request attempt and tool spans keep only their type, since their message and stack trace can quote that content. A failed model request's span, and the `model request attempt` span of each failed attempt a fallback or retry moved past, also records the provider's request ID as `pydantic_ai.provider.request_id` (from the `x-request-id` or `request-id` response header) with or without content: it's an opaque ID the provider's server assigned, not content, and you need it to cite a failure to the provider after the fact. Model request and agent run spans also record [`pydantic_ai.instructions`](#configuring-data-format) with or without content: it names where each instruction came from, such as an instruction function's name or a toolset or capability `id`, not its text. The setting doesn't apply to [run metadata](agent.md#run-metadata), the [`pydantic_ai.approval.answered_by`](capabilities/handle-deferred-tool-calls.md) attribute that records who approved a resumed tool call (an identity, recorded as given), spans of your own, or request and response bodies captured by [`instrument_httpx(capture_all=True)`](#monitoring-http-requests).
+When `include_content=False` is set, Pydantic AI will exclude sensitive content from telemetry, including user prompts and model completions, tool call arguments and responses, and any other message content. Exceptions recorded on agent run, model request, model request attempt and tool spans keep only their type, since their message and stack trace can quote that content. A failed model request's span, and the `model request attempt` span of each failed attempt a fallback or retry moved past, also records the provider's request ID as `pydantic_ai.provider.request_id` (from the `x-request-id` or `request-id` response header) with or without content: it's an opaque ID the provider's server assigned, not content, and you need it to cite a failure to the provider after the fact. Model request and agent run spans also record [`pydantic_ai.instructions`](#configuring-data-format) with or without content: it names where each instruction came from, such as an instruction function's name or a toolset or capability `id`, not its text. The same goes for the `pydantic_ai.part` a capability part carries in `pydantic_ai.all_messages`, which names its kind, capability, source and authority. The setting doesn't apply to [run metadata](agent.md#run-metadata), the [`pydantic_ai.approval.answered_by`](capabilities/handle-deferred-tool-calls.md) attribute that records who approved a resumed tool call (an identity, recorded as given), spans of your own, or request and response bodies captured by [`instrument_httpx(capture_all=True)`](#monitoring-http-requests).
 
 It doesn't cover configuration either. Request settings such as extra headers and bodies, native-tool credentials, and identifiers derived from a URL (which can carry a credential in its user info, path or query) can reach traces, frontend events and durable activity names. Keep credentials out of them, for example by setting them on the HTTP client or provider you construct.
 

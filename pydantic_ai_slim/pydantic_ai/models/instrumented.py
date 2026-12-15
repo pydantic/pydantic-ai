@@ -7,7 +7,7 @@ import warnings
 from collections.abc import AsyncGenerator, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
-from typing import Any, Literal, NotRequired, assert_never
+from typing import Any, Literal, NotRequired, assert_never, cast
 
 from genai_prices.types import PriceCalculation
 from opentelemetry.metrics import MeterProvider, get_meter_provider
@@ -36,10 +36,14 @@ from .._capability_parts import effective_authority
 from .._run_context import RunContext
 from .._warnings import PydanticAIDeprecationWarning
 from ..messages import (
+    Authority,
     BaseToolReturnPart,
     CapabilityInstructionSource,
     CapabilityLoadDeltaPart,
     CapabilityPart,
+    CapabilityPartSource,
+    CapabilitySource,
+    ImportedSource,
     InstructionBaselinePart,
     InstructionDeltaPart,
     InstructionPart,
@@ -49,13 +53,16 @@ from ..messages import (
     ModelResponse,
     ModelResponsePart,
     ModelSettingsDeltaPart,
+    ModelSource,
     NativeToolCallPart,
     NativeToolReturnPart,
     RetryFeedbackPart,
     RetryPromptPart,  # pyright: ignore[reportDeprecated]  # TODO(v3): remove RetryPromptPart
     SystemPromptPart,
     ToolAvailabilityDeltaPart,
+    ToolResultSource,
     ToolsetInstructionSource,
+    WorkspaceSource,
     _is_request_scoped,  # pyright: ignore[reportPrivateUsage]
     _retry_feedback_speaks_for_the_harness,  # pyright: ignore[reportPrivateUsage]
 )
@@ -109,6 +116,64 @@ def _instruction_identity(part: InstructionPart) -> _InstructionIdentity:
         'name': instruction_id.name if instruction_id is not None else None,
         'dynamic': part.dynamic,
     }
+
+
+class _CapabilityPartIdentity(TypedDict):
+    part_kind: Literal['capability']
+    kind: str
+    capability_id: str | None
+    source: dict[str, str]
+    authority: Authority
+
+
+def _capability_part_identity(
+    part: CapabilityPart, *, include_content: bool, url_ids: frozenset[str]
+) -> _CapabilityPartIdentity:
+    """Who a capability part came from and the authority it reaches the model with, as `pydantic_ai.part` records it.
+
+    Ids and enums only, so it's recorded without content. What can quote content, a workspace path or a model-chosen
+    author label, is recorded only with it, and the id of an MCP server derived from its URL is redacted.
+    """
+    return {
+        'part_kind': 'capability',
+        'kind': part.kind,
+        'capability_id': None if part.capability_id is None else _redacted(part.capability_id, url_ids),
+        'source': _capability_part_source_identity(part.source, include_content=include_content, url_ids=url_ids),
+        'authority': effective_authority(part),
+    }
+
+
+def _capability_part_source_identity(
+    source: CapabilityPartSource, *, include_content: bool, url_ids: frozenset[str]
+) -> dict[str, str]:
+    identity: dict[str, str] = {'source_kind': source.source_kind}
+    match source:
+        case CapabilitySource():
+            identity['capability_id'] = _redacted(source.capability_id, url_ids)
+        case ToolResultSource():
+            identity['tool_name'] = source.tool_name
+            if source.tool_call_id is not None:
+                identity['tool_call_id'] = source.tool_call_id
+        case ImportedSource():
+            identity['harness'] = source.harness
+        case WorkspaceSource() if include_content:
+            identity['path'] = source.path
+        case ModelSource() if include_content:
+            identity['author'] = source.author
+        case _:
+            pass
+    return identity
+
+
+def _redacted(capability_id: str, url_ids: frozenset[str]) -> str:
+    """`capability_id`, or `[REDACTED]` when it's the id of an MCP server derived from its URL."""
+    return '[REDACTED]' if capability_id in url_ids else capability_id
+
+
+def _set_part_identity(otel_part: _otel_messages.MessagePart, identity: _CapabilityPartIdentity) -> None:
+    # The key isn't a Python identifier and goes on whichever part type the content rendered to, so it can't be
+    # declared on each `TypedDict`.
+    cast(dict[str, object], otel_part)['pydantic_ai.part'] = identity
 
 
 @dataclass(init=False)
@@ -291,20 +356,29 @@ class InstrumentationSettings:
         for message in messages:
             match message:
                 case ModelRequest():
-                    result.extend(self._request_otel_messages(message))
+                    result.extend(self._request_otel_messages(message, mcp_url_ids))
                 case ModelResponse():
                     result.append(self._response_otel_message(message, sensitive_names))
                 case _:
                     assert_never(message)
         return result
 
-    def _request_otel_messages(self, message: ModelRequest) -> list[_otel_messages.ChatMessage]:
+    def _request_otel_messages(
+        self, message: ModelRequest, mcp_url_ids: frozenset[str]
+    ) -> list[_otel_messages.ChatMessage]:
         otel_messages: list[_otel_messages.ChatMessage] = []
         for role, group in self._request_part_groups(message):
             message_parts: list[_otel_messages.MessagePart] = []
             for part in group:
                 if hasattr(part, 'otel_message_parts'):
-                    message_parts.extend(part.otel_message_parts(self))
+                    part_otel_parts = part.otel_message_parts(self)
+                    if isinstance(part, CapabilityPart):
+                        identity = _capability_part_identity(
+                            part, include_content=self.include_content, url_ids=mcp_url_ids
+                        )
+                        for otel_part in part_otel_parts:
+                            _set_part_identity(otel_part, identity)
+                    message_parts.extend(part_otel_parts)
 
             otel_messages.append(_otel_messages.ChatMessage(role=role, parts=message_parts))
         return otel_messages

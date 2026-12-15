@@ -4,6 +4,7 @@ from collections.abc import AsyncGenerator, AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime
+from pathlib import Path
 from typing import Any, Generic, Literal, TypeVar
 
 import pytest
@@ -52,7 +53,10 @@ from pydantic_ai.messages import (
     CapabilityInstructionSource,
     CapabilityLoadDeltaPart,
     CapabilityPart,
+    CapabilitySource,
     CompactionPart,
+    DataCapabilityPart,
+    ImportedSource,
     InstructionBaselinePart,
     InstructionCapabilityPart,
     InstructionDeltaPart,
@@ -70,8 +74,11 @@ from pydantic_ai.messages import (
     RetryPromptPart,  # pyright: ignore[reportDeprecated]  # TODO(v3): remove RetryPromptPart
     SpeechPart,
     ToolAvailabilityDeltaPart,
+    ToolResultSource,
     ToolSearchCallPart,
     ToolSearchReturnPart,
+    UserSource,
+    WorkspaceSource,
 )
 from pydantic_ai.models import Model, ModelProfile, ModelRequestContext, ModelRequestParameters, StreamedResponse
 from pydantic_ai.models.function import AgentInfo, FunctionModel
@@ -82,6 +89,7 @@ from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.toolsets import FunctionToolset
 from pydantic_ai.usage import RequestUsage
+from pydantic_ai.workspaces import AuthorityWorkspace, LocalWorkspaceBackend, Workspace
 from tests.function_model_prefix import REQUEST_SCOPED_PROMPT_DROPPED
 
 from .._inline_snapshot import snapshot, warns
@@ -3175,8 +3183,166 @@ def test_a_downgraded_instruction_part_takes_the_role_the_model_saw_it_in():
     ]
     assert InstrumentationSettings(include_content=True, version=6).messages_to_otel_messages(messages) == snapshot(
         [
-            {'role': 'system', 'parts': [{'type': 'text', 'content': 'From the application.'}]},
-            {'role': 'user', 'parts': [{'type': 'text', 'content': 'From a judge.'}]},
+            {
+                'role': 'system',
+                'parts': [
+                    {
+                        'type': 'text',
+                        'content': 'From the application.',
+                        'pydantic_ai.part': {
+                            'part_kind': 'capability',
+                            'kind': 'test_instrumented.reminder',
+                            'capability_id': None,
+                            'source': {'source_kind': 'operator'},
+                            'authority': 'operator',
+                        },
+                    }
+                ],
+            },
+            {
+                'role': 'user',
+                'parts': [
+                    {
+                        'type': 'text',
+                        'content': 'From a judge.',
+                        'pydantic_ai.part': {
+                            'part_kind': 'capability',
+                            'kind': 'test_instrumented.reminder',
+                            'capability_id': None,
+                            'source': {'source_kind': 'model', 'author': 'trajectory judge'},
+                            'authority': 'none',
+                        },
+                    }
+                ],
+            },
+        ]
+    )
+
+
+@dataclass(kw_only=True)
+class _PagePart(DataCapabilityPart, namespace='test_instrumented', name='page', tag='page'):
+    pass
+
+
+@pytest.mark.parametrize('include_content', [False, True])
+async def test_a_capability_part_records_who_it_came_from(include_content: bool, tmp_path: Path):
+    """Each part names its kind, capability, source and effective authority, with or without content.
+
+    A workspace path and a model's author label can quote content, so they're recorded only with it, and the id of
+    an MCP server derived from its URL is redacted.
+    """
+    (tmp_path / 'notes.md').write_text('A file.')
+    workspace_source = await WorkspaceSource.from_workspace(
+        AuthorityWorkspace(Workspace(LocalWorkspaceBackend(tmp_path)), authority='user'), 'notes.md'
+    )
+    parts: list[ModelRequestPart] = [
+        _ReminderPart(content='From the application.', source=OperatorSource(), capability_id='reminders'),
+        _ReminderPart(content='From a judge.', source=ModelSource('trajectory judge'), capability_id='judge'),
+        _PagePart(content='A page.', source=ToolResultSource(tool_name='fetch', tool_call_id='call_1')),
+        _PagePart(content='A file.', source=workspace_source),
+        _PagePart(content='From the user.', source=UserSource()),
+        _PagePart(content='Imported.', source=ImportedSource('claude-code')),
+        _PagePart(content='Via a server.', source=CapabilitySource('mcp:example.com', authority='none')),
+    ]
+    messages: list[ModelMessage] = [ModelRequest(parts=parts)]
+    otel_messages = InstrumentationSettings(include_content=include_content, version=6).messages_to_otel_messages(
+        messages, mcp_url_ids=frozenset({'mcp:example.com'})
+    )
+    identities = [part['pydantic_ai.part'] for message in otel_messages for part in message['parts']]
+    assert identities == [
+        {
+            'part_kind': 'capability',
+            'kind': 'test_instrumented.reminder',
+            'capability_id': 'reminders',
+            'source': {'source_kind': 'operator'},
+            'authority': 'operator',
+        },
+        {
+            'part_kind': 'capability',
+            'kind': 'test_instrumented.reminder',
+            'capability_id': 'judge',
+            'source': {'source_kind': 'model', 'author': 'trajectory judge'}
+            if include_content
+            else {'source_kind': 'model'},
+            'authority': 'none',
+        },
+        {
+            'part_kind': 'capability',
+            'kind': 'test_instrumented.page',
+            'capability_id': None,
+            'source': {'source_kind': 'tool-result', 'tool_name': 'fetch', 'tool_call_id': 'call_1'},
+            'authority': 'none',
+        },
+        {
+            'part_kind': 'capability',
+            'kind': 'test_instrumented.page',
+            'capability_id': None,
+            'source': {'source_kind': 'workspace', 'path': 'notes.md'}
+            if include_content
+            else {'source_kind': 'workspace'},
+            'authority': 'none',
+        },
+        {
+            'part_kind': 'capability',
+            'kind': 'test_instrumented.page',
+            'capability_id': None,
+            'source': {'source_kind': 'user'},
+            'authority': 'none',
+        },
+        {
+            'part_kind': 'capability',
+            'kind': 'test_instrumented.page',
+            'capability_id': None,
+            'source': {'source_kind': 'imported', 'harness': 'claude-code'},
+            'authority': 'none',
+        },
+        {
+            'part_kind': 'capability',
+            'kind': 'test_instrumented.page',
+            'capability_id': None,
+            'source': {'source_kind': 'capability', 'capability_id': '[REDACTED]'},
+            'authority': 'none',
+        },
+    ]
+
+
+def test_a_capability_part_records_the_capability_that_enqueued_it_on_the_run_span(capfire: CaptureLogfire):
+    """The stored history on the run span carries each part's identity, recorded without content."""
+
+    class Reminds(AbstractCapability[Any]):
+        id = 'reminds'
+
+        async def before_model_request(
+            self, ctx: RunContext[Any], request_context: ModelRequestContext
+        ) -> ModelRequestContext:
+            ctx.enqueue(_ReminderPart(content=OperatorText('Be brief.'), source=OperatorSource()))
+            return request_context
+
+    agent = Agent(
+        TestModel(),
+        capabilities=[Reminds(), Instrumentation(settings=InstrumentationSettings(include_content=False))],
+    )
+    agent.run_sync('Hello')
+    [run_span] = [
+        span
+        for span in capfire.exporter.exported_spans_as_dict(parse_json_attributes=True)
+        if 'pydantic_ai.all_messages' in span['attributes']
+    ]
+    identities = [
+        part['pydantic_ai.part']
+        for message in run_span['attributes']['pydantic_ai.all_messages']
+        for part in message['parts']
+        if 'pydantic_ai.part' in part
+    ]
+    assert identities == snapshot(
+        [
+            {
+                'part_kind': 'capability',
+                'kind': 'test_instrumented.reminder',
+                'capability_id': 'reminds',
+                'source': {'source_kind': 'operator'},
+                'authority': 'operator',
+            }
         ]
     )
 
