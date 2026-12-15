@@ -1,5 +1,6 @@
 """Saved sessions restore context, never tool execution or executable configuration."""
 
+import json
 import logging
 import os
 import sqlite3
@@ -56,6 +57,7 @@ from pydantic_ai_harness.step_persistence.conversations import (
     SessionConflict,
     SqliteSessionStore,
 )
+from pydantic_ai_harness.sub_agents import DelegationTask
 from pydantic_ai_pax import DEFAULT_PLUGINS, create_agent
 from pydantic_ai_pax.app import STOCK_PLUGINS, create_stock_agent
 from pydantic_ai_pax.cli.command_context import CommandContext
@@ -70,7 +72,9 @@ from pydantic_ai_pax.runtime.session import (
     SessionStepStore,
 )
 from pydantic_ai_pax.runtime.sessions import PersistencePlugin, Sessions
+from pydantic_ai_pax.runtime.tasks import TaskRouter, Tasks
 from pydantic_ai_pax.runtime.write_diffs import SqliteWriteDiffs
+from pydantic_ai_pax.ui.rendering.status import Status
 from tests.harness.step_persistence._histories import CountingMediaStore, lookup_twice
 from tests.harness.sub_agents._sent import sent_texts
 from tests.pax.test_session_browser import repository
@@ -1449,3 +1453,56 @@ async def test_fork_copies_the_write_diffs_its_history_keeps(tmp_path: Path) -> 
     assert session.write_diff_entries() == {'w1': ('a.py', '-a', False)}
     truncated_rows = SqliteWriteDiffs(database=database, conversation_id=truncated.id)
     assert await anyio.to_thread.run_sync(truncated_rows.load) == {'w1': ('a.py', '-a', False)}
+
+
+async def test_deleting_a_conversation_deletes_its_delegated_tasks(tmp_path: Path) -> None:
+    """Its tasks and their descendants leave the task directory, its index and the router; others' stay.
+
+    Not a VCR test: local session, SQLite and task-directory state, with no provider request to record.
+    """
+    store = SqliteSessionStore(database=tmp_path / 'sessions.db')
+    for conversation in ('gone', 'kept'):
+        await store.save(
+            summary=ConversationSummary(id=conversation, workspace=str(tmp_path)),
+            messages=[ModelRequest.user_text_prompt('hi'), ModelResponse(parts=[TextPart('hello')])],
+        )
+    directory = tmp_path / 'sessions.db.tasks'
+    router = TaskRouter(directory=directory)
+    session = Session[None, str](Agent(TestModel(), deps_type=type(None)), deps=None, workspace=tmp_path)
+    view = Tasks(console=Console(file=StringIO()), conversation_id=lambda: session.conversation_id, router=router)
+    parent, child, other = (
+        DelegationTask(
+            id=task_id, parent_id=parent_id, agent_name='worker', prompt='inspect', conversation_id=conversation
+        )
+        for task_id, parent_id, conversation in (
+            ('a' * 32, None, 'gone'),
+            ('b' * 32, 'a' * 32, 'gone'),
+            ('c' * 32, None, 'kept'),
+        )
+    )
+    sessions = Sessions(
+        session=session,
+        store=store,
+        context=CommandContext(
+            settings=Settings(), store=SettingsStore(tmp_path / 'config.db'), apply_setting=lambda _key, _settings: None
+        ),
+        tasks=router,
+    )
+    try:
+        async with router.opened(view=view) as owner:
+            for record in (parent, child, other):
+                record.status, record.outcome = 'finished', 'ok'
+                await owner.restore(record)
+                router.progress[record.id] = Status(activity='done')
+                router.partial[record.id] = 'streamed'
+                router.partial_truncated.add(record.id)
+                router.started[record.id] = view
+            await sessions.delete('gone')
+            assert list(owner.records) == list(router.progress) == list(router.partial) == [other.id]
+            assert router.partial_truncated == set(router.started) == {other.id}
+        assert sorted(path.name for path in directory.glob('*.json')) == [f'{other.id}.json']
+        assert list(json.loads((directory / '.index').read_bytes())['tasks']) == [other.id]
+        async with router.opened(view=view) as reopened:
+            assert list(reopened.records) == [other.id]
+    finally:
+        sessions.close()

@@ -7,9 +7,9 @@ import io
 import os
 import sys
 from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Sequence
-from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
+from contextlib import AsyncExitStack, ExitStack, asynccontextmanager, contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from functools import partial
 from pathlib import Path
 from typing import TextIO
@@ -44,7 +44,7 @@ from pydantic_ai_harness.experimental.acp import (
     default_coding_presenter,
 )
 from pydantic_ai_harness.permissions import PermissionRule, Permissions
-from pydantic_ai_pax.builtin_plugins.repo_context import active_global_file_paths
+from pydantic_ai_pax.builtin_plugins.repo_context import active_global_file_paths, with_codex_override
 from pydantic_ai_pax.cli.install import agent_name, command_name
 from pydantic_ai_pax.cli.self_update import installed
 from pydantic_ai_pax.commands import Commands
@@ -67,6 +67,7 @@ from pydantic_ai_pax.runtime.permissions import (
     without_interactive_handlers,
 )
 from pydantic_ai_pax.runtime.session import (
+    EnteredModels,
     ModelDefaults,
     SavedContextWindows,
     SelectionFallback,
@@ -74,7 +75,6 @@ from pydantic_ai_pax.runtime.session import (
     StockAgent,
     local_workspace,
     requested_model,
-    resolve_model_name,
     set_folder_authority,
     supplies_workspace,
     workspace_path_authority,
@@ -379,11 +379,13 @@ class _SessionResources:
     loader: SessionPlugins[None]
     stack: AsyncExitStack
     codex: CodexProviderHold
+    models: AsyncExitStack = field(default_factory=AsyncExitStack)
 
     async def close(self, reason: SessionEndReason) -> None:
         """Plugins can still resolve models during session teardown."""
         async with AsyncExitStack() as cleanup:
             cleanup.push_async_callback(self.codex.aclose)
+            cleanup.push_async_callback(self.models.aclose)
             cleanup.push_async_callback(self.loader.close, reason)
             cleanup.push_async_callback(self.stack.aclose)
 
@@ -408,6 +410,7 @@ async def _open_session_agent(
         settings=lambda: effective,
         codex_providers=codex.providers,
         hold_codex_provider=codex.hold,
+        release_codex_provider=codex.release,
     )
     accounts = partial(account_settings, effective.accounts)
     loader: SessionPlugins[None]
@@ -450,7 +453,7 @@ async def _open_session_agent(
             permissions,
             KeepDelegatesChecked[None](permissions=permissions),
             NON_STRICT_SCHEMAS,
-            SessionModels[None](lambda _, name: resolve_model_name(models.resolve, name)),
+            SessionModels[None](EnteredModels(models.resolve, resources.models)),
             *([] if len(expanded) <= 1 else [SelectionFallback[None](*expanded)]),
             *([] if not effective.instructions else [Capability[None](instructions=effective.instructions)]),
             SavedContextWindows[None](partial(saved_context_window, store)),
@@ -523,7 +526,8 @@ def _saved_global_file_paths(store: SettingsStore) -> tuple[str, ...]:
     for plugin in store.plugins():
         if plugin.id == 'repo_context' and (not plugin.enabled or plugin.settings.get('global_files') is False):
             return ()
-    return tuple(store.load().repo_context_global_file_paths)
+    # With the Codex override beside its global file, as `repo_context` loads them, so the workspace authorizes both.
+    return with_codex_override(store.load().repo_context_global_file_paths)
 
 
 @asynccontextmanager
@@ -680,19 +684,18 @@ def _protocol_stdout() -> Generator[TextIO | None]:
         yield None
         return
     sys.stdout.flush()
-    protocol_out = os.fdopen(os.dup(stdout_fd), 'w', encoding='utf-8')
-    restore_fd = os.dup(stdout_fd)
-    saved_stdout = sys.stdout
-    os.dup2(stderr_fd, stdout_fd)
-    sys.stdout = sys.stderr
-    try:
+    with ExitStack() as stack:
+        protocol_fd = os.dup(stdout_fd)
+        stack.callback(os.close, protocol_fd)
+        protocol_out = stack.enter_context(os.fdopen(protocol_fd, 'w', encoding='utf-8', closefd=False))
+        restore_fd = os.dup(stdout_fd)
+        stack.callback(os.close, restore_fd)
+        os.dup2(stderr_fd, stdout_fd)
+        stack.callback(os.dup2, restore_fd, stdout_fd)
+        stack.callback(setattr, sys, 'stdout', sys.stdout)
+        sys.stdout = sys.stderr
+        stack.callback(lambda: sys.stdout.flush())
         yield protocol_out
-    finally:
-        sys.stdout.flush()
-        os.dup2(restore_fd, stdout_fd)
-        os.close(restore_fd)
-        sys.stdout = saved_stdout
-        protocol_out.close()
 
 
 async def serve_acp(

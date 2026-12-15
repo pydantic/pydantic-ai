@@ -6,8 +6,10 @@ from collections.abc import AsyncIterator
 from pathlib import Path
 
 import anyio
+import pytest
 from rich.console import Console
 
+from pydantic_ai.exceptions import PydanticAIDeprecationWarning
 from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart, UserPromptPart
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
@@ -83,7 +85,7 @@ def test_row_shows_the_subagent_then_restores_the_main_run() -> None:
         workspace='/srv/app',
         context_tokens=30_000,
         status_segments=(lambda: 'plugin',),
-        subagent=lambda: shown[0] if shown else None,
+        sub_agent=lambda: shown[0] if shown else None,
     )
     assert status.text() == (
         'context: 8k/200k tokens | ~0 streamed tokens | running: grep (Explore [abcd1234]) | plugin'
@@ -121,7 +123,7 @@ async def test_foreground_delegation_takes_the_row_until_it_settles(tmp_path: Pa
             yield 'done'
 
     ui = tasks()
-    status = Status(model='main', subagent=ui.focused)
+    status = Status(model='main', sub_agent=ui.focused)
     session = Session(
         create_stock_agent(FunctionModel(stream_function=stream, profile={'context_window': 64_000})),
         deps=None,
@@ -153,4 +155,15 @@ def test_shell_status_row_follows_its_tasks(tmp_path: Path) -> None:
         project=ProjectSettings(),
         headless=True,
     )
-    assert shell.status.subagent == shell.tasks.focused
+    assert shell.status.sub_agent == shell.tasks.focused
+
+
+def test_status_subagent_is_a_deprecated_alias_of_sub_agent() -> None:
+    """A local attribute alias; no model request, so no VCR."""
+    child = Status(model='child')
+    status = Status(model='main')
+    with pytest.warns(PydanticAIDeprecationWarning, match=r'`Status\.subagent` is deprecated, use `Status\.sub_agent`'):
+        status.subagent = lambda: child  # pyright: ignore[reportDeprecated]
+    assert status.sub_agent() is child
+    with pytest.warns(PydanticAIDeprecationWarning, match=r'`Status\.subagent` is deprecated'):
+        assert status.subagent() is child  # pyright: ignore[reportDeprecated]

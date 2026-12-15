@@ -220,7 +220,7 @@ async def test_catalog_lists_and_controls_the_current_conversations_tasks() -> N
         assert not ui.steer(worker.id, 'too late')
         await ui.resume(worker.id)
         assert not worker.user_stopped
-        assert entered == [resume_prompt(worker)]
+        assert entered == [resume_prompt(worker, tool='delegate_task')]
         with pytest.raises(ValueError, match='resumable'):
             await ui.resume(parent.id)
 
