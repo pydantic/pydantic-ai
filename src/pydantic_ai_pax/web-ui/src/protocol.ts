@@ -374,7 +374,7 @@ export type ServerMessage =
   | { type: 'dialog_closed'; id: string }
   | { type: 'theme'; theme: ThemeInfo }
   /** `saved_in`: the workspace of the session whose turn was saved, when that is the change. */
-  | { type: 'sessions'; saved_in?: string | null }
+  | { type: 'sessions'; saved_in: string | null }
   | { type: 'plugins' }
   | { type: 'settings' }
   | { type: 'update'; update: UpdateInfo | null }

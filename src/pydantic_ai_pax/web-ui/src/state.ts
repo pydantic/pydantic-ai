@@ -392,9 +392,10 @@ function giveUp(state: State): State {
   return { ...state, shown: back, awaiting: null, confirmed: false, previous: null, watched, chats }
 }
 
-/** Apply one server message or page action to the page's state. */
+/** The shown session's workspace, which a turn saved there must match to ask for its changes again. */
 const shownWorkspace = (state: State) => (state.shown === null ? undefined : state.chats[state.shown]?.session?.workspace)
 
+/** Apply one server message or page action to the page's state. */
 export function reduce(state: State, action: Action): State {
   switch (action.type) {
     case 'show': {
@@ -453,7 +454,7 @@ export function reduce(state: State, action: Action): State {
         ...state,
         sessionsVersion: state.sessionsVersion + 1,
         savedVersion:
-          state.savedVersion + (action.saved_in != null && action.saved_in === shownWorkspace(state) ? 1 : 0),
+          state.savedVersion + (action.saved_in !== null && action.saved_in === shownWorkspace(state) ? 1 : 0),
       }
     case 'plugins':
       return { ...state, pluginsVersion: state.pluginsVersion + 1 }
