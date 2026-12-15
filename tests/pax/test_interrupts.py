@@ -208,6 +208,98 @@ async def test_external_cancellation_propagates() -> None:
     assert cleaned.is_set()
 
 
+async def test_repeated_external_cancellation_waits_for_cleanup() -> None:
+    """A further cancellation, as anyio delivers on every await, neither ends `run` early nor pierces a shielded cleanup."""
+    started, cleaning, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    cleaned: list[bool] = []
+
+    async def operation() -> None:
+        try:
+            started.set()
+            await asyncio.Event().wait()
+        finally:
+            cleaning.set()
+            with anyio.CancelScope(shield=True):
+                await release.wait()
+            cleaned.append(True)
+
+    task = asyncio.create_task(Interrupts().run(operation()))
+    ended_cleaned: list[bool] = []
+    task.add_done_callback(lambda _: ended_cleaned.append(bool(cleaned)))
+    await started.wait()
+    task.cancel()
+    await cleaning.wait()
+    task.cancel()
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert ended_cleaned == [True]
+
+
+async def test_an_anyio_cancel_scope_waits_for_cleanup_without_spinning(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A cancelled anyio scope re-cancels on every await; `run` waits out the cleanup once rather than in a loop."""
+    started, cleaning, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    cleaned: list[bool] = []
+    waits: list[set[asyncio.Task[None]]] = []
+    wait = asyncio.wait
+
+    async def counted(tasks: set[asyncio.Task[None]]) -> tuple[set[asyncio.Task[None]], set[asyncio.Task[None]]]:
+        waits.append(tasks)
+        return await wait(tasks)
+
+    async def operation() -> None:
+        try:
+            started.set()
+            await asyncio.Event().wait()
+        finally:
+            cleaning.set()
+            await release.wait()
+            cleaned.append(True)
+
+    monkeypatch.setattr(asyncio, 'wait', counted)
+    async with anyio.create_task_group() as group:
+        group.start_soon(Interrupts().run, operation())
+        await started.wait()
+        group.cancel_scope.cancel()
+        with anyio.CancelScope(shield=True):
+            await cleaning.wait()
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+            release.set()
+    assert cleaned == [True]
+    assert len(waits) == 2, 'one wait for the operation, one for its cleanup'
+
+
+async def test_external_cancellation_after_an_interrupt_cancels_once() -> None:
+    """Cancelled from outside while its interrupted operation cleans up, `run` does not cancel the cleanup again."""
+    interrupts = Interrupts(signals=False)
+    started, cleaning, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    cleaned: list[bool] = []
+
+    async def operation() -> None:
+        try:
+            started.set()
+            await asyncio.Event().wait()
+        finally:
+            cleaning.set()
+            with anyio.CancelScope(shield=True):
+                await release.wait()
+            cleaned.append(True)
+
+    task = asyncio.create_task(interrupts.run(operation()))
+    await started.wait()
+    assert interrupts.cancel(exit_on_repeat=False)
+    await cleaning.wait()
+    task.cancel()
+    await asyncio.sleep(0)
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert cleaned == [True]
+
+
 async def test_a_nested_run_leaves_the_outer_one_cancellable() -> None:
     now = 0.0
     interrupts = Interrupts(clock=lambda: now)

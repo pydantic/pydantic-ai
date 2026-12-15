@@ -558,8 +558,9 @@ async def test_agent_warns_about_a_listed_tool_the_run_never_had() -> None:
     def fetch() -> dict[str, str]:
         return {'body': INJECTION}
 
-    with pytest.warns(UserWarning, match=r"`PromptInjectionDefender\(tools=\.\.\.\)` names 'fetch_url'"):
+    with pytest.warns(UserWarning, match=r"`PromptInjectionDefender\(tools=\.\.\.\)` names 'fetch_url'") as caught:
         await agent.run('go')
+    assert caught[0].filename.endswith('prompt_injection_defender/_capability.py'), 'attributed to the hook'
 
 
 async def test_the_run_span_records_the_matched_call_count() -> None:

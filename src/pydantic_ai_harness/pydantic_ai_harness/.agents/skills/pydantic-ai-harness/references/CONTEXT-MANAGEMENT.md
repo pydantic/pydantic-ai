@@ -292,7 +292,8 @@ default half the window), the rest are reduced by `still_matters` rank (summariz
 results are cut to `truncated_result_chars`), and the remainder dropped. Steps holding a user prompt
 are never dropped. `judge_capabilities` attaches capabilities to the internal judge agent (outer
 capabilities do not run on judge requests; built once at construction). All
-judge requests of one compaction count as one request; judgements are cached per instance by task and
+judge requests of one compaction count as one request, plus each further
+request a judge makes (a retry, say); judgements are cached per instance by task and
 step. Failures, `not_smaller` and the `request_limit` decline work as on `SummarizingCompaction`: only a
 `'manual'` compaction raises a judge error; wrap in `FallbackCompaction` to fall back there.
 

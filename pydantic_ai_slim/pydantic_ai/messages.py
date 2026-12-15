@@ -255,6 +255,14 @@ class SystemPromptPart:
     part_kind: Literal['system-prompt'] = 'system-prompt'
     """Part type identifier, this is available on all parts as a discriminator."""
 
+    @property
+    def source(self) -> CapabilityPartSource:
+        """Where this part's content came from, which gives it its [authority][pydantic_ai.messages.Authority].
+
+        The application's own text, which has operator authority.
+        """
+        return OperatorSource()
+
     def otel_message_parts(self, settings: InstrumentationSettings) -> list[_otel_messages.MessagePart]:
         return [_otel_messages.text_part(self.content, include_content=settings.include_content)]
 
@@ -1826,6 +1834,14 @@ class UserPromptPart:
     part_kind: Literal['user-prompt'] = 'user-prompt'
     """Part type identifier, this is available on all parts as a discriminator."""
 
+    @property
+    def source(self) -> CapabilityPartSource:
+        """Where this part's content came from, which gives it its [authority][pydantic_ai.messages.Authority].
+
+        The user's own words.
+        """
+        return UserSource()
+
     def __post_init__(self) -> None:
         # Every model's message mapper walks this content and hands each item to an exhaustive match. What
         # is not `UserContent` gets there as a bare `AssertionError: Expected code to be unreachable`, and
@@ -3040,6 +3056,14 @@ class ToolReturnPart(BaseToolReturnPart[ContentT_co, MetadataT_co]):
     part_kind: Literal['tool-return'] = 'tool-return'
     """Part type identifier, this is available on all parts as a discriminator."""
 
+    @property
+    def source(self) -> CapabilityPartSource:
+        """Where this part's content came from, which gives it its [authority][pydantic_ai.messages.Authority].
+
+        What the tool returned: data, whatever the tool. This holds for the typed returns that subclass it too.
+        """
+        return ToolResultSource(tool_name=self.tool_name, tool_call_id=self.tool_call_id)
+
     def __init_subclass__(cls, *, kind: ToolKind[Any, ContentT_co, MetadataT_co] | None = None, **kwargs: Any) -> None:
         """Register a typed `ToolReturnPart` for `kind`: see [Typed tool parts](../tools-advanced.md#typed-tool-parts)."""
         super().__init_subclass__(**kwargs)
@@ -3202,6 +3226,14 @@ class RetryPromptPart:
     part_kind: Literal['retry-prompt'] = 'retry-prompt'
     """Part type identifier, this is available on all parts as a discriminator."""
 
+    @property
+    def source(self) -> CapabilityPartSource:
+        """Where this part's content came from, which gives it its [authority][pydantic_ai.messages.Authority].
+
+        The text quotes the model's own output, so it has no authority. TODO(v3): remove with `RetryPromptPart`.
+        """
+        return ModelSource('model')
+
     @classmethod
     def from_error(
         cls,
@@ -3321,6 +3353,15 @@ class RetryFeedbackPart:
 
     part_kind: Literal['retry-feedback'] = 'retry-feedback'
     """Part type identifier, this is available on all parts as a discriminator."""
+
+    @property
+    def source(self) -> CapabilityPartSource:
+        """Where this part's content came from, which gives it its [authority][pydantic_ai.messages.Authority].
+
+        The framework's own text for a `'no_output'` cause whose content is the one the agent loop writes, which is
+        the application's. Otherwise it quotes the model's own output, so it has no authority.
+        """
+        return OperatorSource() if _retry_feedback_speaks_for_the_harness(self) else ModelSource('model')
 
     def model_response(self) -> str:
         """Return the text the model is shown, in the voice `retry.cause` calls for.
@@ -4132,6 +4173,14 @@ class ToolAvailabilityDeltaPart:
     part_kind: Literal['tool-availability-delta'] = 'tool-availability-delta'
     """Part type identifier, this is available on all parts as a discriminator."""
 
+    @property
+    def source(self) -> CapabilityPartSource:
+        """Where this part's content came from, which gives it its [authority][pydantic_ai.messages.Authority].
+
+        The framework's own record of the run's state, which the model reads in the application's voice.
+        """
+        return OperatorSource()
+
     def otel_message_parts(self, settings: InstrumentationSettings) -> list[_otel_messages.MessagePart]:
         """Render the change as trace content.
 
@@ -4179,6 +4228,14 @@ class CapabilityLoadDeltaPart:
     part_kind: Literal['capability-load-delta'] = 'capability-load-delta'
     """Part type identifier, used as a discriminator for deserialization."""
 
+    @property
+    def source(self) -> CapabilityPartSource:
+        """Where this part's content came from, which gives it its [authority][pydantic_ai.messages.Authority].
+
+        The framework's own record of the run's state, which the model reads in the application's voice.
+        """
+        return OperatorSource()
+
     def otel_message_parts(self, settings: InstrumentationSettings) -> list[_otel_messages.MessagePart]:
         """Render the change as trace content: capability IDs aren't user content, so they're always recorded."""
         changes = ', '.join(
@@ -4220,6 +4277,14 @@ class ModelSettingsDeltaPart:
 
     part_kind: Literal['model-settings-delta'] = 'model-settings-delta'
     """Part type identifier, used as a discriminator for deserialization."""
+
+    @property
+    def source(self) -> CapabilityPartSource:
+        """Where this part's content came from, which gives it its [authority][pydantic_ai.messages.Authority].
+
+        The framework's own record of the run's state, which the model reads in the application's voice.
+        """
+        return OperatorSource()
 
     def otel_message_parts(self, settings: InstrumentationSettings) -> list[_otel_messages.MessagePart]:
         """Render the change as trace content: it's configuration rather than user content, so it's always recorded."""
@@ -4305,6 +4370,14 @@ class InstructionBaselinePart:
 
     part_kind: Literal['instruction-baseline'] = 'instruction-baseline'
     """Part type identifier, used as a discriminator for deserialization."""
+
+    @property
+    def source(self) -> CapabilityPartSource:
+        """Where this part's content came from, which gives it its [authority][pydantic_ai.messages.Authority].
+
+        The framework's own record of the run's state, which the model reads in the application's voice.
+        """
+        return OperatorSource()
 
     def otel_message_parts(self, settings: InstrumentationSettings) -> list[_otel_messages.MessagePart]:
         """Contribute nothing to traces: the instructions it records are reported with the request itself."""
@@ -4737,6 +4810,14 @@ class CompactionPart:
         self.__dict__.update({'encrypted_content': None, 'kind': 'summary', **state})
         self.__post_init__()
 
+    @property
+    def source(self) -> CapabilityPartSource:
+        """Where this part's content came from, which gives it its [authority][pydantic_ai.messages.Authority].
+
+        A summary another model wrote of what it replaces.
+        """
+        return ModelSource('summarization model')
+
     def has_content(self) -> bool:
         """Return `True` if the compaction content is non-empty."""
         return bool(self.content)
@@ -4892,6 +4973,14 @@ class SpeechPart:
 
     part_kind: Literal['speech'] = 'speech'
     """Part type identifier, this is available on all parts as a discriminator."""
+
+    @property
+    def source(self) -> CapabilityPartSource:
+        """Where this part's content came from, which gives it its [authority][pydantic_ai.messages.Authority].
+
+        The user's speech from a user, and the model's own words from the assistant.
+        """
+        return UserSource() if self.speaker == 'user' else ModelSource('model')
 
     @property
     def content(self) -> str:
@@ -5496,7 +5585,10 @@ class WorkspaceSource:
 
 @dataclass(frozen=True, kw_only=True)
 class ToolResultSource:
-    """A [`CapabilityPart`][pydantic_ai.messages.CapabilityPart] whose content is a tool's output, such as a background tool's result."""
+    """A [`CapabilityPart`][pydantic_ai.messages.CapabilityPart] whose content is a tool's output, such as a background tool's result.
+
+    The framework makes it: it's the [`source`][pydantic_ai.messages.ToolReturnPart.source] a tool return part reports, so treat it as read-only.
+    """
 
     tool_name: str
     """The name of the tool that produced the content."""
@@ -5581,7 +5673,7 @@ class CapabilitySource:
     When a capability whose [`authority`][pydantic_ai.capabilities.AbstractCapability] is below
     `'operator'` enqueues a part whose source has more authority than that, `ctx.enqueue` stores this source in its
     place, so the history says which capability wrote the content and with how much authority. A lookalike note about
-    content below `'operator'` names the capability as its author.
+    content below `'operator'` names the capability as its author. The framework makes it, so treat it as read-only.
     """
 
     capability_id: str
@@ -9439,6 +9531,9 @@ class ModelResponseRejectedEvent:
       output, or the response had no usable output;
     - an `after_model_request` hook or a `wrap_model_request` hook raised
       [`ModelRetry`][pydantic_ai.exceptions.ModelRetry];
+    - an `after_model_request` hook raised [`RetryModelRequest`][pydantic_ai.exceptions.RetryModelRequest] for a
+      response the consumer streamed to the end, like [`ModelFallback`][pydantic_ai.capabilities.ModelFallback] falling
+      back from it, so another attempt at the request is streamed after it;
     - a `wrap_model_request` hook replaced the response while it was being streamed, like a parallel
       input guardrail raising [`SkipModelRequest`][pydantic_ai.exceptions.SkipModelRequest].
 
@@ -9458,7 +9553,8 @@ class ModelResponseRejectedEvent:
     - A [`RetryFeedbackPart`][pydantic_ai.messages.RetryFeedbackPart] when the model is asked again with
       feedback: it's the part the next request sends.
     - A [`ModelRequestAttempt`][pydantic_ai.messages.ModelRequestAttempt] with `outcome='rejected'` when a
-      capability replaced the response with one of its own.
+      capability replaced the response with one of its own, or when another attempt at the request takes its place.
+      The two look the same.
     """
 
     run_step: int

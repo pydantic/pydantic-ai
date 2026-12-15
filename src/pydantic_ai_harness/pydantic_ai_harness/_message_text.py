@@ -8,6 +8,7 @@ core's token estimate reads are core's.
 from __future__ import annotations
 
 from dataclasses import replace
+from typing import TypeGuard
 
 from pydantic_ai._token_estimate import (
     CHARS_PER_TOKEN as CHARS_PER_TOKEN,
@@ -16,12 +17,20 @@ from pydantic_ai._token_estimate import (
     user_prompt_texts as user_prompt_texts,
 )
 from pydantic_ai.messages import (
+    DataCapabilityPart,
+    ModelRequestPart,
+    ModelResponsePart,
     StructuredContent,
     TextContent,
     ToolReturnPart,
     UserPromptPart,
     is_multi_modal_content,
 )
+
+_PARENT_MESSAGE_KIND = 'subagents.parent_message'
+"""The kind of the part a sub-agent's task and the delegating agent's messages reach it as.
+
+Matched by kind rather than by `ParentMessagePart`, so readers of history don't import the sub-agents package."""
 
 
 def with_text(item: str | TextContent, text: str) -> str | TextContent:
@@ -59,3 +68,8 @@ def tool_return_text(part: ToolReturnPart) -> str:
         elif is_multi_modal_content(item):
             texts.append(f'See file {item.identifier}.')
     return ' '.join(texts)
+
+
+def is_parent_message(part: ModelRequestPart | ModelResponsePart) -> TypeGuard[DataCapabilityPart[str]]:
+    """Whether `part` is what the agent that delegated a sub-agent's task wrote for it: the task or a message."""
+    return isinstance(part, DataCapabilityPart) and part.kind == _PARENT_MESSAGE_KIND
