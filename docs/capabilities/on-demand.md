@@ -163,7 +163,7 @@ Several [`RunContext`][pydantic_ai.tools.RunContext] fields expose progressive-d
 
 - `ctx.loaded_capability_ids` — deferred capability IDs explicitly loaded, by the model through the `load_capability` tool or by [your code](#loading-from-code) through `ctx.load_capability()`, reconstructed from message history before each model request. A capability the model or a tool loads during a step appears from the *next* step onwards, which is also the first step on which its instructions and tools reach the model. One loaded from a `before_run` or `before_model_request` hook appears once that step's hooks have run, so the step's tool calls and `after_model_request` see it.
 - `ctx.active_capability_ids` — the currently-live capability IDs: always-on capabilities plus `ctx.loaded_capability_ids`.
-- `ctx.capability_active` — only meaningful while Pydantic AI is running a capability-owned hook or callback. It is scoped to that capability; deferred hooks and callbacks are skipped until this value would be true. Active, not loaded: an always-on capability's hooks read `True` although nothing ever loaded it.
+- `ctx.capability_active` — only meaningful while Pydantic AI is running a capability-owned hook or callback. It is scoped to that capability; deferred hooks and callbacks are skipped until the capability is active, except [`prepare_tools`][pydantic_ai.capabilities.AbstractCapability.prepare_tools], which runs before the load over the capability's own tools with `ctx.capability_active` set to `False` (see [What you can defer](#what-you-can-defer)). Active, not loaded: an always-on capability's hooks read `True` although nothing ever loaded it.
 - `ctx.discovered_tool_names` — deferred function tools revealed by durable history, whether through tool search, [`ToolReturn.tools`][pydantic_ai.messages.ToolReturn], or a capability load.
 - `ctx.available_tool_names` — function tool names currently known as available: always-visible tools from the current step's assembled tool manager plus names revealed in history. Early hooks such as `before_run` may see only the history-derived names, or an empty set if none exist yet, before tool definitions have been prepared. See [Hook ordering](../hooks.md#hook-ordering) for how hook timing affects what is populated.
 - `ctx.is_tool_available(tool)` — whether a function tool is currently visible. Wrapping toolsets should pass the [`ToolDefinition`][pydantic_ai.tools.ToolDefinition] they hold; model-request hooks and tool execution can pass a name from the current `ctx.tools` snapshot.
@@ -271,7 +271,7 @@ agent = Agent(
 
 ### Lifecycle hooks with deferred workflows
 
-Hooks can live on deferred capabilities too. They do not run until the capability that owns them is loaded:
+Hooks can live on deferred capabilities too. They do not run until the capability that owns them is loaded — except [`prepare_tools`][pydantic_ai.capabilities.AbstractCapability.prepare_tools], which runs before the load over the capability's own tools:
 
 ```python {title="deferred_hooks.py"}
 from dataclasses import dataclass
