@@ -77,6 +77,7 @@ from pydantic_ai.messages import (
     ModelResponse,
     NativeToolReturnPart,
     NativeToolSearchReturnPart,
+    RetryPromptPart,
     SystemPromptPart,
     TextPart,
     ToolCallPart,
@@ -3039,6 +3040,57 @@ class TestCodeMode:
         # Folded into `run_code` rather than surfaced as a native tool of its own.
         assert 'async def demo_tool' in seen_descriptions[1]
         assert 'demo_tool' not in seen_tools[1]
+
+    @pytest.mark.moves_cache_prefix(reason="loading code mode moves the agent's tools behind `run_code`")
+    @pytest.mark.parametrize('grouped', [False, True], ids=['code_mode', 'group'])
+    async def test_deferred_code_mode_offers_run_code_only_once_loaded(self, grouped: bool) -> None:
+        """Until code mode is loaded, the agent's tools are offered and called as without it, and `run_code` isn't.
+
+        Not a VCR test: whether code mode is loaded is decided from history, not by the provider.
+        """
+        seen: list[list[str]] = []
+        calls = [
+            ToolCallPart('run_code', {'code': 'await add(a=1, b=2)'}),
+            ToolCallPart('add', {'a': 1, 'b': 2}),
+            ToolCallPart('load_capability', {'id': 'code'}),
+            ToolCallPart('run_code', {'code': 'await add(a=3, b=4)'}),
+        ]
+
+        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            seen.append(sorted(tool.name for tool in info.function_tools))
+            step = sum(isinstance(message, ModelResponse) for message in messages)
+            return ModelResponse(parts=[calls[step] if step < len(calls) else TextPart('done')])
+
+        code_mode: AbstractCapability[object] = (
+            CombinedCapability[object]([CodeMode[object]()], id='code', defer_loading=True)
+            if grouped
+            else CodeMode[object](id='code', defer_loading=True)
+        )
+        agent: Agent[object, str] = Agent(FunctionModel(model_fn), tools=[add], capabilities=[code_mode])
+        result = await agent.run('add')
+
+        assert seen == snapshot(
+            [
+                ['add', 'load_capability'],
+                ['add', 'load_capability'],
+                ['add', 'load_capability'],
+                ['load_capability', 'run_code'],
+                ['load_capability', 'run_code'],
+            ]
+        )
+        assert [
+            (part.tool_name, part.model_response() if isinstance(part, RetryPromptPart) else part.content)
+            for message in result.all_messages()
+            if isinstance(message, ModelRequest)
+            for part in message.parts
+            if isinstance(part, ToolReturnPart | RetryPromptPart) and part.tool_name != 'load_capability'
+        ] == snapshot(
+            [
+                ('run_code', "Unknown tool name: 'run_code'. Available tools: 'add', 'load_capability'"),
+                ('add', 3),
+                ('run_code', 7),
+            ]
+        )
 
     @staticmethod
     def _ping_agent(*codes: str) -> tuple[Agent[object, str], list[int]]:

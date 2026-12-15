@@ -32,6 +32,7 @@ from pydantic_ai.messages import (
     ModelMessage,
     ModelRequest,
     ModelResponse,
+    RetryPromptPart,
     TextPart,
     ToolCallPart,
     ToolReturnPart,
@@ -475,6 +476,52 @@ class TestToolBridge:
         assert seen[0] == ['load_capability', 'tool_search', 'tool_describe', 'tool_call']
         assert '_get_weather' in seen[-1]
         assert _returns(result.all_messages())[-1] == 'Sunny in Kyiv'
+
+    @pytest.mark.moves_cache_prefix(reason="loading the bridge moves the agent's tools behind `tool_call`")
+    async def test_deferred_bridge_offers_its_tools_only_once_loaded(self):
+        """Until the bridge is loaded, the agent's tools are offered and called as without it, and its tools aren't.
+
+        Not a VCR test: whether the bridge is loaded is decided from history, not by the provider.
+        """
+        seen: list[list[str]] = []
+        model = _scripted(
+            [
+                _call('tool_search', queries=['weather']),
+                _call('_get_weather', city='Kyiv'),
+                _call('load_capability', id='tool_bridge'),
+                _call('tool_call', name='_get_time', args_json='{"timezone": "UTC"}'),
+            ],
+            seen,
+        )
+        agent = Agent(model, tools=[_get_weather, _get_time], capabilities=[ToolBridge(defer_loading=True)])
+
+        result = await agent.run('weather?')
+
+        assert seen == snapshot(
+            [
+                ['load_capability', '_get_weather', '_get_time'],
+                ['load_capability', '_get_weather', '_get_time'],
+                ['load_capability', '_get_weather', '_get_time'],
+                ['load_capability', 'tool_search', 'tool_describe', 'tool_call'],
+                ['load_capability', 'tool_search', 'tool_describe', 'tool_call'],
+            ]
+        )
+        assert [
+            (part.tool_name, part.model_response() if isinstance(part, RetryPromptPart) else part.content)
+            for message in result.all_messages()
+            if isinstance(message, ModelRequest)
+            for part in message.parts
+            if isinstance(part, ToolReturnPart | RetryPromptPart) and part.tool_name != 'load_capability'
+        ] == snapshot(
+            [
+                (
+                    'tool_search',
+                    "Unknown tool name: 'tool_search'. Available tools: '_get_time', '_get_weather', 'load_capability'",
+                ),
+                ('_get_weather', 'Sunny in Kyiv'),
+                ('tool_call', '12:00 in UTC'),
+            ]
+        )
 
     async def test_concurrent_bridged_calls_share_tool_calls_limit(self):
         ran: list[str] = []

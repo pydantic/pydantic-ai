@@ -32,6 +32,7 @@ from pydantic_ai.messages import (
     BinaryImage,
     ModelMessage,
     ModelResponse,
+    RetryPromptPart,
     TextPart,
     ToolCallPart,
     ToolReturnPart,
@@ -739,6 +740,58 @@ def book(*, trip: Trip, travellers: int) -> str:
         )
         result = await agent.run('Run the code', deps='alice')
         assert _returns(result.all_messages()) == ['alice']
+
+    @pytest.mark.moves_cache_prefix(reason="loading code mode moves the agent's tools behind `run_code`")
+    async def test_deferred_code_mode_offers_run_code_only_once_loaded(self, kernel: IPythonKernel) -> None:
+        """Until code mode is loaded, the agent's tools are offered and called as without it, and `run_code` isn't.
+
+        Not a VCR test: whether code mode is loaded is decided from history, not by the provider.
+        """
+
+        def add(a: int, b: int) -> int:
+            return a + b
+
+        seen: list[list[str]] = []
+        calls = [
+            ToolCallPart('run_code', {'code': 'add(a=1, b=2)'}),
+            ToolCallPart('add', {'a': 1, 'b': 2}),
+            ToolCallPart('load_capability', {'id': 'code'}),
+            ToolCallPart('run_code', {'code': 'add(a=3, b=4)'}),
+        ]
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            seen.append(sorted(tool.name for tool in info.function_tools))
+            turn = sum(isinstance(message, ModelResponse) for message in messages)
+            return ModelResponse(parts=[calls[turn] if turn < len(calls) else TextPart('done')])
+
+        agent = Agent(
+            FunctionModel(respond),
+            capabilities=[IPythonCodeMode(kernel=kernel, id='code', defer_loading=True)],
+            tools=[Tool(add)],
+        )
+        result = await agent.run('Add')
+
+        assert seen == snapshot(
+            [
+                ['add', 'load_capability'],
+                ['add', 'load_capability'],
+                ['add', 'load_capability'],
+                ['load_capability', 'run_code'],
+                ['load_capability', 'run_code'],
+            ]
+        )
+        assert [
+            (part.tool_name, part.model_response() if isinstance(part, RetryPromptPart) else part.content)
+            for message in result.all_messages()
+            for part in message.parts
+            if isinstance(part, ToolReturnPart | RetryPromptPart) and part.tool_name != 'load_capability'
+        ] == snapshot(
+            [
+                ('run_code', "Unknown tool name: 'run_code'. Available tools: 'add', 'load_capability'"),
+                ('add', 3),
+                ('run_code', 7),
+            ]
+        )
 
     @pytest.mark.moves_cache_prefix(
         reason='a revealed tool joins the `run_code` description; `IPythonCodeMode` has no `dynamic_catalog`'
