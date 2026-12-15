@@ -94,6 +94,7 @@ _HARNESS_DOCS = (
     'slack',
     'smart_search',
     'smol_sandbox',
+    'spend_limits',
     'sprites_sandbox',
     'step_persistence',
     'sub_agents',

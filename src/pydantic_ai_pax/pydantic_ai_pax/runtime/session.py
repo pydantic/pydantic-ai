@@ -1431,6 +1431,8 @@ class Session(Generic[DepsT, OutputT]):
         """Told the conversation so far, history included, after each model response of a streamed run."""
         self.on_usage_changed: Callable[[], None] | None = None
         """Told when recorded auxiliary usage or between-turn committed history changes, so the footer updates."""
+        self.on_history_replaced: Callable[[], Awaitable[None]] | None = None
+        """Told when the saved history changed other than by a turn adding to its end; the shell fires it to plugins."""
         self.on_context_window: Callable[[int], None] | None = None
         """Told the context window of each streamed request's model, when its profile knows one."""
         self.on_setup_error: Callable[[CapabilitySetupError], None] | None = None
@@ -1773,8 +1775,13 @@ class Session(Generic[DepsT, OutputT]):
             await self._checkpoint.drop()
         finally:
             self._running = False
+        await self._replaced()
+
+    async def _replaced(self) -> None:
         if self.on_usage_changed is not None:
             self.on_usage_changed()
+        if self.on_history_replaced is not None:
+            await self.on_history_replaced()
 
     async def compact_history(
         self,
@@ -1825,8 +1832,7 @@ class Session(Generic[DepsT, OutputT]):
             self._running = False
             await self._end_turn_models()
         if committed:
-            if self.on_usage_changed is not None:
-                self.on_usage_changed()
+            await self._replaced()
             release_freed_memory_soon()
         return result
 
@@ -2574,8 +2580,31 @@ class Session(Generic[DepsT, OutputT]):
         """
         if self._running:
             raise RuntimeError('A conversation can only run one prompt at a time')
-        # Set synchronously: an await here would open a window where a second prompt, `clear()` or
-        # `fork()` also sees no turn running and starts beside this one.
+        previous = self._messages
+        try:
+            result = await self._prompt(text, images=images, model=model, model_settings=model_settings)
+        except BaseException:
+            with move_on_after(5, shield=True):
+                await self._replaced_since(previous)
+            raise
+        await self._replaced_since(previous)
+        return result
+
+    async def _replaced_since(self, previous: Sequence[ModelMessage]) -> None:
+        """Report a turn whose compaction replaced messages it started with."""
+        if self._messages[: len(previous)] != previous:
+            await self._replaced()
+
+    async def _prompt(
+        self,
+        text: str | None,
+        *,
+        images: Sequence[BinaryContent],
+        model: str | None,
+        model_settings: AgentModelSettings[DepsT] | None,
+    ) -> AgentRunResult[OutputT]:
+        # Set synchronously, as `prompt` awaits this at once: an await here would open a window where a second
+        # prompt, `clear()` or `fork()` also sees no turn running and starts beside this one.
         self._running = self._in_turn = True
         try:
             if model is not None:
