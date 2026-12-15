@@ -496,6 +496,10 @@ class TestDeviceAuth:
         assert (opened, logfire.forms) == ([], [])
 
     async def test_logging_out_during_a_refresh_waits_and_then_signs_out(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """A sign-out waits for a refresh to save, then removes it.
+
+        Not a VCR test: it orders a local credential lock against the in-process fake Logfire; a cassette replays no lock.
+        """
         remember(stored(expires_in=-10))
         logfire = Logfire()
         logfire.valid = {'access-2'}
@@ -518,7 +522,10 @@ class TestDeviceAuth:
         assert load(RESOURCE) is None
 
     async def test_concurrent_refreshes_spend_the_refresh_token_once(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Connections in two Pax processes refresh a rotating token once; the second reads the first's."""
+        """Connections in two Pax processes refresh a rotating token once; the second reads the first's.
+
+        Not a VCR test: it races two connections on a local credential lock against the in-process fake Logfire.
+        """
         remember(stored(expires_in=-10))
         logfire = Logfire()
         logfire.valid = {'access-2'}
@@ -649,7 +656,10 @@ def test_an_unreadable_sign_in_does_not_discard_the_others() -> None:
 
 
 def test_status_reads_while_another_process_updates() -> None:
-    """A run start or the settings menu reads the sign-in without waiting on another process's refresh."""
+    """A run start or the settings menu reads the sign-in without waiting on another process's refresh.
+
+    Not a VCR test: it reads local credential state while a lock is held; no provider request is made.
+    """
     remember(stored())
     with credential_lock(account=logfire_oauth.ACCOUNT, busy='busy'):
         assert status(resource=RESOURCE, read_only=True) == 'signed in'
