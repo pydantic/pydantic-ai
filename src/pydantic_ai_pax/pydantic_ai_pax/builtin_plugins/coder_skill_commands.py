@@ -122,13 +122,12 @@ class SkillCommands(AbstractCapability[DepsT]):
             if here
             else AuthorityWorkspace(
                 Workspace(local_workspace_backend(self.project)),
-                authority=run_folder_authority(),
-                path_authority=folder_lowered_paths(),
+                authority={'.': run_folder_authority(), **folder_lowered_paths()},
             )
         )
         # As `Skills`: a library is the operator's, so the skill's directory gets the level of what covers it.
         directory = workspace.paths.dirname(await workspace.resolve(path))
-        view = AuthorityWorkspace(workspace, authority='operator', path_authority={directory: 'operator'})
+        view = AuthorityWorkspace(workspace, authority={'.': 'operator', directory: 'operator'})
         source = await WorkspaceSource.from_workspace(view, path)
         return None if source.authority == 'operator' else source
 
