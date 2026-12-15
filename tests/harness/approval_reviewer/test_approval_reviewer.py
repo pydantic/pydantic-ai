@@ -700,9 +700,9 @@ class TestTimeout:
         assert result.usage.requests == 1, 'only the outer request is billed'
         [span] = _review_spans(exporter)
         attributes = span.attributes or {}
-        assert attributes['approval_reviewer.model_result'] == 'error'
-        assert attributes['approval_reviewer.error.type'] == 'TimeoutError'
-        assert attributes['approval_reviewer.decision'] == 'ask'
+        assert attributes['pydantic_ai.approval_reviewer.model_result'] == 'error'
+        assert attributes['pydantic_ai.approval_reviewer.error.type'] == 'TimeoutError'
+        assert attributes['pydantic_ai.approval_reviewer.decision'] == 'ask'
 
     async def test_a_review_inside_its_timeout_is_unaffected(self) -> None:
         ran: list[str] = []

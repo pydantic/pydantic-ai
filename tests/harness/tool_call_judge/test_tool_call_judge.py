@@ -798,9 +798,9 @@ class TestTimeout:
         assert seen == ['entered', 'cancelled']
         assert ctx.usage.requests == 0
         attributes = _only_span(exporter).attributes or {}
-        assert attributes['tool_call_judge.model_result'] == 'error'
-        assert attributes['tool_call_judge.error.type'] == 'TimeoutError'
-        assert attributes['tool_call_judge.verdict'] == 'block'
+        assert attributes['pydantic_ai.tool_call_judge.model_result'] == 'error'
+        assert attributes['pydantic_ai.tool_call_judge.error.type'] == 'TimeoutError'
+        assert attributes['pydantic_ai.tool_call_judge.verdict'] == 'block'
 
     async def test_a_judgement_inside_its_timeout_is_unaffected(self) -> None:
         ran: list[str] = []
