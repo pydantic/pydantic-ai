@@ -10,9 +10,12 @@ from collections.abc import Iterator
 
 import logfire
 import pytest
+from logfire.testing import CaptureLogfire
 
 from pydantic_ai import Agent
+from pydantic_ai.capabilities.instrumentation import Instrumentation
 from pydantic_ai.exceptions import UsageLimitExceeded
+from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.usage import UsageLimits
 
@@ -27,7 +30,7 @@ try:
     from pydantic_evals.online import OnlineEvaluator, wait_for_evaluations
     from pydantic_evals.online_capability import OnlineEvaluation
 
-    from .online_evaluation_helpers import Answer, RecordRun, evaluated, failing_sample_rate, seen
+    from .online_evaluation_helpers import Answer, QuoteInputs, RecordRun, evaluated, failing_sample_rate, seen
 except ImportError:  # pragma: lax no cover
     pytest.skip('pydantic_evals not installed', allow_module_level=True)
 
@@ -132,3 +135,46 @@ async def test_prefect_online_evaluation_failed_run_hands_evaluators_the_live_ex
     [(_, context)] = evaluated
     assert isinstance(context.output, UsageLimitExceeded)
     assert str(context.output) == str(exc_info.value)
+
+
+@pytest.mark.parametrize('failed', [False, True])
+async def test_prefect_online_evaluation_run_content_overrides_the_agents(
+    capfire: CaptureLogfire, failed: bool
+) -> None:
+    """A run instrumented with content keeps its explanation on an agent that excludes it: Prefect tasks run on the live run.
+
+    The agent's own `Instrumentation` excludes content and the run's includes it. A worker's settings apply only where
+    a unit is rebuilt on another worker, which this engine never does, so the run's setting decides, failed run included.
+    """
+    agent = Agent(
+        TestModel(),
+        name=f'prefect_online_evaluation_content_{failed}',
+        capabilities=[
+            PrefectDurability[object](),
+            OnlineEvaluation(
+                id='online_evaluation', evaluators=[OnlineEvaluator(evaluator=QuoteInputs(), run_on_errors=True)]
+            ),
+            Instrumentation(settings=InstrumentationSettings(include_content=False)),
+        ],
+    )
+
+    @flow
+    async def run_flow() -> None:
+        await agent.run(
+            'prompt-sentinel',
+            capabilities=[Instrumentation(settings=InstrumentationSettings(include_content=True))],
+            usage_limits=UsageLimits(request_limit=0) if failed else None,
+        )
+
+    if failed:
+        with pytest.raises(UsageLimitExceeded):
+            await run_flow()
+    else:
+        await run_flow()
+    await wait_for_evaluations()
+    # Other loggers the engine forwards to the global provider land in the same exporter.
+    assert [
+        attributes.get('gen_ai.evaluation.explanation')
+        for record in capfire.log_exporter.get_finished_logs()
+        if 'gen_ai.evaluation.name' in (attributes := record.log_record.attributes or {})
+    ] == ['judged prompt-sentinel']

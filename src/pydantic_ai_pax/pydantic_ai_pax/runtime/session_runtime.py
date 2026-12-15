@@ -213,7 +213,7 @@ from pydantic_ai_pax.ui.rendering.history import render_history
 from pydantic_ai_pax.ui.rendering.rendering import StreamRenderer, linkify_text, print_prompt
 from pydantic_ai_pax.ui.rendering.spinners import Spinner, Spinners
 from pydantic_ai_pax.ui.rendering.status import Status, StatusLine
-from pydantic_ai_pax.ui.rendering.tool_output import terminal_plain_text, terminal_text
+from pydantic_ai_pax.ui.rendering.tool_output import one_line, terminal_plain_text
 from pydantic_ai_pax.ui.rendering.usage_report import session_usage
 from pydantic_ai_pax.ui.rendering.welcome import print_welcome
 
@@ -1036,7 +1036,6 @@ def _refresh_status_cost(status: Status, messages: Sequence[ModelMessage], sessi
 
 
 _DROPPED_SHOWN = 20
-_PREVIEW_CHARS = 200
 
 
 def _clear_screen(console: Console, transcript: TranscriptBuffer | None) -> None:
@@ -1050,12 +1049,6 @@ def _clear_screen(console: Console, transcript: TranscriptBuffer | None) -> None
     console.clear()
     if transcript is not None:
         transcript.clear()
-
-
-def _preview(text: str) -> str:
-    """One line of dropped input, cut to `_PREVIEW_CHARS`."""
-    line = ' '.join(terminal_text(text[: _PREVIEW_CHARS * 4]).split())
-    return line if len(line) <= _PREVIEW_CHARS else f'{line[: _PREVIEW_CHARS - 3]}...'
 
 
 async def _no_switch() -> None:
@@ -1282,7 +1275,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         self._closing = True
         dropped = [
             *((text, ' (steering)') for text in self.session.unread_steering),
-            *((str(part.content), f' (from {_preview(part.sender)})') for part, _ in self.session.peer_input.pending),
+            *((str(part.content), f' (from {one_line(part.sender)})') for part, _ in self.session.peer_input.pending),
             *((entry.text, '') for entry in self._queued_prompts()),
         ]
         shown = self.process.live.shown_console
@@ -1291,7 +1284,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         if dropped:
             lines = [
                 f'Input that never ran{where} is dropped:',
-                *(f'  {_preview(text)}{label}' for text, label in dropped[:_DROPPED_SHOWN]),
+                *(f'  {one_line(text)}{label}' for text, label in dropped[:_DROPPED_SHOWN]),
             ]
             if len(dropped) > _DROPPED_SHOWN:
                 lines.append(f'  ... and {len(dropped) - _DROPPED_SHOWN} more')

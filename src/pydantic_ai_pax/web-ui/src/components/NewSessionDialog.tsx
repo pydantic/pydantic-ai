@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { api } from '../api'
-import { basename, tilde } from '../format'
+import { basename, errorMessage, tilde } from '../format'
 import type { Project } from '../protocol'
 import { BranchIcon, CheckIcon, ChevronIcon, FolderIcon } from './icons'
+import { useEscape } from '../hooks'
 
 interface Place {
   /** Unique among the rows: a project's key, or a worktree's root under it. */
@@ -17,10 +18,6 @@ interface Place {
   /** On a worktree's row, its project's key, and the branch it shows beneath the project. */
   parent?: string
   branch?: string
-}
-
-function message(error: unknown): string {
-  return error instanceof Error ? error.message : String(error)
 }
 
 /** A row per project, the current one first, which starts in its current checkout, else its main one, else its first;
@@ -114,7 +111,7 @@ export function NewSessionDialog({
     api
       .checkouts()
       .then(setProjects)
-      .catch((error: unknown) => setProblem(message(error)))
+      .catch((error: unknown) => setProblem(errorMessage(error)))
   }, [])
 
   useEffect(() => {
@@ -154,21 +151,9 @@ export function NewSessionDialog({
     list.current?.focus()
   }, [])
 
-  // Registered once, so a re-render during the key press cannot drop it. In the New worktree… form, it goes back to the list.
-  const close = useRef(onClose)
-  // Not while its request runs, as Back is disabled then: its outcome belongs to the form.
-  close.current = worktreeOf ? () => !sending && setWorktreeOf(null) : onClose
-  useEffect(() => {
-    const cancel = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape') return
-      // Esc is the dialog's alone, not the page's, which would interrupt a turn.
-      event.preventDefault()
-      event.stopImmediatePropagation()
-      close.current()
-    }
-    window.addEventListener('keydown', cancel, true)
-    return () => window.removeEventListener('keydown', cancel, true)
-  }, [])
+  // Esc is the dialog's alone, not the page's, which would interrupt a turn. In the New worktree… form, it goes back to
+  // the list, but not while its request runs, as Back is disabled then: its outcome belongs to the form.
+  useEscape(worktreeOf ? () => !sending && setWorktreeOf(null) : onClose, { alone: true })
 
   /** Start a session in `where`, or in the folder it makes first, as New worktree… does. */
   const start = async (where: string | (() => Promise<string>)) => {
@@ -181,7 +166,7 @@ export function NewSessionDialog({
       onOpened(id)
       onClose()
     } catch (error) {
-      setProblem(message(error))
+      setProblem(errorMessage(error))
       setSending(false)
     }
   }

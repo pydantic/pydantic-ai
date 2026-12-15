@@ -672,15 +672,17 @@ updated; with `incremental=False` it is re-summarized with the steps. `receipts=
 
 Up to `judge_concurrency` (default 8) judge requests run at once. Judgements are remembered on the
 instance by task and step content, so a later compaction with the same task judges only new steps.
-`judge_capabilities` attaches capabilities to the internal judge agent (like `SummarizingCompaction`'s
-`summarization_capabilities`); the outer agent's capabilities do not run on judge requests, and because
-the judge agent is built once at construction, changing `judge_capabilities` afterward has no
-effect. A compaction's judge requests count as one request against a `UsageLimits` request limit,
-checked before any is sent; their tokens are the compaction's usage, added to run usage and checked
-against token and cost limits. Like `SummarizingCompaction`, it declines an automatic compaction (any reason but `'manual'` or `'context_overflow'`)
-whose judge or summary request would leave no request after the one it precedes under
-`request_limit`, recording `compaction.skipped='request_limit'`. A long history's first compaction sends many judge requests, so with a
-slow judge model it can take minutes.
+`judge_capabilities` attaches capabilities to the internal judge agent (like
+`SummarizingCompaction`'s `summarization_capabilities`); the outer agent's capabilities do not run
+on judge requests, and because the judge agent is built once at construction, changing
+`judge_capabilities` afterward has no effect. A compaction's judge requests count as one request
+against a `UsageLimits` request limit, checked before any is sent, plus each further request a judge
+makes, such as a retry, once it's made; their tokens are the compaction's usage, added to run usage
+and checked against token and cost limits. Like `SummarizingCompaction`, it declines an automatic
+compaction (any reason but `'manual'` or `'context_overflow'`) whose judge or summary request would
+leave no request after the one it precedes under `request_limit`, recording
+`compaction.skipped='request_limit'`. A long history's first compaction sends many judge requests,
+so with a slow judge model it can take minutes.
 
 Its failures follow `SummarizingCompaction`'s: a judge or summary error on a `'manual'` compaction
 raises, and on any other reason is recorded as `compaction.skipped='summary_failed'` with
