@@ -19,6 +19,10 @@ _NONE = 'none'
 """The picker's "type a new one" and "no key" choices; saved key names are upper case, so none can be these."""
 
 
+class SavedMeanwhileError(UserError):
+    """Another session saved a typed key's name in `/keys` after the user was asked about replacing it."""
+
+
 @dataclass(frozen=True)
 class TypedKey:
     """A typed key that is not in `/keys` yet; `save` puts it there under `name`."""
@@ -29,11 +33,13 @@ class TypedKey:
     """Whether the user agreed to replace a key already saved as `name`."""
 
     def save(self) -> KeyReference:
-        """Save it, failing with `UserError` if another session saved `name` since the user was asked. Blocking."""
+        """Save it, failing with `SavedMeanwhileError` if another session saved `name` since the user was asked. Blocking."""
         try:
             save_key(name=self.name, value=self.value.get_secret_value(), replace=self.replace)
         except KeyExistsError:
-            raise UserError(f'Another session saved {self.name} in /keys meanwhile. Connect again to choose.') from None
+            raise SavedMeanwhileError(
+                f'Another session saved {self.name} in /keys meanwhile. Connect again to choose.'
+            ) from None
         return KeyReference(name=self.name)
 
 
@@ -82,7 +88,7 @@ async def pick_key(
     while isinstance(key, TypedKey):
         try:
             await finish_write(asyncio.to_thread(key.save))
-        except UserError:  # Another session saved `name` since `keys` was read: ask before replacing it.
+        except SavedMeanwhileError:  # Another session saved `name` since `keys` was read: ask before replacing it.
             if not await _replace(name, dialogs):
                 return None
             key = replace(key, replace=True)

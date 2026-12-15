@@ -327,3 +327,15 @@ async def test_the_check_runs_off_the_event_loop(answer: Answer) -> None:
     )
     assert reference == KeyReference(name='DEMO_TOKEN')
     assert len(threads) == 1 and threads[0] is not threading.main_thread()
+
+
+async def test_a_storage_failure_while_saving_is_reported_not_offered_as_a_replacement(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Not a VCR test: no provider request runs; the claim is the local error path."""
+    monkeypatch.setattr('pydantic_ai_pax.ui.menus.key_picker.load_keys', dict)
+    save_credentials(account='api-keys', value='{"KEY": ["corrupt"]}')
+    dialogs = ScriptedDialogs([Type(text='new-token')])
+    with pytest.raises(UserError, match='Stored API keys are invalid'):
+        await choose_key(name='DEMO_TOKEN', label='Demo token', dialogs=dialogs)
+    assert [asked.kind for asked in dialogs.asked] == ['text'], 'no replacement prompt'
