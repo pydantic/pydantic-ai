@@ -636,8 +636,9 @@ class RunContext(Generic[RunContextAgentDepsT]):
     _permission_layers: _PermissionLayers = field(default_factory=_PermissionLayers, repr=False, compare=False)
     """Private implementation detail — not part of the public API; do not read or write.
 
-    Fresh for every tool call's execution context, so a layer set while one call runs never reaches another. Read
-    through `permission_layers`, also inside a durable unit, where it arrives only when it was set.
+    Fresh for every tool call's execution context, so a layer set while one call runs never reaches another; the
+    `dataclasses.replace` copies made within one call share it, as intended. Read through `permission_layers`, also
+    inside a durable unit, where it arrives only when it was set.
     """
 
     _tool_name_path: ToolNamePath = field(default=(), repr=False, compare=False)
