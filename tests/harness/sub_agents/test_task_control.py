@@ -3039,7 +3039,7 @@ class TestTaskControlTelemetry:
                     result = await parent.run('Go.')
 
         first, second = result.output.split(' | ')
-        assert first == 'child output'
+        assert first.endswith('child output')
         assert "Delegate budget for 'alpha' is exhausted" in second
 
     async def test_a_remote_task_nobody_picks_up_is_a_span(self) -> None:

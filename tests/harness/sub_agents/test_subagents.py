@@ -366,8 +366,11 @@ class TestToolset:
         agent = Agent(TestModel(), name='x')
         toolset = SubAgents(agents=[SubAgent(agent)], max_retries=None).get_toolset()
         assert isinstance(toolset, AbstractToolset)
-        tools = await toolset.get_tools(_ctx())
-        assert tools['delegate_task'].max_retries is None
+        # The `ToolsetTool` carries the agent's default as an int, so read the tool definition the toolset holds.
+        leaves: list[AbstractToolset[object]] = []
+        toolset.apply(leaves.append)
+        (delegates,) = (leaf for leaf in leaves if isinstance(leaf, SubAgentToolset))
+        assert delegates.tools['delegate_task'].max_retries is None
 
     async def test_max_retries_configures_delegate_tool(self) -> None:
         agent = Agent(TestModel(), name='x')
