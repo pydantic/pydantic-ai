@@ -17,11 +17,19 @@ from functools import partial
 from typing import Generic, Literal, cast
 
 from anyio import to_thread
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    JsonValue,
+    SerializerFunctionWrapHandler,
+    model_serializer,
+    model_validator,
+)
 
 from pydantic_ai.capabilities import AgentCapability
 from pydantic_ai_harness.day_ai import DayAI
-from pydantic_ai_pax.builtin_plugins.integration_auth import AUTH_FEATURE, older_auth
+from pydantic_ai_pax.builtin_plugins.integration_auth import older_auth
 from pydantic_ai_pax.builtin_plugins.settings_rows import choose_value, server_instructions_row, sign_in_if_needed
 from pydantic_ai_pax.commands import Command
 from pydantic_ai_pax.config.api_keys import KeyReference, SavedKey, load_keys
@@ -74,6 +82,13 @@ class DayAISettings(BaseModel):
             return {**saved, 'key': {'name': KEY_NAME}}
         return saved
 
+    @model_serializer(mode='wrap', when_used='json')
+    def _older_builds_read_auth(self, handler: SerializerFunctionWrapHandler) -> dict[str, JsonValue]:
+        """Save the shape older builds read too: `oauth`, or the key's reference, as `auth`, and no `key`."""
+        dumped: dict[str, JsonValue] = handler(self)
+        dumped.pop('key', None)
+        return {**dumped, 'auth': {'name': self.key_name} if self.auth == 'key' else 'oauth'}
+
     @property
     def key_name(self) -> str:
         """The `/keys` entry key sign-in uses."""
@@ -82,8 +97,6 @@ class DayAISettings(BaseModel):
 
 class DayAIPlugin(Plugin[DayAISettings, DepsT]):
     """`DayAI` with a browser sign-in made from the menu or `/day-ai login`, or a `/keys` token resolved per run."""
-
-    requires = {'auth': [AUTH_FEATURE], 'key': [AUTH_FEATURE]}
 
     def __init__(self, host: PluginHost[DepsT], settings: DayAISettings) -> None:
         super().__init__(host, settings)
@@ -163,10 +176,6 @@ class DayAISource(ModelFieldSource[DayAISettings], Generic[DepsT]):
             settings = self.settings
             return settings.key_name if settings.auth == 'key' else settings.auth
         return super().current(row)
-
-    def save(self, settings: DayAISettings) -> None:
-        """Browser sign-in keeps no key, so `/keys` can rename the one it used."""
-        super().save(settings if settings.auth == 'key' else settings.model_copy(update={'key': None}))
 
     def updated(self, row: FieldRow, raw: str) -> DayAISettings:
         """The Sign-in row also takes a `/keys` entry's name, as `current` shows it, meaning key sign-in with it."""

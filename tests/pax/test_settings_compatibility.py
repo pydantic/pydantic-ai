@@ -23,9 +23,9 @@ from pydantic_ai_pax import DEFAULT_PLUGINS, StreamRenderer
 from pydantic_ai_pax.builtin_plugins.aoe import AoePlugin
 from pydantic_ai_pax.builtin_plugins.coder import DEFAULT_SKILL_FOLDERS, CoderSettings
 from pydantic_ai_pax.builtin_plugins.compaction import CompactionPlugin, CompactionSettings
-from pydantic_ai_pax.builtin_plugins.day_ai import DayAISettings, DayAISource
+from pydantic_ai_pax.builtin_plugins.day_ai import DayAIPlugin, DayAISettings, DayAISource
 from pydantic_ai_pax.builtin_plugins.github import GitHubPlugin, GitHubSettings
-from pydantic_ai_pax.builtin_plugins.linear import LinearSettings
+from pydantic_ai_pax.builtin_plugins.linear import LinearPlugin, LinearSettings
 from pydantic_ai_pax.builtin_plugins.logfire import LogfireAccount, LogfireSettings, LogfireSource
 from pydantic_ai_pax.builtin_plugins.logfire_mcp import LogfireMCPPlugin, LogfireMCPSettings
 from pydantic_ai_pax.builtin_plugins.notion import NotionPlugin, NotionSettings, NotionSource
@@ -1952,7 +1952,7 @@ async def test_saved_task_control_loads_in_builds_with_and_without_the_feature(
         (
             'day_ai',
             {'auth': None},
-            {'auth': 'browser', 'key': None, 'include_instructions': False},
+            {'auth': 'oauth', 'include_instructions': False},
         ),
         (
             'notion',
@@ -1985,11 +1985,11 @@ async def test_automatic_sign_in_saved_by_older_builds_means_the_browser(
         source = {'day_ai': DayAISource, 'notion': NotionSource, 'ordinal': OrdinalSource}[name](host)
         [instructions] = [row for row in source.rows() if row.key == 'include_instructions']
         source.apply(instructions, 'false')
-        # An unrelated edit saves the browser sign-in in the current `auth` shape, tagged so older builds drop it.
+        # An unrelated edit saves the browser sign-in in a shape older builds read, or tags it for them to drop.
         assert [plugin.settings for plugin in store.plugins()] == [saved]
         requirements = stored_requirements(store.plugin_requirements(name), saved)
         older = apply_requirements(saved, requirements, defaults={}, supported=frozenset())
-        assert older.settings == {key: value for key, value in saved.items() if key not in ('auth', 'key')}
+        assert older.settings == {key: value for key, value in saved.items() if key not in requirements}
     finally:
         await loader.close('exit')
 
@@ -2022,13 +2022,22 @@ def test_auth_choices_older_builds_saved_load_as_auth(
     Not a VCR test: settings validation makes no model request.
     """
     settings = PluginHost[None](name=name, console=Console(), settings=previous).settings(model)
-    dumped = settings.model_dump(mode='json')
+    dumped = settings.model_dump()
     assert {field: dumped[field] for field in loaded} == loaded
 
 
 @pytest.mark.parametrize(
     ('name', 'plugin', 'choice', 'older'),
     [
+        ('linear', LinearPlugin[None].from_host, {'auth': 'browser'}, {'auth': 'oauth'}),
+        ('linear', LinearPlugin[None].from_host, {'auth': 'key'}, {'auth': 'api_key'}),
+        (
+            'day_ai',
+            DayAIPlugin[None].from_host,
+            {'auth': 'key', 'key': {'name': 'DAY_TEAM'}},
+            {'auth': {'name': 'DAY_TEAM'}},
+        ),
+        ('day_ai', DayAIPlugin[None].from_host, {'auth': 'browser'}, {'auth': 'oauth'}),
         ('github', GitHubPlugin[None].from_host, {'auth': 'key', 'token': {'name': 'GH_AGENT_PAT'}}, {'login': 'key'}),
         ('ordinal', OrdinalPlugin[None].from_host, {'auth': 'environment'}, {'sign_in': 'environment'}),
         ('logfire_mcp', LogfireMCPPlugin.from_host, {'auth': 'key'}, {'oauth': False}),
@@ -2052,6 +2061,25 @@ def test_an_older_build_keeps_the_sign_in_this_build_saved(
     host.save_settings(plugin(host).settings)
     seen = apply_requirements(saved[-1], host.requirements, defaults={}, supported=frozenset()).settings
     assert {key: seen[key] for key in ('auth', 'login', 'sign_in', 'oauth') if key in seen} == older
+
+
+@pytest.mark.parametrize(
+    ('model', 'change'),
+    [
+        (GitHubSettings, {'auth': 'key'}),
+        (OrdinalSettings, {'auth': 'environment'}),
+        (LogfireMCPSettings, {'auth': 'key'}),
+        (LinearSettings, {'auth': 'browser'}),
+        (DayAISettings, {'auth': 'key'}),
+    ],
+)
+def test_a_change_merged_into_the_current_settings_wins(model: type[BaseModel], change: dict[str, JsonValue]) -> None:
+    """The web UI merges a change into `model_dump(by_alias=True)`; the shape saved for older builds must not undo it.
+
+    Not a VCR test: settings validation makes no model request.
+    """
+    merged = model.model_validate({**model().model_dump(by_alias=True), **change})
+    assert merged.model_dump(include=set(change)) == change
 
 
 async def test_a_workspace_kind_keeps_the_model_older_builds_saved() -> None:

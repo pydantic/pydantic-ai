@@ -72,7 +72,7 @@ class GitHubSettings(BaseModel):
         """Earlier builds saved the choice as `login`."""
         return older_auth(data, field='login', values={})
 
-    @model_serializer(mode='wrap')
+    @model_serializer(mode='wrap', when_used='json')
     def _older_builds_read_login(self, handler: SerializerFunctionWrapHandler) -> dict[str, JsonValue]:
         """Also save the choice as `login`: older builds drop the tagged `auth` and read it there instead."""
         return {**handler(self), 'login': self.auth}

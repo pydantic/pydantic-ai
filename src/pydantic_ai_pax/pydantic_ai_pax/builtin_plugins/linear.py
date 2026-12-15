@@ -18,13 +18,21 @@ from functools import partial
 from typing import Generic, Literal
 
 from anyio import to_thread
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    JsonValue,
+    SerializerFunctionWrapHandler,
+    model_serializer,
+    model_validator,
+)
 
 from pydantic_ai.capabilities import AgentCapability
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.tools import RunContext
 from pydantic_ai_harness.linear import Linear
-from pydantic_ai_pax.builtin_plugins.integration_auth import AUTH_FEATURE, older_auth
+from pydantic_ai_pax.builtin_plugins.integration_auth import older_auth
 from pydantic_ai_pax.builtin_plugins.key_slot import builtin_key_slot
 from pydantic_ai_pax.builtin_plugins.settings_rows import choose_sign_in, read_only_row, server_instructions_row
 from pydantic_ai_pax.commands import Command
@@ -77,6 +85,11 @@ class LinearSettings(BaseModel):
     def _older_auth(cls, data: object) -> object:
         return older_auth(data, values={'api_key': 'key', 'oauth': 'browser'})
 
+    @model_serializer(mode='wrap', when_used='json')
+    def _older_builds_read_auth(self, handler: SerializerFunctionWrapHandler) -> dict[str, JsonValue]:
+        """Save `auth` as the `api_key` or `oauth` older builds read, so they keep the choice."""
+        return {**handler(self), 'auth': 'api_key' if self.auth == 'key' else 'oauth'}
+
 
 _READ_ONLY = read_only_row(
     LinearSettings.model_fields['read_only'].description or '', label='Access', labels=('Read-only', 'Read and write')
@@ -91,8 +104,6 @@ _KEY_SLOT = builtin_key_slot(
 
 class LinearPlugin(Plugin[LinearSettings, DepsT]):
     """`Linear` and its settings menu; a missing key is reported on load and fails each run until one is chosen."""
-
-    requires = {'auth': [AUTH_FEATURE]}
 
     def __init__(self, host: PluginHost[DepsT], settings: LinearSettings) -> None:
         super().__init__(host, settings)

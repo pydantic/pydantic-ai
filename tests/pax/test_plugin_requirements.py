@@ -24,9 +24,7 @@ from pydantic_ai_pax.app import DEFAULT_PLUGINS
 from pydantic_ai_pax.builtin_plugins.aoe import AoePlugin
 from pydantic_ai_pax.builtin_plugins.coder import CoderPlugin
 from pydantic_ai_pax.builtin_plugins.compaction import CompactionPlugin
-from pydantic_ai_pax.builtin_plugins.day_ai import DayAIPlugin
 from pydantic_ai_pax.builtin_plugins.github import GitHubPlugin
-from pydantic_ai_pax.builtin_plugins.linear import LinearPlugin
 from pydantic_ai_pax.builtin_plugins.logfire import LogfirePlugin
 from pydantic_ai_pax.builtin_plugins.logfire_mcp import LogfireMCPPlugin
 from pydantic_ai_pax.builtin_plugins.ordinal import OrdinalPlugin
@@ -716,9 +714,7 @@ def test_builtin_plugins_declare_supported_requires() -> None:
         LogfirePlugin,
         RepoContextPlugin,
         TerminalStatusPlugin,
-        DayAIPlugin,
         GitHubPlugin,
-        LinearPlugin,
         LogfireMCPPlugin,
         OrdinalPlugin,
     ):

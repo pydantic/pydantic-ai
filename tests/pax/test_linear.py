@@ -222,7 +222,7 @@ async def test_terminal_menu_saves_each_edit_and_reloads(
         'Linear Server instructions: Leave out.',
     ]
     assert script.opened == ['list', 'choice', 'list', 'choice', 'list', 'choice', 'list']
-    assert saved(tmp_path) == {'auth': 'key', 'read_only': False, 'include_instructions': False}
+    assert saved(tmp_path) == {'auth': 'api_key', 'read_only': False, 'include_instructions': False}
     capability = only(loader)
     assert not capability.read_only and not capability.include_instructions, 'reloaded with the new settings'
     assert token(loader) == 'lin'
@@ -291,7 +291,7 @@ async def test_choosing_browser_sign_in_signs_in_for_the_chosen_access(tmp_path:
     assert choose.description.startswith('An API key from /keys')
     assert (wait.kind, wait.title) == ('wait', 'Signing in to Linear')
     assert SignIn.urls == [READ_ONLY_URL]
-    assert saved(tmp_path) == {'auth': 'browser', 'read_only': True, 'include_instructions': True}
+    assert saved(tmp_path) == {'auth': 'oauth', 'read_only': True, 'include_instructions': True}
 
     messages, scripted = await act(loader, 'read_only', Pick(value='false'), Finish())
     assert messages == ['Linear Access: Read and write.', 'Signed in to Linear.'], 'tokens belong to one endpoint'
@@ -308,7 +308,7 @@ async def test_choosing_browser_sign_in_signs_in_for_the_chosen_access(tmp_path:
     assert messages == []
     messages, _ = await act(loader, 'auth', Pick(value='key'))
     assert messages == ['Linear Sign-in: API key from /keys.'], 'an API key needs no sign-in'
-    assert saved(tmp_path) == {'auth': 'key', 'read_only': False, 'include_instructions': True}
+    assert saved(tmp_path) == {'auth': 'api_key', 'read_only': False, 'include_instructions': True}
     assert len(SignIn.urls) == 2
     await loader.close('exit')
 

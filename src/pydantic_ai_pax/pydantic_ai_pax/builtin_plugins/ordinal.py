@@ -74,7 +74,7 @@ class OrdinalSettings(BaseModel):
         """Earlier builds saved `sign_in`, and offered `auto`, which now means the browser sign-in default."""
         return older_auth(data, field='sign_in', values={'auto': 'browser'})
 
-    @model_serializer(mode='wrap')
+    @model_serializer(mode='wrap', when_used='json')
     def _older_builds_read_sign_in(self, handler: SerializerFunctionWrapHandler) -> dict[str, JsonValue]:
         """Also save the choice as `sign_in`: older builds drop the tagged `auth` and read it there instead."""
         return {**handler(self), 'sign_in': self.auth}

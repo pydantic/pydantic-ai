@@ -89,7 +89,7 @@ class LogfireMCPSettings(BaseModel):
         """Earlier builds saved whether to sign in through the browser as `oauth`."""
         return older_auth(data, field='oauth', values={True: 'browser', False: 'key'})
 
-    @model_serializer(mode='wrap')
+    @model_serializer(mode='wrap', when_used='json')
     def _older_builds_read_oauth(self, handler: SerializerFunctionWrapHandler) -> dict[str, JsonValue]:
         """Also save the choice as `oauth`: older builds drop the tagged `auth` and read it there instead."""
         return {**handler(self), 'oauth': self.auth == 'browser'}

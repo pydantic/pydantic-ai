@@ -1065,8 +1065,8 @@ The settings are also plain JSON, for scripts:
 /plugins add linear pydantic_ai_pax.builtin_plugins.linear '{"auth": "browser", "read_only": false}'
 ```
 
-`auth` is `"key"` (the default) or `"browser"`. Earlier builds saved `"api_key"` and `"oauth"`;
-they still load as `"key"` and `"browser"`. The `auth` setting is tagged `integration-auth`, so an older Pax sharing the settings ignores it and uses its default.
+`auth` is `"key"` (the default) or `"browser"`. Pax saves them as `"api_key"` and `"oauth"`, as
+earlier builds did, so an older Pax sharing the settings keeps your choice; either spelling loads.
 
 ## Notion: workspace tools
 
@@ -2688,7 +2688,8 @@ Tokens are kept out of plugin settings, which are stored in plaintext:
   saved keys, searchable by name, so you can pick one, or enter a new token in
   a masked field. A new token is saved in `/keys` as `DAY_AI_ACCESS_TOKEN`, the
   name harness `DayAI` documents, after asking before it replaces a saved one.
-  Settings keep only the name, as `{"auth": "key", "key": {"name": "DAY_AI_ACCESS_TOKEN"}}`.
+  Settings keep only the name, as `{"auth": {"name": "DAY_AI_ACCESS_TOKEN"}}`, the shape earlier
+  builds read, and `{"auth": "key", "key": {...}}` loads too.
   The name is a `/keys` label only; Pax does not read the environment
   variable. The token is looked up on every run, so replacing it in `/keys`
   reaches the next run, and deleting it makes runs fail with a message until
@@ -2696,7 +2697,7 @@ Tokens are kept out of plugin settings, which are stored in plaintext:
   cannot be renamed. Plugins that name the same key share one value.
 - **Browser sign-in**, the default. This keeps the tokens in the OS keyring
   (credential `mcp-plugin_day_ai`), the way `/mcp` signs in to an OAuth server, so
-  later sessions reuse and refresh them. It is saved as `{"auth": "browser"}` and
+  later sessions reuse and refresh them. It is saved as `{"auth": "oauth"}` (`"browser"` loads too) and
   keeps using the browser even when `DAY_AI_ACCESS_TOKEN` is saved. Choosing
   **browser sign-in** in the menu signs in: if you are not signed in yet, the
   browser opens right away, behind a waiting screen. Esc
@@ -2706,10 +2707,10 @@ Tokens are kept out of plugin settings, which are stored in plaintext:
   until you sign in, runs have no Day AI tools and the session start says how to
   sign in. Signing in applies to the next prompt, without a reload.
 
-A key named in `key` that is missing from `/keys` never falls back to the
+A chosen key that is missing from `/keys` never falls back to the
 browser, and the menu marks it "missing from /keys". Earlier builds offered an
 **automatic** choice, saved as `{"auth": null}`; it now means browser sign-in.
-Their `{"auth": "oauth"}` and `{"auth": {"name": ...}}` still load, and a sign-in
+A sign-in
 they kept under `mcp-day_ai` moves to `mcp-plugin_day_ai` the first time Pax checks it, so an
 older Pax sharing the keyring has to sign in again.
 

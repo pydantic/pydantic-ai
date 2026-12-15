@@ -180,7 +180,7 @@ async def test_enable_opens_the_menu_and_every_option_saves_immediately(
     assert 'Not signed in to Day AI. Run /day-ai login to sign in.' in shell.output.getvalue()
     assert shown.opened == ['list', 'choice', 'text', 'list', 'choice', 'list']
     assert api_keys.load_keys()['DAY_AI_ACCESS_TOKEN'].get_secret_value() == 'day-secret'
-    assert shell.saved() == {'auth': 'key', 'key': {'name': 'DAY_AI_ACCESS_TOKEN'}, 'include_instructions': False}
+    assert shell.saved() == {'auth': {'name': 'DAY_AI_ACCESS_TOKEN'}, 'include_instructions': False}
     assert b'day-secret' not in shell.path.read_bytes()
     assert shell.loader.capabilities() == with_key(include_instructions=False)
     assert SignIn.attempts == 0, 'a token needs no browser sign-in'
@@ -212,7 +212,7 @@ async def test_reconfigure_picks_another_saved_key_without_reinstalling(
     assert DayAISource(shell.host()).rows()[0].note == 'missing from /keys'
     script(monkeypatch, lists=[pick('auth')], choices=[pick('key'), pick('WORK_DAY_AI')])
     assert await shell.loader.configure('day_ai') == 'Day AI uses the saved key WORK_DAY_AI. Manage it in /keys.'
-    assert shell.saved() == {'auth': 'key', 'key': {'name': 'WORK_DAY_AI'}, 'include_instructions': True}
+    assert shell.saved() == {'auth': {'name': 'WORK_DAY_AI'}, 'include_instructions': True}
     assert b'work-secret' not in shell.path.read_bytes()
     assert shell.loader.capabilities() == with_key('WORK_DAY_AI')
     await shell.loader.close('exit')
@@ -232,7 +232,7 @@ async def test_browser_sign_in_is_the_default_even_with_the_conventional_key_sav
     assert source.current(auth) == 'browser' and auth.note == ''
     script(monkeypatch, lists=[pick('auth')], choices=[pick('browser'), UNTIL_CLOSED])
     assert await shell.loader.configure('day_ai') == 'Saved Sign-in.\nSigned in to Day AI.'
-    assert shell.saved() == {'auth': 'browser', 'key': None, 'include_instructions': True}
+    assert shell.saved() == {'auth': 'oauth', 'include_instructions': True}
     assert isinstance(await shell.client(), Client)
     assert SignIn.attempts == 1
     await shell.loader.close('exit')
@@ -274,7 +274,7 @@ async def test_failed_sign_in_is_reported_and_adds_no_capability(
             'Run /day-ai login to try again.',
         ]
     )
-    assert shell.saved() == {'auth': 'browser', 'key': None, 'include_instructions': True}
+    assert shell.saved() == {'auth': 'oauth', 'include_instructions': True}
     assert await shell.run_capability() is None
     await shell.loader.close('exit')
 
@@ -394,7 +394,7 @@ async def test_cancelling_or_resetting_in_the_menu(tmp_path: Path, monkeypatch: 
     assert source.reset(instructions) == 'Reset Server instructions.'
     assert source.apply(auth, 'WORK_DAY_AI') == 'Saved Sign-in.'
     assert source.reset(auth) == 'Reset Sign-in.'
-    assert shell.saved() == {'auth': 'browser', 'key': None, 'include_instructions': True}
+    assert shell.saved() == {'auth': 'oauth', 'include_instructions': True}
     assert source.current(auth) == 'browser'
     await shell.loader.close('exit')
 
@@ -530,7 +530,7 @@ async def test_the_sign_in_action_signs_in_through_the_dialogs_it_is_given(tmp_p
         'key',
     )
     assert (wait.kind, wait.title) == ('wait', 'Signing in to Day AI')
-    assert shell.saved() == {'auth': 'browser', 'key': None, 'include_instructions': True}
+    assert shell.saved() == {'auth': 'oauth', 'include_instructions': True}
     assert SignIn.attempts == 1
     scripted = ScriptedDialogs([Pick(value='browser')])
     assert await shell.choose_auth(scripted) == ['Saved Sign-in.'], 'already signed in: no browser'
@@ -562,7 +562,7 @@ async def test_the_key_action_saves_a_masked_token_in_keys(tmp_path: Path) -> No
         True,
     )
     assert api_keys.load_keys()['DAY_AI_ACCESS_TOKEN'].get_secret_value() == 'day-secret'
-    assert shell.saved() == {'auth': 'key', 'key': {'name': 'DAY_AI_ACCESS_TOKEN'}, 'include_instructions': True}
+    assert shell.saved() == {'auth': {'name': 'DAY_AI_ACCESS_TOKEN'}, 'include_instructions': True}
     assert b'day-secret' not in shell.path.read_bytes()
     scripted = ScriptedDialogs([Pick(value='key'), Pick(value='enter'), Type(text='other'), Confirm(yes=False)])
     assert await shell.choose_auth(scripted) == [], 'keeping the saved token changes nothing'
@@ -609,7 +609,7 @@ async def test_key_sign_in_chosen_in_the_menu_keeps_its_key_from_being_renamed(t
     [auth, _] = source.rows()
     source.apply(auth, 'browser')
     source.apply(auth, 'key')
-    assert shell.saved()['key'] == {'name': 'DAY_AI_ACCESS_TOKEN'}
+    assert shell.saved()['auth'] == {'name': 'DAY_AI_ACCESS_TOKEN'}
     with pytest.raises(ValueError, match='day_ai'):
         api_keys.rename_key(name='DAY_AI_ACCESS_TOKEN', new_name='OTHER', store=shell.store)
     await shell.loader.close('exit')
