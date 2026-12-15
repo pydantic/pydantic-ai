@@ -592,7 +592,7 @@ async def test_reload_preserves_instruction_and_tool_order(tmp_path: Path, scope
 async def test_only_surviving_groups_load_after_capabilities_merge() -> None:
     @dataclass
     class Shared(AbstractCapability[None]):
-        id: str = 'shared'
+        id: str | None = 'shared'
 
         def get_instructions(self) -> str:
             return 'Shared instructions.'
