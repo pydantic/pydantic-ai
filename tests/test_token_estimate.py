@@ -157,7 +157,8 @@ def test_a_reloaded_compaction_counts_what_its_run_never_sent():
     assert {
         'reloaded': estimate_context_tokens(reloaded),
         'measured_by_a_later_run': estimate_context_tokens(measured_by_a_later_run),
-    } == snapshot({'reloaded': 93, 'measured_by_a_later_run': 104})
+        'reloaded_counted_in_characters': estimate_context_tokens(reloaded, len),
+    } == snapshot({'reloaded': 93, 'measured_by_a_later_run': 104, 'reloaded_counted_in_characters': 172})
 
 
 def test_a_discarded_compaction_leaves_the_request_metadata_as_it_was():

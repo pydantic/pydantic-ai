@@ -386,7 +386,7 @@ def estimate_context_tokens(
     mode; the heuristic's multi-x underestimate on dense content, which lets the history blow the
     context window, is the expensive one.
     """
-    if anchor := _latest_usage_anchor(messages):
+    if anchor := _latest_usage_anchor(messages, tokenizer):
         index, message, unsent = anchor
         anchored = context_tokens(message) + unsent
         segments = [
@@ -466,7 +466,9 @@ def has_reported_usage(messages: Sequence[ModelMessage]) -> bool:
     )
 
 
-def _latest_usage_anchor(messages: Sequence[ModelMessage]) -> tuple[int, ModelResponse, int] | None:
+def _latest_usage_anchor(
+    messages: Sequence[ModelMessage], tokenizer: Callable[[str], int] | None = None
+) -> tuple[int, ModelResponse, int] | None:
     """Return the latest usage anchor's index and response, and the estimated tokens before it that it never measured.
 
     A response before the latest `CompactionPart` measured the history that compaction replaced. So did one the
@@ -498,15 +500,22 @@ def _latest_usage_anchor(messages: Sequence[ModelMessage]) -> tuple[int, ModelRe
     if not anchors:
         return None
     index, response = anchors[-1]
-    return index, response, _unsent_tokens(messages, index, response, holder)
+    return index, response, _unsent_tokens(messages, index, response, holder, tokenizer)
 
 
-def _unsent_tokens(messages: Sequence[ModelMessage], index: int, anchor: ModelResponse, holder: int | None) -> int:
+def _unsent_tokens(
+    messages: Sequence[ModelMessage],
+    index: int,
+    anchor: ModelResponse,
+    holder: int | None,
+    tokenizer: Callable[[str], int] | None,
+) -> int:
     """The estimated tokens a reloaded history holds up to `anchor` that the compacted request, so `anchor`, never sent.
 
     Those are the messages the compaction replaced, wherever a store keeps them: the reloaded history up to the request
-    holding the record, less the compacted history's own estimate. Only a response of the compacting run measured the
-    compacted history alone: a later run sent what it reloaded.
+    holding the record, less the compacted history's own estimate. The record is in the default estimate's units, so
+    the difference is scaled to *tokenizer*'s. Only a response of the compacting run measured the compacted history
+    alone: a later run sent what it reloaded.
     """
     stop = -1 if holder is None else holder - 1
     record = next(
@@ -521,7 +530,12 @@ def _unsent_tokens(messages: Sequence[ModelMessage], index: int, anchor: ModelRe
         return 0
     position, sent = record
     answer = next(message for message in messages[position + 1 :] if isinstance(message, ModelResponse))
-    return max(estimate_token_count(messages[: position + 1]) - sent, 0) if answer.run_id == anchor.run_id else 0
+    if answer.run_id != anchor.run_id:
+        return 0
+    stored = messages[: position + 1]
+    held = estimate_token_count(stored)
+    unsent = max(held - sent, 0)
+    return unsent * estimate_token_count(stored, tokenizer) // held if tokenizer and unsent else unsent
 
 
 def _revealed_tool_names(messages: Sequence[ModelMessage]) -> set[str]:
