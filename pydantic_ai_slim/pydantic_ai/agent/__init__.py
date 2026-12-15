@@ -6325,22 +6325,30 @@ def _reject_approval_over_wrapper_toolset(capability: AbstractCapability[Any]) -
     """Reject `defer_loading='require_approval'` on a capability that wraps the agent's toolset.
 
     A wrapper toolset is installed when the run starts, before any load, so the tools it adds, such as Code Mode's
-    `run_code`, would be offered without the approval.
+    `run_code`, would be offered without the approval. This covers every capability in the tree that requires
+    approval, including one inside a wrapper that isn't deferred itself, which is not registered separately.
     """
-    if not requires_load_approval(capability):
-        return
 
-    def visit(leaf: AbstractCapability[Any]) -> None:
-        if type(leaf).get_wrapper_toolset not in _DELEGATING_GET_WRAPPER_TOOLSET:
-            raise exceptions.UserError(
-                f"`defer_loading='require_approval'` on {capability.id!r} can't gate `{type(leaf).__name__}`: it "
-                "wraps the agent's toolset from the start of the run, before any load, so the approval would not "
-                'cover the tools it adds. Leave it out of the approval-gated capability.'
-            )
-        if isinstance(leaf, WrapperCapability):
-            leaf.wrapped.apply(visit)
+    def check(approved: AbstractCapability[Any]) -> None:
+        def visit(leaf: AbstractCapability[Any]) -> None:
+            if type(leaf).get_wrapper_toolset not in _DELEGATING_GET_WRAPPER_TOOLSET:
+                raise exceptions.UserError(
+                    f"`defer_loading='require_approval'` on {approved.id!r} can't gate `{type(leaf).__name__}`: it "
+                    "wraps the agent's toolset from the start of the run, before any load, so the approval would "
+                    'not cover the tools it adds. Leave it out of the approval-gated capability.'
+                )
+            if isinstance(leaf, WrapperCapability):
+                leaf.wrapped.apply(visit)
 
-    capability.apply(visit)
+        approved.apply(visit)
+
+    def find(node: AbstractCapability[Any]) -> None:
+        if requires_load_approval(node):
+            check(node)
+        if isinstance(node, WrapperCapability):
+            node.wrapped.apply(find)
+
+    capability.apply(find)
 
 
 def _validate_defer_loading(cap: AbstractCapability[Any]) -> None:
@@ -6382,7 +6390,7 @@ def _validate_capability_ids(capabilities: Sequence[AbstractCapability[Any]]) ->
             )
         if is_deferred(cap):
             _reject_nested_deferral(cap)
-            _reject_approval_over_wrapper_toolset(cap)
+        _reject_approval_over_wrapper_toolset(cap)
         if cap.id is None:
             continue
         _instructions.validate_instruction_id_segment(cap.id, kind='Capability id')

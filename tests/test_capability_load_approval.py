@@ -393,6 +393,19 @@ def test_require_approval_is_rejected_on_a_wrapper_toolset(shape: str) -> None:
         Agent(FunctionModel(_model_requests_load), capabilities=[capability])
 
 
+def test_require_approval_is_rejected_under_a_wrapper_that_is_not_deferred() -> None:
+    """A wrapper with its own `id` isn't deferred, so it is registered without the leaf it wraps: still refused.
+
+    Not a VCR test: the error is raised at construction, before any model request.
+    """
+    wrapper = PrefixTools[object](wrapped=_RunCode(id='code', defer_loading='require_approval'), prefix='x', id='p')
+
+    with pytest.raises(
+        UserError, match=r"`defer_loading='require_approval'` on 'code' can't gate `_RunCode`: it wraps the agent's"
+    ):
+        Agent(FunctionModel(_model_requests_load), capabilities=[wrapper])
+
+
 def test_misspelled_require_approval_is_rejected() -> None:
     """A misspelling like `'require-approval'`, with a dash, would leave the capability always on, so it's an error.
 
