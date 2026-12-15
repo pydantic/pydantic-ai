@@ -141,11 +141,13 @@ def _require_full_permissions(
 ) -> None:
     """Refuse IPython execution unless every active permission check allows `full` access with no managed rules.
 
-    A cell's code runs on the host unchecked, so it could do what a managed rule denies or asks about.
+    A cell's code runs on the host unchecked, so it could do what a managed rule denies or asks about. The run's own
+    `Permissions` count too, such as the managed layer a `SubAgents` delegate inherits for its run.
     """
     if permission_mode is not None and (mode := permission_mode()) != 'full':
         _refuse_permissions(mode)
-    for permission in permissions:
+    on_run = [capability for capability in ctx.capabilities.values() if isinstance(capability, Permissions)]
+    for permission in [*permissions, *on_run]:
         if (mode := permission.mode_for(ctx)) != 'full':
             _refuse_permissions(mode)
         if permission.managed_rules:

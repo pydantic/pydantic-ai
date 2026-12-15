@@ -564,6 +564,17 @@ class TestIPythonCodeModeBehavior:
         finally:
             await shell.close('exit')
 
+    async def test_a_managed_layer_added_to_the_run_refuses_ipython(self) -> None:
+        """Like the layer a `SubAgents` delegate inherits for its run, one the granted capabilities didn't list."""
+        agent = Agent(
+            _ScriptedRunner({'go': ['1 + 1']}).model(),
+            deps_type=type(None),
+            capabilities=ipython_capabilities([Permissions[None]('full')]),
+        )
+        managed = Permissions[None]('full', managed_rules=[PermissionRule('deny', command='rm')])
+        with pytest.raises(UserError, match='managed permission rules'):
+            await agent.run('go', capabilities=[managed])
+
     async def test_plan_mode_denies_ipython_cell_under_full_permissions(self, tmp_path: Path) -> None:
         script = _ScriptedRunner({'go': ['1 + 1']})
         shell = _make_shell(tmp_path, Agent(script.model()), code_mode=True, backend='ipython', permissions='full')
