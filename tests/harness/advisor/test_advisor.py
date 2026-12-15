@@ -729,6 +729,26 @@ class TestAdvisor:
 
         assert advisor_calls == 2
 
+    async def test_a_callable_max_uses_returning_none_leaves_local_consultations_unlimited(self) -> None:
+        advisor_calls = 0
+
+        def advisor_model(_messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+            nonlocal advisor_calls
+            advisor_calls += 1
+            return ModelResponse(parts=[TextPart('advice')])
+
+        def executor(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+            if sum(isinstance(part, ToolReturnPart) for message in messages for part in message.parts) < 2:
+                return ModelResponse(parts=[ToolCallPart('advisor', {'prompt': 'question'})])
+            return ModelResponse(parts=[TextPart('done')])
+
+        advisor = Advisor(_ProviderFunctionModel('anthropic', advisor_model), max_uses=lambda _ctx: None)
+        agent = Agent(FunctionModel(executor), capabilities=[advisor])
+
+        await agent.run('Ask twice.')
+
+        assert advisor_calls == 2
+
     async def test_concurrent_runs_have_independent_max_uses(self) -> None:
         advisor_calls = 0
 

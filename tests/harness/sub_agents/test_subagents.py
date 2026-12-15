@@ -1117,6 +1117,27 @@ Sub-agent 'worker' exceeded its 0.05s time budget. Treat this as a recoverable o
         assert "Delegate budget for 'worker' is exhausted" in returns[1]
         assert runs['n'] == 1  # the over-budget delegation never ran the child
 
+    async def test_other_tools_of_a_toolset_with_max_calls_are_not_charged(self) -> None:
+        worker = Agent(TestModel(custom_output_text='W'), name='worker')
+
+        def parent_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if not any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
+                return ModelResponse(parts=[ToolCallPart('list_tasks', {}, tool_call_id='list')])
+            return ModelResponse(parts=[TextPart('all done')])
+
+        parent: Agent[object, str] = Agent(
+            FunctionModel(parent_fn),
+            capabilities=[SubAgents(agents=[SubAgent(worker, max_calls=1)], task_control=TaskControl())],
+        )
+        result = await parent.run('go')
+        assert result.output == 'all done'
+        assert [
+            part.tool_name
+            for message in result.all_messages()
+            for part in message.parts
+            if isinstance(part, ToolReturnPart)
+        ] == ['list_tasks']
+
     @pytest.mark.parametrize('hook_before_sub_agents', [True, False], ids=['ordered before', 'ordered after'])
     async def test_a_delegation_over_max_calls_is_an_ordinary_tool_result(self, hook_before_sub_agents: bool) -> None:
         """The budget-exhausted reply is the call's result, as when the tool returned it.

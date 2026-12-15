@@ -479,9 +479,11 @@ def _refusal(result: object) -> tuple[str, bool] | None:
 
     `None` for any other result.
     """
-    if not isinstance(result, ToolReturn) or not is_str_keyed_dict(metadata := result.metadata):
-        return None
-    if (kind := metadata.get(_NOT_STARTED_KEY)) is None:
+    if (
+        not isinstance(result, ToolReturn)
+        or not is_str_keyed_dict(metadata := result.metadata)
+        or (kind := metadata.get(_NOT_STARTED_KEY)) is None
+    ):
         return None
     return str(result.return_value), kind == 'retry'
 
@@ -945,9 +947,8 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         `None` for a delegate without `max_calls`, or a call the tool will refuse for an unknown delegate or a model key
         off its menu, which costs nothing.
         """
-        agent_name = args.get('agent_name')
-        if not isinstance(agent_name, str):
-            return None
+        # The tool's schema requires a string `agent_name`, so a call that reaches here has one.
+        agent_name: str = args['agent_name']
         if (owner := DelegationTasks.current()) is not None:
             agent_name = owner.aliases.get(agent_name, agent_name)
         try:
