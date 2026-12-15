@@ -25,6 +25,7 @@ from anyio import to_thread
 
 from pydantic_ai import RunContext
 from pydantic_ai.capabilities import AbstractCapability, CombinedCapability, Toolset
+from pydantic_ai.models._transport_errors import redact_echoed_header_value
 from pydantic_ai.toolsets import AbstractToolset, CombinedToolset, ToolsetTool
 from pydantic_ai_pax.mcp.settings import (
     RemoteServer,
@@ -182,7 +183,9 @@ class MCPServers:
         except Exception as exc:  # noqa: BLE001 -- any connection failure is reported, not raised.
             await stack.aclose()
             required = _sign_in_required(exc)
-            connection.error = str(required) if required else f'{type(exc).__name__}: {exc}'
+            connection.error = (
+                str(required) if required else f'{type(exc).__name__}: {redact_echoed_header_value(str(exc))}'
+            )
             await to_thread.run_sync(self.log, name, f'start failed: {connection.error}')
             return connection.error
         connection.stack, connection.started, connection.error = stack, time.monotonic(), None
@@ -216,6 +219,7 @@ class MCPServers:
             raise ValueError(reason)
         await self.disconnect(name)
         self.store.delete(name)
+        await to_thread.run_sync(self.store.forget_log, name)
         await to_thread.run_sync(TokenStore(name).forget)
 
     async def sync(self) -> None:
@@ -227,9 +231,15 @@ class MCPServers:
                 del self._connections[name]
 
     async def close(self) -> None:
-        """Release every held connection."""
+        """Release every held connection, then raise the first failure."""
+        failure: Exception | None = None
         for name in list(self._connections):
-            await self._release(name)
+            try:
+                await self._release(name)
+            except Exception as exc:  # noqa: BLE001 -- one server failing to stop must not keep the rest open.
+                failure = failure or exc
+        if failure is not None:
+            raise failure
 
     async def toolset(self, ctx: RunContext[None]) -> AbstractToolset[None] | None:
         """The enabled eager servers for this run, each prefixed with its name."""
@@ -294,12 +304,12 @@ class MCPServers:
     def log(self, name: str, message: str) -> None:
         """Append a lifecycle line to the server's log, next to its captured stderr."""
         self.store.logs.mkdir(parents=True, exist_ok=True)
-        with self.log_path(name).open('a') as file:
+        with self.log_path(name).open('a', encoding='utf-8') as file:
             file.write(f'{datetime.now().isoformat(timespec="seconds")} [clai] {message}\n')
 
     def log_path(self, name: str) -> Path:
         """Where the server's stderr and lifecycle lines go."""
-        return self.store.logs / f'{name}.log'
+        return self.store.log_path(name)
 
     def _set_enabled(self, entry: ServerEntry, *, enabled: bool) -> None:
         if entry.source == 'user':
@@ -361,6 +371,21 @@ class MCPServers:
         if timeout is None:
             return MCPToolset(transport, id=capability_id(entry.name))
         return MCPToolset(transport, id=capability_id(entry.name), init_timeout=timeout)
+
+
+@dataclass
+class OnDemandServers(AbstractCapability[None]):
+    """`MCPServers.capability` for each run.
+
+    Code mode can't see what this builds before the run and trusts it, so it must bind no `FileSystem`,
+    `Permissions` or tool guard.
+    """
+
+    servers: MCPServers
+
+    async def for_run(self, ctx: RunContext[None]) -> AbstractCapability[None]:
+        capability = await self.servers.capability(ctx)
+        return self if capability is None else await capability.for_run(ctx)
 
 
 @dataclass(kw_only=True)

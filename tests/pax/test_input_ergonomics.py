@@ -16,6 +16,7 @@ from prompt_toolkit.keys import Keys
 from pydantic import ValidationError
 from rich.console import RenderableType
 from rich.text import Text
+from termflow.ansi.utils import visible_length
 
 from pydantic_ai import Agent
 from pydantic_ai.messages import (
@@ -39,6 +40,8 @@ from pydantic_ai_pax.runtime.process import PaxProcess
 from pydantic_ai_pax.runtime.session import Session
 from pydantic_ai_pax.ui.menus import dialogs
 from pydantic_ai_pax.ui.menus.input_menu import input_menu
+from pydantic_ai_pax.ui.menus.question_menu import QuestionMenu
+from pydantic_ai_pax.ui.prompt.input_setup import KeyTest
 from pydantic_ai_pax.ui.prompt.live_prompt import LivePrompt
 from pydantic_ai_pax.ui.prompt.prompt_keys import PromptKeys
 from pydantic_ai_pax.ui.prompt.prompt_questions import PromptQuestions
@@ -420,7 +423,7 @@ async def test_a_focused_question_names_the_composer_keys_once() -> None:
             assert 'F2 composer - Ctrl+J newline - Ctrl+C decline' in frame
             live.feed('3')  # Other: the menu's own footer now names Ctrl+C.
             frame = Text.from_ansi('\n'.join(live.frame())).plain
-            assert 'Enter submits - Esc back - Ctrl+C decline' in frame
+            assert 'Enter submit - Esc back - Ctrl+C decline' in frame
             assert frame.count('Ctrl+C decline') == 1
             live.feed('ctrl-c')
         assert responses[0].cancelled
@@ -1781,7 +1784,7 @@ async def test_a_queue_edit_kept_as_the_draft_folds_in_the_set_aside_composer(en
 
 @pytest.mark.parametrize(
     ('end', 'expected'),
-    [('interrupt', 'earlier'), ('rewind', 'rewound'), ('append', 'earlier\n\nappended'), ('handoff', 'earlier')],
+    [('interrupt', 'earlier'), ('rewind', 'rewound'), ('append', 'earlier\n\nappended')],
 )
 async def test_ending_a_queue_edit_restores_the_set_aside_composer(end: str, expected: str) -> None:
     async with editor() as (live, _, _):
@@ -1795,10 +1798,8 @@ async def test_ending_a_queue_edit_restores_the_set_aside_composer(end: str, exp
             live.feed('ctrl-c')
         elif end == 'rewind':
             live.restore_draft('rewound')
-        elif end == 'append':
-            assert live.append_to_draft('appended')
         else:
-            assert live.take_queued() == [entry]
+            assert live.append_to_draft('appended')
         assert live.buffer is earlier and earlier.text == expected
         live.buffer.replace('fresh')
         live.feed('enter')
@@ -1834,3 +1835,98 @@ async def test_discarding_a_queue_edit_keeps_the_walked_composer_draft_in_histor
         live.discard(entry)
         assert live.buffer.text == 'queued\nolder prompt'
         assert live.buffer.history[-1] == 'unsent draft'
+
+
+async def test_answering_a_question_drops_the_draft_suggestions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / 'notes.md').touch()
+    monkeypatch.chdir(tmp_path)
+    async with editor() as (live, _, _):
+        live.questions.preference = lambda: 'ask'
+        responses: list[AskUserResponse] = []
+
+        async def ask() -> None:
+            responses.append(await live.questions.ask(question_request()))
+
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(ask)
+            await anyio.wait_all_tasks_blocked()
+            for key in 'look at @no':
+                live.feed(key)
+            await popup_shows(live, 'notes.md')
+            live.feed('enter')
+            await anyio.lowlevel.checkpoint()
+            live.feed('a')
+        assert responses[0].answers[0].custom_answer == 'look at @no'
+        assert 'notes.md' not in Text.from_ansi('\n'.join(live.frame())).plain
+
+
+@pytest.mark.parametrize('height', [6, 8, 10])
+async def test_routing_takes_over_a_short_composer(height: int) -> None:
+    async with editor() as (live, _, _):
+        live.console.size = (80, height)
+        responses: list[AskUserResponse] = []
+
+        async def ask() -> None:
+            responses.append(await live.questions.ask(question_request()))
+
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(ask)
+            await anyio.wait_all_tasks_blocked()
+            live.buffer.replace('draft')
+            live.feed('enter')
+            assert live.questions.routing
+            shown = Text.from_ansi('\n'.join(live.frame())).plain
+            assert 'a Answer this question' in shown and 'r Remember my choice' in shown
+            live.questions.submit(None)
+        assert responses[0].cancelled
+
+
+async def test_routing_keys_wait_below_six_rows() -> None:
+    async with editor() as (live, _, _):
+        responses: list[AskUserResponse] = []
+
+        async def ask() -> None:
+            responses.append(await live.questions.ask(question_request()))
+
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(ask)
+            await anyio.wait_all_tasks_blocked()
+            live.buffer.replace('draft')
+            live.feed('enter')
+            await anyio.lowlevel.checkpoint()
+            live.console.size = (80, 5)
+            live.feed('a')
+            assert not live.questions.routing and not responses
+            assert live.notice.startswith('Enlarge the terminal')
+            live.questions.submit(None)
+        assert responses[0].cancelled
+
+
+def test_focused_question_footer_fits_a_long_send_label() -> None:
+    questions = PromptQuestions(paint=lambda: None, preference=lambda: 'ask', remember=lambda _: None, show=print)
+    questions.menu = QuestionMenu(question=question_request().questions[0], position=1, total=1)
+    questions.focused = True
+    rows = questions.rows(width=50, height=20, send_label='Super+Shift+Enter')
+    assert all(visible_length(row) <= 50 for row in rows)
+
+
+def test_key_test_frame_survives_a_zero_width_terminal() -> None:
+    assert KeyTest().frame(width=0, height=5)
+
+
+async def test_steering_from_the_queue_panel_follows_the_response() -> None:
+    async with editor() as (live, _, _):
+        live.steer = steered = Steered()
+        live.submit('steer me')
+        for index in range(60):
+            live.output.write(f'line {index}\n')
+        live.paint()
+        live.feed('pageup')
+        assert live.output.view.anchor is not None
+        live.feed('f4')
+        await anyio.lowlevel.checkpoint()
+        live.feed('s')
+        assert steered == ['steer me'] and live.queued_prompts() == []
+        assert live.output.view.anchor is None

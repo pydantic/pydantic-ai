@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 from anyio.from_thread import start_blocking_portal
-from playwright.async_api import Dialog, Error as PlaywrightError, Page, Route, expect
+from playwright.async_api import Browser, Dialog, Error as PlaywrightError, Page, Route, expect
 
 from pydantic_ai import Agent, ModelRetry, models
 from pydantic_ai.messages import (
@@ -29,6 +29,7 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai_harness.step_persistence.conversations import ConversationSummary
 from pydantic_ai_pax.builtin_plugins.web.app import HEADER, ASGIApp, create_app
+from pydantic_ai_pax.builtin_plugins.web.protocol import Item, OrchestratorMessage, OrchestratorState
 from pydantic_ai_pax.builtin_plugins.web.server import WebServer
 from pydantic_ai_pax.plugins import InstallProgress
 from pydantic_ai_pax.plugins.menus import Option
@@ -644,6 +645,41 @@ async def test_removed_worktrees_fold_after_live_ones_and_archive_as_a_group(pag
     await expect(sidebar.get_by_role('button', name='Archive all in gone')).to_be_disabled()
 
 
+async def test_archive_and_delete_follow_what_pax_keeps_open(page: Page, chromium: Browser, web_ui: WebUI) -> None:
+    """An idle live session can be archived or deleted; the open one, and one another page shows, cannot."""
+    await page.goto(f'{web_ui.url}/?token={TOKEN}')
+    sidebar = page.locator('.sidebar')
+    await sidebar.get_by_text('Browser Beta', exact=True).click()
+    await expect(page.locator('.session.current .session-title')).to_have_text('Browser Beta')
+    archive = sidebar.get_by_role('button', name='Archive', exact=True)
+    delete = sidebar.get_by_role('button', name='Delete', exact=True)
+
+    async def actions(title: str) -> None:
+        await page.keyboard.press('Escape')
+        row = sidebar.locator('.session').filter(has_text=title).first
+        await row.hover()
+        await row.get_by_role('button', name='Session actions').click()
+
+    await actions('Browser Lines')
+    await expect(archive).to_be_enabled()
+    await expect(delete).to_be_enabled()
+    await actions('Browser Beta')
+    await expect(archive).to_be_disabled()
+    await expect(archive).to_have_attribute('title', 'The open session cannot be archived')
+    await expect(delete).to_have_attribute('title', 'The open session cannot be deleted')
+    async with await chromium.new_context() as context:
+        other = await context.new_page()
+        await other.goto(f'{web_ui.url}/?token={TOKEN}')
+        await other.locator('.sidebar').get_by_text('Browser Lines', exact=True).click()
+        await expect(other.locator('.session.current .session-title')).to_have_text('Browser Lines')
+        await actions('Browser Lines')
+        await expect(archive).to_be_disabled()
+        await expect(delete).to_be_disabled()
+        await expect(delete).to_have_attribute(
+            'title', re.compile(r'^Pax keeps this session open .* cannot be deleted$')
+        )
+
+
 async def test_row_menus_open_from_the_keyboard_and_by_right_click(page: Page, web_ui: WebUI) -> None:
     """Tab reaches a heading's `…` button, which shows on focus, and right-click opens the same menu."""
     await page.goto(f'{web_ui.url}/?token={TOKEN}')
@@ -777,7 +813,9 @@ async def test_side_panels_replace_each_other(page: Page, web_ui: WebUI) -> None
         'note': 'Set up Logfire to see traces.',
         'embed': False,
     }
-    await page.route('**/api/panels', lambda route: route.fulfill(json=[logfire]))
+    # Only the shown session's route offers it, so a page asking the legacy default route shows none.
+    await page.route('**/api/panels', lambda route: route.fulfill(json=[]))
+    await page.route('**/api/sessions/*/panels', lambda route: route.fulfill(json=[logfire]))
     await page.set_viewport_size({'width': 1280, 'height': 800})
     await page.goto(f'{web_ui.url}/?token={TOKEN}')
     await page.locator('.sidebar').get_by_text('Browser Beta', exact=True).click()
@@ -808,6 +846,35 @@ async def test_side_panels_replace_each_other(page: Page, web_ui: WebUI) -> None
     await only(plugin)
     await page.get_by_role('button', name=re.compile(r'^Hide Logfire')).click()
     await expect(toggles.and_(page.locator('[aria-pressed="true"]'))).to_have_count(0)
+
+
+async def test_a_running_orchestrator_takes_no_message(page: Page, web_ui: WebUI) -> None:
+    """The orchestrator refuses a message while its turn runs, so its composer offers only Interrupt and Enter queues nothing."""
+    fleet = web_ui.fleet
+    item = Item(id='orchestrator-prompt', kind='user', text='Run the workspaces')
+
+    def show(*, running: bool) -> None:
+        state = OrchestratorState(enabled=True, running=running, model=None, items=[item], questions=[])
+        fleet.portal.call(lambda: fleet.service.hub.publish(OrchestratorMessage(message=state)))
+
+    sent: list[str] = []
+    page.on('request', lambda request: sent.append(request.url) if '/api/orchestrator/input' in request.url else None)
+    await page.goto(f'{web_ui.url}/?token={TOKEN}')
+    await page.get_by_title('Orchestrator: an agent that runs workspaces for you').click()
+    await expect(page.locator('.topbar-title .title')).to_have_text('Orchestrator')
+    show(running=True)
+    composer = page.get_by_role('combobox', name='Message the orchestrator')
+    await expect(composer).to_have_attribute('placeholder', 'The orchestrator is working…')
+    await composer.fill('Do more')
+    await composer.press('Enter')
+    await expect(page.get_by_role('button', name='Interrupt')).to_be_visible()
+    await expect(page.get_by_title('Queue for after this turn (Enter)')).to_have_count(0)
+    await expect(composer).to_have_value('Do more')
+
+    show(running=False)
+    await expect(composer).to_have_attribute('placeholder', 'Ask for more')
+    await expect(page.get_by_title('Send (Enter)')).to_be_enabled()
+    assert sent == []
 
 
 async def test_composer_recalls_sent_prompts(page: Page, web_ui: WebUI) -> None:

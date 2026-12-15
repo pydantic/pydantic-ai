@@ -13,7 +13,8 @@ from typing import TYPE_CHECKING, ClassVar, Generic, Literal, Never, Protocol, S
 from uuid import uuid4
 
 from anyio import to_thread
-from pydantic import BaseModel, ConfigDict, JsonValue, TypeAdapter, ValidationError
+from pydantic import AliasChoices, BaseModel, ConfigDict, JsonValue, TypeAdapter, ValidationError
+from pydantic.fields import FieldInfo
 from rich.console import Console, RenderableType
 from termflow.tui.completion import CompleteEvent, Completion, Document
 from typing_extensions import TypeVar as DefaultTypeVar, deprecated, get_original_bases
@@ -95,6 +96,7 @@ __all__ = (
     'ForkInfo',
     'ForkStatus',
     'FullScreen',
+    'HistoryReplaced',
     'HostEvent',
     'InstallProgress',
     'KeyReference',
@@ -102,6 +104,7 @@ __all__ = (
     'LiveSession',
     'LiveSessions',
     'LoadedPlugin',
+    'MessageDelivery',
     'ModelFieldSource',
     'ModelProvider',
     'NoSettings',
@@ -244,7 +247,7 @@ class Conversation(Protocol):
         ...
 
     def replace_messages(self, messages: Sequence[ModelMessage]) -> None:
-        """Swap the retained history, as `/compact` does after summarising it."""
+        """Swap the retained history in memory; `commit_messages` also persists and publishes it."""
         ...
 
     async def resolved_model(self) -> Model | str | None:
@@ -461,6 +464,16 @@ class PluginCatalog(Protocol):
         ...
 
 
+def enabled_settings(plugins: PluginCatalog | None, name: str, model: type[ModelT]) -> ModelT | None:
+    """The saved settings of plugin `name` while it is on, as `model`, for another plugin; `None` while it is off."""
+    rows = plugins.listing() if plugins is not None else []
+    row = next((row for row in rows if row.name == name and row.status == 'on'), None)
+    if row is None or row.settings is None:
+        return None
+    # Validated again rather than checked with `isinstance`: `/plugins reload` makes a new settings class.
+    return model.model_validate(row.settings.model_dump())
+
+
 @dataclass(frozen=True, kw_only=True)
 class QueuedInput:
     """One input waiting for a live session's running turn or command to end, as its prompt shows it queued."""
@@ -469,6 +482,10 @@ class QueuedInput:
     """Stable while it waits, also when the terminal starts or stops showing the session."""
     text: str
     """The prompt or `/command`, as it will run."""
+
+
+MessageDelivery = Literal['started', 'queued', 'steered']
+"""How `LiveSession.send_message` delivered a message: it started a turn, waits for the run to end, or steers it."""
 
 
 SendInput = Callable[[str, Sequence[BinaryContent]], None]
@@ -599,6 +616,16 @@ class LiveSession(Protocol):
 
     def send_input(self, text: str, /, *, images: Sequence[BinaryContent] = ()) -> None:
         """Enter `text` at the session's prompt, with `images` attached, as `PluginHost.send_input` does."""
+        ...
+
+    def send_message(self, text: str, /, *, sender: str, steer: bool = False) -> MessageDelivery:
+        """Deliver `text` from the peer `sender` as that peer's words with no authority, never as typed input.
+
+        An idle session starts a turn on it; a running one reads it when the run would end, or at its next model
+        request with `steer`. It never answers an open question or approval. Raises `RuntimeError` where the session
+        takes no messages: a line-mode or headless prompt, or `sessions.accept_messages` off; and `ValueError` for
+        blank or oversized text, or a full queue.
+        """
         ...
 
     def interrupt(self) -> bool:
@@ -889,6 +916,17 @@ class ConversationDeleted:
     """The deleted conversation's common Git directory as saved, which outlives a removed worktree. `None` if unknown."""
 
 
+@dataclass(frozen=True, kw_only=True)
+class HistoryReplaced:
+    """The current conversation's saved history changed other than by a turn adding to its end.
+
+    Fires after `/compact`, a turn whose compaction replaced older messages, the terminal's rewind, a terminal `!`
+    line, and any other `Conversation.commit_messages`.
+    """
+
+    conversation_id: str
+
+
 @dataclass(kw_only=True)
 class CommandEnd:
     """A `/command` finished, typed at the prompt or entered with `PluginHost.send_input`.
@@ -1039,7 +1077,7 @@ class TurnStart:
 
     text: str
     automated: bool = False
-    """Whether an internal wake-up started this turn (such as a task report) rather than a user prompt."""
+    """Whether no user prompt started this turn: an internal wake-up (such as a task report), or the continuation of a pending approval or question a resumed session left waiting."""
     cancelled: bool = False
     cancel_reason: str | None = None
 
@@ -1207,6 +1245,7 @@ HostEvent = (
     | TurnEnd
     | ConversationChanged
     | ConversationDeleted
+    | HistoryReplaced
     | CommandEnd
     | PluginLoadFailed
     | TaskProgress
@@ -1236,6 +1275,14 @@ class ComposerAnswerer(Protocol):
     ) -> AskUserResponse | None: ...
 
 
+def _no_shell(plugin: str) -> RuntimeError:
+    return RuntimeError(f'Plugin {plugin!r} has no shell to run a prompt in.')
+
+
+def _no_prompt(plugin: str) -> RuntimeError:
+    return RuntimeError(f'Plugin {plugin!r} has no prompt to enter input at.')
+
+
 class PluginHost(Generic[DepsT]):
     """What Pax gives a plugin to talk to: the terminal, the conversation, and its saved settings.
 
@@ -1248,6 +1295,7 @@ class PluginHost(Generic[DepsT]):
         name: str,
         console: Console,
         settings: dict[str, JsonValue],
+        default_settings: Mapping[str, JsonValue] | None = None,
         full_screen: FullScreen = bare_screen,
         conversation: Conversation | None = None,
         settings_database: Path | None = None,
@@ -1279,6 +1327,7 @@ class PluginHost(Generic[DepsT]):
     ) -> None:
         """`settings` is the raw JSON from `plugins add`; validate it with `settings(Model)`.
 
+        `default_settings` are Pax's built-in declaration's settings, for a settings menu's reset to restore.
         `settings_database` is the settings store's exact path, if the host has one.
         `save_settings` writes changed settings back to the plugin's declaration; without it they
         last until the plugin unloads. `submit_prompt` runs a prompt as the next turn, `send_input`
@@ -1310,6 +1359,8 @@ class PluginHost(Generic[DepsT]):
         self._session_id = session_id
         self.status = status if status is not None else Status()
         self._settings = settings
+        self.default_settings: Mapping[str, JsonValue] = default_settings or {}
+        """Pax's built-in declaration's settings, for a settings menu's reset; empty for any other plugin."""
         self._persist = save_settings
         tags: Requirements = dict(requirements or {})
         self._requires: Callable[[dict[str, JsonValue]], Requirements] = lambda _settings: tags
@@ -1340,9 +1391,10 @@ class PluginHost(Generic[DepsT]):
 
         Such a plugin is built once for the whole process. Its host's `session_id`, `workspace`, `tasks`,
         `plugins`, `setting`, `send_input`, `submit_prompt`, `append_to_draft`, `transcript_blocks`, `wake`, `can_wake`, `idle`,
-        `interrupt`, `full_screen`, and `ask_in_composer` follow `live.current()`, the session whose moment, command,
-        or run is being handled, else the session that loaded it. Its other attributes, such as `conversation`,
-        `status` and `console`, name the session that loaded it. Once that one has closed, both follow the oldest live
+        `interrupt`, `full_screen`, `ask_in_composer`, `resolve_model`, and `model_settings` follow `live.current()`,
+        the session whose moment, command, or run is being handled, else the session that loaded it. `console`,
+        `conversation`, `status`, `sessions`, `complete`, `command_menu`, `default_model`, `default_model_name`, and
+        `process_idle` name the session that loaded it. Once that one has closed, both follow the oldest live
         session holding the plugin. While none holds it, `console`, `conversation`, `status`, `sessions`, `complete`
         and `command_menu` are detached (output dropped, an empty `Transcript`, no catalog or commands) and the rest act
         on the oldest live session outside a handled one. The next session to load the plugin takes them all back.
@@ -1398,7 +1450,7 @@ class PluginHost(Generic[DepsT]):
         with no shell to run it, such as in a test, unless the host was built with `submit_prompt=`.
         """
         if self._submit_prompt is None:
-            raise RuntimeError(f'Plugin {self.name!r} has no shell to run a prompt in.')
+            raise _no_shell(self.name)
         self._submit_prompt(text)
 
     def transcript_blocks(self) -> Sequence[TranscriptBlock]:
@@ -1435,7 +1487,7 @@ class PluginHost(Generic[DepsT]):
         which take no images, or when the images would exceed the 32 MiB that may wait to be sent.
         """
         if self._send_input is None:
-            raise RuntimeError(f'Plugin {self.name!r} has no prompt to enter input at.')
+            raise _no_prompt(self.name)
         self._send_input(text, images)
 
     @property
@@ -1657,9 +1709,17 @@ def _as_model(argument: object) -> type[BaseModel] | None:
     return argument if isinstance(argument, type) and issubclass(argument, BaseModel) else None
 
 
+def _alias_choices(info: FieldInfo) -> list[str]:
+    """A field's plain-string `AliasChoices`, such as a renamed setting's old saved key."""
+    choices = info.validation_alias.choices if isinstance(info.validation_alias, AliasChoices) else []
+    return [choice for choice in choices if isinstance(choice, str)]
+
+
 def _validate_requires(model: type[BaseModel], requires: Mapping[str, Iterable[str]]) -> Requirements:
     declared = declared_requirements(requires)
-    known = {name for key, info in model.model_fields.items() for name in (key, info.alias) if name}
+    known = {
+        name for key, info in model.model_fields.items() for name in (key, info.alias, *_alias_choices(info)) if name
+    }
     unknown = declared.keys() - known
     if unknown:
         raise ValueError(f'{model.__name__} has no setting {", ".join(sorted(unknown))} to require features for.')
@@ -1741,7 +1801,7 @@ class Plugin(Generic[SettingsT, DepsT]):
 
         Called once per load, after `__init__` and before the `get_*` methods, so commands and
         capabilities can depend on what it finds. A failure fails the load. `load_plugin` raises
-        `TypeError` for a plugin that overrides it; a test calls `from_host`, awaits `prepare`, then `collect`.
+        `TypeError` for a plugin that overrides it; a test awaits `prepare_plugin` instead.
         """
 
     def get_capabilities(self) -> Sequence[AgentCapability[DepsT]]:
@@ -1839,6 +1899,9 @@ class Plugin(Generic[SettingsT, DepsT]):
     async def on_conversation_deleted(self, event: ConversationDeleted) -> None:
         """A saved conversation was deleted, or a new conversation claimed an explicit unused ID."""
 
+    async def on_history_replaced(self, event: HistoryReplaced) -> None:
+        """The current conversation's saved history changed other than by a turn adding to its end."""
+
     async def on_command_end(self, event: CommandEnd) -> None:
         """A `/command` finished, with the text the shell showed for it."""
 
@@ -1870,6 +1933,7 @@ _HANDLERS: dict[type[HostEvent], str] = {
     TurnEnd: 'on_turn_end',
     ConversationChanged: 'on_conversation_changed',
     ConversationDeleted: 'on_conversation_deleted',
+    HistoryReplaced: 'on_history_replaced',
     CommandEnd: 'on_command_end',
     PluginLoadFailed: 'on_plugin_load_failed',
     TaskProgress: 'on_task_progress',

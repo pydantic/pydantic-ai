@@ -37,6 +37,7 @@ from pydantic_ai_harness.permissions import (
     PermissionDecision,
     PermissionMode as HarnessPermissionMode,
     PermissionRequest,
+    approved_by,
 )
 from pydantic_ai_harness.shell import Shell
 from pydantic_ai_harness.sub_agents import SubAgents
@@ -656,6 +657,7 @@ async def test_a_reviewer_that_says_safe_still_asks(tmp_path: Path, config_home:
         'uv run pax plugins enable hooks',
         'pydantic-ai-pax config reset model',
         'uvx pydantic-clai2 plugins add x',
+        'pax sessions send abc12345 hi',
         'git config core.hooksPath /tmp/hooks',
         'git -c alias.cfg=config cfg core.hooksPath hooks',
         "git -c 'alias.cfg=!git config core.hooksPath hooks' cfg",
@@ -884,6 +886,7 @@ async def test_ask_call_approvals_leaves_the_calls_permissions_holds_to_it() -> 
     results = await ask_call_approvals(requests, approve)
     assert results is not None and asked == ['plain']
     assert list(results.approvals) == ['plain']
+    assert approved_by(results.metadata['plain']) == 'person'
     assert await ask_call_approvals(DeferredToolRequests(approvals=[held], metadata=requests.metadata), approve) is None
 
 

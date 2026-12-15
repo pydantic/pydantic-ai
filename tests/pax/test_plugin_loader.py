@@ -2,12 +2,13 @@
 
 import asyncio
 import gc
+import importlib
 import io
 import json
 import re
 import sys
 import weakref
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from pathlib import Path
 from types import ModuleType
 
@@ -41,6 +42,7 @@ from pydantic_ai_pax.plugins import (
     TurnEnd,
     TurnStart,
     load_plugin,
+    loader as loader_module,
 )
 from pydantic_ai_pax.plugins.loader import TURN_NOTICE, PluginError, PluginLoader, PluginSettingsError
 from pydantic_ai_pax.plugins.menus import SettingsMenu
@@ -1830,6 +1832,117 @@ async def test_a_process_plugin_follows_the_session_being_handled(
     await b.close('exit')
 
 
+def _routing_session(
+    process: ProcessPlugins[None],
+    tmp_path: Path,
+    name: str,
+    *,
+    interactive: bool,
+    wake: bool = False,
+    calls: list[str] | None = None,
+) -> PluginLoader[None]:
+    """A session of `process`; `interactive` gives it every optional callback, recording input in `calls`, `wake` only `wake`."""
+    calls = [] if calls is None else calls
+    return PluginLoader(
+        process=process,
+        console=Console(file=io.StringIO()),
+        commands=Commands(),
+        session_start=lambda: SessionStart(agent=Agent(TestModel())),
+        submit_prompt=calls.append if interactive else None,
+        send_input=(lambda text, images: calls.append(text)) if interactive else None,
+        wake=(lambda: True) if interactive or wake else None,
+        can_wake=(lambda: True) if interactive else None,
+        idle=(lambda: False) if interactive else None,
+        setting=(lambda key: f'{name}-{key}') if interactive else None,
+        workspace=lambda: tmp_path / name,
+        live_id=name,
+    )
+
+
+def _routing_plugin(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, seen: list[str]) -> ProcessPlugins[None]:
+    """A process with a process-scoped plugin that records the workspace it sees as it is built, prepared and collected."""
+    module = ModuleType('routes_sessions')
+
+    class Routes(Plugin):
+        scope = 'process'
+
+        @classmethod
+        def from_host(cls, host: PluginHost[None]) -> 'Routes':
+            seen.append(f'build {host.workspace.name}')
+            return super().from_host(host)
+
+        async def prepare(self) -> None:
+            seen.append(f'prepare {self.host.workspace.name}')
+
+        def get_commands(self) -> list[Command]:
+            seen.append(f'collect {self.host.workspace.name}')
+            return []
+
+    Routes.__module__ = module.__name__
+    module.__dict__['Routes'] = Routes
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    return ProcessPlugins[None](
+        store=SettingsStore(tmp_path / 'config.db'),
+        builtin=(PluginSettings(id='routes', factory=module.__name__),),
+    )
+
+
+async def test_a_process_plugin_host_routes_every_optional_callback_to_the_session_being_handled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A headless session loading it first does not freeze `wake` and friends off for an interactive one.
+
+    Not a VCR test: it pins in-process plugin-host routing; no model request is made.
+    """
+    process = _routing_plugin(monkeypatch, tmp_path, [])
+    headless = _routing_session(process, tmp_path, 'a', interactive=False)
+    calls: list[str] = []
+    interactive = _routing_session(process, tmp_path, 'b', interactive=True, calls=calls)
+    await headless.load_all()
+    await interactive.load_all()
+    loaded = interactive.entries()[0].loaded
+    assert loaded is not None
+    host = loaded.plugin.host
+    with handling(interactive.live_session):
+        assert (host.can_wake, host.wake(), host.idle, host.setting('theme')) == (True, True, False, 'b-theme')
+        host.submit_prompt('submitted')
+        host.send_input('typed')
+    assert calls == ['submitted', 'typed']
+    with handling(headless.live_session):
+        assert (host.can_wake, host.wake(), host.idle) == (False, False, True)
+        with pytest.raises(RuntimeError, match="Plugin 'routes' has no shell"):
+            host.submit_prompt('submitted')
+        with pytest.raises(RuntimeError, match="Plugin 'routes' has no prompt"):
+            host.send_input('typed')
+        with pytest.raises(KeyError):
+            host.setting('theme')
+    await headless.close('exit')
+    await interactive.close('exit')
+
+
+async def test_a_process_plugin_loads_with_the_loading_session_handled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Loading it while another session is handled builds, prepares and collects it against the loading one.
+
+    Not a VCR test: it pins which session the loader handles; no model request is made.
+    """
+    seen: list[str] = []
+    process = _routing_plugin(monkeypatch, tmp_path, seen)
+    other = _routing_session(process, tmp_path, 'a', interactive=False)
+    loading = _routing_session(process, tmp_path, 'b', interactive=False, wake=True)
+    process.join(other)
+    with handling(other.live_session):
+        await loading.load_all()
+    assert seen == ['build b', 'prepare b', 'collect b']
+    loaded = loading.entries()[0].loaded
+    assert loaded is not None
+    with handling(other.live_session):
+        assert loaded.plugin.host.can_wake is False, 'the handled session has no `wake`'
+    await other.close('exit')
+    await loading.close('exit')
+
+
 async def test_a_process_plugin_keeps_what_it_includes_off_in_every_session(tmp_path: Path) -> None:
     """`web` includes `ask_user`: while it runs, no live session loads `ask_user`."""
     builtin = (
@@ -2416,3 +2529,331 @@ async def test_repo_context_loads_user_global_files_before_repo_and_supports_opt
     assert text_default.count('Global claude rule.') == 1
     assert text_default.index('Global claude rule.') < text_default.index('Global agents rule.')
     assert text_default.index('Global agents rule.') < text_default.index('Repo rule.')
+
+
+LEVELS = DECLARED.replace(
+    'class Declared(Plugin[LevelSettings]):\n',
+    'WAITS = []\n\n\nclass Declared(Plugin[LevelSettings]):\n'
+    '    async def on_session_start(self, event):\n'
+    '        for wait in WAITS:\n'
+    '            await wait(self)\n\n',
+)
+INCLUDER = """
+from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai_pax.plugins import Plugin
+
+
+class Marker(AbstractCapability):
+    pass
+
+
+class Includer(Plugin):
+    def get_capabilities(self):
+        return [Marker()]
+"""
+PICKY = """
+from pydantic import BaseModel, ConfigDict
+from pydantic_ai_pax.plugins import Plugin
+
+
+class PickySettings(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    strict: bool = False
+
+
+class Picky(Plugin[PickySettings]):
+    async def on_session_start(self, event):
+        assert not self.settings.strict or self.host.session_id != 'conversation-a', 'not here'
+        self.host.console.print('picky started')
+"""
+
+
+def site_modules(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, **modules: str) -> None:
+    """Make `modules`, by name and source, importable as installed plugin modules."""
+    (tmp_path / 'site').mkdir(exist_ok=True)
+    for name, source in modules.items():
+        (tmp_path / 'site' / f'{name}.py').write_text(source)
+    monkeypatch.syspath_prepend(str(tmp_path / 'site'))  # pyright: ignore[reportUnknownMemberType]
+
+
+@pytest.mark.parametrize('action', ['disable', 'remove', 'include'])
+async def test_a_plugin_another_session_turns_off_while_its_menu_saves_stays_off(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, action: str
+) -> None:
+    """A plugin disabled, removed, or included elsewhere while its menu saves is not loaded again when the menu closes.
+
+    Not a VCR test: loading plugins makes no model request.
+    """
+    site_modules(tmp_path, monkeypatch, clai_levels=LEVELS, clai_includer=INCLUDER)
+    marker = importlib.import_module('clai_includer').Marker
+    monkeypatch.setattr(loader_module, 'INCLUDED', {'clai_includer': {'clai_levels': marker}})
+    a, b = two_sessions(tmp_path)
+    a.store.save_plugin(PluginSettings(id='levels', factory='clai_levels'))
+    a.store.save_plugin(PluginSettings(id='includer', factory='clai_includer', enabled=False))
+    await a.loader.load_all()
+    await b.loader.load_all()
+    turn_off: dict[str, Callable[[str], Awaitable[object]]] = {
+        'disable': b.loader.disable,
+        'remove': b.loader.remove,
+        'include': lambda _name: b.loader.enable('includer'),
+    }
+
+    async def edit(menu: SettingsMenu) -> str:
+        [row] = menu.source.rows()
+        saved = menu.source.apply(row, '7')
+        await turn_off[action]('levels')
+        return saved
+
+    assert await a.loader.edit_settings('levels', edit) == 'Saved level.'
+    expected = ['includer'] if action == 'include' else []
+    for session in (a, b):
+        assert [entry.name for entry in session.loader.entries() if entry.loaded is not None] == expected
+
+
+async def test_a_cancelled_menu_still_loads_its_saved_settings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Cancelling the menu while its reload starts the plugin still finishes that reload.
+
+    Not a VCR test: loading plugins makes no model request.
+    """
+    site_modules(tmp_path, monkeypatch, clai_levels=LEVELS)
+    harness = Harness(tmp_path)
+    harness.store.save_plugin(PluginSettings(id='levels', factory='clai_levels'))
+    await harness.loader.load_all()
+    started, release, scope = anyio.Event(), anyio.Event(), anyio.CancelScope()
+
+    async def wait(plugin: object) -> None:
+        started.set()
+        await release.wait()
+
+    monkeypatch.setattr(importlib.import_module('clai_levels'), 'WAITS', [wait])
+
+    async def edit(menu: SettingsMenu) -> str:
+        [row] = menu.source.rows()
+        return menu.source.apply(row, '7')
+
+    async def cancelled_edit() -> None:
+        with scope:
+            await harness.loader.edit_settings('levels', edit)
+
+    async with anyio.create_task_group() as tasks:
+        tasks.start_soon(cancelled_edit)
+        await started.wait()
+        scope.cancel()
+        await anyio.wait_all_tasks_blocked()
+        release.set()
+    [entry] = harness.loader.entries()
+    assert entry.loaded is not None and entry.loaded.plugin.settings == entry.loaded.plugin.settings_type(level=7)
+
+
+@pytest.mark.parametrize('case', ['saved', 'unchanged', 'disabled meanwhile'])
+async def test_a_menu_reload_waits_for_another_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    """Only a menu that saved waits for a change another session is making, then reloads unless turned off meanwhile.
+
+    Not a VCR test: loading plugins makes no model request.
+    """
+    site_modules(tmp_path, monkeypatch, clai_levels=LEVELS)
+    harness = Harness(tmp_path)
+    harness.store.save_plugin(PluginSettings(id='levels', factory='clai_levels'))
+    await harness.loader.load_all()
+    [entry] = harness.loader.entries()
+    before, changing, closed = entry.loaded, harness.loader.process.changing, anyio.Event()
+
+    async def edit(menu: SettingsMenu) -> str:
+        [row] = menu.source.rows()
+        return 'Kept.' if case == 'unchanged' else menu.source.apply(row, '7')
+
+    async def close_menu() -> None:
+        await harness.loader.edit_settings('levels', edit)
+        closed.set()
+
+    async with anyio.create_task_group() as tasks:
+        await changing.acquire()
+        tasks.start_soon(close_menu)
+        await anyio.wait_all_tasks_blocked()
+        assert closed.is_set() == (case == 'unchanged')
+        assert harness.loader.entries()[0].loaded is before
+        if case == 'disabled meanwhile':
+            [saved] = harness.store.plugins()
+            harness.store.save_plugin(saved.model_copy(update={'enabled': False}))
+        changing.release()
+    assert (harness.loader.entries()[0].loaded is before) == (case != 'saved')
+
+
+async def test_a_failed_menu_reload_still_reaches_the_other_sessions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The other sessions load the saved settings even when the reload fails where the menu was.
+
+    Not a VCR test: loading plugins makes no model request.
+    """
+    site_modules(tmp_path, monkeypatch, clai_levels=LEVELS)
+    a, b = two_sessions(tmp_path)
+    a.store.save_plugin(PluginSettings(id='levels', factory='clai_levels'))
+    await a.loader.load_all()
+    await b.loader.load_all()
+
+    async def refuse_a(plugin: Plugin[BaseModel, None]) -> None:
+        assert plugin.host.session_id != 'conversation-a', 'not here'
+
+    monkeypatch.setattr(importlib.import_module('clai_levels'), 'WAITS', [refuse_a])
+
+    async def edit(menu: SettingsMenu) -> str:
+        [row] = menu.source.rows()
+        return menu.source.apply(row, '7')
+
+    with pytest.raises(PluginError, match='not here'):
+        await a.loader.edit_settings('levels', edit)
+    [in_b] = b.loader.entries()
+    assert in_b.loaded is not None and in_b.loaded.plugin.settings == in_b.loaded.plugin.settings_type(level=7)
+
+
+async def test_plugins_add_waits_for_another_change(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """`/plugins add` waits for a change another session is making.
+
+    Not a VCR test: loading plugins makes no model request.
+    """
+    site_modules(tmp_path, monkeypatch, clai_includer=INCLUDER)
+    harness = Harness(tmp_path)
+    changing = harness.loader.process.changing
+    async with anyio.create_task_group() as tasks:
+        await changing.acquire()
+        tasks.start_soon(harness.loader.command, ['add', 'includer', 'clai_includer'])
+        await anyio.wait_all_tasks_blocked()
+        assert harness.store.plugins() == [] and harness.loader.process.staged == {}
+        changing.release()
+    assert [entry.status for entry in harness.loader.entries()] == ['on']
+
+
+async def test_an_add_reaches_the_other_sessions_once_it_saved(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Rejected settings save nothing, so the others keep theirs; a load failing after the save still reaches them.
+
+    Not a VCR test: loading plugins makes no model request.
+    """
+    site_modules(tmp_path, monkeypatch, clai_picky=PICKY)
+    a, b = two_sessions(tmp_path, builtin=(PluginSettings(id='picky', factory='clai_picky'),))
+    await a.loader.load_all()
+    await b.loader.load_all()
+    with pytest.raises(PluginSettingsError):
+        await a.loader.command(['add', 'picky', 'clai_picky', '{"bogus": true}'])
+    assert b.text.count('picky started') == 1
+    with pytest.raises(PluginError, match='not here'):
+        await a.loader.command(['add', 'picky', 'clai_picky', '{"strict": true}'])
+    assert b.text.count('picky started') == 2
+    [in_b] = b.loader.entries()
+    assert in_b.loaded is not None and in_b.declaration.settings == {'strict': True}
+
+
+async def test_a_process_plugin_that_stops_including_a_plugin_releases_it_in_every_session(tmp_path: Path) -> None:
+    """`web.ask_user=False` loads `ask_user` again in every session, not only the one that saved it.
+
+    Not a VCR test: loading plugins makes no model request.
+    """
+    builtin = (
+        PluginSettings(id='ask_user', factory='pydantic_ai_pax.builtin_plugins.ask_user_menu'),
+        PluginSettings(id='web', factory='pydantic_ai_pax.builtin_plugins.web', enabled=False),
+    )
+    a, b = two_sessions(tmp_path, builtin=builtin)
+    await a.loader.load_all()
+    await b.loader.load_all()
+    await a.loader.enable('web')
+    web = a.loader.entries()[1].loaded
+    assert web is not None
+    await a.loader.save_settings('web', web.plugin.settings.model_copy(update={'ask_user': False}))
+    assert (
+        [entry.status for entry in a.loader.entries()]
+        == [entry.status for entry in b.loader.entries()]
+        == [
+            'on',
+            'on',
+        ]
+    )
+    await a.loader.close('exit')
+    await b.loader.close('exit')
+
+
+async def test_a_process_plugin_whose_command_a_session_has_fails_only_there(tmp_path: Path) -> None:
+    """A process-scoped plugin whose command a session already has fails there alone, reported once.
+
+    Not a VCR test: loading plugins makes no model request.
+    """
+    a, b = two_sessions(tmp_path)
+    await a.loader.load_all()
+    await b.loader.load_all()
+    b.commands.register(Command(name='shared', description='Taken', handler=lambda _: 'taken'))
+    (a.store.plugins_dir / 'shared.py').write_text(SHARED)
+    await a.loader.enable('shared')
+    [in_a], [in_b] = a.loader.entries(), b.loader.entries()
+    assert in_a.status == 'on' and 'shared' in a.commands
+    assert (in_b.status, in_b.error) == ('failed', 'ValueError: Invalid or duplicate command: shared')
+    assert b.text.count('Invalid or duplicate command: shared') == 1
+    later = Harness(tmp_path, process=a.loader.process, name='later')
+    later.commands.register(Command(name='shared', description='Taken', handler=lambda _: 'taken'))
+    await later.loader.load_all()
+    assert [entry.status for entry in later.loader.entries()] == ['failed']
+    assert later.text.count('Invalid or duplicate command: shared') == 1
+    await a.loader.close('exit')
+    await b.loader.close('exit')
+    await later.loader.close('exit')
+
+
+async def test_an_add_whose_unload_fails_stages_nothing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """An add that fails before loading leaves nothing staged or saved, and the other sessions keep theirs.
+
+    Not a VCR test: loading plugins makes no model request.
+    """
+    harness, other = two_sessions(
+        tmp_path, builtin=(PluginSettings(id='ask_user', factory='pydantic_ai_pax.builtin_plugins.ask_user_menu'),)
+    )
+    await harness.loader.load_all()
+    await other.loader.load_all()
+    [before] = other.loader.entries()
+
+    async def unload(name: str, *, reason: str = 'exit') -> None:
+        raise RuntimeError('unload failed')
+
+    monkeypatch.setattr(harness.loader, 'unload', unload)
+    with pytest.raises(RuntimeError, match='unload failed'):
+        await harness.loader.command(['add', 'ask_user', 'pydantic_ai_pax.builtin_plugins.ask_user_menu'])
+    assert harness.loader.process.staged == {}
+    assert harness.store.plugins() == []
+    [after] = other.loader.entries()
+    assert after.loaded is not None and after.loaded is before.loaded
+
+
+async def test_load_locks_are_dropped_once_free(tmp_path: Path) -> None:
+    """Load locks of unknown and finished loads are dropped; local plugin state with no provider request, so not a VCR test."""
+    process = ProcessPlugins[None](store=SettingsStore(tmp_path / 'config.db'))
+    harness = Harness(tmp_path, process=process)
+    harness.write('kept')
+    await harness.loader.load('kept', reason='enabled')
+    with pytest.raises(ValueError, match='Unknown plugin: ghost'):
+        await harness.loader.load('ghost', reason='enabled')
+    waited: list[str] = []
+
+    async def wait_for_kept() -> None:
+        async with process.loading('kept'):
+            waited.append('kept')
+
+    async with anyio.create_task_group() as tg, process.loading('kept'):
+        tg.start_soon(wait_for_kept)
+        await anyio.wait_all_tasks_blocked()
+    assert waited == ['kept']
+    assert process._loading == {}  # pyright: ignore[reportPrivateUsage]
+
+
+async def test_a_cancelled_load_wait_leaves_no_lock(tmp_path: Path) -> None:
+    """Cancelling a session waiting to load a plugin; local plugin state with no provider request, so not a VCR test."""
+    process = ProcessPlugins[None](store=SettingsStore(tmp_path / 'config.db'))
+
+    async def wait_for_kept() -> None:
+        async with process.loading('kept'):
+            pass  # pragma: no cover
+
+    with anyio.CancelScope() as scope:
+        async with anyio.create_task_group() as tg, process.loading('kept'):
+            tg.start_soon(wait_for_kept)
+            await anyio.wait_all_tasks_blocked()
+            scope.cancel()
+    assert process._loading == {}  # pyright: ignore[reportPrivateUsage]

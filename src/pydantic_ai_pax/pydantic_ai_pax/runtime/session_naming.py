@@ -12,8 +12,8 @@ import anyio
 from pydantic import BaseModel, Field, ValidationInfo, field_validator
 
 from pydantic_ai import Agent, ModelRequestContext, RunContext
-from pydantic_ai._framing import second_model_prompt
 from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai.framing import second_model_prompt
 from pydantic_ai.messages import ModelResponse
 from pydantic_ai.models import Model
 from pydantic_ai.usage import UsageLimits

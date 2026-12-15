@@ -22,6 +22,7 @@ from rich.style import Style
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import HandleDeferredToolCalls
 from pydantic_ai.messages import ModelMessage, ToolCallPart
+from pydantic_ai.models import Model
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.openai_codex import OpenAICodexModel
 from pydantic_ai.models.test import TestModel
@@ -42,12 +43,20 @@ from pydantic_ai_harness.sub_agents import (
     DelegationTaskEvent,
 )
 from pydantic_ai_pax import Session
-from pydantic_ai_pax.auth import CodexAuth
 from pydantic_ai_pax.commands import Command, Commands
 from pydantic_ai_pax.config import PluginSettings, Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.plugins import CommandEnd, Plugin, SessionEnd, SessionEndReason, TaskProgress, git as plugin_git
+from pydantic_ai_pax.models.resolver import ModelResolver
+from pydantic_ai_pax.plugins import (
+    CommandEnd,
+    Plugin,
+    SessionEnd,
+    SessionEndReason,
+    TaskProgress,
+    TurnStart,
+    git as plugin_git,
+)
 from pydantic_ai_pax.runtime import memory as runtime_memory
 from pydantic_ai_pax.runtime.process import PaxProcess
 from pydantic_ai_pax.runtime.question_status import QuestionStatus
@@ -129,6 +138,26 @@ async def test_command_results_and_errors_are_shown_as_returned(tmp_path: Path) 
     assert 'True' in lines
     usage = 'Usage: /set SETTING VALUE. Press Tab for suggestions.'
     assert Style.parse(theme.color(theme.ERROR)).render(usage, color_system=ColorSystem.TRUECOLOR) in lines
+
+
+async def test_a_failed_command_shows_a_rejected_header_value_redacted(tmp_path: Path) -> None:
+    """A command whose error echoes a rejected header value, as a transport's `Illegal header value` does, prints it redacted.
+
+    Not a VCR test: the failing command is local and sends no model request.
+    """
+    process = PaxProcess.open(SettingsStore(tmp_path / 'config.db'))
+    runtime, output = runtime_over(process, tmp_path / 'project')
+
+    def reject(_: list[str]) -> str:
+        raise RuntimeError("Client failed to connect: Illegal header value b'Bearer malformedVALUE9f3a2b'")
+
+    runtime.commands.register(Command(name='reject', description='Reject', handler=reject))
+    runtime.send_input('/reject')
+    runtime.send_input('/exit')
+
+    assert await runtime.run() == 'exit'
+    assert "Client failed to connect: Illegal header value '[redacted]'" in output.getvalue()
+    assert 'malformedVALUE9f3a2b' not in output.getvalue()
 
 
 class _CommandEndRecorder(Plugin):
@@ -247,6 +276,14 @@ async def test_process_closes_multiple_forgotten_and_unentered_codex_providers(
     store = SettingsStore(tmp_path / 'config.db')
     proxy_url = 'https://proxy.example/v1'
     store.save_model_settings('openai-codex@work:gpt-6', {'base_url': proxy_url})
+    resolvers: list[ModelResolver] = []
+    resolve = ModelResolver.resolve
+
+    async def capture(resolver: ModelResolver, name: str) -> Model | str:
+        resolvers.append(resolver)
+        return await resolve(resolver, name)
+
+    monkeypatch.setattr(ModelResolver, 'resolve', capture)
     process = PaxProcess.open(store)
     runtime, _ = runtime_over(process, tmp_path / 'a')
 
@@ -258,15 +295,17 @@ async def test_process_closes_multiple_forgotten_and_unentered_codex_providers(
     work_provider = process.codex_providers['openai-codex@work']
     proxy_provider = process.codex_providers[f'openai-codex@work {proxy_url}']
     # Build one provider synchronously without entering it; process exit still closes it.
-    auth = CodexAuth(Console(file=io.StringIO()), providers=process.codex_providers)
+    # The session's own sign-in, so signing out goes through the process's release hook.
+    auth = resolvers[-1].codex_auth()
     sync_provider = auth.account_provider('openai-codex@sync')
 
     async with default_model, work_model, proxy_model:
         pass
     assert not any(p.client.is_closed() for p in (default_provider, work_provider, proxy_provider, sync_provider))
 
-    # Forgetting an account drops all its keys (including custom base_url) so next resolve builds a fresh provider.
-    auth.forget('openai-codex@work')
+    # Forgetting an account drops and closes all its keys (including custom base_url) so next resolve builds afresh.
+    await auth.forget('openai-codex@work')
+    assert work_provider.client.is_closed() and proxy_provider.client.is_closed()
     assert 'openai-codex@work' not in process.codex_providers
     assert f'openai-codex@work {proxy_url}' not in process.codex_providers
     rebuilt_model = await resolve_model_name(runtime.session.resolve_model, 'openai-codex@work:gpt-5')
@@ -655,6 +694,32 @@ async def test_an_answer_to_a_question_not_waited_on_ends_no_wait(tmp_path: Path
     assert list(status.waits['run']) == ['asked']
     await status.on_event(ctx, event=AskUserAnsweredEvent(request_id='asked', response=cancelled))
     assert status.waits['run'] == {}
+
+
+async def test_a_settled_turn_keeps_no_stream_renderer(tmp_path: Path) -> None:
+    """Not a VCR test: it checks what the idle session still references, which a cassette cannot show."""
+    process = PaxProcess.open(SettingsStore(tmp_path / 'config.db'))
+    runtime, _ = runtime_over(process, tmp_path / 'project')
+    try:
+        assert (await runtime.run_turn(TurnStart(text='hello'))).outcome == 'completed'
+        assert runtime.session.on_stream_event is None
+    finally:
+        await runtime.close('exit')
+
+
+async def test_context_usage_is_reported_per_response_not_per_streamed_delta() -> None:
+    """Not a VCR test: it counts local observer calls per streamed delta, which a cassette cannot show."""
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        for word in ('one ', 'two ', 'three ', 'four ', 'five '):
+            yield word
+
+    session = Session(Agent(FunctionModel(stream_function=stream)), deps=None)
+    await session.prompt('first')
+    reports: list[int] = []
+    session.on_context_usage = reports.append
+    await session.prompt('second')
+    assert len(reports) == 1
 
 
 def test_a_runtime_keeps_a_preset_write_diffs_recorder(tmp_path: Path) -> None:
