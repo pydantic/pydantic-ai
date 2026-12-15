@@ -57,7 +57,7 @@ _PLACEHOLDER = re.compile(r'\{(\w+)\}')
 _BATCH_VALUE = re.compile(r'[A-Za-z0-9_ .:/\\@+-]*')
 """What a value filled into the arguments of a `.bat` or `.cmd` program, or of `cmd` itself, may hold on Windows."""
 _INTERPRETERS = [
-    (re.compile(name + r'(?:\.exe)?', re.IGNORECASE), re.compile(inline))
+    (re.compile(f'(?:{name})' + r'(?:\.exe)?', re.IGNORECASE), re.compile(inline))
     for name, inline in (
         (r'(?:ba|da|k|z)?sh|fish', r'-\w*c\w*|--command'),
         (r'pythonw?[\d.]*|py', r'-\w*[cm]\w*'),

@@ -866,9 +866,10 @@ async def test_pin_needs_a_project_table_and_an_argv(tmp_path: Path) -> None:
     assert "pin works only in a project's hooks table" in output.getvalue() and not (tmp_path / 'ran').exists()
 
 
-async def test_a_pinned_python_script_after_options_runs_from_a_copy(tmp_path: Path) -> None:
-    """`-E` and an option's value are not inline code, so the script after them is copied."""
-    python = tmp_path / 'bin' / 'py'  # A stand-in that notes the script it was given.
+@pytest.mark.parametrize('name', ['py', 'node.exe'])
+async def test_a_pinned_script_after_options_runs_from_a_copy(tmp_path: Path, name: str) -> None:
+    """`-E` and an option's value are not inline code, so the script after them is copied; `.exe` names count too."""
+    python = tmp_path / 'bin' / name  # A stand-in that notes the script it was given.
     python.parent.mkdir()
     python.write_text('#!/bin/sh\necho "$4" > zero\n')
     python.chmod(0o755)
