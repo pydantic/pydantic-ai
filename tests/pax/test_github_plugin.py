@@ -161,7 +161,7 @@ async def test_without_a_terminal_enable_warns_and_says_where_to_configure(tmp_p
 
 async def test_status_names_the_saved_key(tmp_path: Path) -> None:
     api_keys.save_key(name='GITHUB_TOKEN', value='saved')
-    shell = Shell(tmp_path, {'auth': 'key', 'token': {'name': 'GITHUB_TOKEN'}}, terminal=False)
+    shell = Shell(tmp_path, {'login': 'key', 'token': {'name': 'GITHUB_TOKEN'}}, terminal=False)
     await shell.loader.enable('github')
     [entry] = shell.loader.entries()
     assert entry.loaded is not None
@@ -329,7 +329,7 @@ def test_enterprise_url_accepts_a_ghe_host_or_a_full_url(typed_url: str, url: st
 
 def test_menu_validates_and_resets_like_saving_would() -> None:
     host = PluginHost[None](
-        name='github', console=Console(file=io.StringIO()), settings={'read_only': False, 'auth': 'key'}
+        name='github', console=Console(file=io.StringIO()), settings={'read_only': False, 'login': 'key'}
     )
     source = GitHubSource(host)
     rows = {row.key: row for row in source.rows()}
@@ -362,7 +362,7 @@ def test_menu_validates_and_resets_like_saving_would() -> None:
         {'toolsets': []},
         {'url': 'http://api.githubcopilot.com/mcp/'},
         {'auth': 'secret'},
-        {'auth': 'oauth'},
+        {'login': 'oauth'},
     ],
 )
 async def test_settings_cannot_hold_a_secret_or_invalid_options(tmp_path: Path, settings: dict[str, JsonValue]) -> None:

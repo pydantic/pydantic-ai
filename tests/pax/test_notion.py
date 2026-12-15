@@ -333,7 +333,7 @@ async def test_stored_browser_sign_in_without_a_chosen_key(tmp_path: Path) -> No
     assert SignIn.attempts == 0 and SIGNED_OUT not in shell.output.getvalue()
 
 
-@pytest.mark.parametrize('settings', [{}, {'auth': 'browser'}])
+@pytest.mark.parametrize('settings', [{}, {'auth': 'oauth'}])
 async def test_signed_out_adds_no_tools_and_says_how_to_sign_in_without_a_browser(
     tmp_path: Path, settings: dict[str, JsonValue]
 ) -> None:

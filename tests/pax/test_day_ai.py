@@ -297,7 +297,7 @@ async def test_an_unfinished_sign_in_never_holds_up_loading(tmp_path: Path) -> N
     for terminal in (True, False):
         folder = tmp_path / f'terminal-{terminal}'
         folder.mkdir()
-        shell = Shell(folder, terminal=terminal, settings={'auth': 'browser'})
+        shell = Shell(folder, terminal=terminal, settings={'auth': 'oauth'})
         with anyio.fail_after(5):
             await shell.loader.enable('day_ai')
             assert await shell.run_capability() is None
@@ -329,7 +329,7 @@ async def test_day_ai_login_signs_in_and_the_next_run_connects_without_a_reload(
         'pydantic_ai_pax.plugins.sign_in.RUNNERS',
         Script(lists=[], choices=[UNTIL_CLOSED, UNTIL_CLOSED], texts=[]).runners,
     )
-    shell = Shell(tmp_path, settings={'auth': 'browser'})
+    shell = Shell(tmp_path, settings={'auth': 'oauth'})
     await shell.loader.enable('day_ai')
     assert await shell.run_capability() is None
     commands = shell.commands
@@ -377,7 +377,7 @@ async def test_settings_cannot_hold_a_token(tmp_path: Path) -> None:
 
 
 async def test_cancelling_or_resetting_in_the_menu(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    shell = Shell(tmp_path, settings={'auth': 'browser', 'include_instructions': False})
+    shell = Shell(tmp_path, settings={'auth': 'oauth', 'include_instructions': False})
     await store_sign_in()
     await shell.loader.enable('day_ai')
     script(
@@ -387,7 +387,7 @@ async def test_cancelling_or_resetting_in_the_menu(tmp_path: Path, monkeypatch: 
         texts=[TextInputResult(cancelled=True)],
     )
     assert await shell.loader.configure('day_ai') == 'Day AI: nothing changed.'
-    assert shell.saved() == {'auth': 'browser', 'include_instructions': False}
+    assert shell.saved() == {'auth': 'oauth', 'include_instructions': False}
     source = DayAISource(shell.host())
     [auth, instructions] = source.rows()
     assert source.current(auth) == 'browser' and auth.note == ''

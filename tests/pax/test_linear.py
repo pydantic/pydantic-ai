@@ -430,7 +430,7 @@ async def test_settings_carry_no_credential(tmp_path: Path, settings: dict[str, 
 async def test_oauth_signs_in_with_keyring_tokens(tmp_path: Path, vault: Vault, read_only: bool, url: str) -> None:
     loader, commands, output = make(tmp_path)
     with anyio.fail_after(5):
-        await declare(loader, {'auth': 'browser', 'read_only': read_only})
+        await declare(loader, {'auth': 'oauth', 'read_only': read_only})
         assert await for_run(loader) is None, 'no tools, and no browser, until signed in'
     assert output.getvalue().count('Not signed in to Linear. Run /linear login to sign in.') == 1
     assert SignIn.urls == []
