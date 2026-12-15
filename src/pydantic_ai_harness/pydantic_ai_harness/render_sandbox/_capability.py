@@ -39,13 +39,11 @@ class _SuppliedBackend(RenderSandboxBackend):
         super().__init__(**kwargs)
         self.run_id = run_id
 
-    def claim(self) -> None:
-        """Keep the client open across operations until `release`."""
-        self._close_after_operation = False
+    def claim(self, owned: bool) -> None:
+        self._close_after_operation = not owned
 
-    async def release(self) -> None:
+    async def aclose(self) -> None:
         """Close the client once no operation is using it."""
-        self._close_after_operation = True
         await self._close_if_idle()
 
 
@@ -176,9 +174,10 @@ class RenderSandbox(AbstractCapability[AgentDepsT]):
         backend = innermost_backend(ctx.workspace)
         owned = backend if isinstance(backend, _SuppliedBackend) and backend.run_id == ctx.run_id else None
         if owned is not None:
-            owned.claim()
+            owned.claim(True)
         try:
             return await handler()
         finally:
             if owned is not None:
-                await owned.release()
+                owned.claim(False)
+                await owned.aclose()
