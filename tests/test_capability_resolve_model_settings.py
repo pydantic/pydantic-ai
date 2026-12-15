@@ -171,7 +171,7 @@ def _settings_recording_agent(
 
 @dataclass
 class Reviews(AbstractCapability[Any]):
-    """Has `reviewer` review the conversation before the run's first model request, as a capability's own run."""
+    """Has `reviewer` review the conversation before each model request, as a capability's own run."""
 
     reviewer: Agent[None, str]
     reviews: list[str]
@@ -179,8 +179,7 @@ class Reviews(AbstractCapability[Any]):
     async def before_model_request(
         self, ctx: RunContext[Any], request_context: ModelRequestContext
     ) -> ModelRequestContext:
-        if not self.reviews:
-            self.reviews.append((await self.reviewer.run('review this')).output)
+        self.reviews.append((await self.reviewer.run('review this')).output)
         return request_context
 
 
