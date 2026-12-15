@@ -338,7 +338,9 @@ class SessionBrowser:
                 list_width=min(30, max(12, width // 3)),
                 focus='left' if self.mode == 'projects' else 'right',
             )[:budget]
-        return [truncate(line, width) for line in [header, '', *body, self.notice, self.footer(width=width)]][:height]
+        spacer = [''] if height > 3 else []
+        rows = [*[header, *spacer, *body, self.notice][: height - 1], self.footer(width=width)]
+        return [truncate(line, width) for line in rows]
 
     def _projects_frame(self, *, budget: int) -> list[str]:
         rows = self.rows
@@ -433,15 +435,12 @@ class SessionBrowser:
         while tags and len(' '.join(f'#{t}' for t in tags)) > width // 2:
             tags.pop()
         chips = ' '.join(f'#{t}' for t in tags)
-        detail = (
-            truncate(plain(f'  {entry.subtitle}'), max(1, width - len(chips) - 1)).replace('\x1b[0m', '') + ' ' + chips
-        )
         project, root = self.place(entry.workspace)
         location = self.checkout_label(project, root)
         if self.query:
             location = f'{self.project_label(project)}: {location}' if location else entry.workspace
-        if location:
-            detail = f'  [{location}] ' + detail.lstrip()
+        subtitle = f'[{location}] {entry.subtitle}'.rstrip() if location else entry.subtitle
+        detail = truncate(plain(f'  {subtitle}'), max(1, width - len(chips) - 1)).replace('\x1b[0m', '') + ' ' + chips
         return colored(detail, role=theme.MUTED)
 
     def footer(self, *, width: int = sys.maxsize) -> str:

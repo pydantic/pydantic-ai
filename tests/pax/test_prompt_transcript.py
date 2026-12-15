@@ -1046,3 +1046,12 @@ def test_ending_a_block_drops_its_lines_rows(monkeypatch: pytest.MonkeyPatch) ->
     block.end()
     block.rows(width=80)
     assert wrapped == ['a', 'b', 'a', 'b']
+
+
+def test_recolor_translates_the_base_style() -> None:
+    """Not a VCR test: `recolor` is local style translation with no model request."""
+    text = Text('muted', style=Style(color=TOKYO_MUTED, bold=True))
+    with theme.use(lambda: 'default', background='#000000'):
+        style = recolor(text, source='tokyo_night', target='default').style
+    assert isinstance(style, Style) and style.bold and style.color is not None
+    assert style.color.name == theme.GREY.lower()
