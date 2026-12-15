@@ -14,7 +14,7 @@ from pydantic import TypeAdapter
 from rich.console import Console
 
 from pydantic_ai import Agent, AgentRunResultEvent, RunContext, Tool
-from pydantic_ai.capabilities import AbstractCapability, DynamicCapability, Hooks, LocalWorkspace
+from pydantic_ai.capabilities import AbstractCapability, DynamicCapability, Hooks, LocalWorkspace, PrefixTools
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     ModelMessage,
@@ -572,8 +572,9 @@ class TestIPythonCodeModeBehavior:
             capabilities=ipython_capabilities([Permissions[None]('full')]),
         )
         managed = Permissions[None]('full', managed_rules=[PermissionRule('deny', command='rm')])
-        with pytest.raises(UserError, match='managed permission rules'):
-            await agent.run('go', capabilities=[managed])
+        for layer in (managed, PrefixTools[None](wrapped=managed, prefix='x')):
+            with pytest.raises(UserError, match='managed permission rules'):
+                await agent.run('go', capabilities=[layer])
 
     async def test_plan_mode_denies_ipython_cell_under_full_permissions(self, tmp_path: Path) -> None:
         script = _ScriptedRunner({'go': ['1 + 1']})

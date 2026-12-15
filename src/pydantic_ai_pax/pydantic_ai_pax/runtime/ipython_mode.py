@@ -33,6 +33,7 @@ from pydantic_ai_pax.runtime.speculative_mode import (
     capability_leaves,
     guarded_tools,
     is_local,
+    permissions_in,
     sandboxed_tool,
 )
 
@@ -122,7 +123,7 @@ def _inspect_capabilities(
             'code could bypass. Switch back with `/set run.code_mode_backend monty` or turn off code mode '
             'with `/set run.code_mode false`.',
         )
-    return tuple(leaf for leaf in leaves if isinstance(leaf, Permissions)), None
+    return permissions_in(leaves), None
 
 
 def _refuse_permissions(mode: PermissionMode) -> None:
@@ -146,7 +147,7 @@ def _require_full_permissions(
     """
     if permission_mode is not None and (mode := permission_mode()) != 'full':
         _refuse_permissions(mode)
-    on_run = [capability for capability in ctx.capabilities.values() if isinstance(capability, Permissions)]
+    on_run = permissions_in(capability_leaves(list(ctx.capabilities.values())) or ())
     for permission in [*permissions, *on_run]:
         if (mode := permission.mode_for(ctx)) != 'full':
             _refuse_permissions(mode)
