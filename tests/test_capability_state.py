@@ -717,13 +717,6 @@ async def test_copy_state_of_a_per_step_capability_copied_again_on_a_later_step_
         async def for_run(self, ctx: RunContext[None]) -> CopiedNotebook:
             return copy(self)
 
-        async def before_model_request(
-            self, ctx: RunContext[None], request_context: ModelRequestContext
-        ) -> ModelRequestContext:
-            # The hook reads the state through the copy of the current step, before the step's tool call.
-            self.pages(ctx)
-            return request_context
-
     notebook = CopiedNotebook(id='notebook', description='Takes notes.', defer_loading=True)
     seen_by_tool: list[list[str]] = []
 
