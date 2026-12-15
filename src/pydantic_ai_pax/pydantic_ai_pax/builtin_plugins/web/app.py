@@ -454,7 +454,11 @@ class _SessionRouter:
         return _run(service.default if conversation_id is None else lambda: service.session(conversation_id))
 
     def add(
-        self, method: str, path: str, endpoint: Callable[..., Awaitable[object]], status_code: int | None = None
+        self,
+        method: Literal['GET', 'POST', 'PUT', 'DELETE'],
+        path: str,
+        endpoint: Callable[..., Awaitable[object]],
+        status_code: int | None = None,
     ) -> None:
         for prefix in ('/api', '/api/sessions/{conversation_id}'):
             self.app.add_api_route(f'{prefix}{path}', endpoint, methods=[method], status_code=status_code)
