@@ -237,6 +237,8 @@ class DurableTraits:
     The defaults mean no special needs, so a capability that has none doesn't override it.
     """
 
+    _: KW_ONLY
+
     replay_patches: tuple[str, ...] = ()
     """IDs of the replay patches the capability asks about, which a run asks in a fixed order before any is used."""
 
