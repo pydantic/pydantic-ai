@@ -45,14 +45,15 @@ DEFAULT_PLUGINS: tuple[PluginSettings, ...] = (
     PluginSettings(id='posthog', factory='pydantic_ai_pax.builtin_plugins.posthog', enabled=False),
     PluginSettings(id='grain', factory='pydantic_ai_pax.builtin_plugins.grain', enabled=False),
     PluginSettings(id='linear', factory='pydantic_ai_pax.builtin_plugins.linear', enabled=False),
+    PluginSettings(id='pydantic_ai_docs', factory='pydantic_ai_pax.builtin_plugins.pydantic_ai_docs', enabled=False),
     PluginSettings(id='web_search', factory='pydantic_ai_pax.builtin_plugins.web_search', enabled=False),
     PluginSettings(id='browser', factory='pydantic_ai_pax.builtin_plugins.browser', enabled=False),
     PluginSettings(id='macroscope', factory='pydantic_ai_pax.builtin_plugins.macroscope', enabled=False),
     PluginSettings(id='herdr', factory='pydantic_ai_pax.builtin_plugins.herdr'),
     PluginSettings(id='aoe', factory='pydantic_ai_pax.builtin_plugins.aoe', enabled=False),
     PluginSettings(id='web', factory='pydantic_ai_pax.builtin_plugins.web', enabled=False),
-    PluginSettings(id='workspaces', factory='pydantic_ai_pax.builtin_plugins.workspaces', enabled=False),
-    PluginSettings(id='sandbox', factory='pydantic_ai_pax.builtin_plugins.sandbox'),
+    PluginSettings(id='worktrees', factory='pydantic_ai_pax.builtin_plugins.workspaces', enabled=False),
+    PluginSettings(id='workspace', factory='pydantic_ai_pax.builtin_plugins.sandbox'),
     PluginSettings(id='spend_limits', factory='pydantic_ai_pax.builtin_plugins.spend_limits', enabled=False),
 )
 """Built-in declarations. `remove` restores their defaults.

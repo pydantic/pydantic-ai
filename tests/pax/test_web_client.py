@@ -17,8 +17,8 @@ from pydantic_ai.capabilities import Capability
 from pydantic_ai.models.test import TestModel
 from pydantic_ai_harness.ask_user import AskUserAnswer
 from pydantic_ai_pax.builtin_plugins.web import WebPlugin
-from pydantic_ai_pax.builtin_plugins.web.app import HEADER
-from pydantic_ai_pax.builtin_plugins.web.client import SessionView, WebClient, _error  # pyright: ignore[reportPrivateUsage]
+from pydantic_ai_pax.builtin_plugins.web.app import FORMER_HEADER, HEADER
+from pydantic_ai_pax.builtin_plugins.web.client import NOTICES, SessionView, WebClient, _error  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai_pax.builtin_plugins.web.protocol import (
     ApprovalInfo,
     Dialog,
@@ -27,6 +27,7 @@ from pydantic_ai_pax.builtin_plugins.web.protocol import (
     Item,
     ItemAdded,
     MenuEdited,
+    Notice,
     Option,
     PluginsChanged,
     QuestionAsked,
@@ -197,7 +198,7 @@ async def test_interrupting_a_turn(tmp_path: Path) -> None:
 
 async def test_dialogs_are_answered(tmp_path: Path) -> None:
     """A settings menu's dialog makes `wait` stop; answering it lets the action finish."""
-    workspaces = PluginSettings(id='workspaces', factory='pydantic_ai_pax.builtin_plugins.workspaces')
+    workspaces = PluginSettings(id='worktrees', factory='pydantic_ai_pax.builtin_plugins.workspaces')
     async with serving(Agent(TestModel()), tmp_path, workspaces) as served:
         view, client = served.view, served.client
         headers = {HEADER: served.web.token}
@@ -246,6 +247,24 @@ async def test_refusals(tmp_path: Path) -> None:
         await stranger.__aexit__(None, None, None)
     with pytest.raises(ValueError, match='http://HOST:PORT/'):
         WebClient(url='ws://127.0.0.1:1/', token='x')
+
+
+async def test_requests_carry_the_token_under_both_header_names(monkeypatch: pytest.MonkeyPatch) -> None:
+    """So a Pax from before the `pax` name, which reads only the former header, still lets the client in.
+
+    Only the headers `WebClient` builds are checked: no model or provider request is involved.
+    """
+    sent: list[httpx.Request] = []
+
+    async def send(self: httpx.AsyncClient, request: httpx.Request, **kwargs: object) -> httpx.Response:
+        sent.append(request)
+        return httpx.Response(409, json={'detail': 'Busy.'}, request=request)
+
+    monkeypatch.setattr(httpx.AsyncClient, 'send', send)
+    with pytest.raises(RuntimeError, match='Pax answered 409'):
+        await WebClient(url='http://127.0.0.1:1/', token='x').state()
+    [request] = sent
+    assert (request.headers[HEADER], request.headers[FORMER_HEADER]) == ('x', 'x')
 
 
 def test_errors_map_as_the_app_raised_them() -> None:
@@ -429,3 +448,11 @@ async def test_unknown_approval_action_does_not_crash_client(tmp_path: Path) -> 
         snapshot = replace(await served.client.state(), questions=[questions])
         decoded = TypeAdapter(Snapshot).validate_json(dump(snapshot))
         assert decoded.questions[0].approval == approval
+
+
+def test_a_view_keeps_its_latest_notices() -> None:
+    """Not a VCR test: the limit is local client bookkeeping, applied to messages with no provider request."""
+    view = SessionView(WebClient(url='http://127.0.0.1:1/', token='token'))
+    for number in range(NOTICES + 5):
+        view.apply(Notice(text=str(number)))
+    assert [notice.text for notice in view.notices] == [str(number) for number in range(5, NOTICES + 5)]

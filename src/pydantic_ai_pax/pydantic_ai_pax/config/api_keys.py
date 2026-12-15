@@ -169,7 +169,7 @@ _KEY_CONSUMERS = {
     'anthropic-compatible': '/model add',
     'vllm': '/model add',
     'openrouter': '/model add',
-    'google-workspace': '/google_workspace',
+    'google-workspace': '/google-workspace',
     'pylon': '/pylon key',
     'ordinal': '/ordinal',
     'notion': '/plugins configure notion',
