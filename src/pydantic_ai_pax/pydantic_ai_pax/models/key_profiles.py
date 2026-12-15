@@ -121,12 +121,16 @@ async def login(*, provider: str, profile: str | None, console: Console, dialogs
             raise ValueError(f'Connect {name} in the terminal: /login {name}.')
         saved = await _connect(provider=provider, name=name, console=console)
     else:
+        # Build it before saving, so a provider that also needs an endpoint or region leaves nothing in `/keys`.
         token = await pick_key(
-            name=key_name(name), label=f'{provider} API key for {name}', dialogs=dialogs or command_dialogs()
+            name=key_name(name),
+            label=f'{provider} API key for {name}',
+            dialogs=dialogs or command_dialogs(),
+            check=lambda value: _checked_provider(provider=provider, name=name, token=SecretStr(value)),
         )
         if token == '':
             raise ValueError(f'An API key is required for {name}.')
-        saved = token is not None and await _save_token(provider=provider, name=name, token=token)
+        saved = token is not None and await _save_token(name=name, token=token)
     if not saved:
         return SignInCancelled('Sign-in cancelled.')
     storage = await to_thread.run_sync(partial(storage_summary, account=name))
@@ -151,9 +155,7 @@ async def _connect(*, provider: str, name: str, console: Console) -> bool:
     return True
 
 
-async def _save_token(*, provider: str, name: str, token: KeyReference) -> bool:
-    # Build it now, so a provider that also needs an endpoint or region fails here, not on the next turn.
-    await to_thread.run_sync(partial(_checked_provider, provider=provider, name=name, token=token))
+async def _save_token(*, name: str, token: KeyReference) -> bool:
     value = KeyConnection(token=token).model_dump_json()
     await to_thread.run_sync(partial(save_key_connection, account=name, token=token, value=value))
     return True

@@ -1652,8 +1652,9 @@ overwrite each other's key edits. The lock file contains no credentials.
 A key typed in `/model add` or `/login` is saved in `/keys` too, under the
 connection's name (`OPENROUTER`, `OPENAI_COMPATIBLE`, `OPENAI_WORK` for
 `openai@work`), after asking before it replaces a key of that name; the connection
-keeps a reference to it. Existing connections with inline credentials and browser
-logins remain unchanged. To switch an existing connection to a
+keeps a reference to it. Signing out of the connection leaves that key in `/keys`,
+as other connections may use it; delete it with `/keys` when nothing needs it.
+Existing connections with inline credentials and browser logins remain unchanged. To switch an existing connection to a
 reference, reconfigure it through `/model add` and select a saved key. Changes do not
 alter an already running request or revoke credentials at the provider.
 

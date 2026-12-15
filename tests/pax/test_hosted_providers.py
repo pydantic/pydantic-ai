@@ -14,7 +14,7 @@ from pydantic_ai.exceptions import UserError
 from pydantic_ai.models import override_allow_model_requests
 from pydantic_ai.models.openai import OpenAIChatModel
 from pydantic_ai_pax.auth import CodexAuth, login_command
-from pydantic_ai_pax.config.api_keys import save_key
+from pydantic_ai_pax.config.api_keys import load_keys, save_key
 from pydantic_ai_pax.config.credential_store import save_credentials
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.models import key_profiles
@@ -129,7 +129,10 @@ async def test_default_login_is_listed_and_can_sign_out(
     # In a thread, as the menu does: it imports every provider's SDK.
     choices = await to_thread.run_sync(login_choices, dict[str, PluginLogin]())
     assert next(choice for choice in choices if choice.provider == provider).has_default
-    assert sign_out(store, item) == f'Signed out of {provider}.'
+    assert sign_out(store, item) == (
+        f'Signed out of {provider}. Its key SERVICE_KEY stays in /keys; delete it there if nothing else needs it.'
+    )
+    assert load_keys()['SERVICE_KEY'].get_secret_value() == 'saved-key'
     assert not [item for item in accounts(store) if item.provider == provider]
 
 

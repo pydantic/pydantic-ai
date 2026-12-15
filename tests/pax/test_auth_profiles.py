@@ -196,11 +196,12 @@ async def test_a_core_provider_profile_saves_a_key(
 async def test_a_key_profile_for_a_provider_missing_other_settings_is_not_saved(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    script_command_dialogs(monkeypatch, [Type(text='sk-typed'), Pick(value='OLLAMA_WORK')])
+    script_command_dialogs(monkeypatch, [Type(text='sk-typed'), Type(text='sk-typed')])
     monkeypatch.delenv('OLLAMA_BASE_URL', raising=False)
     with pytest.raises(UserError, match=r'ollama@work was not saved: Set the `OLLAMA_BASE_URL`'):
         await login_command(['ollama@work'], codex=CodexAuth(Console(file=io.StringIO())))
     assert load_credentials(account='ollama@work') is None
+    assert 'OLLAMA_WORK' not in load_keys(), 'a key the provider rejects is not saved in /keys'
     # With the server configured, the same sign-in is saved and runs.
     monkeypatch.setenv('OLLAMA_BASE_URL', 'http://localhost:11434/v1')
     assert (await login_command(['ollama@work'], codex=CodexAuth(Console(file=io.StringIO())))).startswith(
