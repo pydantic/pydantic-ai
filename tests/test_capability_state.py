@@ -359,8 +359,8 @@ async def test_a_per_step_capability_copied_again_on_a_later_step_keeps_one_live
 
     await agent.run('hi')
 
-    # No call raised for two live copies: only one exists at a time.
-    assert len(seen_by_tool) == 3
+    # No call raised for two live copies: only one exists at a time. The second copy kept the first one's count.
+    assert seen_by_tool == [1, 2, 3]
 
 
 async def test_a_per_step_wrapper_copied_again_on_a_later_step_keeps_one_live_copy_of_what_it_wraps() -> None:
@@ -387,8 +387,9 @@ async def test_a_per_step_wrapper_copied_again_on_a_later_step_keeps_one_live_co
 
     await agent.run('hi')
 
-    # No call raised for two live copies: the dropped wrapper's copy of `registered` was retired with it.
-    assert len(seen_by_tool) == 3
+    # No call raised for two live copies: the dropped wrapper's copy of `registered` was retired with it, and the
+    # second copy kept its count.
+    assert seen_by_tool == [1, 2, 3]
 
 
 async def test_reading_state_outside_a_run_raises() -> None:
@@ -701,3 +702,42 @@ async def test_copy_state_of_two_capabilities_of_one_class_needs_distinct_ids() 
     await build(first, second).run('write')
     assert first.reports == [(['first'], [], 0)]
     assert second.reports == [(['second'], [], 0)]
+
+
+async def test_copy_state_of_a_per_step_capability_copied_again_on_a_later_step_carries_over() -> None:
+    @dataclass
+    class CopiedNotebook(Notebook):
+        async def for_run(self, ctx: RunContext[None]) -> CopiedNotebook:
+            return copy(self)
+
+        async def before_model_request(
+            self, ctx: RunContext[None], request_context: ModelRequestContext
+        ) -> ModelRequestContext:
+            # The hook reads the state through the copy of the current step, before the step's tool call.
+            self.pages(ctx)
+            return request_context
+
+    notebook = CopiedNotebook(id='notebook', description='Takes notes.', defer_loading=True)
+    seen_by_tool: list[list[str]] = []
+
+    def factory(ctx: RunContext[None]) -> AbstractCapability[None] | None:
+        # Dropped on the second step and returned again on the third, so `for_run` copies it twice.
+        return None if ctx.run_step == 1 else notebook
+
+    agent = Agent(
+        FunctionModel(_calls('write', 3)),
+        capabilities=[DynamicCapability[None](factory, per_run_step=True)],
+        deps_type=type(None),
+    )
+
+    @agent.tool
+    def write(ctx: RunContext[None]) -> str:
+        page = notebook.pages(ctx)
+        page.lines.append(str(ctx.run_step))
+        seen_by_tool.append(list(page.lines))
+        return 'written'
+
+    await agent.run('write')
+
+    # The second copy holds the value the first one left, as `scope='run'` state outlasts a deactivation.
+    assert seen_by_tool == [['1'], ['1', '2'], ['1', '2', '3']]
