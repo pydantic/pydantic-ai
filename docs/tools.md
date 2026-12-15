@@ -278,6 +278,8 @@ When a function has a return annotation, the whole text of a Google-style `Retur
 `type:` prefix, is the return description and no separate return type is sent; without one, text before the
 first colon is treated as the return type.
 
+The model chooses the arguments, and content it reads, such as a fetched page or another tool's result, can steer them. Validation checks that they match the schema, not that the call is allowed, so treat them as untrusted input: authorize what the tool does with them, as for any request input.
+
 To demonstrate a tool's schema, here we use [`FunctionModel`][pydantic_ai.models.function.FunctionModel] to print the schema a model would receive:
 
 ```python {title="tool_schema.py"}
