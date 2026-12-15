@@ -38,7 +38,7 @@ from pydantic_ai_harness.planning import (
     SqlitePlanStore,
     TaskStatus,
 )
-from pydantic_ai_harness.step_persistence.conversations import SqliteSessionStore
+from pydantic_ai_harness.step_persistence.conversations import ConversationSummary, SqliteSessionStore
 from pydantic_ai_pax import DEFAULT_PLUGINS, chat
 from pydantic_ai_pax.app import create_stock_agent
 from pydantic_ai_pax.builtin_plugins.planning import PLAN_DATABASE, PlanningPlugin, PlanPanels, render_plan_panel
@@ -699,7 +699,9 @@ async def test_a_plan_event_naming_another_planning_shows_the_runs_own_plan_pane
     assert [item.content for item in panels.take('call') or ()] == ['Real step']
 
 
-async def test_plans_of_conversations_deleted_while_planning_was_off_go_at_the_next_start(tmp_path: Path) -> None:
+async def test_plans_of_conversations_deleted_while_planning_was_off_go_at_the_next_start(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     script = Script()
     settings_database = tmp_path / 'config.db'
     shells = [Shell(tmp_path, script, settings_database=settings_database) for _ in range(2)]
@@ -713,4 +715,12 @@ async def test_plans_of_conversations_deleted_while_planning_was_off_go_at_the_n
     await Shell(tmp_path, script, settings_database=settings_database).start()
     database = str(tmp_path / PLAN_DATABASE)
     assert await SqlitePlanStore(database, session=deleted).get_items() == []
+    assert len(await SqlitePlanStore(database, session=kept).get_items()) == len(PLAN)
+
+    async def missed(self: SqliteSessionStore, **kwargs: object) -> list[ConversationSummary]:
+        return []
+
+    # A conversation the listing misses, as one saved while it pages, is looked up before its plan goes.
+    monkeypatch.setattr(SqliteSessionStore, 'listing', missed)
+    await Shell(tmp_path, script, settings_database=settings_database).start()
     assert len(await SqlitePlanStore(database, session=kept).get_items()) == len(PLAN)

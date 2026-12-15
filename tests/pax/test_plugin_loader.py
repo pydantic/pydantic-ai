@@ -11,6 +11,7 @@ import weakref
 from collections.abc import Awaitable, Callable, Mapping
 from pathlib import Path
 from types import ModuleType
+from typing import NoReturn
 
 import anyio
 import pytest
@@ -19,6 +20,7 @@ from rich.console import Console
 
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import LocalWorkspace
+from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import Authority, InstructionDeltaPart, ModelRequest, ToolReturnPart
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.settings import ModelSettings
@@ -2920,3 +2922,27 @@ async def test_remove_forgets_the_credentials_no_other_loaded_plugin_lists(tmp_p
     await harness.loader.command(['disable', 'sharer'])
     assert await harness.loader.command(['remove', 'sharer']) == 'Removed sharer.'
     assert saved(SHARED_SLOT.storage_account), 'a plugin that is not loaded is not imported to read them'
+
+
+async def test_remove_across_sessions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    a, b = two_sessions(tmp_path)
+    for session in (a, b):
+        await session.loader.load_all()
+    for name, factory in (('owner', 'Owner'), ('sharer', 'Sharer')):
+        await a.loader.command(['add', name, f'{__name__}:{factory}'])
+    assert b.loader.loaded('owner') is not None
+    await a.loader.unload('sharer')
+    save()
+
+    def locked(self: KeySlot) -> NoReturn:
+        raise UserError('The keyring is locked.')
+
+    with monkeypatch.context() as patched:
+        patched.setattr(KeySlot, 'clear', locked)
+        with pytest.raises(UserError, match='locked'):
+            await a.loader.command(['remove', 'owner'])
+    assert 'owner' in [plugin.id for plugin in a.store.plugins()], 'a failed removal can be retried'
+
+    await a.loader.command(['remove', 'owner'])
+    assert not saved(OWN_SLOT.storage_account), "another session's instance of the plugin keeps nothing"
+    assert saved(SHARED_SLOT.storage_account), 'another plugin loaded only in another session keeps it'

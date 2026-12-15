@@ -1130,34 +1130,29 @@ class SessionPlugins(Generic[DepsT]):
         _requested('remove', name)
         requires = self._requirements(entry)
         was_loaded = entry.loaded is not None
-        owned = self._credentials(entry)
-        await self.unload(name)
-        # Removed on purpose, like a disable: a session started later in this launch doesn't load it again.
-        self._process.launch -= {name}
-        checkout_notice = ''
+        drop_in = checkout = False
         # A relative path never names a drop-in, only an approval saved before paths were anchored: forget it.
         if entry.path is not None and entry.path.is_absolute() and not entry.shipped:
             # Unrelated file plugins remain removable even when the drop-in directory cannot be resolved.
-            if entry.path.parent.parent.name == CHECKOUTS_DIR and entry.path.parent == await to_thread.run_sync(
+            checkout = entry.path.parent.parent.name == CHECKOUTS_DIR and entry.path.parent == await to_thread.run_sync(
                 checkout_dir, self.plugins_dir, name
-            ):
-                checkout_notice = (
-                    f' Checkout kept at {entry.path.parent}. Delete that directory before reinstalling from Git.'
-                )
-            else:
-                self._process.store.save_plugin(
-                    entry.declaration.model_copy(update={'enabled': False}), requires=requires
-                )
-                await self._load_released(entry)
-                return f'Disabled {name}. Delete {entry.path} to remove the plugin itself.'
-        # Before the declaration goes, so a credential that cannot be forgotten leaves a removal to retry.
-        kept = {
-            _account(credential)
-            for session in (self, *self._process.sessions)
-            for plugin in session.loaded_plugins()
-            for credential in type(plugin).credentials
-        }
-        await to_thread.run_sync(_forget, [credential for credential in owned if _account(credential) not in kept])
+            )
+            drop_in = not checkout
+        if not drop_in:
+            # Before anything changes, so a credential that cannot be forgotten leaves a removal to retry.
+            await self._forget_credentials(entry)
+        await self.unload(name)
+        # Removed on purpose, like a disable: a session started later in this launch doesn't load it again.
+        self._process.launch -= {name}
+        checkout_notice = (
+            f' Checkout kept at {entry.path.parent}. Delete that directory before reinstalling from Git.'
+            if checkout and entry.path is not None
+            else ''
+        )
+        if drop_in:
+            self._process.store.save_plugin(entry.declaration.model_copy(update={'enabled': False}), requires=requires)
+            await self._load_released(entry)
+            return f'Disabled {name}. Delete {entry.path} to remove the plugin itself.'
         self._process.store.delete_plugin(name)
         shipped = self._project.get(name) or self._process.builtin.get(name)
         # Read the restored entry, not `shipped`: a `--minimal` launch shows it disabled until `/plugins enable`.
@@ -1173,6 +1168,21 @@ class SessionPlugins(Generic[DepsT]):
         return (
             f'{name} is {origin}; restored its defaults. Use /plugins disable {name} to turn it off.{checkout_notice}'
         )
+
+    async def _forget_credentials(self, entry: PluginEntry[DepsT]) -> None:
+        """Forget the plugin's `credentials` that no other plugin, in any live session, lists.
+
+        Another session's instance of this plugin goes with it. A list, since a third-party sign-in may not be hashable.
+        """
+        kept = [
+            _account(credential)
+            for session in (self, *self._process.sessions)
+            for other, loaded in session._loaded.items()
+            if other != entry.name
+            for credential in type(loaded.plugin).credentials
+        ]
+        owned = self._credentials(entry)
+        await to_thread.run_sync(_forget, [credential for credential in owned if _account(credential) not in kept])
 
     def _credentials(self, entry: PluginEntry[DepsT]) -> Sequence[KeySlot | SignInMethod]:
         """The `Plugin.credentials` remove forgets: a loaded plugin's, or a built-in's; nothing else is imported."""

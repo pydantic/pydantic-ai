@@ -522,10 +522,17 @@ async def test_destroying_the_last_workspace_of_a_clone_deletes_the_clone(direct
     [clone] = clones(directory)
     await workspaces.destroy(first.id)
     assert (clone / '.git').is_dir(), 'another workspace still uses the clone'
-    git(second.path, 'commit', '--allow-empty', '-m', 'Unpushed')
+    identity = ('-c', 'user.name=Pax', '-c', 'user.email=pax@example.com')
+    git(second.path, *identity, 'commit', '--allow-empty', '-m', 'Unpushed')
     await workspaces.destroy(second.id)
     assert (clone / '.git').is_dir(), 'its kept branch has a commit no remote has'
     git(clone, 'branch', '-D', second.branch)
+    third = await workspaces.create(kind='clones')
+    (third.path / 'draft.txt').write_text('draft')
+    git(third.path, *identity, 'stash', '--include-untracked')
+    await workspaces.destroy(third.id)
+    assert (clone / '.git').is_dir(), 'a stash no remote has'
+    git(clone, 'stash', 'drop')
     await workspaces.destroy((await workspaces.create(kind='clones')).id)
     assert not clone.exists()
 
@@ -536,7 +543,10 @@ async def test_a_clone_another_pax_holds_too_long_is_refused(
     def busy(path: Path) -> NoReturn:
         raise sqlite3.OperationalError('database is locked')
 
-    monkeypatch.setattr(backend, 'file_lock', busy)
     workspaces = workspaces_in(directory, clones=WorktreeKind(repo=repository.as_uri()))
-    with pytest.raises(ValueError, match=r'Another Pax is using .*my-repo-'):
-        await workspaces.create(kind='clones')
+    workspace = await workspaces.create(kind='clones')
+    monkeypatch.setattr(backend, 'file_lock', busy)
+    for attempt in (workspaces.create(kind='clones'), workspaces.destroy(workspace.id)):
+        with pytest.raises(ValueError, match=r'Another Pax is using .*my-repo-'):
+            await attempt
+    assert await workspaces.listing() == [workspace] and workspace.path.is_dir()
