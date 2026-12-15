@@ -644,6 +644,16 @@ agent = Agent(
 )
 ```
 
+Reach for it when the summary would come from the conversation's own model anyway, and the
+threshold leaves headroom below the context window, since the record request carries the whole
+history plus the instruction and the record. In our measurement on a synthetic conversation of
+about 100,000 tokens, the compaction call cost about a thirteenth of a separate summarizer call with
+the same model while the cache was warm, and as much as that call with a cold cache. The summaries recalled
+the same planted facts and corrections (one conversation per model, every summary at full recall:
+no sign of a quality loss, not proof of equivalence). A `SummarizingCompaction` is still the better
+fit when it uses a cheaper model than the conversation's, and as the handler after
+`InContextCompaction` for what it leaves to the next one, such as a `'context_overflow'`.
+
 The summary goes in a request-side `CompactionPart`, sent as historical context, and the quotes
 follow it as unverified data in `<compaction_quote>` tags. Under tool output the request no longer
 forces a tool call, which Anthropic counts as a cache miss on the history; native and prompted
