@@ -1164,8 +1164,6 @@ def workspace_path_authority(
 
 def _inside_any(path: str, caps: Sequence[Path]) -> bool:
     """Whether `path`, in any way it can be read, is in one of `caps`, whatever its case."""
-    if not caps:
-        return False
     readings = _readings(Path(path).expanduser())  # resolved once, not once per cap
     return any(_read_into(readings, cap) for cap in caps)
 
