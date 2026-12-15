@@ -123,7 +123,7 @@ class SandboxCommandPart(
 
 
 class SandboxSettings(BaseModel):
-    """The `sandbox` plugin's settings; `/workspace bubblewrap on|off` sets `bubblewrap`."""
+    """The `workspace` plugin's settings; `/workspace bubblewrap on|off` sets `bubblewrap`."""
 
     model_config = ConfigDict(extra='forbid', frozen=True)
 
@@ -452,7 +452,7 @@ class SandboxPlugin(Plugin[SandboxSettings]):
     `/workspace bubblewrap` wraps this folder's commands in bubblewrap instead, keeping every conversation in place.
     """
 
-    # Tagged, so a build without bubblewrap uses the default instead of failing to load `sandbox`.
+    # Tagged, so a build without bubblewrap uses the default instead of failing to load `workspace`.
     requires = {'bubblewrap': [BUBBLEWRAP_FEATURE]}
 
     def __init__(self, host: PluginHost[None], settings: SandboxSettings) -> None:
@@ -785,7 +785,7 @@ class SandboxPlugin(Plugin[SandboxSettings]):
         if (missing := provider.missing(desktop=desktop)) is not None:
             raise ValueError(missing)
         github = await to_thread.run_sync(_github)
-        checkout = await to_thread.run_sync(snapshot, self.host.workspace)
+        checkout = await to_thread.run_sync(snapshot, self.host.directory)
         # A command runs with the editor and status row put away, so these lines are all the user sees meanwhile.
         self._progress(f'Starting the sandbox in {provider.title}...')
         ref, backend = await _create(provider, github, desktop=desktop)

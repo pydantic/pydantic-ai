@@ -12,7 +12,7 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai_harness.sub_agents import SubAgent, SubAgents
 from tests.conftest import try_import
 
-from ._delegation import delegating_each
+from ._delegation import budgeted_children, delegate_in_parallel, delegating_each
 
 with try_import() as imports_successful:
     from prefect import flow
@@ -169,3 +169,27 @@ async def test_a_flow_retry_refunds_max_calls_as_the_original_run_did(prefect_te
     assert outputs == [f'{refused} | from the worker | {exhausted}'] * 2
     # The retry reused the delegation's cached result.
     assert len(worker_calls) == 1
+
+
+async def test_parallel_unmanaged_children_stay_within_their_tool_call_budgets(
+    prefect_test_server: None,
+) -> None:
+    """Parallel unmanaged children each run their one call within their own `tool_calls_limit`.
+
+    Unmanaged: Prefect refuses `task_control`, as it doesn't run tools in workflow code.
+    """
+    works: list[str] = []
+    agent = Agent(
+        delegate_in_parallel('worker', 2),
+        name='subagents_prefect_budgeted_children',
+        deps_type=type(None),
+        capabilities=[budgeted_children(works, managed=False), PrefectDurability[None]()],
+    )
+
+    @flow
+    async def run() -> str:
+        return (await agent.run('go')).output
+
+    output = await run()
+    assert output.count('worked') == 2
+    assert works == ['work', 'work']

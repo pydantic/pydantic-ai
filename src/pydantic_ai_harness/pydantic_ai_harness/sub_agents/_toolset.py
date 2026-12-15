@@ -20,6 +20,10 @@ from uuid import NAMESPACE_URL, uuid4, uuid5
 import anyio
 
 from pydantic_ai import AgentStreamEvent, CapabilityEvent, capture_run_messages
+
+# Private import, under a recorded waiver until #18151's public shape: there is no public read of the tool calls
+# reserved against a shared usage.
+from pydantic_ai._tool_call_reservations import reserved_tool_calls
 from pydantic_ai.agent import AbstractAgent, AgentRunResult, EventStreamHandler
 from pydantic_ai.capabilities import AbstractCapability, AgentCapability, HookTimeoutError
 from pydantic_ai.durable_exec import BaseDurabilityCapability, DurableRunContext
@@ -2284,7 +2288,8 @@ def _managed_limits(usage: RunUsage, *, parent: UsageLimits | None, child: Usage
 
     Managed children never hide usage in a private counter until completion. A child's
     relative budget becomes an absolute ceiling at launch; concurrent spend can reach it
-    earlier, but cannot bypass the parent's ceiling.
+    earlier, but cannot bypass the parent's ceiling. Tool calls already in flight at launch,
+    like the one running the child, are inside its starting point.
     """
     parent = parent or UsageLimits(request_limit=None)
 
@@ -2300,7 +2305,9 @@ def _managed_limits(usage: RunUsage, *, parent: UsageLimits | None, child: Usage
         cost = absolute_cost if cost is None else min(cost, absolute_cost)
     return UsageLimits(
         request_limit=limit(parent.request_limit, child.request_limit, usage.requests),
-        tool_calls_limit=limit(parent.tool_calls_limit, child.tool_calls_limit, usage.tool_calls),
+        tool_calls_limit=limit(
+            parent.tool_calls_limit, child.tool_calls_limit, usage.tool_calls + reserved_tool_calls(usage)
+        ),
         input_tokens_limit=limit(parent.input_tokens_limit, child.input_tokens_limit, usage.input_tokens),
         output_tokens_limit=limit(parent.output_tokens_limit, child.output_tokens_limit, usage.output_tokens),
         total_tokens_limit=limit(parent.total_tokens_limit, child.total_tokens_limit, usage.total_tokens),

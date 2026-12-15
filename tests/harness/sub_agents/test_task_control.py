@@ -103,6 +103,7 @@ from pydantic_ai_harness.sub_agents import (
 )
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.harness._rendering import sent_messages
+from tests.harness.sub_agents._delegation import PARENT_LIMITS, budgeted_children, delegate_in_parallel
 
 from .._deferred_tools import pending_agent
 from .._recording_durability import RecordingDurability
@@ -4674,3 +4675,14 @@ class TestDelegationTasksConcurrency:
         [record] = owner.records.values()
         assert (record.status, record.outcome) == ('finished', 'cancelled')
         assert sum(isinstance(event.event, TaskCancelledEvent) for event in observed) == 1
+
+
+async def test_parallel_managed_children_tool_call_budgets_start_after_the_delegations_in_flight() -> None:
+    """Each managed child's budget starts after the delegations in flight at launch, as under the durable engines."""
+    works: list[str] = []
+    agent = Agent(delegate_in_parallel('worker', 2), deps_type=type(None), capabilities=[budgeted_children(works)])
+    usage = RunUsage()
+    result = await agent.run('go', usage=usage, usage_limits=PARENT_LIMITS)
+    assert result.output.count('worked') == 2
+    assert works == ['work', 'work']
+    assert usage.tool_calls == 4
