@@ -25,6 +25,7 @@ from anyio import to_thread
 
 from pydantic_ai import RunContext
 from pydantic_ai.capabilities import AbstractCapability, CombinedCapability, Toolset
+from pydantic_ai.models._transport_errors import redact_echoed_header_value
 from pydantic_ai.toolsets import AbstractToolset, CombinedToolset, ToolsetTool
 from pydantic_ai_pax.mcp.settings import (
     RemoteServer,
@@ -182,7 +183,9 @@ class MCPServers:
         except Exception as exc:  # noqa: BLE001 -- any connection failure is reported, not raised.
             await stack.aclose()
             required = _sign_in_required(exc)
-            connection.error = str(required) if required else f'{type(exc).__name__}: {exc}'
+            connection.error = (
+                str(required) if required else f'{type(exc).__name__}: {redact_echoed_header_value(str(exc))}'
+            )
             await to_thread.run_sync(self.log, name, f'start failed: {connection.error}')
             return connection.error
         connection.stack, connection.started, connection.error = stack, time.monotonic(), None

@@ -30,9 +30,16 @@ from pydantic_ai_pax.models import model_catalog
 from pydantic_ai_pax.models.model_catalog import catalog, genai_prices_models, runnable_providers
 from pydantic_ai_pax.models.model_settings import ModelSettingsForm, model_settings_from_json
 from pydantic_ai_pax.runtime.session_runtime import create_shell
+from pydantic_ai_pax.ui.menus import model_menu
 from pydantic_ai_pax.ui.menus.field_menu import FieldMenu, Runners
 from pydantic_ai_pax.ui.menus.menu_worker import without_terminal
-from pydantic_ai_pax.ui.menus.model_menu import ModelMenu, ModelSettingsSource, open_add_model_menu, run_model_flow
+from pydantic_ai_pax.ui.menus.model_menu import (
+    ModelMenu,
+    ModelSettingsSource,
+    build_model_settings_picker,
+    open_add_model_menu,
+    run_model_flow,
+)
 from pydantic_ai_pax.ui.menus.model_picker import (
     DeleteModel,
     ModelPickerAction,
@@ -833,6 +840,27 @@ def test_model_details_show_the_saved_context_window(tmp_path: Path) -> None:
     priced = next(item for item in menu.items() if str(item.value).startswith('anthropic:claude'))
     context.store.save_model_settings(str(priced.value), {'context_window': 32768})
     assert 'context   32,768 tokens' in menu.details(priced)
+
+
+def test_settings_picker_previews_saved_models_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    context, _ = make_context(tmp_path)
+    for name in context.store.models():
+        context.store.remove_model(name=name)
+    summary = Mock(return_value='Previewed settings')
+    monkeypatch.setattr(model_menu, 'model_settings_summary', summary)
+    monkeypatch.setattr(model_menu, 'menu_key', lambda: Key.ESCAPE)
+    assert build_model_settings_picker(context=context, current=None).run().cancelled
+    assert 'No models added.' in capsys.readouterr().out
+    summary.assert_not_called()
+
+    context.store.add_model(name='openai:gpt-5')
+    assert build_model_settings_picker(context=context, current='openai:gpt-5').run().cancelled
+    assert 'Previewed settings' in capsys.readouterr().out
+    summary.assert_called_with(
+        store=context.store, model='openai:gpt-5', settings_as=context.settings_model('openai:gpt-5')
+    )
 
 
 def test_a_provider_without_models_says_so(

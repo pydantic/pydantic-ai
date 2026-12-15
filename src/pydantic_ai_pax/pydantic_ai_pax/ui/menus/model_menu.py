@@ -603,8 +603,12 @@ def build_model_settings_picker(*, context: CommandContext, current: str | None)
         .list_width(40)
         .initial_index(names.index(current) if current in names else 0)
         .preview(
-            lambda item: model_settings_summary(
-                store=context.store, model=str(item.value), settings_as=context.settings_model(str(item.value))
+            lambda item: (
+                ''
+                if item.disabled
+                else model_settings_summary(
+                    store=context.store, model=str(item.value), settings_as=context.settings_model(str(item.value))
+                )
             )
         )
         .footer_hint('type to filter - Enter configure - Esc close')
