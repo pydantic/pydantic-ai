@@ -59,7 +59,6 @@ from pydantic_ai_pax.plugins import ForkEnd, ForkInfo, ForkStatus, PanelIcon, Pl
 from pydantic_ai_pax.runtime.eager_timing import NESTED_CALL
 from pydantic_ai_pax.runtime.forks import failure_line
 from pydantic_ai_pax.runtime.imported_history import is_typed_prompt
-from pydantic_ai_pax.runtime.monty_cells import NOTE_PREFIX
 from pydantic_ai_pax.runtime.rewind import rewind_points
 from pydantic_ai_pax.runtime.sandbox_calls import SandboxCallFinishedEvent, SandboxCallStartedEvent
 from pydantic_ai_pax.runtime.session import STEERING
@@ -743,6 +742,8 @@ class LiveEntry:
     """Whether it handles input or has some queued, a turn's `TurnEnd` hooks included: Edit and Retry are refused."""
     title: str | None
     workspace: str
+    kept: bool = False
+    """The terminal's, the launch, the default, or one a page shows: archiving or deleting it is refused while idle."""
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -757,7 +758,7 @@ class LiveChanged:
 class Watch:
     """From the browser: the live sessions it shows, replacing the ones it watched; each new one gets a `Snapshot`.
 
-    A connection that never sends one watches the default session, as before Pax ran several.
+    The first is the one the page shows, which archiving and deleting refuse. A connection that never sends one watches the default session, as before Pax ran several.
     """
 
     type: Literal['watch'] = 'watch'
@@ -1179,18 +1180,14 @@ def _is_image(item: UserContent) -> TypeIs[BinaryContent]:
 
 
 def user_text(part: UserPromptPart, *, thumbnails: bool = False) -> str:
-    """A prompt's text, naming the attachments the browser does not show: images too, unless as `thumbnails`.
-
-    Notes telling the model about `/monty` cells are left out: the Monty panel shows those cells.
-    """
+    """A prompt's text, naming the attachments the browser does not show: images too, unless as `thumbnails`."""
     if isinstance(part.content, str):
         return part.content
     return '\n'.join(
         item if isinstance(item, str) else '[image]' if _is_image(item) else f'[{type(item).__name__}]'
         for item in part.content
         # A prompt sent as images alone has an empty text.
-        if not (isinstance(item, str) and (not item or item.startswith(NOTE_PREFIX)))
-        and not (thumbnails and _is_image(item))
+        if item != '' and not (thumbnails and _is_image(item))
     )
 
 

@@ -20,6 +20,7 @@ DEFAULT_PLUGINS: tuple[PluginSettings, ...] = (
     PluginSettings(id='current_time', factory='pydantic_ai_pax.builtin_plugins.current_time'),
     PluginSettings(id='label_cross_model_history', factory='pydantic_ai_pax.builtin_plugins.label_cross_model_history'),
     PluginSettings(id='refinement', factory='pydantic_ai_pax.builtin_plugins.refinement'),
+    PluginSettings(id='memory', factory='pydantic_ai_pax.builtin_plugins.memory', enabled=False),
     PluginSettings(id='system_one', factory='pydantic_ai_pax.builtin_plugins.system_one'),
     PluginSettings(id='detect_loops', factory='pydantic_ai_pax.builtin_plugins.detect_loops'),
     PluginSettings(id='plugin_loading', factory='pydantic_ai_pax.builtin_plugins.plugin_loading'),

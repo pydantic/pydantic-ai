@@ -77,7 +77,7 @@ separately.
  URL: https://mcp.example.com   |
  OAuth sign-in: on              |
  On demand: on                  |
- Description: (from the server) |
+ Description: (server name)     |
  JSON Configuration (valid)     | {"type": "http", "url": "https://...", "auth": "oauth", "timeout": 330}
  Load example for http          |
  Save & Install                 | Configuration is valid
@@ -188,11 +188,11 @@ conversation, also after `/resume`, until it is compacted; after that the agent 
 when it needs it. The server connects only once the
 agent loads it, so an unused server costs one catalog line and no process.
 
-Without a `description`, the catalog shows the first line of the server's own
-instructions, or its title, once it has connected in this session (after
-`/mcp start`, `/mcp tools`, or a load), and `Tools from the NAME MCP server.`
-before that. A `description` you write is the better choice: the agent decides
-whether to load the server from it. `/mcp tools NAME` lists the tools either way.
+Without a `description`, the catalog line is `Tools from the NAME MCP server.`, and
+it stays the same when the server connects or fails: the catalog is part of the
+agent's instructions, so it never carries the server's own instructions or title.
+Write a `description`: the agent decides whether to load the server from it.
+`/mcp tools NAME` lists the tools either way.
 
 Set `"defer_loading": false` (or switch off **On demand** in the form) to keep a
 server eager when most prompts use it: loading it costs the agent an extra step.
@@ -895,10 +895,11 @@ port today, so the panel opens the live view in a window beside the web UI. The 
 
 Agent runs and UI records nest under a `Pax session` root whose
 `agent_session_id` is the saved conversation ID. Leaving a conversation, with
-`/clear`, `/new` or `/resume`, ends its root unless another live session holds it;
-resuming it later opens a new root under the ended one, in the same trace, until
-`ROOT_LIFETIME`. Unloading the plugin ends its roots; reloading starts new traces
-with the same saved conversation IDs. A root is exported only when it ends, so a
+`/clear`, `/new` or `/resume`, or closing its live session, ends its root unless
+another live session holds it, so it is exported at once; resuming it later
+opens a new root under the ended one, in the same trace, until `ROOT_LIFETIME`.
+Unloading the plugin ends its roots; reloading starts new traces with the same
+saved conversation IDs. A root is exported only when it ends, so a
 `Pax session opened` log under it carries its `agent_session_id` and email
 from the start. With `--resume`, the root opens before the conversation is
 chosen, so it is logged again with the saved ID once startup selects it.
@@ -914,8 +915,10 @@ the `user.email` attribute.
 the **Logfire project** setup, while `token` still names the key that setup
 saved. A token from elsewhere, a setup made before this setting existed, or a
 server that does not report the email leaves roots untagged until setup runs
-again. `git-email` uses `git config user.email` (Git is queried only then), and
-`false` turns the tag off. Set **User tag** in
+again. `git-email` uses `git config user.email` (Git is queried only then), in
+each live session's workspace, so sessions in different repositories get their
+own email; a root that opened before Git answered is tagged then, with a second
+`Pax session opened` log. `false` turns the tag off. Set **User tag** in
 `/plugins configure observability`.
 
 `ui_events` (default `true`; set `false` to opt out) also records Pax's UI interactions on the same
@@ -1376,7 +1379,7 @@ settings using the former import paths are redirected to the new modules.
 | `ask_user` | `pydantic_ai_pax.builtin_plugins.ask_user_menu` | `{}` | the `ask_user_question` tool: multiple-choice questions answered from the terminal |
 | `cdp_browser` (off until enabled) | `pydantic_ai_pax.builtin_plugins.cdp_browser` | `{}` | deferred harness `CDPBrowser` (`browser_cdp` tool): drives a local Chrome or Chromium tab with raw DevTools Protocol commands; starts no browser until loaded and used, then keeps one for the session (delegated tasks share its tab, one command at a time); uploads files from the workspace, and asks first, in any mode, for a file outside it; reports a clear error on load if Chrome is missing; enable with `/plugins enable cdp_browser` or configure with `/plugins configure cdp_browser` |
 | `browser` (off until enabled) | `pydantic_ai_pax.builtin_plugins.browser` | `{}` | deferred harness `PlaywrightBrowser`: high-level Playwright tools (`navigate`, `snapshot`, `click`, `type_text`, `screenshot`) driving a Playwright-managed Chromium, refusing private and loopback addresses by default and holding calls outside `full` or in plan mode; needs the `playwright` extra; see [below](#browser-a-headless-chromium-the-model-drives) |
-| `repo_context` | `pydantic_ai_pax.builtin_plugins.repo_context` | `{}` | reads the instruction files (`AGENTS.md`, else `CLAUDE.md`) of the launch directory and its ancestors into the instructions, and a subdirectory's as the agent works there |
+| `repo_context` | `pydantic_ai_pax.builtin_plugins.repo_context` | `{}` | reads the instruction files (`AGENTS.override.md`, else `AGENTS.md`, else `CLAUDE.md`) of the launch directory and its ancestors into the instructions, and a subdirectory's as the agent works there |
 | `persistence` | `pydantic_ai_pax.runtime.sessions` | `{}` | Harness step checkpoints for interrupted session recovery |
 | `current_time` | `pydantic_ai_pax.builtin_plugins.current_time` | `{}` | harness `AnnounceCurrentTime` in this machine's time zone: today's date, appended to the history when it changes |
 | `label_cross_model_history` | `pydantic_ai_pax.builtin_plugins.label_cross_model_history` | `{}` | harness [`LabelCrossModelHistory`](../../docs/harness/label-cross-model-history.md): once the conversation has answers from another model, as after `/model` or importing a Claude Code or Codex session, tells the model they are not its own; the same model on another account counts as the same |
@@ -1386,6 +1389,7 @@ settings using the former import paths are redirected to the new modules.
 | `plugin_loading` | `pydantic_ai_pax.builtin_plugins.plugin_loading` | `{}` | `load_plugin(name)`: loads a drop-in plugin the model wrote, through the `/plugins reload` path, with its tools callable from the next step and its instructions from the next prompt (appended, for a capability with only tools and instructions); asks first unless `/permissions full` with plan mode off, and a headless run denies a call that needs approval; see [Loading a plugin the model wrote](docs/reference.md#loading-a-plugin-the-model-wrote) |
 | `diffs` | `pydantic_ai_pax.builtin_plugins.diffs` | `{}` | `/diffs`: browse Git diffs with review checkpoints and line-anchored notes added to the prompt draft; see [Reviewing diffs](docs/reference.md#reviewing-diffs-diffs) |
 | `planning` (off until enabled) | `pydantic_ai_pax.builtin_plugins.planning` | `{}` | harness `Planning`: a todo plan the model keeps per saved conversation, in `plan.db` beside `sessions.db`, drawn under each plan tool call that changes it; see [Planning](docs/reference.md#planning-a-todo-plan-per-conversation) |
+| `memory` (off until enabled) | `pydantic_ai_pax.builtin_plugins.memory` | `{}` | harness [`Memory`](../../docs/harness/memory.md) with a `FileMemoryStore` in Pax's state folder, one per project (a repository's main checkout, so its worktrees share it), and `/memory`, which shows where; none in your home folder or `/`, nor on Windows; see [Memory across sessions](docs/reference.md#memory-across-sessions) |
 | `hooks` | `pydantic_ai_pax.builtin_plugins.hooks` | `{}` | runs your commands before and after tool calls and turns; see [lifecycle hooks](#lifecycle-hooks-commands-from-settings) |
 | `workspace` | `pydantic_ai_pax.builtin_plugins.sandbox` | `{}` | `/workspace` (deprecated alias `/sandbox`): runs a new conversation in a sandbox, a VM on this machine (`local smol` or `local boxlite`) or a cloud one, signed in to GitHub as your `gh` login; `/computer-use` lets the model use its desktop; `/workspace bubblewrap on\|off` saves `bubblewrap`, wrapping this folder's commands on Linux; see [Sandboxes](docs/reference.md#sandboxes-workspace), [Bubblewrap](docs/reference.md#bubblewrap-workspace-bubblewrap) and [Computer use](docs/reference.md#computer-use-computer-use) |
 | `slack` (off until enabled) | `pydantic_ai_pax.builtin_plugins.slack` | `{}` | Slack's hosted tools as you, read-only by default; see [below](#slack-your-slack-workspace-as-you) |
@@ -1585,7 +1589,8 @@ and image markers out), or the command's own if a plugin rewrote the line. A ski
 takes the line's place in the prompt, as before. One whose `SKILL.md` has less than `'operator'`
 authority leaves the line and follows it as a `SkillCommandPart` with its `WorkspaceSource`, as
 data. A skill outside the repository (the git root above the launch directory), such as a personal
-one, is yours unless a `workspace.untrusted_paths` entry covers it. A run in another workspace, such
+one, is yours unless a `workspace.untrusted_paths` entry covers it; one linking into the repository
+has its target's authority there. A run in another workspace, such
 as a sandbox's, judges the `SKILL.md` in the launch directory with the folder's trust
 (`run_folder_authority`) and lowered paths. A cancelled turn sends nothing later.
 `TurnStart.text` is the command line (`/review app.py`), not the rendered `SKILL.md`, so `on_turn_start`
@@ -1634,15 +1639,18 @@ hold a parent's `RunContext` or call its event emitter after that run has ended;
 background reports go through the task owner's currently attached parent queue.
 When a direct background child finishes while the interactive stock CLI is idle,
 the shell starts an automated continuation with no user message. Its `turn_start`
-and `turn_end` hooks receive empty text. The editor preserves drafts and gives
+and `turn_end` hooks receive empty text. Resuming a session that stopped at a
+pending approval or question likewise continues it in a no-prompt turn (a question is asked again; an approval
+is checked again under the current permissions), so that
+turn also reports `automated=True` with empty text. The editor preserves drafts and gives
 queued user input priority. Reports arriving during a run stay on its native queue.
 
 Saved settings that need features absent from this build use defaults; see
 [Settings that need a feature](docs/writing-plugins.md#settings-that-need-a-feature-pluginrequires).
 
 `repo_context` wraps harness `RepoContext` with the launch directory as the
-workspace and its default filenames: one instruction file per directory,
-`AGENTS.md` first and `CLAUDE.md` as the fallback. In a trusted folder, where it loads the
+workspace and the filenames Codex and Claude Code read: one instruction file per directory,
+the first of `AGENTS.override.md`, `AGENTS.md`, and `CLAUDE.md`. In a trusted folder, where it loads the
 working directory's file, it also tells the model the files are already in its context (and, with
 `nested_traversal` on and `nested_inject` set to `contents`, that a subdirectory's are added when it
 works there), as `Coder` does for the `RepoContext` it bundles. Its settings:
@@ -1670,7 +1678,7 @@ Three global user-only `/set` keys control autoload boundaries and user-global f
 |---|---|---|
 | `repo_context.walk_up_roots` | `["~"]` | JSON string list of inclusive stops, resolved through symlinks, used only when `walk_up` is `true`; the nearest one containing the workspace applies, and with none, the walk stops at the repository root |
 | `repo_context.autoload_symlink_roots` | `[]` | JSON string list of authorized external instruction-symlink target directories |
-| `repo_context.global_file_paths` | `["~/.claude/CLAUDE.md", "~/.agents/AGENTS.md", "~/.codex/AGENTS.md"]` | JSON string list of user-global instruction files or directories loaded before repository instructions when `global_files` is `true`; use `[]` to turn them off |
+| `repo_context.global_file_paths` | `["~/.claude/CLAUDE.md", "~/.agents/AGENTS.md", "~/.codex/AGENTS.md"]` | JSON string list of user-global instruction files or directories loaded before repository instructions when `global_files` is `true`; use `[]` to turn them off; `~/.codex/AGENTS.override.md`, when it exists, loads in place of `~/.codex/AGENTS.md`, as in Codex |
 
 These keys are rejected in `.pax/settings.json` and plugin JSON. Changes apply
 next run. See [Repository instructions](docs/reference.md#repository-instructions)
@@ -1743,7 +1751,9 @@ can search what compaction dropped from the current conversation only; while `co
 (on by default), another plugin, or a supplied agent already binds `ConversationSearch`, `compaction`
 yields to it via `plugins/compatibility.py` (`YIELDS`), so this setting only takes effect when none of
 those provides it, whatever the strategy. `/plugins disable compaction` turns automatic compaction, `/compact`,
-and its context warning off. Its settings menu edits both triggers as one **Compact at** row (`70%` or `150k`), whose
+and its context warning off. Its `threshold`, `threshold_tokens`, `protected_tokens` and `context_window` also
+bound the web orchestrator's chat, which truncates whatever the `strategy`, and at the defaults while the plugin
+is off (see **Its conversation** under the web plugin). Its settings menu edits both triggers as one **Compact at** row (`70%` or `150k`), whose
 choices are shares of the window labelled with their tokens; bare `/auto-compact` opens that menu in the
 terminal through `host.plugins.edit_settings`, and `/auto-compact 150k` saves `threshold_tokens` and
 `/auto-compact 70%` saves `threshold` and clears `threshold_tokens`, through `host.plugins.save_settings`,
@@ -1934,7 +1944,9 @@ worktree under its repository by the checkout saved with it (`ConversationSummar
 page lists them by project, or all together, in the order they were created
 (`ConversationSummary.created_at`). Archived ones are left out except in its Archived view
 (`GET /api/sessions?include_archived=true`; `POST /api/sessions/ID/archive` and `/unarchive`, and
-`POST /api/sessions/archive` for a branch's or project's sessions at once). A session imported from
+`POST /api/sessions/archive` for a branch's or project's sessions at once). Archiving or deleting one an idle
+live session holds closes it first, even while a browser keeps it; the terminal's, the launch, and the
+default session (the one a page opened or started last), one a page shows, and a busy one, are refused (`LiveEntry.kept`). A session imported from
 Claude Code or Codex carries that agent's name (`source`), shown beside its title.
 
 Under `pax --web`, clicking a session opens it live (`POST /api/sessions/ID/open`, which calls
@@ -2093,7 +2105,8 @@ view. A panel sits on the right, resized by dragging its left edge; the browser 
 one is open and how wide. A page that allows the web UI to frame it shows inside the panel;
 others open in a window beside this one, which follows the panel as its page changes. The page's
 own `Content-Security-Policy` admits frames from `https:` and loopback `http:` pages only.
-Opening a side panel closes the Changes panel or Monty, which use the same column.
+Opening a side panel closes the Changes panel or Monty, which use the same column. The page lists the
+panels of the session it shows (`GET /api/sessions/ID/panels`), each view awaited as that session's.
 
 One menu edits a plugin at a time: while the terminal shows its menu, or an action's dialogs
 are open in the page, other edits to that plugin are refused until it closes. The panel cannot
@@ -2294,8 +2307,8 @@ neither waits for nor cancels it; a later run that prompts the same workspace ta
 | `session_wait(workspace, timeout=300)` | wait, up to an hour, until the turn ends (then its final answer), the session asks something, or an approval first waits for you; also names the other workspaces this run prompted that are still busy |
 | `session_interrupt(workspace)` | stop the running turn |
 | `session_answer(workspace, request, answers=None)` | answer a question request, not an approval (below); no `answers` declines |
-| `sessions_find(query='', project='', older_than_days=None, include_archived=False, limit=50)` | saved sessions of every project, from `host.sessions`, as a table: ID, title (with `(from Claude Code)` or `(from Codex)` for an imported one), project, worktree, last active, archived |
-| `sessions_archive(ids)` | archive them, reporting each one archived and each refused (the current session, running ones) with the reason |
+| `sessions_find(query='', project='', older_than_days=None, include_archived=False, limit=50)` | saved sessions of every project, from `host.sessions`, as a table: ID, title (with `(from Claude Code)` or `(from Codex)` for an imported one), project, worktree, last active, live state (`no` when not live), archived |
+| `sessions_archive(ids)` | archive them, closing an idle live one first as the sidebar does, reporting each one archived and each refused (the current session, busy ones) with the reason |
 | `sessions_unarchive(ids)` | list them again |
 
 **Cleaning up sessions is archiving.** Archiving can be undone, so it needs no confirmation; the
@@ -2328,7 +2341,11 @@ alone, in Pydantic AI's message-history JSON. It survives a reload and a restart
 among the saved sessions or in `/resume`. Every Pax with the web UI has the same chat: each turn
 starts from the file as it is then, which an open page catches up to, and saves it when it ends,
 unless another Pax changed the file meanwhile: that turn then fails and is not kept, rather than
-writing over the other Pax's.
+writing over the other Pax's, and the page shows the other Pax's chat. Saves take a lock beside the file,
+so two Pax processes never both save over the same chat.
+Past the threshold the `compaction` plugin's saved settings set (its defaults while it is off), against
+the context window `/model settings` saved for the model, the orchestrator drops its oldest messages,
+leaving a note in their place, so the file and its context stay bounded.
 A turn the file cannot take fails with the reason; until a save works, this Pax's chat goes on from
 it rather than from the file. That save replaces the file unless another Pax changed it meanwhile,
 in which case the turns not saved are dropped in favour of the file.

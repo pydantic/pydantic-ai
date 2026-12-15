@@ -15,7 +15,7 @@ or with a focus, it declines to the chain.
 
 import re
 from collections.abc import Mapping, Sequence
-from contextlib import nullcontext
+from contextlib import AsyncExitStack, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from decimal import Decimal
@@ -78,11 +78,13 @@ from pydantic_ai_pax.plugins import (
     ConversationChanged,
     ConversationDeleted,
     Plugin,
+    PluginCatalog,
     PluginHost,
     SessionEnd,
     SessionStart,
     TaskProgress,
     TurnEnd,
+    enabled_settings,
 )
 from pydantic_ai_pax.plugins.menus import FieldRow, ModelFieldSource, SettingsMenu
 from pydantic_ai_pax.runtime import agent_instrumentation
@@ -90,6 +92,9 @@ from pydantic_ai_pax.ui.menus import dialogs
 from pydantic_ai_pax.ui.menus.field_menu import first_error, shown
 from pydantic_ai_pax.ui.menus.menu_worker import require_terminal
 from pydantic_ai_pax.ui.rendering.status import Status
+
+NAME = 'compaction'
+"""The plugin's id, as `/plugins` lists it."""
 
 
 class CompactionSettings(BaseModel):
@@ -490,6 +495,11 @@ def build_threshold(config: CompactionSettings) -> CompactionThreshold | Fallbac
     return FallbackWindowThreshold(fraction=config.threshold)
 
 
+def configured_settings(plugins: PluginCatalog | None) -> CompactionSettings:
+    """The `compaction` plugin's saved settings while it is on, for another plugin's agent; the defaults otherwise."""
+    return enabled_settings(plugins, NAME, CompactionSettings) or CompactionSettings()
+
+
 @dataclass
 class _ContextGauge(AbstractCapability[None]):
     """Show each request's size in the status row as it goes out; the response's reported usage replaces it."""
@@ -554,8 +564,10 @@ class CompactionPlugin(Plugin[CompactionSettings]):
         # none, such as `pax acp`, would never delete a log's file.
         self._work_logs_folder = None if database is None or host.sessions is None else database.with_name(WORK_LOGS)
         self._work_logs = None if self._work_logs_folder is None else FileWorkLogStore(self._work_logs_folder)
+        self._memory_logs = InMemoryWorkLogStore()
+        """Conversations' logs where `_work_logs` is `None`."""
         self._logs = SessionWorkLogStore(
-            self._work_logs or InMemoryWorkLogStore(),
+            self._work_logs or self._memory_logs,
             task_files=lambda conversation_id: (
                 InMemoryWorkLogStore()
                 if (folder := self._tasks_folder(conversation_id)) is None
@@ -571,12 +583,13 @@ class CompactionPlugin(Plugin[CompactionSettings]):
         whose notice still names its tools.
         """
         self.chain = build_chain(settings, work_log=self.work_log, summarization_capabilities=self._recorder)
+        self._models = AsyncExitStack()
 
     async def prepare(self) -> None:
         if self.settings.strategy == 'reset':  # A reset calls no model: no judge leads it.
             return
         try:
-            judge = await decision_model(self.host)
+            judge = await decision_model(self.host, self._models)
         except UserError as exc:  # Compaction keeps working without relevance compaction.
             self.host.warn(f'Relevance compaction is off: {exc}')
             return
@@ -727,6 +740,8 @@ class CompactionPlugin(Plugin[CompactionSettings]):
         self._logs.discard(event.conversation_id, deleted=event.reason == 'deleted')
         if self._work_logs is not None:
             self._work_logs.forget(event.conversation_id)
+        else:
+            self._memory_logs.discard(event.conversation_id)
 
     async def on_task_progress(self, event: TaskProgress) -> None:
         """Keep a task's work log with the conversation that started it, decided as the task starts."""
@@ -752,7 +767,10 @@ class CompactionPlugin(Plugin[CompactionSettings]):
     async def on_session_end(self, event: SessionEnd) -> None:
         self.host.status.context_window = None
         self.host.status.context_alert = False
-        await self.chain.aclose()
+        try:
+            await self.chain.aclose()
+        finally:
+            await self._models.aclose()
 
     async def _compact_natively(self, before: list[ModelMessage], model: Model | str) -> str | None:
         """`/compact` with the provider's compaction, or `None` to leave it to the chain.

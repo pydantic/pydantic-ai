@@ -163,7 +163,7 @@ def test_a_reload_still_reports_the_session_once(tmp_path: Path, monkeypatch: py
     def rebuild(build: Callable[[], SessionRuntime[None, str]]) -> SessionRuntime[None, str]:
         return build()  # Without reloading Pax's modules.
 
-    monkeypatch.setattr(app, 'reload_clai', rebuild)
+    monkeypatch.setattr(app, 'reload_pax', rebuild)
     inputs(monkeypatch, ['hello', '/reload', '/exit'])
     resumable: list[tuple[str, Path]] = []
     asyncio.run(
