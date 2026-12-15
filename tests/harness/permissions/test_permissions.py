@@ -3256,7 +3256,7 @@ class TestInheritedBySubAgents:
         observed: list[str] = []
 
         def check() -> str:
-            return 'ran'
+            return 'ran'  # pragma: no cover -- every caller denies it
 
         child = Agent[object, str](
             call_then_echo('check', {}, 'c1', 'child done', observed),
@@ -3320,11 +3320,24 @@ class TestInheritedBySubAgents:
             asyncio.run(toolset.call_tool('delegate_task', {'agent_name': 'child', 'task': 'go'}, ctx, tool))
 
     async def test_a_single_tool_name_is_carried_as_a_list(self) -> None:
-        managed = Permissions[object](managed_rules=[PermissionRule('deny', tools='check')])
-        output, observed = await self._durable_delegation(managed)
-        assert output == 'parent done' and observed == [
-            'A managed permission rule denied this tool call, so it did not run. Do not retry it.'
-        ]
+        """Its `reason` is carried too."""
+        rule = PermissionRule[object]('deny', tools='check', reason='Checks are off.')
+        output, observed = await self._durable_delegation(Permissions[object](managed_rules=[rule]))
+        assert output == 'parent done'
+        assert observed == snapshot(
+            [
+                'A managed permission rule denied this tool call, so it did not run. Do not retry it. Reason: Checks are off.'
+            ]
+        )
+
+    async def test_a_max_mode_that_fails_outside_a_unit_fails_the_delegation(self, tmp_path: Path) -> None:
+        """Only a durable unit reads an unanswerable `max_mode` as `'read-only'`; in process its error stands."""
+
+        def broken(ctx: RunContext[None]) -> PermissionMode:
+            raise UserError('no mode here')
+
+        with pytest.raises(UserError, match='no mode here'):
+            await self._delegate(tmp_path, Permissions[None]('full', max_mode=broken))
 
     async def test_a_metadata_match_json_would_change_is_refused(self) -> None:
         managed = Permissions[object](managed_rules=[PermissionRule('deny', tools={'tags': ('abc',)})])
@@ -3429,7 +3442,13 @@ class TestInheritedBySubAgents:
                 Shell(denied_commands=[]),
                 Permissions[None]('read-only'),
                 _approving_reviewer(),
-                SubAgents(include_self=True, max_depth=2, agent_folders=None),
+                SubAgents(
+                    include_self=True,
+                    max_depth=2,
+                    agent_folders=None,
+                    # The delegate gets the reviewer too, which would approve a hold that isn't `person_only`.
+                    shared_capabilities=[Permissions[None]('read-only'), _approving_reviewer()],
+                ),
                 DenyUnanswered[None](),
             ],
         )
