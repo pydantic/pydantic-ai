@@ -418,7 +418,7 @@ _Screened: TypeAlias = UserPromptPart | InstructionCapabilityPart | SpeechPart
 """The kinds of part a guard screens: what the user typed, said or had attached on their behalf."""
 
 
-def _screening_key(part: _Screened) -> _ScreeningKey:
+def _screening_key(part: _Screened | _PromptPart) -> _ScreeningKey:
     timestamp = getattr(part, 'timestamp', None)
     digest = hashlib.sha256(_screened_text(part).encode()).hexdigest()[:24]
     return (
@@ -485,7 +485,7 @@ def _is_data_below_user(part: UserPromptPart) -> bool:
     return is_task_report(part) or is_peer_message(part) or harness_data_origin(part) is not None
 
 
-def _screened_text(part: _Screened) -> str:
+def _screened_text(part: _Screened | _PromptPart) -> str:
     if isinstance(part, UserPromptPart):
         return _prompt_text(part.content)
     return (part.transcript or '') if isinstance(part, SpeechPart) else capability_part_text(part)
@@ -786,10 +786,10 @@ class InputGuardrail(AbstractCapability[AgentDepsT]):
         return request_context
 
     def _mark_prompt_screened(
-        self, ctx: RunContext[AgentDepsT], parts: Sequence[UserPromptPart], original: UserPromptPart | None
+        self, ctx: RunContext[AgentDepsT], parts: Sequence[_PromptPart], original: _PromptPart | None
     ) -> None:
         """Record the prompt as screened, as it is now, so the screening of what else enters leaves it alone."""
-        prompt_parts = [*parts, *([original] if original else [])]
+        prompt_parts: list[_PromptPart] = [*parts, *([original] if original else [])]
         if ctx.prompt is not None and _history_prompt_parts(ctx) > 1:
             prompt_parts.extend(_latest_request_prompt_parts(ctx.messages))
         self._screened.update(_screening_key(part) for part in prompt_parts)
