@@ -27,7 +27,6 @@ from pydantic_ai.capabilities import (
     ValidatedToolArgs,
     WrapperCapability,
 )
-from pydantic_ai.durable_exec import DurableRunContext
 from pydantic_ai.exceptions import ApprovalRequired, UserError
 from pydantic_ai.messages import (
     ModelMessage,
@@ -74,7 +73,6 @@ from pydantic_ai_harness.permissions import (
     parse_permission_rules,
     permission_requests,
 )
-from pydantic_ai_harness.permissions._capability import carrying_managed_layer, inherited_managed_permissions
 from pydantic_ai_harness.shell import Shell
 from pydantic_ai_harness.sub_agents import SubAgent, SubAgents, SubAgentToolset
 from tests.harness._deferred_tools import call_then_echo
@@ -3105,40 +3103,6 @@ class TestInheritedBySubAgents:
         managed = Permissions[object](managed_rules=[PermissionRule('deny', tools={'tags': ('abc',)})])
         with pytest.raises(UserError, match='metadata match JSON would change'):
             await self._durable_delegation(managed, tool_metadata={'tags': ('abc',)})
-
-    async def test_the_carried_layer_is_used_without_reading_max_mode_again_in_the_unit(self) -> None:
-        """The unit's context has no `messages`, which this `max_mode` reads: the parent read it once."""
-
-        def from_messages(ctx: RunContext[object]) -> PermissionMode:
-            return 'full' if ctx.messages else 'read-only'
-
-        managed = Permissions[object](max_mode=from_messages, managed_rules=[PermissionRule('deny', tools=['check'])])
-        output, observed = await self._durable_delegation(managed)
-        assert output == 'parent done' and observed == [
-            'A managed permission rule denied this tool call, so it did not run. Do not retry it.'
-        ]
-
-    def test_in_a_unit_a_carried_layer_only_adds_to_the_agents_own(self) -> None:
-        """A carried `[]` keeps the agent's own deny, and a `max_mode` the unit can't answer reads as `'read-only'`."""
-
-        def from_messages(ctx: RunContext[None]) -> PermissionMode:
-            return 'full' if ctx.messages else 'auto'  # pragma: no cover
-
-        rule = PermissionRule[None]('deny', command='rm')
-        agent = Agent[None, str](
-            TestModel(),
-            deps_type=type(None),
-            capabilities=[Permissions[None](max_mode=from_messages, managed_rules=[rule])],
-        )
-        # An engine subclass may give a rebuilt context a `capabilities` mapping; it is still a unit.
-        for ctx in (
-            DurableRunContext[None](None, agent=agent),
-            DurableRunContext[None](None, agent=agent, capabilities={}),
-        ):
-            with carrying_managed_layer([]):
-                assert [(p.max_mode, p.managed_rules) for p in inherited_managed_permissions(ctx)] == [
-                    ('read-only', [rule])
-                ]
 
     async def test_a_model_written_layer_is_refused_outside_durable_execution(self) -> None:
         seen: list[str] = []

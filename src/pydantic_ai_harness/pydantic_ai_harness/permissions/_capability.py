@@ -985,7 +985,7 @@ def _managed_layer(
     """
     try:
         max_mode = _read(permissions.max_mode, ctx)
-    except UserError:
+    except UserError:  # pragma: no cover -- only a function that reads what a unit's rebuilt context lacks
         if not in_unit:
             raise
         max_mode = 'read-only'

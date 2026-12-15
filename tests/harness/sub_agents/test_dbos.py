@@ -507,7 +507,11 @@ def _delegates_to_self_once(messages: list[ModelMessage], info: AgentInfo) -> Mo
     first = messages[0].parts[-1]
     if isinstance(first, UserPromptPart) and first.content == 'Delegate it':
         return ModelResponse(parts=[ToolCallPart('delegate_task', {'agent_name': 'self', 'task': 'Work on it'})])
-    return ModelResponse(parts=[TextPart('from the delegate')])
+    return ModelResponse(parts=[ToolCallPart('run_command', {'command': 'rm -rf doomed'})])
+
+
+def _never_runs(command: str) -> str:
+    raise AssertionError('the denied command must not run')  # pragma: no cover
 
 
 def _full_mode(ctx: RunContext[object]) -> PermissionMode:
@@ -522,6 +526,9 @@ async def test_a_durable_delegate_to_self_runs_under_its_own_managed_layer(
     agent = Agent(
         FunctionModel(_delegates_to_self_once),
         name=f'dbos_self_managed_{callable(max_mode)}',
+        tools=[
+            Tool(_never_runs, name='run_command', metadata={'code_arg_language': 'shell', 'code_arg_name': 'command'})
+        ],
         capabilities=[
             Permissions[object](max_mode=max_mode, managed_rules=[PermissionRule('deny', command='rm')]),
             SubAgents[object](include_self=True),
@@ -533,4 +540,4 @@ async def test_a_durable_delegate_to_self_runs_under_its_own_managed_layer(
     async def workflow() -> str:
         return (await agent.run('Delegate it')).output
 
-    assert await workflow() == 'from the delegate'
+    assert await workflow() == 'A managed permission rule denied this command, so it did not run. Do not retry it.'
