@@ -413,7 +413,7 @@ Your own files in your home folder stay yours, whatever folder you work in: your
 (`skill_folders` entries starting with `~/`, `~/.agents/skills` and `~/.claude/skills` by default),
 your personal agent folders (`~/.agents/agents`, `~/.claude/agents`, `~/.codex/agents` for each
 `agent_folders` name, and any `agent_folders` entry starting with `~/`), your instruction files in your home
-folder (`~/AGENTS.override.md`, `~/AGENTS.md`, `~/CLAUDE.md`), and Codex's `~/.codex/AGENTS.override.md`. Pax names exactly these in the `LocalWorkspace`'s `path_authority` at `'operator'`, so
+folder (`~/AGENTS.override.md`, `~/AGENTS.md`, `~/CLAUDE.md`, `~/.claude/CLAUDE.md`), and Codex's `~/.codex/AGENTS.override.md`. Pax names exactly these in the `LocalWorkspace`'s `path_authority` at `'operator'`, so
 your home skills are in the catalog and your home instruction files are in the instructions. The folders
 between the repository and your home are not on that list: their instruction files are still the
 repository's. The same holds for `pax acp`, with the stock `coder` settings. In your home folder

@@ -320,9 +320,9 @@ def operator_paths(settings: CoderSettings, *, home: Path) -> list[str]:
     """The files in your home that an untrusted folder's `LocalWorkspace` keeps at `'operator'` authority.
 
     That is the skill and agent folders `settings` names under `home`, the instruction files in `home` itself
-    (`INSTRUCTION_FILENAMES`: `~/AGENTS.override.md`, `~/AGENTS.md`, `~/CLAUDE.md`), and Codex's global
-    `~/.codex/AGENTS.override.md`. The folders between the repository and `home` are not on it: they belong to
-    whoever put them there.
+    (`INSTRUCTION_FILENAMES`: `~/AGENTS.override.md`, `~/AGENTS.md`, `~/CLAUDE.md`, `~/.claude/CLAUDE.md`), and
+    Codex's global `~/.codex/AGENTS.override.md`. The folders between the repository and `home` are not on it: they
+    belong to whoever put them there.
     """
     return [
         *settings.personal_folders(home=home),

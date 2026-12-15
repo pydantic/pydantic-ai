@@ -243,6 +243,7 @@ def test_operator_paths_are_the_home_skill_folders_agent_folders_and_instruction
         f'{home}/AGENTS.override.md',
         f'{home}/AGENTS.md',
         f'{home}/CLAUDE.md',
+        f'{home}/.claude/CLAUDE.md',
         f'{home}/.codex/AGENTS.override.md',
     ]
 
@@ -289,6 +290,7 @@ async def test_the_shell_reads_the_loaded_coder_settings(tmp_path: Path, home: P
             f'{home}/AGENTS.override.md',
             f'{home}/AGENTS.md',
             f'{home}/CLAUDE.md',
+            f'{home}/.claude/CLAUDE.md',
             f'{home}/.codex/AGENTS.override.md',
         ]
         assert shell.session.operator_paths() == loaded
