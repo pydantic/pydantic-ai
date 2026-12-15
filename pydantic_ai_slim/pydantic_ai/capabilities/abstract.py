@@ -624,6 +624,16 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         return type(self).after_model_request is not AbstractCapability.after_model_request
 
     @property
+    def _screens_request_input(self) -> bool:
+        """Whether this capability's request hooks screen what enters the request, such as messages queued for the run.
+
+        With one in the run, content enqueued from outside while the request hooks run (with `AgentRun.enqueue`, or by a
+        task started before them) waits for the next request, whose hooks see it, rather than entering this request
+        unscreened. Without one, it's delivered with the request being prepared.
+        """
+        return False
+
+    @property
     def _has_compact_history(self) -> bool:
         return type(self).compact_history is not AbstractCapability.compact_history
 

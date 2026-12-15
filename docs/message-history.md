@@ -1387,8 +1387,9 @@ drain runs after every capability's `after_node_run` hook, so a capability that 
 can still enqueue there. `'asap'` messages are drained in `before_model_request`, once ahead of the other
 capabilities' hooks and once after them, so content a `before_model_request` hook enqueues goes into the request
 being prepared. A message enqueued from outside while a request is being prepared, such as with `AgentRun.enqueue`
-while a hook awaits, isn't one of those: it's delivered with the next request, whose hooks see it. `'asap'` messages are also
-drained at the same end-of-run point if anything arrived during the final step. Both fire however
+while a hook awaits, goes into that request too, unless the run has a capability that screens what enters a request,
+such as an [`InputGuardrail`](harness/guardrails.md): its hook didn't see that message, so it's delivered with the next
+request, whose hooks do. `'asap'` messages are also drained at the same end-of-run point if anything arrived during the final step. Both fire however
 you drive the run, so [`Agent.run`][pydantic_ai.agent.AbstractAgent.run],
 [`AgentRun.next()`][pydantic_ai.run.AgentRun.next], and a bare `async for node in agent_run:`
 loop all deliver enqueued messages. A `wrap_model_request` hook that short-circuits without

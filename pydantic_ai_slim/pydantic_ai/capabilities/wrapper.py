@@ -238,6 +238,10 @@ class WrapperCapability(AbstractCapability[AgentDepsT]):
         )
 
     @property
+    def _screens_request_input(self) -> bool:
+        return self.wrapped._screens_request_input
+
+    @property
     def _has_compact_history(self) -> bool:
         return type(self).compact_history is not WrapperCapability.compact_history or self.wrapped._has_compact_history
 

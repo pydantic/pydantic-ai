@@ -5111,10 +5111,14 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         request_context.messages = mirrored_messages
         try:
             # A load from code in `process_history` or `before_model_request` is recorded on the request being
-            # prepared, below.
+            # prepared, below. With a capability that screens what enters the request, what the hooks enqueue is
+            # recorded, so only that joins this request (see below).
+            holds_outside_enqueues = ctx.deps.root_capability._screens_request_input  # pyright: ignore[reportPrivateUsage]
             with (
                 capability_load_window(run_context.pending_messages),
-                _enqueue.recording_hook_enqueues(_enqueue.run_queue(run_context)) as hook_enqueue_ids,
+                _enqueue.recording_hook_enqueues(_enqueue.run_queue(run_context))
+                if holds_outside_enqueues
+                else nullcontext(None) as hook_enqueue_ids,
             ):
                 processed_context = await ctx.deps.root_capability._before_model_request_step(  # pyright: ignore[reportPrivateUsage]
                     run_context, request_context
@@ -5127,9 +5131,9 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         persistent_messages_after_processing = len(ctx.state.message_history)
         # The drain capability ran ahead of the other hooks, so `'asap'` content a `before_model_request` hook
         # enqueued would wait for the next request. Delivering it now puts it in this request and in history with
-        # one call, which is what a request-scoped reminder needs. Only what the hooks enqueued themselves: content
-        # enqueued from outside while they ran (say, while an input guardrail awaited its verdict) was never seen by
-        # them, so it waits for the next request, whose hooks see it.
+        # one call, which is what a request-scoped reminder needs. With a capability that screens what enters the
+        # request, only what the hooks enqueued themselves: content enqueued from outside while they ran (say, while an
+        # input guardrail awaited its verdict) was never screened, so it waits for the next request, whose hooks see it.
         if not _enqueue.resumes_suspended_response(processed_context):
             processed_context = _enqueue.deliver_asap_messages(
                 run_context, processed_context, enqueue_ids=hook_enqueue_ids

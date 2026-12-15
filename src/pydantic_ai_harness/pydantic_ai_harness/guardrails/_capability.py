@@ -661,6 +661,12 @@ class InputGuardrail(AbstractCapability[AgentDepsT]):
         """Sit innermost so message-morphing capabilities run first and the guard sees the final prompt."""
         return CapabilityOrdering(position='innermost')
 
+    @property
+    def _screens_request_input(self) -> bool:
+        # A message queued from outside while `before_model_request` awaits a verdict would otherwise enter the
+        # request unscreened, so the run holds it for the next request, which screens it.
+        return True
+
     async def for_run(self, ctx: RunContext[AgentDepsT]) -> InputGuardrail[AgentDepsT]:
         """Return a fresh instance, so concurrent runs share neither a pending verdict nor the parts screened."""
         return replace(self)

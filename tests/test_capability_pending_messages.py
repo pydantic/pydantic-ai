@@ -1618,11 +1618,24 @@ async def test_tool_call_content_delivered_in_two_drains_keeps_enqueue_order():
     ]
 
 
-async def test_content_a_task_enqueues_while_the_request_hooks_run_waits_for_the_next_request():
-    """Content a tool's task enqueues while a `before_model_request` hook runs isn't put into the request it prepares.
+@dataclass
+class _ScreensRequestInput(AbstractCapability[object]):
+    """Stands in for a capability, such as `InputGuardrail`, whose request hooks screen what enters the request."""
 
-    The task enqueues `b` between the delivery ahead of the hooks and the one after them, which delivers only what
-    the hooks enqueued themselves, so `b` goes to the next request, whose hooks see it.
+    @property
+    def _screens_request_input(self) -> bool:
+        return True
+
+
+@pytest.mark.parametrize('screens', [False, True])
+async def test_content_a_task_enqueues_while_the_request_hooks_run_waits_for_the_next_request_when_screened(
+    screens: bool,
+):
+    """Content a tool's task enqueues while a `before_model_request` hook runs waits only for a screening capability.
+
+    The task enqueues `b` between the delivery ahead of the hooks and the one after them. With a capability that
+    screens what enters the request, that delivery takes only what the hooks enqueued themselves, so `b` goes to the
+    next request, whose hooks see it. Without one, `b` goes into the request being prepared, as before.
     """
     first_delivered, b_enqueued = anyio.Event(), anyio.Event()
 
@@ -1641,7 +1654,9 @@ async def test_content_a_task_enqueues_while_the_request_hooks_run_waits_for_the
                 await b_enqueued.wait()
             return request_context
 
-    agent = Agent(FunctionModel(model_fn), capabilities=[WaitForLateContent()])
+    agent = Agent(
+        FunctionModel(model_fn), capabilities=[WaitForLateContent(), *([_ScreensRequestInput()] if screens else [])]
+    )
 
     async with anyio.create_task_group() as task_group:
 
@@ -1662,11 +1677,16 @@ async def test_content_a_task_enqueues_while_the_request_hooks_run_waits_for_the
             [part.content for part in message.parts if isinstance(part, ToolReturnPart | UserPromptPart)]
             for message in result.new_messages()
             if isinstance(message, ModelRequest)
-        ] == [['Hello'], ['ok', 'a'], ['b']]
+        ] == ([['Hello'], ['ok', 'a'], ['b']] if screens else [['Hello'], ['ok', 'a', 'b']])
 
 
-async def test_outside_enqueue_while_the_request_hooks_run_lands_one_request_later():
-    """`AgentRun.enqueue` while `before_model_request` runs waits for the next request; the hook's own content doesn't."""
+@pytest.mark.parametrize('screens', [False, True])
+async def test_outside_enqueue_while_the_request_hooks_run_lands_one_request_later_when_screened(screens: bool):
+    """`AgentRun.enqueue` while `before_model_request` runs waits for the next request, with a screening capability.
+
+    The hook's own content goes into the request it prepares either way. Without a capability that screens what
+    enters the request, the outside content joins it too, as before.
+    """
     sent: list[list[str]] = []
     runs: list[AgentRun[None, str]] = []
 
@@ -1693,14 +1713,17 @@ async def test_outside_enqueue_while_the_request_hooks_run_lands_one_request_lat
                 await anyio.sleep(0)
             return request_context
 
-    agent = Agent(FunctionModel(model_fn), capabilities=[EnqueueBoth()])
+    agent = Agent(FunctionModel(model_fn), capabilities=[EnqueueBoth(), *([_ScreensRequestInput()] if screens else [])])
 
     async with agent.iter('Hello') as agent_run:
         runs.append(agent_run)
         async for _ in agent_run:
             pass
 
-    assert sent == [['Hello', 'from the hook'], ['Hello', 'from the hook', 'from outside']]
+    if screens:
+        assert sent == [['Hello', 'from the hook'], ['Hello', 'from the hook', 'from outside']]
+    else:
+        assert sent == [['Hello', 'from the hook', 'from outside']]
 
 
 @pytest.mark.moves_cache_prefix(reason=INSTRUCTIONS_CHANGE_MID_RUN)
