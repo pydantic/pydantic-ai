@@ -21,6 +21,7 @@ from pydantic_ai.messages import (
     ModelResponse,
     TextPart,
     ToolCallPart,
+    ToolResultSource,
     ToolReturnPart,
     UserPromptPart,
 )
@@ -35,7 +36,7 @@ from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import TurnStart
 from pydantic_ai_pax.runtime import repl_state
-from pydantic_ai_pax.runtime.monty_cells import NOTE_CHARS, MontyCell
+from pydantic_ai_pax.runtime.monty_cells import NOTE_CHARS, MontyCell, MontyCellPart
 from pydantic_ai_pax.runtime.repl_state import ReplStates
 from pydantic_ai_pax.runtime.session import Session
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
@@ -423,13 +424,50 @@ async def test_a_user_cell_runs_in_the_session_monty(workspace: Path) -> None:
 
     await shell.run_turn(TurnStart(text='what is x + 1?'), headless=True)
     assert asker.results == ['42']
-    [prompt] = asker.prompts
-    assert prompt.count('Between turns, the user ran this cell in Monty, the sandbox your `run_code` runs in') == 2
-    assert 'x = 41' in prompt and prompt.endswith('what is x + 1?')
+    assert asker.prompts == ['what is x + 1?'], "the cells are run_code's data, not the user's text"
+    request = shell.session.messages[0]
+    assert isinstance(request, ModelRequest)
+    first, second, prompt, *_ = request.parts
+    assert isinstance(first, MontyCellPart) and isinstance(second, MontyCellPart) and isinstance(prompt, UserPromptPart)
+    assert (first.code, second.code, first.source) == (
+        'x = 41',
+        'print("x is", x)\nx',
+        ToolResultSource(tool_name='run_code'),
+    )
 
     # Told once: the next prompt carries no note.
     await shell.run_turn(TurnStart(text='again'), headless=True)
-    assert asker.prompts[-1] == 'again'
+    assert asker.prompts == ['what is x + 1?', 'again']
+    assert len(sent_cells(shell.session)) == 2
+
+
+def sent_cells(session: Session[None, str]) -> list[MontyCellPart]:
+    return [
+        part
+        for message in session.messages
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, MontyCellPart)
+    ]
+
+
+async def test_a_cell_waits_for_a_turn_that_starts(workspace: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A turn whose setup fails keeps the cells; not a VCR test, as it fails before any provider request."""
+    asker = Asker('x')
+    shell = monty_shell(workspace, asker)
+    await shell.commands.execute_async('/monty x = 41')
+    session = shell.session
+    bind = session._bind_prompt  # pyright: ignore[reportPrivateUsage]
+
+    async def fail(*args: object, **kwargs: object) -> object:
+        monkeypatch.setattr(session, '_bind_prompt', bind)
+        raise RuntimeError('setup failed')
+
+    monkeypatch.setattr(session, '_bind_prompt', fail)
+    with pytest.raises(RuntimeError, match='setup failed'):
+        await session.prompt('first')
+    await session.prompt('second')
+    assert [cell.code for cell in sent_cells(session)] == ['x = 41']
 
 
 async def test_a_cell_declines_steering_so_it_waits_for_the_next_turn(workspace: Path) -> None:
@@ -486,6 +524,7 @@ def test_a_cell_report_reads_its_result() -> None:
     assert MontyCell(code='', returned='{"result": {"a": 1}}').report() == '-> {"a": 1}'
     assert MontyCell(code='', returned='{"result": "text"}').report() == '-> text'
     assert MontyCell(code='', returned=None).report() == ''
-    long = MontyCell(code='x', returned='y' * (NOTE_CHARS + 3)).note()
-    assert long.endswith('\n... 3 more characters') and 'It returned:' in long
-    assert MontyCell(code='x', returned='', failed=True).note().endswith('It failed:\n(nothing)')
+    long = MontyCell(code='x', returned='y' * (NOTE_CHARS + 3)).part()
+    assert long.content.endswith('\n... 3 more characters') and long.outcome is None
+    failed = MontyCell(code='s = "```"', returned='', failed=True).part()
+    assert (failed.outcome, failed.content) == ('failed', '````python\ns = "```"\n````\n(nothing)')

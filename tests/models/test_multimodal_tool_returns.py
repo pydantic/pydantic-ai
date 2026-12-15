@@ -200,10 +200,10 @@ SUPPORT_MATRIX: dict[tuple[ProviderName, FileType], Expectation | ExpectError] =
     ('openai_chat', 'video'): ExpectError(
         NotImplementedError, r'VideoUrl is not supported in OpenAI Chat Completions user prompts', feature='video_input'
     ),
-    # OpenAI Responses: images and documents in_tool_result, audio/video unsupported
+    # OpenAI Responses: images and documents in_tool_result, audio only on GPT-6.3 Astra, video unsupported
     ('openai_responses', 'image'): 'in_tool_result',
     ('openai_responses', 'document'): 'in_tool_result',
-    ('openai_responses', 'audio'): ExpectError(ModelHTTPError, r'unsupported'),
+    ('openai_responses', 'audio'): ExpectError(UserError, r'cannot read audio files', feature='audio_input'),
     ('openai_responses', 'video'): ExpectError(
         NotImplementedError, r'(?i)video.*not supported in OpenAI Responses', feature='video_input'
     ),
@@ -267,9 +267,6 @@ tool, with the file itself rather than a note about it, and to an `UploadedFile`
 # the behavior differs from the general SUPPORT_MATRIX entry. Keys use None to match all
 # values of that dimension.
 ERROR_OVERRIDES: dict[tuple[ProviderName, FileType, ContentSource | None, ReturnStyle | None], ExpectError] = {
-    ('openai_responses', 'audio', 'binary', None): ExpectError(
-        NotImplementedError, r'(?i)audio.*openai responses|unsupported binary', feature='audio_input'
-    ),
     # Vertex AI can't crawl certain URLs blocked by robots.txt (gstatic.com, test-videos.co.uk).
     # force_download variants work since the client downloads locally before sending to Vertex.
     # Older recordings carry the `URL_ROBOTED`/`ROBOTED_DENIED` code; newer ones only the message.
@@ -1297,7 +1294,9 @@ async def _wire_huggingface(messages: list[ModelMessage]) -> object:
 
 async def _wire_xai(messages: list[ModelMessage]) -> object:
     model = XaiModel('grok-4-1-fast-non-reasoning', provider=XaiProvider(api_key='test-key'))
-    mapped = await model._map_messages(messages, ModelRequestParameters())  # pyright: ignore[reportPrivateUsage]
+    mapped = await model._map_messages(  # pyright: ignore[reportPrivateUsage]
+        messages, ModelRequestParameters(), continued=None, instruction_parts=None
+    )
     return [MessageToDict(message, preserving_proto_field_name=True) for message in mapped]
 
 

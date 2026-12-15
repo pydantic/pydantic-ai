@@ -555,6 +555,99 @@ class TestBlockedKeywords:
             blocked_keywords([])
 
 
+_ANTHROPIC_KEY = 'sk-ant-api03-' + 'A' * 40
+
+
+class TestUnicodeEvasion:
+    """Detectors match text as a reader sees it, and a redaction takes the original span (#17742).
+
+    Unit tests, not VCR: the detectors are local text functions with no provider request to record.
+    """
+
+    @pytest.mark.parametrize(
+        'text',
+        [
+            'Project\u200b Atlas ships',
+            '\uff30\uff52\uff4f\uff4a\uff45\uff43\uff54 \uff21\uff54\uff4c\uff41\uff53 ships',
+            'Project\u00a0Atlas ships',
+            'Proj\u00adect Atlas ships',
+        ],
+        ids=['zero-width-space', 'full-width', 'no-break-space', 'soft-hyphen'],
+    )
+    def test_a_hidden_or_full_width_keyword_is_blocked(self, text: str):
+        assert blocked_keywords(['Project Atlas'], whole_words=True)(text).action == 'block'
+
+    def test_a_full_width_keyword_matches_plain_text(self):
+        assert blocked_keywords(['\uff33\uff45\uff43\uff52\uff45\uff54'])('a secret').action == 'block'
+
+    def test_a_keyword_of_only_hidden_characters_blocks_them(self):
+        detector = blocked_keywords(['\u200b'])
+        assert detector('a\u200bb').action == 'block'
+        assert detector('ab').action == 'allow'
+
+    @pytest.mark.parametrize(
+        'key',
+        [
+            'sk-ant-\u200bapi03-' + 'A' * 40,
+            'sk-ant-\u00adapi03-' + 'A' * 40,
+            '\uff53\uff4b\uff0d\uff41\uff4e\uff54\uff0d\uff41\uff50\uff49\uff10\uff13\uff0d' + 'A' * 40,
+        ],
+        ids=['zero-width-space', 'soft-hyphen', 'full-width'],
+    )
+    def test_a_hidden_or_full_width_key_is_redacted_whole(self, key: str):
+        assert secret_data()(f'key {key} end').replacement == 'key [redacted:anthropic_key] end'
+
+    def test_folded_text_around_a_match_is_kept_as_written(self):
+        text = f'na\u00efve \ufb01le \u00bd cafe\u0301 {_ANTHROPIC_KEY}\u200b.'
+        assert secret_data()(text).replacement == 'na\u00efve \ufb01le \u00bd cafe\u0301 [redacted:anthropic_key].'
+
+    def test_a_leading_hidden_character_is_kept(self):
+        assert secret_data()(f'\u200b{_ANTHROPIC_KEY}').replacement == '\u200b[redacted:anthropic_key]'
+
+    def test_matches_inside_one_expanded_character_replace_it_once(self):
+        assert secret_data(only=[], extra={'one': '1'})('a \u2152 b').replacement == 'a [redacted:one] b'
+
+    def test_a_match_folding_would_lose_is_still_found(self):
+        """Removing the zero-width space joins `x` to the key, which removes the word boundary its pattern needs."""
+        text = f'x\u200b{_ANTHROPIC_KEY}'
+        assert secret_data(only=['anthropic_key'])(text).replacement == 'x\u200b[redacted:anthropic_key]'
+        assert blocked_keywords(['Atlas'], whole_words=True)('x\u200bAtlas').action == 'block'
+
+    def test_a_match_overlapping_an_earlier_one_is_redacted_to_its_end(self):
+        """U+2100 folds to `a/c`, so the second address starts inside the first redaction."""
+        assert redact_personal_data('a@b.co\u2100alice@example.com').replacement == '[redacted:email]'
+
+    def test_a_folded_match_cannot_hide_the_next_secret(self):
+        """The folded GitHub match runs into `xoxb`; the Slack token must still go."""
+        text = 'ghp_' + 'A' * 20 + '\u200b' + 'xoxb-' + 'B' * 32
+        assert redact_secrets(text).replacement == '[redacted:github_token]'
+
+    def test_a_secret_a_redaction_exposes_is_redacted_too(self):
+        """The JWT gains its leading boundary only once the key before it is replaced."""
+        jwt = 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.' + 'a' * 20
+        assert redact_secrets('AIza' + 'a' * 35 + jwt).replacement == '[redacted:google_api_key][redacted:jwt]'
+
+    @pytest.mark.parametrize(
+        ('pattern', 'expected'),
+        [(r'[a-z]+', '[redacted:word]'), ('.', '[redacted:word]' * 5)],
+        ids=['word', 'char'],
+    )
+    def test_a_placeholder_is_never_redacted_again(self, pattern: str, expected: str):
+        """A pattern that matches the placeholder's own text must not nest placeholders on a later pass."""
+        assert secret_data(only=['jwt'], extra={'word': pattern})('hello').replacement == expected
+
+    def test_an_empty_placeholder_leaves_no_opaque_gap(self):
+        """Deleting `X` joins `secret`, which the next pass must still see across the deletion point."""
+        detector = secret_data(only=['jwt'], extra={'x': 'X', 'word': 'secret'}, placeholder='')
+        assert detector('secXret').replacement == ''
+
+    def test_an_empty_match_is_not_redacted(self):
+        assert secret_data(only=[], extra={'empty': 'q*'})('abc').action == 'allow'
+
+    def test_personal_data_sees_through_a_hidden_character(self):
+        assert redact_personal_data('mail ann\u200b@example.com').replacement == 'mail [redacted:email]'
+
+
 class TestForText:
     """A text detector meeting a value that is not text."""
 

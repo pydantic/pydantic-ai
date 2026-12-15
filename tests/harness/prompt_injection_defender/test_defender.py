@@ -25,6 +25,7 @@ from pydantic_ai.messages import (
     ToolReturnPart,
     UserContent,
 )
+from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import RunContext, ToolDefinition
 from pydantic_ai.usage import RunUsage
@@ -546,6 +547,75 @@ async def test_agent_passes_clean_result_through() -> None:
     result = await agent.run('go')
     returns = [p for m in result.all_messages() for p in m.parts if isinstance(p, ToolReturnPart)]
     assert returns[0].content == {'body': 'quarterly numbers'}
+
+
+async def test_agent_warns_about_a_listed_tool_the_run_never_had() -> None:
+    agent: Agent[None, str] = Agent(
+        TestModel(call_tools=['fetch']), capabilities=[PromptInjectionDefender(tools=['fetch_url'])]
+    )
+
+    @agent.tool_plain
+    def fetch() -> dict[str, str]:
+        return {'body': INJECTION}
+
+    with pytest.warns(UserWarning, match=r"`PromptInjectionDefender\(tools=\.\.\.\)` names 'fetch_url'"):
+        await agent.run('go')
+
+
+async def test_the_run_span_records_the_matched_call_count() -> None:
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    agent: Agent[None, str] = Agent(
+        TestModel(call_tools=['fetch', 'other']), capabilities=[PromptInjectionDefender(tools=['fetch'])]
+    )
+    agent.instrument = InstrumentationSettings(tracer_provider=provider)
+
+    @agent.tool_plain
+    def fetch() -> str:
+        return 'quarterly numbers'
+
+    @agent.tool_plain
+    def other() -> str:
+        return 'unscanned'
+
+    await agent.run('go')
+    await agent.run('go')
+    counts = [
+        (span.attributes or {})['pydantic_ai.prompt_injection.matched_calls']
+        for span in exporter.get_finished_spans()
+        if span.name == 'prompt_injection coverage'
+    ]
+    assert counts == [1, 1], 'each run counts its own matches'
+
+
+async def test_runs_share_the_classifier_probe_and_a_clean_run_skips_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    probed: list[str] = []
+    find_spec = importlib.util.find_spec
+
+    def recording(name: str) -> object:
+        probed.append(name)
+        return find_spec(name)
+
+    monkeypatch.setitem(sys.modules, 'tokenizers', None)
+    monkeypatch.setattr(onnx_classifier, '_session_cache', {})
+    monkeypatch.setattr(importlib.util, 'find_spec', recording)
+
+    def agent_with(defender: PromptInjectionDefender[object]) -> Agent[object, str]:
+        agent: Agent[object, str] = Agent(TestModel(call_tools=['fetch']), capabilities=[defender])
+
+        @agent.tool_plain
+        def fetch() -> dict[str, str]:
+            return {'body': 'quarterly numbers'}
+
+        return agent
+
+    await agent_with(PromptInjectionDefender()).run('go')
+    assert 'onnxruntime' not in probed, 'a pattern-only run never searches the import path'
+    classifying = agent_with(PromptInjectionDefender(PromptDefense(block_high_risk=True)))
+    await classifying.run('go')
+    await classifying.run('go')
+    assert probed.count('onnxruntime') == 1, 'per-run copies share the probe'
 
 
 # --- Durable execution ------------------------------------------------------
