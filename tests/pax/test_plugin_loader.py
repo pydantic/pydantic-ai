@@ -34,7 +34,9 @@ from pydantic_ai_pax.plugins import (
     LiveSession,
     NoSettings,
     Plugin,
+    PluginError,
     PluginHost,
+    PluginSettingsError,
     SessionCatalog,
     SessionEnd,
     SessionStart,
@@ -44,7 +46,7 @@ from pydantic_ai_pax.plugins import (
     load_plugin,
     loader as loader_module,
 )
-from pydantic_ai_pax.plugins.loader import TURN_NOTICE, PluginError, PluginLoader, PluginSettingsError
+from pydantic_ai_pax.plugins.loader import TURN_NOTICE, PluginLoader
 from pydantic_ai_pax.plugins.menus import SettingsMenu
 from pydantic_ai_pax.plugins.process_plugins import ProcessPlugins, handling
 
@@ -791,6 +793,16 @@ async def test_plugins_catalog_edits_only_a_declared_menu_one_edit_at_a_time(tmp
     assert menu is not None and menu.source.current(menu.source.rows()[0]) == '7'
     await harness.loader.disable('declared')
     assert harness.loader.settings_menu('declared') is None
+
+
+async def test_an_unknown_plugin_is_a_lookup_error(tmp_path: Path) -> None:
+    harness = Harness(tmp_path)
+    assert harness.loader.settings_menu('missing') is None
+    for change in (harness.loader.enable, harness.loader.disable, harness.loader.reload):
+        with pytest.raises(LookupError, match=r'^Unknown plugin: missing$') as raised:
+            await change('missing')
+        # Still a `ValueError`, as it was, so `/plugins` shows it as a usage error.
+        assert isinstance(raised.value, ValueError)
 
 
 async def test_concurrent_unloads_end_a_plugin_once(tmp_path: Path) -> None:
@@ -1775,9 +1787,9 @@ async def test_a_process_plugin_follows_the_session_being_handled(
             host.send_input('typed')
             host.submit_prompt('submitted')
             host.interrupt()
-            calls.append(f'{host.workspace.name} {host.setting("theme")} {host.tasks} {host.idle}')
-            assert await host.resolve_model('chosen') == f'{host.workspace.name}:chosen'
-            assert host.model_settings('chosen') == {'temperature': 0.1 if host.workspace.name == 'a' else 0.2}
+            calls.append(f'{host.directory.name} {host.setting("theme")} {host.tasks} {host.idle}')
+            assert await host.resolve_model('chosen') == f'{host.directory.name}:chosen'
+            assert host.model_settings('chosen') == {'temperature': 0.1 if host.directory.name == 'a' else 0.2}
 
     Follows.__module__ = module.__name__
     module.__dict__['Follows'] = Follows
@@ -1821,7 +1833,7 @@ async def test_a_process_plugin_follows_the_session_being_handled(
         assert await live.plugin.host.resolve_model('chosen') == 'a:chosen'
         assert live.plugin.host.model_settings('chosen') == {'temperature': 0.1}
     other = process.live.get('b')
-    assert (other.running, other.workspace, other.tasks, other.sessions) == (True, tmp_path / 'b', None, None)
+    assert (other.running, other.directory, other.tasks, other.sessions) == (True, tmp_path / 'b', None, None)
     assert a.live_session.idle and not other.idle
     assert live.plugin.host.idle and not live.plugin.host.process_idle, 'a is idle, b is not'
     assert other.conversation is not a.live_session.conversation and other.status is not a.live_session.status
@@ -1868,14 +1880,14 @@ def _routing_plugin(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, seen: list[
 
         @classmethod
         def from_host(cls, host: PluginHost[None]) -> 'Routes':
-            seen.append(f'build {host.workspace.name}')
+            seen.append(f'build {host.directory.name}')
             return super().from_host(host)
 
         async def prepare(self) -> None:
-            seen.append(f'prepare {self.host.workspace.name}')
+            seen.append(f'prepare {self.host.directory.name}')
 
         def get_commands(self) -> list[Command]:
-            seen.append(f'collect {self.host.workspace.name}')
+            seen.append(f'collect {self.host.directory.name}')
             return []
 
     Routes.__module__ = module.__name__
@@ -2104,7 +2116,7 @@ async def test_repo_context_walks_up_to_the_nearest_listed_root(
         console=Console(file=io.StringIO()),
         settings={'walk_up': True},
         setting=values.__getitem__,
-        workspace=lambda: workspace,
+        directory=lambda: workspace,
     )
     model = TestModel(call_tools=[])
     await Agent(model, deps_type=type(None), capabilities=load_plugin(RepoContextPlugin, host).capabilities).run(
@@ -2405,7 +2417,7 @@ async def test_repo_context_loads_user_global_files_before_repo_and_supports_opt
         console=Console(file=io.StringIO()),
         settings={'inventory_tool': True},
         setting=lambda key: store.load().model_dump()[SETTING_FIELDS[key]],
-        workspace=lambda: workspace,
+        directory=lambda: workspace,
     )
     loaded = load_plugin(RepoContextPlugin, host)
 
@@ -2494,7 +2506,7 @@ async def test_repo_context_loads_user_global_files_before_repo_and_supports_opt
         console=Console(file=io.StringIO()),
         settings={'global_files': False},
         setting=lambda key: store.load().model_dump()[SETTING_FIELDS[key]],
-        workspace=lambda: workspace,
+        directory=lambda: workspace,
     )
     loaded_off = load_plugin(RepoContextPlugin, host_off)
     model_plugin_off = TestModel(call_tools=[])
@@ -2515,7 +2527,7 @@ async def test_repo_context_loads_user_global_files_before_repo_and_supports_opt
         console=Console(file=io.StringIO()),
         settings={},
         setting=empty_settings.__getitem__,
-        workspace=lambda: workspace,
+        directory=lambda: workspace,
     )
     loaded_default = load_plugin(RepoContextPlugin, host_default)
     model_default = TestModel(call_tools=[])

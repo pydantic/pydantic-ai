@@ -871,7 +871,7 @@ class TestWorkspaceMount:
             console=Console(file=io.StringIO()),
             settings=table,
             session_id=lambda: 'session-1',
-            workspace=lambda: tmp_path,
+            directory=lambda: tmp_path,
         )
         plugin = load_plugin(HooksPlugin, host)
         coder = Coder[None](unrestricted_filesystem=True, repo_context=False)
@@ -905,7 +905,7 @@ class TestWorkspaceMount:
             console=Console(file=io.StringIO()),
             settings=settings,
             session_id=lambda: 'session-1',
-            workspace=lambda: tmp_path,
+            directory=lambda: tmp_path,
             wake=lambda: True,
         )
         plugin = await prepare_plugin(plugin_type, host)

@@ -35,25 +35,30 @@ from pydantic_ai.exceptions import SkipToolExecution
 from pydantic_ai.messages import ModelMessage, ModelResponse, ToolCallPart
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai_harness.computer_use import ActionsPerformedEvent, ComputerUse, SupportsDisplay
+from pydantic_ai_pax.runtime.saved_metadata import saved_metadata
 from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.rendering.tool_output import terminal_text, tool_header
 
 _TYPE_PREVIEW_CHARS = 40
 """Maximum characters of a `type_text` action shown in a one-line summary."""
 
-COMPUTER_USE = 'clai2_computer_use'
+COMPUTER_USE = 'pax_computer_use'
 """`ModelResponse.metadata` key of a sandbox with a desktop: `True` while `/computer-use` is on, `False` once off.
 
 Pax's own, never sent to a model. `/workspace` and `/computer-use` save it on the response they record, and every
 later response in the sandbox carries it on, so a recent response says both, even after compaction. A turn cut off
 mid-stream keeps a response without it, as core records that one without `after_model_request`.
 """
+FORMER_COMPUTER_USE = 'clai2_computer_use'
+"""`COMPUTER_USE` in histories saved before the `pax_` name."""
 
 
 def computer_use_state(messages: Sequence[ModelMessage]) -> bool | None:
     """`COMPUTER_USE` on the history's latest response that has it: `None` when its sandbox has no desktop."""
     for message in reversed(messages):
-        if isinstance(message, ModelResponse) and isinstance(state := (message.metadata or {}).get(COMPUTER_USE), bool):
+        if isinstance(message, ModelResponse) and isinstance(
+            state := saved_metadata(message.metadata, COMPUTER_USE, FORMER_COMPUTER_USE), bool
+        ):
             return state
     return None
 
