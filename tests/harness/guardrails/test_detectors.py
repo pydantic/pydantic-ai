@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import json
+import re
 import time
+import unicodedata
 from collections.abc import Callable
+from typing import Literal
 
 import pytest
 from pydantic import BaseModel
@@ -557,6 +560,33 @@ class TestBlockedKeywords:
 _ANTHROPIC_KEY = 'sk-ant-api03-' + 'A' * 40
 
 
+class _RecordedNormalization:
+    """`unicodedata`, recording the text each NFKC normalization or check is given."""
+
+    def __init__(self) -> None:
+        self.inputs: list[str] = []
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(unicodedata, name)
+
+    def normalize(self, form: Literal['NFC', 'NFD', 'NFKC', 'NFKD'], text: str) -> str:
+        if form == 'NFKC':
+            self.inputs.append(text)
+        return unicodedata.normalize(form, text)
+
+    def is_normalized(self, form: Literal['NFC', 'NFD', 'NFKC', 'NFKD'], text: str) -> bool:
+        self.inputs.append(text)
+        return unicodedata.is_normalized(form, text)
+
+
+def _longest_non_starter_run(text: str) -> int:
+    longest = run = 0
+    for char in unicodedata.normalize('NFKD', text):
+        run = run + 1 if unicodedata.combining(char) else 0
+        longest = max(longest, run)
+    return longest
+
+
 class TestUnicodeEvasion:
     """Detectors match text as a reader sees it, and a redaction takes the original span (#17742).
 
@@ -645,6 +675,36 @@ class TestUnicodeEvasion:
 
     def test_personal_data_sees_through_a_hidden_character(self):
         assert redact_personal_data('mail ann\u200b@example.com').replacement == 'mail [redacted:email]'
+
+    @pytest.mark.parametrize('marks', ['\u0301\u0316', '\u0f73'], ids=['combining-marks', 'decomposing-to-marks'])
+    def test_nfkc_never_gets_more_than_30_non_starters_in_a_row(self, marks: str, monkeypatch: pytest.MonkeyPatch):
+        """NFKC orders and composes a run of non-starters in quadratic time, so folding caps each run first (#18284)."""
+        normalized = _RecordedNormalization()
+        monkeypatch.setattr('pydantic_ai_harness._unicode_fold.unicodedata', normalized)
+        text = 'a' + marks * 50
+        redact_secrets(text)
+        blocked_keywords(['Atlas'])(text)
+
+        assert normalized.inputs
+        assert max(map(_longest_non_starter_run, normalized.inputs)) <= 30
+
+    def test_a_keyword_before_a_long_run_of_combining_marks_is_found_and_redacted_with_them(self):
+        text = '\uff21\uff54\u200b\uff4c\uff41\uff53' + '\u0316' * 40 + ' ships'
+        assert blocked_keywords(['Atlas'], whole_words=True)(text).action == 'block'
+        assert secret_data(only=[], extra={'name': 'Atlas'})(text).replacement == '[redacted:name] ships'
+
+    @pytest.mark.parametrize(('marks', 'action'), [(29, 'block'), (30, 'allow')])
+    def test_a_mark_past_the_thirtieth_non_starter_does_not_compose(self, marks: int, action: str):
+        """Unicode's Stream-Safe Text Format ends a run at 30 non-starters, so the acute accent here stays apart."""
+        text = 'cafe' + '\u0316' * marks + '\u0301'
+        assert blocked_keywords(['caf\u00e9'])(text).action == action
+
+    def test_a_redaction_sees_the_run_capped_where_matching_does(self):
+        """U+0F73 decomposes to two non-starters, so the cap goes before U+0316, which therefore stays last."""
+        text = 'x\u0334\u0f73' + '\u0301' * 27 + '\u0316'
+        folded = 'x\u0334\u0f71\u0f72' + '\u0301' * 27 + '\u0316'
+        assert blocked_keywords([folded])(text).action == 'block'
+        assert secret_data(only=[], extra={'run': re.escape(folded)})(text).replacement == '[redacted:run]'
 
 
 class TestForText:

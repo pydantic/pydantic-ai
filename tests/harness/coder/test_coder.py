@@ -13,6 +13,7 @@ import subprocess
 import sys
 import warnings
 from collections.abc import AsyncIterator
+from dataclasses import replace
 from pathlib import Path
 from typing import NoReturn
 
@@ -50,6 +51,7 @@ from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.usage import RequestUsage, UsageLimits
 from pydantic_ai.workspaces import (
     AuthorityWorkspace,
+    FileEntry,
     LocalWorkspaceBackend,
     ReadOnlyWorkspace,
     Workspace,
@@ -68,6 +70,7 @@ from pydantic_ai_harness.sub_agents import DynamicAgents, SubAgents, TaskControl
 from pydantic_ai_harness.tool_output_limits import ToolOutputLimits
 from pydantic_ai_harness.wrap_up_at_limits import WrapUpAtLimits, wrapped_up_by
 from tests.harness._authority import untrusted
+from tests.harness._bundled_skills import shrink_bundled_skills_budget
 from tests.harness._strict_requests import PROVIDERS, capturing_model, strict_tools
 from tests.workspace_fakes import FakeWorkspace, FilesystemOnlyWorkspaceBackend
 
@@ -478,6 +481,21 @@ async def test_coder_bundled_skills_allow_intra_workspace_symlinks(tmp_path: Pat
     assert instructions.count('- review: Project review.') == 1
 
 
+class _ReadRecordingBackend(LocalWorkspaceBackend):
+    def __init__(self, root: Path, *, sizes: bool = True) -> None:
+        super().__init__(root)
+        self.sizes = sizes
+        self.read_paths: list[str] = []
+
+    async def read_bytes(self, path: str) -> bytes:
+        self.read_paths.append(path)
+        return await super().read_bytes(path)
+
+    async def stat(self, path: str) -> FileEntry:
+        entry = await super().stat(path)
+        return entry if self.sizes or entry.is_dir else replace(entry, size=None)
+
+
 async def test_coder_bundled_skills_skip_oversized_skill_files_before_reading(tmp_path: Path) -> None:
     _write_skill(tmp_path / '.agents' / 'skills', 'good', 'Valid skill.')
     huge_dir = tmp_path / '.agents' / 'skills' / 'huge'
@@ -487,22 +505,120 @@ async def test_coder_bundled_skills_skip_oversized_skill_files_before_reading(tm
         handle.write(b'---\ndescription: Huge.\n---\n\n')
         handle.truncate(1024 * 1024 + 1)
 
-    class CountingBackend(LocalWorkspaceBackend):
-        def __init__(self, root: Path) -> None:
-            super().__init__(root)
-            self.read_paths: list[str] = []
-
-        async def read_bytes(self, path: str) -> bytes:
-            self.read_paths.append(path)
-            return await super().read_bytes(path)
-
-    backend = CountingBackend(tmp_path)
+    backend = _ReadRecordingBackend(tmp_path)
     with pytest.warns(UserWarning, match=r'huge/SKILL\.md is 1,048,577 bytes, over the 1,048,576-byte limit\.'):
         instructions, _ = await _first_request(backend)
 
     assert '- good: Valid skill.' in instructions
     assert 'huge' not in instructions
     assert not any(path.endswith('huge/SKILL.md') for path in backend.read_paths)
+
+
+def _write_sized_skill(library: Path, name: str, size: int) -> None:
+    (library / name).mkdir(parents=True)
+    head = b'---\ndescription: A skill.\n---\n\n'
+    (library / name / 'SKILL.md').write_bytes(head + b'x' * (size - len(head)))
+
+
+async def test_coder_bundled_skills_look_at_a_limited_number_of_skill_directories(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    shrink_bundled_skills_budget(monkeypatch, skill_directories=2)
+    for name in ('a', 'b', 'c'):
+        _write_skill(tmp_path / '.agents' / 'skills', name, 'A skill.')
+    _write_skill(tmp_path / '.claude' / 'skills', 'other', 'A skill.')
+    [bundled] = _bound_skills(Coder[None]())
+
+    catalog = await bundled.load(LocalWorkspaceBackend(tmp_path))
+
+    assert [skill.name for skill in catalog.skills] == ['a', 'b']
+    assert [(entry.reason, entry.message) for entry in catalog.skipped] == [
+        (
+            'invalid',
+            f'Skipping the rest of {tmp_path}/{library}: bundled discovery looks at 2 skill directories at most.',
+        )
+        for library in ('.agents/skills', '.claude/skills')
+    ]
+
+
+async def test_coder_bundled_skills_read_a_symlinked_library_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    shrink_bundled_skills_budget(monkeypatch, skill_directories=2)
+    for name in ('a', 'b'):
+        _write_skill(tmp_path / '.agents' / 'skills', name, 'A skill.')
+    (tmp_path / '.claude').mkdir()
+    (tmp_path / '.claude' / 'skills').symlink_to(tmp_path / '.agents' / 'skills', target_is_directory=True)
+    [bundled] = _bound_skills(Coder[None]())
+    backend = _ReadRecordingBackend(tmp_path)
+
+    catalog = await bundled.load(backend)
+
+    assert [skill.name for skill in catalog.skills] == ['a', 'b']
+    assert catalog.skipped == ()
+    assert len(backend.read_paths) == 2
+
+
+async def test_coder_bundled_skills_read_a_duplicate_name_once(tmp_path: Path) -> None:
+    _write_skill(tmp_path / '.agents' / 'skills', 'review', 'Review.')
+    _write_skill(tmp_path / '.claude' / 'skills', 'review', 'Review.')
+    [bundled] = _bound_skills(Coder[None]())
+    backend = _ReadRecordingBackend(tmp_path)
+
+    catalog = await bundled.load(backend)
+
+    assert [skill.name for skill in catalog.skills] == ['review']
+    assert catalog.skipped == ()
+    assert len(backend.read_paths) == 2
+
+
+@pytest.mark.parametrize('sizes', [True, False], ids=['sized', 'sizeless'])
+async def test_coder_bundled_skills_cap_total_bytes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sizes: bool
+) -> None:
+    """Every byte read counts, a rejected oversized file included; a file of unknown size is checked once read."""
+    shrink_bundled_skills_budget(monkeypatch, total_bytes=350, skill_bytes=120)
+    library = tmp_path / '.agents' / 'skills'
+    _write_sized_skill(library, 'a-huge', 121)
+    for index in range(4):
+        _write_sized_skill(library, f's{index}', 100)
+    [bundled] = _bound_skills(Coder[None]())
+    backend = _ReadRecordingBackend(tmp_path, sizes=sizes)
+
+    catalog = await bundled.load(backend)
+
+    if sizes:
+        # Sizes are known before reading: the oversized file is never read, so three others fit.
+        assert [skill.name for skill in catalog.skills] == ['s0', 's1', 's2']
+        skipped, unread = ['a-huge', 's3'], ['a-huge', 's3']
+    else:
+        # The oversized file is read and counted, so `s2` passes the total once read, and `s3` is not read.
+        assert [skill.name for skill in catalog.skills] == ['s0', 's1']
+        skipped, unread = ['a-huge', 's2', 's3'], ['s3']
+    paths = {name: f'{library}/{name}/SKILL.md' for name in skipped}
+    assert [(entry.reason, entry.message) for entry in catalog.skipped] == [
+        ('invalid', f'Skipping {paths["a-huge"]}: {paths["a-huge"]} is 121 bytes, over the 120-byte limit.'),
+        *(
+            ('invalid', f'Skipping {paths[name]}: reading it would pass the 350-byte limit on all skills.')
+            for name in skipped[1:]
+        ),
+    ]
+    assert not {f'{library}/{name}/SKILL.md' for name in unread} & set(backend.read_paths)
+
+
+async def test_coder_bundled_skills_skip_oversized_frontmatter(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    shrink_bundled_skills_budget(monkeypatch, frontmatter_bytes=64)
+    _write_skill(tmp_path / '.agents' / 'skills', 'short', 'A skill.')
+    _write_skill(tmp_path / '.agents' / 'skills', 'wordy', 'x' * 100)
+    [bundled] = _bound_skills(Coder[None]())
+
+    catalog = await bundled.load(LocalWorkspaceBackend(tmp_path))
+
+    wordy = f'{tmp_path}/.agents/skills/wordy/SKILL.md'
+    assert [skill.name for skill in catalog.skills] == ['short']
+    assert [(entry.reason, entry.message) for entry in catalog.skipped] == [
+        ('invalid', f'Skipping {wordy}: {wordy} has 113 bytes of frontmatter, over the 64-byte limit.')
+    ]
 
 
 async def test_coder_uses_a_given_sub_agents_in_place_of_the_bundled_one(tmp_path: Path) -> None:
