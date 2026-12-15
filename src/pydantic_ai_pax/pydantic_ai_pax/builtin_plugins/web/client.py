@@ -10,7 +10,7 @@ The token goes in a header for API calls and in the WebSocket's query, with the 
 the `Host` and `Origin`, as `app.Guard` requires. Nothing here prints or logs it.
 """
 
-from collections.abc import AsyncGenerator, AsyncIterator, Sequence
+from collections.abc import AsyncGenerator, AsyncIterator, Collection, Sequence
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass
 from types import TracebackType
@@ -31,6 +31,7 @@ from pydantic_ai_pax.builtin_plugins.web.protocol import (
     Dialog,
     DialogClosed,
     DialogOpened,
+    DialogShown,
     Item,
     ItemLog,
     ItemMessage,
@@ -39,6 +40,8 @@ from pydantic_ai_pax.builtin_plugins.web.protocol import (
     QuestionAsked,
     QuestionClosed,
     Questions,
+    QueueChanged,
+    QueuedItem,
     ServerMessage,
     SessionInfo,
     Snapshot,
@@ -47,6 +50,7 @@ from pydantic_ai_pax.builtin_plugins.web.protocol import (
     TurnEnded,
     TurnStarted,
 )
+from pydantic_ai_pax.commands import expand_bare_command, is_command_input
 
 _MESSAGE: TypeAdapter[ServerMessage] = TypeAdapter(ServerMessage)
 _SNAPSHOT = TypeAdapter(Snapshot)
@@ -197,15 +201,21 @@ class _Sent:
 
     command: bool
     """A `/command`, which ends without a turn."""
+    listed: str | None = None
+    """Its ID in the server's queue, once listed there."""
+    left: bool = False
+    """Out of the server's queue again: started, removed, or steered into the running turn."""
 
 
 class SessionView:
     """One Pax's session as its page follows it, kept current by `follow` from the client's messages.
 
     Prompts and commands sent through `send` count as queued until their turn starts or the command ends,
-    so `wait` right after `send` waits for that turn, not for a session that has not started it yet. The
-    server says a command ended only with `PluginsChanged`, which a plugin panel edit also sends, so a
-    command sent while another page edits plugins may count as ended early.
+    so `wait` right after `send` waits for that turn, not for a session that has not started it yet. One
+    the server's queue listed and then dropped without starting, removed or steered into the running turn,
+    stops counting once that turn or command ends, or on a new `Snapshot`. The server says a command ended
+    only with `PluginsChanged`, which a plugin panel edit also sends, so a command sent while another page
+    edits plugins may count as ended early.
     """
 
     def __init__(self, client: SessionClient) -> None:
@@ -218,10 +228,13 @@ class SessionView:
         """How the last turn ended, and what it used."""
         self.notices: list[Notice] = []
         """`/command` results and other lines, oldest first."""
+        self.queue: list[QueuedItem] = []
+        """The input the server holds for after the running turn or command, oldest first."""
         self.closed = False
         self._log = ItemLog()
         self._queued: list[_Sent] = []
-        """Sent and not yet started, oldest first."""
+        """Sent, and neither listed in `queue` nor started yet, oldest first."""
+        self._turn_from: int | None = None
         self._changed = anyio.Event()
         self._ready = anyio.Event()
 
@@ -229,6 +242,11 @@ class SessionView:
     def items(self) -> list[Item]:
         """The session's transcript, its running turn included."""
         return list(self._log.items.values())
+
+    @property
+    def turn_items(self) -> list[Item]:
+        """The items since the last turn this view saw start, or the whole transcript before it saw one."""
+        return self.items[self._turn_from or 0 :]
 
     async def follow(self) -> None:
         """Apply every message until the connection ends; run it in a task while using the view."""
@@ -249,31 +267,36 @@ class SessionView:
         """Change the view as the page changes on `message`."""
         match message:
             case Snapshot():
-                self.session, self.running = message.session, message.running
+                self.session, self.running, self.queue = message.session, message.running, message.queue
+                self._queued.clear()
+                self._turn_from = None
                 self.questions = {questions.id: questions for questions in message.questions}
                 self.dialogs = {dialog.id: dialog for dialog in message.dialogs}
                 self._log.clear()
                 self._log.items.update((item.id, item) for item in message.items if isinstance(item, Item))
                 self._ready.set()
             case TurnStarted():
-                self.running = True
-                self._dequeue(command=False)
-                if message.item is not None:
-                    self._log.items[message.item.id] = message.item
+                self._start(message.item)
             case TurnEnded():
                 self.running, self.last_turn = False, message
+                self._drop_left()
             case QuestionAsked():
                 self.questions[message.questions.id] = message.questions
             case QuestionClosed():
                 self.questions.pop(message.id, None)
             case DialogOpened():
                 self.dialogs[message.dialog.id] = message.dialog
+            case DialogShown() if message.id in self.dialogs:
+                self.dialogs[message.id].shown = message.text
             case DialogClosed():
                 self.dialogs.pop(message.id, None)
             case Notice():
                 self.notices.append(message)
+            case QueueChanged():
+                self._list(message.queue)
             case PluginsChanged():
                 self._dequeue(command=True)  # The page hears this once every command ends.
+                self._drop_left()
             case TitleChanged():
                 if self.session is not None:
                     self.session.title = message.title
@@ -283,13 +306,39 @@ class SessionView:
         self._changed.set()
         self._changed = anyio.Event()
 
+    def _start(self, prompt: Item | None) -> None:
+        self.running, self._turn_from = True, len(self._log.items)
+        self._dequeue(command=False)
+        if prompt is not None:
+            self._log.items[prompt.id] = prompt
+
     def _dequeue(self, *, command: bool) -> None:
-        if self._queued and self._queued[0].command is command:
-            self._queued.pop(0)
+        # A command such as `/compact` may start ahead of prompts sent before it.
+        waiting = [sent for sent in self._queued if sent.command is command and (sent.left or sent.listed is None)]
+        sent = next((sent for sent in waiting if sent.left), waiting[0] if waiting else None)
+        if sent is not None:
+            self._queued.remove(sent)
+
+    def _list(self, queue: list[QueuedItem]) -> None:
+        """Match the server's newly queued inputs to those sent here, and mark the ones it no longer holds."""
+        known = {item.id for item in self.queue}
+        for item in queue:
+            if item.id in known:
+                continue
+            sent = next((s for s in self._queued if s.listed is None and s.command is (item.kind == 'command')), None)
+            if sent is not None:
+                sent.listed = item.id
+        ids = {item.id for item in queue}
+        for sent in self._queued:
+            sent.left = sent.left or (sent.listed is not None and sent.listed not in ids)
+        self.queue = queue
+
+    def _drop_left(self) -> None:
+        self._queued = [sent for sent in self._queued if not sent.left]
 
     async def send(self, text: str) -> None:
         """Enter a prompt or `/command`, counted as queued until it starts."""
-        sent = _Sent(command=text.strip().startswith('/'))
+        sent = _Sent(command=is_command_input(expand_bare_command(text.strip())))
         self._queued.append(sent)
         try:
             await self.client.send(text)
@@ -309,15 +358,24 @@ class SessionView:
         await self.client.answer_dialog(dialog_id, value)
         self.dialogs.pop(dialog_id, None)
 
-    async def wait(self, *, timeout: float) -> WaitOutcome:
-        """Wait up to `timeout` seconds until no turn runs or is queued, or something is asked."""
+    async def wait(self, *, timeout: float, ignoring: Collection[str] = ()) -> WaitOutcome:
+        """Wait up to `timeout` seconds until no turn runs or input is queued, or something is asked.
+
+        The question requests whose IDs are in `ignoring` do not count as asked, but while one is open the
+        outcome is not `'idle'`: something still waits for its answer.
+        """
         with anyio.move_on_after(timeout):
             while True:
                 if self.closed:
                     return 'closed'
-                if self.questions or self.dialogs:
+                if any(request not in ignoring for request in self.questions) or self.dialogs:
                     return 'asking'
-                if not self.running and not self._queued:
+                if (
+                    not self.running
+                    and not self._queued
+                    and not self.queue
+                    and not any(request in ignoring for request in self.questions)
+                ):
                     return 'idle'
                 await self._changed.wait()
         return 'timeout'

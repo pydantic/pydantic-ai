@@ -1,7 +1,7 @@
 # Declarative plugins
 
 Design note for the `Plugin` base class in `pydantic_ai_pax.plugins`. `PLUGINS.md`
-is the user contract; this note records why the API has its shape.
+and `docs/writing-plugins.md` are the user contract; this note records why the API has its shape.
 
 ## Before: registration inside `activate(host)`
 
@@ -52,7 +52,7 @@ overrides only what it needs, and the agent asks for each contribution.
 |---|---|
 | constructor arguments | `Plugin[Settings]`, validated from the saved JSON into `self.settings` |
 | `get_toolset()`, `get_instructions()`, ... | `get_capabilities()`, `get_commands()`, `get_status_segments()`, `get_spinners()`, `get_model_providers()`, `get_logins()` |
-| `before_run`, `after_tool_execute`, ... | `on_session_start`, `on_session_end`, `on_turn_start`, `on_turn_end`, `on_conversation_changed`, `on_command_end`, `on_plugin_load_failed`, `on_task_progress`, `on_fork_end`, `on_install_progress` |
+| `before_run`, `after_tool_execute`, ... | `on_session_start`, `on_session_end`, `on_turn_start`, `on_turn_end`, `on_conversation_changed`, `on_conversation_deleted`, `on_history_replaced`, `on_command_end`, `on_plugin_load_failed`, `on_task_progress`, `on_fork_end`, `on_install_progress`, `on_transcript_selection` |
 | `@on_event(EventClass)` | `render(event)` for display; `@on_event` / `Hooks` inside `get_capabilities` for observing |
 | `RunContext` | `self.host`, a `PluginHost` holding the console, conversation, status, full screen, and saved settings, the prompt (`send_input`/`interrupt`/`complete`), the saved `sessions`, the session's `workspace`, and, for a process-scoped plugin, the `live` sessions |
 
@@ -66,7 +66,7 @@ class MyPlugin(Plugin[Settings]):
 
     async def on_session_start(self, event: SessionStart) -> None: ...
 
-    async def configure(self) -> str: ...
+    def settings_menu(self) -> SettingsMenu: ...
 ```
 
 The consequences:
@@ -86,8 +86,8 @@ The consequences:
   contribution is that capability, built from the settings JSON.
 - **Tests construct, not activate.** `load_plugin(PluginClass, host)` returns the
   same `LoadedPlugin` the loader builds. It is synchronous, so for a plugin with
-  `prepare` it raises `TypeError` naming the `from_host`, `await prepare()`,
-  `collect` sequence to use instead.
+  `prepare` it raises `TypeError` pointing at `await prepare_plugin(PluginClass, host)`,
+  which awaits `prepare` too.
 
 Startup load failures happen before an agent run, so core's `before_run` and other
 run hooks cannot report them. The loader delivers `PluginLoadFailed` through
@@ -108,6 +108,14 @@ terminal, such as the web UI, can show the same.
 reach the agent, and `on_command_end` fires once uv has finished, so `on_install_progress`
 tells plugins as it goes, such as the web UI, whose page has no terminal to watch.
 
+A mouse selection in the transcript is terminal input that no run sees, so
+`on_transcript_selection` is a Pax moment.
+
+Deleting a saved conversation in `/resume` or through `host.sessions.delete`, or claiming an
+explicit unused ID with `--session-id`, happens outside any agent run, so no core hook sees it.
+`on_conversation_deleted` lets a plugin that keeps state per conversation, such as `planning`,
+remove rows for that ID without teaching the shell about the plugin's storage.
+
 ## Scope: one instance per live session, or one per process
 
 The web UI keeps several sessions live in one Pax process, each with its own
@@ -125,7 +133,8 @@ and `workspaces` keeps one registry. Building those per session would open a sec
 server or reconfigure tracing under running sessions. `scope = 'process'` builds such
 a plugin once, by the first session that loads it, and joins it to every live session:
 
-- **`on_session_start` and `on_session_end` stay "load" and "unload".** They fire once
+- **`on_session_start` and `on_session_end` stay "load" and "unload".** `SessionStart.reason`
+  says why it loaded (`startup`, `enabled`, `reloaded`, `requested`). They fire once
   per instance, so for a process plugin once per process. Closing one session only
   detaches it there. It ends when unloaded, after every running turn that bound it, or
   when the last session closes.
@@ -134,10 +143,11 @@ a plugin once, by the first session that loads it, and joins it to every live se
   learns which session through `host.live.current()`, a context variable set around
   each dispatch, command, and run. A task started there inherits it.
 - **The host follows the handled session where that is the only sensible answer.**
-  `session_id`, `workspace`, `tasks`, `plugins`, `setting`, `send_input`,
-  `submit_prompt`, and `interrupt` resolve to `host.live.current()`, else to the
-  loading session, or the oldest live session once that one has closed. `conversation`, `status`, and `console` stay the loading session's;
-  `host.live` reaches the others. A second, per-session host object would have been an
+  Attributes that act on a session, such as `session_id`, `workspace`, and `send_input`, resolve to
+  `host.live.current()`, else to the loading session; the rest, such as `conversation`, `status`, and
+  `console`, are the loading session's, until it closes. [Several live
+  sessions](writing-plugins.md#several-live-sessions) lists each attribute, and what is detached while
+  no session holds the plugin. `host.live` reaches the others. A second, per-session host object would have been an
   alternative, but the existing `PluginHost` attributes already read lazily, so
   following the handled session kept one host and one plugin contract.
 - **`host.live` is only for process plugins.** A session plugin has its own session in
@@ -157,7 +167,7 @@ A declaration's `factory` resolves to a plugin class:
 - `module:Class`: that `Plugin` subclass, or a capability class wrapped as above.
 
 A factory that still resolves to an `activate(host)` function fails to load with
-an error pointing at "What a plugin declares" in `PLUGINS.md`, rather than being run
+an error pointing at "What a plugin declares" in `docs/writing-plugins.md`, rather than being run
 through a compatibility shim. `pydantic-ai-pax` is 0.x, whose minor releases may
 change APIs; it has shipped one release with `activate(host)`, every known plugin
 is in this repository and was ported, and a shim would have to keep the whole

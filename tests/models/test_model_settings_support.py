@@ -19,11 +19,12 @@ every probe aborts before a response. For the same reason it doesn't use the `re
 that records only path, body and headers on a live transport, while `timeout` is observable only in
 `Request.extensions` and the probe needs a `MockTransport` to fail the call without a network.
 
-`citations`, `tool_choice`, and `thinking` are excluded and stay hand-maintained, for different reasons:
+`citations` changes only requests that contain an inline document, a Web Fetch tool or, on Anthropic, a web search
+tool, so it is probed with a request carrying a text document (`DOCUMENT_PROMPT`) instead of the plain text request
+every other field uses. A model that maps the citations its API returns without being asked ignores the setting
+without declaring it (`Case.cites_unasked`); one that never produces citations declares it.
 
-- `citations` changes only requests that contain an inline document, a Web Fetch tool or, on Anthropic, a web search
-  tool, while this harness deliberately uses one plain text request for every model. The provider-specific tests
-  assert the request shapes for Anthropic, Bedrock, and xAI.
+`tool_choice`, `thinking`, and `cache` are excluded and stay hand-maintained, for different reasons:
 
 - `tool_choice` reaches every adapter through `resolve_tool_choice`, and the adapters that cannot
   express a named subset honor it by *filtering the tool list* instead (Cohere, Mistral). A payload
@@ -61,11 +62,11 @@ import re
 import textwrap
 import types
 import warnings
-from collections.abc import Awaitable, Callable, Iterable
+from collections.abc import Awaitable, Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Protocol, cast
 
 import httpx
 import httpx2
@@ -73,9 +74,11 @@ import pytest
 
 from pydantic_ai import UnsupportedSettingWarning, models
 from pydantic_ai.direct import model_request
-from pydantic_ai.messages import ModelRequest
+from pydantic_ai.messages import BinaryContent, ModelRequest, UserContent, UserPromptPart
 from pydantic_ai.models import Model, ModelRequestParameters
+from pydantic_ai.models.cloudflare_decisions import CloudflareDecisionsModel
 from pydantic_ai.models.system_one import SystemOneModel
+from pydantic_ai.providers.cloudflare import CloudflareProvider
 from pydantic_ai.providers.system_one import SystemOneProvider
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import ToolDefinition
@@ -86,18 +89,22 @@ from .conftest import anthropic_2023_06_01_client
 with try_import() as openai_available:
     from pydantic_ai.models.bedrock_mantle import BedrockMantleChatModel, BedrockMantleResponsesModel
     from pydantic_ai.models.cerebras import CerebrasModel
+    from pydantic_ai.models.cloudflare import CloudflareChatModel
     from pydantic_ai.models.crusoe import CrusoeModel
+    from pydantic_ai.models.deepseek import DeepSeekChatModel, DeepSeekResponsesModel
     from pydantic_ai.models.github_copilot import GitHubCopilotModel
     from pydantic_ai.models.ollama import OllamaModel
     from pydantic_ai.models.openai import OpenAIChatModel, OpenAIResponsesModel
     from pydantic_ai.models.openai_codex import OpenAICodexModel
     from pydantic_ai.models.openai_decisions import OpenAIDecisionsModel
     from pydantic_ai.models.openrouter import OpenRouterModel
+    from pydantic_ai.models.openrouter_decisions import OpenRouterDecisionsModel
     from pydantic_ai.models.snowflake import SnowflakeModel
     from pydantic_ai.models.zai import ZaiModel
     from pydantic_ai.providers.bedrock_mantle import BedrockMantleProvider
     from pydantic_ai.providers.cerebras import CerebrasProvider
     from pydantic_ai.providers.crusoe import CrusoeProvider
+    from pydantic_ai.providers.deepseek import DeepSeekProvider
     from pydantic_ai.providers.github_copilot import GitHubCopilotProvider
     from pydantic_ai.providers.ollama import OllamaProvider
     from pydantic_ai.providers.openai import OpenAIProvider
@@ -172,7 +179,7 @@ WARNED_SETTINGS = frozenset(
 )
 """The settings a model warns with `UnsupportedSettingWarning` about ignoring, rather than ignoring silently."""
 
-HAND_MAINTAINED = frozenset({'citations', 'tool_choice', 'thinking', 'thinking_summary', 'cache'})
+HAND_MAINTAINED = frozenset({'tool_choice', 'thinking', 'thinking_summary', 'cache'})
 """Fields a payload diff cannot adjudicate; see the module docstring."""
 
 FRAMEWORK_ENFORCED = frozenset({'request_timeout', 'first_event_timeout', 'framing_announcement'})
@@ -214,6 +221,20 @@ PROBE_TOOL = ToolDefinition(
 """OpenAI and Groq only send `parallel_tool_calls` when the request carries tools."""
 
 PROBE_KEY = 'probe-key'
+
+ProbePrompt = str | Sequence[UserContent]
+
+PROBE_PROMPT: ProbePrompt = 'probe'
+"""The plain text prompt every field but those in `DOCUMENT_PROBE_VALUES` is probed with."""
+
+DOCUMENT_PROMPT: ProbePrompt = (
+    'probe',
+    BinaryContent(b'Probe document.', media_type='text/plain', identifier='probe_document'),
+)
+"""The prompt `citations` is probed with: Anthropic and Bedrock only change a request that has a document to cite."""
+
+DOCUMENT_PROBE_VALUES: dict[str, tuple[object, ...]] = {'citations': (True,)}
+"""Like `PROBE_VALUES`, for the fields probed with `DOCUMENT_PROMPT` instead of `PROBE_PROMPT`."""
 
 
 def _field_docstrings() -> dict[str, str]:
@@ -358,13 +379,13 @@ async def _observe(model: Model, request: Awaitable[object]) -> Observed:
     )
 
 
-async def run_probe_request(model: Model, settings: ModelSettings) -> Observed:
+async def run_probe_request(model: Model, settings: ModelSettings, prompt: ProbePrompt = PROBE_PROMPT) -> Observed:
     """Make the one request the recorder is there to capture, swallowing its inevitable failure."""
     return await _observe(
         model,
         model_request(
             model,
-            [ModelRequest.user_text_prompt('probe')],
+            [ModelRequest(parts=[UserPromptPart(prompt)])],
             model_settings=settings,
             model_request_parameters=ModelRequestParameters(function_tools=[PROBE_TOOL]),
         ),
@@ -394,8 +415,12 @@ BEDROCK_VOLATILE = HTTP_VOLATILE | {
     'amz-sdk-request',
 }
 
-Probe = Callable[[ModelSettings], Awaitable[ProbeResult]]
-"""Takes the settings to probe with, returns the canonical payload the model sent (or `None`) and what it declared."""
+
+class Probe(Protocol):
+    """Takes the settings and prompt to probe with, returns the canonical payload the model sent (or `None`) and what
+    it declared."""
+
+    def __call__(self, settings: ModelSettings, prompt: ProbePrompt = PROBE_PROMPT, /) -> Awaitable[ProbeResult]: ...
 
 
 def _request_payload(
@@ -427,7 +452,7 @@ def _request_payload(
 def http_probe(build: Callable[[httpx2.AsyncClient], Model]) -> Probe:
     """Probe any model whose provider takes the preferred HTTPX2 `http_client`, recording the whole request."""
 
-    async def probe(settings: ModelSettings) -> ProbeResult:
+    async def probe(settings: ModelSettings, prompt: ProbePrompt = PROBE_PROMPT) -> ProbeResult:
         recorder = Recorder()
 
         def handle(request: httpx2.Request) -> httpx2.Response:
@@ -439,7 +464,7 @@ def http_probe(build: Callable[[httpx2.AsyncClient], Model]) -> Probe:
 
         client = httpx2.AsyncClient(transport=httpx2.MockTransport(handle))
         try:
-            observed = await run_probe_request(build(client), settings)
+            observed = await run_probe_request(build(client), settings, prompt)
         finally:
             await client.aclose()
         return ProbeResult(recorder.first, observed)
@@ -454,7 +479,7 @@ def legacy_http_probe(build: Callable[[httpx.AsyncClient], Model]) -> Probe:
     the migration warnings the migrated providers raise applies here.
     """
 
-    async def probe(settings: ModelSettings) -> ProbeResult:
+    async def probe(settings: ModelSettings, prompt: ProbePrompt = PROBE_PROMPT) -> ProbeResult:
         recorder = Recorder()
 
         def handle(request: httpx.Request) -> httpx.Response:
@@ -466,7 +491,7 @@ def legacy_http_probe(build: Callable[[httpx.AsyncClient], Model]) -> Probe:
 
         client = httpx.AsyncClient(transport=httpx.MockTransport(handle))
         try:
-            observed = await run_probe_request(build(client), settings)
+            observed = await run_probe_request(build(client), settings, prompt)
         finally:
             await client.aclose()
         return ProbeResult(recorder.first, observed)
@@ -477,7 +502,7 @@ def legacy_http_probe(build: Callable[[httpx.AsyncClient], Model]) -> Probe:
 def botocore_probe(build: Callable[[], BedrockConverseModel]) -> Probe:
     """Probe Bedrock through botocore's `before-send` event — there is no httpx client to inject."""
 
-    async def probe(settings: ModelSettings) -> ProbeResult:
+    async def probe(settings: ModelSettings, prompt: ProbePrompt = PROBE_PROMPT) -> ProbeResult:
         recorder = Recorder()
         model = build()
 
@@ -495,7 +520,7 @@ def botocore_probe(build: Callable[[], BedrockConverseModel]) -> Probe:
 
         for operation in ('Converse', 'ConverseStream'):
             model.client.meta.events.register_last(f'before-send.bedrock-runtime.{operation}', handle)
-        observed = await run_probe_request(model, settings)
+        observed = await run_probe_request(model, settings, prompt)
         return ProbeResult(recorder.first, observed)
 
     return probe
@@ -509,14 +534,14 @@ bedrock_probe = botocore_probe(
 )
 
 
-async def huggingface_probe(settings: ModelSettings) -> ProbeResult:
+async def huggingface_probe(settings: ModelSettings, prompt: ProbePrompt = PROBE_PROMPT) -> ProbeResult:
     """Probe HuggingFace at the SDK call — its provider rejects `http_client` outright."""
     recorder = MockHuggingFace(completions=[ProbeAborted()])
     model = HuggingFaceModel(
         'probe-model',
         provider=HuggingFaceProvider(api_key=PROBE_KEY, hf_client=cast(AsyncInferenceClient, recorder)),
     )
-    observed = await run_probe_request(model, settings)
+    observed = await run_probe_request(model, settings, prompt)
     return ProbeResult(
         canonical(recorder.chat_completion_kwargs[0]) if recorder.chat_completion_kwargs else None, observed
     )
@@ -525,9 +550,9 @@ async def huggingface_probe(settings: ModelSettings) -> ProbeResult:
 def xai_sdk_probe(build: Callable[[AsyncXaiClient], Model]) -> Probe:
     """Probe xAI at the SDK call — its transport is gRPC, so there is no HTTP request to read."""
 
-    async def probe(settings: ModelSettings) -> ProbeResult:
+    async def probe(settings: ModelSettings, prompt: ProbePrompt = PROBE_PROMPT) -> ProbeResult:
         recorder = MockXai(responses=[ProbeAborted()])
-        observed = await run_probe_request(build(cast(AsyncXaiClient, recorder)), settings)
+        observed = await run_probe_request(build(cast(AsyncXaiClient, recorder)), settings, prompt)
         return ProbeResult(canonical(recorder.chat_create_kwargs[0]) if recorder.chat_create_kwargs else None, observed)
 
     return probe
@@ -537,8 +562,12 @@ def xai_sdk_probe(build: Callable[[AsyncXaiClient], Model]) -> Probe:
 xai_probe = xai_sdk_probe(lambda client: XaiModel('grok-4.20-non-reasoning', provider=XaiProvider(xai_client=client)))
 
 
-async def mcp_sampling_probe(settings: ModelSettings) -> ProbeResult:
-    """Probe MCP sampling at the session call — the payload is an MCP message, not an HTTP request."""
+async def mcp_sampling_probe(settings: ModelSettings, prompt: ProbePrompt = PROBE_PROMPT) -> ProbeResult:
+    """Probe MCP sampling at the session call — the payload is an MCP message, not an HTTP request.
+
+    `MCPSamplingModel` raises on function tools before it sends anything, so the payload comes from a request without
+    tools, and the warnings from the request with one, since `parallel_tool_calls` only warns when there are function tools.
+    """
     recorder = Recorder()
 
     class _Session:
@@ -547,7 +576,11 @@ async def mcp_sampling_probe(settings: ModelSettings) -> ProbeResult:
             raise ProbeAborted
 
     model = MCPSamplingModel(session=cast(ServerSession, _Session()))
-    observed = await run_probe_request(model, settings)
+    await _observe(
+        model,
+        model_request(model, [ModelRequest(parts=[UserPromptPart(prompt)])], model_settings=settings),
+    )
+    observed = await run_probe_request(model, settings, prompt)
     return ProbeResult(recorder.first, observed)
 
 
@@ -558,7 +591,7 @@ def decision_probe(build: Callable[[httpx2.AsyncClient], Model]) -> Probe:
     `run_probe_request`, which carries `PROBE_TOOL` and no output tool, would never reach the wire.
     """
 
-    async def probe(settings: ModelSettings) -> ProbeResult:
+    async def probe(settings: ModelSettings, prompt: ProbePrompt = PROBE_PROMPT) -> ProbeResult:
         recorder = Recorder()
 
         def handle(request: httpx2.Request) -> httpx2.Response:
@@ -570,7 +603,7 @@ def decision_probe(build: Callable[[httpx2.AsyncClient], Model]) -> Probe:
 
         client = httpx2.AsyncClient(transport=httpx2.MockTransport(handle))
         try:
-            observed = await run_decision_probe_request(build(client), settings)
+            observed = await run_decision_probe_request(build(client), settings, prompt)
         finally:
             await client.aclose()
         return ProbeResult(recorder.first, observed)
@@ -578,7 +611,9 @@ def decision_probe(build: Callable[[httpx2.AsyncClient], Model]) -> Probe:
     return probe
 
 
-async def run_decision_probe_request(model: Model, settings: ModelSettings) -> Observed:
+async def run_decision_probe_request(
+    model: Model, settings: ModelSettings, prompt: ProbePrompt = PROBE_PROMPT
+) -> Observed:
     """Make a decision model's one request, swallowing its inevitable failure like `run_probe_request`."""
     output_tool = ToolDefinition(
         name='final_result', parameters_json_schema={'type': 'object', 'properties': {'ok': {'type': 'boolean'}}}
@@ -587,7 +622,7 @@ async def run_decision_probe_request(model: Model, settings: ModelSettings) -> O
         model,
         model_request(
             model,
-            [ModelRequest.user_text_prompt('probe')],
+            [ModelRequest(parts=[UserPromptPart(prompt)])],
             model_settings=settings,
             model_request_parameters=ModelRequestParameters(
                 output_mode='tool', output_tools=[output_tool], allow_text_output=False
@@ -616,6 +651,11 @@ class Case:
     marks: tuple[pytest.MarkDecorator, ...] = ()
     holds_without_sending: frozenset[str] = frozenset()
     """Settings the model doesn't send but doesn't declare it ignores either, because its output can't break them."""
+    cites_unasked: bool = False
+    """Whether the model maps the citations its API returns without being asked, so it ignores `citations` without
+    declaring it: `settings.py` says "Providers that always cite ignore this setting"."""
+    takes_documents: bool = True
+    """Whether the model can send `DOCUMENT_PROMPT`; one that can't is probed for `citations` with `PROBE_PROMPT`."""
 
 
 def _openai_chat(client: httpx2.AsyncClient) -> Model:
@@ -656,6 +696,16 @@ def _crusoe(client: httpx2.AsyncClient) -> Model:
     return CrusoeModel('openai/gpt-oss-120b', provider=CrusoeProvider(api_key=PROBE_KEY, http_client=client))
 
 
+def _deepseek_chat(client: httpx2.AsyncClient) -> Model:
+    # `deepseek-chat` doesn't think by default, so the sampling settings aren't dropped for reasoning.
+    return DeepSeekChatModel('deepseek-chat', provider=DeepSeekProvider(api_key=PROBE_KEY, http_client=client))
+
+
+def _deepseek_responses(client: httpx2.AsyncClient) -> Model:
+    # `deepseek-chat`, for the same reason as `_deepseek_chat`.
+    return DeepSeekResponsesModel('deepseek-chat', provider=DeepSeekProvider(api_key=PROBE_KEY, http_client=client))
+
+
 def _github_copilot(client: httpx2.AsyncClient) -> Model:
     # A GPT id: the Anthropic ids that reject sampling settings drop `temperature`/`top_p` before the wire.
     return GitHubCopilotModel('gpt-5.4', provider=GitHubCopilotProvider(api_key=PROBE_KEY, http_client=client))
@@ -673,7 +723,7 @@ def _openrouter(client: httpx2.AsyncClient) -> Model:
 
 def _snowflake(client: httpx2.AsyncClient) -> Model:
     return SnowflakeModel(
-        'llama3.1-70b', provider=SnowflakeProvider(account='probe', token=PROBE_KEY, http_client=client)
+        'openai-gpt-4.1', provider=SnowflakeProvider(account='probe', token=PROBE_KEY, http_client=client)
     )
 
 
@@ -737,8 +787,26 @@ def _system_one(client: httpx2.AsyncClient) -> Model:
     )
 
 
+def _cloudflare(client: httpx2.AsyncClient) -> Model:
+    return CloudflareDecisionsModel(
+        '@cf/cloudflare/clef-flash',
+        provider=CloudflareProvider(api_key=PROBE_KEY, account_id='probe-account', http_client=client),
+    )
+
+
+def _cloudflare_chat(client: httpx2.AsyncClient) -> Model:
+    return CloudflareChatModel(
+        '@cf/meta/llama-4-scout-17b-16e-instruct',
+        provider=CloudflareProvider(api_key=PROBE_KEY, account_id='probe-account', http_client=client),
+    )
+
+
 def _openai_decisions(client: httpx2.AsyncClient) -> Model:
     return OpenAIDecisionsModel('gpt-6-luna', provider=OpenAIProvider(api_key=PROBE_KEY, http_client=client))
+
+
+def _openrouter_decisions(client: httpx2.AsyncClient) -> Model:
+    return OpenRouterDecisionsModel('liquid/d1.2', provider=OpenRouterProvider(api_key=PROBE_KEY, http_client=client))
 
 
 DECISION_HOLDS_WITHOUT_SENDING = frozenset({'max_tokens', 'stop_sequences', 'parallel_tool_calls'})
@@ -750,8 +818,15 @@ CASES = [
         ('OpenAI', 'OpenAI Chat Completions'),
         http_probe(_openai_chat),
         _needs(openai_available, 'openai'),
+        cites_unasked=True,
     ),
-    Case('OpenAIResponsesModel', ('OpenAI',), http_probe(_openai_responses), _needs(openai_available, 'openai')),
+    Case(
+        'OpenAIResponsesModel',
+        ('OpenAI',),
+        http_probe(_openai_responses),
+        _needs(openai_available, 'openai'),
+        cites_unasked=True,
+    ),
     # `temperature`/`top_p` provoke the reasoning-model sampling warning, which the suite's
     # `filterwarnings = error` would otherwise turn into a request that never sends.
     Case(
@@ -759,6 +834,7 @@ CASES = [
         ('OpenAI Codex',),
         http_probe(_openai_codex),
         _needs(openai_available, 'openai') + (pytest.mark.filterwarnings('ignore:Sampling parameters.*:UserWarning'),),
+        cites_unasked=True,
     ),
     # ChatGPT plan usage runs on `OpenAIResponsesModel`, so it is probed as its own case.
     Case(
@@ -766,55 +842,139 @@ CASES = [
         ('OpenAI ChatGPT',),
         http_probe(_openai_chatgpt),
         _needs(openai_available, 'openai') + (pytest.mark.filterwarnings('ignore:Sampling parameters.*:UserWarning'),),
+        cites_unasked=True,
     ),
-    Case('CerebrasModel', ('Cerebras',), http_probe(_cerebras), _needs(openai_available, 'openai')),
-    Case('CrusoeModel', ('Crusoe',), http_probe(_crusoe), _needs(openai_available, 'openai')),
-    Case('GitHubCopilotModel', ('GitHub Copilot',), http_probe(_github_copilot), _needs(openai_available, 'openai')),
-    Case('OllamaModel', ('Ollama',), http_probe(_ollama), _needs(openai_available, 'openai')),
-    Case('OpenRouterModel', ('OpenRouter',), http_probe(_openrouter), _needs(openai_available, 'openai')),
-    Case('SnowflakeModel', ('Snowflake',), http_probe(_snowflake), _needs(openai_available, 'openai')),
-    Case('ZaiModel', ('Z.AI',), http_probe(_zai), _needs(openai_available, 'openai')),
+    Case('CerebrasModel', ('Cerebras',), http_probe(_cerebras), _needs(openai_available, 'openai'), cites_unasked=True),
+    Case('CrusoeModel', ('Crusoe',), http_probe(_crusoe), _needs(openai_available, 'openai'), cites_unasked=True),
+    Case(
+        'DeepSeekChatModel',
+        ('DeepSeek', 'DeepSeek Chat Completions'),
+        http_probe(_deepseek_chat),
+        _needs(openai_available, 'openai'),
+        cites_unasked=True,
+    ),
+    Case(
+        'DeepSeekResponsesModel',
+        ('DeepSeek',),
+        http_probe(_deepseek_responses),
+        _needs(openai_available, 'openai'),
+        cites_unasked=True,
+    ),
+    Case(
+        'GitHubCopilotModel',
+        ('GitHub Copilot',),
+        http_probe(_github_copilot),
+        _needs(openai_available, 'openai'),
+        cites_unasked=True,
+    ),
+    Case('OllamaModel', ('Ollama',), http_probe(_ollama), _needs(openai_available, 'openai'), cites_unasked=True),
+    Case(
+        'OpenRouterModel',
+        ('OpenRouter',),
+        http_probe(_openrouter),
+        _needs(openai_available, 'openai'),
+        cites_unasked=True,
+    ),
+    Case(
+        'SnowflakeModel', ('Snowflake',), http_probe(_snowflake), _needs(openai_available, 'openai'), cites_unasked=True
+    ),
+    Case('ZaiModel', ('Z.AI',), http_probe(_zai), _needs(openai_available, 'openai'), cites_unasked=True),
     Case(
         'BedrockMantleChatModel',
         ('Bedrock Mantle', 'Bedrock Mantle Chat Completions'),
         http_probe(_bedrock_mantle_chat),
         _needs(openai_available, 'openai'),
+        cites_unasked=True,
     ),
     Case(
         'BedrockMantleResponsesModel',
         ('Bedrock Mantle',),
         http_probe(_bedrock_mantle_responses),
         _needs(openai_available, 'openai'),
+        cites_unasked=True,
     ),
     Case('AnthropicModel', ('Anthropic',), http_probe(_anthropic), _needs(anthropic_available, 'anthropic')),
-    Case('GroqModel', ('Groq',), legacy_http_probe(_groq), _needs(groq_available, 'groq')),
+    Case('GroqModel', ('Groq',), legacy_http_probe(_groq), _needs(groq_available, 'groq'), takes_documents=False),
     Case('MistralModel', ('Mistral',), http_probe(_mistral), _needs(mistral_available, 'mistral')),
-    Case('CohereModel', ('Cohere',), legacy_http_probe(_cohere), _needs(cohere_available, 'cohere')),
+    Case(
+        'CohereModel',
+        ('Cohere',),
+        legacy_http_probe(_cohere),
+        _needs(cohere_available, 'cohere'),
+        takes_documents=False,
+    ),
     Case(
         'GoogleInteractionsModel',
         ('Google', 'Google Interactions'),
         http_probe(_google_interactions),
         _needs(google_available, 'google'),
+        cites_unasked=True,
     ),
-    Case('GoogleModel', ('Google', 'Google GenerateContent'), http_probe(_google), _needs(google_available, 'google')),
+    Case(
+        'GoogleModel',
+        ('Google', 'Google GenerateContent'),
+        http_probe(_google),
+        _needs(google_available, 'google'),
+        cites_unasked=True,
+    ),
     Case('BedrockConverseModel', ('Bedrock',), bedrock_probe, _needs(bedrock_available, 'bedrock')),
-    Case('HuggingFaceModel', ('HuggingFace',), huggingface_probe, _needs(huggingface_available, 'huggingface')),
+    Case(
+        'HuggingFaceModel',
+        ('HuggingFace',),
+        huggingface_probe,
+        _needs(huggingface_available, 'huggingface'),
+        takes_documents=False,
+    ),
     Case('XaiModel', ('xAI',), xai_probe, _needs(xai_available, 'xai')),
-    Case('MCPSamplingModel', ('MCP Sampling',), mcp_sampling_probe, _needs(mcp_available, 'mcp')),
+    Case(
+        'MCPSamplingModel', ('MCP Sampling',), mcp_sampling_probe, _needs(mcp_available, 'mcp'), takes_documents=False
+    ),
     Case(
         'TypeSafeModel',
         ('TypeSafe',),
         decision_probe(_typesafe),
         _needs(typesafe_available, 'typesafe-sdk'),
         DECISION_HOLDS_WITHOUT_SENDING,
+        takes_documents=False,
     ),
-    Case('SystemOneModel', ('System One',), decision_probe(_system_one), (), DECISION_HOLDS_WITHOUT_SENDING),
+    Case(
+        'SystemOneModel',
+        ('System One',),
+        decision_probe(_system_one),
+        (),
+        DECISION_HOLDS_WITHOUT_SENDING,
+        takes_documents=False,
+    ),
+    Case(
+        'CloudflareDecisionsModel',
+        ('Cloudflare Decisions',),
+        decision_probe(_cloudflare),
+        (),
+        DECISION_HOLDS_WITHOUT_SENDING,
+        takes_documents=False,
+    ),
+    Case(
+        'CloudflareChatModel',
+        ('Cloudflare',),
+        http_probe(_cloudflare_chat),
+        _needs(openai_available, 'openai'),
+        cites_unasked=True,
+    ),
     Case(
         'OpenAIDecisionsModel',
         ('OpenAI Decisions',),
         decision_probe(_openai_decisions),
         _needs(openai_available, 'openai'),
         DECISION_HOLDS_WITHOUT_SENDING,
+        takes_documents=False,
+    ),
+    Case(
+        'OpenRouterDecisionsModel',
+        ('OpenRouter Decisions',),
+        decision_probe(_openrouter_decisions),
+        _needs(openai_available, 'openai'),
+        DECISION_HOLDS_WITHOUT_SENDING,
+        takes_documents=False,
     ),
     Case(
         'GoogleDecisionsModel',
@@ -822,6 +982,7 @@ CASES = [
         decision_probe(_google_decisions),
         _needs(google_available, 'google'),
         DECISION_HOLDS_WITHOUT_SENDING,
+        takes_documents=False,
     ),
 ]
 
@@ -833,14 +994,19 @@ DOCUMENTED_NAMES = {name for names in SUPPORTED_BY_LISTS.values() for name in na
 PROBED_NAMES = {name for case in CASES for name in case.names}
 
 
-async def _forwarded_fields(case: Case, baseline: str) -> tuple[set[str], set[str]]:
+async def _forwarded_fields(
+    case: Case,
+    baseline: str,
+    probe_values: dict[str, tuple[object, ...]] = PROBE_VALUES,
+    prompt: ProbePrompt = PROBE_PROMPT,
+) -> tuple[set[str], set[str]]:
     """The fields whose presence changes what `case` puts on the wire, and those it warned about ignoring."""
     forwarded: set[str] = set()
     warned: set[str] = set()
-    for field_name, values in PROBE_VALUES.items():
+    for field_name, values in probe_values.items():
         for value in values:
             settings: ModelSettings = {field_name: value}  # pyright: ignore[reportAssignmentType]
-            result = await case.probe(settings)
+            result = await case.probe(settings, prompt)
             # A probe that recorded nothing means the request died before the recorder ran; scoring
             # that as "not forwarded" would let a harness failure quietly agree with a stale list.
             assert result.payload is not None, f'{case.id} sent no request while probing {field_name}'
@@ -865,7 +1031,19 @@ async def test_supported_by_lists_match_the_wire(case: Case, allow_model_request
     )
 
     forwarded, warned = await _forwarded_fields(case, baseline)
-    documented = {name for name in PROBE_VALUES if set(SUPPORTED_BY_LISTS[name]) & set(case.names)}
+
+    document_prompt = DOCUMENT_PROMPT if case.takes_documents else PROBE_PROMPT
+    document_baseline = (await case.probe({}, document_prompt)).payload
+    assert document_baseline is not None, f'{case.id} sent nothing for a request with a document'
+    document_forwarded, document_warned = await _forwarded_fields(
+        case, document_baseline, DOCUMENT_PROBE_VALUES, document_prompt
+    )
+    forwarded |= document_forwarded
+    warned |= document_warned
+
+    documented = {
+        name for name in [*PROBE_VALUES, *DOCUMENT_PROBE_VALUES] if set(SUPPORTED_BY_LISTS[name]) & set(case.names)
+    }
 
     assert forwarded == documented, (
         f'{case.id} disagrees with its `Supported by:` lists in `pydantic_ai/settings.py`.\n'
@@ -877,13 +1055,14 @@ async def test_supported_by_lists_match_the_wire(case: Case, allow_model_request
     # the lists, and so with the wire. `max_retries` is pinned to the wire by `RETRY_CASES` instead.
     undocumented = {
         name
-        for name in [*PROBE_VALUES, *ATTEMPT_COUNTED]
+        for name in [*PROBE_VALUES, *DOCUMENT_PROBE_VALUES, *ATTEMPT_COUNTED]
         if name not in FRAMEWORK_ENFORCED and not set(SUPPORTED_BY_LISTS[name]) & set(case.names)
     }
     unsupported = baseline_result.observed.unsupported
-    assert unsupported == undocumented - case.holds_without_sending, (
+    undeclared = case.holds_without_sending | ({'citations'} if case.cites_unasked else set[str]())
+    assert unsupported == undocumented - undeclared, (
         f'{case.id} declares it ignores {sorted(unsupported)}, but its `Supported by:` lists leave out '
-        f'{sorted(undocumented - case.holds_without_sending)}'
+        f'{sorted(undocumented - undeclared)}'
     )
 
     warned |= (await case.probe({'max_retries': 0})).observed.warned
@@ -907,7 +1086,7 @@ async def test_extra_body_none_sends_the_same_request(case: Case, allow_model_re
 
 def test_hand_maintained_fields_are_the_only_unprobed_ones():
     """Every field is either probed above or explicitly hand-maintained — none silently unchecked."""
-    assert set(SUPPORTED_BY_LISTS) == set(PROBE_VALUES) | HAND_MAINTAINED | ATTEMPT_COUNTED
+    assert set(SUPPORTED_BY_LISTS) == set(PROBE_VALUES) | set(DOCUMENT_PROBE_VALUES) | HAND_MAINTAINED | ATTEMPT_COUNTED
 
 
 def test_every_documented_name_is_probed():
@@ -1090,6 +1269,8 @@ RETRY_CASES = [
     ),
     RetryCase('CerebrasModel', ('Cerebras',), _cerebras, (3, 1, 2), marks=_OPENAI),
     RetryCase('CrusoeModel', ('Crusoe',), _crusoe, (3, 1, 2), marks=_OPENAI),
+    RetryCase('DeepSeekChatModel', ('DeepSeek',), _deepseek_chat, (3, 1, 2), marks=_OPENAI),
+    RetryCase('DeepSeekResponsesModel', ('DeepSeek',), _deepseek_responses, (3, 1, 2), marks=_OPENAI),
     RetryCase('GitHubCopilotModel', ('GitHub Copilot',), _github_copilot, (3, 1, 2), marks=_OPENAI),
     RetryCase('OllamaModel', ('Ollama',), _ollama, (3, 1, 2), marks=_OPENAI),
     RetryCase('OpenRouterModel', ('OpenRouter',), _openrouter, (3, 1, 2), marks=_OPENAI),
@@ -1099,6 +1280,14 @@ RETRY_CASES = [
     RetryCase('BedrockMantleResponsesModel', ('Bedrock Mantle',), _bedrock_mantle_responses, (3, 1, 2), marks=_OPENAI),
     RetryCase(
         'OpenAIDecisionsModel', ('OpenAI Decisions',), _openai_decisions, (3, 1, 2), decision=True, marks=_OPENAI
+    ),
+    RetryCase(
+        'OpenRouterDecisionsModel',
+        ('OpenRouter Decisions',),
+        _openrouter_decisions,
+        (3, 1, 2),
+        decision=True,
+        marks=_OPENAI,
     ),
     RetryCase('AnthropicModel', ('Anthropic',), _anthropic, (3, 1, 2), marks=_needs(anthropic_available, 'anthropic')),
     # Below anthropic 2.6, a copy of `AsyncAnthropicBedrock` builds its own HTTP client unless handed this one, which
@@ -1177,6 +1366,8 @@ RETRY_CASES = [
         marks=_needs(typesafe_available, 'typesafe-sdk'),
     ),
     RetryCase('SystemOneModel', ('System One',), _system_one, (1, 1, 1), decision=True),
+    RetryCase('CloudflareDecisionsModel', ('Cloudflare Decisions',), _cloudflare, (1, 1, 1), decision=True),
+    RetryCase('CloudflareChatModel', ('Cloudflare',), _cloudflare_chat, (3, 1, 2), marks=_OPENAI),
 ]
 """Every model reached over a mockable HTTP client.
 

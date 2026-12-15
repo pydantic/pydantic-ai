@@ -340,11 +340,11 @@ def _call_bogus_tool(messages: list[ModelMessage], info: AgentInfo) -> ModelResp
 
 
 def _load_compact_then_call_secret_op(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-    """Load `guarded`, emit a `CompactionPart` to reset that state, then direct-call its tool."""
-    if (report := _report_secret_op_outcome(messages)) is not None:
-        return report
-
+    """Load `guarded`, emit a `CompactionPart` in a response, then direct-call its tool."""
     parts = [part for message in messages for part in message.parts]
+    for part in parts:
+        if isinstance(part, ToolReturnPart) and part.tool_name == 'secret_op':
+            return make_text_response(part.model_response_str())
     if not any(isinstance(p, ToolReturnPart) and p.tool_name == LOAD_CAPABILITY_TOOL_NAME for p in parts):
         return ModelResponse(
             parts=[ToolCallPart(tool_name=LOAD_CAPABILITY_TOOL_NAME, args={'id': 'guarded'}, tool_call_id='l1')]
@@ -387,8 +387,9 @@ class TestUnavailableCapabilityToolsAreNotCallable:
             "BLOCKED: Tool 'secret_op' is not available yet: it belongs to capability 'guarded'. Call `load_capability` for it first, then call the tool again once you've read the capability's instructions."
         )
 
-    async def test_capability_tool_is_refused_again_after_compaction(self):
-        """A `CompactionPart` resets the load state, so the tool needs loading again."""
+    async def test_capability_stays_loaded_after_an_in_request_compaction(self):
+        """A provider compacting inside a model request doesn't unload the capability (#11494)."""
+
         agent = Agent(FunctionModel(_load_compact_then_call_secret_op), capabilities=[self._guarded_capability()])
 
         @agent.tool_plain
@@ -397,7 +398,7 @@ class TestUnavailableCapabilityToolsAreNotCallable:
 
         result = await agent.run('hello')
 
-        assert 'is not available yet' in result.output
+        assert result.output == 'SECRET EXECUTED'
 
     async def test_available_capability_does_not_excuse_an_undiscovered_tool(self):
         """An always-on capability's search-gated tool still has to be searched for.

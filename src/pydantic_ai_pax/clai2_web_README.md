@@ -14,7 +14,7 @@ ends the web UI; `/web status` shows its address.
 To use only the browser, start Pax with `--web` (also `uvx pydantic-ai-pax --web`). It prints
 the address, opens it, and logs the session it started with to the terminal until Ctrl+C, which
 ends every session. There, each session you open is live in its own directory, with that
-directory's `AGENTS.md`, skills, `.clai/settings.json`, and MCP files, as if Pax had started
+directory's `AGENTS.md`, skills, `.pax/settings.json`, and MCP files, as if Pax had started
 there; Pax's own working directory never changes. **New session** asks where the session runs.
 It lists one row per project from the sidebar, the current one first, and a project's row starts
 in the checkout you are in, else the project's main one. A project's chevron, or →, shows its
@@ -24,7 +24,7 @@ a new worktree of that row's repository: a branch name, generated if empty, and 
 empty; it goes in `.worktrees/` as `--worktree` puts it. You can also type any directory's
 absolute path, which it completes as you type, listing each repository with its worktrees shown.
 The header shows where the session works.
-`/workspace DIRECTORY` or `/resume ID` typed in a session moves that session instead, never while a
+`/cd DIRECTORY` or `/resume ID` typed in a session moves that session instead, never while a
 turn, a background `/fork`, or a delegated task runs in it. `pax --web --resume ID` starts in that
 session's directory. A session left idle for an hour, with nothing running or queued and no browser
 watching it (a page watches the last five sessions it showed), closes, except the one Pax started
@@ -48,11 +48,12 @@ means it waits for your answer; a bold title with a dot means it changed since y
 it, or use **Mark as read**); a red or amber dot means its last turn failed or was interrupted.
 **Attention** (Cmd/Ctrl+Alt+U) lists only the sessions running, waiting for you, or unread. Use a
 session's menu to rename, fork, archive, or delete it, or to archive every session of its branch,
-and a project's menu to archive all its chats; these skip the open and running sessions, and are off
-during a search, which lists only some of them. Archiving hides a session from the sidebar and
+and a project's menu to archive all its chats; these skip the sessions that cannot be archived, and are
+off during a search, which lists only some of them. Archiving hides a session from the sidebar and
 `/resume` without deleting anything; **Archived** lists archived sessions, each with **Unarchive**
-in its menu. The shown session and running ones cannot be archived, and resuming an archived one, or
-a new turn in it, unarchives it. A session open in Pax cannot be deleted. A session whose directory
+in its menu. Archiving or deleting an idle live session closes it first, even while a page keeps it;
+one any page shows, the terminal's, the launch, and the last-opened session, and running ones, cannot be archived
+or deleted (`kept` in `live`). Resuming an archived one, or a new turn in it, unarchives it. A session whose directory
 is gone, such as a removed worktree, opens read-only; so does, with `/web` from a terminal, a
 session saved in another directory, since the terminal works where it started. Keyboard: Enter
 sends, Shift+Enter adds a line, Esc interrupts the shown session's turn and no other, Cmd/Ctrl+K
@@ -60,17 +61,23 @@ searches sessions (Down moves to the results, Enter opens the first), Cmd/Ctrl+S
 one, Cmd/Ctrl+B hides the sidebar. In the session list, Up and Down move between rows, Enter opens
 one, and Left and Right fold and open a project. As in the terminal, Up on the composer's first line
 recalls the session's sent prompts, newest first, and Down on its last line steps back toward your
-unsent draft.
+unsent draft. Each session's unsent text draft is also saved in this browser's `localStorage` (up to
+the 50 most recently edited sessions and 200,000 characters total), so reloading or reopening a tab
+restores it without sending it while the same `pax --web` server is running (and across restarts
+only with a fixed `web.port`). Clearing a draft, having a sent message accepted, or deleting the
+session removes the saved copy. Pasted images stay in memory for the open page only. Drafts left
+untouched for 30 days are dropped, and those saved under an earlier port stay in the browser
+profile until you clear that address's site data.
 
 While a turn runs, the composer works as the terminal's prompt does. Enter queues your message for
 after the turn. Alt+Enter (Option+Enter on a Mac), or the bolt button beside Send, steers the running
 turn instead: its model reads the message at its next request, and the transcript shows it then.
 Commands are never steered, a message with images attached is queued as Enter queues it, and a
 message typed while no turn runs is just sent. Alt+Enter with nothing typed steers the oldest queued
-message. Everything waiting is listed above the composer,
-whether you queued it here, in another browser, or in the terminal: edit a message in place (Enter
-saves, Esc cancels), steer it now, or remove it before it runs. A message that runs while you edit it
-is queued again as a new follow-up when you save, as in the terminal.
+message, as Ctrl+N does in the terminal prompt while keeping the draft. Everything waiting is listed
+above the composer, whether you queued it here, in another browser, or in the terminal: edit a
+message in place (Enter saves, Esc cancels), steer it now, or remove it before it runs. A message
+that runs while you edit it is queued again as a new follow-up when you save, as in the terminal.
 
 Between turns, hover or focus one of your prompts for **Edit** and **Retry**, the browser's
 [rewind](README.md#rewind-a-conversation). Edit opens the prompt in place; Send (or Enter) removes it
@@ -130,9 +137,9 @@ the composer show it, and it is saved as the default. Each saved model and fallb
 that opens its settings beneath it, the rows `/model settings NAME` edits, so effort and Codex speed
 changed here are what `/effort` and `/fast` read; the current model's opens first. **Add a
 model** asks for a provider and one of its catalog models, then the account when the provider has
-several, as `/model add` does; GitHub Copilot, OpenRouter, and vLLM, which sign in or ask for an
+several, as `/model add` does; GitHub Copilot, OpenRouter, and compatible servers, which sign in or ask for an
 address first, are added from the terminal. **Remove a model** deletes one after asking, keeping the
-current model and the saved default. Creating, editing, and renaming fallback chains stays in the
+current model, the saved default, and the naming and decision models. Creating, editing, and renaming fallback chains stays in the
 terminal's `/model chains`. `/effort` typed in the composer opens a dialog with the active model's
 settings, effort among them, and `/fast` still sets the Codex speed.
 
@@ -144,7 +151,7 @@ or delete a key; sign in again, rename, try earlier or later, or sign out of an 
 A key's value is typed in the page but never sent back to it. Signing in to ChatGPT/Codex or GitHub
 Copilot shows its link or code on a waiting screen you can cancel; the ChatGPT/Codex sign-in
 finishes when the browser comes back to the machine Pax runs on. An API-key account picks or saves
-a `/keys` entry. Connections (`openrouter`, `vllm`) and plugins' sign-ins ask in the terminal, so
+a `/keys` entry. Connections (`openrouter`, `openai-compatible`, `anthropic-compatible`) and plugins' sign-ins ask in the terminal, so
 the page says to run `/login NAME` there.
 
 <!-- From #10459 -->
@@ -346,7 +353,8 @@ The web UI has an agent that does that for you: "clone pydantic-ai off main and 
 Click **Orchestrator** in the sidebar, right below **New session**, to open its chat. It is a
 separate agent with its own conversation, and the only one with these tools: it makes workspaces,
 starts a session in each one with a prompt, waits for and reads its turns, steers it with more
-prompts, answers its questions, and reports back. Those sessions are ordinary live sessions, listed
+prompts, answers its questions, and reports back. An approval a session asks for, of a tool call or a plan,
+waits for you, in that session. Those sessions are ordinary live sessions, listed
 in the sidebar under their repository; a tool card's **Open** shows one in the main pane, where you
 can follow it or type too. It destroys a workspace only after you picked **Destroy ID** when it
 asked, in its chat. It also finds the saved sessions of every project and cleans them up by
@@ -376,7 +384,7 @@ Sessions are named by their conversation ID, the `id` the sidebar lists.
   carry no `session`; every `snapshot` lists the open dialogs.
 - `live` lists the live sessions, sent on connect and whenever one opens, closes, switches
   conversation, or changes state:
-  `{"type": "live", "sessions": [{"id": "…", "state": "running" | "queued" | "asking" | "idle", "busy": true | false, "title": "…" | null, "workspace": "/abs/path"}]}`.
+  `{"type": "live", "sessions": [{"id": "…", "state": "running" | "queued" | "asking" | "idle", "busy": true | false, "title": "…" | null, "workspace": "/abs/path", "kept": true | false}]}`. `kept` marks the terminal's, the launch, and the default session, and one a page shows (the first of its `watch`), which archiving and deleting refuse even while idle.
   `queued` means input waits while that session's turn runs; `asking` means a question its turn
   asked waits for the user. `busy` is `LiveSession.busy`, true past the turn while its `TurnEnd`
   hooks run: the page offers Edit and Retry only once it is false.
@@ -409,6 +417,7 @@ Routes for one live session, `{id}` its conversation ID; each answers 404 when i
 | `POST /api/sessions/{id}/rewind/{run_id}` | Edit or Retry: drop the turn that `run_id` (a `user` item's `run_id`) started and every later one, then send body `{"text": "…"}` with that prompt's images in its place, or the prompt as saved for `{"text": null}` (`text` is required); answers 204, 400 for a `/command` or `!` line, 404 once that prompt can no longer be rewound to, 409 while the session is busy |
 | `POST /api/sessions/{id}/queue/{input_id}/steer` | send a queued prompt to the running turn, taking it out of the queue; answers `{"steered": false}` and leaves it queued when nothing takes it |
 | `GET /api/sessions/{id}/complete?text=…` | Tab completions |
+| `GET /api/sessions/{id}/panels` | plugins' side panels as this session's plugins declare them, each view awaited as this session's, as `/api/panels` |
 | `GET /api/sessions/{id}/files?q=…` | the composer's `@` picker: the 50 files and folders in the session's folder that best match `q` (Git's tracked and unignored files in a checkout), each a completion of `@q` |
 | `POST /api/sessions/{id}/model` | select a model, body `{"name": "…"}` |
 | `POST /api/sessions/{id}/switch` | turn a `/set` switch on or off, body `{"key": "…", "on": true}`, as `/api/switch` |
@@ -434,7 +443,8 @@ Pax shares, such as `display.*`, still reach every session, as typing `/set` doe
 (`/api/plugins/…`) and dialogs belong to the page.
 
 The unprefixed routes (`/api/state`, `/api/images/…`, `/api/changes`, `/api/input`, `/api/steer`, `/api/queue/…`, `/api/rewind/…`, `/api/interrupt`,
-`/api/complete`, `/api/files`, `/api/model`, `/api/switch`, `/api/dialogs/…`, `/api/commands/…`) and a `/ws` without `watch` keep working on the
+`/api/complete`, `/api/files`, `/api/model`, `/api/switch`, `/api/dialogs/…`, `/api/commands/…`, `/api/panels`) and a `/ws` without `watch` keep working on the
 default session: the one this page last opened or started while it stays live, else the most recently opened.
+`/api/panels` followed the launch session before; with no session live it lists the host's panels.
 `/api/questions/…` answers any live session's question by its ID, as before. `web/client.py` and the
 orchestrators of other Pax versions use them.

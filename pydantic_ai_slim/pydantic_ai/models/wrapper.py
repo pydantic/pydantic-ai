@@ -204,7 +204,7 @@ class WrapperModel(Model):
         *,
         instructions: str | None = None,
     ) -> ModelResponse:
-        return await self.wrapped.compact_messages(request_context, instructions=instructions)  # pragma: no cover
+        return await self.wrapped.compact_messages(request_context, instructions=instructions)
 
     @asynccontextmanager
     async def request_stream(
@@ -249,7 +249,7 @@ class WrapperModel(Model):
 
     @property
     def provider(self) -> Provider[Any] | None:
-        return self.wrapped.provider  # pragma: no cover
+        return self.wrapped.provider
 
     @property
     def model_name(self) -> str:
@@ -281,6 +281,11 @@ class WrapperModel(Model):
 
     def _model_for_response(self, response: ModelResponse) -> Model:
         return self.wrapped._model_for_response(response)
+
+    def _durable_unit_messages(
+        self, messages: list[ModelMessage], model_settings: ModelSettings | None
+    ) -> list[ModelMessage]:
+        return self.wrapped._durable_unit_messages(messages, model_settings)
 
     @property
     def model_id(self) -> str:

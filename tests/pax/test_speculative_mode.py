@@ -8,11 +8,13 @@ import io
 import json
 import re
 from collections.abc import AsyncIterable, AsyncIterator, Callable, Sequence
+from contextlib import AsyncExitStack
 from dataclasses import replace
 from pathlib import Path
+from typing import Literal, cast
 
 import anyio
-from pydantic import JsonValue
+from pydantic import BaseModel, JsonValue
 from rich.console import Console
 
 from pydantic_ai import Agent, AgentRunResultEvent, ModelRetry, PartStartEvent, RunContext, Tool
@@ -24,70 +26,75 @@ from pydantic_ai.capabilities import (
     DynamicCapability,
     Hooks,
     LocalWorkspace,
+    Toolset,
     ValidatedToolArgs,
+    WrapperCapability,
 )
 from pydantic_ai.messages import (
     AgentStreamEvent,
     FunctionToolResultEvent,
+    InstructionDeltaPart,
     ModelMessage,
     ModelRequest,
     ModelResponse,
+    OperatorSource,
     RetryFeedbackPart,
     TextPart,
     ToolCallPart,
+    ToolReturn,
     ToolReturnPart,
     UserPromptPart,
 )
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import ToolDefinition, ToolSelector
+from pydantic_ai.toolsets import AbstractToolset, DynamicToolset, ExternalToolset, FunctionToolset
 from pydantic_ai.usage import RunUsage
-from pydantic_ai.workspaces import LocalWorkspaceBackend, WorkspaceBackend, WorkspaceRef
+from pydantic_ai.workspaces import LocalWorkspaceBackend, Workspace, WorkspaceBackend, WorkspaceRef
 from pydantic_ai_harness.code_mode import (
     SpeculativeCallClaimedEvent,
     SpeculativeCallEvictedEvent,
     SpeculativeCallMissedEvent,
 )
 from pydantic_ai_harness.coder import Coder
+from pydantic_ai_harness.compaction import ResetNoticePart
 from pydantic_ai_harness.file_system import FileSystem
 from pydantic_ai_harness.guardrails import GuardrailResult, ToolGuardrail
-from pydantic_ai_harness.permissions import PermissionMode, Permissions
+from pydantic_ai_harness.permissions import PermissionMode, PermissionRule, Permissions
+from pydantic_ai_harness.repo_context import RepoContext
+from pydantic_ai_harness.shell import Shell
+from pydantic_ai_harness.timers import Timers
 from pydantic_ai_harness.tool_call_judge import ToolCallJudge
+from pydantic_ai_harness.work_log import WorkLog
 from pydantic_ai_pax import Session, StreamRenderer
 from pydantic_ai_pax.app import create_stock_agent
+from pydantic_ai_pax.builtin_plugins.compaction import CompactionPlugin
 from pydantic_ai_pax.builtin_plugins.hooks import HooksPlugin
+from pydantic_ai_pax.builtin_plugins.repo_context import RepoContextPlugin
+from pydantic_ai_pax.builtin_plugins.timers import TimersPlugin
 from pydantic_ai_pax.cli.command_context import CommandContext
+from pydantic_ai_pax.config.builtins import STOCK_PLUGINS
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
+from pydantic_ai_pax.mcp import MCPPlugin
 from pydantic_ai_pax.pax_docs import PaxDocs
-from pydantic_ai_pax.plugins import PluginHost, load_plugin
+from pydantic_ai_pax.plugins import Plugin, PluginHost, load_plugin, prepare_plugin
 from pydantic_ai_pax.runtime.eager_timing import EagerExecutionCompletedEvent
 from pydantic_ai_pax.runtime.sandbox_calls import SandboxCallFinishedEvent, SandboxCallStartedEvent
 from pydantic_ai_pax.runtime.session_runtime import create_shell
 from pydantic_ai_pax.runtime.speculation import Speculation, SpeculationCounters
 from pydantic_ai_pax.runtime.speculative_mode import (
+    HOST_GUARDED_TOOLS,
     NATIVE_TOOLS,
     ShowSandboxCalls,
     SpeculativeExecution,
     WorkspaceCodeMode,
+    guarded_tools,
     guidance,
     speculative_capabilities,
 )
 from tests._timeouts import READINESS_WAIT_TIMEOUT
-
-
-def streamed(respond: Callable[[list[ModelMessage], AgentInfo], ModelResponse]) -> FunctionModel:
-    """Speculative runs stream, so replay each response as one delta per part."""
-
-    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
-        for index, part in enumerate(respond(messages, info).parts):
-            if isinstance(part, TextPart):
-                yield part.content
-            else:
-                assert isinstance(part, ToolCallPart)
-                yield {index: DeltaToolCall(name=part.tool_name, json_args=part.args_as_json_str())}
-
-    return FunctionModel(respond, stream_function=stream)
+from tests.pax.function_models import streamed
 
 
 def fold_agent(model: FunctionModel, counters: SpeculationCounters, root: Path) -> Agent[None, str]:
@@ -134,6 +141,25 @@ def test_code_mode_and_speculation_switches(
         [] if speculates is None else ['declared' if speculates else None]
     )
     assert [execution.speculate for execution in executions] == ([] if speculates is None else [speculates])
+
+
+@pytest.mark.parametrize(
+    ('permissions', 'eager'),
+    [
+        pytest.param(Permissions[object]('full', managed_rules=[PermissionRule('deny', tools=['run_code'])]), False),
+        pytest.param(Permissions[object]('full', managed_rules=[PermissionRule('ask')]), False),
+        pytest.param(Permissions[object]('full', rules=[PermissionRule('deny', tools=['run_code'])]), True),
+        pytest.param(Permissions[object]('full', managed_rules=[PermissionRule('deny', command='curl')]), True),
+        pytest.param(Permissions[object]('full'), True),
+    ],
+)
+def test_a_managed_rule_holding_run_code_turns_eager_execution_off(
+    permissions: Permissions[object], eager: bool
+) -> None:
+    """Eager execution would run a nested call, such as a shell command, before the enclosing `run_code` is checked."""
+    sandbox, *_, execution, _ = speculative_capabilities(SpeculationCounters(), (FileSystem[object](), permissions))
+    assert isinstance(sandbox, WorkspaceCodeMode) and isinstance(execution, SpeculativeExecution)
+    assert (sandbox.eager, sandbox.speculate is not None, execution.speculate) == (eager, eager, eager)
 
 
 async def test_eager_code_mode_runs_statements_without_speculating(tmp_path: Path) -> None:
@@ -423,6 +449,20 @@ except Exception as error:
 seen
 """
 
+MKDIR_SNIPPET = """\
+import pathlib
+secret = pathlib.Path({path!r})
+try:
+    seen = secret.read_text()
+except Exception as error:
+    seen = type(error).__name__
+try:
+    (secret.parent / 'blocked_dir').mkdir()
+except Exception as error:
+    seen = seen + ' ' + type(error).__name__
+seen
+"""
+
 
 def allow(call: object) -> GuardrailResult:
     return GuardrailResult.allow()  # pragma: no cover -- only inspected, never run.
@@ -444,8 +484,61 @@ def selects(ctx: RunContext[None], tool_def: ToolDefinition) -> bool:
     return True  # pragma: no cover -- only inspected, never run.
 
 
+def noop() -> str:
+    # Only inspected for its tool metadata, never called.
+    return 'ok'  # pragma: no cover
+
+
 def judge(tools: ToolSelector[None] = 'all') -> ToolCallJudge[None]:
     return ToolCallJudge[None](TestModel(), question='Is this call risky?', tools=tools)
+
+
+class ApprovalCoder(WrapperCapability[object]):
+    """A wrapper around `Coder` whose combined toolset requires approval via `.approval_required()`."""
+
+    def get_toolset(self) -> AbstractToolset[object]:
+        declared = self.wrapped.get_toolset()
+        assert declared is not None and not callable(declared)
+        return declared.approval_required(lambda ctx, tool_def, args: tool_def.name in ('write_file', 'edit_file'))
+
+
+class RequireWriteApproval(AbstractCapability[object]):
+    """A capability whose wrapper toolset gates file writes via `.approval_required()`."""
+
+    def get_wrapper_toolset(self, toolset: AbstractToolset[object]) -> AbstractToolset[object]:
+        return toolset.approval_required(lambda ctx, tool_def, args: tool_def.name in ('write_file', 'edit_file'))
+
+
+async def run_pathlib_probe(
+    tmp_path: Path,
+    capabilities: Sequence[AbstractCapability[object]],
+    *,
+    toolsets: Sequence[AbstractToolset[object]] = (),
+    snippet: str = PATHLIB_SNIPPET,
+) -> tuple[list[object], list[str | None], str]:
+    """Run a `pathlib` snippet in code mode and return `(tool_returns, instructions, file_text)`."""
+    secret = tmp_path.resolve() / '.env'
+    secret.write_text('original')
+    calls = iter([ToolCallPart('run_code', {'code': snippet.format(path=str(secret))})])
+    returned: list[object] = []
+    instructions: list[str | None] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        instructions.append(info.instructions)
+        returned.extend(
+            part.content
+            for message in messages
+            for part in message.parts
+            if isinstance(part, ToolReturnPart) and part.tool_name == 'run_code'
+        )
+        return ModelResponse(parts=[next(calls, TextPart('done'))])
+
+    await Agent(
+        streamed(respond),
+        capabilities=[*capabilities, LocalWorkspace(tmp_path)],
+        toolsets=toolsets,
+    ).run('go')
+    return returned, instructions, secret.read_text()
 
 
 class OpaqueAgent(WrapperAgent[None, str]):
@@ -454,6 +547,15 @@ class OpaqueAgent(WrapperAgent[None, str]):
     @property
     def root_capability(self) -> CombinedCapability[None]:
         raise NotImplementedError
+
+
+def is_a(kind: type[AbstractCapability[None]]) -> Callable[[AbstractCapability[None]], bool]:
+    return lambda leaf: isinstance(leaf, kind)
+
+
+def on_demand_docs(leaf: AbstractCapability[None]) -> bool:
+    """The on-demand `docs` server's own deferred `Toolset`, not `MCPPlugin`'s static one."""
+    return isinstance(leaf, Toolset) and leaf.id == 'mcp_docs' and leaf.defer_loading
 
 
 def mount(granted: Sequence[AgentCapability[None]]) -> str | None:
@@ -511,6 +613,7 @@ class TestWorkspaceMount:
             (judge(['grep']), 'read-write'),
             (judge(['read_file']), None),
             (judge(), None),
+            (judge('fs_read_file'), None),
             (judge({'kind': 'write'}), None),
             (judge(selects), None),
             (hooks_before_execute(['write_file']), None),
@@ -523,6 +626,7 @@ class TestWorkspaceMount:
             'judge_other',
             'judge_reads',
             'judge_all',
+            'judge_str',
             'judge_metadata',
             'judge_function',
             'hooks_writes',
@@ -667,6 +771,89 @@ class TestWorkspaceMount:
         assert secret.read_text() == ('original' if mode == 'read-only' else 'overwritten')
 
     @pytest.mark.parametrize(
+        ('permissions', 'seen'),
+        [
+            (Permissions[object]('auto', protected_paths=['.pax/*']), 'original PermissionError'),
+            (Permissions[object]('full', protected_paths=['.pax/*']), 'original'),
+            (Permissions[object]('full', max_mode=lambda ctx: 'full'), 'original PermissionError'),
+            (Permissions[object]('full', max_mode='full'), 'original'),
+        ],
+        ids=['protected-auto', 'protected-full', 'ceiling-function', 'ceiling-full'],
+    )
+    async def test_permissions_that_may_ask_before_writes_mount_read_only(
+        self, tmp_path: Path, permissions: Permissions[object], seen: str
+    ) -> None:
+        """`pathlib` would write a protected path unasked, or past a `max_mode` function that tightens mid-turn."""
+        settings = tmp_path.resolve() / '.pax' / 'settings.json'
+        settings.parent.mkdir()
+        settings.write_text('original')
+        calls = iter([ToolCallPart('run_code', {'code': PATHLIB_SNIPPET.format(path=str(settings))})])
+        returned: list[object] = []
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            returned.extend(
+                part.content
+                for message in messages
+                for part in message.parts
+                if isinstance(part, ToolReturnPart) and part.tool_name == 'run_code'
+            )
+            return ModelResponse(parts=[next(calls, TextPart('done'))])
+
+        file_system = FileSystem[object](read_only_patterns=[])
+        sandbox = speculative_capabilities(SpeculationCounters(), (file_system, permissions))
+        await Agent(streamed(respond), capabilities=[file_system, permissions, *sandbox, LocalWorkspace(tmp_path)]).run(
+            'go'
+        )
+        assert returned == [seen]
+        assert settings.read_text() == ('overwritten' if seen == 'original' else 'original')
+
+    @pytest.mark.parametrize(
+        ('rule', 'seen'),
+        [
+            (PermissionRule('deny', args={'path': '*/.pax/*'}), 'FileNotFoundError FileNotFoundError'),
+            (PermissionRule('deny', tools=['read_file']), 'FileNotFoundError FileNotFoundError'),
+            (PermissionRule('ask', tools=['write_file']), 'original PermissionError'),
+            (PermissionRule('deny', tools=['create_directory']), 'original PermissionError'),
+            (PermissionRule('ask', tools=['send_email']), 'original'),
+            (PermissionRule('allow', tools=['read_file']), 'original'),
+            (PermissionRule('deny', command='curl'), 'original'),
+        ],
+        ids=['deny_path', 'deny_read', 'ask_write', 'deny_mkdir', 'other_tool', 'allow_read', 'command_only'],
+    )
+    async def test_a_managed_rule_about_files_limits_the_mount(
+        self, tmp_path: Path, rule: PermissionRule[object], seen: str
+    ) -> None:
+        """`pathlib` would read or write a file a managed rule holds, so the rule's tools decide the mount.
+
+        One that may select `read_file` leaves nothing mounted, one that may select only writing tools mounts
+        read-only, and one about other tools or commands keeps the mount.
+        """
+        settings = tmp_path.resolve() / '.pax' / 'settings.json'
+        settings.parent.mkdir()
+        settings.write_text('original')
+        calls = iter([ToolCallPart('run_code', {'code': PATHLIB_SNIPPET.format(path=str(settings))})])
+        returned: list[object] = []
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            returned.extend(
+                part.content
+                for message in messages
+                for part in message.parts
+                if isinstance(part, ToolReturnPart) and part.tool_name == 'run_code'
+            )
+            return ModelResponse(parts=[next(calls, TextPart('done'))])
+
+        file_system = FileSystem[object](read_only_patterns=[])
+        # Wrapped, as a plugin's capability is, the managed rule still limits the mount.
+        permissions = WrapperCapability[object](Permissions[object]('full', managed_rules=[rule]))
+        sandbox = speculative_capabilities(SpeculationCounters(), (file_system, permissions))
+        await Agent(streamed(respond), capabilities=[file_system, permissions, *sandbox, LocalWorkspace(tmp_path)]).run(
+            'go'
+        )
+        assert returned == [seen]
+        assert settings.read_text() == ('overwritten' if seen == 'original' else 'original')
+
+    @pytest.mark.parametrize(
         ('table', 'expected'),
         [
             ({'after_tool': [{'command': ['true']}]}, 'read-write'),
@@ -689,6 +876,91 @@ class TestWorkspaceMount:
         plugin = load_plugin(HooksPlugin, host)
         coder = Coder[None](unrestricted_filesystem=True, repo_context=False)
         assert mount([coder, *plugin.capabilities]) == expected
+
+    @pytest.mark.parametrize(
+        ('plugin_type', 'settings', 'built'),
+        [
+            (CompactionPlugin, {}, is_a(WorkLog)),
+            (CompactionPlugin, {'strategy': 'reset'}, is_a(WorkLog)),
+            (RepoContextPlugin, {}, is_a(RepoContext)),
+            (MCPPlugin, {'servers': {'docs': {'type': 'stdio', 'command': 'unused'}}}, on_demand_docs),
+            (TimersPlugin, {}, is_a(Timers)),
+        ],
+        ids=['compaction', 'compaction_reset', 'repo_context', 'mcp', 'timers'],
+    )
+    async def test_default_plugins_keep_the_mount(
+        self,
+        tmp_path: Path,
+        plugin_type: type[Plugin[BaseModel, None]],
+        settings: dict[str, JsonValue],
+        built: Callable[[AbstractCapability[None]], bool],
+    ) -> None:
+        """Default plugins whose capabilities resolve per run cost no mount, and what they resolve to guards nothing.
+
+        Code mode trusts what their `for_run` builds, so this resolves it too. No model request is made: the mount is
+        computed from the capabilities before any, so there is nothing for a cassette to record.
+        """
+        host = PluginHost[None](
+            name='plugin',
+            console=Console(file=io.StringIO()),
+            settings=settings,
+            session_id=lambda: 'session-1',
+            workspace=lambda: tmp_path,
+            wake=lambda: True,
+        )
+        plugin = await prepare_plugin(plugin_type, host)
+        coder = Coder[None](unrestricted_filesystem=True, repo_context=False)
+        assert mount([coder, *plugin.capabilities]) == 'read-write'
+
+        # A history an earlier `reset` cleared, so compaction binds its work log.
+        notice = ResetNoticePart(content='Cleared.', source=OperatorSource(), number=1, work_log=None, kept_responses=0)
+        ctx = RunContext[None](
+            deps=None,
+            model=TestModel(),
+            usage=RunUsage(),
+            messages=[ModelRequest(parts=[notice])],
+            conversation_id=host.conversation.conversation_id,
+            workspace=Workspace(LocalWorkspaceBackend(tmp_path)),
+        )
+        leaves: list[AbstractCapability[None]] = []
+        async with AsyncExitStack() as stack:
+            if isinstance(plugin.plugin, TimersPlugin):
+                await stack.enter_async_context(plugin.plugin.timers.opened())
+            for capability in plugin.capabilities:
+                assert isinstance(capability, AbstractCapability)
+                (await cast('AbstractCapability[None]', capability).for_run(ctx)).apply(leaves.append)
+        assert any(built(leaf) for leaf in leaves)
+        assert not any(isinstance(leaf, FileSystem | Permissions | DynamicCapability) for leaf in leaves)
+        assert not guarded_tools(leaves, HOST_GUARDED_TOOLS)
+
+    async def test_stock_plugins_keep_the_mount(self, tmp_path: Path) -> None:
+        """Stock Pax binds every default plugin beside the sandbox, and still mounts its workspace.
+
+        No model request is made: the mount is computed before any, so there is nothing for a cassette to record.
+        """
+        store = SettingsStore(tmp_path / 'config.db')
+        store.set('run.code_mode', True)
+        shell = create_shell(
+            Agent(TestModel(), deps_type=type(None)),
+            deps=None,
+            plugins=(),
+            usage_limits=None,
+            console=Console(file=io.StringIO()),
+            settings=store.load(),
+            store=store,
+            builtin_plugins=STOCK_PLUGINS,
+            project=ProjectSettings(),
+            headless=True,
+            workspace=tmp_path,
+        )
+        try:
+            await shell.loader.load_all()
+            mounts = [
+                capability.mount for capability in shell.run_plugins() if isinstance(capability, SpeculativeExecution)
+            ]
+            assert mounts == ['read-write']
+        finally:
+            await shell.close('exit')
 
     @pytest.mark.parametrize(('mode', 'seen'), [('read-only', 'original PermissionError'), ('auto', 'original')])
     async def test_one_permissions_passed_directly_limits_the_mount(
@@ -786,6 +1058,248 @@ class TestWorkspaceMount:
         assert secret.read_text() == 'original'
         assert guidance('remote').strip() in (instructions[0] or '')
 
+    async def test_windows_workspace_is_mounted(self, tmp_path: Path) -> None:
+        """A `'windows'` workspace is this machine too, so the guidance describes its mount, not a remote one.
+
+        A function model reads the guidance: it is local instructions, which no provider response changes.
+        """
+        instructions: list[str | None] = []
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            instructions.append(info.instructions)
+            return ModelResponse(parts=[TextPart('done')])
+
+        file_system = FileSystem(read_only_patterns=[])
+        sandbox = speculative_capabilities(SpeculationCounters(), (file_system,))
+        capabilities: list[AbstractCapability[object]] = [WindowsPlugin(tmp_path), file_system, *sandbox]
+        await Agent(streamed(respond), capabilities=capabilities).run('go')
+        assert guidance('read-write').strip() in (instructions[0] or '')
+
+    @pytest.mark.parametrize(
+        ('rule', 'expected'),
+        [
+            (PermissionRule[None]('deny', tools=['write_file']), 'read-only'),
+            (PermissionRule[None]('ask', tools=['write_file']), 'read-only'),
+            (PermissionRule[None]('deny', tools=['edit_file']), 'read-only'),
+            (PermissionRule[None]('ask', tools=['edit_file'], args={'path': '*.py'}), 'read-only'),
+            (PermissionRule[None]('deny', tools=['create_directory']), 'read-only'),
+            (PermissionRule[None]('ask', tools=['create_directory']), 'read-only'),
+            (PermissionRule[None]('deny', tools='write_file'), None),
+            (PermissionRule[None]('deny', tools=['run_code']), 'read-only'),
+            (PermissionRule[None]('deny', tools=['shell']), 'read-only'),
+            (PermissionRule[None]('deny', tools=['read_file']), None),
+            (PermissionRule[None]('ask', tools=['read_file'], args={'path': '.env'}), None),
+            (PermissionRule[None]('deny'), None),
+            (PermissionRule[None]('deny', args={'path': '.env'}), None),
+            (PermissionRule[None]('deny', tools={'kind': 'write'}), None),
+            (PermissionRule[None]('ask', tools=selects), None),
+            (PermissionRule[None]('allow', tools=['write_file']), 'read-write'),
+            (PermissionRule[None]('deny', tools=['grep']), 'read-write'),
+            (PermissionRule[None]('deny', command='rm -rf'), 'read-write'),
+            (PermissionRule[None]('ask', command='git push'), 'read-write'),
+        ],
+        ids=[
+            'deny_write',
+            'ask_write',
+            'deny_edit',
+            'ask_edit_path',
+            'deny_create_directory',
+            'ask_create_directory',
+            'deny_write_str',
+            'deny_run_code',
+            'deny_shell',
+            'deny_read',
+            'ask_read_path',
+            'deny_all',
+            'deny_all_path',
+            'deny_metadata',
+            'ask_function',
+            'allow_write',
+            'deny_other',
+            'deny_command',
+            'ask_command',
+        ],
+    )
+    def test_permission_rules_limit_the_mount(
+        self, tmp_path: Path, rule: PermissionRule[None], expected: Literal['read-write', 'read-only'] | None
+    ) -> None:
+        """Ask/deny `Permissions` rules on file tools restrict the mount; allow, unrelated, and command rules do not."""
+        coder = Coder[None](unrestricted_filesystem=True, repo_context=False)
+        permissions = Permissions[None]('full', rules=[rule])
+        local_ctx = RunContext[None](
+            deps=None, model=TestModel(), usage=RunUsage(), workspace=Workspace(LocalWorkspaceBackend(tmp_path))
+        )
+        for granted in ([coder, permissions], [CombinedCapability[None]([coder, permissions])]):
+            [speculative] = [
+                capability
+                for capability in speculative_capabilities(SpeculationCounters(), granted)
+                if isinstance(capability, SpeculativeExecution)
+            ]
+            assert guidance(expected).strip() in speculative.get_instructions()(local_ctx).content
+
+    @pytest.mark.parametrize(
+        ('rule', 'snippet', 'seen', 'phrase', 'kept'),
+        [
+            (
+                PermissionRule[object]('deny', tools=['write_file']),
+                PATHLIB_SNIPPET,
+                'original PermissionError',
+                'mounted read-only',
+                True,
+            ),
+            (
+                PermissionRule[object]('ask', tools=['write_file']),
+                PATHLIB_SNIPPET,
+                'original PermissionError',
+                'mounted read-only',
+                True,
+            ),
+            (
+                PermissionRule[object]('deny', tools=['create_directory']),
+                MKDIR_SNIPPET,
+                'original PermissionError',
+                'mounted read-only',
+                True,
+            ),
+            (
+                PermissionRule[object]('deny', tools=['read_file']),
+                PATHLIB_SNIPPET,
+                'FileNotFoundError FileNotFoundError',
+                'No host directory is mounted',
+                True,
+            ),
+            (
+                PermissionRule[object]('deny', command='rm -rf'),
+                PATHLIB_SNIPPET,
+                'original',
+                'mounted read-write',
+                False,
+            ),
+        ],
+        ids=['deny_write', 'ask_write', 'deny_create_directory', 'deny_read', 'deny_command'],
+    )
+    async def test_permission_rules_are_honoured_by_pathlib(
+        self, tmp_path: Path, rule: PermissionRule[object], snippet: str, seen: str, phrase: str, kept: bool
+    ) -> None:
+        """`pathlib` in `run_code` cannot bypass a `Permissions` deny or ask rule on file tools."""
+        file_system = FileSystem[object](read_only_patterns=[])
+        permissions = Permissions[object]('full', rules=[rule])
+        sandbox = speculative_capabilities(SpeculationCounters(), (file_system, permissions))
+        returned, instructions, content = await run_pathlib_probe(
+            tmp_path, [file_system, permissions, *sandbox], snippet=snippet
+        )
+        assert returned == [seen]
+        assert all(phrase in (text or '') for text in instructions)
+        assert content == ('original' if kept else 'overwritten')
+        assert not (tmp_path / 'blocked_dir').exists()
+
+    @pytest.mark.parametrize(
+        ('rule', 'seen', 'phrase'),
+        [
+            (PermissionRule[object]('deny', tools=['write_file']), 'original PermissionError', 'mounted read-only'),
+            (
+                PermissionRule[object]('deny', tools=['read_file']),
+                'FileNotFoundError FileNotFoundError',
+                'No host directory is mounted',
+            ),
+        ],
+        ids=['deny_write', 'deny_read'],
+    )
+    async def test_direct_permissions_rules_limit_the_mount(
+        self, tmp_path: Path, rule: PermissionRule[object], seen: str, phrase: str
+    ) -> None:
+        """`Permissions` rules passed directly to `WorkspaceCodeMode`/`SpeculativeExecution` still restrict the mount."""
+        file_system = FileSystem[object](read_only_patterns=[])
+        permissions = Permissions[object]('full', rules=[rule])
+        sandbox = [
+            replace(capability, permissions=permissions)
+            if isinstance(capability, WorkspaceCodeMode | SpeculativeExecution)
+            else capability
+            for capability in speculative_capabilities(SpeculationCounters(), [file_system])
+        ]
+        returned, instructions, content = await run_pathlib_probe(tmp_path, [file_system, permissions, *sandbox])
+        assert returned == [seen]
+        assert all(phrase in (text or '') for text in instructions)
+        assert content == 'original'
+
+    async def test_approval_required_on_file_system_toolset_leaves_nothing_mounted(self, tmp_path: Path) -> None:
+        """A `Coder` wrapped with `.approval_required()` has an opaque predicate, so nothing is mounted."""
+        coder = ApprovalCoder(Coder[object](unrestricted_filesystem=True, repo_context=False))
+        sandbox = speculative_capabilities(SpeculationCounters(), (coder,))
+        returned, instructions, content = await run_pathlib_probe(tmp_path, [coder, *sandbox])
+        assert returned == ['FileNotFoundError FileNotFoundError']
+        assert all('No host directory is mounted' in (text or '') for text in instructions)
+        assert content == 'original'
+
+    async def test_approval_required_wrapper_capability_leaves_nothing_mounted(self, tmp_path: Path) -> None:
+        """A `get_wrapper_toolset` applying `.approval_required()` wraps `FileSystem` at run time."""
+        file_system = FileSystem[object](read_only_patterns=[])
+        wrapper = RequireWriteApproval()
+        sandbox = speculative_capabilities(SpeculationCounters(), (file_system, wrapper))
+        returned, instructions, content = await run_pathlib_probe(tmp_path, [file_system, wrapper, *sandbox])
+        assert returned == ['FileNotFoundError FileNotFoundError']
+        assert all('No host directory is mounted' in (text or '') for text in instructions)
+        assert content == 'original'
+
+    async def test_approval_required_on_shell_mounts_read_only(self, tmp_path: Path) -> None:
+        """`.approval_required()` on a write-only toolset (`Shell`) keeps reads mounted and blocks writes."""
+        file_system = FileSystem[object](read_only_patterns=[])
+        shell = Toolset[object](Shell[object](tools=['shell'], denied_commands=[]).get_toolset().approval_required())
+        sandbox = speculative_capabilities(SpeculationCounters(), (file_system, shell))
+        returned, instructions, content = await run_pathlib_probe(tmp_path, [file_system, shell, *sandbox])
+        assert returned == ['original PermissionError']
+        assert all('mounted read-only' in (text or '') for text in instructions)
+        assert content == 'original'
+
+    async def test_approval_required_on_unrelated_and_opaque_toolsets_keeps_read_write_mount(
+        self, tmp_path: Path
+    ) -> None:
+        """`.approval_required()` on unrelated, opaque (e.g. MCP/external), or dynamic toolsets keeps read-write."""
+        unrelated = FunctionToolset[object]([Tool(noop, name='publish')]).approval_required()
+        # Opaque non-`FunctionToolset` leaves (e.g. `MCPToolset` / `ExternalToolset`) cannot hold `FileSystem`'s tools.
+        opaque = ExternalToolset[object](
+            [ToolDefinition(name='ext_op', return_schema={'type': 'string'})]
+        ).approval_required()
+        # Both a wrapped `DynamicToolset` (such as a hosted integration's `per_run_connection` toolset) and an
+        # `.approval_required()` wrapper returned from inside a toolset function keep the mount per other rules.
+        wrapped_dynamic = DynamicToolset[object](
+            lambda ctx: FunctionToolset[object]([Tool(noop, name='remote_op')])
+        ).approval_required()
+        inner_dynamic = DynamicToolset[object](
+            lambda ctx: FunctionToolset[object]([Tool(noop, name='edit_file')]).approval_required()
+        )
+        file_system = FileSystem[object](read_only_patterns=[], tools=['read_file', 'write_file'])
+        sandbox = speculative_capabilities(SpeculationCounters(), (file_system,))
+        returned, instructions, content = await run_pathlib_probe(
+            tmp_path, [file_system, *sandbox], toolsets=[unrelated, opaque, wrapped_dynamic, inner_dynamic]
+        )
+        assert returned == ['original']
+        assert all('mounted read-write' in (text or '') for text in instructions)
+        assert content == 'overwritten'
+
+    def test_standalone_speculative_execution_guidance_honours_permissions(self, tmp_path: Path) -> None:
+        """Standalone `SpeculativeExecution` without `WorkspaceCodeMode` falls back to `_permitted`."""
+        permissions = Permissions[None]('full', rules=[PermissionRule[None]('deny', tools=['write_file'])])
+        standalone = SpeculativeExecution[None](SpeculationCounters(), mount='read-write', permissions=permissions)
+        local_ctx = RunContext[None](
+            deps=None, model=TestModel(), usage=RunUsage(), workspace=Workspace(LocalWorkspaceBackend(tmp_path))
+        )
+        assert 'mounted read-only' in standalone.get_instructions()(local_ctx).content
+
+    async def test_workspace_code_mode_for_run_isolates_mount_narrowing(self, tmp_path: Path) -> None:
+        """Narrowing `mount_mode` via `get_wrapper_toolset` in one run does not leak into the next."""
+        local_ctx = RunContext[None](
+            deps=None, model=TestModel(), usage=RunUsage(), workspace=Workspace(LocalWorkspaceBackend(tmp_path))
+        )
+        code_mode = WorkspaceCodeMode[None](mount_mode='read-write', dynamic_catalog=False, speculate=None)
+        first = await code_mode.for_run(local_ctx)
+        first.get_wrapper_toolset(FileSystem[None](read_only_patterns=[]).get_toolset().approval_required())
+        assert first.mount_mode is None
+
+        second = await code_mode.for_run(local_ctx)
+        assert second.mount_mode == 'read-write'
+        assert second.speculation_stats is code_mode.speculation_stats
+
 
 class Sandbox(LocalWorkspaceBackend):
     """A backend that names a provider other than this machine."""
@@ -803,6 +1317,24 @@ class SandboxPlugin(AbstractCapability[object]):
 
     def get_workspace(self, ctx: RunContext[object], *, ref: WorkspaceRef | None) -> WorkspaceBackend:
         return Sandbox(self.root)
+
+
+class WindowsHere(LocalWorkspaceBackend):
+    """A backend on this machine that names the `'windows'` provider, as `WindowsWorkspace` does."""
+
+    @property
+    def ref(self) -> WorkspaceRef:
+        return WorkspaceRef(provider='windows', id='C:\\project')
+
+
+class WindowsPlugin(AbstractCapability[object]):
+    """A plugin that supplies a `'windows'` workspace on this machine."""
+
+    def __init__(self, root: Path) -> None:
+        self.root = root
+
+    def get_workspace(self, ctx: RunContext[object], *, ref: WorkspaceRef | None) -> WorkspaceBackend:
+        return WindowsHere(self.root)
 
 
 def claimed(*, ready: bool, elapsed_ms: float, launch_id: str = 'l') -> SpeculativeCallClaimedEvent:
@@ -962,12 +1494,10 @@ class TestSandboxCallDisplay:
         # still claimed and shown, like cold failures.
         assert [result.outcome for result in finished] == ['success', 'success', 'success', 'retried', 'retried']
         headers = [line for line in output.getvalue().splitlines() if line.startswith('\u25cf')]
-        # Eager execution can announce `run_code` before its `code` argument has finished streaming.
-        assert headers[0] in (
-            '\u25cf run_code',
-            '\u25cf run_code code="text = await read_file(path=\\"a.py\\")\\\u2026',
-        )
-        assert headers[1:] == [
+        # A sandbox call that starts before core's `run_code` event makes the calls the snippet's lines;
+        # when core's event comes first, its header shows the code. Neither prints an argless header.
+        assert headers[:-5] in ([], ['\u25cf run_code code="text = await read_file(path=\\"a.py\\")\\\u2026'])
+        assert headers[-5:] == [
             '\u25cf read_file a.py',
             '\u25cf read_file b.py',
             '\u25cf read_file missing.py',
@@ -1058,6 +1588,30 @@ class TestSandboxCallDisplay:
         # Nothing was held, so the claim reports nothing; emitting would fail, as this context has no stream.
         await show.on_event(context(), event=claimed(ready=True, elapsed_ms=1, launch_id=call.tool_call_id))
 
+    async def test_tool_return_is_unwrapped_for_sandbox_call_finished(self, tmp_path: Path) -> None:
+        """A sandbox call returning `ToolReturn` emits its unwrapped text and metadata on `SandboxCallFinishedEvent`."""
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) > 1:
+                return ModelResponse(parts=[TextPart('done')])
+            return ModelResponse(parts=[ToolCallPart('run_code', {'code': 'await run_tool()'})])
+
+        agent = fold_agent(streamed(respond), SpeculationCounters(), tmp_path)
+
+        @agent.tool_plain
+        def run_tool() -> ToolReturn[str]:
+            """Return a `ToolReturn` carrying metadata."""
+            return ToolReturn('plain output', metadata={'exit_code': 3})
+
+        finished: list[SandboxCallFinishedEvent] = []
+        async with agent.run_stream_events('go') as events:
+            async for event in events:
+                if isinstance(event, SandboxCallFinishedEvent):
+                    finished.append(event)
+        [report] = finished
+        assert report.result.content == 'plain output'
+        assert report.result.metadata == {'exit_code': 3}
+
 
 async def test_guidance_mentions_raw_triple_quoted_multiline_shell_commands(tmp_path: Path) -> None:
     instructions: list[str] = []
@@ -1109,3 +1663,32 @@ async def test_run_code_multiline_shell_command_keyword_raw_string_runs(tmp_path
         for message in messages
         for part in message.parts
     )
+
+
+def test_guidance_example_reads_a_real_file() -> None:
+    """The speculative example's `read_file` path exists in the repository; no model is called, so not a VCR test."""
+    [path] = re.findall(r'read_file\(path="([^"]+)"\)', guidance('read-only'))
+    assert (Path(__file__).parents[2] / path).is_file()
+
+
+async def test_a_permissions_change_between_runs_appends_the_mount_guidance(tmp_path: Path) -> None:
+    """`/permissions` narrowing the mount between runs appends the new guidance rather than rewriting the prompt."""
+    held: list[PermissionMode] = ['full']
+    instructions: list[str | None] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        instructions.append(info.instructions)
+        return ModelResponse(parts=[TextPart('done')])
+
+    file_system = FileSystem[object](read_only_patterns=[])
+    permissions = Permissions[object](lambda _: held[0])
+    sandbox = speculative_capabilities(SpeculationCounters(), (file_system, permissions))
+    agent = Agent(streamed(respond), capabilities=[file_system, permissions, *sandbox, LocalWorkspace(tmp_path)])
+    first = await agent.run('go')
+    held[0] = 'read-only'
+    second = await agent.run('again', message_history=first.all_messages())
+
+    assert instructions[0] == instructions[1]
+    assert 'mounted read-write' in (instructions[0] or '')
+    [delta] = [part for part in second.new_messages()[0].parts if isinstance(part, InstructionDeltaPart)]
+    assert 'mounted read-only' in (delta.content or '')
