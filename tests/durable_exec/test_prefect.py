@@ -1455,14 +1455,30 @@ async def test_prefect_streamed_response_rejected_for_another_attempt_is_reporte
     Not a VCR test: it pins the tasks Prefect runs; the model is a `FunctionModel`.
     """
     _rejection_events.clear()
+    stream_task_names: list[str] = []
+
+    async def announce_in_task(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        task_run_context = TaskRunContext.get()
+        assert task_run_context is not None
+        stream_task_names.append(task_run_context.task.name)
+        async for chunk in always_announce(messages, info):
+            yield chunk
+
+    async def answer_in_task(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        task_run_context = TaskRunContext.get()
+        assert task_run_context is not None
+        stream_task_names.append(task_run_context.task.name)
+        async for chunk in answer(messages, info):
+            yield chunk
+
     agent = Agent(
-        FunctionModel(stream_function=always_announce, model_name='announcing'),
+        FunctionModel(stream_function=announce_in_task, model_name='announcing'),
         name='reattempt_stream_agent',
         capabilities=[
             ModelFallback('answering', fallback_on=is_announcement),
             PrefectDurability(
                 event_stream_handler=_collect_rejection_events,
-                models={'answering': FunctionModel(stream_function=answer, model_name='answering')},
+                models={'answering': FunctionModel(stream_function=answer_in_task, model_name='answering')},
             ),
         ],
     )
@@ -1473,6 +1489,9 @@ async def test_prefect_streamed_response_rejected_for_another_attempt_is_reporte
         return result.output, [attempt.model_name or '' for attempt in result.response.failed_attempts or []]
 
     assert await run_flow() == (ANSWER, ['announcing'])
+    assert stream_task_names == snapshot(
+        ['Model Request (Streaming): announcing', 'Model Request (Streaming): answering']
+    )
     assert [event.event_kind for event in _rejection_events] == snapshot(
         ['part_start', 'final_result', 'part_end', 'model_response_rejected', 'part_start', 'final_result', 'part_end']
     )
