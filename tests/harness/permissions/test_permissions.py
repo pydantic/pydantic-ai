@@ -497,7 +497,7 @@ class TestPermissions:
                 return ModelResponse(parts=[TextPart('done')])
             return ModelResponse(parts=[ToolCallPart('run_command', {'command': 'echo hi'})])
 
-        person = _Person(PermissionDecision(approved=False))
+        person = _Person(PermissionDecision(approved=True))
         agent = Agent[None, str](
             FunctionModel(respond),
             deps_type=type(None),

@@ -1170,7 +1170,8 @@ POLICY: dict[type, Fields | Dropped] = {
                 'strip',
                 'Data for the application, not sent to the model, kept except on a `ToolReturnPart`: there the '
                 'reserved `__pydantic_ai__` key holds state a capability acts on in later runs, such as an approval '
-                '`Permissions` remembers in a durable run, so it is dropped as on `ModelRequest.metadata`.',
+                '`Permissions` remembers in a durable run, so it is dropped as on `ModelRequest.metadata`. A '
+                '`NativeToolReturnPart` keeps it whole (`test_native_tool_return_metadata_is_kept`).',
                 (
                     Sentinel(
                         before=[
@@ -1817,6 +1818,21 @@ def test_kept_fields_survive_sanitizing():
     }
     uncovered = sorted(f'{cls.__qualname__}.{name}' for cls, name in kept - covered)
     assert not uncovered, f'set these fields to a non-default value in `_SURVIVAL_HISTORY`: {uncovered}'
+
+
+def test_native_tool_return_metadata_is_kept():
+    """Only a `ToolReturnPart` loses the reserved key, though `POLICY` lists `metadata` on the shared base class."""
+    history: list[ModelMessage] = [
+        _response(
+            NativeToolCallPart('web_search', {'q': 1}, tool_call_id='native-1'),
+            NativeToolReturnPart(
+                'web_search', {'results': 1}, tool_call_id='native-1', metadata={'__pydantic_ai__': {'x': 1}}
+            ),
+        )
+    ]
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        assert sanitize_messages(history) == history
 
 
 def _assert_kept(before: object, after: object, covered: set[tuple[type, str]]) -> None:
