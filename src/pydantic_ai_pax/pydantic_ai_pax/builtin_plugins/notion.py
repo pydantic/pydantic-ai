@@ -13,7 +13,7 @@ chosen key instead. The sign-in runs only from that menu or `/notion login`, nev
 """
 
 from collections.abc import Sequence
-from typing import Generic, Literal
+from typing import Generic, Literal, Self
 
 import anyio
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -22,7 +22,7 @@ from pydantic_ai import RunContext
 from pydantic_ai.capabilities import AgentCapability
 from pydantic_ai.exceptions import UserError
 from pydantic_ai_harness.notion import Notion
-from pydantic_ai_pax.builtin_plugins._auth import AUTH_FEATURE, older_auth
+from pydantic_ai_pax.builtin_plugins.integration_auth import AUTH_FEATURE, older_auth
 from pydantic_ai_pax.builtin_plugins.key_slot import builtin_key_slot
 from pydantic_ai_pax.commands import Command
 from pydantic_ai_pax.config.api_keys import KeyReference
@@ -82,10 +82,17 @@ def select_key(reference: KeyReference) -> None:
     _KEY_SLOT.save(reference)
 
 
+def _requirements(settings: NotionSettings) -> dict[str, list[str]]:
+    return {'auth': [AUTH_FEATURE]} if settings.auth == 'browser' else {}
+
+
 class NotionPlugin(Plugin[NotionSettings, DepsT]):
     """Choose the connection per run, so a new key, a sign-in, or a logout applies without a reload."""
 
-    requires = {'auth': [AUTH_FEATURE]}
+    @classmethod
+    def from_host(cls, host: PluginHost[DepsT]) -> Self:
+        # Older builds accept `key`, so only the new `browser` value is tagged for them to drop.
+        return cls(host, host.settings(NotionSettings, requires=_requirements))
 
     def get_capabilities(self) -> Sequence[AgentCapability[DepsT]]:
         settings = self.settings

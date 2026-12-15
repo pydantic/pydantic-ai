@@ -23,12 +23,21 @@ import anyio
 from fastmcp import Client
 from fastmcp.client.transports import StreamableHttpTransport
 from keyring.errors import KeyringError
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    JsonValue,
+    SerializerFunctionWrapHandler,
+    field_validator,
+    model_serializer,
+    model_validator,
+)
 
 from pydantic_ai import RunContext
 from pydantic_ai.capabilities import AgentCapability
 from pydantic_ai_harness.logfire_mcp import LOGFIRE_US_MCP_URL, LogfireMCP
-from pydantic_ai_pax.builtin_plugins._auth import AUTH_FEATURE, older_auth
+from pydantic_ai_pax.builtin_plugins.integration_auth import AUTH_FEATURE, older_auth
 from pydantic_ai_pax.builtin_plugins.logfire_destination import (
     REGIONS,
     choose_destination,
@@ -78,6 +87,11 @@ class LogfireMCPSettings(BaseModel):
     def _older_auth(cls, data: object) -> object:
         """Earlier builds saved whether to sign in through the browser as `oauth`."""
         return older_auth(data, field='oauth', values={True: 'browser', False: 'key'})
+
+    @model_serializer(mode='wrap')
+    def _older_builds_read_oauth(self, handler: SerializerFunctionWrapHandler) -> dict[str, JsonValue]:
+        """Also save the choice as `oauth`: older builds drop the tagged `auth` and read it there instead."""
+        return {**handler(self), 'oauth': self.auth == 'browser'}
 
     @field_validator('url')
     @classmethod

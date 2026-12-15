@@ -276,7 +276,7 @@ async def test_enable_opens_the_menu_and_every_option_saves_immediately(
     )
     assert shown.opened == ['list', 'choice', 'list', 'text', 'list', 'choice', 'list']
     assert load_keys()[KEY_NAME].get_secret_value() == 'ord_new'
-    assert shell.saved() == {'auth': 'key', 'include_instructions': False}
+    assert shell.saved() == {'auth': 'key', 'include_instructions': False, 'sign_in': 'key'}
     assert b'ord_new' not in shell.path.read_bytes()
     assert 'ord_new' not in (load_credentials(account=KEY_ACCOUNT) or '')
     ordinal = await shell.next_run()
@@ -293,7 +293,7 @@ async def test_reopening_repicks_a_saved_key_and_options_without_reinstalling(
         ['Ordinal uses SHARED_ORDINAL from /keys. Manage it there.', 'Saved Sign-in: Saved key from /keys.']
     )
     assert shown.opened == ['list', 'choice', 'list']
-    assert shell.saved() == {'auth': 'key', 'include_instructions': True}
+    assert shell.saved() == {'auth': 'key', 'include_instructions': True, 'sign_in': 'key'}
     assert (await shell.next_run()).auth == 'shared-token'
     assert set(load_keys()) == {'SHARED_ORDINAL'}
     with pytest.raises(ValueError, match='used by ordinal'):
@@ -338,7 +338,7 @@ async def test_menu_marks_a_missing_or_invalid_key_and_r_resets(
     assert await shell.loader.configure('ordinal') == (
         'Ordinal uses no /keys entry.\nReset Server instructions.\nReset Sign-in.'
     )
-    assert shell.saved() == {'auth': 'browser', 'include_instructions': True}
+    assert shell.saved() == {'auth': 'browser', 'include_instructions': True, 'sign_in': 'browser'}
     assert source.current(KEY) == KEY.default
 
     save_credentials(account=KEY_ACCOUNT, value='{"token": "a raw secret"}')
@@ -682,7 +682,7 @@ async def test_choosing_the_browser_in_the_menu_signs_in(
     await shell.loader.enable('ordinal')
     script(monkeypatch, lists=[pick('auth')], choices=[pick('browser'), UNTIL_CLOSED])
     assert await shell.loader.configure('ordinal') == 'Saved Sign-in.\nSigned in to Ordinal.'
-    assert shell.saved() == {'auth': 'browser', 'include_instructions': True}
+    assert shell.saved() == {'auth': 'browser', 'include_instructions': True, 'sign_in': 'browser'}
     assert isinstance((await shell.next_run()).client, Client)
     assert SignIn.attempts == 1
     await shell.loader.close('exit')
@@ -774,7 +774,7 @@ async def test_enabling_in_the_plugins_menu_opens_the_settings_menu(
 
     assert await open_plugins_menu(shell.loader, run=run_menu) == 'Saved Sign-in.'
     assert notices == [None, 'Saved Sign-in.']
-    assert shell.saved() == {'auth': 'environment', 'include_instructions': True}
+    assert shell.saved() == {'auth': 'environment', 'include_instructions': True, 'sign_in': 'environment'}
 
 
 async def test_saved_catalog_toggle_becomes_the_built_in(

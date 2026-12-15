@@ -4,6 +4,7 @@ import io
 import json
 import os
 import sqlite3
+from collections.abc import Callable
 from contextlib import closing
 from pathlib import Path
 
@@ -23,12 +24,12 @@ from pydantic_ai_pax.builtin_plugins.aoe import AoePlugin
 from pydantic_ai_pax.builtin_plugins.coder import DEFAULT_SKILL_FOLDERS, CoderSettings
 from pydantic_ai_pax.builtin_plugins.compaction import CompactionPlugin, CompactionSettings
 from pydantic_ai_pax.builtin_plugins.day_ai import DayAISettings, DayAISource
-from pydantic_ai_pax.builtin_plugins.github import GitHubSettings
+from pydantic_ai_pax.builtin_plugins.github import GitHubPlugin, GitHubSettings
 from pydantic_ai_pax.builtin_plugins.linear import LinearSettings
 from pydantic_ai_pax.builtin_plugins.logfire import LogfireAccount, LogfireSettings, LogfireSource
-from pydantic_ai_pax.builtin_plugins.logfire_mcp import LogfireMCPSettings
-from pydantic_ai_pax.builtin_plugins.notion import NotionSettings, NotionSource
-from pydantic_ai_pax.builtin_plugins.ordinal import OrdinalSettings, OrdinalSource
+from pydantic_ai_pax.builtin_plugins.logfire_mcp import LogfireMCPPlugin, LogfireMCPSettings
+from pydantic_ai_pax.builtin_plugins.notion import NotionPlugin, NotionSettings, NotionSource
+from pydantic_ai_pax.builtin_plugins.ordinal import OrdinalPlugin, OrdinalSettings, OrdinalSource
 from pydantic_ai_pax.builtin_plugins.pylon import PylonSettings
 from pydantic_ai_pax.builtin_plugins.workspaces import WorkspacesSettings, WorkspacesSource
 from pydantic_ai_pax.cli.cli import _settings_for  # pyright: ignore[reportPrivateUsage]
@@ -50,7 +51,7 @@ from pydantic_ai_pax.config.project_settings import PROJECT_FILE, load_project_s
 from pydantic_ai_pax.config.settings_store import SettingsStore, StoredAccount
 from pydantic_ai_pax.mcp import MCPSettings, StdioServer
 from pydantic_ai_pax.models.model_settings import model_settings_from_json
-from pydantic_ai_pax.plugins import PluginHost, SessionStart
+from pydantic_ai_pax.plugins import Plugin, PluginHost, SessionStart
 from pydantic_ai_pax.plugins.loader import PluginLoader
 from pydantic_ai_pax.plugins.menus import SettingsMenu
 from pydantic_ai_pax.ui.menus.field_menu import FieldMenu
@@ -1958,7 +1959,7 @@ async def test_saved_task_control_loads_in_builds_with_and_without_the_feature(
             {'auth': None, 'read_only': True},
             {'auth': 'browser', 'read_only': True, 'include_instructions': False},
         ),
-        ('ordinal', {'sign_in': 'auto'}, {'auth': 'browser', 'include_instructions': False}),
+        ('ordinal', {'sign_in': 'auto'}, {'auth': 'browser', 'include_instructions': False, 'sign_in': 'browser'}),
     ],
 )
 async def test_automatic_sign_in_saved_by_older_builds_means_the_browser(
@@ -2021,7 +2022,36 @@ def test_auth_choices_older_builds_saved_load_as_auth(
     Not a VCR test: settings validation makes no model request.
     """
     settings = PluginHost[None](name=name, console=Console(), settings=previous).settings(model)
-    assert settings.model_dump(mode='json', include=set(loaded)) == loaded
+    dumped = settings.model_dump(mode='json')
+    assert {field: dumped[field] for field in loaded} == loaded
+
+
+@pytest.mark.parametrize(
+    ('name', 'plugin', 'choice', 'older'),
+    [
+        ('github', GitHubPlugin[None].from_host, {'auth': 'key', 'token': {'name': 'GH_AGENT_PAT'}}, {'login': 'key'}),
+        ('ordinal', OrdinalPlugin[None].from_host, {'auth': 'environment'}, {'sign_in': 'environment'}),
+        ('logfire_mcp', LogfireMCPPlugin.from_host, {'auth': 'key'}, {'oauth': False}),
+        ('notion', NotionPlugin[None].from_host, {'auth': 'key'}, {'auth': 'key'}),
+        ('notion', NotionPlugin[None].from_host, {'auth': 'browser'}, {}),
+    ],
+)
+def test_an_older_build_keeps_the_sign_in_this_build_saved(
+    name: str,
+    plugin: Callable[[PluginHost[None]], Plugin[BaseModel, None]],
+    choice: dict[str, JsonValue],
+    older: dict[str, JsonValue],
+) -> None:
+    """A build without `integration-auth` drops a tagged `auth`; the choice survives in a field it still reads.
+
+    So a GitHub key chosen for the agent never falls back to the broader GitHub CLI login there. Not a VCR test:
+    settings persistence makes no model request.
+    """
+    saved: list[dict[str, JsonValue]] = []
+    host = PluginHost[None](name=name, console=Console(), settings=choice, save_settings=saved.append)
+    host.save_settings(plugin(host).settings)
+    seen = apply_requirements(saved[-1], host.requirements, defaults={}, supported=frozenset()).settings
+    assert {key: seen[key] for key in ('auth', 'login', 'sign_in', 'oauth') if key in seen} == older
 
 
 async def test_a_workspace_kind_keeps_the_model_older_builds_saved() -> None:

@@ -26,13 +26,13 @@ from functools import partial
 from typing import Generic, Literal
 
 from anyio import to_thread
-from pydantic import BaseModel, ConfigDict, model_validator
+from pydantic import BaseModel, ConfigDict, JsonValue, SerializerFunctionWrapHandler, model_serializer, model_validator
 
 from pydantic_ai.capabilities import AgentCapability
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.tools import RunContext
 from pydantic_ai_harness.ordinal import Ordinal
-from pydantic_ai_pax.builtin_plugins._auth import AUTH_FEATURE, older_auth
+from pydantic_ai_pax.builtin_plugins.integration_auth import AUTH_FEATURE, older_auth
 from pydantic_ai_pax.builtin_plugins.key_slot import builtin_key_slot
 from pydantic_ai_pax.commands import Command
 from pydantic_ai_pax.config.api_keys import KeyReference, load_keys, resolve_key
@@ -78,6 +78,11 @@ class OrdinalSettings(BaseModel):
     def _older_auth(cls, data: object) -> object:
         """Earlier builds saved `sign_in`, and offered `auto`, which now means the browser sign-in default."""
         return older_auth(data, field='sign_in', values={'auto': 'browser'})
+
+    @model_serializer(mode='wrap')
+    def _older_builds_read_sign_in(self, handler: SerializerFunctionWrapHandler) -> dict[str, JsonValue]:
+        """Also save the choice as `sign_in`: older builds drop the tagged `auth` and read it there instead."""
+        return {**handler(self), 'sign_in': self.auth}
 
 
 _KEY_SLOT = builtin_key_slot(KEY_ACCOUNT, default_name=KEY_NAME, service='Ordinal', setup=SETUP)

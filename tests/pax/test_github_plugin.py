@@ -131,6 +131,7 @@ async def test_enable_opens_the_menu_and_every_option_saves_immediately(
         'read_only': False,
         'toolsets': ['repos', 'issues'],
         'include_instructions': False,
+        'login': 'key',
     }
     assert b'ghp_new' not in shell.path.read_bytes()
     assert shell.loader.capabilities() == [
@@ -214,6 +215,7 @@ async def test_reopening_repicks_a_saved_key_and_host_without_reinstalling(
         'read_only': False,
         'toolsets': None,
         'include_instructions': True,
+        'login': 'key',
     }
     assert b'work-secret' not in shell.path.read_bytes()
     assert shell.loader.capabilities() == github(SavedKey(name='WORK_GITHUB', setup=SETUP), read_only=False)

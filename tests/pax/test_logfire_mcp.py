@@ -182,6 +182,7 @@ async def test_enable_opens_the_menu_and_every_option_saves_immediately(
         'auth': 'key',
         'read_only': False,
         'include_instructions': False,
+        'oauth': False,
     }
     assert b'typed-secret' not in shell.path.read_bytes()
     capability = shell.capability()

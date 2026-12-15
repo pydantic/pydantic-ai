@@ -17,12 +17,21 @@ from typing import Generic, Literal
 from urllib.parse import urlsplit
 
 import anyio
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    JsonValue,
+    SerializerFunctionWrapHandler,
+    field_validator,
+    model_serializer,
+    model_validator,
+)
 
 from pydantic_ai.capabilities import AgentCapability
 from pydantic_ai.exceptions import UserError
 from pydantic_ai_harness.github import GITHUB_MCP_URL, GitHub
-from pydantic_ai_pax.builtin_plugins._auth import AUTH_FEATURE, older_auth
+from pydantic_ai_pax.builtin_plugins.integration_auth import AUTH_FEATURE, older_auth
 from pydantic_ai_pax.commands import Command
 from pydantic_ai_pax.config.api_keys import KeyReference, SavedKey, load_keys
 from pydantic_ai_pax.gh_cli import GhLogin, GhToken, gh_host, gh_token, start_login
@@ -61,6 +70,11 @@ class GitHubSettings(BaseModel):
     def _older_auth(cls, data: object) -> object:
         """Earlier builds saved the choice as `login`."""
         return older_auth(data, field='login', values={})
+
+    @model_serializer(mode='wrap')
+    def _older_builds_read_login(self, handler: SerializerFunctionWrapHandler) -> dict[str, JsonValue]:
+        """Also save the choice as `login`: older builds drop the tagged `auth` and read it there instead."""
+        return {**handler(self), 'login': self.auth}
 
     @field_validator('url')
     @classmethod

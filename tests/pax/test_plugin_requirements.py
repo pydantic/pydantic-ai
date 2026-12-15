@@ -29,7 +29,6 @@ from pydantic_ai_pax.builtin_plugins.github import GitHubPlugin
 from pydantic_ai_pax.builtin_plugins.linear import LinearPlugin
 from pydantic_ai_pax.builtin_plugins.logfire import LogfirePlugin
 from pydantic_ai_pax.builtin_plugins.logfire_mcp import LogfireMCPPlugin
-from pydantic_ai_pax.builtin_plugins.notion import NotionPlugin
 from pydantic_ai_pax.builtin_plugins.ordinal import OrdinalPlugin
 from pydantic_ai_pax.builtin_plugins.repo_context import RepoContextPlugin
 from pydantic_ai_pax.builtin_plugins.terminal_status import (
@@ -721,7 +720,6 @@ def test_builtin_plugins_declare_supported_requires() -> None:
         GitHubPlugin,
         LinearPlugin,
         LogfireMCPPlugin,
-        NotionPlugin,
         OrdinalPlugin,
     ):
         assert plugin_cls.requires

@@ -1093,7 +1093,8 @@ Notion's server has one fixed URL, and the workspace is the one the connected
 account belongs to, so there is no URL or workspace row. The settings JSON uses
 `auth` (`"browser"`, the default, or `"key"`), `read_only`, and `include_instructions`.
 Earlier builds saved `"oauth"`, or `null` for an automatic sign-in; both now mean `"browser"`.
-The `auth` setting is tagged `integration-auth`, so an older Pax sharing the settings ignores it and uses its default.
+A saved `"browser"` is tagged `integration-auth`, so an older Pax sharing the settings ignores it
+and uses its default; `"key"`, which older builds read too, is not.
 For example:
 
 ```text
@@ -1163,7 +1164,7 @@ the plugin loads again with the new settings.
 | Server instructions | `include_instructions` | forwarded | whether the server's instructions, query guidance, and current UTC time reach the agent |
 | Browser sign-in | `auth` | when there is no key (`browser`) | use a browser sign-in, made with `/logfire login`, when no key is chosen, set, or saved; the row shows whether you are signed in. Unlike other plugins, `browser` here is a fallback: a chosen, set, or saved key still wins, and `key` turns the browser sign-in off |
 
-Earlier builds saved Browser sign-in as `oauth: true` or `false`; it still loads as `auth` `"browser"` or `"key"`. The `auth` setting is tagged `integration-auth`, so an older Pax sharing the settings ignores it and uses its default.
+Earlier builds saved Browser sign-in as `oauth: true` or `false`; it still loads as `auth` `"browser"` or `"key"`, and Pax still saves `oauth` beside it for an older Pax sharing the settings.
 
 ### Which Logfire
 
@@ -2494,7 +2495,8 @@ an environment variable. Any plugin that names the same key shares it.
 Either way, the plugin's settings hold only which source to use and a key's name,
 such as `{"auth": "key", "token": {"name": "GITHUB_TOKEN"}}`. A declaration that
 tries to hold a token is rejected. Earlier builds saved the choice as `login`
-(`"gh"` or `"key"`); it still loads as `auth`. The `auth` setting is tagged `integration-auth`, so an older Pax sharing the settings ignores it and uses its default.
+(`"gh"` or `"key"`); it still loads as `auth`, and Pax still saves `login` beside it, so an
+older Pax sharing the settings keeps using the key you chose rather than the GitHub CLI login.
 
 The token is looked up on every run. If none is available when the plugin loads
 (no `gh` login for the host, or the named key is missing), the plugin still
@@ -2761,7 +2763,7 @@ sign in, runs have no Ordinal tools and the session start says how to sign in.
 With a key or environment variable chosen that is missing and no terminal (a
 headless run from CI, say), the plugin fails to load with a message naming
 `/plugins configure ordinal`, rather than adding tools that cannot connect.
-The choice is saved as `auth`. Earlier builds saved it as `sign_in` and offered an
+The choice is saved as `auth`, and as `sign_in` for an older Pax sharing the settings. Earlier builds saved it only as `sign_in` and offered an
 Automatic sign-in (`"sign_in": "auto"`); it now means the browser.
 
 `/ordinal` shows which credential the next run uses. `/ordinal logout` forgets the
