@@ -168,6 +168,37 @@ def _send_to_live_session(arguments: list[str]) -> None:
         raise SystemExit(terminal_text(str(exc), keep='')) from exc
 
 
+def _prune_sessions(arguments: list[str], *, settings: Path | None) -> None:
+    """`pax sessions prune --older-than DAYS`: delete the step data of runs that finished more than DAYS ago.
+
+    The sessions are the ones beside the `settings` database, where Pax opens them.
+    """
+    from datetime import UTC, datetime, timedelta
+
+    from pydantic_ai_harness.step_persistence.conversations import SqliteSessionStore
+    from pydantic_ai_pax.config.settings_store import SettingsStore
+
+    parser = argparse.ArgumentParser(
+        prog='pax sessions prune',
+        description='Delete the step checkpoints, events and tool effects of runs, delegated ones included, '
+        'that finished more than DAYS ago. Saved conversations stay resumable, but conversation search no longer '
+        'finds messages compaction dropped from those runs, or their mid-run steps.',
+    )
+    parser.add_argument('--older-than', metavar='DAYS', type=_days, required=True)
+    parser.add_argument('--database', type=Path, default=settings, help='Settings database the sessions are beside')
+    args = parser.parse_args(arguments)
+    store = SqliteSessionStore(database=SettingsStore(args.database).path.with_name('sessions.db'))
+    pruned = asyncio.run(store.prune_runs(finished_before=datetime.now(UTC) - timedelta(days=args.older_than)))
+    runs = 'run' if pruned == 1 else 'runs'
+    print(f'Deleted the step data of {pruned} finished {runs}. Run `VACUUM` with every Pax closed to shrink the file.')
+
+
+def _days(value: str) -> int:
+    if not value.isdigit() or int(value) > 36500:
+        raise argparse.ArgumentTypeError('DAYS is a whole number of days, from 0 to 36500')
+    return int(value)
+
+
 def _unique_prefixes(identifiers: set[str]) -> dict[str, str]:
     """The shortest prefix of each ID, from eight characters up, that no other ID shares."""
     prefixes: dict[str, str] = {}
@@ -308,7 +339,9 @@ def run(*, splash: Splash | None = None, launcher_env: dict[str, str | None] | N
     _resume_source(args)
     _validate_args(args, parser)
     if args.command == 'sessions':
-        if args.arguments:
+        if args.arguments[:1] == ['prune']:
+            _prune_sessions(args.arguments[1:], settings=args.database)
+        elif args.arguments:
             _send_to_live_session(args.arguments[1:])
         else:
             _list_live_sessions()
@@ -1085,7 +1118,7 @@ _LOGIN_ALONE = (
     '--login can only be combined with acp (with --stock or --plugin), --model, --request-limit, and'
     ' --database: it signs in and exits'
 )
-_SESSIONS_ALONE = '`sessions` takes only `send` and no chat or settings options'
+_SESSIONS_ALONE = '`sessions` takes only `send`, or `prune` with `--database`, and no chat or settings options'
 _UPDATE_ALONE = (
     '--update cannot be combined with config, plugins, sessions, --prompt, --web, --resume, --continue, '
     '--session-id, --agent, --worktree, --model, --request-limit, or --plugin'
@@ -1100,6 +1133,7 @@ def _given(args: argparse.Namespace, names: 'Sequence[str]') -> bool:
 def _refusals(args: argparse.Namespace) -> 'list[tuple[bool, Sequence[str], str]]':
     """Each mode and the options it refuses (none: the mode alone is refused), in the order their errors win."""
     acp = args.command == 'acp'
+    prune = args.arguments[:1] == ['prune']
     return [
         # `--login` alone, or after `acp`, whose options it ignores, as a client may append it.
         (
@@ -1116,10 +1150,10 @@ def _refusals(args: argparse.Namespace) -> 'list[tuple[bool, Sequence[str], str]
             '--fork-session, --worktree, --agent, or --minimal',
         ),
         (args.stock, ('plugin',), '--plugin cannot be combined with --stock'),
-        (args.command == 'sessions' and args.arguments[:1] not in ([], ['send']), (), _SESSIONS_ALONE),
+        (args.command == 'sessions' and args.arguments[:1] not in ([], ['send'], ['prune']), (), _SESSIONS_ALONE),
         (
             args.command == 'sessions',
-            ('model', 'prompt', 'request_limit', 'database', 'web', 'port', 'token_file'),
+            ('model', 'prompt', 'request_limit', *(() if prune else ('database',)), 'web', 'port', 'token_file'),
             _SESSIONS_ALONE,
         ),
         (

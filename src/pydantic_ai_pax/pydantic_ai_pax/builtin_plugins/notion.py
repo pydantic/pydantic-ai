@@ -72,6 +72,8 @@ _KEY_SLOT = builtin_key_slot(ACCOUNT, default_name=KEY_NAME, service='Notion', s
 class NotionPlugin(Plugin[NotionSettings, DepsT]):
     """Choose the connection per run, so a new key, a sign-in, or a logout applies without a reload."""
 
+    credentials = (_KEY_SLOT, SIGN_IN)
+
     def get_capabilities(self) -> Sequence[AgentCapability[DepsT]]:
         settings = self.settings
         if settings.auth == 'oauth':

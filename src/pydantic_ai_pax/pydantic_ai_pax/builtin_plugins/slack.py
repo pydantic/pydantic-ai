@@ -39,6 +39,8 @@ SETUP = 'Run /plugins configure slack to choose its user token from /keys.'
 
 _ACCOUNT = 'slack'
 _KEY_SLOT = builtin_key_slot(_ACCOUNT, default_name=TOKEN_NAME, service='Slack', setup=SETUP)
+_SIGN_IN = slack_app.session('any', read_only=True)
+"""The browser sign-in to forget: every app's tokens are kept under the one `slack_app.ACCOUNT`."""
 
 
 class SlackSettings(BaseModel):
@@ -66,6 +68,8 @@ class _NotSetUpError(UserError):
 
 class SlackPlugin(Plugin[SlackSettings, DepsT]):
     """`Slack` with a token resolved for each run; a run without one gets no Slack tools."""
+
+    credentials = (_KEY_SLOT, _SIGN_IN)
 
     def get_capabilities(self) -> Sequence[AgentCapability[DepsT]]:
         return (self._for_run,)
