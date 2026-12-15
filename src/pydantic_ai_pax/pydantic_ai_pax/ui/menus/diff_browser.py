@@ -989,7 +989,7 @@ class DiffBrowser:
         room = max_len - len(self.input.text)
         if not cleaned or room <= 0:
             return False
-        self.input.insert(cleaned[:room])
+        self.input.insert(cleaned[:room], paste=True)
         return True
 
     def _handle_browse_key(self, key: str) -> BrowserAction | None:
