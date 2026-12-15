@@ -138,6 +138,7 @@ from ..models import (
 )
 from ..native_tools import SUPPORTED_NATIVE_TOOLS
 from ..run import AgentRunResult
+from ..settings import FramingAnnouncement
 from ..tool_manager import ToolManager
 from ..toolsets._tool_search import parse_discovered_tools
 from ..usage import RequestUsage, RunUsage, UsageLimits
@@ -177,6 +178,7 @@ from ._utils import (
     NoteContext,
     SystemPromptContext,
     SystemPromptText,
+    announce_seeded_notes,
     pcm_from_wav,
     render_instruction_change,
     replay_recorded_system_prompts_in_place,
@@ -907,6 +909,7 @@ class RealtimeSession:
         model_request_parameters: ModelRequestParameters | None = None,
         model_settings: RealtimeModelSettings | None = None,
         _announced_at_connect: bool = False,
+        _announced: bool = False,
         wrap_event_stream: Callable[[AsyncIterable[AgentStreamEvent]], AsyncIterable[AgentStreamEvent]] | None = None,
         _resolve_instructions: Callable[[RunContext[Any], AbstractToolset[Any]], Awaitable[list[InstructionPart]]]
         | None = None,
@@ -959,9 +962,13 @@ class RealtimeSession:
         # Whether the model has been told what lookalike notes mean (see `_announcement`): `'always'` puts it in the
         # instructions the agent opens the connection with, if it has any, and otherwise it's sent with the first note
         # or frame.
-        self._framing_announcement = (model_settings or {}).get('framing_announcement', 'when_needed')
+        self._framing_announcement: FramingAnnouncement = (model_settings or {}).get(
+            'framing_announcement', 'when_needed'
+        )
         self._announced_at_connect = _announced_at_connect
-        self._announced = _announced_at_connect
+        self._announced = _announced
+        # Whether the history last handed to the connection to replay opened with the announcement.
+        self._announced_in_replay = False
         # The function tools the model can call: the ones the connection opened with, then each revealed since (see
         # `_reveal_tools`). Only grows, and only by a reveal: the tools of each turn otherwise change only locally.
         self._advertised_tools: list[ToolDefinition] = list(
@@ -1208,8 +1215,19 @@ class RealtimeSession:
         messages = self._replay_instruction_changes(self._core.replayable_messages())
         if self._opening is not None or any(isinstance(message, ModelRequest) for message in self._seeded):
             # The first request is one the session opened with, so only its standing system prompt is taken for one.
+            return self._announce_replay(messages)
+        return self._announce_replay(replay_recorded_system_prompts_in_place(messages))
+
+    def _announce_replay(self, messages: Sequence[ModelMessage]) -> Sequence[ModelMessage]:
+        """`messages` with the announcement ahead of the notes their replay adds, unless the instructions carry it."""
+        if self._announced_at_connect:
             return messages
-        return replay_recorded_system_prompts_in_place(messages)
+        messages, self._announced_in_replay = announce_seeded_notes(
+            messages,
+            framing_announcement=self._framing_announcement,
+            system_role=self._profile.get('supports_system_messages', False),
+        )
+        return messages
 
     def _replay_instruction_changes(self, messages: list[ModelMessage]) -> list[ModelMessage]:
         """Replace each instruction change the session sent with the system prompt it was sent as.
@@ -2940,10 +2958,11 @@ class RealtimeSession:
         if event.state_restored and self._connection.reconnect_restores_in_flight_state:
             return [event]
         # The fresh conversation holds what came before only as replayed text, which a barge-in can't truncate, and
-        # the announcement of what lookalike notes mean only if the instructions it opens with carry it, so otherwise
-        # the next note carries it again.
+        # the announcement of what lookalike notes mean only if the instructions it opens with or the replay carry it,
+        # so otherwise the next note carries it again.
         self._connection_audio_start_bytes = self._emitted_audio_bytes
-        self._announced = self._announced_at_connect
+        self._announced = self._announced_at_connect or self._announced_in_replay
+        self._announced_in_replay = False
         # The response the provider was cancelling on speech onset went with the old connection, so interrupting
         # whatever comes next is the client's job again.
         self._server_cancelled_the_response_on_speech = False

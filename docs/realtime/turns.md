@@ -128,11 +128,13 @@ same meaning as [on a standard model](../message-history.md#framework-frames-and
 
 - `'when_needed'` (the default): sent once, just ahead of the first note or the first framed capability part body, on
   the channel above. A session can't rewrite the instructions it opened with, so it's a message in the conversation, and
-  a reconnect that starts a fresh conversation sends it again with the next note. A session whose text never resembles a
+  a reconnect that starts a fresh conversation sends it again, with the replayed history or the next note. A session whose text never resembles a
   frame never sends it.
 - `'always'`: the first thing in the instructions the session opens with, so it's there from the start and isn't sent
   again. A session opened with no instructions keeps opening with none, so a prompt the provider holds, such as an
-  [ElevenLabs agent](elevenlabs.md#elevenlabs-agents)'s, isn't replaced by the announcement alone: it's sent as for `'when_needed'`.
+  [ElevenLabs agent](elevenlabs.md#elevenlabs-agents)'s, isn't replaced by the announcement alone: it's sent as for `'when_needed'`. On a GPT-Live WebRTC call, whose attached
+  session can't apply instructions, a seeded history with notes opens with the announcement instead, in the offer and the
+  attached session alike.
 - `'never'`: not sent. The notes still go out.
 
 | Provider | Notes and the announcement |
@@ -143,9 +145,17 @@ same meaning as [on a standard model](../message-history.md#framework-frames-and
 | [xAI](xai.md), [Eleven Realtime](elevenlabs.md) | `<system>`-tagged user text |
 | [ElevenLabs Agents](elevenlabs.md) | `<system>`-tagged contextual updates |
 
-The history you [seed a session](history.md#seeding-a-session) with is the exception: it goes in as the connection's
-initial items, which have no room for a note, so a capability part's body from a source below operator authority has
-its framing tags neutralized as `&lt;` there, and the stored part keeps the body as written ([#16531](https://github.com/pydantic/pydantic-ai/issues/16531) tracks giving it notes instead).
+The history you [seed a session](history.md#seeding-a-session) with, and the history a reconnect replays, get the same
+notes on the same channels: ahead of the user's text or a capability part's body, and right after a tool result. With
+`'when_needed'`, the announcement goes into that history ahead of the first note, and isn't sent again for later ones.
+Neither is added to the history the session records. A capability part whose body is
+[structured content][pydantic_ai.messages.StructuredContent] also has its framing tags escaped as `&lt;` in what the
+model is sent, because a note can't say who wrote a tag inside it.
+
+!!! warning "Notes are best effort"
+    Whether a model acts on these notes varies by model. In our testing, Grok Voice received them in seeded history but
+    didn't reliably act on them, so don't rely on them there. Keep seeded history to content its participants may read,
+    and authorize tools against trusted [dependencies](../dependencies.md), not against what the conversation says.
 
 ## Muting the microphone
 

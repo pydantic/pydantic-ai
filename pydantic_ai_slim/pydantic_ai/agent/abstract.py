@@ -2824,12 +2824,22 @@ class AgentRealtime(Generic[AgentDepsT]):
             # agent it belongs to (GPT-Live delegates to the agent's own model by default).
             with set_current_run_context(resolved.run_context):
                 if resolved.message_history and _accepts_message_history(resolved.model.answer_webrtc_offer):
+                    from ..realtime._utils import announce_realtime_seed
+
+                    # Seeded as the session that attaches to the call will expect it.
+                    seed, _ = announce_realtime_seed(
+                        resolved.message_history,
+                        profile=resolved.model_profile,
+                        model_settings=resolved.model_settings,
+                        instructions=resolved.session_instructions,
+                        webrtc=True,
+                    )
                     return await resolved.model.answer_webrtc_offer(
                         sdp_offer,
                         instructions=resolved.session_instructions,
                         tools=resolved.model_request_parameters.function_tools,
                         model_settings=resolved.model_settings,
-                        message_history=resolved.message_history,
+                        message_history=seed,
                     )
                 # The keyword is only passed when there is history and the model takes it, so a `RealtimeModel`
                 # written before it existed keeps working: its sideband seeds the history, as it always did.

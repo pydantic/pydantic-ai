@@ -112,6 +112,7 @@ from pydantic_ai.realtime._session import (
 )
 from pydantic_ai.realtime._utils import (
     NoteContext,
+    SeededNote,
     SystemPromptContext,
     SystemPromptText,
     resolve_advertised_tools,
@@ -9489,7 +9490,7 @@ async def test_session_replays_a_system_prompt_sent_first_where_it_was_sent() ->
         await session.send('hi')
         replayed = fresh.message_history()
     assert [message.parts for message in replayed if isinstance(message, ModelRequest)] == [
-        [UserPromptPart(content='<system>The caller is Jamie.</system>', timestamp=note.timestamp)],
+        [SeededNote(content='<system>The caller is Jamie.</system>', timestamp=note.timestamp, note=note.content)],
         [UserPromptPart(content='hi', timestamp=IsDatetime())],
     ]
     # History itself keeps the system prompt it is.

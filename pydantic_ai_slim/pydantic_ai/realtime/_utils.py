@@ -7,20 +7,30 @@ import random
 import wave
 from collections.abc import Awaitable, Callable, MutableMapping, Sequence
 from dataclasses import dataclass, replace
+from datetime import datetime
 from typing import TYPE_CHECKING, Literal, assert_never, overload
 
 import anyio
 
 from .. import _model_errors
-from .._capability_parts import render_capability_parts_for_live_channel
-from .._framing import SYSTEM_TAG, frame
+from .._capability_parts import LookalikeNaming, neutralized_structured_body, render_capability_part
+from .._framing import (
+    SYSTEM_TAG,
+    LookalikeSource,
+    frame,
+    lookalike_frame_note,
+    lookalike_note_announcement,
+    lookalike_tags,
+)
 from .._instrumentation import get_instructions
+from .._utils import dataclasses_no_defaults_repr, now_utc
 from ..exceptions import UserError
 from ..messages import (
     AudioUrl,
     BinaryAudio,
     BinaryContent,
     CachePoint,
+    CapabilityPart,
     DocumentUrl,
     FilePart,
     ImageUrl,
@@ -39,6 +49,7 @@ from ..messages import (
     UserContent,
     UserPromptPart,
     VideoUrl,
+    _is_tool_result_part,  # pyright: ignore[reportPrivateUsage]
     _retry_feedback_speaks_for_the_harness,  # pyright: ignore[reportPrivateUsage]
     _tagged_append_parts,  # pyright: ignore[reportPrivateUsage]
 )
@@ -46,6 +57,7 @@ from ..models import (
     ModelRequestParameters,
     _download_item,  # pyright: ignore[reportPrivateUsage]
     _drop_superseded_request_scoped_prompts,  # pyright: ignore[reportPrivateUsage]
+    _lookalike_sources,  # pyright: ignore[reportPrivateUsage]
     _project_instruction_state,  # pyright: ignore[reportPrivateUsage]
     _render_append_blocks,  # pyright: ignore[reportPrivateUsage]
     _render_system_prompt_contexts,  # pyright: ignore[reportPrivateUsage]
@@ -55,11 +67,11 @@ from ..models import (
     resolve_request_tools,
 )
 from ..models._tool_choice import ResolvedToolChoice, resolve_tool_choice
-from ..settings import ToolChoice
+from ..settings import FramingAnnouncement, ToolChoice
 from ..tools import ToolDefinition
 from .codec import TextContext
 from .profiles import RealtimeModelProfile
-from .settings import ReconnectPolicy
+from .settings import RealtimeModelSettings, ReconnectPolicy
 
 if TYPE_CHECKING:
     from websockets.exceptions import InvalidStatus
@@ -141,11 +153,195 @@ def render_instruction_change(
     return '\n\n'.join(part.content for part in rendered.parts if isinstance(part, SystemPromptPart) and part.content)
 
 
-def wrap_seeded_system_prompts(messages: Sequence[ModelMessage]) -> list[ModelMessage]:
+@dataclass(repr=False)
+class SeededNote(UserPromptPart):
+    """The application's own text, added to a conversation as it's seeded or replayed.
+
+    A note on text that resembles an application frame, the announcement of what those notes mean, or a system prompt
+    replayed where it was sent. The first two are never stored.
+    Its content is the text `<system>`-tagged, so a seeder that doesn't look for it seeds it as user text that says
+    where it came from; one whose protocol takes the operator's own text in history seeds `note` there when
+    `system_role` is set.
+    """
+
+    note: str = ''
+    """The text as written, without the tags."""
+
+    system_role: bool = False
+    """Whether the note goes in as the operator's own message, as the notes sent during the session do."""
+
+    describes: Literal['next', 'previous'] | None = None
+    """The item a lookalike note is about: the one after it, or, for a tool result's, the one before. `None` for the
+    announcement and for an application system prompt replayed where it was sent."""
+
+    __repr__ = dataclasses_no_defaults_repr
+
+
+def _seeded_note(
+    text: str, *, timestamp: datetime, system_role: bool, describes: Literal['next', 'previous'] | None = None
+) -> SeededNote:
+    return SeededNote(
+        content=frame(SYSTEM_TAG, text),
+        timestamp=timestamp,
+        note=text,
+        system_role=system_role,
+        describes=describes,
+    )
+
+
+def _with_lookalike_notes(messages: Sequence[ModelMessage], *, system_role: bool) -> tuple[list[ModelMessage], bool]:
+    """`messages` with capability parts rendered and lookalikes noted, and whether there's a note or frame to explain.
+
+    Text that resembles an application frame stays as written and gets a note saying who wrote it, as in a standard
+    run (`Model._note_lookalike_frames`): ahead of the user's text or a capability part's body, and right after a tool
+    result. A tool result's note names the tool alone, as providers shorten or drop the call id in seeded history.
+    """
+    noted: list[ModelMessage] = []
+    to_explain = False
+    for message in messages:
+        if isinstance(message, ModelRequest):
+            parts: list[ModelRequestPart] = []
+            for part in message.parts:
+                rendered, framed = _part_with_lookalike_notes(part, system_role=system_role)
+                parts.extend(rendered)
+                to_explain = to_explain or framed
+            message = replace(message, parts=parts)
+        noted.append(message)
+    return noted, to_explain
+
+
+def _part_with_lookalike_notes(part: ModelRequestPart, *, system_role: bool) -> tuple[list[ModelRequestPart], bool]:
+    """`part` as it's seeded, with its notes, and whether it has a note or a frame to explain."""
+    if isinstance(part, SeededNote):
+        # The application's own text, whose tag is genuine.
+        return [part], False
+    if isinstance(part, CapabilityPart):
+        # A structured body's tags can't be named in a note, so they're neutralized, as on the live channel.
+        rendered = render_capability_part(neutralized_structured_body(part))
+        notes = [
+            _lookalike_note(source, tags, part, system_role=system_role, naming=rendered.naming)
+            for source, tags in rendered.lookalikes
+        ]
+        if rendered.body is None:
+            return [*rendered.parts], False
+        return [*(p for p in rendered.parts if p is not rendered.body), *notes, rendered.body], True
+    if isinstance(part, SpeechPart):
+        tags = lookalike_tags(part.transcript or '')
+        sources: list[tuple[LookalikeSource, list[str]]] = [('user', tags)] if tags else []
+    else:
+        sources = _lookalike_sources(part, inlines_text_file=lambda _item: False, file_texts=lambda _part: [])
+    if not sources:
+        return [part], False
+    if _is_tool_result_part(part):
+        naming = LookalikeNaming(tool_name=part.tool_name) if part.tool_name else LookalikeNaming()
+        return [
+            part,
+            *(
+                _lookalike_note(source, tags, part, system_role=system_role, naming=naming, preceding=True)
+                for source, tags in sources
+            ),
+        ], True
+    return [
+        *(
+            _lookalike_note(source, tags, part, system_role=system_role, naming=LookalikeNaming())
+            for source, tags in sources
+        ),
+        part,
+    ], True
+
+
+def _lookalike_note(
+    source: LookalikeSource,
+    tags: list[str],
+    part: ModelRequestPart,
+    *,
+    system_role: bool,
+    naming: LookalikeNaming,
+    preceding: bool = False,
+) -> SeededNote:
+    text = lookalike_frame_note(
+        source,
+        preceding=preceding,
+        tags=tags,
+        system_role=system_role,
+        tool_name=naming.get('tool_name'),
+        tool_call_id=naming.get('tool_call_id'),
+        author_name=naming.get('author_name'),
+        frame_tag=naming.get('frame_tag'),
+    )
+    timestamp = getattr(part, 'timestamp', None) or now_utc()
+    return _seeded_note(
+        text, timestamp=timestamp, system_role=system_role, describes='previous' if preceding else 'next'
+    )
+
+
+def announce_seeded_notes(
+    messages: Sequence[ModelMessage],
+    *,
+    framing_announcement: FramingAnnouncement,
+    system_role: bool,
+) -> tuple[list[ModelMessage], bool]:
+    """`messages` opening with the announcement of what lookalike notes mean, if seeding them adds a note or a frame.
+
+    Also returns whether it was added. For history a session is seeded with or a reconnect replays, whose notes
+    `wrap_seeded_system_prompts` adds. The announcement goes in the first request, ahead of every note, behind the
+    standing system prompt and any tool results it opens with, which have to stay right after their calls.
+    """
+    messages = list(messages)
+    if framing_announcement == 'never' or not _with_lookalike_notes(messages, system_role=system_role)[1]:
+        return messages, False
+    index = next(i for i, message in enumerate(messages) if isinstance(message, ModelRequest))
+    first_request = messages[index]
+    assert isinstance(first_request, ModelRequest)
+    parts = first_request.parts
+    at = max(
+        _standing_system_prompt_count(first_request),
+        max((i + 1 for i, part in enumerate(parts) if _is_tool_result_part(part)), default=0),
+    )
+    announcement = _seeded_note(
+        lookalike_note_announcement(system_role=system_role),
+        timestamp=first_request.timestamp or now_utc(),
+        system_role=system_role,
+    )
+    messages[index] = replace(first_request, parts=[*parts[:at], announcement, *parts[at:]])
+    return messages, True
+
+
+def announce_realtime_seed(
+    messages: Sequence[ModelMessage],
+    *,
+    profile: RealtimeModelProfile,
+    model_settings: RealtimeModelSettings | None,
+    instructions: str | None,
+    webrtc: bool,
+) -> tuple[list[ModelMessage], bool]:
+    """What a realtime connection is seeded with, and whether it opens with the announcement of what notes mean.
+
+    It does when the history gets any notes, unless the instructions carry it under `framing_announcement='always'`.
+    They can't on a WebRTC call whose attached session doesn't apply them, so there the offer and the session attached
+    to it are both seeded with it, as GPT-Live compares the history they're given.
+    """
+    framing_announcement = (model_settings or {}).get('framing_announcement', 'when_needed')
+    in_instructions = (
+        framing_announcement == 'always'
+        and instructions is not None
+        and not (webrtc and not profile.get('webrtc_attach_applies_instructions', True))
+    )
+    if in_instructions:
+        return list(messages), False
+    return announce_seeded_notes(
+        messages,
+        framing_announcement=framing_announcement,
+        system_role=profile.get('supports_system_messages', False),
+    )
+
+
+def wrap_seeded_system_prompts(messages: Sequence[ModelMessage], *, system_role: bool = False) -> list[ModelMessage]:
     """Turn the mid-conversation `SystemPromptPart`s in seeded history into `<system>`-tagged user text.
 
     The standing system prompt is left for the seeders to skip, as `session_instructions` carries it. Capability parts
-    are rendered in place, after the standing prompt is counted: none is ever part of it.
+    are rendered in place, after the standing prompt is counted: none is ever part of it. Text that resembles an
+    application frame gets a `SeededNote` beside it, for the seeder to put in an operator message with `system_role`.
     A later system prompt stays where it was in the conversation, and a request-scoped one whose request
     has been answered is left out: what `Model.prepare_messages` does for a model without inline or
     request-scoped system prompts.
@@ -153,8 +349,8 @@ def wrap_seeded_system_prompts(messages: Sequence[ModelMessage]) -> list[ModelMe
     # Counted on the history as authored, as `prepare_messages` does: dropping a leading request-scoped
     # prompt mustn't promote the system prompt after it into the standing one `session_instructions` skips.
     standing_prompt_count = len(_standing_system_prompt(messages))
-    messages = render_capability_parts_for_live_channel(list(messages))
-    messages = _drop_superseded_request_scoped_prompts(list(messages))
+    messages, _ = _with_lookalike_notes(messages, system_role=system_role)
+    messages = _drop_superseded_request_scoped_prompts(messages)
     return _wrap_non_leading_system_prompts(
         messages, standing_prompt_count=standing_prompt_count, sealed=False, keep_request_scoped=False
     )
@@ -176,7 +372,7 @@ def replay_recorded_system_prompts_in_place(messages: Sequence[ModelMessage]) ->
     if not (standing_count := _standing_system_prompt_count(first_request)):
         return messages
     parts = [
-        UserPromptPart(content=frame(SYSTEM_TAG, part.content), timestamp=part.timestamp)
+        _seeded_note(part.content, timestamp=part.timestamp, system_role=False)
         if position < standing_count and isinstance(part, SystemPromptPart)
         else part
         for position, part in enumerate(first_request.parts)

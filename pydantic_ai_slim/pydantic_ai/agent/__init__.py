@@ -5114,6 +5114,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         [`realtime`][pydantic_ai.agent.AbstractAgent.realtime] for the parameter reference.
         """
         from ..realtime import RealtimeSession
+        from ..realtime._utils import announce_realtime_seed
         from ..realtime.codec import RealtimeConnection, RealtimeInput
         from ..realtime.lifecycle import RealtimeFrame
 
@@ -5223,19 +5224,26 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
                 resolved.model_settings, resolved.model_request_parameters
             )
 
+            seed, announced_in_seed = announce_realtime_seed(
+                resolved.request_messages,
+                profile=resolved.model_profile,
+                model_settings=session_settings,
+                instructions=resolved.session_instructions,
+                webrtc=provider_session is not None,
+            )
             connect_parameters, announce_at_connect = _realtime_connect_parameters(
-                resolved, session_settings, attached=provider_session is not None
+                resolved, session_settings, attached=provider_session is not None, announced_in_seed=announced_in_seed
             )
             connection_manager = (
                 resolved.model.connect(
-                    messages=resolved.request_messages,
+                    messages=seed,
                     model_settings=session_settings,
                     model_request_parameters=connect_parameters,
                 )
                 if provider_session is None
                 else resolved.model.connect_webrtc(
                     provider_session,
-                    messages=resolved.request_messages,
+                    messages=seed,
                     model_settings=session_settings,
                     model_request_parameters=connect_parameters,
                 )
@@ -5278,6 +5286,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
                     model_request_parameters=resolved.model_request_parameters,
                     model_settings=session_settings,
                     _announced_at_connect=announce_at_connect,
+                    _announced=announce_at_connect or announced_in_seed,
                     wrap_event_stream=resolved.wrap_event_stream,
                     _resolve_instructions=resolved.resolve_instructions,
                     _appending_system_prompts=resolved.appending_system_prompts,
@@ -5789,7 +5798,11 @@ def _carrying_conversation(build: Callable[[], Conversation]) -> Generator[None]
 
 
 def _realtime_connect_parameters(
-    resolved: _RealtimeSessionResolution[Any], session_settings: RealtimeModelSettings | None, *, attached: bool
+    resolved: _RealtimeSessionResolution[Any],
+    session_settings: RealtimeModelSettings | None,
+    *,
+    attached: bool,
+    announced_in_seed: bool,
 ) -> tuple[models.ModelRequestParameters, bool]:
     """The parameters a realtime session's connection opens with, and whether they carry the framing announcement.
 
@@ -5806,6 +5819,7 @@ def _realtime_connect_parameters(
     profile = resolved.model_profile
     if (
         framing_announcement != 'always'
+        or announced_in_seed
         or resolved.session_instructions is None
         or (attached and not profile.get('webrtc_attach_applies_instructions', True))
     ):

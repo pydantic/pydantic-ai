@@ -37,7 +37,7 @@ import base64
 import sys
 import time
 from collections import deque
-from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Sequence
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Iterator, Sequence
 from contextlib import AbstractAsyncContextManager, aclosing, asynccontextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import KW_ONLY, dataclass, field
@@ -52,6 +52,7 @@ from typing_extensions import TypedDict
 # The delegated backend is an ordinary Responses call, so its usage is mapped by the same code that
 # maps a direct one — including the cache and reasoning breakdowns genai-prices reads.
 from .. import _utils
+from .._framing import lookalike_note_announcement
 from .._genai_prices import best_effort_price
 from .._run_context import get_current_run_context
 from ..exceptions import UserError
@@ -123,6 +124,7 @@ from ._utils import (
     DEFAULT_MAX_RECONNECTS,
     InstructionChangeContext,
     NoteContext,
+    SeededNote,
     SystemPromptText,
     inject_trace_context,
     reconnect_with_backoff,
@@ -500,7 +502,7 @@ def tool_def_to_live(tool: ToolDefinition) -> dict[str, Any]:
     return result
 
 
-_SeedRole = Literal['user', 'assistant']
+_SeedRole = Literal['user', 'assistant', 'developer']
 
 
 def _seed_item(role: _SeedRole, text: str) -> dict[str, Any] | None:
@@ -525,6 +527,10 @@ def _seed_request_part(part: ModelRequestPart, *, provider_name: str) -> tuple[_
     # exactly like the retried return the framework emits for the same failure.
     if isinstance(part, RetryPromptPart):  # pyright: ignore[reportDeprecated]
         part = _translate_legacy_retry_part(part)
+    if isinstance(part, SeededNote):
+        return (
+            ('developer', part.note) if part.system_role else ('user', _prompt_text(part, provider_name=provider_name))
+        )
     if isinstance(part, UserPromptPart):
         return 'user', _prompt_text(part, provider_name=provider_name)
     if isinstance(part, SpeechPart):
@@ -568,12 +574,33 @@ def seed_input_items(messages: Sequence[ModelMessage], *, provider_name: str) ->
     cannot be seeded at all, and the profile says so, which is what makes the session reject them
     before we get here.
     """
-    items: list[dict[str, Any]] = []
-    for message in wrap_seeded_system_prompts(messages):
-        for seeded in _seed_message_parts(message, provider_name=provider_name):
+    return [item for unit in _seed_units(messages, provider_name=provider_name) for item in unit]
+
+
+def _seed_units(messages: Sequence[ModelMessage], *, provider_name: str) -> list[list[dict[str, Any]]]:
+    """The items `messages` seed as, each lookalike note in one unit with the item it describes."""
+    units: list[list[dict[str, Any]]] = []
+    ahead: list[dict[str, Any]] = []
+    for describes, item in _seed_items_with_targets(messages, provider_name=provider_name):
+        if describes == 'previous' and units:
+            units[-1].append(item)
+        elif describes == 'next':
+            ahead.append(item)
+        else:
+            units.append([*ahead, item])
+            ahead = []
+    return [*units, ahead] if ahead else units
+
+
+def _seed_items_with_targets(
+    messages: Sequence[ModelMessage], *, provider_name: str
+) -> Iterator[tuple[Literal['next', 'previous'] | None, dict[str, Any]]]:
+    """Each item `messages` seed as, with the neighbour it describes if it's a lookalike note."""
+    for message in wrap_seeded_system_prompts(messages, system_role=True):
+        parts = message.parts if isinstance(message, ModelRequest) else [None] * len(message.parts)
+        for part, seeded in zip(parts, _seed_message_parts(message, provider_name=provider_name)):
             if seeded is not None and (item := _seed_item(*seeded)) is not None:
-                items.append(item)
-    return items
+                yield (part.describes if isinstance(part, SeededNote) else None), item
 
 
 def _seed_message_parts(message: ModelMessage, *, provider_name: str) -> list[tuple[_SeedRole, str] | None]:
@@ -606,29 +633,48 @@ async def replay_input_items(messages: Sequence[ModelMessage], *, provider_name:
     """Map a session's own history to the `input` of the Live session that replaces it after a drop.
 
     Unlike seeding a new session, nothing here is the caller's to fix, so nothing raises: media is left
-    out, and a long call is cut to its most recent end within Live's seeding caps rather than refused.
+    out, and a long call is cut to its most recent end within Live's seeding caps rather than refused. The
+    announcement of what lookalike notes mean opens what's left, and text a cut would part from its note goes with it.
     """
     replayable = [replayable for message in messages if (replayable := without_media(message)) is not None]
-    items = seed_input_items(replayable, provider_name=provider_name)
-    if not items:
+    units = _seed_units(replayable, provider_name=provider_name)
+    if not units:
         # Nothing to cut to the caps: the redial needn't wait for the tokenizer to load (seconds, on first use).
         return []
     encoding = await _utils.run_in_executor(tiktoken.get_encoding, _CONTEXT_ENCODING)
-    kept: list[dict[str, Any]] = []
+    announcement = _seed_item('developer', lookalike_note_announcement(system_role=True))
+    pinned = [announcement] if announcement is not None and [announcement] in units else []
+    recent = _most_recent_within_caps(
+        [unit for unit in units if unit != pinned],
+        encoding,
+        item_limit=_SEED_ITEM_LIMIT - len(pinned),
+        token_limit=_SEED_TOKEN_LIMIT - sum(_seed_item_tokens(item, encoding) for item in pinned),
+    )
+    return pinned + recent
+
+
+def _seed_item_tokens(item: dict[str, Any], encoding: tiktoken.Encoding) -> int:
+    return len(encoding.encode(item['content'][0]['text'], allowed_special='all')) + _SEED_ITEM_TOKEN_OVERHEAD
+
+
+def _most_recent_within_caps(
+    units: list[list[dict[str, Any]]], encoding: tiktoken.Encoding, *, item_limit: int, token_limit: int
+) -> list[dict[str, Any]]:
+    """The items of the latest `units` that fit, each lookalike note kept or left out with the item it describes."""
+    kept: list[list[dict[str, Any]]] = []
     tokens = 0
-    for item in reversed(items):
-        text = item['content'][0]['text']
-        cost = len(encoding.encode(text, allowed_special='all')) + _SEED_ITEM_TOKEN_OVERHEAD
-        if cost > _SEED_TOKEN_LIMIT:
+    count = 0
+    for unit in reversed(units):
+        cost = sum(_seed_item_tokens(item, encoding) for item in unit)
+        if cost > token_limit:
             # One message too long to seed on its own shouldn't cost the rest of the call.
             continue
-        if tokens + cost > _SEED_TOKEN_LIMIT:
+        if tokens + cost > token_limit or count + len(unit) > item_limit:
             break
         tokens += cost
-        kept.append(item)
-        if len(kept) == _SEED_ITEM_LIMIT:
-            break
-    return kept[::-1]
+        count += len(unit)
+        kept.append(unit)
+    return [item for unit in reversed(kept) for item in unit]
 
 
 _LiveDial = Callable[[str | None, list[dict[str, Any]]], Awaitable[tuple['ClientConnection', str | None]]]

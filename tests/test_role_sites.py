@@ -148,7 +148,7 @@ ROLE_SITES: dict[Site, str] = {
     ),
     (CORE + 'realtime/_session.py', '_pending_message_text', SYSTEM_FRAME): (
         'tags a `SystemPromptPart` the operator sent or enqueued; a capability part was rendered by authority first '
-        '(`render_capability_parts_for_live_channel`), so a part below operator is user text'
+        '(`render_capability_part`), so a part below operator is user text'
     ),
     (CORE + 'realtime/_session.py', 'RealtimeSession._system_voice_context', SYSTEM_FRAME): (
         "the library's own note ahead of lookalike text, or the announcement of what notes mean, as system-voice "
@@ -160,9 +160,6 @@ ROLE_SITES: dict[Site, str] = {
     ),
     (CORE + 'realtime/_utils.py', 'SystemPromptText.__new__', SYSTEM_FRAME): (
         'tags the system-prompt text `_pending_message_text` and `_refresh_instructions` produce'
-    ),
-    (CORE + 'realtime/_utils.py', 'replay_recorded_system_prompts_in_place', SYSTEM_FRAME): (
-        "tags the standing system prompt of seeded history, the operator's own, as text replayed where it was sent"
     ),
     (CORE + 'realtime/_utils.py', 'seed_retry_feedback_text', SYSTEM_FRAME): (
         'only feedback that `_retry_feedback_speaks_for_the_harness` (fixed no-output texts) is tagged; the rest is '
@@ -183,14 +180,29 @@ ROLE_SITES: dict[Site, str] = {
         "`'user'` for other text"
     ),
     (CORE + 'realtime/_openai_protocol.py', '_message_item', ROLE_LITERAL): (
-        "`role` is typed `Literal['user', 'assistant']`: never a system or developer message"
+        "`role` is typed `Literal['user', 'assistant', 'system']`; only `_seed_request_items` passes `'system'`, for a "
+        '`SeededNote` with `system_role`'
+    ),
+    (CORE + 'realtime/_openai_protocol.py', '_seed_request_items', ROLE_LITERAL): (
+        "a `system` item only for a `SeededNote` with `system_role`: the library's own lookalike note or announcement, "
+        'added by `wrap_seeded_system_prompts` / `announce_seeded_notes` and never stored; a replayed system prompt is a '
+        '`SeededNote` without `system_role`, seeded as user text; the text a note describes stays a user item'
+    ),
+    (CORE + 'realtime/_utils.py', '_seeded_note', SYSTEM_FRAME): (
+        "tags the library's own lookalike note or announcement, or a system prompt of seeded history (trusted, like "
+        "a standard run's) replayed where it was sent, as `<system>` text; user or tool text stays outside it"
     ),
     (CORE + 'realtime/google.py', '_seed_turns', ROLE_LITERAL): (
         "`'user'` for a request and `'model'` for a response: seeded system prompts are wrapped as framed user text "
         '(`wrap_seeded_system_prompts`)'
     ),
     (CORE + 'realtime/openai_live.py', '_seed_item', ROLE_LITERAL): (
-        "`role` is typed `Literal['user', 'assistant']`: never a system or developer message"
+        "`role` is typed `Literal['user', 'assistant', 'developer']`; `'developer'` comes only from a `SeededNote` with "
+        "`system_role` (the library's own note or announcement) and from `replay_input_items`' announcement"
+    ),
+    (CORE + 'realtime/openai_live.py', 'replay_input_items', ROLE_LITERAL): (
+        "builds the library's fixed announcement of what lookalike notes mean as a `developer` item, only to find and "
+        'keep it when a replay is cut to its caps'
     ),
     (CORE + 'realtime/google.py', 'GoogleRealtimeModel._config', SYSTEM_CHANNEL): (
         "the session's instructions, resolved from the agent and left without capabilities below 'operator'"
