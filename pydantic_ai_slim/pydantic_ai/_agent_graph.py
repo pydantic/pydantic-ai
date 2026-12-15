@@ -169,7 +169,6 @@ from ._telemetry import current_run_span
 from ._token_estimate import estimate_token_count
 from ._unsupported_settings import suppress_warnings as suppress_unsupported_setting_warnings
 from .conversation import Conversation
-from .durable_exec._patches import replay_patched
 from .exceptions import RequestLimitApproachingWarning, ToolRetryError
 from .messages import (
     _DEFERRED_PAUSE_KEY,  # pyright: ignore[reportPrivateUsage]
@@ -1341,6 +1340,7 @@ async def _compacted_size(
     ):
         return None
     from .durable_exec._base import COMPACTED_SIZE_PATCH
+    from .durable_exec._patches import replay_patched
 
     if not await replay_patched(run_context, COMPACTED_SIZE_PATCH):
         return None
