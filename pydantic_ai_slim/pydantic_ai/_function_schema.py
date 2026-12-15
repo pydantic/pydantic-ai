@@ -451,11 +451,14 @@ def function_schema(
         secret_moving_kwargs=secret_moving_kwargs,
         secret_bytes_modes={
             name: mode
-            for name, parameter_schema in arguments.parameters.items()
-            if name not in secret_moving_parameters and (mode := _secret_bytes_mode(parameter_schema)) is not None
+            for name in secret_parameter_serializers
+            if name not in secret_moving_parameters
+            and (mode := _secret_bytes_mode(arguments.parameters[name])) is not None
         },
         secret_bytes_kwargs_mode=(
-            _secret_bytes_mode(arguments.kwargs) if arguments.kwargs is not None and not secret_moving_kwargs else None
+            _secret_bytes_mode(arguments.kwargs)
+            if arguments.kwargs is not None and secret_kwargs_serializer is not None and not secret_moving_kwargs
+            else None
         ),
         computed_parameter_serializers=computed_parameter_serializers,
         computed_kwargs_serializer=computed_kwargs_serializer,
@@ -713,13 +716,13 @@ def _stock_secret_leaves(schema: Any) -> set[str] | None:
 
 
 def _is_secret_function(function: Any) -> bool:
-    """Whether `function` is one that Pydantic's schema for `SecretBytes` or `Secret[T]` validates with.
+    """Whether `function` is one that Pydantic's schema for `SecretBytes`, `SecretStr` or `Secret[T]` validates with.
 
     `Secret[T]`'s is private, so it is matched by name: if a Pydantic release renames it, no `Secret[T]` is stock, and
     their parameters keep `main`'s raw bytes.
     """
     if isinstance(function, type):
-        return issubclass(function, SecretBytes | Secret)
+        return issubclass(function, SecretBytes | SecretStr | Secret)
     return getattr(function, '__qualname__', '').startswith('Secret.__get_pydantic_core_schema__')
 
 

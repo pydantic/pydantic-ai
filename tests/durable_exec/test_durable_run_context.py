@@ -1516,6 +1516,7 @@ class Base64Keys(BaseModel):
     key: SecretBytes
     generic: Secret[bytes]
     plain: bytes
+    password: SecretStr
 
 
 class HexKeys(BaseModel):
@@ -1628,7 +1629,7 @@ async def test_dump_json_function_args_encodes_secret_bytes_as_their_position_re
     keys = {'key': b'\xff\x00', 'generic': Secret(b'\xfe\x01')}
     validated = tool.args_validator.validate_python(
         {
-            'b64': {**keys, 'plain': b'\xfd\x02'},
+            'b64': {**keys, 'plain': b'\xfd\x02', 'password': 'hunter2'},
             'hexed': keys,
             'vault': {'key': b'\xff\x01'},
             'note': {'key': b'\xff\x02'},
@@ -1654,7 +1655,7 @@ async def test_dump_json_function_args_encodes_secret_bytes_as_their_position_re
     assert _revealed(revalidated) == _revealed(validated)
     assert dumped == snapshot(
         {
-            'b64': {'key': '_wA=', 'generic': '_gE=', 'plain': '_QI='},
+            'b64': {'key': '_wA=', 'generic': '_gE=', 'plain': '_QI=', 'password': 'hunter2'},
             'hexed': {'key': 'ff00', 'generic': 'fe01'},
             'vault': {'key': 'ff01'},
             'note': {'key': '_wI='},
@@ -2126,8 +2127,8 @@ def use_hex(keys: HexKeys) -> str:
         pytest.param(
             use_base64,
             'base64',
-            {'keys': {'key': b'\xff\x00', 'generic': Secret(b'\xfe\x01'), 'plain': b'\xfd\x02'}},
-            {'keys': {'key': '_wA=', 'generic': '_gE=', 'plain': '_QI='}},
+            {'keys': {'key': b'\xff\x00', 'generic': Secret(b'\xfe\x01'), 'plain': b'\xfd\x02', 'password': 'hunter2'}},
+            {'keys': {'key': '_wA=', 'generic': '_gE=', 'plain': '_QI=', 'password': 'hunter2'}},
             id='base64',
         ),
         pytest.param(
