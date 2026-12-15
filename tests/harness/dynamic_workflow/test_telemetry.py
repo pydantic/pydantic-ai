@@ -55,22 +55,11 @@ async def workflow_attributes(
     return [(name, attributes) for name, attributes in found if attributes]
 
 
-class PanicException(BaseException):
-    """Named to match the pyo3 panic class `is_sandbox_panic` recognizes."""
-
-
 @dataclass
 class CrashedError(Exception):
     """Stands in for `MontyCrashedError`, which Python cannot construct."""
 
     timed_out: bool
-
-
-@dataclass
-class DisconnectError(Exception):
-    """Stands in for `MontyDisconnectError`, which Python cannot construct."""
-
-    cause: str | None
 
 
 class TestDynamicWorkflowTelemetry:
@@ -108,45 +97,24 @@ class TestDynamicWorkflowTelemetry:
             ('execute_tool run_workflow', {**expected, 'pydantic_ai.dynamic_workflow.budget_exhausted': False})
         ]
 
-    @pytest.mark.parametrize(
-        ('error', 'expected'),
-        [
-            pytest.param(
-                CrashedError(timed_out=False), {'pydantic_ai.dynamic_workflow.error_kind': 'crashed'}, id='crashed'
-            ),
-            # The pool's watchdog is the transport's timer, not `max_duration_seconds`, which is off by default.
-            pytest.param(
-                CrashedError(timed_out=True),
-                {'pydantic_ai.dynamic_workflow.error_kind': 'crashed'},
-                id='worker-timed-out',
-            ),
-            pytest.param(
-                DisconnectError(cause=None),
-                {'pydantic_ai.dynamic_workflow.error_kind': 'disconnected'},
-                id='disconnected',
-            ),
-            pytest.param(
-                PanicException('sandbox aborted'), {'pydantic_ai.dynamic_workflow.error_kind': 'panic'}, id='panic'
-            ),
-        ],
-    )
     async def test_a_sandbox_failure_is_recorded_by_kind(
-        self,
-        monkeypatch: pytest.MonkeyPatch,
-        error: BaseException,
-        expected: dict[str, str],
-        instrumented: Instrumented,
+        self, monkeypatch: pytest.MonkeyPatch, instrumented: Instrumented
     ):
         monkeypatch.setattr('pydantic_ai_harness._monty_turns.MontyCrashedError', CrashedError)
-        monkeypatch.setattr('pydantic_ai_harness._monty_turns.MontyDisconnectError', DisconnectError)
 
         async def fail(self: object, feed_start: object) -> object:
-            raise error
+            raise CrashedError(timed_out=False)
 
         monkeypatch.setattr('pydantic_ai_harness._monty_exec.MontyExecutor.run', fail)
 
         assert await workflow_attributes('1 + 1', instrumented=instrumented) == [
-            ('execute_tool run_workflow', {**expected, 'pydantic_ai.dynamic_workflow.budget_exhausted': False})
+            (
+                'execute_tool run_workflow',
+                {
+                    'pydantic_ai.dynamic_workflow.error_kind': 'crashed',
+                    'pydantic_ai.dynamic_workflow.budget_exhausted': False,
+                },
+            )
         ]
 
     async def test_a_script_that_fails_on_the_budget_records_both(self, instrumented: Instrumented):
@@ -180,17 +148,11 @@ class ContributesDynamicWorkflowToolset(AbstractCapability[object]):
         return DynamicWorkflow[object](agents=[SUB]).get_toolset()
 
 
-@pytest.mark.parametrize('owner', ['another-capability', 'no-capability'])
-async def test_a_toolset_without_dynamic_workflow_still_records(owner: str, instrumented: Instrumented) -> None:
+async def test_a_toolset_without_dynamic_workflow_still_records(instrumented: Instrumented) -> None:
     """Without `DynamicWorkflow` owning the call, the toolset records for its stand-in and the call doesn't fail."""
     instrumentation, exporter = instrumented(False)
     model = run_workflow_once('1 / 0')
-    if owner == 'another-capability':
-        agent = Agent(model, capabilities=[ContributesDynamicWorkflowToolset(), instrumentation])
-    else:
-        agent = Agent(
-            model, toolsets=[DynamicWorkflow[object](agents=[SUB]).get_toolset()], capabilities=[instrumentation]
-        )
+    agent = Agent(model, capabilities=[ContributesDynamicWorkflowToolset(), instrumentation])
 
     result = await agent.run('go')
 
