@@ -713,7 +713,7 @@ class RunContext(Generic[RunContextAgentDepsT]):
         candidate = model
         while isinstance(candidate, WrapperModel):
             if isinstance(candidate, DurableModel):
-                model_id = candidate.durable_model_id
+                model_id = candidate._durable_model_id  # pyright: ignore[reportPrivateUsage]
                 break
             candidate = candidate.wrapped
         else:

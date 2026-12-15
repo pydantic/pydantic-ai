@@ -142,10 +142,6 @@ class TieredCompaction(ComposingCompaction[AgentDepsT]):
     def _handled_errors(self) -> tuple[type[Exception], ...]:
         return ()
 
-    async def before_run(self, ctx: RunContext[AgentDepsT]) -> None:
-        """Under durable execution, require an `id` to record a tier with durable operations under."""
-        await self._check_durable_id(ctx)
-
     def _target(self, request: CompactionRequest) -> int:
         """Absolute token target, resolved against the serving model's window when expressed as a fraction."""
         if self.target_tokens is not None:

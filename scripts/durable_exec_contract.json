@@ -3676,9 +3676,8 @@
         "override"
       ],
       "sites": [
-        "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::BaseDurabilityCapability._has_unbound_operations",
         "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::BaseDurabilityCapability._validate_runtime_capabilities",
-        "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::_operation_capability_id",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_capability_operation.py::operations_need_id",
         "pydantic_ai_slim/pydantic_ai/durable_exec/_workspace.py::RejectWorkspaceInContainer.durable_traits"
       ]
     },
@@ -4104,8 +4103,7 @@
         "attribute_read"
       ],
       "sites": [
-        "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::BaseDurabilityCapability._has_unbound_operations",
-        "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::_operation_capability_id"
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_capability_operation.py::operations_need_id"
       ]
     },
     "DurableTraits.safe_at_runtime": {

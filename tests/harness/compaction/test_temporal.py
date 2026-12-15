@@ -601,63 +601,66 @@ def _agent(
     )
 
 
-agents: list[tuple[Agent[None, str], bool]] = [
-    (
-        _agent(
-            'tiered',
-            TieredCompaction(
-                tiers=[ClearToolResults(), _summarizer('tier', loopback_http=True, receipts=True)],
-                target_tokens=1,
-                id='tiers',
+def _nested_agents() -> list[tuple[Agent[None, str], bool]]:
+    return [
+        (
+            _agent(
+                'tiered',
+                TieredCompaction(
+                    tiers=[ClearToolResults(), _summarizer('tier', loopback_http=True, receipts=True)],
+                    target_tokens=1,
+                    id='tiers',
+                ),
             ),
+            False,
         ),
-        False,
-    ),
-    (_agent('fallback', FallbackCompaction([_summarizer('chain')], id='chain')), False),
-    (
-        _agent(
-            'nested',
-            TieredCompaction(
-                tiers=[ClearToolResults(), FallbackCompaction([_summarizer('inner')])], target_tokens=1, id='outer'
+        (_agent('fallback', FallbackCompaction([_summarizer('chain')], id='chain')), False),
+        (
+            _agent(
+                'nested',
+                TieredCompaction(
+                    tiers=[ClearToolResults(), FallbackCompaction([_summarizer('inner')])], target_tokens=1, id='outer'
+                ),
             ),
+            False,
         ),
-        False,
-    ),
-    # The sliding window succeeds in workflow code, receipt and all, without calling the nested summarizer.
-    (
-        _agent(
-            'receipts',
-            FallbackCompaction(
-                [SlidingWindowCompaction(keep_messages=1, receipts=True), _summarizer('unused')], id='chain'
+        # The sliding window succeeds in workflow code, receipt and all, without calling the nested summarizer.
+        (
+            _agent(
+                'receipts',
+                FallbackCompaction(
+                    [SlidingWindowCompaction(keep_messages=1, receipts=True), _summarizer('unused')], id='chain'
+                ),
             ),
+            False,
         ),
-        False,
-    ),
-    (
-        _agent(
-            'skip',
-            TieredCompaction(tiers=[_summarizer('down', fail=True), _summarizer('up')], target_tokens=1, id='tiers'),
-        ),
-        False,
-    ),
-    (
-        _agent(
-            'fall_back',
-            FallbackCompaction(
-                [_summarizer('failing', fail=True), SlidingWindowCompaction(keep_messages=1)], id='chain'
+        (
+            _agent(
+                'skip',
+                TieredCompaction(
+                    tiers=[_summarizer('down', fail=True), _summarizer('up')], target_tokens=1, id='tiers'
+                ),
             ),
+            False,
         ),
-        True,
-    ),
-    (
-        _agent(
-            'custom',
-            TieredCompaction(tiers=[_CustomDurableTier(label='other')], target_tokens=1, id='tiers'),
-            tools=[lookup],
+        (
+            _agent(
+                'fall_back',
+                FallbackCompaction(
+                    [_summarizer('failing', fail=True), SlidingWindowCompaction(keep_messages=1)], id='chain'
+                ),
+            ),
+            True,
         ),
-        False,
-    ),
-]
+        (
+            _agent(
+                'custom',
+                TieredCompaction(tiers=[_CustomDurableTier(label='other')], target_tokens=1, id='tiers'),
+                tools=[lookup],
+            ),
+            False,
+        ),
+    ]
 
 
 def _history() -> list[ModelMessage]:
@@ -690,14 +693,14 @@ def _has_receipt_part(messages: list[ModelMessage]) -> bool:
 
 @workflow.defn
 class NestedCompactionWorkflow(PydanticAIWorkflow):
-    __pydantic_ai_agents__ = [agent for agent, _ in agents]
+    cases: list[tuple[Agent[None, str], bool]]
 
     @workflow.run
     async def run(self) -> list[tuple[list[str], bool]]:
         results: list[tuple[list[str], bool]] = []
         tiers = TieredCompaction[None](tiers=[ClearToolResults()], target_tokens=1)
-        await agents[0][0].run('continue', capabilities=[tiers])
-        for agent, compact in agents:
+        await self.cases[0][0].run('continue', capabilities=[tiers])
+        for agent, compact in self.cases:
             messages = (await agent.run('continue', message_history=_history(), compact=compact)).all_messages()
             results.append((_summaries(messages), _has_receipt_part(messages)))
         return results
@@ -717,6 +720,8 @@ async def test_nested_strategies_under_temporal(temporal_client: Client) -> None
     global _http_port, _http_requests
     _http_requests = 0
     summary_calls.clear()
+    NestedCompactionWorkflow.cases = _nested_agents()
+    NestedCompactionWorkflow.__pydantic_ai_agents__ = [agent for agent, _ in NestedCompactionWorkflow.cases]
     custom_tier_tools.clear()
     server = await asyncio.start_server(_http_server, '127.0.0.1', 0)
     _http_port = server.sockets[0].getsockname()[1]

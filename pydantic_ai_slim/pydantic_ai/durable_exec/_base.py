@@ -123,6 +123,7 @@ from ._capability_operation import (
     dispatches_history_processed,
     history_processed_scope,
     operation_capability,
+    operations_need_id,
     recover_capability,
 )
 from ._engine_support import dump_function_call_args
@@ -781,7 +782,7 @@ def _operation_capability_id(capability: AbstractCapability[Any]) -> str | None:
     if capability.id is not None:
         return capability.id
     # A capability that rejects its own id-less durable runs opts out, so it keeps building without one.
-    if not capability.durable_traits().operations_need_id:
+    if not operations_need_id(capability):
         return None
     raise UserError(
         f'Capability {type(capability).__name__!r} contributes durable operations and needs an explicit '
@@ -1577,7 +1578,7 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         declaring = operation_capability(capability)
         operations = collect_capability_operations(declaring)
         if (capability_id := capability.id) is None:
-            if operations and capability.durable_traits().operations_need_id:
+            if operations and operations_need_id(capability):
                 return True
         elif any(
             (bound := self._capability_declarations.get((capability_id, name))) is None

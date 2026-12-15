@@ -1150,8 +1150,8 @@ class _ExtraOperation(TieredCompaction[None]):
 
 async def test_composite_subclass_must_register_its_own_operations() -> None:
     tiers = _ExtraOperation(tiers=[ClearToolResults()], target_tokens=1)
-    assert not tiers.durable_traits().safe_at_runtime
-    assert tiers.durable_traits().operations_need_id
+    with pytest.raises(UserError, match='needs an explicit'):
+        _nested_agent('extra', tiers)
     assert await tiers.extra(RunContext(deps=None, model=FunctionModel(_nested_respond), usage=RunUsage())) == 'extra'
 
 
@@ -1165,3 +1165,23 @@ async def test_wrapped_summary_is_recorded(dbos: DBOS) -> None:
     summaries, operations = await _run_twice(dbos, _wrapped)
     assert summaries == ['wrapped summary']
     assert operations == ['wrapped_summary__capability__tiers.compact_strategy']
+
+
+class _CheapTiers(TieredCompaction[None]):
+    pass
+
+
+class _CheapChain(FallbackCompaction[None]):
+    pass
+
+
+@pytest.mark.parametrize(
+    'strategy', [_CheapTiers(tiers=[ClearToolResults()], target_tokens=1), _CheapChain([ClearToolResults()])]
+)
+def test_cheap_subclasses_build_without_an_id(strategy: AbstractCapability[None]) -> None:
+    _nested_agent(type(strategy).__name__, strategy)
+    assert not strategy.durable_traits().replay_patches
+
+
+def test_cheap_tiers_declare_no_patch() -> None:
+    assert not TieredCompaction[None](tiers=[ClearToolResults()], target_tokens=1).durable_traits().replay_patches

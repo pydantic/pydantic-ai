@@ -1713,6 +1713,10 @@ Prefer this over raising from a hook. A `for_agent` that looks for a durability 
 
 ### Declaring durable traits {#durable-traits}
 
+Use `pydantic_ai.durable_exec.declares_durable_operations(capability)` to check for declared operations and `has_bound_durable_operations(capability, ctx)` to check whether this run dispatches them. For a routed request, `ctx.for_model_request(model=model, model_settings=settings)` carries the selected model ID and already-merged settings while sharing the rest of the run state.
+
+When changing recorded operations, use `await ctx.durability.replay_patched(patch_id)` to keep the original path on older recordings. Ask only where the recording changes, before starting concurrent work, and keep the first check in the same place across releases.
+
 A capability tells durable execution engines what they need to know about it by overriding [`durable_traits`][pydantic_ai.capabilities.AbstractCapability.durable_traits], which returns a [`DurableTraits`][pydantic_ai.capabilities.DurableTraits]. The defaults mean no special needs, so most capabilities don't override it.
 
 - `runs_concurrent_work`: the capability runs durable work alongside the run's own, as a parallel input guard or `DynamicWorkflow` does. Engines that need to prepare for it, such as DBOS registering its unit workflow, do so only for agents that have one.

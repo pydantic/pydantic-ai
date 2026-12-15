@@ -178,12 +178,11 @@ class ComposingCompaction(AbstractCapability[AgentDepsT]):
         from ._fallback_compaction import FallbackCompaction
         from ._tiered_compaction import TieredCompaction
 
-        if type(self) not in (TieredCompaction, FallbackCompaction):
-            return super().durable_traits()
+        durable = self._holds_durable_strategy()
         return DurableTraits(
             operations_need_id=False,
-            replay_patches=(_NESTED_OPERATIONS_PATCH,),
-            safe_at_runtime=not self._holds_durable_strategy(),
+            replay_patches=(_NESTED_OPERATIONS_PATCH,) if durable else (),
+            safe_at_runtime=not durable and type(self) in (TieredCompaction, FallbackCompaction),
         )
 
     @abstractmethod
@@ -199,7 +198,7 @@ class ComposingCompaction(AbstractCapability[AgentDepsT]):
             for strategy in self._nested_strategies()
         )
 
-    async def _check_durable_id(self, ctx: RunContext[AgentDepsT]) -> None:
+    async def for_run(self, ctx: RunContext[AgentDepsT]) -> AbstractCapability[AgentDepsT]:
         """Ask for an `id` when a durable run would record a nested strategy under it and there is none."""
         if (
             self.id is None
@@ -213,6 +212,8 @@ class ComposingCompaction(AbstractCapability[AgentDepsT]):
                 f'durable execution it records that strategy under its own `id`, and it has none. Pass a stable '
                 f'`{name}(..., id=...)` and keep it fixed while workflows are live. See {_DOCS_URL}'
             )
+
+        return self
 
     def _strategy_at(self, path: Sequence[int]) -> AbstractCapability[AgentDepsT]:
         parent: ComposingCompaction[AgentDepsT] = self

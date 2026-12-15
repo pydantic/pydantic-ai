@@ -566,6 +566,19 @@ def _declares_durable_operations(cls: type[AbstractCapability[Any]]) -> bool:
     return declares
 
 
+def operations_need_id(capability: AbstractCapability[Any]) -> bool:
+    """An inherited binding exemption covers only the operations of the class that declared it."""
+    if capability.durable_traits().operations_need_id:
+        return True
+    cls = type(capability)
+    owner = next(base for base in cls.__mro__ if 'durable_traits' in vars(base))
+    if owner is cls:
+        return False
+    return _overridden_base_hooks(cls) != _overridden_base_hooks(owner) or any(
+        getattr(owner, name, None) is not member for name, member, _ in _marked_members(cls)
+    )
+
+
 def declares_durable_operations(capability: AbstractCapability[Any]) -> bool:
     """Whether the capability declares durable operations, including through a wrapper sharing its ID."""
     return _declares_durable_operations(type(operation_capability(capability)))
