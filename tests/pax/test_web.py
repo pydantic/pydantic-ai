@@ -67,6 +67,7 @@ from pydantic_ai_pax.builtin_plugins.web import (
     service as service_module,
 )
 from pydantic_ai_pax.builtin_plugins.web.app import (
+    FORMER_HEADER,
     HEADER,
     UNBUILT,
     ASGIApp,
@@ -281,7 +282,8 @@ def test_a_turn_streams_to_the_browser(make_web: 'MakeWeb', monkeypatch: pytest.
         live = [status.run for status in statuses if status.run is not None]
         assert [usage.requests for usage in live][-1] == 1, 'the second request reports only once the run ends'
         assert live[-1].input_tokens > 0
-        settled, _ = receive_until(socket, SessionsChanged)
+        settled, changed = receive_until(socket, SessionsChanged)
+        assert changed.saved_in == str(web_.plugin.service.default().session.directory)
         final = [message.status for message in settled if isinstance(message, StatusChanged)][-1]
         assert final.run is None and final.output_tokens == end.usage.output_tokens
         # A browser connecting now sees the finished turn as history, with its usage line.
@@ -338,7 +340,7 @@ def test_fork_results_and_the_forks_table_reach_the_browser(make_web: 'MakeWeb')
         running = web_.run()
         web_.post('/api/input', {'text': '/forks'})
         _, empty = receive_until(socket, Notice)
-        assert (empty.text, empty.forks) == ('No forks yet. Start one with /fork [@model] PROMPT.', None)
+        assert (empty.text, empty.forks) == ('No forks yet. Start one with /fork [$model] PROMPT.', None)
         web_.post('/api/input', {'text': '/fork look elsewhere'})
         # The fork may finish before its command's notice is sent.
         notices = [receive_until(socket, Notice)[1], receive_until(socket, Notice)[1]]
@@ -461,6 +463,8 @@ def test_a_monty_cell_from_the_browser(make_web: 'MakeWeb') -> None:
         assert (cell.name, cell.by_user) == ('run_code', True)
         assert not any(isinstance(message, TurnStarted | TurnEnded) for message in messages)
         assert all(message.status.run is None for message in messages if isinstance(message, StatusChanged))
+        # Not a turn, so nothing keeps its items for a page that connects mid-turn.
+        assert not web_.plugin.service.default()._turn.items  # pyright: ignore[reportPrivateUsage]
         web_.post('/api/input', {'text': '/exit'})
         running.result(timeout=10)
 
@@ -475,9 +479,21 @@ def test_theme_slots_match_the_terminal() -> None:
     assert constants['DIFF_TINT'] == terminal_theme._DIFF_TINT  # pyright: ignore[reportPrivateUsage]
 
 
-def test_a_failed_turn(make_web: 'MakeWeb') -> None:
+@pytest.mark.parametrize(
+    ('raised', 'shown'),
+    [
+        ('model unavailable', 'model unavailable'),
+        (
+            "Client failed to connect: Illegal header value b'Bearer malformedVALUE9f3a2b'",
+            "Client failed to connect: Illegal header value '[redacted]'",
+        ),
+    ],
+)
+def test_a_failed_turn(make_web: 'MakeWeb', raised: str, shown: str) -> None:
+    """The error reaches the page, with a header value the transport rejected and echoed redacted."""
+
     async def fail(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
-        raise RuntimeError('model unavailable')
+        raise RuntimeError(raised)
         yield  # pragma: no cover
 
     web_ = make_web(Agent(FunctionModel(stream_function=fail), deps_type=type(None)))
@@ -488,7 +504,7 @@ def test_a_failed_turn(make_web: 'MakeWeb') -> None:
         running = web_.run()
         web_.post('/api/input', {'text': 'try'})
         end = receive_until(socket, TurnEnded)[1]
-        assert (end.outcome, end.error, end.usage) == ('failed', 'model unavailable', None)
+        assert (end.outcome, end.error, end.usage) == ('failed', shown, None)
         web_.post('/api/input', {'text': '/exit'})
         running.result(timeout=10)
 
@@ -1317,7 +1333,7 @@ def test_new_session_checks_out_a_new_worktree(make_web: 'MakeWeb', tmp_path: Pa
     assert output('-C', root, 'rev-parse', 'HEAD') == output('-C', str(repo), 'rev-parse', 'HEAD')
     status, root = add({'repo': str(repo)})
     assert status == 200 and re.fullmatch(r'worktree-[0-9a-f]{8}', Path(root).name)
-    assert output('-C', root, 'branch', '--show-current') == f'clai-{Path(root).name}'
+    assert output('-C', root, 'branch', '--show-current') == f'pax-{Path(root).name}'
 
     plain = tmp_path / 'plain'
     plain.mkdir()
@@ -1843,6 +1859,9 @@ def test_access_checks(make_web: 'MakeWeb') -> None:
     assert client.get('/api/state').status_code == 403
     assert client.get('/api/state', headers={HEADER: 'wrong'}).status_code == 403
     assert client.get(f'/api/state?token={TOKEN}').status_code == 403, 'the API takes only the header'
+    assert client.get('/api/state', headers={FORMER_HEADER: TOKEN}).status_code == 200, (
+        'as pages from before `pax` send it'
+    )
     assert client.get('/api/state', headers={HEADER: TOKEN, 'host': 'evil.example'}).status_code == 403
     page = client.get('/')
     assert (page.status_code, page.text) == (
@@ -1853,7 +1872,9 @@ def test_access_checks(make_web: 'MakeWeb') -> None:
     assert client.get(f'/?token={TOKEN}', headers={'host': 'evil.example'}).status_code == 403
 
     page = client.get(f'/?token={TOKEN}')
-    assert f'<meta name="clai-token" content="{TOKEN}"></head>' in page.text
+    # Both names, so a bundle built before the rename still finds its token.
+    tags = f'<meta name="pax-token" content="{TOKEN}"><meta name="clai-token" content="{TOKEN}"></head>'
+    assert tags in page.text
     assert "frame-ancestors 'none'" in page.headers['content-security-policy']
     assert 'set-cookie' not in page.headers, 'cookies reach every port of the host'
 
@@ -1876,7 +1897,8 @@ def test_assets_are_versioned_cached_and_compressed(make_web: 'MakeWeb', tmp_pat
     page = client.get(f'/?token={TOKEN}').text
     assert f'src="/assets/app.js?v={version}"' in page
     assert 'href="/assets/index.css"' in page, 'a link to a missing file is left alone'
-    assert TOKEN not in page.replace(f'<meta name="clai-token" content="{TOKEN}">', '')
+    tags = f'<meta name="pax-token" content="{TOKEN}"><meta name="clai-token" content="{TOKEN}">'
+    assert TOKEN not in page.replace(tags, '')
     other = TestClient(
         create_app(service=web_.plugin.service, token='next-launch', hosts=HOSTS, static=tmp_path / 'static')
     )
@@ -2072,6 +2094,31 @@ async def test_a_server_beyond_loopback_warns(tmp_path: Path, monkeypatch: pytes
     assert started.startswith('Web UI running at http://[fd00::5]:4321/?token=')
     assert started.endswith('Other machines can reach it: keep the link private.')
     assert served == [('fd00::5', frozenset({'127.0.0.1:4321', 'localhost:4321', '[::1]:4321', '[fd00::5]:4321'}))]
+    await shell.loader.close('exit')
+
+
+async def test_a_launcher_on_loopback_does_not_warn(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Not a VCR test: the command and its warning make no model request."""
+
+    class Served:
+        port = 4321
+
+        @classmethod
+        def serve(cls, app: Callable[[int], ASGIApp], *, host: str, port: int) -> 'Served':
+            return cls()
+
+        async def stop(self) -> None:
+            pass
+
+    monkeypatch.setattr(web, 'WebServer', Served)
+    shell = web_shell(tmp_path, {'host': '[fd00::5]', 'open_browser': False, 'ask_user': False})
+    await shell.loader.load_all()
+    [plugin] = [e.loaded.plugin for e in shell.loader.entries() if e.name == 'web' and e.loaded]
+    assert isinstance(plugin, WebPlugin)
+    plugin.listen = '127.0.0.1'
+    assert (
+        await shell.commands.execute_async('/web') == 'Web UI running at http://127.0.0.1:4321/?token=' + plugin.token
+    )
     await shell.loader.close('exit')
 
 
@@ -2295,7 +2342,7 @@ def test_sessions_continue_in_their_own_directories(
 ) -> None:
     """Under `pax --web`, opening a session moves it to its directory, and a new one asks where it runs.
 
-    The process's working directory stays where Pax started; plugins read the session's from `host.workspace`.
+    The process's working directory stays where Pax started; plugins read the session's from `host.directory`.
     """
     launch, other, gone = tmp_path / 'launch', tmp_path / 'other', tmp_path / 'gone'
     launch.mkdir()
@@ -2339,7 +2386,7 @@ def test_sessions_continue_in_their_own_directories(
         loaded = shell.loader._loaded  # pyright: ignore[reportPrivateUsage]
         assert list(loaded) == ['repo_context', 'web'], 'the page keeps its plugin, still after the others'
         assert (loaded['web'].plugin, loaded['repo_context'] is repo_context) == (plugin, False)
-        assert loaded['repo_context'].plugin.host.workspace == other.resolve()
+        assert loaded['repo_context'].plugin.host.directory == other.resolve()
 
         assert web_.post('/api/sessions/new', {'workspace': str(launch)}).status_code == 200
         snapshot = receive_until(socket, Snapshot)[1]

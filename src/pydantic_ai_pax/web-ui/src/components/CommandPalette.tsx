@@ -10,7 +10,7 @@ function message(error: unknown): string {
 interface Entry {
   name: string
   description: string
-  /** The arguments its description shows after `/NAME`, such as `[@model] PROMPT`. */
+  /** The arguments its description shows after `/NAME`, such as `[$model] PROMPT`. */
   hint: string
   /** Whether it needs one of them, so Enter puts it in the composer instead of running it. */
   needsArguments: boolean
@@ -24,7 +24,7 @@ export function argumentHint(name: string, description: string): string {
   return /^[[A-Z]/.test(hint) ? hint : ''
 }
 
-/** Whether a hint names an argument outside brackets, as `PROMPT` in `[@model] PROMPT` is. */
+/** Whether a hint names an argument outside brackets, as `PROMPT` in `[$model] PROMPT` is. */
 const required = (hint: string) => /\b[A-Z][A-Z_]+\b/.test(hint.replace(/\[[^\]]*\]/g, ''))
 
 function entry(completion: CompletionInfo): Entry {

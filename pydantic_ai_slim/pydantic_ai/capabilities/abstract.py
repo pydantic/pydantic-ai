@@ -230,6 +230,45 @@ _AUTHORITIES: Final[tuple[object, ...]] = get_args(Authority)
 
 
 @dataclass(frozen=True)
+class DurableTraits:
+    """What a capability tells durable execution engines about itself.
+
+    Returned by [`AbstractCapability.durable_traits`][pydantic_ai.capabilities.AbstractCapability.durable_traits].
+    The defaults mean no special needs, so a capability that has none doesn't override it.
+    """
+
+    _: KW_ONLY
+
+    replay_patches: tuple[str, ...] = ()
+    """IDs of the replay patches the capability asks about.
+
+    Not read yet: until a run asks them up front, declaring them has no effect.
+    """
+
+    runs_concurrent_work: bool = False
+    """Whether the capability runs durable work alongside the run's own, such as a parallel guard or sub-agents.
+
+    An engine that identifies units by start order gives that work units of its own, or runs it one at a time where
+    it can't (see [`dispatch_concurrent_unit`][pydantic_ai.durable_exec.BaseDurabilityCapability.dispatch_concurrent_unit]).
+    """
+
+    operations_need_id: bool = True
+    """Whether binding the capability's durable operations needs an `id`.
+
+    `False` binds no durable operations for an id-less instance, so the capability must reject its own id-less runs
+    inside a durable container.
+    """
+
+    safe_at_runtime: bool = False
+    """Whether the capability can always be added per run when a durability capability is bound, as
+    [`Instrumentation`][pydantic_ai.capabilities.Instrumentation] can.
+
+    `True` skips the engines' structural check of a per-run capability (executing toolsets, `@durable_operation`
+    methods, toolset wrapping, a workspace, or choosing or wrapping the model).
+    """
+
+
+@dataclass(frozen=True)
 class _LoweredInstructionSource(Generic[AgentDepsT]):
     """A capability whose instructions are below `'operator'` authority, stated in history as one block."""
 
@@ -339,22 +378,15 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
     registered durable operations.
     """
 
-    _durable_operations_need_id: ClassVar[bool] = True
-    """Whether binding this capability's durable operations requires an `id`.
+    def durable_traits(self) -> DurableTraits:
+        """What durable execution engines need to know about this capability before any run.
 
-    Internal, in-tree only. An id-less instance of a class that sets this to `False` binds no durable
-    operations, so the class must reject its own id-less runs inside a durable workflow or flow.
-    """
-
-    _safe_at_runtime: ClassVar[bool] = False
-    """Whether this capability can be added per-run when a durability capability is bound.
-
-    Internal, in-tree only. Built-in capabilities that need nothing registered when the agent is
-    built, like [`Instrumentation`][pydantic_ai.capabilities.Instrumentation], set this to `True`.
-    When it's `True`, the bundled `durable_exec` integrations skip their structural check of a per-run
-    capability (executing toolsets, `@durable_operation` methods, toolset wrapping, a workspace, or
-    choosing or wrapping the model) and always allow it.
-    """
+        Read when a durability capability binds to the agent, and when a run binds its capabilities before `for_run`.
+        Return the same value for the same instance: it describes the capability, not a run. Engines walk the tree
+        with [`apply`][pydantic_ai.capabilities.AbstractCapability.apply], so a container declares only its own
+        traits, and a wrapper forwards the wrapped capability's, apart from `safe_at_runtime`.
+        """
+        return DurableTraits()
 
     @property
     def _cancellation_error_types(self) -> tuple[type[BaseException], ...]:

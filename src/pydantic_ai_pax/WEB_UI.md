@@ -48,11 +48,12 @@ means it waits for your answer; a bold title with a dot means it changed since y
 it, or use **Mark as read**); a red or amber dot means its last turn failed or was interrupted.
 **Attention** (Cmd/Ctrl+Alt+U) lists only the sessions running, waiting for you, or unread. Use a
 session's menu to rename, fork, archive, or delete it, or to archive every session of its branch,
-and a project's menu to archive all its chats; these skip the open and running sessions, and are off
-during a search, which lists only some of them. Archiving hides a session from the sidebar and
+and a project's menu to archive all its chats; these skip the sessions that cannot be archived, and are
+off during a search, which lists only some of them. Archiving hides a session from the sidebar and
 `/resume` without deleting anything; **Archived** lists archived sessions, each with **Unarchive**
-in its menu. The shown session and running ones cannot be archived, and resuming an archived one, or
-a new turn in it, unarchives it. A session open in Pax cannot be deleted. A session whose directory
+in its menu. Archiving or deleting an idle live session closes it first, even while a page keeps it;
+one any page shows, the terminal's, the launch, and the last-opened session, and running ones, cannot be archived
+or deleted (`kept` in `live`). Resuming an archived one, or a new turn in it, unarchives it. A session whose directory
 is gone, such as a removed worktree, opens read-only; so does, with `/web` from a terminal, a
 session saved in another directory, since the terminal works where it started. Keyboard: Enter
 sends, Shift+Enter adds a line, Esc interrupts the shown session's turn and no other, Cmd/Ctrl+K
@@ -138,7 +139,7 @@ changed here are what `/effort` and `/fast` read; the current model's opens firs
 model** asks for a provider and one of its catalog models, then the account when the provider has
 several, as `/model add` does; GitHub Copilot, OpenRouter, and compatible servers, which sign in or ask for an
 address first, are added from the terminal. **Remove a model** deletes one after asking, keeping the
-current model and the saved default. Creating, editing, and renaming fallback chains stays in the
+current model, the saved default, and the naming and decision models. Creating, editing, and renaming fallback chains stays in the
 terminal's `/model chains`. `/effort` typed in the composer opens a dialog with the active model's
 settings, effort among them, and `/fast` still sets the Codex speed.
 
@@ -177,8 +178,8 @@ you give none), `/push [confirm]`, and `/pr`, which shows the drafted pull reque
 `/pr TITLE`) opens it.
 
 <!-- From #10461 -->
-**System prompt** in the Settings window (`#settings/system-prompt`, or `/system_prompt` in the
-composer) is the menu `/system_prompt` shows in the terminal: **Edit…** opens your instructions in
+**System prompt** in the Settings window (`#settings/system-prompt`, or `/system-prompt` in the
+composer) is the menu `/system-prompt` shows in the terminal: **Edit…** opens your instructions in
 a multi-line dialog (Cmd/Ctrl+Enter saves; an empty text removes them), **Reset** removes them,
 **Append…** adds a paragraph, and **View…** shows the full system prompt the model last received,
 read-only. **About** (`#settings/about`, or `/update` in the composer) shows the running Pax's
@@ -220,9 +221,9 @@ terminal.
 
 ```diff
 @@ -17,2 +17,3 @@
--token kept in `/keys`. `/google_workspace` opens its settings menu: the `/keys`
+-token kept in `/keys`. `/google-workspace` opens its settings menu: the `/keys`
 -entry to use (`GOOGLE_ACCESS_TOKEN` by default), products, and read-only tools; see
-+token kept in `/keys`. `/google_workspace` opens its settings menu (the web UI's
++token kept in `/keys`. `/google-workspace` opens its settings menu (the web UI's
 +plugins panel shows it too): the `/keys` entry to use (`GOOGLE_ACCESS_TOKEN` by
 +default), products, and read-only tools; see
 ```
@@ -329,22 +330,22 @@ with `/web` running comes back with it running.
 
 ## Workspaces
 
-The `workspaces` plugin makes workspaces: a checkout of a repository on its own branch, for
-sessions of their own. Turn it on with `/plugins enable workspaces`, then:
+The `worktrees` plugin makes worktrees: a checkout of a repository on its own branch, for
+sessions of their own. Turn it on with `/plugins enable worktrees`, then:
 
 ```text
-/workspaces create local-worktree ~/code/pydantic-ai main
+/worktrees create local-worktree ~/code/pydantic-ai main
 ```
 
 `create KIND [REPO [REF]]` checks out REPO (a local path, or a URL that Pax clones once and
-fetches afterwards) at REF on a new branch, the kind's `branch_prefix` (`clai-` by default) and
+fetches afterwards) at REF on a new branch, the kind's `branch_prefix` (`pax-` by default) and
 the ID. The sidebar lists the checkout under its repository, grouped by that branch as any other
 worktree, so **New session** there starts a session in it, in this same Pax. `destroy ID` closes
 the sessions open in it and removes the checkout, unless the kind's `teardown` is `keep`, keeping
-the branch either way. `/workspaces` lists them all, from any Pax: they are kept in Pax's state
-directory. The kinds of workspace are the plugin's settings (`/plugins configure workspaces`, or
+the branch either way. `/worktrees` lists them all, from any Pax: they are kept in Pax's state
+directory. The kinds of worktree are the plugin's settings (`/plugins configure worktrees`, or
 the web UI's plugins panel); `local-worktree`, a Git worktree on this machine, is the one backend so
-far. See [the plugin guide](PLUGINS.md#workspaces-checkouts-for-sessions-of-their-own).
+far. See [the plugin guide](PLUGINS.md#worktrees-checkouts-for-sessions-of-their-own).
 
 ## Orchestrator
 
@@ -358,7 +359,7 @@ in the sidebar under their repository; a tool card's **Open** shows one in the m
 can follow it or type too. It destroys a workspace only after you picked **Destroy ID** when it
 asked, in its chat. It also finds the saved sessions of every project and cleans them up by
 archiving them ("archive every session older than 3 days"), which you can undo. No tool deletes a
-session, and archiving removes no folder or worktree. It needs `workspaces` on, which the chat
+session, and archiving removes no folder or worktree. It needs `worktrees` on, which the chat
 offers to do in one click, and uses the saved default model, the one a new session starts with
 (`/set model NAME` changes it). Its conversation is kept across reloads and restarts. The session's
 own agent gets none of this. See [the plugin guide](PLUGINS.md#orchestrator-an-agent-that-runs-workspaces).
@@ -383,7 +384,7 @@ Sessions are named by their conversation ID, the `id` the sidebar lists.
   carry no `session`; every `snapshot` lists the open dialogs.
 - `live` lists the live sessions, sent on connect and whenever one opens, closes, switches
   conversation, or changes state:
-  `{"type": "live", "sessions": [{"id": "…", "state": "running" | "queued" | "asking" | "idle", "busy": true | false, "title": "…" | null, "workspace": "/abs/path"}]}`.
+  `{"type": "live", "sessions": [{"id": "…", "state": "running" | "queued" | "asking" | "idle", "busy": true | false, "title": "…" | null, "workspace": "/abs/path", "kept": true | false}]}`. `kept` marks the terminal's, the launch, and the default session, and one a page shows (the first of its `watch`), which archiving and deleting refuse even while idle.
   `queued` means input waits while that session's turn runs; `asking` means a question its turn
   asked waits for the user. `busy` is `LiveSession.busy`, true past the turn while its `TurnEnd`
   hooks run: the page offers Edit and Retry only once it is false.
@@ -416,6 +417,7 @@ Routes for one live session, `{id}` its conversation ID; each answers 404 when i
 | `POST /api/sessions/{id}/rewind/{run_id}` | Edit or Retry: drop the turn that `run_id` (a `user` item's `run_id`) started and every later one, then send body `{"text": "…"}` with that prompt's images in its place, or the prompt as saved for `{"text": null}` (`text` is required); answers 204, 400 for a `/command` or `!` line, 404 once that prompt can no longer be rewound to, 409 while the session is busy |
 | `POST /api/sessions/{id}/queue/{input_id}/steer` | send a queued prompt to the running turn, taking it out of the queue; answers `{"steered": false}` and leaves it queued when nothing takes it |
 | `GET /api/sessions/{id}/complete?text=…` | Tab completions |
+| `GET /api/sessions/{id}/panels` | plugins' side panels as this session's plugins declare them, each view awaited as this session's, as `/api/panels` |
 | `GET /api/sessions/{id}/files?q=…` | the composer's `@` picker: the 50 files and folders in the session's folder that best match `q` (Git's tracked and unignored files in a checkout), each a completion of `@q` |
 | `POST /api/sessions/{id}/model` | select a model, body `{"name": "…"}` |
 | `POST /api/sessions/{id}/switch` | turn a `/set` switch on or off, body `{"key": "…", "on": true}`, as `/api/switch` |
@@ -441,7 +443,8 @@ Pax shares, such as `display.*`, still reach every session, as typing `/set` doe
 (`/api/plugins/…`) and dialogs belong to the page.
 
 The unprefixed routes (`/api/state`, `/api/images/…`, `/api/changes`, `/api/input`, `/api/steer`, `/api/queue/…`, `/api/rewind/…`, `/api/interrupt`,
-`/api/complete`, `/api/files`, `/api/model`, `/api/switch`, `/api/dialogs/…`, `/api/commands/…`) and a `/ws` without `watch` keep working on the
+`/api/complete`, `/api/files`, `/api/model`, `/api/switch`, `/api/dialogs/…`, `/api/commands/…`, `/api/panels`) and a `/ws` without `watch` keep working on the
 default session: the one this page last opened or started while it stays live, else the most recently opened.
+`/api/panels` followed the launch session before; with no session live it lists the host's panels.
 `/api/questions/…` answers any live session's question by its ID, as before. `web/client.py` and the
 orchestrators of other Pax versions use them.

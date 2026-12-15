@@ -30,9 +30,16 @@ from pydantic_ai_pax.models import model_catalog
 from pydantic_ai_pax.models.model_catalog import catalog, genai_prices_models, runnable_providers
 from pydantic_ai_pax.models.model_settings import ModelSettingsForm, model_settings_from_json
 from pydantic_ai_pax.runtime.session_runtime import create_shell
+from pydantic_ai_pax.ui.menus import model_menu
 from pydantic_ai_pax.ui.menus.field_menu import FieldMenu, Runners
 from pydantic_ai_pax.ui.menus.menu_worker import without_terminal
-from pydantic_ai_pax.ui.menus.model_menu import ModelMenu, ModelSettingsSource, open_add_model_menu, run_model_flow
+from pydantic_ai_pax.ui.menus.model_menu import (
+    ModelMenu,
+    ModelSettingsSource,
+    build_model_settings_picker,
+    open_add_model_menu,
+    run_model_flow,
+)
 from pydantic_ai_pax.ui.menus.model_picker import (
     DeleteModel,
     ModelPickerAction,
@@ -227,6 +234,7 @@ async def test_model_menu_rows_details_and_flow(tmp_path: Path) -> None:
     assert menu.details(MenuItem('stray', value='nope')) == ''
     assert menu.build() is not None
     marker = menu.settings_marker(object(), priced)
+    assert marker is not None
     # `Tab` closes the list for the model's settings menu, then the list opens again on that model.
     script = Script(
         lists=[pick('anthropic'), marker, pick('max_tokens'), MenuResult(cancelled=True), pick(priced.value)],
@@ -577,6 +585,10 @@ async def test_cannot_delete_saved_default_model(
     store = SettingsStore(tmp_path / 'config.db')
     store.set('model', 'saved:default')
     store.save_model_settings('saved:default', {'max_tokens': 5})
+    # The saved default's reason wins over the naming model's on the same model.
+    store.set('sessions.naming_model', 'saved:default')
+    store.add_model(name='system-one:nimble')
+    store.set('run.decision_model', 'system-one:nimble')
     context = CommandContext(
         settings=Settings(model=current),
         store=store,
@@ -587,6 +599,8 @@ async def test_cannot_delete_saved_default_model(
     assert await model_command(context, [], console=QUIET) == 'No changes.'
     output = capsys.readouterr().out
     assert 'saved:default (saved default)' in output
+    assert 'system-one:nimble (in use)' in output
+    assert 'sessions.naming_model uses this model' not in output
     assert 'This is your saved default model.' in output
     assert '/set model' in output
     assert 'Delete saved:default?' not in output
@@ -826,3 +840,35 @@ def test_model_details_show_the_saved_context_window(tmp_path: Path) -> None:
     priced = next(item for item in menu.items() if str(item.value).startswith('anthropic:claude'))
     context.store.save_model_settings(str(priced.value), {'context_window': 32768})
     assert 'context   32,768 tokens' in menu.details(priced)
+
+
+def test_settings_picker_previews_saved_models_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    context, _ = make_context(tmp_path)
+    for name in context.store.models():
+        context.store.remove_model(name=name)
+    summary = Mock(return_value='Previewed settings')
+    monkeypatch.setattr(model_menu, 'model_settings_summary', summary)
+    monkeypatch.setattr(model_menu, 'menu_key', lambda: Key.ESCAPE)
+    assert build_model_settings_picker(context=context, current=None).run().cancelled
+    assert 'No models added.' in capsys.readouterr().out
+    summary.assert_not_called()
+
+    context.store.add_model(name='openai:gpt-5')
+    assert build_model_settings_picker(context=context, current='openai:gpt-5').run().cancelled
+    assert 'Previewed settings' in capsys.readouterr().out
+    summary.assert_called_with(
+        store=context.store, model='openai:gpt-5', settings_as=context.settings_model('openai:gpt-5')
+    )
+
+
+def test_a_provider_without_models_says_so(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Not a VCR test: this local menu flow makes no model request."""
+    context, _ = make_context(tmp_path)
+    keys = iter([Key.TAB, 'ctrl-s', Key.ESCAPE])
+    monkeypatch.setattr('pydantic_ai_pax.ui.menus.model_menu.menu_key', lambda: next(keys))
+    assert ModelMenu(context).for_provider('openrouter').build().run().cancelled
+    assert 'No models for this provider.' in capsys.readouterr().out

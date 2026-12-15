@@ -18,7 +18,7 @@ from pydantic_ai_pax.builtin_plugins import slack as slack_plugin
 from pydantic_ai_pax.commands import Commands
 from pydantic_ai_pax.config import PluginSettings
 from pydantic_ai_pax.config.api_keys import KeyReference, delete_key, load_keys, rename_key, save_key
-from pydantic_ai_pax.config.credential_store import load_codex_credentials, save_codex_credentials
+from pydantic_ai_pax.config.credential_store import load_credentials, save_credentials
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import SessionStart, keys as plugin_keys
 from pydantic_ai_pax.plugins.loader import PluginError, PluginLoader
@@ -29,7 +29,7 @@ from pydantic_ai_pax.ui.menus.menu_worker import worker_stopping
 from pydantic_ai_pax.ui.menus.plugin_menu import PluginMenu, open_plugins_menu
 from tests.pax.dialog_script import Asked, Back, Confirm, Pick, Type
 from tests.pax.menu_script import pick, typed
-from tests.pax.slack_shell import BUILTIN, CONTEXT, ENABLED, script, shell
+from tests.pax.slack_shell import BUILTIN, ENABLED, script, shell
 
 LABEL = 'Slack user token (xoxp-); a new one is saved in /keys as SLACK_USER_TOKEN'
 
@@ -65,9 +65,9 @@ async def test_enable_opens_the_menu_and_every_option_saves_immediately(monkeypa
     assert shown.opened == ['list', 'text', 'list', 'choice', 'list', 'choice', 'list']
     assert 'Pax does not read SLACK_USER_TOKEN from the environment.' in app.output.getvalue()
     assert load_keys()['SLACK_USER_TOKEN'].get_secret_value() == 'xoxp-new'
-    assert load_codex_credentials(account='slack') == '{"token":{"name":"SLACK_USER_TOKEN"}}'
+    assert load_credentials(account='slack') == '{"token":{"name":"SLACK_USER_TOKEN"}}'
     assert app.saved() == {'auth': 'key', 'client_id': None, 'read_only': False, 'include_instructions': False}
-    assert not app.slack().read_only and not app.slack().include_instructions
+    assert not (await app.slack()).read_only and not (await app.slack()).include_instructions
     assert await app.turn_token() == 'xoxp-new'
     await app.plugins.close('exit')
 
@@ -104,7 +104,7 @@ async def test_closing_the_menu_unchanged_says_so(monkeypatch: pytest.MonkeyPatc
     await app.plugins.close('exit')
 
 
-async def test_reopening_repicks_a_shared_key_that_stays_live() -> None:
+async def test_reopening_repicks_a_shared_key_that_stays_live(store: SettingsStore) -> None:
     save_key(name='SLACK_USER_TOKEN', value='xoxp-first')
     save_key(name='ACME_SLACK', value='xoxp-acme')
     slack_plugin.save_connection(KeyReference(name='SLACK_USER_TOKEN'))
@@ -125,15 +125,13 @@ async def test_reopening_repicks_a_shared_key_that_stays_live() -> None:
         )
     ]
     assert app.store.plugins() == []  # The token choice never touches plugin settings.
-    auth = app.slack().auth
-    assert callable(auth)
-    assert auth(CONTEXT) == 'xoxp-acme', 'the new key applies at once, with no reload'
+    assert (await app.slack()).auth == 'xoxp-acme', 'the new key applies at once, with no reload'
     assert await app.turn_token() == 'xoxp-acme'
 
     save_key(name='ACME_SLACK', value='xoxp-replaced')
     assert await app.turn_token() == 'xoxp-replaced'
     with pytest.raises(ValueError, match='used by slack'):
-        rename_key(name='ACME_SLACK', new_name='OTHER')
+        rename_key(name='ACME_SLACK', new_name='OTHER', store=store)
     delete_key(name='ACME_SLACK')
     assert await app.turn_token() is None
     assert 'ACME_SLACK is missing. Restore it in /keys or reconfigure the connection that uses it.' in (
@@ -159,7 +157,7 @@ async def test_bot_tokens_are_refused(picked: bool) -> None:
                 secret=True,
             )
         ]
-    assert load_codex_credentials(account='slack') is None
+    assert load_credentials(account='slack') is None
     assert ('SLACK_USER_TOKEN' in load_keys()) is False
     await app.plugins.close('exit')
 
@@ -176,7 +174,7 @@ async def test_a_shared_name_is_replaced_only_when_confirmed(replace: bool, expe
         no='Keep the saved token',
     )
     assert load_keys()['SLACK_USER_TOKEN'].get_secret_value() == expected
-    assert (load_codex_credentials(account='slack') is not None) is replace
+    assert (load_credentials(account='slack') is not None) is replace
     await app.plugins.close('exit')
 
 
@@ -201,7 +199,7 @@ async def test_a_key_saved_meanwhile_by_another_session_still_needs_confirmation
     await app.plugins.command(['configure', 'slack'])
     assert shown.opened == ['list', 'text', 'choice', 'list']
     assert load_keys()['SLACK_USER_TOKEN'].get_secret_value() == expected
-    assert (load_codex_credentials(account='slack') is not None) is replace
+    assert (load_credentials(account='slack') is not None) is replace
     await app.plugins.close('exit')
 
 
@@ -211,7 +209,7 @@ async def test_cancelling_or_an_empty_token_changes_nothing(answer: Back | Type)
     messages, _ = await app.act('token', [answer])
     assert messages == []
     assert load_keys() == {}
-    assert load_codex_credentials(account='slack') is None
+    assert load_credentials(account='slack') is None
     await app.plugins.close('exit')
 
 
@@ -230,7 +228,7 @@ async def test_a_key_deleted_before_saving_points_back_to_the_menu(monkeypatch: 
     assert messages == [
         'The selected API key no longer exists. Select a saved key again through /plugins configure slack.'
     ]
-    assert load_codex_credentials(account='slack') is None
+    assert load_credentials(account='slack') is None
     await app.plugins.close('exit')
 
 
@@ -243,7 +241,7 @@ async def test_reset_forgets_the_key_or_restores_a_default(monkeypatch: pytest.M
     assert source.reset(read_only) == 'Reset Tools.'
     assert app.saved() == {'auth': 'key', 'client_id': None, 'read_only': True, 'include_instructions': True}
     assert source.reset(token).startswith('Slack no longer uses a key from /keys')
-    assert load_codex_credentials(account='slack') is None
+    assert load_credentials(account='slack') is None
     assert load_keys()['SLACK_USER_TOKEN'].get_secret_value() == 'xoxp-first'
     await app.plugins.close('exit')
 
@@ -265,10 +263,10 @@ async def test_rows_show_the_token_state_and_validate_options() -> None:
     assert source.rows()[1].note == 'missing from /keys'
     assert source.current(source.rows()[1]) == 'GONE'
 
-    save_codex_credentials(account='api-keys', value='not a key bundle')
+    save_credentials(account='api-keys', value='not a key bundle')
     assert source.rows()[1].note == '/keys is unreadable'  # The menu still opens, to choose another sign-in.
 
-    save_codex_credentials(account='slack', value='{"token": "xoxp-inline"}')
+    save_credentials(account='slack', value='{"token": "xoxp-inline"}')
     assert source.rows()[1].note == 'invalid; choose again'
     assert source.current(source.rows()[1]) == '(invalid)'
     assert await app.turn_token() is None
@@ -296,7 +294,7 @@ async def test_closing_the_menu_mid_pick_cancels_the_key_prompt(monkeypatch: pyt
         assert await to_thread.run_sync(picking.wait, 5)
         group.cancel_scope.cancel()
     assert await to_thread.run_sync(closed.wait, 5)
-    assert load_codex_credentials(account='slack') is None
+    assert load_credentials(account='slack') is None
     await app.plugins.close('exit')
 
 
@@ -306,12 +304,14 @@ class Redraw:
 
 
 async def test_add_replacing_the_builtin_opens_the_menu(monkeypatch: pytest.MonkeyPatch) -> None:
+    save_key(name='SLACK_USER_TOKEN', value='xoxp-saved')
+    slack_plugin.save_connection(KeyReference(name='SLACK_USER_TOKEN'))
     script(monkeypatch, lists=[pick('read_only')], choices=[pick('true')])
     app = await shell(BUILTIN)
     assert await app.plugins.command(
         ['add', 'slack', 'pydantic_ai_pax.builtin_plugins.slack', '{"read_only": false}']
     ) == ('Replaced built-in slack.\nSaved Tools.')
-    assert app.slack().read_only
+    assert (await app.slack()).read_only
     await app.plugins.close('exit')
 
 
@@ -327,6 +327,8 @@ async def test_configure_needs_a_loaded_plugin_with_a_menu() -> None:
 
 
 async def test_enabling_slack_in_the_plugins_menu_opens_its_settings_menu(monkeypatch: pytest.MonkeyPatch) -> None:
+    save_key(name='SLACK_USER_TOKEN', value='xoxp-saved')
+    slack_plugin.save_connection(KeyReference(name='SLACK_USER_TOKEN'))
     script(monkeypatch, lists=[pick('read_only')], choices=[pick('false')])
     app = await shell(BUILTIN)
     runs: list[None] = []
@@ -342,7 +344,7 @@ async def test_enabling_slack_in_the_plugins_menu_opens_its_settings_menu(monkey
 
     assert await open_plugins_menu(app.plugins, run=run) == 'Saved Tools.'
     assert len(runs) == 2, '/plugins comes back after the settings menu closes'
-    assert not app.slack().read_only
+    assert not (await app.slack()).read_only
     await app.plugins.close('exit')
 
 
@@ -368,7 +370,7 @@ async def test_closing_the_menu_mid_save_waits_for_the_save(monkeypatch: pytest.
     order.append('released')
     assert order == ['saved', 'released']
     assert load_keys()['SLACK_USER_TOKEN'].get_secret_value() == 'xoxp-new'
-    assert load_codex_credentials(account='slack') is None
+    assert load_credentials(account='slack') is None
     await app.plugins.close('exit')
 
 
@@ -378,9 +380,9 @@ async def test_the_token_is_resolved_off_the_event_loop(monkeypatch: pytest.Monk
 
     def recording_load(*, account: str) -> str | None:
         readers.append(threading.get_ident())
-        return load_codex_credentials(account=account)
+        return load_credentials(account=account)
 
-    monkeypatch.setattr('pydantic_ai_pax.plugins.keys.load_codex_credentials', recording_load)
+    monkeypatch.setattr('pydantic_ai_pax.plugins.keys.load_credentials', recording_load)
     app = await shell()
     await app.turn_token()
     assert len(readers) == 2
@@ -423,3 +425,26 @@ def test_own_declarations_are_kept() -> None:
     custom = RAW.model_copy(update={'settings': {'read_only': False}})
     store.save_plugin(custom)
     assert declarations(store)['slack'] == custom
+
+
+async def test_a_run_without_a_token_binds_no_slack() -> None:
+    app = await shell()
+    assert await app.run_slack() is None
+
+
+async def test_slack_status_says_how_slack_connects() -> None:
+    app = await shell()
+    [entry] = app.plugins.entries()
+    assert entry.loaded is not None
+    commands = entry.loaded.commands
+    assert await commands.execute_async('/slack') == f'Slack has no user token. {slack_plugin.SETUP}'
+    save_key(name='SLACK_USER_TOKEN', value='xoxp-saved')
+    slack_plugin.save_connection(KeyReference(name='SLACK_USER_TOKEN'))
+    assert await commands.execute_async('/slack status') == 'Slack uses SLACK_USER_TOKEN from /keys.'
+    delete_key(name='SLACK_USER_TOKEN')
+    assert await commands.execute_async('/slack') == (
+        f'Slack uses SLACK_USER_TOKEN, which is missing from /keys. {slack_plugin.SETUP}'
+    )
+    save_credentials(account='slack', value='{"token": "xoxp-inline"}')
+    assert (await commands.execute_async('/slack')).startswith('The saved Slack key choice is invalid.')
+    await app.plugins.close('exit')

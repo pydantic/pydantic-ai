@@ -382,7 +382,7 @@ orchestrator = Agent(
 - **Each run gets an owner.** With no `DelegationTasks` bound, `SubAgents` opens one for the run and cancels the tasks still running when the run ends. Delegations then follow the owner's rules in [Managed delegation sessions](#managed-delegation-sessions), including how a delegate's `usage_limits` apply. Another agent's run that one of the run's tools starts is not a task and doesn't share the owner. Bind your own owner to keep tasks across runs, persist them, and observe them.
 - **Task IDs** derive from the run's `run_id` and the tool call that started the task, so a rerun with the same `run_id` and tool calls gets the same task IDs, and runs that share an owner or a `SubAgentWorker` need distinct `run_id`s, as [`run_id`](../message-history.md#correlating-runs-with-run_id-and-conversation_id) already requires.
 - Only one `SubAgents` on an agent can set `task_control`. The deprecated wrapper agents, such as `TemporalAgent`, give a run no durability capability, so the checks below can't catch them; don't use task control or `dynamic_agents` with them.
-- On Temporal and DBOS, task control keeps the tasks in the workflow and runs each in its own durable unit, so recovery replays a background task's events and reuses its result. On replay, a task sent to the background on request can get its `TaskBackgroundedEvent` after it settles. A durable task can't ask questions, take messages, or be resumed, `cancel_task` stops it right away, and a durable task's report reaches the model when the run would otherwise end, not at its next request. On DBOS, `ctx.in_flight` is unavailable until [#14500](https://github.com/pydantic/pydantic-ai/issues/14500), so `background=True` runs the task in the foreground, with a warning. A durable task's history is not updated while it runs, so `check_task` shows only its status and elapsed time. Under durable execution, these raise a `UserError`:
+- On Temporal and DBOS, task control keeps the tasks in the workflow and runs each in its own durable unit, so recovery replays a background task's events and reuses its result. On replay, a task sent to the background on request can get its `TaskBackgroundedEvent` after it settles. A durable task can't ask questions, take messages, or be resumed, `cancel_task` stops it right away, and a durable task's report reaches the model when the run would otherwise end, not at its next request. On DBOS, `ctx.in_flight` is unavailable (see [#16537](https://github.com/pydantic/pydantic-ai/issues/16537)), so `background=True` runs the task in the foreground, with a warning. A durable task's history is not updated while it runs, so `check_task` shows only its status and elapsed time. Under durable execution, these raise a `UserError`:
     - task control with `include_self`, `remote_agents` or `forward_events`
     - task control with `auto_background_after` or `max_running_tasks` outside Temporal
     - task control or `dynamic_agents` on another durable engine, or within a bound `DelegationTasks` owner
@@ -539,6 +539,7 @@ async def converse():
 - Detached execution is refused for run-owned non-local workspaces; foreground delegation still works.
 - The owner's `max_depth=4` counts the main run and allows three child layers. An explicitly set non-default `SubAgents.max_depth` takes precedence; plain `SubAgents` keeps its own default.
 - `restore(task)` adds a finished `DelegationTask` made elsewhere, such as one imported from another agent's session, so the parent can resume it by ID. It works before `opened()` too; the owner loads the task when it opens. A task with the same ID that has run since, under a different `run_id`, is kept rather than replaced, and `restore` returns `False`.
+- `await delete(conversation_id)` cancels the conversation's running tasks and forgets all of them, deleting their saved files and index entries (including those of tasks this owner hasn't loaded, unless another process is running them), and returns the IDs it forgot. Call it when the application deletes that conversation.
 
 ### Controlling tasks
 
@@ -577,7 +578,7 @@ async def show_saved_tasks():
 
 ### Usage and scope
 
-- Managed children with `forward_usage=True` share live usage accounting and inherit parent ceilings. A per-child budget becomes an absolute ceiling at launch: concurrent sibling spend may reach it earlier, but cannot bypass the parent's budget. Unmanaged per-child accounting is unchanged.
+- Managed children with `forward_usage=True` share live usage accounting and inherit parent ceilings. A per-child budget becomes an absolute ceiling at launch: concurrent sibling spend may reach it earlier, but cannot bypass the parent's budget. Tool calls already in flight at launch, like the one running the child and siblings' reserved calls, are inside a per-child `tool_calls_limit`'s starting point. Unmanaged per-child accounting is unchanged.
 - A locally run child that inherits `count_tokens_before_request=True` and raises `NotImplementedError` before its first request is started once more without the up-front count, so ceilings are checked against response usage instead. It isn't restarted once a request has been counted into its `usage` (including a sibling's under `forward_usage=True`), so no tool runs twice; a resumed child from `forward_deferred_calls` drops inherited counting up front for the same reason. A child whose own `usage_limits` sets `count_tokens_before_request=True`, a remote task, or a durable delegation to `self` (whose count runs through the engine on every durable engine) on a provider that serves no token counting (such as `openai-codex:` or `openai-chatgpt:`) fails instead, as a top-level run would.
 - `agents`, `aliases`, and `instructions` extend the roster and guidance only inside the bound scope; they do not add delegation to an agent without `SubAgents`.
 - For a `SubAgent(read_only=True)` delegate, give the agent only trusted read-only capabilities, since arbitrary Python tools can bypass the workspace API. Pax's Explore and Plan specialists use filesystem readers and expose no shell, code execution, or parent plugin tools.
@@ -586,6 +587,16 @@ async def show_saved_tasks():
 ## Durable execution
 
 With `include_self=True`, `delegate_task` runs outside a durable unit on every engine: delegations to `self` run in the workflow or container so the child's model requests and tool calls are recorded as the parent's own durable units, and delegations to other agents run in the `delegate` capability operation's durable unit, so recovery reuses both. Without `include_self`, `dynamic_agents`, or `task_control`, `delegate_task` itself runs in a durable unit on engines that wrap function tools.
+
+### Shared tool-call limits
+
+How a managed child (`task_control`, `forward_usage=True`) is held to the parent's `tool_calls_limit` depends on the engine:
+
+| Engine | How a managed child's tool-call budget is enforced |
+| --- | --- |
+| None, or DBOS | The child shares the parent's usage, including the tool calls in flight, so the tree stays within the shared limit. |
+| Temporal | Each child runs in its own child workflow, so the shared tool-call limit is checked per child: concurrent children can together exceed it by up to the number of children times the limit remaining when they start, and a child stopped by the limit reports none of its usage to the parent ([#18168](https://github.com/pydantic/pydantic-ai/issues/18168)). |
+| Prefect | No managed children: Prefect refuses `task_control`, and each unmanaged child counts its own usage. |
 
 ### Delegates as child workflows
 
