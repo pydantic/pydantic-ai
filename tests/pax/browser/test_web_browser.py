@@ -827,6 +827,7 @@ async def test_a_running_orchestrator_takes_no_message(page: Page, web_ui: WebUI
     await expect(page.locator('.topbar-title .title')).to_have_text('Orchestrator')
     show(running=True)
     composer = page.get_by_role('combobox', name='Message the orchestrator')
+    await expect(composer).to_have_attribute('placeholder', 'The orchestrator is working…')
     await composer.fill('Do more')
     await composer.press('Enter')
     await expect(page.get_by_role('button', name='Interrupt')).to_be_visible()
