@@ -28,14 +28,12 @@ from typing import Self, TypeVar
 
 from pydantic_ai.capabilities import AbstractCapability, AgentCapability, LocalWorkspace, WrapperCapability
 from pydantic_ai.messages import Authority
-from pydantic_ai_pax.config import TrustLevel
+from pydantic_ai_pax.config import INSTRUCTION_FILENAMES, TrustLevel
 from pydantic_ai_pax.config.project_settings import PROJECT_FILES, repository_directories
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.mcp.store import CLAUDE_MCP_FILE, PAX_MCP_FILES
 from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
 
-_INSTRUCTION_FILES = ('AGENTS.md', 'CLAUDE.md')
-"""What `repo_context` loads from each folder: the first of these it finds there."""
 _SKILL_FOLDERS = (Path('.agents') / 'skills', Path('.claude') / 'skills')
 _AGENT_FOLDERS = (Path('.agents') / 'agents', Path('.claude') / 'agents', Path('.codex') / 'agents')
 _APPROVED_SEPARATELY: tuple[tuple[tuple[Path, ...], str, str | None], ...] = (
@@ -422,7 +420,7 @@ def _scan_repository_files(directory: Path) -> tuple[RepositoryFiles, tuple[str,
     prompt_separate: list[str] = []
     for folder in repository_directories(start):
         # Each folder contributes its first instruction file, as `repo_context` loads it.
-        name = next((name for name in _INSTRUCTION_FILES if os.path.isfile(folder / name)), None)
+        name = next((name for name in INSTRUCTION_FILENAMES if os.path.isfile(folder / name)), None)
         if name is not None:
             trusted.append(_label(folder / name, start))
             prompt_found.append(name)

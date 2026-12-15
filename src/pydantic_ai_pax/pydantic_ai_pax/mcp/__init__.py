@@ -17,7 +17,7 @@ from pydantic_ai_pax.commands import Command
 from pydantic_ai_pax.mcp.command import HELP, MCPCommand
 from pydantic_ai_pax.mcp.form import EXAMPLES, ServerForm, edit_form, edit_in_editor, install_form, run_form
 from pydantic_ai_pax.mcp.menu import ServersSource, servers_menu
-from pydantic_ai_pax.mcp.runtime import MCPServers, ServerEntry, State
+from pydantic_ai_pax.mcp.runtime import MCPServers, OnDemandServers, ServerEntry, State
 from pydantic_ai_pax.mcp.settings import (
     OAUTH_TIMEOUT,
     HTTPServer,
@@ -122,7 +122,7 @@ class MCPPlugin(Plugin[MCPSettings]):
     def get_capabilities(self) -> Sequence[AgentCapability[None]]:
         return (
             Toolset(DynamicToolset(self.servers.toolset, per_run_step=False)),
-            self.servers.capability,
+            OnDemandServers(self.servers),
         )
 
     def get_commands(self) -> Sequence[Command]:

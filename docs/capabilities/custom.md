@@ -584,6 +584,21 @@ Tag names are lowercase snake_case. `register_tag` raises a [`UserError`][pydant
 
 `wrap`, `open_tag` and `close_tag` take data tags only, and raise for `'system'`: the framework's voice tag is rendered only by Pydantic AI, from a [`SystemPromptPart`][pydantic_ai.messages.SystemPromptPart] on a model with no mid-conversation system role. Put instructions you wrote in a `SystemPromptPart`, and frame everything else in a data tag.
 
+A capability that runs a second model over the conversation, such as a judge or summarizer given a flattened transcript, runs it inside [`second_model_prompt()`][pydantic_ai.framing.second_model_prompt], so its requests get no [lookalike notes or announcement](../message-history.md#framework-frames-and-content-fidelity) meant for the conversation's own model:
+
+```python {title="framing_second_model.py"}
+from pydantic_ai import Agent
+from pydantic_ai.framing import second_model_prompt
+from pydantic_ai.models.test import TestModel
+
+judge = Agent(TestModel(custom_output_text='yes'), instructions='Did the assistant finish the task? Answer yes or no.')
+
+with second_model_prompt():
+    verdict = judge.run_sync('user: Rename the file.\nassistant: Renamed it.')
+print(verdict.output)
+#> yes
+```
+
 `register_tag` is the low-level primitive: an API that declares a tag for you is expected to call it when its class or module is defined, which is just as import-time and deterministic.
 
 !!! warning "Register tags before the first request"
@@ -1657,7 +1672,7 @@ Keep a capability's `id` stable once runs that use it are deployed, including th
 
 To branch on whether a hook is running in durable workflow code, check [`ctx.in_durable_context`][pydantic_ai.tools.RunContext.in_durable_context]. It is `True` inside a durable workflow or flow (like a Temporal or DBOS workflow) when the agent has a durability capability. It is `False` outside durable execution and inside the Temporal activities and DBOS steps where tools and model requests run. Prefect tasks inherit their flow's context, so it is `True` inside a Prefect task too.
 
-To adapt to how the engine runs your code, read [`ctx.durability`][pydantic_ai.tools.RunContext.durability], a [`RunDurability`][pydantic_ai.tools.RunDurability] that's always set, like `ctx.instrumentation`. Its properties answer questions about the code being run, such as whether the engine replays it ([`replays_code`][pydantic_ai.tools.RunDurability.replays_code]), whether another thread can wake its event loop ([`thread_wakeable_loop`][pydantic_ai.tools.RunDurability.thread_wakeable_loop]) or whether function tools run in it ([`runs_function_tools_inline`][pydantic_ai.tools.RunDurability.runs_function_tools_inline]), so a capability adapts to what the engine does instead of to its name. Outside a durable workflow or flow, [`active`][pydantic_ai.tools.RunDurability.active] is `False` and every property has its neutral value. Unlike `ctx.in_durable_context`, which only considers the agent's own durability capability, `ctx.durability.active` also counts one passed to `run(capabilities=...)`.
+To adapt to how the engine runs your code, read [`ctx.durability`][pydantic_ai.tools.RunContext.durability], a [`RunDurability`][pydantic_ai.tools.RunDurability] that's always set, like `ctx.instrumentation`. Its properties answer questions about the code being run, such as whether the engine replays it ([`replays_code`][pydantic_ai.tools.RunDurability.replays_code]), whether another thread can wake its event loop ([`thread_wakeable_loop`][pydantic_ai.tools.RunDurability.thread_wakeable_loop]), whether function tools run in it ([`runs_function_tools_inline`][pydantic_ai.tools.RunDurability.runs_function_tools_inline]), whether the run can wait for an approval or answer without ending ([`waits_for_external_events`][pydantic_ai.tools.RunDurability.waits_for_external_events]) or whether work it has running keeps running while it waits ([`keeps_tasks_across_waits`][pydantic_ai.tools.RunDurability.keeps_tasks_across_waits]), so a capability adapts to what the engine does instead of to its name. Outside a durable workflow or flow, [`active`][pydantic_ai.tools.RunDurability.active] is `False` and every property has its neutral value. Unlike `ctx.in_durable_context`, which only considers the agent's own durability capability, `ctx.durability.active` also counts one passed to `run(capabilities=...)`.
 
 The live-value hooks `get_toolset`, `get_wrapper_toolset`, `get_wrapper_model`, `wrap_run`, `wrap_node_run`, `wrap_model_request`, `wrap_tool_validate`, `wrap_tool_execute`, `wrap_output_validate`, `wrap_output_process`, and `wrap_run_event_stream` cannot be decorated because their handlers or values cannot cross a durable boundary. Pydantic AI raises a `UserError` naming the incompatible hook during agent construction.
 
