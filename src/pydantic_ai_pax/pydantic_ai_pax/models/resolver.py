@@ -63,30 +63,41 @@ class CodexProviderHold:
 
     def __init__(self, providers: 'dict[str, OpenAICodexProvider]') -> None:
         self.providers = providers
-        self._stack = AsyncExitStack()
-        self._held: set[OpenAICodexProvider] = set()
+        self._held: dict[OpenAICodexProvider, AsyncExitStack] = {}
         self._lock = Lock()
 
     async def hold(self, provider: 'OpenAICodexProvider') -> 'OpenAICodexProvider':
-        """Enter `provider` once on this stack, leaving it open until `aclose`."""
+        """Enter `provider` once while it is cached, leaving it open until `release` or `aclose`."""
         async with self._lock:
-            if provider not in self._held:
-                await self._stack.enter_async_context(provider)
-                self._held.add(provider)
+            if provider in self.providers.values():
+                await self._enter(provider)
         return provider
+
+    async def release(self, provider: 'OpenAICodexProvider') -> None:
+        """Drop the hold on `provider`, closing it once nothing else has it entered, even if it was never held."""
+        with CancelScope(shield=True):
+            async with self._lock:
+                await self._enter(provider)
+                await self._held.pop(provider).aclose()
 
     async def aclose(self) -> None:
         """Close every held provider and any cached provider created synchronously without being entered."""
         with CancelScope(shield=True):
-            async with self._lock:
+            async with self._lock, AsyncExitStack() as stack:
                 try:
                     for provider in self.providers.values():
-                        if provider not in self._held:
-                            await self._stack.enter_async_context(provider)
+                        await self._enter(provider)
                 finally:
                     self.providers.clear()
+                    for held in self._held.values():
+                        stack.push_async_callback(held.aclose)
                     self._held.clear()
-                    await self._stack.aclose()
+
+    async def _enter(self, provider: 'OpenAICodexProvider') -> None:
+        if provider not in self._held:
+            stack = AsyncExitStack()
+            await stack.enter_async_context(provider)
+            self._held[provider] = stack
 
     async def __aenter__(self) -> Self:
         return self
@@ -113,14 +124,21 @@ class ModelResolver:
     codex_providers: 'dict[str, OpenAICodexProvider]' = field(default_factory=dict[str, 'OpenAICodexProvider'])
     """The native Codex provider per account, which the process's sessions share; sign-ins prompt on `console`."""
     hold_codex_provider: 'Callable[[OpenAICodexProvider], Awaitable[OpenAICodexProvider]] | None' = None
-    """Hold one entry on a cached Codex provider for the owning process's lifetime."""
+    """Hold one entry on a cached Codex provider until it is released or the process closes."""
+    release_codex_provider: 'Callable[[OpenAICodexProvider], Awaitable[None]] | None' = None
+    """Release a dropped Codex provider's hold, closing it."""
     _auth: 'CodexAuth | None' = None
 
     def codex_auth(self) -> 'CodexAuth':
         if self._auth is None:
             from pydantic_ai_pax.auth import CodexAuth
 
-            self._auth = CodexAuth(self.console, providers=self.codex_providers, hold=self.hold_codex_provider)
+            self._auth = CodexAuth(
+                self.console,
+                providers=self.codex_providers,
+                hold=self.hold_codex_provider,
+                release=self.release_codex_provider,
+            )
         return self._auth
 
     async def login(self, args: list[str], dialogs: Dialogs | None = None) -> str:
@@ -160,7 +178,9 @@ class ModelResolver:
         from pydantic_ai.exceptions import ContentFilterError, ModelAPIError
         from pydantic_ai.models.fallback import FallbackModel
 
-        first, *rest = [await self._one_account(model) for model in await self.expand(name)]
+        probed: dict[str, Model | str] = {}
+        names = await self._expand(name, probed)
+        first, *rest = [probed.pop(model, None) or await self._one_account(model) for model in names]
         return FallbackModel(first, *rest, fallback_on=(ModelAPIError, ContentFilterError)) if rest else first
 
     async def expand(self, name: str) -> list[str]:
@@ -169,6 +189,10 @@ class ModelResolver:
         While `accounts.pool` is on, a name without a profile runs on every signed-in account, as `@*`
         does, once its provider has two or more; `@default` runs the default account alone.
         """
+        return await self._expand(name, {})
+
+    async def _expand(self, name: str, probed: dict[str, Model | str]) -> list[str]:
+        """`expand`, keeping in `probed` the plugin account models built to check they can run."""
         from pydantic_ai_pax.models.chains import chain_name
 
         if (chain := chain_name(name)) is not None:
@@ -176,11 +200,11 @@ class ModelResolver:
                 raise _no_endpoint(name)
             if await self._saved(name, 'api_key') is not None:
                 raise _no_api_key(name)
-            return [member for model in self._chain(chain) for member in await self.expand(model)]
+            return [member for model in self._chain(chain) for member in await self._expand(model, probed)]
         ref = _parse(name)
         if ref.profile == ALL and await self._saved(name, 'api_key') is not None:
             raise _no_api_key(name)  # Each pooled account keeps its own key.
-        members = await self._accounts(ref)
+        members = await self._accounts(ref, probed)
         return [member.pinned(ref.name) for member in members] if members else [name]
 
     def _chain(self, chain: str) -> list[str]:
@@ -191,7 +215,7 @@ class ModelResolver:
             raise UserError(f'No chain named {chain}. Create one with /model chains.')
         return models
 
-    async def _accounts(self, ref: ModelRef) -> 'list[Account]':
+    async def _accounts(self, ref: ModelRef, probed: dict[str, Model | str]) -> 'list[Account]':
         """The accounts `@*`, or a pooled name without a profile, runs on; none for a name on one account.
 
         A pooled name whose provider `accounts.list` lists runs on those accounts alone, as `@*` does.
@@ -201,10 +225,10 @@ class ModelResolver:
         if ref.profile == ALL or (ref.profile is None and listed and settings.pool_accounts):
             if not (members := await self._pool(ref.provider)):
                 raise UserError(f'No {ref.provider} account is signed in. Add one with /accounts.')
-            return members
+            return await self._usable(ref, members, probed)
         if ref.profile is None and ref.provider and settings.pool_accounts:
             members = await self._pool(ref.provider)
-            return members if len(members) > 1 else []
+            return await self._usable(ref, members, probed) if len(members) > 1 else []
         return []
 
     async def _one_account(self, name: str) -> Model | str:
@@ -278,6 +302,28 @@ class ModelResolver:
 
         store, listed = self.store, self.settings().accounts
         return await to_thread.run_sync(lambda: pool(store, provider, listed), abandon_on_cancel=True) if store else []
+
+    async def _usable(self, ref: ModelRef, members: 'list[Account]', probed: dict[str, Model | str]) -> 'list[Account]':
+        """The `members` that can run `ref`, keeping each plugin account's model in `probed`.
+
+        A plugin keeps its own tokens, so `/accounts` still lists a plugin account once they are gone. Building
+        the model on it is what tells: the plugin raises `UserError` asking to sign in, and the pool skips it.
+        When none is left, the first such error is raised, as it says what to do.
+        """
+        usable: list[Account] = []
+        error: UserError | None = None
+        for item in members:
+            if item.plugin_login is not None:
+                name = item.pinned(ref.name)
+                try:
+                    probed[name] = await self._one_account(name)
+                except UserError as exc:
+                    error = error or exc
+                    continue
+            usable.append(item)
+        if not usable and error is not None:
+            raise error
+        return usable
 
     async def accounts(self, args: list[str]) -> str:
         """`/accounts`: list, add, rename, reorder, and sign out of accounts."""

@@ -39,7 +39,7 @@ methods, each defaulting to nothing; Pax calls them once when the plugin loads.
   parameter, `Plugin[MySettings]`, and read self.settings.
 - Offer a settings menu: return SettingsMenu(source=ModelFieldSource(self.host, MySettings,
   title=..., rows=...), actions=...) from settings_menu() (subclass for custom rows); actions
-  ask via Dialogs (choose, text, confirm, wait). Override async configure() for terminal-only menus.
+  ask via Dialogs (choose, text, confirm, wait). Declare menus with settings_menu(); overriding configure() is deprecated.
 - Use a custom model/provider: return ModelProvider(prefix=..., resolve=...,
   models=...) from get_model_providers, where resolve returns a Pydantic AI
   Model, or supply a Pydantic AI Agent to chat from a Python launcher.
@@ -150,7 +150,7 @@ The coding tools are themselves the built-in plugin named coder, shown by
 second Coder under another name. To change its options, declare coder again
 with the same name and different JSON; that replaces the built-in. Keep
 "repo_context": false in that JSON: the second built-in, repo_context
-(pydantic_ai_pax.builtin_plugins.repo_context), already reads AGENTS.md or CLAUDE.md from the
+(pydantic_ai_pax.builtin_plugins.repo_context), already reads the instruction files from the
 launch directory, and Coder's bundled RepoContext would load it again. Pax
 enables task delegation in the stock Coder plugin. When the active plugin
 capabilities change, Pax rebuilds its stock agent before the next prompt with
@@ -344,12 +344,12 @@ The Pax moments are async methods returning None:
 
 | Method | Event | Use |
 | --- | --- | --- |
-| on_session_start | SessionStart(agent, conversation_chosen) | Initialize session resources |
+| on_session_start | SessionStart(agent, conversation_chosen, reason) | Set up; fires each load |
 | on_session_end | SessionEnd(reason) | Clean up; reason is exit, eof, or error |
 | on_turn_start | TurnStart(text, automated) | Rewrite event.text or event.cancel() |
 | on_turn_end | TurnEnd(text, outcome, result, error) | Observe completion or failure |
 | on_conversation_changed | ConversationChanged(conversation_id, title) | Follow /new, /clear, /resume, and retitles |
-| on_conversation_deleted | ConversationDeleted(conversation_id, reason, workspace) | Drop state (`deleted`/`reused`) |
+| on_conversation_deleted | ConversationDeleted(conversation_id, reason, workspace, repository) | Drop state (`deleted`/`reused`) |
 | on_command_end | CommandEnd(text, output, error) | Show a /command's result somewhere else |
 | on_task_progress | TaskProgress(task, event) | Follow a delegated task's run, as /tasks does |
 
@@ -678,8 +678,8 @@ without checking that it exists; a wrong name fails on the next prompt with the
 provider's error. Bare `/model` picks from previously added models, and its Tab
 suggestions are the `add` and `settings` subcommands plus saved models.
 In `/model`, Ctrl+D or Delete removes a saved model and its per-model settings
-after confirmation. The current model and saved default are protected; select
-another model or change the default with `/set model NAME` first. Provider
+after confirmation, except the current model and those `model`,
+`sessions.naming_model` or `run.decision_model` saves; change those first. Provider
 credentials and plugins are left alone.
 Adding a model also selects it and saves it for later sessions. Install optional provider dependencies in the same environment as Pax
 and supply credentials via the provider's supported environment variables.
