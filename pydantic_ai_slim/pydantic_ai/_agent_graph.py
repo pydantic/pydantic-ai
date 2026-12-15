@@ -84,7 +84,11 @@ from pydantic_ai._utils import (
 from pydantic_ai._uuid import uuid7
 from pydantic_ai.capabilities._deferred_capability_loader import DeferredCapabilityLoader
 from pydantic_ai.capabilities._dynamic import has_per_step_capabilities, refresh_per_step_capabilities
-from pydantic_ai.capabilities.abstract import AbstractCapability, ModelSelector
+from pydantic_ai.capabilities.abstract import (
+    AbstractCapability,
+    ModelSelector,
+    _LoweredInstructionSource,  # pyright: ignore[reportPrivateUsage]
+)
 from pydantic_ai.capabilities.capability import Capability
 from pydantic_ai.capabilities.combined import CombinedCapability
 from pydantic_ai.capabilities.compaction import CompactionModelRequest, CompactionRequest, CompactionResult
@@ -2435,6 +2439,21 @@ async def _get_loaded_instructions(
     return resolved
 
 
+async def _replay_lowered_instruction_sources(
+    root: AbstractCapability[DepsT], run_context: RunContext[DepsT]
+) -> list[_LoweredInstructionSource[DepsT]]:
+    """The lowered instruction sources of `root`, without the ones its wrappers relay if the run was recorded before."""
+    sources = root._lowered_instruction_sources()  # pyright: ignore[reportPrivateUsage]
+    unrelayed = root._lowered_instruction_sources(wrappers_relay=False)  # pyright: ignore[reportPrivateUsage]
+    if [(id(s.capability), s.own) for s in unrelayed] == [(id(s.capability), s.own) for s in sources]:
+        return sources
+    # Resolving the blocks a wrapper relays runs their toolsets' `get_instructions`, in durable units on some
+    # engines, which a run recorded before the wrapper relayed them doesn't have.
+    if await root._relays_wrapped_lowered_instructions(run_context):  # pyright: ignore[reportPrivateUsage]
+        return sources
+    return unrelayed
+
+
 async def _get_lowered_instructions(
     ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]],
     run_context: RunContext[DepsT],
@@ -2450,14 +2469,7 @@ async def _get_lowered_instructions(
     left out unless the group is among the `loaded` capabilities. With `only`, just those blocks are resolved, but the
     authorities and groups are still returned for all of them.
     """
-    root = ctx.deps.root_capability
-    sources = root._lowered_instruction_sources()  # pyright: ignore[reportPrivateUsage]
-    unrelayed = root._lowered_instruction_sources(wrappers_relay=False)  # pyright: ignore[reportPrivateUsage]
-    if [(id(s.capability), s.own) for s in unrelayed] != [(id(s.capability), s.own) for s in sources]:
-        # Resolving the blocks a wrapper relays runs their toolsets' `get_instructions`, in durable units on some
-        # engines, which a run recorded before the wrapper relayed them doesn't have.
-        if not await root._relays_wrapped_lowered_instructions(run_context):  # pyright: ignore[reportPrivateUsage]
-            sources = unrelayed
+    sources = await _replay_lowered_instruction_sources(ctx.deps.root_capability, run_context)
     parts: dict[str, list[_messages.InstructionPart]] = {}
     authorities: dict[str, _messages.Authority] = {}
     gate_ids: dict[str | None, set[str]] = {}
