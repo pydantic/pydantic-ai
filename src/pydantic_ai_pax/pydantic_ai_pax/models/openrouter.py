@@ -62,7 +62,7 @@ def model(name: str, *, base_url: str | None = None) -> OpenRouterModel:
     """Resolve a saved OpenRouter selection through core, without global API-key fallbacks."""
     ref = parse_model(name)
     setup = '/model add > openrouter' if ref.profile is None else f'/login {ref.account}'
-    connection = saved_connection(Connection, ref.account, setup=setup)
+    connection = saved_connection(Connection, account=ref.account, setup=setup)
     provider = OpenRouterProvider(api_key=resolve_key(token=connection.token), base_url=base_url)
     return OpenRouterModel(ref.name, provider=provider)
 
@@ -77,9 +77,9 @@ async def connect(context: CommandContext, args: list[str], *, console: Console)
 
     return await run_connect_flow(
         context,
-        'openrouter',
+        provider='openrouter',
         label='OpenRouter',
-        saved=partial(load_connection, Connection, 'openrouter'),
+        saved=partial(load_connection, Connection, account='openrouter'),
         prompt=partial(prompt_connection, console=console),
         discover=served,
         save=partial(save_token_connection, account='openrouter'),

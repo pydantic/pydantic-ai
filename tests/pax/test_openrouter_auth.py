@@ -164,7 +164,7 @@ async def test_connect_browser(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
     monkeypatch.setattr(OpenRouterAuth, 'login', login)
     monkeypatch.setattr(openrouter, 'discover', discover)
 
-    def choose(names: list[str], label: str) -> str:
+    def choose(names: list[str], *, label: str) -> str:
         return names[0]
 
     monkeypatch.setattr(connections, 'choose_discovered_model', choose)
@@ -220,7 +220,7 @@ async def test_browser_failure_preserves_connection(
     async def discover(connection: openrouter.Connection) -> list[str]:
         return ['my/model']
 
-    def choose(names: list[str], label: str) -> None:
+    def choose(names: list[str], *, label: str) -> None:
         return None
 
     monkeypatch.setattr(OpenRouterAuth, 'login', login)

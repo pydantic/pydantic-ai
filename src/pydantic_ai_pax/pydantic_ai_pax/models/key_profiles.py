@@ -195,7 +195,7 @@ def model(name: str, *, base_url: str | None = None, api_key: str | None = None)
         provider = build_provider(ref.provider, key=key, base_url=base_url)
         return hosted.model(f'{ref.provider}:{ref.name}', provider_factory=lambda _: provider)
     invalid = f'Stored {ref.account} credentials are invalid. Run /login {ref.account}.'
-    connection = load_connection(KeyConnection, ref.account, invalid=invalid)
+    connection = load_connection(KeyConnection, account=ref.account, invalid=invalid)
     if connection is None:
         if ref.profile is None and ref.provider in hosted.ENDPOINTS:
             return hosted.model(name, provider_factory=partial(build_provider, base_url=base_url))

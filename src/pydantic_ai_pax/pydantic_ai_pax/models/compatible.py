@@ -158,7 +158,7 @@ def model(name: str, *, base_url: str | None = None) -> 'OpenAIChatModel | Anthr
         setup = f'/login {ref.account}'
     else:
         setup = f'/model add > {provider}' + (f', then use {provider}:{ref.name}' if provider != ref.provider else '')
-    connection = connections.saved_connection(Connection, ref.account, setup=setup)
+    connection = connections.saved_connection(Connection, account=ref.account, setup=setup)
     key = resolve_key(token=connection.token) or 'not-required'
     if provider == ANTHROPIC:
         if os.environ.get('ANTHROPIC_CUSTOM_HEADERS'):
@@ -201,7 +201,7 @@ async def connect(context: CommandContext, provider: str) -> str:
     """Prompt privately, discover models, then persist only after selection."""
     return await connections.run_connect_flow(
         context,
-        provider,
+        provider=provider,
         label=provider,
         saved=partial(_saved, provider),
         prompt=partial(prompt_connection, provider),

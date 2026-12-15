@@ -3,19 +3,21 @@
 import json
 from collections.abc import Awaitable, Callable, Mapping
 from functools import partial
-from typing import Generic, TypeVar
+from typing import TYPE_CHECKING, Generic, TypeVar
 
 from anyio import to_thread
 from pydantic import BaseModel, Field, SecretStr, ValidationError
 from termflow.tui import MenuBuilder, MenuItem
 
 from pydantic_ai.exceptions import UserError
-from pydantic_ai_pax.cli.command_context import CommandContext
 from pydantic_ai_pax.config.api_keys import KeyReference, save_key_connection
 from pydantic_ai_pax.config.credential_store import load_credentials
-from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.ui.menus.menu_worker import menu_key, run_worker
 from pydantic_ai_pax.ui.menus.slash_search import slash_search
+
+if TYPE_CHECKING:
+    from pydantic_ai_pax.cli.command_context import CommandContext
+    from pydantic_ai_pax.config.settings_store import SettingsStore
 
 CANCELLED = 'Connection cancelled.'
 
@@ -51,7 +53,7 @@ def save_token_connection(connection: TokenConnection, *, account: str) -> None:
 
 
 def load_connection(
-    connection_type: type[ConnectionT], account: str, *, invalid: str = 'Stored connection is invalid.'
+    connection_type: type[ConnectionT], *, account: str, invalid: str = 'Stored connection is invalid.'
 ) -> ConnectionT | None:
     """The connection saved under `account`, if any; one that no longer validates raises `invalid`."""
     raw = load_credentials(account=account)
@@ -63,16 +65,16 @@ def load_connection(
         raise UserError(invalid) from None
 
 
-def saved_connection(connection_type: type[ConnectionT], account: str, *, setup: str) -> ConnectionT:
+def saved_connection(connection_type: type[ConnectionT], *, account: str, setup: str) -> ConnectionT:
     """The connection saved under `account`, failing with `setup` as the fix when it is missing or invalid."""
     invalid = f'Stored connection is invalid. Reconfigure through {setup}.'
-    connection = load_connection(connection_type, account, invalid=invalid)
+    connection = load_connection(connection_type, account=account, invalid=invalid)
     if connection is None:
         raise UserError(f'Connect first through {setup}.')
     return connection
 
 
-def choose_discovered_model(names: list[str], label: str) -> str | None:  # pragma: no cover -- terminal ownership.
+def choose_discovered_model(names: list[str], *, label: str) -> str | None:  # pragma: no cover -- terminal ownership.
     """Pick one discovered model in Termflow."""
     builder = MenuBuilder(f'{label} models').items([MenuItem(name, value=name) for name in names])
     result = slash_search(builder, footer='Enter select - Esc cancel', key_source=menu_key).run()
@@ -92,9 +94,9 @@ def connection_action(provider: str) -> str | None:  # pragma: no cover -- real 
 
 
 async def run_connect_flow(
-    context: CommandContext,
-    provider: str,
+    context: 'CommandContext',
     *,
+    provider: str,
     label: str,
     saved: Callable[[], ConnectionT | None],
     prompt: Callable[[], Awaitable[ConnectionT | None]],
@@ -120,7 +122,7 @@ async def run_connect_flow(
     if connection is None:
         return CANCELLED
     served = await discover(connection)
-    selected = await run_worker(lambda: choose_discovered_model(list(served), label))
+    selected = await run_worker(lambda: choose_discovered_model(list(served), label=label))
     if selected is None:
         return CANCELLED
     await to_thread.run_sync(partial(save, connection), abandon_on_cancel=True)
@@ -130,7 +132,7 @@ async def run_connect_flow(
     return context.set_setting(['model', name])
 
 
-def default_context_window(store: SettingsStore, model: str, window: int) -> None:
+def default_context_window(store: 'SettingsStore', model: str, window: int) -> None:
     """Save `window` as `model`'s context window unless `/model settings` already holds one."""
     saved = store.model_settings(model)
     if 'context_window' not in saved:

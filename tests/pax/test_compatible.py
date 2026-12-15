@@ -25,7 +25,7 @@ from pydantic_ai_pax.ui.menus.model_menu import ModelSettingsSource, open_add_mo
 from tests.pax.menu_script import QUIET, make_context
 
 
-def first(names: list[str], provider: str) -> str:
+def first(names: list[str], *, label: str) -> str:
     return names[0]
 
 
@@ -92,7 +92,7 @@ async def test_connect(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome:
     monkeypatch.setattr(compatible, 'PromptSession', Prompt)
     monkeypatch.setattr(compatible, 'discover', discovery)
 
-    def choose(names: list[str], provider: str) -> str | None:
+    def choose(names: list[str], *, label: str) -> str | None:
         return None if outcome == 'cancel' else names[0]
 
     monkeypatch.setattr(connections, 'choose_discovered_model', choose)

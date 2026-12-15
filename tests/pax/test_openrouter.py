@@ -64,7 +64,7 @@ async def test_connect(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome:
     monkeypatch.setattr(openrouter, 'PromptSession', Prompt)
     monkeypatch.setattr(openrouter, 'discover', discovery)
 
-    def choose(names: list[str], label: str) -> str | None:
+    def choose(names: list[str], *, label: str) -> str | None:
         return None if outcome == 'cancel' else names[0]
 
     monkeypatch.setattr(connections, 'choose_discovered_model', choose)
@@ -100,7 +100,7 @@ async def test_saved_connection(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
         assert saved == connection
         return ['my/model']
 
-    def choose(names: list[str], label: str) -> str:
+    def choose(names: list[str], *, label: str) -> str:
         return names[0]
 
     monkeypatch.setattr(openrouter, 'prompt_connection', prompt)
