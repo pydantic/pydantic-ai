@@ -73,11 +73,10 @@ from pydantic_ai_pax.runtime.session import (
     SelectionFallback,
     SessionModels,
     StockAgent,
+    enter_run_folder,
     local_workspace,
     requested_model,
-    set_folder_authority,
     supplies_workspace,
-    workspace_path_authority,
 )
 from pydantic_ai_pax.runtime.stock_agent import open_configured_stock_agent
 from pydantic_ai_pax.runtime.strict_schemas import NON_STRICT_SCHEMAS
@@ -324,13 +323,15 @@ async def _session_config(
 
     async def workspace(ctx: RunContext[None]) -> AbstractCapability[None] | None:
         # Built each turn, so a `workspace.untrusted_paths` you change applies from the next prompt.
-        path_authority = await to_thread.run_sync(
-            lambda: workspace_path_authority(
-                global_file_paths, store.load().workspace_untrusted_paths, working_dir=folder, authority=trust.authority
-            )
-        )
         # For `folder_authority` and Review, as `Session` sets it in the terminal.
-        set_folder_authority(resolved, trust.authority, path_authority, trust=trust)
+        path_authority = await enter_run_folder(
+            resolved,
+            trust.authority,
+            global_files=global_file_paths,
+            untrusted=lambda: store.load().workspace_untrusted_paths,
+            trust=trust,
+            working_dir=folder,
+        )
         local: AgentCapability[None] | None = local_workspace(
             configured, folder, authority=trust.authority, path_authority=path_authority
         )

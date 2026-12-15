@@ -1,7 +1,7 @@
 """A plugin settings menu's credential rows: a masked new value saved under the plugin's name, or a saved key's name."""
 
 import asyncio
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
 import anyio
@@ -247,6 +247,40 @@ async def test_the_flows_result_is_returned() -> None:
         return 'done'
 
     assert await to_thread.run_sync(on_loop, answered, asyncio.get_running_loop()) == 'done'
+
+
+async def test_key_slot_menu_row_value_and_action() -> None:
+    """Not a VCR test: scripted dialogs and local credential state make no model request."""
+    slot = KeySlot(account='demo-slot', default_name='DEMO_TOKEN', service='Demo', setup='Run /demo setup.')
+    pick = slot.pick_action(
+        label='Demo key', chosen=lambda key: f'Uses {key.name}.', unchanged=['Unchanged.'], check=bot_problem
+    )
+    assert await to_thread.run_sync(lambda: slot.display(unset='(none)')) == '(none)'
+    assert await pick(ScriptedDialogs([Back()])) == ['Unchanged.']
+    assert await pick(IgnoresCheck([Type(text='bot-token')])) == ['Bot tokens are refused.']
+    assert await to_thread.run_sync(slot.load) is None
+
+    assert await pick(ScriptedDialogs([Type(text='secret-value')])) == ['Uses DEMO_TOKEN.']
+    assert await to_thread.run_sync(lambda: slot.display(unset='(none)')) == 'DEMO_TOKEN'
+
+    class Deleting(ScriptedDialogs):
+        """Another Pax deletes the key just as it is picked."""
+
+        async def choose(
+            self, *, title: str, options: Sequence[Option], current: str | None = None, description: str = ''
+        ) -> str | None:
+            picked = await super().choose(title=title, options=options, current=current, description=description)
+            api_keys.delete_key(name='DEMO_TOKEN')
+            return picked
+
+    assert await pick(Deleting([Pick(value='DEMO_TOKEN')])) == [
+        'The selected API key no longer exists. Run /demo setup.'
+    ]
+
+    await to_thread.run_sync(lambda: save_credentials(account=slot.storage_account, value='not-json'))
+    assert await to_thread.run_sync(lambda: slot.display(unset='(none)')) == '(invalid; choose again)'
+    assert await to_thread.run_sync(lambda: slot.display(unset='(none)', invalid='(invalid)')) == '(invalid)'
+    await to_thread.run_sync(slot.clear)
 
 
 async def test_key_slot_lifecycle_and_notes(store: SettingsStore) -> None:

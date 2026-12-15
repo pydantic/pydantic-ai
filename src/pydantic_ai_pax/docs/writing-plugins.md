@@ -1108,6 +1108,11 @@ saved in plugin settings is protected from renames the same way:
 - `.clear()` forgets the slot reference without touching `/keys`.
 - `await .choose(dialogs, *, label=None, check=...)` runs `choose_key` (forwarding
   optional `label` and `check`) and saves the picked reference.
+- `.pick_action(*, label, chosen, unchanged=(), check=...)` returns a settings menu
+  action that runs `.choose` and answers `[chosen(reference)]`, `unchanged` when the
+  user backed out, or the error when the key was rejected or deleted meanwhile.
+- `.display(*, unset, invalid=...)` returns the chosen key's name for a row, `unset`
+  when none is chosen, or `invalid` when the saved choice cannot be read.
 - `.note(unset=...)` returns a short status line for a settings menu `FieldRow`:
   `unset` (default `''`) when no key is chosen, `''` when the key is present in
   `/keys`, or a short note when the key is missing, invalid, or unreadable.
