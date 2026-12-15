@@ -50,7 +50,13 @@ SendableFile = ImageUrl | AudioUrl | DocumentUrl | VideoUrl | BinaryContent
 """A file the flags judge. An `UploadedFile` is not one: only the provider it was uploaded to can read it."""
 
 
-_MEDIA_TYPE_ALIASES = {'image/jpg': 'image/jpeg', 'audio/mp3': 'audio/mpeg', 'audio/x-wav': 'audio/wav'}
+_MEDIA_TYPE_ALIASES = {
+    'image/jpg': 'image/jpeg',
+    'audio/mp3': 'audio/mpeg',
+    'audio/x-wav': 'audio/wav',
+    'audio/x-m4a': 'audio/mp4',
+    'application/ogg': 'audio/ogg',
+}
 """Spellings in common use that providers which read the registered media type also read."""
 
 

@@ -42,7 +42,7 @@ async def test_openai_responses_audio_input_maps_to_input_audio(allow_model_requ
     wav = BinaryContent(b'RIFF', media_type='audio/wav')
     uploaded = UploadedFile(file_id='file-abc', provider_name='openai', media_type='audio/mpeg')
     with patch('pydantic_ai.models.openai._responses_model._download_item', new_callable=AsyncMock) as download:
-        download.return_value = {'data': 'data:audio/mpeg;base64,SUQz', 'data_type': 'audio/mpeg'}
+        download.return_value = {'data': 'SUQz', 'data_type': 'audio/mpeg'}
         await model.request(
             [
                 ModelRequest(parts=[UserPromptPart(['Listen', wav, AudioUrl('https://example.com/a.mp3'), uploaded])]),
@@ -95,13 +95,55 @@ async def test_openai_responses_audio_url_checked_after_download(allow_model_req
     model = OpenAIResponsesModel('gpt-6.3-astra', provider=OpenAIProvider(openai_client=mock_client))
 
     with patch('pydantic_ai.models.openai._responses_model._download_item', new_callable=AsyncMock) as download:
-        download.return_value = {'data': 'data:audio/flac;base64,ZkxhQw==', 'data_type': 'audio/flac'}
+        download.return_value = {'data': 'ZkxhQw==', 'data_type': 'audio/flac'}
         with pytest.raises(UserError, match=r'cannot read audio/flac audio, downloaded from an `AudioUrl`\.'):
             await model.request(
                 [ModelRequest(parts=[UserPromptPart(['Listen', AudioUrl('https://example.com/a.mp3')])])],
                 None,
                 ModelRequestParameters(),
             )
+
+
+@pytest.mark.parametrize(
+    ('downloaded_type', 'sent_type'),
+    [('audio/x-m4a', 'audio/mp4'), ('application/ogg', 'audio/ogg'), ('audio/mp3', 'audio/mpeg')],
+)
+async def test_openai_responses_audio_url_downloaded_alias(
+    allow_model_requests: None, downloaded_type: str, sent_type: str
+):
+    """Not a VCR test: cassette matching ignores the `input` body, so only the sent kwargs pin the data URL."""
+
+    mock_client = MockOpenAIResponses.create_mock(response_message([]))
+    model = OpenAIResponsesModel('gpt-6.3-astra', provider=OpenAIProvider(openai_client=mock_client))
+    with patch('pydantic_ai.models.openai._responses_model._download_item', new_callable=AsyncMock) as download:
+        download.return_value = {'data': 'AAAA', 'data_type': downloaded_type}
+        await model.request(
+            [ModelRequest(parts=[UserPromptPart(['Listen', AudioUrl('https://example.com/a.m4a')])])],
+            None,
+            ModelRequestParameters(),
+        )
+
+    assert get_mock_responses_kwargs(mock_client)[0]['input'][0]['content'][1] == {
+        'type': 'input_audio',
+        'audio_url': f'data:{sent_type};base64,AAAA',
+    }
+
+
+async def test_openai_responses_binary_audio_alias(allow_model_requests: None):
+    """Not a VCR test: cassette matching ignores the `input` body, so only the sent kwargs pin the data URL."""
+
+    mock_client = MockOpenAIResponses.create_mock(response_message([]))
+    model = OpenAIResponsesModel('gpt-6.3-astra', provider=OpenAIProvider(openai_client=mock_client))
+    await model.request(
+        [ModelRequest(parts=[UserPromptPart(['Listen', BinaryContent(b'RIFF', media_type='audio/x-wav')])])],
+        None,
+        ModelRequestParameters(),
+    )
+
+    assert get_mock_responses_kwargs(mock_client)[0]['input'][0]['content'][1] == {
+        'type': 'input_audio',
+        'audio_url': 'data:audio/wav;base64,UklGRg==',
+    }
 
 
 @pytest.mark.parametrize(

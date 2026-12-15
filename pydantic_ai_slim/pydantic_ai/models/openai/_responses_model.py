@@ -372,6 +372,11 @@ _INPUT_AUDIO_MEDIA_TYPES = frozenset({'audio/wav', 'audio/mpeg', 'audio/mp4', 'a
 """The audio `input_audio` reads without a `format`. Raw PCM needs a sample rate that a file part doesn't carry."""
 
 
+def _audio_data_url(media_type: str, data: str) -> str:
+    """An `input_audio` data URL under the registered media type, the spelling `_INPUT_AUDIO_MEDIA_TYPES` lists."""
+    return f'data:{registered_media_type(media_type)};base64,{data}'
+
+
 @dataclass(init=False)
 class OpenAIResponsesModel(Model[AsyncOpenAI]):
     """A model that uses the OpenAI Responses API.
@@ -3986,12 +3991,15 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             )
         elif isinstance(item, AudioUrl):
             # `input_audio` takes data URLs only. The server's content type can differ from the URL's extension.
-            downloaded = await _download_item(item, data_format='base64_uri')
-            if registered_media_type(downloaded['data_type']) not in _INPUT_AUDIO_MEDIA_TYPES:
+            downloaded = await _download_item(item, data_format='base64')
+            media_type = registered_media_type(downloaded['data_type'])
+            if media_type not in _INPUT_AUDIO_MEDIA_TYPES:
                 raise UserError(
                     f'OpenAI Responses cannot read {downloaded["data_type"]} audio, downloaded from an `AudioUrl`.'
                 )
-            return ResponseInputAudioParam(type='input_audio', audio_url=downloaded['data'])
+            return ResponseInputAudioParam(
+                type='input_audio', audio_url=_audio_data_url(media_type, downloaded['data'])
+            )
         elif isinstance(item, DocumentUrl):
             if item.force_download:
                 downloaded = await _download_item(item, data_format='base64_uri', type_format='extension')
@@ -4228,7 +4236,7 @@ def binary_content_to_response_content(
             filename=f'filename.{item.format}',
         )
     elif item.is_audio:
-        return ResponseInputAudioParam(type='input_audio', audio_url=item.data_uri)
+        return ResponseInputAudioParam(type='input_audio', audio_url=_audio_data_url(item.media_type, item.base64))
     elif item.is_video:
         raise _FeatureUnsupportedNotImplementedError(
             model_name, 'video_input', f'BinaryContent with video is not supported in OpenAI Responses {context}'
