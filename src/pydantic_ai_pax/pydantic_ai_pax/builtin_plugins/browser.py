@@ -185,6 +185,9 @@ class BrowserPlugin(Plugin[BrowserSettings, DepsT]):
                 description=DESCRIPTION,
             ),
             ToolHoldGuard[DepsT].for_host(
-                self.host, CAPABILITY_ID, 'Browser access can reach external hosts.', check_available=_ChromiumCheck()
+                self.host,
+                capability_id=CAPABILITY_ID,
+                reason='Browser access can reach external hosts.',
+                check_available=_ChromiumCheck(),
             ),
         )

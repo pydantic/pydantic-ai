@@ -328,10 +328,10 @@ class ToolHoldGuard(AbstractCapability[AgentDepsT]):
     @classmethod
     def for_host(
         cls,
-        host: PluginHost[Any],
+        host: PluginHost[AgentDepsT],
+        *,
         capability_id: str,
         reason: str,
-        *,
         check_available: Callable[[], Awaitable[str | None]] | None = None,
         upload_hold: Callable[[RunContext[AgentDepsT], ValidatedToolArgs], Awaitable[str | None]] | None = None,
     ) -> 'ToolHoldGuard[AgentDepsT]':

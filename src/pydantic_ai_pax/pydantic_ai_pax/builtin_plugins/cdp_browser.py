@@ -165,8 +165,8 @@ class CDPBrowserPlugin(Plugin[CDPBrowserSettings, DepsT]):
             self._browser,
             ToolHoldGuard[DepsT].for_host(
                 self.host,
-                CAPABILITY_ID,
-                'Browser access can reach external hosts.',
+                capability_id=CAPABILITY_ID,
+                reason='Browser access can reach external hosts.',
                 check_available=self._check_available,
                 upload_hold=self._upload_hold,
             ),

@@ -41,7 +41,9 @@ class MacroscopePlugin(Plugin[NoSettings, DepsT]):
         return (
             Macroscope[DepsT](id=CAPABILITY_ID, defer_loading=True, description=DESCRIPTION),
             ToolHoldGuard[DepsT].for_host(
-                self.host, CAPABILITY_ID, 'Uploads the current branch diff to Macroscope for review.'
+                self.host,
+                capability_id=CAPABILITY_ID,
+                reason='Uploads the current branch diff to Macroscope for review.',
             ),
         )
 
