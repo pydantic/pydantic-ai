@@ -13,6 +13,7 @@ from pydantic_ai.profiles import merge_profile
 from pydantic_ai.profiles._special_tokens import special_token_route_profile
 from pydantic_ai.profiles.meta import _is_muse_model  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai.profiles.openai import (
+    _GPT_6_3_MODEL_PREFIXES,  # pyright: ignore[reportPrivateUsage]
     _GPT_6_MODEL_PREFIXES,  # pyright: ignore[reportPrivateUsage]
     _INSTRUCTIONS_AFTER_INPUT_MODEL_PREFIXES,  # pyright: ignore[reportPrivateUsage]
     OpenAIJsonSchemaTransformer,
@@ -151,11 +152,14 @@ class OpenAIProvider(_OpenAISDKProvider):
                 ),
                 # Only OpenAI's audio models (`gpt-audio*`, `gpt-4o-audio-preview`, `gpt-4o-mini-audio-preview`) take
                 # `input_audio` on Chat Completions; the others reject it with a 400, so a tool-returned audio file
-                # would end the run instead of becoming a note. Responses takes no audio input on any model, which
-                # `OpenAIResponsesModel` already declares. Set here rather than in `openai_model_profile`, which is
-                # the fallback for unknown models on OpenAI-compatible endpoints, some of which serve audio models.
+                # would end the run instead of becoming a note. Set here rather than in `openai_model_profile`, which
+                # is the fallback for unknown models on OpenAI-compatible endpoints, some of which serve audio models.
                 # https://developers.openai.com/api/docs/guides/audio
                 supports_audio_file_input='audio' in model_name,
+                # On Responses, only GPT-6.3 Astra takes `input_audio` (live-verified 2026-12-12; GPT-6.2 and GPT-5.6
+                # answer "Audio input is not supported by this model").
+                # https://developers.openai.com/api/docs/guides/audio-understanding
+                openai_responses_supports_audio_input=model_name.startswith(_GPT_6_3_MODEL_PREFIXES),
                 # Measured live: every model from `gpt-4o-mini` through `gpt-5.5` rejects a `tool_choice` naming a tool
                 # that only an `additional_tools` item declares, and GPT-5.6 and GPT-6 accept it. Those are the models
                 # with explicit cache breakpoints. Set here with `tool_addition_mode`, since the item is first-party.

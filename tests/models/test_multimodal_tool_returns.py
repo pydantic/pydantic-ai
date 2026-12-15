@@ -200,10 +200,10 @@ SUPPORT_MATRIX: dict[tuple[ProviderName, FileType], Expectation | ExpectError] =
     ('openai_chat', 'video'): ExpectError(
         NotImplementedError, r'VideoUrl is not supported in OpenAI Chat Completions user prompts', feature='video_input'
     ),
-    # OpenAI Responses: images and documents in_tool_result, audio/video unsupported
+    # OpenAI Responses: images and documents in_tool_result, audio only on GPT-6.3 Astra, video unsupported
     ('openai_responses', 'image'): 'in_tool_result',
     ('openai_responses', 'document'): 'in_tool_result',
-    ('openai_responses', 'audio'): ExpectError(ModelHTTPError, r'unsupported'),
+    ('openai_responses', 'audio'): ExpectError(UserError, r'cannot read audio files', feature='audio_input'),
     ('openai_responses', 'video'): ExpectError(
         NotImplementedError, r'(?i)video.*not supported in OpenAI Responses', feature='video_input'
     ),
@@ -266,9 +266,6 @@ the user channel as the developer wrote it, and to an `UploadedFile`, which only
 # the behavior differs from the general SUPPORT_MATRIX entry. Keys use None to match all
 # values of that dimension.
 ERROR_OVERRIDES: dict[tuple[ProviderName, FileType, ContentSource | None, ReturnStyle | None], ExpectError] = {
-    ('openai_responses', 'audio', 'binary', None): ExpectError(
-        NotImplementedError, r'(?i)audio.*openai responses|unsupported binary', feature='audio_input'
-    ),
     # Vertex AI can't crawl certain URLs blocked by robots.txt (gstatic.com, test-videos.co.uk).
     # force_download variants work since the client downloads locally before sending to Vertex.
     ('google_vertex', 'image', 'url', None): ExpectError(ModelHTTPError, r'URL_ROBOTED|ROBOTED_DENIED'),

@@ -616,6 +616,12 @@ class SettingsStore:
             row = connection.execute('SELECT settings_json FROM model_settings WHERE model = ?', (model,)).fetchone()
         return _JSON_OBJECT.validate_json(row[0]) if row else {}
 
+    def all_model_settings(self) -> dict[str, dict[str, JsonValue]]:
+        """Saved overrides for every model that has any."""
+        with self._connect() as connection:
+            rows = connection.execute('SELECT model, settings_json FROM model_settings ORDER BY model').fetchall()
+        return {model: _JSON_OBJECT.validate_json(settings) for model, settings in rows}
+
     def save_model_settings(self, model: str, settings: dict[str, JsonValue]) -> None:
         """Replace one model's overrides; an empty dict removes the row."""
         with self._connect() as connection:
