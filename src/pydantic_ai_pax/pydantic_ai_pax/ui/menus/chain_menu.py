@@ -101,7 +101,7 @@ def rename_chain(context: CommandContext, name: str, runners: Runners) -> ChainC
     if new is None or new == name:
         return None
     if not context.store.rename_chain(old=name, new=new):
-        raise ValueError(f'Kept chain:{name}: it became the saved default.')
+        raise ValueError(f'Kept chain:{name}: a saved model setting now uses it.')
     return ChainChange(name=new, message=f'Renamed chain:{name} to chain:{new}.')
 
 
