@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
+import signal
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
-from contextlib import suppress
 from dataclasses import dataclass
 from inspect import isawaitable
 from pathlib import Path
@@ -18,6 +19,7 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai.usage import RunUsage
 from pydantic_ai.workspaces import LocalWorkspaceBackend, Workspace
 from pydantic_ai_harness.shell import BackgroundShellJob, ShellJobFinishedPart, ShellLaunchTool
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 
 
 def streamed(respond: FunctionDef) -> FunctionModel:
@@ -101,7 +103,7 @@ def fake_job(
 
 def release_fifo(path: Path) -> None:
     """Release a FIFO reader parked in `cat` by opening the write end (non-blocking)."""
-    with suppress(OSError):
+    with contextlib.suppress(OSError):
         os.close(os.open(path, os.O_WRONLY | os.O_NONBLOCK))
 
 
@@ -137,3 +139,34 @@ def tool_return_text(messages: list[ModelMessage], tool_name: str) -> str:
                 if isinstance(part, ToolReturnPart) and part.tool_name == tool_name and isinstance(part.content, str):
                     return parse_command_id(part.content) if tool_name == 'start_command' else part.content
     raise AssertionError(f'no {tool_name} return in messages')  # pragma: no cover
+
+
+def set_deadline(seconds: int) -> str:
+    return f'end=$(($(date +%s)+{seconds}))'
+
+
+SET_DEADLINE = set_deadline(READINESS_WAIT_TIMEOUT)
+"""Shell that sets `$end`, the time a held job gives up: a test waits that long for what it causes, so only a hang reaches it."""
+
+PAST_DEADLINE = '[ $(date +%s) -ge $end ]'
+
+
+def bounded_until(condition: str, *, sleep: str = '0.01', seconds: int = READINESS_WAIT_TIMEOUT) -> str:
+    """Shell that waits until `condition` holds, or the deadline, `seconds` from the start, has passed.
+
+    A job runs under `setsid`, so one that outlives a killed pytest waits on a file in a removed test directory
+    unless its wait ends on its own.
+    """
+    return f'{set_deadline(seconds)}; until {condition} || {PAST_DEADLINE}; do sleep {sleep}; done'
+
+
+def kill_jobs(working_dir: Path) -> None:
+    """Signal the process group of every job a test started under `working_dir`.
+
+    A handle holds `<pid> <process group or ->`, as the launcher records it.
+    """
+    for handle in working_dir.glob('.pydantic-ai-harness/shell/*/handle'):
+        with contextlib.suppress(OSError):
+            fields = handle.read_text().split()
+            if len(fields) > 1 and fields[1].isdigit():
+                os.killpg(int(fields[1]), signal.SIGKILL)

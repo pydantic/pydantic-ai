@@ -244,8 +244,8 @@ def _record_socket(record: LiveRecord) -> Path:
 _ProbeResult = LiveProcess | ResponseTooLargeError | None
 
 
-def _read_record(path: Path) -> tuple[LiveRecord, int, Path, int] | None:
-    """A private record and its inode, with its owned socket and that socket's inode."""
+def _read_record(path: Path) -> tuple[LiveRecord, os.stat_result, Path, os.stat_result] | None:
+    """A private record and its status, with its owned socket and that socket's status."""
     info = path.lstat()
     if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
         return None
@@ -257,7 +257,7 @@ def _read_record(path: Path) -> tuple[LiveRecord, int, Path, int] | None:
         if not sock.exists():
             _unlink_if_unchanged(path, info.st_ino)
         return None
-    return record, info.st_ino, sock, sock.lstat().st_ino
+    return record, info, sock, sock.lstat()
 
 
 async def _probe_record(path: Path) -> _ProbeResult:
@@ -265,7 +265,8 @@ async def _probe_record(path: Path) -> _ProbeResult:
         found = await to_thread.run_sync(_read_record, path)
         if found is None:
             return None
-        record, record_inode, sock, inode = found
+        record, record_info, sock, sock_info = found
+        record_inode, inode = record_info.st_ino, sock_info.st_ino
         try:
             os.kill(record.pid, 0)
         except ProcessLookupError:
@@ -280,6 +281,9 @@ async def _probe_record(path: Path) -> _ProbeResult:
         try:
             hello = await request(sock, HelloRequest())
         except ConnectionRefusedError:
+            # A socket newer than the record is a Pax with the reused PID that is not listening yet.
+            if sock_info.st_ctime_ns <= record_info.st_mtime_ns:
+                await to_thread.run_sync(_unlink_if_unchanged, sock, inode)
             await to_thread.run_sync(_unlink_if_unchanged, path, record_inode)
             return None
         except ResponseTooLargeError as exc:
@@ -391,10 +395,10 @@ class LiveRegistry:
             entries.append(
                 LiveEntry(
                     id=session.id,
-                    name=session.workspace.name or 'session',
+                    name=session.directory.name or 'session',
                     conversation_id=session.conversation.conversation_id,
                     title=session.conversation.title or '',
-                    workspace=str(session.workspace),
+                    workspace=str(session.directory),
                     model=session.status.model,
                     status=status,
                     status_since=since,
