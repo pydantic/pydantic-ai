@@ -193,6 +193,7 @@ class TestPydanticAIDocsToolset:
     async def test_a_local_page_linking_outside_the_checkout_is_fetched_instead(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, link: str, expected: str
     ) -> None:
+        """A symlink out of the checkout is fetched remotely, not read. Not VCR: no provider is called, and the fake client records the URL."""
         # Valid as either a page or the alias file.
         requested = _install_fake_httpx(monkeypatch, text='{}')
         secret = tmp_path / 'secret'
