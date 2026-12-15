@@ -1117,7 +1117,7 @@ async def test_every_section_is_reported_together_for_the_whole_request(capfire:
     policies are asserted on the same published value, because "the error says what the warning said"
     is the promise.
     """
-    value = {
+    value: dict[str, object] = {
         'future_section': {'anything': 1},
         'instructions': [{'id': 'toolset:nope', 'instructions': 'never sent'}],
         'settings': {'service_tier': 'flex'},
