@@ -104,7 +104,7 @@ async def fork_conversation(session: Session[DepsT, OutputT], *, runners: Runner
         raise ValueError('Session persistence is not configured')
     messages = session.messages
     if not messages:
-        return 'Nothing to fork yet. Send a prompt first, or use /fork [@model] PROMPT to run in the background.'
+        return 'Nothing to fork yet. Send a prompt first, or use /fork [$model] PROMPT to run in the background.'
     result = await run_worker(lambda: runners.run_list(build_fork_menu(messages)))
     if result.cancelled or result.item is None or not isinstance(result.item.value, ForkPoint):
         return 'No changes.'
