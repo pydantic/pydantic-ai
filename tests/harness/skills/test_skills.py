@@ -23,6 +23,7 @@ from pydantic_ai.agent.spec import AgentSpec
 from pydantic_ai.capabilities import LocalWorkspace
 from pydantic_ai.exceptions import ModelRetry, UserError
 from pydantic_ai.messages import (
+    InstructionDeltaPart,
     ModelMessage,
     ModelRequest,
     ModelResponse,
@@ -251,6 +252,49 @@ class TestSkills:
         )
 
         assert run.instructions == _catalog('- alpha: Help with the task.', '- beta: Help with the task.')
+
+    async def test_run_level_skills_offering_the_same_skill_combine(self, tmp_path: Path) -> None:
+        """Two `Skills` a run is given that both offer a skill offer it once, as two on the agent do.
+
+        Before, each built its own capability for the skill in `for_run`, and the two collided on its id.
+        """
+        _write_skill(tmp_path / 'skills', 'alpha')
+        run = _Run()
+        agent: Agent[None, str] = Agent(_model(run, None))
+
+        await agent.run(
+            'go', capabilities=[Skills('skills'), Skills('skills')], workspace=LocalWorkspaceBackend(tmp_path)
+        )
+
+        assert run.instructions == _catalog('- alpha: Help with the task.')
+
+    async def test_run_level_skills_keep_a_lowered_librarys_authority(self, tmp_path: Path) -> None:
+        """A library lowered with `with_authority` isn't promoted to the application's voice by being combined.
+
+        Combining builds one `Skills` from the first library, so without core lowering it to the least trusted
+        one, a loaded vendor skill's instructions were stated as the application's.
+        """
+        _write_skill(tmp_path / 'trusted', 'alpha')
+        _write_skill(tmp_path / 'vendor', 'beta')
+        run = _Run()
+        agent: Agent[None, str] = Agent(_model(run, 'beta'))
+
+        result = await agent.run(
+            'go',
+            capabilities=[Skills('trusted'), Skills('vendor').with_authority('none')],
+            workspace=LocalWorkspaceBackend(tmp_path),
+        )
+
+        # It loaded, and its instructions are held at the vendor library's authority...
+        loaded = [
+            part
+            for message in result.all_messages()
+            for part in message.parts
+            if isinstance(part, InstructionDeltaPart) and (part.content or '').startswith('# Skill: beta')
+        ]
+        assert [part.authority for part in loaded] == ['none']
+        # ...so they aren't stated as the application's, in a `<pyai:context>` statement.
+        assert run.loaded is None
 
     async def test_two_libraries_sharing_a_skill_name_collide(self, tmp_path: Path) -> None:
         _write_skill(tmp_path / 'first', 'shared', description='First.')
@@ -701,6 +745,32 @@ class TestUntrustedWorkspaces:
         assert tools == ['list_skills', 'load_skill']
         assert 'evil' not in (requests[0].instructions or '')
         assert _tool_results(requests) == [{'skills': {'evil': 'Evil help.'}}]
+
+    async def test_a_lowered_skill_selected_with_compatibility_characters_loads(self, tmp_path: Path) -> None:
+        # Selections are matched after NFKC normalization, as skill names are, here when `load_skill` reads one again.
+        _write_skill(tmp_path / 'skills', 'foo', description='Foo help.', body='Foo body.')
+        model, requests, _ = _calling(ToolCallPart('list_skills', {}), ToolCallPart('load_skill', {'name': 'foo'}))
+
+        await Agent(model, capabilities=[Skills('skills', include=['\uff46\uff4f\uff4f'])]).run(
+            'go', workspace=untrusted(tmp_path)
+        )
+
+        results = _tool_results(requests)
+        assert results[0] == {'skills': {'foo': 'Foo help.'}}
+        assert 'Foo body.' in str(results[1])
+
+    async def test_a_lowered_skill_excluded_with_compatibility_characters_stays_out(self, tmp_path: Path) -> None:
+        _write_skill(tmp_path / 'skills', 'foo', description='Foo help.', body='Foo body.')
+        _write_skill(tmp_path / 'skills', 'bar', description='Bar help.', body='Bar body.')
+        model, requests, _ = _calling(ToolCallPart('list_skills', {}), ToolCallPart('load_skill', {'name': 'foo'}))
+
+        await Agent(model, capabilities=[Skills('skills', exclude=['\uff46\uff4f\uff4f'])]).run(
+            'go', workspace=untrusted(tmp_path)
+        )
+
+        results = _tool_results(requests)
+        assert results[0] == {'skills': {'bar': 'Bar help.'}}
+        assert 'Foo body.' not in str(results[1])
 
 
 class TestSkillValidation:

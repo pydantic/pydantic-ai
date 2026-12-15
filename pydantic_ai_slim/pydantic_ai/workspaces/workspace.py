@@ -8,23 +8,23 @@ import posixpath
 import shlex
 import uuid
 from collections.abc import Mapping, Sequence
-from contextlib import AbstractContextManager, nullcontext
-from typing import Protocol, cast
+from contextlib import suppress
+from typing import Literal, Protocol, cast
 
 import anyio
-from opentelemetry.trace import INVALID_SPAN, Span
 from typing_extensions import get_protocol_members
 
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import Authority
 
 from ._authority_paths import AuthorityLayer, is_within, layer_authority, lowest_authority, merge_path_authority
-from ._telemetry import Operation, Step, captures_content, command_span, operation_span, set_command
 from .protocol import (
     CommandResult,
     FileEntry,
     SupportsCommands,
+    SupportsCopy,
     SupportsFilesystem,
+    SupportsMove,
     SupportsPlatform,
     SupportsRealpath,
     SupportsRunInDirectory,
@@ -78,6 +78,9 @@ _SHELL_MAX_SYMLINKS = 40
 
 _SHELL_CLEANUP_TIMEOUT = 10
 """Maximum time spent removing an interrupted fallback write's temporary files."""
+
+_LINE_BREAKS = ('\n', '\r', '\u2028', '\u2029')
+"""Line breaks a listing parsed line by line, including with `str.splitlines`, could split one name at."""
 
 # Exit codes the shell filesystem's own path checks use to report a path-level failure: 100 plus
 # the matching Linux errno, outside the small codes `sh`, `base64` and `find` return themselves
@@ -151,12 +154,6 @@ class _ShellFilesystem(SupportsFilesystem):
     def __init__(self, backend: SupportsCommands):
         self._backend = backend
 
-    async def _run(self, command: str, step: Step) -> CommandResult:
-        with command_span(step) as span:
-            result = await self._backend.run(command, shell=True)
-            span.set_attribute('process.exit.code', result.exit_code)
-            return result
-
     async def read_bytes(self, path: str) -> bytes:
         # The size bounds the read, so a file growing meanwhile can't make it run on.
         size: int | None = None
@@ -179,8 +176,8 @@ class _ShellFilesystem(SupportsFilesystem):
     async def _damaged_or_missing_tools(self, path: str) -> WorkspaceError:
         # A missing `dd` or `base64` looks like damaged output: a pipe reports only its last command's status.
         tools = ' '.join(_SHELL_TOOLS)
-        probe = await self._run(
-            f'for tool in {tools}; do command -v "$tool" >/dev/null 2>&1 || printf "%s " "$tool"; done', 'probe'
+        probe = await self._backend.run(
+            f'for tool in {tools}; do command -v "$tool" >/dev/null 2>&1 || printf "%s " "$tool"; done', shell=True
         )
         missing = probe.stdout.split()
         if not missing:
@@ -196,9 +193,9 @@ class _ShellFilesystem(SupportsFilesystem):
         # One command per chunk keeps each command's output under the backend's output limit.
         for index in range((size + _SHELL_READ_CHUNK_BYTES - 1) // _SHELL_READ_CHUNK_BYTES):
             try:
-                result = await self._run(
+                result = await self._backend.run(
                     f'dd if={source} bs={_SHELL_READ_CHUNK_BYTES} skip={index} count=1 2>/dev/null | base64',
-                    'read_chunk',
+                    shell=True,
                 )
             except WorkspaceOutputLimitError as error:
                 raise WorkspaceError(f'shell filesystem {what} exceeded command output limit for {path!r}') from error
@@ -230,15 +227,15 @@ class _ShellFilesystem(SupportsFilesystem):
                     else ''
                 )
                 redirect = '>' if index == 0 else '>>'
-                result = await self._run(
-                    f"{start}printf '%s' {shlex.quote(chunk)} {redirect} {quoted_temporary}", 'write_chunk'
+                result = await self._backend.run(
+                    f"{start}printf '%s' {shlex.quote(chunk)} {redirect} {quoted_temporary}", shell=True
                 )
                 await self._raise_for_error(result, path)
 
             quoted_destination = shlex.quote(destination)
             # Copy first to preserve mode bits, and stop if that fails (an unreadable file, say) rather
             # than replace the file with a default mode; commit only after decoding succeeds.
-            result = await self._run(
+            result = await self._backend.run(
                 f'if test -d {quoted_destination}; then status={_SHELL_EXIT_IS_DIRECTORY}; '
                 # `mv` would replace a FIFO or device with a regular file; refuse as the local backend does.
                 f'elif test -e {quoted_destination} && ! test -f {quoted_destination}; '
@@ -249,7 +246,7 @@ class _ShellFilesystem(SupportsFilesystem):
                 f'base64 -d < {quoted_temporary} > {quoted_decoded} '
                 f'&& mv -f {quoted_decoded} {quoted_destination}; '
                 f'status=$?; fi; rm -f {quoted_temporary} {quoted_decoded}; exit $status',
-                'commit',
+                shell=True,
             )
             await self._raise_for_error(result, path)
         except BaseException:
@@ -258,7 +255,7 @@ class _ShellFilesystem(SupportsFilesystem):
             # best-effort removal; the interrupted operation still propagates unchanged.
             with anyio.move_on_after(_SHELL_CLEANUP_TIMEOUT, shield=True):
                 try:
-                    await self._run(f'rm -f {quoted_temporary} {quoted_decoded}', 'cleanup')
+                    await self._backend.run(f'rm -f {quoted_temporary} {quoted_decoded}', shell=True)
                 except Exception:
                     pass
             raise
@@ -266,13 +263,13 @@ class _ShellFilesystem(SupportsFilesystem):
     async def stat(self, path: str) -> FileEntry:
         quoted_path = shlex.quote(path)
         # Follows a symlink to its target, like the other operations.
-        result = await self._run(
+        result = await self._backend.run(
             f"if test -d {quoted_path}; then printf 'directory\\n'; "
             f'elif test -f {quoted_path}; then '
             f'test -r {quoted_path} || exit {_SHELL_EXIT_PERMISSION}; wc -c < {quoted_path}; '
             f'elif test -e {quoted_path}; then exit {_SHELL_EXIT_NOT_REGULAR}; '
             f'else exit {_SHELL_EXIT_NOT_FOUND}; fi',
-            'stat',
+            shell=True,
         )
         await self._raise_for_error(result, path, missing=True)
         output = result.stdout.strip()
@@ -303,7 +300,7 @@ class _ShellFilesystem(SupportsFilesystem):
         paged = False
         completed = False
         try:
-            result = await self._run(
+            result = await self._backend.run(
                 f'file={temporary_path}; trap \'rm -f "$file"\' EXIT HUP INT TERM; '
                 f'if ! test -d {quoted_path}; then '
                 f'test -e {quoted_path} && exit {_SHELL_EXIT_NOT_DIRECTORY}; exit {_SHELL_EXIT_NOT_FOUND}; fi; '
@@ -311,7 +308,7 @@ class _ShellFilesystem(SupportsFilesystem):
                 f'&& size=$(wc -c < "$file") && printf "%s\\n" "$size" && '
                 f'if [ "$size" -le {_SHELL_READ_CHUNK_BYTES} ]; then base64 < "$file"; '
                 'else printf "PAGED\\n"; trap - EXIT HUP INT TERM; fi',
-                'list_dir',
+                shell=True,
             )
             completed = True
             size, separator, encoded = result.stdout.partition('\n')
@@ -326,18 +323,18 @@ class _ShellFilesystem(SupportsFilesystem):
             with anyio.move_on_after(_SHELL_CLEANUP_TIMEOUT, shield=True):
                 try:
                     if paged or not completed:
-                        await self._run(f'rm -f {temporary_path}', 'cleanup')
+                        await self._backend.run(f'rm -f {temporary_path}', shell=True)
                 except Exception:
                     pass
 
     async def make_dir(self, path: str) -> None:
         quoted_path = shlex.quote(path)
         # `mkdir -p` fails generically over an existing file; classify it like a native `mkdir`.
-        result = await self._run(
+        result = await self._backend.run(
             f'if test -e {quoted_path} && ! test -d {quoted_path}; then exit {_SHELL_EXIT_EXISTS}; fi; '
             f'parent={shlex.quote(posixpath.dirname(path))}; {_SHELL_CHECK_PARENTS}'
             f'mkdir -p {quoted_path}',
-            'make_dir',
+            shell=True,
         )
         await self._raise_for_error(result, path)
 
@@ -348,11 +345,13 @@ class _ShellFilesystem(SupportsFilesystem):
         if root == target or root.startswith(target.rstrip('/') + '/'):
             raise ValueError('cannot remove the workspace root or its ancestor')
         quoted_path = shlex.quote(path)
-        result = await self._run(f'(test -e {quoted_path} || test -L {quoted_path}) && rm -rf {quoted_path}', 'remove')
+        result = await self._backend.run(
+            f'(test -e {quoted_path} || test -L {quoted_path}) && rm -rf {quoted_path}', shell=True
+        )
         await self._raise_for_error(result, path, missing=True)
 
     async def exists(self, path: str) -> bool:
-        result = await self._run(f'test -e {shlex.quote(path)}', 'exists')
+        result = await self._backend.run(f'test -e {shlex.quote(path)}', shell=True)
         # `test` exits 1 for "no"; anything else (a missing shell, a dropped SSH link) is a failure, not absence.
         if result.exit_code in (0, 1):
             return result.exit_code == 0
@@ -369,7 +368,7 @@ class _ShellFilesystem(SupportsFilesystem):
         # `readlink` cannot read fails the call instead: kept as written, it would pass a root check
         # for a path that leads outside. The result is base64-encoded because command substitution
         # would drop a trailing newline from a name.
-        result = await self._run(
+        result = await self._backend.run(
             f'rest={shlex.quote(path.lstrip("/"))}; resolved=; links=0; '
             'while [ -n "$rest" ]; do '
             'case "$rest" in */*) part="${rest%%/*}"; rest="${rest#*/}";; *) part="$rest"; rest=;; esac; '
@@ -380,7 +379,7 @@ class _ShellFilesystem(SupportsFilesystem):
             'case "$target" in /*) resolved=;; esac; rest="$target/$rest"; '
             'else resolved="$resolved/$part"; fi;; esac; done; '
             'value="${resolved:-/}"; printf %s "$value" | wc -c; printf %s "$value" | base64',
-            'realpath',
+            shell=True,
         )
         await self._raise_for_error(result, path)
         # Keep undecodable POSIX name bytes, as `list_dir` does, so its paths resolve too.
@@ -603,17 +602,6 @@ class Workspace(WorkspaceBackend):
             '`SupportsFilesystem` or `SupportsCommands`.'
         )
 
-    def _operation(self, operation: Operation) -> AbstractContextManager[Span]:
-        """Trace `operation`, unless no environment is attached."""
-        return operation_span(operation, self) if self.attached else nullcontext(INVALID_SPAN)
-
-    async def _resolve_traced(self, path: str, span: Span) -> str:
-        """Resolve `path`, recording it on `span` when content is captured."""
-        resolved = await self.resolve(path)
-        if captures_content():
-            span.set_attribute('file.path', resolved)
-        return resolved
-
     async def run(
         self,
         command: WorkspaceCommand,
@@ -636,23 +624,6 @@ class Workspace(WorkspaceBackend):
         backend = self._backend
         if not isinstance(backend, SupportsCommands):
             raise UserError('This workspace does not support command execution.')
-        with self._operation('run') as span:
-            set_command(span, command)
-            result = await self._run_from(backend, command, shell=shell, env=env, timeout=timeout, cwd=cwd)
-            span.set_attribute('process.exit.code', result.exit_code)
-            return result
-
-    async def _run_from(
-        self,
-        backend: SupportsCommands,
-        command: WorkspaceCommand,
-        *,
-        shell: bool,
-        env: Mapping[str, str] | None,
-        timeout: float | None,
-        cwd: str | None,
-    ) -> CommandResult:
-        """Run `command` on `backend`, starting in `cwd` when one is given."""
         if cwd is None:
             return await backend.run(command, shell=shell, env=env, timeout=timeout)
         if isinstance(backend, Workspace):
@@ -689,8 +660,7 @@ class Workspace(WorkspaceBackend):
 
     async def working_dir(self) -> str:
         """The default working directory, which relative paths resolve against."""
-        with self._operation('working_dir'):
-            return await self._backend.working_dir()
+        return await self._backend.working_dir()
 
     async def resolve(self, path: str, *, base: str | None = None) -> str:
         """Join `path` onto `base` (default: the working directory) and normalize it as text.
@@ -717,41 +687,329 @@ class Workspace(WorkspaceBackend):
 
     async def read_bytes(self, path: str) -> bytes:
         """Read a file's contents as bytes."""
-        with self._operation('read_bytes') as span:
-            data = await self._filesystem.read_bytes(await self._resolve_traced(path, span))
-            span.set_attribute('file.size', len(data))
-            return data
+        return await self._filesystem.read_bytes(await self.resolve(path))
 
     async def write_bytes(self, path: str, data: bytes) -> None:
         """Write bytes to a file, creating missing parents and replacing existing contents."""
-        with self._operation('write_bytes') as span:
-            span.set_attribute('file.size', len(data))
-            await self._filesystem.write_bytes(await self._resolve_traced(path, span), data)
+        await self._filesystem.write_bytes(await self.resolve(path), data)
 
     async def stat(self, path: str) -> FileEntry:
         """Return metadata for a file or directory."""
-        with self._operation('stat') as span:
-            return await self._filesystem.stat(await self._resolve_traced(path, span))
+        return await self._filesystem.stat(await self.resolve(path))
 
     async def list_dir(self, path: str) -> Sequence[FileEntry]:
         """List the entries of a directory (non-recursive)."""
-        with self._operation('list_dir') as span:
-            return await self._filesystem.list_dir(await self._resolve_traced(path, span))
+        return await self._filesystem.list_dir(await self.resolve(path))
 
     async def make_dir(self, path: str) -> None:
         """Create a directory, including missing parents."""
-        with self._operation('make_dir') as span:
-            await self._filesystem.make_dir(await self._resolve_traced(path, span))
+        await self._filesystem.make_dir(await self.resolve(path))
 
     async def remove(self, path: str) -> None:
         """Remove a file, or a directory and its contents."""
-        with self._operation('remove') as span:
-            await self._filesystem.remove(await self._resolve_traced(path, span))
+        await self._filesystem.remove(await self.resolve(path))
+
+    async def move(self, src: str, dst: str) -> None:
+        """Move or rename a file or directory to `dst`, replacing a file there.
+
+        `dst` is the new path, never a directory to move into: a directory there raises `IsADirectoryError`, and a
+        file there when `src` is a directory raises `NotADirectoryError`. Missing parents of `dst` are created. A
+        missing `src` raises `FileNotFoundError`. Moving the working directory or one of its ancestors, or moving a
+        directory into itself, raises `ValueError`.
+
+        Uses the backend's [`SupportsMove`][pydantic_ai.workspaces.SupportsMove]: `LocalWorkspaceBackend` renames
+        with `os.replace`, which is atomic within one filesystem, and moves a symlink as itself. Without it, it
+        copies with the backend's [`SupportsCopy`][pydantic_ai.workspaces.SupportsCopy], or else through the file
+        methods as [`copy`][pydantic_ai.workspaces.Workspace.copy] does, and then removes `src`, which is not
+        atomic; a new name that differs from `src` only in case goes through a temporary
+        sibling, so the file survives on a filesystem that ignores case. It never runs a command.
+
+        Under durable execution, a move that finished before its result was recorded runs again on retry, finds
+        `src` gone and raises `FileNotFoundError`, though the move worked.
+        """
+        source, destination = await self.resolve(src), await self.resolve(dst)
+        backend = self._backend
+        if isinstance(backend, Workspace):
+            if not self._transfers_through_file_methods():
+                # The wrapped workspace checks the paths, and the policies of the wrappers inside it apply.
+                return await backend.move(source, destination)
+            self._refuse_bypassing_a_transfer_policy('move')
+        source_is_dir = await self._check_transfer(source, destination, 'move')
+        native = None if isinstance(backend, Workspace) else backend
+        if isinstance(native, SupportsMove):
+            await native.move(source, destination)
+        elif not source_is_dir and await self._differ_only_in_case(source, destination):
+            await self._move_to_other_case(source, destination)
+        elif isinstance(native, SupportsCopy):
+            await native.copy(source, destination)
+            await self.remove(source)
+        else:
+            await self._copy_through_file_methods(source, destination, is_dir=source_is_dir, mover=None)
+            await self.remove(source)
+
+    async def copy(self, src: str, dst: str) -> None:
+        """Copy a file, or a directory tree, to `dst`, replacing a file there.
+
+        `dst` and the errors are as for [`move`][pydantic_ai.workspaces.Workspace.move]: copying the working
+        directory or one of its ancestors, or copying a directory into itself, raises `ValueError`.
+
+        Uses the backend's [`SupportsCopy`][pydantic_ai.workspaces.SupportsCopy]: `LocalWorkspaceBackend` copies
+        beside `dst` and renames the copy into place, so `dst` changes at once, and copies symlinks as symlinks.
+        Without it, it reads each file and writes it to its new path, making directories with `make_dir`. If the
+        backend has [`SupportsMove`][pydantic_ai.workspaces.SupportsMove], each file is written beside its new path
+        and moved into place, so no file is seen half-written. It never runs a command.
+
+        The file methods can't make a symlink, so without the backend's own copy a symlink is replaced by a copy
+        of what it leads to, and a symlink to a directory inside a copied tree raises `OSError` before anything is
+        written. A wrapper that overrides the file methods copies through them, and a symlink at `dst` then raises
+        `FileExistsError` before anything changes, as removing the link and writing the file aren't one step it
+        checks. A listed entry that isn't a direct child of its directory, such as a name with a line break that a
+        backend's listing split in two, raises [`WorkspaceError`][pydantic_ai.workspaces.WorkspaceError] before
+        anything is written. If a tree copy fails partway, the part of `dst` it wrote is removed.
+        """
+        source, destination = await self.resolve(src), await self.resolve(dst)
+        backend = self._backend
+        if isinstance(backend, Workspace):
+            if not self._transfers_through_file_methods():
+                # The wrapped workspace checks the paths, and the policies of the wrappers inside it apply.
+                return await backend.copy(source, destination)
+            self._refuse_bypassing_a_transfer_policy('copy')
+        source_is_dir = await self._check_transfer(source, destination, 'copy')
+        native = None if isinstance(backend, Workspace) else backend
+        if isinstance(native, SupportsCopy):
+            await native.copy(source, destination)
+        else:
+            mover = native if isinstance(native, SupportsMove) else None
+            await self._copy_through_file_methods(source, destination, is_dir=source_is_dir, mover=mover)
+
+    def _transfers_through_file_methods(self) -> bool:
+        """Whether `move` and `copy` must use this workspace's own file methods rather than its backend's."""
+        return False
+
+    def _refuse_bypassing_a_transfer_policy(self, verb: Literal['move', 'copy']) -> None:
+        """Refuse to build `verb` from file methods past a wrapped workspace whose policy is only its own `verb`."""
+        layer = self._backend
+        while isinstance(layer, Workspace):
+            overrides = getattr(type(layer), verb) is not getattr(Workspace, verb)
+            if overrides and not layer._transfers_through_file_methods():
+                outer, inner = type(self).__name__, type(layer).__name__
+                raise UserError(
+                    f'Cannot {verb} through `{outer}`: the wrapped `{inner}` overrides `{verb}` but none of its file '
+                    f'methods, so building `{verb}` from them would bypass its policy. Override `{verb}` in `{outer}` '
+                    f"too, or apply `{inner}`'s policy in its file methods."
+                )
+            layer = layer._backend
+
+    async def _differ_only_in_case(self, source: str, destination: str) -> bool:
+        """Whether `source` and `destination`, with their parents' symlinks resolved, differ only in case."""
+        paths = self.paths
+        real_source = paths.join(await self.realpath(paths.dirname(source)), paths.basename(source))
+        real_destination = paths.join(await self.realpath(paths.dirname(destination)), paths.basename(destination))
+        return real_source != real_destination and real_source.casefold() == real_destination.casefold()
+
+    async def _move_to_other_case(self, source: str, destination: str) -> None:
+        """Move the file `source` to `destination`, a spelling of it that differs only in case.
+
+        On a filesystem that ignores case both name one file, so writing it onto `destination` and then removing
+        `source` would remove the only copy. The file goes through a temporary sibling instead, which works whether
+        or not the filesystem folds case: on one that doesn't, `destination` is another file and is replaced.
+        """
+        paths = self.paths
+        # Refuse a symlink at `destination` through a wrapper before anything changes; the result is not needed here.
+        await self._replaces_symlink(destination)
+        temporary = paths.join(paths.dirname(destination), f'.pydantic-ai-{uuid.uuid4().hex}.tmp')
+        data = await self.read_bytes(source)
+        try:
+            await self.write_bytes(temporary, data)
+            await self.remove(source)
+        except BaseException:
+            # `source` is still there, so the temporary is only a duplicate. Shield only this bounded removal.
+            with anyio.move_on_after(_SHELL_CLEANUP_TIMEOUT, shield=True), suppress(Exception):
+                await self.remove(temporary)
+            raise
+        try:
+            await self._copy_file_through_file_methods(temporary, destination, mover=None)
+        except BaseException:
+            # Put the file back where it was. If the workspace refuses that too, the temporary holds the only copy
+            # and stays.
+            with anyio.move_on_after(_SHELL_CLEANUP_TIMEOUT, shield=True), suppress(Exception):
+                await self.write_bytes(source, data)
+                await self.remove(temporary)
+            raise
+        await self.remove(temporary)
+
+    async def _replaces_symlink(self, destination: str) -> bool:
+        """Whether `destination` is a symlink, refusing one when this workspace wraps another."""
+        paths = self.paths
+        # `write_bytes` writes through a symlink, so a link at `destination` is replaced rather than its target.
+        real_parent = await self.realpath(paths.dirname(destination))
+        if await self.realpath(destination) == paths.join(real_parent, paths.basename(destination)):
+            return False
+        if isinstance(self._backend, Workspace):
+            # A wrapper can't remove the link and write a file as one step it authorizes, so a write it refuses
+            # at `destination` after the removal would lose the link: refuse before touching anything.
+            raise FileExistsError(
+                f'cannot replace a symlink at {destination!r} through {type(self).__name__}; remove it first'
+            )
+        return True
+
+    async def _check_transfer(self, source: str, destination: str, verb: Literal['move', 'copy']) -> bool:
+        """Refuse a move or copy that `move` and `copy` document as an error; return whether `source` is a directory."""
+        paths = self.paths
+        # Resolve the parents, not the entries, as `remove` does: a symlink at `src` is checked where it is.
+        real_source = paths.join(await self.realpath(paths.dirname(source)), paths.basename(source))
+        real_destination = paths.join(await self.realpath(paths.dirname(destination)), paths.basename(destination))
+        # `normcase` folds case on Windows, whose filesystems ignore it, so no other spelling of the root gets past.
+        if is_within(paths.normcase(await self.working_dir()), paths.normcase(real_source), sep=paths.sep):
+            raise ValueError(f'cannot {verb} the workspace root or its ancestor')
+        if self._is_onto_or_into(real_destination, real_source):
+            raise ValueError(f'cannot {verb} {source!r} onto or into itself')
+        source_is_dir = (await self.stat(source)).is_dir
+        try:
+            destination_is_dir = (await self.stat(destination)).is_dir
+        except FileNotFoundError:
+            return source_is_dir
+        if destination_is_dir:
+            raise IsADirectoryError(destination)
+        if source_is_dir:
+            raise NotADirectoryError(destination)
+        return source_is_dir
+
+    def _is_onto_or_into(self, destination: str, source: str) -> bool:
+        """Whether `destination` is `source` or inside it, inside it in any case."""
+        paths = self.paths
+        if is_within(destination, source, sep=paths.sep):
+            return True
+        # A filesystem that ignores case would put `SRC/inner` inside `src`, so a destination inside the source in any
+        # case is refused; on a case-sensitive one this also refuses a distinct `SRC/inner`, an accepted cost. Only
+        # one that differs in case alone is let through, as a case-only rename.
+        folded_destination = paths.normcase(destination).casefold()
+        folded_source = paths.normcase(source).casefold()
+        return folded_destination != folded_source and is_within(folded_destination, folded_source, sep=paths.sep)
+
+    async def _copy_through_file_methods(
+        self, source: str, destination: str, *, is_dir: bool, mover: SupportsMove | None
+    ) -> None:
+        """Copy with this workspace's file methods, moving each file into place with `mover` when there is one."""
+        if not is_dir:
+            return await self._copy_file_through_file_methods(source, destination, mover=mover)
+        plan = await self._plan_tree_copy(source, destination)
+        # What this call created, in order, so a failed copy removes only that: a directory someone else makes in
+        # the tree meanwhile, and what they put there, stays.
+        created: list[str] = []
+        created_dirs: set[str] = set()
+        try:
+            for directory in (destination, *(path for _, path, is_dir in plan if is_dir)):
+                if not await self.exists(directory):
+                    created.append(directory)
+                    created_dirs.add(directory)
+                await self.make_dir(directory)
+            for entry_source, entry_destination, entry_is_dir in plan:
+                if entry_is_dir:
+                    continue
+                # A file in a directory this call made is its own even before the write ends, so a partial one goes.
+                ours = self.paths.dirname(entry_destination) in created_dirs
+                if ours:
+                    created.append(entry_destination)
+                await self._copy_file_through_file_methods(entry_source, entry_destination, mover=mover)
+                if not ours:
+                    created.append(entry_destination)
+        except BaseException:
+            # Shield only this bounded removal of the partial copy, as the shell filesystem does.
+            with anyio.move_on_after(_SHELL_CLEANUP_TIMEOUT, shield=True):
+                await self._remove_created(created)
+            raise
+
+    async def _remove_created(self, created: list[str]) -> None:
+        """Remove what a failed tree copy created, last first, keeping a directory someone else has put things in."""
+        for path in reversed(created):
+            with suppress(Exception):
+                if (await self.stat(path)).is_dir and await self.list_dir(path):
+                    continue
+                await self.remove(path)
+
+    async def _plan_tree_copy(self, source: str, destination: str) -> list[tuple[str, str, bool]]:
+        """Every entry under `source`, parents first, with its new path and whether it is a directory.
+
+        Walks the whole tree before anything is written, so a copy it refuses leaves nothing behind. It refuses
+        `source` being a symlink to a directory that holds `destination`, as the copy would contain itself, and a
+        symlink to a directory inside the tree: its target could be the tree itself, so following it might never
+        end, and the file methods can't make a symlink.
+        """
+        paths = self.paths
+        real_source = await self.realpath(source)
+        real_destination = paths.join(await self.realpath(paths.dirname(destination)), paths.basename(destination))
+        if self._is_onto_or_into(real_destination, real_source):
+            raise ValueError(f'cannot copy {source!r} into itself')
+        plan: list[tuple[str, str, bool]] = []
+        pending = [(source, real_source, destination)]
+        while pending:
+            directory, real_directory, new_directory = pending.pop()
+            for entry in await self.list_dir(directory):
+                child = self._listed_child(directory, entry)
+                new_path = paths.join(new_directory, entry.name)
+                plan.append((child, new_path, entry.is_dir))
+                if not entry.is_dir:
+                    continue
+                real_entry = paths.join(real_directory, entry.name)
+                if await self.realpath(child) != real_entry:
+                    raise OSError(
+                        f'cannot copy {child!r}, a symlink to a directory, without a backend that copies itself'
+                    )
+                pending.append((child, real_entry, new_path))
+        return plan
+
+    def _listed_child(self, directory: str, entry: FileEntry) -> str:
+        """The path of `entry` from `directory`'s listing, refusing one that isn't a direct child of it.
+
+        A backend that parses its listing from text can split one odd name into entries that lead elsewhere, such as
+        a relative path that resolves against the working directory, so a tree copy never plans from one.
+        """
+        paths = self.paths
+        name = entry.name
+        child = paths.normpath(paths.join(directory, name))
+        odd_name = name in ('', '.', '..') or any(char in name for char in ('/', paths.sep, *_LINE_BREAKS))
+        elsewhere = paths.dirname(child) != paths.normpath(directory) or paths.normpath(entry.path) != child
+        if odd_name or elsewhere:
+            raise WorkspaceError(
+                f'cannot copy {directory!r}: its listing has an entry {name!r} at {entry.path!r}, '
+                'which is not a direct child of it'
+            )
+        return child
+
+    async def _copy_file_through_file_methods(
+        self, source: str, destination: str, *, mover: SupportsMove | None
+    ) -> None:
+        paths = self.paths
+        temporary = paths.join(paths.dirname(destination), f'.pydantic-ai-{uuid.uuid4().hex}.tmp')
+        if mover is None:
+            if not await self._replaces_symlink(destination):
+                return await self.write_bytes(destination, await self.read_bytes(source))
+            data = await self.read_bytes(source)
+            # Stage the data beside the link first, so a write the backend refuses fails while the link is still
+            # there.
+            try:
+                await self.write_bytes(temporary, data)
+                await self.remove(destination)
+                await self.write_bytes(destination, data)
+            finally:
+                # Shield only this bounded removal of the staged copy, as the shell filesystem does.
+                with anyio.move_on_after(_SHELL_CLEANUP_TIMEOUT, shield=True), suppress(Exception):
+                    await self.remove(temporary)
+            return
+        data = await self.read_bytes(source)
+        try:
+            await self.write_bytes(temporary, data)
+            await mover.move(temporary, destination)
+        except BaseException:
+            # Shield only this bounded removal of the partial copy, as the shell filesystem does.
+            with anyio.move_on_after(_SHELL_CLEANUP_TIMEOUT, shield=True), suppress(Exception):
+                await self.remove(temporary)
+            raise
 
     async def exists(self, path: str) -> bool:
         """Whether a file or directory exists at the path."""
-        with self._operation('exists') as span:
-            return await self._filesystem.exists(await self._resolve_traced(path, span))
+        return await self._filesystem.exists(await self.resolve(path))
 
     async def realpath(self, path: str) -> str:
         """Follow every symlink in `path` in the environment, like `os.path.realpath(path, strict=False)`.
@@ -765,19 +1023,16 @@ class Workspace(WorkspaceBackend):
         [`resolve(path)`][pydantic_ai.workspaces.Workspace.resolve], which collapses `..` as text, so
         `realpath(await ws.resolve(path))` names the file they open.
         """
-        with self._operation('realpath') as span:
-            paths = self.paths
-            if not self._is_absolute(path):
-                # Joined, not normalized: `link/..` must climb from the link's target, not cancel out.
-                path = paths.join(await self.working_dir(), path)
-            if captures_content():
-                span.set_attribute('file.path', path)
-            backend = self._backend
-            if isinstance(backend, SupportsRealpath):
-                return await backend.realpath(path)
-            if isinstance(backend, SupportsCommands):
-                return await _ShellFilesystem(backend).realpath(path)
-            return paths.normpath(path)
+        paths = self.paths
+        if not self._is_absolute(path):
+            # Joined, not normalized: `link/..` must climb from the link's target, not cancel out.
+            path = paths.join(await self.working_dir(), path)
+        backend = self._backend
+        if isinstance(backend, SupportsRealpath):
+            return await backend.realpath(path)
+        if isinstance(backend, SupportsCommands):
+            return await _ShellFilesystem(backend).realpath(path)
+        return paths.normpath(path)
 
     async def read_text(self, path: str, *, encoding: str = 'utf-8') -> str:
         """Read a file as text; undecodable bytes raise `UnicodeDecodeError`."""
@@ -789,7 +1044,18 @@ class Workspace(WorkspaceBackend):
 
 
 class WrapperWorkspace(Workspace):
-    """A workspace facade that composes another workspace."""
+    """A workspace facade that composes another workspace.
+
+    Override the operations to change, and the rest reach the wrapped workspace. A subclass that overrides
+    `read_bytes`, `write_bytes`, `make_dir` or `remove` gets whichever of `move` and `copy` it doesn't override
+    built from its own file methods, so its policy applies to them too, rather than from the wrapped workspace's
+    own, which would bypass it. Override `move` and `copy` as well to keep the backend's own, atomic ones. So does
+    one that overrides `resolve`, which every file method calls with each path a tree copy reaches.
+
+    A wrapper whose policy is only its own `move` or `copy` can't be honored by an outer wrapper that builds them
+    from file methods: that outer `move` or `copy` raises `UserError` before changing anything. Apply such a policy
+    in the file methods too, or override `move` and `copy` in the outer wrapper.
+    """
 
     _backend: Workspace
 
@@ -799,6 +1065,16 @@ class WrapperWorkspace(Workspace):
     @property
     def wrapped(self) -> Workspace:
         return self._backend
+
+    def _transfers_through_file_methods(self) -> bool:
+        cls = type(self)
+        return (
+            cls.read_bytes is not Workspace.read_bytes
+            or cls.write_bytes is not Workspace.write_bytes
+            or cls.make_dir is not Workspace.make_dir
+            or cls.remove is not Workspace.remove
+            or cls.resolve is not Workspace.resolve
+        )
 
 
 def workspace_layers(workspace: Workspace) -> list[type[object]]:

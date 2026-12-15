@@ -44,7 +44,8 @@ from pydantic_ai.durable_exec import (
     capability_operation_result_type,
     revalidate_function_call,
 )
-from pydantic_ai.durable_exec._toolset import dump_json_function_args, opts_out_of_durable_unit
+from pydantic_ai.durable_exec._capability_operation import serialized_with_history_processed, split_history_processed
+from pydantic_ai.durable_exec._toolset import opts_out_of_durable_unit
 from pydantic_ai.durable_exec._utils import agent_instrumentation_settings
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import CapabilityEvent, CustomEvent, ModelMessage, ModelResponse
@@ -83,7 +84,6 @@ __all__ = (
     'WorkspaceCallParams',
     'WorkspaceCallResult',
     'capability_operation_result_type',
-    'dump_json_function_args',
     'dump_json_object',
     'dump_operation_params',
     'function_tool_original_name',
@@ -98,6 +98,8 @@ __all__ = (
     'operation_run_context',
     'prepare_function_call_params',
     'resolve_mcp_tool_for_definition',
+    'serialized_with_history_processed',
+    'split_history_processed',
     'to_json_object',
 )
 
@@ -423,8 +425,8 @@ class RenderRunContextCodec(Generic[AgentDepsT]):
         self,
         *,
         deps_type: type[AgentDepsT],
-        agent: AbstractAgent[AgentDepsT, Any] | None,
-        resolve_model: Callable[[str | None], Model | None] | None = None,
+        agent: AbstractAgent[AgentDepsT, Any],
+        resolve_model: Callable[[str | None], Model | None],
         engine_spec: DurabilityEngineSpec,
         run_context_type: type[RenderRunContext[Any]] = RenderRunContext,
     ) -> None:
@@ -479,8 +481,6 @@ class RenderRunContextCodec(Generic[AgentDepsT]):
 
     def _resolve_instrumentation(self, model: Model | None) -> InstrumentationSettings | None:
         """Recover instrumentation from worker configuration, never from the wire."""
-        if self._agent is None:
-            return None
         instrumented = next((m for m in (model, self._agent.model) if isinstance(m, InstrumentedModel)), None)
         # The agent's `Instrumentation` capability wins over an `InstrumentedModel`, as it does in the run.
         return agent_instrumentation_settings(
@@ -495,8 +495,6 @@ class RenderRunContextCodec(Generic[AgentDepsT]):
         This keeps work performed by a child inside that child task. If the ID
         is unknown, `ctx.model` remains guarded.
         """
-        if self._model_resolver is None:
-            return None
         model_id = context.get('_model_id')
         if model_id is not None and not isinstance(model_id, str):
             raise TypeError('Serialized model ID must be a string or null.')

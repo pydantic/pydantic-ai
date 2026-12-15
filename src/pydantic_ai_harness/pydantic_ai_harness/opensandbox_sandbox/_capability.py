@@ -232,7 +232,7 @@ class OpenSandbox(AbstractCapability[AgentDepsT]):
 
     async def wrap_run(self, ctx: RunContext[AgentDepsT], *, handler: WrapRunHandler) -> AgentRunResult[Any]:
         # Only the backend this run built: one passed in as `workspace=`, such as a parent run's
-        # handed to a subagent, belongs to the run that built it and may still be in use.
+        # handed to a sub-agent, belongs to the run that built it and may still be in use.
         backend = innermost_backend(ctx.workspace)
         owned = backend if isinstance(backend, _SuppliedBackend) and backend.run_id == ctx.run_id else None
         if owned is not None:

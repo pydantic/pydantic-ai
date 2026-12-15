@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import warnings
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
@@ -11,7 +12,7 @@ from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import Authority
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.workspaces import WorkspaceBackend, WorkspaceRef
-from pydantic_ai.workspaces._telemetry import destroy_span
+from pydantic_ai_harness._warn import HarnessDeprecationWarning, stacklevel_past_positional_shim
 from pydantic_ai_harness._workspace import innermost_backend, with_authority
 from pydantic_ai_harness._workspace_provider import (
     check_integer,
@@ -65,9 +66,9 @@ class DaytonaSandbox(AbstractCapability[AgentDepsT]):
     """Daytona snapshot a newly created sandbox starts from; Daytona's default when `None`.
     An unknown snapshot raises `WorkspaceUnavailableError` on first use."""
 
-    auto_stop_interval: int | None = None
-    """Idle minutes before Daytona stops a newly created sandbox; `0` disables it, and `None`
-    keeps Daytona's default (15 minutes for a container; a VM pauses after 60 instead). Attaching
+    idle_timeout: int | None = None
+    """Idle seconds before Daytona stops a newly created sandbox, a whole number of minutes; `0` disables it, and
+    `None` keeps Daytona's default (15 minutes for a container; a VM pauses after 60 instead). Attaching
     starts a stopped or paused sandbox again."""
 
     allow_internet_access: bool = True
@@ -102,12 +103,28 @@ class DaytonaSandbox(AbstractCapability[AgentDepsT]):
     for 1280x800, or its `(width, height)`. The size applies to a new sandbox. A sandbox the run attaches to keeps its
     own size."""
 
+    auto_stop_interval: int | None = None
+    """Deprecated: pass `idle_timeout`, in seconds."""
+
     def __post_init__(self) -> None:
         reject_defer_loading('DaytonaSandbox', self.defer_loading)
         # Checked here rather than at the first workspace operation, so a bad value fails where it is written.
         check_working_dir(self.working_dir)
         check_path_authority(self.path_authority)
-        check_integer('auto_stop_interval', self.auto_stop_interval, minimum=0, optional=True)
+        if self.auto_stop_interval is not None:
+            if self.idle_timeout is not None:
+                raise TypeError('Pass `idle_timeout` only: `auto_stop_interval` is its deprecated form, in minutes.')
+            check_integer('auto_stop_interval', self.auto_stop_interval, minimum=0)
+            warnings.warn(
+                f'`DaytonaSandbox(auto_stop_interval={self.auto_stop_interval})` is deprecated: pass '
+                f'`idle_timeout={self.auto_stop_interval * 60}`, in seconds. The alias will be removed in a future release.',
+                HarnessDeprecationWarning,
+                stacklevel=stacklevel_past_positional_shim(3),
+            )
+            self.idle_timeout, self.auto_stop_interval = self.auto_stop_interval * 60, None
+        check_integer('idle_timeout', self.idle_timeout, minimum=0, optional=True)
+        if self.idle_timeout is not None and self.idle_timeout % 60:
+            raise UserError('Daytona stops idle sandboxes in whole minutes: pass `idle_timeout` as a multiple of 60.')
         checked_desktop_size(self.desktop)
         if (error := secrets_error(self.secrets, self.env)) is not None:
             raise UserError(f'{error}.')
@@ -120,7 +137,7 @@ class DaytonaSandbox(AbstractCapability[AgentDepsT]):
         description: str | None = None,
         defer_loading: bool = False,
         snapshot: str | None = None,
-        auto_stop_interval: int | None = None,
+        idle_timeout: int | None = None,
         allow_internet_access: bool = True,
         working_dir: str | None = None,
         env: Mapping[str, str] | None = None,
@@ -128,6 +145,7 @@ class DaytonaSandbox(AbstractCapability[AgentDepsT]):
         path_authority: Mapping[str, Authority] | None = None,
         secrets: Mapping[str, str] | None = None,
         desktop: bool | tuple[int, int] = False,
+        auto_stop_interval: int | None = None,
     ) -> DaytonaSandbox[Any]:
         """Build from an agent spec, naming the fields a spec can express.
 
@@ -140,7 +158,7 @@ class DaytonaSandbox(AbstractCapability[AgentDepsT]):
             description=description,
             defer_loading=defer_loading,
             snapshot=snapshot,
-            auto_stop_interval=auto_stop_interval,
+            idle_timeout=idle_timeout,
             allow_internet_access=allow_internet_access,
             working_dir=working_dir,
             env=env,
@@ -148,6 +166,7 @@ class DaytonaSandbox(AbstractCapability[AgentDepsT]):
             path_authority=path_authority,
             secrets=secrets,
             desktop=desktop,
+            auto_stop_interval=auto_stop_interval,
         )
 
     def backend(self, ref: WorkspaceRef) -> DaytonaSandboxBackend:
@@ -162,8 +181,7 @@ class DaytonaSandbox(AbstractCapability[AgentDepsT]):
         A sandbox that no longer exists is already gone, so destroying it returns quietly.
         """
         check_provider(ref, 'daytona')
-        with destroy_span(ref):
-            await destroy_sandbox(self.client, ref.id)
+        await destroy_sandbox(self.client, ref.id)
 
     def get_workspace(self, ctx: RunContext[AgentDepsT], *, ref: WorkspaceRef | None) -> WorkspaceBackend | None:
         """The backend for this run, in an `AuthorityWorkspace` when `authority` or `path_authority` asks for one."""
@@ -178,7 +196,7 @@ class DaytonaSandbox(AbstractCapability[AgentDepsT]):
             client=self.client,
             ref=ref,
             snapshot=self.snapshot,
-            auto_stop_interval=self.auto_stop_interval,
+            auto_stop_interval=None if self.idle_timeout is None else self.idle_timeout // 60,
             allow_internet_access=self.allow_internet_access,
             working_dir=self.working_dir,
             env=self.env,
@@ -188,7 +206,7 @@ class DaytonaSandbox(AbstractCapability[AgentDepsT]):
 
     async def wrap_run(self, ctx: RunContext[AgentDepsT], *, handler: WrapRunHandler) -> AgentRunResult[Any]:
         # Only the backend this run built: one passed in as `workspace=`, such as a parent run's
-        # handed to a subagent, belongs to the run that built it and may still be in use.
+        # handed to a sub-agent, belongs to the run that built it and may still be in use.
         backend = innermost_backend(ctx.workspace)
         owned = backend if isinstance(backend, _SuppliedBackend) and backend.run_id == ctx.run_id else None
         if owned is not None:

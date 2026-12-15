@@ -3,10 +3,11 @@ from __future__ import annotations
 import json
 import sys
 import uuid
-from collections.abc import AsyncIterable, AsyncIterator
-from dataclasses import replace
+from collections.abc import AsyncIterable, AsyncIterator, Sequence
+from contextlib import nullcontext
+from dataclasses import dataclass, replace
 from datetime import timedelta
-from typing import Any, cast
+from typing import Any, Literal, Protocol, cast
 
 import anyio
 import pytest
@@ -16,10 +17,14 @@ from pydantic import ValidationError
 from pydantic_ai import (
     Agent,
     AgentStreamEvent,
+    CapabilityEvent,
+    CustomEvent,
+    EnqueuedMessagesEvent,
     FinalResultEvent,
     FunctionToolCallEvent,
     FunctionToolResultEvent,
     ModelMessage,
+    ModelRequest,
     ModelResponse,
     ModelResponseOrigin,
     PartDeltaEvent,
@@ -28,19 +33,32 @@ from pydantic_ai import (
     RunContext,
     RunUsage,
     TextPart,
+    ThinkingPart,
+    ThinkingPartDelta,
+    ToolCallPart,
+    UserPromptPart,
 )
-from pydantic_ai.capabilities import Hooks, ModelFallback, ProcessEventStream
+from pydantic_ai._warnings import PydanticAIDeprecationWarning
+from pydantic_ai.capabilities import AbstractCapability, Hooks, ModelFallback, ProcessEventStream, on_event
 from pydantic_ai.exceptions import ModelAPIError, UserError
+from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.run import AgentRunResult, AgentRunResultEvent
 
 try:
+    from openai.types import responses
     from temporalio import activity, workflow
-    from temporalio.client import Client, WorkflowFailureError, WorkflowHandle
+    from temporalio.client import (
+        Client,
+        WorkflowContinuedAsNewError,
+        WorkflowFailureError,
+        WorkflowHandle,
+        WorkflowHistory,
+    )
     from temporalio.common import RetryPolicy
     from temporalio.contrib.pydantic import pydantic_data_converter
-    from temporalio.contrib.workflow_streams import WorkflowStreamItem
+    from temporalio.contrib.workflow_streams import WorkflowStreamItem, WorkflowStreamState
     from temporalio.exceptions import ApplicationError
     from temporalio.service import RPCError, RPCStatusCode
     from temporalio.testing import ActivityEnvironment
@@ -61,6 +79,8 @@ try:
     from pydantic_ai.durable_exec.temporal._event_stream import (
         _DurableAgentRunResultEvent,  # pyright: ignore[reportPrivateUsage]
     )
+    from pydantic_ai.models.openai import OpenAIResponsesModel
+    from pydantic_ai.providers.openai import OpenAIProvider
 except ImportError:  # pragma: lax no cover
     pytest.skip('temporal not installed', allow_module_level=True)
 
@@ -73,6 +93,7 @@ if sys.version_info >= (3, 14):  # pragma: lax no cover
     )
 
 with workflow.unsafe.imports_passed_through():
+    from ...models.mock_openai import MockOpenAIResponses, response_stream
     from ...rejected_response_utils import ANSWER, announce_then_answer, reject_announcements
     from ._shared import BASE_ACTIVITY_CONFIG, TASK_QUEUE
 
@@ -763,6 +784,133 @@ async def test_topic_filter_keeps_the_terminal_event(client: Client) -> None:
     assert isinstance(received[-1], AgentRunResultEvent)
 
 
+# --- Raw reasoning deltas -------------------------------------------------------------------------
+#
+# OpenAI Responses streams gpt-oss's raw chain of thought as deltas whose `provider_details` is a
+# callable that updates the thinking part's `raw_content`. A callable can't cross the payload boundary.
+
+_raw_reasoning_item = responses.ResponseReasoningItem(id='rs_1', summary=[], type='reasoning')
+_raw_reasoning_model = OpenAIResponsesModel(
+    'gpt-oss-120b',
+    provider=OpenAIProvider(
+        openai_client=MockOpenAIResponses.create_mock_stream(
+            response_stream(
+                [
+                    responses.ResponseOutputItemAddedEvent(
+                        item=_raw_reasoning_item, output_index=0, type='response.output_item.added', sequence_number=0
+                    ),
+                    *(
+                        responses.ResponseReasoningTextDeltaEvent(
+                            content_index=content_index,
+                            delta=delta,
+                            item_id='rs_1',
+                            output_index=0,
+                            type='response.reasoning_text.delta',
+                            sequence_number=0,
+                        )
+                        for content_index, delta in [(0, 'Let me '), (0, 'think.'), (1, 'The answer '), (1, 'is 4.')]
+                    ),
+                    # A summary delta on the same part carries no `provider_details`, so it's published as is.
+                    responses.ResponseReasoningSummaryTextDeltaEvent(
+                        delta='Thinking about it.',
+                        item_id='rs_1',
+                        output_index=0,
+                        summary_index=0,
+                        type='response.reasoning_summary_text.delta',
+                        sequence_number=0,
+                    ),
+                    responses.ResponseOutputItemDoneEvent(
+                        item=_raw_reasoning_item, output_index=0, type='response.output_item.done', sequence_number=0
+                    ),
+                    responses.ResponseTextDeltaEvent(
+                        content_index=0,
+                        delta='4',
+                        item_id='msg_1',
+                        output_index=1,
+                        logprobs=[],
+                        type='response.output_text.delta',
+                        sequence_number=0,
+                    ),
+                ]
+            )
+        )
+    ),
+)
+_raw_reasoning_durability = TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG, event_stream_topic=TOPIC)
+_raw_reasoning_agent = Agent(
+    _raw_reasoning_model, name='raw_reasoning_stream_agent', capabilities=[_raw_reasoning_durability]
+)
+
+
+@workflow.defn
+class RawReasoningWorkflow:
+    @workflow.init
+    def __init__(self, prompt: str) -> None:
+        self.events = AgentEventStream()
+
+    @workflow.run
+    async def run(self, prompt: str) -> str:
+        async with self.events:
+            result = await _raw_reasoning_agent.run(prompt)
+        return result.output
+
+
+def _thinking_part_end(events: Sequence[AgentStreamEvent]) -> ThinkingPart:
+    (part,) = (
+        event.part for event in events if isinstance(event, PartEndEvent) and isinstance(event.part, ThinkingPart)
+    )
+    return part
+
+
+async def test_raw_reasoning_deltas_are_published_without_their_callable(
+    allow_model_requests: None, client: Client
+) -> None:
+    """A delta with a callable `provider_details` is published without it, and the part's end carries its raw content."""
+    in_process: list[AgentStreamEvent] = []
+
+    async def collect(ctx: RunContext[object], stream: AsyncIterable[AgentStreamEvent]) -> None:
+        async for event in stream:
+            in_process.append(event)
+
+    await Agent(_raw_reasoning_model).run('Hello', event_stream_handler=collect)
+
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[RawReasoningWorkflow],
+        plugins=[AgentPlugin(_raw_reasoning_agent)],
+        workflow_runner=UnsandboxedWorkflowRunner(),
+    ):
+        handle = await client.start_workflow(
+            RawReasoningWorkflow.run,
+            args=['Hello'],
+            id=f'{RawReasoningWorkflow.__name__}-{uuid.uuid4()}',
+            task_queue=TASK_QUEUE,
+        )
+        received = await _collect(
+            _raw_reasoning_durability.stream_agent_events(client, handle, poll_cooldown=timedelta(milliseconds=50))
+        )
+        assert await handle.result() == '4'
+
+    def thinking_deltas(events: Sequence[AgentStreamEvent]) -> list[ThinkingPartDelta]:
+        return [
+            event.delta
+            for event in events
+            if isinstance(event, PartDeltaEvent) and isinstance(event.delta, ThinkingPartDelta)
+        ]
+
+    # In process, the deltas after the first raw content delta carry a callable that updates `raw_content`.
+    assert [callable(delta.provider_details) for delta in thinking_deltas(in_process)] == [True, True, True, False]
+    # On the topic, those deltas are published without it, and everything else about them is unchanged.
+    assert thinking_deltas(received) == [replace(delta, provider_details=None) for delta in thinking_deltas(in_process)]
+    # The part's end carries its full raw content, as it does in process.
+    part = _thinking_part_end(received)
+    assert (part.content, part.provider_details) == snapshot(
+        ('Thinking about it.', {'raw_content': ['Let me think.', 'The answer is 4.']})
+    )
+    assert part == _thinking_part_end(in_process)
+
+
 # --- More than one run on one stream --------------------------------------------------------------
 
 
@@ -1125,6 +1273,511 @@ async def test_replay_does_not_duplicate_events(client: Client) -> None:
     # The workflow-side handler ran again, and publishing from it was a no-op rather than a failure
     # or a second copy of the run on the topic.
     assert _replay_handler_runs > 0
+
+
+# --- Continue-as-new ------------------------------------------------------------------------------
+
+_declined_continuations: list[int] = []
+
+
+async def _continue_as_new_with_stream(ctx: RunContext[object]) -> None:
+    instance = cast(ContinueAsNewEnqueueWorkflow, workflow.instance())
+    if instance.continues_as_new:
+        await instance.events.stream.continue_as_new(lambda state: [True, instance.listener, ctx.messages, state])
+    _declined_continuations.append(ctx.run_step)
+
+
+def _listener() -> Literal['mutate', 'replace'] | None:
+    return cast(ContinueAsNewEnqueueWorkflow, workflow.instance()).listener
+
+
+@dataclass(kw_only=True)
+class _RequestCheckEvent(CapabilityEvent, namespace='continue_as_new_stream_test', dispatch='immediate'):
+    """Emitted before each model request, so its listeners have already run when the run may continue as new."""
+
+
+_request_checks: list[int] = []
+_listened: list[list[Any]] = []
+
+
+@dataclass
+class _RequestChecks(AbstractCapability[object]):
+    async def before_model_request(
+        self, ctx: RunContext[object], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        if _listener() is not None:
+            await ctx.emit(_RequestCheckEvent())
+        return request_context
+
+    @on_event(_RequestCheckEvent)
+    async def count(self, ctx: RunContext[object], event: _RequestCheckEvent) -> None:
+        _request_checks.append(ctx.run_step)
+
+
+_redacting_hooks = Hooks[object]()
+
+
+@_redacting_hooks.on.event(EnqueuedMessagesEvent)
+async def _redact(ctx: RunContext[object], event: EnqueuedMessagesEvent) -> EnqueuedMessagesEvent | None:
+    """Redact delivered content from the event, in place or with a replacement; the history keeps the original."""
+    if (listener := _listener()) is None:
+        return None
+    _listened.append(_user_prompts(event.messages))
+    redacted = (ModelRequest(parts=[UserPromptPart('[redacted]')]),)
+    if listener == 'replace':
+        return replace(event, messages=redacted)
+    event.messages = redacted
+    return None
+
+
+_handled: list[list[Any]] = []
+
+
+async def _record_handled(ctx: RunContext[object], stream: AsyncIterable[AgentStreamEvent]) -> None:
+    async for event in stream:
+        if isinstance(event, EnqueuedMessagesEvent):
+            _handled.append(_user_prompts(event.messages))
+
+
+_continue_as_new_durability = TemporalDurability(
+    activity_config=BASE_ACTIVITY_CONFIG,
+    # The checks stay off the topic: their listeners running exactly once is what the tests count.
+    event_stream_topic=WorkflowStreamTopic(TOPIC, events=lambda event: not isinstance(event, _RequestCheckEvent)),
+    event_stream_handler=_record_handled,
+    continue_as_new=_continue_as_new_with_stream,
+)
+_continue_as_new_agent = Agent(
+    _model,
+    name='continue_as_new_stream_agent',
+    tools=[get_answer],
+    capabilities=[_RequestChecks(), _redacting_hooks, _continue_as_new_durability],
+)
+
+
+@workflow.defn
+class ContinueAsNewEnqueueWorkflow:
+    """Enqueues content while the tool runs, so it's delivered at the request where Temporal suggests continuing."""
+
+    @workflow.init
+    def __init__(
+        self,
+        continues_as_new: bool,
+        listener: Literal['mutate', 'replace'] | None,
+        history: list[ModelMessage] | None = None,
+        state: WorkflowStreamState | None = None,
+    ) -> None:
+        self.continues_as_new = continues_as_new
+        self.listener: Literal['mutate', 'replace'] | None = listener
+        self.events = AgentEventStream(prior_state=state)
+
+    @workflow.run
+    async def run(
+        self,
+        continues_as_new: bool,
+        listener: Literal['mutate', 'replace'] | None,
+        history: list[ModelMessage] | None = None,
+        state: WorkflowStreamState | None = None,
+    ) -> list[ModelMessage]:
+        async with self.events:
+            async with _continue_as_new_agent.iter(None if history else 'Hello', message_history=history) as run:
+                async for node in run:
+                    # Only for the tool call: a run that doesn't continue would otherwise enqueue at every answer.
+                    if history is None and Agent.is_call_tools_node(node) and node.model_response.tool_calls:
+                        run.enqueue('Follow-up')
+        assert run.result is not None
+        return run.result.all_messages()
+
+
+async def _run_continue_as_new_enqueue_workflow(
+    client: Client, *, continues_as_new: bool, listener: Literal['mutate', 'replace'] | None = None
+) -> tuple[list[Any], list[ModelMessage], WorkflowHistory]:
+    """Run the workflow to the end: the topic's events, the final messages, and the first run's history."""
+    _handled.clear()
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[ContinueAsNewEnqueueWorkflow],
+        plugins=[AgentPlugin(_continue_as_new_agent)],
+        workflow_runner=UnsandboxedWorkflowRunner(),
+    ):
+        handle = await client.start_workflow(
+            ContinueAsNewEnqueueWorkflow.run,
+            args=[continues_as_new, listener, None, None],
+            id=f'{ContinueAsNewEnqueueWorkflow.__name__}-{uuid.uuid4()}',
+            task_queue=TASK_QUEUE,
+        )
+        if continues_as_new:
+            # Subscribe once the first run is over: a poll that reaches it while it's closing for the continuation
+            # fails the subscription. The successor carries the whole log, and waits for the subscriber to drain it.
+            with pytest.raises(WorkflowContinuedAsNewError):
+                await handle.result(follow_runs=False)
+        received = await _collect(
+            _continue_as_new_durability.stream_agent_events(
+                client, client.get_workflow_handle(handle.id), poll_cooldown=timedelta(milliseconds=50)
+            )
+        )
+        messages = await handle.result()
+    history = await client.get_workflow_handle(handle.id, run_id=handle.first_execution_run_id).fetch_history()
+    return received, messages, history
+
+
+def _user_prompts(messages: Sequence[ModelMessage]) -> list[Any]:
+    return [
+        part.content
+        for message in messages
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, UserPromptPart)
+    ]
+
+
+def _enqueued_prompts(received: list[Any]) -> list[list[Any]]:
+    return [_user_prompts(event.messages) for event in received if isinstance(event, EnqueuedMessagesEvent)]
+
+
+_CONTINUE_AS_NEW_ENQUEUE_KINDS = [
+    'PartStartEvent',
+    'PartEndEvent',
+    'FunctionToolCallEvent',
+    'FunctionToolResultEvent',
+    'EnqueuedMessagesEvent',
+    'PartStartEvent',
+    'FinalResultEvent',
+    'PartDeltaEvent',
+    'PartDeltaEvent',
+    'PartEndEvent',
+    'AgentRunResultEvent',
+]
+
+
+async def _replay_continue_as_new_enqueue_workflow(history: WorkflowHistory) -> None:
+    replay = await Replayer(
+        workflows=[ContinueAsNewEnqueueWorkflow],
+        workflow_runner=UnsandboxedWorkflowRunner(),
+        data_converter=pydantic_data_converter,
+    ).replay_workflow(history)
+    assert replay.replay_failure is None
+
+
+async def test_continue_as_new_publishes_the_enqueued_messages_event(client: Client) -> None:
+    """Content delivered at the request where the run continues as new still has its event on the topic.
+
+    The first run delivers the content and carries it into the successor's history, which never delivers it
+    again, so the first run is the one that has to publish its `EnqueuedMessagesEvent`.
+    """
+    received, messages, history = await _run_continue_as_new_enqueue_workflow(client, continues_as_new=True)
+
+    assert _user_prompts(messages) == ['Hello', 'Follow-up']
+    assert _kinds(received) == _CONTINUE_AS_NEW_ENQUEUE_KINDS
+    assert _enqueued_prompts(received) == [['Follow-up']]
+    # The `event_stream_handler` gets it too, from the first run only.
+    assert _handled == [['Follow-up']]
+    await _replay_continue_as_new_enqueue_workflow(history)
+
+
+async def test_declined_continue_as_new_publishes_the_enqueued_messages_event_once(client: Client) -> None:
+    """When `continue_as_new` declines, the events published ahead of it aren't published again by the stream."""
+    _declined_continuations.clear()
+    received, messages, history = await _run_continue_as_new_enqueue_workflow(client, continues_as_new=False)
+
+    assert _declined_continuations
+    assert _user_prompts(messages) == ['Hello', 'Follow-up']
+    assert _kinds(received) == _CONTINUE_AS_NEW_ENQUEUE_KINDS
+    assert _handled == [['Follow-up']]
+    # The handler activity ran ahead of `continue_as_new` and the stream then skipped the event; replay agrees.
+    await _replay_continue_as_new_enqueue_workflow(history)
+
+
+@pytest.mark.parametrize('listener', ['mutate', 'replace'])
+@pytest.mark.parametrize('continues_as_new', [True, False])
+async def test_continue_as_new_publishes_events_as_their_listeners_left_them(
+    client: Client, continues_as_new: bool, listener: Literal['mutate', 'replace']
+) -> None:
+    """Buffered events reach their listeners before they're published ahead of `continue_as_new`, each exactly once.
+
+    So the topic carries what a listener that redacts the event left, whether or not the run then continues, and
+    an immediately dispatched event, whose listeners already ran when it was emitted, isn't dispatched again. The
+    topic leaves those out, so the filter applies to what's published ahead too.
+    """
+    _request_checks.clear()
+    _listened.clear()
+    warns = (
+        pytest.warns(PydanticAIDeprecationWarning, match='returning a replacement event')
+        if listener == 'replace'
+        else nullcontext()
+    )
+    with warns:
+        received, messages, _ = await _run_continue_as_new_enqueue_workflow(
+            client, continues_as_new=continues_as_new, listener=listener
+        )
+
+    assert _user_prompts(messages) == ['Hello', 'Follow-up']
+    assert _listened == [['Follow-up']]
+    assert _enqueued_prompts(received) == [['[redacted]']]
+    assert _handled == [['[redacted]']]
+    # One check per model request: the successor makes the third.
+    assert len(_request_checks) == (3 if continues_as_new else 2)
+    assert _kinds(received) == _CONTINUE_AS_NEW_ENQUEUE_KINDS
+
+
+async def test_continue_as_new_replays_a_history_recorded_without_publishing_buffered_events(
+    client: Client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A run that continued as new before buffered events were published ahead of it replays unchanged.
+
+    Unsandboxed, so the patched `workflow.patched` is the one the workflow calls.
+    """
+
+    # Without this change's patch markers, the workflow runs the way it did before: the buffered events are lost.
+    real_patched = workflow.patched
+
+    def unpatched(patch_id: str) -> bool:
+        return patch_id not in {
+            'pydantic_ai:publish_buffered_events_before_continue_as_new',
+            'pydantic_ai:deliver_buffered_events_before_continue_as_new',
+        } and real_patched(patch_id)
+
+    monkeypatch.setattr(workflow, 'patched', unpatched)
+    received, messages, history = await _run_continue_as_new_enqueue_workflow(client, continues_as_new=True)
+    monkeypatch.undo()
+
+    assert _user_prompts(messages) == ['Hello', 'Follow-up']
+    assert 'EnqueuedMessagesEvent' not in _kinds(received)
+    assert _handled == []
+    await _replay_continue_as_new_enqueue_workflow(history)
+
+
+# Without a topic, there is nothing to publish ahead of `continue_as_new`, but the listeners still run ahead of it.
+
+
+@dataclass
+class _FollowUpHeard(CustomEvent, name='continue_as_new_follow_up_heard'):
+    """Emitted by a listener while the buffered events are delivered, so it lands behind them in the buffer."""
+
+
+_topicless_listened: list[list[Any]] = []
+_topicless_heard: list[str] = []
+_topicless_handled: list[str] = []
+_topicless_hooks = Hooks[object]()
+
+
+@_topicless_hooks.on.event(EnqueuedMessagesEvent)
+async def _listen_topicless(ctx: RunContext[object], event: EnqueuedMessagesEvent) -> None:
+    _topicless_listened.append(_user_prompts(event.messages))
+    await ctx.emit(_FollowUpHeard())
+
+
+@_topicless_hooks.on.event(_FollowUpHeard)
+async def _hear_follow_up(ctx: RunContext[object], event: _FollowUpHeard) -> None:
+    _topicless_heard.append(event.name)
+
+
+async def _record_topicless_handled(ctx: RunContext[object], stream: AsyncIterable[AgentStreamEvent]) -> None:
+    async for event in stream:
+        if isinstance(event, EnqueuedMessagesEvent | _FollowUpHeard):
+            _topicless_handled.append(type(event).__name__)
+
+
+class _ContinuesAsNew(Protocol):
+    """A workflow whose first run continues as new: `TopiclessContinueAsNewWorkflow` or `ListenerBoundContinueAsNewWorkflow`."""
+
+    continues_as_new: bool
+
+
+def _continue_as_new_without_stream(ctx: RunContext[object]) -> None:
+    if cast(_ContinuesAsNew, workflow.instance()).continues_as_new:
+        workflow.continue_as_new(args=[False, ctx.messages])
+
+
+_topicless_agent = Agent(
+    _model,
+    name='topicless_continue_as_new_agent',
+    tools=[get_answer],
+    capabilities=[
+        _topicless_hooks,
+        TemporalDurability(
+            activity_config=BASE_ACTIVITY_CONFIG,
+            event_stream_handler=_record_topicless_handled,
+            continue_as_new=_continue_as_new_without_stream,
+        ),
+    ],
+)
+
+
+@workflow.defn
+class TopiclessContinueAsNewWorkflow:
+    @workflow.init
+    def __init__(self, continues_as_new: bool, history: list[ModelMessage] | None = None) -> None:
+        self.continues_as_new = continues_as_new
+
+    @workflow.run
+    async def run(self, continues_as_new: bool, history: list[ModelMessage] | None = None) -> list[ModelMessage]:
+        async with _topicless_agent.iter(None if history else 'Hello', message_history=history) as run:
+            async for node in run:
+                if history is None and Agent.is_call_tools_node(node) and node.model_response.tool_calls:
+                    run.enqueue('Follow-up')
+        assert run.result is not None
+        return run.result.all_messages()
+
+
+@pytest.mark.parametrize('continues_as_new', [True, False])
+async def test_continue_as_new_without_a_topic_dispatches_buffered_events_once(
+    client: Client, continues_as_new: bool
+) -> None:
+    """An `on_event` listener sees the event of content delivered where the run continues as new, exactly once.
+
+    So do the listeners of an event that listener emits during that delivery, and the `event_stream_handler` gets both.
+    """
+    _topicless_listened.clear()
+    _topicless_heard.clear()
+    _topicless_handled.clear()
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[TopiclessContinueAsNewWorkflow],
+        plugins=[AgentPlugin(_topicless_agent)],
+        workflow_runner=UnsandboxedWorkflowRunner(),
+    ):
+        handle = await client.start_workflow(
+            TopiclessContinueAsNewWorkflow.run,
+            args=[continues_as_new, None],
+            id=f'{TopiclessContinueAsNewWorkflow.__name__}-{uuid.uuid4()}',
+            task_queue=TASK_QUEUE,
+        )
+        messages = await handle.result()
+    latest = await client.get_workflow_handle(handle.id).describe()
+    history = await client.get_workflow_handle(handle.id, run_id=handle.first_execution_run_id).fetch_history()
+
+    assert (latest.run_id != handle.first_execution_run_id) is continues_as_new
+    assert _user_prompts(messages) == ['Hello', 'Follow-up']
+    assert _topicless_listened == [['Follow-up']]
+    assert _topicless_heard == ['continue_as_new_follow_up_heard']  # once, not again at the stream position
+    assert _topicless_handled == ['EnqueuedMessagesEvent', '_FollowUpHeard']
+    assert 'pydantic_ai:deliver_buffered_events_before_continue_as_new' in _patch_ids(history)
+    replay = await Replayer(
+        workflows=[TopiclessContinueAsNewWorkflow],
+        workflow_runner=UnsandboxedWorkflowRunner(),
+        data_converter=pydantic_data_converter,
+    ).replay_workflow(history)
+    assert replay.replay_failure is None
+
+
+def _patch_ids(history: WorkflowHistory) -> set[str]:
+    """The IDs of the `workflow.patched()` markers recorded in `history`."""
+    return {
+        json.loads(event.marker_recorded_event_attributes.details['patch-data'].payloads[0].data)['id']
+        for event in history.events
+        if event.marker_recorded_event_attributes.marker_name == 'core_patch'
+    }
+
+
+_endless_heard: list[str] = []
+_endless_hooks = Hooks[object]()
+
+
+@_endless_hooks.on.event(EnqueuedMessagesEvent)
+async def _start_answering(ctx: RunContext[object], event: EnqueuedMessagesEvent) -> None:
+    await ctx.emit(_FollowUpHeard())
+
+
+@_endless_hooks.on.event(_FollowUpHeard)
+async def _answer_every_follow_up(ctx: RunContext[object], event: _FollowUpHeard) -> None:
+    _endless_heard.append(event.name)
+    await ctx.emit(_FollowUpHeard())
+
+
+_endless_agent = Agent(
+    _model,
+    name='endless_listener_continue_as_new_agent',
+    tools=[get_answer],
+    capabilities=[
+        _endless_hooks,
+        TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG, continue_as_new=_continue_as_new_without_stream),
+    ],
+)
+
+
+def _calling_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    """`_tool_calling_stream` without streaming: with nothing listening to the events, the run doesn't stream."""
+    if len(messages) == 1:
+        return ModelResponse(parts=[ToolCallPart('get_answer', {})])
+    return ModelResponse(parts=[TextPart('Answered')])
+
+
+_unlistened_agent = Agent(
+    FunctionModel(_calling_model),
+    name='unlistened_continue_as_new_agent',
+    tools=[get_answer],
+    capabilities=[
+        TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG, continue_as_new=_continue_as_new_without_stream)
+    ],
+)
+
+
+@workflow.defn
+class ListenerBoundContinueAsNewWorkflow:
+    """Like `TopiclessContinueAsNewWorkflow`, with either a listener that never stops emitting or no listener at all."""
+
+    @workflow.init
+    def __init__(self, listens: bool, history: list[ModelMessage] | None = None) -> None:
+        self.continues_as_new = history is None
+
+    @workflow.run
+    async def run(self, listens: bool, history: list[ModelMessage] | None = None) -> list[ModelMessage]:
+        agent = _endless_agent if listens else _unlistened_agent
+        async with agent.iter(None if history else 'Hello', message_history=history) as run:
+            async for node in run:
+                if history is None and Agent.is_call_tools_node(node) and node.model_response.tool_calls:
+                    run.enqueue('Follow-up')
+        assert run.result is not None
+        return run.result.all_messages()
+
+
+async def _start_listener_bound_workflow(client: Client, *, listens: bool) -> WorkflowHandle[Any, list[ModelMessage]]:
+    return await client.start_workflow(
+        ListenerBoundContinueAsNewWorkflow.run,
+        args=[listens, None],
+        id=f'{ListenerBoundContinueAsNewWorkflow.__name__}-{uuid.uuid4()}',
+        task_queue=TASK_QUEUE,
+    )
+
+
+async def test_continue_as_new_stops_delivering_to_a_listener_that_keeps_emitting(client: Client) -> None:
+    """Delivery ahead of `continue_as_new` gives up on a listener that answers every event with another one."""
+    _endless_heard.clear()
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[ListenerBoundContinueAsNewWorkflow],
+        plugins=[AgentPlugin(_endless_agent)],
+        workflow_runner=UnsandboxedWorkflowRunner(),
+    ):
+        handle = await _start_listener_bound_workflow(client, listens=True)
+        with pytest.raises(WorkflowFailureError) as exc_info:
+            await handle.result()
+
+    assert 'still emitting events after 100 rounds' in str(exc_info.value.__cause__)
+    # The first of the 100 rounds delivers the `EnqueuedMessagesEvent`, each of the others one `_FollowUpHeard`.
+    assert len(_endless_heard) == 99
+
+
+async def test_continue_as_new_without_a_listener_or_handler_delivers_nothing(client: Client) -> None:
+    """With nothing to deliver the buffered events to, the run continues as new without recording the patch marker."""
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[ListenerBoundContinueAsNewWorkflow],
+        plugins=[AgentPlugin(_unlistened_agent)],
+        workflow_runner=UnsandboxedWorkflowRunner(),
+    ):
+        handle = await _start_listener_bound_workflow(client, listens=False)
+        messages = await handle.result()
+    latest = await client.get_workflow_handle(handle.id).describe()
+    history = await client.get_workflow_handle(handle.id, run_id=handle.first_execution_run_id).fetch_history()
+
+    assert latest.run_id != handle.first_execution_run_id
+    assert _user_prompts(messages) == ['Hello', 'Follow-up']
+    assert 'pydantic_ai:deliver_buffered_events_before_continue_as_new' not in _patch_ids(history)
 
 
 # --- Guards and validation ------------------------------------------------------------------------

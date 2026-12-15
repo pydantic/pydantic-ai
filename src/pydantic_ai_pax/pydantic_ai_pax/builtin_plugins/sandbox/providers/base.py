@@ -1,4 +1,4 @@
-"""What every `/sandbox` provider implements, and the GitHub credential it gives the sandbox's `git` and `gh`."""
+"""What every `/workspace` provider implements, and the GitHub credential it gives the sandbox's `git` and `gh`."""
 
 import base64
 import os
@@ -50,11 +50,11 @@ def ref_provider(name: str) -> str:
 
 
 class SandboxProvider(Protocol):
-    """A sandbox service, on this machine or in the cloud, that `/sandbox` can make, reopen, and delete sandboxes on."""
+    """A sandbox service, here or in the cloud, that `/workspace` can make, reopen, and delete sandboxes on."""
 
     @property
     def name(self) -> str:
-        """The name `/sandbox` takes, such as `e2b` or `local smol`; its refs' `provider` is `ref_provider(name)`."""
+        """The name `/workspace` takes, such as `e2b` or `local smol`; its refs' `provider` is `ref_provider(name)`."""
         ...
 
     @property
@@ -87,7 +87,7 @@ class SandboxProvider(Protocol):
         """A new, running sandbox whose commands get `SANDBOX_ENV`, and its reference.
 
         With `github`, a provider whose proxy can sign requests gives the proxy the token for this sandbox only,
-        and the sandbox holds a stand-in the proxy replaces. Where it cannot (`token_in_sandbox`), `/sandbox`
+        and the sandbox holds a stand-in the proxy replaces. Where it cannot (`token_in_sandbox`), `/workspace`
         writes the token in afterwards with `give_github_login`. Before raising, `create` deletes whatever it
         made, as no caller has its reference to delete it later. `desktop=True` gives the sandbox a screen
         for `ComputerUse`.
@@ -127,7 +127,7 @@ def saved_key(name: str) -> str | None:
     """The key saved in `/keys` as `name`, else the environment variable `name`, without surrounding whitespace.
 
     A key with a space or control character inside is refused: the provider's SDK would send it in a header, and
-    the HTTP library refusing that header quotes the key in its error, which `/sandbox` then shows.
+    the HTTP library refusing that header quotes the key in its error, which `/workspace` then shows.
     """
     saved = load_keys().get(name)
     key = (saved.get_secret_value() if saved is not None else os.environ.get(name) or '').strip()

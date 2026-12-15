@@ -10,7 +10,7 @@ import re
 import sqlite3
 import threading
 from collections.abc import Generator
-from contextlib import closing, contextmanager, suppress
+from contextlib import contextmanager, suppress
 from functools import cache
 from pathlib import Path
 
@@ -19,7 +19,7 @@ from cryptography.fernet import Fernet, InvalidToken
 from keyring.errors import InitError, KeyringError, KeyringLocked, NoKeyringError, PasswordDeleteError, PasswordSetError
 
 from pydantic_ai.exceptions import UserError
-from pydantic_ai_pax.config.private_files import write_private as _write_private
+from pydantic_ai_pax.config.private_files import file_lock, write_private as _write_private
 from pydantic_ai_pax.paths import config_dir
 
 _SERVICE = 'pydantic-ai-pax'
@@ -146,7 +146,7 @@ def has_credentials(*, account: str) -> bool:
     if '@' in account or account in _NO_OLDER_ENTRY:
         return False
     try:
-        found = load_codex_credentials(account=account) is not None
+        found = load_credentials(account=account) is not None
     except (KeyringError, UserError):
         return False  # A locked keyring or a lost key: look again next time.
     if not found:
@@ -154,11 +154,22 @@ def has_credentials(*, account: str) -> bool:
     return found
 
 
+PLUGIN_KEY_PREFIX = 'plugin-key-'
+"""Credential-store account prefix for third-party `KeySlot` references, isolated from logins and built-ins."""
+
+
 def profile_accounts() -> list[str]:
     """Saved `PROVIDER@PROFILE` accounts, read from file names alone; nothing is decrypted."""
     paths = credentials_path(account='').parent.glob('credentials-*@*')
     names = {path.stem.removeprefix('credentials-') for path in paths if path.suffix in ('.enc', '.json')}
     return sorted(name.replace(_SLASH, '/') for name in names)
+
+
+def plugin_key_accounts() -> list[str]:
+    """Saved third-party `KeySlot` accounts, read from file names alone; nothing is decrypted."""
+    paths = credentials_path(account='').parent.glob(f'credentials-{PLUGIN_KEY_PREFIX}*')
+    names = {path.stem.removeprefix('credentials-') for path in paths if path.suffix in ('.enc', '.json')}
+    return sorted(names)
 
 
 def write_private(*, path: Path, value: str, replace: bool = True) -> None:
@@ -174,11 +185,8 @@ def credential_lock(*, account: str, busy: str) -> Generator[None]:
 
     `busy` is the error shown when the lock cannot be taken, so it can name what to close.
     """
-    path = credentials_path(account=account).with_suffix('.lock')
-    path.parent.mkdir(parents=True, exist_ok=True)
     try:
-        with closing(sqlite3.connect(path, timeout=20)) as connection, connection:
-            connection.execute('BEGIN IMMEDIATE')
+        with file_lock(credentials_path(account=account).with_suffix('.lock')):
             yield
     except sqlite3.Error:
         raise UserError(busy) from None
@@ -244,7 +252,7 @@ def _decrypt(path: Path) -> str:
     )
 
 
-def load_codex_credentials(*, account: str = _ACCOUNT, fallback: Path | None = None) -> str | None:
+def load_credentials(*, account: str = _ACCOUNT, fallback: Path | None = None) -> str | None:
     """Read the encrypted file, a login saved per keyring entry by an older Pax, or the plaintext fallback."""
     encrypted, plaintext = _files(account=account, fallback=fallback)
     reason: Exception | None = None
@@ -269,7 +277,7 @@ def load_codex_credentials(*, account: str = _ACCOUNT, fallback: Path | None = N
     return plaintext.read_text(encoding='utf-8')
 
 
-def save_codex_credentials(*, value: str, account: str = _ACCOUNT, fallback: Path | None = None) -> None:
+def save_credentials(*, value: str, account: str = _ACCOUNT, fallback: Path | None = None) -> None:
     """Encrypt to a file and drop any other copy; write the plaintext file only when no usable keyring exists."""
     encrypted, plaintext = _files(account=account, fallback=fallback)
     try:
@@ -295,7 +303,7 @@ def replace_credentials(*, value: str, account: str) -> bool:
         encrypted, plaintext = _files(account=account, fallback=None)
         if not (encrypted.is_file() or plaintext.is_file()):
             return False
-        save_codex_credentials(value=value, account=account)
+        save_credentials(value=value, account=account)
         return True
 
 

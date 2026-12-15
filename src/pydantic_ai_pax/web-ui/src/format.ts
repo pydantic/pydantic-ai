@@ -13,3 +13,13 @@ export function duration(seconds: number): string {
   if (seconds < 60) return `${Math.floor(seconds)}s`
   return `${Math.floor(seconds / 60)}m ${Math.floor(seconds % 60)}s`
 }
+
+/** The last part of `path`, split at `/` or, as on Windows, `\`; `path` itself when it has none. */
+export function basename(path: string): string {
+  return path.split(/[\\/]/).filter(Boolean).pop() ?? path
+}
+
+/** `path` with its home folder, `/Users/NAME`, `/home/NAME` or `C:\Users\NAME`, as `~`. */
+export function tilde(path: string): string {
+  return path.replace(/^(?:\/(?:Users|home)\/[^/]+|[A-Za-z]:[\\/]Users[\\/][^\\/]+)(?=$|[\\/])/, '~')
+}

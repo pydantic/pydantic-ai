@@ -6,9 +6,9 @@ import asyncio
 import dataclasses
 import functools
 import inspect
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterable, AsyncIterator, Sequence
 from datetime import UTC, datetime
-from typing import Annotated, Any, ForwardRef, Optional
+from typing import Annotated, Any, ForwardRef, Literal, Optional
 
 import anyio
 import pytest
@@ -48,12 +48,12 @@ from pydantic_ai.usage import RunUsage
 from pydantic_ai_harness import (
     BackgroundTools,
     GuardrailResult,
-    HarnessDeprecationWarning,
     InputBlocked,
     InputGuardrail,
 )
 from pydantic_ai_harness._callable import is_run_context
 from pydantic_ai_harness.background_tools import BackgroundToolResultPart
+from pydantic_ai_harness.detect_loops import DetectLoops
 from pydantic_ai_harness.guardrails._capability import (
     _find_prompt_part,  # pyright: ignore[reportPrivateUsage]
     _prompt_text,  # pyright: ignore[reportPrivateUsage]
@@ -72,7 +72,7 @@ from pydantic_ai_harness.sub_agents import (
 )
 from pydantic_ai_harness.system_reminders import Reminder, SystemReminders
 from tests._timeouts import READINESS_WAIT_TIMEOUT
-from tests.conftest import no_leaked_tasks
+from tests.conftest import StreamCountingModel, no_leaked_tasks
 from tests.harness.conftest import IsDatetime
 
 TASK_REPORT_ORIGIN = 'pydantic-ai-harness.subagents.report.v1'
@@ -432,46 +432,37 @@ class TestInputGuardrail:
 
         assert seen == ['hello', 'hello', 'hello']
 
-    @pytest.mark.parametrize(
-        ('verdict', 'allowed'), [('unsafe', True), (None, False), (1, True), ({'action': 'block'}, True)]
-    )
-    async def test_a_verdict_that_is_not_a_bool_or_result_is_deprecated(self, verdict: object, allowed: bool):
-        """Read for truthiness as before, so existing guards keep working, with a warning that a label can fail open."""
+    @pytest.mark.parametrize('verdict', ['unsafe', None, 1, {'action': 'block'}])
+    async def test_a_verdict_that_is_not_a_bool_or_result_is_a_usage_error(self, verdict: object):
+        """Not read for truthiness: a label such as `'unsafe'` would fail open."""
         seen, model = _recording_model()
         agent = Agent(model, capabilities=[InputGuardrail(guard=lambda _: verdict)])  # pyright: ignore[reportArgumentType]
 
-        with pytest.warns(
-            HarnessDeprecationWarning, match=f'returned {type(verdict).__name__}, which is read for truthiness'
-        ):
+        with pytest.raises(UserError, match=f'returned {type(verdict).__name__}. Return bool'):
             await agent.run('hello')
 
-        assert seen == (['hello'] if allowed else [])
+        assert seen == []
 
-    async def test_a_wrong_verdict_warning_does_not_show_bound_guard_arguments(self):
+    async def test_a_wrong_verdict_error_does_not_show_bound_guard_arguments(self):
         def check(prompt: str, *, api_key: str) -> object:
             return 'unsafe'
 
         agent = Agent(TestModel(), capabilities=[InputGuardrail(guard=functools.partial(check, api_key='sk-bound'))])  # pyright: ignore[reportArgumentType]
 
-        with pytest.warns(HarnessDeprecationWarning, match='check returned str') as record:
+        with pytest.raises(UserError, match='check returned str') as error:
             await agent.run('hello')
 
-        assert not any('sk-bound' in str(warning.message) for warning in record)
+        assert 'sk-bound' not in str(error.value)
 
-    async def test_an_unannotated_context_parameter_still_receives_the_context(self):
-        """`(ctx, prompt=None)` received `RunContext` first before, so it still does, with a warning."""
-        seen: list[object] = []
+    async def test_an_unannotated_first_parameter_with_an_optional_second_is_a_usage_error(self):
+        """`(ctx, prompt=None)` with no annotations could mean either argument, so it isn't called."""
 
-        def guard(ctx: object, prompt: object = None) -> bool:
-            seen.extend([type(ctx).__name__, prompt])
-            return True
+        def guard(ctx: object, prompt: object = None) -> bool: ...  # pragma: no cover
 
         del guard.__annotations__['ctx']
         agent = Agent(TestModel(custom_output_text='ok'), capabilities=[InputGuardrail(guard=guard)])
-        with pytest.warns(HarnessDeprecationWarning, match='passed the RunContext first, as before'):
+        with pytest.raises(UserError, match='Annotate it'):
             await agent.run('hello')
-
-        assert seen == ['RunContext', 'hello']
 
     async def test_retry_action_is_a_usage_error(self):
         agent = Agent(
@@ -1410,6 +1401,50 @@ class TestInputGuardrailParallel:
         assert unwound.is_set()
 
 
+class TestInputGuardrailParallelStreamTeardown:
+    """The model stream closes when the run stops mid-stream, as it does without the capability."""
+
+    @pytest.mark.parametrize('interrupt', ['cancelled run', 'failing event handler'])
+    @pytest.mark.parametrize('guard_case', ['slow allow', 'fast allow with DetectLoops'])
+    async def test_the_model_stream_is_closed_when_the_run_stops_mid_stream(
+        self,
+        guard_case: Literal['slow allow', 'fast allow with DetectLoops'],
+        interrupt: Literal['cancelled run', 'failing event handler'],
+    ):
+        async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+            yield 'partial'
+
+        async def decide(prompt: str) -> bool:
+            if guard_case == 'slow allow':
+                await asyncio.Event().wait()
+            return True
+
+        capabilities: list[AbstractCapability[object]] = [InputGuardrail(guard=decide, parallel=True)]
+        if guard_case == 'fast allow with DetectLoops':
+            capabilities.append(DetectLoops())
+        streaming = asyncio.Event()
+
+        async def handle_events(ctx: RunContext[object], events: AsyncIterable[AgentStreamEvent]) -> None:
+            await anext(aiter(events))
+            streaming.set()
+            if interrupt == 'failing event handler':
+                raise RuntimeError('consumer failed')
+            await asyncio.Event().wait()
+
+        model = StreamCountingModel(FunctionModel(stream_function=stream))
+        agent = Agent(model, capabilities=capabilities)
+        with no_leaked_tasks():
+            run = asyncio.create_task(agent.run('hi', event_stream_handler=handle_events))
+            await asyncio.wait_for(streaming.wait(), timeout=READINESS_WAIT_TIMEOUT)
+            if interrupt == 'cancelled run':
+                run.cancel()
+            with pytest.raises(asyncio.CancelledError if interrupt == 'cancelled run' else RuntimeError):
+                async with asyncio.timeout(READINESS_WAIT_TIMEOUT):
+                    await run
+
+        assert model.open_streams == 0
+
+
 class TestInputGuardrailTracing:
     """Spans emitted on block and redaction."""
 
@@ -1942,23 +1977,23 @@ class TestTakesCtx:
 
         assert takes_ctx(guard) is True
 
-    def test_an_unannotated_first_parameter_keeps_the_context_with_a_warning(self):
+    def test_an_unannotated_first_parameter_is_a_usage_error(self):
         def guard(ctx: object, prompt: str = '') -> bool: ...  # pragma: no cover
 
         del guard.__annotations__['ctx']
-        with pytest.warns(HarnessDeprecationWarning, match='passed the RunContext first, as before'):
-            assert takes_ctx(guard) is True
+        with pytest.raises(UserError, match='Annotate it'):
+            takes_ctx(guard)
 
     @pytest.mark.parametrize(
         'annotation',
         [Any, object, Annotated[Any, 'meta'], Annotated[object, 'meta'], Annotated[Annotated[Any, 'a'], 'b']],
     )
-    def test_a_first_parameter_that_fits_either_keeps_the_context_with_a_warning(self, annotation: object):
+    def test_a_first_parameter_that_fits_either_is_a_usage_error(self, annotation: object):
         def guard(ctx: object, prompt: str = '') -> bool: ...  # pragma: no cover
 
         guard.__annotations__['ctx'] = annotation
-        with pytest.warns(HarnessDeprecationWarning, match='passed the RunContext first, as before'):
-            assert takes_ctx(guard) is True
+        with pytest.raises(UserError, match='Annotate it'):
+            takes_ctx(guard)
 
     def test_a_forward_reference_to_run_context_is_the_context(self):
         def guard(ctx: object, prompt: str = '') -> bool: ...  # pragma: no cover
@@ -1966,12 +2001,12 @@ class TestTakesCtx:
         guard.__annotations__['ctx'] = Optional[ForwardRef('RunContext[None]')]  # noqa: UP045
         assert takes_ctx(guard) is True
 
-    def test_an_unresolvable_forward_reference_keeps_the_context_with_a_warning(self):
+    def test_an_unresolvable_forward_reference_is_a_usage_error(self):
         def guard(ctx: object, prompt: str = '') -> bool: ...  # pragma: no cover
 
         guard.__annotations__['ctx'] = Optional[ForwardRef('UndefinedAlias')]  # noqa: UP045
-        with pytest.warns(HarnessDeprecationWarning, match='passed the RunContext first, as before'):
-            assert takes_ctx(guard) is True
+        with pytest.raises(UserError, match='Annotate it'):
+            takes_ctx(guard)
 
     def test_a_guard_taking_args_receives_the_context(self):
         """A wrapper written without `functools.wraps` passes `(ctx, value)` on, as it always has."""
@@ -2012,12 +2047,12 @@ class TestTakesCtx:
         guard.__annotations__['ctx'] = 'RunContext[UndefinedDeps]'
         assert takes_ctx(guard) is True
 
-    def test_an_unresolvable_annotation_keeps_the_context_with_a_warning(self):
+    def test_an_unresolvable_annotation_is_a_usage_error(self):
         def guard(ctx: object, prompt: str = '') -> bool: ...  # pragma: no cover
 
         guard.__annotations__['ctx'] = 'UndefinedAlias'
-        with pytest.warns(HarnessDeprecationWarning, match='passed the RunContext first, as before'):
-            assert takes_ctx(guard) is True
+        with pytest.raises(UserError, match='Annotate it'):
+            takes_ctx(guard)
 
 
 class TestInputGuardrailOrdering:

@@ -202,6 +202,13 @@ def _repo_context_nested(directory: Path, authority: Authority, seen: _Seen) -> 
     return [RepoContext(home_dir=str(directory), autoload_instructions=False), FileSystem()]
 
 
+def _repo_context_extra_source(directory: Path, authority: Authority, seen: _Seen) -> list[AgentCapability[None]]:
+    extra = directory / 'global' / 'CLAUDE.md'
+    _write(extra, f'Global rules {CANARY}.')
+    (directory / 'repo').mkdir(parents=True, exist_ok=True)
+    return [RepoContext(extra_sources=(extra,), nested_traversal=False)]
+
+
 def _memory(directory: Path, authority: Authority, seen: _Seen) -> list[AgentCapability[None]]:
     _write(directory / '.memory' / 'main' / 'MEMORY.md', f'- a fact {CANARY}')
     return [Memory(store=FileMemoryStore('.memory'))]
@@ -261,6 +268,7 @@ INSTRUCTION_SOURCES: dict[str, _InstructionSource] = {
     'repo_context_nested': _InstructionSource(
         _repo_context_nested, lambda _: [ToolCallPart('read_file', {'path': 'sub/x.py'})]
     ),
+    'repo_context_extra_source': _InstructionSource(_repo_context_extra_source, working_dir='repo'),
     # Memory is data even from the operator's own store, attributed to the agent that wrote it.
     'memory': _InstructionSource(_memory, operator_reaches='none'),
     'mcp_instructions': _InstructionSource(

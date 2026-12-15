@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import Iterator
+from pathlib import Path
 from typing import Any
 
 from pydantic_ai.messages import (
@@ -156,3 +158,14 @@ async def annotate_tool_effect(
             effect_summary=effect_summary if effect_summary is not None else prior.effect_summary,
         )
     )
+
+
+def ensure_private_file(path: Path) -> None:
+    """Create `path` and its parent directories with owner-only `0o600` permissions when it does not yet exist."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        descriptor = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    except FileExistsError:
+        pass
+    else:
+        os.close(descriptor)

@@ -1,14 +1,16 @@
 from __future__ import annotations as _annotations
 
-import os
 from typing import overload
 
+from pydantic import SecretStr
+
 from pydantic_ai import ModelProfile
+from pydantic_ai._utils import secret_value
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.profiles import merge_profile
 from pydantic_ai.profiles._special_tokens import special_token_route_profile
 from pydantic_ai.profiles.openai import OpenAIJsonSchemaTransformer, OpenAIModelProfile
-from pydantic_ai.profiles.zai import zai_model_profile
+from pydantic_ai.profiles.zai import ZaiModelProfile, zai_model_profile
 
 try:
     from openai import AsyncOpenAI
@@ -24,12 +26,26 @@ else:
     )
 
 
+_TOOL_STREAM_MODELS = frozenset({'glm-5.4', 'glm-5.3', 'glm-5.2', 'glm-5.1', 'glm-5', 'glm-4.7', 'glm-4.6'})
+"""Z.AI models that accept the `tool_stream` request parameter.
+
+These are exactly the ids Z.AI's [chat completion reference](https://docs.z.ai/api-reference/llm/chat-completion)
+lists for `tool_stream` on the text-model request. The vision request has no `tool_stream`, and unlisted
+variants such as `glm-4.7-flash` and `glm-5-turbo` get no flag.
+
+`tool_stream` is a Z.AI-native parameter — gateways serving GLM models (Cerebras, Crusoe, Bedrock) don't
+accept it, so the flag is set in `ZaiProvider.model_profile()`, not in the shared `zai_model_profile`.
+"""
+
+
 class ZaiProvider(_OpenAISDKProvider):
     """Provider for Z.AI (Zhipu AI) API.
 
     Z.AI provides GLM models with support for thinking/reasoning mode
     and preserved thinking across turns.
     """
+
+    credential_env_vars = ('ZAI_API_KEY',)
 
     @property
     def name(self) -> str:
@@ -50,6 +66,7 @@ class ZaiProvider(_OpenAISDKProvider):
         return merge_profile(
             OpenAIModelProfile(json_schema_transformer=OpenAIJsonSchemaTransformer),
             profile,
+            ZaiModelProfile(zai_supports_tool_stream=True) if model_name.lower() in _TOOL_STREAM_MODELS else None,
             OpenAIModelProfile(
                 supports_json_object_output=True,
                 openai_chat_thinking_field='reasoning_content',
@@ -62,10 +79,12 @@ class ZaiProvider(_OpenAISDKProvider):
     def __init__(self, *, base_url: str | None = None) -> None: ...
 
     @overload
-    def __init__(self, *, api_key: str, base_url: str | None = None) -> None: ...
+    def __init__(self, *, api_key: str | SecretStr, base_url: str | None = None) -> None: ...
 
     @overload
-    def __init__(self, *, api_key: str, base_url: str | None = None, http_client: _OpenAIHTTPClient) -> None: ...
+    def __init__(
+        self, *, api_key: str | SecretStr, base_url: str | None = None, http_client: _OpenAIHTTPClient
+    ) -> None: ...
 
     @overload
     def __init__(self, *, base_url: str | None = None, http_client: _OpenAIHTTPClient) -> None: ...
@@ -76,7 +95,7 @@ class ZaiProvider(_OpenAISDKProvider):
     def __init__(
         self,
         *,
-        api_key: str | None = None,
+        api_key: str | SecretStr | None = None,
         base_url: str | None = None,
         openai_client: AsyncOpenAI | None = None,
         http_client: _OpenAIHTTPClient | None = None,
@@ -93,7 +112,8 @@ class ZaiProvider(_OpenAISDKProvider):
                 `http_client` must be `None`.
             http_client: An existing `httpx2.AsyncClient` or legacy `httpx.AsyncClient` to use for making HTTP requests.
         """
-        api_key = api_key or os.getenv('ZAI_API_KEY')
+        api_key = secret_value(api_key)
+        api_key = api_key or self.credential_from_env()
         if not api_key and openai_client is None:
             raise UserError(
                 'Set the `ZAI_API_KEY` environment variable or pass it via `ZaiProvider(api_key=...)` '
