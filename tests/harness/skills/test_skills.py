@@ -839,12 +839,17 @@ class TestUserLevelSkills:
         _write_skill(tmp_path / 'skills', 'alpha', description='Alpha help.', body='Alpha directions.')
         model, requests, tool_defs = _recording(ToolCallPart('load_skill', {'name': 'alpha'}))
 
-        result = await Agent(model, capabilities=[Skills('skills'), LocalWorkspace(tmp_path, authority='user')]).run(
-            'go'
-        )
+        result = await Agent(
+            model,
+            system_prompt='Operator rules.',
+            capabilities=[Skills('skills'), LocalWorkspace(tmp_path, authority='user')],
+        ).run('go')
 
-        # Neither the skill's name, nor its description, nor its body is in the application's voice.
-        for text in _application_voice(requests, tool_defs):
+        # Neither the skill's name, nor its description, nor its body is in the application's voice, which does hold
+        # the operator's own system prompt.
+        voice = _application_voice(requests, tool_defs)
+        assert 'Operator rules.' in voice
+        for text in voice:
             assert 'alpha' not in text.lower()
             assert 'directions' not in text.lower()
         assert requests[0].instructions == snapshot(

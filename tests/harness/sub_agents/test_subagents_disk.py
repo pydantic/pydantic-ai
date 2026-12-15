@@ -855,15 +855,17 @@ class TestUserLevelDiskAgents:
 
         with warnings.catch_warnings():
             warnings.simplefilter('error')
-            result = await Agent(parent, capabilities=[cap, LocalWorkspace(tmp_path, authority='user')]).run('go')
+            result = await Agent(
+                parent, system_prompt='Operator rules.', capabilities=[cap, LocalWorkspace(tmp_path, authority='user')]
+            ).run('go')
 
         assert result.output == 'all done'
         assert _delegate_returns(result) == ['found it']
-        # Neither the agent's name, nor its description, nor its body reaches either model in the application's voice.
-        for text in [
-            *_application_voice(seen.parent[-1], seen.parent_tools),
-            *_application_voice(seen.child[-1], seen.child_tools),
-        ]:
+        # Neither the agent's name, nor its description, nor its body reaches either model in the application's voice,
+        # which does hold the operator's own system prompt.
+        parent_voice = _application_voice(seen.parent[-1], seen.parent_tools)
+        assert 'Operator rules.' in parent_voice
+        for text in [*parent_voice, *_application_voice(seen.child[-1], seen.child_tools)]:
             assert 'research' not in text.lower()
             assert 'cite' not in text.lower()
         assert seen.parent[0][0].instructions == snapshot("""\
