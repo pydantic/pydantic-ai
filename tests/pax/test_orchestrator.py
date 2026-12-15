@@ -24,6 +24,7 @@ from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import Capability
 from pydantic_ai.in_flight import InFlightRegistry
 from pydantic_ai.messages import (
+    FunctionToolResultEvent,
     ModelMessage,
     ModelRequest,
     ModelResponse,
@@ -1121,6 +1122,15 @@ async def test_the_sidebar_and_one_session_per_workspace(tmp_path: Path, reposit
             ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage(), messages=[confirmed])
             forged = await tools.workspace_destroy(ctx, workspace)
             assert forged.startswith('Not destroyed.'), 'an answer only the saved chat holds is no confirmation'
+            tools.answers['asked'] = {f'Destroy workspace {workspace}?': [f'Destroy {workspace}']}
+            tools.record(
+                FunctionToolResultEvent(
+                    ToolReturnPart(tool_name='ask_user_question', content='declined', tool_call_id='asked')
+                )
+            )
+            assert (await tools.workspace_destroy(ctx, workspace)).startswith('Not destroyed.'), (
+                'a declined question under a reused call ID replaces the earlier answer'
+            )
             tools.answers['asked'] = {f'Destroy workspace {workspace}?': [f'Destroy {workspace}']}
             await tools.close()
             assert (await tools.workspace_destroy(ctx, workspace)).startswith('Not destroyed.'), (

@@ -184,9 +184,13 @@ class WorkspaceTools:
         """Per workspace no longer followed, how its last turn ended, which a snapshot leaves out, by `_place`."""
 
     def record(self, event: AgentStreamEvent) -> None:
-        """Keep the picks of an `ask_user_question` answer the run just received from the user."""
-        if isinstance(event, FunctionToolResultEvent) and (picked := _picked(event.part)):
-            self.answers[event.tool_call_id] = picked
+        """Keep the picks of an `ask_user_question` answer the run just received, none when the user declined it."""
+        if (
+            isinstance(event, FunctionToolResultEvent)
+            and isinstance(event.part, ToolReturnPart)
+            and event.part.tool_name == ASK_USER_TOOL
+        ):
+            self.answers[event.tool_call_id] = _picked(event.part)
 
     def workspaces(self) -> Workspaces:
         """The registry with the kinds the `workspaces` plugin is configured with; `RuntimeError` while it is off."""

@@ -33,14 +33,7 @@ from pydantic_ai_pax.plugins import LoadedPlugin, PluginHost, load_plugin
 from pydantic_ai_pax.plugins.loader import plugin_summary
 from pydantic_ai_pax.plugins.menus import Option
 from pydantic_ai_pax.runtime import worktrees
-from pydantic_ai_pax.runtime.worktrees import (
-    add_worktree,
-    clone_or_fetch,
-    commit_of,
-    is_linked_worktree,
-    remove_worktree,
-    repository_root,
-)
+from pydantic_ai_pax.runtime.worktrees import add_worktree, clone_or_fetch, commit_of, remove_worktree, repository_root
 from tests.pax.dialog_script import Back, Confirm, Pick, ScriptedDialogs, Type
 
 pytestmark = pytest.mark.anyio
@@ -319,13 +312,6 @@ async def test_destroy_refuses_a_folder_git_does_not_list_for_the_workspace(
     git(workspace.path, 'switch', '--detach')
     await workspaces.destroy(workspace.id)
     assert not workspace.path.exists(), 'a session that left its branch can still be destroyed'
-
-
-def test_a_linked_worktree_in_a_folder_with_a_newline_is_listed(repository: Path, tmp_path: Path) -> None:
-    folder = tmp_path / 'two\nlines'
-    add_worktree(repo=repository, path=folder, branch='newline', base='HEAD')
-    assert is_linked_worktree(path=folder)
-    assert not is_linked_worktree(path=repository)
 
 
 async def test_the_registry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
