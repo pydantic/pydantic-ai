@@ -938,15 +938,12 @@ class UnitCapabilityState(CapabilityStateValues):
     def _get(self, capability: AbstractCapability[Any], state: CapabilityState[StateT]) -> StateT:
         return self._copies(state).get(capability, state)
 
-    # Never reached today: only the run's own store is written to (by `_merge`) or snapshotted, as a tool call or a
-    # durable unit started inside a unit runs on the container's context. Overridden all the same, so a call can't
-    # fall through to the in-memory values of the run's store, which a unit doesn't have.
-    def _set(  # pragma: no cover
-        self, capability: AbstractCapability[Any], state: CapabilityState[StateT], value: StateT
-    ) -> None:
+    # Written to and snapshotted when the unit makes a tool call through the run's tool manager: the call writes its
+    # changes back here, and a unit it dispatches starts from what this unit holds now.
+    def _set(self, capability: AbstractCapability[Any], state: CapabilityState[StateT], value: StateT) -> None:
         self._copies(state).set(capability, state, value)
 
-    def _snapshot(self) -> dict[str, Any]:  # pragma: no cover
+    def _snapshot(self) -> dict[str, Any]:
         copies = unit_state_copies(lambda: self._unit_snapshot)
         return dict(self._unit_snapshot) if copies is None else copies.view()
 
@@ -974,9 +971,11 @@ class UnitCapabilityState(CapabilityStateValues):
 def unit_capability_state(
     store: CapabilityStateValues | None, *, unit_noun: str, container_noun: str
 ) -> UnitCapabilityState:
-    """The capability state for code in a durable unit dispatched with `store`, the state of the run or of an outer unit."""
-    if isinstance(store, UnitCapabilityState):
-        return store
+    """The capability state for code in a durable unit dispatched with `store`, the state of the run or of an outer unit.
+
+    A unit dispatched inside another unit starts from that unit's values as they are now, and records its own changes,
+    which the outer unit then takes into its own result.
+    """
     return UnitCapabilityState({} if store is None else store.snapshot(), unit_noun, container_noun)
 
 
@@ -997,7 +996,7 @@ def guard_run_context(ctx: RunContext[AgentDepsT], *, unit_noun: str, container_
     tool listing): their context gets the enqueue guard in `deserialize_run_context` instead (its
     `cancel` protection is structural: the live controller is never serialized).
     """
-    return replace(
+    guarded = replace(
         ctx,
         pending_messages=EnqueueGuard(unit_noun, container_noun),
         _compaction_requests=CompactionRequestGuard(
@@ -1010,6 +1009,22 @@ def guard_run_context(ctx: RunContext[AgentDepsT], *, unit_noun: str, container_
             container_noun=container_noun,
         ),
     )
+    if (tool_manager := ctx.tool_manager) is not None and tool_manager.ctx is not None:
+        # A tool call the unit makes through the run's tool manager, as `SubAgents` does, runs on the unit's context,
+        # so what it changes and enqueues is recorded in this unit's result rather than applied to the run directly,
+        # where a replay that returns this unit's recorded result without running it would lose it.
+        guarded.tool_manager = replace(tool_manager, ctx=replace(tool_manager.ctx, **_unit_fields(guarded)))
+    return guarded
+
+
+def _unit_fields(guarded: RunContext[Any]) -> dict[str, Any]:
+    """The fields `guard_run_context` replaces, to apply them to the context of the run's tool manager too."""
+    return {
+        'pending_messages': guarded.pending_messages,
+        '_compaction_requests': guarded._compaction_requests,  # pyright: ignore[reportPrivateUsage]
+        '_cancellation': guarded._cancellation,  # pyright: ignore[reportPrivateUsage]
+        '_run_state': guarded._run_state,  # pyright: ignore[reportPrivateUsage]
+    }
 
 
 def unwrap_recorded_tool_call_result(result: Any) -> Any:
