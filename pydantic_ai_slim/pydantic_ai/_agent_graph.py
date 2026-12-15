@@ -3,6 +3,7 @@ from __future__ import annotations as _annotations
 import asyncio
 import dataclasses
 import inspect
+import re
 import time
 import warnings
 import weakref
@@ -5383,10 +5384,6 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
                 # frontier, so its tool calls must not get synthesized returns.
                 messages = _merge_consecutive_messages(model.prepare_messages(list(messages), model_request_parameters))
                 request_context.messages = messages
-            else:
-                # A continuation that skips `prepare_messages` still needs its tool call IDs fitted to the profile.
-                messages = models._fit_tool_call_ids(messages, model.profile)  # pyright: ignore[reportPrivateUsage]
-                request_context.messages = messages
 
         # The limits were checked at the start of the step, before the first attempt. A later attempt is checked
         # against token and cost limits again: an earlier attempt's rejected response has been counted since.
@@ -7380,13 +7377,27 @@ def _record_model_settings_changes(
     return wanted
 
 
+_FOREIGN_TOOL_CALL_ID = re.compile(r'[^a-zA-Z0-9_-]')
+"""A character a tool call ID that another provider minted may hold, and that a profile may need fitted away."""
+
+
 def _continuation_needs_prepare(messages: list[_messages.ModelMessage]) -> bool:
     """Whether a continuation's history must go through `Model.prepare_messages` before it is sent.
 
     Instruction state needs rendering, and so do capability parts: `prepare_messages` renders them, so a
-    continuation never hands one to a model's adapter.
+    continuation never hands one to a model's adapter. A tool call ID that another provider minted may need
+    fitting to the profile, which `prepare_messages` does too.
     """
-    return _has_instruction_state(messages) or has_capability_parts(messages)
+    return (
+        _has_instruction_state(messages)
+        or has_capability_parts(messages)
+        or any(
+            isinstance(part, _messages.ToolCallPart | _messages.ToolReturnPart)
+            and _FOREIGN_TOOL_CALL_ID.search(part.tool_call_id) is not None
+            for message in messages
+            for part in message.parts
+        )
+    )
 
 
 def _with_outgoing_reveal_state(
