@@ -60,28 +60,19 @@ def test_anthropic_provider_with_env_base_url(monkeypatch: pytest.MonkeyPatch) -
     assert provider.base_url.rstrip('/') == custom_base_url.rstrip('/')
 
 
-_ENV_HEADERS = {
-    'x-api-key': 'env-key',
-    'authorization': 'Bearer env-token',
-    'x-tenant': 'acme',
-    'anthropic-version': 'env',
-}
-_CUSTOM_HEADERS = {'x-api-key': 'api-key', 'authorization': None, 'x-tenant': None, 'anthropic-version': 'env'}
-
-
 @pytest.mark.parametrize(
-    ('base_url', 'expected'),
+    ('base_url', 'custom'),
     [
-        ('https://llm.example.com', _CUSTOM_HEADERS),
-        ('http://api.anthropic.com', _CUSTOM_HEADERS),
-        ('https://api.anthropic.com:443', _ENV_HEADERS),
-        (None, _ENV_HEADERS),
+        ('https://llm.example.com', True),
+        ('http://api.anthropic.com', True),
+        ('https://api.anthropic.com:443', False),
+        (None, False),
     ],
 )
 async def test_anthropic_provider_env_custom_headers(
-    monkeypatch: pytest.MonkeyPatch, base_url: str | None, expected: dict[str, str | None]
+    monkeypatch: pytest.MonkeyPatch, base_url: str | None, custom: bool
 ) -> None:
-    """`ANTHROPIC_CUSTOM_HEADERS` goes to Anthropic, never to a custom `base_url`, which gets the key passed in.
+    """`ANTHROPIC_CUSTOM_HEADERS` goes to Anthropic, never to a custom `base_url`, which gets the client's own key header.
 
     A protocol header such as `anthropic-version` keeps its override everywhere, as it carries no credential.
 
@@ -103,7 +94,11 @@ async def test_anthropic_provider_env_custom_headers(
         assert isinstance(client, AsyncAnthropic)
         await client.messages.count_tokens(model='claude', messages=[])
 
-    assert {name: sent[0].get(name) for name in expected} == expected
+    env = {'x-api-key': 'env-key', 'authorization': 'Bearer env-token', 'x-tenant': 'acme'}
+    # SDK 1.x sends the key as `X-Api-Key` and 2.x as `Authorization`.
+    own = {name.lower(): value for name, value in client.auth_headers.items()}
+    expected = {**dict.fromkeys(env), **own} if custom else env
+    assert {name: sent[0].get(name) for name in [*env, 'anthropic-version']} == {**expected, 'anthropic-version': 'env'}
 
 
 @pytest.mark.parametrize(
