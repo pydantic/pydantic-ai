@@ -1369,6 +1369,11 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         If it raises, the other capabilities deactivated at the same point still are, and the exception is raised once
         all of them were: several are raised together in an `ExceptionGroup`. At a step that drops a capability, it's
         raised from that step, so it ends the run as an error from any other hook would.
+
+        Like `on_activate`, this runs in workflow code in a durable run, so it runs again when the run replays, at the
+        same points, since they're decided from message history and the per-step factory, which has to be
+        deterministic: keep the hook deterministic too, and do I/O or any other external side effect through a durable
+        operation.
         """
 
     # --- Node run lifecycle hooks ---
