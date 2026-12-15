@@ -13,7 +13,7 @@ from pydantic_ai_pax.cli.command_context import CommandContext
 from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.ui.menus import chain_menu
-from pydantic_ai_pax.ui.menus.chain_menu import chain_details
+from pydantic_ai_pax.ui.menus.chain_menu import chain_details, edit_chain
 from pydantic_ai_pax.ui.menus.field_menu import TERMINAL, Runners
 from pydantic_ai_pax.ui.menus.model_menu import configurable_models
 from pydantic_ai_pax.ui.menus.model_picker import (
@@ -180,7 +180,7 @@ def test_picker_lists_chains_after_models_with_their_keys(
     assert [shown.index(row) for row in rows] == sorted(shown.index(row) for row in rows)
     for key, action in [('ctrl-e', EditChain), ('ctrl-r', RenameChain)]:
         # The key does nothing on a model that is not a chain, then acts on the chain.
-        keys(monkeypatch, 'model_picker', [key, *'best', key])
+        keys(monkeypatch, 'model_picker', [key, '/', *'best', key])
         result = build_model_picker(context).run()
         assert result.item is not None and result.item.value == action(name='best')
     shown = capsys.readouterr().out
@@ -342,10 +342,15 @@ async def test_configured_chains_are_listed_but_changed_only_in_settings(tmp_pat
     assert 'other' not in context.store.chains()
 
 
+@pytest.mark.parametrize('columns', [80, 90])
 def test_picker_footer_fits_the_terminal_and_keeps_esc(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], columns: int
 ) -> None:
-    monkeypatch.setenv('COLUMNS', '80')
+    """The footer leaves room for the `/ search - ` prefix in front of it.
+
+    Not a VCR test: rendering the picker makes no model request.
+    """
+    monkeypatch.setenv('COLUMNS', str(columns))
     keys(monkeypatch, 'model_picker', ['escape'])
     assert build_model_picker(chain_context(tmp_path)).run().cancelled
     footer = next(
@@ -353,4 +358,17 @@ def test_picker_footer_fits_the_terminal_and_keeps_esc(
         for line in Text.from_ansi(capsys.readouterr().out.replace('\r\n', '\n')).plain.splitlines()
         if 'Enter select -' in line
     )
-    assert len(footer.rstrip()) <= 79 and footer.rstrip().endswith('Esc close')
+    assert footer.startswith('/ search - ') and len(footer.rstrip()) <= columns - 1
+    assert footer.rstrip().endswith('Esc close')
+
+
+def test_chain_member_search_after_slash(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """In the chain editor's "Add a model" list, plain letters do not filter and `/` starts the search.
+
+    Not a VCR test: the chain menus are driven with scripted keys and make no model request.
+    """
+    context = chain_context(tmp_path)
+    context.store.add_model(name='openai:gpt-4.1')
+    keys(monkeypatch, 'chain_menu', ['a', *'zz', '/', *'gpt-4', 'enter', 'end', 'enter'])
+    assert edit_chain(context, 'best', TERMINAL) is not None
+    assert context.store.chains()['best'] == ['openai:gpt-5', 'anthropic:claude-sonnet-4-5', 'openai:gpt-4.1']
