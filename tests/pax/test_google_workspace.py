@@ -2,6 +2,7 @@
 
 import asyncio
 import io
+import threading
 from collections.abc import Awaitable, Coroutine, Sequence
 from pathlib import Path
 
@@ -63,11 +64,11 @@ def is_workspace(capability: object) -> TypeIs[GoogleWorkspace[None]]:
     return isinstance(capability, GoogleWorkspace)
 
 
-def run_token(capability: GoogleWorkspace[None]) -> str | None:
+async def run_token(capability: GoogleWorkspace[None]) -> str | None:
     assert callable(capability.auth)
     token = capability.auth(context())
-    assert not isinstance(token, Awaitable)
-    return token
+    assert isinstance(token, Awaitable)
+    return await token
 
 
 async def configure(
@@ -118,12 +119,12 @@ async def test_the_conventional_key_is_resolved_on_every_run(monkeypatch: pytest
     capability = loaded(plugin)
     assert capability.services == ('gmail', 'calendar', 'drive')
     assert capability.read_only is True
-    assert run_token(capability) == 'saved-token'
+    assert await run_token(capability) == 'saved-token'
     api_keys.save_key(name='GOOGLE_ACCESS_TOKEN', value='refreshed-token')
-    assert run_token(capability) == 'refreshed-token'
+    assert await run_token(capability) == 'refreshed-token'
     api_keys.delete_key(name='GOOGLE_ACCESS_TOKEN')
     with pytest.raises(UserError, match='GOOGLE_ACCESS_TOKEN') as error:
-        run_token(capability)
+        await run_token(capability)
     assert 'env-token' not in str(error.value)
 
 
@@ -143,7 +144,7 @@ async def test_activate_without_a_key_warns_and_fails_closed_on_use() -> None:
     commands = load_plugin(google_workspace.GoogleWorkspacePlugin, plugin).commands
     assert [command.name for command in commands] == ['google_workspace']
     with pytest.raises(UserError) as error:
-        run_token(loaded(plugin))
+        await run_token(loaded(plugin))
     assert str(error.value) == google_workspace.missing('GOOGLE_ACCESS_TOKEN')
 
 
@@ -181,7 +182,7 @@ async def test_menu_saves_an_entered_token_under_the_conventional_label(monkeypa
     stored = load_credentials(account='google-workspace')
     assert stored is not None and 'entered-token' not in stored
     assert plugin.settings(GoogleWorkspaceSettings) == GoogleWorkspaceSettings()
-    assert run_token(loaded(plugin)) == 'entered-token'
+    assert await run_token(loaded(plugin)) == 'entered-token'
 
 
 async def test_the_key_action_asks_through_dialogs() -> None:
@@ -191,10 +192,10 @@ async def test_the_key_action_asks_through_dialogs() -> None:
         'Google Workspace uses the saved key GOOGLE_ACCESS_TOKEN from the next turn.'
     ]
     assert script.asked == [TOKEN_DIALOG]
-    assert run_token(loaded(plugin)) == 'entered-token'
+    assert await run_token(loaded(plugin)) == 'entered-token'
 
 
-async def test_menu_repicks_a_shared_saved_key_and_resets_to_the_label() -> None:
+async def test_menu_repicks_a_shared_saved_key_and_resets_to_the_label(store: SettingsStore) -> None:
     api_keys.save_key(name='WORK_GOOGLE', value='shared-token')
     plugin = host()
     await activate_quietly(plugin)
@@ -209,10 +210,10 @@ async def test_menu_repicks_a_shared_saved_key_and_resets_to_the_label() -> None
     assert (asked.kind, asked.title) == ('choose', 'Google OAuth access token')
     assert [option.value for option in asked.options] == ['WORK_GOOGLE', 'enter']
     assert settings.current(token_row) == 'WORK_GOOGLE'
-    assert run_token(loaded(plugin)) == 'shared-token'
+    assert await run_token(loaded(plugin)) == 'shared-token'
     assert 'GOOGLE_ACCESS_TOKEN' not in api_keys.load_keys()
     with pytest.raises(ValueError, match='used by google-workspace'):
-        api_keys.rename_key(name='WORK_GOOGLE', new_name='OTHER')
+        api_keys.rename_key(name='WORK_GOOGLE', new_name='OTHER', store=store)
     assert settings.reset(token_row) == 'Google Workspace uses the saved key GOOGLE_ACCESS_TOKEN again.'
     assert load_credentials(account='google-workspace') is None
 
@@ -348,18 +349,18 @@ def test_a_key_deleted_before_saving_the_choice_points_to_google_workspace() -> 
     assert load_credentials(account='google-workspace') is None
 
 
-async def test_an_invalid_saved_choice_fails_closed() -> None:
+async def test_an_invalid_saved_choice_fails_closed(store: SettingsStore) -> None:
     save_credentials(account='google-workspace', value='{"token": ["inline-secret"]}')
     plugin = host()
     assert 'Run /google_workspace again' in await activate_quietly(plugin)
     with pytest.raises(UserError) as error:
-        run_token(loaded(plugin))
+        await run_token(loaded(plugin))
     assert 'inline-secret' not in str(error.value)
     settings = source(plugin)
     assert settings.current(settings.rows()[0]) == '(invalid; Enter to choose again)'
     api_keys.save_key(name='ANY', value='unrelated')
     with pytest.raises(UserError, match='through /google_workspace'):
-        api_keys.rename_key(name='ANY', new_name='OTHER')
+        api_keys.rename_key(name='ANY', new_name='OTHER', store=store)
 
 
 def loader(store: SettingsStore, builtin: Sequence[PluginSettings] = DEFAULT_PLUGINS) -> PluginLoader[None]:
@@ -455,3 +456,17 @@ def test_a_former_declaration_with_its_own_settings_is_kept(tmp_path: Path) -> N
     [entry] = [entry for entry in loader(store).entries() if entry.name == 'google_workspace']
     assert entry.declaration == custom
     assert not entry.builtin
+
+
+async def test_the_token_is_read_off_the_event_loop(monkeypatch: pytest.MonkeyPatch) -> None:
+    on_loop: list[bool] = []
+
+    def access_token() -> str:
+        on_loop.append(threading.current_thread() is threading.main_thread())
+        return 'token'
+
+    monkeypatch.setattr(google_workspace, 'access_token', access_token)
+    plugin = host()
+    assert await activate_quietly(plugin) == ''
+    assert await run_token(loaded(plugin)) == 'token'
+    assert on_loop == [False, False]

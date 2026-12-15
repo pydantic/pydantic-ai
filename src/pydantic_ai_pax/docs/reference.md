@@ -157,11 +157,13 @@ Change these with `/set KEY VALUE`, or open `/set` to browse them. See
 |---|---|
 | Provider API keys, such as `OPENAI_API_KEY` or `ANTHROPIC_API_KEY` | Used by models without an account profile. Shell commands the agent runs do not see them. |
 | `PAX_MODEL` | The model for every turn, above saved and project settings, below `-m` (falls back to `CLAI_MODEL`) |
-| `PAX_NO_SPLASH` | `1` skips the animated startup splash (falls back to `CLAI_NO_SPLASH`) |
+| `PAX_NO_SPLASH` | Any non-empty value, even `0`, skips the animated startup splash (falls back to `CLAI_NO_SPLASH`) |
 | `NO_COLOR` | Also skips the splash |
 | `PAX_BLEEDING_URL` | Where the `main` update channel looks for builds; see [Updating](#updating) (falls back to `CLAI_BLEEDING_URL`) |
 | `PYTHON_DOTENV_DISABLED` | `1` turns off `.env` loading; see [Environment variables](#environment-variables) |
 | `XDG_CONFIG_HOME` | Moves Pax's folder to `$XDG_CONFIG_HOME/pydantic-ai-pax/` (default `~/.config/pydantic-ai-pax/`); an empty or relative value is ignored |
+| `XDG_STATE_HOME` | When absolute, moves Pax's state, such as workspaces, to `$XDG_STATE_HOME/pydantic-ai-pax/` (default `~/.local/state/pydantic-ai-pax/`) |
+| `PAX_KUBERNETES_WARM_POOL`, `PAX_KUBERNETES_NAMESPACE` | The warm pool and namespace of the `kubernetes` sandbox, when not saved in `/keys`; see [Sandboxes](#sandboxes-workspace) (fall back to `CLAI_KUBERNETES_*`) |
 | `VISUAL`, `EDITOR` | The editor `/system_prompt` and other text fields open. On Windows only `/mcp` **JSON Configuration** reads them. Write the value as in a POSIX shell, except that a backslash in a path is kept (`C:\Tools\ed.exe --wait`). Quote a path with spaces. A UNC path (`\\server\share\ed.exe`) works only in single quotes |
 | `BROWSER` | The command sign-ins open their page with, instead of the system's browser, as Python's [`webbrowser`](https://docs.python.org/3/library/webbrowser.html) reads it. On Windows, sign-ins Pax opens itself, such as Logfire's, take a program named without a folder, such as `firefox` or `C:firefox`, from absolute `PATH` directories other than Pax's working directory, and try only the first browser: Pax shows the link if that fails. An MCP server or plugin sign-in through FastMCP starts it without that lookup, and stops when any browser `webbrowser` could try is a program named without a folder, such as `firefox` or `C:firefox`, and its file is in the folder Pax runs in |
 | `LOGFIRE_TOKEN` | A Logfire write token for the `observability` plugin; see [Telemetry](#telemetry-and-references) |
@@ -226,7 +228,7 @@ The startup splash adapts Code Puppy's stdlib-only, alternate-screen Pydantic
 pyramid, with Pax lettering. The persistent `Pax` banner uses `ansi_shadow`.
 Below it, Pax prints its version, or the short commit for a `bleeding` build.
 The splash is disabled for redirected output, CLI arguments, small terminals,
-Windows, `NO_COLOR`, or `PAX_NO_SPLASH=1` (or `CLAI_NO_SPLASH=1`).
+Windows, `NO_COLOR`, or a non-empty `PAX_NO_SPLASH` (or `CLAI_NO_SPLASH`).
 
 ### File access and safety
 
@@ -787,10 +789,10 @@ turn starts and ends; see
 [lifecycle hooks](../PLUGINS.md#lifecycle-hooks-commands-from-settings). It is
 listed as the project plugin `project_hooks` and is off until
 `/plugins enable project_hooks`; unlike a plugin's declaration, any change to
-the table, or to a program inside the project that a list command runs, such
-as `["./scripts/check.sh"]` (a string command is approved as written),
-turns it off until you enable it again (Pax checks such a program each time it
-starts it), and removing the table stops
+the table, or to a file inside the project that a command runs, such as
+`["./scripts/check.sh"]` or `"sh scripts/check.sh"`,
+turns it off until you enable it again (Pax checks such a file each time it
+starts the command), and removing the table stops
 its commands (the listing keeps `project_hooks` until you remove it).
 
 The project file is read-only from inside Pax. `/set KEY VALUE` writes your user
@@ -1245,8 +1247,8 @@ downgrade.
 
 Set `api_key` to the name of a `/keys` entry for a model to use that key instead of
 the provider's environment variable. Only the name is saved; the key stays in `/keys`
-and is read each time the model is built, so deleting or renaming the key in `/keys`
-fails the turn until you pick another. The row
+and is read each time the model is built, so deleting the key in `/keys` fails the
+turn until you pick another, and `/keys` refuses to rename it. The row
 shows when the environment variable, such as `OPENAI_API_KEY`, already supplies a key.
 The plain model's `api_key` also applies to its `@default` account, which uses the
 environment's key; a profile such as `openai@work` keeps its own sign-in unless its
@@ -1610,8 +1612,9 @@ the secret on the command line.
 
 Consumers store a key's name, not its value, and look it up each time they
 connect, so replacing a value in `/keys` updates every consumer and a deleted key
-makes them fail with an error. Renaming a key that a compatible server, OpenRouter, or a
-plugin uses is refused until they are pointed at another key; if a third-party
+makes them fail with an error. Renaming a key that a compatible server, OpenRouter, a hosted
+endpoint login (`/login deepinfra` and the like), a model's `api_key`, or a plugin uses is refused
+until they are pointed at another key; if a third-party
 plugin was removed, run `/keys forget SLOT` to clear its orphaned key slot. Several
 consumers can share one entry: name keys with the conventional variable name for
 the service, such as `LINEAR_API_KEY` or `GITHUB_TOKEN`, and every plugin for that
@@ -1630,7 +1633,8 @@ Key values never appear in the picker or confirmation. Names are labels, not
 exported environment variables. Selecting a saved key stores a reference, not a copy. Discovery and each new
 turn resolve its current value. Replacing a key updates connections that reference
 it. Deleting it makes those connections fail until you restore the same name or
-reconfigure them. Keys referenced by saved connections cannot be renamed. A cross-process lock
+reconfigure them. Keys referenced by saved connections, `/model settings`, or plugin settings
+cannot be renamed. A cross-process lock
 serializes key changes and connection saves so concurrent Pax sessions do not
 overwrite each other's key edits. The lock file contains no credentials.
 
@@ -1762,10 +1766,10 @@ hooks are active, without adding a row to the input area. The animation uses the
 cycle and disappears when work finishes, fails, or is cancelled. It is not part
 of your draft or submitted message. Pax starts compact, below what your shell already
 printed, and grows with the session as output arrives. Until then the terminal keeps its
-own scrolling and text selection, and Ctrl+L forgets the transcript but leaves your
-shell's output above it. A slash command or `!` command run between turns prints the
-conversation so far into the terminal's scrollback, where it stays even after `/clear` or
-`/resume`, and the compact editor comes back below the command's output. Once the
+own scrolling and text selection, and Ctrl+L, `/clear`, and `/resume` clear the screen, your
+shell's output on it included. A slash command or `!` command run between turns prints the
+conversation so far into the terminal's scrollback, where what has scrolled off the screen stays,
+and the compact editor comes back below the command's output. Once the
 session fills the terminal, you change the terminal's width or make it shorter, or a
 command, menu, or question takes over the editor during a turn, or you press Ctrl+O while
 command output is already in the terminal's scrollback, the editor sits below a Termflow live
@@ -3561,8 +3565,7 @@ workspace is another folder, such as an ACP session's or an `--agent` agent's ow
 non-local workspace, or a `Skills` you combine with `coder`'s, keeps the launch
 directory's folders.
 
-Folders that do not exist are skipped. Skills need a local workspace, so they
-are off on Windows. The model sees each skill's name and
+Folders that do not exist are skipped. The model sees each skill's name and
 description and loads the instructions it needs, which tell it the skill's
 directory so it can follow references to `scripts/` or `references/`. Without
 any skills, nothing is added to the prompt and the model gets no extra tool.

@@ -25,7 +25,7 @@ from ._output import (
     run_output_validate_hooks,
 )
 from ._parts_manager import tool_def_ui_visibility
-from ._run_context import AgentDepsT, RunContext, set_current_run_context
+from ._run_context import AgentDepsT, RunContext, _PermissionLayers, set_current_run_context  # pyright: ignore[reportPrivateUsage]
 from .concurrency import AbstractConcurrencyLimiter, get_concurrency_context
 from .exceptions import (
     ApprovalRequired,
@@ -726,6 +726,8 @@ class ToolManager(Generic[AgentDepsT]):
             tool_call_metadata=metadata,
             # Who answered an approval is for that call alone, not the calls a wrapper (`run_code`) dispatches inside it.
             _answered_by=None,
+            # Each call's own: a layer `Permissions` sets for one call must not reach another's units.
+            _permission_layers=_PermissionLayers(),
             partial_output=allow_partial,
         )
 
