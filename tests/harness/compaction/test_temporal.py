@@ -695,6 +695,8 @@ class NestedCompactionWorkflow(PydanticAIWorkflow):
     @workflow.run
     async def run(self) -> list[tuple[list[str], bool]]:
         results: list[tuple[list[str], bool]] = []
+        tiers = TieredCompaction[None](tiers=[ClearToolResults()], target_tokens=1)
+        await agents[0][0].run('continue', capabilities=[tiers])
         for agent, compact in agents:
             messages = (await agent.run('continue', message_history=_history(), compact=compact)).all_messages()
             results.append((_summaries(messages), _has_receipt_part(messages)))
@@ -950,23 +952,35 @@ def _tool_history() -> list[ModelMessage]:
     return messages
 
 
+class _Transcript(AbstractCapability[None]):
+    def compaction_transcript_handle(self) -> str:
+        return 'nested-transcript'
+
+
 _work_log = WorkLog[None](InMemoryWorkLogStore())
 nested_receipt_agents = {
-    'relevance': _agent(
-        'nested_relevance',
-        TieredCompaction(
-            tiers=[
-                RelevanceCompaction(
-                    FunctionModel(_judge_not_needed),
-                    summarizer=_summarizer('relevance'),
-                    target_tokens=3_000,
-                    keep_tokens=10,
-                    receipts=True,
-                )
-            ],
-            target_tokens=1,
-            id='tiers',
-        ),
+    'relevance': Agent(
+        FunctionModel(_respond),
+        name='nested_relevance',
+        deps_type=type(None),
+        capabilities=[
+            _Transcript(),
+            CompactionThreshold(tokens=1),
+            TieredCompaction(
+                tiers=[
+                    RelevanceCompaction(
+                        FunctionModel(_judge_not_needed),
+                        summarizer=_summarizer('relevance'),
+                        target_tokens=3_000,
+                        keep_tokens=10,
+                        receipts=True,
+                    )
+                ],
+                target_tokens=1,
+                id='tiers',
+            ),
+            TemporalDurability[None](activity_config={'start_to_close_timeout': timedelta(seconds=10)}),
+        ],
     ),
     'reset': Agent(
         FunctionModel(_respond),
@@ -989,6 +1003,14 @@ class NestedReceiptsWorkflow(PydanticAIWorkflow):
     @workflow.run
     async def run(self, which: str) -> list[tuple[str, str | None]]:
         messages = (await nested_receipt_agents[which].run('go', message_history=_tool_history())).all_messages()
+        if which == 'relevance':
+            assert any(
+                'nested-transcript' in part.content
+                for message in messages
+                if isinstance(message, ModelRequest)
+                for part in message.parts
+                if isinstance(part, CompactionReceiptPart)
+            )
         return [
             (type(part).__name__, part.capability_id)
             for message in messages

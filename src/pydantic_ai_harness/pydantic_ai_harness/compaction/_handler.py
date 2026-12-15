@@ -16,7 +16,7 @@ from dataclasses import dataclass, replace
 from typing import Any, TypeVar
 
 from pydantic_ai.capabilities import CompactionRequest, CompactionResult
-from pydantic_ai.durable_exec._utils import DurableModel
+from pydantic_ai.durable_exec import context_for_model_request
 from pydantic_ai.exceptions import UsageLimitExceeded
 from pydantic_ai.messages import (
     CompactionPart,
@@ -26,7 +26,7 @@ from pydantic_ai.messages import (
     ModelRequestPart,
     SystemPromptPart,
 )
-from pydantic_ai.models import AbstractModel, Model
+from pydantic_ai.models import AbstractModel
 from pydantic_ai.models.wrapper import WrapperModel
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.usage import RequestUsage, RunUsage
@@ -176,15 +176,6 @@ def is_manual(reason: CompactionReason) -> bool:
     return reason == 'manual'
 
 
-def _durable_model(model: Model) -> DurableModel | None:
-    candidate: Model = model
-    while isinstance(candidate, WrapperModel):
-        if isinstance(candidate, DurableModel):
-            return candidate
-        candidate = candidate.wrapped
-    return None
-
-
 def unwrap_model(model: AbstractModel) -> AbstractModel:
     while isinstance(model, WrapperModel):
         model = model.wrapped
@@ -192,22 +183,8 @@ def unwrap_model(model: AbstractModel) -> AbstractModel:
 
 
 def context_for_compaction(ctx: RunContext[AgentDepsT], request: CompactionRequest) -> RunContext[AgentDepsT]:
-    """The run context as it applies to the request being compacted for.
-
-    Under `ModelFallback`, or another capability that replaced the request's model, the compacted history is for
-    another model than the run's: a summary written with the request's model uses that one, and its settings, and
-    carries the routed model's cross-boundary identifier across durable operations.
-    """
     conversation = request.conversation_request
-    if conversation.model is ctx.model and conversation.settings is ctx.model_settings:
-        return ctx
-    if (durable := _durable_model(conversation.model)) is not None:
-        model_id = durable.durable_model_id
-    elif unwrap_model(conversation.model) is unwrap_model(ctx.model):
-        model_id = ctx.model_id
-    else:
-        model_id = None
-    return replace(ctx, model=conversation.model, model_settings=conversation.settings, _model_id=model_id)
+    return context_for_model_request(ctx, model=conversation.model, model_settings=conversation.settings)
 
 
 def split_standing_prompt(messages: Sequence[ModelMessage]) -> tuple[list[SystemPromptPart], list[ModelMessage]]:
@@ -489,15 +466,6 @@ class NestedUsage:
         """What the nested run counted."""
         return self.usage - self.baseline
 
-    def following(self, ctx: RunContext[Any], *, uncounted: RequestUsage | None = None) -> NestedUsage:
-        """What the nested run counted, on top of the run's usage, for its next request, such as a summary's next chunk.
-
-        Each further request is checked against the run's limits with what the earlier ones spent.
-        """
-        current = nested_usage(ctx, uncounted=uncounted)
-        current.usage.incr(self.spent)
-        return current
-
 
 def nested_usage(ctx: RunContext[Any], *, uncounted: RequestUsage | None = None) -> NestedUsage:
     """Usage for a nested run, such as a summary, to count in, checked against the run's usage limits.
@@ -630,3 +598,13 @@ def sum_usage(usages: Sequence[RequestUsage]) -> RequestUsage:
     for usage in usages:
         total.incr(usage)
     return total
+
+
+@contextmanager
+def untraced() -> Generator[None]:
+    """Suppress nested handlers' compaction spans."""
+    token = _traced.set(True)
+    try:
+        yield
+    finally:
+        _traced.reset(token)

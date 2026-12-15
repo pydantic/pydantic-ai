@@ -65,7 +65,7 @@ class FallbackCompaction(ComposingCompaction[AgentDepsT]):
         return self.fallback_on
 
     async def before_run(self, ctx: RunContext[AgentDepsT]) -> None:
-        self._check_durable_id(ctx)
+        await self._check_durable_id(ctx)
 
     async def compact_history(self, ctx: RunContext[AgentDepsT], request: CompactionRequest) -> CompactionResult | None:
         """The first strategy's compaction that doesn't decline or raise `fallback_on`; a `focus` reaches each one."""

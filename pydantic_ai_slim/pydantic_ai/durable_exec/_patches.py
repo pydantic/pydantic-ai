@@ -1,8 +1,4 @@
-"""Replay patches for code that changes what a durable run records.
-
-Internal, not public API: it can change in any release. It's the entry point for Pydantic AI's own packages, like the
-harness, that gate a change to the durable units a run records.
-"""
+"""Replay patches for code that changes what a durable run records."""
 
 from __future__ import annotations
 

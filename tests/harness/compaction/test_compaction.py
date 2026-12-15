@@ -7657,3 +7657,15 @@ async def test_a_reloaded_history_counts_what_a_tool_loop_compaction_replaced():
         if isinstance(message, ModelRequest) and '__pydantic_ai__' in (message.metadata or {})
     ]
     assert max(compactions.count(run_id) for run_id in compactions) >= 2, 'a run compacted twice'
+
+
+@pytest.mark.parametrize(
+    'strategy',
+    [
+        TieredCompaction[None](tiers=[ClearToolResults()], target_tokens=1, id='cheap'),
+        FallbackCompaction[None]([ClearToolResults()], id='cheap'),
+    ],
+)
+async def test_per_run_cheap_composite_on_callable_backend(strategy: AbstractCapability[None]) -> None:
+    agent = Agent(TestModel(custom_output_text='done'), name='cheap', capabilities=[SerializedContextDurability()])
+    assert (await agent.run('go', capabilities=[strategy])).output == 'done'

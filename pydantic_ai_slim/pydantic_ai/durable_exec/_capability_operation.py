@@ -566,6 +566,17 @@ def _declares_durable_operations(cls: type[AbstractCapability[Any]]) -> bool:
     return declares
 
 
+def has_durable_operations(capability: AbstractCapability[Any], *, ctx: RunContext[Any] | None = None) -> bool:
+    """Whether the capability declares durable operations, or, with `ctx`, has one bound in this run."""
+    if ctx is None:
+        return _declares_durable_operations(type(operation_capability(capability)))
+    return any(
+        durable_operation_dispatch(ctx, capability, name) is not None
+        for capability_id, name in (ctx._durable_operations or {})  # pyright: ignore[reportPrivateUsage]
+        if capability_id == capability.id
+    )
+
+
 def dispatches_as_durable_operation(function: Callable[..., object]) -> bool:
     """Whether `function` is a capability's `@durable_operation` method, bound or bound through one `functools.partial`, that the current run dispatches as its own durable unit."""
     target: object = function

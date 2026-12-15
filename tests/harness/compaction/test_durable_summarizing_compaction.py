@@ -22,6 +22,7 @@ from pydantic_ai.capabilities import (
     CompactionThreshold,
     ModelFallback,
     ResolveModelId,
+    WrapperCapability,
     durable_operation,
 )
 from pydantic_ai.exceptions import ModelAPIError, ModelHTTPError, UserError
@@ -42,7 +43,7 @@ from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.tools import RunContext
-from pydantic_ai.usage import RequestUsage, UsageLimits
+from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
 from pydantic_ai_harness.compaction import (
     ClearToolResults,
     CompactionReceiptPart,
@@ -398,12 +399,25 @@ def _nested_agent(name: str, *capabilities: AbstractCapability[None]) -> Agent[N
     )
 
 
+_strategies: dict[str, tuple[AbstractCapability[None], ...]] = {}
+_agents: dict[str, Agent[None, str]] = {}
+
+
+@pytest.fixture(scope='module', autouse=True)
+def _register_nested_agents() -> None:
+    """Bind the agents before DBOS launches, not during collection on every worker."""
+    for name, strategies in _strategies.items():
+        _agents[name] = _nested_agent(name, *strategies)
+
+
 def _nested_workflow(
-    name: str, agent: Agent[None, str], *, compact: bool = False
+    name: str, *strategies: AbstractCapability[None], compact: bool = False
 ) -> Callable[[], Coroutine[object, object, list[str]]]:
+    _strategies[name] = strategies
+
     @DBOS.workflow(name=name)
     async def run() -> list[str]:
-        result = await agent.run('continue', message_history=_nested_history(), compact=compact)
+        result = await _agents[name].run('continue', message_history=_nested_history(), compact=compact)
         return [
             part.content
             for message in result.all_messages()
@@ -416,147 +430,85 @@ def _nested_workflow(
 
 
 _tiered = _nested_workflow(
-    'nested_tiered',
-    _nested_agent(
-        'nested_tiered',
-        TieredCompaction(tiers=[ClearToolResults(), _summarizer('tier')], target_tokens=1, id='tiers'),
-    ),
+    'nested_tiered', TieredCompaction(tiers=[ClearToolResults(), _summarizer('tier')], target_tokens=1, id='tiers')
 )
-_fallback = _nested_workflow(
-    'nested_fallback',
-    _nested_agent('nested_fallback', FallbackCompaction([_summarizer('chain')], id='chain')),
-)
+_fallback = _nested_workflow('nested_fallback', FallbackCompaction([_summarizer('chain')], id='chain'))
 _tiered_fallback = _nested_workflow(
     'nested_tiered_fallback',
-    _nested_agent(
-        'nested_tiered_fallback',
-        TieredCompaction(
-            tiers=[ClearToolResults(), FallbackCompaction([_summarizer('inner')])], target_tokens=1, id='tiers'
-        ),
+    TieredCompaction(
+        tiers=[ClearToolResults(), FallbackCompaction([_summarizer('inner')])], target_tokens=1, id='tiers'
     ),
 )
 _two_tiers = _nested_workflow(
     'nested_two_tiers',
-    _nested_agent(
-        'nested_two_tiers',
-        TieredCompaction(
-            tiers=[_summarizer('cheap', keep_messages=3), _summarizer('strong')],
-            target_tokens=1,
-            id='tiers',
-        ),
-    ),
+    TieredCompaction(tiers=[_summarizer('cheap', keep_messages=3), _summarizer('strong')], target_tokens=1, id='tiers'),
 )
-_direct = _nested_workflow('direct_summary', _nested_agent('direct_summary', _summarizer('direct')))
-_cheap_tiers_only = _nested_workflow(
-    'cheap_tiers_only',
-    _nested_agent('cheap_tiers_only', TieredCompaction(tiers=[ClearToolResults()], target_tokens=1)),
-)
+_direct = _nested_workflow('direct_summary', _summarizer('direct'))
+_cheap_tiers_only = _nested_workflow('cheap_tiers_only', TieredCompaction(tiers=[ClearToolResults()], target_tokens=1))
 _declining_summarizer = _nested_workflow(
     'declining_summarizer',
-    _nested_agent(
-        'declining_summarizer',
-        TieredCompaction(tiers=[_summarizer('unused', keep_messages=20)], target_tokens=1, id='tiers'),
-    ),
+    TieredCompaction(tiers=[_summarizer('unused', keep_messages=20)], target_tokens=1, id='tiers'),
 )
 _exhausted = _nested_workflow(
-    'exhausted_fallback',
-    _nested_agent('exhausted_fallback', FallbackCompaction([_summarizer('down', fail=True)], id='chain')),
-    compact=True,
+    'exhausted_fallback', FallbackCompaction([_summarizer('down', fail=True)], id='chain'), compact=True
 )
 _local_error = _nested_workflow(
     'local_error_fallback',
-    _nested_agent(
-        'local_error_fallback',
-        FallbackCompaction(
-            [_summarizer('timeout', error=_SummaryTimeout), _summarizer('next')],
-            fallback_on=(_SummaryError,),
-            id='chain',
-        ),
+    FallbackCompaction(
+        [_summarizer('timeout', error=_SummaryTimeout), _summarizer('next')], fallback_on=(_SummaryError,), id='chain'
     ),
 )
 _group_error = _nested_workflow(
     'group_error_fallback',
-    _nested_agent(
-        'group_error_fallback',
-        FallbackCompaction([_all_candidates_down('group'), _summarizer('next')], id='chain'),
-    ),
+    FallbackCompaction([_all_candidates_down('group'), _summarizer('next')], id='chain'),
     compact=True,
 )
 _fallback_around_tiered = _nested_workflow(
     'fallback_around_tiered',
-    _nested_agent(
-        'fallback_around_tiered',
-        FallbackCompaction(
-            [
-                TieredCompaction(tiers=[_summarizer('tier', fail=True)], target_tokens=1),
-                _summarizer('backup'),
-            ],
-            id='outer',
-        ),
+    FallbackCompaction(
+        [TieredCompaction(tiers=[_summarizer('tier', fail=True)], target_tokens=1), _summarizer('backup')], id='outer'
     ),
     compact=True,
 )
 _needs_args = _nested_workflow(
     'needs_args_fallback',
-    _nested_agent(
-        'needs_args_fallback',
-        FallbackCompaction(
-            [_summarizer('odd', error=lambda label: _NeedsArgs(label, 1)), _summarizer('next')],
-            id='chain',
-        ),
-    ),
+    FallbackCompaction([_summarizer('odd', error=lambda label: _NeedsArgs(label, 1)), _summarizer('next')], id='chain'),
     compact=True,
 )
 _unrebuildable = _nested_workflow(
     'unrebuildable_fallback',
-    _nested_agent(
-        'unrebuildable_fallback',
-        FallbackCompaction(
-            [_summarizer('unrebuildable', error=lambda _: _UnrebuildableError(1)), _summarizer('next')],
-            fallback_on=(_UnrebuildableError,),
-            id='chain',
-        ),
+    FallbackCompaction(
+        [_summarizer('unrebuildable', error=lambda _: _UnrebuildableError(1)), _summarizer('next')],
+        fallback_on=(_UnrebuildableError,),
+        id='chain',
     ),
     compact=True,
 )
 _custom_durable_fallback = _nested_workflow(
     'custom_durable_fallback',
-    _nested_agent(
-        'custom_durable_fallback',
-        FallbackCompaction(
-            [
-                _CustomDurableStrategy(label='declined', decline=True),
-                _CustomDurableStrategy(label='failed', fail=True),
-                _CustomDurableStrategy(label='winner'),
-            ],
-            id='chain',
-        ),
+    FallbackCompaction(
+        [
+            _CustomDurableStrategy(label='declined', decline=True),
+            _CustomDurableStrategy(label='failed', fail=True),
+            _CustomDurableStrategy(label='winner'),
+        ],
+        id='chain',
     ),
 )
 _custom_kept_unset = _nested_workflow(
     'custom_kept_unset',
-    _nested_agent(
-        'custom_kept_unset',
-        TieredCompaction(
-            tiers=[_CustomDurableStrategy(label='unset', keep_tail=False, kept_from=None)], target_tokens=1, id='tiers'
-        ),
+    TieredCompaction(
+        tiers=[_CustomDurableStrategy(label='unset', keep_tail=False, kept_from=None)], target_tokens=1, id='tiers'
     ),
 )
 _custom_nothing_kept = _nested_workflow(
     'custom_nothing_kept',
-    _nested_agent(
-        'custom_nothing_kept',
-        TieredCompaction(tiers=[_CustomDurableStrategy(label='none', keep_tail=False)], target_tokens=1, id='tiers'),
-    ),
+    TieredCompaction(tiers=[_CustomDurableStrategy(label='none', keep_tail=False)], target_tokens=1, id='tiers'),
 )
 _anonymous_tiered = _nested_workflow(
-    'anonymous_nested_tiered',
-    _nested_agent('anonymous_nested_tiered', TieredCompaction(tiers=[_summarizer('tier')], target_tokens=1)),
+    'anonymous_nested_tiered', TieredCompaction(tiers=[_summarizer('tier')], target_tokens=1)
 )
-_anonymous_fallback = _nested_workflow(
-    'anonymous_nested_fallback',
-    _nested_agent('anonymous_nested_fallback', FallbackCompaction([_summarizer('chain')])),
-)
+_anonymous_fallback = _nested_workflow('anonymous_nested_fallback', FallbackCompaction([_summarizer('chain')]))
 
 _nested_settings_observed: list[ModelSettings | None] = []
 
@@ -1137,8 +1089,9 @@ async def test_a_later_tier_counts_an_earlier_tiers_spend_once(dbos: DBOS) -> No
     assert _nested_summary_calls == ['costly', 'next']
 
 
+@pytest.mark.parametrize('workflow', [_tiered, _anonymous_tiered])
 async def test_a_workflow_recorded_before_nested_operations_replays_them_inline(
-    dbos: DBOS, monkeypatch: pytest.MonkeyPatch
+    dbos: DBOS, monkeypatch: pytest.MonkeyPatch, workflow: Callable[[], Coroutine[object, object, list[str]]]
 ) -> None:
     """A workflow recorded while nested strategies ran inline keeps that path, so its steps still line up.
 
@@ -1153,7 +1106,9 @@ async def test_a_workflow_recorded_before_nested_operations_replays_them_inline(
     with monkeypatch.context() as patch:
         patch.setattr(DBOS, 'patch_async', before_the_patch)
         with SetWorkflowID(workflow_id):
-            summaries = await _tiered()
+            summaries = await workflow()
+    assert summaries == ['tier summary']
+    assert _nested_summary_calls == ['tier']
     recorded = await dbos.list_workflow_steps_async(workflow_id)
     steps = [step['function_name'] for step in recorded]
     assert not [step for step in steps if '__capability__' in step]
@@ -1162,3 +1117,41 @@ async def test_a_workflow_recorded_before_nested_operations_replays_them_inline(
     assert await handle.get_result() == summaries
     forked = [step['function_name'] for step in await dbos.list_workflow_steps_async(handle.workflow_id)]
     assert forked == steps
+
+
+_per_run_agent = _nested_agent('per_run_cheap')
+
+
+@DBOS.workflow()
+async def _per_run_cheap() -> str:
+    tiers = TieredCompaction[None](tiers=[ClearToolResults()], target_tokens=1, id='cheap')
+    return (await _per_run_agent.run('continue', capabilities=[tiers])).output
+
+
+async def test_per_run_cheap_tiers(dbos: DBOS) -> None:
+    assert await _per_run_cheap() == 'done'
+
+
+class _ExtraOperation(TieredCompaction[None]):
+    @durable_operation('extra')
+    async def extra(self, ctx: RunContext[None]) -> str:
+        return 'extra'
+
+
+async def test_composite_subclass_must_register_its_own_operations() -> None:
+    tiers = _ExtraOperation(tiers=[ClearToolResults()], target_tokens=1)
+    assert not tiers.durable_traits().safe_at_runtime
+    assert tiers.durable_traits().operations_need_id
+    assert await tiers.extra(RunContext(deps=None, model=FunctionModel(_nested_respond), usage=RunUsage())) == 'extra'
+
+
+_wrapped = _nested_workflow(
+    'wrapped_summary',
+    TieredCompaction(tiers=[WrapperCapability(wrapped=_summarizer('wrapped'))], target_tokens=1, id='tiers'),
+)
+
+
+async def test_wrapped_summary_is_recorded(dbos: DBOS) -> None:
+    summaries, operations = await _run_twice(dbos, _wrapped)
+    assert summaries == ['wrapped summary']
+    assert operations == ['wrapped_summary__capability__tiers.compact_strategy']

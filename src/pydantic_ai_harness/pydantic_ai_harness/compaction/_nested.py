@@ -13,8 +13,7 @@ from abc import abstractmethod
 from collections.abc import Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
-from functools import cache
-from typing import Any, ClassVar
+from typing import Any
 
 from typing_extensions import TypeIs
 
@@ -23,10 +22,10 @@ from pydantic_ai.capabilities import (
     CompactionModelRequest,
     CompactionRequest,
     CompactionResult,
+    DurableTraits,
     durable_operation,
 )
-from pydantic_ai.durable_exec._capability_operation import durable_operation_dispatch, get_durable_operation_marker
-from pydantic_ai.durable_exec._patches import replay_patched
+from pydantic_ai.durable_exec import has_durable_operations, replay_patched
 from pydantic_ai.exceptions import (
     AgentRunError,
     UserError,
@@ -142,21 +141,6 @@ def _group_exceptions(error: BaseException) -> list[BaseException]:
     return list(group.exceptions)
 
 
-def _has_durable_operations(strategy: object) -> bool:
-    """Whether *strategy* is a capability with `@durable_operation` methods of its own."""
-    return _declares_durable_operations(type(strategy))
-
-
-@cache
-def _declares_durable_operations(cls: type) -> bool:
-    # Base hooks carry a marker on `AbstractCapability` itself; only methods a class marks count.
-    return issubclass(cls, AbstractCapability) and any(
-        (marker := get_durable_operation_marker(member)) is not None and not marker.base_hook
-        for klass in cls.__mro__
-        for member in vars(klass).values()
-    )
-
-
 def _is_composite(strategy: AbstractCapability[AgentDepsT]) -> TypeIs[ComposingCompaction[AgentDepsT]]:
     # The typed input lets the guard keep the type parameter, which a plain `isinstance` loses to `Unknown`.
     return isinstance(strategy, ComposingCompaction)
@@ -190,9 +174,17 @@ def _restore_result(result: CompactionResult, given: Sequence[ModelMessage]) -> 
 class ComposingCompaction(AbstractCapability[AgentDepsT]):
     """Base of the compaction capabilities that run nested strategies, recording those with durable operations."""
 
-    # Anonymous composites still build under durable execution; `before_run` asks for an `id` only when one
-    # holds a strategy whose operations need recording.
-    _durable_operations_need_id: ClassVar[bool] = False
+    def durable_traits(self) -> DurableTraits:
+        from ._fallback_compaction import FallbackCompaction
+        from ._tiered_compaction import TieredCompaction
+
+        if type(self) not in (TieredCompaction, FallbackCompaction):
+            return super().durable_traits()
+        return DurableTraits(
+            operations_need_id=False,
+            replay_patches=(_NESTED_OPERATIONS_PATCH,),
+            safe_at_runtime=not self._holds_durable_strategy(),
+        )
 
     @abstractmethod
     def _nested_strategies(self) -> Sequence[AbstractCapability[AgentDepsT]]: ...
@@ -203,13 +195,18 @@ class ComposingCompaction(AbstractCapability[AgentDepsT]):
 
     def _holds_durable_strategy(self) -> bool:
         return any(
-            strategy._holds_durable_strategy() if _is_composite(strategy) else _has_durable_operations(strategy)
+            strategy._holds_durable_strategy() if _is_composite(strategy) else has_durable_operations(strategy)
             for strategy in self._nested_strategies()
         )
 
-    def _check_durable_id(self, ctx: RunContext[AgentDepsT]) -> None:
+    async def _check_durable_id(self, ctx: RunContext[AgentDepsT]) -> None:
         """Ask for an `id` when a durable run would record a nested strategy under it and there is none."""
-        if self.id is None and self._holds_durable_strategy() and ctx.durability.active:
+        if (
+            self.id is None
+            and self._holds_durable_strategy()
+            and ctx.durability.active
+            and await replay_patched(ctx, _NESTED_OPERATIONS_PATCH)
+        ):
             name = type(self).__name__
             raise UserError(
                 f'`{name}` holds a strategy with durable operations, such as `SummarizingCompaction`, so under '
@@ -243,8 +240,7 @@ class ComposingCompaction(AbstractCapability[AgentDepsT]):
                 return await strategy.compact_history(ctx, request)
             finally:
                 _route.reset(token)
-        operation = 'summarize_strategy' if _runs_as_summarizer(strategy) else 'compact_strategy'
-        recorded = _has_durable_operations(strategy) and durable_operation_dispatch(ctx, root, operation) is not None
+        recorded = has_durable_operations(strategy) and has_durable_operations(root, ctx=ctx)
         # A run recorded before these operations existed ran the strategy inline, and replays that way.
         if not recorded or not await replay_patched(ctx, _NESTED_OPERATIONS_PATCH):
             return await strategy.compact_history(ctx, request)

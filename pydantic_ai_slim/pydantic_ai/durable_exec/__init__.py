@@ -22,6 +22,7 @@ if TYPE_CHECKING:
         CapabilityOperationParams,
         ModelRequestContextProjection,
         capability_operation_result_type,
+        has_durable_operations,
     )
     from ._codec import IDENTITY_CODEC, JSON_CODEC, DurabilityCodec
     from ._non_retryable import NON_RETRYABLE_ERRORS, is_non_retryable
@@ -63,10 +64,12 @@ if TYPE_CHECKING:
         durable_unit_scope,
     )
     from ._operation_names import DurableOperationNamer, JournalOperationNamer
+    from ._patches import replay_patched
     from ._retry_after import model_error_retry_after
     from ._run_context import DurableRunContext
     from ._spec import DurabilityEngineSpec
     from ._toolset import CallToolResult, DynamicToolsResult, revalidate_function_call
+    from ._utils import context_for_model_request
     from ._workspace import WorkspaceCall, WorkspaceCallParams, WorkspaceCallResult
 
 __all__ = [
@@ -100,6 +103,9 @@ __all__ = [
     'BoundDurableOperation',
     'CacheIdentity',
     'CallToolResult',
+    'has_durable_operations',
+    'context_for_model_request',
+    'replay_patched',
     'capability_operation_result_type',
     'CapabilityMethodDeclaration',
     'CapabilityOperationParams',
@@ -166,6 +172,9 @@ _exports = {
     'BoundDurableOperation': ('._operation_backend', 'BoundDurableOperation'),
     'CacheIdentity': ('._operation', 'CacheIdentity'),
     'CallToolResult': ('._toolset', 'CallToolResult'),
+    'has_durable_operations': ('._capability_operation', 'has_durable_operations'),
+    'context_for_model_request': ('._utils', 'context_for_model_request'),
+    'replay_patched': ('._patches', 'replay_patched'),
     'capability_operation_result_type': ('._capability_operation', 'capability_operation_result_type'),
     'CapabilityMethodDeclaration': ('._capability_operation', 'CapabilityMethodDeclaration'),
     'CapabilityOperationParams': ('._capability_operation', 'CapabilityOperationParams'),

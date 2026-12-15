@@ -1560,7 +1560,9 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         # Engines that create a unit per call accept per-run capabilities, but durable operations bind only when
         # the agent is built, so an unbound one would run in the workflow without being recorded.
         elif names := _type_names(
-            capability for capability in capabilities if self._has_unbound_operations(capability)
+            capability
+            for capability in capabilities
+            if not capability.durable_traits().safe_at_runtime and self._has_unbound_operations(capability)
         ):
             raise UserError(
                 f'{prefix} when they have `@durable_operation` methods the agent did not bind: {names}. '
