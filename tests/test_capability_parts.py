@@ -36,7 +36,6 @@ from pydantic_ai._tool_search import ToolSearchReturnPart
 from pydantic_ai.agent import AbstractAgent
 from pydantic_ai.capabilities import (
     AbstractCapability,
-    Capability,
     CombinedCapability,
     DynamicCapability,
     Hooks,
@@ -2465,68 +2464,6 @@ def test_an_unlowered_wrapper_leaves_a_wrapped_containers_children_at_their_own_
         'plain': OperatorSource(),
         'low': CapabilitySource('low', authority='none'),
     }
-
-
-def _instructions_and_statements(
-    capability: AbstractCapability[Any],
-) -> tuple[list[str | None], list[tuple[InstructionId | None, str | None, Authority]]]:
-    """The instructions the model got, and the lowered instruction blocks stated in history, after one run."""
-    instructions: list[str | None] = []
-
-    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        instructions.append(info.instructions)
-        return ModelResponse(parts=[TextPart('Done.')])
-
-    agent = Agent(FunctionModel(model_fn, profile=INLINE), instructions='Be brief.', capabilities=[capability])
-    history = agent.run_sync('Run the tests.').all_messages()
-    statements: list[tuple[InstructionId | None, str | None, Authority]] = [
-        (part.id, part.content, part.authority)
-        for message in history
-        if isinstance(message, ModelRequest)
-        for part in message.parts
-        if isinstance(part, InstructionDeltaPart)
-    ]
-    return instructions, statements
-
-
-def _children_with_instructions() -> CombinedCapability[Any]:
-    return CombinedCapability[Any](
-        [
-            Capability[Any](id='first', instructions='First note.'),
-            Capability[Any](id='second', instructions='Second note.').with_authority('none'),
-        ]
-    )
-
-
-@pytest.mark.parametrize(
-    'lowered',
-    [
-        pytest.param(
-            lambda: WrapperCapability[Any](_children_with_instructions()).with_authority('user'), id='wrapper'
-        ),
-        pytest.param(
-            lambda: WrapperCapability[Any](_children_with_instructions().with_authority('user')), id='container'
-        ),
-    ],
-)
-def test_a_wrapper_relays_a_wrapped_containers_lowered_instructions(
-    lowered: Callable[[], AbstractCapability[Any]],
-) -> None:
-    """Each lowered child states its own instructions at its own authority, rather than the relay dropping them."""
-    assert _instructions_and_statements(lowered()) == (
-        ['Be brief.'],
-        [
-            (InstructionId(CapabilityInstructionSource('first')), 'First note.', 'user'),
-            (InstructionId(CapabilityInstructionSource('second')), 'Second note.', 'none'),
-        ],
-    )
-
-
-def test_an_unlowered_wrapper_keeps_a_wrapped_containers_instructions_in_the_prefix() -> None:
-    assert _instructions_and_statements(WrapperCapability[Any](_children_with_instructions())) == (
-        ['Be brief.\n\nFirst note.'],
-        [(InstructionId(CapabilityInstructionSource('second')), 'Second note.', 'none')],
-    )
 
 
 @dataclass

@@ -12,13 +12,22 @@ from __future__ import annotations as _annotations
 
 import json
 import warnings
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
 import pytest
 
 from pydantic_ai import Agent, RunContext
-from pydantic_ai.capabilities import Capability, CombinedCapability, Hooks, ModelFallback, PrefixTools
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    Capability,
+    CombinedCapability,
+    Hooks,
+    ModelFallback,
+    PrefixTools,
+    WrapperCapability,
+)
 from pydantic_ai.exceptions import ModelAPIError
 from pydantic_ai.messages import (
     Authority,
@@ -656,6 +665,65 @@ async def test_a_lowered_wrapper_that_replaces_its_childs_instructions_states_it
     assert [(delta.content, delta.authority) for delta in statements(result.all_messages())] == snapshot(
         [('Replaced.', 'user')]
     )
+
+
+def _children_with_instructions() -> CombinedCapability[None]:
+    return CombinedCapability[None](
+        [
+            Capability[None](id='first', instructions='First note.'),
+            Capability[None](id='second', instructions='Second note.').with_authority('none'),
+        ]
+    )
+
+
+async def _run_with(capability: AbstractCapability[None]) -> tuple[Received, list[ModelMessage]]:
+    received = Received()
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        received.instructions.append(info.instructions)
+        return ModelResponse(parts=[TextPart('Done.')])
+
+    agent = Agent(
+        FunctionModel(model_fn, profile=INLINE),
+        deps_type=type(None),
+        instructions='Be brief.',
+        capabilities=[capability],
+    )
+    result = await agent.run('Hi')
+    return received, result.all_messages()
+
+
+@pytest.mark.parametrize(
+    'lowered',
+    [
+        pytest.param(
+            lambda: WrapperCapability[None](_children_with_instructions()).with_authority('user'), id='wrapper'
+        ),
+        pytest.param(
+            lambda: WrapperCapability[None](_children_with_instructions().with_authority('user')), id='container'
+        ),
+    ],
+)
+async def test_a_wrapper_relays_a_wrapped_containers_lowered_instructions(
+    lowered: Callable[[], AbstractCapability[None]],
+):
+    """Each lowered child states its own instructions at its own authority, rather than the relay dropping them."""
+    received, messages = await _run_with(lowered())
+
+    assert received.instructions == ['Be brief.']
+    assert [(delta.id, delta.content, delta.authority) for delta in statements(messages)] == [
+        (InstructionId(CapabilityInstructionSource('first')), 'First note.', 'user'),
+        (InstructionId(CapabilityInstructionSource('second')), 'Second note.', 'none'),
+    ]
+
+
+async def test_an_unlowered_wrapper_keeps_a_wrapped_containers_instructions_in_the_prefix():
+    received, messages = await _run_with(WrapperCapability[None](_children_with_instructions()))
+
+    assert received.instructions == ['Be brief.\n\nFirst note.']
+    assert [(delta.id, delta.content, delta.authority) for delta in statements(messages)] == [
+        (InstructionId(CapabilityInstructionSource('second')), 'Second note.', 'none')
+    ]
 
 
 async def test_an_operator_container_that_writes_its_own_instructions_warns_it_replaces_a_lowered_childs():
