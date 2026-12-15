@@ -56,13 +56,20 @@ SHOWN_CHARS = 1000
 _PLACEHOLDER = re.compile(r'\{(\w+)\}')
 _BATCH_VALUE = re.compile(r'[A-Za-z0-9_ .:/\\@+-]*')
 """What a value filled into the arguments of a `.bat` or `.cmd` program, or of `cmd` itself, may hold on Windows."""
-_INTERPRETER = re.compile(
-    r'(?:(?:ba|da|k|z)?sh|fish|pythonw?[\d.]*|py|node|bun|deno|ruby|perl|php|pwsh|powershell|lua)(?:\.exe)?',
-    re.IGNORECASE,
-)
-"""A program that runs a script it is given, which a pinned project hook runs from a copy."""
-_INLINE = re.compile(r'-\w*[cemp]|-r|--(?:eval|print|command)|-(?:encoded)?command', re.IGNORECASE)
-"""An interpreter option after which no word is a script: inline code or a module, as with `sh -c` or `python -m`."""
+_INTERPRETERS = [
+    (re.compile(name + r'(?:\.exe)?', re.IGNORECASE), re.compile(inline))
+    for name, inline in (
+        (r'(?:ba|da|k|z)?sh|fish', r'-\w*c\w*|--command'),
+        (r'pythonw?[\d.]*|py', r'-\w*[cm]\w*'),
+        (r'node|bun|deno', r'-[ep]|--eval|--print'),
+        (r'ruby|perl', r'-\w*[eE]\w*'),
+        (r'php', r'-[rBRE]'),
+        (r'pwsh|powershell', r'(?i)-(?:c|command|e|ec|encodedcommand)'),
+        (r'lua', r'-e'),
+    )
+]
+"""Programs that run a script they are given, which a pinned project hook runs from a copy, each with the options
+after which no word is a script, as they take inline code or a module, as with `sh -c` or `python -m`."""
 
 HookOutcome = Literal['ok', 'blocked', 'failed', 'timeout']
 
@@ -147,6 +154,26 @@ async def _run(command: str | list[str], *, cwd: Path, stdin: IO[bytes], stderr:
                 await started.wait()
         raise
     return returncode, await anyio.to_thread.run_sync(_read, stderr)
+
+
+def _batch_refusal(command: HookCommand, argv: str | list[str], args: Mapping[str, object]) -> str | None:
+    """Why a `.bat` or `.cmd` program, or `cmd` itself, on Windows cannot take a value filled into `argv`, if it cannot."""
+    # Windows drops trailing dots and spaces from a file name.
+    base = '' if isinstance(argv, str) else ntpath.basename(argv[0].rstrip('. ')).lower()
+    if sys.platform != 'win32' or not (ntpath.splitext(base)[1] in ('.bat', '.cmd') or base in ('cmd', 'cmd.exe')):
+        return None
+    for name in _PLACEHOLDER.findall(' '.join(command.command[1:])):
+        value = args.get(name)
+        if isinstance(value, str) and not _BATCH_VALUE.fullmatch(value):
+            return (
+                f'The hook cannot take these arguments: {argv[0]} takes only ASCII letters, digits,'
+                f' spaces and _-.:/\\@+ in a filled value, and {{{name}}} has others.'
+            )
+    return None
+
+
+class _Unpinned(Exception):
+    """Why a pinned command cannot run from a copy."""
 
 
 def _copy(file: Path, contents: bytes, root: Path, copies: Path) -> Path:
@@ -263,7 +290,7 @@ class HooksPlugin(Plugin[HooksSettings, DepsT]):
             else nullcontext(INVALID_SPAN)
         )
         with span_context as span:
-            copies = None if self.root is None else state_dir() / 'hooks' / uuid4().hex
+            copies = state_dir() / 'hooks' / uuid4().hex if self.root is not None and command.pin else None
             try:
                 checked = await self._checked(command, argv, copies, args=args or {}, event=event)
                 done = (
@@ -296,21 +323,16 @@ class HooksPlugin(Plugin[HooksSettings, DepsT]):
         Like an argument the OS cannot take, a refusal stops a `before_tool` call, so editing a guard does not skip it.
         """
         refused: HookOutcome = 'blocked' if event == 'before_tool' else 'failed'
-        # Windows drops trailing dots and spaces from a file name.
-        base = '' if isinstance(argv, str) else ntpath.basename(argv[0].rstrip('. ')).lower()
-        if sys.platform == 'win32' and (ntpath.splitext(base)[1] in ('.bat', '.cmd') or base in ('cmd', 'cmd.exe')):
-            for name in _PLACEHOLDER.findall(' '.join(command.command[1:])):
-                value = args.get(name)
-                if isinstance(value, str) and not _BATCH_VALUE.fullmatch(value):
-                    return HookRun(
-                        outcome=refused,
-                        stderr=f'The hook cannot take these arguments: {argv[0]} takes only ASCII letters, digits,'
-                        f' spaces and _-.:/\\@+ in a filled value, and {{{name}}} has others.',
-                    )
-        if self.root is None or copies is None:
-            return argv
+        if (batch := _batch_refusal(command, argv, args)) is not None:
+            return HookRun(outcome=refused, stderr=batch)
+        if self.root is None:
+            return (
+                HookRun(outcome=refused, stderr="pin works only in a project's hooks table.") if command.pin else argv
+            )
         try:
             checked = await anyio.to_thread.run_sync(self._verified, command, argv, self.root, copies)
+        except _Unpinned as exc:
+            return HookRun(outcome=refused, stderr=f'The hook is pinned, but {exc}.')
         except OSError as exc:
             return HookRun(outcome=refused, stderr=f'The hook could not be copied to run: {exc}')
         if not isinstance(checked, Path):
@@ -321,11 +343,11 @@ class HooksPlugin(Plugin[HooksSettings, DepsT]):
         )
 
     def _verified(
-        self, command: HookCommand, argv: str | list[str], root: Path, copies: Path
+        self, command: HookCommand, argv: str | list[str], root: Path, copies: Path | None
     ) -> Path | str | list[str]:
         """The first project file `command`, run as `argv`, runs without the contents `/plugins enable` approved.
 
-        Else what to run, by `_pinned`. A word the tool call filled is the call's, such as a file it edits, so only
+        Else what to run, by `_pinned` when pinned, with `copies` set. A word the tool call filled is the call's, such as a file it edits, so only
         words left as written count.
         """
         configured = command.command
@@ -341,33 +363,38 @@ class HooksPlugin(Plugin[HooksSettings, DepsT]):
             if self.store is None or self.store.approved_sha256(path, HOOKS_FACTORY) != digest:
                 return path
             approved[path] = contents
-        return argv if isinstance(argv, str) or not command.pin else self._pinned(command, argv, approved, root, copies)
+        return argv if isinstance(argv, str) or copies is None else self._pinned(command, argv, approved, root, copies)
 
     def _pinned(
         self, command: HookCommand, argv: list[str], approved: Mapping[Path, bytes], root: Path, copies: Path
     ) -> Path | list[str]:
         """`argv` running its program or script from a copy of the `approved` bytes, so a later write does not run.
 
-        The script is an `_INTERPRETER` program's first word as written naming an approved file, before any `_INLINE`
-        option, and `_copy` puts the copy in the new folder `copies`. A script whose approved file was missing at the
-        check is returned to refuse.
+        The script is an `_INTERPRETERS` program's first word as written naming an approved file, before an option
+        taking inline code, and `_copy` puts the copy in the new folder `copies`. A script whose approved file was
+        missing at the check is returned to refuse; with nothing to pin, or a symlink, `_Unpinned` is raised.
         """
         if Path(argv[0]) in approved:
             index, path = 0, Path(argv[0])
         elif index := self._script(command.command[1:], argv):
             path = self.host.directory / argv[index]
         else:
-            return argv
+            raise _Unpinned('it runs no project program or script Pax can copy')
         if path not in approved:
             return path
+        if path.is_symlink():
+            # A copy of a link's folder is not its target's, where an interpreter would look for imports.
+            raise _Unpinned(f'{path} is a symlink: pin the file it points to')
         return [*argv[:index], str(_copy(path, approved[path], root, copies)), *argv[index + 1 :]]
 
     def _script(self, written: Sequence[str], argv: list[str]) -> int:
-        """The index in `argv` of the approved script its `_INTERPRETER` program runs, as `_pinned` says; else 0."""
-        if not _INTERPRETER.fullmatch(ntpath.basename(argv[0])):
+        """The index in `argv` of the approved script its `_INTERPRETERS` program runs, as `_pinned` says; else 0."""
+        name = ntpath.basename(argv[0])
+        inline = next((inline for program, inline in _INTERPRETERS if program.fullmatch(name)), None)
+        if inline is None:
             return 0
         for index, (word, run) in enumerate(zip(written, argv[1:]), 1):
-            if _INLINE.fullmatch(word):
+            if inline.fullmatch(word):
                 return 0
             path = self.host.directory / word
             if word == run and self.store is not None and self.store.approved_sha256(path, HOOKS_FACTORY) is not None:

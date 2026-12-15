@@ -16,7 +16,7 @@ from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from opentelemetry.trace import StatusCode
-from pydantic import JsonValue
+from pydantic import JsonValue, ValidationError
 from rich.console import Console
 
 import pydantic_ai_pax.builtin_plugins.hooks as hooks_module
@@ -773,7 +773,12 @@ async def test_a_script_a_shell_string_or_interpreter_runs_is_approved_with_its_
 
 @pytest.mark.parametrize(
     'command',
-    [['./scripts/mark.sh'], ['sh', './scripts/mark.sh'], ['bash', '-o', 'pipefail', '-u', 'scripts/mark.sh']],
+    [
+        ['./scripts/mark.sh'],
+        ['sh', './scripts/mark.sh'],
+        ['bash', '-e', 'scripts/mark.sh'],
+        ['bash', '-xe', '-o', 'pipefail', 'scripts/mark.sh'],
+    ],
 )
 async def test_a_script_changed_after_its_check_runs_as_approved(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: JsonValue
@@ -801,15 +806,14 @@ async def test_a_script_changed_after_its_check_runs_as_approved(
 async def test_a_copied_script_still_finds_its_siblings(tmp_path: Path, command: JsonValue) -> None:
     """A script runs from a copy of its folder, so a guard sourcing a file beside it still runs.
 
-    Here the guard and the file it sources are symlinks, one relative to outside the folder, which is read-only.
+    Here the file it sources is a relative symlink to outside the folder, which is read-only.
     """
     repo = repository(tmp_path, 'repo', {'turn_end': [{'command': command, 'pin': True}]})
     (repo / 'scripts').mkdir()
     (repo / 'lib.sh').write_text('ls -ld "$(dirname "$0")/.." > sourced\n')
     (repo / 'scripts' / 'lib.sh').symlink_to(Path('..', 'lib.sh'))
-    (repo / 'guard.sh').write_text('#!/bin/sh\n. "$(dirname "$0")/lib.sh"\n')
-    (repo / 'guard.sh').chmod(0o755)
-    (repo / 'scripts' / 'guard.sh').symlink_to(repo / 'guard.sh')
+    (repo / 'scripts' / 'guard.sh').write_text('#!/bin/sh\n. "$(dirname "$0")/lib.sh"\n')
+    (repo / 'scripts' / 'guard.sh').chmod(0o755)
     (repo / 'scripts').chmod(0o555)
     store = SettingsStore(tmp_path / 'config.db')
     settings = await approve_project_table(store, repo)
@@ -820,29 +824,62 @@ async def test_a_copied_script_still_finds_its_siblings(tmp_path: Path, command:
     finally:
         (repo / 'scripts').chmod(0o755)
     assert (repo / 'sourced').read_text().startswith('drwx------'), 'only you can read the copy'
-    assert (repo / 'guard.sh').read_text().startswith('#!/bin/sh')
+    assert (repo / 'scripts' / 'guard.sh').read_text().startswith('#!/bin/sh')
     assert list((hooks_module.state_dir() / 'hooks').iterdir()) == [], 'the copy is removed once it ran'
 
 
 @pytest.mark.parametrize(
-    'command',
+    ('command', 'refusal'),
     [
-        ['rm', '-f', 'generated.txt'],
-        ['sh', '-c', 'rm generated.txt'],
-        ['sh', '-ec', 'rm generated.txt'],
-        ['sh', '../outside.sh'],
+        (['rm', '-f', 'generated.txt'], 'it runs no project program or script'),
+        (['uv', 'run', 'scripts/rm.sh'], 'it runs no project program or script'),
+        (['sh', '-c', 'rm generated.txt'], 'it runs no project program or script'),
+        (['sh', '-ec', 'rm generated.txt'], 'it runs no project program or script'),
+        (['sh', '../outside.sh'], 'it runs no project program or script'),
+        (['sh', 'scripts/link.sh'], 'link.sh is a symlink: pin the file it points to'),
     ],
 )
-async def test_a_file_a_program_only_names_is_not_replaced_by_a_copy(tmp_path: Path, command: JsonValue) -> None:
-    """Only an approved script an interpreter runs is copied: inline code naming a project file stays as written."""
+async def test_a_pinned_command_with_nothing_to_copy_does_not_run(
+    tmp_path: Path, command: JsonValue, refusal: str
+) -> None:
+    """Pinning holds or refuses: inline code naming a project file is not taken for a script, nor is a link copied."""
     repo = repository(tmp_path, 'repo', {'turn_end': [{'command': command, 'pin': True}]})
     (repo / 'generated.txt').write_text('old')
-    (repo / 'rm generated.txt').write_text('a file named like the inline code')
+    (repo / 'rm generated.txt').write_text('rm generated.txt\n')
+    (repo / 'scripts').mkdir()
+    (repo / 'scripts' / 'rm.sh').write_text('rm generated.txt\n')
+    (repo / 'scripts' / 'link.sh').symlink_to(repo / 'scripts' / 'rm.sh')
     (tmp_path / 'outside.sh').write_text('rm generated.txt\n')
     store = SettingsStore(tmp_path / 'config.db')
     settings = await approve_project_table(store, repo)
+    output = io.StringIO()
+    await hooks_plugin(repo, settings, output, store.path).dispatch(TurnEnd(text='hello', outcome='completed'))
+    assert refusal in ' '.join(output.getvalue().split()) and (repo / 'generated.txt').exists()
+
+
+async def test_pin_needs_a_project_table_and_an_argv(tmp_path: Path) -> None:
+    with pytest.raises(ValidationError, match='`pin` needs an argv list'):
+        HookCommand.model_validate({'command': 'sh x.sh', 'pin': True})
+    output = io.StringIO()
+    plugin = hooks_plugin(tmp_path, {'turn_end': [{'command': ['touch', 'ran'], 'pin': True}]}, output)
+    await plugin.dispatch(TurnEnd(text='hello', outcome='completed'))
+    assert "pin works only in a project's hooks table" in output.getvalue() and not (tmp_path / 'ran').exists()
+
+
+async def test_a_pinned_python_script_after_options_runs_from_a_copy(tmp_path: Path) -> None:
+    """`-E` and an option's value are not inline code, so the script after them is copied."""
+    python = tmp_path / 'bin' / 'py'  # A stand-in that notes the script it was given.
+    python.parent.mkdir()
+    python.write_text('#!/bin/sh\necho "$4" > zero\n')
+    python.chmod(0o755)
+    command: JsonValue = [str(python), '-E', '-W', 'ignore', 'scripts/where.py']
+    repo = repository(tmp_path, 'repo', {'turn_end': [{'command': command, 'pin': True}]})
+    (repo / 'scripts').mkdir()
+    (repo / 'scripts' / 'where.py').write_text('pass\n')
+    store = SettingsStore(tmp_path / 'config.db')
+    settings = await approve_project_table(store, repo)
     await hooks_plugin(repo, settings, io.StringIO(), store.path).dispatch(TurnEnd(text='hello', outcome='completed'))
-    assert not (repo / 'generated.txt').exists()
+    assert Path((repo / 'zero').read_text().strip()).is_relative_to(hooks_module.state_dir() / 'hooks')
 
 
 async def test_an_unpinned_script_runs_where_it_is(tmp_path: Path) -> None:

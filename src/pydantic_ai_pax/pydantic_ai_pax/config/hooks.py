@@ -78,7 +78,14 @@ class HookCommand(BaseModel):
     """Seconds before the command is stopped and reported as failed."""
     pin: bool = False
     """In a project's table, run an argv's program or interpreter script from a private copy of the bytes approved,
-    so a write landing just before the start does not run; the script's `$0` or `__file__` is then the copy's path."""
+    so a write landing just before the start does not run; the script's `$0` or `__file__` is then the copy's path.
+    A pinned command with nothing to copy does not run."""
+
+    @model_validator(mode='after')
+    def _pin_only_an_argv(self) -> 'HookCommand':
+        if self.pin and isinstance(self.command, str):
+            raise ValueError('`pin` needs an argv list `command`, not a shell string')
+        return self
 
 
 class HookTable(BaseModel):
