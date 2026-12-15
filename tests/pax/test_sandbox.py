@@ -1201,17 +1201,22 @@ async def test_an_attach_still_running_is_shared_and_closed(
 
     monkeypatch.setattr(provider, 'reopen', blocked_reopen)
     ref = WorkspaceRef(provider='fake', id='sbx-9')
-    held = plugin_of(load(checkout)).sandbox(ref)
+    plugin = plugin_of(load(checkout))
+    held = plugin.sandbox(ref)
     lock = _WatchedLock()
     monkeypatch.setattr(held, '_opening', lock)
+
+    async def end_session() -> None:
+        await plugin.on_session_end(SessionEnd(reason='exit'))
+
     async with anyio.create_task_group() as tg:
         tg.start_soon(held.attach)
         assert await to_thread.run_sync(reopening.wait, READINESS_WAIT_TIMEOUT)
-        tg.start_soon(held.attach if second == 'attach' else held.close)
+        tg.start_soon(held.attach if second == 'attach' else end_session)
         assert await to_thread.run_sync(lock.contended.wait, READINESS_WAIT_TIMEOUT)
         release.set()
     if second == 'attach':
-        await held.close()
+        await end_session()
     assert provider.reopened == provider.closed == [ref]
 
 

@@ -586,8 +586,14 @@ async def test_computer_use_reads_the_key_store_off_the_event_loop(checkout: Pat
     await plugin.computer_use_command(['on'])
     await anyio.wait_all_tasks_blocked()
     assert len(linked.links) == 1
-    assert linked.key_reads_on_loop == [False] * 4
+    # A Pax resuming the conversation reopens the sandbox in the watch link's mint, which a turn starts.
+    resumed_loaded = load(checkout, Transcript(messages=[*plugin.host.conversation.messages]))
+    await resumed_loaded.dispatch(TurnStart(text='go'))
+    await anyio.wait_all_tasks_blocked()
+    assert len(linked.links) == 2 and len(linked.reopened) == 2
+    assert linked.key_reads_on_loop == [False] * 6
     await plugin.on_session_end(SessionEnd(reason='exit'))
+    await plugin_of(resumed_loaded).on_session_end(SessionEnd(reason='exit'))
 
 
 async def test_delete_stops_a_link_still_coming(checkout: Path, linked: LinkedProvider) -> None:
