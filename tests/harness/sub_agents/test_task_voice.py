@@ -665,6 +665,28 @@ class TestSubAgentsTaskAuthorityUser:
         await parent.run('Go.')
         assert rendered(seen[0]) == [('user', TASK)]
 
+    @pytest.mark.parametrize('listener_sets_it', [False, True])
+    async def test_the_delegate_unit_carries_task_authority_only_when_a_listener_set_it(
+        self, listener_sets_it: bool
+    ) -> None:
+        # A recorded input without the key must stay what an input is, so an in-flight run replays against it.
+        @dataclass
+        class OnTheUsersBehalf(AbstractCapability[object]):
+            @on_event(TaskAssignedEvent)
+            async def assigned(self, ctx: RunContext[object], event: TaskAssignedEvent) -> None:
+                event.task_authority = 'user'
+
+        child = Agent(scripted(lambda messages: text('child done')), name='cleaner')
+        durability = RecordingDurability()
+        listeners = [OnTheUsersBehalf()] if listener_sets_it else []
+        parent = Agent(delegating(), name='durable', capabilities=[controlled(SubAgent(child)), *listeners, durability])
+        await parent.run('Go.')
+        [(_, arguments, *_)] = [key for name, key in durability.calls if name.endswith('.delegate')]
+        assert isinstance(arguments, dict)
+        base = {'agent_name', 'task', 'model', 'spec', 'level', 'managed'}
+        assert set(arguments) == (base | {'task_authority'} if listener_sets_it else base)
+        assert arguments.get('task_authority') == ('user' if listener_sets_it else None)
+
 
 def judging_child(
     *, capabilities: list[AbstractCapability[object]], tool: str, after: Callable[[], Awaitable[None]]

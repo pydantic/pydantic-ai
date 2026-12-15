@@ -870,12 +870,18 @@ class SubAgents(AbstractCapability[AgentDepsT]):
         spec: DynamicAgentSpec | None,
         level: int,
         managed: bool = False,
-        task_authority: TaskAuthority | None = None,
+        **overrides: TaskAuthority,
     ) -> RecordedDelegation:
-        """Run a delegation in a durable unit of its own, so recovery reuses its result."""
+        """Run a delegation in a durable unit of its own, so recovery reuses its result.
+
+        A `task_authority` a listener set arrives as an override, so a delegation that sets none records the same
+        input as before it existed, and an input recorded without it replays as the sub-agent's own.
+        """
         toolset = self._run_toolset if self._per_run else self._toolset
         assert toolset is not None, 'Only a capability with delegates offers the delegate tool.'
-        return await toolset._run_recorded(ctx, agent_name, task, model, spec, level, managed, task_authority)  # pyright: ignore[reportPrivateUsage]
+        return await toolset._run_recorded(
+            ctx, agent_name, task, model, spec, level, managed, overrides.get('task_authority')
+        )  # pyright: ignore[reportPrivateUsage]
 
     @classmethod
     def get_serialization_name(cls) -> str | None:

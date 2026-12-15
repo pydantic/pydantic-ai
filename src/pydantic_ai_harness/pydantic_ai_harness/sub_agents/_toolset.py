@@ -397,13 +397,11 @@ class RecordedDelegation:
     outcome: DelegationOutcome = 'ok'
 
 
-RecordDelegation = Callable[
-    [RunContext[Any], str, str, str | None, DynamicAgentSpec | None, int, bool, TaskAuthority | None],
-    Awaitable[RecordedDelegation],
-]
+RecordDelegation = Callable[..., Awaitable[RecordedDelegation]]
 """Runs one delegation in a durable unit of its own: context, agent name, task, model key, created agent's spec, the
-delegating run's level in its delegation tree, whether it is a task, under an owner's usage rules, and the authority
-its task carries when a listener set it, else `None` for the sub-agent's own."""
+delegating run's level in its delegation tree, whether it is a task, under an owner's usage rules, and a
+`task_authority` keyword only when a listener changed the one the sub-agent has, so the unit's input is unchanged
+otherwise."""
 
 
 @dataclass(frozen=True)
@@ -1068,7 +1066,8 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
             return None
         created = self._created.get(ctx.run_id or '', {}).get(agent_name)
         spec = created[0] if created else None
-        recorded = await record(ctx, agent_name, task, key, spec, _depth.get(), managed, task_authority)
+        overrides = {} if task_authority is None else {'task_authority': task_authority}
+        recorded = await record(ctx, agent_name, task, key, spec, _depth.get(), managed, **overrides)
         cause = ModelRetry(recorded.output) if recorded.retry else None
         return _Ended(outcome=recorded.outcome, output=recorded.output, cause=cause)
 
@@ -1328,6 +1327,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
     ) -> str:
         """Run a local task and report how it settled as task events."""
         # A listener may have changed how much authority the task carries, such as for text the user sent.
+        changed = start.task_authority if start.task_authority != sub_agent.task_authority else None
         sub_agent = replace(sub_agent, task_authority=start.task_authority)
         telemetry = self._telemetry(ctx)
         link = LocalTaskLink(owner=owner, record=record, can_ask=start.can_ask_questions, telemetry=telemetry)
@@ -1335,7 +1335,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         task_id, agent_name = record.id, record.agent_name
         async with reporting_settlement(owner, record):
             ended = await self._delegate_recorded(
-                ctx, agent_name, record.prompt, key, managed=True, task_authority=start.task_authority
+                ctx, agent_name, record.prompt, key, managed=True, task_authority=changed
             )
             if ended is not None:
                 # The unit has no task record, so the task's outcome is recorded here, without the model, which the
