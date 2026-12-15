@@ -97,8 +97,10 @@ from pydantic_ai_pax.plugins import (
     CommandEnd,
     ConversationChanged,
     ConversationDeleted,
+    HistoryReplaced,
     InstallProgress,
     MessageDelivery,
+    PluginError,
     QueuedInput,
     Renderer,
     SessionEndReason,
@@ -111,7 +113,7 @@ from pydantic_ai_pax.plugins import (
     bare_screen,
 )
 from pydantic_ai_pax.plugins.compatibility import agent_included, agent_yielded
-from pydantic_ai_pax.plugins.loader import PluginError, SessionPlugins
+from pydantic_ai_pax.plugins.loader import SessionPlugins
 from pydantic_ai_pax.plugins.menus import SettingsMenu
 from pydantic_ai_pax.plugins.process_plugins import LiveRuntime, handling
 from pydantic_ai_pax.runtime import image_codec
@@ -395,7 +397,7 @@ async def _trust_command(session: Session[DepsT, OutputT], process: PaxProcess[D
 async def _delete_conversation_files(event: ConversationDeleted, *, settings_database: Path, workspace: Path) -> None:
     """Delete a conversation's work logs and `/diffs` checkpoint ref, whether or not their plugins are loaded."""
     await delete_work_logs(settings_database.with_name(WORK_LOGS), event.conversation_id)
-    for folder in {event.workspace, event.repository, workspace}:
+    for folder in {event.directory, event.repository, workspace}:
         if folder is not None:
             await delete_checkpoint(folder, event.conversation_id)
 
@@ -810,6 +812,7 @@ def create_shell(
         refresh_cost=lambda: _refresh_status_cost(status, session.messages, session),
     )
     session.on_change = footer.changed
+    session.on_history_replaced = lambda: loader.fire(HistoryReplaced(conversation_id=session.conversation_id))
     updates.report = lambda: loader.fire if loader.handles(InstallProgress) else None
     # Only a page has no terminal to watch uv in; elsewhere uv keeps drawing its progress there.
     updates.capture = lambda: web_serving(loader) is not None
@@ -1503,6 +1506,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         child.tool_retries = self.session.tool_retries
         child.instructions = self.session.instructions
         child.trust = self.session.trust
+        child.resolve_trust = self.session.resolve_trust
         child.folder_trust = self.session.folder_trust
         child.track_write_diffs(self.session.write_diff_entries())
         child.agent_folder = self.session.agent_folder
@@ -2572,16 +2576,14 @@ def _report_muted(text: str, console: Console) -> None:
 
 async def _execute_command(commands: Commands, text: str, *, console: Console) -> CommandEnd:
     """Run a command and show its result; the caller tells plugins, outside the scope that Esc cancels."""
-    ended = CommandEnd(text=text)
     try:
         result = await commands.execute_async(text)
         # The echoed command already ends in a blank line; a menu closed without changes adds nothing.
-        if not is_silent(result):
-            ended.output = result
-            console.print(linkify_text(terminal_plain_text(result)), highlight=False)
-            console.print()
+        if is_silent(result):
+            return CommandEnd(text=text)
+        console.print(linkify_text(terminal_plain_text(result)), highlight=False)
+        console.print()
     except Exception as exc:  # noqa: BLE001 -- command failures must not exit the interactive shell.
-        ended.error = exc
         console.print(
             terminal_plain_text(redact_echoed_header_value(str(exc))),
             style=theme.color(theme.ERROR),
@@ -2589,7 +2591,8 @@ async def _execute_command(commands: Commands, text: str, *, console: Console) -
             highlight=False,
         )
         console.print()
-    return ended
+        return CommandEnd(text=text, error=exc)
+    return CommandEnd(text=text, output=result)
 
 
 def _select_default(context: CommandContext, model: str) -> bool:

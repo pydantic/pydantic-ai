@@ -409,9 +409,11 @@ works in a subfolder. Agent Skills, your own skill
 folders included, stay out of the skill catalog: the model lists them with `list_skills` and
 reads one with `load_skill`, as tool output, and a skill's `/command` sends it after your command
 line as the repository's data. The read-only Review specialist keeps the authority
-for the directory it is sent to. Agent folders do not check it yet, and load as before in both
-cases. A `/workspace` conversation works in the sandbox's own workspace, which does not take the
-decision yet.
+for the directory it is sent to. A project MCP server you accepted with `/mcp trust accept` is capped at the folder's authority,
+whatever its own `authority` setting asks for: in an untrusted folder, Pax lowers its capability to `'none'`
+(see [How much a server is trusted](../PLUGINS.md#how-much-a-server-is-trusted)). Agent folders do not check it yet,
+and load as before in both cases. A `/workspace` conversation works in the sandbox's own workspace,
+which does not take the decision yet.
 
 ### Code in a trusted folder that is not yours
 
@@ -660,8 +662,8 @@ run right away instead of queueing:
   `/auto-compact`, and the `/google_workspace` settings menu.
 - Read-only status commands: `/help` (with or without arguments), `/usage`,
   `/cost`, `/forks`, `/cd`, `/workspace`, `/trust`, `/project` (and
-  `/project list`), `/config` (and `/config show`), `/workspaces` (and
-  `/workspaces list`), and bare sign-in status commands (`/linear`, `/day_ai`,
+  `/project list`), `/config` (and `/config show`), `/worktrees` (and
+  `/worktrees list`), and bare sign-in status commands (`/linear`, `/day_ai`,
   `/notion`, `/posthog`, `/logfire`, `/logfire_mcp`, `/ordinal`).
 - Quick controls (with or without arguments): `/theme`, `/spinner`, `/timers`,
   `/effort`, `/fast`, `/web`, `/permissions`, `/plan`, `/input`, and
@@ -1548,8 +1550,8 @@ machine, set `accounts.list` and `models.chains`, with `/set` or in [project set
 - A chain here runs as `chain:NAME`, is listed in `/model`, and replaces a saved chain of the same name.
   Change or delete it in the setting, not the picker. Its models name accounts as any model does, so
   `openai-codex@work:gpt-6-astra` and `openai-codex@*:gpt-6-astra` pick one account or the pool.
-- A sub-agent picks its account the same way: a **Delegate models** entry names a model on an account, a
-  pool, or a chain from either place ([Delegate models](#delegate-models-and-review-directory)).
+- A sub-agent picks its account the same way: a **Sub-agent models** entry names a model on an account, a
+  pool, or a chain from either place ([Sub-agent models](#sub-agent-models-and-review-directory)).
 
 ### Long subscription retry waits
 
@@ -1672,8 +1674,8 @@ When there is no price data (a local model, `openrouter` and compatible-server m
 does not list, or an unreleased model), the cost cell reads `unknown` rather
 than zero, the line under the table names the model, and only the cost total
 excludes those responses. Their requests and tokens remain in the usage totals. Cost is shown to four decimal places; a nonzero amount below that
-reads `<$0.0001`. There is no spending cap here; use the agent's `UsageLimits`
-for that.
+reads `<$0.0001`. There is no spending cap here; the built-in `spend_limits` plugin
+adds one, per run or per conversation (see [Built-in plugins at a glance](#built-in-plugins-at-a-glance)).
 
 `run.request_limit` caps the model requests of one prompt, its delegated tasks'
 included. The last request the limit allows asks the model to answer with what it
@@ -3186,13 +3188,13 @@ Compaction replaces older messages with a summary, or drops them, so an exact de
 path, a value, or a decision can leave the conversation. Saved sessions still hold the originals:
 each turn's steps are recorded before the next compaction.
 
-In Pax's default setup, the built-in `coder` plugin's `session_recall` (on by default) already
+In Pax's default setup, the built-in `coder` plugin's `conversation_search` (on by default) already
 searches both the current conversation's saved steps and earlier sessions in the same repository.
-When `coder` or its `session_recall` is off (for example, when you want current-conversation-only
+When `coder` or its `conversation_search` is off (for example, when you want current-conversation-only
 search without cross-session recall), setting `search_history` to `true` (in
 `/plugins configure compaction`) gives the model harness
 [`ConversationSearch`](../../../docs/harness/conversation-search.md)'s `search_conversation_history`
-tool and its instruction line over this conversation's records only. While `coder`'s `session_recall`,
+tool and its instruction line over this conversation's records only. While `coder`'s `conversation_search`,
 another plugin, or a supplied agent already binds `ConversationSearch`, `compaction` yields to it and
 `search_history` has no effect.
 
@@ -3206,7 +3208,7 @@ before.
 
 When active, the tool and its instruction line are part of every request, whether or not the
 conversation has compacted yet, so turning `search_history` on or off changes the requests that
-follow (while `coder`'s `session_recall` is on, toggling `search_history` leaves requests unchanged).
+follow (while `coder`'s `conversation_search` is on, toggling `search_history` leaves requests unchanged).
 It is off by default. A turn that runs more than eight steps keeps only its latest eight checkpoints,
 so what that turn said in earlier steps and then compacted within the same turn may not be found.
 
@@ -3381,7 +3383,7 @@ you cancel waits for your next prompt.
 Task rows use the selected `/theme`: foreground and background modes, running
 activity, and failures each have their own role colour.
 
-#### Delegate models and review directory
+#### Sub-agent models and review directory
 
 With **Sub-agents** on and a saved model besides the active one, `delegate_task` takes an optional `model` argument,
 and the model can pick any model `/model` lists, by its `/model` name (`anthropic:claude-haiku-5-5`,
@@ -3389,9 +3391,9 @@ and the model can pick any model `/model` lists, by its `/model` name (`anthropi
 setting for this. Omitting `model` keeps the delegate's existing default, and with no other saved model nothing changes. A
 sub-agent sends its task and any files it reads to the provider of the model it runs on. The
 list is read when Pax starts or the plugin reloads, in name order, so it changes only when your saved models
-do: `/reload` after `/model add` offers a new one. It carries no descriptions; use **Delegate models** for those.
+do: `/reload` after `/model add` offers a new one. It carries no descriptions; use **Sub-agent models** for those.
 
-To offer named choices of your own instead, or to restrict which models delegation can use, configure **Delegate models**
+To offer named choices of your own instead, or to restrict which models delegation can use, configure **Sub-agent models**
 in `/plugins configure coder`. A configured mapping replaces the `/model` list. An empty mapping uses the saved
 `/model` list, or keeps model inheritance unchanged when no other model is saved. Each entry names a model
 (`PROVIDER[@ACCOUNT]:MODEL`) or saved chain, with an optional description and model settings:
@@ -4225,7 +4227,7 @@ on exit, Pax warns and offers the existing Git cleanup prompt instead. If Git
 metadata cannot be read to prepare a registered command, Pax keeps the checkout
 and reports the error. `.pax/settings.json` cannot set `worktree_remove_commands`;
 Pax refuses to start if it does. Automatic removal and
-`/workspaces destroy` continue to use Git.
+`/worktrees destroy` continue to use Git.
 
 When you no longer need the checkout, use Git's own cleanup commands from your
 original repository root. Without `--force`, Git refuses to remove a dirty worktree:
@@ -4465,7 +4467,7 @@ shell startup files, run later outside the wrapper. The
 It needs the `bwrap` command (the `bubblewrap` package) and user namespaces, which some containers turn off.
 `/workspace bubblewrap` refuses on other systems and without `bwrap`. If `bwrap` goes missing later, or cannot
 start, each command fails and says why, rather than running unwrapped; on a system other than Linux, the turn
-fails, and so does a `!` line. The setting is the `sandbox` plugin's `bubblewrap`, saved for every session on this machine; a Pax
+fails, and so does a `!` line. The setting is the `workspace` plugin's `bubblewrap`, saved for every session on this machine; a Pax
 build that predates it ignores it.
 
 ### Computer use: `/computer-use`
@@ -4782,8 +4784,8 @@ in PowerShell; Pax does not provide repository context or skills there yet.
 [Conversation Search](../../../docs/harness/conversation-search.md) (`search_conversation_history`)
 scoped to the current conversation and earlier unarchived saved sessions in the same repository
 (including verified linked and removed worktrees) or directory outside Git, so the model can recall
-turns compaction dropped or prior decisions without reaching other repositories. While **Session
-recall** (`session_recall`, on by default) is unsaved, earlier sessions are restricted to those held
+turns compaction dropped or prior decisions without reaching other repositories. While **Conversation
+search** (`conversation_search`, saved as `session_recall`; on by default) is unsaved, earlier sessions are restricted to those held
 with the current model (excluding imported sessions whose model is unknown); saving `true` in
 `/plugins configure coder` searches across all models in the repository, and `false` turns recall off.
 Pax sends every tool, MCP tool, and output tool that leaves `strict` unset with strict mode off,
@@ -4812,6 +4814,13 @@ The built-in `refinement` plugin adds `/refine` and `/reflect`:
 - `/reflect` asks the model to inspect friction in this session (and earlier saved sessions in this repository when `search_conversation_history` is available) and propose concrete `AGENTS.md` / `CLAUDE.md`, skill, hook, or plugin edits, waiting for your approval before changing any file. Add words to focus on a topic, such as `/reflect why the tests flaked`. It also runs in a fresh session to reflect across earlier saved sessions in the same repository.
 The built-in `memory` plugin, off until `/plugins enable memory`, lets the model keep notes that
 later sessions in the same project recall; see [Memory across sessions](#memory-across-sessions).
+The disabled built-in `advisor` gives the model an `advisor` tool to consult a second model you
+choose, usually a stronger one. `/plugins enable advisor` opens its settings menu, where you name the
+model as in `/model`; Pax builds it each prompt from your saved keys, sign-ins, accounts, and chains,
+with its saved `/model settings`.
+The advisor usually sees only the question the model writes for it, which goes to the advisor
+model's provider. Its requests count toward `run.request_limit` but not toward `/cost`; see
+[`advisor`](../PLUGINS.md#advisor-consult-a-second-model).
 Other harness capabilities are not listed in `/plugins`; add one on purpose with
 `/plugins add`, see [other harness capabilities](../PLUGINS.md#other-harness-capabilities).
 The disabled built-in `google_workspace` connects Gmail, Calendar, and Drive with a
@@ -4824,6 +4833,13 @@ Logfire, tools, and a key picked from `/keys`, never stored in plugin settings;
 otherwise browser sign-in, which also signs new users up and works over SSH:
 `/logfire login`). Reopen it with `/plugins configure logfire_mcp`; see
 [Logfire](../PLUGINS.md#logfire-query-your-telemetry).
+The disabled built-in `spend_limits` stops a run or a conversation once it has spent the
+budget you set, such as `{"budgets": [{"usd": "2", "window": "run"}]}`, and shows each
+budget's spend in the status row (`spend: run $0.0125/$2.0000`). It keeps its counters in
+memory, one set per live session, so it offers `run` and `conversation` windows and refuses `day`,
+`month` and `total`; a conversation reopened in a new live session counts from zero. A delegated
+task is not charged to the budget of the prompt that started it; see
+[`spend_limits`](../PLUGINS.md#spend_limits-a-budget-per-run-or-conversation).
 Hosted integrations such as `github`, `slack`, `linear`, `logfire_mcp`, and
 `web_search`, and the `cdp_browser`, `browser`, and `macroscope` plugins, load on demand: the model
 sees one catalog line for each enabled one and loads its tools with `load_capability`
@@ -4856,7 +4872,9 @@ loads them by the server's description. Switch off **On demand**
 repository's Claude Code-style `.mcp.json` (or `.pax/mcp_servers.json`) loads
 once you review it and run `/mcp trust accept`. See
 [Connect MCP servers](../PLUGINS.md#connect-mcp-servers) for storage, secrets, OAuth,
-and project trust. `/plugins disable mcp` removes the command and tools. In the
+and project trust. A server's `authority` setting lowers how much the model trusts what it adds;
+a project file's servers never get more than their folder's trust allows, see
+[How much a server is trusted](../PLUGINS.md#how-much-a-server-is-trusted). `/plugins disable mcp` removes the command and tools. In the
 web UI, bare `/mcp` opens the Settings window's MCP servers section, which lists
 the servers and runs the same form and subcommands in the page.
 
@@ -5264,7 +5282,7 @@ Earlier versions gave every agent the session's folder when it had no workspace;
 Pax sets up that workspace as it sets up its own, also for an agent a launcher passes to `chat()`: when it is the
 agent's first workspace, works in the launch directory, has an `id` (the default `'local_workspace'`, not
 `id=None`) and isn't inside a wrapper of the agent's, [`/workspace bubblewrap`](#bubblewrap-workspace-bubblewrap) wraps
-it (under `--agent`, load its plugin with `-x sandbox`). If it also leaves `authority` at its default, your [trust
+it (under `--agent`, load its plugin with `-x workspace`). If it also leaves `authority` at its default, your [trust
 answer](#folder-trust) sets its authority and Pax lowers the same untrusted paths (vendored code, submodules,
 `workspace.untrusted_paths`), beneath any `path_authority=` entry you set; an `authority=` below `'operator'` is
 kept as you wrote it, with neither. Its commands get only `PATH`, `HOME`, the locale and the `env=` you pass, never
@@ -5280,7 +5298,7 @@ with [`Coder`](https://pydantic.dev/docs/ai/harness/coder/) (for example,
 its `shell` tool to `root`: `Coder`'s file tools stay inside `root` (unless you pass
 `unrestricted_filesystem=True`), while its `shell` tool runs unrestricted commands on
 your machine as you and can reach paths outside `root`. Pax does not add a sandbox around
-supplied agents. `-x sandbox` enables `/workspace PROVIDER` and lets you resume a sandboxed
+supplied agents. `-x workspace` enables `/workspace PROVIDER` and lets you resume a sandboxed
 conversation; it does not isolate a fresh run. When you need confinement, give the agent a
 [sandbox workspace](https://pydantic.dev/docs/ai/core-concepts/workspace/#supported-workspaces)
 for isolation, add [`Permissions`](https://pydantic.dev/docs/ai/harness/permissions/)
@@ -5301,7 +5319,7 @@ Your answer then sets that workspace's authority.
 See [Folder trust](#folder-trust).
 
 To give the agent some of Pax's plugins, name them with `-x`, as in
-`pax --agent my_agents:reviewer -x sandbox -x observability`, in the terminal, with `-p`,
+`pax --agent my_agents:reviewer -x workspace -x observability`, in the terminal, with `-p`,
 or with `--web` (which also loads `web`). Then only those plugins load, whether enabled or
 not: nothing else does, and the stock `coder` and `ask_user` plugins load only if you name
 them. Plugin names work as for [`-x`](#plugins-for-one-launch): an unknown one fails before
@@ -5461,7 +5479,7 @@ What it serves:
   fallback chains apply. `run.permissions` (always `read-only`), `run.code_mode`,
   `run.speculative_code_mode`, `run.tool_retries`, `display.*`, `input.*`, and `sessions.*` do not.
 - **Plugins follow `pax plugins` for capabilities and model providers**: saved declarations, drop-in
-  plugins, and `-x` / `--plugin` launches load per ACP session with `host.workspace` set to the
+  plugins, and `-x` / `--plugin` launches load per ACP session with `host.directory` set to the
   folder the client opened (`session.cwd`). Their `get_capabilities()` and `get_model_providers()`
   apply, and `on_session_start` / `on_session_end` fire when each session opens and closes.
   Terminal and shell-owned surfaces do not apply: `ask_user` and `project_hooks` are skipped (and

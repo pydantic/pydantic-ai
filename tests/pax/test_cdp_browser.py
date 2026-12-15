@@ -82,7 +82,7 @@ def _host(
             console=Console(file=io.StringIO()),
             settings=settings or {},
             setting=read_setting,
-            workspace=(lambda: workspace) if workspace is not None else Path.cwd,
+            directory=(lambda: workspace) if workspace is not None else Path.cwd,
         )
     return PluginHost[None](
         name='cdp_browser',

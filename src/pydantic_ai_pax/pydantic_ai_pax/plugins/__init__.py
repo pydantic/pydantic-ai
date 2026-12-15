@@ -13,7 +13,8 @@ from typing import TYPE_CHECKING, ClassVar, Generic, Literal, Never, Protocol, S
 from uuid import uuid4
 
 from anyio import to_thread
-from pydantic import BaseModel, ConfigDict, JsonValue, TypeAdapter, ValidationError
+from pydantic import AliasChoices, BaseModel, ConfigDict, JsonValue, TypeAdapter, ValidationError
+from pydantic.fields import FieldInfo
 from rich.console import Console, RenderableType
 from termflow.tui.completion import CompleteEvent, Completion, Document
 from typing_extensions import TypeVar as DefaultTypeVar, deprecated, get_original_bases
@@ -35,6 +36,7 @@ from pydantic_ai_pax.commands import Command, Commands
 from pydantic_ai_pax.config.plugin_requirements import Requirements, declared_requirements
 from pydantic_ai_pax.models import LOGIN_ALIASES, LOGINS, PAX_PROVIDERS
 from pydantic_ai_pax.plugins.menus import (
+    NOT_SET,
     Action,
     ChoicePreview,
     CloseMenu,
@@ -56,11 +58,13 @@ from pydantic_ai_pax.ui.rendering.spinners import Spinner, build_spinner
 from pydantic_ai_pax.ui.rendering.status import Status, StatusLink, StatusSegment
 
 if TYPE_CHECKING:
-    from pydantic_ai_pax.config.api_keys import KeyReference, SavedKey, resolve_key
+    from pydantic_ai_pax.config.api_keys import KeyReference, SavedKey, prompt_api_key, resolve_key, save_key
     from pydantic_ai_pax.mcp.tokens import OAuthSignIn
     from pydantic_ai_pax.pkce import PKCESignIn, PublicClient
     from pydantic_ai_pax.plugins.keys import KeySlot, browser_sign_in, choose_key
     from pydantic_ai_pax.plugins.sign_in import (
+        SIGNING_IN,
+        SUBCOMMANDS,
         SignInMethod,
         SignInRequiredError,
         is_signed_in,
@@ -75,6 +79,9 @@ if TYPE_CHECKING:
 
 __all__ = (
     'COMPLETION_LIMIT',
+    'NOT_SET',
+    'SIGNING_IN',
+    'SUBCOMMANDS',
     'AccountUsage',
     'Action',
     'AuxiliaryUsage',
@@ -95,6 +102,7 @@ __all__ = (
     'ForkInfo',
     'ForkStatus',
     'FullScreen',
+    'HistoryReplaced',
     'HostEvent',
     'InstallProgress',
     'KeyReference',
@@ -113,12 +121,14 @@ __all__ = (
     'PanelView',
     'Plugin',
     'PluginCatalog',
+    'PluginError',
     'PluginHost',
     'PluginInfo',
     'PluginLoadFailed',
     'PluginLogin',
     'PluginOrigin',
     'PluginScope',
+    'PluginSettingsError',
     'PluginStatus',
     'PublicClient',
     'QueuedInput',
@@ -160,9 +170,11 @@ __all__ = (
     'is_signed_in',
     'load_plugin',
     'prepare_plugin',
+    'prompt_api_key',
     'read_line',
     'resolve_key',
     'run_subcommand',
+    'save_key',
     'sign_in_command',
     'sign_in_now',
     'sign_in_subcommands',
@@ -178,6 +190,24 @@ SessionEndReason = Literal['exit', 'eof', 'error']
 SessionStartReason = Literal['startup', 'enabled', 'reloaded', 'requested']
 TurnOutcome = Literal['completed', 'failed', 'cancelled']
 ConversationDeletedReason = Literal['deleted', 'reused']
+
+
+class PluginError(Exception):
+    """A plugin failed while loading or while handling an event."""
+
+    def __init__(self, plugin: str, error: BaseException) -> None:
+        """Name the plugin so the user knows which one to fix."""
+        super().__init__(f'Plugin {plugin!r}: {type(error).__name__}: {error}')
+        self.plugin = plugin
+        self.error = error
+
+
+class PluginSettingsError(PluginError, ValueError):
+    """A plugin rejected its settings while activating, so `/plugins add` does not save them.
+
+    A usage error, like other `ValueError`s from a command, so its message, which can quote a pasted secret, is
+    not recorded as a handled error.
+    """
 
 
 class Conversation(Protocol):
@@ -257,14 +287,14 @@ class Conversation(Protocol):
         """
         ...
 
-    async def resume(self, conversation_id: str, *, allow_other_workspace: bool = False) -> str:
+    async def resume(self, conversation_id: str, *, allow_other_directory: bool = False) -> str:
         """Switch to a saved conversation and show its history, as `/resume ID` does, and return the notice to show.
 
         Only restores the saved history: nothing runs and no tool is replayed. Call it between
         turns, such as from `on_session_start` or a command. It raises `RuntimeError` during a run,
         `LookupError` for an unknown ID, and `ValueError` for a conversation saved in another
         directory, when persistence is not configured, or when another live session of this Pax holds
-        it. `allow_other_workspace=True` continues a conversation saved in another directory in this one
+        it. `allow_other_directory=True` continues a conversation saved in another directory in this one
         instead, as confirming it in the `/resume` browser does. A conversation still running in another
         process is not taken over: a fork of it is resumed, and the notice says so.
         `on_conversation_changed` follows when the conversation or its title changed.
@@ -416,7 +446,7 @@ class PluginCatalog(Protocol):
     goes through the prompt, with `PluginHost.send_input`, as does a settings menu that is not declared
     (`/plugins configure NAME`).
     Changes run one at a time, each waiting for one in progress, so never await one from a plugin's
-    own `on_session_start` or `on_session_end`, which a change runs.
+    own `on_session_start` or `on_session_end`, which a change runs. A change naming no plugin raises `LookupError`.
     """
 
     def listing(self) -> list[PluginInfo]:
@@ -508,7 +538,7 @@ class LiveSession(Protocol):
         ...
 
     @property
-    def workspace(self) -> Path:
+    def directory(self) -> Path:
         """The directory the session works in."""
         ...
 
@@ -643,7 +673,11 @@ class LiveSessions(Protocol):
         ...
 
     def get(self, live_id: str, /) -> LiveSession:
-        """The live session with this `LiveSession.id`; raises `LookupError` when none is live."""
+        """The live session with this `LiveSession.id`; raises `LookupError` when none is live.
+
+        A session still loading is found, so plugins handling its moments can reach it, though `listing`
+        leaves it out and `close` refuses it until it has loaded.
+        """
         ...
 
     def current(self) -> LiveSession | None:
@@ -664,8 +698,8 @@ class LiveSessions(Protocol):
         """
         ...
 
-    async def new(self, *, workspace: Path | None = None) -> LiveSession:
-        """A new live session with a new conversation, in `workspace`, by default the directory Pax started in.
+    async def new(self, *, directory: Path | None = None) -> LiveSession:
+        """A new live session with a new conversation, in `directory`, by default the directory Pax started in.
 
         Do not await it from `on_session_start`: the new session waits for the plugins still loading.
         """
@@ -854,12 +888,12 @@ class Transcript:
         """The `model` given at construction."""
         return self.model
 
-    async def resume(self, conversation_id: str, *, allow_other_workspace: bool = False) -> str:
+    async def resume(self, conversation_id: str, *, allow_other_directory: bool = False) -> str:
         """An in-memory transcript has no saved conversations to switch to."""
         raise LookupError(f'No saved session: {conversation_id}')
 
 
-@dataclass(kw_only=True)
+@dataclass(frozen=True, kw_only=True)
 class SessionStart:
     """Pax is ready for prompts. Each plugin receives this every time it loads; `reason` says why."""
 
@@ -881,7 +915,7 @@ class SessionStart:
     """
 
 
-@dataclass(kw_only=True)
+@dataclass(frozen=True, kw_only=True)
 class ConversationChanged:
     """The shell switched to another conversation, or the current one got a new title.
 
@@ -908,13 +942,24 @@ class ConversationDeleted:
     conversation_id: str
     reason: ConversationDeletedReason = 'deleted'
     """`'deleted'` when a saved conversation was deleted; `'reused'` when a new conversation claimed an unused ID."""
-    workspace: Path | None = None
-    """The deleted conversation's workspace, or the claiming session's for `'reused'`. `None` if unknown."""
+    directory: Path | None = None
+    """The deleted conversation's directory, or the claiming session's for `'reused'`. `None` if unknown."""
     repository: Path | None = None
     """The deleted conversation's common Git directory as saved, which outlives a removed worktree. `None` if unknown."""
 
 
-@dataclass(kw_only=True)
+@dataclass(frozen=True, kw_only=True)
+class HistoryReplaced:
+    """The current conversation's saved history changed other than by a turn adding to its end.
+
+    Fires after `/compact`, a turn whose compaction replaced older messages, the terminal's rewind, a terminal `!`
+    line, and any other `Conversation.commit_messages`.
+    """
+
+    conversation_id: str
+
+
+@dataclass(frozen=True, kw_only=True)
 class CommandEnd:
     """A `/command` finished, typed at the prompt or entered with `PluginHost.send_input`.
 
@@ -991,7 +1036,7 @@ class InstallProgress:
     """The line uv printed, for `output`."""
 
 
-@dataclass(kw_only=True)
+@dataclass(frozen=True, kw_only=True)
 class PluginLoadFailed:
     """A plugin failed to load; delivered to loaded plugins after startup loading finishes."""
 
@@ -1047,7 +1092,7 @@ class TranscriptSelection:
         return self.block.part.content[self.start : self.end]
 
 
-@dataclass(kw_only=True)
+@dataclass(frozen=True, kw_only=True)
 class SessionEnd:
     """Pax is quitting, or this plugin is being unloaded."""
 
@@ -1074,7 +1119,7 @@ class TurnStart:
         self.cancel_reason = reason
 
 
-@dataclass(kw_only=True)
+@dataclass(frozen=True, kw_only=True)
 class TurnEnd:
     """The turn finished. `result` is set when it completed, `error` when it failed."""
 
@@ -1232,6 +1277,7 @@ HostEvent = (
     | TurnEnd
     | ConversationChanged
     | ConversationDeleted
+    | HistoryReplaced
     | CommandEnd
     | PluginLoadFailed
     | TaskProgress
@@ -1301,7 +1347,7 @@ class PluginHost(Generic[DepsT]):
         setting: Callable[[str], JsonValue] | None = None,
         plugins: PluginCatalog | None = None,
         tasks: Callable[[], TaskCatalog | None] = lambda: None,
-        workspace: Callable[[], Path] = Path.cwd,
+        directory: Callable[[], Path] = Path.cwd,
         live: LiveSessions | None = None,
         default_model: Callable[[], Awaitable[Model | str | None]] | None = None,
         default_model_name: Callable[[], Awaitable[str | None]] | None = None,
@@ -1322,7 +1368,7 @@ class PluginHost(Generic[DepsT]):
         session's and the process's full idle checks; see the methods and properties of the same names.
         `commands` is the shell's registry, or a function returning it, read on each `complete` and `command_menu`; `sessions` its saved
         conversations; `setting` reads its settings, as the method of the same name does; `plugins`
-        is what `/plugins` manages; `tasks` returns what `/tasks` shows, and `workspace` the session's
+        is what `/plugins` manages; `tasks` returns what `/tasks` shows, and `directory` the session's
         directory, each read each time, as the properties of the same names are. `live` is given to a
         process-scoped plugin's host only. `default_model` resolves the model a new session starts with,
         and `default_model_name` names it without building it. `composer` answers `ask_in_composer`, and `append_to_draft` and `transcript_blocks` back the methods of the same names.
@@ -1364,7 +1410,7 @@ class PluginHost(Generic[DepsT]):
         self.plugins = plugins
         """The plugins `/plugins` manages; `None` on a host built outside the loader, such as in a test."""
         self._tasks = tasks
-        self._workspace = workspace
+        self._directory = directory
         self._default_model = default_model
         self._default_model_name = default_model_name
         self._resolve_model = resolve_model
@@ -1375,7 +1421,7 @@ class PluginHost(Generic[DepsT]):
         self.live = live
         """Every live session of this Pax, for a plugin with `scope = 'process'`; `None` for any other.
 
-        Such a plugin is built once for the whole process. Its host's `session_id`, `workspace`, `tasks`,
+        Such a plugin is built once for the whole process. Its host's `session_id`, `directory`, `tasks`,
         `plugins`, `setting`, `send_input`, `submit_prompt`, `append_to_draft`, `transcript_blocks`, `wake`, `can_wake`, `idle`,
         `interrupt`, `full_screen`, `ask_in_composer`, `resolve_model`, and `model_settings` follow `live.current()`,
         the session whose moment, command, or run is being handled, else the session that loaded it. `console`,
@@ -1406,14 +1452,23 @@ class PluginHost(Generic[DepsT]):
         return self._model_settings(name) if self._model_settings is not None else None
 
     @property
-    def workspace(self) -> Path:
-        """The directory this session works in: where its runs' tools work and its project files are read.
+    def directory(self) -> Path:
+        """The directory this session works in: where its runs' tools start and its project files are read.
 
         Use it instead of the process's working directory, which Pax does not change after startup,
         and pass it as `cwd=` to a subprocess. Under `pax --web` each session has its own. A host
         built outside the shell, such as in a test, has the current directory.
         """
-        return self._workspace()
+        return self._directory()
+
+    # TODO(1.0): remove.
+    @property
+    @deprecated(
+        '`PluginHost.workspace` is deprecated, use `PluginHost.directory`.', category=PydanticAIDeprecationWarning
+    )
+    def workspace(self) -> Path:
+        """Deprecated alias of `directory`."""
+        return self.directory
 
     @property
     def tasks(self) -> TaskCatalog | None:
@@ -1695,9 +1750,17 @@ def _as_model(argument: object) -> type[BaseModel] | None:
     return argument if isinstance(argument, type) and issubclass(argument, BaseModel) else None
 
 
+def _alias_choices(info: FieldInfo) -> list[str]:
+    """A field's plain-string `AliasChoices`, such as a renamed setting's old saved key."""
+    choices = info.validation_alias.choices if isinstance(info.validation_alias, AliasChoices) else []
+    return [choice for choice in choices if isinstance(choice, str)]
+
+
 def _validate_requires(model: type[BaseModel], requires: Mapping[str, Iterable[str]]) -> Requirements:
     declared = declared_requirements(requires)
-    known = {name for key, info in model.model_fields.items() for name in (key, info.alias) if name}
+    known = {
+        name for key, info in model.model_fields.items() for name in (key, info.alias, *_alias_choices(info)) if name
+    }
     unknown = declared.keys() - known
     if unknown:
         raise ValueError(f'{model.__name__} has no setting {", ".join(sorted(unknown))} to require features for.')
@@ -1735,11 +1798,18 @@ class Plugin(Generic[SettingsT, DepsT]):
     """
 
     def __init_subclass__(cls, **kwargs: object) -> None:
-        """Record the settings model named in `Plugin[SettingsModel, ...]` and validate `requires`."""
+        """Record the settings model named in `Plugin[SettingsModel, ...]`, and validate it, `scope`, and `requires`."""
         super().__init_subclass__(**kwargs)
-        settings = _as_model(_settings_argument(cls))
+        argument = _settings_argument(cls)
+        settings = _as_model(argument)
         if settings is not None:
             cls.settings_type = settings
+        elif not isinstance(argument, TypeVar):
+            raise TypeError(
+                f'{cls.__name__} settings must be a pydantic `BaseModel`, not {getattr(argument, "__name__", argument)}.'
+            )
+        if cls.scope not in get_args(PluginScope):
+            raise ValueError(f"{cls.__name__}.scope must be 'session' or 'process', not {cls.scope!r}.")
         if cls.requires and (settings is not None or not getattr(cls, '__parameters__', ())):
             _validate_requires(cls.settings_type, cls.requires)
         # TODO(1.0): stop calling a subclass's `configure` override and drop this.
@@ -1877,6 +1947,9 @@ class Plugin(Generic[SettingsT, DepsT]):
     async def on_conversation_deleted(self, event: ConversationDeleted) -> None:
         """A saved conversation was deleted, or a new conversation claimed an explicit unused ID."""
 
+    async def on_history_replaced(self, event: HistoryReplaced) -> None:
+        """The current conversation's saved history changed other than by a turn adding to its end."""
+
     async def on_command_end(self, event: CommandEnd) -> None:
         """A `/command` finished, with the text the shell showed for it."""
 
@@ -1908,6 +1981,7 @@ _HANDLERS: dict[type[HostEvent], str] = {
     TurnEnd: 'on_turn_end',
     ConversationChanged: 'on_conversation_changed',
     ConversationDeleted: 'on_conversation_deleted',
+    HistoryReplaced: 'on_history_replaced',
     CommandEnd: 'on_command_end',
     PluginLoadFailed: 'on_plugin_load_failed',
     TaskProgress: 'on_task_progress',
@@ -1924,6 +1998,8 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     'OAuthSignIn': ('pydantic_ai_pax.mcp.tokens', 'OAuthSignIn'),
     'PKCESignIn': ('pydantic_ai_pax.pkce', 'PKCESignIn'),
     'PublicClient': ('pydantic_ai_pax.pkce', 'PublicClient'),
+    'SIGNING_IN': ('pydantic_ai_pax.plugins.sign_in', 'SIGNING_IN'),
+    'SUBCOMMANDS': ('pydantic_ai_pax.plugins.sign_in', 'SUBCOMMANDS'),
     'SavedKey': ('pydantic_ai_pax.config.api_keys', 'SavedKey'),
     'SignInMethod': ('pydantic_ai_pax.plugins.sign_in', 'SignInMethod'),
     'SignInRequiredError': ('pydantic_ai_pax.plugins.sign_in', 'SignInRequiredError'),
@@ -1931,9 +2007,11 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     'browser_sign_in': ('pydantic_ai_pax.plugins.keys', 'browser_sign_in'),
     'choose_key': ('pydantic_ai_pax.plugins.keys', 'choose_key'),
     'is_signed_in': ('pydantic_ai_pax.plugins.sign_in', 'is_signed_in'),
+    'prompt_api_key': ('pydantic_ai_pax.config.api_keys', 'prompt_api_key'),
     'read_line': ('pydantic_ai_pax.ui.prompt.line_input', 'read_line'),
     'resolve_key': ('pydantic_ai_pax.config.api_keys', 'resolve_key'),
     'run_subcommand': ('pydantic_ai_pax.plugins.sign_in', 'run_subcommand'),
+    'save_key': ('pydantic_ai_pax.config.api_keys', 'save_key'),
     'sign_in_command': ('pydantic_ai_pax.plugins.sign_in', 'sign_in_command'),
     'sign_in_now': ('pydantic_ai_pax.plugins.sign_in', 'sign_in_now'),
     'sign_in_subcommands': ('pydantic_ai_pax.plugins.sign_in', 'sign_in_subcommands'),

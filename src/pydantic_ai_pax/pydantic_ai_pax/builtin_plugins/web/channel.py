@@ -133,7 +133,7 @@ class SessionChannel:
         sessions = self.session.sessions
         return Snapshot(
             session=SessionInfo(
-                id=conversation.conversation_id, title=conversation.title, workspace=str(self.session.workspace)
+                id=conversation.conversation_id, title=conversation.title, workspace=str(self.session.directory)
             ),
             items=items,
             running=self.running,
@@ -200,6 +200,9 @@ class SessionChannel:
         if queue != self._queue_sent:
             self._queue_sent = queue
             self.publish(QueueChanged(queue=queue))
+
+    def publish_snapshot(self) -> None:
+        self.service.hub.publish_session(self.snapshot(), session=self.id)
 
     def publish_status(self) -> None:
         self._status_sent = time.monotonic()
@@ -388,8 +391,6 @@ class SessionChannel:
         except (ValueError, RuntimeError):
             await conversation.commit_messages(messages)
             raise
-        finally:
-            self.service.hub.publish_session(self.snapshot(), session=self.id)
 
     def switch(self, key: Switch, on: bool) -> None:
         """Flip a run switch as `/set` typed at the prompt does; a running turn keeps the tools it started with."""
@@ -408,7 +409,7 @@ class SessionChannel:
 
     async def files(self, query: str) -> list[CompletionInfo]:
         """The files and folders in the session's folder that best match `query`, the text after an `@`."""
-        return await self.service.files.find(self.session.workspace, query)
+        return await self.service.files.find(self.session.directory, query)
 
     def answer(self, request_id: str, answers: Sequence[AskUserAnswer] | None) -> None:
         """Answer one of the session's open questions, or decline it with `None`."""

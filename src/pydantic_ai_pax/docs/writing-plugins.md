@@ -96,19 +96,19 @@ contributes nothing:
 | `get_side_panels()` | pages the web UI shows beside the conversation |
 | `settings_menu()` | the settings menu `/plugins` opens, declared so any surface can show it |
 | `configure()` | opens the declared menu; call it, but overriding it is deprecated and ignored from 1.0 |
-| `on_session_start` / `on_session_end` / `on_turn_start` / `on_turn_end` / `on_conversation_changed` / `on_conversation_deleted` / `on_command_end` / `on_plugin_load_failed` / `on_task_progress` / `on_fork_end` / `on_install_progress` / `on_transcript_selection` | handlers for Pax's own moments |
+| `on_session_start` / `on_session_end` / `on_turn_start` / `on_turn_end` / `on_conversation_changed` / `on_conversation_deleted` / `on_history_replaced` / `on_command_end` / `on_plugin_load_failed` / `on_task_progress` / `on_fork_end` / `on_install_progress` / `on_transcript_selection` | handlers for Pax's own moments |
 
 The class says what settings it takes, and `self.host` is what it can reach at
 runtime: the console, the conversation, the status row, the full screen, its
 saved settings, the prompt through `send_input`/`interrupt`/`complete`, the
-saved `sessions`, and the session's folder, `workspace`. Set up state in `__init__`;
+saved `sessions`, and the session's folder, `directory`. Set up state in `__init__`;
 call `super().__init__(host, settings)` first. Each live session gets its own
 instance unless the class sets `scope = 'process'`; see
 [Several live sessions](#several-live-sessions).
 
-### React to Pax's moments: `on_session_start`, `on_session_end`, `on_turn_start`, `on_turn_end`, `on_conversation_changed`, `on_conversation_deleted`, `on_command_end`, `on_plugin_load_failed`, `on_task_progress`, `on_fork_end`, `on_install_progress`, `on_transcript_selection`
+### React to Pax's moments: `on_session_start`, `on_session_end`, `on_turn_start`, `on_turn_end`, `on_conversation_changed`, `on_conversation_deleted`, `on_history_replaced`, `on_command_end`, `on_plugin_load_failed`, `on_task_progress`, `on_fork_end`, `on_install_progress`, `on_transcript_selection`
 
-Twelve `async` methods fire outside the agent run, in the shell:
+Thirteen `async` methods fire outside the agent run, in the shell:
 
 | Method | When | Event fields | Can change things? |
 |---|---|---|---|
@@ -117,13 +117,16 @@ Twelve `async` methods fire outside the agent run, in the shell:
 | `on_turn_start` | you pressed Enter on a prompt, a plugin sent one with `send_input`, a background task woke the session, or a resumed session continues a pending approval or question | `text`, `automated` | yes: edit `event.text`, or `event.cancel()`; after the hook, any `$MODEL[+EFFORT]`/`+EFFORT` word left in `text` applies for that turn and is removed before the model sees the prompt |
 | `on_turn_end` | the turn finished, failed, or was interrupted | `text`, `outcome`, `result`, `error` | no |
 | `on_conversation_changed` | the shell switched conversations, or the current one got a new title | `conversation_id`, `title` | no |
-| `on_conversation_deleted` | a saved conversation was deleted, or a new conversation claimed an explicit unused ID | `conversation_id`, `reason`: `deleted` or `reused`, `workspace`, `repository` | no |
+| `on_conversation_deleted` | a saved conversation was deleted, or a new conversation claimed an explicit unused ID | `conversation_id`, `reason`: `deleted` or `reused`, `directory`, `repository` | no |
+| `on_history_replaced` | the current conversation's saved history changed other than by a turn adding to its end | `conversation_id` | no |
 | `on_command_end` | a `/command` finished | `text`, `output`, `error` | no |
 | `on_plugin_load_failed` | startup loading finished, once per reported plugin failure | `plugin`, `error` | no |
 | `on_task_progress` | a delegated task of the current conversation started, streamed an event, or finished | `task`, `event` | no |
 | `on_fork_end` | a background `/fork` finished, failed, or was cancelled | `fork`, `output`, `error` | no |
 | `on_install_progress` | `/update now` started installing a newer Pax, uv printed a line, or the install ended | `stage`, `target`, `text` | no |
 | `on_transcript_selection` | the user selected assistant text with the mouse; a handler still running when the session closes is cancelled | `block`, `start`, `end`, `text` | no |
+
+Every event but `TurnStart` is frozen: assigning to its fields raises `FrozenInstanceError`.
 
 `SessionStart.reason` says why the plugin loaded: `startup` with the session; `enabled` by
 `/plugins enable` or `add`, another session's change, or a plugin that included it being
@@ -156,7 +159,7 @@ never for a background `/fork`, and a name from background naming waits until no
 command is running.
 
 `on_conversation_deleted` receives a `ConversationDeleted` event with `conversation_id`,
-`reason`, `workspace`, and `repository`. The workspace is the deleted conversation's `Path` for `'deleted'`,
+`reason`, `directory`, and `repository`. The directory is the deleted conversation's `Path` for `'deleted'`,
 the claiming session's for `'reused'`, or `None` if unknown. `repository` is the deleted conversation's saved
 common Git directory, or `None`. Pax sends `'deleted'`
 after a saved conversation is deleted in `/resume` (once the browser closes) or through
@@ -164,6 +167,11 @@ after a saved conversation is deleted in `/resume` (once the browser closes) or 
 explicit ID claims an unused ID (after startup plugins load when `--session-id` ran before them),
 so a plugin that keeps state per conversation can drop any rows left under that ID while plugins
 tracking real deletions can check `event.reason == 'deleted'`. A failure is printed and Pax goes on.
+
+`on_history_replaced` receives a `HistoryReplaced` event with the `conversation_id` whose saved history
+changed other than by a turn adding to its end: after `/compact`, a turn whose compaction replaced older
+messages, the terminal's rewind, a terminal `!` line, and any other `host.conversation.commit_messages`.
+Read `host.conversation.messages` for the history now saved. The web UI uses it to redraw open pages.
 
 `on_command_end` receives a `CommandEnd` event once a `/command` has run, typed at the prompt,
 opened mid-turn, or entered with `host.send_input`: `text` is the command as entered, `output`
@@ -492,7 +500,7 @@ prompt the keyboard does:
   conversation fires `on_conversation_changed` at once, even while a turn runs, unlike background
   naming; deleting one fires `on_conversation_deleted`.
   `follows_workspace` says whether `/resume ID` moves the session into the directory it was saved
-  in (its `host.workspace`; the process's working directory never changes), as under
+  in (its `host.directory`; the process's working directory never changes), as under
   `pax --web`, rather than refusing a session saved elsewhere.
 - `self.host.plugins` is what `/plugins` manages, or `None` on a host built outside the loader:
   `listing()` returns a `PluginInfo` per plugin (name, description, origin, source, status,
@@ -792,7 +800,8 @@ call, say) waits for the first block to exit. Do not nest it inside itself.
 ### Declare your settings: `Plugin[Model]`
 
 The JSON passed to `plugins add` is validated against the model named as the
-class's first type parameter, and the result is `self.settings`:
+class's first type parameter, and the result is `self.settings`. A parameter that is not a
+pydantic `BaseModel` raises `TypeError` when the class is defined:
 
 ```python
 from pydantic import BaseModel
@@ -991,8 +1000,10 @@ A `SettingsMenu` (from `pydantic_ai_pax.plugins`) has:
 - `menus`, for rows that open another `SettingsMenu`, such as each saved model's
   settings in `/model`'s menu: the row's key maps to a zero-argument callable that
   builds it when it opens. Leaving it returns to this menu, in the terminal and in
-  the web UI, which shows it beneath the row. The keys are read as the menu opens, so
-  a row an action adds meanwhile opens its menu once the menu opens again.
+  the web UI, which shows it beneath the row. `actions` and `menus` are looked up each
+  time a row is chosen: a plain `dict` keeps the rows it was built with, so a row an
+  action adds meanwhile opens its menu once the menu is built again, while a `Mapping`
+  that computes its keys when read gives that row its menu at once.
 - `searchable`, whether the terminal list can be filtered (default `True`): `/`
   starts search when the list offers Space cycling; otherwise, typing filters.
 
@@ -1210,7 +1221,7 @@ history, never runs the model or replays a tool. Call it between turns, for exam
 `on_session_start`; it raises `RuntimeError` during a run, `LookupError` for an unknown ID,
 and `ValueError` for a conversation saved in another directory or when persistence is not
 configured.
-`resume(conversation_id, allow_other_workspace=True)` continues a conversation saved in another
+`resume(conversation_id, allow_other_directory=True)` continues a conversation saved in another
 directory in this one instead, as confirming it in the `/resume` browser does: tools then run
 in this directory, and the saved conversation keeps its original one. A conversation
 still running in another process is not taken over: the newest unarchived copy Pax made to
@@ -1247,14 +1258,14 @@ factory matches the loaded one: `DEFAULT_PLUGINS`' for custom launchers, `STOCK_
 never a repository's `.pax/settings.json` declaration, and it is empty for every other plugin. A settings menu can
 reset a row to it rather than to the model's default, as `coder`'s does.
 
-`host.workspace` is the directory the session works in: where its runs' file and
+`host.directory` is the directory the session works in: where its runs' file and
 shell tools work, and where its `AGENTS.md`, skills, `.pax/settings.json`, and MCP
 project files are read. Never read `Path.cwd()` or call `os.chdir`: Pax does not
 change the process's working directory after startup, and under `pax --web` each
-session has its own directory. Resolve a relative path against `host.workspace`,
-and start a subprocess with `cwd=host.workspace`. A host built outside the shell,
+session has its own directory. Resolve a relative path against `host.directory`,
+and start a subprocess with `cwd=host.directory`. A host built outside the shell,
 such as in a test, has the current directory, unless it was built with
-`workspace=`, a function returning another.
+`directory=`, a function returning another. `host.workspace` is a deprecated alias of `host.directory`.
 
 `host.warn(message)` and `host.info(message)` print a themed warning or
 informational notice to `host.console` with Rich markup disabled, so untrusted
@@ -1323,7 +1334,7 @@ from pydantic_ai_pax.plugins import Plugin, StatusSegment
 
 class Where(Plugin):
     def get_status_segments(self) -> Sequence[StatusSegment]:
-        return (lambda: self.host.workspace.name,)
+        return (lambda: self.host.directory.name,)
 ```
 
 The row is repainted about ten times a second while Pax works and once a second
@@ -1339,7 +1350,7 @@ down.
 Return `StatusLink(text=..., url=...)` from `pydantic_ai_pax.plugins`
 to show a link. The row shows the text followed by `↗`, and a click on it opens
 the `http` or `https` URL in your browser. Other places that show the row, such
-as the line prompt, show only the text. The built-in `sandbox` plugin uses one
+as the line prompt, show only the text. The built-in `workspace` plugin uses one
 for `watch live ↗` while computer use is on.
 
 ```python
@@ -1683,11 +1694,13 @@ these rules works the same in both.
    the last five sessions it showed). Only the
    session `pax --web` started with never closes this way. Opening a closed session
    again resumes it in a new session, with new instances.
-2. **Use `host.workspace`, never the process's directory.** Each session works in its
+2. **Use `host.directory`, never the process's directory.** Each session works in its
    own folder. Pax never changes the process's working directory after startup, so
    `Path.cwd()` is the folder Pax started in, not the session's. Never call
    `os.chdir`: it would move every session at once. Resolve a relative path against
-   `self.host.workspace`, and start a subprocess with `cwd=self.host.workspace`.
+   `self.host.directory`, and start a subprocess with `cwd=self.host.directory`. That is for shell-side
+   work, such as commands and status; tool-side work belongs in a capability and uses `ctx`'s workspace,
+   which may be a sandbox.
 3. **No module-level mutable state.** An installed module is imported once per
    process, so a dict, list, cache, or client at module level is shared by every live
    session. A drop-in or Git plugin file runs again for each session, so its module
@@ -1713,8 +1726,9 @@ these rules works the same in both.
 
 Some things should exist once per process, whatever the number of sessions: one
 server on one port, one global tracing setup, one registry every session shares. Set
-`scope = 'process'` on the class. The built-in `web`, `observability`, and `workspaces`
-plugins are process-scoped. Any other plugin should keep the default, `'session'`.
+`scope = 'process'` on the class. The built-in `web`, `observability`, and `worktrees`
+plugins are process-scoped. Any other plugin should keep the default, `'session'`. Any other
+value raises `ValueError` when the class is defined.
 
 ```python
 from collections import Counter
@@ -1733,8 +1747,8 @@ class Turns(Plugin):
         self.finished: Counter[str] = Counter()  # One instance, so every session adds to it.
 
     async def on_turn_end(self, event: TurnEnd) -> None:
-        # Fires for each session's turns; `host.workspace` is the folder of the session that ran it.
-        self.finished[str(self.host.workspace)] += 1
+        # Fires for each session's turns; `host.directory` is the folder of the session that ran it.
+        self.finished[str(self.host.directory)] += 1
 
     def get_status_segments(self) -> Sequence[StatusSegment]:
         return (self._running,)
@@ -1761,7 +1775,7 @@ What changes for a process-scoped plugin:
 - **Other moments come once per session.** `on_turn_start`, `on_turn_end`,
   `on_conversation_changed`, `on_command_end`, `on_task_progress`, and the rest reach it
   each time any session fires them. `self.host.live.current()` names that session.
-- **The host follows the session being handled.** `self.host.session_id`, `workspace`,
+- **The host follows the session being handled.** `self.host.session_id`, `directory`,
   `tasks`, `plugins`, `setting`, `send_input`, `submit_prompt`, `append_to_draft`, `transcript_blocks`, `wake`, `can_wake`,
   `idle`, `interrupt`, `full_screen`, `ask_in_composer`, `resolve_model`, and `model_settings` act on
   `host.live.current()`: the session whose moment, command, or agent run is being
@@ -1786,7 +1800,7 @@ What changes for a process-scoped plugin:
 | `get(live_id)` | the live session with that `LiveSession.id`; raises `LookupError` when none is live |
 | `current()` | the session being handled now, or `None` outside a moment, command, or run |
 | `await open(conversation_id)` | the live session holding that saved conversation; when none does, resumes it in a new live session in the folder it was saved in. Concurrent calls for one conversation get the same session. A conversation another process runs continues in a fork of it, reusing one saved before, so the session's `conversation.conversation_id` differs from the one passed. Raises `LookupError` for an unknown conversation, `ValueError` when its folder is gone, and `RuntimeError` where Pax opens no other sessions |
-| `await new(workspace=None)` | a new live session with a new conversation, in `workspace`, by default the folder Pax started in. Raises `ValueError` unless `workspace` is an existing absolute folder, and `RuntimeError` where Pax opens no other sessions |
+| `await new(directory=None)` | a new live session with a new conversation, in `directory`, by default the folder Pax started in. Raises `ValueError` unless `directory` is an existing absolute folder, and `RuntimeError` where Pax opens no other sessions |
 | `await close(live_id)` | close a live session, cancelling its turn; its plugins end with `'exit'`. Raises `LookupError` when none is live, and `ValueError` for a session its own driver runs: the one the terminal shows, or the one `pax --web` or `pax -p` started with. A host built outside Pax's shell raises `RuntimeError` |
 | `subscribe(listener)` | call `listener()` whenever a session opens or closes, or its running, queued (including an edit of its queue), waiting-for-user, or watched state may change; returns a function that unsubscribes. It is called synchronously, from the session's own loop, so it must be quick and must not raise |
 
@@ -1799,7 +1813,7 @@ A `LiveSession` is one live session:
 |---|---|
 | `id` | its ID, stable while it is live, even when its conversation changes with `/new` or `/resume` |
 | `session_id` | its current saved conversation's ID, as its `host.session_id` reads it |
-| `workspace` | the folder it works in |
+| `directory` | the folder it works in |
 | `conversation` | its history, as its `host.conversation` |
 | `status` | its status row |
 | `sessions` | the saved conversations its `/resume` lists |
