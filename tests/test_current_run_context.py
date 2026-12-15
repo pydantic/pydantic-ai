@@ -7,7 +7,7 @@ each hook and that a task or sub-agent run restores the outer one, never appears
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterable, AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterable
 from contextlib import asynccontextmanager
 from contextvars import Context, ContextVar, copy_context
 from dataclasses import dataclass, field
@@ -649,7 +649,7 @@ async def test_an_exception_a_context_manager_suppresses_on_exit_in_a_step_is_no
     exited_in: list[RunContext[Any] | None] = []
 
     @asynccontextmanager
-    async def suppressing() -> AsyncIterator[None]:
+    async def suppressing() -> AsyncGenerator[None]:
         try:
             yield
         except ValueError:
