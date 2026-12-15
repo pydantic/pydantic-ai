@@ -197,17 +197,25 @@ async def test_a_delegate_with_its_own_usage_limits_still_stops_the_parent() -> 
     assert prompts == ['parent']
 
 
+def _tooled() -> SpendLimits[object]:
+    return SpendLimits(budgets=[Budget[object](window='run')], tools=['get_spend'], on_unpriced='zero')
+
+
 @pytest.mark.parametrize('own', [True, False])
 async def test_a_renamed_copy_brings_no_tools(own: bool) -> None:
     """The parent's `get_spend` neither clashes with the delegate's own nor appears on a delegate that has none."""
     offered: dict[str, list[str]] = {}
     model = _model('helper', offered=offered)
-
-    def tooled() -> SpendLimits[object]:
-        return SpendLimits(budgets=[Budget[object](window='run')], tools=['get_spend'], on_unpriced='zero')
-
-    helper: Agent[object, str] = Agent(model, name='helper', capabilities=[tooled()] if own else [])
+    helper: Agent[object, str] = Agent(model, name='helper', capabilities=[_tooled()] if own else [])
     sub_agents = SubAgents[object](agents=[SubAgent(helper)], agent_folders=None)
-    await Agent(model, capabilities=[tooled(), sub_agents]).run('parent')
+    await Agent(model, capabilities=[_tooled(), sub_agents]).run('parent')
 
     assert ('get_spend' in offered['child']) is own
+
+
+async def test_a_self_delegate_keeps_the_tools_of_the_copy_that_replaces_its_own() -> None:
+    offered: dict[str, list[str]] = {}
+    sub_agents = SubAgents[object](include_self=True, max_depth=3, agent_folders=None)
+    await Agent(_model('self', offered=offered), capabilities=[_tooled(), sub_agents]).run('parent')
+
+    assert 'get_spend' in offered['child']
