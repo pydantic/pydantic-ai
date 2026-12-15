@@ -15,6 +15,7 @@ from rich.console import Console
 
 from pydantic_ai import (
     Agent,
+    AgentRunResult,
     FunctionToolCallEvent,
     ModelMessage,
     ModelRequest,
@@ -396,7 +397,6 @@ async def test_computer_use_toggle_upgrade_and_errors(
     assert len(provider.created) == created
 
 
-@pytest.mark.moves_cache_prefix(reason='`/permissions full` mid-conversation adds the `computer` tool')
 async def test_the_computer_tool_needs_full_permissions(
     checkout: Path, provider: FakeProvider, display: FakeDisplay
 ) -> None:
@@ -420,16 +420,31 @@ async def test_the_computer_tool_needs_full_permissions(
             args = json.dumps({'actions': planned}) if planned else '{'
             yield {0: DeltaToolCall(name='computer', json_args=args, tool_call_id='cu')}
 
+    def refusal(result: AgentRunResult[str]) -> str:
+        [content] = [
+            part.content
+            for message in result.new_messages()
+            for part in message.parts
+            if isinstance(part, ToolReturnPart) and part.tool_call_id == 'cu'
+        ]
+        return str(content)
+
     session = on_screen(loaded, checkout, model=FunctionModel(stream_function=respond))
-    needs_full = 'The model gets the computer tool only under /permissions full.'
+    needs_full = 'The computer tool works only under /permissions full.'
     assert needs_full in await plugin.computer_use_command(['on'])
     assert needs_full in await plugin.command(['fake'])
 
-    # The screen can change anything, so outside `full` there is no `computer` tool, as harness offers none on a
-    # read-only workspace; the model is told why.
-    await session.prompt('click it')
-    assert 'computer' not in offered[-1]
+    # The screen can change anything, so outside `full` a `computer` call is refused; the model is told why. The tool
+    # stays declared, so switching to `full` between turns doesn't move the cached prefix.
+    planned[:] = [{'type': 'click', 'x': 1, 'y': 2}]
+    assert (
+        refusal(await session.prompt('click it'))
+        == 'The computer tool does nothing until the user runs /permissions full.'
+    )
+    assert {'computer', 'ComputerTool'} <= set(offered[-1])
     assert 'only once the user runs /permissions full' in instructions[-1]
+    assert display.actions == []
+    planned.clear()
 
     settings[PERMISSIONS_SETTING] = 'full'
     assert needs_full not in await plugin.computer_use_command(['on'])
@@ -445,16 +460,9 @@ async def test_the_computer_tool_needs_full_permissions(
     # `/permissions` can leave `full` while a turn runs: the tool stays declared, so the cached prefix holds, but a
     # call after that does nothing.
     revoke_mid_turn.append(True)
-    result = await session.prompt('click again')
+    assert 'until the user runs /permissions full' in refusal(await session.prompt('click again'))
     assert {'computer', 'ComputerTool'} <= set(offered[-2]) == set(offered[-1])
     assert display.actions == [Click(x=1, y=2)]
-    [refusal] = [
-        part.content
-        for message in result.new_messages()
-        for part in message.parts
-        if isinstance(part, ToolReturnPart) and part.tool_call_id == 'cu'
-    ]
-    assert 'left /permissions full' in str(refusal)
     await plugin.on_session_end(SessionEnd(reason='exit'))
 
 
@@ -576,6 +584,22 @@ async def test_the_status_row_links_to_the_desktop_while_it_is_on(
     await anyio.wait_all_tasks_blocked()
     assert row(resumed) == ['fake sandbox', watch(2)]
     assert len(linked.links) == 3, 'one mint at a time'
+    await plugin.on_session_end(SessionEnd(reason='exit'))
+    await plugin_of(resumed_loaded).on_session_end(SessionEnd(reason='exit'))
+
+
+async def test_computer_use_reads_the_key_store_off_the_event_loop(checkout: Path, linked: LinkedProvider) -> None:
+    plugin = plugin_of(load(checkout))
+    await plugin.command(['fake'])
+    await plugin.computer_use_command(['on'])
+    await anyio.wait_all_tasks_blocked()
+    assert len(linked.links) == 1
+    # A Pax resuming the conversation reopens the sandbox in the watch link's mint, which a turn starts.
+    resumed_loaded = load(checkout, Transcript(messages=[*plugin.host.conversation.messages]))
+    await resumed_loaded.dispatch(TurnStart(text='go'))
+    await anyio.wait_all_tasks_blocked()
+    assert len(linked.links) == 2 and len(linked.reopened) == 2
+    assert linked.key_reads_on_loop == [False] * 6
     await plugin.on_session_end(SessionEnd(reason='exit'))
     await plugin_of(resumed_loaded).on_session_end(SessionEnd(reason='exit'))
 

@@ -24,7 +24,6 @@ from pydantic_ai_pax.builtin_plugins.web.channel import SessionChannel
 from pydantic_ai_pax.builtin_plugins.web.dialogs import BrowserDialogs
 from pydantic_ai_pax.builtin_plugins.web.files import WorkspaceFiles
 from pydantic_ai_pax.builtin_plugins.web.framing import FrameCheck
-from pydantic_ai_pax.builtin_plugins.web.host_session import HostSessions
 from pydantic_ai_pax.builtin_plugins.web.live import BrowserAnswerer, Client, Hub
 from pydantic_ai_pax.builtin_plugins.web.locks import KeyedLocks
 from pydantic_ai_pax.builtin_plugins.web.menu_forms import menu_info, plugin_form, run_action, set_row
@@ -80,7 +79,7 @@ from pydantic_ai_pax.plugins import (
     TaskProgress,
 )
 from pydantic_ai_pax.plugins.menus import SettingsMenu
-from pydantic_ai_pax.plugins.process_plugins import LiveRuntime, handling
+from pydantic_ai_pax.plugins.process_plugins import JoinedSessions, LiveRuntime, handling
 from pydantic_ai_pax.runtime.live_runtimes import LiveRuntimes
 from pydantic_ai_pax.runtime.monty_cells import is_monty_cell
 from pydantic_ai_pax.runtime.project_identity import (
@@ -116,7 +115,10 @@ class WebService:
     def __init__(self, *, host: PluginHost[None], terminal: TerminalAnswerer | None = None) -> None:
         """`terminal` races the browser to answer the model's questions and approvals, where Pax has a terminal."""
         self.host = host
-        self.live: LiveSessions = host.live if host.live is not None else HostSessions(host)
+        if (live := host.live) is None:
+            own = LiveRuntime(live_id='host', host=host, idle=lambda: host.idle)
+            live = JoinedSessions(lambda: [own])
+        self.live: LiveSessions = live
         """The process's live sessions; a host built outside Pax's loader is its own one."""
         self.hub = Hub(default=self._default_id)
         self.answerer = BrowserAnswerer(

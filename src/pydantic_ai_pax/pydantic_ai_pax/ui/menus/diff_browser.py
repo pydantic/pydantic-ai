@@ -43,8 +43,10 @@ from pydantic_ai_pax.runtime.diff_review import (
     sort_notes,
     write_checkpoint_ref,
 )
+from pydantic_ai_pax.ui.menus.frame import heading, run_frame_loop
 from pydantic_ai_pax.ui.menus.menu_worker import require_terminal, run_worker, worker_stopping
 from pydantic_ai_pax.ui.menus.text_editor import external_editor, launch_editor
+from pydantic_ai_pax.ui.prompt.prompt_buffer import PromptBuffer
 from pydantic_ai_pax.ui.prompt.question_input import Paste, QuestionKey, TranscriptKey, question_input
 from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
@@ -165,11 +167,6 @@ def _style_escaped_spans(rendered: str, spans: Sequence[tuple[int, int]], *, off
     return ''.join(out)
 
 
-def _heading(text: str, *, focused: bool) -> str:
-    safe = _safe(text)
-    return f'{_BOLD}{safe}{_RESET}' if focused else safe
-
-
 def _head_cells(text: str, cells: int) -> str:
     """The longest start of `text` that fits in `cells` terminal cells."""
     used = 0
@@ -181,7 +178,7 @@ def _head_cells(text: str, cells: int) -> str:
 
 
 def _colored(text: str, *, role: str, bold: bool = False) -> str:
-    return f'{theme.sgr(role, bold=bold)}{_safe(text)}{_RESET}'
+    return theme.paint(_safe(text), role=role, bold=bold)
 
 
 def _fit_hints(hints: Sequence[str], width: int) -> str:
@@ -299,8 +296,8 @@ class DiffBrowser:
         self.search_target: Literal['files', 'diff'] = 'diff'
         self.file_query: str = ''
         self.diff_query: str = ''
-        self.input_buffer: str = ''
-        self.input_cursor: int = 0
+        self.input = PromptBuffer()
+        """The note or query being typed."""
         self.editing_anchor: NoteAnchor | None = None
         self.editing_context: tuple[str, ...] = ()
         self.editing_line = ''
@@ -590,7 +587,7 @@ class DiffBrowser:
         files = self.visible_files
         query_tag = f' /{_safe(self.file_query)}' if self.file_query else ''
         title = ('SELECT FILE' if self.focus == 'files' else 'FILES') + f' ({len(files)}){query_tag}'
-        lines = [_heading(title, focused=self.focus == 'files')]
+        lines = [heading(_safe(title), focused=self.focus == 'files')]
         rows_budget = max(1, budget - 1)
         if not files:
             empty = 'No files match filter.' if self.file_query else 'No changed files.'
@@ -651,8 +648,8 @@ class DiffBrowser:
             matches = self._diff_match_indices()
             heading_parts.append(f'/{self.diff_query} ({len(matches)})')
         lines = [
-            _heading(
-                ': '.join(heading_parts[:2]) + (' · ' + heading_parts[2] if len(heading_parts) > 2 else ''),
+            heading(
+                _safe(': '.join(heading_parts[:2]) + (' · ' + heading_parts[2] if len(heading_parts) > 2 else '')),
                 focused=self.focus == 'diff',
             )
         ]
@@ -852,7 +849,7 @@ class DiffBrowser:
             line = entry.new_line if entry.new_line is not None else entry.old_line
             text = f'{line:>{gutter_width}}' if line is not None else ' ' * gutter_width
         role = theme.ACCENT if active else (theme.WARNING if is_match else theme.MUTED)
-        return f'{theme.sgr(role, bold=active or is_match)}{text}{_RESET}'
+        return theme.paint(text, role=role, bold=active or is_match)
 
     def _wrapped_entry_lines(
         self,
@@ -919,8 +916,8 @@ class DiffBrowser:
 
     def _render_input_line(self, prefix: str, *, width: int, role: str) -> str:
         safe_prefix = _head_cells(_safe(prefix), max(0, width - min(12, max(2, width // 3))))
-        text = _safe(self.input_buffer)
-        cursor = min(len(_safe(self.input_buffer[: self.input_cursor])), len(text))
+        text = _safe(self.input.text)
+        cursor = min(len(_safe(self.input.text[: self.input.cursor])), len(text))
         avail = max(1, width - visible_length(safe_prefix) - 1)
         before = _head_cells(text[:cursor][::-1], avail - 1)[::-1]
         after = _head_cells(text[cursor:], avail - visible_length(before))
@@ -989,13 +986,10 @@ class DiffBrowser:
         """Insert pasted text into the active input buffer without firing newlines or shortcuts."""
         normalized = text.replace('\r\n', ' ')
         cleaned = ''.join(' ' if ch in '\r\n\t' else ch for ch in normalized if ch in '\r\n\t' or ch.isprintable())
-        room = max_len - len(self.input_buffer)
+        room = max_len - len(self.input.text)
         if not cleaned or room <= 0:
             return False
-        chunk = cleaned[:room]
-        buf, cur = self.input_buffer, self.input_cursor
-        self.input_buffer = buf[:cur] + chunk + buf[cur:]
-        self.input_cursor = cur + len(chunk)
+        self.input.insert(cleaned[:room], paste=True)
         return True
 
     def _handle_browse_key(self, key: str) -> BrowserAction | None:
@@ -1190,8 +1184,7 @@ class DiffBrowser:
         if existing is not None and not context:
             context, line = existing.context, existing.line
         self.editing_context, self.editing_line = context, line
-        self.input_buffer = existing.text if existing is not None else ''
-        self.input_cursor = len(self.input_buffer)
+        self._start_input(existing.text if existing is not None else '')
         self.mode = 'note'
         self.notice = ''
 
@@ -1217,7 +1210,7 @@ class DiffBrowser:
         self.editing_anchor = None
         self.mode = 'browse'
         assert anchor is not None
-        text = self.input_buffer.strip()
+        text = self.input.text.strip()
         if not text:
             if anchor in self.notes:
                 del self.notes[anchor]
@@ -1242,8 +1235,7 @@ class DiffBrowser:
 
     def _start_search(self) -> None:
         self.search_target = self.focus
-        self.input_buffer = self.file_query if self.search_target == 'files' else self.diff_query
-        self.input_cursor = len(self.input_buffer)
+        self._start_input(self.file_query if self.search_target == 'files' else self.diff_query)
         self.mode = 'search'
         self.notice = ''
 
@@ -1278,10 +1270,10 @@ class DiffBrowser:
 
     def _apply_live_search(self) -> None:
         if self.search_target == 'files':
-            self.file_query = self.input_buffer
+            self.file_query = self.input.text
             self._rebuild_rows(keep_position=True)
             return
-        self.diff_query = self.input_buffer
+        self.diff_query = self.input.text
         if not self.diff_query.strip():
             self.notice = ''
             return
@@ -1328,53 +1320,20 @@ class DiffBrowser:
         pos = matches.index(target) + 1
         self.notice = f'Match {pos}/{len(matches)} for "{self.diff_query}".'
 
-    def _edit_input_key(self, key: str, *, max_len: int) -> bool:
-        buf, cur = self.input_buffer, self.input_cursor
-        match key:
-            case Key.BACKSPACE:
-                if cur > 0:
-                    self.input_buffer = buf[: cur - 1] + buf[cur:]
-                    self.input_cursor = cur - 1
-                    return True
-            case Key.DELETE:
-                if cur < len(buf):
-                    self.input_buffer = buf[:cur] + buf[cur + 1 :]
-                    return True
-            case Key.LEFT:
-                self.input_cursor = max(0, cur - 1)
-            case Key.RIGHT:
-                self.input_cursor = min(len(buf), cur + 1)
-            case Key.HOME | 'ctrl-a':
-                self.input_cursor = 0
-            case Key.END | 'ctrl-e':
-                self.input_cursor = len(buf)
-            case 'ctrl-u':
-                if cur > 0:
-                    self.input_buffer = buf[cur:]
-                    self.input_cursor = 0
-                    return True
-            case 'ctrl-w':
-                return self._delete_prev_word()
-            case _ if len(key) == 1 and key.isprintable() and len(buf) < max_len:
-                self.input_buffer = buf[:cur] + key + buf[cur:]
-                self.input_cursor = cur + 1
-                return True
-            case _:
-                pass
-        return False
+    def _start_input(self, text: str) -> None:
+        """Edit `text` from its end, without the last input's undo steps."""
+        self.input = PromptBuffer(text=text, cursor=len(text))
 
-    def _delete_prev_word(self) -> bool:
-        cur = self.input_cursor
-        if cur == 0:
+    def _edit_input_key(self, key: str, *, max_len: int) -> bool:
+        """Edit the single-line input as the prompt does, up to `max_len` characters; whether its text changed.
+
+        Up, Down and Ctrl+R stay the browser's: the input has no history to recall or search.
+        """
+        text = self.input.text
+        if key in ('up', 'down', 'ctrl-r') or (len(key) == 1 and len(text) >= max_len):
             return False
-        start = cur
-        while start > 0 and self.input_buffer[start - 1].isspace():
-            start -= 1
-        while start > 0 and not self.input_buffer[start - 1].isspace():
-            start -= 1
-        self.input_buffer = self.input_buffer[:start] + self.input_buffer[cur:]
-        self.input_cursor = start
-        return True
+        self.input.edit(key)
+        return self.input.text != text
 
     def _request_editor(self) -> OpenInEditor | None:
         command = self.editor_cmd()
@@ -1432,26 +1391,18 @@ class DiffBrowser:
 
     def loop(self) -> BrowserAction:
         """Scriptable event loop; repaints only on input or terminal resize."""
-        dirty = True
-        previous_size: tuple[int, int] | None = None
-        while True:
-            size = self.size()
-            if dirty or size != previous_size:
-                frame = self.frame(width=size[0], height=size[1])
-                self.output.write('\x1b[H' + '\r\n'.join(f'{line}\x1b[K' for line in frame) + '\x1b[J')
-                self.output.flush()
-                previous_size = size
-                dirty = False
-            try:
-                key = self.key_source()
-                if key:
-                    dirty = True
-                    action = self.handle_key(key)
-                    if action is not None:
-                        return action
-            except Exception as exc:  # noqa: BLE001 -- errors stay inside the alternate screen.
-                self.notice = _safe(str(exc))
-                dirty = True
+
+        def failed(exc: Exception) -> None:
+            self.notice = _safe(str(exc))
+
+        return run_frame_loop(
+            output=self.output,
+            size=self.size,
+            frame=lambda width, height: self.frame(width=width, height=height),
+            key_source=self.key_source,
+            handle_key=self.handle_key,
+            failed=failed,
+        )
 
     def run_once(self) -> BrowserAction:
         """Own the alternate screen with bracketed paste enabled until closed or opening an editor."""

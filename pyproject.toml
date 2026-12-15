@@ -234,6 +234,9 @@ semver = "2026-11-26T10:00:00Z"
 # TODO(dsfaccini): Remove after 2026-12-10 00:00 UTC, then run `uv lock` and
 # `uv lock --script .github/scripts/pydantic-ai-runner`.
 google-genai = "2026-12-03T00:00:00Z"
+# termflow-md 1.1.0, Pax's floor (grapheme-aware `ScreenBuffer`), was released on 2026-12-15, inside the 7-day window above.
+# TODO(mpfaffenberger): Remove after 2026-12-22 20:00 UTC, then run `uv lock`.
+termflow-md = "2026-12-16T00:00:00Z"
 # pytest-xdist 3.9.0, the dev group's floor, was released on 2026-12-11, inside the 7-day window above.
 # TODO(dsfaccini): Remove after 2026-12-18 UTC, then run `uv lock`.
 pytest-xdist = "2026-12-12T00:00:00Z"
