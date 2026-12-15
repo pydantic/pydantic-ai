@@ -13,7 +13,7 @@ import threading
 from copy import copy
 from dataclasses import dataclass, field, fields
 from functools import partial
-from typing import Any, ClassVar, assert_type
+from typing import ClassVar, assert_type
 
 import anyio
 import anyio.lowlevel
@@ -25,6 +25,7 @@ from pydantic_ai.capabilities import (
     CapabilityState,
     CombinedCapability,
     DynamicCapability,
+    ValidatedToolArgs,
     WrapperCapability,
 )
 from pydantic_ai.exceptions import UserError
@@ -83,8 +84,14 @@ class CallCounter(AbstractCapability[None]):
     counts: ClassVar[CapabilityState[Counts]] = CapabilityState(Counts)
 
     async def after_tool_execute(
-        self, ctx: RunContext[None], *, call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, Any], result: Any
-    ) -> Any:
+        self,
+        ctx: RunContext[None],
+        *,
+        call: ToolCallPart,
+        tool_def: ToolDefinition,
+        args: ValidatedToolArgs,
+        result: object,
+    ) -> object:
         counts = self.counts(ctx)
         assert_type(counts, CallCounter.Counts)
         counts.calls += 1

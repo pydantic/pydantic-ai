@@ -4769,6 +4769,8 @@ async def test_dbos_copy_capability_state_crosses_into_steps(
     A plain function tool runs in workflow code, which recovery runs again. A dynamic toolset's tool runs in a step,
     and a tool with `child_workflow` metadata in a child workflow: each gets the value the workflow holds, and its
     change comes back in the recorded result.
+
+    Not a VCR test: it pins the steps DBOS records and replays; the model is a `FunctionModel`.
     """
     counter = _CopyCalls()
 
@@ -4828,6 +4830,8 @@ async def test_dbos_copy_capability_state_of_a_tool_that_raises(
 
     Wherever DBOS runs the tool, as without durable execution: a step or child workflow that fails records no result
     to carry the change back in.
+
+    Not a VCR test: it pins the steps DBOS records and replays; the model is a `FunctionModel`.
     """
     counter = _CopyCalls()
     tool_runs: list[None] = []

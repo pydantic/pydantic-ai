@@ -806,7 +806,10 @@ class _CopyCalls(AbstractCapability[None]):
 
 
 async def test_prefect_durability_copy_capability_state_survives_cached_tool_tasks() -> None:
-    """Each tool task gets the value the flow holds, and its change comes back in its result, cached ones included."""
+    """Each tool task gets the value the flow holds, and its change comes back in its result, cached ones included.
+
+    Not a VCR test: it pins the tasks Prefect caches and replays; the model is a `FunctionModel`.
+    """
     counter = _CopyCalls()
     tool_runs: list[int] = []
 
@@ -849,6 +852,8 @@ async def test_prefect_durability_a_tool_call_made_inside_a_task_records_its_sta
 
     So a flow run that takes the outer task from the cache, without running it or the nested call, has the change. The
     nested call starts from the outer task's own change, so the two don't conflict on the first run either.
+
+    Not a VCR test: it pins the tasks Prefect caches and replays; the model is a `FunctionModel`.
     """
     counter = _CopyCalls()
     inner_runs: list[str] = []
