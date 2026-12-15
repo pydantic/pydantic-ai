@@ -2097,7 +2097,8 @@ def test_a_change_merged_into_the_current_settings_wins(model: type[BaseModel], 
     Not a VCR test: settings validation makes no model request.
     """
     merged = model.model_validate({**model().model_dump(by_alias=True), **change})
-    assert merged.model_dump(include=set(change)) == change
+    dumped = merged.model_dump()
+    assert {field: dumped[field] for field in change} == change
 
 
 async def test_a_workspace_kind_keeps_the_model_older_builds_saved() -> None:
