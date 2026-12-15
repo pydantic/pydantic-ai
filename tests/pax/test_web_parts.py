@@ -234,9 +234,11 @@ def test_a_write_diff_follows_its_root_dir() -> None:
             tool_call_id='w', path='n.py', root_dir=root, operation='write', diff=f'+{root}', truncated=False
         )
         assert translate(request) == []
-    assert translate(FileWrittenEvent(tool_call_id='w', path='n.py', root_dir='/a', content_hash='h')) == [
-        DiffAdded(id='w', diff=Diff(path='n.py', diff='+/a'))
-    ]
+    for root in ('/a', '/b'):
+        assert translate(FileWrittenEvent(tool_call_id='w', path='n.py', root_dir=root, content_hash='h')) == [
+            DiffAdded(id='w', diff=Diff(path='n.py', diff=f'+{root}'))
+        ]
+    assert translate(FileWrittenEvent(tool_call_id='w', path='n.py', root_dir='/c', content_hash='h')) == []
 
 
 def test_a_run_code_cell_streams_with_its_sandbox_calls() -> None:
