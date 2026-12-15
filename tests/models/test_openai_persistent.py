@@ -285,8 +285,18 @@ async def test_persistent_reasoning_background_live(allow_model_requests: None, 
             'Check the clock, then reply with only the current UTC hour as two digits.',
             model_settings=DEADLINE | {'openai_background': True},
         )
-    timing = {item['type'] for item in _timing_items(result.all_messages())}
-    assert timing >= {'reasoning_deadline', 'clock_call', 'clock_call_output'}
+    assert result.output == '21'
+    assert [item['type'] for item in _timing_items(result.all_messages())] == [
+        'reasoning_deadline',
+        'current_time_reminder',
+        'clock_call',
+        'clock_call_output',
+        'current_time_reminder',
+    ]
+    [body] = [request_json(r) for r in vcr.requests if r.method == 'POST']
+    assert body['background'] is True
+    assert body['reasoning']['experimental'] == {'persistent': {'deadline': '24h'}}
+    assert {'type': 'clock'} in body['tools']
 
 
 def _timing_items(messages: list[ModelMessage]) -> list[dict[str, Any]]:
