@@ -210,10 +210,17 @@ class Planning(AbstractCapability[AgentDepsT]):
 
         A durable run that keeps its plan in its capability state runs its plan tool calls one at a time. A run that an
         engine recorded before that change scheduled them alongside other tool calls, and keeps doing so when it
-        replays, so its replay finds its recorded units where it recorded them.
+        replays, so its replay finds its recorded units where it recorded them. Such a run also keeps the outcome of two
+        plan calls that overlap: the last one to finish replaces the plan, as it did before the plan was kept in the
+        run's capability state, rather than raising.
         """
-        if self._keeps_run_plan(ctx):
-            self._sequential_plan_tools = await replay_patched(ctx, _SEQUENTIAL_PLAN_TOOLS_PATCH)
+        if not self._keeps_run_plan(ctx):
+            return
+        self._sequential_plan_tools = await replay_patched(ctx, _SEQUENTIAL_PLAN_TOOLS_PATCH)
+        if not self._sequential_plan_tools:
+            run_state = ctx._run_state  # pyright: ignore[reportPrivateUsage]
+            assert run_state is not None, 'a run has its capability state'
+            run_state.last_writer_wins(self, Planning._run_plan)  # pyright: ignore[reportPrivateUsage]
 
     def sequential_plan_tools(self, ctx: RunContext[AgentDepsT]) -> bool:
         """Whether the run's plan tools, with the plan in its capability state, run one call at a time.

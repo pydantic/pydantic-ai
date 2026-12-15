@@ -361,6 +361,8 @@ class CapabilityStateValues:
         self._values: dict[int, tuple[AbstractCapability[Any], dict[CapabilityState[Any], Any]]] = {}
         # The distinct `for_run` copies each source instance resolved to that are still in the run's tree.
         self._live_copies: dict[int, dict[int, AbstractCapability[Any]]] = {}
+        # The (capability, state) pairs a durable unit's change replaces without a conflict check: see `last_writer_wins`.
+        self._last_writer_wins: set[tuple[int, int]] = set()
         self._closed = False
 
     def get(self, capability: AbstractCapability[Any], state: CapabilityState[StateT]) -> StateT:
@@ -383,6 +385,15 @@ class CapabilityStateValues:
         if (scope := _TOOL_CALL_SCOPE.get()) is not None and scope.store is self:
             return scope.copies.view()
         return self._snapshot()
+
+    def last_writer_wins(self, capability: AbstractCapability[Any], state: CapabilityState[Any]) -> None:
+        """Let the change a call makes to `state` for `capability` replace the value even if something else changed it.
+
+        For a capability that keeps scheduling its tool calls at the same time, as a run a durable engine recorded
+        before it made them sequential must, and that took the last write instead of a conflict before it kept its
+        state here. Private: it's no part of `CapabilityState`.
+        """
+        self._last_writer_wins.add((id(self._handle(capability)), id(state)))
 
     def apply_writes(
         self, root_capability: AbstractCapability[Any], writes: Mapping[str, CapabilityStateWrite]
@@ -483,7 +494,8 @@ class CapabilityStateValues:
     def _merge(
         self, capability: AbstractCapability[Any], state: CapabilityState[StateT], base: Any, value: StateT
     ) -> None:
-        if state._dump(self.get(capability, state)) != base:  # pyright: ignore[reportPrivateUsage]
+        replaces = (id(self._handle(capability)), id(state)) in self._last_writer_wins
+        if not replaces and state._dump(self.get(capability, state)) != base:  # pyright: ignore[reportPrivateUsage]
             raise _conflict_error(state)
         self.set(capability, state, value)
 

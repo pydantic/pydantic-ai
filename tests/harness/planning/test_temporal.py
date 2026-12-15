@@ -205,3 +205,81 @@ async def test_history_recorded_before_sequential_plan_tools_replays_on_concurre
         workflow_runner=UnsandboxedWorkflowRunner(),
     ).replay_workflow(history)
     assert replay.replay_failure is None
+
+
+def _two_adds_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    """Adds two steps at once, reads the plan, then answers with what `read_plan` returned."""
+    returns = _tool_returns(messages)
+    if not returns:
+        return ModelResponse(
+            parts=[
+                ToolCallPart('add_task', {'content': 'step one'}, tool_call_id='add-1'),
+                ToolCallPart('add_task', {'content': 'step two'}, tool_call_id='add-2'),
+            ]
+        )
+    if len(returns) == 2:
+        return ModelResponse(parts=[ToolCallPart('read_plan', {}, tool_call_id='read')])
+    return ModelResponse(parts=[TextPart(str(returns[-1].content))])
+
+
+two_adds_agent = Agent(
+    FunctionModel(_two_adds_model),
+    name='planning_temporal_two_adds',
+    capabilities=[Planning(), TemporalDurability(activity_config={'start_to_close_timeout': timedelta(seconds=30)})],
+)
+
+
+@workflow.defn
+class TwoAddsWorkflow(PydanticAIWorkflow):
+    __pydantic_ai_agents__ = [two_adds_agent]
+
+    @workflow.run
+    async def run(self, mode: str) -> str:
+        if mode == 'sequential':
+            with two_adds_agent.parallel_tool_call_execution_mode('sequential'):
+                return (await two_adds_agent.run('plan it')).output
+        return (await two_adds_agent.run('plan it')).output
+
+
+async def _run_two_adds(mode: str) -> tuple[str, WorkflowHistory]:
+    workflow_id = uuid4().hex
+    async with await WorkflowEnvironment.start_local(download_dest_dir=temporal_dev_server_cache_dir()) as env:  # pyright: ignore[reportUnknownMemberType]
+        client = await Client.connect(env.client.service_client.config.target_host, plugins=[PydanticAIPlugin()])
+        async with Worker(
+            client,
+            task_queue='planning-temporal-two-adds',
+            workflows=[TwoAddsWorkflow],
+            plugins=[AgentPlugin(two_adds_agent)],
+            workflow_runner=UnsandboxedWorkflowRunner(),
+        ):
+            output = await client.execute_workflow(
+                TwoAddsWorkflow.run,
+                mode,
+                id=workflow_id,
+                task_queue='planning-temporal-two-adds',
+                execution_timeout=timedelta(seconds=120),
+            )
+        return output, await client.get_workflow_handle(workflow_id).fetch_history()
+
+
+async def test_overlapping_plan_calls_of_a_run_recorded_before_the_patch_keep_the_last_write(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Two plan calls scheduled together by an older run complete, and the one that finished last replaces the plan.
+
+    The run keeps the old scheduling, so both calls start from the empty plan. Before the plan was the run's
+    capability state the second write replaced the first, rather than raising `UserError`, and the run still does.
+    Not a VCR test: it pins what the durable engine records and replays; the model is a `FunctionModel`.
+    """
+    real_patched = workflow.patched
+    monkeypatch.setattr(
+        workflow, 'patched', lambda patch_id: patch_id != SEQUENTIAL_PLAN_TOOLS_PATCH and real_patched(patch_id)
+    )
+    output, history = await _run_two_adds('parallel')
+
+    assert [batch for batch in _scheduled_together(history) if len(batch) > 1] == [
+        ['toolset__planning__call_tool', 'toolset__planning__call_tool']
+    ]
+    assert re.fullmatch(
+        r'Current plan:\n1\. \[ \] \[\w+\] step (one|two)\n\nSummary: 0 completed, 0 in progress, 1 pending', output
+    ), output
