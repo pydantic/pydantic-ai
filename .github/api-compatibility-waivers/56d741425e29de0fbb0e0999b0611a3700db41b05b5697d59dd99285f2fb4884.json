@@ -1,0 +1,5 @@
+{
+  "against": "v2.81.0",
+  "reason": "`path_authority` is deprecated in favor of one `authority` mapping: `ModalSandbox(path_authority=...)` still works, with a deprecation warning, and its paths are merged into `authority`, so the `path_authority` attribute reads `None`, as on every other workspace capability.",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/16265"
+}
