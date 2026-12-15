@@ -3,7 +3,6 @@
 import asyncio
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any
 
 import anyio
 import pytest
@@ -44,8 +43,27 @@ async def choose(dialogs: ScriptedDialogs) -> KeyReference | None:
 class IgnoresCheck(ScriptedDialogs):
     """A `Dialogs` that accepts any typed text, whatever its `check` says."""
 
-    async def text(self, *, check: Callable[[str], str | None] | None = None, **fields: Any) -> str | None:
-        return await super().text(**fields)
+    async def text(
+        self,
+        *,
+        title: str,
+        label: str = 'Value',
+        placeholder: str = '',
+        initial: str = '',
+        secret: bool = False,
+        check: Callable[[str], str | None] | None = None,
+        description: str = '',
+        multiline: bool = False,
+    ) -> str | None:
+        return await super().text(
+            title=title,
+            label=label,
+            placeholder=placeholder,
+            initial=initial,
+            secret=secret,
+            description=description,
+            multiline=multiline,
+        )
 
 
 def bot_problem(value: str) -> str | None:
