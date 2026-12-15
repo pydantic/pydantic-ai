@@ -12,7 +12,7 @@ from contextvars import ContextVar
 from dataclasses import KW_ONLY, dataclass, field as dataclass_field, replace
 from functools import partial
 from itertools import pairwise
-from typing import Any, Generic, Literal, Protocol, TypeVar, cast
+from typing import Any, Generic, Literal, Protocol, TypeVar
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
 import anyio
@@ -83,6 +83,7 @@ from pydantic_ai_harness._warn import positional_args_deprecated, warn_argument_
 from pydantic_ai_harness.deny_unanswered._capability import find_deny_unanswered
 from pydantic_ai_harness.permissions._capability import (
     CarriedLayer,
+    carried_layers,
     carrying_managed_layer,
     inherited_managed_permissions,
     managed_layer_specs,
@@ -758,7 +759,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
     ) -> Any:
         """Run a tool with the managed layer the call carried into its durable unit, if any, in effect."""
         layers = permission_layers(ctx)
-        with carrying_managed_layer(None if layers is None else cast(list[CarriedLayer], layers)):
+        with carrying_managed_layer(None if layers is None else carried_layers(layers)):
             return await super().call_tool(name, tool_args, ctx, tool)
 
     def _prepare_control(self, ctx: RunContext[AgentDepsT], tool_def: ToolDefinition) -> ToolDefinition | None:
