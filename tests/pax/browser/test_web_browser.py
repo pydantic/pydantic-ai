@@ -1734,12 +1734,14 @@ async def test_sidebar_ignores_saved_state_of_another_shape(page: Page, web_ui: 
 
 
 async def test_the_sidebar_forgets_the_folding_of_projects_it_no_longer_lists(page: Page, web_ui: WebUI) -> None:
+    listed = (await (await page.request.get(f'{web_ui.url}/api/sessions', headers={HEADER: TOKEN})).json())[0]['key']
+    kept = json.dumps({listed: True}, separators=(',', ':'))
     await page.add_init_script(
-        "localStorage.setItem('clai-sidebar-collapsed', JSON.stringify({'/gone/project': true}))"
+        f"localStorage.setItem('clai-sidebar-collapsed', JSON.stringify({{...{kept}, '/gone/project': true}}))"
     )
     await page.goto(f'{web_ui.url}/?token={TOKEN}')
     await expect(page.locator('.sidebar').get_by_text('Browser Alpha', exact=True)).to_be_visible()
-    await page.wait_for_function("() => localStorage.getItem('clai-sidebar-collapsed') === '{}'")
+    await page.wait_for_function(f"() => localStorage.getItem('clai-sidebar-collapsed') === {json.dumps(kept)}")
 
 
 async def test_an_empty_model_menu_says_how_to_add_one(page: Page, web_ui: WebUI) -> None:
@@ -1764,7 +1766,7 @@ async def test_home_folders_show_as_tilde_on_every_platform(page: Page, web_ui: 
         worktree: dict[str, object] = {'root': root, 'label': name, 'current': False, 'missing': False, 'sessions': []}
         return {'key': root, 'folder': root, 'name': name, 'current': False, 'worktrees': [worktree]}
 
-    projects = [project('C:\\Users\\ada\\code\\app'), project('/home/ada/code/site')]
+    projects = [project('C:\\Users\\ada\\code\\app'), project('/home/ada/code/site'), project('/Users/ada/code/web')]
 
     async def listed(route: Route) -> None:
         await route.fulfill(json=projects)
@@ -1784,6 +1786,7 @@ async def test_home_folders_show_as_tilde_on_every_platform(page: Page, web_ui: 
         dialog = page.get_by_role('dialog', name='New session')
         await expect(dialog.get_by_text('~\\code\\app', exact=True)).to_be_visible()
         await expect(dialog.get_by_text('~/code/site', exact=True)).to_be_visible()
+        await expect(dialog.get_by_text('~/code/web', exact=True)).to_be_visible()
     finally:
         sessions.relocate = None
 
