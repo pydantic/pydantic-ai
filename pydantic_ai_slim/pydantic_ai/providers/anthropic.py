@@ -26,7 +26,7 @@ from pydantic_ai.providers import Provider, missing_api_key_error
 from pydantic_ai.providers._bedrock_model_names import split_bedrock_model_id
 from pydantic_ai.providers._model_deprecations import ANTHROPIC_MODEL_DEPRECATIONS
 
-from .._json_schema import JsonSchema, JsonSchemaTransformer, decode_json_pointer_token as _decode_json_pointer_token
+from .._json_schema import JsonSchema, JsonSchemaTransformer
 from .._json_schema_keywords import SUBSCHEMA_KEYWORDS, Subschema, iter_subschemas
 from .._utils import is_str_dict
 from ..exceptions import UserError
@@ -504,7 +504,7 @@ class _ClaudeAPIJsonSchemaTransformer(AnthropicJsonSchemaTransformer):  # pyrigh
                 targets[name] = target
             moved: JsonSchema = deepcopy({**outside, '$defs': defs})
             for node, name, rest in self._refs_into_definitions(moved, definitions):
-                escaped = targets[name].replace('%', '%25').replace('~', '~0').replace('/', '~1')
+                escaped = targets[name].replace('~', '~0').replace('/', '~1')
                 node['$ref'] = f'#/$defs/{escaped}{rest}'
             # The move is best effort. When the moved schema fails, because a moved entry isn't a schema the walk can
             # take or one `transform_schema()` can type (such as `{}`), or a subclass takes other constructor
@@ -550,7 +550,7 @@ class _ClaudeAPIJsonSchemaTransformer(AnthropicJsonSchemaTransformer):  # pyrigh
             if isinstance(node, dict):
                 if isinstance(ref := node.get('$ref'), str) and ref.startswith('#/definitions/'):
                     token, slash, rest = ref.removeprefix('#/definitions/').partition('/')
-                    if (name := _decode_json_pointer_token(token)) in definitions:
+                    if (name := token.replace('~1', '/').replace('~0', '~')) in definitions:
                         yield node, name, f'{slash}{rest}'
                 pending.extend(iter_subschemas(node))
 
