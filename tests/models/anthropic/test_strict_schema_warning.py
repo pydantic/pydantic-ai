@@ -671,8 +671,8 @@ def test_removed_keywords_compares_each_list_item_once(monkeypatch: pytest.Monke
 @pytest.mark.parametrize(
     ('before', 'after', 'expected'),
     [
-        pytest.param({'type': 'string', 'enum': ['a']}, {'enum': ['a']}, set(), id='type-dropped-beside-enum'),
-        pytest.param({'type': 'string', 'const': 'a'}, {'const': 'a'}, set(), id='type-dropped-beside-const'),
+        pytest.param({'type': 'string', 'enum': ['a']}, {'enum': ['a']}, set[str](), id='type-dropped-beside-enum'),
+        pytest.param({'type': 'string', 'const': 'a'}, {'const': 'a'}, set[str](), id='type-dropped-beside-const'),
         pytest.param({'type': 'string', 'enum': ['a']}, {'enum': ['b']}, {'enum'}, id='enum-changed'),
         pytest.param({'type': 'string', 'pattern': '^a$'}, {'description': 'x'}, {'type', 'pattern'}, id='no-literal'),
     ],
