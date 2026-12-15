@@ -24,7 +24,7 @@ __all__ = (
 )
 
 BUBBLEWRAP_FEATURE = 'sandbox-bubblewrap'
-"""The feature the `sandbox` plugin's `bubblewrap` setting needs, so a build without it ignores the setting."""
+"""The feature the `workspace` plugin's `bubblewrap` setting needs, so a build without it ignores the setting."""
 
 OFF_HINT = '/workspace bubblewrap off runs them without it.'
 

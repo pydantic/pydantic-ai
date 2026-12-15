@@ -1350,7 +1350,7 @@ down.
 Return `StatusLink(text=..., url=...)` from `pydantic_ai_pax.plugins`
 to show a link. The row shows the text followed by `↗`, and a click on it opens
 the `http` or `https` URL in your browser. Other places that show the row, such
-as the line prompt, show only the text. The built-in `sandbox` plugin uses one
+as the line prompt, show only the text. The built-in `workspace` plugin uses one
 for `watch live ↗` while computer use is on.
 
 ```python
@@ -1726,7 +1726,7 @@ these rules works the same in both.
 
 Some things should exist once per process, whatever the number of sessions: one
 server on one port, one global tracing setup, one registry every session shares. Set
-`scope = 'process'` on the class. The built-in `web`, `observability`, and `workspaces`
+`scope = 'process'` on the class. The built-in `web`, `observability`, and `worktrees`
 plugins are process-scoped. Any other plugin should keep the default, `'session'`. Any other
 value raises `ValueError` when the class is defined.
 

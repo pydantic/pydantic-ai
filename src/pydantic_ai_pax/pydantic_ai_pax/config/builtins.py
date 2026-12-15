@@ -51,8 +51,8 @@ DEFAULT_PLUGINS: tuple[PluginSettings, ...] = (
     PluginSettings(id='herdr', factory='pydantic_ai_pax.builtin_plugins.herdr'),
     PluginSettings(id='aoe', factory='pydantic_ai_pax.builtin_plugins.aoe', enabled=False),
     PluginSettings(id='web', factory='pydantic_ai_pax.builtin_plugins.web', enabled=False),
-    PluginSettings(id='workspaces', factory='pydantic_ai_pax.builtin_plugins.workspaces', enabled=False),
-    PluginSettings(id='sandbox', factory='pydantic_ai_pax.builtin_plugins.sandbox'),
+    PluginSettings(id='worktrees', factory='pydantic_ai_pax.builtin_plugins.workspaces', enabled=False),
+    PluginSettings(id='workspace', factory='pydantic_ai_pax.builtin_plugins.sandbox'),
     PluginSettings(id='spend_limits', factory='pydantic_ai_pax.builtin_plugins.spend_limits', enabled=False),
 )
 """Built-in declarations. `remove` restores their defaults.
