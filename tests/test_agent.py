@@ -6926,6 +6926,26 @@ def test_thinking_only_response_with_finish_reason_length():
         agent.run_sync('Hello')
 
 
+def test_native_tool_only_response_with_finish_reason_length():
+    def return_native_tool_only(_: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(
+            parts=[
+                NativeToolCallPart(tool_name='clock', args={}, tool_call_id='c'),
+                NativeToolReturnPart(tool_name='clock', content='12:00', tool_call_id='c'),
+            ],
+            finish_reason='length',
+            provider_details={'finish_reason': 'reasoning_deadline_exceeded'},
+        )
+
+    agent = Agent(FunctionModel(return_native_tool_only), output_type=str)
+
+    with pytest.raises(
+        OutputTokenLimitExceeded,
+        match=r"exceeded before any response was generated\..* Provider finish reason: 'reasoning_deadline_exceeded'\.$",
+    ):
+        agent.run_sync('Hello')
+
+
 class _City(BaseModel):
     name: str
     population: int

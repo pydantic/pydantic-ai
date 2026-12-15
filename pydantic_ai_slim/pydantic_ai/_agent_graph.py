@@ -6125,6 +6125,18 @@ def _set_aside_text_before_native_tool_call(output: _GatheredOutput) -> None:
     output.text = ''
 
 
+def _has_no_output(response: _messages.ModelResponse, output: _GatheredOutput) -> bool:
+    """Whether `response` has nothing to act on, native tool parts included when it was cut off.
+
+    Re-prompting a cut-off response would only run into the limit again.
+    """
+    if response.finish_reason == 'length' and not (
+        output.text or output.tool_calls or output.files or output.compaction_text
+    ):
+        return True
+    return has_no_actionable_output(response)
+
+
 def _gather_output(response: _messages.ModelResponse) -> _GatheredOutput:
     output = _GatheredOutput()
     for part in response.parts:
@@ -6315,7 +6327,8 @@ class CallToolsNode(AgentNode[DepsT, NodeRunEndT]):
                 'Resume it by running the agent with this message history and no new prompt.'
             )
 
-        if has_no_actionable_output(self.model_response):
+        output = _gather_output(self.model_response)
+        if _has_no_output(self.model_response, output):
             try:
                 end = await self._end_without_output(ctx)
             except ToolRetryError as e:
@@ -6331,7 +6344,6 @@ class CallToolsNode(AgentNode[DepsT, NodeRunEndT]):
             # tells the model which kinds of output are actually valid (text, tool call,
             # and/or image) rather than assuming text is always an option.
 
-        output = _gather_output(self.model_response)
         try:
             # We generally prioritize at least executing tool calls if they are present.
             # This accounts for cases like Anthropic returns that might contain a text response
@@ -6369,9 +6381,10 @@ class CallToolsNode(AgentNode[DepsT, NodeRunEndT]):
         """
         # Don't retry if the token limit was exceeded, possibly during thinking.
         if self.model_response.finish_reason == 'length':
-            raise exceptions.OutputTokenLimitExceeded(
-                f'Model token limit ({ctx.state.last_max_tokens or "provider default"}) exceeded before any response was generated. Increase the `max_tokens` model setting, or simplify the prompt to result in a shorter response that will fit within the limit.'
-            )
+            message = f'Model token limit ({ctx.state.last_max_tokens or "provider default"}) exceeded before any response was generated. Increase the `max_tokens` model setting, or simplify the prompt to result in a shorter response that will fit within the limit.'
+            if reason := (self.model_response.provider_details or {}).get('finish_reason'):
+                message += f" Provider finish reason: '{reason}'."
+            raise exceptions.OutputTokenLimitExceeded(message)
 
         # A refusal can arrive after the model has already emitted thinking (e.g. Anthropic's
         # `stop_reason: 'refusal'`), so a thinking-only response is filtered too. Re-prompting it
