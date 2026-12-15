@@ -178,7 +178,9 @@ Keep visible body content within 40 lines. Exclude template lines and collapsed 
 contents from the count. For a feature or behavior change, use this order:
 
 1. **Opening explanation** — Keep it to a few sentences. Link the issue.
-2. **New public surface** — List each new maintained symbol. Write `none` when there is none.
+2. **New public surface** — List each new maintained symbol, settings key, and telemetry name
+   (span, attribute or event). Write `none` when there is none. List new model ids under their own
+   item, **Models added**, not here.
 3. **User-visible behavior** — Show the smallest before-and-after example. Replace it with a
    call-path diff when the changed call chain explains the behavior; do not include both.
 4. **Verification** — Link the exact proving tests from the PR's Files changed tab so links survive
@@ -512,6 +514,10 @@ Applying a review finding follows the same delta classification; an exact sugges
 To claim an exemption the table does not name, write down the rubric rung the delta could touch and
 why it cannot, in `pr-decisions.md`.
 
+Merge the target branch only when the PR conflicts with it, when it changed a file the PR touches,
+or when a check fails because of a fix on it. Do not merge it on a timer or before every push: the
+merge queue tests the PR against the current target branch.
+
 Never use the implementing agent as the reviewer. The one exception is the substitute the contract
 names for a harness that cannot launch a fresh no-history session at all — the author accepts it,
 and it leaves this gate unsatisfied. Never treat this gate as test execution.
@@ -710,7 +716,7 @@ Skip this choice for prose-only documentation, mechanical text/data refreshes de
 The required reviews are not on this menu. Step 3 applies the merge bar to them.
 
 What this section chooses is a second opinion on top of the required reviews, and the choice belongs to the
-person whose PR it is, not to you.
+person whose PR it is, or to whoever they delegated it to in the instructions you run under.
 
 Report the diff first: its size label, how many files it changes, and where the change lands on the
 review rubric — public API, then concepts and behavior, documentation, tests, code quality. Then
@@ -728,8 +734,8 @@ cheap to review, so take one when the call is close.
 | local | No hosted surface fits, or you want a read before the PR moves again. Dispatch `pre-push-review` under the context contract above and triage its findings like any other. |
 | none | No second opinion. The merge bar still gates the PR. |
 
-If the author does not answer, stop and hand the PR back naming the surface still pending. Do not
-pick one yourself to keep moving.
+If neither the author nor a delegation answers, stop and hand the PR back naming the surface still
+pending.
 
 ### Triggering a hosted surface
 
@@ -833,6 +839,10 @@ The merge queue can remove the PR after handback, and new reviews can still land
 Handle a merge-queue removal as [Merge-queue removals](#merge-queue-removals) requires, then keep watching.
 Triage each new comment or review through step 4 of [After you push — the loop](#after-you-push--the-loop).
 A push changes the head, so restart that loop on the new head.
+
+When the instructions you run under hand the PR's watch to another session at the merge bar, do not watch it yourself.
+Record a handoff in `branch-context`, report the PR at the bar, and end your session.
+The session that takes over resumes the PR from `branch-context` when a comment, a conflict or a merge-queue removal arrives.
 
 This section exempts a non-interactive run that exits when it hands back.
 A pydanty run and a hosted review workflow are examples.

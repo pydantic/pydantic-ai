@@ -7,8 +7,10 @@ manager. It holds this lifecycle for its whole life, not only for its first task
 
 - Start each PR agent in its PR's worktree, with its first task and this file. Do the same when you
   clear and re-task one.
-- Tear down a PR agent that reported its PR merged or closed. Re-instruct an idle PR agent that is
-  not watching and has no report waiting for you.
+- Tear down a PR agent that reported its PR merged or closed. Once a PR agent reports its PR at the
+  merge bar, or waiting on a hold with no work after it, end its session and watch the PR yourself.
+  Start a fresh PR agent in the same worktree when a comment, a conflict or a merge-queue removal
+  arrives. Re-instruct an idle PR agent that has no report waiting for you.
 - When you hand a PR's task to a subagent of your own instead of a PR agent, the subagent inherits
   your instructions, not the PR worktree's, and its `branch-context` writes land in your worktree.
   Record its decisions in the PR worktree's `branch-context` yourself.
@@ -18,7 +20,7 @@ manager. It holds this lifecycle for its whole life, not only for its first task
 A PR agent is always in exactly one of four states:
 
 - working a task the manager gave;
-- watching its open PR;
+- reported its PR at the merge bar, or waiting on a hold with no work after it, and stopped;
 - reported a blocker or a maintainer decision, and waiting for the manager;
 - reported its PR merged or closed, and stopped.
 
@@ -59,16 +61,14 @@ Report each of these to the manager:
 - A decisions-log entry that grants an exception until a time stops applying at that time. Then
   follow the skill's default, and ask the manager before you extend the exception.
 
-## Watching
+## At the merge bar
 
-Once the PR is mergeable, watch it as `pushing-commits-to-the-repo` → "After handback — watch until
-merge or close" says. Act on each event:
+Once the PR is mergeable, record a handoff in `branch-context`, report `AT MERGE BAR <head sha>` (or
+`WAITING ON <what> <head sha>`), and stop. The manager watches the PR from then on. A fresh PR agent
+that the manager starts for an event handles it:
 
-- A new comment or review: triage it through step 4 of "After you push — the loop". A comment that
-  needs a maintainer's decision goes to the manager, and its thread stays open.
-- A merge-queue removal: diagnose it as "Merge-queue removals" says. Report the failures, how you
+- a new comment or review: triage it through step 4 of "After you push — the loop"; a comment that
+  needs a maintainer's decision goes to the manager, and its thread stays open;
+- a conflict: merge the target branch and reach the merge bar again;
+- a merge-queue removal: diagnose it as "Merge-queue removals" says, and report the failures, how you
   classified each, and your action to the manager.
-- A wait that outlives its expected time: check what the PR waits on. Act on what should have
-  moved, such as a `CI Review` run, or report it to the manager.
-- The PR merged or closed: report the state you observed, `MERGED — ready for teardown` or
-  `CLOSED — ready for teardown`, and stop watching.
