@@ -1293,7 +1293,7 @@ The shell owns `assistant_age`, the optional time since nonempty main-assistant
 text. Thinking, tools, user messages, and descendants do not reset it, even while
 a sub-agent's figures are focused. `FooterActivity` in `runtime/footer_activity.py`
 persists the locally observed live text time in `ModelResponse.metadata` under
-`clai2_last_text_at` only while `assistant_age` is enabled, without changing the
+`pax_last_text_at` only while `assistant_age` is enabled, without changing the
 response timestamp or provider payload. Disabling the field stops those writes
 without erasing existing metadata.
 Resume, rewind, and conversation switches restore it from the retained textual

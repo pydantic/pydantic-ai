@@ -65,7 +65,12 @@ from pydantic_ai_pax.builtin_plugins.web.protocol import (
 )
 from pydantic_ai_pax.builtin_plugins.web.service import WebService
 from pydantic_ai_pax.builtin_plugins.web.workspace_tools import SessionAnswer, WorkspaceTools, summarize
-from pydantic_ai_pax.builtin_plugins.web.workspaces import checkouts, open_workspace, required_workspaces
+from pydantic_ai_pax.builtin_plugins.web.workspaces import (
+    checkouts,
+    open_workspace,
+    required_workspaces,
+    workspace_session,
+)
 from pydantic_ai_pax.builtin_plugins.workspaces import Workspace, Workspaces, WorktreeKind
 from pydantic_ai_pax.config import PluginSettings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
@@ -300,7 +305,7 @@ async def test_a_workspace_session_from_start_to_answer(tmp_path: Path, reposito
         assert workspace.startswith('project-')
         path = (await tools.workspaces().get(workspace)).path
         assert await tools.workspace_list() == (
-            f'{workspace}  local-worktree  clai-{workspace}  {path}\nKinds: local-worktree.'
+            f'{workspace}  local-worktree  pax-{workspace}  {path}\nKinds: local-worktree.'
         )
 
         started = await tools.session_start(made.ctx, workspace, 'say hi')
@@ -317,7 +322,7 @@ async def test_a_workspace_session_from_start_to_answer(tmp_path: Path, reposito
         # The sidebar lists it under its repository, on the workspace's branch, as any other session.
         [project] = [project for project in await made.service.projects() if project.name == 'project']
         [checkout] = project.worktrees
-        assert (checkout.root, checkout.label) == (str(path), f'clai-{workspace}')
+        assert (checkout.root, checkout.label) == (str(path), f'pax-{workspace}')
         assert [session.id for session in checkout.sessions] == [conversation]
 
         read = await tools.session_read(workspace, last=1)
@@ -957,6 +962,14 @@ async def test_the_pages_dialogs_are_not_a_sessions(tmp_path: Path, repository: 
             assert isinstance(await anext(messages), SessionsChanged)
 
 
+async def test_an_unknown_workspace_keeps_no_lock(tmp_path: Path) -> None:
+    """Not a VCR test: no model runs; the plugin's own lookup refuses the workspace."""
+    async with parent(tmp_path) as made:
+        with pytest.raises(LookupError, match="No workspace 'nope'"):
+            await workspace_session(made.service, 'nope', start=False)
+        assert not made.service.workspace_locks
+
+
 async def test_without_the_workspaces_plugin(tmp_path: Path) -> None:
     async with parent(tmp_path, workspaces=False) as made:
         listing = tools_module.reported(made.tools.workspace_list)
@@ -1054,7 +1067,7 @@ async def test_the_page_opens_a_workspaces_session(tmp_path: Path, repository: P
         # removed meanwhile is not offered.
         [project] = [project for project in await service.projects() if project.name == 'project']
         assert [(checkout.root, checkout.label, checkout.sessions) for checkout in project.worktrees] == [
-            (str(path), f'clai-{workspace}', [])
+            (str(path), f'pax-{workspace}', [])
         ]
         assert [project.name for project in await service.projects('hi')] == []
 
@@ -1141,7 +1154,7 @@ async def test_the_sidebar_and_one_session_per_workspace(tmp_path: Path, reposit
             ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage(), messages=[confirmed])
             assert (await tools.workspace_destroy(ctx, workspace)).startswith(f'Destroyed workspace {workspace};')
             await published(client.queue, SessionsChanged)
-        assert workspace not in service.workspace_locks
+        assert not service.workspace_locks
 
 
 async def test_destroying_a_kept_checkout_leaves_its_sessions(tmp_path: Path, repository: Path) -> None:

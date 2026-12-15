@@ -63,6 +63,7 @@ from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai.workspaces import LocalWorkspaceBackend, WindowsWorkspaceBackend, WorkspaceBackend, WorkspaceRef
 from pydantic_ai_harness._workspace import WorkingDirWorkspace
+from pydantic_ai_harness.shell import ShellJobWatcher
 from pydantic_ai_harness.step_persistence import (
     ContinuableSnapshot,
     RunRecord,
@@ -106,6 +107,7 @@ from pydantic_ai_pax.runtime.processes import git_executable
 from pydantic_ai_pax.runtime.project_identity import ProjectIdentity, git_checkout, project_identity
 from pydantic_ai_pax.runtime.project_instructions import ProjectInstructions
 from pydantic_ai_pax.runtime.repl_state import ReplStates
+from pydantic_ai_pax.runtime.saved_metadata import saved_metadata
 from pydantic_ai_pax.runtime.sessions_db import is_lock_error
 from pydantic_ai_pax.runtime.task_prompts import TASK_PROMPT, TaskPrompt
 from pydantic_ai_pax.runtime.workspace_trust import (
@@ -123,8 +125,10 @@ from pydantic_ai_pax.ui import telemetry
 DepsT = TypeVar('DepsT')
 OutputT = TypeVar('OutputT')
 
-STEERING = 'clai2_steering'
+STEERING = 'pax_steering'
 """Request metadata marking the user's steering message, so a UI can tell it from input a capability enqueues."""
+FORMER_STEERING = 'clai2_steering'
+"""`STEERING` in histories saved before the `pax_` name."""
 _CURRENT_SESSION_ID: ContextVar[str | None] = ContextVar('pax_session_id', default=None)
 
 
@@ -1357,6 +1361,7 @@ class Session(Generic[DepsT, OutputT]):
         summary: ConversationSummary | None = None,
     ) -> None:
         self.delegations: DelegationTasks | None = None
+        self.shell_jobs: ShellJobWatcher | None = None
         self.peer_input = PeerInput[DepsT]()
         """Messages other local processes sent this session, which its runs read as peer data."""
         self.reads_peer_input = not _would_flatten_group(plugins)
@@ -2568,9 +2573,10 @@ class Session(Generic[DepsT, OutputT]):
         """`_bind` for a prompt, plus its task reports, peer messages and Pax's `LocalWorkspace`, and the run's `workspace`.
 
         The `workspace` is `'new'` when `previous` last worked in a local directory none of the run's `LocalWorkspace`s
-        has as its root. With `usage_limits` (`run.request_limit`), the last request the limits allow answers instead
-        of raising — except when the sole run-level capability is a non-deferred `CombinedCapability` subclass, where
-        appending the fallback would make core flatten its overrides (#16708).
+        has as its root. With `shell_jobs`, the watcher's reports capability is added. With `usage_limits`
+        (`run.request_limit`), the last request the limits allow answers instead of raising. Both are omitted
+        when the sole run-level capability is a non-deferred `CombinedCapability` subclass, where appending
+        would make core flatten its overrides (#16708).
         """
         session_models = await self._models()
         override_models = await self._models(model=model) if model is not None else ()
@@ -2607,6 +2613,8 @@ class Session(Generic[DepsT, OutputT]):
         if self.reads_peer_input:
             # Before the workspace, so a sandbox plugin listed earlier still supplies it.
             capabilities.insert(before_workspace, self.peer_input)
+            if self.shell_jobs is not None:
+                capabilities.append(self.shell_jobs.reports())
             if self.usage_limits is not None:
                 capabilities.append(_FallbackWrapUp[DepsT]())
         return run_model, override_models or session_models, capabilities, workspace
@@ -2882,7 +2890,7 @@ class Session(Generic[DepsT, OutputT]):
         return [
             _steering_text(part)
             for request in (*self._pending_steering, *queued)
-            if isinstance(request, ModelRequest) and (request.metadata or {}).get(STEERING)
+            if isinstance(request, ModelRequest) and saved_metadata(request.metadata, STEERING, FORMER_STEERING)
             for part in request.parts
             if isinstance(part, UserPromptPart)
         ]

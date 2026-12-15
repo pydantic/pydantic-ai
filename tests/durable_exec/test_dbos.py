@@ -73,6 +73,7 @@ from pydantic_ai.capabilities import (
     CompactionRequest,
     CompactionResult,
     CompactionThreshold,
+    DurableTraits,
     DynamicCapability,
     Hooks,
     LocalWorkspace,
@@ -5604,7 +5605,7 @@ async def test_dbos_rejects_in_flight_in_workflow_code_and_steps(dbos: DBOS) -> 
     await run_workflow()
     assert sorted(set(errors)) == snapshot(
         [
-            '`ctx.in_flight` is not supported in DBOS runs yet: DBOS identifies each recorded step by the order it starts in, so on recovery work running alongside the run could start its steps in a different order and read the recorded result of another step (https://github.com/pydantic/pydantic-ai/issues/14500). Run the work in the tool call itself instead.',
+            '`ctx.in_flight` is not supported in DBOS runs yet: DBOS identifies each recorded step by the order it starts in, so on recovery work running alongside the run could start its steps in a different order and read the recorded result of another step (see https://github.com/pydantic/pydantic-ai/issues/16537). Run the work in the tool call itself instead.',
             "`ctx.in_flight` is not supported inside a durable step: the durable runtime replays the step's recorded result without re-running your code, so work it started or registered would be lost.",
         ]
     )
@@ -7707,7 +7708,8 @@ async def test_per_run_capability_with_custom_non_executing_toolset_allowed_insi
 
 async def test_per_run_hooks_only_capability_allowed_inside_workflow(dbos: DBOS) -> None:
     class _HooksOnlyInstrumentation(Instrumentation):
-        _safe_at_runtime = False
+        def durable_traits(self) -> DurableTraits:
+            return DurableTraits()
 
     agent = Agent(_durability_fn_model, name='durability_per_run_hooks_only', capabilities=[DBOSDurability()])
 
@@ -7716,6 +7718,24 @@ async def test_per_run_hooks_only_capability_allowed_inside_workflow(dbos: DBOS)
         return (await agent.run('Hello', capabilities=[_HooksOnlyInstrumentation(InstrumentationSettings())])).output
 
     assert await run_with_hooks_only() == snapshot('Echo: Hello')
+
+
+async def test_per_run_wrapper_of_a_safe_capability_is_refused_for_its_own_toolset(dbos: DBOS) -> None:
+    """A wrapper doesn't inherit `safe_at_runtime` from what it wraps, so its own toolset is still checked."""
+
+    class AddsTools(WrapperCapability[object]):
+        def get_toolset(self) -> FunctionToolset[object]:
+            return FunctionToolset[object](id='adds_tools')
+
+    agent = Agent(_durability_fn_model, name='durability_per_run_wrapper', capabilities=[DBOSDurability()])
+
+    @DBOS.workflow()
+    async def run_with_wrapper() -> str:
+        wrapper = AddsTools(wrapped=Instrumentation(InstrumentationSettings()))
+        return (await agent.run('Hello', capabilities=[wrapper])).output
+
+    with pytest.raises(UserError, match='not supported: AddsTools'):
+        await run_with_wrapper()
 
 
 async def test_dbos_durability_allows_per_run_capabilities_outside_workflow(dbos: DBOS) -> None:
@@ -9781,11 +9801,15 @@ def test_dbos_records_what_a_stream_produced_before_failing(error: ModelAPIError
     assert streamed_before_failing(replayed) == partial
 
 
-async def test_dbos_durability_compaction_runs_model_calls_as_steps(dbos: DBOS) -> None:
+@pytest.mark.parametrize('patched', [True, False])
+async def test_dbos_durability_compaction_runs_model_calls_as_steps(
+    dbos: DBOS, monkeypatch: pytest.MonkeyPatch, patched: bool
+) -> None:
     """A `compact_history` hook runs in the workflow, and its call through `request.conversation_request.model` is a DBOS step.
 
     The model rejects the first attempt for exceeding its context window, so the overflow is compacted and retried
-    within the same attempt; a listener cancels the requested compaction of the following step.
+    within the same attempt; a listener cancels the requested compaction of the following step. A workflow recorded
+    before the compacted-size record replays without one, so its token estimates don't change.
     """
 
     def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -9841,23 +9865,31 @@ async def test_dbos_durability_compaction_runs_model_calls_as_steps(dbos: DBOS) 
         return 'requested'
 
     @DBOS.workflow()
-    async def run_durable_agent() -> tuple[str, list[str]]:
+    async def run_durable_agent() -> tuple[str, list[str], bool]:
         result = await agent.run('Hello DBOS')
-        return result.output, [record.reason for record in result.compactions]
+        recorded = any(
+            'compacted_size' in (message.metadata or {}).get('__pydantic_ai__', {}) for message in result.all_messages()
+        )
+        return result.output, [record.reason for record in result.compactions], recorded
 
+    async def before_the_patch(patch_name: str) -> bool:
+        return False
+
+    if not patched:
+        monkeypatch.setattr(DBOS, 'patch_async', before_the_patch)
     wfid = str(uuid.uuid4())
     with SetWorkflowID(wfid):
-        output, reasons = await run_durable_agent()
-    assert (output, reasons, cancelled) == ('done', ['context_overflow'], ['threshold'])
-    steps = await dbos.list_workflow_steps_async(wfid)
-    assert [step['function_name'] for step in steps] == snapshot(
-        [
-            'durability_compaction__model.request_stream',
-            'durability_compaction__model.request',
-            'durability_compaction__model.request_stream',
-            'durability_compaction__model.request_stream',
-        ]
-    )
+        output, reasons, recorded = await run_durable_agent()
+    assert (output, reasons, cancelled, recorded) == ('done', ['context_overflow'], ['threshold'], patched)
+    steps = [step['function_name'] for step in await dbos.list_workflow_steps_async(wfid)]
+    model_steps = [
+        'durability_compaction__model.request_stream',
+        'durability_compaction__model.request',
+        'durability_compaction__model.request_stream',
+        'durability_compaction__model.request_stream',
+    ]
+    patch_step = ['DBOS.patch-pydantic_ai:compacted_size'] if patched else []
+    assert steps == [*model_steps[:2], *patch_step, *model_steps[2:]]
 
 
 async def test_dbos_server_compaction_drops_earlier_history_from_the_model_step(

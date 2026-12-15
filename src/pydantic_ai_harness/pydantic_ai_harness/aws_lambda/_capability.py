@@ -110,7 +110,7 @@ class AWSLambdaDurability(BaseDurabilityCapability[AgentDepsT]):
         tool_config_key=_TOOL_CONFIG_KEY,
         control_flow_error_types=(SuspendExecution,),
         # Steps are keyed by sequence, and a callback wait or a durable sleep ends the invocation.
-        _steps_identified_by_start_order=True,
+        steps_identified_by_start_order=True,
         # A callback wait or a durable sleep raises `SuspendExecution`, which ends the invocation and with it the run.
         _suspends_by_ending_run=True,
         # Raised by SDK 2.0 and later only; SDK 1.x does not check a replayed step's identity.
