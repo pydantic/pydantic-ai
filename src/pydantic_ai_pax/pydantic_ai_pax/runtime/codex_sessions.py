@@ -17,7 +17,7 @@ a task of the session it descends from, rather than listed as a session itself.
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import cast
@@ -40,6 +40,7 @@ from pydantic_ai_pax.runtime.imported_history import (
     HEAD_LINES,
     Header,
     HistoryBuilder,
+    ImportedFraming,
     JsonObject,
     final_answer,
     framed,
@@ -47,10 +48,10 @@ from pydantic_ai_pax.runtime.imported_history import (
     imported_kind,
     imported_summary,
     is_typed_prompt,
+    next_task_report,
     number,
     obj,
     objects,
-    plain_identifier,
     records,
     text,
     timestamp,
@@ -102,16 +103,20 @@ _RETAINED_AGENT_MESSAGE = 'compaction_retained:agent_message'
 _RETAINED_CONTEXT = 'compaction_retained:context'
 """The kind of the context compaction kept on the user's channel, which starts no turn."""
 
-_OPENING = (
-    '{subject} was imported from {source}. Up to the note at its end, it ran in '
-    "Codex's harness: the tool calls in it (such as exec, exec_command, apply_patch, spawn_agent and wait_agent), "
-    'its developer instructions, `<environment_context>`, AGENTS.md and the other context it added are '
-    "Codex's, and its sub-agents' final answers appear as `<task_output>` blocks."
-)
-_CLOSING = (
-    'The conversation above was imported from Codex, and continues here in Pax, a different harness. The '
-    "tools, context and instructions above came from Codex's harness and no longer apply: use the tools and "
-    'instructions you have now, whose names and arguments may differ.'
+_FRAMING = ImportedFraming(
+    harness='Codex',
+    opening=(
+        '{subject} was imported from {source}. Up to the note at its end, it ran in '
+        "Codex's harness: the tool calls in it (such as exec, exec_command, apply_patch, spawn_agent and wait_agent), "
+        'its developer instructions, `<environment_context>`, AGENTS.md and the other context it added are '
+        "Codex's, and its sub-agents' final answers appear as `<task_output>` blocks."
+    ),
+    closing=(
+        'The conversation above was imported from Codex, and continues here in Pax, a different harness. The '
+        "tools, context and instructions above came from Codex's harness and no longer apply: use the tools and "
+        'instructions you have now, whose names and arguments may differ.'
+    ),
+    stopped='Stopped in Codex before it answered. Its history is saved: resume it to continue.',
 )
 _COMPACTED = (
     "Codex compacted the conversation above at this point: from here on, its model saw only Codex's summary of it, "
@@ -121,8 +126,6 @@ _COMPACTED_LOCALLY = (
     "Codex compacted the conversation above at this point: from here on, its model saw only Codex's summary of it, "
     'the messages Codex kept with it, and the conversation after them.'
 )
-_STOPPED = 'Stopped in Codex before it answered. Its history is saved: resume it to continue.'
-"""The output of a sub-agent that never finished in Codex."""
 
 
 def home() -> Path:
@@ -197,13 +200,13 @@ def messages(path: Path) -> list[ModelMessage]:
     session_id, agents = _agents(path, conversation_id='')
     lines = [f'- Codex sub-agent {agent.name} is task {agent.task.id}' for agent in agents.values()]
     listing = CodexContextPart(content='\n'.join(lines), source=CODEX, type='sub_agents') if lines else None
-    closing = _CLOSING + (
+    closing = _FRAMING.closing + (
         "\n\nCodex's sub-agents were imported as tasks, by task ID. One whose report is not above stopped "
         f'before it answered; the accompanying `<{listing.rendering.tag}>` lists them.'
         if listing
         else ''
     )
-    opening = _OPENING.format(subject='This conversation', source=_source(session_id))
+    opening = _FRAMING.opening.format(subject='This conversation', source=_FRAMING.source(session_id))
     return framed(
         _history(list(records(path)), agents), scope=session_id, opening=opening, closing=closing, listing=listing
     )
@@ -218,33 +221,18 @@ def tasks(path: Path, conversation_id: str) -> list[DelegationTask]:
     found: list[DelegationTask] = []
     for agent in agents.values():
         entries = list(records(agent.path))
-        name = plain_identifier(agent.name)
-        subject = f'This sub-agent conversation ({name})' if name else 'This Codex sub-agent conversation'
-        opening = _OPENING.format(subject=subject, source=_source(session_id))
         history = _history(entries, agents)
-        task = agent.task
-        output = final_answer(history)
-        times = [timestamp(entry.get('timestamp')) for entry in entries if entry.get('timestamp')]
-        if output is None:
-            # Codex stopped it before it answered, when the session ended or was imported mid-run. Still
-            # delivered, so opening the session starts no turn of its own; the closing note tells the parent.
-            task = replace(task, outcome='cancelled')
         found.append(
-            replace(
-                task,
-                messages=framed(history, scope=task.id, opening=opening, closing=_CLOSING),
-                output=_STOPPED if output is None else output,
-                started_at=times[0].timestamp() if times else task.started_at,
-                finished_at=times[-1].timestamp() if times else None,
+            _FRAMING.task(
+                agent.task,
+                session_id=session_id,
+                name=agent.name,
+                entries=entries,
+                history=history,
+                output=final_answer(history),
             )
         )
     return found
-
-
-def _source(session_id: str) -> str:
-    """The session as an opening note names it, or generically when its ID is not a plain identifier."""
-    safe_id = plain_identifier(session_id)
-    return f'Codex session {safe_id}' if safe_id else 'a Codex session'
 
 
 def _parent(meta: JsonObject) -> str:
@@ -692,8 +680,7 @@ def _agent_message(
     task = by_path.get(text(item.get('author')))
     part: ModelRequestPart
     if task is not None and 'Message Type: FINAL_ANSWER' in header:
-        reports[task.id] = generation = reports.get(task.id, 0) + 1
-        part = replace(replace(task, output=answer.strip(), generation=generation).report(), timestamp=at)
+        part = next_task_report(task, answer.strip(), reports, at=at)
     elif body:
         message_type = header.partition('Message Type: ')[2].partition('\n')[0].strip().lower()
         kind = f'agent_message:{message_type or "message"}'
