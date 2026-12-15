@@ -970,7 +970,7 @@ class TestMCPToolsetIntegration:
 
     @pytest.mark.subprocess(reason='connects to `tests.mcp_log_server` over stdio')
     async def test_kept_alive_stdio_handlers_do_not_inherit_the_opening_runs_user(self):
-        """A nested run started by a kept-alive stdio handler inherits no run's `user_id`, not the opening run's."""
+        """A nested run started by a kept-alive stdio handler gets no `user_id`, even when the run that opened the connection has one."""
         nested_user_ids: list[str | None] = []
         nested_agent = Agent(TestModel())
 
