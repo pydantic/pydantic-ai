@@ -13,7 +13,8 @@ from typing import TYPE_CHECKING, ClassVar, Generic, Literal, Never, Protocol, S
 from uuid import uuid4
 
 from anyio import to_thread
-from pydantic import BaseModel, ConfigDict, JsonValue, TypeAdapter, ValidationError
+from pydantic import AliasChoices, BaseModel, ConfigDict, JsonValue, TypeAdapter, ValidationError
+from pydantic.fields import FieldInfo
 from rich.console import Console, RenderableType
 from termflow.tui.completion import CompleteEvent, Completion, Document
 from typing_extensions import TypeVar as DefaultTypeVar, deprecated, get_original_bases
@@ -101,6 +102,7 @@ __all__ = (
     'ForkInfo',
     'ForkStatus',
     'FullScreen',
+    'HistoryReplaced',
     'HostEvent',
     'InstallProgress',
     'KeyReference',
@@ -947,6 +949,17 @@ class ConversationDeleted:
 
 
 @dataclass(frozen=True, kw_only=True)
+class HistoryReplaced:
+    """The current conversation's saved history changed other than by a turn adding to its end.
+
+    Fires after `/compact`, a turn whose compaction replaced older messages, the terminal's rewind, a terminal `!`
+    line, and any other `Conversation.commit_messages`.
+    """
+
+    conversation_id: str
+
+
+@dataclass(frozen=True, kw_only=True)
 class CommandEnd:
     """A `/command` finished, typed at the prompt or entered with `PluginHost.send_input`.
 
@@ -1264,6 +1277,7 @@ HostEvent = (
     | TurnEnd
     | ConversationChanged
     | ConversationDeleted
+    | HistoryReplaced
     | CommandEnd
     | PluginLoadFailed
     | TaskProgress
@@ -1727,9 +1741,17 @@ def _as_model(argument: object) -> type[BaseModel] | None:
     return argument if isinstance(argument, type) and issubclass(argument, BaseModel) else None
 
 
+def _alias_choices(info: FieldInfo) -> list[str]:
+    """A field's plain-string `AliasChoices`, such as a renamed setting's old saved key."""
+    choices = info.validation_alias.choices if isinstance(info.validation_alias, AliasChoices) else []
+    return [choice for choice in choices if isinstance(choice, str)]
+
+
 def _validate_requires(model: type[BaseModel], requires: Mapping[str, Iterable[str]]) -> Requirements:
     declared = declared_requirements(requires)
-    known = {name for key, info in model.model_fields.items() for name in (key, info.alias) if name}
+    known = {
+        name for key, info in model.model_fields.items() for name in (key, info.alias, *_alias_choices(info)) if name
+    }
     unknown = declared.keys() - known
     if unknown:
         raise ValueError(f'{model.__name__} has no setting {", ".join(sorted(unknown))} to require features for.')
@@ -1916,6 +1938,9 @@ class Plugin(Generic[SettingsT, DepsT]):
     async def on_conversation_deleted(self, event: ConversationDeleted) -> None:
         """A saved conversation was deleted, or a new conversation claimed an explicit unused ID."""
 
+    async def on_history_replaced(self, event: HistoryReplaced) -> None:
+        """The current conversation's saved history changed other than by a turn adding to its end."""
+
     async def on_command_end(self, event: CommandEnd) -> None:
         """A `/command` finished, with the text the shell showed for it."""
 
@@ -1947,6 +1972,7 @@ _HANDLERS: dict[type[HostEvent], str] = {
     TurnEnd: 'on_turn_end',
     ConversationChanged: 'on_conversation_changed',
     ConversationDeleted: 'on_conversation_deleted',
+    HistoryReplaced: 'on_history_replaced',
     CommandEnd: 'on_command_end',
     PluginLoadFailed: 'on_plugin_load_failed',
     TaskProgress: 'on_task_progress',

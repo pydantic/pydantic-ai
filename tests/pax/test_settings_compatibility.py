@@ -2080,12 +2080,14 @@ async def test_saved_session_recall_loads_in_builds_with_and_without_the_feature
     await first.load_all()
     [entry] = [entry for entry in first.entries() if entry.name == 'coder']
     assert entry.loaded is not None
-    assert entry.loaded.plugin.host.settings(CoderSettings).session_recall is True
+    assert entry.loaded.plugin.host.settings(CoderSettings).conversation_search is True
     source = CoderSource(entry.loaded.plugin.host)
-    source.apply(next(row for row in source.rows() if row.key == 'session_recall'), 'false')
+    source.apply(next(row for row in source.rows() if row.key == 'conversation_search'), 'false')
     await first.close('exit')
     requirements = store.plugin_requirements('coder')
     assert isinstance(requirements, dict) and requirements['session_recall'] == ['coder-session-recall']
+    assert store.plugins()[0].settings['session_recall'] is False, 'saved under the key older builds read'
+    assert 'conversation_search' not in store.plugins()[0].settings
 
     if not supported:
         monkeypatch.setattr(features, 'SUPPORTED_FEATURES', features.SUPPORTED_FEATURES - {'coder-session-recall'})
@@ -2094,7 +2096,7 @@ async def test_saved_session_recall_loads_in_builds_with_and_without_the_feature
     await second.load_all()
     [entry] = [entry for entry in second.entries() if entry.name == 'coder']
     assert entry.loaded is not None
-    assert entry.loaded.plugin.host.settings(CoderSettings).session_recall is (not supported)
+    assert entry.loaded.plugin.host.settings(CoderSettings).conversation_search is (not supported)
     assert entry.ignored == (
         None if supported else 'coder: ignored saved session_recall (needs coder-session-recall); using defaults.'
     )
@@ -2203,9 +2205,9 @@ async def test_delegate_models_survive_feature_downgrade_and_unrelated_edits(
     loaded = entries['coder'].loaded
     old = entries['older'].loaded
     assert loaded is not None and old is not None
-    assert bool(loaded.plugin.host.settings(CoderSettings).delegate_models) is supported
+    assert bool(loaded.plugin.host.settings(CoderSettings).sub_agent_models) is supported
     assert loaded.plugin.host.settings(CoderSettings).review_agent is review_supported
-    assert old.plugin.host.settings(CoderSettings).delegate_models == {}
+    assert old.plugin.host.settings(CoderSettings).sub_agent_models == {}
     assert old.plugin.host.settings(CoderSettings).review_agent is False
     source = CoderSource(loaded.plugin.host)
     unrelated = next(row for row in source.rows() if row.key == 'unrestricted_filesystem')
@@ -2214,7 +2216,7 @@ async def test_delegate_models_survive_feature_downgrade_and_unrelated_edits(
     assert store.plugins()[0].settings['delegate_models'] == original
     assert store.plugins()[0].settings['review_agent'] is True
     if supported:
-        row = next(row for row in source.rows() if row.key == 'delegate_models')
+        row = next(row for row in source.rows() if row.key == 'sub_agent_models')
         saved = store.plugins()
         with pytest.raises(ValidationError):
             source.apply(row, '{"review-light":{"model":"chain:review-light","settings":{"thinking":"bad"}}}')
