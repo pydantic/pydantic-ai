@@ -781,10 +781,7 @@ async def test_only_non_promotable_workspaces_require_an_override(
     bare_own = LocalWorkspace[None](launch)
     shell, probe = agent_shell(launch, store, bare_own, agent_folder=launch.resolve())
 
-    def unexpected_override(**_: object) -> NoReturn:
-        pytest.fail('bare workspace entered override')
-
-    monkeypatch.setattr(shell.session.agent, 'override', unexpected_override)
+    monkeypatch.setattr(shell.session.agent, 'override', reject_override)
     try:
         await shell.session.prompt('untrusted')
         await shell.commands.execute_async('/trust yes')
@@ -830,7 +827,7 @@ async def test_opaque_agent_refuses_untrusted_runs_even_with_a_caller_workspace(
         workspace=launch,
     )
     try:
-        with pytest.raises(UserError, match='cannot inspect'):
+        with pytest.raises(UserError, match=r'cannot inspect.*Launch Pax in a trusted folder'):
             await shell.session.prompt('opaque-untrusted')
         assert not probe.seen
         await shell.commands.execute_async('/trust yes')

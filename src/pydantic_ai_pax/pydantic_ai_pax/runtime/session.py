@@ -1306,7 +1306,10 @@ def _plan_workspace_overrides(
 ) -> _WorkspacePlan[DepsT]:
     """Compute in-place agent and run-level `LocalWorkspace` rewrites; resolves links, so call off the event loop."""
     if agent_caps is None and authority != 'operator':
-        raise UserError("Pax cannot inspect this agent's capabilities in an untrusted folder.")
+        raise UserError(
+            "Pax cannot inspect this agent's capabilities to apply folder trust. "
+            'Launch Pax in a trusted folder or use `/trust yes` if you trust this folder.'
+        )
     if _conversation_supplies(configured, messages):
         return _WorkspacePlan(agent_capabilities=None, run_capabilities=list(run_caps), set_up_root=None)
     promotable_set_up = agent_workspace(
