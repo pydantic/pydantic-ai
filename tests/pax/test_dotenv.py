@@ -1,4 +1,7 @@
-"""The launch folder's `.env`, Pax's own configuration, loads once, unless that folder is an untrusted local workspace."""
+"""The launch folder's `.env`, Pax's own configuration, loads once, unless that folder is an untrusted local workspace.
+
+Not VCR tests: they cover local `.env` parsing, trust decisions and CLI startup, and make no model request.
+"""
 
 import argparse
 import io
@@ -288,6 +291,43 @@ def test_a_launch_without_a_workspace_loads_only_a_trusted_folders_dotenv(
     if decision is not None:
         SettingsStore(database).set_workspace_trust(trust_scope(folder).key, trusted=decision)
     assert launch(monkeypatch, folder, database, *argv) == [None]
+    assert (
+        "as its folder isn't trusted: `/trust` changes it from the next start."
+        if decision is False
+        else 'as its folder is not trusted. Start `pax` there and answer Yes to trust it.'
+    ) in capsys.readouterr().err
+
+
+@pytest.mark.parametrize('decision', [False, None], ids=['untrusted', 'undecided'])
+@pytest.mark.parametrize(
+    'argv', [('update',), ('--update',), ('--login', 'anthropic')], ids=['update', '--update', 'login']
+)
+def test_update_and_login_load_only_a_trusted_folders_dotenv(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    folder: Path,
+    argv: tuple[str, ...],
+    decision: bool | None,
+) -> None:
+    """Not a VCR test: it covers local `.env` loading for launches that open no session, with no model request."""
+    as_terminal(monkeypatch)
+    database = tmp_path / 'config.db'
+    if decision is not None:
+        SettingsStore(database).set_workspace_trust(trust_scope(folder).key, trusted=decision)
+    seen: list[str | None] = []
+
+    async def record(*args: object, **kwargs: object) -> int:
+        seen.append(os.getenv('CLAI_DOTENV_TEST'))
+        return 0
+
+    monkeypatch.setattr(cli, '_update', record)
+    monkeypatch.setattr('pydantic_ai_pax.cli.login.sign_in', record)
+    monkeypatch.chdir(folder)
+    monkeypatch.setattr(sys, 'argv', ['pax', '--database', str(database), *argv])
+    with pytest.raises(SystemExit):
+        cli.run(splash=None)
+    assert seen == [None]
     assert (
         "as its folder isn't trusted: `/trust` changes it from the next start."
         if decision is False
@@ -946,30 +986,27 @@ def test_module_launch_acp_dotenv_cannot_set_config_dir_vars(tmp_path: Path, mon
         trust_scope(tmp_path).key, trusted=True
     )
 
+    observed: list[tuple[str | None, ...]] = []
+
     def serve_acp_stub(args: argparse.Namespace, store: SettingsStore) -> None:
-        return None
+        # `_serve_acp` runs after `_load_launch_dotenv`, so this is what the `.env` left behind.
+        names = ('XDG_CONFIG_HOME', 'XDG_STATE_HOME', 'HOMEDRIVE', 'HOMEPATH', 'CLAI_DOTENV_TEST')
+        observed.append((*map(os.getenv, names), str(config_dir()), str(state_dir())))
 
     monkeypatch.setattr(cli, '_serve_acp', serve_acp_stub)
-    observed: list[tuple[str | None, ...]] = []
-    real_init = SettingsStore.__init__
-
-    def observe(self: SettingsStore, path: Path | None = None) -> None:
-        names = ('XDG_CONFIG_HOME', 'XDG_STATE_HOME', 'HOMEDRIVE', 'HOMEPATH')
-        observed.append((*map(os.getenv, names), str(config_dir()), str(state_dir())))
-        real_init(self, path)
-
-    monkeypatch.setattr(SettingsStore, '__init__', observe)
     with warnings.catch_warnings():
         warnings.filterwarnings(
             'ignore', category=RuntimeWarning, message=r"'pydantic_ai_pax.__main__' found in sys.modules.*"
         )
         runpy.run_module('pydantic_ai_pax', run_name='__main__')
+    # The `.env` loaded (`CLAI_DOTENV_TEST`), and its config-directory variables did not apply.
     assert observed == [
         (
             None,
             None,
             None,
             None,
+            'ok',
             str(launcher_home / '.config' / 'pydantic-ai-pax'),
             str(launcher_home / '.local' / 'state' / 'pydantic-ai-pax'),
         )

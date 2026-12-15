@@ -1235,7 +1235,10 @@ def test_trust_prompt_frame_and_keys() -> None:
 
 
 def test_trust_prompt_gives_each_line_of_the_detail_its_own_row() -> None:
-    """A long first notice can't clip the `.env` warning, which is a line of its own."""
+    """A long first notice can't clip the `.env` warning, which is a line of its own.
+
+    Not a VCR test: it is pure prompt rendering and makes no provider request.
+    """
     prompt = TrustPrompt(
         target='~/src/foo',
         detail="A very long notice about instruction files that fills the whole row.\nAnswering Yes loads the folder's `.env`.",
