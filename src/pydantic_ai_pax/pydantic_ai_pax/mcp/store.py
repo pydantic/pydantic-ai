@@ -85,6 +85,15 @@ class MCPStore:
         """The session's directory: project files are found from it, and stdio servers start in it."""
         return self._workspace or Path.cwd()
 
+    def log_path(self, name: str) -> Path:
+        """Where the server's stderr and lifecycle lines go."""
+        return self.logs / f'{name}.log'
+
+    def forget_log(self, name: str) -> None:
+        """Remove the server's log; one a running process still holds open on Windows stays."""
+        with suppress(OSError):
+            self.log_path(name).unlink(missing_ok=True)
+
     def load(self) -> UserFile:
         """The saved file, or an empty one. A malformed file fails loudly with its path."""
         try:

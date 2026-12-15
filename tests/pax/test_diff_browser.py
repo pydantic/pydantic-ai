@@ -21,6 +21,7 @@ from termflow.ansi.utils import visible_length
 from termflow.diff import DiffLine
 from termflow.tui.completion import CompleteEvent, Document
 from termflow.tui.keys import Key
+from termflow.tui.layout import truncate
 
 from pydantic_ai import Agent
 from pydantic_ai.messages import ModelResponse, TextPart, WorkspaceRef
@@ -1724,3 +1725,9 @@ def test_note_input_windows_wide_characters_by_cells(tmp_path: Path) -> None:
     status = next(line for line in frame if '\u258c' in line)
     assert visible_length(status) <= 40
     assert Text.from_ansi(status).plain.rstrip().endswith('\u754c\u258c')
+
+
+def test_a_four_row_frame_keeps_the_footer(tmp_path: Path) -> None:
+    """Not a VCR test: frame layout is local rendering with no model request."""
+    browser, _ = make_browser(tmp_path)
+    assert browser.frame(width=80, height=4)[-1] == truncate(browser.footer(width=79), 79)

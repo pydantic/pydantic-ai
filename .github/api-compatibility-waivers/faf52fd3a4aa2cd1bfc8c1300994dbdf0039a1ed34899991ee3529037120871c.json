@@ -1,0 +1,5 @@
+{
+  "against": "v2.81.0",
+  "reason": "`PGTaskDurability.engine_spec` gains `nondeterminism_error_types=(ReplayDivergenceError,)`, so a replayed tool call whose arguments differ from the recorded call fails the run, and Code Mode re-raises it from `run_code`, instead of serving another call's result (#14502). It replaces the waiver for the private `_suspends_by_ending_run=True` from #17426, which this finding also covers; every other field keeps its value.",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/17849"
+}
