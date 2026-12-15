@@ -10,6 +10,7 @@ from anyio import to_thread
 
 from pydantic_ai import AgentStreamEvent
 from pydantic_ai.messages import BinaryContent, EnqueuedMessagesEvent, ModelMessage, UserContent, UserPromptPart
+from pydantic_ai.models._transport_errors import redact_echoed_header_value
 from pydantic_ai.usage import RunUsage
 from pydantic_ai_harness.ask_user import AskUserAnswer
 from pydantic_ai_pax.builtin_plugins.web.protocol import (
@@ -264,7 +265,7 @@ class SessionChannel:
         self.publish(
             TurnEnded(
                 outcome=outcome,
-                error=None if error is None else str(error) or type(error).__name__,
+                error=None if error is None else redact_echoed_header_value(str(error)) or type(error).__name__,
                 usage=None if usage is None else usage_info(usage),
             )
         )
@@ -290,7 +291,7 @@ class SessionChannel:
 
     def command_ended(self, event: CommandEnd) -> None:
         if event.error is not None:
-            self.publish(Notice(text=str(event.error), level='error', command=event.text))
+            self.publish(Notice(text=redact_echoed_header_value(str(event.error)), level='error', command=event.text))
         elif event.output:
             command = event.text.split(maxsplit=1)[0]
             usage = (
