@@ -1,4 +1,4 @@
-"""Persistent reasoning, an experimental Responses API beta that openai-python doesn't type yet.
+"""Persistent reasoning, an experimental Responses API beta.
 
 The `reasoning.experimental.persistent` block, the hosted `clock` tool and the four timing item types are from
 https://developers.openai.com/api/docs/guides/persistent-reasoning.
