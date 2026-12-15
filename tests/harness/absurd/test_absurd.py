@@ -43,8 +43,8 @@ from pydantic_ai.capabilities import (
     ModelFallback,
     Toolset,
     durable_operation,
-    model_fallback,
 )
+from pydantic_ai.durable_exec import _patches as patches
 from pydantic_ai.durable_exec._patches import replay_patched
 from pydantic_ai.durable_exec._toolset import CallToolResult
 from pydantic_ai.exceptions import ModelHTTPError, ModelRateLimitError, ModelRetry, UserError
@@ -1698,7 +1698,7 @@ async def test_model_fallback_judging_a_streamed_response_is_gated_by_a_patch(
     marker = 'pydantic_ai:patch:pydantic_ai:model_fallback_judges_streamed_responses'
     unjudged = nullcontext() if started_with_patch else pytest.warns(UserWarning, match='are not applied')
 
-    async def before_the_patch(ctx: RunContext[Any], patch_id: str) -> bool:
+    async def before_the_patch(ctx: RunContext[None], patch_id: str) -> bool:
         return False
 
     async def two_runs() -> list[str]:
@@ -1709,7 +1709,7 @@ async def test_model_fallback_judging_a_streamed_response_is_gated_by_a_patch(
     async with running_task_context(absurd, 'patched', max_attempts=3) as ctx:
         with monkeypatch.context() as first_run:
             if not started_with_patch:
-                first_run.setattr(model_fallback, 'replay_patched', before_the_patch)
+                first_run.setattr(patches, 'replay_patched', before_the_patch)
             with unjudged:
                 assert await two_runs() == [expected, expected]
     recorded = await checkpoints(absurd, ctx.task_id)
