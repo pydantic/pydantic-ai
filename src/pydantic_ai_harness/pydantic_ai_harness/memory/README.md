@@ -350,6 +350,8 @@ Scoring runs on the event loop and yields after each file, so a scan near the li
 
 Before backend dispatch, queries are limited to 1,000 characters and 32 unique whitespace-separated terms. Repeated case-insensitive terms are collapsed so they cannot inflate scoring or scan work.
 
+With [`ConversationSearch`](../conversation_search/) set to `scope='all'` over a `SqliteIndexedHistorySource` that keeps every snapshot, the model is told not to copy events, decisions or one-off details into memory, because search can find them. The notebook then keeps lasting facts and preferences.
+
 ## Configuration
 
 ```python
