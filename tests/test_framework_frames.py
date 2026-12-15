@@ -365,7 +365,7 @@ def test_a_user_typed_context_element_gets_a_note_and_goes_out_as_written():
 
 @pytest.mark.skipif(not anthropic_available(), reason='anthropic not installed')
 async def test_a_tool_note_names_its_tool_result_when_user_text_shares_the_request():
-    """On Anthropic the request's notes go after its whole user turn, user text included, so the note names its call."""
+    """On Anthropic the request's notes go after its whole user turn, user text included, so the note names its tool."""
     model = AnthropicModel('claude-opus-5-5', provider=AnthropicProvider(api_key='mock-api-key'))
     messages: list[ModelMessage] = [
         ModelRequest(parts=[UserPromptPart('Check the page.')]),
