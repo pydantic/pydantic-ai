@@ -255,6 +255,9 @@ class WrapperCapability(AbstractCapability[AgentDepsT]):
     async def _refuses_output_while_pending(self, ctx: RunContext[AgentDepsT]) -> bool:
         return await self.wrapped._refuses_output_while_pending(ctx)
 
+    async def _relays_wrapped_lowered_instructions(self, ctx: RunContext[AgentDepsT]) -> bool:
+        return await self.wrapped._relays_wrapped_lowered_instructions(ctx)
+
     @property
     def has_wrap_run_event_stream(self) -> bool:
         return (
@@ -349,7 +352,9 @@ class WrapperCapability(AbstractCapability[AgentDepsT]):
         # otherwise flatten every leaf's contribution into one unaddressable part.
         return self.wrapped._collect_instructions()
 
-    def _lowered_instruction_sources(self) -> list[_LoweredInstructionSource[AgentDepsT]]:
+    def _lowered_instruction_sources(
+        self, *, wrappers_relay: bool = True
+    ) -> list[_LoweredInstructionSource[AgentDepsT]]:
         # A wrapper passes its wrapped capability's instructions along, so any below operator authority are the wrapped
         # tree's. Below operator itself, the wrapper states what it relays and the toolsets it owns as its own block,
         # which stands in for the wrapped capability's; the wrapped tree's other lowered capabilities, such as a
@@ -357,8 +362,14 @@ class WrapperCapability(AbstractCapability[AgentDepsT]):
         # decides what they say instead, but not what their toolsets say, which is still stated.
         if self.defer_loading is True:
             return []
+        if not wrappers_relay and self._authority_ceiling is None and self._effective_authority != 'operator':
+            # Before it relayed them, a wrapper below operator authority stated only its own block, so a run recorded
+            # then left out what the wrapped tree's lowered capabilities say, and replays that way.
+            return super()._lowered_instruction_sources()
         sources = [
-            source for source in self.wrapped._lowered_instruction_sources() if source.capability is not self.wrapped
+            source
+            for source in self.wrapped._lowered_instruction_sources(wrappers_relay=wrappers_relay)
+            if source.capability is not self.wrapped
         ]
         if type(self).get_instructions is not WrapperCapability.get_instructions:
             sources = self._replace_lowered_instructions(sources)

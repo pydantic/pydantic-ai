@@ -8,7 +8,11 @@ from weakref import WeakKeyDictionary
 from dbos import DBOS
 from dbos._error import DBOSPatchNondeterminismError
 
-from pydantic_ai.durable_exec._base import CHILD_WORKFLOW_USAGE_PATCH, REFUSE_OUTPUT_WHILE_PENDING_PATCH
+from pydantic_ai.durable_exec._base import (
+    CHILD_WORKFLOW_USAGE_PATCH,
+    REFUSE_OUTPUT_WHILE_PENDING_PATCH,
+    WRAPPER_RELAYS_LOWERED_INSTRUCTIONS_PATCH,
+)
 from pydantic_ai.durable_exec._toolset import holds_tool_instance_defaults, listing_tools_before_tool_instance_defaults
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.toolsets import AbstractToolset, FunctionToolset, ToolsetTool, WrapperToolset
@@ -137,3 +141,18 @@ async def refuses_output_while_pending(*, in_tool: bool) -> bool:
         return _refuses_output_while_pending_patched.get(workflow_context()) is True
     await _patch_once(_refuses_output_while_pending_patched, REFUSE_OUTPUT_WHILE_PENDING_PATCH)
     return _refuses_output_while_pending_patched.get(workflow_context()) is True
+
+
+_wrapper_relays_lowered_instructions_patched: WeakKeyDictionary[DBOSContext, asyncio.Task[bool] | bool] = (
+    WeakKeyDictionary()
+)
+"""Each workflow execution's `DBOS.patch_async()` result for a wrapper stating the lowered capabilities it wraps."""
+
+
+async def relays_wrapped_lowered_instructions() -> bool:
+    """Whether a wrapper states the lowered capabilities it wraps in this workflow execution, probing the marker the first time.
+
+    Probed before a model request, when no step of the run runs alongside it.
+    """
+    await _patch_once(_wrapper_relays_lowered_instructions_patched, WRAPPER_RELAYS_LOWERED_INSTRUCTIONS_PATCH)
+    return _wrapper_relays_lowered_instructions_patched.get(workflow_context()) is True

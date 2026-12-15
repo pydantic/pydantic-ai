@@ -27,6 +27,7 @@ from pydantic_ai.durable_exec._base import (
     REFUSE_OUTPUT_WHILE_PENDING_PATCH,
     REJECTED_EVENT_DISPATCH_PATCH,
     RUN_STREAM_DEFERRED_HANDLERS_PATCH,
+    WRAPPER_RELAYS_LOWERED_INSTRUCTIONS_PATCH,
     BaseDurabilityCapability,
     capability_selects_child_workflow,
     conversation_id_from_run_id,
@@ -686,6 +687,9 @@ class TemporalDurability(BaseDurabilityCapability[AgentDepsT]):
 
     async def _refuses_output_while_pending(self, ctx: RunContext[AgentDepsT]) -> bool:
         return not self.in_durable_context or workflow.patched(REFUSE_OUTPUT_WHILE_PENDING_PATCH)
+
+    async def _relays_wrapped_lowered_instructions(self, ctx: RunContext[AgentDepsT]) -> bool:
+        return not self.in_durable_context or workflow.patched(WRAPPER_RELAYS_LOWERED_INSTRUCTIONS_PATCH)
 
     def _record_wrapper_toolset_leaves_in_run(self) -> bool:
         return workflow.patched(_RECORD_WRAPPER_TOOLSET_LEAVES_PATCH)

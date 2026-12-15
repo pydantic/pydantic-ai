@@ -2301,9 +2301,17 @@ async def _get_lowered_instructions(
     capability's, they go into `instruction_parts` marked `'via_history'`, and `update_lowered_instruction_history`
     records their changes. Also returns each block's authority: the lowest of the capabilities stating it.
     """
+    root = ctx.deps.root_capability
+    sources = root._lowered_instruction_sources()  # pyright: ignore[reportPrivateUsage]
+    unrelayed = root._lowered_instruction_sources(wrappers_relay=False)  # pyright: ignore[reportPrivateUsage]
+    if [(id(s.capability), s.own) for s in unrelayed] != [(id(s.capability), s.own) for s in sources]:
+        # Resolving the blocks a wrapper relays runs their toolsets' `get_instructions`, in durable units on some
+        # engines, which a run recorded before the wrapper relayed them doesn't have.
+        if not await root._relays_wrapped_lowered_instructions(run_context):  # pyright: ignore[reportPrivateUsage]
+            sources = unrelayed
     parts: dict[str, list[_messages.InstructionPart]] = {}
     authorities: dict[str, _messages.Authority] = {}
-    for source in ctx.deps.root_capability._lowered_instruction_sources():  # pyright: ignore[reportPrivateUsage]
+    for source in sources:
         capability = source.capability
         block_id = lowered_block_id(capability)
         parts.setdefault(block_id, []).extend(

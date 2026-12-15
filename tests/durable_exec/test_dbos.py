@@ -39,6 +39,7 @@ from pydantic_ai import (
     FunctionToolCallEvent,
     FunctionToolResultEvent,
     InstructionBaselinePart,
+    InstructionDeltaPart,
     InstructionId,
     InstructionPart,
     ModelMessage,
@@ -70,6 +71,7 @@ from pydantic_ai.capabilities import (
     MCP,
     BatchModelRequests,
     Capability,
+    CombinedCapability,
     CompactionRequest,
     CompactionResult,
     CompactionThreshold,
@@ -1167,6 +1169,127 @@ async def test_dbos_workflow_that_recorded_a_rejection_before_the_patch_recovers
     assert handled.count('model_response_rejected') == 1
     # Recovery replays the recorded steps, so neither workflow hands the handler anything again.
     assert [event.event_kind for event in _rejection_events] == handled
+
+
+def _relay_done(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    return ModelResponse(parts=[TextPart('done')])
+
+
+# The wrapper isn't lowered itself: the container it wraps is, so the MCP server's instructions are its child's block.
+wrapper_relay_agent = Agent(
+    FunctionModel(_relay_done),
+    name='wrapper_relay_agent',
+    capabilities=[
+        WrapperCapability(
+            CombinedCapability(
+                [
+                    Capability(
+                        id='relay_child',
+                        toolsets=[
+                            MCPToolset(
+                                FastMCPTransport(test_mcp_server),
+                                init_timeout=READINESS_WAIT_TIMEOUT,
+                                id='relay_mcp',
+                                include_instructions=True,
+                            )
+                        ],
+                    )
+                ]
+            ).with_authority('user')
+        ),
+        DBOSDurability(),
+    ],
+)
+_relay_crash_armed = threading.Event()
+
+
+@DBOS.workflow()
+async def _wrapper_relay_workflow() -> list[str | None]:
+    result = await wrapper_relay_agent.run('Hi')
+    if _relay_crash_armed.is_set():
+        _relay_crash_armed.clear()
+        raise _ProcessCrash
+    return [
+        part.content
+        for message in result.all_messages()
+        for part in message.parts
+        if isinstance(part, InstructionDeltaPart)
+    ]
+
+
+@pytest.mark.parametrize('patch', ['patched', 'recorded before the patch', 'probe interrupted'])
+async def test_dbos_wrapper_relays_lowered_instructions_behind_a_patch(
+    allow_model_requests: None, dbos: DBOS, monkeypatch: pytest.MonkeyPatch, patch: str
+) -> None:
+    """Only a workflow with the patch marker states the lowered blocks of a container under a wrapper.
+
+    Resolving them asks the MCP server for its instructions in a step a workflow recorded before doesn't have.
+    Faking `DBOS.patch_async` stands in for the code before the upgrade, which never called it, and for a probe
+    another step interrupted, which records nothing.
+
+    Not a VCR test: it pins the steps DBOS records; the model is a `FunctionModel`.
+    """
+    workflow_id = str(uuid.uuid4())
+
+    async def before_the_patch(patch_name: str) -> bool:
+        return False
+
+    async def interrupted(patch_name: str) -> bool:
+        raise DBOSPatchNondeterminismError(workflow_id, patch_name, 'another step started during the probe')
+
+    if patch == 'recorded before the patch':
+        monkeypatch.setattr(DBOS, 'patch_async', before_the_patch)
+    elif patch == 'probe interrupted':
+        monkeypatch.setattr(DBOS, 'patch_async', interrupted)
+
+    with SetWorkflowID(workflow_id):
+        statements = await _wrapper_relay_workflow()
+
+    steps = [step['function_name'] for step in await dbos.list_workflow_steps_async(workflow_id)]
+    relay_steps = [
+        step
+        for step in steps
+        if step
+        in (
+            'DBOS.patch-pydantic_ai:wrapper_relays_lowered_instructions',
+            'wrapper_relay_agent__mcp_server__relay_mcp.get_instructions',
+        )
+    ]
+    assert 'wrapper_relay_agent__model.request' in steps
+    if patch == 'patched':
+        assert any(statement and 'Be a helpful assistant.' in statement for statement in statements)
+        assert relay_steps == [
+            'DBOS.patch-pydantic_ai:wrapper_relays_lowered_instructions',
+            'wrapper_relay_agent__mcp_server__relay_mcp.get_instructions',
+        ]
+    else:
+        assert statements == []
+        assert relay_steps == []
+
+
+async def test_dbos_workflow_recorded_before_the_wrapper_relay_recovers(
+    allow_model_requests: None, dbos: DBOS, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A workflow recorded before the relay recovers without the MCP instructions step it never recorded.
+
+    Recovery's `DBOS.patch_async` finds the recorded model request where the marker would be, so it takes the
+    unpatched branch. Faking `DBOS.patch_async` stands in for the code before the upgrade, which never called it.
+    """
+
+    async def before_the_patch(patch_name: str) -> bool:
+        return False
+
+    workflow_id = f'relay-recovery-{uuid.uuid4()}'
+    monkeypatch.setattr(DBOS, 'patch_async', before_the_patch)
+    _relay_crash_armed.set()
+    with SetWorkflowID(workflow_id), pytest.raises(_ProcessCrash):
+        await _wrapper_relay_workflow()
+    monkeypatch.undo()
+    recorded = [step['function_name'] for step in await dbos.list_workflow_steps_async(workflow_id)]
+
+    handle = await DBOS.resume_workflow_async(workflow_id)
+    assert await handle.get_result() == []
+    assert [step['function_name'] for step in await dbos.list_workflow_steps_async(workflow_id)] == recorded
 
 
 _queued_output_agent = queued_output_agent('queued_output_agent', DBOSDurability())

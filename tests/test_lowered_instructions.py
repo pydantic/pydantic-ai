@@ -717,6 +717,51 @@ async def test_a_wrapper_relays_a_wrapped_containers_lowered_instructions(
     ]
 
 
+class _RecordedBeforeTheRelay(AbstractCapability[None]):
+    """Answers as a durability capability does for a run its engine recorded before a wrapper relayed lowered instructions."""
+
+    def __init__(self) -> None:
+        self.asked = 0
+
+    async def _relays_wrapped_lowered_instructions(self, ctx: RunContext[None]) -> bool:
+        self.asked += 1
+        return False
+
+
+async def test_a_run_recorded_before_the_relay_leaves_a_wrapped_containers_lowered_instructions_out():
+    """A run recorded while the wrapper dropped them replays that way: no blocks, so no toolset `get_instructions`."""
+    recorded_before = _RecordedBeforeTheRelay()
+    received, messages = await _run_with(
+        CombinedCapability[None](
+            [WrapperCapability[None](_children_with_instructions().with_authority('user')), recorded_before]
+        )
+    )
+
+    assert received.instructions == ['Be brief.']
+    assert statements(messages) == []
+    assert recorded_before.asked == 1
+
+
+@pytest.mark.parametrize(
+    'capability',
+    [
+        pytest.param(
+            lambda: WrapperCapability[None](_children_with_instructions()).with_authority('user'), id='lowered_wrapper'
+        ),
+        pytest.param(lambda: WrapperCapability[None](_children_with_instructions()), id='unlowered_wrapper'),
+    ],
+)
+async def test_a_run_recorded_before_the_relay_isnt_asked_about_a_wrapper_that_relayed_then_too(
+    capability: Callable[[], AbstractCapability[None]],
+):
+    """A wrapper whose own `with_authority` lowered the tree, or one at operator authority, stated the same then."""
+    recorded_before = _RecordedBeforeTheRelay()
+    _, messages = await _run_with(CombinedCapability[None]([capability(), recorded_before]))
+
+    assert recorded_before.asked == 0
+    assert statements(messages) != []
+
+
 async def test_an_unlowered_wrapper_keeps_a_wrapped_containers_instructions_in_the_prefix():
     received, messages = await _run_with(WrapperCapability[None](_children_with_instructions()))
 

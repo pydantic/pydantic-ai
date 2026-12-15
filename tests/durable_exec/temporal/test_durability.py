@@ -210,7 +210,10 @@ try:
     )
 
     import pydantic_ai.durable_exec.temporal._toolset as temporal_toolset
-    from pydantic_ai.durable_exec._base import MODEL_RESPONSE_STREAM_EVENT_TYPES
+    from pydantic_ai.durable_exec._base import (
+        MODEL_RESPONSE_STREAM_EVENT_TYPES,
+        WRAPPER_RELAYS_LOWERED_INSTRUCTIONS_PATCH,
+    )
     from pydantic_ai.durable_exec._toolset import unwrap_tool_call_result
     from pydantic_ai.durable_exec.temporal import (
         AgentPlugin,
@@ -1079,6 +1082,100 @@ You are mcp_instructions_target.\
     assert [name for name in scheduled_activity_types(history) if name.endswith('__get_instructions')] == snapshot(
         ['agent__durability_mcp_instructions_fallback_agent__mcp_server__mcp_instructions__get_instructions']
     )
+
+
+def _done_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    return ModelResponse(parts=[TextPart('done')])
+
+
+# The wrapper isn't lowered itself: the container it wraps is, so the MCP server's instructions are its child's block.
+wrapper_relay_durable_agent = Agent(
+    FunctionModel(_done_fn, model_name='wrapper_relay'),
+    name='durability_wrapper_relay_agent',
+    capabilities=[
+        WrapperCapability(
+            CombinedCapability(
+                [
+                    Capability(
+                        id='relay_child',
+                        toolsets=[
+                            MCPToolset(
+                                StdioTransport(command='python', args=['-m', 'tests.mcp_server']),
+                                id='relay_mcp',
+                                include_instructions=True,
+                                init_timeout=20,
+                            )
+                        ],
+                    )
+                ]
+            ).with_authority('user')
+        ),
+        TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG),
+    ],
+)
+
+
+@workflow.defn
+class WrapperRelayDurableAgentWorkflow:
+    @workflow.run
+    async def run(self, prompt: str) -> list[tuple[str, str]]:
+        result = await wrapper_relay_durable_agent.run(prompt)
+        return [
+            (str(part.id), part.content)
+            for message in result.all_messages()
+            for part in message.parts
+            if isinstance(part, InstructionDeltaPart) and isinstance(part.content, str)
+        ]
+
+
+@pytest.mark.subprocess(reason='connects to `tests.mcp_server` over stdio')
+@pytest.mark.parametrize('record_patched', [False, True])
+async def test_durability_wrapper_relays_lowered_instructions_only_in_patched_histories(
+    client: Client, monkeypatch: pytest.MonkeyPatch, record_patched: bool
+):
+    """A history recorded before a wrapper relayed a wrapped container's lowered blocks replays without them.
+
+    Relaying them asks the MCP server for its instructions in an activity, which that history doesn't have. A new run
+    relays them, and its history replays too.
+    """
+    if not record_patched:
+        patched = workflow.patched
+
+        def unpatched(patch_id: str) -> bool:
+            return False if patch_id == WRAPPER_RELAYS_LOWERED_INSTRUCTIONS_PATCH else patched(patch_id)
+
+        monkeypatch.setattr(workflow, 'patched', unpatched)
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[WrapperRelayDurableAgentWorkflow],
+        plugins=[AgentPlugin(wrapper_relay_durable_agent)],
+        workflow_runner=UnsandboxedWorkflowRunner(),
+    ):
+        wf = await client.start_workflow(
+            WrapperRelayDurableAgentWorkflow.run,
+            args=['hello'],
+            id=f'{WrapperRelayDurableAgentWorkflow.__name__}-{record_patched}-{uuid.uuid4()}',
+            task_queue=TASK_QUEUE,
+        )
+        statements = await wf.result()
+        history = await wf.fetch_history()
+    monkeypatch.undo()
+
+    get_instructions = [name for name in scheduled_activity_types(history) if name.endswith('__get_instructions')]
+    if record_patched:
+        assert any('Be a helpful assistant.' in content for _, content in statements)
+        assert get_instructions == ['agent__durability_wrapper_relay_agent__mcp_server__relay_mcp__get_instructions']
+    else:
+        assert statements == []
+        assert get_instructions == []
+
+    replay = await Replayer(
+        workflows=[WrapperRelayDurableAgentWorkflow],
+        plugins=[PydanticAIPlugin()],
+        workflow_runner=UnsandboxedWorkflowRunner(),
+    ).replay_workflow(history)
+    assert replay.replay_failure is None
 
 
 def _sticky_target_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
