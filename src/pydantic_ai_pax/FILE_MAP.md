@@ -102,6 +102,7 @@ what exists once on the first and what each session has on the second (see "Per 
 | `ui/menus/chain_menu.py` | The `/model` picker's chain editors: new chain, models and their order (`edit_chain`), and `rename_chain` |
 | `models/model_catalog.py` | model sources (genai-prices today) merged by `catalog()` |
 | `models/profiles.py` | auth profiles: parse `PROVIDER@PROFILE:NAME`, the profile's credential account; read providers through `provider_of`/`base_model`, never `partition(':')` |
+| `models/connections.py` | what `/model add` connections share: saving a key connection, loading a saved one, discovery results, and the connect wizard (`run_connect_flow`) behind OpenRouter and compatible servers |
 | `models/key_profiles.py` | `/login PROVIDER@PROFILE` for connection and API-key providers, and building a core model from a profile's key or a model's saved `base_url` and `/keys` `api_key`, with the env-key names its settings row notes |
 | `models/accounts.py` | accounts per provider for `/accounts` and `PROVIDER@*`: found from credential files or recorded at `/login`, ordered in the `accounts` table (no secrets), after the ones the `accounts.list` setting lists, with their model settings |
 | `ui/menus/accounts_menu.py` | `/accounts` (`AccountsMenu`, `open_accounts_menu`), the add-account flow, and `choose_account`, the account step in `/model add`; adding, renaming, and signing out ask through `Dialogs`, so `accounts_settings_menu`, the `Command.menu` of `/accounts` and `/login`, runs the same steps in the web UI |
