@@ -741,7 +741,10 @@ async def test_evaluate_with_failing_evaluator(example_dataset: Dataset[TaskInpu
 
 @needs_logfire
 async def test_failing_evaluator_span_keeps_the_exception_message(capfire: CaptureLogfire):
-    """`Dataset.evaluate` records a failing evaluator's exception message and stack trace on its `evaluator` span."""
+    """`Dataset.evaluate` records a failing evaluator's exception message and stack trace on its `evaluator` span.
+
+    Not a VCR test: it checks the telemetry this process emits, and no provider request is made for a cassette to record.
+    """
 
     class QuotingEvaluator(Evaluator[str, str, None]):
         def evaluate(self, ctx: EvaluatorContext[str, str, None]) -> bool:

@@ -871,7 +871,10 @@ CONTENT_ALLOWED = [
 @needs_logfire
 @pytest.mark.parametrize('case', [pytest.param(c, id=c.id) for c in CONTENT_ALLOWED])
 async def test_content_exported_where_the_run_allows_it(capfire: CaptureLogfire, case: Instrumented):
-    """A run whose telemetry may include content, or that isn't instrumented, exports what its evaluators said about it."""
+    """A run whose telemetry may include content, or that isn't instrumented, exports what its evaluators said about it.
+
+    Not a VCR test: it checks the telemetry this process emits, and no provider request is made for a cassette to record.
+    """
     await run_evaluated_agent(case)
 
     assert evaluation_events(capfire) == snapshot(
@@ -918,6 +921,8 @@ async def test_content_withheld_where_the_run_withholds_it(capfire: CaptureLogfi
     """A run instrumented with `include_content=False` exports its evaluators' scores, not what they said about it.
 
     Sinks aren't telemetry, so they still get every reason and error message.
+
+    Not a VCR test: it checks the telemetry this process emits, and no provider request is made for a cassette to record.
     """
     received = await run_evaluated_agent(case)
 

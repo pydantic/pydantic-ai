@@ -702,7 +702,10 @@ async def test_scoring_run_id_shared_within_one_call(capfire: CaptureLogfire):
 
 @needs_logfire
 async def test_evaluate_keeps_content_under_instrument_all_without_content(capfire: CaptureLogfire):
-    """A function evaluated with `@evaluate` has no `include_content` to follow, even when `instrument_all` sets one."""
+    """A function evaluated with `@evaluate` has no `include_content` to follow, even when `instrument_all` sets one.
+
+    Not a VCR test: it checks the telemetry this process emits, and no provider request is made for a cassette to record.
+    """
     Agent.instrument_all(InstrumentationSettings(include_content=False))
 
     @dataclass
