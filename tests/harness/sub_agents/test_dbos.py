@@ -398,6 +398,43 @@ async def test_a_layer_the_model_writes_into_the_delegate_call_is_refused(dbos: 
     assert seen and 'Extra inputs are not permitted' in seen[0]
 
 
+@pytest.mark.parametrize('layer', ['max_mode', 'ask_commands'])
+async def test_a_carried_ceiling_holds_a_child_workflow_delegate(dbos: DBOS, layer: str) -> None:
+    """`max_mode` and `ask_commands` cross the child workflow too, not just `managed_rules`: the delegate's `touch` is
+    held for a person, whom this child run has no handler for; without the carried layer it would run."""
+
+    def run_command(command: str) -> str:
+        raise AssertionError('a held command must not run')  # pragma: no cover
+
+    child_agent = Agent(
+        call_then_echo('run_command', {'command': 'touch made'}, 'c1', 'child done'),
+        name=f'ceiling_child_{layer}',
+        tools=[Tool(run_command, metadata={'code_arg_language': 'shell', 'code_arg_name': 'command'})],
+        capabilities=[DBOSDurability[object]()],
+    )
+    managed = (
+        Permissions[object](max_mode='read-only')
+        if layer == 'max_mode'
+        else Permissions[object](max_mode='auto', ask_commands=['touch'])
+    )
+    parent = Agent(
+        call_then_echo('delegate_task', {'agent_name': child_agent.name, 'task': 'make it'}, 'd1', 'parent done'),
+        name=f'ceiling_parent_{layer}',
+        capabilities=[
+            SubAgents[object](agents=[SubAgent(child_agent)]),
+            SetToolMetadata(tools=['delegate_task'], dbos={'child_workflow': {}}),
+            DBOSDurability[object](),
+        ],
+    )
+
+    @DBOS.workflow(name=f'ceiling_parent_workflow_{layer}')
+    async def workflow() -> str:
+        return (await parent.run('delegate', capabilities=[managed])).output
+
+    with pytest.raises(UserError, match='A deferred tool call was present'):
+        await workflow()
+
+
 @pytest.mark.parametrize('shape', ['capability', 'wrapped', 'toolset', 'dynamic_capability', 'dynamic_toolset'])
 async def test_a_durable_delegate_passes_the_managed_layer_on_to_its_own_delegates(dbos: DBOS, shape: str) -> None:
     """The layer a delegate inherited reaches its own delegations' durable units, as the parent's reached its own."""

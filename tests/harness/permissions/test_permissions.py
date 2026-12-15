@@ -3091,7 +3091,11 @@ class TestInheritedBySubAgents:
             capabilities=[Permissions[object](managed_rules=[PermissionRule('deny', tools=never)]), durability],
         )
         assert (await agent.run('go')).output == 'done'
-        assert '_permission_layers' not in repr(durability.calls)
+        contexts: list[RunContext[object]] = [
+            v for _, key in durability.calls for v in key if isinstance(v, RunContext)
+        ]
+        assert contexts
+        assert all('_permission_layers' not in DurableRunContext.serialize_run_context(ctx) for ctx in contexts)
 
     @staticmethod
     async def _durable_delegation(
@@ -3188,7 +3192,7 @@ class TestInheritedBySubAgents:
         """The agent's own layer is read again in the unit, whose rebuilt context doesn't carry `prompt`: it fails closed."""
 
         def from_prompt(ctx: RunContext[object]) -> PermissionMode:
-            return 'full' if ctx.prompt is not None else 'full'
+            return 'full' if ctx.prompt is not None else 'read-only'
 
         def run_command(command: str) -> str:
             raise AssertionError('a held command must not run')  # pragma: no cover
@@ -3229,8 +3233,9 @@ class TestInheritedBySubAgents:
         permissions = Permissions[None]('full', max_mode='auto', ask_commands=[r'\btouch\b'])
         assert await self._delegate(tmp_path, permissions) == (False, False)
 
-    async def test_a_managed_ask_shared_and_inherited_asks_the_person_once(self, tmp_path: Path) -> None:
-        """The shared `Permissions` and the inherited copy both hold the call; one approval answers both."""
+    @pytest.mark.parametrize('shared', [True, False], ids=['shared', 'inherited_only'])
+    async def test_a_managed_ask_shared_and_inherited_asks_the_person_once(self, tmp_path: Path, shared: bool) -> None:
+        """The inherited copy holds the call on its own; with a shared `Permissions` too, one approval answers both."""
         person = _Person(PermissionDecision(approved=True))
         permissions = Permissions[None](managed_rules=[PermissionRule('ask', command='touch')])
         handler = HandleDeferredToolCalls[None](handler=lambda ctx, requests: ask_permissions(requests, person))
@@ -3241,7 +3246,10 @@ class TestInheritedBySubAgents:
                 LocalWorkspace(tmp_path),
                 Shell(denied_commands=[]),
                 SubAgents(
-                    include_self=True, max_depth=2, agent_folders=None, shared_capabilities=[permissions, handler]
+                    include_self=True,
+                    max_depth=2,
+                    agent_folders=None,
+                    shared_capabilities=[permissions, handler] if shared else [handler],
                 ),
             ],
         )
