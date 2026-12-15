@@ -23,7 +23,6 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai_harness.step_persistence.conversations import ConversationSummary
 from pydantic_ai_pax.builtin_plugins.web import WebPlugin
 from pydantic_ai_pax.builtin_plugins.web.app import HEADER, create_app
-from pydantic_ai_pax.builtin_plugins.web.host_session import HostSessions
 from pydantic_ai_pax.builtin_plugins.web.protocol import PROTOCOL
 from pydantic_ai_pax.builtin_plugins.web.service import Observer, WebService
 from pydantic_ai_pax.builtin_plugins.web.session_tools import SessionTools
@@ -769,7 +768,8 @@ def test_the_orchestrator_runs_on_the_saved_default_model(make_fleet: MakeFleet)
 async def test_a_host_outside_the_loader_is_its_one_session() -> None:
     """A `web` plugin built on a bare host, as in a test, shows that host as its only live session."""
     host = PluginHost[None](name='web', console=Console(file=io.StringIO()), settings={}, conversation=Transcript())
-    live = HostSessions(host)
+    service = WebService(host=host)
+    live = service.live
     [session] = live.listing()
     assert live.get(session.id) is session and live.current() is None
     with pytest.raises(LookupError):
@@ -807,7 +807,6 @@ async def test_a_host_outside_the_loader_is_its_one_session() -> None:
     assert session.command_menu('set') is None, 'a bare host has no commands'
     with pytest.raises(KeyError):
         session.setting('run.code_mode')
-    service = WebService(host=host)
     assert service.live_message().sessions[0].state == 'idle'
     service.close()
 
