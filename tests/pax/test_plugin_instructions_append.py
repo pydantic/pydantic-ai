@@ -259,6 +259,8 @@ async def test_a_resumed_conversation_keeps_each_plugin_where_it_was(tmp_path: P
     await first.loader.enable('greeter')
     if mode != 'pending':
         await first.prompt('Again')
+    if mode == 'recorded':
+        first.store.clear_deferred_plugins(first.session.conversation_id)
     await first.loader.close('exit')
     _, [resumed] = live(tmp_path, model=model)
     await resumed.session.clear(first.session.conversation_id)
