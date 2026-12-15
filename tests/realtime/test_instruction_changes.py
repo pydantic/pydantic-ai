@@ -616,3 +616,85 @@ async def test_a_loaded_capability_below_operator_authority_is_left_out_of_a_ses
             _ = [event async for event in session]
     assert model.last_instructions is not None
     assert 'Plugin note.' not in model.last_instructions
+
+
+async def test_reconnect_replays_loaded_capability_instructions_as_sent() -> None:
+    """Reconnecting replays a mid-session loaded capability's `InstructionDeltaPart` in place."""
+
+    class Pirate(AbstractCapability[None]):
+        id = 'pirate'
+        defer_loading = True
+
+        def get_instructions(self) -> str:
+            return 'Speak like a pirate.'
+
+    agent: Agent[None, str] = Agent(instructions='Base', deps_type=type(None), capabilities=[Pirate()])
+    connection = FakeRealtimeConnection(
+        [ToolCall(tool_name='load_capability', args='{"id": "pirate"}', tool_call_id='load'), ResponseDone()]
+    )
+    model = FakeRealtimeModel(connection)
+    async with agent.realtime(model).session() as session:
+        async for event in session:
+            if isinstance(event, RealtimeSessionErrorEvent):  # pragma: no cover
+                raise AssertionError(event)
+        replayed = session._replayable_messages()  # pyright: ignore[reportPrivateUsage]
+
+    (change,) = [item for item in connection.sent if isinstance(item, InstructionChangeContext)]
+    last = replayed[-1]
+    assert isinstance(last, ModelRequest)
+    assert last.parts == [SystemPromptPart(change.system_prompt, timestamp=IsDatetime())]
+
+
+async def test_standard_run_continuing_session_with_loaded_capability_does_not_restate_instructions() -> None:
+    """A standard run continuing a session that loaded a capability sees its instructions already stated in history."""
+    state = {'rule': 'Speak like a pirate.'}
+
+    class Pirate(AbstractCapability[None]):
+        id = 'pirate'
+        defer_loading = True
+
+        def get_instructions(self) -> str:
+            return state['rule']
+
+    agent: Agent[None, str] = Agent(instructions='Base', deps_type=type(None), capabilities=[Pirate()])
+    connection = FakeRealtimeConnection(
+        [ToolCall(tool_name='load_capability', args='{"id": "pirate"}', tool_call_id='load'), ResponseDone()]
+    )
+    model = FakeRealtimeModel(connection)
+    async with agent.realtime(model).session() as session:
+        _ = [event async for event in session]
+
+    received: list[list[ModelMessage]] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        received.append(messages)
+        return ModelResponse(parts=[TextPart('Aye!')])
+
+    result = await agent.run('Ahoy?', message_history=session.all_messages(), model=FunctionModel(respond))
+    assert result.output == 'Aye!'
+    (messages,) = received
+    # Unchanged capability instructions are not restated on the continuing request.
+    last_request = result.all_messages()[-2]
+    assert isinstance(last_request, ModelRequest)
+    pirate_id = InstructionId(CapabilityInstructionSource('pirate'))
+    assert not any(isinstance(part, InstructionDeltaPart) and part.id == pirate_id for part in last_request.parts)
+    pirate_mentions = [
+        part
+        for part in messages[-1].parts
+        if isinstance(part, UserPromptPart) and 'Speak like a pirate.' in part.content
+    ]
+    assert len(pirate_mentions) == 1
+
+    # When the loaded capability's instructions change, the continuing run states only the update.
+    state['rule'] = 'Speak like a captain.'
+    result2 = await agent.run('Update?', message_history=session.all_messages(), model=FunctionModel(respond))
+    assert result2.output == 'Aye!'
+    last_request2 = result2.all_messages()[-2]
+    assert isinstance(last_request2, ModelRequest)
+    deltas = [part for part in last_request2.parts if isinstance(part, InstructionDeltaPart) and part.id == pirate_id]
+    assert len(deltas) == 1
+    assert deltas[0].content == 'Speak like a captain.'
+    assert deltas[0].base_hash is not None
+    assert any(
+        isinstance(part, UserPromptPart) and 'Speak like a captain.' in part.content for part in received[-1][-1].parts
+    )

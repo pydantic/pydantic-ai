@@ -234,9 +234,13 @@ answered, including one that depends on state a `before_run` hook sets, which si
 ## Deferred capability loading
 
 Deferred capabilities load in a session much as they do in a regular run: the capability
-catalog is part of the session's instructions, and the model calls the `load_capability` tool. A
-session can't state the loaded capability's instructions in the system voice the way a regular run does,
-so the tool returns them as its result, which works on every provider. When a session is
+catalog is part of the session's instructions, and the model calls the `load_capability` tool. On a
+model whose [profile](overview.md#provider-support) sets
+[`supports_system_messages`][pydantic_ai.realtime.RealtimeModelProfile.supports_system_messages] (OpenAI
+`gpt-realtime`, GPT-Live, and Azure OpenAI), the session delivers the loaded capability's instructions on
+its system channel ahead of the load's result and records an
+[`InstructionDeltaPart`][pydantic_ai.messages.InstructionDeltaPart] in history, as a regular run does.
+On other models, the tool returns the instructions as part of its result. When a session is
 [seeded](history.md#seeding-a-session) with the history of a regular run that loaded a capability, the
 session's instructions include that capability's instructions instead.
 

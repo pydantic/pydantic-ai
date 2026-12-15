@@ -1,10 +1,11 @@
 from __future__ import annotations
 
+import sys
 from collections.abc import Generator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 from pydantic import TypeAdapter
 
@@ -37,6 +38,7 @@ from pydantic_ai.toolsets.wrapper import WrapperToolset
 
 if TYPE_CHECKING:
     from pydantic_ai.capabilities.abstract import AbstractCapability
+    from pydantic_ai.realtime import RealtimeModel
 
 LOAD_CAPABILITY_TOOL_NAME = 'load_capability'
 DEFERRED_TOOLS_PLACEHOLDER_NAME = 'pydantic_ai_deferred_tools'
@@ -151,16 +153,30 @@ class DeferredCapabilityLoaderToolset(WrapperToolset[AgentDepsT]):
         # The return only confirms the load: the next request records the capability's instructions as an
         # `InstructionDeltaPart` for `capability:<id>`, which models receive in the system voice, the voice
         # they treat as authoritative over user and tool-output pressure. They're never in both places, which
-        # made models treat them as tool output again. A realtime session has no channel for those parts, so
-        # the instructions still ride the return there.
+        # made models treat them as tool output again. Realtime sessions whose profile has
+        # `supports_system_messages=True` (and operator-authority capabilities) deliver them on the system channel
+        # too; sessions without a system channel still carry the instructions in the tool return.
         message = LOAD_CAPABILITY_LOADED_MESSAGE_TEMPLATE.format(capability_id=capability_id)
         result: LoadCapabilityReturn = {'message': message}
-        if ctx.realtime:
+        if ctx.realtime and not _delivers_loaded_instructions_on_system_channel(ctx, capability_id):
             parts = await resolve_loaded_capability_instructions(capability_id, self, ctx)
             if (text := InstructionPart.join([part for part in parts if part.content])) is not None:
                 result['instructions'] = text
         tools = capability_tool_names(ctx.tools, capability_id)
         return ToolReturn(return_value=result, tools=tools or None)
+
+
+def _delivers_loaded_instructions_on_system_channel(ctx: RunContext[Any], capability_id: str) -> bool:
+    """Whether a realtime session delivers `capability_id`'s instructions on its system channel."""
+    if ctx.capabilities[capability_id]._effective_authority != 'operator':  # pyright: ignore[reportPrivateUsage]
+        return False
+    if (session := ctx.realtime_session) is not None:
+        return bool(session.profile.get('supports_system_messages', False))
+    realtime = sys.modules.get('pydantic_ai.realtime')
+    if realtime is not None and isinstance(ctx.model, realtime.RealtimeModel):
+        model = cast('RealtimeModel', ctx.model)
+        return bool(model.profile.get('supports_system_messages', False))
+    return False
 
 
 async def resolve_loaded_capability_instructions(

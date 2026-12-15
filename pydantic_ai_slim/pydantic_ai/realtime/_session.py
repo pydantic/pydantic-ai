@@ -37,6 +37,7 @@ from .._capability_parts import render_capability_parts_for_live_channel
 from .._deferred import ToolApproved
 from .._deferred_capabilities import (
     LoadCapabilityCallPart,
+    LoadCapabilityReturnPart,
     parse_loaded_capabilities,
     registered_loaded_capability_ids,
 )
@@ -810,7 +811,9 @@ class RealtimeSession:
         model_request_parameters: ModelRequestParameters | None = None,
         model_settings: RealtimeModelSettings | None = None,
         wrap_event_stream: Callable[[AsyncIterable[AgentStreamEvent]], AsyncIterable[AgentStreamEvent]] | None = None,
-        _resolve_instructions: Callable[[RunContext[Any], AbstractToolset[Any]], Awaitable[list[InstructionPart]]]
+        _resolve_instructions: Callable[
+            [RunContext[Any], AbstractToolset[Any], Sequence[str]], Awaitable[list[InstructionPart]]
+        ]
         | None = None,
         _appending_system_prompts: Mapping[str, _system_prompt.SystemPromptRunner[Any]] | None = None,
     ) -> None:
@@ -881,6 +884,8 @@ class RealtimeSession:
         )
         # The requests the session recorded its instruction changes on, in order.
         self._instruction_changes: list[ModelRequest] = []
+        # Deferred capabilities loaded mid-session whose instructions travel on the system channel.
+        self._system_loaded_capability_ids: list[str] = []
         self._instruction_refresh_lock = Lock()
         self._instruction_refresh: asyncio.Task[None] | None = None
         self._warned_unaddressable_instructions = False
@@ -1152,7 +1157,7 @@ class RealtimeSession:
             # Its failure is the session's, which its done callback parks; this input goes out either way.
             await asyncio.wait({task})
 
-    async def _refresh_instructions(self) -> None:
+    async def _refresh_instructions(self, *, loaded_capability_id: str | None = None) -> None:
         """Re-resolve the instructions and deliver what changed since the model last received them.
 
         Run after each response, and before a tool's result asks for the next one, as a standard run resolves them
@@ -1164,6 +1169,8 @@ class RealtimeSession:
             # A session built on its own, rather than by an agent, has no instructions of its own to resolve.
             return
         async with self._instruction_refresh_lock:
+            if loaded_capability_id is not None and loaded_capability_id not in self._system_loaded_capability_ids:
+                self._system_loaded_capability_ids.append(loaded_capability_id)
             async with self._tool_manager_lock:
                 tool_manager = self._tool_manager
                 ctx = tool_manager.ctx
@@ -1177,7 +1184,9 @@ class RealtimeSession:
                 # The refresh can start from whatever context processed the response, so a run an instruction or
                 # system prompt function starts is bound to the session's user here.
                 with _run_user.bind_user_id(run_context.user_id):
-                    current = await resolve_instructions(run_context, tool_manager.toolset)
+                    current = await resolve_instructions(
+                        run_context, tool_manager.toolset, self._system_loaded_capability_ids
+                    )
                     statements = await _system_prompt.reevaluate_dynamic_system_prompts(
                         list(history), self._appending_system_prompts, run_context
                     )
@@ -2879,6 +2888,9 @@ class RealtimeSession:
         """
         if has_per_step_capabilities(ctx.capabilities.values()):
             self._unrecorded_unloads |= parse_loaded_capabilities(ctx.messages) - ctx.capabilities.keys()
+            self._system_loaded_capability_ids = [
+                cid for cid in self._system_loaded_capability_ids if cid in ctx.capabilities
+            ]
 
     async def _give_back_slot_and_announce(self, slot: _ToolCallSlot, requests: DeferredToolRequests) -> None:
         """Free a deferred call's `max_tool_concurrency` slot while a handler decides, then announce the request."""
@@ -3001,7 +3013,9 @@ class RealtimeSession:
             await self._drain_pending_messages('asap', ending=call_part.tool_call_id if response_continues else None)
         failed = result_part.outcome in ERROR_OUTCOMES
         # The result asks for the next response, so what the tool changed in the instructions goes out ahead of it.
-        await self._refresh_instructions()
+        await self._refresh_instructions(
+            loaded_capability_id=self._system_loaded_capability_id(call_part, result_part, tool_manager)
+        )
         if not tools_added and not isinstance(result_part, ToolSearchReturnPart):
             await self._send_tool_result(call_part, output, wire_content, failed=failed)
             return result_part, user_content, []
@@ -3011,6 +3025,24 @@ class RealtimeSession:
             recorded, update = await self._reveal_tools(call_part, result_part, tools_added, tool_manager)
             await self._send_tool_result(call_part, output, wire_content, failed=failed, update=update)
         return result_part, user_content, recorded
+
+    def _system_loaded_capability_id(
+        self, call_part: ToolCallPart, result_part: ToolReturnPart, tool_manager: ToolManager[Any]
+    ) -> str | None:
+        """The capability id to deliver on the system channel when `load_capability` succeeds, or `None`."""
+        if (
+            not isinstance(call_part, LoadCapabilityCallPart)
+            or call_part.capability_id is None
+            or not isinstance(result_part, LoadCapabilityReturnPart)
+            or result_part.outcome != 'success'
+            or not self._profile.get('supports_system_messages', False)
+            or tool_manager.ctx is None
+        ):
+            return None
+        capability = tool_manager.ctx.capabilities.get(call_part.capability_id)
+        if capability is None or capability._effective_authority != 'operator':  # pyright: ignore[reportPrivateUsage]
+            return None
+        return call_part.capability_id
 
     async def _advance_tool_manager(self, ctx: RunContext[Any], run_step: int) -> None:
         """Prepare the tool manager for `run_step`, as the graph does ahead of each step; held under `_tool_manager_lock`."""

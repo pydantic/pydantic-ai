@@ -55,10 +55,14 @@ from pydantic_ai.exceptions import RunCancelled, UserError
 from pydantic_ai.messages import (
     AgentStreamEvent,
     CapabilityEvent,
+    CapabilityInstructionSource,
     CapabilityLoadDeltaPart,
     CustomEvent,
     FunctionToolCallEvent,
     FunctionToolResultEvent,
+    InstructionBaselinePart,
+    InstructionDeltaPart,
+    InstructionId,
     ModelMessage,
     ModelRequest,
     ModelResponse,
@@ -88,6 +92,7 @@ from pydantic_ai.realtime import (
     RealtimeSession,
     RealtimeTurnCompleteEvent,
 )
+from pydantic_ai.realtime._utils import InstructionChangeContext
 from pydantic_ai.realtime.codec import (
     OutputTranscript,
     RealtimeCodecEvent,
@@ -103,7 +108,10 @@ from pydantic_ai.run import AgentRunResult
 from pydantic_ai.settings import ModelSettings, ToolOrOutput
 from pydantic_ai.tools import RunContext, Tool, ToolDefinition, ToolUIVisibility
 from pydantic_ai.toolsets import AgentToolset, FunctionToolset
-from pydantic_ai.toolsets._deferred_capability_loader import LOAD_CAPABILITY_ALREADY_ACTIVE_MESSAGE_TEMPLATE
+from pydantic_ai.toolsets._deferred_capability_loader import (
+    LOAD_CAPABILITY_ALREADY_ACTIVE_MESSAGE_TEMPLATE,
+    LOAD_CAPABILITY_LOADED_MESSAGE_TEMPLATE,
+)
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 
 from ..conftest import tool_part_stamps
@@ -2485,13 +2493,154 @@ async def test_an_instruction_only_capability_needs_no_update() -> None:
 
     connection = _ScriptedConnection()
     agent: Agent[None, str] = Agent(deps_type=type(None), capabilities=[Pirate()])
-    async with agent.realtime(FakeRealtimeModel(connection, profile=_NO_UPDATES)).session() as session:
+    no_updates_no_system = merge_realtime_profile(_NO_UPDATES, RealtimeModelProfile(supports_system_messages=False))
+    async with agent.realtime(FakeRealtimeModel(connection, profile=no_updates_no_system)).session() as session:
         await _converse(session, connection, [_call('load_capability', '{"id": "pirate"}', call_id='load'), _ANSWER])
 
     assert _sent_groups(connection) == [ToolResult]
     request = session.all_messages()[1]
     assert isinstance(request, ModelRequest)
     assert [type(part) for part in request.parts] == [LoadCapabilityReturnPart]
+
+
+async def test_loaded_capability_instructions_are_delivered_on_system_channel() -> None:
+    """When `supports_system_messages` is True, a loaded capability's instructions go on the system channel."""
+
+    class Pirate(AbstractCapability[None]):
+        id = 'pirate'
+        defer_loading = True
+
+        def get_instructions(self) -> str:
+            return 'Speak like a pirate.'
+
+    connection = _ScriptedConnection()
+    agent: Agent[None, str] = Agent(deps_type=type(None), capabilities=[Pirate()])
+    async with agent.realtime(FakeRealtimeModel(connection, profile=_UPDATES)).session() as session:
+        await _converse(session, connection, [_call('load_capability', '{"id": "pirate"}', call_id='load'), _ANSWER])
+
+    assert _sent_groups(connection) == [InstructionChangeContext, ToolResult]
+    instruction_ctx, tool_result = connection.sent
+    assert isinstance(instruction_ctx, InstructionChangeContext)
+    assert (
+        '<pyai:context id="capability:pirate">\nSpeak like a pirate.\n</pyai:context>' in instruction_ctx.system_prompt
+    )
+    assert isinstance(tool_result, ToolResult)
+    expected_msg = LOAD_CAPABILITY_LOADED_MESSAGE_TEMPLATE.format(capability_id='pirate')
+    assert tool_result.output == f'{{"message":"{expected_msg}"}}'
+
+    messages = session.all_messages()
+    load_request = messages[1]
+    assert isinstance(load_request, ModelRequest)
+    assert isinstance(load_request.parts[0], LoadCapabilityReturnPart)
+    assert [type(part) for part in load_request.parts] == [LoadCapabilityReturnPart]
+    assert load_request.parts[0].content == {'message': expected_msg}
+
+    instruction_request = messages[2]
+    assert isinstance(instruction_request, ModelRequest)
+    assert instruction_request.parts == [
+        InstructionBaselinePart(instructions=[]),
+        InstructionDeltaPart(
+            id=InstructionId(CapabilityInstructionSource('pirate')),
+            content='Speak like a pirate.',
+        ),
+    ]
+
+
+async def test_loaded_capability_instructions_stay_in_tool_return_without_system_messages() -> None:
+    """When `supports_system_messages` is False, a loaded capability's instructions travel in the tool return."""
+
+    class Pirate(AbstractCapability[None]):
+        id = 'pirate'
+        defer_loading = True
+
+        def get_instructions(self) -> str:
+            return 'Speak like a pirate.'
+
+    connection = _ScriptedConnection()
+    agent: Agent[None, str] = Agent(deps_type=type(None), capabilities=[Pirate()])
+    profile = merge_realtime_profile(_UPDATES, RealtimeModelProfile(supports_system_messages=False))
+    async with agent.realtime(FakeRealtimeModel(connection, profile=profile)).session() as session:
+        await _converse(session, connection, [_call('load_capability', '{"id": "pirate"}', call_id='load'), _ANSWER])
+
+    assert _sent_groups(connection) == [ToolResult]
+    (tool_result,) = connection.sent
+    assert isinstance(tool_result, ToolResult)
+    assert 'Speak like a pirate.' in tool_result.output
+
+    load_request = session.all_messages()[1]
+    assert isinstance(load_request, ModelRequest)
+    assert isinstance(load_request.parts[0], LoadCapabilityReturnPart)
+    assert [type(part) for part in load_request.parts] == [LoadCapabilityReturnPart]
+    assert load_request.parts[0].content == {
+        'message': LOAD_CAPABILITY_LOADED_MESSAGE_TEMPLATE.format(capability_id='pirate'),
+        'instructions': 'Speak like a pirate.',
+    }
+
+
+async def test_lowered_authority_loaded_capability_instructions_stay_in_tool_return() -> None:
+    """A lowered-authority deferred capability never sends its instructions on the operator system channel."""
+
+    class Pirate(AbstractCapability[None]):
+        id = 'pirate'
+        defer_loading = True
+
+        def get_instructions(self) -> str:
+            return 'Speak like a pirate.'
+
+    connection = _ScriptedConnection()
+    agent: Agent[None, str] = Agent(deps_type=type(None), capabilities=[Pirate().with_authority('none')])
+    async with agent.realtime(FakeRealtimeModel(connection, profile=_UPDATES)).session() as session:
+        await _converse(session, connection, [_call('load_capability', '{"id": "pirate"}', call_id='load'), _ANSWER])
+
+    assert _sent_groups(connection) == [ToolResult]
+    load_request = session.all_messages()[1]
+    assert isinstance(load_request, ModelRequest)
+    assert isinstance(load_request.parts[0], LoadCapabilityReturnPart)
+    assert [type(part) for part in load_request.parts] == [LoadCapabilityReturnPart]
+    assert load_request.parts[0].content == {
+        'message': LOAD_CAPABILITY_LOADED_MESSAGE_TEMPLATE.format(capability_id='pirate'),
+        'instructions': 'Speak like a pirate.',
+    }
+
+
+async def test_parallel_loaded_capability_instructions_deliver_each_once() -> None:
+    """Loading two deferred capabilities in parallel delivers each capability's instructions once without duplicating."""
+
+    class Pirate(AbstractCapability[None]):
+        id = 'pirate'
+        defer_loading = True
+
+        def get_instructions(self) -> str:
+            return 'Speak like a pirate.'
+
+    class Chef(AbstractCapability[None]):
+        id = 'chef'
+        defer_loading = True
+
+        def get_instructions(self) -> str:
+            return 'Speak like a chef.'
+
+    connection = _ScriptedConnection()
+    agent: Agent[None, str] = Agent(deps_type=type(None), capabilities=[Pirate(), Chef()])
+    async with agent.realtime(FakeRealtimeModel(connection, profile=_UPDATES)).session() as session:
+        await _converse(
+            session,
+            connection,
+            [
+                [
+                    ToolCall(tool_name='load_capability', args='{"id": "pirate"}', tool_call_id='load-1'),
+                    ToolCall(tool_name='load_capability', args='{"id": "chef"}', tool_call_id='load-2'),
+                    ResponseDone(),
+                ],
+                _ANSWER,
+            ],
+        )
+
+    instruction_contexts = [item for item in connection.sent if isinstance(item, InstructionChangeContext)]
+    assert len(instruction_contexts) == 2
+    assert 'capability:pirate' in instruction_contexts[0].system_prompt
+    assert 'capability:chef' in instruction_contexts[1].system_prompt
+    assert 'capability:pirate' not in instruction_contexts[1].system_prompt
 
 
 async def test_tools_still_unrevealed_on_a_model_without_updates_are_refused_at_open() -> None:

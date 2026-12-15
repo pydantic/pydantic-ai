@@ -5864,6 +5864,7 @@ async def _resolve_session_instruction_parts(
     loaded_capability_ids: list[str],
     ctx: RunContext[AgentDepsT],
     toolset: AbstractToolset[AgentDepsT],
+    extra_loaded_capability_ids: Sequence[str] = (),
 ) -> list[_messages.InstructionPart]:
     """Resolve a session's instructions, at connect and again before each model turn.
 
@@ -5875,8 +5876,9 @@ async def _resolve_session_instruction_parts(
     parts = await _instructions.resolve_sourced_instructions(sourced_instructions, ctx)
     parts.extend(await collect_toolset_instructions(toolset, ctx))
     loaded_parts: list[_messages.InstructionPart] = []
-    for capability_id in loaded_capability_ids:
-        loaded_parts.extend(await resolve_loaded_capability_instructions(capability_id, toolset, ctx))
+    for capability_id in dict.fromkeys([*loaded_capability_ids, *extra_loaded_capability_ids]):
+        if (cap := ctx.capabilities.get(capability_id)) is not None and cap._effective_authority == 'operator':  # pyright: ignore[reportPrivateUsage]
+            loaded_parts.extend(await resolve_loaded_capability_instructions(capability_id, toolset, ctx))
     return _instructions.session_instruction_parts(parts, loaded_parts)
 
 

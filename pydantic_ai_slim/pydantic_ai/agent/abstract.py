@@ -2723,7 +2723,10 @@ class _RealtimeSessionResolution(Generic[AgentDepsT]):
     short_circuited: bool = False
     """A `wrap_run` hook returned a result without opening the session; nothing below was resolved."""
     resolve_instructions: (
-        Callable[[RunContext[AgentDepsT], AbstractToolset[AgentDepsT]], Awaitable[list[_messages.InstructionPart]]]
+        Callable[
+            [RunContext[AgentDepsT], AbstractToolset[AgentDepsT], Sequence[str]],
+            Awaitable[list[_messages.InstructionPart]],
+        ]
         | None
     ) = None
     """Resolves the session's instruction parts as they were resolved at connect, so its changes can go out mid-session."""
