@@ -772,7 +772,7 @@ async def test_a_script_a_shell_string_or_interpreter_runs_is_approved_with_its_
 
 
 @pytest.mark.parametrize(
-    'command', [['./scripts/mark.sh'], ['sh', './scripts/mark.sh'], ['sh', '-e', 'scripts/mark.sh']]
+    'command', [['./scripts/mark.sh'], ['sh', './scripts/mark.sh'], ['bash', '-e', 'scripts/mark.sh']]
 )
 async def test_a_script_changed_after_its_check_runs_as_approved(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: JsonValue
@@ -794,6 +794,15 @@ async def test_a_script_changed_after_its_check_runs_as_approved(
     await hooks_plugin(repo, settings, io.StringIO(), store.path).dispatch(TurnEnd(text='hello', outcome='completed'))
     assert (repo / 'first').exists() and not (repo / 'second').exists()
     assert list((hooks_module.state_dir() / 'hooks').iterdir()) == [], 'the copy is removed once it ran'
+
+
+async def test_a_file_a_program_only_names_is_not_replaced_by_a_copy(tmp_path: Path) -> None:
+    repo = repository(tmp_path, 'repo', {'turn_end': [{'command': ['rm', '-f', 'generated.txt']}]})
+    (repo / 'generated.txt').write_text('old')
+    store = SettingsStore(tmp_path / 'config.db')
+    settings = await approve_project_table(store, repo)
+    await hooks_plugin(repo, settings, io.StringIO(), store.path).dispatch(TurnEnd(text='hello', outcome='completed'))
+    assert not (repo / 'generated.txt').exists()
 
 
 async def test_a_filled_word_is_not_replaced_by_an_approved_copy(tmp_path: Path) -> None:

@@ -55,6 +55,11 @@ SHOWN_CHARS = 1000
 _PLACEHOLDER = re.compile(r'\{(\w+)\}')
 _BATCH_VALUE = re.compile(r'[A-Za-z0-9_ .:/\\@+-]*')
 """What a value filled into the arguments of a `.bat` or `.cmd` program, or of `cmd` itself, may hold on Windows."""
+_INTERPRETER = re.compile(
+    r'(?:(?:ba|da|k|z)?sh|fish|pythonw?[\d.]*|py|node|bun|deno|ruby|perl|php|pwsh|powershell|lua)(?:\.exe)?',
+    re.IGNORECASE,
+)
+"""A program whose first word not starting with `-` is a script it runs, which a project hook runs from a copy."""
 
 HookOutcome = Literal['ok', 'blocked', 'failed', 'timeout']
 
@@ -307,11 +312,12 @@ class HooksPlugin(Plugin[HooksSettings, DepsT]):
     ) -> Path | list[str]:
         """`argv` running its program or script from a copy of the `approved` bytes, so a later write does not run.
 
-        The script is the first word as written not starting with `-`, such as an interpreter's, and the copy goes in
+        The script is an `_INTERPRETER` program's first word as written not starting with `-`, and the copy goes in
         the new folder `copies`. A script whose approved file was missing at the check is returned to refuse.
         """
         written = command.command[1:]
-        script = next((i for i, word in enumerate(written, 1) if not word.startswith('-')), 0)
+        interpreter = _INTERPRETER.fullmatch(ntpath.basename(argv[0]))
+        script = next((i for i, word in enumerate(written, 1) if not word.startswith('-')), 0) if interpreter else 0
         if Path(argv[0]) in approved:
             index, path = 0, Path(argv[0])
         elif script and written[script - 1] == argv[script]:
