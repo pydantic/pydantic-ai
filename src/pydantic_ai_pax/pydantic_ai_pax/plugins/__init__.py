@@ -1800,8 +1800,8 @@ class Plugin(Generic[SettingsT, DepsT]):
     credentials: ClassVar[Sequence['KeySlot | SignInMethod']] = ()
     """The key choices and sign-ins the plugin keeps: `/plugins remove` forgets them, `/plugins disable` keeps them.
 
-    One another loaded plugin also lists stays. Removing a plugin that is neither loaded nor built in imports
-    nothing, so it forgets none.
+    One another enabled or loaded plugin also lists stays. Removing a plugin that is neither loaded nor built in
+    imports nothing, so it forgets none.
     """
 
     def __init_subclass__(cls, **kwargs: object) -> None:

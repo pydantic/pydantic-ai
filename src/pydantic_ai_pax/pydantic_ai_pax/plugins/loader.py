@@ -1170,17 +1170,22 @@ class SessionPlugins(Generic[DepsT]):
         )
 
     async def _forget_credentials(self, entry: PluginEntry[DepsT]) -> None:
-        """Forget the plugin's `credentials` that no other plugin, in any live session, lists.
+        """Forget the plugin's `credentials` that no other enabled plugin lists, nor one loaded in any live session.
 
         Another session's instance of this plugin goes with it. A list, since a third-party sign-in may not be hashable.
         """
-        kept = [
-            _account(credential)
+        loaded = [
+            type(plugin.plugin).credentials
             for session in (self, *self._process.sessions)
-            for other, loaded in session._loaded.items()
+            for other, plugin in session._loaded.items()
             if other != entry.name
-            for credential in type(loaded.plugin).credentials
         ]
+        enabled = [
+            self._credentials(other)
+            for other in self.entries()
+            if other.name != entry.name and other.loaded is None and other.declaration.enabled
+        ]
+        kept = [_account(credential) for listed in (*loaded, *enabled) for credential in listed]
         owned = self._credentials(entry)
         await to_thread.run_sync(_forget, [credential for credential in owned if _account(credential) not in kept])
 

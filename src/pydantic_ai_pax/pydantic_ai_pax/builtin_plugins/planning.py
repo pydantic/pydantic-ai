@@ -5,6 +5,7 @@ The built-in `planning` plugin binds harness `Planning` with a `SqlitePlanStore`
 fork start without one. It is off by default, since its tools and guidance go with every request.
 """
 
+import logging
 import os
 import sqlite3
 from collections.abc import Callable, Sequence
@@ -33,6 +34,8 @@ from pydantic_ai_harness.step_persistence.conversations import SqliteSessionStor
 from pydantic_ai_pax.plugins import ConversationDeleted, DepsT, NoSettings, Plugin, PluginHost, SessionStart
 from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
+
+_LOGGER = logging.getLogger(__name__)
 
 PLAN_DATABASE = 'plan.db'
 """The plans' database, in the folder that holds the settings database and `sessions.db`."""
@@ -186,7 +189,10 @@ class PlanningPlugin(Plugin[NoSettings, DepsT]):
         del event
         if self._database is not None:
             await to_thread.run_sync(_create_private, self._database)
-            await _clear_deleted(self._database)
+            try:
+                await _clear_deleted(self._database)
+            except (sqlite3.Error, ValueError):  # Housekeeping: a busy or unreadable database is tried next start.
+                _LOGGER.warning('Could not clear the plans of deleted conversations.', exc_info=True)
 
     async def on_conversation_deleted(self, event: ConversationDeleted) -> None:
         await clear_plan(self._database, event.conversation_id)

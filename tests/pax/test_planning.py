@@ -1,6 +1,7 @@
 """The `planning` built-in keeps one plan per saved conversation and draws it after each change."""
 
 import io
+import sqlite3
 import stat
 from collections.abc import AsyncIterable, AsyncIterator
 from pathlib import Path
@@ -724,3 +725,20 @@ async def test_plans_of_conversations_deleted_while_planning_was_off_go_at_the_n
     monkeypatch.setattr(SqliteSessionStore, 'listing', missed)
     await Shell(tmp_path, script, settings_database=settings_database).start()
     assert len(await SqlitePlanStore(database, session=kept).get_items()) == len(PLAN)
+
+
+async def test_a_sweep_that_fails_still_loads_planning(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    script = Script()
+    settings_database = tmp_path / 'config.db'
+    first = Shell(tmp_path, script, settings_database=settings_database)
+    await first.start()
+    await first.session.prompt('plan')
+
+    async def busy(self: SqliteSessionStore, **kwargs: object) -> list[ConversationSummary]:
+        raise sqlite3.OperationalError('database is locked')
+
+    monkeypatch.setattr(SqliteSessionStore, 'listing', busy)
+    second = Shell(tmp_path, script, settings_database=settings_database)
+    await second.start()
+    await second.session.prompt('read')
+    assert 'No plan yet.' in script.results[-1], 'the plan tools are there'

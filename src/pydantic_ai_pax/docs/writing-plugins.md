@@ -1194,7 +1194,7 @@ again. Services with Dynamic Client Registration need none of this: add them as
 
 List the `KeySlot`s and `SignInMethod`s your plugin keeps in its `credentials` class
 attribute. `/plugins remove` clears each slot and signs out of each sign-in, unless
-another loaded plugin lists the same one. `/plugins disable` keeps them, so turning the
+another enabled or loaded plugin lists the same one. `/plugins disable` keeps them, so turning the
 plugin on again needs no new sign-in. Pax reads the list from the loaded plugin, or
 from a built-in's class; removing another plugin that is not loaded imports nothing
 and forgets nothing, and removing a drop-in file only disables it, so it keeps them.

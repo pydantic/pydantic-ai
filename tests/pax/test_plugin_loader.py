@@ -2907,7 +2907,8 @@ class OwnSignIn:
     def __eq__(self, other: object) -> bool:
         return isinstance(other, OwnSignIn)
 
-    async def sign_in(self, *, show: Callable[[str], object]) -> None: ...
+    async def sign_in(self, *, show: Callable[[str], object]) -> None:  # pragma: no cover
+        raise NotImplementedError
 
     def signed_in(self) -> bool:
         return not OwnSignIn.signed_out
@@ -2922,6 +2923,11 @@ class Owner(Plugin):
 
 class Sharer(Plugin):
     credentials = (KeySlot(SHARED_SLOT.account, default_name='OTHER_KEY', service='Other', setup='Run /other.'),)
+
+
+class FailingSharer(Sharer):
+    async def prepare(self) -> None:
+        raise RuntimeError('cannot load')
 
 
 ACCOUNTS = (OWN_SLOT.storage_account, SHARED_SLOT.storage_account, 'mcp-removed', 'removed-oauth')
@@ -2945,7 +2951,7 @@ async def test_remove_forgets_the_credentials_no_other_loaded_plugin_lists(tmp_p
     save()
     await harness.loader.command(['remove', 'shipped'])
     assert not any(map(saved, ACCOUNTS)), 'a built-in that is off is imported to read them'
-    assert OwnSignIn.signed_out
+    assert not OwnSignIn().signed_in()
 
     save()
     for name, factory in (('owner', 'Owner'), ('sharer', 'Sharer')):
@@ -3005,3 +3011,16 @@ async def test_removing_a_drop_in_keeps_its_credentials(tmp_path: Path) -> None:
     assert (await harness.loader.command(['remove', 'dropped'])).startswith('Disabled dropped. Delete ')
     assert saved(OWN_SLOT.storage_account), 'removing a drop-in only disables it'
     assert [plugin.enabled for plugin in harness.store.plugins() if plugin.id == 'dropped'] == [False]
+
+
+async def test_remove_keeps_credentials_an_enabled_builtin_that_is_not_loaded_lists(tmp_path: Path) -> None:
+    """Not a VCR test: local plugin and credential-store state, with no model request."""
+    builtin = PluginSettings(id='sharer', factory=f'{__name__}:FailingSharer')
+    harness = Harness(tmp_path, builtin=(builtin,))
+    await harness.loader.load_all()
+    assert harness.loader.loaded('sharer') is None
+    await harness.loader.command(['add', 'owner', f'{__name__}:Owner'])
+    save()
+    await harness.loader.command(['remove', 'owner'])
+    assert not saved(OWN_SLOT.storage_account)
+    assert saved(SHARED_SLOT.storage_account), 'an enabled plugin that failed to load still lists it'
