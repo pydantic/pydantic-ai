@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { api } from '../api'
+import { basename, tilde } from '../format'
 import type { Project } from '../protocol'
 import { BranchIcon, CheckIcon, ChevronIcon, FolderIcon } from './icons'
 
@@ -22,10 +23,6 @@ function message(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
 
-function tilde(path: string): string {
-  return path.replace(/^\/Users\/[^/]+/, '~')
-}
-
 /** A row per project, the current one first, which starts in its current checkout, else its main one, else its first;
  * an unfolded project's checkouts, including Git worktrees without sessions, follow it, leaving out removed ones. The
  * current directory comes first on its own when no project holds it. */
@@ -34,7 +31,7 @@ function places(projects: Project[], unfolded: (key: string) => boolean, current
   const holds = (project: Project) =>
     project.worktrees.some((worktree) => !worktree.missing && worktree.root === current)
   if (current !== undefined && !projects.some(holds)) {
-    const label = current.split('/').filter(Boolean).pop() ?? current
+    const label = basename(current)
     found.push({ key: current, path: current, label, detail: tilde(current), repo: false, worktrees: 0 })
   }
   for (const project of [...projects.filter(holds), ...projects.filter((project) => !holds(project))]) {

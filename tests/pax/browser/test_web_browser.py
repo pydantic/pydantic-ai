@@ -1733,6 +1733,23 @@ async def test_sidebar_ignores_saved_state_of_another_shape(page: Page, web_ui: 
     await expect(sidebar.get_by_text('Browser Alpha', exact=True)).to_be_visible()
 
 
+async def test_the_sidebar_forgets_the_folding_of_projects_it_no_longer_lists(page: Page, web_ui: WebUI) -> None:
+    listed = (await (await page.request.get(f'{web_ui.url}/api/sessions', headers={HEADER: TOKEN})).json())[0]['key']
+    kept = json.dumps({listed: True}, separators=(',', ':'))
+    await page.add_init_script(
+        f"localStorage.setItem('pax-sidebar-collapsed', JSON.stringify({{...{kept}, '/gone/project': true}}))"
+    )
+    await page.goto(f'{web_ui.url}/?token={TOKEN}')
+    await expect(page.locator('.sidebar').get_by_text('Browser Alpha', exact=True)).to_be_visible()
+    await page.wait_for_function(f"() => localStorage.getItem('pax-sidebar-collapsed') === {json.dumps(kept)}")
+
+
+async def test_an_empty_model_menu_says_how_to_add_one(page: Page, web_ui: WebUI) -> None:
+    await page.goto(f'{web_ui.url}/?token={TOKEN}')
+    await page.get_by_title('Choose a saved model').click()
+    await expect(page.locator('.model-menu')).to_have_text('No saved models. Enter /model to add one.')
+
+
 async def test_storage_that_refuses_the_move_keeps_its_state_and_the_page_starts(page: Page, web_ui: WebUI) -> None:
     """Full or blocked storage leaves the `clai-*` key where it is instead of stopping the page from loading."""
     await page.add_init_script("""
@@ -1770,6 +1787,39 @@ def git(*args: str) -> str:
 
 async def stay(workspace: str) -> None:
     """A session's relocation that `pax --web` wires, which this test never reaches; only the dialog depends on it."""
+
+
+async def test_home_folders_show_as_tilde_on_every_platform(page: Page, web_ui: WebUI, tmp_path: Path) -> None:
+    """New session shortens a Windows or Linux home folder to `~`, as it does a macOS one."""
+
+    def project(root: str) -> dict[str, object]:
+        name = root.replace('\\', '/').rsplit('/', 1)[-1]
+        worktree: dict[str, object] = {'root': root, 'label': name, 'current': False, 'missing': False, 'sessions': []}
+        return {'key': root, 'folder': root, 'name': name, 'current': False, 'worktrees': [worktree]}
+
+    projects = [project('C:\\Users\\ada\\code\\app'), project('/home/ada/code/site'), project('/Users/ada/code/web')]
+
+    async def listed(route: Route) -> None:
+        await route.fulfill(json=projects)
+
+    (tmp_path / 'plain').mkdir()
+    opened = await page.request.post(
+        f'{web_ui.url}/api/sessions/new', headers={HEADER: TOKEN}, data={'workspace': str(tmp_path / 'plain')}
+    )
+    assert opened.ok, await opened.text()
+    # As under `pax --web`, so New session asks where.
+    sessions = web_ui.fleet.runtimes['plain'].sessions
+    sessions.relocate = stay
+    try:
+        await page.route(re.compile(r'/api/sessions\?include_worktrees=true$'), listed)
+        await page.goto(f'{web_ui.url}/?token={TOKEN}')
+        await page.locator('.sidebar').get_by_role('button', name='New session').click()
+        dialog = page.get_by_role('dialog', name='New session')
+        await expect(dialog.get_by_text('~\\code\\app', exact=True)).to_be_visible()
+        await expect(dialog.get_by_text('~/code/site', exact=True)).to_be_visible()
+        await expect(dialog.get_by_text('~/code/web', exact=True)).to_be_visible()
+    finally:
+        sessions.relocate = None
 
 
 async def test_new_session_checks_out_a_new_worktree(page: Page, web_ui: WebUI, tmp_path: Path) -> None:
@@ -2185,6 +2235,23 @@ async def test_text_drafts_evict_oldest_beyond_limit(page: Page, web_ui: WebUI) 
     assert saved[web_ui.beta] == 'beta newest'
 
 
+async def test_an_evicted_draft_is_gone_from_the_page_too(page: Page, web_ui: WebUI) -> None:
+    """The page's drafts are bounded as saved ones are, so a session whose draft was evicted opens empty."""
+    await page.goto(f'{web_ui.url}/?token={TOKEN}')
+    await _open_draft_session(page, 'Browser Beta')
+    await _seed_drafts(
+        page, [(web_ui.gamma, 'gamma oldest', 1), *[(f'seed-{i}', f'draft {i}', i) for i in range(2, 51)]]
+    )
+    await page.reload()
+
+    await _open_draft_session(page, 'Browser Beta')
+    composer = page.get_by_role('combobox', name='Message Pax')
+    await composer.fill('beta newest')
+    await _open_draft_session(page, 'Browser Gamma')
+    await expect(composer).to_have_value('')
+    assert web_ui.gamma not in await _saved_drafts(page)
+
+
 async def test_stale_and_deleted_session_drafts_are_removed(page: Page, web_ui: WebUI) -> None:
     """Drafts untouched for 30 days are dropped on load, and deleting a session drops its draft."""
     await page.goto(f'{web_ui.url}/?token={TOKEN}')
@@ -2256,6 +2323,8 @@ async def test_corrupt_draft_storage_is_ignored_while_healthy_drafts_persist(pag
     await _open_draft_session(page, 'Browser Gamma')
     await expect(composer).to_have_value('Gamma intact')
     assert await _saved_drafts(page) == {web_ui.beta: 'Beta recovered', web_ui.gamma: 'Gamma intact'}
+    keys = await page.evaluate('() => Object.keys(localStorage)')
+    assert not {'pax-draft:wrong', 'pax-draft:bad-types'} & set(keys), 'corrupt drafts are removed'
 
 
 @pytest.mark.parametrize('block_reads', [False, True])

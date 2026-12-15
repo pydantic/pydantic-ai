@@ -8,7 +8,7 @@ import { PermissionsChip } from './components/PermissionsChip'
 import { Switches } from './components/Switches'
 import { Transcript, type Rewind } from './components/Transcript'
 import { TurnMeter } from './components/TurnMeter'
-import { compact } from './format'
+import { basename, compact, tilde } from './format'
 import { CommandMenu } from './components/CommandMenu'
 import { CommandPalette } from './components/CommandPalette'
 import { SettingsWindow, commandSection, linkedSection, type SettingsSection } from './components/SettingsWindow'
@@ -175,12 +175,14 @@ export function App() {
   // Each session's unsent text draft, by conversation ID, kept across session switches and reloads.
   const [drafts, setDrafts] = useState<Drafts>(loadDrafts)
   const [orchestratorDraft, setOrchestratorDraft] = useState('')
-  const draftRevisions = useRef(new Map<string, number>())
+  // A draft's revision while a send of it is pending, so an edit meanwhile keeps the send from restoring or clearing it.
+  const draftRevisions = useRef(new Map<string, { revision: number; sends: number }>())
   const draftKey = shown ?? ''
   const draft = drafts.get(draftKey) ?? ''
   const setDraft = useCallback(
     (text: string) => {
-      draftRevisions.current.set(draftKey, (draftRevisions.current.get(draftKey) ?? 0) + 1)
+      const pending = draftRevisions.current.get(draftKey)
+      if (pending) pending.revision += 1
       setDrafts((all) => setSessionDraft(all, draftKey, text))
       if (shown !== null) saveSessionDraft(shown, text)
     },
@@ -190,21 +192,25 @@ export function App() {
     async (submitted: string, enter: () => Promise<void>) => {
       const id = shown
       const key = draftKey
-      const revision = (draftRevisions.current.get(key) ?? 0) + 1
-      draftRevisions.current.set(key, revision)
+      const pending = draftRevisions.current.get(key) ?? { revision: 0, sends: 0 }
+      draftRevisions.current.set(key, pending)
+      const revision = ++pending.revision
+      pending.sends += 1
       const stored = id === null ? null : storedDraft(id)
       // Clear the composer immediately, but keep `localStorage` until the server accepts the send.
       setDrafts((all) => setSessionDraft(all, key, ''))
       try {
         await enter()
-        if (draftRevisions.current.get(key) === revision && id !== null) saveSessionDraft(id, '')
+        if (pending.revision === revision && id !== null) saveSessionDraft(id, '')
       } catch (error) {
-        if (draftRevisions.current.get(key) === revision) {
+        if (pending.revision === revision) {
           setDrafts((all) => setSessionDraft(all, key, submitted))
           // Another tab may have changed or cleared the stored draft meanwhile; keep its choice.
           if (id !== null && storedDraft(id) === stored) saveSessionDraft(id, submitted)
         }
         throw error
+      } finally {
+        if (--pending.sends === 0) draftRevisions.current.delete(key)
       }
     },
     [draftKey, shown],
@@ -266,6 +272,14 @@ export function App() {
       if (document.hidden) timer = window.setTimeout(flush, 50)
       else frame = requestAnimationFrame(flush)
     }
+    // A tab hidden while a frame is awaited gets none until it shows again: flush on a timer instead.
+    const hidden = () => {
+      if (!scheduled || !document.hidden) return
+      cancelAnimationFrame(frame)
+      window.clearTimeout(timer)
+      timer = window.setTimeout(flush, 50)
+    }
+    document.addEventListener('visibilitychange', hidden)
     // A reconnect watches the shown session again, in order with the messages, so the default session's snapshot
     // that every connection starts with waits aside.
     const rewatch = (id: string) => queue({ type: 'show', id, reconnect: true })
@@ -274,6 +288,7 @@ export function App() {
     return () => {
       socket.current = null
       opened.close()
+      document.removeEventListener('visibilitychange', hidden)
       cancelAnimationFrame(frame)
       window.clearTimeout(timer)
     }
@@ -392,7 +407,7 @@ export function App() {
     shown ?? '',
     changesActive,
     false,
-    state.sessionsVersion,
+    state.savedVersion,
     edits,
   ).changes
   const changed = (sessionChanges?.files.length ?? 0) + (sessionChanges?.omitted ?? 0)
@@ -716,7 +731,7 @@ export function App() {
   const workspace = opening ? (opening.workspace ?? '') : preview ? preview.workspace : (chat.session?.workspace ?? '')
   const entries = preview ? preview.items : chat.entries
   const prompts = useMemo(() => entries.flatMap((entry) => (entry.kind === 'user' ? [entry.text] : [])), [entries])
-  const project = (chat.session?.workspace ?? '').split('/').filter(Boolean).pop() ?? ''
+  const project = basename(chat.session?.workspace ?? '')
   const fresh = !preview && !workerTask && entries.length === 0 && chat.session !== null
   // The watched session whose kept transcript shows; `null` while the main pane shows anything else.
   const kept = !orchestrating && !workerTask && !fresh && !preview && shown !== null && shown in chats ? shown : null
@@ -810,7 +825,7 @@ export function App() {
               <div className="topbar-title">
                 <span className="title">{title}</span>
                 <span className="workspace" title={workspace}>
-                  {workspace.replace(/^\/Users\/[^/]+/, '~')}
+                  {tilde(workspace)}
                 </span>
               </div>
               {status && !preview && !workerTask && (
@@ -917,6 +932,7 @@ export function App() {
               (preview || kept === null) && (
                 <WorkersContext.Provider value={links}>
                   <Transcript
+                    key={preview?.id ?? chat.session?.id}
                     entries={entries}
                     running={!preview && chat.running}
                     empty={preview ? <div className="empty">This session has no messages yet.</div> : null}
@@ -1010,7 +1026,7 @@ export function App() {
           owner={shown ?? ''}
           active={changesActive}
           connected={connection === 'open'}
-          saved={state.sessionsVersion}
+          saved={state.savedVersion}
           edits={edits}
           onClose={() => setChanges(false)}
         />

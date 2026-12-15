@@ -124,7 +124,7 @@ export function OrchestratorPane({ view, model, connected, onShowSidebar, onOpen
         </div>
       ) : (
         <>
-          <Transcript entries={chat.entries} running={chat.running} empty={null} />
+          <Transcript key={chat.session?.id} entries={chat.entries} running={chat.running} empty={null} />
           <footer className="bottom">
             {questions}
             {enabled || chat.running ? (

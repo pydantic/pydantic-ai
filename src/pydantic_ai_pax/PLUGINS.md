@@ -2259,7 +2259,7 @@ in a page, so `send` raises `ValueError` for it and nothing runs; send it with a
 
 `SessionView(client)` follows the stream as the page does: `items` (the transcript, the running turn
 included), `turn_items` (the items since the last turn the view saw start), `running`, `queue` (the
-input the server holds for later), `questions`, `dialogs`, `notices` (command results), `last_turn` (how
+input the server holds for later), `questions`, `dialogs`, `notices` (command results, the latest 100), `last_turn` (how
 it ended, with its usage), and `session`. `wait(timeout=)` returns `'idle'` once no turn runs, nothing
 sent through the view is still queued, and the server's queue is empty, `'asking'` while a question
 or dialog waits (question requests whose IDs are in `ignoring=` do not count, though the view is not

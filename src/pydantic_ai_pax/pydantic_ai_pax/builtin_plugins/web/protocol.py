@@ -697,6 +697,9 @@ class SessionsChanged:
     """The saved sessions changed; the sidebar should list them again."""
 
     type: Literal['sessions'] = 'sessions'
+    saved_in: str | None = None
+    """The workspace of the session whose turn was saved, when that is the change, so only pages showing a session
+    there ask for its changes again."""
 
 
 @dataclass(kw_only=True)
