@@ -1662,7 +1662,7 @@ class Session(Generic[DepsT, OutputT]):
                 ConversationDeleted(
                     conversation_id=conversation_id,
                     reason=reason,
-                    workspace=Path(target) if target else None,
+                    directory=Path(target) if target else None,
                     repository=Path(repository) if repository else None,
                 )
             )
@@ -1893,7 +1893,7 @@ class Session(Generic[DepsT, OutputT]):
         self,
         conversation_id: str,
         *,
-        allow_other_workspace: bool = False,
+        allow_other_directory: bool = False,
         record: bool = True,
         unarchive: bool = True,
         continuation: Continuation | None = None,
@@ -1920,7 +1920,7 @@ class Session(Generic[DepsT, OutputT]):
         with self.claim(continuation.conversation_id):
             notice = await self._restore(
                 continuation.conversation_id,
-                allow_other_workspace=allow_other_workspace,
+                allow_other_directory=allow_other_directory,
                 record=record,
                 unarchive=unarchive,
                 busy=continuation.busy,
@@ -1956,7 +1956,7 @@ class Session(Generic[DepsT, OutputT]):
         self,
         conversation_id: str,
         *,
-        allow_other_workspace: bool,
+        allow_other_directory: bool,
         record: bool,
         unarchive: bool,
         busy: SessionConflict | None = None,
@@ -1975,7 +1975,7 @@ class Session(Generic[DepsT, OutputT]):
                 raise ValueError('Session persistence is not configured')
             await self._flush_unsaved_turn()
             saved = await self.conversations.get(conversation_id=conversation_id)
-            if not allow_other_workspace:
+            if not allow_other_directory:
                 self.check_workspace(saved.summary.workspace)
             # Forking a fork again for a stale mark would pile up copies.
             forking = None if stale_fork_mark(saved.summary) else busy_conflict(saved.summary)

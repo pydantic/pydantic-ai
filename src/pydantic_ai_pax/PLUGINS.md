@@ -2030,7 +2030,7 @@ above the composer from
 `edit_queued` and `remove_queued`, and hears of every change through `host.live.subscribe`. Edit and Retry on a
 prompt rewind its conversation while it is not `LiveSession.busy`, which the `live` message tells the page. A steered
 message shows in the transcript once core delivers it (`EnqueuedMessagesEvent`). The process's working directory never changes: each session reads its own as
-`host.workspace`. `/resume ID` typed in a session still moves that session to the directory `ID`
+`host.directory`. `/resume ID` typed in a session still moves that session to the directory `ID`
 was saved in, and `/cd DIRECTORY` (an existing absolute path) starts a new conversation
 there (`host.sessions.follows_workspace`); its session-scoped plugins load again, each getting
 `on_session_end` and then `on_session_start`, as on `/plugins reload`, and process-scoped ones
@@ -2115,7 +2115,7 @@ the browser at its next status update, which an idle session sends only when a p
 runs; reloading the page shows it at once.
 
 Typing `@` in the composer, at its start or after a space, lists the files and folders in the shown
-session's folder (`host.workspace`) that best match what follows (`GET /api/sessions/ID/files?q=`):
+session's folder (`host.directory`) that best match what follows (`GET /api/sessions/ID/files?q=`):
 the files Git tracks or would add in a checkout, so `.gitignore` applies, or elsewhere a walk that
 skips hidden folders, `node_modules`, and `__pycache__`. Picking one puts `@PATH` in the prompt, sent as text for the agent to read with
 its tools. The `/complete` route, the terminal's Tab completion, is unchanged.
@@ -2317,7 +2317,7 @@ checkout and deletes its new branch.
 **From another plugin.** `pydantic_ai_pax.builtin_plugins.workspaces` exports `Workspaces`, what
 `/workspaces` calls, built from the kinds: `Workspaces(kinds=settings.kinds)`. Read the user's kinds
 from `host.plugins` (the `workspaces` row's `settings`, a `WorkspacesSettings`). Its methods:
-`listing()`, `get(id)`, `create(kind=, repo=, ref=, base=host.workspace)` (a relative `repo` is in
+`listing()`, `get(id)`, `create(kind=, repo=, ref=, base=host.directory)` (a relative `repo` is in
 `base`), `attach(id, conversation)`, which records the session run there, and
 `destroy(id, live=host.live)`, which closes the live sessions in the checkout before it removes it
 (refusing, with none closed, when the session asking is one of them), each returning
@@ -3849,7 +3849,7 @@ What applies under `pax acp`:
 - `prepare()`, `get_capabilities()` (tools, instructions, agent-run hooks, and workspaces;
   a plugin-supplied workspace is preserved instead of replaced by a local workspace), and
   `get_model_providers()`
-- Loaded per ACP session with `host.workspace` set to the folder the client opened
+- Loaded per ACP session with `host.directory` set to the folder the client opened
   (`session.cwd`): `on_session_start` fires when the session opens (once for process-scoped
   plugins) and `on_session_end` fires on `session/close` or when the ACP server stops
 

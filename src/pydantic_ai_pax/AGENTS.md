@@ -187,13 +187,13 @@ Plugins load and unload while Pax runs. The rules that make that safe:
   `ProcessPlugins`, the task owner and router, the namer, the Codex providers, and
   `live`. `SessionRuntime` (`runtime/session_runtime.py`) holds what each live session
   has: its `Session`, commands, `SessionPlugins`, status, interrupts, input queue,
-  forks, and folder (`Session.workspace`, which plugins read as `host.workspace`).
+  forks, and folder (`Session.workspace`, which plugins read as `host.directory`).
   `Terminal` holds what only the terminal has, whichever session it shows.
   A per-session value on `PaxProcess` leaks between sessions; a process value on a
   runtime is built twice or closes with one session. Module-level mutable state is
   process state too, so keep it off modules. Never call `os.chdir` or read
   `Path.cwd()` for a session's folder after startup: pass `Session.workspace` (or
-  `host.workspace`). `Path.cwd` stays only as the default of hosts built outside the
+  `host.directory`). `Path.cwd` stays only as the default of hosts built outside the
   shell, and for `--worktree` setup and cleanup around the session.
 - **The terminal shows one live session at a time.** `Terminal` (`ui/prompt/terminal.py`)
   owns the terminal console, the `LivePrompt`, the line prompt, the transcript, input

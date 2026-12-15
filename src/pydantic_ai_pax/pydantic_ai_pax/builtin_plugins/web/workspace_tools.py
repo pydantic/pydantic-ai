@@ -231,7 +231,7 @@ class WorkspaceTools:
         # Only between the session closing and its view seeing it.
         if session is None:  # pragma: lax no cover
             return False
-        return works_in(session.workspace, (await self.workspaces().get(workspace_id)).path)
+        return works_in(session.directory, (await self.workspaces().get(workspace_id)).path)
 
     @asynccontextmanager
     async def _using(self, workspace_id: str, *, start: bool = False) -> AsyncGenerator[SessionView]:
@@ -333,7 +333,7 @@ class WorkspaceTools:
         `ref` is a branch, tag, or commit, such as `main`; empty for the kind's own or the repository's `HEAD`.
         The workspace gets a new branch. Nothing runs in it until `session_start`.
         """
-        workspace = await self.workspaces().create(kind=kind, repo=repo, ref=ref, base=self.service.host.workspace)
+        workspace = await self.workspaces().create(kind=kind, repo=repo, ref=ref, base=self.service.host.directory)
         self.service.hub.publish(SessionsChanged())  # The sidebar lists its checkout.
         return f'Created workspace {workspace.id} at {workspace.path} on branch {workspace.branch}.'
 
