@@ -525,7 +525,7 @@ def test_the_orchestrator_compacts_at_the_saved_compaction_settings(make_web: Ma
     compaction = PluginSettings(
         id='compaction',
         factory='pydantic_ai_pax.builtin_plugins.compaction',
-        settings={'strategy': 'truncation', 'threshold_tokens': 50_000},
+        settings={'strategy': 'sliding_window', 'threshold_tokens': 50_000},
     )
     web_ = make_web(
         Agent(FunctionModel(stream_function=orchestrating), deps_type=type(None)), extra=[WORKSPACES, compaction]
@@ -534,7 +534,7 @@ def test_the_orchestrator_compacts_at_the_saved_compaction_settings(make_web: Ma
     assert len(saved_after_a_turn(web_, chat)) == len(chat) + 2
     plugins = web_.plugin.service.orchestrator.host.plugins
     assert plugins is not None
-    lower = CompactionSettings(strategy='truncation', threshold_tokens=2_000, protected_tokens=500)
+    lower = CompactionSettings(strategy='sliding_window', threshold_tokens=2_000, protected_tokens=500)
     web_.portal.call(plugins.save_settings, 'compaction', lower)
     assert_compacted(saved_after_a_turn(web_, chat), chat)
 
