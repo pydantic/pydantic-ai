@@ -244,3 +244,31 @@ async def test_a_shared_counter_is_charged_once_two_delegations_down() -> None:
     await _chain([_counters(store, 'day')], [_counters(store, 'day')], []).run('go')
 
     assert await store.get_many(['default|day|*|2026-12-15']) == {'default|day|*|2026-12-15': _spent(5)}
+
+
+async def test_two_spend_limits_sharing_a_counter_still_write_it_for_a_delegate() -> None:
+    """Each copy leaves the counter to the delegate's own instances, which write it as they do for the parent."""
+    store = InMemorySpendStore(dedup_retain=None)
+    limits = [_counters(store, 'day', id='first'), _counters(store, 'day', id='second')]
+    prompts: list[str] = []
+    await _agent('self', *limits, prompts=prompts).run('parent')
+
+    key = 'default|day|*|2026-12-15'
+    assert await store.get_many([key]) == {key: _spent(2 * len(prompts))}
+
+
+async def test_a_copy_does_not_replace_the_delegate_override() -> None:
+    """The delegate shares the parent's `SpendLimits`, and an override swaps in a tighter one, which still applies."""
+    parent, child = InMemorySpendStore(), InMemorySpendStore()
+    shared = _counters(parent, 'total')
+    tighter = SpendLimits(budgets=[Budget[object](tokens=5, window='total')], store=child, on_unpriced='zero')
+    helper: Agent[object, str] = Agent(_model('helper'), name='helper', capabilities=[shared])
+    sub_agents = SubAgents[object](agents=[SubAgent(helper)], agent_folders=None)
+    agent = Agent(_model('helper'), capabilities=[shared, sub_agents])
+
+    with helper.override(capabilities=[tighter]):
+        await agent.run('parent')
+        with pytest.raises(SpendLimitExceeded, match='used 10 of 5 tokens'):
+            await agent.run('parent')
+
+    assert await child.get_many(['default|total|*|total']) == {'default|total|*|total': _spent(1)}

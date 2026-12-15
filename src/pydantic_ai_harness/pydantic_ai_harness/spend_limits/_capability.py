@@ -10,7 +10,6 @@ from datetime import datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from functools import cache, partial
 from hashlib import sha256
-from itertools import count
 from typing import TYPE_CHECKING, Any, Literal, TypeGuard
 
 from pydantic import TypeAdapter
@@ -26,7 +25,7 @@ from pydantic_ai.models._continuation import (
     resumed_response,
 )
 from pydantic_ai.tools import AgentDepsT, RunContext
-from pydantic_ai_harness._run_capability import find_capabilities, unwrap
+from pydantic_ai_harness._run_capability import find_capabilities
 from pydantic_ai_harness._warn import NO_TOOLS, HarnessDeprecationWarning, positional_args_deprecated, tools_from_flag
 from pydantic_ai_harness.spend_limits._budget import (
     Budget,
@@ -53,8 +52,7 @@ from pydantic_ai_harness.spend_limits._store import (
 )
 
 if TYPE_CHECKING:
-    from pydantic_ai.agent import AbstractAgent
-    from pydantic_ai.capabilities import AgentCapability, WrapModelRequestHandler
+    from pydantic_ai.capabilities import WrapModelRequestHandler
     from pydantic_ai.models import ModelRequestContext
     from pydantic_ai.toolsets import AgentToolset
 
@@ -186,12 +184,6 @@ class SpendLimits(AbstractCapability[AgentDepsT]):
 
     _origin: RunIdentity | None = field(default=None, init=False, repr=False, compare=False)
     """The run that delegated this one, whose `run` and `conversation` windows it counts against."""
-
-    _source: SpendLimits[Any] | None = field(default=None, init=False, repr=False, compare=False)
-    """The `SpendLimits` this is a delegated copy of."""
-
-    _shadows: tuple[SpendLimits[Any], ...] = field(default=(), init=False, repr=False, compare=False)
-    """The delegate's own `SpendLimits` on the same store, whose counters this copy leaves to them."""
 
     def __post_init__(self) -> None:
         """Validate the configuration and adapt `store` to `BatchSpendStore`."""
@@ -832,70 +824,43 @@ class SpendLimits(AbstractCapability[AgentDepsT]):
         return await self._store.add_many(entries) if entries else {}
 
     @classmethod
-    def _delegated_to(
-        cls, ctx: RunContext[Any], agent: AbstractAgent[Any, Any], shared: Sequence[AgentCapability[Any]]
-    ) -> list[SpendLimits[Any]]:
-        """Copies of the run's `SpendLimits` for a run of `agent` it delegates to.
+    def _delegated(cls, ctx: RunContext[Any]) -> list[SpendLimits[Any]]:
+        """Copies of the run's `SpendLimits` for a run it delegates to, charging the run that started the delegation.
 
-        A copy keeps its `id` where the delegate holds the same `SpendLimits` under it, so a `self` delegate counts
-        once rather than twice. Otherwise it is renamed, so a `SpendLimits` the delegate has of its own, on the agent,
-        in `shared`, or supplied per run, still applies, and it leaves to one on the same store the counters both
-        write. A renamed copy is there for its hooks, so it brings no tools. One without an `id` cannot be told apart
-        from the delegate's own, and a durable run registers its capabilities when the agent is built, so neither is
-        passed on.
+        A copy takes an `id` of its own, so whatever `SpendLimits` the delegate has, on the agent, by override or
+        supplied per run, still applies, and brings no tools, so it leaves the delegate's tool list as it was. It
+        keeps its `id` when passed on again. One without an `id` is not passed on, and a durable run registers its
+        capabilities when the agent is built, so none is passed on from one.
         """
         found = [spend for spend in find_capabilities(ctx, SpendLimits) if spend.id is not None]
         if not found or ctx.durability.active:
             return []
-        held = _held(agent, shared)
-        own: list[SpendLimits[Any]] = [
-            capability for capability in held.values() if isinstance(capability, SpendLimits)
-        ]
         run = RunIdentity(ctx.run_id, ctx.conversation_id)
-        copies: list[SpendLimits[Any]] = []
-        for spend, copy_id in zip(found, cls._copy_ids(found, held)):
-            source = spend._source or spend
-            copies.append(
-                replace_no_init(
-                    spend,
-                    id=copy_id,
-                    tools=spend.tools if copy_id == spend.id else NO_TOOLS,
-                    _origin=spend._origin or run,
-                    _source=source,
-                    # Those it inherited still write the same keys a hop down, through their own copies.
-                    _shadows=(
-                        *spend._shadows,
-                        *(other for other in own if other is not source and other.store is spend.store),
-                    ),
-                )
-            )
-        return copies
-
-    @staticmethod
-    def _copy_ids(found: Sequence[SpendLimits[Any]], held: Mapping[str | None, object]) -> list[str | None]:
-        """Each copy's `id`: its own where the delegate holds the same `SpendLimits` under it, else one nothing holds.
-
-        One the delegate holds nothing under is renamed too: a capability function or `Agent.override` can supply a
-        namesake that `held` cannot see, which a copy under the same `id` would replace.
-        """
-        kept = {spend.id for spend in found if held.get(spend.id) is (spend._source or spend)}
-        taken = {*held, *kept}
-        ids: list[str | None] = []
-        for spend in found:
-            copy_id = spend.id
-            if copy_id not in kept:
-                copy_id = next(name for n in count(1) if (name := f'{spend.id}.delegated{n}') not in taken)
-                taken.add(copy_id)
-            ids.append(copy_id)
-        return ids
+        return [
+            spend
+            if spend._origin is not None
+            else replace_no_init(spend, id=f'{spend.id}.delegated.{run.run_id}', tools=NO_TOOLS, _origin=run)
+            for spend in found
+        ]
 
     async def _accrued_keys(self, ctx: RunContext[AgentDepsT]) -> list[tuple[Budget[AgentDepsT], str]]:
-        """`_keyed`, without the keys a delegate's own `SpendLimits` on the same store already records a response under."""
+        """`_keyed`, without the keys another `SpendLimits` of the run on the same store already records under.
+
+        Only a delegated copy leaves keys to others: to the delegate's own, and to a copy ahead of it in the run,
+        so a counter they share is written once whatever the store's deduplication.
+        """
         keyed = await self._keyed(ctx)
-        if not self._shadows:
+        if self._origin is None:
             return keyed
-        shadowed = {key for shadow in self._shadows for _, key in await shadow._keyed(ctx)}
-        return [(budget, key) for budget, key in keyed if key not in shadowed]
+        run = find_capabilities(ctx, SpendLimits)
+        position = next((i for i, other in enumerate(run) if other.id == self.id), len(run))
+        written = {
+            key
+            for i, other in enumerate(run)
+            if other.store is self.store and (other._origin is None or i < position)
+            for _, key in await other._keyed(ctx)
+        }
+        return [(budget, key) for budget, key in keyed if key not in written]
 
     async def _keyed(self, ctx: RunContext[AgentDepsT]) -> list[tuple[Budget[AgentDepsT], str]]:
         """Each budget paired with the store key it accumulates under right now."""
@@ -938,25 +903,9 @@ class SpendLimits(AbstractCapability[AgentDepsT]):
         return _default_price(response, failed_attempt=failed_attempt)
 
 
-def delegated_spend_limits(
-    ctx: RunContext[Any], agent: AbstractAgent[Any, Any], shared: Sequence[AgentCapability[Any]] = ()
-) -> list[SpendLimits[Any]]:
-    """The run's `SpendLimits`, for a run of `agent` it delegates to, charging the run that started the delegation."""
-    return SpendLimits._delegated_to(ctx, agent, shared)  # pyright: ignore[reportPrivateUsage]
-
-
-def _held(agent: AbstractAgent[Any, Any], shared: Sequence[AgentCapability[Any]]) -> dict[str | None, object]:
-    """What a delegate of `agent` holds under each `id`: its own capabilities, then `shared`, unwrapped."""
-    held: dict[str | None, object] = {}
-
-    def hold(capability: AbstractCapability[Any]) -> None:
-        held[capability.id] = unwrap(capability)
-
-    agent.root_capability.apply(hold)
-    for capability in shared:
-        if isinstance(capability, AbstractCapability):
-            held[capability.id] = capability
-    return held
+def delegated_spend_limits(ctx: RunContext[Any]) -> list[SpendLimits[Any]]:
+    """The run's `SpendLimits`, for a run it delegates to, charging the run that started the delegation."""
+    return SpendLimits._delegated(ctx)  # pyright: ignore[reportPrivateUsage]
 
 
 def _default_price(response: ModelResponse, *, failed_attempt: bool) -> tuple[Decimal, bool, str | None]:
