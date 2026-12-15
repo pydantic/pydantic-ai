@@ -207,11 +207,14 @@ def test_cli_keeps_a_symlinked_database_folder_as_typed(tmp_path: Path, monkeypa
     assert f'{tmp_path}/link/sessions.db*' in protected_paths(store)
 
 
-@pytest.mark.parametrize('handed', [None, 'other/config.db', 'real/config.db'])
+@pytest.mark.parametrize(
+    ('handed', 'also_typed'),
+    [(None, []), ('other/config.db', []), ('real/config.db', ['real/config.db'])],
+)
 def test_cli_normalizes_the_typed_database_path_and_ignores_a_stray_handover(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, handed: str | None
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, handed: str | None, also_typed: list[str]
 ) -> None:
-    """A `..` in `--database` is dropped, and a handed-over path that names another database is not trusted."""
+    """A `..` in `--database` is dropped; a handed-over path joins the typed one only when it names the opened database."""
     (tmp_path / 'real').mkdir()
     (tmp_path / 'link').symlink_to(tmp_path / 'real', target_is_directory=True)
     monkeypatch.chdir(tmp_path)
@@ -219,7 +222,7 @@ def test_cli_normalizes_the_typed_database_path_and_ignores_a_stray_handover(
     monkeypatch.setenv('PAX_RELAUNCH_DATABASE_AS_TYPED', '')
     monkeypatch.delenv('PAX_RELAUNCH_DATABASE_AS_TYPED')
     if handed is not None:
-        monkeypatch.setenv('PAX_RELAUNCH_DATABASE_AS_TYPED', str(tmp_path / handed))
+        monkeypatch.setenv('PAX_RELAUNCH_DATABASE_AS_TYPED', json.dumps([str(tmp_path / handed)]))
     seen: list[SettingsStore] = []
 
     async def run_headless(*, store: SettingsStore, **_: object) -> int:
@@ -230,7 +233,7 @@ def test_cli_normalizes_the_typed_database_path_and_ignores_a_stray_handover(
     with pytest.raises(SystemExit):
         cli.run()
     [store] = seen
-    assert tmp_path / 'link' / 'config.db' in store.typed_paths
+    assert store.typed_paths == (tmp_path / 'link' / 'config.db', *(tmp_path / name for name in also_typed))
 
 
 @pytest.mark.parametrize('interrupt', [False, True])

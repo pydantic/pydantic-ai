@@ -4,6 +4,7 @@ import argparse
 import asyncio
 import difflib
 import gc
+import json
 import os
 import re
 import sys
@@ -532,6 +533,16 @@ def _frozen_imports(*, enabled: bool) -> 'Generator[None]':
         gc.enable()
 
 
+def _handed_spellings(value: str) -> list[Path]:
+    """The database spellings an `/update` handed over as a JSON list, none when `value` is not one."""
+    from pydantic import TypeAdapter, ValidationError
+
+    try:
+        return [Path(spelling) for spelling in TypeAdapter(list[str]).validate_json(value or '[]')]
+    except ValidationError:
+        return []
+
+
 def _resolve_paths(args: argparse.Namespace) -> None:
     """Resolve `--database`, `--token-file`, and a spec-file `--agent` against the launch directory."""
     relaunched_as_typed = os.environ.pop(_RELAUNCH_DATABASE_AS_TYPED, '')
@@ -541,7 +552,7 @@ def _resolve_paths(args: argparse.Namespace) -> None:
         # `abspath` drops `..`, as the paths of a command are normalized. A spelling handed over by `/update` counts
         # only when it names the database being opened, and beside the one typed now, so a value loaded from a dotenv
         # file can add a protected spelling but never replace the typed one.
-        handed = [Path(spelling) for spelling in relaunched_as_typed.split(os.pathsep) if spelling]
+        handed = _handed_spellings(relaunched_as_typed)
         args.database_as_typed = tuple(
             dict.fromkeys(
                 [Path(os.path.abspath(args.database)), *(path for path in handed if path.resolve() == resolved)]
@@ -636,7 +647,7 @@ def _relaunch(
     if launch_folder not in (None, str(Path.cwd().resolve())):
         os.environ[_RELAUNCH_LAUNCH_FOLDER] = launch_folder
     if args.database_as_typed:
-        os.environ[_RELAUNCH_DATABASE_AS_TYPED] = os.pathsep.join(map(str, args.database_as_typed))
+        os.environ[_RELAUNCH_DATABASE_AS_TYPED] = json.dumps(list(map(str, args.database_as_typed)))
     if relaunch.web is not None:
         # Written under the legacy name so downgrading via `/update` hands off cleanly without leaving an unpopped token.
         os.environ[_LEGACY_RELAUNCH_WEB] = f'{relaunch.web.port} {relaunch.web.token}'

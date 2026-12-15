@@ -530,12 +530,15 @@ def test_an_update_restart_keeps_the_launch_folder(
     assert capsys.readouterr().out.endswith(f'Resume this session from {moved} with:\npax --resume abc\n')
 
 
-def test_an_update_restart_keeps_the_database_folder_as_typed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize('folder', ['link', 'li:nk'])
+def test_an_update_restart_keeps_the_database_folder_as_typed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, folder: str
+) -> None:
     """`--database` stays the resolved path across `/update`; the as-typed one travels beside it, to stay protected."""
     (tmp_path / 'real').mkdir()
-    (tmp_path / 'link').symlink_to(tmp_path / 'real', target_is_directory=True)
+    (tmp_path / folder).symlink_to(tmp_path / 'real', target_is_directory=True)
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr('sys.argv', ['pax', '--database', 'link/config.db'])
+    monkeypatch.setattr('sys.argv', ['pax', '--database', f'{folder}/config.db'])
     # Registers the variable `_relaunch` sets for the new build, so it is restored after the test.
     monkeypatch.setenv('PAX_RELAUNCH_DATABASE_AS_TYPED', '')
     monkeypatch.delenv('PAX_RELAUNCH_DATABASE_AS_TYPED')
@@ -557,4 +560,4 @@ def test_an_update_restart_keeps_the_database_folder_as_typed(tmp_path: Path, mo
     monkeypatch.setattr('sys.argv', ['pax', *restarts[0][1:]])
     cli.run()
     assert [store.path for store in stores] == [tmp_path / 'real' / 'config.db'] * 2
-    assert all(tmp_path / 'link' / 'config.db' in store.typed_paths for store in stores)
+    assert all(tmp_path / folder / 'config.db' in store.typed_paths for store in stores)
