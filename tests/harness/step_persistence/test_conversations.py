@@ -9,6 +9,7 @@ from contextlib import closing
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
+from typing import Literal
 
 import pytest
 
@@ -377,7 +378,11 @@ async def test_prune_runs_deletes_finished_runs_before_the_cutoff(tmp_path: Path
         ModelResponse(parts=[TextPart('hello')]),
     ]
     head = await store.save(summary=ConversationSummary(workspace='/a'), messages=messages)
-    await store.save(summary=ConversationSummary(workspace='/a', outcome='failed', run_id='recover'), messages=[])
+    outcomes: tuple[Literal['running', 'failed', 'cancelled'], ...] = ('running', 'failed', 'cancelled')
+    for outcome in outcomes:
+        await store.save(
+            summary=ConversationSummary(workspace='/a', outcome=outcome, run_id=f'recover-{outcome}'), messages=[]
+        )
     steps = SqliteStepStore(database=store.database)
     now = datetime.now(UTC)
     cutoff = now - timedelta(days=30)
@@ -391,7 +396,7 @@ async def test_prune_runs_deletes_finished_runs_before_the_cutoff(tmp_path: Path
         ('old-offset', None, 'run_completed', offset),
         ('old-running', None, None, old),
         ('new-done', None, 'run_completed', now),
-        ('recover', None, 'run_failed', old),
+        *((f'recover-{outcome}', None, 'run_failed', old) for outcome in outcomes),
         ('old-parent', None, 'run_completed', old),
         ('new-child', 'old-parent', 'run_completed', now),
     )
@@ -408,17 +413,22 @@ async def test_prune_runs_deletes_finished_runs_before_the_cutoff(tmp_path: Path
         if end is not None:
             await steps.append_event(StepEvent(run_id=run_id, kind=end, step_index=1, timestamp=at))
     assert await store.prune_runs(finished_before=cutoff) == 4
-    kept = ['new-child', 'new-done', 'old-parent', 'old-running', 'recover']
-    with closing(sqlite3.connect(store.database)) as conn:
-        for table in ('tool_effects', 'snapshot_idempotency_keys'):
-            assert sorted(row[0] for row in conn.execute(f'SELECT run_id FROM {table}')) == kept
-    assert sorted(run.run_id for run in await steps.list_runs()) == [
+    kept = [
         'new-child',
         'new-done',
         'old-parent',
         'old-running',
-        'recover',
+        'recover-cancelled',
+        'recover-failed',
+        'recover-running',
     ]
+    with closing(sqlite3.connect(store.database)) as conn:
+        for table in ('tool_effects', 'snapshot_idempotency_keys'):
+            assert sorted(row[0] for row in conn.execute(f'SELECT run_id FROM {table}')) == kept
+    assert sorted(run.run_id for run in await steps.list_runs()) == kept
+    for outcome in outcomes:
+        assert await steps.latest_snapshot(run_id=f'recover-{outcome}') is not None
+        assert len(await steps.list_events(run_id=f'recover-{outcome}')) == 2
     assert await steps.latest_snapshot(run_id='old-done') is None
     assert await steps.list_events(run_id='old-failed') == []
     with closing(sqlite3.connect(store.database)) as conn:
