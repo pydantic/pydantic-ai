@@ -86,8 +86,8 @@ The consequences:
   contribution is that capability, built from the settings JSON.
 - **Tests construct, not activate.** `load_plugin(PluginClass, host)` returns the
   same `LoadedPlugin` the loader builds. It is synchronous, so for a plugin with
-  `prepare` it raises `TypeError` naming the `from_host`, `await prepare()`,
-  `collect` sequence to use instead.
+  `prepare` it raises `TypeError` pointing at `await prepare_plugin(PluginClass, host)`,
+  which awaits `prepare` too.
 
 Startup load failures happen before an agent run, so core's `before_run` and other
 run hooks cannot report them. The loader delivers `PluginLoadFailed` through
@@ -143,13 +143,11 @@ a plugin once, by the first session that loads it, and joins it to every live se
   learns which session through `host.live.current()`, a context variable set around
   each dispatch, command, and run. A task started there inherits it.
 - **The host follows the handled session where that is the only sensible answer.**
-  `session_id`, `workspace`, `tasks`, `plugins`, `setting`, `send_input`,
-  `submit_prompt`, and `interrupt` resolve to `host.live.current()`, else to the
-  loading session. `conversation`, `status`, and `console` are the loading session's. Once it closes, both
-  move to the oldest live session holding the plugin; while none does, `console`,
-  `conversation`, `status`, and `sessions` are detached (output dropped, an empty `Transcript`, no catalog) and the
-  rest act on the oldest live session, until a session loads the plugin again;
-  `host.live` reaches the others. A second, per-session host object would have been an
+  Attributes that act on a session, such as `session_id`, `workspace`, and `send_input`, resolve to
+  `host.live.current()`, else to the loading session; the rest, such as `conversation`, `status`, and
+  `console`, are the loading session's, until it closes. [Several live
+  sessions](writing-plugins.md#several-live-sessions) lists each attribute, and what is detached while
+  no session holds the plugin. `host.live` reaches the others. A second, per-session host object would have been an
   alternative, but the existing `PluginHost` attributes already read lazily, so
   following the handled session kept one host and one plugin contract.
 - **`host.live` is only for process plugins.** A session plugin has its own session in

@@ -154,7 +154,7 @@ class WebPlugin(Plugin[WebSettings]):
             # A `$BROWSER` command with `%s` runs in the foreground until the browser quits.
             await to_thread.run_sync(open_browser, page.as_uri(), abandon_on_cancel=True)
         return f'Web UI {"running" if started else "already running"} at {url}' + (
-            '' if self.settings.host in LOOPBACK else '\nOther machines can reach it: keep the link private.'
+            '' if self._host in LOOPBACK else '\nOther machines can reach it: keep the link private.'
         )
 
     async def _stop_command(self) -> str:
@@ -170,11 +170,16 @@ class WebPlugin(Plugin[WebSettings]):
             return 'The web UI is not running. Start it with /web.'
         return f'Web UI at {self.url} with {self.service.hub.clients} browser(s) connected.'
 
+    @property
+    def _host(self) -> str:
+        """The address the server binds: the launcher's `listen`, else the setting."""
+        return self.settings.host if self.listen is None else self.listen
+
     async def start(self) -> str:
         """Start serving, once; return the address with this launch's token."""
         if self.url is not None:
             return self.url
-        host = self.settings.host if self.listen is None else self.listen
+        host = self._host
         address = f'[{host}]' if ':' in host else host
 
         def app(port: int) -> ASGIApp:

@@ -228,7 +228,7 @@ def test_history_replaced_outside_a_turn_reaches_the_browser(make_web: MakeWeb) 
         settle(socket)
         web_.portal.call(web_.plugin.service.default().session.send_input, '!echo shell-line')
         [shown] = snapshots_before_a_notice(web_, socket)
-        assert [item.kind for item in shown.items] == ['user', 'assistant', 'turn', 'user', 'tool']
+        assert [item.kind for item in shown.items] == ['user', 'assistant', 'turn', 'tool']
         session = web_.shell.session
         web_.portal.call(session.commit_messages, session.messages[:0])
         [shown] = snapshots_before_a_notice(web_, socket)

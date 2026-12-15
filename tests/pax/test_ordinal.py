@@ -2,6 +2,7 @@
 
 import io
 import sys
+import threading
 from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
@@ -29,6 +30,7 @@ from pydantic_ai.tools import RunContext
 from pydantic_ai.usage import RunUsage
 from pydantic_ai_harness.ordinal import Ordinal
 from pydantic_ai_pax import DEFAULT_PLUGINS
+from pydantic_ai_pax.builtin_plugins import ordinal
 from pydantic_ai_pax.builtin_plugins.ordinal import (
     INSTRUCTIONS,
     INVALID,
@@ -44,15 +46,16 @@ from pydantic_ai_pax.builtin_plugins.ordinal import (
     OrdinalPlugin,
     OrdinalSettings,
     OrdinalSource,
+    SignIn as SignInMethod,
 )
 from pydantic_ai_pax.commands import Commands
 from pydantic_ai_pax.config import PluginSettings
 from pydantic_ai_pax.config.api_keys import delete_key, load_keys, rename_key, save_key
-from pydantic_ai_pax.config.credential_store import delete_credentials, load_codex_credentials, save_codex_credentials
+from pydantic_ai_pax.config.credential_store import delete_credentials, load_credentials, save_credentials
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.mcp import OAuthSignIn, SignIn as MCPSignIn, TokenStore
-from pydantic_ai_pax.plugins import LoadedPlugin, PluginHost, SessionStart, load_plugin
+from pydantic_ai_pax.plugins import LoadedPlugin, PluginHost, SessionStart, prepare_plugin
 from pydantic_ai_pax.plugins.loader import PluginError, PluginLoader
 from pydantic_ai_pax.plugins.menus import Option, SettingsMenu
 from pydantic_ai_pax.plugins.process_plugins import RETIRED_BUILTINS
@@ -156,9 +159,9 @@ def script(
     return scripted
 
 
-def settings_menu(**settings: JsonValue) -> SettingsMenu:
+async def settings_menu(**settings: JsonValue) -> SettingsMenu:
     """The declared menu over a host outside the loader, which keeps saved settings for this load."""
-    menu = load_ordinal(plugin_host(settings)).plugin.settings_menu()
+    menu = (await load_ordinal(plugin_host(settings))).plugin.settings_menu()
     assert menu is not None
     return menu
 
@@ -172,7 +175,7 @@ async def act(menu: SettingsMenu, row: str, answers: list[Answer]) -> tuple[list
 
 
 def choose_saved_key(name: str) -> None:
-    save_codex_credentials(account=KEY_ACCOUNT, value=f'{{"token": {{"name": "{name}"}}}}')
+    save_credentials(account=KEY_ACCOUNT, value=f'{{"token": {{"name": "{name}"}}}}')
 
 
 class Shell:
@@ -225,8 +228,8 @@ def plugin_host(settings: dict[str, JsonValue] | None = None) -> PluginHost[None
     return PluginHost[None](name='ordinal', console=Console(file=io.StringIO()), settings=settings or {})
 
 
-def load_ordinal(plugin_host: PluginHost[None]) -> LoadedPlugin[None]:
-    return load_plugin(OrdinalPlugin, plugin_host)
+async def load_ordinal(plugin_host: PluginHost[None]) -> LoadedPlugin[None]:
+    return await prepare_plugin(OrdinalPlugin, plugin_host)
 
 
 async def run(plugin: LoadedPlugin[None], *args: str) -> str:
@@ -274,13 +277,13 @@ async def test_enable_opens_the_menu_and_every_option_saves_immediately(
     assert load_keys()[KEY_NAME].get_secret_value() == 'ord_new'
     assert shell.saved() == {'sign_in': 'key', 'include_instructions': False}
     assert b'ord_new' not in shell.path.read_bytes()
-    assert 'ord_new' not in (load_codex_credentials(account=KEY_ACCOUNT) or '')
+    assert 'ord_new' not in (load_credentials(account=KEY_ACCOUNT) or '')
     ordinal = await shell.next_run()
     assert ordinal.auth == 'ord_new' and not ordinal.include_instructions
 
 
 async def test_reopening_repicks_a_saved_key_and_options_without_reinstalling(
-    vault: Vault, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    vault: Vault, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, store: SettingsStore
 ) -> None:
     save_key(name='SHARED_ORDINAL', value='shared-token')
     shell = await enabled(tmp_path, monkeypatch, sign_in='environment')
@@ -293,7 +296,7 @@ async def test_reopening_repicks_a_saved_key_and_options_without_reinstalling(
     assert (await shell.next_run()).auth == 'shared-token'
     assert set(load_keys()) == {'SHARED_ORDINAL'}
     with pytest.raises(ValueError, match='used by ordinal'):
-        rename_key(name='SHARED_ORDINAL', new_name='ELSEWHERE')
+        rename_key(name='SHARED_ORDINAL', new_name='ELSEWHERE', store=store)
 
 
 async def test_key_is_resolved_every_run_and_fails_closed(
@@ -337,7 +340,7 @@ async def test_menu_marks_a_missing_or_invalid_key_and_r_resets(
     assert shell.saved() == {'sign_in': 'browser', 'include_instructions': True}
     assert source.current(KEY) == KEY.default
 
-    save_codex_credentials(account=KEY_ACCOUNT, value='{"token": "a raw secret"}')
+    save_credentials(account=KEY_ACCOUNT, value='{"token": "a raw secret"}')
     assert source.current(KEY) == INVALID
     assert [row.note for row in source.rows()] == ['', '', '']
 
@@ -384,8 +387,8 @@ async def test_cancelled_or_blank_token_changes_nothing(
     assert shell.saved() == {}
 
 
-def test_the_menu_declares_its_rows_and_the_rows_that_ask_more(vault: Vault) -> None:
-    menu = settings_menu()
+async def test_the_menu_declares_its_rows_and_the_rows_that_ask_more(vault: Vault) -> None:
+    menu = await settings_menu()
     assert menu.source.title == 'Ordinal'
     assert [(row.key, row.label) for row in menu.source.rows()] == [
         ('sign_in', 'Sign-in'),
@@ -396,13 +399,13 @@ def test_the_menu_declares_its_rows_and_the_rows_that_ask_more(vault: Vault) -> 
 
 
 async def test_configure_outside_a_terminal_explains_how(vault: Vault) -> None:
-    assert await load_ordinal(plugin_host()).plugin.configure() == (
+    assert await (await load_ordinal(plugin_host())).plugin.configure() == (
         'Configure Ordinal from a terminal: /plugins configure ordinal'
     )
 
 
 async def test_the_key_action_saves_a_typed_token_and_switches_to_the_key_once(vault: Vault) -> None:
-    menu = settings_menu()
+    menu = await settings_menu()
     messages, asked = await act(menu, 'key', [Type(text='ord_typed')])
     assert messages == [
         f'Ordinal uses {KEY_NAME} from /keys. Manage it there.',
@@ -420,12 +423,12 @@ async def test_the_key_action_saves_a_typed_token_and_switches_to_the_key_once(v
     assert (choosing.kind, choosing.title) == ('choose', LABEL)
     assert [option.label for option in choosing.options] == [KEY_NAME, 'TEAM_ORDINAL', 'Enter a different API key']
     assert menu.source.current(KEY) == 'TEAM_ORDINAL'
-    assert 'ord_team' not in (load_codex_credentials(account=KEY_ACCOUNT) or '')
+    assert 'ord_team' not in (load_credentials(account=KEY_ACCOUNT) or '')
 
 
 async def test_the_key_action_asks_before_replacing_and_backing_out_changes_nothing(vault: Vault) -> None:
     save_key(name=KEY_NAME, value='kept')
-    menu = settings_menu()
+    menu = await settings_menu()
     messages, asked = await act(menu, 'key', [Pick(value='enter'), Type(text='unwanted'), Confirm(yes=False)])
     assert messages == []
     assert [(question.kind, question.title) for question in asked] == [
@@ -445,7 +448,7 @@ async def test_the_key_action_asks_before_replacing_and_backing_out_changes_noth
 
 
 async def test_the_sign_in_action_saves_the_choice_and_signs_in_only_when_needed(vault: Vault) -> None:
-    menu = settings_menu()
+    menu = await settings_menu()
     assert await act(menu, 'sign_in', [Back()]) == ([], [METHODS])
     assert await act(menu, 'sign_in', [Pick(value='environment')]) == (['Saved Sign-in.'], [METHODS])
     messages, asked = await act(menu, 'sign_in', [Pick(value='browser'), Finish()])
@@ -459,7 +462,7 @@ async def test_the_sign_in_action_saves_the_choice_and_signs_in_only_when_needed
 
 async def test_backing_out_of_the_sign_in_action_cancels_it(vault: Vault) -> None:
     SignIn.unfinished = True
-    messages, asked = await act(settings_menu(sign_in='environment'), 'sign_in', [Pick(value='browser'), Back()])
+    messages, asked = await act(await settings_menu(sign_in='environment'), 'sign_in', [Pick(value='browser'), Back()])
     assert messages == ['Saved Sign-in.', 'Ordinal sign-in cancelled. Run /ordinal login to try again.']
     assert asked[1].shown == ['https://ordinal.example/authorize']
     assert SignIn.attempts == 1
@@ -508,7 +511,7 @@ async def test_automatic_saved_by_an_earlier_build_means_the_browser(
 
 async def test_status_names_the_credential_in_use(vault: Vault, monkeypatch: pytest.MonkeyPatch) -> None:
     async def status(**settings: JsonValue) -> str:
-        plugin = load_ordinal(plugin_host(settings))
+        plugin = await load_ordinal(plugin_host(settings))
         return await run(plugin)
 
     setup = 'Run /plugins configure ordinal to choose how it signs in.'
@@ -529,7 +532,7 @@ async def test_status_names_the_credential_in_use(vault: Vault, monkeypatch: pyt
 async def test_logout_ends_the_browser_session(vault: Vault, monkeypatch: pytest.MonkeyPatch) -> None:
     await store_sign_in()
     terminal(monkeypatch, attached=False)
-    plugin = load_ordinal(plugin_host({'sign_in': 'browser'}))
+    plugin = await load_ordinal(plugin_host({'sign_in': 'browser'}))
     assert await run(plugin) == 'Signed in to Ordinal.'
     assert await run(plugin, 'status') == 'Signed in to Ordinal.'
     [auth] = plugin.capabilities
@@ -544,7 +547,7 @@ async def test_logout_ends_the_browser_session(vault: Vault, monkeypatch: pytest
 
 
 async def test_unreadable_keyring_is_reported(vault: Vault, monkeypatch: pytest.MonkeyPatch) -> None:
-    plugin = load_ordinal(plugin_host())
+    plugin = await load_ordinal(plugin_host())
 
     def locked(service: str, account: str) -> str | None:
         raise KeyringLocked('locked')
@@ -554,8 +557,8 @@ async def test_unreadable_keyring_is_reported(vault: Vault, monkeypatch: pytest.
 
 
 async def test_invalid_saved_choice_fails_closed(vault: Vault) -> None:
-    save_codex_credentials(account=KEY_ACCOUNT, value='{"token": "a raw secret"}')
-    plugin = load_ordinal(plugin_host({'sign_in': 'key'}))
+    save_credentials(account=KEY_ACCOUNT, value='{"token": "a raw secret"}')
+    plugin = await load_ordinal(plugin_host({'sign_in': 'key'}))
     [auth] = plugin.capabilities
     assert isinstance(auth, OrdinalAuth)
     with pytest.raises(UserError, match='/plugins configure ordinal'):
@@ -574,7 +577,7 @@ async def test_settings_cannot_hold_a_secret_or_invalid_options(
 
 
 async def test_command_usage_and_completion(vault: Vault) -> None:
-    plugin = load_ordinal(plugin_host())
+    plugin = await load_ordinal(plugin_host())
     [command] = list(plugin.commands)
     assert command.name == 'ordinal'
     assert await run(plugin, 'nope') == USAGE
@@ -602,12 +605,12 @@ async def test_without_a_terminal_only_the_chosen_method_counts(vault: Vault, mo
     terminal(monkeypatch, attached=False)
     monkeypatch.setenv(KEY_NAME, 'token')
     with pytest.raises(UserError, match='sign-in `key`'):
-        load_ordinal(plugin_host({'sign_in': 'key'}))
-    plugin = load_ordinal(plugin_host({'sign_in': 'environment'}))
+        await load_ordinal(plugin_host({'sign_in': 'key'}))
+    plugin = await load_ordinal(plugin_host({'sign_in': 'environment'}))
     assert len(plugin.capabilities) == 1
     monkeypatch.delenv(KEY_NAME)
     with pytest.raises(UserError, match='sign-in `environment`'):
-        load_ordinal(plugin_host({'sign_in': 'environment'}))
+        await load_ordinal(plugin_host({'sign_in': 'environment'}))
 
 
 @pytest.mark.parametrize('settings', [{}, {'sign_in': 'browser'}])
@@ -641,7 +644,7 @@ async def test_key_and_environment_print_no_sign_in_notice(
 async def test_an_invalid_key_choice_is_reported_at_session_start(
     vault: Vault, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    save_codex_credentials(account=KEY_ACCOUNT, value='{"token": "a raw secret"}')
+    save_credentials(account=KEY_ACCOUNT, value='{"token": "a raw secret"}')
     shell = Shell(tmp_path, {'sign_in': 'key'})
     await shell.loader.enable('ordinal')
     assert 'The saved Ordinal key choice is invalid. Run /plugins configure ordinal' in shell.output.getvalue()
@@ -809,3 +812,18 @@ async def test_saved_catalog_toggle_becomes_the_built_in(
     store.save_plugin(customized)
     [entry] = shell().loader.entries()
     assert entry.declaration == customized and not entry.builtin
+
+
+async def test_the_no_terminal_check_runs_off_the_event_loop(vault: Vault, monkeypatch: pytest.MonkeyPatch) -> None:
+    terminal(monkeypatch, attached=False)
+    on_loop: list[bool] = []
+    check = ordinal.missing
+
+    def missing(method: SignInMethod) -> bool:
+        on_loop.append(threading.current_thread() is threading.main_thread())
+        return check(method)
+
+    monkeypatch.setattr(ordinal, 'missing', missing)
+    with pytest.raises(UserError, match='sign-in `key`'):
+        await load_ordinal(plugin_host({'sign_in': 'key'}))
+    assert on_loop == [False]
