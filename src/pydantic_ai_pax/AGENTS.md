@@ -78,6 +78,11 @@ they agree in the same PR.
 - **Pax moments are `on_<subject>_<moment>`** (`on_turn_start`). Core hooks stay
   core's, reached through a `Hooks` capability. Do not wrap a core hook in a
   plugin method.
+- **A built-in binds a capability function or `Hooks` only to guard a tool.** Code
+  mode mounts nothing beside either, the right cost for a tool guard such as
+  `hooks`' `before_tool` table. Anything else uses its own capability class, whose
+  `for_run` builds nothing that binds a `FileSystem`, `Permissions` or tool guard:
+  code mode can't see it before the run, and trusts it.
 - **Payloads are kw-only dataclasses.** Not `BaseModel`. Pydantic is for the
   settings JSON boundary only.
 - **No `getattr`/`hasattr` on a plugin** to discover what it supports. It
@@ -135,8 +140,10 @@ Plugins load and unload while Pax runs. The rules that make that safe:
   declarations, staged `/plugins add` settings, open settings menus, the change
   lock, and imports. `enable`, `disable`, `remove`, and `reload` run in the session
   they came from under that lock (`ProcessPlugins.change`), then every other live
-  session `follow`s them, also when the origin failed; `/plugins add` and settings
-  edits are followed once saved. Each session follows under the `turn()` rule above.
+  session `follow`s them, also when the origin failed. `/plugins add` (a Git add once
+  its clone is done) and the reload after a settings menu take the lock too
+  (`ProcessPlugins.followed`), and are followed once saved. Each session follows under
+  the `turn()` rule above.
   The exception is `reload_here`, the model's `load_plugin`: it reloads under the lock
   in its own session only, with no `follow`, and refuses a process-scoped plugin
   (`_session_only`) before it is registered or shared.
@@ -149,7 +156,7 @@ Plugins load and unload while Pax runs. The rules that make that safe:
   once, when unloaded (after every running turn that bound it) or when the last
   session closes; sessions load a name one at a time, so it is built once.
   Its host's `session_id`, `workspace`, `tasks`, `plugins`, `setting`, `send_input`,
-  `submit_prompt`, `append_to_draft`, `transcript_blocks`, `interrupt`, `full_screen`, and `ask_in_composer` follow the session being handled (moments,
+  `submit_prompt`, `wake`, `can_wake`, `idle`, `append_to_draft`, `transcript_blocks`, `interrupt`, `full_screen`, and `ask_in_composer` follow the session being handled (moments,
   commands, and runs set it); its other attributes are the loading session's,
   then, once it closes, the oldest live session's that holds the plugin (`ProcessPlugins.leave`); while none does, `console`, `conversation`,
   `status`, `sessions`, and commands are detached (dropped output, empty `Transcript`, no catalog or commands) and the
@@ -254,11 +261,12 @@ Plugins load and unload while Pax runs. The rules that make that safe:
   own plugin under that id is never replaced.
   `/plugins enable` also records the SHA-256 of each repository file the
   declaration runs (`ProcessPlugins.project_files`: a file plugin's own file,
-  and the programs inside the project a `hooks` table runs) in the store's
+  and the files inside the project a `hooks` table runs, by `command_files`, kept
+  under the hooks plugin's own scope so they never approve a plugin file) in the store's
   `approved_files` table, beside `plugins` so older builds never read it. An
   `APPROVED_AS_WRITTEN` approval whose files differ is stale too, and
   `import_module` refuses a project file whose bytes differ, executing the bytes
-  it checked. `HooksPlugin` compares each program at spawn with the approved
+  it checked. `HooksPlugin` compares each such file at spawn with the approved
   contents (read through `host.settings_database`), stopping a `before_tool`
   call on a mismatch. `approve` refuses a file it cannot read, so an empty
   digest never matches.
@@ -317,7 +325,7 @@ saved `truncation` in builds without `reset`. `reset`'s `SessionWorkLogStore` ke
 `host.tasks` lists or `TaskProgress` reported running) in a folder beside its conversation's log, since no
 `ConversationDeleted` names a task's ID and a saved task resumes after a restart. It copies a fork's log from its
 source's when the session shows the fork, before the source can be deleted, and in a `before_run` hook for a fork
-that runs unshown. With another strategy, `_work_log_after_a_reset` binds the same `WorkLog` for a run whose history
+that runs unshown. With another strategy, `_WorkLogAfterAReset` binds the same `WorkLog` for a run whose history
 holds a `ResetNoticePart`, since the notice keeps naming its tools. While `run.decision_model` is set, `prepare`
 reads it (`models/decision_model.py`) and harness `RelevanceCompaction`, judged by that model, leads the automatic
 chain; a model with no endpoint prints a notice and leaves the plain chain. `/compact` builds its chain without the

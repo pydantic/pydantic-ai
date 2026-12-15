@@ -73,7 +73,11 @@ async def open_configured_stock_agent(
             console = Console(file=sink, force_terminal=False)
             store = SettingsStore(config / 'config.db')
             models = ModelResolver(
-                console=console, store=store, codex_providers=codex.providers, hold_codex_provider=codex.hold
+                console=console,
+                store=store,
+                codex_providers=codex.providers,
+                hold_codex_provider=codex.hold,
+                release_codex_provider=codex.release,
             )
             model_defaults = ModelDefaults[None](lambda name: default_model_settings(model=name, saved={}))
             loader = SessionPlugins[None](
@@ -95,7 +99,8 @@ async def open_configured_stock_agent(
                 path_authority = global_files_authority(
                     active_global_file_paths(loader.loaded_plugins()), working_dir=root
                 )
-                if (local := local_workspace(bound, root, path_authority=path_authority)) is not None:
+                # A fallback: a `pax acp --stock` session supplies its folder through a per-run capability function.
+                if (local := local_workspace(bound, root, path_authority=path_authority, defer=True)) is not None:
                     bound.append(local)
                 agent = template.with_plugins(
                     [

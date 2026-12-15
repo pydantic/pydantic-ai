@@ -858,6 +858,13 @@ def test_repository_files_lists_names_only(repository: Path) -> None:
     )
 
 
+def test_repository_files_lists_the_instruction_file_that_loads(repository: Path) -> None:
+    """The trust question names the file `repo_context` loads from a folder, not another one beside it."""
+    (repository / 'AGENTS.md').write_text('x')
+    (repository / 'AGENTS.override.md').write_text('x')
+    assert repository_files(repository).trusted == ('AGENTS.override.md',)
+
+
 def test_without_a_home_folder_every_folder_is_remembered(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     def no_home() -> Path:
         raise RuntimeError('Could not determine home directory.')

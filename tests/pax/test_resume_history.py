@@ -140,7 +140,6 @@ async def test_saved_shell_output_is_shown_on_resume() -> None:
     messages: list[ModelMessage] = [
         ModelRequest(
             parts=[
-                UserPromptPart('The user ran a local shell command (not an agent tool call):\n$ git status'),
                 ShellOutputPart(
                     command='git status',
                     exit_code=0,

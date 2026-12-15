@@ -278,6 +278,29 @@ def test_store_renames_a_chain_unless_it_is_the_saved_default(tmp_path: Path) ->
     assert 'top' not in store.chains()
 
 
+@pytest.mark.parametrize(
+    ('key', 'model'),
+    [
+        ('sessions.naming_model', 'openai:gpt-5'),
+        ('sessions.naming_model', 'chain:pool'),
+        ('run.decision_model', 'system-one:nimble'),
+    ],
+)
+def test_store_keeps_the_naming_and_decision_models(tmp_path: Path, key: str, model: str) -> None:
+    store = SettingsStore(tmp_path / 'config.db')
+    store.save_chain(name='pool', models=['openai:gpt-5', 'openai@work:gpt-5'])
+    store.add_model(name=model)
+    store.save_model_settings(model, {'base_url': 'https://models.example'})
+    store.set(key, model)
+    assert not store.remove_model(name=model)
+    assert model in store.models() and store.model_settings(model) == {'base_url': 'https://models.example'}
+    is_chain = model == 'chain:pool'
+    assert store.rename_chain(old='pool', new='top') is not is_chain
+    assert list(store.chains()) == ['pool' if is_chain else 'top']
+    store.reset(key)
+    assert store.remove_model(name=model)
+
+
 def test_chain_details() -> None:
     assert chain_details(['a:1', 'b:2']) == ['Tries in order:', '1. a:1', '2. b:2']
     assert chain_details(None) == ['Its models could not be read.']
