@@ -11,7 +11,6 @@ from dataclasses import replace
 from datetime import UTC, datetime
 from io import StringIO
 from pathlib import Path
-from typing import Any
 from uuid import UUID, uuid4, uuid5
 
 import pytest
@@ -85,6 +84,7 @@ from pydantic_ai_pax.runtime.imported_parts import (
     ClaudeCodeFilePart,
     ClaudeCodeMemoryPart,
     ClaudeCodeNoticePart,
+    ClaudeCodePart,
     ClaudeCodeReminderPart,
     ClaudeCodeSetupPart,
     ClaudeCodeShellPart,
@@ -95,6 +95,7 @@ from pydantic_ai_pax.runtime.imported_parts import (
     CodexDeveloperPart,
     CodexEnvironmentPart,
     CodexInstructionsPart,
+    CodexPart,
     CodexShellPart,
     CodexSkillPart,
     CodexTurnAbortedPart,
@@ -2721,8 +2722,8 @@ async def test_resuming_a_session_saved_before_imported_parts_sends_its_context_
         ('UserPromptPart', 'sandbox'),
         ('CodexContextPart', 'import_end'),
     ]
-    converted: list[ImportedPart[Any]] = [
-        part for part in [*first.parts, *second.parts] if isinstance(part, ImportedPart)
+    converted: list[ClaudeCodePart | CodexPart] = [
+        part for part in [*first.parts, *second.parts] if isinstance(part, ClaudeCodePart | CodexPart)
     ]
     assert {part.source for part in converted} == {ImportedSource('Claude Code'), ImportedSource('Codex')}
     assert all(part.timestamp == at for part in converted)
