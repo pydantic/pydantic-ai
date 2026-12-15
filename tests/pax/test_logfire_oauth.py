@@ -488,6 +488,28 @@ class TestDeviceAuth:
             await self.mcp(logfire)
         assert opened == []
 
+    async def test_a_stalled_refresh_gives_up_before_waiters_do(
+        self, monkeypatch: pytest.MonkeyPatch, opened: list[str]
+    ) -> None:
+        """A token endpoint that never answers frees the cross-process lock and asks for a sign-in.
+
+        Not a VCR test: a cassette cannot stall; the limit is zero, so no clock time passes.
+        """
+        monkeypatch.setattr(logfire_oauth, '_REFRESH_LIMIT', 0)
+        remember(stored(expires_in=-10))
+        logfire = Logfire()
+
+        async def stall(request: httpx.Request) -> httpx.Response:
+            await anyio.sleep_forever()
+            raise AssertionError  # pragma: no cover
+
+        logfire.handle = stall  # pyright: ignore[reportAttributeAccessIssue]
+        with pytest.raises(SignInRequiredError):
+            await self.mcp(logfire)
+        assert opened == []
+        with credential_lock(account=logfire_oauth.ACCOUNT, busy='busy'):
+            pass
+
     async def test_a_read_only_sign_in_does_not_serve_write_access(self, opened: list[str]) -> None:
         remember(stored())
         logfire = Logfire()

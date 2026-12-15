@@ -99,6 +99,8 @@ _UNSAVED: dict[str, Tokens] = {}
 _logouts: int = 0
 """Bumped by `forget()`, so a sign-in that started earlier knows not to save."""
 _MIN_INTERVAL = 1.0
+_REFRESH_LIMIT = 10.0
+"""Seconds a refresh may hold `_lock()`, well inside the 20 s other holders wait for it."""
 
 
 def _lock() -> AbstractContextManager[None]:
@@ -398,19 +400,20 @@ async def _refresh(http: httpx.AsyncClient, *, resource: str, tokens: Tokens) ->
     if tokens.refresh_token is None:
         return None
     try:
-        response = await http.post(
-            tokens.token_endpoint,
-            data={
-                'grant_type': 'refresh_token',
-                'refresh_token': tokens.refresh_token,
-                'client_id': tokens.client_id,
-                'resource': resource,
-            },
-        )
+        with anyio.fail_after(_REFRESH_LIMIT):
+            response = await http.post(
+                tokens.token_endpoint,
+                data={
+                    'grant_type': 'refresh_token',
+                    'refresh_token': tokens.refresh_token,
+                    'client_id': tokens.client_id,
+                    'resource': resource,
+                },
+            )
         if response.is_error:
             return None
         granted = _Granted.model_validate_json(response.content)
-    except (httpx.HTTPError, ValidationError):
+    except (httpx.HTTPError, ValidationError, TimeoutError):
         return None
     if not granted.covers(READ_SCOPE):
         return None  # Unusable for MCP; signing in again beats replacing a working token with it.
