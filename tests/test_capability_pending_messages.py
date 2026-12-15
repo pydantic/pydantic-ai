@@ -73,7 +73,7 @@ from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.output import PendingModelResponse
 from pydantic_ai.result import AgentStream
-from pydantic_ai.run import AgentRunResult, AgentRunResultEvent
+from pydantic_ai.run import AgentRun, AgentRunResult, AgentRunResultEvent
 from pydantic_ai.tools import DeferredToolRequests
 from pydantic_ai.usage import RequestUsage, RunUsage
 from pydantic_graph import End
@@ -1668,7 +1668,7 @@ async def test_content_a_task_enqueues_while_the_request_hooks_run_waits_for_the
 async def test_outside_enqueue_while_the_request_hooks_run_lands_one_request_later():
     """`AgentRun.enqueue` while `before_model_request` runs waits for the next request; the hook's own content doesn't."""
     sent: list[list[str]] = []
-    runs: list[Any] = []
+    runs: list[AgentRun[None, str]] = []
 
     def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         sent.append(

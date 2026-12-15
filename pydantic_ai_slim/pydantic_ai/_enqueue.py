@@ -507,7 +507,9 @@ class PendingMessageQueue(list[PendingMessage]):
             selected = [
                 pending for pending in self if pending.priority == priority and pending.enqueue_id in enqueue_ids
             ]
-            self[:] = [pending for pending in self if not any(pending is chosen for chosen in selected)]
+            # Each `enqueue_id` is unique, so a set lookup keeps this linear however much was queued.
+            selected_ids = {pending.enqueue_id for pending in selected}
+            self[:] = [pending for pending in self if pending.enqueue_id not in selected_ids]
             return selected
 
     def dequeue(self, enqueue_id: str) -> bool:

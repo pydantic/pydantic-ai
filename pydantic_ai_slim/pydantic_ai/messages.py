@@ -7616,9 +7616,10 @@ def sanitize_messages(
         max_authority: The ceiling on the authority the history speaks with. Defaults to `'user'`, since this
             function is for untrusted input: a system prompt in it is read as the user's text. Pass `'operator'` for
             history from a store you trust, which leaves system prompts, instruction records and `'no_output'`
-            feedback as they are, exactly as `strip_system_prompts=False` did; a `'none'` ceiling isn't offered yet. A run with `message_history` never adds the
-            agent's configured `system_prompt`, with or without lowered prompts in it, so pass
-            [`ReinjectSystemPrompt`][pydantic_ai.capabilities.ReinjectSystemPrompt] to have it added.
+            feedback as they are, exactly as `strip_system_prompts=False` did; a `'none'` ceiling isn't offered yet.
+            A run with `message_history` never adds the agent's configured `system_prompt`, with or without lowered
+            prompts in it, so pass [`ReinjectSystemPrompt`][pydantic_ai.capabilities.ReinjectSystemPrompt] to have it
+            added.
         strip_system_prompts: Deprecated, use `max_authority`; passing both raises `UserError`. `True` drops
             [`SystemPromptPart`][pydantic_ai.messages.SystemPromptPart]s and instruction records and demotes
             every `'no_output'` [`RetryFeedbackPart`][pydantic_ai.messages.RetryFeedbackPart] to fenced user text,
