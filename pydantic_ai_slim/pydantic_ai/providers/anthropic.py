@@ -185,10 +185,13 @@ def _without_env_custom_headers(auth: dict[str, str]) -> dict[str, str] | None:
 
     Those headers are meant for Anthropic and may hold its or another service's token, so a client pointed elsewhere
     must not send them. Each is replaced under its own name, as the SDK's header layering is case-insensitive.
+
+    The parse mirrors `AsyncAnthropic.__init__` in the SDK's `anthropic/_client.py` (checked against 1.15.0 and 2.21.0),
+    which merges these headers under the caller's `default_headers`; keep the two in step on an SDK bump.
     """
     env = os.environ.get('ANTHROPIC_CUSTOM_HEADERS', '')
     names = [line.partition(':')[0].strip() for line in env.split('\n') if ':' in line]
-    # The SDK types `default_headers` as `str` values, but drops a header whose value is `omit`.
+    # The SDK types `default_headers` as `str` values, but `build_headers` in `anthropic/_base_client.py` drops `omit`.
     return cast(dict[str, str], {name: auth.get(name.lower(), omit) for name in names}) or None
 
 
