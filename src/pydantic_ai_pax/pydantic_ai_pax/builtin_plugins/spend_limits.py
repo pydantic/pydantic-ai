@@ -10,7 +10,7 @@ must not do.
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from decimal import Decimal
+from decimal import ROUND_DOWN, Decimal
 from typing import Literal, Self
 
 from pydantic import (
@@ -217,7 +217,8 @@ def _figure(budget: BudgetSetting, reading: _Reading) -> str:
     parts: list[str] = []
     if budget.usd is not None or budget.tokens is None:
         ceiling = '' if budget.usd is None else f'/{format_cost(budget.usd)}'
-        lower_bound = f'>={format_cost(reading.usd)}{ceiling} ({reading.unpriced} unpriced)'
+        floor = reading.usd.quantize(Decimal('0.0001'), rounding=ROUND_DOWN)
+        lower_bound = f'>={format_cost(floor)}{ceiling} ({reading.unpriced} unpriced)'
         parts.append(lower_bound if reading.unpriced else f'{format_cost(reading.usd)}{ceiling}')
     if budget.tokens is not None:
         parts.append(f'{reading.tokens:,}/{budget.tokens:,} tokens')

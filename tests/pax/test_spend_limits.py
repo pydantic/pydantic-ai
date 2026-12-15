@@ -6,6 +6,7 @@ the settings, not a provider exchange. The declaration and settings tests make n
 
 import io
 from collections.abc import AsyncIterator
+from decimal import Decimal
 from pathlib import Path
 
 import pytest
@@ -21,7 +22,14 @@ from pydantic_ai_harness.coder import Coder
 from pydantic_ai_harness.spend_limits import SpendLimitExceeded, SpendLimits, UnpricedModelError, UnpricedModelWarning
 from pydantic_ai_pax import DEFAULT_PLUGINS, Session, chat
 from pydantic_ai_pax.app import create_stock_agent
-from pydantic_ai_pax.builtin_plugins.spend_limits import SpendLimitsPlugin, SpendLimitsSettings, settings_source
+from pydantic_ai_pax.builtin_plugins.spend_limits import (
+    BudgetSetting,
+    SpendLimitsPlugin,
+    SpendLimitsSettings,
+    _figure,  # pyright: ignore[reportPrivateUsage]
+    _Reading,  # pyright: ignore[reportPrivateUsage]
+    settings_source,
+)
 from pydantic_ai_pax.cli import headless
 from pydantic_ai_pax.commands import Commands
 from pydantic_ai_pax.config import PluginSettings, Settings
@@ -199,6 +207,11 @@ async def test_unpriced_responses_are_marked_not_silently_zero() -> None:
     with pytest.warns(UnpricedModelWarning):
         await turn(plugin, session, 'go')
     assert footer(plugin) == 'spend: run >=$0.0000/$1.0000 (1 unpriced), conversation 1,050/5,000 tokens'
+
+
+def test_a_lower_bound_under_a_hundredth_of_a_cent_rounds_down() -> None:
+    reading = _Reading(usd=Decimal('0.00004'), tokens=0, unpriced=1)
+    assert _figure(BudgetSetting(usd=Decimal(1), window='run'), reading) == 'run >=$0.0000/$1.0000 (1 unpriced)'
 
 
 async def test_unpriced_responses_can_stop_the_run() -> None:

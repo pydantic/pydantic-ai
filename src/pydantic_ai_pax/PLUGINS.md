@@ -3171,7 +3171,7 @@ The status row shows each budget's spend in the shown conversation against its c
 tokens`. A response with no known price, from a local or custom model, counts as $0 under
 `zero`, so a USD total is marked as a lower bound, `>=$0.0000/$2.0000 (1 unpriced)`; a token count
 is exact either way. With no
-budgets the plugin adds nothing to the row. The row's own [`cost`](docs/reference.md) figure is
+budgets the plugin adds nothing to the row. The row's own [`cost`](docs/reference.md#usage-and-cost) figure is
 the retained history's price, which a rewind or compaction changes; these totals count every
 billed response and never go down.
 
