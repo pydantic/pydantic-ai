@@ -35,6 +35,7 @@ from pydantic_ai.run import AgentRunResult
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai_harness._durable import run_in_unit_scope, scoped_step_name
 
+from .._replay_divergence import ReplayDivergenceError
 from ._context import ENGINE_NAME, current_async_task_context
 from ._external_events import AbsurdExternalEventWaiter
 from ._operation_backend import AbsurdOperationBackend
@@ -150,6 +151,8 @@ class AbsurdDurability(BaseDurabilityCapability[AgentDepsT]):
         steps_identified_by_start_order=True,
         # An event wait or a durable sleep raises `SuspendTask`, which ends the run until Absurd wakes the task.
         _suspends_by_ending_run=True,
+        # A replayed tool step whose arguments differ from the recorded call's fails the run.
+        nondeterminism_error_types=(ReplayDivergenceError,),
     )
     # Absurd has no non-retryable error type, so a serialization failure retries under the task's `RetryStrategy`.
 

@@ -28,6 +28,7 @@ from pydantic_ai.run import AgentRunResult
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai_harness._durable import run_in_unit_scope
 
+from .._replay_divergence import ReplayDivergenceError
 from ._context import ENGINE_NAME, TaskSuspended, current_task_steps
 from ._external_events import PGTaskExternalEventWaiter
 from ._operation_backend import PGTaskCodec, PGTaskOperationBackend
@@ -82,6 +83,8 @@ class PGTaskDurability(BaseDurabilityCapability[AgentDepsT]):
         steps_identified_by_start_order=True,
         # A signal wait or a durable sleep raises `TaskSuspended`, which ends the run until pgtask wakes the task.
         _suspends_by_ending_run=True,
+        # A replayed tool step whose arguments differ from the recorded call's fails the run.
+        nondeterminism_error_types=(ReplayDivergenceError,),
     )
     # pgtask has no non-retryable error type, so a serialization failure retries until `max_attempts` runs out.
 

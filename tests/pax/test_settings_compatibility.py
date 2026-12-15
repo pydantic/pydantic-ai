@@ -635,6 +635,21 @@ def test_session_import_is_on_for_databases_from_before_the_setting(tmp_path: Pa
     assert loaded.session_import_external is False and loaded.session_namer is False
 
 
+def test_sessions_accept_messages_is_on_for_databases_from_before_the_setting(tmp_path: Path) -> None:
+    """Older databases have no `sessions.accept_messages` row, so live sessions take messages; a saved `false` holds.
+
+    Not a VCR test: settings persistence and validation make no model request.
+    """
+    path = tmp_path / 'config.db'
+    store = SettingsStore(path)
+    store.set('sessions.naming', False)
+    assert store.load().session_accept_messages is True
+    store.set('sessions.accept_messages', False)
+    store.set('sessions.import_external', False)
+    loaded = SettingsStore(path).load()
+    assert loaded.session_accept_messages is False and loaded.session_namer is False
+
+
 def test_transcript_display_defaults_to_full_and_persists_compact(tmp_path: Path) -> None:
     """Older databases have no `display.transcript` row and stay `full`; saving `compact` preserves `display.tool_calls`."""
     path = tmp_path / 'config.db'
@@ -1529,12 +1544,16 @@ async def test_saved_threshold_tokens_loads_in_builds_with_and_without_the_featu
     await loader.close('exit')
 
 
-@pytest.mark.parametrize(('chosen', 'older'), [('reset', 'summarization'), ('truncation', 'truncation')])
+@pytest.mark.parametrize(
+    ('chosen', 'feature'),
+    [('reset', 'compaction-reset'), ('sliding_window', None), ('summarization', None)],
+)
 async def test_a_strategy_chosen_in_the_menu_loads_in_builds_without_reset(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, chosen: str, older: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, chosen: str, feature: str | None
 ) -> None:
     """Choosing `reset` tags it as it is saved, so a build without it summarizes instead of failing to load
-    `compaction`; another strategy is saved untagged, and such a build keeps it."""
+    `compaction`; `sliding_window` is saved untagged as `truncation`, and `summarization` untagged, so such a build
+    keeps them."""
     store = SettingsStore(tmp_path / 'settings.db')
     with closing(sqlite3.connect(store.path)) as connection, connection:
         connection.execute(
@@ -1565,10 +1584,12 @@ async def test_a_strategy_chosen_in_the_menu_loads_in_builds_without_reset(
     assert entry.loaded is not None and isinstance(entry.loaded.plugin, CompactionPlugin)
     assert entry.loaded.plugin.settings.strategy == chosen
     assert stored_requirements(store.plugin_requirements('compaction'), {'strategy': chosen}) == (
-        {'strategy': frozenset({'compaction-reset'})} if chosen == 'reset' else {}
+        {'strategy': frozenset({feature})} if feature else {}
     )
     await this_build.close('exit')
     saved = store.plugins()
+    [stored] = [plugin for plugin in saved if plugin.id == 'compaction']
+    assert stored.settings['strategy'] == ('truncation' if chosen == 'sliding_window' else chosen)
 
     monkeypatch.setattr(features, 'SUPPORTED_FEATURES', features.SUPPORTED_FEATURES - {'compaction-reset'})
     older_build = build()
@@ -1576,9 +1597,9 @@ async def test_a_strategy_chosen_in_the_menu_loads_in_builds_without_reset(
 
     [entry] = [entry for entry in older_build.entries() if entry.name == 'compaction']
     assert entry.loaded is not None and isinstance(entry.loaded.plugin, CompactionPlugin)
-    assert entry.loaded.plugin.settings.strategy == older
+    assert entry.loaded.plugin.settings.strategy == ('summarization' if feature else chosen)
     assert entry.ignored == (
-        'compaction: ignored saved strategy (needs compaction-reset); using defaults.' if chosen == 'reset' else None
+        f'compaction: ignored saved strategy (needs {feature}); using defaults.' if feature else None
     )
     assert store.plugins() == saved
     await older_build.close('exit')

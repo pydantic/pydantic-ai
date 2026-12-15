@@ -48,6 +48,7 @@ from pydantic_ai.messages import (
     TextPart,
 )
 from pydantic_ai.models import Model, infer_model_profile
+from pydantic_ai.models._transport_errors import redact_echoed_header_value
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai_harness._capability_tree import capabilities_of_type
@@ -71,7 +72,6 @@ from pydantic_ai_pax.cli.shell_passthrough import (
 from pydantic_ai_pax.commands import (
     Command,
     Commands,
-    config_command,
     config_completions,
     expand_bare_command,
     is_command_input,
@@ -98,6 +98,7 @@ from pydantic_ai_pax.plugins import (
     ConversationChanged,
     ConversationDeleted,
     InstallProgress,
+    MessageDelivery,
     QueuedInput,
     Renderer,
     SessionEndReason,
@@ -121,6 +122,7 @@ from pydantic_ai_pax.runtime.forks import Forks
 from pydantic_ai_pax.runtime.git_actions import git_commands
 from pydantic_ai_pax.runtime.imported_sessions import IMPORT_SOURCES
 from pydantic_ai_pax.runtime.live_runtimes import Served
+from pydantic_ai_pax.runtime.peer_input import NO_MESSAGES, peer_message
 from pydantic_ai_pax.runtime.permissions import (
     has_approval_handler,
     is_capability,
@@ -744,10 +746,10 @@ def create_shell(
         Command(
             name='config',
             description='show|get|set|reset settings',
-            handler=lambda args: config_command(store, args),
+            handler=context.config_command,
             complete=config_completions,
             during_turn=True,
-            args_during_turn=True,
+            during_turn_subcommands=('show',),
         )
     )
     screen = Screen()
@@ -1272,6 +1274,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         self._closing = True
         dropped = [
             *((text, ' (steering)') for text in self.session.unread_steering),
+            *((str(part.content), f' (from {_preview(part.sender)})') for part, _ in self.session.peer_input.pending),
             *((entry.text, '') for entry in self._queued_prompts()),
         ]
         shown = self.process.live.shown_console
@@ -1665,15 +1668,30 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             self._inbox.put(QueuedPrompt(text), runs_ahead=self.commands.runs_ahead)
         self.live_session.changed()
 
+    def send_message(self, text: str, *, sender: str, steer: bool = False) -> MessageDelivery:
+        """Hold `text` from the peer `sender` for this session's run, starting one when it is idle.
+
+        Typed input, its queue, and an open question or approval are never touched: the run reads it as peer data.
+        """
+        accepts = self.context.settings.session_accept_messages and self.can_wake and not self._closing
+        if not (accepts and self.session.reads_peer_input):
+            raise RuntimeError(NO_MESSAGES)
+        running = self.turning
+        self.session.peer_input.put(peer_message(text, sender=sender, recipient=self.live_session.id), steer=steer)
+        if not running:
+            self.wake()
+        self.live_session.changed()
+        return 'started' if not running else 'steered' if steer else 'queued'
+
     @property
     def can_wake(self) -> bool:
-        """Whether this runtime can wake an idle prompt loop (`False` when reading a line-mode prompt)."""
+        """Whether this runtime can wake an idle prompt loop (`False` for a line-mode or headless prompt)."""
         if self.terminal is not None and self.terminal.lines:
             return False
         return not (self.prompt is not None and self.editor is None)
 
     def wake(self) -> bool:
-        """Wake an idle prompt loop for an automated turn; `False` when reading a line-mode prompt."""
+        """Wake an idle prompt loop for an automated turn; `False` for a line-mode or headless prompt."""
         if not self.can_wake:
             return False
         self._wake_requested = True
@@ -2310,10 +2328,14 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         self.turning = True
         self.live_session.changed()
         try:
-            return await self._run_turn(start, images=images, headless=headless, automated=automated)
+            ended = await self._run_turn(start, images=images, headless=headless, automated=automated)
         finally:
             self.turning = False
             self.live_session.changed()
+        # Messages that came too late for a completed run start the next; after a failed or interrupted one they wait.
+        if ended.outcome == 'completed' and self.session.peer_input.pending and self.session.reads_peer_input:
+            self.wake()
+        return ended
 
     async def _run_turn(
         self, start: TurnStart, *, images: Sequence[BinaryContent], headless: bool, automated: bool
@@ -2331,6 +2353,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             )
             self.console.print()
             return TurnEnd(text=start.text, outcome='cancelled')
+        await self.speculation.close_unused()
         self.session.plugins = self.run_plugins()
         session_model = self.session.model or _model_label(self.agent)
         prepared = await self._prepare_turn(start, session_model=session_model, images=images, automated=automated)
@@ -2559,7 +2582,12 @@ async def _execute_command(commands: Commands, text: str, *, console: Console) -
             console.print()
     except Exception as exc:  # noqa: BLE001 -- command failures must not exit the interactive shell.
         ended.error = exc
-        console.print(terminal_plain_text(str(exc)), style=theme.color(theme.ERROR), markup=False, highlight=False)
+        console.print(
+            terminal_plain_text(redact_echoed_header_value(str(exc))),
+            style=theme.color(theme.ERROR),
+            markup=False,
+            highlight=False,
+        )
         console.print()
     return ended
 
@@ -2773,6 +2801,7 @@ async def _run_prompt(
             console.print()
             return TurnEnd(text=turn_text if turn_text is not None else (text or ''), outcome='failed', error=exc)
         finally:
+            session.on_stream_event = None
             if tasks is not None:
                 tasks.sink = None
                 tasks.render_sink = None

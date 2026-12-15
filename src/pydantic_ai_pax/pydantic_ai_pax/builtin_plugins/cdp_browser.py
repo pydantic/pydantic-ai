@@ -8,10 +8,10 @@ or Chromium is unavailable, loading the capability returns a clear, actionable e
 import shutil
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Generic
+from typing import Generic, TypeVar
 
 import anyio
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError, field_validator
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator
 
 from pydantic_ai import RunContext
 from pydantic_ai.capabilities import AgentCapability, ValidatedToolArgs
@@ -23,10 +23,9 @@ from pydantic_ai_harness.cdp_browser import (
 )
 from pydantic_ai_harness.cdp_browser._client import find_chrome
 from pydantic_ai_pax.plugins import DepsT, Plugin, PluginHost, SessionEnd
-from pydantic_ai_pax.plugins.menus import FieldRow, SettingsMenu
+from pydantic_ai_pax.plugins.menus import FieldRow, ModelFieldSource, SettingsMenu
 from pydantic_ai_pax.runtime.permissions import ToolHoldGuard, host_permission_mode
 from pydantic_ai_pax.runtime.session import latest_workspace_ref, local_workspace_provider
-from pydantic_ai_pax.ui.menus.field_menu import first_error
 
 CAPABILITY_ID = 'cdp_browser'
 _DESCRIPTION = 'Drive a Chrome tab with raw Chrome DevTools Protocol commands (`browser_cdp`).'
@@ -179,6 +178,7 @@ class CDPBrowserPlugin(Plugin[CDPBrowserSettings, DepsT]):
 
 
 _BOOL_CHOICES = ('true', 'false')
+_SettingsT = TypeVar('_SettingsT', bound=BaseModel)
 
 _ROWS: tuple[FieldRow, ...] = (
     FieldRow(
@@ -226,56 +226,24 @@ _ROWS: tuple[FieldRow, ...] = (
 )
 
 
-class CDPBrowserSource(Generic[DepsT]):
+class DomainsFieldSource(ModelFieldSource[_SettingsT]):
+    """A browser settings menu whose `allowed_domains` row is typed and shown comma-separated."""
+
+    def current(self, row: FieldRow) -> str:
+        if row.key == 'allowed_domains' and (domains := getattr(self.settings, row.key)) is not None:
+            return ', '.join(domains)
+        return super().current(row)
+
+    def parse(self, row: FieldRow, raw: str) -> JsonValue:
+        if row.key == 'allowed_domains':
+            return [part.strip() for part in raw.split(',')]
+        return super().parse(row, raw)
+
+
+class CDPBrowserSource(DomainsFieldSource[CDPBrowserSettings], Generic[DepsT]):
     """The settings menu's rows, read from and saved straight to the plugin's settings."""
 
     title = 'CDP Browser'
 
     def __init__(self, host: PluginHost[DepsT]) -> None:
-        self._host = host
-
-    @property
-    def settings(self) -> CDPBrowserSettings:
-        """The saved settings, including edits made earlier in this menu."""
-        return self._host.settings(CDPBrowserSettings)
-
-    def rows(self) -> list[FieldRow]:
-        return list(_ROWS)
-
-    def current(self, row: FieldRow) -> str:
-        settings = self.settings
-        if row.key == 'chrome_path':
-            return settings.chrome_path or ''
-        if row.key == 'allowed_domains':
-            return ', '.join(settings.allowed_domains) if settings.allowed_domains is not None else ''
-        return str(getattr(settings, row.key)).lower()
-
-    def problem(self, row: FieldRow, text: str) -> str | None:
-        try:
-            self._updated(row, text)
-        except ValidationError as exc:
-            return first_error(exc)
-        return None
-
-    def apply(self, row: FieldRow, raw: str) -> str:
-        self.save(self._updated(row, raw))
-        return f'Saved {row.label}.'
-
-    def reset(self, row: FieldRow) -> str:
-        data = self.settings.model_dump(mode='json')
-        del data[row.key]
-        self.save(CDPBrowserSettings.model_validate(data))
-        return f'Reset {row.label}.'
-
-    def save(self, settings: CDPBrowserSettings) -> None:
-        self._host.save_settings(settings)
-
-    def _updated(self, row: FieldRow, raw: str) -> CDPBrowserSettings:
-        data = self.settings.model_dump(mode='json')
-        value: JsonValue = raw
-        if row.key == 'allowed_domains':
-            value = [part.strip() for part in raw.split(',')]
-        elif row.key in ('headless', 'chrome_sandbox', 'block_private_addresses') and raw in _BOOL_CHOICES:
-            value = raw == 'true'
-        data[row.key] = value
-        return CDPBrowserSettings.model_validate(data)
+        super().__init__(host, CDPBrowserSettings, title=self.title, rows=_ROWS)

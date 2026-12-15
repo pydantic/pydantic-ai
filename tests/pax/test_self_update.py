@@ -23,6 +23,7 @@ import httpx
 import pytest
 from packaging.requirements import Requirement
 from rich.console import Console
+from termflow.tui import MenuItem
 from termflow.tui.menu import MenuResult
 
 from pydantic_ai import Agent, _display as display, _version_check as version_check
@@ -1986,6 +1987,30 @@ def test_update_flag_reports_a_failed_check(
     assert capsys.readouterr().err == 'Could not check for a newer Pax: offline\n'
 
 
+def test_update_flag_ignores_the_project_file_here(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """`updates.channel` is user-only, so a broken `.pax/settings.json` where `pax --update` runs does not stop it.
+
+    Not a VCR test: what's pinned is which settings pick the channel; the install itself is stubbed.
+    """
+    context, _ = make_context(tmp_path)
+    context.set_setting(['updates.channel', 'main'])
+    (tmp_path / '.pax').mkdir()
+    (tmp_path / '.pax' / 'settings.json').write_text('{"updates": ')
+    channels: list[UpdateChannel] = []
+
+    def build(*, channel: Callable[[], UpdateChannel], locate: Callable[[str], Awaitable[str | None]]) -> Updates:
+        channels.append(channel())
+        return _updates([channel()], codes=[0])[0]
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(self_update, 'Updates', build)
+    monkeypatch.setattr(self_update, 'hold_environment', Mock(return_value=None))
+    monkeypatch.setattr('sys.argv', ['pax', '--update', '--database', str(context.store.path)])
+    with pytest.raises(SystemExit) as exited:
+        cli_module.run()
+    assert (exited.value.code, channels) == (0, ['main'])
+
+
 @pytest.mark.parametrize(
     ('argv', 'error'),
     [
@@ -2126,3 +2151,23 @@ def test_announcement_shows_even_when_it_cannot_be_remembered(
     # Nor does a later launch: with nothing remembered, no banner has announced the check.
     monkeypatch.setattr(version_check, '_announced_here', threading.Event())
     assert checked_latest(transport=transport) is None
+
+
+def test_the_about_menu_waits_for_the_check_only_when_it_opens(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Cycling the channel starts a new check; the menu must not stall on it again."""
+    context, _ = make_context(tmp_path)
+    updates = Updates(channel=lambda: context.settings.update_channel, current=TOOL, spawn=lambda check: None)
+    waits: list[float] = []
+    check = updates.check
+
+    def recorded(*, wait: float = 0.0, max_age: float = ABOUT_MAX_AGE) -> UpdateCheck | None:
+        waits.append(wait)
+        return check(wait=0.0, max_age=max_age)
+
+    monkeypatch.setattr(updates, 'check', recorded)
+    menu = FieldMenu(AboutSource(context, updates))
+    built = menu.build()
+    for _ in range(2):
+        menu.cycle(built, MenuItem('Update channel', value=menu.rows[1].key))
+    assert context.settings.update_channel == 'stable'
+    assert waits == [update_menu_module.CHECK_WAIT, 0.0, 0.0, 0.0]
