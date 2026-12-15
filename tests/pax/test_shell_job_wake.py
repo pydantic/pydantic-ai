@@ -183,7 +183,11 @@ def _tool_returns(messages: list[ModelMessage], tool_name: str) -> list[ToolRetu
 
 @_requires_posix
 async def test_turn_ending_with_job_still_running_keeps_watch_until_finish(tmp_path: Path) -> None:
-    """A run that only checks a still-running job's log keeps its watch; the finish still wakes the session."""
+    """A run that only checks a still-running job's log keeps its watch; the finish still wakes the session.
+
+    Not a VCR test: a scripted model drives the turns, and what is pinned is Pax waking and delivering around
+    real background jobs, not a provider exchange.
+    """
     output_path = tmp_path / 'build.log'
     output_path.write_text('build-done\n')
     finished = anyio.Event()
@@ -257,7 +261,11 @@ async def test_turn_ending_with_job_still_running_keeps_watch_until_finish(tmp_p
 
 @_requires_posix
 async def test_turn_ending_after_tailing_finished_job_log_still_delivers_completion(tmp_path: Path) -> None:
-    """Tailing the log just after a job exits does not settle it: the model never saw the exit code, so the pending completion still wakes the turn."""
+    """Tailing the log just after a job exits does not settle it: the model never saw the exit code, so the pending completion still wakes the turn.
+
+    Not a VCR test: a scripted model drives the turns, and what is pinned is Pax waking and delivering around
+    real background jobs, not a provider exchange.
+    """
     output_path = tmp_path / 'build.log'
     output_path.write_text('build-done\n')
     turn_step = 0
@@ -332,7 +340,11 @@ async def test_turn_ending_after_tailing_finished_job_log_still_delivers_complet
 
 @_requires_posix
 async def test_idle_session_wakes_on_persistent_shell_background_job_finish(tmp_path: Path) -> None:
-    """When a background `shell` job finishes while Pax is idle, one automated turn notifies the model to read its log."""
+    """When a background `shell` job finishes while Pax is idle, one automated turn notifies the model to read its log.
+
+    Not a VCR test: a scripted model drives the turns, and what is pinned is Pax waking and delivering around
+    real background jobs, not a provider exchange.
+    """
     output_path = tmp_path / 'build.log'
     output_path.write_text('build-ok\n')
     finished = anyio.Event()
@@ -445,7 +457,11 @@ async def test_idle_session_wakes_on_persistent_shell_background_job_finish(tmp_
 
 @_requires_posix
 async def test_idle_session_wakes_on_start_command_finish_and_collects_via_check_command(tmp_path: Path) -> None:
-    """`start_command` jobs wake an idle session with a `check_command` hint so output flows through real tools."""
+    """`start_command` jobs wake an idle session with a `check_command` hint so output flows through real tools.
+
+    Not a VCR test: a scripted model drives the turns, and what is pinned is Pax waking and delivering around
+    real background jobs, not a provider exchange.
+    """
     gate = tmp_path / 'gate'
     os.mkfifo(gate)
     command = f'cat {shlex.quote(str(gate))}; printf "token=$API_TOKEN\\n"; printf "boom\\n" >&2; exit 7'
@@ -528,7 +544,11 @@ async def test_idle_session_wakes_on_start_command_finish_and_collects_via_check
 @_requires_posix
 async def test_foreground_shell_timeout_wakes_while_fast_foreground_does_not(tmp_path: Path) -> None:
     """A fast foreground `shell` call never wakes; a foreground call that outlives its timeout keeps running as a
-    background job and wakes once it finishes."""
+    background job and wakes once it finishes.
+
+    Not a VCR test: a scripted model drives the turns, and what is pinned is Pax waking and delivering around
+    real background jobs, not a provider exchange.
+    """
     gate = tmp_path / 'gate'
     os.mkfifo(gate)
     slow_command = f'cat {shlex.quote(str(gate))}; printf "late-done\\n"'
@@ -607,7 +627,11 @@ async def test_foreground_shell_timeout_wakes_while_fast_foreground_does_not(tmp
 
 @_requires_posix
 async def test_stop_command_suppresses_wake(tmp_path: Path) -> None:
-    """Stopping a `start_command` job cancels a live watch or drops an already-polled notice without waking."""
+    """Stopping a `start_command` job cancels a live watch or drops an already-polled notice without waking.
+
+    Not a VCR test: a scripted model drives the turns, and what is pinned is Pax waking and delivering around
+    real background jobs, not a provider exchange.
+    """
     turn_step = 0
     turn1_done = anyio.Event()
     job2_started = anyio.Event()
@@ -699,7 +723,11 @@ async def test_stop_command_suppresses_wake(tmp_path: Path) -> None:
 
 @_requires_posix
 async def test_job_finishing_mid_turn_delivers_when_idle_without_extra_turn(tmp_path: Path) -> None:
-    """A background job finishing before the launching turn ends delivers its notice `when_idle` in that same turn."""
+    """A background job finishing before the launching turn ends delivers its notice `when_idle` in that same turn.
+
+    Not a VCR test: a scripted model drives the turns, and what is pinned is Pax waking and delivering around
+    real background jobs, not a provider exchange.
+    """
     output_path = tmp_path / 'mid.log'
     output_path.write_text('mid-turn-ok\n')
     finished = anyio.Event()
@@ -790,7 +818,11 @@ async def test_job_finishing_mid_turn_delivers_when_idle_without_extra_turn(tmp_
 
 
 async def test_multiple_idle_jobs_coalesce_into_one_automated_turn(tmp_path: Path) -> None:
-    """Two jobs finishing while idle coalesce into one automated turn delivering both completion hints."""
+    """Two jobs finishing while idle coalesce into one automated turn delivering both completion hints.
+
+    Not a VCR test: a scripted model drives the turns, and what is pinned is Pax waking and delivering around
+    real background jobs, not a provider exchange.
+    """
     finished = anyio.Event()
     first_done = anyio.Event()
     woken_done = anyio.Event()
@@ -872,7 +904,11 @@ async def test_multiple_idle_jobs_coalesce_into_one_automated_turn(tmp_path: Pat
 
 @_requires_posix
 async def test_conversation_switch_resume_wakes_and_line_mode_does_not_wake(tmp_path: Path) -> None:
-    """`/new` keeps watches silent on the new conversation; `/resume` back wakes with the pending notice."""
+    """`/new` keeps watches silent on the new conversation; `/resume` back wakes with the pending notice.
+
+    Not a VCR test: a scripted model drives the turns, and what is pinned is Pax waking and delivering around
+    real background jobs, not a provider exchange.
+    """
     finished = anyio.Event()
     turn_step = 0
     first_done = anyio.Event()
@@ -993,7 +1029,11 @@ async def test_conversation_switch_resume_wakes_and_line_mode_does_not_wake(tmp_
 
 @_requires_posix
 async def test_woken_check_command_runs_all_after_tool_execute_hooks(tmp_path: Path) -> None:
-    """Collecting woken output via `check_command` runs every `after_tool_execute` hook without double-running."""
+    """Collecting woken output via `check_command` runs every `after_tool_execute` hook without double-running.
+
+    Not a VCR test: a scripted model drives the turns, and what is pinned is Pax waking and delivering around
+    real background jobs, not a provider exchange.
+    """
     gate1 = tmp_path / 'gate1'
     gate2 = tmp_path / 'gate2'
     os.mkfifo(gate1)
@@ -1148,7 +1188,11 @@ async def test_woken_check_command_runs_all_after_tool_execute_hooks(tmp_path: P
 
 @_requires_posix
 async def test_persistent_shell_kill_in_same_turn_delivers_completion_once(tmp_path: Path) -> None:
-    """Killing a `shell` job mid-turn delivers its completion exactly once; `kill -0` does not settle a running job."""
+    """Killing a `shell` job mid-turn delivers its completion exactly once; `kill -0` does not settle a running job.
+
+    Not a VCR test: a scripted model drives the turns, and what is pinned is Pax waking and delivering around
+    real background jobs, not a provider exchange.
+    """
     gate = tmp_path / 'gate'
     os.mkfifo(gate)
     command = f'cat {shlex.quote(str(gate))}; printf "never-reported\n"'
@@ -1221,7 +1265,11 @@ async def test_persistent_shell_kill_in_same_turn_delivers_completion_once(tmp_p
 
 @_requires_posix
 async def test_persistent_shell_status_observation_still_delivers_notice_after_finished_read(tmp_path: Path) -> None:
-    """Reading `status.json` while running keeps the watch; even after the run saw it finished, one notice is delivered."""
+    """Reading `status.json` while running keeps the watch; even after the run saw it finished, one notice is delivered.
+
+    Not a VCR test: a scripted model drives the turns, and what is pinned is Pax waking and delivering around
+    real background jobs, not a provider exchange.
+    """
     output_path = tmp_path / 'obs.log'
     output_path.write_text('done\n')
     status_path = tmp_path / 'status.json'
@@ -1304,7 +1352,11 @@ async def test_persistent_shell_status_observation_still_delivers_notice_after_f
 
 @_requires_posix
 async def test_persistent_shell_guarded_kill_does_not_settle_running_job(tmp_path: Path) -> None:
-    """A guarded `&& kill` that never stops a running `shell` job keeps the watch and still delivers its completion."""
+    """A guarded `&& kill` that never stops a running `shell` job keeps the watch and still delivers its completion.
+
+    Not a VCR test: a scripted model drives the turns, and what is pinned is Pax waking and delivering around
+    real background jobs, not a provider exchange.
+    """
     finished = anyio.Event()
     polled_running = anyio.Event()
     turn_step = 0
@@ -1380,7 +1432,11 @@ async def test_persistent_shell_guarded_kill_does_not_settle_running_job(tmp_pat
 
 @_requires_posix
 async def test_sigkilled_shell_job_without_published_status_drops_watch(tmp_path: Path) -> None:
-    """A process group killed with `SIGKILL` without publishing a status drops its watch instead of polling forever."""
+    """A process group killed with `SIGKILL` without publishing a status drops its watch instead of polling forever.
+
+    Not a VCR test: a scripted model drives the turns, and what is pinned is Pax waking and delivering around
+    real background jobs, not a provider exchange.
+    """
     gate = anyio.Event()
     turn_step = 0
     started = anyio.Event()
@@ -1462,7 +1518,10 @@ async def test_sigkilled_shell_job_without_published_status_drops_watch(tmp_path
 
 
 async def test_session_preserves_sole_combined_capability_plugin_with_shell_jobs(tmp_path: Path) -> None:
-    """When `shell_jobs` is enabled, a sole non-deferred `CombinedCapability` plugin keeps its workspace override."""
+    """When `shell_jobs` is enabled, a sole non-deferred `CombinedCapability` plugin keeps its workspace override.
+
+    Not a VCR test: it checks which capabilities Pax composes, not a provider exchange.
+    """
     sandbox = tmp_path / 'sandbox'
     sandbox.mkdir()
     host_dir = tmp_path / 'host'
@@ -1525,7 +1584,10 @@ async def _pending_notice(shell: SessionRuntime[None, str]) -> str:
 
 
 async def test_deleting_a_conversation_drops_its_pending_job_notice(tmp_path: Path) -> None:
-    """A deleted conversation's finished-job notice is dropped, so it never wakes or reaches a later run."""
+    """A deleted conversation's finished-job notice is dropped, so it never wakes or reaches a later run.
+
+    Not a VCR test: no model request is made; it checks session and watcher state.
+    """
     shell = _make_shell(tmp_path, Agent(TestModel(), deps_type=type(None)))
     async with shell.shell_jobs.opened():
         conversation_id = await _pending_notice(shell)
@@ -1537,7 +1599,10 @@ async def test_deleting_a_conversation_drops_its_pending_job_notice(tmp_path: Pa
 async def test_attaching_an_editor_wakes_for_a_pending_job_notice(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """An editor attached while a finished-job notice waits wakes at once, so the automated turn runs."""
+    """An editor attached while a finished-job notice waits wakes at once, so the automated turn runs.
+
+    Not a VCR test: no model request is made; it checks session and watcher state.
+    """
     shell = _make_shell(tmp_path, Agent(TestModel(), deps_type=type(None)))
     # Its wake does nothing: only the attach-time check can wake the editor.
     shell.shell_jobs = ShellJobWatcher(
@@ -1555,7 +1620,10 @@ async def test_attaching_an_editor_wakes_for_a_pending_job_notice(
 
 
 async def test_a_session_watching_a_job_is_not_idle(tmp_path: Path) -> None:
-    """A session with a watched job or an undelivered notice is busy, so a hidden one is not closed as idle."""
+    """A session with a watched job or an undelivered notice is busy, so a hidden one is not closed as idle.
+
+    Not a VCR test: no model request is made; it checks session and watcher state.
+    """
     shell = _make_shell(tmp_path, Agent(TestModel(), deps_type=type(None)))
     finished = anyio.Event()
 
