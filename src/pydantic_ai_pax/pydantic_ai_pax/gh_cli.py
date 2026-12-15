@@ -19,6 +19,7 @@ from urllib.parse import urlsplit
 from anyio import to_thread
 
 from pydantic_ai.exceptions import UserError
+from pydantic_ai_pax.runtime.processes import windows_program
 
 INSTALL = 'Install the GitHub CLI from https://cli.github.com, or use a token saved in /keys.'
 _TOKEN_VARIABLES = ('GH_TOKEN', 'GITHUB_TOKEN', 'GH_ENTERPRISE_TOKEN', 'GITHUB_ENTERPRISE_TOKEN')
@@ -29,11 +30,15 @@ TOKEN_TIMEOUT = 10.0
 """Seconds `gh auth token` may take, for example while the OS keyring is locked."""
 CODE_TIMEOUT = 30.0
 """Seconds `gh auth login` may take to show its one-time code."""
+STOP_TIMEOUT = 5.0
+"""Seconds `gh` has to exit once asked to stop, before it is killed."""
+OUTPUT_TIMEOUT = 1.0
+"""Seconds to wait for the rest of `gh`'s output once it exits: a child such as `xclip` may keep the pipe open."""
 
 
-def gh_command() -> list[str] | None:
-    """How to run `gh`, or `None` when it is not installed."""
-    path = shutil.which('gh')
+def gh_command(*, windows: bool = os.name == 'nt') -> list[str] | None:
+    """How to run `gh`, or `None` when it is not installed: `gh.exe` from `windows_program` on Windows."""
+    path = windows_program('gh') if windows else shutil.which('gh')
     return None if path is None else [path]
 
 
@@ -131,8 +136,7 @@ class GhLogin:
 
     def cancel(self) -> None:
         """Stop waiting for the browser."""
-        self.process.terminate()
-        self.process.wait()
+        _stop(self.process)
 
 
 def start_login(hostname: str, *, stopping: Callable[[], bool] = lambda: False) -> GhLogin | str | None:
@@ -149,28 +153,40 @@ def start_login(hostname: str, *, stopping: Callable[[], bool] = lambda: False) 
         encoding='utf-8',
         env=gh_environment(),
     )
-    output: queue.Queue[str | None] = queue.Queue()
-    # A thread reads the pipe, so a `gh` that never prints cannot block cancellation or the deadline.
-    threading.Thread(target=_read, args=(process, output), daemon=True).start()
-    deadline = time.monotonic() + CODE_TIMEOUT
-    seen: list[str] = []
-    code = ''
-    while not stopping() and time.monotonic() < deadline:
-        try:
-            line = output.get(timeout=0.05)
-        except queue.Empty:
-            continue
-        if line is None:
-            process.wait()
-            return _failure(seen)
-        seen.append(line)
-        if found := _CODE.search(line):
-            code = found.group(1)
-        if code and (url := _URL.search(line)):
-            return GhLogin(process=process, code=code, url=url.group(0), output=output)
-    process.terminate()
-    process.wait()
+    try:
+        output: queue.Queue[str | None] = queue.Queue()
+        # A thread reads the pipe, so a `gh` that never prints cannot block cancellation or the deadline.
+        threading.Thread(target=_read, args=(process, output), daemon=True).start()
+        deadline = time.monotonic() + CODE_TIMEOUT
+        seen: list[str] = []
+        code = ''
+        while not stopping() and time.monotonic() < deadline:
+            try:
+                line = output.get(timeout=0.05)
+            except queue.Empty:
+                continue
+            if line is None:
+                process.wait()
+                return _failure(seen)
+            seen.append(line)
+            if found := _CODE.search(line):
+                code = found.group(1)
+            if code and (url := _URL.search(line)):
+                return GhLogin(process=process, code=code, url=url.group(0), output=output)
+    except BaseException:
+        _stop(process)
+        raise
+    _stop(process)
     return None if stopping() else f'gh auth login showed no code within {CODE_TIMEOUT:g} seconds.'
+
+
+def _stop(process: subprocess.Popen[str]) -> None:
+    process.terminate()
+    try:
+        process.wait(STOP_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait()
 
 
 def _read(process: subprocess.Popen[str], output: queue.Queue[str | None]) -> None:
@@ -183,8 +199,11 @@ def _read(process: subprocess.Popen[str], output: queue.Queue[str | None]) -> No
 
 def _rest(output: queue.Queue[str | None]) -> list[str]:
     lines: list[str] = []
-    while (line := output.get()) is not None:
-        lines.append(line)
+    try:
+        while (line := output.get(timeout=OUTPUT_TIMEOUT)) is not None:
+            lines.append(line)
+    except queue.Empty:
+        pass
     return lines
 
 

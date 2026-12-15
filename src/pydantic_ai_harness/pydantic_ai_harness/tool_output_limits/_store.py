@@ -12,7 +12,6 @@ from __future__ import annotations
 import os
 import posixpath
 import re
-import stat
 import tempfile
 import threading
 import time
@@ -30,7 +29,14 @@ import anyio.to_thread
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.workspaces import Workspace, WorkspaceBackend
 from pydantic_ai.workspaces.unavailable import NO_WORKSPACE
-from pydantic_ai_harness._workspace import METADATA_DIR, is_unattached, metadata_dir, secondary_workspace
+from pydantic_ai_harness._private_dir import check_private_dir
+from pydantic_ai_harness._workspace import (
+    METADATA_DIR,
+    is_unattached,
+    metadata_dir,
+    restrict_metadata_dir,
+    secondary_workspace,
+)
 
 SPILL_DIR = 'tool-output'
 """The directory under `.pydantic-ai-harness` in the working directory that `WorkspaceOverflowStore` writes to."""
@@ -90,6 +96,11 @@ class WorkspaceOverflowStore:
     `read_tool_result`, or, as they are inside the working directory, with `FileSystem`'s
     `read_file`, which replaces `read_tool_result` when it is on the agent.
 
+    With a `LocalWorkspaceBackend`, `.pydantic-ai-harness` is made owner-only (`0700`) and each file created `0600`
+    (a file already at the key keeps its mode); a directory owned by another user is refused, with `PermissionError`
+    or, when `tool-output` or `.gitignore` cannot be created in it, `WorkspaceError`. The store also refuses it when
+    reading.
+
     Files are not pruned: they go away with the sandbox, or when the directory is deleted for a
     local workspace. Set `workspace` to keep them in a workspace other than the run's.
     """
@@ -125,7 +136,9 @@ class WorkspaceOverflowStore:
         """
         workspace = self._target(workspace)
         path = posixpath.join(await metadata_dir(workspace, SPILL_DIR), *_segments(key))
-        await workspace.write_bytes(await _confine(workspace, path, key), data)
+        target = await _confine(workspace, path, key)
+        await restrict_metadata_dir(workspace, file=(SPILL_DIR, *_segments(key)))
+        await workspace.write_bytes(target, data)
         return path
 
     async def read(self, workspace: Workspace, handle: str) -> bytes:
@@ -135,7 +148,9 @@ class WorkspaceOverflowStore:
         path = posixpath.normpath(posixpath.join(directory, handle))
         if not path.startswith(directory.rstrip('/') + '/'):
             raise PermissionError(f'Handle {handle!r} is outside the store directory.')
-        return await workspace.read_bytes(await _confine(workspace, path, handle))
+        target = await _confine(workspace, path, handle)
+        await restrict_metadata_dir(workspace)
+        return await workspace.read_bytes(target)
 
 
 @dataclass
@@ -257,19 +272,7 @@ class LocalFileOverflowStore:
 
     def _check_root(self) -> None:
         """Refuse a symlinked root, then enforce POSIX ownership and permissions."""
-        st = self._root.lstat()
-        if stat.S_ISLNK(st.st_mode):
-            raise PermissionError(f'Overflow store root {str(self._root)!r} is a symbolic link; refusing to use it.')
-        geteuid = getattr(os, 'geteuid', None)
-        if geteuid is None:
-            return
-        if st.st_uid != geteuid():
-            raise PermissionError(
-                f'Overflow store root {str(self._root)!r} is not owned by the current user; '
-                'refusing to write spilled tool output there.'
-            )
-        if stat.S_IMODE(st.st_mode) & 0o077:
-            self._root.chmod(0o700)
+        check_private_dir(self._root, 'Overflow store root', 'write spilled tool output there')
 
     async def write(self, key: str, data: bytes) -> str:
         # Disk I/O runs in a worker thread so it never blocks the event loop.

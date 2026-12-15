@@ -16,9 +16,10 @@ import pytest
 from pydantic import JsonValue
 
 from pydantic_ai import Agent, ModelRetry
-from pydantic_ai.messages import ModelMessage, UserPromptPart
+from pydantic_ai.messages import ModelMessage, NativeToolCallPart, NativeToolReturnPart, ToolReturn, UserPromptPart
 from pydantic_ai.models.function import (
     AgentInfo,
+    BuiltinToolCallsReturns,
     DeltaThinkingCalls,
     DeltaThinkingPart,
     DeltaToolCall,
@@ -71,9 +72,6 @@ class LiveOnly:
     """An `Item` field only the watching browser fills, because the saved history does not hold it."""
 
     reason: str
-    tools: frozenset[str] | None = None
-    """The tools whose items the saved history cannot fill this field for; other tools' items compare it. `None` for
-    every tool."""
 
 
 COMPARED: dict[str, Compared] = {
@@ -83,6 +81,7 @@ COMPARED: dict[str, Compared] = {
     'name': Compared('the tool the card names'),
     'args': Compared('the arguments the card shows'),
     'state': Compared("the card's outcome"),
+    'exit_code': Compared("a `shell` command's exit code, saved in its return metadata"),
     'diffs': Compared(
         "by each file's changed lines: a saved edit does not say where in the file it was, so a reload gives each"
         ' replacement an unnumbered hunk of its own'
@@ -93,15 +92,7 @@ COMPARED: dict[str, Compared] = {
 }
 KNOWN_LIVE_ONLY: dict[str, LiveOnly] = {
     'output': LiveOnly("a shell command's printout as it ran; the saved result holds what the model got back"),
-    'exit_code': LiveOnly(
-        "a `shell` command's exit code; the saved history keeps it only inside the result's text, which another tool"
-        ' named `shell` can imitate'
-    ),
     'calls': LiveOnly("the tools a `run_code` cell called from its sandbox; the saved history holds the cell's result"),
-    'diffs': LiveOnly(
-        'the saved history holds no file content from before a write, so a reload cannot rebuild its diff',
-        tools=frozenset({'write_file'}),
-    ),
 }
 
 
@@ -149,16 +140,21 @@ CELL = "await lookup(query='y')\nawait shell(command='echo sub')\n"
 
 async def turns(
     messages: list[ModelMessage], info: AgentInfo
-) -> AsyncIterator[str | DeltaToolCalls | DeltaThinkingCalls]:
+) -> AsyncIterator[str | DeltaToolCalls | DeltaThinkingCalls | BuiltinToolCallsReturns]:
     last = messages[-1].parts[-1]
     if isinstance(last, UserPromptPart) and last.content == TOOLS:
         yield {0: DeltaThinkingPart(content='Planning')}
         yield {0: DeltaThinkingPart(content=' the edits.')}
+        yield {
+            10: NativeToolCallPart('web_search', {'query': 'x'}, 'search', provider_name='test'),
+            11: NativeToolReturnPart('web_search', [{'url': 'https://example.com/'}], 'search', provider_name='test'),
+        }
         yield 'Looking '
         yield 'around.'
         calls: list[tuple[str, JsonValue]] = [
             ('lookup', {'query': 'x'}),
             ('broken', {}),
+            ('run_tests', {}),
             *[('edit_file', {'path': path, **args}) for path, args in EDITS.items()],
             ('write_file', {'path': 'new.py', 'content': 'new\n'}),
             ('shell', {'command': 'echo hi'}),
@@ -217,20 +213,15 @@ def compared(entry: Item | TurnSummary) -> Item | TurnSummary:
         'diffs': [Diff(path=path, diff='\n'.join(lines)) for path, lines in changed.items()],
     }
     unset = Item(id='', kind='tool')
-    for name, live in KNOWN_LIVE_ONLY.items():
-        if live.tools is None or entry.name in live.tools:
-            shown[name] = getattr(unset, name)
+    for name in KNOWN_LIVE_ONLY:
+        shown[name] = getattr(unset, name)
     return replace(entry, **shown)
 
 
 @pytest.mark.moves_cache_prefix(reason='`/set run.code_mode true` between the turns replaces the offered tools')
 def test_a_reload_shows_what_the_turns_showed_live(make_web: MakeWeb) -> None:
     pytest.importorskip('pydantic_monty')
-    partly_live = {name for name, live in KNOWN_LIVE_ONLY.items() if live.tools is not None}
-    assert partly_live <= COMPARED.keys(), (
-        'a field live-only for some tools is compared on the rest: add it to COMPARED'
-    )
-    assert COMPARED.keys() & KNOWN_LIVE_ONLY.keys() == partly_live, (
+    assert COMPARED.keys() & KNOWN_LIVE_ONLY.keys() == set(), (
         'a field live-only for every tool is not compared: remove it from COMPARED'
     )
     assert_classified(
@@ -254,6 +245,11 @@ def test_a_reload_shows_what_the_turns_showed_live(make_web: MakeWeb) -> None:
     def broken() -> str:
         """A tool that asks the model to try again."""
         raise ModelRetry('try again')
+
+    @agent.tool_plain
+    def run_tests() -> ToolReturn[str]:
+        """A non-shell tool that reports an exit code in metadata."""
+        return ToolReturn('1 failed', metadata={'exit_code': 2})
 
     web_ = make_web(agent)
     url = f'/ws?token={TOKEN}&protocol={PROTOCOL}'
@@ -280,6 +276,7 @@ def test_a_reload_shows_what_the_turns_showed_live(make_web: MakeWeb) -> None:
     )
     live = live_transcript(messages)
     reload = snapshot.items
+    assert any(isinstance(entry, Item) and entry.name == 'web_search (test)' for entry in reload)
     missing_kinds = set(get_args(ItemKind)) - {entry.kind for entry in reload if isinstance(entry, Item)}
     assert not missing_kinds, f'the reload shows no {sorted(missing_kinds)} item: make `turns` produce one'
     [entry_types] = get_args(get_type_hints(history_entries)['return'])
@@ -292,23 +289,26 @@ def test_a_reload_shows_what_the_turns_showed_live(make_web: MakeWeb) -> None:
         '`history_entries` drifted, or add the field to `KNOWN_LIVE_ONLY` with why a reload cannot show it'
     )
     # Equal transcripts prove nothing if both lost the diffs: each edit must show its changed lines live.
-    edited: set[str] = set()
-    for entry in live:
-        if isinstance(entry, Item) and entry.name == 'edit_file' and isinstance(shown := compared(entry), Item):
-            edited |= {diff.path for diff in shown.diffs if diff.diff}
-    assert edited == EDITS.keys(), f'live `edit_file` cards show changed lines for {sorted(edited)} only'
+    edited = {
+        diff.path
+        for entry in live
+        if isinstance(entry, Item)
+        and entry.name in ('edit_file', 'write_file')
+        and isinstance(shown := compared(entry), Item)
+        for diff in shown.diffs
+        if diff.diff
+    }
+    assert edited == EDITS.keys() | {'new.py'}, (
+        f'live edit_file/write_file cards show changed lines for {sorted(edited)}; want exactly the edited '
+        'files plus new.py'
+    )
 
     # Each known difference still is one: a fix that lets the reload show it must drop its entry.
     pairs = [
         (seen, loaded) for seen, loaded in zip(live, reload) if isinstance(seen, Item) and isinstance(loaded, Item)
     ]
-    for name, live_only in KNOWN_LIVE_ONLY.items():
-        differs = [
-            seen.name
-            for seen, loaded in pairs
-            if (live_only.tools is None or seen.name in live_only.tools)
-            and getattr(seen, name) != getattr(loaded, name)
-        ]
+    for name in KNOWN_LIVE_ONLY:
+        differs = [seen.name for seen, loaded in pairs if getattr(seen, name) != getattr(loaded, name)]
         assert differs, (
             f'`KNOWN_LIVE_ONLY[{name!r}]` no longer differs: remove it, and give the field a `COMPARED` entry with '
             'what the browser shows from it if it has none'

@@ -1,5 +1,6 @@
-"""Telemetry SDK warnings, such as failed Logfire exports, go to a file instead of over the interactive editor."""
+"""Telemetry SDK warnings and event loop errors go to files instead of over the interactive editor."""
 
+import asyncio
 import io
 import logging
 import os
@@ -19,6 +20,7 @@ from pydantic_ai_pax.cli.command_context import CommandContext
 from pydantic_ai_pax.commands import Command
 from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.settings_store import SettingsStore
+from pydantic_ai_pax.ui.telemetry_log import unhandled_log
 from tests.pax.test_app_edges import inputs
 
 _METRICS = 'opentelemetry.exporter.otlp.proto.http.metric_exporter'
@@ -197,10 +199,57 @@ async def test_a_root_handler_added_during_the_session_still_gets_records(
     assert 'Currently retrying 1 failed export(s) (955 bytes)' in stream.getvalue()
 
 
+class _Reset(AbstractCapability[None]):
+    """`/reset` fails a loop callback as Windows' Proactor teardown does when the peer already reset the socket."""
+
+    def get_commands(self, context: CommandContext) -> Sequence[Command]:
+        def shutdown() -> None:
+            raise ConnectionResetError(10054, 'An existing connection was forcibly closed by the remote host')
+
+        def reset(args: list[str]) -> str:
+            asyncio.get_running_loop().call_soon(shutdown)
+            return 'Reset.'
+
+        return [Command(name='reset', description='Fail a loop callback', handler=reset)]
+
+
+async def test_event_loop_errors_go_to_a_file_not_the_terminal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    inputs(monkeypatch, ['/reset', '/exit'])
+    output = io.StringIO()
+    loop = asyncio.get_running_loop()
+    # The default handler, as under `pax`'s own loop, rather than the one anyio's test runner installs.
+    runner_handler = loop.get_exception_handler()
+    loop.set_exception_handler(None)
+    try:
+        with unconfigured_logging():
+            await chat(
+                Agent(TestModel()),
+                deps=None,
+                plugins=[_Reset()],
+                settings=Settings(model='test'),
+                console=Console(file=output, width=1000),
+                store=SettingsStore(tmp_path / 'config.db'),
+            )
+            assert capsys.readouterr().err == ''
+    finally:
+        loop.set_exception_handler(runner_handler)
+
+    log = (tmp_path / 'asyncio.log').read_text()
+    assert 'ERROR asyncio: Exception in callback' in log
+    assert 'ConnectionResetError: [Errno 10054]' in log
+    assert output.getvalue().endswith(
+        f'The event loop reported problems, such as connections reset while closing. See {tmp_path / "asyncio.log"}.\n'
+    )
+    assert not (tmp_path / 'telemetry.log').exists()
+
+
 async def test_a_session_without_problems_creates_no_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     with unconfigured_logging():
         text = await _chat(tmp_path, monkeypatch, [])
     assert not (tmp_path / 'telemetry.log').exists()
+    assert not (tmp_path / 'asyncio.log').exists()
     assert 'Logfire or OpenTelemetry' not in text
 
 
@@ -213,3 +262,20 @@ async def test_an_unwritable_file_stays_quiet(
         text = await _chat(tmp_path, monkeypatch, ['/fail'])
         assert capsys.readouterr().err == ''
     assert 'Logfire or OpenTelemetry' not in text
+
+
+def test_a_dotted_logger_name_writes_to_a_new_directory(tmp_path: Path) -> None:
+    """Local logging with no provider request, so not a VCR test."""
+    log = tmp_path / 'logs' / 'dotted.log'
+    with (
+        unconfigured_logging(),
+        unhandled_log(log, ('pax_test.dotted',), notice='Problems', console=Console(file=io.StringIO())),
+    ):
+        logging.getLogger('pax_test.dotted').warning('own')
+        logging.getLogger('pax_test.dotted.child').warning('child')
+    assert [line.split(' ', 2)[2] for line in log.read_text().splitlines()] == [
+        'WARNING pax_test.dotted: own',
+        'WARNING pax_test.dotted.child: child',
+    ]
+    if os.name != 'nt':  # pragma: no branch
+        assert log.parent.stat().st_mode & 0o777 == 0o700

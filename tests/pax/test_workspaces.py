@@ -4,6 +4,7 @@ import json
 import os
 import stat
 import subprocess
+import threading
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field, replace
 from io import StringIO
@@ -25,11 +26,13 @@ from pydantic_ai_pax.builtin_plugins.workspaces import (
 from pydantic_ai_pax.builtin_plugins.workspaces.backend import is_url, repo_slug
 from pydantic_ai_pax.builtin_plugins.workspaces.registry import (
     Registry,
+    Workspace,
     check_id,
     workspaces_dir,
 )
 from pydantic_ai_pax.config import private_files
 from pydantic_ai_pax.plugins import LoadedPlugin, PluginHost, load_plugin
+from pydantic_ai_pax.plugins.loader import plugin_summary
 from pydantic_ai_pax.plugins.menus import Option
 from pydantic_ai_pax.runtime import worktrees
 from pydantic_ai_pax.runtime.worktrees import add_worktree, clone_or_fetch, commit_of, remove_worktree, repository_root
@@ -132,7 +135,7 @@ async def run(plugin: LoadedPlugin[None], text: str) -> str:
 async def test_a_workspace_from_creation_to_destruction(directory: Path, repository: Path) -> None:
     """`/workspaces` makes a worktree on its own branch, lists it, and removes it, keeping the branch."""
     plugin = loaded(directory)
-    assert plugin.summary() == '1 command'
+    assert plugin_summary(plugin) == '1 command'
     assert await run(plugin, '/workspaces') == 'No workspaces. Make one with /workspaces create KIND [REPO [REF]].'
 
     created = await run(plugin, f'/workspaces create local-worktree "{repository}" feature')
@@ -420,3 +423,70 @@ def test_branch_prefixes_git_refuses() -> None:
         with pytest.raises(ValueError, match='Git refuses branch names'):
             WorktreeKind(branch_prefix=prefix)
     assert WorktreeKind(branch_prefix='agent/').branch_prefix == 'agent/'
+
+
+async def test_a_failed_save_removes_the_new_checkout_and_branch(
+    directory: Path, repository: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    workspaces = workspaces_in(directory)
+
+    def broken(workspace: Workspace) -> None:
+        raise OSError('disk full')
+
+    monkeypatch.setattr(workspaces.registry, 'save', broken)
+    with pytest.raises(OSError, match='disk full'):
+        await workspaces.create(kind='local-worktree', repo=str(repository))
+    assert list((repository / '.worktrees').iterdir()) == []
+    assert git(repository, 'branch', '--list', 'clai-*') == ''
+
+
+async def test_a_cancelled_save_removes_the_new_checkout_and_branch(
+    directory: Path, repository: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    workspaces = workspaces_in(directory)
+    saving = anyio.Event()
+
+    async def stalled(workspace: Workspace) -> Workspace:
+        saving.set()
+        await anyio.sleep_forever()
+        return workspace  # pragma: no cover
+
+    async def create() -> None:
+        await workspaces.create(kind='local-worktree', repo=str(repository))
+
+    monkeypatch.setattr(workspaces, '_save', stalled)
+    with anyio.CancelScope() as scope:
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(create)
+            await saving.wait()
+            scope.cancel()
+    assert scope.cancelled_caught
+    assert list((repository / '.worktrees').iterdir()) == []
+    assert git(repository, 'branch', '--list', 'clai-*') == ''
+
+
+async def test_a_save_cancelled_mid_write_keeps_the_record_and_checkout(
+    directory: Path, repository: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    workspaces = workspaces_in(directory)
+    save = workspaces.registry.save
+    saving, release = threading.Event(), threading.Event()
+
+    def stalled(workspace: Workspace) -> None:
+        saving.set()
+        release.wait()
+        save(workspace)
+
+    async def create() -> None:
+        await workspaces.create(kind='local-worktree', repo=str(repository))
+
+    monkeypatch.setattr(workspaces.registry, 'save', stalled)
+    with anyio.CancelScope() as scope:
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(create)
+            await anyio.to_thread.run_sync(saving.wait)
+            scope.cancel()
+            release.set()
+    [workspace] = await workspaces.listing()
+    assert workspace.path.exists()
+    assert git(repository, 'branch', '--list', workspace.branch)

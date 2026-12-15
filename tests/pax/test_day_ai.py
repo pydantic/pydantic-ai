@@ -36,7 +36,6 @@ from pydantic_ai_pax.mcp import OAuthSignIn, SignIn as MCPSignIn, TokenStore, ht
 from pydantic_ai_pax.plugins import PluginHost, SessionStart
 from pydantic_ai_pax.plugins.loader import PluginError, PluginLoader
 from pydantic_ai_pax.plugins.menus import Option
-from pydantic_ai_pax.runtime.session import WorkspacelessCapability
 from pydantic_ai_pax.ui.menus import dialogs
 from pydantic_ai_pax.ui.menus.field_menu import Runners
 from pydantic_ai_pax.ui.menus.menu_worker import worker_stopping
@@ -81,7 +80,7 @@ class Shell:
             store=self.store,
             console=Console(file=self.output, force_terminal=terminal, color_system=None, width=200),
             commands=self.commands,
-            session_start=lambda: SessionStart(agent=Agent(TestModel()), settings=self.store.load()),
+            session_start=lambda: SessionStart(agent=Agent(TestModel())),
             builtin=(declaration,),
         )
 
@@ -113,7 +112,7 @@ class Shell:
         assert entry.loaded is not None
         plugin = entry.loaded.plugin
         assert isinstance(plugin, day_ai.DayAIPlugin)
-        assert self.loader.capabilities() == [WorkspacelessCapability(plugin.for_run)]
+        assert self.loader.capabilities() == [plugin.for_run]
         capability = await plugin.for_run(RunContext[None](deps=None, model=TestModel(), usage=RunUsage()))
         assert capability is None or capability.defer_loading
         return capability
@@ -341,6 +340,17 @@ async def test_day_ai_login_signs_in_and_the_next_run_connects_without_a_reload(
     await shell.loader.close('exit')
 
 
+async def test_day_ai_status_reports_the_key_in_key_mode(tmp_path: Path) -> None:
+    shell = Shell(tmp_path, terminal=False, settings={'auth': {'name': 'WORK_DAY_AI'}})
+    await shell.loader.enable('day_ai')
+    assert await shell.commands.execute_async('/day_ai') == (
+        f'Day AI uses WORK_DAY_AI, which is missing from /keys, so runs fail. {day_ai.SETUP}'
+    )
+    api_keys.save_key(name='WORK_DAY_AI', value='saved')
+    assert await shell.commands.execute_async('/day_ai status') == 'Day AI uses WORK_DAY_AI from /keys.'
+    await shell.loader.close('exit')
+
+
 async def test_choosing_the_browser_when_already_signed_in_does_not_open_it(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -510,7 +520,7 @@ async def test_the_sign_in_action_signs_in_through_the_dialogs_it_is_given(tmp_p
         'choose',
         'Choose Sign-in',
         AUTH_OPTIONS,
-        'GONE',
+        'key',
     )
     assert (wait.kind, wait.title) == ('wait', 'Signing in to Day AI')
     assert shell.saved() == {'auth': 'oauth', 'include_instructions': True}
