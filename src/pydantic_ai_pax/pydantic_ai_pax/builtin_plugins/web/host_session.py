@@ -11,6 +11,7 @@ from pydantic_ai_pax.plugins import (
     Conversation,
     ForkInfo,
     LiveSession,
+    MessageDelivery,
     PluginHost,
     QueuedInput,
     SessionCatalog,
@@ -18,6 +19,7 @@ from pydantic_ai_pax.plugins import (
 )
 from pydantic_ai_pax.plugins.menus import SettingsMenu
 from pydantic_ai_pax.plugins.user_waits import UserWaits
+from pydantic_ai_pax.runtime.peer_input import NO_MESSAGES
 from pydantic_ai_pax.ui.prompt.prompt_queue import NOT_QUEUED
 from pydantic_ai_pax.ui.rendering.status import Status
 
@@ -114,6 +116,9 @@ class HostSession:
 
     def send_input(self, text: str, /, *, images: Sequence[BinaryContent] = ()) -> None:
         self._host.send_input(text, images=images)
+
+    def send_message(self, text: str, /, *, sender: str, steer: bool = False) -> MessageDelivery:
+        raise RuntimeError(NO_MESSAGES)
 
     def interrupt(self) -> bool:
         return self._host.interrupt()
