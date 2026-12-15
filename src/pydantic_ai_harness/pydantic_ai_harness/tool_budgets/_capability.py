@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from collections import Counter
 from collections.abc import Mapping, Set as AbstractSet
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, ClassVar, Literal, NoReturn, TypeAlias
 
 from pydantic_ai.capabilities import AbstractCapability, CapabilityState, WrapToolExecuteHandler
@@ -75,6 +75,10 @@ class ToolBudgets(AbstractCapability[AgentDepsT]):
         for name, limit in limits.items():
             if limit is not None and limit < 1:
                 raise UserError(f'`ToolBudgets.{name}` must be at least 1, got {limit}.')
+
+    async def for_run(self, ctx: RunContext[AgentDepsT]) -> ToolBudgets[AgentDepsT]:
+        """Return a fresh instance; the counts themselves are per-run capability state."""
+        return replace(self)
 
     async def wrap_tool_execute(
         self,
