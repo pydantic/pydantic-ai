@@ -7,7 +7,6 @@ import binascii
 import difflib
 import json
 from collections.abc import Iterator, Sequence
-from pathlib import PureWindowsPath
 from typing import TypeAlias
 
 import acp
@@ -88,15 +87,14 @@ def _v2_resource_link_text(block: v2_schema.ResourceContentBlock) -> str:
 def _relative_patch_path(path: str, cwd: str) -> str | None:
     """Derive a POSIX-style path relative to `cwd` for git patch headers, without touching the filesystem.
 
-    `None` for an absolute path outside `cwd`, which a patch applied at the session root would misplace.
+    Diff paths arrive absolute (`absolutize`); `None` for one outside `cwd`, which a patch applied at the session
+    root would misplace.
     """
     norm_path = path.replace('\\', '/')
     norm_cwd = cwd.replace('\\', '/').rstrip('/')
     if norm_cwd and norm_path.startswith(norm_cwd + '/'):
         return norm_path[len(norm_cwd) + 1 :]
-    if norm_path.startswith('/') or PureWindowsPath(norm_path).drive:
-        return None
-    return norm_path
+    return None
 
 
 _MAX_PATCH_LINE_PAIRS = 65_536

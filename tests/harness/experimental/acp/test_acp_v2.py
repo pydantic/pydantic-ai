@@ -572,6 +572,14 @@ class TestV2ToolsAndTerminalStreaming:
         assert 'diff --git "a/src/new\\tfile.py" "b/src/new\\tfile.py"\n' in write_start.content[0].patch.text
         assert 'new file mode 100644' in write_start.content[0].patch.text
 
+        # An edit outside `cwd` keeps its real path, with no patch a client would apply at the session root.
+        outside_start = [u for u in tool_updates if u.tool_call_id == 'c-outside'][0]
+        assert outside_start.content is not None
+        [outside_diff] = outside_start.content
+        assert isinstance(outside_diff, v2_schema.DiffToolCallContent)
+        assert outside_diff.changes == [v2_schema.ModifyDiffChange(path='/outside/other.py', file_type='text')]
+        assert outside_diff.patch is None
+
         # Custom rich preserved locations with line number and all content variants.
         custom_start = [u for u in tool_updates if u.tool_call_id == 'c-custom'][0]
         assert custom_start.locations is not None and custom_start.locations[0].line == 7
