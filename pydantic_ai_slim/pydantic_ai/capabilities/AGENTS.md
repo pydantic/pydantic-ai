@@ -63,7 +63,7 @@ The public description is [Composition and middleware semantics](../../../docs/c
 | `compact_history`, `resolve_model_id`, `get_workspace` | first to last | the first result wins |
 | `get_model` | first to last | the last one set wins; a default such as `ModelFallback`'s counts only when nothing else is set |
 | `get_model_settings` | first to last | merged, the later value wins |
-| `on_activate` | first to last, among the capabilities that become active at the same point | a raised error deactivates again what that point had activated, then propagates |
+| `on_activate` | first to last, among the capabilities that become active at the same point | a raised error deactivates again what that point had activated, then propagates; on the first step, runs after the node hooks, model selection, per-step factories and tool preparation, before the first model request |
 | `on_deactivate` | reverse order of activation | every one deactivated at the same point (a per-step drop, or the end of the run) runs; their errors are raised once all ran, several as an `ExceptionGroup` |
 
 - Every `wrap_*` of a stage enters before any of its `before_*` and exits after every `after_*`. A wrapper that returns without calling its handler skips the rest of the stage, `before_*` and `after_*` included, so policy that must always run goes in an outer `wrap_*`. (#7053)

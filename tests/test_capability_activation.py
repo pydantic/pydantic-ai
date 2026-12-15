@@ -21,11 +21,12 @@ from pydantic_ai.capabilities import (
     Hooks,
     WrapperCapability,
 )
+from pydantic_ai.capabilities.abstract import AgentNode
 from pydantic_ai.durable_exec import DurabilityEngineSpec
 from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
 from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.models.function import AgentInfo, FunctionModel
-from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults
+from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults, ToolDefinition
 from pydantic_ai.toolsets import FunctionToolset, _deferred_capability_loader
 
 from ._inline_snapshot import snapshot
@@ -173,6 +174,46 @@ async def test_an_always_on_capability_activates_at_the_start_and_deactivates_at
             'audit: deactivate',
             'audit: after_run',
             'audit: toolset exit',
+        ]
+    )
+
+
+async def test_an_always_on_capability_activates_after_the_first_step_hooks_that_precede_the_request() -> None:
+    """The first step's node hooks and tool preparation run before `on_activate`, which runs before the request.
+
+    Not a VCR test: this pins the order of the framework's own hooks, which no provider exchange shows.
+    """
+    log: list[str] = []
+
+    class Ordered(_Recorder):
+        async def before_node_run(self, ctx: RunContext[None], *, node: AgentNode[None]) -> AgentNode[None]:
+            log.append(f'before_node_run {type(node).__name__}')
+            return node
+
+        async def prepare_tools(self, ctx: RunContext[None], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
+            log.append('prepare_tools')
+            return tool_defs
+
+    agent = Agent(
+        FunctionModel(_answers(log)),
+        capabilities=[Ordered(log=log, id='ordered', with_toolset=False)],
+        deps_type=type(None),
+    )
+
+    @agent.tool_plain
+    def lookup() -> str:
+        return 'unused'  # pragma: no cover
+
+    await agent.run('hi')
+
+    assert log[: log.index('model request') + 1] == snapshot(
+        [
+            'ordered: before_run',
+            'before_node_run UserPromptNode',
+            'before_node_run ModelRequestNode',
+            'prepare_tools',
+            'ordered: activate (active=True)',
+            'model request',
         ]
     )
 
