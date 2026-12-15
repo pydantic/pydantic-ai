@@ -40,7 +40,7 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models import KnownModelName, Model
 from pydantic_ai.tools import AgentDepsT, RunContext
-from pydantic_ai.usage import RequestUsage, RunUsage
+from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
 from pydantic_ai_harness._inherited_settings import inherit_run_model_settings
 from pydantic_ai_harness._message_text import CHARS_PER_TOKEN, tool_return_text, user_prompt_text
 from pydantic_ai_harness._usage import reserved_usage_limits
@@ -712,7 +712,11 @@ class RelevanceCompaction(AbstractCapability[AgentDepsT]):
                 async with gate:
                     with second_model_prompt():
                         result = await self._judge_agent.run(
-                            _judge_prompt(task, context, steps[index]), conversation_id=ctx.conversation_id, usage=own
+                            _judge_prompt(task, context, steps[index]),
+                            conversation_id=ctx.conversation_id,
+                            usage=own,
+                            # The run's own limits are checked around the whole set, not `Agent.run`'s default.
+                            usage_limits=UsageLimits(request_limit=None),
                         )
             except Exception as exc:
                 # Stop the other requests and raise this error itself, not an exception group around it.
