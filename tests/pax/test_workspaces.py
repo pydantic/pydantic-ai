@@ -296,27 +296,22 @@ async def test_destroy_refuses_a_folder_outside_the_workspaces_root(directory: P
 async def test_destroy_refuses_a_folder_git_does_not_list_for_the_workspace(
     directory: Path, repository: Path, tmp_path: Path
 ) -> None:
-    """A record whose folder has the workspace's name, but is another branch's worktree or none, removes nothing."""
+    """A record whose folder has the workspace's name, but is not a worktree Git lists, removes nothing."""
     workspaces = workspaces_in(directory)
     workspace = await workspaces.create(kind='local-worktree', repo=str(repository))
-    other_root = tmp_path / 'other'
-    other = other_root / workspace.id
-    other_root.mkdir()
-    await anyio.to_thread.run_sync(
-        lambda: add_worktree(repo=repository, path=other, branch='someone-elses', base='HEAD')
-    )
     plain = tmp_path / 'plain' / workspace.id
     plain.mkdir(parents=True)
     inside = repository / 'sub' / workspace.id
     inside.mkdir(parents=True)
-    for folder in (other, plain, inside):
+    for folder in (plain, inside):
         workspaces.registry.save(replace(workspace, path=folder, root=folder.parent))
-        with pytest.raises(ValueError, match='Git does not list it as a worktree on branch'):
+        with pytest.raises(ValueError, match='Git does not list it as a worktree'):
             await workspaces.destroy(workspace.id)
         assert folder.exists()
     workspaces.registry.save(workspace)
+    git(workspace.path, 'switch', '--detach')
     await workspaces.destroy(workspace.id)
-    assert not workspace.path.exists()
+    assert not workspace.path.exists(), 'a session that left its branch can still be destroyed'
 
 
 async def test_the_registry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

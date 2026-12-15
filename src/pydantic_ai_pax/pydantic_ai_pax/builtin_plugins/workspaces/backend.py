@@ -15,7 +15,7 @@ from pydantic_ai_pax.runtime.worktrees import (
     add_worktree,
     clone_or_fetch,
     commit_of,
-    linked_branch,
+    is_linked_worktree,
     remove_worktree,
     repository_root,
 )
@@ -93,8 +93,6 @@ class LocalWorktrees:
         if path.parent != root or path.name != workspace.id:
             raise ValueError(f'Refusing to remove {path}: it is not the folder of workspace {workspace.id} in {root}.')
         if await to_thread.run_sync(path.exists):
-            if await to_thread.run_sync(lambda: linked_branch(path=path)) != workspace.branch:
-                raise ValueError(
-                    f'Refusing to remove {path}: Git does not list it as a worktree on branch {workspace.branch}.'
-                )
+            if not await to_thread.run_sync(lambda: is_linked_worktree(path=path)):
+                raise ValueError(f'Refusing to remove {path}: Git does not list it as a worktree.')
             await to_thread.run_sync(lambda: remove_worktree(path=path))

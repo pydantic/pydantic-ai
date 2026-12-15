@@ -115,9 +115,10 @@ _PICKED: TypeAdapter[dict[str, list[str]]] = TypeAdapter(dict[str, list[str]])
 def confirmed(messages: Sequence[ModelMessage], workspace_id: str, answers: Mapping[str, dict[str, list[str]]]) -> bool:
     """Whether the user's latest pick of `Destroy ID` or `Keep ID` in an `ask_user_question` answer was `Destroy ID`.
 
-    `answers` holds what the user picked in this process, by tool call ID. `messages` only orders them: an answer
-    that is in the history but not in `answers` came from the saved chat file, which anything running as the user
-    can write, so it counts for nothing. A later `Keep ID` takes an earlier `Destroy ID` back.
+    `answers` holds what the user picked in this process, by tool call ID, and `messages` orders them. An answer in
+    the history but not in `answers` came from the saved chat file, which anything running as the user can write,
+    so it counts for nothing; the file can still drop or reorder the answers this process did receive. A later
+    `Keep ID` takes an earlier `Destroy ID` back.
     """
     destroy, keep = f'Destroy {workspace_id}', f'Keep {workspace_id}'
     approved = False
@@ -267,6 +268,7 @@ class WorkspaceTools:
         for _, work in list(self._turns.values()):
             work.cancel()
         self._reported.clear()
+        self.answers.clear()
 
     def _track(self, ctx: RunContext[None], workspace_id: str, live_id: str) -> None:
         """Track the workspace session's work in the run's `in_flight` as detached work, settled once the session is idle."""

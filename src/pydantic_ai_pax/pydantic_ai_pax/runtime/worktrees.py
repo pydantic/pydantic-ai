@@ -193,20 +193,21 @@ def remove_worktree(*, path: Path) -> None:
         raise ValueError(f'Cannot remove worktree {path}: {exc}') from exc
 
 
-def linked_branch(*, path: Path) -> str | None:
-    """The branch `git worktree list` says the linked worktree at `path` has, `None` if Git lists no such worktree."""
+def is_linked_worktree(*, path: Path) -> bool:
+    """Whether `git worktree list` shows `path` as a linked worktree, on any branch or none."""
     try:
         common = _common_directory(path=path)
         listing = _git('-C', str(common), 'worktree', 'list', '--porcelain')
     except (OSError, subprocess.CalledProcessError):
-        return None
+        return False
     target = os.path.realpath(path)
     # The first entry is the repository's own checkout, which is not a linked worktree.
-    for entry in listing.split('\n\n')[1:]:
-        fields = dict(line.split(' ', 1) for line in entry.splitlines() if ' ' in line)
-        if os.path.realpath(fields.get('worktree', '')) == target:
-            return fields.get('branch', '').removeprefix('refs/heads/') or None
-    return None
+    return any(
+        os.path.realpath(line.removeprefix('worktree ')) == target
+        for entry in listing.split('\n\n')[1:]
+        for line in entry.splitlines()
+        if line.startswith('worktree ')
+    )
 
 
 def _check_out(*, path: Path, name: str) -> Worktree:

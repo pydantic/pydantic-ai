@@ -2281,7 +2281,7 @@ repository, ref, branch, folder, creation time, teardown, and `conversation`, th
 orchestrator runs there, if any. Every Pax reads the same folders, so a workspace made in one
 session can be destroyed from another. `destroy` removes only a checkout named after the workspace
 directly inside the folder it was made in, and only when `git worktree list` shows that folder as a
-linked worktree on the record's branch, through `git worktree remove`.
+linked worktree, through `git worktree remove`.
 
 **From another plugin.** `pydantic_ai_pax.builtin_plugins.workspaces` exports `Workspaces`, what
 `/workspaces` calls, built from the kinds: `Workspaces(kinds=settings.kinds)`. Read the user's kinds
@@ -2353,8 +2353,8 @@ that of a workspace the orchestrator made. Each change refreshes the sidebar.
 orchestrator's conversation picked the option `Destroy ID` for that workspace; the model is told to
 ask that way. Its questions show only in the orchestrator chat and only you answer them there,
 never the terminal, so the model cannot give the answer itself. Only an answer this Pax process
-received from you counts: the saved chat file orders the conversation but is not the evidence, so a
-Pax that started after you answered asks again. A workspace's session can write that file and the
+received from you counts: the saved chat file orders the conversation but is not the evidence (it can
+still drop or reorder what you answered), so a Pax that started after you answered asks again. A workspace's session can write that file and the
 registry like any file of yours, so outside `/permissions full` a session's write to either asks you
 first, and under `full` it does not.
 `session_start` and `session_send` send prompts only: a `/command` would run in the workspace's
