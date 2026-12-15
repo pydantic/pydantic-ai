@@ -98,6 +98,7 @@ class CommandOptions(TypedDict, total=False):
     available: Callable[[], bool]
     during_turn: bool
     args_during_turn: bool
+    ahead: bool
     during_turn_subcommands: tuple[str, ...]
     live: bool
     overridable: bool
@@ -393,15 +394,7 @@ def config_command(store: SettingsStore, args: list[str], *, managed: LoadedMana
     With `managed`, `show` lists what it sets first, and a locked key cannot be set or reset.
     """
     if args == ['show'] or not args:
-        shown = store.load().model_dump_json(indent=2)
-        if managed is None:
-            return shown
-        notes = (
-            []
-            if managed.locked_down is not False
-            else [f'{managed.path} can be changed by this user, so it is not locked down.']
-        )
-        return '\n'.join([*managed.listing(), *notes, '', shown])
+        return with_managed_listing(managed, store.load().model_dump_json(indent=2))
     refuse_locked(managed, args)
     if len(args) == 2 and args[0] == 'get':
         field = SETTING_FIELDS.get(args[1])
@@ -415,6 +408,18 @@ def config_command(store: SettingsStore, args: list[str], *, managed: LoadedMana
     else:
         raise ValueError('Usage: config show|get KEY|set KEY VALUE|reset KEY')
     return 'Saved. Applies when you restart Pax or run /reload.'
+
+
+def with_managed_listing(managed: LoadedManaged | None, shown: str) -> str:
+    """`shown` settings, after what the managed settings file sets and whether it is locked down."""
+    if managed is None:
+        return shown
+    notes = (
+        []
+        if managed.locked_down is not False
+        else [f'{managed.path} can be changed by this user, so it is not locked down.']
+    )
+    return '\n'.join([*managed.listing(), *notes, '', shown])
 
 
 def refuse_widening(store: SettingsStore, args: list[str]) -> None:

@@ -112,6 +112,8 @@ PROTECTED_COMMANDS = (
             'plugins enable',
             'plugins disable',
             'plugins remove',
+            # It can start a turn in another session, with that session's permissions.
+            'sessions send',
         )
     ),
     # It can set `core.hooksPath`, which points a repository's hooks at any folder, without naming `.git/config`.

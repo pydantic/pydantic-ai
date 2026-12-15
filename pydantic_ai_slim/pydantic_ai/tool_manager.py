@@ -12,7 +12,7 @@ import pydantic
 import pydantic_core
 from pydantic import ValidationError
 
-from . import _run_user, _usage_attribution, messages as _messages
+from . import _run_user, _tool_call_reservations, _usage_attribution, messages as _messages
 from ._deferred import filter_deferred_results, jsonable_validated_args
 from ._instrumentation import record_denied_tool_call
 from ._output import (
@@ -720,6 +720,7 @@ class ToolManager(Generic[AgentDepsT]):
                 None if tool.tool_def.capability_id is None else self.ctx.capabilities.get(tool.tool_def.capability_id)
             ),
             tool_call_id=call.tool_call_id,
+            _tool_call=call,
             retry=self.ctx.retries.get(call.tool_name, 0),
             max_retries=tool.max_retries,
             tool_call_approved=approved,
@@ -1538,6 +1539,7 @@ class ToolManager(Generic[AgentDepsT]):
                 )
         except SkipToolExecution as e:
             _usage_attribution.record_tool_call(usage)
+            _tool_call_reservations.release_counted_tool_call(validated.call)
             tool_result = e.result
             # Only a call that ran can make the output it submitted the final result.
             # Only a `RunContext` built outside an agent run has no submitter.
@@ -1587,6 +1589,7 @@ class ToolManager(Generic[AgentDepsT]):
             raise self._wrap_error_as_retry(name, validated.call, e, attempt=attempt, max_retries=max_retries) from e
 
         _usage_attribution.record_tool_call(usage)
+        _tool_call_reservations.release_counted_tool_call(validated.call)
 
         return tool_result
 

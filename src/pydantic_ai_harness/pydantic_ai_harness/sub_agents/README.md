@@ -575,7 +575,7 @@ async def show_saved_tasks():
 
 ### Usage and scope
 
-- Managed children with `forward_usage=True` share live usage accounting and inherit parent ceilings. A per-child budget becomes an absolute ceiling at launch: concurrent sibling spend may reach it earlier, but cannot bypass the parent's budget. Unmanaged per-child accounting is unchanged.
+- Managed children with `forward_usage=True` share live usage accounting and inherit parent ceilings. A per-child budget becomes an absolute ceiling at launch: concurrent sibling spend may reach it earlier, but cannot bypass the parent's budget. Tool calls already in flight at launch, like the one running the child and siblings' reserved calls, are inside a per-child `tool_calls_limit`'s starting point. Unmanaged per-child accounting is unchanged.
 - A locally run child that inherits `count_tokens_before_request=True` and raises `NotImplementedError` before its first request is started once more without the up-front count, so ceilings are checked against response usage instead. It isn't restarted once a request has been counted into its `usage` (including a sibling's under `forward_usage=True`), so no tool runs twice; a resumed child from `forward_deferred_calls` drops inherited counting up front for the same reason. A child whose own `usage_limits` sets `count_tokens_before_request=True`, a remote task, or a durable delegation to `self` (whose count runs through the engine on every durable engine) on a provider that serves no token counting (such as `openai-codex:` or `openai-chatgpt:`) fails instead, as a top-level run would.
 - `agents`, `aliases`, and `instructions` extend the roster and guidance only inside the bound scope; they do not add delegation to an agent without `SubAgents`.
 - For a `SubAgent(read_only=True)` delegate, give the agent only trusted read-only capabilities, since arbitrary Python tools can bypass the workspace API. Pax's Explore and Plan specialists use filesystem readers and expose no shell, code execution, or parent plugin tools.
@@ -584,6 +584,16 @@ async def show_saved_tasks():
 ## Durable execution
 
 With `include_self=True`, `delegate_task` runs outside a durable unit on every engine: delegations to `self` run in the workflow or container so the child's model requests and tool calls are recorded as the parent's own durable units, and delegations to other agents run in the `delegate` capability operation's durable unit, so recovery reuses both. Without `include_self`, `dynamic_agents`, or `task_control`, `delegate_task` itself runs in a durable unit on engines that wrap function tools.
+
+### Shared tool-call limits
+
+How a managed child (`task_control`, `forward_usage=True`) is held to the parent's `tool_calls_limit` depends on the engine:
+
+| Engine | How a managed child's tool-call budget is enforced |
+| --- | --- |
+| None, or DBOS | The child shares the parent's usage, including the tool calls in flight, so the tree stays within the shared limit. |
+| Temporal | Each child runs in its own child workflow, so the shared tool-call limit is checked per child: concurrent children can together exceed it by up to the number of children times the limit remaining when they start, and a child stopped by the limit reports none of its usage to the parent ([#18168](https://github.com/pydantic/pydantic-ai/issues/18168)). |
+| Prefect | No managed children: Prefect refuses `task_control`, and each unmanaged child counts its own usage. |
 
 ### Delegates as child workflows
 

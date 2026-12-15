@@ -1,5 +1,6 @@
 """Conversation-local settings and actions behind `/set`."""
 
+import json
 import threading
 from collections.abc import Callable, Collection, Iterable, Sequence
 from dataclasses import dataclass, field
@@ -9,7 +10,7 @@ from typing import TYPE_CHECKING, Protocol, runtime_checkable
 from pydantic import JsonValue
 
 from pydantic_ai.settings import ModelSettings
-from pydantic_ai_pax.commands import Command, set_completions
+from pydantic_ai_pax.commands import Command, config_command, set_completions, with_managed_listing
 from pydantic_ai_pax.config import (
     PERMISSION_MODES,
     PERMISSIONS_SETTING,
@@ -203,6 +204,7 @@ class CommandContext:
             value, settings = self.validate(key, raw)
             self.store.set(key, value)
             self._apply(key, settings)
+        self.saved(key)
         return f'Saved {key}. ' + self._when(key)
 
     def validate(self, key: str, raw: str) -> tuple[JsonValue, Settings]:
@@ -215,7 +217,14 @@ class CommandContext:
         updated = self.settings.model_dump(exclude_unset=True)
         updated[SETTING_FIELDS[key]] = value
         settings = Settings.model_validate(updated)
-        checked = settings.model if key == 'model' else settings.decision_model if key == 'run.decision_model' else None
+        if key == 'sessions.naming_model' and settings.session_namer_model == '':
+            # Not a `Settings` constraint, so an empty name saved by an older build still loads.
+            raise ValueError('`sessions.naming_model` takes a model name, or `null` for the current model.')
+        checked = {
+            'model': settings.model,
+            'run.decision_model': settings.decision_model,
+            'sessions.naming_model': settings.session_namer_model,
+        }.get(key)
         if checked:
             from pydantic_ai_pax.models.model_catalog import check_installed
 
@@ -287,20 +296,40 @@ class CommandContext:
             updated = self.settings.model_dump(exclude_unset=True)
             updated.pop(SETTING_FIELDS[key], None)
             self._apply(key, Settings.model_validate(updated))
+        self.saved(key)
         return f'Reset {key}. ' + self._when(key)
 
-    def adopt(self, key: str, source: Settings) -> None:
-        """Apply `key` as `source`, another live session's settings, holds it now, unless the project file sets it here."""
-        if self.from_project(key):
-            return
+    def config_command(self, args: list[str]) -> str:
+        """`/config` in a session: reads this session's settings, and saves and applies as `/set` does."""
+        match args:
+            case [] | ['show']:
+                return with_managed_listing(self.managed, self.settings.model_dump_json(indent=2))
+            case ['get', key] if key in SETTING_FIELDS:
+                return json.dumps(self.setting(key))
+            case ['set', key, raw] if key in SETTING_FIELDS:
+                return self.set_setting([key, raw])
+            case ['reset', key] if key in SETTING_FIELDS:
+                return self.reset_setting(key)
+            case _:
+                return config_command(self.store, args, managed=self.managed)  # Raises as `pax config` does.
+
+    def adopt(self, key: str) -> None:
+        """Apply `key` as saved now, after another live session saved it, unless the project file sets it here.
+
+        Read from the store rather than that session, so saves racing across sessions all end on the last one.
+        """
         field = SETTING_FIELDS[key]
-        updated = self.settings.model_dump(exclude_unset=True)
-        if field in source.model_fields_set:
-            updated[field] = source.model_dump(include={field})[field]
-        else:
-            updated.pop(field, None)
-        self.settings = Settings.model_validate(updated)
-        self.apply_setting(key, self.settings)
+        with self.edits:
+            if self.from_project(key):
+                return
+            source = self.store.load()
+            updated = self.settings.model_dump(exclude_unset=True)
+            if field in source.model_fields_set:
+                updated[field] = source.model_dump(include={field})[field]
+            else:
+                updated.pop(field, None)
+            self.settings = Settings.model_validate(updated)
+            self.apply_setting(key, self.settings)
 
     def _refuse_managed(self, key: str, raw: str | None = None) -> None:
         """Raise for a locked key, and for a permission mode wider than the managed ceiling."""
@@ -311,10 +340,10 @@ class CommandContext:
             self.managed.refuse_mode(raw)
 
     def _apply(self, key: str, settings: Settings) -> None:
+        """Hold and apply `settings`; the caller tells other sessions with `saved` once it releases `edits`."""
         self.settings = settings
         self.apply_setting(key, settings)
         telemetry.record('setting {setting} changed', setting=key, value=_shown(key, settings))
-        self.saved(key)
 
     def _when(self, key: str) -> str:
         when = 'Applies at next startup.' if key in ('display.splash', 'display.full_screen') else 'Applied.'

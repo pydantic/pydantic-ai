@@ -39,7 +39,7 @@ class SessionTracing(AbstractCapability[None]):
     session_id: Callable[[], str | None]
     email: Callable[[], str | None] = lambda: None
     """The current session's user email, when known, which identifies the user on roots only."""
-    id: str | None = 'clai2_session_tracing'
+    id: str | None = 'pax_session_tracing'
     attributes: Mapping[str, str] = field(default_factory=dict[str, str])
     """Session-wide attributes, such as the managed settings file's: baggage in every run, so on each of its spans."""
     _loop: asyncio.AbstractEventLoop | None = field(default=None, init=False)

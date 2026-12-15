@@ -30,6 +30,7 @@ from pydantic_ai.messages import (
     ToolCallPartDelta,
 )
 from pydantic_ai_pax.config import DEFAULT_FOOTER_FIELDS, FooterField, PermissionMode, TrustLevel
+from pydantic_ai_pax.runtime.saved_metadata import saved_metadata
 from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.rendering.duration import format_duration
 from pydantic_ai_pax.ui.rendering.native_tool_calls import native_call, native_stream_event
@@ -37,8 +38,10 @@ from pydantic_ai_pax.ui.rendering.spinners import BUILTIN_SPINNERS, DEFAULT_SPIN
 from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
 from pydantic_ai_pax.ui.rendering.usage_report import format_cost
 
-TEXT_TIME = 'clai2_last_text_at'
+TEXT_TIME = 'pax_last_text_at'
 """Local text-observation time stored in response metadata, not sent to the provider."""
+FORMER_TEXT_TIME = 'clai2_last_text_at'
+"""`TEXT_TIME` in histories saved before the `pax_` name."""
 
 LINK_MARK = '↗'
 """Follows a link's text in the status row, so it reads as clickable."""
@@ -183,7 +186,7 @@ class Status:
         if response is None:
             self.last_text_at = None
             return
-        saved = response.metadata.get(TEXT_TIME) if response.metadata else None
+        saved = saved_metadata(response.metadata, TEXT_TIME, FORMER_TEXT_TIME)
         if isinstance(saved, (int, float)) and not isinstance(saved, bool) and math.isfinite(saved):
             self.last_text_at = float(saved)
         else:

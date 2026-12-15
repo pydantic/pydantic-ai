@@ -14,7 +14,8 @@ home folder, or the filesystem root, it holds for the session only, so Pax asks 
 
 Harness `RepoContext` and `Skills` read `Workspace.authority`: an untrusted folder's instruction files and skills
 reach the model as the repository's, not in the instructions, and `SubAgents` doesn't load an untrusted folder's agent
-definitions at all. A `/workspace` conversation's workspace takes the same decision, never higher than any earlier run
+definitions at all. The `mcp` plugin gives each server from an accepted project MCP file at most the folder's authority
+(`MCPServers.ceiling`). A `/workspace` conversation's workspace takes the same decision, never higher than any earlier run
 of that conversation had, so the copy of the folder is never more trusted than the folder it came from.
 """
 
