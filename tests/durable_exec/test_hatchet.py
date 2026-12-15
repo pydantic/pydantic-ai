@@ -2247,8 +2247,8 @@ async def _child_task_count(app: App, scenario: Scenario) -> int:
     return sum(entry.kind.value == 'RUN' for entry in log)
 
 
-async def test_deferred_capability_toolset_is_entered_and_run_in_tasks_only_once_loaded(app: App):
-    """A run that never loads a deferred capability starts no task for its toolset and never enters it; one that does, at the load."""
+async def test_deferred_capability_toolset_runs_in_tasks_only_once_loaded(app: App):
+    """A run that never loads a deferred capability starts no task for its toolset; one that does runs its tool after the load."""
     quiet, loading = app.scenarios['deferred_quiet'], app.scenarios['deferred_loading']
 
     # Only the model request, as a child task: nothing was listed, entered or run for the unloaded toolset.
@@ -2260,8 +2260,8 @@ async def test_deferred_capability_toolset_is_entered_and_run_in_tasks_only_once
     # load makes visible, runs after it.
     assert loading.calls[0] == 'model'
     assert loading.calls.count('invoice_status') == 1
-    assert 'enter' in loading.calls
-    assert loading.calls.index('enter') < loading.calls.index('invoice_status')
+    # Hatchet's function toolsets are `enter-outside-durable`: inside the durable task they're never entered.
+    assert 'enter' not in loading.calls
     # Three model requests (the load, the tool call, the answer) and the tool call's task, which the quiet run has none of.
     assert loading_tasks >= 4
 
