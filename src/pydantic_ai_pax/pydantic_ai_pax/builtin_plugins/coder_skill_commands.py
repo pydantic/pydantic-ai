@@ -20,10 +20,15 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.tools import RunContext
-from pydantic_ai.workspaces import AuthorityWorkspace, LocalWorkspaceBackend, Workspace
+from pydantic_ai.workspaces import AuthorityWorkspace, Workspace
 from pydantic_ai_harness.skills import SkillCatalog
 from pydantic_ai_pax.plugins import DepsT
-from pydantic_ai_pax.runtime.session import folder_lowered_paths, run_folder_authority
+from pydantic_ai_pax.runtime.session import (
+    LocalBackend,
+    folder_lowered_paths,
+    local_workspace_backend,
+    run_folder_authority,
+)
 
 
 @dataclass(kw_only=True)
@@ -38,10 +43,11 @@ class SkillCommands(AbstractCapability[DepsT]):
     A skill that is yours takes the line's place in the prompt; one with less authority follows it as data.
 
     `CoderPlugin` arms it for the next turn a person starts, whatever `on_turn_start` makes of its text, and disarms
-    it when that turn ends. The skill is read when that turn's run starts. One outside the repository, such as your personal skills, is
-    yours unless `workspace.untrusted_paths` lowers it. A run in the project directory gives one in the repository the
-    authority its `SKILL.md` has there, as `Skills` does for the model's own loads. A run in another workspace, such as
-    a sandbox, judges it in the project directory with the session folder's trust and lowered paths.
+    it when that turn ends. The skill is read when that turn's run starts. One outside the repository, such as your
+    personal skills, is yours unless `workspace.untrusted_paths` lowers it; one linking into the repository has its
+    target's authority there. A run in the project directory gives one in the repository the authority its
+    `SKILL.md` has there, as `Skills` does for the model's own loads. A run in another workspace, such as a sandbox,
+    judges it in the project directory with the session folder's trust and lowered paths.
     """
 
     project: Path
@@ -103,9 +109,11 @@ class SkillCommands(AbstractCapability[DepsT]):
 
     async def _source(self, ctx: RunContext[DepsT], path: str) -> WorkspaceSource | None:
         """The source of the `SKILL.md` at `path` when it has less than `'operator'` authority; `None` when it's yours."""
-        if await self._yours(path):
+        judged = await self._judged(path)
+        if judged is None:
             return None
-        here = isinstance(ctx.workspace.backend, LocalWorkspaceBackend) and (
+        path = judged
+        here = isinstance(ctx.workspace.backend, LocalBackend) and (
             await anyio.Path(await ctx.workspace.working_dir()).resolve() == anyio.Path(self.project)
         )
         # Elsewhere the skill path is not the run's: the project directory names it, with the folder's trust.
@@ -113,7 +121,7 @@ class SkillCommands(AbstractCapability[DepsT]):
             ctx.workspace
             if here
             else AuthorityWorkspace(
-                Workspace(LocalWorkspaceBackend(self.project)),
+                Workspace(local_workspace_backend(self.project)),
                 authority=run_folder_authority(),
                 path_authority=folder_lowered_paths(),
             )
@@ -124,21 +132,23 @@ class SkillCommands(AbstractCapability[DepsT]):
         source = await WorkspaceSource.from_workspace(view, path)
         return None if source.authority == 'operator' else source
 
-    async def _yours(self, path: str) -> bool:
-        """Whether the `SKILL.md` at `path` is outside the repository and no `workspace.untrusted_paths` entry covers it.
+    async def _judged(self, path: str) -> str | None:
+        """The path the `SKILL.md` at `path` gets its authority from; `None` when it's yours.
 
-        Judged where the skill was found, not where a link there points, as `Skills` gives a link target no more than
-        the link's location: a repository's skill linking outside it stays the repository's.
+        A skill in the repository is judged where it was found, as `Skills` gives a link target no more than the
+        link's location: one linking outside stays the repository's. One outside it is yours unless a
+        `workspace.untrusted_paths` entry covers it, or it links into the repository, where its target is judged: a
+        link never lifts what it leads to.
         """
         found = Path(path)
         if found.is_relative_to(self.repository):
-            return False
-        # An entry covers it as written or through links, on both sides: a link never lifts what it leads to.
+            return path
+        # An entry covers it as written or through links, on both sides.
         resolved = Path(await anyio.Path(path).resolve())
         for entry in folder_lowered_paths():
             if found.is_relative_to(entry) or resolved.is_relative_to(await anyio.Path(entry).resolve()):
-                return False
-        return True
+                return path
+        return str(resolved) if resolved.is_relative_to(self.repository) else None
 
 
 def _command_line(

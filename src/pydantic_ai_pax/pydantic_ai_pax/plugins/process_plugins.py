@@ -12,8 +12,8 @@ import hashlib
 import importlib
 import logging
 import os
-from collections.abc import Awaitable, Callable, Collection, Generator, Iterable, Mapping, Sequence
-from contextlib import contextmanager
+from collections.abc import AsyncGenerator, Awaitable, Callable, Collection, Generator, Iterable, Mapping, Sequence
+from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
@@ -734,9 +734,16 @@ class ProcessPlugins(Generic[DepsT]):
             binding.session, binding.holding = session, True
             session.adopt(loaded, holding=True)
 
-    def loading(self, name: str) -> Lock:
+    @asynccontextmanager
+    async def loading(self, name: str) -> AsyncGenerator[None]:
         """Held while a session loads `name`, so sessions load it one at a time and build a process plugin once."""
-        return self._loading.setdefault(name, Lock())
+        lock = self._loading.setdefault(name, Lock())
+        try:
+            async with lock:
+                yield
+        finally:
+            if self._loading.get(name) is lock and not lock.locked() and not lock.statistics().tasks_waiting:
+                del self._loading[name]
 
     def bind(self, name: str, session: 'SessionPlugins[DepsT]') -> HostBinding[DepsT]:
         """Bind the process-scoped plugin `name` to `session`, which is loading it, until the plugin is dropped."""
@@ -763,13 +770,19 @@ class ProcessPlugins(Generic[DepsT]):
         `again` loads it again where it stays loaded, as after new settings or a reload.
         """
         async with self.changing:
-            try:
-                result = await apply()
-            except Exception:
-                await self.follow(name, origin=origin, again=again)
-                raise
+            return await self.followed(name, apply, origin=origin, again=again)
+
+    async def followed(
+        self, name: str, apply: Callable[[], Awaitable[T]], *, origin: 'SessionPlugins[DepsT]', again: bool
+    ) -> T:
+        """`change`, for a caller already holding the change lock."""
+        try:
+            result = await apply()
+        except Exception:
             await self.follow(name, origin=origin, again=again)
-            return result
+            raise
+        await self.follow(name, origin=origin, again=again)
+        return result
 
     async def follow(self, name: str, *, origin: 'SessionPlugins[DepsT]', again: bool) -> None:
         """Have every live session but `origin` catch up with a change `origin` made to `name`."""
@@ -797,10 +810,10 @@ class ProcessPlugins(Generic[DepsT]):
             self._bound.pop(name, None)
 
     async def share(self, name: str, loaded: LoadedPlugin[DepsT], *, origin: 'SessionPlugins[DepsT]') -> None:
-        """Join a process-scoped plugin `origin` just loaded to every other live session."""
+        """Join a process-scoped plugin `origin` just loaded to every other live session that can take it."""
         for session in list(self._sessions):
             if session is not origin:
-                await session.attach(name, loaded)
+                await session.join_shared(name, loaded)
 
     async def unload_shared(self, name: str, *, reason: SessionEndReason, origin: 'SessionPlugins[DepsT]') -> None:
         """Take a process-scoped plugin out of every session, and end it once every running turn is over."""

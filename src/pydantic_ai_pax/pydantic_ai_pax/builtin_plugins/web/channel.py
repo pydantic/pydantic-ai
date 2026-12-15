@@ -6,6 +6,8 @@ from collections.abc import Sequence
 from dataclasses import replace
 from typing import TYPE_CHECKING, Literal
 
+from anyio import to_thread
+
 from pydantic_ai import AgentStreamEvent
 from pydantic_ai.messages import BinaryContent, EnqueuedMessagesEvent, ModelMessage, UserContent, UserPromptPart
 from pydantic_ai.usage import RunUsage
@@ -310,23 +312,23 @@ class SessionChannel:
 
     # What the browser does.
 
-    def send(self, text: str, *, images: Sequence[BinaryContent] = ()) -> str | None:
+    async def send(self, text: str, *, images: Sequence[BinaryContent] = ()) -> str | None:
         """Enter a prompt or `/command` as if typed at the prompt, unless it is a bare command that declares a menu.
 
         That menu opens in the page instead of the terminal: the name of its command is returned, and
         nothing is entered. Otherwise the result is `None`. `images` go with a prompt, which may then be blank.
         """
         text = _entered(text, images=images)
-        if not images and (menu := self._menu(text)) is not None:
+        if not images and (menu := await self._menu(text)) is not None:
             return menu
         self.session.send_input(text, images=images)
         return None
 
-    def _menu(self, text: str) -> str | None:
-        """The command whose menu bare `text` opens in the page, if it is one."""
-        if is_command_input(text) and len(text.split()) == 1 and self.service.host.command_menu(text[1:]) is not None:
-            return text[1:]
-        return None
+    async def _menu(self, text: str) -> str | None:
+        """The command whose menu bare `text` opens in the page, if this session declares one; built off the loop."""
+        if not is_command_input(text) or len(text.split()) != 1:
+            return None
+        return text[1:] if await to_thread.run_sync(self.session.command_menu, text[1:]) is not None else None
 
     def steer(self, text: str) -> bool:
         """Send a prompt to the running turn now, as steering at the prompt does; `False` when nothing takes it.
@@ -335,10 +337,10 @@ class SessionChannel:
         """
         return self.session.steer(_entered(text))
 
-    def edit_queued(self, input_id: str, text: str) -> None:
+    async def edit_queued(self, input_id: str, text: str) -> None:
         """Rewrite a queued input in place, as Enter on a recalled queued prompt does."""
         text = _entered(text)
-        if self._menu(text) is not None:
+        if await self._menu(text) is not None:
             raise ValueError(f'{text} opens its menu in the page; send it instead of queueing it.')
         self.session.edit_queued(input_id, text)
 

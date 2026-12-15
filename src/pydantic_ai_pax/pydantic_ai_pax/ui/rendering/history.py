@@ -4,6 +4,7 @@ from collections.abc import Sequence
 from contextlib import nullcontext
 
 from rich.console import Console
+from rich.text import Text
 
 from pydantic_ai import FunctionToolCallEvent, FunctionToolResultEvent, PartEndEvent, PartStartEvent
 from pydantic_ai.messages import (
@@ -98,6 +99,9 @@ async def _render_request(request: ModelRequest, *, steered: bool, console: Cons
             case ToolReturnPart():
                 await renderer.on_stream_event(FunctionToolResultEvent(part))
             case ShellOutputPart() | MontyCellPart():
+                if isinstance(part, ShellOutputPart):
+                    await renderer.finish()
+                    console.print(Text.assemble(('$ ', theme.color(theme.ACCENT)), part.command))
                 console.print(terminal_text(part.content), markup=False, highlight=False)
             case _:
                 pass

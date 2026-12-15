@@ -15,7 +15,6 @@ from rich.color import ColorSystem
 from rich.console import Console
 from rich.style import Style
 from rich.text import Text
-from termflow.ansi.utils import ANSI_ESCAPE_RE
 
 from pydantic_ai.messages import TextPart
 from pydantic_ai_pax.ui.rendering import theme
@@ -31,6 +30,8 @@ PREVIEW, DROP = '\ufdd2', '\ufdd3'
 Model text cannot forge them: `terminal_text` escapes these noncharacters.
 """
 _MARKS = re.compile(f'([{PREVIEW}{DROP}])')
+_ESCAPE = re.compile(r'\x1b(?:\[[0-9:;?]*[a-zA-Z]|\][0-9]*;[^\x1b]*(?:\x1b\\|\x07)|[()][AB0-9])')
+"""termflow's `ANSI_ESCAPE_RE`, also matching colon-separated SGR such as `\x1b[4:3m`."""
 _CONSOLE = Console(file=io.StringIO(), force_terminal=True, color_system='truecolor')
 """Only decodes recorded styling into segments; it never writes to a terminal."""
 
@@ -139,9 +140,17 @@ class TranscriptOutput(io.StringIO):
 def incomplete_escape_start(text: str) -> int:
     """Find trailing control data outside complete tokens, including OSC's ST."""
     end = 0
-    for escape in ANSI_ESCAPE_RE.finditer(text):
+    for escape in _ESCAPE.finditer(text):
         end = escape.end()
     return text.find('\x1b', end)
+
+
+def _escape_safe(text: str, cutoff: int) -> int:
+    """Move `cutoff` past a complete escape it would split."""
+    for escape in _ESCAPE.finditer(text):
+        if escape.start() < cutoff < escape.end():
+            return escape.end()
+    return cutoff
 
 
 class TranscriptDecoder(AnsiDecoder):
@@ -150,7 +159,7 @@ class TranscriptDecoder(AnsiDecoder):
     def decode_line(self, line: str) -> Text:
         """Decode styles without letting a colour reset close an active hyperlink."""
         text = Text()
-        for index, chunk in enumerate(re.split(r'(\x1b\[[0-9;]*m)', line.rsplit('\r', 1)[-1])):
+        for index, chunk in enumerate(re.split(r'(\x1b\[[0-9:;]*m)', line.rsplit('\r', 1)[-1])):
             link = self.style.link
             text.append_text(super().decode_line(chunk))
             if index % 2 and self.style.link != link:
@@ -168,14 +177,20 @@ class _Line:
     def __init__(self, text: Text, *, theme_name: str | None) -> None:
         self.text = text
         self.theme_name = theme_name
-        self._rows: tuple[tuple[int, str], tuple[str, ...]] = ((0, ''), ())
+        self.drop_rows()
 
     @classmethod
     def rebind(cls, line: '_Line') -> '_Line':
         line.__class__ = cls
         # Lines retained before themes were recorded were painted in the theme of the reload.
         vars(line).setdefault('theme_name', theme.name())
+        line.drop_rows()
         return line
+
+    def drop_rows(self) -> None:
+        self._rows: tuple[tuple[int, str], tuple[str, ...]] = ((0, ''), ())
+
+    release = drop_rows
 
     def _themed(self) -> Text:
         """The line in the current theme, translated role by role from the theme that painted it."""
@@ -247,7 +262,9 @@ class _Lines:
     def _write(self, text: str) -> None:
         started = self.pending_theme if self.pending else theme.painted_in()
         self.pending = _strip_terminal_controls(self.pending + text)
-        *done, self.pending = self.pending.split('\n')
+        *done, pending = self.pending.split('\n')
+        # A line shows only what follows its last carriage return, so a redraw replaces what it overwrites.
+        self.pending = pending[pending.rfind('\r', 0, len(pending) - 1) + 1 :]
         for line in done:
             decoded = self._decoder.decode_line(line.removesuffix('\r'))[-self.max_chars :]
             self.lines.append(_Line(decoded, theme_name=started))
@@ -257,7 +274,10 @@ class _Lines:
         self._prune()
 
     def _prune(self) -> None:
-        self.pending = self.pending[-self.max_chars :]
+        if len(self.pending) > self.max_chars:
+            cutoff = _escape_safe(self.pending, len(self.pending) - self.max_chars)
+            self._decoder.decode_line(self.pending[:cutoff])
+            self.pending = self.pending[cutoff:]
         while len(self.lines) > self.max_lines or self.chars + len(self.pending) > self.max_chars:
             self.chars -= len(self.lines.pop(0).text)
 
@@ -342,6 +362,8 @@ class MarkdownBlock(io.StringIO):
         self._stream = _Lines(max_chars=max_chars, max_lines=max_lines)
         self.changed: Callable[[], None] = _ignore
         """Called once the block grows, freezes or ends; its transcript sets it."""
+        self.released: Callable[[], None] = _ignore
+        """Called once `release` drops the rows, so a renderer can drop what it cached too."""
         self.streaming = streaming
         """Until `end`, the stream's own rows show at every width, wrapped again if it changed."""
         self._resized_while_streaming = False
@@ -368,6 +390,7 @@ class MarkdownBlock(io.StringIO):
         vars(block).setdefault('part', None)
         vars(block).setdefault('_revision', 0)
         vars(block).setdefault('_extra_chars', 0)
+        vars(block).setdefault('released', _ignore)
         # Blocks from before a reload have no wrap flags, so render their rows again.
         block.drop_rows()
         return block
@@ -426,7 +449,9 @@ class MarkdownBlock(io.StringIO):
     def invalidate(self, *, extra_chars: int | None = None) -> None:
         """Mark a renderer-backed block dirty so the next frame renders it again without growing `source`."""
         if extra_chars is not None:
-            self._extra_chars = min(extra_chars, max(0, self._stream.max_chars - 1))
+            base = self.chars - self._extra_chars
+            # Charged beyond the transcript limit, the block would evict itself.
+            self._extra_chars = max(0, min(extra_chars, self._stream.max_chars - base))
         self._revision += 1
         self.changed()
 
@@ -444,8 +469,19 @@ class MarkdownBlock(io.StringIO):
         self.changed()
 
     def drop_rows(self) -> None:
-        """Drop cached rows and wrap flags; the next read renders them again."""
+        """Drop cached rows and wrap flags; the next read renders them again.
+
+        An ended block's lines drop theirs too, while a streaming block's keep them so each frame wraps only new lines.
+        """
         self._rows, self._continued = ((), ()), ()
+        if not self.streaming:
+            for line in self._stream.lines:
+                line.drop_rows()
+
+    def release(self) -> None:
+        """Drop cached rows and whatever the renderer cached for them, for the transcript's memory limits."""
+        self.drop_rows()
+        self.released()
 
     def _lines(self, *, width: int) -> list[_Line]:
         key = (width, theme.name())
@@ -465,7 +501,7 @@ class MarkdownBlock(io.StringIO):
         """Rows at `width`; the cache follows theme, source, and `details`, not just width."""
         source = None if self.source is None else len(self.source)
         expanded = self.details and self.expanded is not None
-        key = (width, theme.name(), source, self._stream.revision, self._revision, self.streaming, expanded)
+        key = (width, theme.render_key(), source, self._stream.revision, self._revision, self.streaming, expanded)
         if self._rows[0] != key:
             lines = self._lines(width=width)
             self._rows = (key, tuple(row for line in lines for row in line.rows(width=width)))
@@ -515,12 +551,12 @@ class TranscriptBuffer:
         """Whether blocks with an expanded rendering show it; see `toggle_details`."""
         self._chars = 0
         self._lines = 0
-        self._row_cache: OrderedDict[MarkdownBlock, int] = OrderedDict()
+        self._row_cache: OrderedDict[_Item, int] = OrderedDict()
         self._cached_rows = 0
         self._paint_depth = 0
         """Paint scopes in progress; nested scopes share the outermost paint's reads."""
-        self._paint_reads: set[MarkdownBlock] = set()
-        """Blocks read since the outermost paint opened; not evicted until it closes."""
+        self._paint_reads: set[_Item] = set()
+        """Items read since the outermost paint opened; not evicted until it closes."""
         self.changed: Callable[[], None] = _ignore
         """Asks for a frame once a Markdown part changes; the surface showing the transcript sets it."""
         self.lock = RLock()
@@ -567,7 +603,9 @@ class TranscriptBuffer:
                 item.changed = transcript._watch(item, item=transcript._first + index)
             else:
                 _Line.rebind(item)
-        transcript._lines = sum(_size(item)[1] for item in transcript._items)
+        sizes = [_size(item) for item in transcript._items]
+        transcript._chars = sum(chars for chars, _ in sizes)
+        transcript._lines = sum(lines for _, lines in sizes)
         transcript._count((0, 0))
         return transcript
 
@@ -586,25 +624,25 @@ class TranscriptBuffer:
         while self._lines > self.max_lines or self._chars > self.max_chars:
             self._first += 1
             item = self._items.popleft()
-            self._evict_cache(item)
+            self._evict_cache(item, release=True)
             dropped = _size(item)
             self._chars -= dropped[0]
             self._lines -= dropped[1]
 
-    def _cache_rows(self, block: MarkdownBlock, count: int) -> None:
-        self._cached_rows -= self._row_cache.pop(block, 0)
+    def _cache_rows(self, item: _Item, count: int) -> None:
+        self._cached_rows -= self._row_cache.pop(item, 0)
         if count > 0:
-            self._row_cache[block] = count
+            self._row_cache[item] = count
             self._cached_rows += count
         if self._paint_depth:
-            self._paint_reads.add(block)
+            self._paint_reads.add(item)
             return
-        # Keep the block just read even if it alone exceeds the budget (its source already
+        # Keep the item just read even if it alone exceeds the budget (its source already
         # bounds its rows), so repeated paints don't re-render it; evict everything older.
         while self._cached_rows > self.max_lines and len(self._row_cache) > 1:
             evicted, evicted_count = self._row_cache.popitem(last=False)
             self._cached_rows -= evicted_count
-            evicted.drop_rows()
+            evicted.release()
 
     @contextmanager
     def painting(self) -> Generator[None]:
@@ -634,13 +672,15 @@ class TranscriptBuffer:
             if block in self._paint_reads:
                 continue
             self._cached_rows -= self._row_cache.pop(block)
-            block.drop_rows()
+            block.release()
         self._paint_reads = set()
 
-    def _evict_cache(self, item: _Item) -> None:
-        if isinstance(item, MarkdownBlock):
-            self._cached_rows -= self._row_cache.pop(item, 0)
-            self._paint_reads.discard(item)
+    def _evict_cache(self, item: _Item, *, release: bool = False) -> None:
+        self._cached_rows -= self._row_cache.pop(item, 0)
+        self._paint_reads.discard(item)
+        if release:
+            item.release()
+        else:
             item.drop_rows()
 
     def _watch(self, block: MarkdownBlock, *, item: int) -> Callable[[], None]:
@@ -681,11 +721,7 @@ class TranscriptBuffer:
 
     def _trim_pending(self) -> None:
         """Drop the start of an unfinished line over `max_chars`, decoding it so its styling carries on."""
-        cutoff = len(self._pending) - self.max_chars
-        for escape in ANSI_ESCAPE_RE.finditer(self._pending):
-            if escape.start() < cutoff < escape.end():
-                cutoff = escape.end()
-                break
+        cutoff = _escape_safe(self._pending, len(self._pending) - self.max_chars)
         # Keep an unfinished escape intact until the next write completes it.
         start = incomplete_escape_start(self._pending)
         if 0 <= start < cutoff:
@@ -808,8 +844,7 @@ class TranscriptBuffer:
             return _Line(self._tail(), theme_name=self._pending_theme).rows(width=width)
         entry = self._items[item - self._first]
         rows = entry.rows(width=width)
-        if isinstance(entry, MarkdownBlock):
-            self._cache_rows(entry, len(rows))
+        self._cache_rows(entry, len(rows))
         return rows
 
     def continued(self, item: int, *, width: int) -> tuple[bool, ...]:
@@ -818,8 +853,7 @@ class TranscriptBuffer:
             return _Line(self._tail(), theme_name=self._pending_theme).continued(width=width)
         entry = self._items[item - self._first]
         flags = entry.continued(width=width)
-        if isinstance(entry, MarkdownBlock):
-            self._cache_rows(entry, len(flags))
+        self._cache_rows(entry, len(flags))
         return flags
 
     def _tail(self) -> Text:
