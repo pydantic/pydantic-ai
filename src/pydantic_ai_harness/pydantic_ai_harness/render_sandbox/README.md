@@ -199,7 +199,7 @@ Then terminate it: `await RenderSandbox().destroy(WorkspaceRef(provider='render'
 
 | Option | What it does |
 | --- | --- |
-| `client` | A `render.RenderAsync` you own. It is never closed for you. Default: `None`, which reads `RENDER_API_KEY` and `RENDER_WORKSPACE_ID`. |
+| `client` | A `render.RenderAsync` you own. It is never closed for you. Default: `None`, a client each run opens from `RENDER_API_KEY` and `RENDER_WORKSPACE_ID` and closes when it ends. |
 | `allow_internet_access` | Whether a new sandbox can reach the internet. Default: `True`. |
 | `sandbox_timeout` | Seconds a new sandbox lives before Render terminates it, at most `86_400`. Default: `86_400`, 24 hours. |
 | `working_dir` | Absolute directory commands start in and relative paths resolve from. Default: `None`, the sandbox's home directory. Created on a new sandbox. On an attached one, it must already exist. |
