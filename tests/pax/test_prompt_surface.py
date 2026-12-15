@@ -1594,6 +1594,7 @@ def test_markdown_changes_hold_the_lock_that_paints_take(
     ],
 )
 def test_title_and_progress_controls_do_not_force_a_full_repaint(control: str) -> None:
+    """Not a VCR test: control parsing and repaint state are local, with no model request."""
     screen = Screen()
     screen.surface.paint(ROWS)
     screen.write(control)
@@ -1603,6 +1604,7 @@ def test_title_and_progress_controls_do_not_force_a_full_repaint(control: str) -
 
 
 def test_a_tmux_wrapped_palette_change_forces_a_full_repaint() -> None:
+    """Not a VCR test: palette-control parsing is local, with no model request."""
     screen = Screen()
     screen.surface.paint(ROWS)
     screen.write(tmux_passthrough('\x1b]11;#000000\x07'))

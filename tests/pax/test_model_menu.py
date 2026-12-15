@@ -832,6 +832,7 @@ def test_model_details_show_the_saved_context_window(tmp_path: Path) -> None:
 def test_a_provider_without_models_says_so(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    """Not a VCR test: this local menu flow makes no model request."""
     context, _ = make_context(tmp_path)
     keys = iter([Key.TAB, 'ctrl-s', Key.ESCAPE])
     monkeypatch.setattr('pydantic_ai_pax.ui.menus.model_menu.menu_key', lambda: next(keys))

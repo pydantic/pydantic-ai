@@ -981,6 +981,7 @@ def test_every_eviction_releases_what_the_renderer_cached(budget: str) -> None:
 
 
 def test_recolor_translates_the_base_style() -> None:
+    """Not a VCR test: `recolor` is local style translation with no model request."""
     text = Text('muted', style=Style(color=TOKYO_MUTED, bold=True))
     with theme.use(lambda: 'default', background='#000000'):
         style = recolor(text, source='tokyo_night', target='default').style

@@ -751,6 +751,7 @@ def test_an_unbound_key_keeps_the_projects_pane() -> None:
 
 @pytest.mark.parametrize('height', [3, 4])
 def test_short_frames_keep_the_footer(height: int) -> None:
+    """Not a VCR test: frame layout is local rendering with no model request."""
     widget, _ = browser()
     widget.mode = 'sessions'
     frame = widget.frame(width=200, height=height)
@@ -759,6 +760,7 @@ def test_short_frames_keep_the_footer(height: int) -> None:
 
 
 def test_tags_survive_a_long_subtitle_beside_the_location() -> None:
+    """Not a VCR test: card layout is local rendering with no model request."""
     widget, _ = browser()
     widget.entries[0] = replace(widget.entries[0], subtitle='race ' * 40)
     widget.mode = 'sessions'

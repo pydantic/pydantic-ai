@@ -226,6 +226,7 @@ def test_picker_builds_without_active_model(tmp_path: Path) -> None:
 def test_picker_footer_names_its_keys(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    """Not a VCR test: building and rendering the picker sends no model request."""
     context, _ = make_context(tmp_path)
     monkeypatch.setattr('pydantic_ai_pax.ui.menus.model_menu.menu_key', lambda: Key.ESCAPE)
     assert build_model_settings_picker(context=context, current=None).run().cancelled

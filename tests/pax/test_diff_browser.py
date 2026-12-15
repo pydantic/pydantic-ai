@@ -1717,5 +1717,6 @@ def test_an_editor_that_would_misread_the_file_name_is_not_run(tmp_path: Path) -
 
 
 def test_a_four_row_frame_keeps_the_footer(tmp_path: Path) -> None:
+    """Not a VCR test: frame layout is local rendering with no model request."""
     browser, _ = make_browser(tmp_path)
     assert browser.frame(width=80, height=4)[-1] == truncate(browser.footer(width=79), 79)
