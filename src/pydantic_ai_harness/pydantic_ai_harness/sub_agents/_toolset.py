@@ -2150,8 +2150,12 @@ class _ChildToolCallOutcome(AbstractCapability[Any]):
     def get_ordering(self) -> CapabilityOrdering:
         return CapabilityOrdering(position='innermost')
 
-    def counted(self, call: ToolCallPart) -> bool:
-        return call.tool_call_id in self.ran and call.tool_call_id not in self.failed
+    def settle(self, call: ToolCallPart) -> bool:
+        """Whether core counted the call's execution, forgetting it so a reused call ID starts fresh."""
+        counted = call.tool_call_id in self.ran and call.tool_call_id not in self.failed
+        self.ran.discard(call.tool_call_id)
+        self.failed.discard(call.tool_call_id)
+        return counted
 
     async def on_tool_execute_error(
         self,
@@ -2201,19 +2205,15 @@ class _ChildToolCallBudget(AbstractCapability[Any]):
     ) -> Any:
         UsageLimits(tool_calls_limit=self.limit).check_before_tool_call(RunUsage(tool_calls=self.calls + 1))
         self.calls += 1
+        skipped = False
         try:
-            result = await handler(args)
+            return await handler(args)
         except SkipToolExecution:
+            skipped = True
             raise
-        except BaseException:
-            self._refund_unless_counted(call)
-            raise
-        self._refund_unless_counted(call)
-        return result
-
-    def _refund_unless_counted(self, call: ToolCallPart) -> None:
-        if not self.outcome.counted(call):
-            self.calls -= 1
+        finally:
+            if not self.outcome.settle(call) and not skipped:
+                self.calls -= 1
 
 
 def _managed_limits(usage: RunUsage, *, parent: UsageLimits | None, child: UsageLimits) -> UsageLimits:

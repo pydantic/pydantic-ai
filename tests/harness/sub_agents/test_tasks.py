@@ -2068,23 +2068,25 @@ class _RecoverErrors(AbstractCapability[object]):
 
 
 @pytest.mark.parametrize(
-    ('capability', 'outcome', 'runs'),
+    ('capability', 'call_ids', 'outcome', 'runs'),
     [
-        pytest.param(_SkipTools(), 'budget', 0, id='skipped'),
-        pytest.param(_SkipToolsInWrap(), 'budget', 0, id='skipped-without-calling-handler'),
-        pytest.param(_RetryAfterFirstRun(), 'budget', 1, id='hook-failed-after-it-ran'),
-        pytest.param(_RecoverErrors(), 'ok', 2, id='error-recovered'),
+        pytest.param(_SkipTools(), ['work_0', 'work_1'], 'budget', 0, id='skipped'),
+        pytest.param(_SkipToolsInWrap(), ['work_0', 'work_1'], 'budget', 0, id='skipped-without-calling-handler'),
+        pytest.param(_RetryAfterFirstRun(), ['work_0', 'work_1'], 'budget', 1, id='hook-failed-after-it-ran'),
+        pytest.param(_RecoverErrors(), ['work_0', 'work_1'], 'ok', 2, id='error-recovered'),
+        pytest.param(_RecoverErrors(), ['work', 'work', 'work'], 'budget', 2, id='error-recovered-id-reused'),
     ],
 )
 async def test_child_tool_call_budget_counts_calls_core_counts(
-    capability: AbstractCapability[object], outcome: str, runs: int
+    capability: AbstractCapability[object], call_ids: list[str], outcome: str, runs: int
 ) -> None:
     # Core counts a skipped call and one whose tool ran before a later hook failed, so neither is refunded, but
     # not one whose error a hook recovered, so that one is: the child's second call still fits its budget of one.
+    # A reused call ID is judged by its own execution only.
     async def child_stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
         attempts = sum(isinstance(part, ToolCallPart) for message in messages for part in message.parts)
-        if attempts < 2:
-            yield {0: DeltaToolCall(name='work', json_args='{}', tool_call_id=f'work_{attempts}')}
+        if attempts < len(call_ids):
+            yield {0: DeltaToolCall(name='work', json_args='{}', tool_call_id=call_ids[attempts])}
         else:
             yield 'worked'
 
