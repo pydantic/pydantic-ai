@@ -248,7 +248,7 @@ def test_a_kind_cannot_declare_its_own_survival_field() -> None:
 
         @dataclass(kw_only=True)
         class Odds(DataCapabilityPart, namespace='ok', tag='x'):
-            survival: float  # pyright: ignore[reportIncompatibleVariableOverride]
+            survival: float = 0.5  # pyright: ignore[reportIncompatibleVariableOverride]
 
 
 def test_duplicate_kind_is_refused() -> None:
