@@ -904,8 +904,10 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
             resume: Continue the saved child with this ID, within a task owner.
             working_directory: Start the child in this directory using the configured workspace resolver.
                 On resume, omit it to keep the saved directory, or supply the same resolved directory.
-            managed_layer: Hidden from the model: under durable execution, `Permissions` passes the run's managed layer
-                here, since the tool's durable units can't see the run's capabilities.
+            managed_layer: Not for the model, which doesn't see it: `Permissions` and `SubAgents` always set it, to the
+                run's managed layer under durable execution, whose units can't see the run's capabilities, and refuse a
+                call whose model-written arguments name it. It's read only inside a unit, where it only adds limits to
+                the agent's own.
         """
         with carrying_managed_layer(managed_layer):
             return await self._delegate_task(ctx, agent_name, task, model, background, resume, working_directory)
