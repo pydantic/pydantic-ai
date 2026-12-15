@@ -781,6 +781,7 @@ def create_shell(
         status=status,
         enabled=load_plugins,
         kept=kept_plugins,
+        supplied=plugins,
         agent_includes=agent_included(agent_capabilities(agent) or ()),
         agent_yields=agent_yielded(agent_capabilities(agent) or ()),
         submit_prompt=lambda text: shell.submit_prompt(text),

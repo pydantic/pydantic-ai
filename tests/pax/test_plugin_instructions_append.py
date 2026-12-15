@@ -19,17 +19,20 @@ from inline_snapshot import snapshot
 from rich.console import Console
 
 from pydantic_ai import Agent
+from pydantic_ai.agent import WrapperAgent
 from pydantic_ai.capabilities import AbstractCapability, Capability, CombinedCapability
 from pydantic_ai.messages import ModelMessage, ModelMessagesTypeAdapter, ModelRequest, UserPromptPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai_pax import Session
-from pydantic_ai_pax.commands import Commands
-from pydantic_ai_pax.config import PluginSettings
+from pydantic_ai_pax.commands import Command, Commands
+from pydantic_ai_pax.config import PluginSettings, Settings
+from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.pax_docs import PaxDocs
 from pydantic_ai_pax.plugins import ConversationChanged, ConversationDeleted, SessionStart
 from pydantic_ai_pax.plugins.loader import PluginError, PluginLoader, PluginLoads
 from pydantic_ai_pax.plugins.process_plugins import ProcessPlugins
+from pydantic_ai_pax.runtime.session_runtime import create_shell
 
 GREETER = """
 from pydantic_ai.capabilities import Capability
@@ -111,10 +114,11 @@ class Live:
             capabilities=[PaxDocs(), *extra] if docs else list(extra),
         )
         self.session = Session(self.agent, deps=None, workspace=tmp_path)
+        self.commands = Commands()
         self.loader: PluginLoader[None] = PluginLoader(
             process=process,
             console=Console(file=io.StringIO()),
-            commands=Commands(),
+            commands=self.commands,
             session_start=lambda: SessionStart(agent=self.agent),
             conversation=self.session,
             workspace=lambda: tmp_path,
@@ -167,10 +171,7 @@ async def test_a_plugin_enabled_mid_conversation_appends_its_instructions(tmp_pa
     await session.loader.close('exit')
 
 
-async def test_a_capability_built_from_settings_appends_its_instructions(tmp_path: Path) -> None:
-    model, [session] = live(tmp_path)
-    await session.loader.load_all()
-    await session.prompt('Hi')
+def save_greeter(session: Live) -> None:
     session.store.save_plugin(
         PluginSettings(
             id='greeter',
@@ -178,6 +179,13 @@ async def test_a_capability_built_from_settings_appends_its_instructions(tmp_pat
             settings={'instructions': 'Use greet to greet.'},
         )
     )
+
+
+async def test_a_capability_built_from_settings_appends_its_instructions(tmp_path: Path) -> None:
+    model, [session] = live(tmp_path)
+    await session.loader.load_all()
+    await session.prompt('Hi')
+    save_greeter(session)
     await session.loader.enable('greeter')
     await session.prompt('Again')
     assert len(set(model.instructions)) == 1
@@ -706,9 +714,10 @@ async def test_reusing_a_conversation_id_discards_stale_pending_modes(tmp_path: 
     await session.loader.close('exit')
 
 
+@pytest.mark.parametrize('settings', [False, True])
 @pytest.mark.moves_cache_prefix(reason='The first deferred plugin adds the loader tool once.')
 async def test_first_deferred_plugin_moves_the_prefix_only_once(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, settings: bool
 ) -> None:
     from ..function_model_prefix import RequestRecorder, function_model_prefix_violations, patch_models
 
@@ -719,7 +728,10 @@ async def test_first_deferred_plugin_moves_the_prefix_only_once(
     session = Live(tmp_path, model, process=process, name='custom', docs=False)
     await session.loader.load_all()
     await session.prompt('Before')
-    write(session, greeter())
+    if settings:
+        save_greeter(session)
+    else:
+        write(session, greeter())
     await session.loader.enable('greeter')
     await session.prompt('First load')
     await session.prompt('After')
@@ -771,3 +783,69 @@ async def test_unsuccessful_start_does_not_persist_a_load(tmp_path: Path, cancel
         await session.loader.enable('greeter')
     assert not session.store.deferred_plugins(session.session.conversation_id)
     await session.loader.close('exit')
+
+
+@pytest.mark.parametrize('opaque', [False, True])
+async def test_shell_checks_supplied_capabilities_with_an_opaque_agent(tmp_path: Path, opaque: bool) -> None:
+    class OpaqueAgent(WrapperAgent[None, str]):
+        @property
+        def root_capability(self) -> CombinedCapability[None]:
+            raise NotImplementedError
+
+    store = SettingsStore(tmp_path / 'config.db')
+    model = Recorder()
+    agent = Agent(model.model, deps_type=type(None))
+    shell = create_shell(
+        OpaqueAgent(agent) if opaque else agent,
+        deps=None,
+        plugins=[Capability[None](id='plugin_greeter', instructions='Original.')],
+        usage_limits=None,
+        console=Console(file=io.StringIO()),
+        settings=Settings(model=None, code_mode=False),
+        store=store,
+        builtin_plugins=(),
+        project=ProjectSettings(),
+        headless=True,
+        workspace=tmp_path,
+        signals=False,
+    )
+    await shell.loader.load_all()
+    (store.plugins_dir / 'greeter.py').write_text(greeter())
+    async with shell.loader.turn():
+        await shell.loader.enable('greeter')
+    assert shell.loader.run_capabilities() == shell.loader.capabilities()
+    await shell.loader.close('exit')
+
+
+async def test_failed_shared_attach_rolls_back_the_follower(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _, [owner, follower] = live(tmp_path, sessions=2)
+    await owner.loader.load_all()
+    await follower.loader.load_all()
+    await follower.prompt('Before')
+    original = Command(name='hello', description='Original', handler=lambda _: '', overridable=True)
+    follower.commands.register(original)
+    write(
+        owner,
+        greeter()
+        + """
+    scope = 'process'
+    def get_commands(self):
+        from pydantic_ai_pax.commands import Command
+        return (Command(name='hello', description='Replacement', handler=lambda _: ''),)
+""",
+    )
+
+    def fail(conversation: str, plugin: str) -> None:
+        raise OSError('Cannot persist mode')
+
+    monkeypatch.setattr(owner.store, 'defer_plugin', fail)
+    await owner.loader.enable('greeter')
+    shared = owner.loader.loaded('greeter')
+    assert shared is not None
+    assert follower.loader.loaded('greeter') is None
+    assert not follower.loader.run_capabilities()
+    assert follower.commands.get('hello') is original
+    with pytest.raises(PluginError, match='Cannot persist mode'):
+        await follower.loader.attach('greeter', shared)
+    await follower.loader.close('exit')
+    await owner.loader.close('exit')

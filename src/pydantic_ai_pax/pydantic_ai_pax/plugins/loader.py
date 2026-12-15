@@ -118,6 +118,7 @@ from pydantic_ai_pax.plugins.process_plugins import (
     handling,
 )
 from pydantic_ai_pax.runtime.capability_guard import CapabilitySetupError, PluginGuard
+from pydantic_ai_pax.runtime.session import agent_capabilities
 from pydantic_ai_pax.ui import telemetry
 from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.rendering.spinners import Spinner
@@ -299,6 +300,7 @@ class SessionPlugins(Generic[DepsT]):
         transcript_blocks: Callable[[], Sequence[TranscriptBlock]] | None = None,
         agent_includes: frozenset[str] = frozenset(),
         agent_yields: frozenset[str] = frozenset(),
+        supplied: Sequence[AgentCapability[DepsT]] = (),
     ) -> None:
         """Join `process`, the plugins every live session of this Pax shares.
 
@@ -387,6 +389,7 @@ class SessionPlugins(Generic[DepsT]):
         self.enabled = enabled
         self._agent_includes = agent_includes
         self._agent_yields = agent_yields
+        self._supplied = supplied
         self.kept = kept
         """Plugins still listed with `enabled=False`, and never taken from an unapproved project declaration."""
         self._base = PluginHost[None](
@@ -563,8 +566,9 @@ class SessionPlugins(Generic[DepsT]):
         return bound
 
     def _occupied_ids(self, active: list[tuple[str, AgentCapability[DepsT]]]) -> set[str]:
-        ids = {part.id for part in parts(self._session_start().agent.root_capability) if part.id is not None}
-        for _, capability in active:
+        ids: set[str] = set()
+        own = agent_capabilities(self._session_start().agent) or ()
+        for capability in (*own, *self._supplied, *(cap for _, cap in active)):
             if isinstance(capability, AbstractCapability):
                 ids.update(
                     part.id for part in parts(cast('AbstractCapability[DepsT]', capability)) if part.id is not None
@@ -580,12 +584,8 @@ class SessionPlugins(Generic[DepsT]):
             return self._ungrouped(name, raw, capabilities), None
         kept = self._groups.get(name)
         if kept is None or len(kept[0]) != len(raw) or any(a is not b for a, b in zip(kept[0], raw)):
-            # Judged unguarded: a guard only reports setup errors, and a groupable capability sets nothing up.
-            members = [
-                cast('AbstractCapability[DepsT]', guarded)
-                for capability, guarded in zip(raw, capabilities)
-                if _groupable(capability)
-            ]
+            # Plain members have no setup hooks. Wrapping their empty toolsets would advertise deferred tools.
+            members = [capability for capability in raw if _groupable(capability)]
             # Without instructions, binding it doesn't move the prefix, and a group would add the loader.
             group = (
                 CombinedCapability(
@@ -608,9 +608,7 @@ class SessionPlugins(Generic[DepsT]):
         guarded: list[AgentCapability[DepsT]],
         members: Sequence[AbstractCapability[DepsT]] = (),
     ) -> list[AgentCapability[DepsT]]:
-        return [
-            self._appended(name, c, bound) for c, bound in zip(raw, guarded) if not any(bound is m for m in members)
-        ]
+        return [self._appended(name, c, bound) for c, bound in zip(raw, guarded) if not any(c is m for m in members)]
 
     def _restore_modes(self) -> None:
         self._deferred.clear()
@@ -1008,15 +1006,18 @@ class SessionPlugins(Generic[DepsT]):
         entry = next((entry for entry in self.entries() if entry.name == name), None)
         if entry is None or entry.loaded is not None:
             return
+        previous = tuple(self._commands)
         try:
             self._register(loaded)
-        except ValueError as exc:
+            entry.loaded = loaded
+            self._loaded[name] = loaded
+            self._note_mode(name)
+        except Exception as exc:
+            self._drop(entry)
+            self._commands.register_many(command for command in previous if command.name not in self._commands)
             entry.error = f'{type(exc).__name__}: {exc}'
             raise PluginError(name, exc) from exc
-        entry.loaded = loaded
         entry.error = None
-        self._loaded[name] = loaded
-        self._note_mode(name)
         self._process.claim(name, self)
         await self._unload_included(entry, loaded)
 
