@@ -13,7 +13,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import timedelta
 from functools import partial
-from typing import Any, Literal
+from typing import Literal
 
 import anyio
 import pytest
@@ -1523,7 +1523,7 @@ async def test_a_run_recorded_before_the_change_still_waits_for_drain_work_after
     """
     patches: list[str] = []
 
-    async def patched(ctx: RunContext[Any], patch_id: str) -> bool:
+    async def patched(ctx: RunContext[None], patch_id: str) -> bool:
         patches.append(patch_id)
         return not recorded_before
 
@@ -1609,7 +1609,9 @@ async def test_drain_work_waiting_on_an_approved_call_lets_the_run_finish():
 
 
 @pytest.mark.parametrize('ending', ['error', 'cancelled', 'abandoned'])
-async def test_a_run_that_does_not_finish_stops_its_work_before_the_capabilities_wrap_run_unwinds(ending: str):
+async def test_a_run_that_does_not_finish_stops_its_work_before_the_capabilities_wrap_run_unwinds(
+    ending: Literal['error', 'cancelled', 'abandoned'],
+):
     """An outer `wrap_run` that releases what in-flight work uses does so only once that work has stopped.
 
     That holds for a run that fails, one that's cancelled, and one abandoned with a `break` out of iterating it.
