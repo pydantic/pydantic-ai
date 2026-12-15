@@ -212,7 +212,6 @@ if TYPE_CHECKING:
         AudioRetention,
         KnownRealtimeModelName,
         RealtimeModel,
-        RealtimeModelProfile,
         RealtimeModelSettings,
         RealtimeProviderSession,
         RealtimeSession,
@@ -248,7 +247,6 @@ __all__ = (
     'PydanticAIDeprecationWarning',
     'ToolsPrepareFunc',
     'ToolDenied',
-    'RealtimeModelProfile',
 )
 
 _ACTIVE_AGENT_LIMITERS: ContextVar[tuple[tuple[int, _concurrency.ConcurrencyLimiter], ...]] = ContextVar(
