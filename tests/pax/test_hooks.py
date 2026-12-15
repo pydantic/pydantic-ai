@@ -860,6 +860,7 @@ async def test_a_pinned_command_with_nothing_to_copy_does_not_run(
 
 
 def test_pin_needs_a_project_table_and_an_argv() -> None:
+    """Settings validation only: no model request, so no VCR cassette."""
     with pytest.raises(ValidationError, match='`pin` needs an argv list'):
         HookCommand.model_validate({'command': 'sh x.sh', 'pin': True})
     with pytest.raises(ValidationError, match="`pin` applies only to a project's `hooks` table"):
