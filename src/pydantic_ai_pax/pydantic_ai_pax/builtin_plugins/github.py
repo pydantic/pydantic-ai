@@ -22,13 +22,13 @@ from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator, m
 from pydantic_ai.capabilities import AgentCapability
 from pydantic_ai.exceptions import UserError
 from pydantic_ai_harness.github import GITHUB_MCP_URL, GitHub
+from pydantic_ai_pax.builtin_plugins._auth import AUTH_FEATURE, older_auth
 from pydantic_ai_pax.commands import Command
 from pydantic_ai_pax.config.api_keys import KeyReference, SavedKey, load_keys
 from pydantic_ai_pax.gh_cli import GhLogin, GhToken, gh_host, gh_token, start_login
 from pydantic_ai_pax.plugins import DepsT, Plugin, PluginHost, SessionStart
 from pydantic_ai_pax.plugins.keys import choose_key
 from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, ModelFieldSource, Option, SettingsMenu
-from pydantic_ai_pax.plugins.sign_in import AUTH_FEATURE, older_auth
 from pydantic_ai_pax.ui.browser import open_browser
 
 KEY_NAME = 'GITHUB_TOKEN'

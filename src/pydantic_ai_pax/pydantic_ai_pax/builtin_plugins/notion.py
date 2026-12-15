@@ -22,6 +22,7 @@ from pydantic_ai import RunContext
 from pydantic_ai.capabilities import AgentCapability
 from pydantic_ai.exceptions import UserError
 from pydantic_ai_harness.notion import Notion
+from pydantic_ai_pax.builtin_plugins._auth import AUTH_FEATURE, older_auth
 from pydantic_ai_pax.builtin_plugins.key_slot import builtin_key_slot
 from pydantic_ai_pax.commands import Command
 from pydantic_ai_pax.config.api_keys import KeyReference
@@ -29,9 +30,7 @@ from pydantic_ai_pax.mcp import OAuthSignIn
 from pydantic_ai_pax.plugins import DepsT, Plugin, PluginHost, SessionStart
 from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, ModelFieldSource, Option, SettingsMenu
 from pydantic_ai_pax.plugins.sign_in import (
-    AUTH_FEATURE,
     is_signed_in,
-    older_auth,
     sign_in_now,
     sign_in_subcommands,
     sign_out_now,

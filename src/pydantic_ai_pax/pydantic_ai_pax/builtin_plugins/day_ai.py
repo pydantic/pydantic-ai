@@ -22,6 +22,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from pydantic_ai.capabilities import AgentCapability
 from pydantic_ai.tools import RunContext
 from pydantic_ai_harness.day_ai import DayAI
+from pydantic_ai_pax.builtin_plugins._auth import AUTH_FEATURE, older_auth
 from pydantic_ai_pax.commands import Command
 from pydantic_ai_pax.config.api_keys import KeyReference, SavedKey, load_keys
 from pydantic_ai_pax.mcp import OAuthSignIn
@@ -29,9 +30,7 @@ from pydantic_ai_pax.plugins import DepsT, Plugin, PluginHost, SessionStart
 from pydantic_ai_pax.plugins.keys import choose_key
 from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, ModelFieldSource, Option, SettingsMenu
 from pydantic_ai_pax.plugins.sign_in import (
-    AUTH_FEATURE,
     is_signed_in,
-    older_auth,
     sign_in_command,
     sign_in_now,
     status as sign_in_status,

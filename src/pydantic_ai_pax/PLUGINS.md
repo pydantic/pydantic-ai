@@ -1062,6 +1062,9 @@ The settings are also plain JSON, for scripts:
 /plugins add linear pydantic_ai_pax.builtin_plugins.linear '{"auth": "browser", "read_only": false}'
 ```
 
+`auth` is `"key"` (the default) or `"browser"`. Earlier builds saved `"api_key"` and `"oauth"`;
+they still load as `"key"` and `"browser"`. The `auth` setting is tagged `integration-auth`, so an older Pax sharing the settings ignores it and uses its default.
+
 ## Notion: workspace tools
 
 The built-in `notion` plugin (`pydantic_ai_pax.builtin_plugins.notion`) starts disabled. It adds
@@ -1090,6 +1093,7 @@ Notion's server has one fixed URL, and the workspace is the one the connected
 account belongs to, so there is no URL or workspace row. The settings JSON uses
 `auth` (`"browser"`, the default, or `"key"`), `read_only`, and `include_instructions`.
 Earlier builds saved `"oauth"`, or `null` for an automatic sign-in; both now mean `"browser"`.
+The `auth` setting is tagged `integration-auth`, so an older Pax sharing the settings ignores it and uses its default.
 For example:
 
 ```text
@@ -1158,6 +1162,8 @@ the plugin loads again with the new settings.
 | Tools | `read_only` | read-only | offer only the tools the server marks read-only; "read and write" also allows tools that change Logfire resources |
 | Server instructions | `include_instructions` | forwarded | whether the server's instructions, query guidance, and current UTC time reach the agent |
 | Browser sign-in | `auth` | when there is no key (`browser`) | use a browser sign-in, made with `/logfire login`, when no key is chosen, set, or saved; the row shows whether you are signed in. Unlike other plugins, `browser` here is a fallback: a chosen, set, or saved key still wins, and `key` turns the browser sign-in off |
+
+Earlier builds saved Browser sign-in as `oauth: true` or `false`; it still loads as `auth` `"browser"` or `"key"`. The `auth` setting is tagged `integration-auth`, so an older Pax sharing the settings ignores it and uses its default.
 
 ### Which Logfire
 
@@ -2487,7 +2493,8 @@ an environment variable. Any plugin that names the same key shares it.
 
 Either way, the plugin's settings hold only which source to use and a key's name,
 such as `{"auth": "key", "token": {"name": "GITHUB_TOKEN"}}`. A declaration that
-tries to hold a token is rejected.
+tries to hold a token is rejected. Earlier builds saved the choice as `login`
+(`"gh"` or `"key"`); it still loads as `auth`. The `auth` setting is tagged `integration-auth`, so an older Pax sharing the settings ignores it and uses its default.
 
 The token is looked up on every run. If none is available when the plugin loads
 (no `gh` login for the host, or the named key is missing), the plugin still

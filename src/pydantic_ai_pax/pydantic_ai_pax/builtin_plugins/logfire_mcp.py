@@ -28,6 +28,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 from pydantic_ai import RunContext
 from pydantic_ai.capabilities import AgentCapability
 from pydantic_ai_harness.logfire_mcp import LOGFIRE_US_MCP_URL, LogfireMCP
+from pydantic_ai_pax.builtin_plugins._auth import AUTH_FEATURE, older_auth
 from pydantic_ai_pax.builtin_plugins.logfire_destination import (
     REGIONS,
     choose_destination,
@@ -43,9 +44,7 @@ from pydantic_ai_pax.plugins import Plugin, PluginHost, SessionStart
 from pydantic_ai_pax.plugins.keys import choose_key
 from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, ModelFieldSource, SettingsMenu
 from pydantic_ai_pax.plugins.sign_in import (
-    AUTH_FEATURE,
     is_signed_in,
-    older_auth,
     sign_in_subcommands,
     warn_if_signed_out,
 )

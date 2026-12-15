@@ -1128,6 +1128,9 @@ menu or a command, and runs use only what is already stored.
   refreshes the stored tokens and raises `SignInRequiredError` instead of opening a
   browser. `method.for_run(build)` returns a per-run capability function that returns
   `None` while signed out and `build(method.client())` once signed in.
+  `renamed_from=` names the token store an earlier release used: the first `signed_in()`
+  check moves its tokens to `name`, so users stay signed in, and an older Pax sharing
+  the keyring has to sign in again.
 - `await is_signed_in(method)` checks `method.signed_in()` off the event loop and
   returns `bool` (`False` when unreadable).
 - `await sign_in_now(method, dialogs)` signs in behind a waiting screen that shows
