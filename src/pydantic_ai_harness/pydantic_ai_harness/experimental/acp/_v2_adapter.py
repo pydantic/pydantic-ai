@@ -931,7 +931,8 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
                 content=[v2_schema.TerminalToolCallContent(terminal_id=tool_call_id)],
             ),
         )
-        await self._send_update(turn, _make_terminal_update(tool_call_id, command=command))
+        # Bounded like tool output, so a long model-written command can't overflow the client's stdio line.
+        await self._send_update(turn, _make_terminal_update(tool_call_id, command=_output_text(command)))
 
     async def _emit_command_started(self, turn: _V2TurnState, event: CommandStartedEvent) -> None:
         # An event emitted outside a tool call, or for one the client was never told about, has no terminal.

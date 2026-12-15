@@ -835,6 +835,30 @@ class TestV2ToolsAndTerminalStreaming:
             )
         ]
 
+    async def test_a_long_command_is_bounded_in_its_terminal_update(self) -> None:
+        """A command past the stdio line budget is truncated in `SessionTerminalUpdate`, keeping the line small."""
+        long_command = 'echo ' + 'x' * (80 * 1024)
+        toolset = FunctionToolset[None]()
+
+        @toolset.tool
+        async def shell(ctx: RunContext[None], command: str) -> str:
+            await ctx.emit(CommandStartedEvent(command=long_command, pid=7))
+            return 'done'
+
+        agent = Agent(TestModel(), deps_type=type(None), capabilities=[_ToolCapability(toolset)])
+        adapter = PydanticAIACPv2Agent(agent)
+        client = V2WireClient()
+        sid = await _start_v2(adapter, client)
+        await adapter.prompt(session_id=sid, prompt=[_v2_text('run')])
+        await client.wait_for_idle()
+        [started] = [
+            u for u in client.updates if isinstance(u, v2_schema.SessionTerminalUpdate) and u.command is not None
+        ]
+        assert started.command is not None
+        assert started.command.startswith('echo xxx') and 'truncated' in started.command
+        # The ACP client reads one stdio line of at most 64 KiB.
+        assert len(started.model_dump_json().encode()) < 64 * 1024
+
     async def test_a_turn_failing_mid_command_closes_its_terminal(self) -> None:
         """A turn that errors while a command runs closes its terminal and tool call before the `error` idle."""
         toolset = FunctionToolset[None]()
