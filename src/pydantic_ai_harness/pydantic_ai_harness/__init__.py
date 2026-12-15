@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING
 from ._warn import HarnessDeprecationWarning, MCPReadOnlyNoToolsWarning
 
 if TYPE_CHECKING:
+    from ._code_tools import FOLD_INTO_CODE_MODE, NATIVE_IN_CODE_MODE
     from .absurd import AbsurdDurability
     from .adaptive_reasoning import AdaptiveReasoning
     from .advisor import Advisor
@@ -22,7 +23,13 @@ if TYPE_CHECKING:
     from .browser_use import BrowserUse
     from .bubblewrap_sandbox import BubblewrappedWorkspace, BubblewrapWorkspace
     from .capability_creation import CapabilityCreation
-    from .cdp_browser import CDPBrowser, CDPDriver
+    from .cdp_browser import (
+        DEFAULT_ALLOWED_CDP_METHODS as CDP_BROWSER_DEFAULT_ALLOWED_METHODS,
+        DEFAULT_ALLOWLIST_REACH,
+        DEFAULT_RESOLVED_KINDS,
+        CDPBrowser,
+        CDPDriver,
+    )
     from .code_mode import CodeMode
     from .coder import BenchmarkInstructions, Coder
     from .compaction import (
@@ -59,7 +66,13 @@ if TYPE_CHECKING:
     from .dynamic_workflow import DynamicWorkflow
     from .e2b_sandbox import E2BSandbox, E2BSandboxBackend
     from .exa import ExaAgent, ExaSearch
-    from .file_system import FILE_SYSTEM_TOOL_NAMES, READ_ONLY_TOOL_NAMES, RIPGREP_TOOL_NAMES, FileSystem
+    from .file_system import (
+        DEFAULT_TOOL_NAMES as FILE_SYSTEM_DEFAULT_TOOL_NAMES,
+        FILE_SYSTEM_TOOL_NAMES,
+        READ_ONLY_TOOL_NAMES,
+        RIPGREP_TOOL_NAMES,
+        FileSystem,
+    )
     from .firecrawl import FirecrawlSearch
     from .github import GitHub
     from .goal import Goal, GoalVerifier
@@ -105,7 +118,12 @@ if TYPE_CHECKING:
     from .pixeltable import Pixeltable
     from .plan_mode import DEFAULT_PLAN_MODE_INSTRUCTIONS, PlanMode, PlanModeGuard
     from .planning import Planning
-    from .playwright import PlaywrightBrowser
+    from .playwright import (
+        DEFAULT_ACTION_TIMEOUT_MS as PLAYWRIGHT_DEFAULT_ACTION_TIMEOUT_MS,
+        DEFAULT_MAX_CONTENT_TOKENS as PLAYWRIGHT_DEFAULT_MAX_CONTENT_TOKENS,
+        DEFAULT_NAVIGATION_TIMEOUT_MS as PLAYWRIGHT_DEFAULT_NAVIGATION_TIMEOUT_MS,
+        PlaywrightBrowser,
+    )
     from .posthog import PostHog
     from .prefect import PrefectDurability
     from .prompt_injection_defender import PromptInjectionDefender
@@ -137,7 +155,7 @@ if TYPE_CHECKING:
     from .stackone import StackOne
     from .step_persistence import StepPersistence
     from .sub_agents import DelegationReports, SubAgent, SubAgents
-    from .system_reminders import SystemReminders
+    from .system_reminders import RestateChangedInstructions, SystemReminders
     from .temporal import TemporalDurability
     from .timers import Timers
     from .tool_bridge import ToolBridge
@@ -195,8 +213,17 @@ __all__ = [
     'DEFAULT_CONTEXT_WINDOW',
     'DEFAULT_EDIT_COMMANDS',
     'DEFAULT_VERIFICATION_COMMANDS',
+    'FOLD_INTO_CODE_MODE',
+    'NATIVE_IN_CODE_MODE',
     'RIPGREP_TOOL_NAMES',
     'RUN_SCOPED_TOOL_NAMES',
+    'CDP_BROWSER_DEFAULT_ALLOWED_METHODS',
+    'DEFAULT_ALLOWLIST_REACH',
+    'DEFAULT_RESOLVED_KINDS',
+    'FILE_SYSTEM_DEFAULT_TOOL_NAMES',
+    'PLAYWRIGHT_DEFAULT_ACTION_TIMEOUT_MS',
+    'PLAYWRIGHT_DEFAULT_MAX_CONTENT_TOKENS',
+    'PLAYWRIGHT_DEFAULT_NAVIGATION_TIMEOUT_MS',
     'DayAI',
     'DaytonaSandbox',
     'DaytonaSandboxBackend',
@@ -282,6 +309,7 @@ __all__ = [
     'RequireVerification',
     'Researcher',
     'ResetCompaction',
+    'RestateChangedInstructions',
     'Slack',
     'Timers',
     'SSHWorkspace',
@@ -377,7 +405,11 @@ _LAZY_EXPORTS = {
     'DEFAULT_CONTEXT_WINDOW': 'compaction',
     'DEFAULT_EDIT_COMMANDS': 'require_verification',
     'DEFAULT_VERIFICATION_COMMANDS': 'require_verification',
+    'FOLD_INTO_CODE_MODE': '_code_tools',
+    'NATIVE_IN_CODE_MODE': '_code_tools',
     'RIPGREP_TOOL_NAMES': 'file_system',
+    'DEFAULT_ALLOWLIST_REACH': 'cdp_browser',
+    'DEFAULT_RESOLVED_KINDS': 'cdp_browser',
     'RUN_SCOPED_TOOL_NAMES': 'shell',
     'DelegationReports': 'sub_agents',
     'DenyUnanswered': 'deny_unanswered',
@@ -457,6 +489,7 @@ _LAZY_EXPORTS = {
     'RequireVerification': 'require_verification',
     'Researcher': 'researcher',
     'ResetCompaction': 'compaction',
+    'RestateChangedInstructions': 'system_reminders',
     'Slack': 'slack',
     'Timers': 'timers',
     'SHELL_TOOL_NAMES': 'shell',
@@ -517,11 +550,21 @@ _LAZY_EXPORTS = {
 }
 
 
+# Root names for subpackage constants whose own names are ambiguous at the root.
+_RENAMED_EXPORTS = {
+    'CDP_BROWSER_DEFAULT_ALLOWED_METHODS': ('cdp_browser', 'DEFAULT_ALLOWED_CDP_METHODS'),
+    'FILE_SYSTEM_DEFAULT_TOOL_NAMES': ('file_system', 'DEFAULT_TOOL_NAMES'),
+    'PLAYWRIGHT_DEFAULT_ACTION_TIMEOUT_MS': ('playwright', 'DEFAULT_ACTION_TIMEOUT_MS'),
+    'PLAYWRIGHT_DEFAULT_MAX_CONTENT_TOKENS': ('playwright', 'DEFAULT_MAX_CONTENT_TOKENS'),
+    'PLAYWRIGHT_DEFAULT_NAVIGATION_TIMEOUT_MS': ('playwright', 'DEFAULT_NAVIGATION_TIMEOUT_MS'),
+}
+
+
 def __getattr__(name: str) -> object:
-    module_name = _LAZY_EXPORTS.get(name)
+    module_name, attr = _RENAMED_EXPORTS.get(name) or (_LAZY_EXPORTS.get(name), name)
     if module_name is not None:
         from importlib import import_module
 
         module = import_module(f'.{module_name}', __name__)
-        return getattr(module, name)
+        return getattr(module, attr)
     raise AttributeError(f'module {__name__!r} has no attribute {name!r}')

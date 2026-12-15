@@ -35,7 +35,7 @@ from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import ComposerAnswerer
 from pydantic_ai_pax.plugins.menus import CloseMenu
 from pydantic_ai_pax.runtime.permissions import decision
-from pydantic_ai_pax.runtime.process import ClaiProcess
+from pydantic_ai_pax.runtime.process import PaxProcess
 from pydantic_ai_pax.runtime.session import Session
 from pydantic_ai_pax.ui.menus import dialogs
 from pydantic_ai_pax.ui.menus.input_menu import input_menu
@@ -133,6 +133,16 @@ async def test_remapped_composer_and_hints_use_effective_bindings() -> None:
         assert live.queued_messages == ()
 
 
+@pytest.mark.parametrize('sequence', ['\x1bm', '\x1b[109;3u'])
+async def test_alt_m_follows_remapped_steer_without_changing_enter(sequence: str) -> None:
+    async with editor() as (live, pipe, _):
+        live.bindings = lambda: InputBindings(steer='alt-s')
+        live.steer = steered = Steered()
+        pipe.send_text(f'steer{sequence}send\r')
+        assert await live.read() == 'send'
+        assert steered == ['steer']
+
+
 @pytest.mark.parametrize('key', ['ctrl-enter', 'ctrl-j'])
 async def test_windows_ctrl_enter_follows_a_remapped_steer_binding(key: str) -> None:
     """Where Ctrl+Enter steers, it and the Ctrl+J older terminals send for it steer with the steer binding."""
@@ -164,6 +174,7 @@ async def test_explicit_key_capture_never_executes_and_hides_draft() -> None:
         live.feed('enter')
         assert live.calibration.test is not None
         assert 'cannot be recovered' in live.calibration.test.report
+        assert 'or Alt+M' in live.calibration.test.report
         assert 'Ctrl+J' in live.calibration.test.report
         pipe.send_text('\x1b[200~typeahead\nnot submitted\x1b[201~\r\r')
         live.keys.read()
@@ -178,7 +189,7 @@ async def test_explicit_key_capture_never_executes_and_hides_draft() -> None:
 
 
 async def test_calibration_reports_page_keys_without_scrolling_or_changing_draft(tmp_path: Path) -> None:
-    process = ClaiProcess.open(SettingsStore(tmp_path / 'config.db'))
+    process = PaxProcess.open(SettingsStore(tmp_path / 'config.db'))
     runtime, _ = runtime_over(process, tmp_path / 'project')
     terminal = SurfaceTerminal(width=80, height=24)
     async with editor(output=terminal) as (live, _, _):
@@ -268,7 +279,7 @@ async def test_choosing_a_key_another_action_holds_swaps_the_two(tmp_path: Path)
 async def test_input_command_resets_every_input_setting_and_hands_key_tests_to_the_composer(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    process = ClaiProcess.open(SettingsStore(tmp_path / 'config.db'))
+    process = PaxProcess.open(SettingsStore(tmp_path / 'config.db'))
     runtime, _ = runtime_over(process, tmp_path / 'project')
     chosen = {
         'input.bindings': '{"send": "ctrl-s"}',
@@ -1669,7 +1680,7 @@ async def test_delivery_choice_pins_unhandled_keys_discard_and_wake() -> None:
 
 async def test_calibration_pins_every_send_route_binding_and_composer_key(tmp_path: Path) -> None:
     """Pin calibration reports for every binding, route, and key (not a VCR test: pure key/state machine)."""
-    process = ClaiProcess.open(SettingsStore(tmp_path / 'config.db'))
+    process = PaxProcess.open(SettingsStore(tmp_path / 'config.db'))
     runtime, _ = runtime_over(process, tmp_path / 'project')
     async with editor() as (live, _, _):
         runtime.editor = live
@@ -1741,3 +1752,150 @@ async def test_calibration_pins_every_send_route_binding_and_composer_key(tmp_pa
             assert 'Unsupported terminal key report' not in '\n'.join(live.frame())
             live.feed('escape')
         assert not live.interrupts.active and live.notice == ''
+
+
+@pytest.mark.parametrize('end', ['discard', 'search', 'read'])
+async def test_a_queue_edit_kept_as_the_draft_folds_in_the_set_aside_composer(end: str) -> None:
+    async with editor() as (live, _, _):
+        live.buffer.history.append('alpha')
+        live.submit('queued')
+        (entry,) = live.queued_prompts()
+        live.buffer.insert('earlier')
+        live.edit_queue_entry(entry)
+        live.buffer.replace('edited')
+        if end == 'discard':
+            live.discard(entry)
+        elif end == 'search':
+            for key in ('ctrl-r', 'l', 'enter'):
+                live.feed(key)
+        else:
+            async with anyio.create_task_group() as tasks:
+                tasks.start_soon(live.read)
+                await anyio.wait_all_tasks_blocked()
+                tasks.cancel_scope.cancel()
+        assert live.buffer.text == ('alpha' if end == 'search' else 'edited') + '\nearlier'
+        live.buffer.replace('fresh')
+        live.feed('enter')
+        assert live.buffer.text == ''
+
+
+@pytest.mark.parametrize(
+    ('end', 'expected'),
+    [('interrupt', 'earlier'), ('rewind', 'rewound'), ('append', 'earlier\n\nappended')],
+)
+async def test_ending_a_queue_edit_restores_the_set_aside_composer(end: str, expected: str) -> None:
+    async with editor() as (live, _, _):
+        live.submit('queued')
+        (entry,) = live.queued_prompts()
+        live.buffer.insert('earlier')
+        earlier = live.buffer
+        live.edit_queue_entry(entry)
+        live.buffer.replace('edited')
+        if end == 'interrupt':
+            live.feed('ctrl-c')
+        elif end == 'rewind':
+            live.restore_draft('rewound')
+        else:
+            assert live.append_to_draft('appended')
+        assert live.buffer is earlier and earlier.text == expected
+        live.buffer.replace('fresh')
+        live.feed('enter')
+        assert live.buffer.text == ''
+
+
+async def test_a_submission_taken_to_edit_before_the_reader_resumes_does_not_wake_it() -> None:
+    async with editor() as (live, _, _):
+        received: list[str] = []
+
+        async def read() -> None:
+            received.append(await live.read())
+
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(read)
+            await anyio.wait_all_tasks_blocked()
+            live.submit('queued')
+            live.edit_queue_entry(live.queued_prompts()[0])
+            await anyio.wait_all_tasks_blocked()
+            assert received == [] and "Editing - won't send while you edit it" in '\n'.join(live.frame())
+            live.stop_editing()
+        assert received == ['queued']
+
+
+async def test_discarding_a_queue_edit_keeps_the_walked_composer_draft_in_history() -> None:
+    async with editor() as (live, _, _):
+        live.submit('queued')
+        (entry,) = live.queued_prompts()
+        live.buffer.history.append('older prompt')
+        live.buffer.insert('unsent draft')
+        live.buffer.recall(backwards=True)
+        live.edit_queue_entry(entry)
+        live.discard(entry)
+        assert live.buffer.text == 'queued\nolder prompt'
+        assert live.buffer.history[-1] == 'unsent draft'
+
+
+async def test_answering_a_question_drops_the_draft_suggestions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / 'notes.md').touch()
+    monkeypatch.chdir(tmp_path)
+    async with editor() as (live, _, _):
+        live.questions.preference = lambda: 'ask'
+        responses: list[AskUserResponse] = []
+
+        async def ask() -> None:
+            responses.append(await live.questions.ask(question_request()))
+
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(ask)
+            await anyio.wait_all_tasks_blocked()
+            for key in 'look at @no':
+                live.feed(key)
+            await popup_shows(live, 'notes.md')
+            live.feed('enter')
+            await anyio.lowlevel.checkpoint()
+            live.feed('a')
+        assert responses[0].answers[0].custom_answer == 'look at @no'
+        assert 'notes.md' not in Text.from_ansi('\n'.join(live.frame())).plain
+
+
+@pytest.mark.parametrize('height', [6, 8, 10])
+async def test_routing_takes_over_a_short_composer(height: int) -> None:
+    async with editor() as (live, _, _):
+        live.console.size = (80, height)
+        responses: list[AskUserResponse] = []
+
+        async def ask() -> None:
+            responses.append(await live.questions.ask(question_request()))
+
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(ask)
+            await anyio.wait_all_tasks_blocked()
+            live.buffer.replace('draft')
+            live.feed('enter')
+            assert live.questions.routing
+            shown = Text.from_ansi('\n'.join(live.frame())).plain
+            assert 'a Answer this question' in shown and 'r Remember my choice' in shown
+            live.questions.submit(None)
+        assert responses[0].cancelled
+
+
+async def test_routing_keys_wait_below_six_rows() -> None:
+    async with editor() as (live, _, _):
+        responses: list[AskUserResponse] = []
+
+        async def ask() -> None:
+            responses.append(await live.questions.ask(question_request()))
+
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(ask)
+            await anyio.wait_all_tasks_blocked()
+            live.buffer.replace('draft')
+            live.feed('enter')
+            await anyio.lowlevel.checkpoint()
+            live.console.size = (80, 5)
+            live.feed('a')
+            assert not live.questions.routing and not responses
+            assert live.notice.startswith('Enlarge the terminal')
+            live.questions.submit(None)
+        assert responses[0].cancelled
