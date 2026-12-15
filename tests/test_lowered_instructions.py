@@ -749,6 +749,13 @@ async def test_a_run_recorded_before_the_relay_leaves_a_wrapped_containers_lower
             lambda: WrapperCapability[None](_children_with_instructions()).with_authority('user'), id='lowered_wrapper'
         ),
         pytest.param(lambda: WrapperCapability[None](_children_with_instructions()), id='unlowered_wrapper'),
+        # The two lowerings can't be told apart afterwards, so this shape takes the new path even for an old recording.
+        pytest.param(
+            lambda: WrapperCapability[None](_children_with_instructions().with_authority('user')).with_authority(
+                'user'
+            ),
+            id='lowered_wrapper_over_lowered_container',
+        ),
     ],
 )
 async def test_a_run_recorded_before_the_relay_isnt_asked_about_a_wrapper_that_relayed_then_too(
