@@ -45,7 +45,7 @@ def run_code_model(code: str) -> FunctionModel:
 def lookup_agents(
     name: str, durability: AbstractCapability[object], model: Model
 ) -> tuple[Agent[object, str], Agent[object, str], list[str]]:
-    """Two deploys of an agent whose `model` calls `lookup(key='a')`; two deploys of an agent calling `lookup(key='a')`, the second giving `lookup` a defaulted parameter."""
+    """Two deploys of an agent whose `model` calls `lookup(key='a')`, the second giving `lookup` a defaulted parameter."""
     calls: list[str] = []
     before, after = FunctionToolset[object](id='tools'), FunctionToolset[object](id='tools')
 
