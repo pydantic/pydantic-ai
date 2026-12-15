@@ -65,7 +65,12 @@ from pydantic_ai_pax.builtin_plugins.web.protocol import (
 )
 from pydantic_ai_pax.builtin_plugins.web.service import WebService
 from pydantic_ai_pax.builtin_plugins.web.workspace_tools import SessionAnswer, WorkspaceTools, summarize
-from pydantic_ai_pax.builtin_plugins.web.workspaces import checkouts, open_workspace, required_workspaces
+from pydantic_ai_pax.builtin_plugins.web.workspaces import (
+    checkouts,
+    open_workspace,
+    required_workspaces,
+    workspace_session,
+)
 from pydantic_ai_pax.builtin_plugins.workspaces import Workspace, Workspaces, WorktreeKind
 from pydantic_ai_pax.config import PluginSettings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
@@ -926,6 +931,14 @@ async def test_the_pages_dialogs_are_not_a_sessions(tmp_path: Path, repository: 
             service.hub.publish(DialogClosed(id='settings'))
             service.hub.publish(SessionsChanged())
             assert isinstance(await anext(messages), SessionsChanged)
+
+
+async def test_an_unknown_workspace_keeps_no_lock(tmp_path: Path) -> None:
+    """Not a VCR test: no model runs; the plugin's own lookup refuses the workspace."""
+    async with parent(tmp_path) as made:
+        with pytest.raises(LookupError, match="No workspace 'nope'"):
+            await workspace_session(made.service, 'nope', start=False)
+        assert not made.service.workspace_locks
 
 
 async def test_without_the_workspaces_plugin(tmp_path: Path) -> None:
