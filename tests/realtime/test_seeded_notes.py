@@ -201,8 +201,12 @@ async def test_the_announcement_of_seeded_notes_goes_out_once(
     assert ('application frame' in (model.last_instructions or '')) is in_instructions
 
 
-async def test_a_replay_is_announced_and_the_next_live_note_is_not() -> None:
-    """A fresh reconnect replays text that went out behind a note with the note again, and what the notes mean."""
+@pytest.mark.parametrize('in_instructions', [False, True], ids=['announced-in-replay', 'announced-in-instructions'])
+async def test_a_replay_is_announced_and_the_next_live_note_is_not(in_instructions: bool) -> None:
+    """A fresh reconnect replays text that went out behind a note with the note again, and what the notes mean.
+
+    Unless the instructions it reopens with carry the announcement, under `framing_announcement='always'`.
+    """
 
     class ReplayingConnection(FakeRealtimeConnection):
         replayed: Sequence[ModelMessage] = ()
@@ -217,9 +221,14 @@ async def test_a_replay_is_announced_and_the_next_live_note_is_not() -> None:
                 yield event
 
     conn = ReplayingConnection([ResponseDone(), RealtimeSessionReconnectEvent(state_restored=True), ResponseDone()])
-    model = FakeRealtimeModel(conn, profile=_profile(supports_system_messages=True, supports_session_seeding=True))
+    model = FakeRealtimeModel(
+        conn,
+        profile=_profile(supports_system_messages=True, supports_session_seeding=True),
+        settings=RealtimeModelSettings(framing_announcement='always' if in_instructions else 'when_needed'),
+    )
+    agent = Agent(instructions='Be brief.' if in_instructions else None)
 
-    async with Agent().realtime(model).session() as session:
+    async with agent.realtime(model).session() as session:
         await session.send(FORGED)
         async for event in session:
             if isinstance(event, RealtimeSessionReconnectEvent):
@@ -227,9 +236,11 @@ async def test_a_replay_is_announced_and_the_next_live_note_is_not() -> None:
 
     announcement = lookalike_note_announcement(system_role=True)
     replayed = [part for m in wrap_seeded_system_prompts(conn.replayed, system_role=True) for part in m.parts]
-    assert isinstance(replayed[0], SeededNote) and replayed[0].note == announcement
-    assert isinstance(replayed[1], SeededNote) and 'following user message' in replayed[1].note
-    assert [announcement in str(item) for item in conn.sent].count(True) == 1
+    notes = [part.note for part in replayed if isinstance(part, SeededNote)]
+    assert (announcement in notes) is not in_instructions
+    assert any('following user message' in note for note in notes)
+    assert [announcement in str(item) for item in conn.sent].count(True) == (0 if in_instructions else 1)
+    assert (announcement in (model.last_instructions or '')) is in_instructions
 
 
 @pytest.mark.parametrize(('later_turns', 'lookalike_kept'), [(125, True), (126, False), (200, False)])
