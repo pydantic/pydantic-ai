@@ -475,9 +475,21 @@ def test_theme_slots_match_the_terminal() -> None:
     assert constants['DIFF_TINT'] == terminal_theme._DIFF_TINT  # pyright: ignore[reportPrivateUsage]
 
 
-def test_a_failed_turn(make_web: 'MakeWeb') -> None:
+@pytest.mark.parametrize(
+    ('raised', 'shown'),
+    [
+        ('model unavailable', 'model unavailable'),
+        (
+            "Client failed to connect: Illegal header value b'Bearer malformedVALUE9f3a2b'",
+            "Client failed to connect: Illegal header value '[redacted]'",
+        ),
+    ],
+)
+def test_a_failed_turn(make_web: 'MakeWeb', raised: str, shown: str) -> None:
+    """The error reaches the page, with a header value the transport rejected and echoed redacted."""
+
     async def fail(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
-        raise RuntimeError('model unavailable')
+        raise RuntimeError(raised)
         yield  # pragma: no cover
 
     web_ = make_web(Agent(FunctionModel(stream_function=fail), deps_type=type(None)))
@@ -488,7 +500,7 @@ def test_a_failed_turn(make_web: 'MakeWeb') -> None:
         running = web_.run()
         web_.post('/api/input', {'text': 'try'})
         end = receive_until(socket, TurnEnded)[1]
-        assert (end.outcome, end.error, end.usage) == ('failed', 'model unavailable', None)
+        assert (end.outcome, end.error, end.usage) == ('failed', shown, None)
         web_.post('/api/input', {'text': '/exit'})
         running.result(timeout=10)
 
@@ -2072,6 +2084,31 @@ async def test_a_server_beyond_loopback_warns(tmp_path: Path, monkeypatch: pytes
     assert started.startswith('Web UI running at http://[fd00::5]:4321/?token=')
     assert started.endswith('Other machines can reach it: keep the link private.')
     assert served == [('fd00::5', frozenset({'127.0.0.1:4321', 'localhost:4321', '[::1]:4321', '[fd00::5]:4321'}))]
+    await shell.loader.close('exit')
+
+
+async def test_a_launcher_on_loopback_does_not_warn(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Not a VCR test: the command and its warning make no model request."""
+
+    class Served:
+        port = 4321
+
+        @classmethod
+        def serve(cls, app: Callable[[int], ASGIApp], *, host: str, port: int) -> 'Served':
+            return cls()
+
+        async def stop(self) -> None:
+            pass
+
+    monkeypatch.setattr(web, 'WebServer', Served)
+    shell = web_shell(tmp_path, {'host': '[fd00::5]', 'open_browser': False, 'ask_user': False})
+    await shell.loader.load_all()
+    [plugin] = [e.loaded.plugin for e in shell.loader.entries() if e.name == 'web' and e.loaded]
+    assert isinstance(plugin, WebPlugin)
+    plugin.listen = '127.0.0.1'
+    assert (
+        await shell.commands.execute_async('/web') == 'Web UI running at http://127.0.0.1:4321/?token=' + plugin.token
+    )
     await shell.loader.close('exit')
 
 

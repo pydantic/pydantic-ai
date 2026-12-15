@@ -465,3 +465,34 @@ def test_rows_keep_unpainted_end_and_cursor_newline_structure() -> None:
 
     on_newline = PromptBuffer(text='ab\ncd', cursor=2)
     assert on_newline.rows(width=10, limit=4) == ['ab\x1b[7m \x1b[27m', 'cd']
+
+
+@pytest.mark.parametrize(('key', 'start', 'cursor'), [('alt-b', 7, 4), ('alt-f', 0, 3)])
+def test_word_moves_stop_at_newlines(key: str, start: int, cursor: int) -> None:
+    buffer = PromptBuffer()
+    buffer.replace('one\ntwo')
+    buffer.cursor = start
+    buffer.edit(key)
+    assert buffer.cursor == cursor
+
+
+@pytest.mark.parametrize(('text', 'width', 'painted'), [('\u754c', 1, '\u754c'), ('\t', 2, '    ')])
+def test_rows_put_a_char_wider_than_the_row_on_the_first_row(text: str, width: int, painted: str) -> None:
+    buffer = PromptBuffer()
+    buffer.replace(text)
+    assert buffer.rows(width=width, limit=5)[0] == painted
+
+
+def test_cursor_on_a_combining_mark_is_visible() -> None:
+    buffer = PromptBuffer()
+    buffer.replace('e\u0301')
+    buffer.edit('left')
+    (row,) = buffer.rows(width=10, limit=1)
+    assert visible_length(row.split('\x1b[7m', 1)[1].split('\x1b[27m', 1)[0]) == 1
+
+
+def test_reset_ends_a_recall_walk() -> None:
+    buffer = PromptBuffer(history=['earlier'])
+    buffer.recall(backwards=True)
+    buffer.reset()
+    assert buffer.history_index is None

@@ -4,6 +4,7 @@ import hashlib
 import io
 import json
 import os
+import socket
 import sys
 from functools import partial
 from pathlib import Path
@@ -39,7 +40,7 @@ from pydantic_ai_pax.ui.menus import text_editor
 from pydantic_ai_pax.ui.menus.dialogs import TerminalDialogs
 from pydantic_ai_pax.ui.menus.text_editor import editor_command
 from tests._timeouts import READINESS_WAIT_TIMEOUT
-from tests.pax.dialog_script import Back, Pick, ScriptedDialogs, Type
+from tests.pax.dialog_script import Back, Finish, Pick, ScriptedDialogs, Type
 from tests.pax.menu_script import Script, pick, typed
 from tests.pax.planted_programs import plant_programs, which_in_working_directory
 
@@ -92,6 +93,23 @@ async def test_install_stdio_through_the_form(tmp_path: Path) -> None:
         type='stdio', command='uvx', args=['my-server'], env={'TOKEN': '$MY_TOKEN'}
     )
     assert '! files' in await command([]), 'MY_TOKEN is not set'
+
+
+async def test_a_failed_oauth_sign_in_hides_a_rejected_header_value(tmp_path: Path) -> None:
+    """The transport echoes the header value it rejects; `/mcp auth` and the menu's sign-in report without it.
+
+    Not a VCR test: the transport fails locally, before any model request.
+    """
+    command, store = make(tmp_path)
+    with socket.socket() as listener:
+        listener.bind(('127.0.0.1', 0))
+        listener.listen()
+        url = HttpUrl(f'http://127.0.0.1:{listener.getsockname()[1]}/mcp')
+        store.put('oa', HTTPServer(type='http', url=url, headers={'X-Api-Key': 'malformedVALUE9f3a2b\n'}, auth='oauth'))
+        message = await command.run(['auth', 'oa'], dialogs=ScriptedDialogs([Finish()]), editor=None)
+    assert message.startswith('Could not sign in to oa: ')
+    assert 'malformedVALUE9f3a2b' not in message
+    assert "Illegal header value '[redacted]'" in message
 
 
 async def test_install_remote_with_type_swap_and_oauth(tmp_path: Path) -> None:
@@ -433,6 +451,7 @@ async def test_project_file_trust(tmp_path: Path) -> None:
 
     project.write_text('{"servers": {"bad_name": {}}}')
     store.trust(project)
+    assert store.trust_state(project) == 'trusted', 'accepted bytes declaring no valid servers run nothing'
     with pytest.raises(ValueError, match=r'mcp_servers.json'):
         await command([])
     project.unlink()
@@ -521,7 +540,7 @@ def test_trust_is_all_or_nothing_when_one_file_is_a_symlink(tmp_path: Path) -> N
     elsewhere.write_text('{"mcpServers": {}}')
     claude = tmp_path / 'repo' / CLAUDE_MCP_FILE
     claude.symlink_to(elsewhere)
-    with pytest.raises(ValueError, match=r'\.mcp\.json: a symlink'):
+    with pytest.raises(ValueError, match=r'\.mcp\.json: A symlink'):
         store.trust(*store.project_files())
     assert store.load().trusted_projects == {}
 
