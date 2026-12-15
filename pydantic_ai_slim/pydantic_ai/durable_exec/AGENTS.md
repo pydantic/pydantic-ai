@@ -71,7 +71,14 @@ recovery waits again).
 Override the private `_patched(patch_id)` with the engine's versioning when it replays container code: a
 change that adds or removes durable units asks it through `replay_patched(ctx, patch_id)` from the internal
 `durable_exec/_patches.py`, so a run recorded before the change keeps its old path on replay. An engine with
-no deterministic way to tell a run recorded before the change apart keeps the base answer, `True`. Where each
+no deterministic way to tell a run recorded before the change apart keeps the base answer, `True`.
+
+A capability whose `for_run` asks a patch declares it in `DurableTraits.replay_patches`: the run asks each
+declared patch once, in `apply` order, before the `for_run` gather, so the first ask comes at the same point on
+every execution and never races another durable unit. Declare only patches first asked at the start of a run, or
+new ones: moving an already-released patch that is asked later in a run there changes where recorded runs asked
+it, so it needs its own change, tested against a run recorded before it. Leaves a capability function or a
+`DynamicCapability` returns aren't known before `for_run`, so their patches aren't asked up front. Where each
 engine stands:
 
 - Temporal answers with `workflow.patched`, and DBOS with `DBOS.patch_async` (`dbos/_function_toolset.py`'s

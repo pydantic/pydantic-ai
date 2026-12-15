@@ -398,6 +398,14 @@ The handler runs in a durable unit that a history recorded before the event exis
 with a patch primitive (Temporal, DBOS) dispatch the event only where it is set. The event is yielded either way.
 """
 
+MODEL_FALLBACK_STREAMED_JUDGING_PATCH = 'pydantic_ai:model_fallback_judges_streamed_responses'
+"""Patch ID marking durable histories in which `ModelFallback`'s response handlers judge a streamed response.
+
+A streamed response they reject is followed by another attempt in a durable unit that a history recorded while
+`ModelFallback` accepted streamed responses as is doesn't have, so engines with a patch primitive (Temporal, DBOS)
+only fall back from one where it is set.
+"""
+
 RUN_STREAM_DEFERRED_HANDLERS_PATCH = 'pydantic_ai:run_stream_deferred_handlers'
 """Patch ID marking durable histories in which `run_stream()` gives a deferred tool call it streamed to the handlers.
 
@@ -3203,6 +3211,14 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         stream produced as an `'interrupted'` response.
         """
         return False
+
+    async def _model_fallback_judges_streamed_responses(self) -> bool:
+        """Whether `ModelFallback` falls back from a streamed response its response handlers rejected.
+
+        Asked only once the handlers rejected one. An engine answers `False` for a run it recorded while `ModelFallback`
+        accepted streamed responses as is, so the run replays as recorded.
+        """
+        return True
 
     def _counts_tokens_in_durable_unit(self) -> bool:
         """Whether a count ahead of a request runs in its own durable unit, rather than where the run runs.

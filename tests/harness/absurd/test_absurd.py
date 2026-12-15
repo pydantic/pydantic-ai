@@ -35,7 +35,14 @@ from inline_snapshot import snapshot
 from pydantic import TypeAdapter
 
 from pydantic_ai import Agent, ImageUrl, ToolReturn
-from pydantic_ai.capabilities import AbstractCapability, Capability, DynamicCapability, Toolset, durable_operation
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    Capability,
+    DurableTraits,
+    DynamicCapability,
+    Toolset,
+    durable_operation,
+)
 from pydantic_ai.durable_exec._patches import replay_patched
 from pydantic_ai.durable_exec._toolset import CallToolResult
 from pydantic_ai.exceptions import ModelHTTPError, ModelRateLimitError, ModelRetry, UserError
@@ -1683,13 +1690,27 @@ async def test_a_parallel_input_guard_runs_in_a_unit_of_its_own(absurd: AsyncAbs
 class _AsksReplayPatch(AbstractCapability[None]):
     """Asks whether the run takes a patched path as it starts, as code that adds steps behind a patch would.
 
-    `asks=False` stands in for the code before the patch, which never asked.
+    `asks=False` stands in for the code before the patch, which never asked. `declared=True` declares the patch in
+    `replay_patches` and asks it in `for_run`, as `Coder`'s bundled `Skills` does.
     """
 
     asks: bool = True
     answers: list[bool] | None = None
+    declared: bool = False
+
+    def durable_traits(self) -> DurableTraits:
+        return DurableTraits(replay_patches=('tests:replay_patch',) if self.asks and self.declared else ())
 
     async def before_run(self, ctx: RunContext[None]) -> None:
+        if not self.declared:
+            await self._ask(ctx)
+
+    async def for_run(self, ctx: RunContext[None]) -> AbstractCapability[None]:
+        if self.declared:
+            await self._ask(ctx)
+        return self
+
+    async def _ask(self, ctx: RunContext[None]) -> None:
         if self.asks:
             assert self.answers is not None
             self.answers.append(await replay_patched(ctx, 'tests:replay_patch'))
@@ -1704,17 +1725,20 @@ def _replay_patch_agent(capability: _AsksReplayPatch) -> Agent[None, str]:
     )
 
 
+@pytest.mark.parametrize('declared', [False, True], ids=['asked in before_run', 'declared in replay_patches'])
 @pytest.mark.parametrize(
     'started_with_patch', [True, False], ids=['started with the patch', 'recorded before the patch']
 )
-async def test_replay_patch_answers_from_a_recorded_marker(absurd: AsyncAbsurd, started_with_patch: bool) -> None:
+async def test_replay_patch_answers_from_a_recorded_marker(
+    absurd: AsyncAbsurd, started_with_patch: bool, declared: bool
+) -> None:
     """A task recorded before the patch replays with `False`; one started with it records `True` and replays it.
 
     The task recorded before the patch has its model request checkpointed ahead of where the replay asks, so the
     replay keeps the old path. Either answer is recorded under the patch's own step name, which shifts no other step.
     """
     answers: list[bool] = []
-    capability = _AsksReplayPatch(asks=started_with_patch, answers=answers)
+    capability = _AsksReplayPatch(asks=started_with_patch, answers=answers, declared=declared)
     agent = _replay_patch_agent(capability)
 
     async with running_task_context(absurd, 'patched', max_attempts=3) as ctx:
