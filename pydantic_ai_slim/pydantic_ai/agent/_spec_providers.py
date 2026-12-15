@@ -490,7 +490,7 @@ SPEC_PROVIDERS: tuple[SpecProvider, ...] = (
         names=('claude-agent',),
         module='pydantic_ai.providers.claude_agent',
         attribute='ClaudeAgentProvider',
-        packages=('anthropic', 'httpx2'),
+        packages=('anthropic', 'claude_agent_sdk', 'httpx2'),
         arguments=(
             SpecProviderArgument(
                 name='cli_path',

@@ -18,6 +18,8 @@ from pydantic_ai.profiles.claude_agent import claude_agent_model_profile
 from .anthropic import AnthropicProvider
 
 try:
+    # The sessions module imports the SDK; importing it here too lists it in the agent spec table's packages.
+    import claude_agent_sdk  # noqa: F401  # pyright: ignore[reportUnusedImport]
     import httpx2
     from anthropic import AsyncAnthropic
 
