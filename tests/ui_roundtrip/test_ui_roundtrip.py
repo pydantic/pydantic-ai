@@ -1973,13 +1973,13 @@ async def test_vercel_usage_of_a_message_continued_after_an_approval_keeps_each_
         ]
     )
 
-    def set_usage(result: AgentRunResult[Any]) -> None:
+    def set_usage(result: AgentRunResult[str | DeferredToolRequests]) -> None:
         # Runs before the stream sends the run's message metadata, which then reports these instead of estimates.
         for message in result.new_messages():
             if isinstance(message, ModelResponse):
                 message.usage = next(usages)
 
-    async def turn(request: dict[str, Any]) -> dict[str, Any]:
+    async def turn(request: dict[str, object]) -> dict[str, Any]:
         run_input = VercelAIAdapter.build_run_input(json.dumps(request).encode())
         adapter = VercelAIAdapter(agent, run_input, sdk_version=6, include_usage=True)
         encoded = [chunk async for chunk in adapter.encode_stream(adapter.run_stream(on_complete=set_usage))]

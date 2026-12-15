@@ -126,7 +126,7 @@ async def test_usage_is_not_sent_by_default():
 
 
 async def test_usage_reports_the_model_calls_of_the_run():
-    """The run's entry sums the token counts of its model calls, leaves zero counts out, and counts the calls.
+    """The run's entry sums the token counts of its model calls and counts the calls.
 
     The entry is keyed by a token derived from the run's id rather than the id itself, which the stream doesn't send.
     """
