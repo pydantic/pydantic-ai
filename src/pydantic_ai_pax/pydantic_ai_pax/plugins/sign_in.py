@@ -106,7 +106,8 @@ def older_auth(data: object, *, field: str = 'auth', values: Mapping[object, str
     """For a settings model's `mode='before'` validator: read the sign-in choice an older build saved as `auth`.
 
     Older builds saved it under `field`, as one of `values`' keys or, with `key`, as the key reference that field now
-    holds. An `auth` saved alongside `field` wins. The next save writes the current shape.
+    holds. This build never writes `field`, so one saved beside `auth` is an older build's later choice and wins. The
+    next save writes the current shape.
     """
     if not isinstance(data, dict):  # pragma: no cover -- settings are always JSON objects; Pydantic rejects the rest.
         return data
@@ -116,7 +117,7 @@ def older_auth(data: object, *, field: str = 'auth', values: Mapping[object, str
         if key is not None and not isinstance(value, str | None):
             saved |= {'auth': 'key', key: value}
         else:
-            saved.setdefault('auth', next((new for old, new in values.items() if old == value), value))
+            saved['auth'] = next((new for old, new in values.items() if old == value), value)
     return saved
 
 

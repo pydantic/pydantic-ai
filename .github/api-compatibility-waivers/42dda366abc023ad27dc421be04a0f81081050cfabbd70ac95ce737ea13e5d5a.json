@@ -1,0 +1,5 @@
+{
+  "against": "v2.81.0",
+  "reason": "Pax pre-V1: the retired `compaction-background` feature is no longer supported, so every build ignores the `background_compaction` and `background_start` that older builds saved with it, and keeps them for those builds (#15401). `integration-auth` is added for the shared integration `auth` field (#18090); additions alone need no waiver.",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/18277"
+}

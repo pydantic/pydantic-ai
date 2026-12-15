@@ -2004,24 +2004,24 @@ async def test_automatic_sign_in_saved_by_older_builds_means_the_browser(
             'day_ai',
             DayAISettings,
             {'auth': {'name': 'DAY_TEAM'}},
-            {'auth': 'key', 'key': KeyReference(name='DAY_TEAM')},
+            {'auth': 'key', 'key': {'name': 'DAY_TEAM'}},
         ),
         ('ordinal', OrdinalSettings, {'sign_in': 'environment'}, {'auth': 'environment'}),
         ('github', GitHubSettings, {'login': 'key'}, {'auth': 'key'}),
-        ('github', GitHubSettings, {'login': 'gh', 'auth': 'key'}, {'auth': 'key'}),
+        ('github', GitHubSettings, {'login': 'gh', 'auth': 'key'}, {'auth': 'gh'}),
         ('logfire_mcp', LogfireMCPSettings, {'oauth': False}, {'auth': 'key'}),
         ('logfire_mcp', LogfireMCPSettings, {'oauth': True}, {'auth': 'browser'}),
     ],
 )
 def test_auth_choices_older_builds_saved_load_as_auth(
-    name: str, model: type[BaseModel], previous: dict[str, JsonValue], loaded: dict[str, object]
+    name: str, model: type[BaseModel], previous: dict[str, JsonValue], loaded: dict[str, JsonValue]
 ) -> None:
     """Every integration reads its sign-in choice from `auth`; the field names and values older builds saved still load.
 
     Not a VCR test: settings validation makes no model request.
     """
     settings = PluginHost[None](name=name, console=Console(), settings=previous).settings(model)
-    assert {field: getattr(settings, field) for field in loaded} == loaded
+    assert settings.model_dump(mode='json', include=set(loaded)) == loaded
 
 
 async def test_a_workspace_kind_keeps_the_model_older_builds_saved() -> None:
