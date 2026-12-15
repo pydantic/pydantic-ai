@@ -271,7 +271,7 @@ To let the users of an open-source or local app run it on their own ChatGPT plan
 | `UseThreadExecutor` | Runs sync tools and other sync callbacks in a custom `Executor`, e.g. a bounded pool in a long-running server | No |
 | `IncludeToolReturnSchemas` | Sends tool return-type schemas to the model, natively where supported, otherwise in the tool description | Yes |
 | `SetToolMetadata` | Merges metadata onto selected tools for other capabilities or custom logic to read | Yes |
-| `Instrumentation` | OpenTelemetry spans for the run, each model request and each tool call | Yes |
+| `Instrumentation` | OpenTelemetry spans for the run, each model request, each tool call and each workspace call | Yes |
 | `XSearch` | Search over X posts; native on xAI models only, so on other models set `fallback_subagent_model` to an xAI model | Yes |
 | `NativeCompaction` | Compacts history on request with the serving model's own compaction API | Yes |
 | `CompactionThreshold` | Requests compaction (reason `'threshold'`) before an attempt whose estimated size passes `fraction` of the serving model's window (default 0.85) or `tokens`; pair it with a handler like `NativeCompaction` | Yes |

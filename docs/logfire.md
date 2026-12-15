@@ -603,7 +603,7 @@ Usage is recorded under `pydantic_ai.decision.usage.*` rather than `gen_ai.usage
 
 ### Workspace spans
 
-An instrumented run traces each call a tool or hook makes on its [workspace](workspace.md) as a `workspace {operation}` span: `run`, `read_bytes`, `write_bytes`, `stat`, `list_dir`, `make_dir`, `remove`, `exists` or `realpath`. Text helpers such as `read_text` show as the call they make, and `move` and `copy` show as the file calls they make when the backend has no native move or copy. Wrappers such as `ReadOnlyWorkspace` add no spans of their own, and on a backend that only runs commands, the shell commands behind a file call are not traced separately.
+An instrumented run traces each call a tool or hook makes on its [workspace](workspace.md) as a `workspace {operation}` span: `run`, `read_bytes`, `write_bytes`, `stat`, `list_dir`, `make_dir`, `remove`, `exists` or `realpath`. Text helpers such as `read_text` show as the call they make, and `move` and `copy` show as the file calls they make when the backend has no native move or copy. A `run` with `cwd` shows the `stat` that checks the directory as a child span. Wrappers such as `ReadOnlyWorkspace` add no spans of their own, and on a backend that only runs commands, the shell commands behind a file call are not traced separately.
 
 The span goes on the tracer of the run that made the call, also when several runs share one workspace. A call made outside a run, such as on [`result.workspace`][pydantic_ai.run.AgentRunResult.workspace] after it, or before `wrap_run` starts the run, is not traced. Under [Temporal](durable_execution/temporal.md), a call is traced in the activity that runs it, and replaying the workflow doesn't trace it again.
 
