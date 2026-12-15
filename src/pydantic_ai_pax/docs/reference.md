@@ -161,7 +161,7 @@ Change these with `/set KEY VALUE`, or open `/set` to browse them. See
 | `NO_COLOR` | Also skips the splash |
 | `PAX_BLEEDING_URL` | Where the `main` update channel looks for builds; see [Updating](#updating) (falls back to `CLAI_BLEEDING_URL`) |
 | `PYTHON_DOTENV_DISABLED` | `1` turns off `.env` loading; see [Environment variables](#environment-variables) |
-| `XDG_CONFIG_HOME` | Moves Pax's folder to `$XDG_CONFIG_HOME/pydantic-ai-pax/` (default `~/.config/pydantic-ai-pax/`) |
+| `XDG_CONFIG_HOME` | Moves Pax's folder to `$XDG_CONFIG_HOME/pydantic-ai-pax/` (default `~/.config/pydantic-ai-pax/`); an empty or relative value is ignored |
 | `VISUAL`, `EDITOR` | The editor `/system_prompt` and other text fields open. On Windows only `/mcp` **JSON Configuration** reads them. Write the value as in a POSIX shell, except that a backslash in a path is kept (`C:\Tools\ed.exe --wait`). Quote a path with spaces. A UNC path (`\\server\share\ed.exe`) works only in single quotes |
 | `BROWSER` | The command sign-ins open their page with, instead of the system's browser, as Python's [`webbrowser`](https://docs.python.org/3/library/webbrowser.html) reads it. On Windows, sign-ins Pax opens itself, such as Logfire's, take a program named without a folder, such as `firefox` or `C:firefox`, from absolute `PATH` directories other than Pax's working directory, and try only the first browser: Pax shows the link if that fails. An MCP server or plugin sign-in through FastMCP starts it without that lookup, and stops when any browser `webbrowser` could try is a program named without a folder, such as `firefox` or `C:firefox`, and its file is in the folder Pax runs in |
 | `LOGFIRE_TOKEN` | A Logfire write token for the `observability` plugin; see [Telemetry](#telemetry-and-references) |
@@ -985,8 +985,9 @@ before the prompt opens.
 To remove a model you no longer use, highlight it and press **Ctrl+D** or
 **Delete**, then confirm **Delete model**. This removes it from the saved list and
 Tab completion and deletes its per-model settings. Provider credentials are kept.
-The current model and saved default cannot be deleted. Select another model first,
-or use `/set model NAME` to change the saved default. **Keep model** or Esc cancels
+The current model, the saved default, and a model `sessions.naming_model` or
+`run.decision_model` names cannot be deleted. Select another model first, or change
+the setting with `/set KEY VALUE`. **Keep model** or Esc cancels
 without changing anything.
 
 `/model add` opens a searchable provider list, then a model picker for that provider.
@@ -1490,8 +1491,8 @@ picker, under **Fallback chains** below your models (`/model chains` opens it th
   saves it. Enter on a model does nothing. Esc leaves without saving.
 - **Enter** on `chain:NAME` selects it, like any model; `/model chain:NAME` does too.
 - **Ctrl+E** changes a chain's models, **Ctrl+R** renames it, and **Ctrl+D** deletes
-  it, after asking. The model you are using, or your saved default, cannot be renamed
-  or deleted.
+  it, after asking. The model you are using, your saved default, or a chain
+  `sessions.naming_model` names cannot be renamed or deleted.
 
 Outside a turn, such as when compacting a conversation or naming a session, a chain or
 `@*` also moves on when a model refuses a request. A turn streams its responses, and so
@@ -1760,10 +1761,10 @@ hooks are active, without adding a row to the input area. The animation uses the
 cycle and disappears when work finishes, fails, or is cancelled. It is not part
 of your draft or submitted message. Pax starts compact, below what your shell already
 printed, and grows with the session as output arrives. Until then the terminal keeps its
-own scrolling and text selection, and Ctrl+L forgets the transcript but leaves your
-shell's output above it. A slash command or `!` command run between turns prints the
-conversation so far into the terminal's scrollback, where it stays even after `/clear` or
-`/resume`, and the compact editor comes back below the command's output. Once the
+own scrolling and text selection, and Ctrl+L, `/clear`, and `/resume` clear the screen, your
+shell's output on it included. A slash command or `!` command run between turns prints the
+conversation so far into the terminal's scrollback, where what has scrolled off the screen stays,
+and the compact editor comes back below the command's output. Once the
 session fills the terminal, you change the terminal's width or make it shorter, or a
 command, menu, or question takes over the editor during a turn, or you press Ctrl+O while
 command output is already in the terminal's scrollback, the editor sits below a Termflow live
@@ -2785,16 +2786,17 @@ not the filesystem the file tools act on there.
   replace the content of.
 - **Read-only:** `read_file` registered but `write_file` missing, `read_only`,
   `read_only_patterns` set, a `ToolGuardrail`, `ToolCallJudge`, or `Permissions`
-  ask/deny rule (without a `command` filter) that checks or hides `write_file`,
+  ask/deny rule, managed or not (without a `command` filter), that checks or hides `write_file`,
   `edit_file`, `create_directory`, `shell`, or `run_code`, or an
   `.approval_required()` wrapper gating one of those writing tools without
   `read_file`. Any bound `Permissions` in `read-only` mode (the session's,
   the agent's own, or a plugin's) also mounts it read-only for that run, and so does
   one with protected paths outside `full`, such as the session's under `auto`,
-  since `pathlib` could change Pax's settings without asking.
+  since `pathlib` could change Pax's settings without asking, and one whose
+  `max_mode` is a function, which could tighten it before the turn ends.
 - **Not mounted:** no `read_file`, `allowed_patterns` or `denied_patterns`, a
-  `ToolGuardrail`, `ToolCallJudge`, or `Permissions` ask/deny rule (without a
-  `command` filter) that may check or hide `read_file`, an `.approval_required()`
+  `ToolGuardrail`, `ToolCallJudge`, or `Permissions` ask/deny rule, managed or
+  not (without a `command` filter), that may check or hide `read_file`, an `.approval_required()`
   wrapper around a toolset containing `read_file`, no `FileSystem`, more than
   one, a supplied agent that does not expose its capabilities, or a plugin that
   adds a capability function or `DynamicCapability` (which could supply one at
@@ -2811,7 +2813,9 @@ not the filesystem the file tools act on there.
 While the model writes:
 
 - **Eager execution** runs each complete statement as soon as it has streamed,
-  so a slow `shell` build or test starts before the snippet is finished.
+  so a slow `shell` build or test starts before the snippet is finished. A
+  managed `Permissions` ask or deny rule that may select `run_code` turns it
+  and speculation off, so no nested call runs before `run_code` is checked.
 - **Speculation**, only while its switch is on, starts `list_files`, `read_file`, `grep`,
   `search_pax_docs`, and `read_pax_docs` calls whose arguments are all literals the
   moment their line has streamed. Only these
@@ -3556,8 +3560,7 @@ workspace is another folder, such as an ACP session's or an `--agent` agent's ow
 non-local workspace, or a `Skills` you combine with `coder`'s, keeps the launch
 directory's folders.
 
-Folders that do not exist are skipped. Skills need a local workspace, so they
-are off on Windows. The model sees each skill's name and
+Folders that do not exist are skipped. The model sees each skill's name and
 description and loads the instructions it needs, which tell it the skill's
 directory so it can follow references to `scripts/` or `references/`. Without
 any skills, nothing is added to the prompt and the model gets no extra tool.
@@ -3999,12 +4002,23 @@ your next prompt, before switching conversations, or when the session closes.
 A [sandbox](#sandboxes-workspace) run reads its saved trust there too, and stops
 if it is still locked out.
 
-An interrupted session is marked `!`. If a process died mid-run, resume loads its
-newest available step checkpoint and warns you to inspect external effects. A
-completed tool in a partially completed parallel batch may still have no saved
-result. An older settled checkpoint does not undo later file writes or commands.
-There is no automatic tool replay, side-effect deduplication, workspace rollback,
-or restoration of arbitrary plugin state.
+An interrupted session is marked `!`. If Pax exited, closed the session, or
+crashed while waiting on a permission approval or `ask_user_question` prompt and every call in the paused
+batch was still pending, resuming it (`/resume`, `--resume`, `--continue`, or
+reopening in the web UI) in the folder it paused in continues the paused turn:
+questions are asked again, and approvals are checked again under the current
+permissions, so one the current mode or rules allow runs without asking.
+The continued turn starts at once; interrupting it (Esc, Ctrl+C) declines the
+pause, so it is not asked again. An unattended resume with a new prompt (such
+as headless `--resume`) denies or fails the pending calls instead. Continuing
+it in another folder loads it as an interrupted turn. In a mixed batch where a
+sibling tool already ran, no checkpoint is saved and resume instead loads the
+newest available step checkpoint as an interrupted turn, warning you to
+inspect external effects. A completed tool in a partially completed parallel
+batch may still have no saved result. An older settled checkpoint does not
+undo later file writes or commands. There is no automatic tool replay,
+side-effect deduplication, workspace rollback, or restoration of arbitrary
+plugin state.
 
 Deletion removes the conversation and associated run records in the same SQLite
 transaction. Shared content-addressed media is retained; deletion is not secure

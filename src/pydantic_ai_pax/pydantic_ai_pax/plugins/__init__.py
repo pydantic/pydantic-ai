@@ -461,6 +461,16 @@ class PluginCatalog(Protocol):
         ...
 
 
+def enabled_settings(plugins: PluginCatalog | None, name: str, model: type[ModelT]) -> ModelT | None:
+    """The saved settings of plugin `name` while it is on, as `model`, for another plugin; `None` while it is off."""
+    rows = plugins.listing() if plugins is not None else []
+    row = next((row for row in rows if row.name == name and row.status == 'on'), None)
+    if row is None or row.settings is None:
+        return None
+    # Validated again rather than checked with `isinstance`: `/plugins reload` makes a new settings class.
+    return model.model_validate(row.settings.model_dump())
+
+
 @dataclass(frozen=True, kw_only=True)
 class QueuedInput:
     """One input waiting for a live session's running turn or command to end, as its prompt shows it queued."""
@@ -1039,7 +1049,7 @@ class TurnStart:
 
     text: str
     automated: bool = False
-    """Whether an internal wake-up started this turn (such as a task report) rather than a user prompt."""
+    """Whether no user prompt started this turn: an internal wake-up (such as a task report), or the continuation of a pending approval or question a resumed session left waiting."""
     cancelled: bool = False
     cancel_reason: str | None = None
 
@@ -1236,6 +1246,14 @@ class ComposerAnswerer(Protocol):
     ) -> AskUserResponse | None: ...
 
 
+def _no_shell(plugin: str) -> RuntimeError:
+    return RuntimeError(f'Plugin {plugin!r} has no shell to run a prompt in.')
+
+
+def _no_prompt(plugin: str) -> RuntimeError:
+    return RuntimeError(f'Plugin {plugin!r} has no prompt to enter input at.')
+
+
 class PluginHost(Generic[DepsT]):
     """What Pax gives a plugin to talk to: the terminal, the conversation, and its saved settings.
 
@@ -1398,7 +1416,7 @@ class PluginHost(Generic[DepsT]):
         with no shell to run it, such as in a test, unless the host was built with `submit_prompt=`.
         """
         if self._submit_prompt is None:
-            raise RuntimeError(f'Plugin {self.name!r} has no shell to run a prompt in.')
+            raise _no_shell(self.name)
         self._submit_prompt(text)
 
     def transcript_blocks(self) -> Sequence[TranscriptBlock]:
@@ -1435,7 +1453,7 @@ class PluginHost(Generic[DepsT]):
         which take no images, or when the images would exceed the 32 MiB that may wait to be sent.
         """
         if self._send_input is None:
-            raise RuntimeError(f'Plugin {self.name!r} has no prompt to enter input at.')
+            raise _no_prompt(self.name)
         self._send_input(text, images)
 
     @property

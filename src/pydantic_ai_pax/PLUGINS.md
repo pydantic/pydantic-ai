@@ -1639,7 +1639,10 @@ hold a parent's `RunContext` or call its event emitter after that run has ended;
 background reports go through the task owner's currently attached parent queue.
 When a direct background child finishes while the interactive stock CLI is idle,
 the shell starts an automated continuation with no user message. Its `turn_start`
-and `turn_end` hooks receive empty text. The editor preserves drafts and gives
+and `turn_end` hooks receive empty text. Resuming a session that stopped at a
+pending approval or question likewise continues it in a no-prompt turn (a question is asked again; an approval
+is checked again under the current permissions), so that
+turn also reports `automated=True` with empty text. The editor preserves drafts and gives
 queued user input priority. Reports arriving during a run stay on its native queue.
 
 Saved settings that need features absent from this build use defaults; see
@@ -1748,7 +1751,9 @@ can search what compaction dropped from the current conversation only; while `co
 (on by default), another plugin, or a supplied agent already binds `ConversationSearch`, `compaction`
 yields to it via `plugins/compatibility.py` (`YIELDS`), so this setting only takes effect when none of
 those provides it, whatever the strategy. `/plugins disable compaction` turns automatic compaction, `/compact`,
-and its context warning off. Its settings menu edits both triggers as one **Compact at** row (`70%` or `150k`), whose
+and its context warning off. Its `threshold`, `threshold_tokens`, `protected_tokens` and `context_window` also
+bound the web orchestrator's chat, which truncates whatever the `strategy`, and at the defaults while the plugin
+is off (see **Its conversation** under the web plugin). Its settings menu edits both triggers as one **Compact at** row (`70%` or `150k`), whose
 choices are shares of the window labelled with their tokens; bare `/auto-compact` opens that menu in the
 terminal through `host.plugins.edit_settings`, and `/auto-compact 150k` saves `threshold_tokens` and
 `/auto-compact 70%` saves `threshold` and clears `threshold_tokens`, through `host.plugins.save_settings`,
@@ -1939,7 +1944,9 @@ worktree under its repository by the checkout saved with it (`ConversationSummar
 page lists them by project, or all together, in the order they were created
 (`ConversationSummary.created_at`). Archived ones are left out except in its Archived view
 (`GET /api/sessions?include_archived=true`; `POST /api/sessions/ID/archive` and `/unarchive`, and
-`POST /api/sessions/archive` for a branch's or project's sessions at once). A session imported from
+`POST /api/sessions/archive` for a branch's or project's sessions at once). Archiving or deleting one an idle
+live session holds closes it first, even while a browser keeps it; the terminal's, the launch, and the
+default session (the one a page opened or started last), one a page shows, and a busy one, are refused (`LiveEntry.kept`). A session imported from
 Claude Code or Codex carries that agent's name (`source`), shown beside its title.
 
 Under `pax --web`, clicking a session opens it live (`POST /api/sessions/ID/open`, which calls
@@ -2098,7 +2105,8 @@ view. A panel sits on the right, resized by dragging its left edge; the browser 
 one is open and how wide. A page that allows the web UI to frame it shows inside the panel;
 others open in a window beside this one, which follows the panel as its page changes. The page's
 own `Content-Security-Policy` admits frames from `https:` and loopback `http:` pages only.
-Opening a side panel closes the Changes panel or Monty, which use the same column.
+Opening a side panel closes the Changes panel or Monty, which use the same column. The page lists the
+panels of the session it shows (`GET /api/sessions/ID/panels`), each view awaited as that session's.
 
 One menu edits a plugin at a time: while the terminal shows its menu, or an action's dialogs
 are open in the page, other edits to that plugin are refused until it closes. The panel cannot
@@ -2299,8 +2307,8 @@ neither waits for nor cancels it; a later run that prompts the same workspace ta
 | `session_wait(workspace, timeout=300)` | wait, up to an hour, until the turn ends (then its final answer), the session asks something, or an approval first waits for you; also names the other workspaces this run prompted that are still busy |
 | `session_interrupt(workspace)` | stop the running turn |
 | `session_answer(workspace, request, answers=None)` | answer a question request, not an approval (below); no `answers` declines |
-| `sessions_find(query='', project='', older_than_days=None, include_archived=False, limit=50)` | saved sessions of every project, from `host.sessions`, as a table: ID, title (with `(from Claude Code)` or `(from Codex)` for an imported one), project, worktree, last active, archived |
-| `sessions_archive(ids)` | archive them, reporting each one archived and each refused (the current session, running ones) with the reason |
+| `sessions_find(query='', project='', older_than_days=None, include_archived=False, limit=50)` | saved sessions of every project, from `host.sessions`, as a table: ID, title (with `(from Claude Code)` or `(from Codex)` for an imported one), project, worktree, last active, live state (`no` when not live), archived |
+| `sessions_archive(ids)` | archive them, closing an idle live one first as the sidebar does, reporting each one archived and each refused (the current session, busy ones) with the reason |
 | `sessions_unarchive(ids)` | list them again |
 
 **Cleaning up sessions is archiving.** Archiving can be undone, so it needs no confirmation; the
@@ -2333,7 +2341,11 @@ alone, in Pydantic AI's message-history JSON. It survives a reload and a restart
 among the saved sessions or in `/resume`. Every Pax with the web UI has the same chat: each turn
 starts from the file as it is then, which an open page catches up to, and saves it when it ends,
 unless another Pax changed the file meanwhile: that turn then fails and is not kept, rather than
-writing over the other Pax's.
+writing over the other Pax's, and the page shows the other Pax's chat. Saves take a lock beside the file,
+so two Pax processes never both save over the same chat.
+Past the threshold the `compaction` plugin's saved settings set (its defaults while it is off), against
+the context window `/model settings` saved for the model, the orchestrator drops its oldest messages,
+leaving a note in their place, so the file and its context stay bounded.
 A turn the file cannot take fails with the reason; until a save works, this Pax's chat goes on from
 it rather than from the file. That save replaces the file unless another Pax changed it meanwhile,
 in which case the turns not saved are dropped in favour of the file.

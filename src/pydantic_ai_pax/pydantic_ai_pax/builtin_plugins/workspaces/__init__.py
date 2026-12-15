@@ -23,7 +23,7 @@ from pydantic_ai_pax.builtin_plugins.workspaces.kinds import (
 from pydantic_ai_pax.builtin_plugins.workspaces.manager import Workspaces
 from pydantic_ai_pax.builtin_plugins.workspaces.registry import Workspace
 from pydantic_ai_pax.commands import Command
-from pydantic_ai_pax.plugins import Plugin, PluginCatalog, PluginHost
+from pydantic_ai_pax.plugins import Plugin, PluginCatalog, PluginHost, enabled_settings
 from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, ModelFieldSource, Option, SettingsMenu
 
 __all__ = (
@@ -46,12 +46,8 @@ _SUBCOMMANDS = ('list', 'create', 'destroy')
 
 def configured(plugins: PluginCatalog | None) -> Workspaces | None:
     """The registry with the kinds the `workspaces` plugin is configured with, for another plugin; `None` while it is off."""
-    rows = plugins.listing() if plugins is not None else []
-    row = next((row for row in rows if row.name == NAME and row.status == 'on'), None)
-    if row is None or row.settings is None:
-        return None
-    # Validated again rather than checked with `isinstance`: `/plugins reload` makes a new settings class.
-    return Workspaces(kinds=WorkspacesSettings.model_validate(row.settings.model_dump()).kinds)
+    settings = enabled_settings(plugins, NAME, WorkspacesSettings)
+    return None if settings is None else Workspaces(kinds=settings.kinds)
 
 
 def describe(workspace: Workspace) -> str:
