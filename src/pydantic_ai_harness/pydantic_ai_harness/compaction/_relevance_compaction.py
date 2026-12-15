@@ -688,7 +688,8 @@ class RelevanceCompaction(AbstractCapability[AgentDepsT]):
         """Judge every step, concurrently, reusing judgements of the same step under the same task.
 
         One durable operation for the whole set, so a replay reuses the recorded judgements. The judge
-        requests of one compaction count as one request of the run, plus each retry, checked against its limits
+        requests of one compaction count as one request of the run, plus each further request a judge makes, such as
+        a retry, checked against its limits
         like the summary request, and their tokens and cost come back with the judgements, for the compaction's usage.
         The return type keeps the list an earlier version recorded, so a durable run started before it replays.
         """
@@ -702,10 +703,10 @@ class RelevanceCompaction(AbstractCapability[AgentDepsT]):
         usage = RunUsage()
         gate = anyio.Semaphore(self.judge_concurrency)
         error: Exception | None = None
-        retries = 0
+        extra_requests = 0
 
         async def judge(index: int, cancel: anyio.CancelScope) -> None:
-            nonlocal error, retries
+            nonlocal error, extra_requests
             own = RunUsage()
             try:
                 async with gate:
@@ -720,7 +721,7 @@ class RelevanceCompaction(AbstractCapability[AgentDepsT]):
                 return
             finally:
                 usage.incr(own)
-                retries += max(own.requests - 1, 0)
+                extra_requests += max(own.requests - 1, 0)
             answer = result.output
             judgements[index] = _Judgement(answer.needed_verbatim, answer.still_matters, cached=False)
             self._remember(keys[index], (answer.needed_verbatim, answer.still_matters))
@@ -728,10 +729,10 @@ class RelevanceCompaction(AbstractCapability[AgentDepsT]):
         async with anyio.create_task_group() as group:
             for index in pending:
                 group.start_soon(judge, index, group.cancel_scope)
-        # The set counts as one request of the run, plus each retry, and settles like a summary's usage.
+        # The set counts as one request of the run, plus each further request a judge made, and settles like a summary's usage.
         counted = nested_usage(ctx)
         counted.usage.incr(usage)
-        counted.usage.requests = counted.baseline.requests + 1 + retries
+        counted.usage.requests = counted.baseline.requests + 1 + extra_requests
         if error is not None:
             count_failed_nested_usage(ctx, counted)
             raise error
