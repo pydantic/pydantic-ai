@@ -1,6 +1,7 @@
 """A project file's `instructions` before you approve them: sent as the repository's data, not as Pax's own."""
 
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Self
 
 from pydantic_ai.capabilities import AbstractCapability
@@ -9,11 +10,12 @@ from pydantic_ai.messages import (
     DataCapabilityPart,
     ModelRequest,
     ModelResponse,
-    OperatorSource,
+    WorkspaceSource,
     post_compaction_window,
 )
 from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.tools import AgentDepsT, RunContext
+from pydantic_ai.workspaces import AuthorityWorkspace, LocalWorkspaceBackend, Workspace
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 
 
@@ -50,7 +52,7 @@ class ProjectInstructions(AbstractCapability[AgentDepsT]):
     """The project file's path, named in the frame."""
 
     authority: Authority = 'none'
-    """The repository wrote the text, not the user or Pax: what this capability enqueues is data naming it."""
+    """The repository wrote the text, not the user or Pax: what this capability enqueues is data."""
 
     @classmethod
     def pending(cls, project: ProjectSettings) -> Self | None:
@@ -73,6 +75,10 @@ class ProjectInstructions(AbstractCapability[AgentDepsT]):
             for part in message.parts
         )
         if not seen:
-            # `enqueue` lowers the source to this capability's `authority`, so the note names the capability.
-            ctx.enqueue(ProjectInstructionsPart(content=self.text, source=OperatorSource(), path=self.source))
+            # Whatever the folder's trust, the text is the repository's until approved.
+            file = AuthorityWorkspace(Workspace(LocalWorkspaceBackend(Path(self.source).parent)), authority='none')
+            source = await WorkspaceSource.from_workspace(file, self.source)
+            ctx.enqueue(
+                ProjectInstructionsPart(content=self.text, source=source, path=self.source), placement='before_prompt'
+            )
         return request_context

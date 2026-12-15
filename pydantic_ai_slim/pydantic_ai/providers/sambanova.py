@@ -41,6 +41,8 @@ class SambaNovaProvider(_OpenAISDKProvider):
     SambaNova uses an OpenAI-compatible API.
     """
 
+    credential_env_vars = ('SAMBANOVA_API_KEY',)
+
     @property
     def name(self) -> str:
         """Return the provider name."""
@@ -120,7 +122,7 @@ class SambaNovaProvider(_OpenAISDKProvider):
             self._base_url = str(openai_client.base_url)
         else:
             # Get API key from parameter or environment
-            api_key = api_key or os.getenv('SAMBANOVA_API_KEY')
+            api_key = api_key or self.credential_from_env()
             if not api_key:
                 raise UserError(
                     'Set the `SAMBANOVA_API_KEY` environment variable or pass it via '

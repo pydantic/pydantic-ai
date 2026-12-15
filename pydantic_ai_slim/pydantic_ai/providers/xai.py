@@ -1,7 +1,6 @@
 from __future__ import annotations as _annotations
 
 import asyncio
-import os
 from typing import TYPE_CHECKING, Any, overload
 
 from pydantic import SecretStr
@@ -55,6 +54,8 @@ class _LazyAsyncClient:
 
 class XaiProvider(Provider[AsyncClient]):
     """Provider for xAI API (native xAI SDK)."""
+
+    credential_env_vars = ('XAI_API_KEY',)
 
     @property
     def name(self) -> str:
@@ -160,7 +161,7 @@ class XaiProvider(Provider[AsyncClient]):
         if xai_client is not None:
             self._client = xai_client
         else:
-            api_key = api_key or os.getenv('XAI_API_KEY')
+            api_key = api_key or self.credential_from_env()
             if not api_key:
                 raise UserError(
                     'Set the `XAI_API_KEY` environment variable or pass it via `XaiProvider(api_key=...)`'
