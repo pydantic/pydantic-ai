@@ -989,6 +989,23 @@ def test_tail_records_skip_the_cut_line(tmp_path: Path) -> None:
     assert tail_records(path, containing=b'1') == [{'n': 1}]
 
 
+def test_claude_session_with_a_late_first_prompt_is_listed_and_resumes_by_id(tmp_path: Path) -> None:
+    path = write_jsonl(
+        claude_code_sessions.home() / 'projects' / '-work' / 'late.jsonl',
+        [
+            claude_entry('u', None, 'user', '<command-name>/init</command-name>', cwd=str(tmp_path)),
+            claude_entry('a', 'u', 'assistant', [{'type': 'text', 'text': 'Started'}]),
+            *[{'type': 'attachment'} for _ in range(200)],
+            claude_entry('next', 'a', 'user', 'Continue'),
+            {'type': 'ai-title', 'aiTitle': 'Busy session'},
+        ],
+    )
+    session = find_import('claude', 'late')
+    assert session.path == path
+    assert session.summary.title == 'Busy session'
+    assert [item.id for item in ImportCatalog(('claude',)).listing()] == [session.summary.id]
+
+
 def test_claude_code_headers_and_files(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     project = Path.home() / '.claude' / 'projects' / '-other'
     commands = write_jsonl(
