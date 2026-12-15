@@ -235,6 +235,7 @@ class TestDurability:
         """
         spec = AbsurdDurability.engine_spec
         assert (spec.replays_orchestrator_code, spec.thread_wakeable_loop) == (True, True)
+        assert spec._records_unit_failures is False  # pyright: ignore[reportPrivateUsage]
 
     async def test_requires_name(self) -> None:
         with pytest.raises(UserError, match='unique `name`'):

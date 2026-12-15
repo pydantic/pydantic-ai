@@ -1527,6 +1527,7 @@ def test_engine_spec_declares_how_orchestrator_code_runs() -> None:
     """
     spec = AzureDurableTaskDurability.engine_spec
     assert (spec.replays_orchestrator_code, spec.thread_wakeable_loop) == (True, False)
+    assert spec._records_unit_failures is True  # pyright: ignore[reportPrivateUsage]
 
 
 def test_tool_activity_events_are_carried_to_the_run(durable_worker: InMemoryWorker) -> None:

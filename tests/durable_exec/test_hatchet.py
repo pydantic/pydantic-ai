@@ -1182,7 +1182,7 @@ def _build_strict_deps(hatchet: Hatchet, name: str, *, deps_type_on_capability: 
 def _build_deferred_capability(hatchet: Hatchet, name: str, loads: bool) -> Scenario:
     """A deferred capability's toolset, which the model loads in `loads` runs and ignores in the others.
 
-    Its `calls` are, in order, the model requests (`model`), the toolset being entered (`enter`) and its tool running.
+    Its `calls` are, in order, the model requests (`model`) and its tool running.
     """
     calls: list[str] = []
 
@@ -1195,9 +1195,9 @@ def _build_deferred_capability(hatchet: Hatchet, name: str, loads: bool) -> Scen
                 calls.append('invoice_status')
                 return 'Invoice paid.'
 
-        async def __aenter__(self) -> Self:
-            calls.append('enter')
-            return await super().__aenter__()
+        # Entering a function toolset inside a Hatchet task would be a regression.
+        async def __aenter__(self) -> Self:  # pragma: no cover
+            raise AssertionError('Hatchet entered the deferred function toolset inside a task')
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         calls.append('model')
@@ -1398,6 +1398,7 @@ def test_hatchet_durability_engine_spec_declares_how_durable_task_code_runs() ->
     """
     spec = HatchetDurability.engine_spec
     assert (spec.replays_orchestrator_code, spec.thread_wakeable_loop) == (True, True)
+    assert spec._records_unit_failures is True  # pyright: ignore[reportPrivateUsage]
 
 
 async def test_agent_run_in_durable_task(app: App):
@@ -2263,8 +2264,6 @@ async def test_deferred_capability_toolset_runs_in_tasks_only_once_loaded(app: A
     # load makes visible, runs after it.
     assert loading.calls[0] == 'model'
     assert loading.calls.count('invoice_status') == 1
-    # Hatchet's function toolsets are `enter-outside-durable`: inside the durable task they're never entered.
-    assert 'enter' not in loading.calls
     # Three model requests (the load, the tool call, the answer) and the tool call's task, which the quiet run has none of.
     assert loading_tasks >= 4
 

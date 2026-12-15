@@ -3576,6 +3576,7 @@ def test_dbos_durability_engine_spec_declares_how_workflow_code_runs() -> None:
     """
     spec = DBOSDurability.engine_spec
     assert (spec.replays_orchestrator_code, spec.thread_wakeable_loop) == (True, True)
+    assert spec._records_unit_failures is True  # pyright: ignore[reportPrivateUsage]
 
 
 def _durability_model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
