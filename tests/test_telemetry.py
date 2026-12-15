@@ -1407,3 +1407,32 @@ def test_a_durable_operation_checks_the_keys_against_its_capability():
 
     with pytest.raises(UserError, match=r'`AcmeNoDeletes` can only record'):
         ctx.instrumentation.record_decision('example decided', attributes={'anything.goes': 'x'})
+
+
+@pytest.mark.parametrize('carried', [True, False], ids=['unit', 'older-unit'])
+async def test_attributed_capability_id_raises_in_a_durable_unit_of_a_capabilitys_tool(carried: bool) -> None:
+    """A unit's context doesn't carry the run's capabilities, so it refuses to name one rather than read `None`.
+
+    In process the same tool reads its capability's id; in a unit, `None` would wrongly say it runs outside every
+    capability, whether or not the unit carries its tool's owner.
+    """
+    seen: list[str | None] = []
+
+    def probe(ctx: RunContext[object]) -> str:
+        serialized = DurableRunContext.serialize_run_context(ctx)
+        if not carried:
+            del serialized['_tool_capability_id']
+        unit = DurableRunContext[object].deserialize_run_context(serialized, deps=None)
+        seen.append(ctx.attributed_capability_id)
+        with pytest.raises(UserError, match='not available on'):
+            unit.attributed_capability_id
+        return 'ok'
+
+    @dataclass
+    class Plugin(AbstractCapability[object]):
+        def get_toolset(self) -> AbstractToolset[object]:
+            return FunctionToolset([probe])
+
+    await Agent(TestModel(call_tools=['probe']), capabilities=[Plugin(id='plugin')]).run('hi')
+
+    assert seen == ['plugin']

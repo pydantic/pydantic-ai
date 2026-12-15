@@ -5245,14 +5245,14 @@ async def test_a_result_hook_rejecting_an_answer_raises_raw_from_handle_call_whe
     assert result.output == f'raw {type(error).__name__}: {error}'
 
 
-async def test_calling_capability_id_names_the_capability_whose_hook_or_tool_is_running() -> None:
+async def test_attributed_capability_id_names_the_capability_whose_hook_or_tool_is_running() -> None:
     """A capability's hooks and tools see their own run id, also for a capability the run named; other code sees `None`."""
     seen: dict[str, str | None] = {}
     toolset = FunctionToolset[None]()
 
     @toolset.tool
     def probe_tool(ctx: RunContext[None]) -> str:
-        seen['tool'] = ctx.calling_capability_id
+        seen['tool'] = ctx.attributed_capability_id
         return 'ok'
 
     @dataclass
@@ -5265,7 +5265,7 @@ async def test_calling_capability_id_names_the_capability_whose_hook_or_tool_is_
         async def before_model_request(
             self, ctx: RunContext[None], request_context: ModelRequestContext
         ) -> ModelRequestContext:
-            seen.setdefault(f'hook:{self.id}', ctx.calling_capability_id)
+            seen.setdefault(f'hook:{self.id}', ctx.attributed_capability_id)
             return request_context
 
     def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -5279,7 +5279,7 @@ async def test_calling_capability_id_names_the_capability_whose_hook_or_tool_is_
 
     @agent.tool
     def agent_tool(ctx: RunContext[None]) -> str:
-        seen['agent_tool'] = ctx.calling_capability_id
+        seen['agent_tool'] = ctx.attributed_capability_id
         return 'ok'
 
     await agent.run('go')
@@ -5291,4 +5291,4 @@ async def test_calling_capability_id_names_the_capability_whose_hook_or_tool_is_
     unnamed = seen['hook:None']
     assert unnamed is not None and unnamed != 'probe'
     ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage())
-    assert ctx.calling_capability_id is None
+    assert ctx.attributed_capability_id is None

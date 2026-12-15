@@ -1321,13 +1321,21 @@ class RunContext(Generic[RunContextAgentDepsT]):
         return replace(self, _capability=capability)
 
     @property
-    def calling_capability_id(self) -> str | None:
-        """The run id of the capability whose hook or tool is using this context, or `None` outside any capability.
+    def attributed_capability_id(self) -> str | None:
+        """The run id of the capability this context is attributed to: the one whose hook or tool is using it.
 
         That's the id the capability is registered under in [`capabilities`][pydantic_ai.tools.RunContext.capabilities]:
-        its own `id`, or the one the run gave it. A capability that runs code it doesn't register, like a strategy it
-        delegates to, can use it to attribute what that code records to the capability whose hook is running. It's
-        `None` in code the application calls directly, outside any capability's hook or tool.
+        its own `id`, or the one the run gave it, the same capability
+        [`attributed_to`][pydantic_ai.tools.RunContext.attributed_to] makes a context act as. A capability that runs
+        code it doesn't register, like a strategy it delegates to, can use it to attribute what that code records to
+        the capability whose hook is running.
+
+        It records provenance, not proof: don't authorize on it.
+
+        It's `None` in code the application calls directly, outside any capability's hook or tool. Inside a durable
+        engine's unit, whose context doesn't carry the run's capabilities, reading it raises a `UserError`, like the
+        other attributes such a context doesn't carry, rather than reading `None` for a tool whose capability it can't
+        name.
         """
         return self._calling_capability_id()
 
