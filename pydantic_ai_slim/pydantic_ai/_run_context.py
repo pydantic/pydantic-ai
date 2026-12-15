@@ -1943,12 +1943,12 @@ class RunStepValues(list[tuple[ContextVar[Any], Any]]):
     applied: bool = False
     """Whether a step of the run has had these applied, because another run's values were current."""
 
-    open_scopes: int = 0
-    """How many of the run's scopes that applied these are open: scopes nested in one find the step's values current."""
-
 
 RUN_STEP_VALUES_VAR: ContextVar[RunStepValues | None] = ContextVar('pydantic_ai.run_step_values', default=None)
 """The current run's own `RunStepValues`: which run's values the context holds, by the identity of that list."""
+
+_APPLIED_STEP_VALUES: ContextVar[RunStepValues | None] = ContextVar('pydantic_ai.applied_step_values', default=None)
+"""The `RunStepValues` a `run_step_scope` this context is in applied: scopes nested in it find the step's values current."""
 
 
 @contextmanager
@@ -1973,22 +1973,20 @@ def run_step_scope(run_context: RunContext[Any] | None, context_values: ContextV
     # Once this run's values have been applied over another run's, the context can hold its marker with values older
     # than its list, as when a run opened after it closes and restores what was current before: only a scope nested in
     # one of its applying scopes finds the latest values current then.
-    if run_values is not None and holds_own and (not run_values.applied or run_values.open_scopes):
+    nested = run_values is not None and _APPLIED_STEP_VALUES.get() is run_values
+    if run_values is not None and holds_own and (not run_values.applied or nested):
         applied: list[tuple[ContextVar[Any], Any]] = []
     else:
         applied = list(context_values)
         if run_values is not None:
             # The run's own values: mark the step as this run's, for scopes nested in it and for keeping its values.
             run_values.applied = True
-            run_values.open_scopes += 1
-            applied.append((RUN_STEP_VALUES_VAR, run_values))
+            applied += [(RUN_STEP_VALUES_VAR, run_values), (_APPLIED_STEP_VALUES, run_values)]
     values = [*applied, (_CURRENT_RUN_CONTEXT, run_context)] if run_context is not None else applied
     entered = [(var, _value_before(var), var.set(value)) for var, value in values]
     try:
         yield
     finally:
-        if run_values is not None and applied:
-            run_values.open_scopes -= 1
         # Only where the context still holds this run's values: not in another `Context` the step was closed in.
         if (run_values := RUN_STEP_VALUES_VAR.get()) is not None and run_values is context_values:
             _keep_current_values(run_values)

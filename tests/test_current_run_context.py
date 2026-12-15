@@ -8,14 +8,14 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterable
-from contextvars import ContextVar, copy_context
+from contextvars import Context, ContextVar, copy_context
 from dataclasses import dataclass, field
 from typing import Any
 
 import pytest
 
 from pydantic_ai import Agent, AgentStreamEvent, ModelMessage, ModelRequestContext, ModelResponse, RunContext
-from pydantic_ai._run_context import RunStepValues, get_current_run_context, run_step_scope
+from pydantic_ai._run_context import RUN_STEP_VALUES_VAR, RunStepValues, get_current_run_context, run_step_scope
 from pydantic_ai.capabilities import AbstractCapability, ProcessHistory, RawToolArgs
 from pydantic_ai.capabilities.abstract import AgentNode, NodeResult, WrapNodeRunHandler, WrapRunHandler
 from pydantic_ai.messages import ToolCallPart
@@ -592,4 +592,26 @@ def test_a_scope_nested_in_a_step_that_applied_its_runs_values_keeps_what_the_st
 
     assert copy_context().run(step) == ['set in the step', 'B']
     assert run_values == [(STEP_VAR, 'set in the step')]
-    assert run_values.open_scopes == 0
+
+
+def test_a_step_running_beside_another_step_of_its_run_applies_its_runs_values():
+    """Where the context holds a run's marker with values older than its kept ones, a step opened beside another of
+    the run's open steps, in a sibling task rather than nested in it, still gets the run's latest values."""
+    run_context = RunContext(deps=None, model=TestModel(), usage=RunUsage())
+    run_values = RunStepValues([(STEP_VAR, 'latest')])
+    run_values.applied = True
+
+    def stale_context() -> Context:
+        RUN_STEP_VALUES_VAR.set(run_values)
+        STEP_VAR.set('stale')
+        return copy_context()
+
+    base = copy_context().run(stale_context)
+    first, beside = base.copy(), base.copy()
+    first_step = run_step_scope(run_context, run_values)
+    first.run(first_step.__enter__)
+    beside_step = run_step_scope(run_context, run_values)
+    beside.run(beside_step.__enter__)
+    assert beside.run(STEP_VAR.get) == 'latest'
+    beside.run(beside_step.__exit__, None, None, None)
+    first.run(first_step.__exit__, None, None, None)
