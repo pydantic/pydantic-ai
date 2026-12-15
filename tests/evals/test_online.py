@@ -19,7 +19,6 @@ import pytest
 
 from .._inline_snapshot import snapshot
 from ..conftest import try_import
-from .utils import QuoteInReason, RaiseQuoting
 
 with try_import() as imports_successful:
     from pydantic_ai import Agent
@@ -49,6 +48,8 @@ with try_import() as imports_successful:
         wait_for_evaluations,
     )
     from pydantic_evals.otel.span_tree import SpanTree
+
+    from .utils import QuoteInReason, RaiseQuoting
 
 with try_import() as logfire_import_successful:
     from logfire.testing import CaptureLogfire
