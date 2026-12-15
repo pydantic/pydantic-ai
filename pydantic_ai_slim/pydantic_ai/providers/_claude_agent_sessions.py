@@ -1033,7 +1033,11 @@ class ClaudeCodeSessions:
         # Stored before the first `await`, so a concurrent request can't take the room too.
         self.sessions[conversation_id] = session
         if evicted is not None:
-            await evicted.close()
+            try:
+                await evicted.close()
+            except ClaudeSDKError as e:
+                # The evicted process is closed either way; its failing to shut down is no concern of this request.
+                _logger.debug('Claude Code failed to shut down: %s', e)
 
     async def release(self, session: _Session, *, kept: bool) -> None:
         session.busy = False

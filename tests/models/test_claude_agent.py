@@ -930,6 +930,31 @@ async def test_a_request_cancelled_while_making_room_leaves_no_process_running(m
         assert [session.closed for session in fake.sessions] == [True, True]
 
 
+async def test_an_evicted_session_that_fails_to_close_doesnt_fail_or_leak_the_request(monkeypatch: pytest.MonkeyPatch):
+    """The evicted process failing to shut down is no concern of the request that made room: it's served, and its
+    session closes with the agent."""
+    monkeypatch.setattr(_claude_agent_sessions, '_MAX_SESSIONS', 1)
+    fake = FakeClaudeCode([FakeResponse([text('One.')]), FakeResponse([text('Two.')])])
+    provider = ClaudeAgentProvider()
+    provider._sessions.transport_factory = fake  # pyright: ignore[reportPrivateUsage]
+    agent = Agent(ClaudeAgentModel('claude-sonnet-5-5', provider=provider, settings={'max_retries': 0}))
+
+    async with agent:
+        await agent.run('First conversation.')
+        [evicted] = provider._sessions.sessions.values()  # pyright: ignore[reportPrivateUsage]
+        close = evicted.close
+
+        async def failing_close() -> None:
+            await close()
+            raise ProcessError('Claude Code exited with an error.', exit_code=1)
+
+        evicted.close = failing_close
+        result = await agent.run('Second conversation.')
+
+    assert result.output == 'Two.'
+    assert all(session.closed for session in fake.sessions)
+
+
 async def test_a_session_whose_process_exited_is_replaced():
     model, fake = claude_agent(FakeResponse([text('One.')]), FakeResponse(exit=True), FakeResponse([text('Two.')]))
     agent = Agent(model)
