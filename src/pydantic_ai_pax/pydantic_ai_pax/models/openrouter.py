@@ -17,7 +17,7 @@ from pydantic_ai.models.openrouter import OpenRouterModel
 from pydantic_ai.providers.openrouter import OpenRouterProvider
 from pydantic_ai_pax.cli.command_context import CommandContext
 from pydantic_ai_pax.config.api_keys import KeyReference, prompt_api_key, resolve_key, save_key_connection
-from pydantic_ai_pax.config.credential_store import load_codex_credentials
+from pydantic_ai_pax.config.credential_store import load_credentials
 from pydantic_ai_pax.models.profiles import parse_model
 from pydantic_ai_pax.openrouter_auth import OpenRouterAuth
 from pydantic_ai_pax.ui.menus.menu_worker import menu_key, run_worker
@@ -76,7 +76,7 @@ def model(name: str, *, base_url: str | None = None) -> OpenRouterModel:
     """Resolve a saved OpenRouter selection through core, without global API-key fallbacks."""
     ref = parse_model(name)
     setup = '/model add > openrouter' if ref.profile is None else f'/login {ref.account}'
-    raw = load_codex_credentials(account=ref.account)
+    raw = load_credentials(account=ref.account)
     if raw is None:
         raise UserError(f'Connect first through {setup}.')
     try:
@@ -99,7 +99,7 @@ async def connect(context: CommandContext, args: list[str], *, console: Console)
     if args:
         raise ValueError('Usage: /openrouter (choose browser login or enter an API key privately)')
     try:
-        raw = await to_thread.run_sync(partial(load_codex_credentials, account='openrouter'), abandon_on_cancel=True)
+        raw = await to_thread.run_sync(partial(load_credentials, account='openrouter'), abandon_on_cancel=True)
         connection = Connection.model_validate_json(raw) if raw else None
     except (ValidationError, UserError):
         connection = None

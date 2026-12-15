@@ -71,7 +71,7 @@ class PylonSettings(BaseModel):
     auth: Literal['key', 'browser'] = Field(
         default='key', description='Connect with a named key from /keys, or sign in through the browser.'
     )
-    read_only: bool = Field(default=False, description="Keep only the tools Pylon's server labels read-only.")
+    read_only: bool = Field(default=True, description="Keep only the tools Pylon's server labels read-only.")
     include_instructions: bool = Field(default=True, description="Pass Pylon's own server instructions to the agent.")
 
 
@@ -111,7 +111,7 @@ class PylonSource:
                 key='read_only',
                 label='Read-only tools',
                 description="Keep only the tools Pylon's server labels read-only.",
-                default='false',
+                default='true',
                 choices=('true', 'false'),
                 allow_custom=False,
             ),
@@ -224,7 +224,7 @@ class PylonPlugin(Plugin[PylonSettings, DepsT]):
                 return None
             client, token = SIGN_IN.client(), None
         else:
-            token = _KEY_SLOT.resolve()
+            token = await anyio.to_thread.run_sync(_KEY_SLOT.resolve)
             if token is None:
                 return None
             client = None

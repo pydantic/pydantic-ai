@@ -364,7 +364,8 @@ class OpenAIModelProfile(ModelProfile, total=False):
     OpenAI itself and most compatible providers accept multiple system messages, so this defaults to `True`.
     Set to `False` for strict OpenAI-compatible backends (e.g. some LiteLLM/vLLM deployments) that require
     exactly one initial system message; consecutive system messages at the start will be merged into one
-    (joined with two newlines) before being sent."""
+    (joined with two newlines) before being sent, and `OpenAIChatModel` sets `supports_inline_system_prompts` to
+    `False` (unless the profile passed in sets it) so no system message is sent mid-conversation."""
 
     openai_chat_streaming_requires_finish_reason: bool
     """Whether a streamed Chat Completions response must include a non-null `finish_reason`. Default: `False`.
@@ -681,6 +682,14 @@ class OpenAIModelProfile(ModelProfile, total=False):
     [`openai_prompt_cache_diagnostics`][pydantic_ai.models.openai.OpenAIResponsesModelSettings.openai_prompt_cache_diagnostics]
     setting is `False`. Set by `OpenAIProvider` for GPT-5.6 and later models; OpenAI-compatible Responses
     endpoints may reject the field (OpenRouter does), so it stays off for them.
+    """
+
+    openai_responses_supports_audio_input: bool
+    """Whether the model takes audio files as `input_audio` on the Responses API. Default: `False`.
+
+    `OpenAIResponsesModel` takes it as its default for `supports_audio_file_input`, which the profile shares with
+    Chat Completions and a user's `profile=` can still set. Set by `OpenAIProvider` for `gpt-6.3-astra`.
+    https://developers.openai.com/api/docs/guides/audio-understanding
     """
 
     openai_responses_supports_websocket: bool
