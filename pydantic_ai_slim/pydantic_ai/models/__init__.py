@@ -127,6 +127,8 @@ from .._special_tokens import (
 from .._ssrf import (
     DEFAULT_MAX_DOWNLOAD_BYTES as _MAX_FILE_URL_DOWNLOAD_BYTES,
     DownloadTooLargeError as _DownloadTooLargeError,
+    OutgoingRequest as OutgoingRequest,
+    PerRequestHeadersFunc as PerRequestHeadersFunc,
     safe_download as safe_download,
 )
 from .._tool_status import TOOL_STATUS_TEXTS

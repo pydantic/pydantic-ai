@@ -57,7 +57,9 @@ from pydantic_ai_pax.runtime.git_actions import GitStatus, PullRequestDraft
 from pydantic_ai_pax.runtime.image_codec import decode_images
 
 STATIC = Path(__file__).with_name('static')
-HEADER = 'x-clai-token'
+HEADER = 'x-pax-token'
+FORMER_HEADER = 'x-clai-token'
+"""The token header of pages and clients from before the `pax` name, still accepted."""
 UNBUILT = 'The web UI is not built in this checkout: run `npm ci && npm run build` in src/pydantic_ai_pax/web-ui.'
 
 Scope = MutableMapping[str, object]
@@ -102,7 +104,7 @@ class Guard:
         if kind == 'websocket':
             return headers.get('origin') in self.origins and self._valid(query.get('token', [''])[0])
         if path.startswith('/api/'):
-            return self._valid(headers.get(HEADER, ''))
+            return self._valid(headers.get(HEADER) or headers.get(FORMER_HEADER, ''))
         if path.startswith('/assets/'):
             return True
         return self._valid(query.get('token', [''])[0])
@@ -416,7 +418,9 @@ def _page(app: FastAPI, *, token: str, static: Path, assets: Assets) -> None:
             return match[0] if found is None else f'{match[1]}?v={found.version}"'
 
         page = _ASSET.sub(link, page)
-        page = page.replace('</head>', f'<meta name="clai-token" content="{token}"></head>', 1)
+        # `clai-token` too, for a committed bundle built before the rename, until the rebuilt one ships.
+        tags = f'<meta name="pax-token" content="{token}"><meta name="clai-token" content="{token}">'
+        page = page.replace('</head>', f'{tags}</head>', 1)
         return HTMLResponse(
             page,
             headers={
@@ -569,7 +573,7 @@ def _changes(app: FastAPI, service: WebService) -> None:
         scope: ChangeScope = 'session', diffs: bool = True, conversation_id: str | None = None
     ) -> Changes:
         channel = _run(service.default if conversation_id is None else lambda: service.session(conversation_id))
-        return await session_changes(channel.messages, channel.session.workspace, scope=scope, diffs=diffs)
+        return await session_changes(channel.messages, channel.session.directory, scope=scope, diffs=diffs)
 
     for prefix in ('/api', '/api/sessions/{conversation_id}'):
         app.get(f'{prefix}/changes')(changes)
@@ -747,7 +751,7 @@ def _git(app: FastAPI, service: WebService) -> None:
     """
 
     def workspace(conversation_id: str) -> Path:
-        return _run(lambda: service.session(conversation_id)).session.workspace
+        return _run(lambda: service.session(conversation_id)).session.directory
 
     def conversation(conversation_id: str) -> git_actions.DraftingConversation:
         return _run(lambda: service.session(conversation_id)).session.conversation

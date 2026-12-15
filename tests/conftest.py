@@ -750,7 +750,7 @@ BLOCKBUSTER_EXEMPTIONS: list[tuple[str, str, str | tuple[str, ...]]] = [
     ('threading.Lock.acquire', 'coverage/collector.py', 'lock_data'),
     # A session, and a plugin host built outside the shell, work in the current directory unless given one.
     ('os.getcwd', 'pydantic_ai_pax/runtime/session.py', '__init__'),
-    ('os.getcwd', 'pydantic_ai_pax/plugins/__init__.py', 'workspace'),
+    ('os.getcwd', 'pydantic_ai_pax/plugins/__init__.py', 'directory'),
     # The test's model holds another writer's lock on the session database open on purpose, on its own connection.
     ('sqlite3.Connection.execute', 'tests/pax/test_sessions.py', 'model'),
 ]
