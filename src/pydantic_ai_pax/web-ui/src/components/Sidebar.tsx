@@ -28,6 +28,8 @@ import {
   keep,
 } from '../sidebarModel'
 import { useNow } from '../workers'
+import { errorMessage } from '../format'
+import { useDismiss } from '../hooks'
 import { WorkersTree } from './WorkersTree'
 import {
   ArchiveIcon,
@@ -246,7 +248,7 @@ export const Sidebar = forwardRef<SidebarHandle, Props>(function Sidebar(
       // An Enter waiting on this search's results is dropped with them, so a later refresh opens nothing by itself.
       if (openFirst.current === query) openFirst.current = null
       if (error instanceof ApiError && error.status === 404) setUnsaved(true)
-      else onError(error instanceof Error ? error.message : String(error))
+      else onError(errorMessage(error))
     }
   }, [query, archived, onError])
 
@@ -262,22 +264,7 @@ export const Sidebar = forwardRef<SidebarHandle, Props>(function Sidebar(
     return () => window.clearInterval(interval)
   }, [load, unsaved])
 
-  useEffect(() => {
-    if (!menu) return
-    const close = (event: Event) => {
-      if (event instanceof KeyboardEvent && event.key !== 'Escape') return
-      if (event instanceof MouseEvent && (event.target as HTMLElement).closest('.session-menu, .session-more')) return
-      event.preventDefault()
-      setMenu(null)
-    }
-    // Capture phase, so Esc closes the menu before the page's own Esc handler can interrupt a turn.
-    window.addEventListener('keydown', close, true)
-    window.addEventListener('mousedown', close)
-    return () => {
-      window.removeEventListener('keydown', close, true)
-      window.removeEventListener('mousedown', close)
-    }
-  }, [menu])
+  useDismiss(menu, '.session-menu, .session-more', () => setMenu(null))
 
   useEffect(() => {
     // Typing on, or clearing the search, drops the request; only its own results open.
@@ -332,7 +319,7 @@ export const Sidebar = forwardRef<SidebarHandle, Props>(function Sidebar(
     try {
       await action()
     } catch (error) {
-      onError(error instanceof Error ? error.message : String(error))
+      onError(errorMessage(error))
     }
   }
 

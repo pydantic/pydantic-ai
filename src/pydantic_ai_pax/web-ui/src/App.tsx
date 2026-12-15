@@ -8,7 +8,7 @@ import { PermissionsChip } from './components/PermissionsChip'
 import { Switches } from './components/Switches'
 import { Transcript, type Rewind } from './components/Transcript'
 import { TurnMeter } from './components/TurnMeter'
-import { basename, compact, tilde } from './format'
+import { basename, compact, errorMessage, tilde } from './format'
 import { CommandMenu } from './components/CommandMenu'
 import { CommandPalette } from './components/CommandPalette'
 import { SettingsWindow, commandSection, linkedSection, type SettingsSection } from './components/SettingsWindow'
@@ -72,7 +72,7 @@ const SessionTranscript = memo(function SessionTranscript({
       session.rewind(runId, text).then(
         () => true,
         (error: unknown) => {
-          onError(error instanceof Error ? error.message : String(error))
+          onError(errorMessage(error))
           return false
         },
       ),
@@ -549,7 +549,7 @@ export function App() {
         const entered = await session.send(text)
         if (entered.menu !== null) openMenu(entered.menu)
       } catch (error) {
-        showError(error instanceof Error ? error.message : String(error))
+        showError(errorMessage(error))
       }
     },
     [local, session, openMenu, showError],
@@ -570,7 +570,7 @@ export function App() {
       .then(({ id }) => {
         if (request === picked.current) showNew(id)
       })
-      .catch((error: unknown) => showError(error instanceof Error ? error.message : String(error)))
+      .catch((error: unknown) => showError(errorMessage(error)))
   }, [followsWorkspace, shown, showNew, showError])
 
   // Closing the preview also drops a transcript still on its way, so it cannot reopen it.
@@ -592,7 +592,7 @@ export function App() {
           else setPreview(null)
         })
         .catch((error: unknown) => {
-          if (request === picked.current) showError(error instanceof Error ? error.message : String(error))
+          if (request === picked.current) showError(errorMessage(error))
         })
     },
     [shown, show, showError],
@@ -615,7 +615,7 @@ export function App() {
         show(session.id)
         const shownRequest = picked.current
         api.open(session.id).catch((error: unknown) => {
-          if (shownRequest === picked.current) showError(error instanceof Error ? error.message : String(error))
+          if (shownRequest === picked.current) showError(errorMessage(error))
         })
         return
       }
@@ -652,7 +652,7 @@ export function App() {
         if (request !== picked.current) return
         focusing.current = null
         setOpening(null)
-        showError(error instanceof Error ? error.message : String(error))
+        showError(errorMessage(error))
       }
     },
     [shown, chats, live, show, showError],
@@ -782,7 +782,7 @@ export function App() {
           onPickTheme={(name) =>
             void session
               .send(`/theme ${name}`)
-              .catch((error: unknown) => showError(error instanceof Error ? error.message : String(error)))
+              .catch((error: unknown) => showError(errorMessage(error)))
           }
           onView={(entry) => void view(entry)}
           onNew={newSession}

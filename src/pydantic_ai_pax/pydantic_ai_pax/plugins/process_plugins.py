@@ -171,7 +171,7 @@ class LiveRuntime:
         *,
         live_id: str,
         host: PluginHost[None],
-        running: Callable[[], bool],
+        running: Callable[[], bool] = lambda: False,
         queued: Callable[[], int] = lambda: 0,
         changed: Callable[[], None] = lambda: None,
         inputs: Callable[[], PromptInputs | None] = lambda: None,
