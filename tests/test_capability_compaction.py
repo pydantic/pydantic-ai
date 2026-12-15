@@ -3736,3 +3736,35 @@ async def test_the_latest_part_survives_an_in_request_provider_compaction():
         ]
     )
     assert recorded_load_ids(messages) == ['weather']
+
+
+async def test_a_restored_part_stays_the_latest_when_the_compaction_kept_an_older_one():
+    """A compaction that keeps an older part of a key but drops the latest one leaves the restored one the latest.
+
+    It's added again ahead of the older part, so a later compaction tells which is latest by when they were created.
+    """
+
+    def keep_the_first_request(request: CompactionRequest) -> CompactionResult:
+        part = CompactionPart(content='summary')
+        return CompactionResult(
+            messages=[ModelRequest(parts=[part]), request.messages[0], *request.messages[-2:]],
+            part=part,
+            handler='keep_first',
+        )
+
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('one'), _board('a', 'a v1')]),
+        ModelResponse(parts=[TextPart('ok')]),
+        ModelRequest(parts=[UserPromptPart('two'), _board('a', 'a v2')]),
+        ModelResponse(parts=[TextPart('ok')]),
+    ]
+    first = await Agent(seen_by([]), capabilities=[RequestOnce(), Returns(keep_the_first_request)]).run(
+        'three', message_history=history
+    )
+    assert _capability_contents(first.all_messages()) == ['a v2', 'a v1']
+
+    second = await Agent(seen_by([]), capabilities=[RequestOnce(), Summarize()]).run(
+        'four', message_history=first.all_messages()
+    )
+
+    assert _capability_contents(second.all_messages()) == ['a v2']

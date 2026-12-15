@@ -235,15 +235,19 @@ def keep_loaded_state(
 
 
 def _surviving_parts(messages: Sequence[ModelMessage]) -> list[CapabilityPart]:
-    """The latest part per key of each capability part kind with a `keep_latest` policy, in recording order.
+    """The latest part per key of each capability part kind with a `keep_latest` policy, in the order they were found.
 
     Only the parts in the post-compaction window of *messages* count: one before it is no longer seen by the model.
+    The latest is the one created last, and of parts created at the same time the one found last: a part added again
+    after a compaction that kept an older one of its key goes ahead of that one.
     """
     latest: dict[tuple[str, tuple[object, ...]], CapabilityPart] = {}
     for message in post_compaction_window(messages):
         for part in message.parts:
-            if isinstance(part, CapabilityPart) and (key := part._survival_key()) is not None:  # pyright: ignore[reportPrivateUsage]
-                # Moved to the end, so the parts keep the order their latest ones were recorded in.
+            if not isinstance(part, CapabilityPart) or (key := part._survival_key()) is None:  # pyright: ignore[reportPrivateUsage]
+                continue
+            if (found := latest.get(key)) is None or part.timestamp >= found.timestamp:
+                # Moved to the end, so the parts keep the order their latest ones were found in.
                 latest.pop(key, None)
                 latest[key] = part
     return list(latest.values())

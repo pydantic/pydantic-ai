@@ -5567,8 +5567,9 @@ class CapabilityPartRendering:
 class CapabilityPartSurvival:
     """How a [`CapabilityPart`][pydantic_ai.messages.CapabilityPart] survives compaction: the policy its class declared, stored on each part.
 
-    A part keeps the policy it was created with, so a history loaded by a process that doesn't import the part's kind
-    still keeps the part across compaction.
+    A part gets its class's policy when code creates it, and keeps the one it was stored with when it's loaded, so a
+    history loaded by a process that doesn't import the part's kind still keeps the part across compaction. A part
+    stored without a policy, such as before its kind declared one, is loaded without one.
     """
 
     keep_latest: tuple[str, ...] | None = None
@@ -5632,7 +5633,8 @@ class CapabilityPart:
     Every kind also takes `keep_latest`, the names of typed fields (strings or integers, or `None`) that key the parts
     of the kind that must survive compaction: after any compaction, the latest part for each combination of their
     values is added again if the compaction dropped it. Pass `()` to keep only the single latest part of the kind.
-    Subclasses inherit it, and each part stores it as its [`survival`][pydantic_ai.messages.CapabilityPart.survival].
+    Subclasses inherit it, and each part created from then on stores it as its
+    [`survival`][pydantic_ai.messages.CapabilityPart.survival].
 
     Only the content, a data kind's note and its declared attributes reach the model. Everything else, including
     typed fields that aren't attributes, is for your code.
@@ -5671,8 +5673,9 @@ class CapabilityPart:
     """How the part is rendered, taken from its class when it's created and stored with it."""
 
     survival: _CapabilityPartSurvivalField = None
-    """How the part survives compaction, taken from its class when it's created and stored with it; `None` for a kind
-    that declares no policy, whose parts a compaction can drop like any other."""
+    """How the part survives compaction, taken from its class when code creates it and stored with it; `None` for a kind
+    that declares no policy, and for a part loaded from history that was stored without one, whose parts a compaction
+    can drop like any other."""
 
     kind: str = ''
     """The part's kind, `namespace.name`, injected as the default on registered subclasses."""
@@ -5864,7 +5867,13 @@ class CapabilityPart:
         imported a module this one didn't still round-trips, and renders the same.
         """
         if cls is not CapabilityPart:
-            return handler(source)
+            if cls._registered_kind is None:
+                return handler(source)
+            # The class's policy is stamped on a part when code creates it, never when one is loaded: a part stored
+            # without a policy, such as before its kind declared one, keeps none, so the history it's in stays as stored.
+            return pydantic_core.core_schema.no_info_before_validator_function(
+                _stored_without_survival, handler(source)
+            )
         return _event_family_schema(
             handler,
             registry=CAPABILITY_PART_TYPES,
@@ -5878,6 +5887,13 @@ class CapabilityPart:
             # A part whose class can't be built could only be saved without its fields, so it fails the schema instead.
             skip_unbuildable=False,
         )
+
+
+def _stored_without_survival(value: Any) -> Any:
+    """A stored capability part with the `survival` it was stored with: `None` when it has none, not its class's."""
+    if _utils.is_str_dict(value) and 'survival' not in value:
+        return {**value, 'survival': None}
+    return value
 
 
 def _narrowed_content_type(cls: type[CapabilityPart]) -> Any:

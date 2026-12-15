@@ -315,6 +315,9 @@ def _unset_newer_fields(obj: object) -> frozenset[str]:
         unset.add('annotations')
     if isinstance(obj, ToolReturnPart) and obj.answered_by is None:
         unset.add('answered_by')
+    if isinstance(obj, CapabilityPart) and obj.survival is None:
+        # A set policy stays in the key: it decides which parts later requests carry after a compaction.
+        unset.add('survival')
     return frozenset(unset)
 
 

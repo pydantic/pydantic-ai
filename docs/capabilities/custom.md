@@ -571,7 +571,7 @@ print(TaskBoardPart.kind)
 
 After any compaction, whichever capability ran it, provider-native compaction included, Pydantic AI takes the latest part of the kind for each `board_id` since the previous compaction, and adds it again, as it was stored, if the compaction dropped it. It goes where the [capability loads the compaction dropped are recorded again](compaction.md#the-compaction-hook): right after a summary, or after a provider's compaction response. Earlier parts with the same key are superseded, so the compaction can drop them. Pass `keep_latest=()` to keep only the single latest part of the kind.
 
-The keyed fields hold strings or integers (or `None`), and an instruction kind with `keep_latest` can't have `'request'`-scoped parts. Like its rendering, a part stores its kind's policy as its [`survival`][pydantic_ai.messages.CapabilityPart.survival], so a history loaded by a process that doesn't define the kind keeps it across compaction too. A kind without `keep_latest` is compacted like any other part.
+The keyed fields hold strings or integers (or `None`), and an instruction kind with `keep_latest` can't have `'request'`-scoped parts. A part gets its kind's policy when your code creates it, and stores it as its [`survival`][pydantic_ai.messages.CapabilityPart.survival], so a history loaded by a process that doesn't define the kind keeps it across compaction too. Loading history never adds a policy: a part stored before its kind declared `keep_latest` has none, and a compaction can drop it like any other part, so a stored conversation keeps sending the same messages after an upgrade. A kind without `keep_latest` is compacted like any other part.
 
 ## Framing data in prompt text
 

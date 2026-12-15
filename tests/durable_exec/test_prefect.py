@@ -134,6 +134,8 @@ from pydantic_ai.exceptions import (
 from pydantic_ai.messages import (
     AgentInstructionSource,
     Authority,
+    CapabilityPart,
+    CapabilityPartSurvival,
     CapabilitySource,
     DataCapabilityPart,
     InstructionCapabilityPart,
@@ -2876,6 +2878,25 @@ def test_cache_policy_excludes_a_capability_parts_per_record_fields():
     assert key_for() == key_for() == key_for(capability_id='<reporter:def456>')
     assert key_for() != key_for(content='Other text.')
     assert key_for(capability_id='reporter') != key_for(capability_id='budget')
+
+
+def test_cache_policy_key_of_a_capability_part_without_a_survival_policy_is_pinned():
+    """A part with no `survival` keys as it did before the field existed, so a flow retried across the upgrade hits.
+
+    The digest was computed before the field was added. A set policy stays in the key.
+    """
+    cache_policy = PrefectAgentInputs()
+    mock_task_ctx = MagicMock()
+
+    def key_for(part: CapabilityPart) -> str | None:
+        request = ModelRequest(parts=[part], timestamp=datetime(2026, 1, 1, tzinfo=UTC))
+        return cache_policy.compute_key(task_ctx=mock_task_ctx, inputs={'messages': [request]}, flow_parameters={})
+
+    part = _CachedPagePart(
+        content='Page text.', source=CapabilitySource('reporter', authority='none'), capability_id='reporter'
+    )
+    assert key_for(part) == snapshot('4c7003f34cf68519b724ba7f0ba60c89')
+    assert key_for(replace(part, survival=CapabilityPartSurvival(keep_latest=()))) != key_for(part)
 
 
 def test_cache_policy_normalizes_a_synthetic_capability_id_on_a_source():
