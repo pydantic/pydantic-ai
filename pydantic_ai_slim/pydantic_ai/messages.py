@@ -1374,6 +1374,7 @@ def _note_legacy_file_revival(file: Any) -> Any:
         revivals.append(None)
     return file
 
+
 _keeps_set_file_fields: ContextVar[bool] = ContextVar('_keeps_set_file_fields', default=False)
 """Whether a `round_trip` dump keeps the `media_type` and `identifier` a file item's caller set.
 
