@@ -6,7 +6,7 @@ Browser sign-ins go through `pydantic_ai_pax.plugins.sign_in`.
 
 import asyncio
 import concurrent.futures
-from collections.abc import Callable, Coroutine
+from collections.abc import Awaitable, Callable, Coroutine, Sequence
 from dataclasses import dataclass, field
 from functools import partial
 from typing import ClassVar, TypeVar
@@ -114,6 +114,33 @@ class KeySlot:
             return None
         await finish_write(asyncio.to_thread(self.save, reference))
         return reference
+
+    def pick_action(
+        self,
+        *,
+        label: str,
+        chosen: Callable[[KeyReference], str],
+        unchanged: Sequence[str] = (),
+        check: Callable[[str], None] = lambda value: None,
+    ) -> Callable[[Dialogs], Awaitable[list[str]]]:
+        """A settings menu action running `choose`: `[chosen(reference)]`, `unchanged` when cancelled, or the error."""
+
+        async def pick(dialogs: Dialogs) -> list[str]:
+            try:
+                reference = await self.choose(dialogs, label=label, check=check)
+            except (ValueError, UserError) as exc:  # Rejected by `check`, or deleted from `/keys` since it was picked.
+                return [str(exc)]
+            return list(unchanged) if reference is None else [chosen(reference)]
+
+        return pick
+
+    def display(self, *, unset: str, invalid: str = '(invalid; choose again)') -> str:
+        """The chosen key's name for a settings menu row, `unset` when none is chosen, `invalid` when unreadable. Blocking."""
+        try:
+            reference = self.load()
+        except UserError:
+            return invalid
+        return unset if reference is None else reference.name
 
     def note(self, *, unset: str = '') -> str:
         """Short status note for a settings menu `FieldRow`: `unset` when none chosen, empty when present in `/keys`. Blocking."""
