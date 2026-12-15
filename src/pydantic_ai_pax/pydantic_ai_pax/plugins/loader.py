@@ -7,7 +7,7 @@ What every session shares, the declarations, the change lock, and process-scoped
 import asyncio
 import logging
 from collections.abc import AsyncGenerator, Awaitable, Callable, Collection, Generator, Mapping, Sequence
-from contextlib import AsyncExitStack, asynccontextmanager, contextmanager, nullcontext
+from contextlib import AsyncExitStack, ExitStack, asynccontextmanager, contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from inspect import isfunction
 from itertools import groupby
@@ -190,7 +190,8 @@ class PluginLoads(AbstractCapability[DepsT]):
 
     async def before_run(self, ctx: RunContext[DepsT]) -> None:
         for group in self.groups:
-            ctx.load_capability(group)
+            if group in ctx.capabilities:
+                ctx.load_capability(group)
 
 
 # A group member's hooks apply only while the group is loaded: from after `before_run` on, and not once history
@@ -576,11 +577,22 @@ class SessionPlugins(Generic[DepsT]):
             return capabilities, None
         return [c for c in capabilities if not any(c is m for m in members)], group
 
+    def _restore_modes(self) -> None:
+        self._deferred.clear()
+        if self._conversation is not None and self._conversation.messages:
+            self._deferred.update(self._process.store.deferred_plugins(self._conversation.conversation_id))
+            self._deferred.update(name for name in self._loaded if self._loaded_in_history(name))
+
     def _note_mode(self, name: str) -> None:
         """Defer `name` if it joins a conversation that began, or a resumed one whose history records its load."""
         carried = self._carried.pop(name, None)
         if carried is None:
-            carried = self._loaded_in_history(name) if self._starting else self._conversation_begun()
+            if self._starting:
+                carried = name in self._deferred or self._loaded_in_history(name)
+            else:
+                carried = self._conversation_begun()
+                if carried and self._conversation is not None:
+                    self._process.store.defer_plugin(self._conversation.conversation_id, name)
         if carried:
             self._deferred.add(name)
         else:
@@ -719,6 +731,7 @@ class SessionPlugins(Generic[DepsT]):
     @contextmanager
     def starting(self) -> Generator[None]:
         """Load plugins as at startup: in the prompt, unless a resumed conversation's history records their load."""
+        self._restore_modes()
         self._starting = True
         try:
             yield
@@ -1207,8 +1220,7 @@ class SessionPlugins(Generic[DepsT]):
         """
         if isinstance(event, ConversationChanged) and event.conversation_id != self._moded_for:
             self._moded_for = event.conversation_id
-            self._deferred.clear()
-            self._deferred.update(name for name in self._loaded if self._loaded_in_history(name))
+            self._restore_modes()
         with handling(self.live_session):
             for name, loaded in list(self._loaded.items()):
                 try:
@@ -1217,6 +1229,17 @@ class SessionPlugins(Generic[DepsT]):
                     if isinstance(event, TurnStart):
                         raise PluginError(name, exc) from exc
                     self._report(name, exc, type(event))
+
+    @contextmanager
+    def _keep_slot(self, name: str) -> Generator[None]:
+        order = list(self._loaded)
+        if name in self._loaded:
+            self._carried[name] = name in self._deferred
+        try:
+            yield
+        finally:
+            self._carried.pop(name, None)
+            self._loaded = {key: self._loaded[key] for key in order if key in self._loaded} | self._loaded
 
     async def follow(self, name: str, *, again: bool) -> None:
         """Catch up with a change another session made to `name`: load, unload, or load it again here.
@@ -1229,14 +1252,11 @@ class SessionPlugins(Generic[DepsT]):
         if entry is None:
             return
         if self._process.shared(name) is None:
-            if again and entry.loaded is not None:
-                self._carried[name] = name in self._deferred
             try:
-                await self._catch_up(entry, again=again)
+                with self._keep_slot(name) if again else nullcontext():
+                    await self._catch_up(entry, again=again)
             except PluginError as exc:
                 self._console.print(str(exc), style=theme.color(theme.ERROR), markup=False)
-            finally:
-                self._carried.pop(name, None)
         await self._load_released(entry)
 
     async def _catch_up(self, entry: PluginEntry[DepsT], *, again: bool) -> None:
@@ -1395,13 +1415,14 @@ class SessionPlugins(Generic[DepsT]):
 
     async def _load_again(self, name: str, *, reason: SessionStartReason, fresh: bool = False) -> None:
         """Unload and load again, then load what it no longer includes, also when loading fails."""
-        if self._entry(name).loaded is not None:
-            self._carried[name] = name in self._deferred
-        await self.unload(name)
         try:
-            await self.load(name, fresh=fresh, reason=reason)
+            with ExitStack() as stack:
+                sessions = self._process.sessions if self._is_shared(name) else (self,)
+                for session in sessions:
+                    stack.enter_context(session._keep_slot(name))
+                await self.unload(name)
+                await self.load(name, fresh=fresh, reason=reason)
         finally:
-            self._carried.pop(name, None)
             # New settings may change what it includes, such as `coder` with `sub_agents` off.
             await self._load_released(self._entry(name))
 

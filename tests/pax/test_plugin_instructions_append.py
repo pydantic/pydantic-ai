@@ -31,6 +31,7 @@ from pydantic_ai_pax.plugins.loader import (
     _NOT_HOOKS,  # pyright: ignore[reportPrivateUsage]
     PluginError,
     PluginLoader,
+    PluginLoads,
     _groupable,  # pyright: ignore[reportPrivateUsage]
 )
 from pydantic_ai_pax.plugins.process_plugins import ProcessPlugins
@@ -78,6 +79,9 @@ class Recorder:
     instructions: list[str | None] = field(default_factory=list[str | None])
     requests: list[ModelRequest] = field(default_factory=list[ModelRequest])
 
+    def __post_init__(self) -> None:
+        self.model = FunctionModel(stream_function=self)
+
     async def __call__(self, messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
         self.instructions.append(info.instructions)
         last = messages[-1]
@@ -96,9 +100,7 @@ class Live:
     def __init__(self, tmp_path: Path, model: Recorder, *, process: ProcessPlugins[None], name: str) -> None:
         self.store = process.store
         self.store.plugins_dir.mkdir(exist_ok=True)
-        self.agent = Agent(
-            FunctionModel(stream_function=model), deps_type=type(None), instructions=BASE, capabilities=[PaxDocs()]
-        )
+        self.agent = Agent(model.model, deps_type=type(None), instructions=BASE, capabilities=[PaxDocs()])
         self.session = Session(self.agent, deps=None, workspace=tmp_path)
         self.loader: PluginLoader[None] = PluginLoader(
             process=process,
@@ -247,23 +249,31 @@ async def test_a_grouped_capability_keeps_its_lowered_authority(tmp_path: Path) 
     await session.loader.close('exit')
 
 
-@pytest.mark.parametrize('mid_conversation', [True, False])
-async def test_a_resumed_conversation_keeps_each_plugin_where_it_was(tmp_path: Path, mid_conversation: bool) -> None:
+@pytest.mark.parametrize('mode', ['pending', 'recorded', 'startup'])
+async def test_a_resumed_conversation_keeps_each_plugin_where_it_was(tmp_path: Path, mode: str) -> None:
     model, [first] = live(tmp_path)
     await first.loader.load_all()
-    if mid_conversation:
+    if mode != 'startup':
         await first.prompt('Hi')
     write(first, greeter())
     await first.loader.enable('greeter')
-    await first.prompt('Again')
+    if mode != 'pending':
+        await first.prompt('Again')
     await first.loader.close('exit')
     _, [resumed] = live(tmp_path, model=model)
+    await resumed.session.clear(first.session.conversation_id)
     saved = ModelMessagesTypeAdapter.dump_json(first.session.messages)
     resumed.session.replace_messages(ModelMessagesTypeAdapter.validate_json(saved))
     await resumed.loader.load_all()
     await resumed.prompt('Resumed')
     assert len(set(model.instructions)) == 1
-    assert model.appended(-1) == []
+    assert model.appended(-1) == ([catalog(), loaded()] if mode == 'pending' else [])
+    if mode != 'startup':
+        await resumed.loader.disable('greeter')
+        await resumed.prompt('Disabled')
+        await resumed.loader.enable('greeter')
+        await resumed.prompt('Enabled again')
+        assert len(set(model.instructions)) == 1
     await resumed.loader.close('exit')
 
 
@@ -555,3 +565,42 @@ Computed.
         ]
     )
     await session.loader.close('exit')
+
+
+@pytest.mark.parametrize('scope', ['session', 'process'])
+async def test_reload_preserves_instruction_and_tool_order(tmp_path: Path, scope: str) -> None:
+    model, [session, other] = live(tmp_path, sessions=2)
+    await session.loader.load_all()
+    await other.loader.load_all()
+    for name in ('first', 'second'):
+        source = (
+            greeter(name)
+            .replace('    def get_capabilities', f'    scope = "{scope}"\n    def get_capabilities')
+            .replace('class Greeter', f'def {name}() -> str: return "ok"\n\nclass Greeter')
+            .replace('Capability(instructions=', f'Capability(tools=[{name}], instructions=')
+        )
+        (session.store.plugins_dir / f'{name}.py').write_text(source)
+        await session.loader.enable(name)
+    await other.prompt('Before')
+    await session.loader.reload('first')
+    await other.prompt('After')
+    assert model.instructions[0] == model.instructions[1]
+    await other.loader.close('exit')
+    await session.loader.close('exit')
+
+
+async def test_only_surviving_groups_load_after_capabilities_merge() -> None:
+    @dataclass
+    class Shared(AbstractCapability[None]):
+        id: str = 'shared'
+
+        def get_instructions(self) -> str:
+            return 'Shared instructions.'
+
+    model = Recorder()
+    names = ['plugin_first', 'plugin_second']
+    groups = [CombinedCapability([Shared()], id=name, description=name, defer_loading=True) for name in names]
+    agent = Agent(model.model, deps_type=type(None), capabilities=[*groups, PluginLoads[None](names)])
+    async with agent.run_stream('Hi') as result:
+        await result.get_output()
+    assert 'Shared instructions.' in ''.join(model.appended(-1))

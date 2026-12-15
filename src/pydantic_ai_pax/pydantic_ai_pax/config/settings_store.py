@@ -166,6 +166,9 @@ class SettingsStore:
             if version not in (0, 1):
                 raise ValueError(f'Unsupported settings schema version: {version}')
             connection.execute('CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value_json TEXT NOT NULL)')
+            connection.execute(
+                'CREATE TABLE IF NOT EXISTS deferred_plugins (conversation TEXT, plugin TEXT, PRIMARY KEY (conversation, plugin))'
+            )
             connection.execute('CREATE TABLE IF NOT EXISTS plugins (id TEXT PRIMARY KEY, declaration TEXT NOT NULL)')
             connection.execute(
                 'CREATE TABLE IF NOT EXISTS model_settings (model TEXT PRIMARY KEY, settings_json TEXT NOT NULL)'
@@ -434,6 +437,17 @@ class SettingsStore:
             connection.execute('DELETE FROM settings WHERE key = ?', (key,))
             if key == 'input.bindings':
                 connection.execute('DELETE FROM settings WHERE key = ?', (_EXTENDED_BINDINGS_KEY,))
+
+    def defer_plugin(self, conversation: str, plugin: str) -> None:
+        """Remember a mid-conversation load even before the next request records it."""
+        with self._connect() as connection:
+            connection.execute('INSERT OR IGNORE INTO deferred_plugins VALUES (?, ?)', (conversation, plugin))
+
+    def deferred_plugins(self, conversation: str) -> frozenset[str]:
+        """Plugins loaded after this conversation began."""
+        with self._connect() as connection:
+            rows = connection.execute('SELECT plugin FROM deferred_plugins WHERE conversation = ?', (conversation,))
+            return frozenset(row[0] for row in rows)
 
     def plugins(self) -> list[PluginSettings]:
         """Return declarations in stable identifier order without importing code."""

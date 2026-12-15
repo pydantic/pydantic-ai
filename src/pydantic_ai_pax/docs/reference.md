@@ -689,10 +689,10 @@ keeps the tools and hooks it started with, because the agent binds them when a
 run begins; the change reaches the agent on your next prompt, and Pax says so.
 A plugin turned off mid-turn finishes its cleanup when the turn ends. While a
 delegated task is running, `/plugins` still refuses changes, as between turns.
-A plugin turned on or reloaded after the conversation's first request has its
-instructions appended to the conversation, so the cached part of the prompt stays
-the same, also on `--resume` once your next prompt has gone out; one loaded before
-the first request is part of the instructions. See
+After the first request, enabling a plugin appends its plain instruction-only
+capabilities. On resume, Pax restores these groups from recorded loads or the
+same settings database. Startup plugins, capabilities with tools or hooks, and
+the first group on an agent without a loader can change the cached prefix. See
 [PLUGINS.md](../PLUGINS.md#where-plugins-live) for the details.
 
 `run.tool_retries` sets the default retry budget per tool call, starting at `3`.

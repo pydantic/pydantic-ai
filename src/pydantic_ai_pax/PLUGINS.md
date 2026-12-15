@@ -1370,8 +1370,8 @@ have sent anything, is part of the instructions every request carries. One that 
 conversation has begun (`/plugins enable`, `/plugins reload`, or another live session's change) is
 bound as an [on-demand capability](https://pydantic.dev/docs/ai/capabilities/on-demand/) group,
 `plugin_<name>`, that Pax loads from code on the next prompt: its instructions are appended to the
-conversation and the prompt prefix stays byte-identical, also on `--resume` once a prompt has gone
-out since the plugin loaded; before that, a restart or `--resume` loads it into the instructions.
+conversation. On `--resume`, Pax restores the group from the saved load or, even before the next
+prompt, from the conversation's plugin modes in the same settings database.
 Reloading it appends what changed; disabling it appends a withdrawal note, which doesn't remove the
 earlier text from the history. Only a capability that contributes instructions alone joins the
 group; one returned as a function, deferred itself, with tools, lowered below operator authority, or
