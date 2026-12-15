@@ -40,6 +40,8 @@ with try_import() as imports_successful:
     from pydantic_ai.durable_exec.prefect import (
         PrefectAgent,  # pyright: ignore[reportDeprecated]
         PrefectDurability,
+        PrefectModel,
+        TaskConfig,
         _request_settings as prefect_request_settings,
     )
     from pydantic_ai.durable_exec.prefect._cache_policies import PrefectAgentInputs
@@ -201,6 +203,19 @@ def _persisted_response_keys(since: float, model_name: str) -> set[str]:
         and isinstance(response := ResultRecord[Any].deserialize(path.read_bytes()).result, ModelResponse)
         and response.model_name == model_name
     }
+
+
+async def test_a_request_outside_a_flow_resolves_nothing_in_the_model() -> None:
+    """Outside a flow, the agent graph adds the settings before the model gets the request, so the model's dispatch
+    asks no capability and keeps its task config.
+
+    A unit test: a Prefect task called outside a flow runs as a standalone task run, which an agent run here can't
+    make without blocking the event loop.
+    """
+    model = PrefectModel(_recording_model([]), task_config=TaskConfig(retries=2), get_event_stream_handler=lambda: None)
+    async with model._dispatch(None) as dispatched:  # pyright: ignore[reportPrivateUsage]
+        assert dispatched is model.task_config
+        assert prefect_request_settings.dispatched_request_settings() is None
 
 
 @dataclass
