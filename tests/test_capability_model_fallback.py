@@ -551,7 +551,7 @@ async def test_a_run_stopped_while_the_next_attempt_is_primed_records_what_it_wa
         contexts.append(ctx)
 
     async def consume(ctx: RunContext[object], events: AsyncIterable[AgentStreamEvent]) -> None:
-        [event async for event in events]  # pragma: no cover
+        [event async for event in events]
 
     usage = RunUsage()
     run = asyncio.create_task(agent.run('x', usage=usage, event_stream_handler=consume))

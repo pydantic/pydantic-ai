@@ -1451,6 +1451,8 @@ async def test_prefect_streamed_response_rejected_for_another_attempt_is_reporte
 
     Each attempt streams in its own task, and `ModelFallback` judges the response in the flow once the step's stream
     has read it, so the rejection is dispatched between the two tasks.
+
+    Not a VCR test: it pins the tasks Prefect runs; the model is a `FunctionModel`.
     """
     _rejection_events.clear()
     agent = Agent(

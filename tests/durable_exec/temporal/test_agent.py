@@ -5283,6 +5283,8 @@ async def test_temporal_streamed_response_rejected_for_another_attempt_is_report
 
     Each attempt streams inside its own request activity, and `ModelFallback` judges the response workflow-side once
     the step's stream has read it, so the rejection is dispatched between the two activities.
+
+    Not a VCR test: it pins the activities Temporal schedules; the model is a `FunctionModel`.
     """
     _durability_handler_events.clear()
     async with Worker(
@@ -5328,6 +5330,8 @@ async def test_temporal_model_fallback_judging_a_streamed_response_is_gated_by_a
     `workflow.patched` off for this patch stands in for the code before the upgrade, which never called it. Replaying
     that history with the patch forced on schedules the next attempt, which fails replay: the gate is what keeps it
     replayable. Unsandboxed, so the fake reaches the workflow.
+
+    Not a VCR test: it pins the activities Temporal schedules and replays; the model is a `FunctionModel`.
     """
     real_patched = workflow.patched
 
