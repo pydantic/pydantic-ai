@@ -65,6 +65,7 @@ from ..._thinking_part import render_replayed_thinking
 from ..._utils import (
     guard_tool_call_id as _guard_tool_call_id,
     is_str_dict as _is_str_dict,
+    is_str_mapping as _is_str_mapping,
     now_utc as _now_utc,
     number_to_datetime,
 )
@@ -1170,7 +1171,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
                 text=request_params.text,
                 truncation=request_params.truncation,
                 extra_headers=extra_headers,
-                extra_body=body | user_body if _is_str_dict(user_body := settings.get('extra_body')) else body,
+                extra_body={**body, **user_body} if _is_str_mapping(user_body := settings.get('extra_body')) else body,
                 timeout=timeout,
             )
 
