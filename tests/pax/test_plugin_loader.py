@@ -15,6 +15,7 @@ from typing import NoReturn
 
 import anyio
 import pytest
+from inline_snapshot import snapshot
 from pydantic import BaseModel, JsonValue
 from rich.console import Console
 
@@ -27,12 +28,13 @@ from pydantic_ai.settings import ModelSettings
 from pydantic_ai.workspaces import AuthorityWorkspace, LocalWorkspaceBackend, Workspace
 from pydantic_ai_harness.repo_context import AgentContextInventory
 from pydantic_ai_harness.step_persistence.conversations import ConversationSummary, SavedConversation
-from pydantic_ai_pax import DEFAULT_PLUGINS
+from pydantic_ai_pax import DEFAULT_PLUGINS, logfire_oauth
 from pydantic_ai_pax.builtin_plugins.repo_context import RepoContextPlugin
 from pydantic_ai_pax.commands import Command, Commands
 from pydantic_ai_pax.config import SETTING_FIELDS, PluginSettings
 from pydantic_ai_pax.config.credential_store import load_credentials, save_credentials
 from pydantic_ai_pax.config.settings_store import SettingsStore
+from pydantic_ai_pax.logfire_oauth import LogfireSignIn
 from pydantic_ai_pax.mcp.tokens import OAuthSignIn
 from pydantic_ai_pax.pkce import PKCESignIn, PublicClient
 from pydantic_ai_pax.plugins import (
@@ -3024,3 +3026,37 @@ async def test_remove_keeps_credentials_an_enabled_builtin_that_is_not_loaded_li
     await harness.loader.command(['remove', 'owner'])
     assert not saved(OWN_SLOT.storage_account)
     assert saved(SHARED_SLOT.storage_account), 'an enabled plugin that failed to load still lists it'
+
+
+async def test_removing_each_builtin_forgets_its_credentials(tmp_path: Path) -> None:
+    """Not a VCR test: built-in declarations and credential-store state, with no model request."""
+    with_credentials: list[str] = []
+    for declaration in DEFAULT_PLUGINS:
+        module = importlib.import_module(declaration.factory.partition(':')[0])
+        listed = loader_module.credentials(module, declaration)
+        if not listed:
+            continue
+        with_credentials.append(declaration.id)
+        account = loader_module._account  # pyright: ignore[reportPrivateUsage]
+        accounts = [logfire_oauth.ACCOUNT if isinstance(c, LogfireSignIn) else str(account(c)) for c in listed]
+        harness = Harness(tmp_path / declaration.id, builtin=(declaration.model_copy(update={'enabled': False}),))
+        await harness.loader.load_all()
+        for account in accounts:
+            save_credentials(value='{}', account=account)
+        message = await harness.loader.command(['remove', declaration.id])
+        assert 'signed out and forgot the keys it chose' in message
+        assert not any(map(saved, accounts)), declaration.id
+    assert sorted(with_credentials) == snapshot(
+        [
+            'day_ai',
+            'google_workspace',
+            'grain',
+            'linear',
+            'logfire_mcp',
+            'notion',
+            'ordinal',
+            'posthog',
+            'pylon',
+            'slack',
+        ]
+    )

@@ -1130,7 +1130,7 @@ class SessionPlugins(Generic[DepsT]):
         _requested('remove', name)
         requires = self._requirements(entry)
         was_loaded = entry.loaded is not None
-        drop_in = checkout = False
+        drop_in = checkout = signed_out = False
         # A relative path never names a drop-in, only an approval saved before paths were anchored: forget it.
         if entry.path is not None and entry.path.is_absolute() and not entry.shipped:
             # Unrelated file plugins remain removable even when the drop-in directory cannot be resolved.
@@ -1140,7 +1140,7 @@ class SessionPlugins(Generic[DepsT]):
             drop_in = not checkout
         if not drop_in:
             # Before anything changes, so a credential that cannot be forgotten leaves a removal to retry.
-            await self._forget_credentials(entry)
+            signed_out = await self._forget_credentials(entry)
         await self.unload(name)
         # Removed on purpose, like a disable: a session started later in this launch doesn't load it again.
         self._process.launch -= {name}
@@ -1165,12 +1165,15 @@ class SessionPlugins(Generic[DepsT]):
             self._process.disallow(name)
             return f'Removed {name}.{checkout_notice}'
         origin = 'declared by the project' if name in self._project else 'built in'
-        return (
-            f'{name} is {origin}; restored its defaults. Use /plugins disable {name} to turn it off.{checkout_notice}'
-        )
+        reset = f'{name} is {origin}; restored its defaults'
+        if signed_out:
+            reset += ', signed out and forgot the keys it chose'
+        return f'{reset}. Use /plugins disable {name} to turn it off.{checkout_notice}'
 
-    async def _forget_credentials(self, entry: PluginEntry[DepsT]) -> None:
+    async def _forget_credentials(self, entry: PluginEntry[DepsT]) -> bool:
         """Forget the plugin's `credentials` that no other enabled plugin lists, nor one loaded in any live session.
+
+        Whether it forgot any.
 
         Another session's instance of this plugin goes with it. A list, since a third-party sign-in may not be hashable.
         """
@@ -1186,8 +1189,9 @@ class SessionPlugins(Generic[DepsT]):
             if other.name != entry.name and other.loaded is None and other.declaration.enabled
         ]
         kept = [_account(credential) for listed in (*loaded, *enabled) for credential in listed]
-        owned = self._credentials(entry)
-        await to_thread.run_sync(_forget, [credential for credential in owned if _account(credential) not in kept])
+        forgotten = [credential for credential in self._credentials(entry) if _account(credential) not in kept]
+        await to_thread.run_sync(_forget, forgotten)
+        return bool(forgotten)
 
     def _credentials(self, entry: PluginEntry[DepsT]) -> Sequence[KeySlot | SignInMethod]:
         """The `Plugin.credentials` remove forgets: a loaded plugin's, or a built-in's; nothing else is imported."""

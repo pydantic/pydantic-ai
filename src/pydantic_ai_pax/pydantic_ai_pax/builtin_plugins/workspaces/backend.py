@@ -2,6 +2,7 @@
 
 import hashlib
 import re
+import secrets
 import sqlite3
 from collections.abc import Generator
 from contextlib import contextmanager, nullcontext, suppress
@@ -102,17 +103,30 @@ class LocalWorktrees:
         clone = self._clone(workspace.repo) if is_url(workspace.repo) else None
 
         def remove() -> None:
-            with _clone_lock(clone) if clone else nullcontext():
-                if path.exists():
-                    remove_worktree(path=path, branch=workspace.branch if branch else None)
-                if clone and clone.exists() and not holds_work(clone):
-                    with suppress(OSError):  # A file still open on Windows keeps it until the next destroy.
-                        remove_checkout(clone)
+            if path.exists():
+                remove_worktree(path=path, branch=workspace.branch if branch else None)
+            if clone is not None:
+                with suppress(ValueError):  # Another Pax is using the clone, so it stays.
+                    _prune(clone)
 
         await to_thread.run_sync(remove)
 
     def _clone(self, repo: str) -> Path:
         return self.clones / f'{repo_slug(repo)}-{hashlib.sha256(repo.encode()).hexdigest()[:10]}'
+
+
+def _prune(clone: Path) -> None:
+    """Delete `clone` if it holds no work: moved aside first, so a deletion cut short never leaves a broken clone."""
+    with _clone_lock(clone):
+        if not clone.exists() or holds_work(clone):
+            return
+        doomed = clone.with_name(f'{clone.name}.deleting-{secrets.token_hex(4)}')
+        try:
+            clone.rename(doomed)  # Fails while a file in it is open on Windows; the clone then stays as it is.
+        except OSError:
+            return
+    with suppress(OSError):
+        remove_checkout(doomed)
 
 
 @contextmanager

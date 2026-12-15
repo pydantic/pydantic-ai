@@ -690,6 +690,7 @@ async def test_close_releases_every_server_when_one_fails(tmp_path: Path, monkey
 
 @pytest.mark.subprocess(reason='starts a stdio MCP server command that exits immediately')
 async def test_a_large_log_moves_aside_when_its_server_starts(tmp_path: Path) -> None:
+    """Not a VCR test: local log rotation around a stdio server process, with no model request."""
     store = MCPStore(tmp_path / 'config', workspace=tmp_path)
     servers = MCPServers(store)
     store.put('broken', StdioServer(type='stdio', command=sys.executable, args=['-c', 'raise SystemExit(3)']))

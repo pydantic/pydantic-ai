@@ -516,6 +516,7 @@ async def test_a_save_cancelled_mid_write_keeps_the_record_and_checkout(
 
 
 async def test_destroying_the_last_workspace_of_a_clone_deletes_the_clone(directory: Path, repository: Path) -> None:
+    """Not a VCR test: local Git clones and worktrees, with no model request."""
     workspaces = workspaces_in(directory, clones=WorktreeKind(repo=repository.as_uri()))
     first = await workspaces.create(kind='clones')
     second = await workspaces.create(kind='clones')
@@ -541,16 +542,34 @@ async def test_destroying_the_last_workspace_of_a_clone_deletes_the_clone(direct
     assert not clone.exists()
 
 
-async def test_a_clone_another_pax_holds_too_long_is_refused(
+async def test_a_clone_another_pax_is_using_is_kept(
     directory: Path, repository: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Not a VCR test: local Git clones and a file lock, with no model request."""
+
     def busy(path: Path) -> NoReturn:
         raise sqlite3.OperationalError('database is locked')
 
     workspaces = workspaces_in(directory, clones=WorktreeKind(repo=repository.as_uri()))
     workspace = await workspaces.create(kind='clones')
     monkeypatch.setattr(backend, 'file_lock', busy)
-    for attempt in (workspaces.create(kind='clones'), workspaces.destroy(workspace.id)):
-        with pytest.raises(ValueError, match=r'Another Pax is using .*my-repo-'):
-            await attempt
-    assert await workspaces.listing() == [workspace] and workspace.path.is_dir()
+    with pytest.raises(ValueError, match=r'Another Pax is using .*my-repo-'):
+        await workspaces.create(kind='clones')
+    await workspaces.destroy(workspace.id)
+    assert await workspaces.listing() == [] and not workspace.path.exists()
+    assert clones(directory), 'the clone another Pax is using stays'
+
+
+async def test_a_clone_whose_deletion_fails_does_not_block_the_next_workspace(
+    directory: Path, repository: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Not a VCR test: local Git clones and worktrees, with no model request."""
+
+    def interrupted(path: Path) -> None:
+        (path / '.git' / 'HEAD').unlink()
+        raise PermissionError('in use')
+
+    workspaces = workspaces_in(directory, clones=WorktreeKind(repo=repository.as_uri()))
+    monkeypatch.setattr(backend, 'remove_checkout', interrupted)
+    await workspaces.destroy((await workspaces.create(kind='clones')).id)
+    assert (await workspaces.create(kind='clones')).path.is_dir()

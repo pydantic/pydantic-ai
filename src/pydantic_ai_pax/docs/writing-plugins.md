@@ -1196,8 +1196,10 @@ List the `KeySlot`s and `SignInMethod`s your plugin keeps in its `credentials` c
 attribute. `/plugins remove` clears each slot and signs out of each sign-in, unless
 another enabled or loaded plugin lists the same one. `/plugins disable` keeps them, so turning the
 plugin on again needs no new sign-in. Pax reads the list from the loaded plugin, or
-from a built-in's class; removing another plugin that is not loaded imports nothing
-and forgets nothing, and removing a drop-in file only disables it, so it keeps them.
+from a built-in's class. A plugin that is neither loaded nor built in is never
+imported, so removing it forgets nothing and, while it is enabled, it keeps nothing. Removing a
+drop-in file only disables it, so it keeps them. Removing a built-in resets it, so
+it stays and is signed out.
 
 ```python
 class ExamplePlugin(Plugin):

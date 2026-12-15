@@ -672,6 +672,7 @@ async def test_a_reused_pid_removes_the_refused_socket_with_its_record(private_r
 async def test_a_failed_lstat_after_bind_leaves_no_socket(
     private_runtime: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Not a VCR test: local Unix socket lifecycle, with no model request."""
     folder = await socket_folder(private_runtime)
     lstat = Path.lstat
 

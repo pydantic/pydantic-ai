@@ -703,6 +703,7 @@ async def test_a_plan_event_naming_another_planning_shows_the_runs_own_plan_pane
 async def test_plans_of_conversations_deleted_while_planning_was_off_go_at_the_next_start(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Not a VCR test: local SQLite session and plan stores, with no model request."""
     script = Script()
     settings_database = tmp_path / 'config.db'
     shells = [Shell(tmp_path, script, settings_database=settings_database) for _ in range(2)]
@@ -728,6 +729,7 @@ async def test_plans_of_conversations_deleted_while_planning_was_off_go_at_the_n
 
 
 async def test_a_sweep_that_fails_still_loads_planning(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Not a VCR test: local SQLite session and plan stores, with no model request."""
     script = Script()
     settings_database = tmp_path / 'config.db'
     first = Shell(tmp_path, script, settings_database=settings_database)
