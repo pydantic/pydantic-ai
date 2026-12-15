@@ -4578,8 +4578,9 @@ async def test_loading_a_deferred_group_states_a_user_member_at_its_own_authorit
     texts: list[str] = []
     for message in sent:
         for part in message.parts:
-            content = getattr(part, 'content', None)
-            for item in content if isinstance(content, list) else [content]:  # pyright: ignore[reportUnknownVariableType]
+            if not isinstance(part, UserPromptPart):
+                continue
+            for item in [part.content] if isinstance(part.content, str) else part.content:
                 if isinstance(item, str):
                     texts.append(item)
                 elif isinstance(item, TextContent):
