@@ -225,7 +225,7 @@ class _Sandbox:
                 f"This conversation's {self.provider.title} sandbox was deleted. Run /new to start another."
             )
         with self._opening:
-            while self.backend is None:
+            while (backend := self.backend) is None:
                 desktop = self.desktop
                 if (missing := self.provider.missing(desktop=desktop)) is not None:
                     raise UserError(f'This conversation runs in a {self.provider.title} sandbox. {missing}')
@@ -235,7 +235,8 @@ class _Sandbox:
                 if desktop != self.desktop and self.backend is backend:
                     self._detached.append(backend)
                     self.backend = None
-            return self.backend
+            # The backend this call settled on: `add_desktop` may have detached it since, for `close` to close.
+            return backend
 
     async def attach(self) -> SandboxBackend:
         """`open`, in a worker thread until attached, as attaching reads the key store."""
