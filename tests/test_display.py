@@ -745,7 +745,10 @@ def test_the_table_wins_over_a_generic_announcement(monkeypatch: pytest.MonkeyPa
 
 
 def test_pax_names_itself_even_inside_another_agent(monkeypatch: pytest.MonkeyPatch):
-    """Pax sets `AI_AGENT=pax`; when Pax runs inside Claude Code, the agent running the code is Pax."""
+    """Pax sets `AI_AGENT=pax`; when Pax runs inside Claude Code, the agent running the code is Pax.
+
+    Not a VCR test: detection only reads environment variables and makes no model or HTTP request.
+    """
     monkeypatch.setenv('CLAUDECODE', '1')
     monkeypatch.setenv('AI_AGENT', 'pax')
 
