@@ -3054,8 +3054,15 @@ class TestInheritedBySubAgents:
             return tool_def.name == 'run_command'
 
         rules = [PermissionRule[object]('deny', tools=shells if predicate else ['run_command'])]
+        observed: list[str] = []
+
+        def run_command(command: str) -> str:
+            raise AssertionError('the denied command must not run')  # pragma: no cover
+
         grandchild = Agent[object, str](
-            FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('done')])), deps_type=object
+            call_then_echo('run_command', {'command': 'ls'}, 'r1', 'grandchild done', observed),
+            deps_type=object,
+            tools=[Tool(run_command)],
         )
         child = Agent[object, str](
             call_then_echo('delegate_task', {'agent_name': 'grandchild', 'task': 'go'}, 'g1', 'child done'),
@@ -3076,6 +3083,26 @@ class TestInheritedBySubAgents:
                 await parent.run('go')
         else:
             assert (await parent.run('go')).output == 'parent done'
+            assert observed == ['A managed permission rule denied this tool call, so it did not run. Do not retry it.']
+
+    async def test_a_durable_run_that_doesnt_delegate_carries_nothing(self) -> None:
+        """Only a delegation carries the layer, so a predicate rule or any other call is untouched by the carrier."""
+
+        def never(ctx: RunContext[object], tool_def: ToolDefinition) -> bool:
+            return tool_def.name == 'never_called'
+
+        def check() -> str:
+            return 'ran'
+
+        durability = RecordingDurability(name='non_delegating')
+        agent = Agent[object, str](
+            call_then_echo('check', {}, 'c1', 'done'),
+            deps_type=object,
+            tools=[Tool(check)],
+            capabilities=[Permissions[object](managed_rules=[PermissionRule('deny', tools=never)]), durability],
+        )
+        assert (await agent.run('go')).output == 'done'
+        assert '_permission_layers' not in repr(durability.calls)
 
     @staticmethod
     async def _durable_delegation(
@@ -3159,6 +3186,41 @@ class TestInheritedBySubAgents:
         managed = Permissions[object](managed_rules=[PermissionRule('deny', tools={'tags': ('abc',)})])
         with pytest.raises(UserError, match='metadata match JSON would change'):
             await self._durable_delegation(managed, tool_metadata={'tags': ('abc',)})
+
+    async def test_a_json_metadata_match_is_carried(self) -> None:
+        managed = Permissions[object](managed_rules=[PermissionRule('deny', tools={'tags': ['abc']})])
+        output, observed = await self._durable_delegation(managed, tool_metadata={'tags': ['abc']})
+        assert output == 'parent done' and observed == [
+            'A managed permission rule denied this tool call, so it did not run. Do not retry it.'
+        ]
+
+    async def test_in_a_unit_a_max_mode_it_cant_answer_reads_read_only(self) -> None:
+        """The agent's own layer is read again in the unit, whose rebuilt context doesn't carry `prompt`: it fails closed."""
+
+        def from_prompt(ctx: RunContext[object]) -> PermissionMode:
+            return 'full' if ctx.prompt is not None else 'full'
+
+        def run_command(command: str) -> str:
+            raise AssertionError('a held command must not run')  # pragma: no cover
+
+        child = Agent[object, str](
+            call_then_echo('run_command', {'command': 'touch x'}, 'c1', 'child done'),
+            name='checking_child',
+            deps_type=object,
+            tools=[Tool(run_command, metadata={'code_arg_language': 'shell', 'code_arg_name': 'command'})],
+        )
+        parent = Agent[object, str](
+            call_then_echo('delegate_task', {'agent_name': 'child', 'task': 'go'}, 'd1', 'parent done'),
+            deps_type=object,
+            capabilities=[
+                SubAgents[object](agents=[SubAgent(child, name='child')], include_self=True, agent_folders=None),
+                SerializedContextDurability(name='delegating_parent', isolated=True),
+                Permissions[object](max_mode=from_prompt),
+            ],
+        )
+        # `'read-only'` holds `touch` for the person, which this run has no handler for; under `'full'` it would run.
+        with pytest.raises(UserError, match='A deferred tool call was present'):
+            await parent.run('go')
 
     async def test_every_permissions_managed_layer_reaches_a_delegate(self, tmp_path: Path) -> None:
         """One `Permissions` denies `touch` and another `rm`, so the delegate runs neither."""

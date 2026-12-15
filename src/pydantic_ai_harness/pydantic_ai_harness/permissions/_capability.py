@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Awaitable, Callable, Generator, Iterable, Iterator, MutableSet, Sequence
+from collections.abc import Awaitable, Callable, Generator, Iterable, Iterator, Mapping, MutableSet, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import KW_ONLY, dataclass, field, replace
-from typing import Any, ClassVar, Literal, NamedTuple, cast
+from typing import Any, ClassVar, Literal, NamedTuple, Protocol, cast, runtime_checkable
 
 from opentelemetry.trace import NoOpTracer, get_current_span
 from pydantic import BaseModel, ValidationError
@@ -416,7 +416,7 @@ class Permissions(AbstractCapability[AgentDepsT]):
         decision = self._settle(ctx, call.tool_name, decision)
         _trace(ctx, mode, decision)
         if decision.verdict == 'allow':
-            _carry_layer(ctx)
+            _carry_layer(ctx, call, args)
             return args
         raise _refusal(decision)
 
@@ -895,14 +895,29 @@ def carrying_managed_layer(layers: Sequence[CarriedLayer] | None) -> Generator[N
         _carried.reset(token)
 
 
-def _carry_layer(ctx: RunContext[Any]) -> None:
-    """Carry the run's managed layer into the durable units this tool call starts, only when there is one.
+@runtime_checkable
+class _Delegates(Protocol):
+    def delegates(self, args: Mapping[str, Any]) -> bool: ...
 
-    Set on the call's own context, which a unit receives only when set, so a durable engine records calls without a
-    layer as before. A private core field (waiver, #18151).
+
+def _carry_layer(ctx: RunContext[Any], call: ToolCallPart, args: Mapping[str, Any]) -> None:
+    """Carry the run's managed layer into the durable units a delegation starts, only when there is one.
+
+    Set on the call's own context, which a unit receives only when set, so a durable engine records other calls, and
+    every call without a layer, as before. A private core field (waiver, #18151).
     """
-    if ctx.durability.active and (layers := managed_layer_specs(ctx)):
+    if ctx.durability.active and _delegates(ctx, call, args) and (layers := managed_layer_specs(ctx)):
         set_permission_layers(ctx, cast(list[dict[str, Any]], layers))
+
+
+def _delegates(ctx: RunContext[Any], call: ToolCallPart, args: Mapping[str, Any]) -> bool:
+    """Whether the call starts a delegation, found through the toolset that provides its tool, wrappers included."""
+    tool = None if ctx.tool_manager is None else (ctx.tool_manager.tools or {}).get(call.tool_name)
+    if tool is None:
+        return False
+    toolsets: list[object] = []
+    tool.toolset.apply(toolsets.append)
+    return any(isinstance(toolset, _Delegates) and toolset.delegates(args) for toolset in toolsets)
 
 
 def _rule_spec(rule: PermissionRule[Any]) -> PermissionRuleSpec:
@@ -987,7 +1002,7 @@ def _managed_layer(
     """
     try:
         max_mode = _read(permissions.max_mode, ctx)
-    except UserError:  # pragma: no cover -- only a function that reads what a unit's rebuilt context lacks
+    except UserError:
         if not in_unit:
             raise
         max_mode = 'read-only'
