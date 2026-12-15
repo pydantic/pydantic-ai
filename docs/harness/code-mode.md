@@ -653,8 +653,7 @@ Three things to know about what Azure keeps and allows here:
 
 With [Logfire](https://pydantic.dev/logfire) or any OpenTelemetry backend, each `run_code` span fans out into spans for its nested tool calls ([setup](../logfire.md#using-logfire)).
 
-A suspension-limit retry includes bounded started-call context and recovery guidance. Monty has no
-typed exhaustion marker, so a tool error with identical wording receives conditional guidance.
+Suspension-limit retries reuse the `run_code` error span and nested tool spans rather than a separate capability span. Monty has no typed exhaustion marker, so a tool error with the same wording gets conditional guidance, not a definitive exhaustion event.
 
 The `run_code` tool return also carries metadata with every nested call, keyed by call id:
 
@@ -692,9 +691,9 @@ span. It opens no span of its own: the tool call is already spanned, and the wor
 
 | Attribute | Value |
 |---|---|
-| `code_mode.budget_exhausted` | whether the snippet asked for more than `max_tool_calls` nested calls, set on every call. A snippet that catches the refusal and finishes still records `true` |
-| `code_mode.error_kind` | set when the call failed, naming what ended it: `type_check` (a diagnostic from the first snippet's type check, including a syntax error in that snippet), `syntax` (a parse error in a snippet that is not type-checked: a later snippet, or a first one when no tool is sandboxed or state was restored from the REPL store), `runtime` (an uncaught exception in the snippet, including a nested tool's error or the `max_tool_calls` refusal), `resource_limit`, `crashed` (the sandbox worker died), `disconnected` (a remote worker's stream ended), `panic` (Monty aborted inside the sandbox), or `host` (a failure in the host-side bindings) |
-| `code_mode.limit` | with `resource_limit`, the Monty sandbox limit that stopped the code: `max_duration_seconds`, `max_memory`, or `max_suspensions`. A worker stopped by the pool's watchdog or a remote turn deadline is `crashed` or `disconnected`, since those timers run even when `max_duration_seconds` is off |
+| `pydantic_ai.code_mode.budget_exhausted` | whether the snippet asked for more than `max_tool_calls` nested calls, set on every call. A snippet that catches the refusal and finishes still records `true` |
+| `pydantic_ai.code_mode.error_kind` | set when the call failed, naming what ended it: `type_check` (a diagnostic from the first snippet's type check, including a syntax error in that snippet), `syntax` (a parse error in a snippet that is not type-checked: a later snippet, or a first one when no tool is sandboxed or state was restored from the REPL store), `runtime` (an uncaught exception in the snippet, including a nested tool's error or the `max_tool_calls` refusal), `resource_limit`, `crashed` (the sandbox worker died), `disconnected` (a remote worker's stream ended), `panic` (Monty aborted inside the sandbox), or `host` (a failure in the host-side bindings) |
+| `pydantic_ai.code_mode.limit` | with `resource_limit`, the Monty sandbox limit that stopped the code: `max_duration_seconds`, `max_memory`, `max_suspensions`, or `max_recursion_depth`. A worker stopped by the pool's watchdog or a remote turn deadline is `crashed` or `disconnected`, since those timers run even when `max_duration_seconds` is off |
 
 A call that ends the run on `UsageLimitExceeded` records no `error_kind`, since core's error on the
 span already says why. The code, the error message and the traceback stay out of these attributes.
