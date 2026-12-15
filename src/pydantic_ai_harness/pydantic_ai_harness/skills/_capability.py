@@ -545,8 +545,9 @@ class Skills(AbstractCapability[AgentDepsT]):
 
         A conversation lists a skill once, again when its listing changed, and again after a compaction dropped it.
         """
-        if self._listings is not None:
-            self._listings.enqueue_missing(ctx)
+        # `for_run` returns this capability only as the run's copy, with its listings, so no other copy gets this hook.
+        assert self._listings is not None, 'only the copy `for_run` makes takes part in a run'
+        self._listings.enqueue_missing(ctx)
         return request_context
 
     async def _untrusted_skills(self, ctx: RunContext[AgentDepsT]) -> UntrustedSkills:
