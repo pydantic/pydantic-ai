@@ -450,7 +450,7 @@ def _prompt(app: FastAPI, service: WebService) -> None:
         channel = session(conversation_id)
         # Off the loop: decoding large images would stall every stream meanwhile.
         images = await _wait(to_thread.run_sync(decode_images, body.images)) if body.images else []
-        return Entered(menu=_run(lambda: channel.send(body.text, images=images)))
+        return Entered(menu=await _wait(channel.send(body.text, images=images)))
 
     async def interrupt(conversation_id: str | None = None) -> Interrupted:
         return Interrupted(interrupted=session(conversation_id).session.interrupt())
@@ -463,7 +463,7 @@ def _prompt(app: FastAPI, service: WebService) -> None:
 
     async def model(body: ModelChoice, conversation_id: str | None = None) -> None:
         channel = session(conversation_id)
-        _run(lambda: channel.send(f'/model {body.name}'))
+        await _wait(channel.send(f'/model {body.name}'))
 
     async def switch(body: SwitchChoice, conversation_id: str | None = None) -> None:
         channel = session(conversation_id)
@@ -512,11 +512,11 @@ def _queue(app: FastAPI, service: WebService) -> None:
         channel = session(conversation_id)
         if _run(lambda: channel.steer(body.text)):
             return Steering(steered=True)
-        return Steering(steered=False, menu=_run(lambda: channel.send(body.text)))
+        return Steering(steered=False, menu=await _wait(channel.send(body.text)))
 
     async def edit_queued(input_id: str, body: Input, conversation_id: str | None = None) -> None:
         channel = session(conversation_id)
-        _run(lambda: channel.edit_queued(input_id, body.text))
+        await _wait(channel.edit_queued(input_id, body.text))
 
     async def remove_queued(input_id: str, conversation_id: str | None = None) -> None:
         channel = session(conversation_id)
@@ -569,7 +569,7 @@ def _changes(app: FastAPI, service: WebService) -> None:
         scope: ChangeScope = 'session', diffs: bool = True, conversation_id: str | None = None
     ) -> Changes:
         channel = _run(service.default if conversation_id is None else lambda: service.session(conversation_id))
-        return await session_changes(channel.messages, channel.session.workspace, scope=scope, diffs=diffs)
+        return await session_changes(channel.messages, channel.session.directory, scope=scope, diffs=diffs)
 
     for prefix in ('/api', '/api/sessions/{conversation_id}'):
         app.get(f'{prefix}/changes')(changes)
@@ -719,12 +719,17 @@ def _tasks(app: FastAPI, service: WebService) -> None:
 
 
 def _panels(app: FastAPI, service: WebService) -> None:
-    """Plugins' side panels, as they are now; the page asks again when a turn starts or ends."""
+    """Plugins' side panels, as they are now in a session; the page asks again when a turn starts or ends.
 
-    @app.get('/api/panels')
-    async def panels(request: Request) -> list[PanelInfo]:
+    Under `/api/sessions/ID/` for the live session holding conversation ID, and unprefixed for the default session.
+    """
+
+    async def panels(request: Request, conversation_id: str | None = None) -> list[PanelInfo]:
         # `Guard` admitted only the server's own addresses, so `Host` names the origin this page came from.
-        return await service.panels(origin=f'http://{request.headers["host"]}')
+        return await _wait(service.panels(conversation_id, origin=f'http://{request.headers["host"]}'))
+
+    for prefix in ('/api', '/api/sessions/{conversation_id}'):
+        app.get(f'{prefix}/panels')(panels)
 
 
 def _workspaces(app: FastAPI, service: WebService) -> None:
@@ -742,10 +747,13 @@ def _git(app: FastAPI, service: WebService) -> None:
     """
 
     def workspace(conversation_id: str) -> Path:
-        return _run(lambda: service.session(conversation_id)).session.workspace
+        return _run(lambda: service.session(conversation_id)).session.directory
 
-    def model(conversation_id: str) -> git_actions.ModelSource:
-        return _run(lambda: service.session(conversation_id)).session.conversation.resolved_model
+    def conversation(conversation_id: str) -> git_actions.DraftingConversation:
+        return _run(lambda: service.session(conversation_id)).session.conversation
+
+    def record_usage(conversation_id: str) -> git_actions.UsageRecorder:
+        return _run(lambda: service.session(conversation_id)).session.conversation.record_usage
 
     @app.get('/api/sessions/{conversation_id}/git')
     async def status(conversation_id: str) -> GitStatus | None:
@@ -754,7 +762,10 @@ def _git(app: FastAPI, service: WebService) -> None:
     @app.post('/api/sessions/{conversation_id}/git/commit/draft')
     async def draft_commit(conversation_id: str, body: CommitFiles) -> CommitDraft:
         drafted = git_actions.draft_commit_message(
-            workspace(conversation_id), model=model(conversation_id), files=body.files
+            workspace(conversation_id),
+            conversation=conversation(conversation_id),
+            files=body.files,
+            record_usage=record_usage(conversation_id),
         )
         return CommitDraft(message=await _wait(drafted))
 
@@ -772,7 +783,12 @@ def _git(app: FastAPI, service: WebService) -> None:
 
     @app.post('/api/sessions/{conversation_id}/git/pr/draft')
     async def draft_pull_request(conversation_id: str) -> PullRequestDraft:
-        return await _wait(git_actions.draft_pull_request(workspace(conversation_id), model=model(conversation_id)))
+        drafted = git_actions.draft_pull_request(
+            workspace(conversation_id),
+            conversation=conversation(conversation_id),
+            record_usage=record_usage(conversation_id),
+        )
+        return await _wait(drafted)
 
     @app.post('/api/sessions/{conversation_id}/git/pr')
     async def pull_request(conversation_id: str, body: PullRequestRequest) -> PullRequestOpened:

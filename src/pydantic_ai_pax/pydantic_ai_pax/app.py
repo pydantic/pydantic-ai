@@ -5,7 +5,6 @@ from collections.abc import AsyncGenerator, Awaitable, Callable, Collection, Map
 from contextlib import AsyncExitStack, asynccontextmanager, nullcontext
 from dataclasses import replace
 from pathlib import Path
-from threading import Thread
 from typing import TypeVar
 
 from anyio import create_task_group, to_thread
@@ -31,7 +30,7 @@ from pydantic_ai_pax.plugins import SessionEndReason
 from pydantic_ai_pax.plugins.loader import SessionPlugins, plugin_summary, plugin_tool_names
 from pydantic_ai_pax.runtime.imported_sessions import ImportSource
 from pydantic_ai_pax.runtime.launch import launch_session_id
-from pydantic_ai_pax.runtime.reloading import reload_clai
+from pydantic_ai_pax.runtime.reloading import reload_pax
 from pydantic_ai_pax.runtime.session import StockAgent
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell, saved_id
 from pydantic_ai_pax.runtime.stock_agent import open_configured_stock_agent
@@ -235,7 +234,8 @@ async def chat(
     ):
         await _decide_trust(shell, console=console)
     fresh = False
-    warming: Thread | None = None
+    before: frozenset[str] | None = None
+    warming: warm_imports.Warming | None = None
     served: WebHandoff | None = None
     with (
         telemetry_log(shell.context.store.path.with_name('telemetry.log'), console=console),
@@ -250,6 +250,7 @@ async def chat(
         async with AsyncExitStack() as stack:
             stack.push_async_callback(lambda: shell.process.aclose())
             await stack.enter_async_context(agent)
+            stack.callback(lambda: _stop_warming(warming))
             while True:
                 reason: SessionEndReason = 'error'
                 completed = False
@@ -289,6 +290,7 @@ async def chat(
                                         session_id=session_id,
                                         fork=fork_session,
                                         fresh=fresh,
+                                        before=before,
                                         web=web,
                                         console=console,
                                     )
@@ -306,6 +308,7 @@ async def chat(
                         raise
                     finally:
                         served = terminal.served
+                        before = _loaded_names(shell, terminal)
                         last = await _close_home_shell(
                             shell,
                             terminal,
@@ -315,10 +318,10 @@ async def chat(
                             console=console,
                             on_resumable_exit=on_resumable_exit,
                         )
+                assert warming is not None, 'a finished run started warming'
                 if not last.reload_requested:
                     break
                 last.reload_requested = False
-                assert warming is not None, 'a reload follows a run, which started warming'
                 warming.join()
                 try:
                     reloaded = _reload_shell(
@@ -349,6 +352,12 @@ async def chat(
             if (relaunch := last.relaunch(web=served)) is not None:
                 raise relaunch
             _report_resumable(last, on_resumable_exit)
+
+
+def _stop_warming(warming: warm_imports.Warming | None) -> None:
+    """Stop the import warm-up however the run ends, so exiting waits only for the module being imported."""
+    if warming is not None:
+        warming.stop()
 
 
 def _report_resumable(shell: SessionRuntime[DepsT, OutputT], report: Callable[[str, Path], None] | None) -> None:
@@ -499,6 +508,12 @@ async def _say_dotenv_untrusted(console: Console, folder: Path | None, *, undeci
         console.print(notice, style=theme.color(theme.INFO), markup=False)
 
 
+def _loaded_names(shell: SessionRuntime[DepsT, OutputT], terminal: Terminal[DepsT, OutputT]) -> frozenset[str]:
+    """The plugins loaded in the session `/reload` rebuilds, the one the terminal ended in, to tell a load again."""
+    last = terminal.ended_in or shell
+    return frozenset(entry.name for entry in last.loader.entries() if entry.loaded is not None)
+
+
 async def _start_session(
     shell: SessionRuntime[DepsT, OutputT],
     *,
@@ -507,10 +522,14 @@ async def _start_session(
     session_id: str | None,
     fork: bool,
     fresh: bool,
+    before: Collection[str] | None,
     web: WebHandoff | None,
     console: Console,
 ) -> None:
-    """Apply the launch options to `shell`, then load its plugins and serve `web` again."""
+    """Apply the launch options to `shell`, then load its plugins and serve `web` again.
+
+    `before` names the plugins the previous shell had loaded, after `/reload`; `None` at launch.
+    """
     # Apply launch options first, so plugins start with the conversation they name. The browser waits for
     # plugins, whose models may name its sessions, and until it picks one, telemetry has no session to assign.
     browse = resume == ''
@@ -521,7 +540,7 @@ async def _start_session(
             resume=resume, resume_from=resume_from, session_id=session_id, fork=fork, defer_notify=True
         )
     with shell.defer_identity() if browse else nullcontext():
-        await shell.loader.load_all(fresh=fresh)
+        await shell.loader.load_all(fresh=fresh, before=before)
         _report_project_plugins(shell.loader, console)
         _report_own_plugins(shell.loader, console)
         await _serve_again(shell.loader, web, console=console)
@@ -579,7 +598,7 @@ def _reload_shell(
 ) -> SessionRuntime[DepsT, OutputT]:
     """Reload Pax's modules and rebuild the session Pax started with from `last`, the session shown last.
 
-    A setting saved since `last` applied it, such as with `/config set`, takes the value `settings_for` starts
+    A setting saved since `last` applied it, such as with `pax config set`, takes the value `settings_for` starts
     Pax with, where launch flags and the project file still win; without `settings_for`, `last` keeps its own.
     """
     settings, usage_limits, project = last.context.settings, last.session.usage_limits, last.context.project
@@ -599,8 +618,9 @@ def _reload_shell(
         # A caller's own cap stays unless the reload changes the limit.
         if settings.request_limit != last.context.settings.request_limit:
             usage_limits = replace(usage_limits or UsageLimits(), request_limit=settings.request_limit)
-    return reload_clai(
-        lambda shell=last: create_shell(
+
+    def rebuild(shell: SessionRuntime[DepsT, OutputT] = last) -> SessionRuntime[DepsT, OutputT]:
+        rebuilt = create_shell(
             rebuild_stock(()) if rebuild_stock is not None else agent,
             deps=deps,
             plugins=plugins,
@@ -626,7 +646,11 @@ def _reload_shell(
             # A reload keeps the decision, also one held for the session only, as in your home folder.
             trust=shell.session.trust,
         )
-    )
+        # The same saved conversation: keep the diffs its earlier writes recorded.
+        rebuilt.session.track_write_diffs(shell.session.write_diff_entries())
+        return rebuilt
+
+    return reload_pax(rebuild)
 
 
 def _continued_conversation(

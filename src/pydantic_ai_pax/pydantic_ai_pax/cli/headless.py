@@ -24,6 +24,7 @@ from pydantic_ai_pax.errors import error_message
 from pydantic_ai_pax.plugins import SessionEndReason, TurnEnd, TurnStart
 from pydantic_ai_pax.plugins.compatibility import AGENT_OWNER, agent_skip_notice
 from pydantic_ai_pax.plugins.loader import SessionPlugins
+from pydantic_ai_pax.plugins.process_plugins import handling
 from pydantic_ai_pax.runtime.imported_sessions import ImportSource
 from pydantic_ai_pax.runtime.launch import launch_session_id
 from pydantic_ai_pax.runtime.session_runtime import create_shell
@@ -53,7 +54,7 @@ def _resume_warning(notice: str) -> str | None:
     Match a line's ending, never its middle: the session title sits there, and any text can appear in it.
     """
     for line in notice.splitlines():
-        if line.endswith(('No tools were replayed.', 'may still change files.')):
+        if line.endswith(('No tools were replayed.', 'may still change files.', 'will be denied.')):
             return line
     return None
 
@@ -131,6 +132,7 @@ async def run_headless(
                             session_id=session_id,
                             fork=fork_session,
                             defer_notify=True,
+                            unattended=True,
                         )
                         if warning := _resume_warning(notice):
                             print(warning, file=sys.stderr)
@@ -139,11 +141,12 @@ async def run_headless(
                     await shell.sessions.finish_start()
                     start = TurnStart(text=text)
                     ended = TurnEnd(text=text, outcome='cancelled')
-                    try:
-                        ended = await shell.run_turn(start, headless=True)
-                    finally:
-                        with CancelScope(shield=True):
-                            await shell.loader.fire(ended)
+                    with handling(shell.live_session):
+                        try:
+                            ended = await shell.run_turn(start, headless=True)
+                        finally:
+                            with CancelScope(shield=True):
+                                await shell.loader.fire(ended)
                     if ended.outcome != 'completed':
                         if ended.error is not None:
                             raise ended.error
@@ -180,12 +183,12 @@ def _answer(output: object, output_format: OutputFormat, *, tty: bool) -> str:
 async def _load_plugins(loader: SessionPlugins[DepsT]) -> None:
     """Load every enabled or launched plugin but `ask_user`, skipping one the agent or an earlier plugin includes."""
     # Skip before activation, even when a saved declaration overrides the built-in.
-    for entry in loader.entries():
+    for entry in loader.registration_order():
         if not loader.wanted(entry) or entry.name == 'ask_user':
             continue
         # Read afresh: a plugin loaded earlier in this loop may include this one.
         current = next(other for other in loader.entries() if other.name == entry.name)
         if current.included_in is None:
-            await loader.load(entry.name)
+            await loader.load(entry.name, reason='startup')
         elif current.included_in == AGENT_OWNER:
             print(agent_skip_notice(entry.name), file=sys.stderr)

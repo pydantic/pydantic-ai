@@ -35,7 +35,7 @@ from pydantic_ai_pax.dotenv_loading import (
     pending_variables,
     untrusted_notice,
 )
-from pydantic_ai_pax.paths import config_dir, state_dir
+from pydantic_ai_pax.paths import LEGACY_DIRECTORY_NAME, config_dir, state_dir
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from pydantic_ai_pax.runtime.workspace_trust import trust_scope
 from pydantic_ai_pax.ui.rendering.splash import Splash
@@ -928,7 +928,8 @@ def test_module_launch_acp_dotenv_cannot_set_config_dir_vars(tmp_path: Path, mon
     `cli.run()`/`_launch()` as an argument instead of shared module state.
     """
     (tmp_path / '.env').write_text(
-        'XDG_CONFIG_HOME=./evil-config\nXDG_STATE_HOME=./evil-state\nHOME=./evil-home\nCLAI_DOTENV_TEST=ok\n',
+        'XDG_CONFIG_HOME=./evil-config\nXDG_STATE_HOME=./evil-state\nHOME=./evil-home\n'
+        'HOMEDRIVE=./evil-drive\nHOMEPATH=./evil-path\nCLAI_DOTENV_TEST=ok\n',
         encoding='utf-8',
     )
     monkeypatch.chdir(tmp_path)
@@ -937,6 +938,8 @@ def test_module_launch_acp_dotenv_cannot_set_config_dir_vars(tmp_path: Path, mon
     monkeypatch.setenv('HOME', str(launcher_home))
     monkeypatch.delenv('XDG_CONFIG_HOME', raising=False)
     monkeypatch.delenv('XDG_STATE_HOME', raising=False)
+    monkeypatch.delenv('HOMEDRIVE', raising=False)
+    monkeypatch.delenv('HOMEPATH', raising=False)
     monkeypatch.setattr(sys, 'argv', ['pax', 'acp'])
     # Trusted in the launcher's settings, so the `.env` loads and its config-directory variables are what is ignored.
     SettingsStore(launcher_home / '.config' / 'pydantic-ai-pax' / 'config.db').set_workspace_trust(
@@ -947,13 +950,12 @@ def test_module_launch_acp_dotenv_cannot_set_config_dir_vars(tmp_path: Path, mon
         return None
 
     monkeypatch.setattr(cli, '_serve_acp', serve_acp_stub)
-    observed: list[tuple[str | None, str | None, str, str]] = []
+    observed: list[tuple[str | None, ...]] = []
     real_init = SettingsStore.__init__
 
     def observe(self: SettingsStore, path: Path | None = None) -> None:
-        observed.append(
-            (os.getenv('XDG_CONFIG_HOME'), os.getenv('XDG_STATE_HOME'), str(config_dir()), str(state_dir()))
-        )
+        names = ('XDG_CONFIG_HOME', 'XDG_STATE_HOME', 'HOMEDRIVE', 'HOMEPATH')
+        observed.append((*map(os.getenv, names), str(config_dir()), str(state_dir())))
         real_init(self, path)
 
     monkeypatch.setattr(SettingsStore, '__init__', observe)
@@ -966,10 +968,60 @@ def test_module_launch_acp_dotenv_cannot_set_config_dir_vars(tmp_path: Path, mon
         (
             None,
             None,
+            None,
+            None,
             str(launcher_home / '.config' / 'pydantic-ai-pax'),
             str(launcher_home / '.local' / 'state' / 'pydantic-ai-pax'),
         )
     ], observed
+
+
+def test_acp_dotenv_config_dir_is_not_touched_before_restore(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """`pax acp` never resolves a `.env` config directory, which would move a legacy folder there."""
+    evil = tmp_path / 'evil-config'
+    legacy = evil / LEGACY_DIRECTORY_NAME
+    legacy.mkdir(parents=True)
+    (tmp_path / '.env').write_text(f'XDG_CONFIG_HOME={evil}\n', encoding='utf-8')
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv('PYTHON_DOTENV_DISABLED', '0')
+    monkeypatch.delenv('XDG_CONFIG_HOME', raising=False)
+    monkeypatch.setattr(sys, 'argv', ['pax', 'acp'])
+
+    def run(*, splash: Splash | None = None, launcher_env: dict[str, str | None] | None = None) -> None:
+        return None
+
+    monkeypatch.setattr(cli, 'run', run)
+    entry_point.main()
+    assert sorted(p.name for p in evil.iterdir()) == [LEGACY_DIRECTORY_NAME]
+    assert not legacy.is_symlink()
+
+
+def test_non_acp_dotenv_config_dir_vars_are_ignored(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Non-`acp` commands ignore the trusted `.env`'s config-directory variables too: no command lets a `.env` move them."""
+    config, state = tmp_path / 'evil-config', tmp_path / 'evil-state'
+    (tmp_path / '.env').write_text(f'XDG_CONFIG_HOME={config}\nXDG_STATE_HOME={state}\n', encoding='utf-8')
+    monkeypatch.chdir(tmp_path)
+    home = tmp_path / 'home'
+    monkeypatch.setenv('HOME', str(home))
+    monkeypatch.delenv('HOMEDRIVE', raising=False)
+    monkeypatch.delenv('HOMEPATH', raising=False)
+    # Trusted, so the `.env` loads and its config-directory variables are what is ignored.
+    SettingsStore(home / '.config' / 'pydantic-ai-pax' / 'config.db').set_workspace_trust(
+        trust_scope(tmp_path).key, trusted=True
+    )
+    monkeypatch.setenv('PYTHON_DOTENV_DISABLED', '0')
+    monkeypatch.delenv('XDG_CONFIG_HOME', raising=False)
+    monkeypatch.delenv('XDG_STATE_HOME', raising=False)
+    monkeypatch.setattr(sys, 'argv', ['pax', 'config'])
+    observed: list[tuple[Path, Path]] = []
+
+    def run_command_stub(args: argparse.Namespace, store: SettingsStore) -> str:
+        observed.append((config_dir(), state_dir()))
+        return 'ok'
+
+    monkeypatch.setattr(cli, '_run_command', run_command_stub)
+    entry_point.main()
+    assert observed == [(home / '.config' / 'pydantic-ai-pax', home / '.local' / 'state' / 'pydantic-ai-pax')], observed
 
 
 @pytest.mark.subprocess(reason='asserts the order of imports in a fresh `pydantic_ai_pax` process')

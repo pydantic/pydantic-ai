@@ -10,9 +10,10 @@ from termflow.tui.layout import truncate
 from termflow.tui.terminal import raw_mode
 
 from pydantic_ai_pax.ui.menus.menu_worker import run_worker
+from pydantic_ai_pax.ui.menus.question_menu import answer_keys
 from pydantic_ai_pax.ui.prompt.prompt_surface import PromptSurface
 from pydantic_ai_pax.ui.prompt.prompt_transcript import TranscriptOutput
-from pydantic_ai_pax.ui.prompt.question_input import Paste, QuestionKey, TranscriptKey, question_input
+from pydantic_ai_pax.ui.prompt.question_input import Paste, QuestionKey, question_input
 from pydantic_ai_pax.ui.rendering import theme
 
 # Retained for 0.x API compatibility; the trimmed inline prompt renders Yes / No directly.
@@ -82,12 +83,9 @@ class TrustPrompt:
         surface = PromptSurface(output=output, size=lambda: console.size)
         try:
             with raw_mode():
-                while True:
-                    surface.paint(self.frame(width=console.width), select_pinned=True)
-                    key = key_source()
-                    if isinstance(key, TranscriptKey):
-                        surface.transcript_key(key.key, key.data)
-                        continue
+                for key in answer_keys(
+                    surface, console, lambda: self.frame(width=console.width), key_source
+                ):  # pragma: no branch
                     if key in ('escape', 'ctrl-c'):
                         return None
                     if (result := self.choose(key)) is not None:
