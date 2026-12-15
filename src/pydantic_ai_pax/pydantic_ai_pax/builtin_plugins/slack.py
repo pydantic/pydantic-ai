@@ -24,6 +24,7 @@ from pydantic_ai.tools import RunContext
 from pydantic_ai_harness.slack import Slack
 from pydantic_ai_pax import slack_app
 from pydantic_ai_pax.builtin_plugins.key_slot import builtin_key_slot
+from pydantic_ai_pax.builtin_plugins.settings_rows import read_only_row, server_instructions_row
 from pydantic_ai_pax.commands import Command
 from pydantic_ai_pax.config.api_keys import load_keys
 from pydantic_ai_pax.pkce import PKCESignIn
@@ -114,19 +115,8 @@ class SlackPlugin(Plugin[SlackSettings, DepsT]):
     def settings_menu(self) -> SettingsMenu:
         return SettingsMenu(
             source=SlackSource(self.host),
-            actions={'token': self._pick_token, 'client_id': self._set_up_app, 'account': self._sign_in},
+            actions={'token': _pick_token, 'client_id': self._set_up_app, 'account': self._sign_in},
         )
-
-    async def _pick_token(self, dialogs: Dialogs) -> list[str]:
-        """The User token row: pick a saved key, or save a new user token in `/keys`; Slack keeps only its name."""
-        label = f'Slack user token (xoxp-); a new one is saved in /keys as {TOKEN_NAME}'
-        try:
-            reference = await _KEY_SLOT.choose(dialogs, label=label, check=user_token_only)
-            if reference is None:
-                return []
-        except (ValueError, UserError) as exc:
-            return [str(exc)]
-        return [f'Slack uses the saved key {reference.name}. Manage it in /keys.']
 
     async def _set_up_app(self, dialogs: Dialogs) -> list[str]:
         """The Slack app row: open Slack's create-app page when there is no app yet, take its Client ID, then sign in."""
@@ -204,6 +194,13 @@ def user_token_only(value: str) -> None:
         raise ValueError("That is a bot token (xoxb-). Slack's MCP server accepts only user tokens (xoxp-).")
 
 
+_pick_token = _KEY_SLOT.pick_action(
+    label=f'Slack user token (xoxp-); a new one is saved in /keys as {TOKEN_NAME}',
+    chosen=lambda key: f'Slack uses the saved key {key.name}. Manage it in /keys.',
+    check=user_token_only,
+)
+"""The User token row: pick a saved key, or save a new user token in `/keys`; Slack keeps only its name."""
+
 _AUTH = FieldRow(
     key='auth',
     label='Sign-in',
@@ -243,24 +240,8 @@ _TOKEN = FieldRow(
     default='(not chosen)',
 )
 _ROWS = (
-    FieldRow(
-        key='read_only',
-        label='Tools',
-        description='Read-only keeps only the tools Slack marks read-only, so the agent cannot post or edit as you.',
-        default='true',
-        choices=('true', 'false'),
-        choice_labels={'true': 'read-only', 'false': 'read and write'},
-        allow_custom=False,
-    ),
-    FieldRow(
-        key='include_instructions',
-        label='Server instructions',
-        description="Whether the Slack server's own instructions reach the agent.",
-        default='true',
-        choices=('true', 'false'),
-        choice_labels={'true': 'forwarded', 'false': 'left out'},
-        allow_custom=False,
-    ),
+    read_only_row('Read-only keeps only the tools Slack marks read-only, so the agent cannot post or edit as you.'),
+    server_instructions_row("Whether the Slack server's own instructions reach the agent."),
 )
 
 
@@ -294,11 +275,7 @@ class SlackSource(ModelFieldSource[SlackSettings], Generic[DepsT]):
             session = self.session()
             return 'signed in' if session is not None and session.signed_in() else row.default
         if row.key == 'token':
-            try:
-                reference = _KEY_SLOT.load()
-            except UserError:
-                return '(invalid)'
-            return reference.name if reference else row.default
+            return _KEY_SLOT.display(unset=row.default, invalid='(invalid)')
         return super().current(row)
 
     def apply(self, row: FieldRow, raw: str) -> str:

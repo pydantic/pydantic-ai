@@ -15,6 +15,7 @@ from pydantic_ai.capabilities import AgentCapability
 from pydantic_ai.exceptions import UserError
 from pydantic_ai_harness.google_workspace import GoogleWorkspace, GoogleWorkspaceService
 from pydantic_ai_pax.builtin_plugins.key_slot import builtin_key_slot
+from pydantic_ai_pax.builtin_plugins.settings_rows import checkbox, read_only_row, server_instructions_row
 from pydantic_ai_pax.commands import Command
 from pydantic_ai_pax.config.api_keys import KeyReference, load_keys, resolve_key
 from pydantic_ai_pax.plugins import DepsT, Plugin, PluginHost, SessionStart
@@ -72,18 +73,13 @@ def access_token() -> str:
     return resolve_key(token=reference)
 
 
-async def pick_key(dialogs: Dialogs) -> list[str]:
-    """Pick a saved key or enter one; only the key's name is remembered outside /keys."""
-    try:
-        token = await _KEY_SLOT.choose(dialogs, label='Google OAuth access token')
-    except UserError as exc:  # Deleted from /keys since it was picked.
-        return [str(exc)]
-    if token is None:
-        return ['Google Workspace key unchanged.']
-    return [f'Google Workspace uses the saved key {token.name} from the next turn.']
+pick_key = _KEY_SLOT.pick_action(
+    label='Google OAuth access token',
+    chosen=lambda key: f'Google Workspace uses the saved key {key.name} from the next turn.',
+    unchanged=['Google Workspace key unchanged.'],
+)
+"""Pick a saved key or enter one; only the key's name is remembered outside /keys."""
 
-
-_BOOLEAN = ('true', 'false')
 _DONE = 'done'
 _AT_LEAST_ONE = 'Google Workspace needs at least one product.'
 
@@ -117,32 +113,19 @@ class SettingsSource(ModelFieldSource[GoogleWorkspaceSettings], Generic[DepsT]):
                 description='Workspace products to connect. Enter opens a checklist; the token must '
                 'carry the scopes each product needs.',
             ),
-            FieldRow(
-                key='read_only',
+            read_only_row(
+                'Keep only the tools Google marks as read-only. Pax runs tools without asking, so false lets the '
+                'agent send, change, and delete.',
                 label='Read-only tools',
-                default='true',
-                choices=_BOOLEAN,
-                allow_custom=False,
-                description='Keep only the tools Google marks as read-only. Pax runs tools without asking, so '
-                'false lets the agent send, change, and delete.',
+                labels=None,
             ),
-            FieldRow(
-                key='include_instructions',
-                label='Server instructions',
-                default='true',
-                choices=_BOOLEAN,
-                allow_custom=False,
-                description="Pass the Google servers' own instructions to the agent.",
-            ),
+            server_instructions_row("Pass the Google servers' own instructions to the agent.", labels=None),
         ]
 
     def current(self, row: FieldRow) -> str:
         """The value as the menu shows it; the token row shows only a key name."""
         if row.key == 'token':
-            try:
-                return _key().name
-            except UserError:
-                return '(invalid; Enter to choose again)'
+            return _KEY_SLOT.display(unset=TOKEN_LABEL, invalid='(invalid; Enter to choose again)')
         if row.key == 'services':
             return ', '.join(self.settings.services)
         return super().current(row)
@@ -176,7 +159,7 @@ class SettingsSource(ModelFieldSource[GoogleWorkspaceSettings], Generic[DepsT]):
             service = await dialogs.choose(
                 title='Google Workspace products',
                 options=[
-                    *(Option(value=name, label=f'[{"x" if name in chosen else " "}] {name}') for name in SERVICES),
+                    *(Option(value=name, label=checkbox(name in chosen, name)) for name in SERVICES),
                     Option(value=_DONE, label='Done'),
                 ],
                 description=_AT_LEAST_ONE
