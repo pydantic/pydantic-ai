@@ -1,5 +1,5 @@
 {
   "against": "v2.81.0",
-  "reason": "Harness 0.x: `ArtifactThreat` gains `'oversized'`, the finding `ArtifactScanner` returns for text, or its NFKC form, over its new `max_chars` (#17966). Code matching every threat exhaustively needs a case for it.",
+  "reason": "Harness 0.x: `ArtifactThreat` gains `'oversized'`, the finding `ArtifactScanner` returns for text whose NFKC form grows past its new `max_chars` (#17966). Code matching every threat exhaustively needs a case for it.",
   "pull_request": "https://github.com/pydantic/pydantic-ai/pull/18266"
 }

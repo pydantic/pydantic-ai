@@ -651,18 +651,18 @@ class TestUnicodeEvasion:
 
 
 class TestMaxChars:
-    """Text, or an NFKC fold of it, longer than `max_chars` is blocked before any pattern runs."""
+    """Text whose NFKC form grows past `max_chars` is blocked before any pattern runs; other text is scanned."""
 
     @pytest.mark.parametrize(
         'factory', [secret_data, personal_data, partial(blocked_keywords, ['x'])], ids=['secret', 'pii', 'keywords']
     )
-    def test_text_over_the_bound_or_folding_past_it_is_blocked(self, factory: Callable[..., TextDetector]):
+    def test_only_text_folding_past_the_bound_is_blocked(self, factory: Callable[..., TextDetector]):
         detector = factory(max_chars=18)
-        blocked = GuardrailResult.block('Text over 18 characters, or that NFKC makes longer, is not scanned.')
+        blocked = GuardrailResult.block('Text whose NFKC form grows past 18 characters is not scanned.')
 
-        assert detector('a' * 18) == GuardrailResult.allow()
         assert detector('\ufdfa') == GuardrailResult.allow()
-        assert detector('a' * 19) == blocked
+        assert detector('a' * 19) == GuardrailResult.allow()
+        assert detector('\u4e00' * 19) == GuardrailResult.allow()
         assert detector('a\ufdfa') == blocked
         with pytest.raises(UserError, match='max_chars must be positive, got 0'):
             factory(max_chars=0)
