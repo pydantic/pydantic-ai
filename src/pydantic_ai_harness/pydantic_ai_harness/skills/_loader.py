@@ -12,7 +12,8 @@ from typing import Literal, TypeAlias
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
-from pydantic_ai.workspaces import FileEntry, Workspace
+from pydantic_ai.messages import WorkspaceSource
+from pydantic_ai.workspaces import AuthorityWorkspace, FileEntry, Workspace
 from pydantic_ai_harness._workspace import stat_or_none, workspace_path
 from pydantic_ai_harness.artifact_scanning import ArtifactScanResult
 
@@ -91,7 +92,8 @@ A path is not a library when it does not exist, is not a directory, is itself a 
 DuplicateNames: TypeAlias = Literal['error', 'keep_first']
 """What `Skills` does when two valid skills with different `SKILL.md` files share a name.
 
-Fail the run, or keep the first with a warning.
+Fail the run, or keep the first with a warning. Either way, a skill at `'operator'` authority wins over one below it,
+with a warning.
 """
 
 UnknownNames: TypeAlias = Literal['error', 'skip']
@@ -187,7 +189,8 @@ SkipReason: TypeAlias = Literal[
 """Why `Skills` left a path out of the catalog.
 
 - `'invalid'`: a `SKILL.md` with malformed frontmatter, invalid UTF-8, or an invalid or mismatched name.
-- `'duplicate_name'`: a `SKILL.md` named like a valid skill found earlier, with `duplicate_names='keep_first'`.
+- `'duplicate_name'`: a `SKILL.md` named like a valid skill found earlier, with `duplicate_names='keep_first'`, or
+  one below `'operator'` authority named like a skill at `'operator'`.
 - `'not_a_directory'`: a library path that is a file, unless `missing_directories='error'`.
 - `'skill_package'`: a library path that holds a `SKILL.md` itself, unless `missing_directories='error'`.
 - `'unreadable'`: a skill directory or `SKILL.md` the workspace raises `PermissionError` for, skipped like an invalid
@@ -420,6 +423,28 @@ def skip_duplicate_name(name: str, kept: str, skipped: str, duplicate_names: Dup
     )
 
 
+async def settle_name_clash(
+    name: str, kept: tuple[Workspace, str], found: tuple[Workspace, str], duplicate_names: DuplicateNames
+) -> tuple[bool, SkippedSkill]:
+    """Settle a clash between two different `SKILL.md` files, each in its workspace, that share `name`.
+
+    Returns whether `found` takes the name from `kept`, and the entry for the one left out. An `'operator'` skill wins
+    over one below `'operator'`, whatever order they were found in, so a file the operator doesn't control can't
+    displace a skill the operator configured; the other is skipped with a warning. Otherwise the earlier one, `kept`,
+    keeps the name, or with `duplicate_names='error'` the clash raises. Authority is asked only here, on a clash.
+    """
+    kept_is_operator = (await skill_source(*kept)).authority == 'operator'
+    found_is_operator = (await skill_source(*found)).authority == 'operator'
+    if kept_is_operator == found_is_operator:
+        return False, skip_duplicate_name(name, kept[1], found[1], duplicate_names)
+    winner, loser = (found, kept) if found_is_operator else (kept, found)
+    return found_is_operator, SkippedSkill(
+        path=loser[1],
+        reason='duplicate_name',
+        message=f"Skipping {loser[1]}: skill name {name!r} is shadowed by {winner[1]}, at 'operator' authority.",
+    )
+
+
 def _validate_name(name: str, source: str) -> str:
     normalized = normalize_skill_name(name)
     if (
@@ -512,7 +537,12 @@ async def load_skill_libraries(
         if (previous := by_name.get(skill.name)) is None:
             by_name[skill.name] = skill
         elif not await same_skill((workspace, previous.path), (workspace, skill_file)):
-            skipped.append(skip_duplicate_name(skill.name, previous.path, skill_file, duplicate_names))
+            replaces, left_out = await settle_name_clash(
+                skill.name, (workspace, previous.path), (workspace, skill_file), duplicate_names
+            )
+            skipped.append(left_out)
+            if replaces:
+                by_name[skill.name] = skill
     return list(by_name.values()), skipped
 
 
@@ -572,3 +602,20 @@ def _validate_selection(
         # A skipped library or skill may be where the name is, so its reason is the likelier cause.
         message += ' Some paths were skipped: ' + ' '.join(entry.message for entry in skipped)
     raise ValueError(message)
+
+
+async def skill_source(workspace: Workspace, skill_file: str) -> WorkspaceSource:
+    """The source of the skill whose `SKILL.md` is `skill_file`, with its directory counted as part of `workspace`.
+
+    `authority_of` puts a path outside the working directory at `'none'` unless a `path_authority` entry covers it,
+    but a library is configured by the operator, and a skill directory in it may link elsewhere, such as to skills
+    shared between projects. Naming the skill's directory at `'operator'` in a wrapper gives it the level of the entry
+    covering it, if any, and otherwise the workspace's own; its link target gets no more than the link's location.
+    The wrapper never raises a level, so a plain workspace offers its skills as before and a lowered one lowers them.
+
+    The model is shown the file as `SKILL.md`: a note in the application's voice names the file, and the directory
+    usually carries the skill's name, which the user wrote.
+    """
+    directory = workspace.paths.dirname(await workspace.resolve(skill_file))
+    view = AuthorityWorkspace(workspace, authority='operator', path_authority={directory: 'operator'})
+    return await WorkspaceSource.from_workspace(view, skill_file, label='SKILL.md')

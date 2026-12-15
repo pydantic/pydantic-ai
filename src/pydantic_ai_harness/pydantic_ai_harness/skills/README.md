@@ -193,6 +193,13 @@ keeps its skills in the catalog, while `Skills('skills')`, read from the run's
 workspace, offers its skills through `list_skills`; and a `path_authority` entry
 such as `{'skills/vendored': 'none'}` moves just those skills.
 
+When two libraries have a skill with the same name, one at `'operator'` and the
+other below it, the `'operator'` skill wins, whichever library comes first, and
+the other is skipped with a `UserWarning`, whatever `duplicate_names` says. So a
+file the operator doesn't control can't take the place of a skill the operator
+configured. Two clashing skills that are both at `'operator'`, or both below it,
+are settled by `duplicate_names` as usual.
+
 ## Skills from the user's files
 
 A skill whose `SKILL.md` is at `'user'` authority, such as one in the user's own
@@ -338,7 +345,9 @@ skills = Skills(
 - `duplicate_names='keep_first'` keeps the skill from the earlier directory when
   two valid skills with different `SKILL.md` files share a name, and skips the
   other with a `UserWarning`. An invalid `SKILL.md` is skipped first, so it does
-  not hide a valid skill with its name.
+  not hide a valid skill with its name. Either way, a skill at `'operator'`
+  authority wins over one below it, in any order (see
+  [Skills from files you didn't write](#skills-from-files-you-didnt-write)).
 
 Directories are listed in precedence order. Paths are workspace paths, and `~`
 is not expanded, because the workspace may be a sandbox with a home directory of
@@ -470,7 +479,7 @@ a `reason`, and the `message` a run would warn with, for the host to show:
 | `reason` | Left out |
 |---|---|
 | `'invalid'` | A `SKILL.md` with malformed frontmatter, invalid UTF-8, or an invalid or mismatched name |
-| `'duplicate_name'` | A `SKILL.md` named like a skill found earlier, with `duplicate_names='keep_first'` |
+| `'duplicate_name'` | A `SKILL.md` named like a skill found earlier, with `duplicate_names='keep_first'`, or one below `'operator'` authority named like a skill at `'operator'` |
 | `'not_a_directory'` | A library path that is a file, unless `missing_directories='error'` |
 | `'skill_package'` | A library path that holds a `SKILL.md` itself, unless `missing_directories='error'` |
 | `'unreadable'` | A skill directory or `SKILL.md` the workspace raises `PermissionError` for, or such a library directory, such as a local one without permission (the library unless `missing_directories='error'`) |
