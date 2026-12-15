@@ -318,3 +318,14 @@ def test_a_custom_effort_object_replaces_native_effort_whole() -> None:
     assert custom_effort_override(
         {'output_config.effort.level': 'low'}, settings_as='anthropic:claude-sonnet-4-5', key='anthropic_effort'
     ) == ('output_config.effort', {'level': 'low'})
+
+
+@pytest.mark.parametrize('provider', ['orcarouter', 'refuseless', 'synthetic', 'deepinfra'])
+def test_a_hosted_endpoint_takes_chat_completions_effort(provider: str) -> None:
+    """Hosted endpoints run on Chat Completions, so their custom effort is the flat `reasoning_effort`.
+
+    Not a VCR test: effort path selection is pure local logic with no model request.
+    """
+    assert custom_effort_override(
+        {'reasoning_effort': 'low'}, settings_as=f'{provider}:gpt-oss-120b', key='openai_reasoning_effort'
+    ) == ('reasoning_effort', 'low')
