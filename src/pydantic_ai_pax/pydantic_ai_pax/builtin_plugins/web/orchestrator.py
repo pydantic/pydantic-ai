@@ -16,6 +16,7 @@ import sys
 import tempfile
 import time
 from collections.abc import Callable, Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -26,6 +27,7 @@ from pydantic import ValidationError
 from pydantic_ai import Agent, AgentStreamEvent
 from pydantic_ai.capabilities import AbstractCapability, Capability
 from pydantic_ai.messages import ModelMessage, ModelMessagesTypeAdapter, repair_messages
+from pydantic_ai.models._transport_errors import redact_echoed_header_value
 from pydantic_ai.usage import RunUsage
 from pydantic_ai_harness.ask_user import AskUser, AskUserAnswer
 from pydantic_ai_harness.compaction import SlidingWindowCompaction
@@ -279,9 +281,12 @@ class Orchestrator:
             model = await self.host.default_model()
             if model is None:
                 raise RuntimeError('Choose a model with /model first.')
-            async with self.agent().iter(
-                prompt, message_history=messages, model=model, capabilities=self._compaction()
-            ) as run:
+            async with (
+                nullcontext() if isinstance(model, str) else model,
+                self.agent().iter(
+                    prompt, message_history=messages, model=model, capabilities=self._compaction()
+                ) as run,
+            ):
                 try:
                     async for node in run:
                         if Agent.is_model_request_node(node) or Agent.is_call_tools_node(node):
@@ -297,7 +302,7 @@ class Orchestrator:
             outcome = 'cancelled'
             raise
         except Exception as exc:  # noqa: BLE001 -- the turn fails in the chat, as a session turn does.
-            error = str(exc) or type(exc).__name__
+            error = redact_echoed_header_value(str(exc)) or type(exc).__name__
         finally:
             self._stopping = True
             self._turn.clear()
@@ -336,9 +341,11 @@ class Orchestrator:
         self.answerer.reply(request_id, answers)
 
     async def clear(self) -> None:
-        """Start a new orchestrator chat, forgetting this one; its workspaces are kept."""
+        """Start a new orchestrator chat, forgetting this one; its workspaces are kept, their sessions no longer followed."""
         if self.running:
             raise RuntimeError('Stop the orchestrator before starting a new chat.')
+        if self._tools is not None:
+            await self._tools.close()
         await to_thread.run_sync(functools.partial(self.path.unlink, missing_ok=True))
         self._unsaved = None
         self._translator.reset()
