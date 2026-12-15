@@ -1110,114 +1110,89 @@ def _resume_source(args: argparse.Namespace) -> None:
             args.resume_from, args.resume = source, session_id
 
 
-def _validate_session_listing(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
-    if args.command == 'sessions' and (
-        args.arguments[:1] not in ([], ['send'], ['compact'])
-        or args.model is not None
-        or args.prompt is not None
-        or args.request_limit is not None
-        or (args.database is not None and args.arguments[:1] != ['compact'])
-        or args.web
-        or args.port is not None
-        or args.token_file is not None
-    ):
-        parser.error(
-            '`sessions` takes only `send` or `compact`, with no chat or settings options (`compact` accepts `--database`)'
-        )
+_SESSION_FLAGS = ('resume', 'continue_session', 'session_id', 'fork_session', 'worktree', 'agent', 'minimal')
+"""The options that choose the session a chat starts in, or the agent and plugins it runs."""
+_LOGIN_ALONE = (
+    '--login can only be combined with acp (with --stock or --plugin), --model, --request-limit, and'
+    ' --database: it signs in and exits'
+)
+_SESSIONS_ALONE = (
+    '`sessions` takes only `send` or `compact`, with no chat or settings options (`compact` accepts `--database`)'
+)
+_UPDATE_ALONE = (
+    '--update cannot be combined with config, plugins, sessions, --prompt, --web, --resume, --continue, '
+    '--session-id, --agent, --worktree, --model, --request-limit, or --plugin'
+)
 
 
-def _validate_acp_args(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
-    """`pax acp` takes the model, request limit, settings database, `--plugin`, and `--stock`."""
-    if args.stock and args.command != 'acp':
-        parser.error('--stock can only be combined with acp')
-    if args.command == 'acp' and (
-        args.prompt is not None
-        or args.web
-        or args.update
-        or args.resume is not None
-        or args.continue_session
-        or args.session_id is not None
-        or args.fork_session
-        or args.worktree is not None
-        or args.agent is not None
-        or args.minimal
-    ):
-        parser.error(
+def _given(args: argparse.Namespace, names: 'Sequence[str]') -> bool:
+    """Whether any of the options `names` was given: set (even to 0), switched on, or repeated at least once."""
+    return any((value := getattr(args, name)) is not None and value is not False and value != [] for name in names)
+
+
+def _refusals(args: argparse.Namespace) -> 'list[tuple[bool, Sequence[str], str]]':
+    """Each mode and the options it refuses (none: the mode alone is refused), in the order their errors win."""
+    acp = args.command == 'acp'
+    return [
+        # `--login` alone, or after `acp`, whose options it ignores, as a client may append it.
+        (
+            args.login is not None and (args.command not in (None, 'acp') or (bool(args.plugin) and not acp)),
+            (),
+            _LOGIN_ALONE,
+        ),
+        (args.login is not None, ('prompt', 'web', 'update', *_SESSION_FLAGS), _LOGIN_ALONE),
+        (args.stock and not acp, (), '--stock can only be combined with acp'),
+        (
+            acp,
+            ('prompt', 'web', 'update', *_SESSION_FLAGS),
             '`acp` cannot be combined with --prompt, --web, --update, --resume, --continue, --session-id, '
-            '--fork-session, --worktree, --agent, or --minimal'
-        )
-    if args.stock and args.plugin:
-        parser.error('--plugin cannot be combined with --stock')
-
-
-def _validate_login_args(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
-    """`--login` alone, or after `acp`, whose options it ignores, as a client may append it."""
-    if args.login is not None and (
-        args.command not in (None, 'acp')
-        or args.prompt is not None
-        or args.web
-        or args.update
-        or args.resume is not None
-        or args.continue_session
-        or args.session_id is not None
-        or args.fork_session
-        or args.worktree is not None
-        or args.agent is not None
-        or (args.plugin and args.command != 'acp')
-        or args.minimal
-    ):
-        parser.error(
-            '--login can only be combined with acp (with --stock or --plugin), --model, --request-limit, and'
-            ' --database: it signs in and exits'
-        )
-
-
-def _validate_plugin_options(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
-    """`--minimal` chooses the stock agent's plugins, so it does not go with `--agent` or `--update`."""
-    if args.minimal and (args.agent is not None or args.update):
-        parser.error('--minimal cannot be combined with --agent or --update')
+            '--fork-session, --worktree, --agent, or --minimal',
+        ),
+        (args.stock, ('plugin',), '--plugin cannot be combined with --stock'),
+        (args.command == 'sessions' and args.arguments[:1] not in ([], ['send'], ['compact']), (), _SESSIONS_ALONE),
+        (
+            args.command == 'sessions',
+            ('model', 'prompt', 'request_limit', 'web', 'port', 'token_file'),
+            _SESSIONS_ALONE,
+        ),
+        (args.command == 'sessions' and args.arguments[:1] != ['compact'], ('database',), _SESSIONS_ALONE),
+        (
+            bool(args.command) and not acp,
+            (*_SESSION_FLAGS, 'plugin'),
+            '--resume, --continue, --session-id, --fork-session, --worktree, --agent, --minimal, and --plugin cannot be'
+            ' combined with config, plugins, or sessions',
+        ),
+        (args.minimal, ('agent', 'update'), '--minimal cannot be combined with --agent or --update'),
+        (args.update and bool(args.command), (), _UPDATE_ALONE),
+        (
+            args.update,
+            (
+                'prompt',
+                'web',
+                'resume',
+                'continue_session',
+                'session_id',
+                'agent',
+                'worktree',
+                'model',
+                'request_limit',
+                'plugin',
+            ),
+            _UPDATE_ALONE,
+        ),
+    ]
 
 
 def _validate_args(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
-    _validate_login_args(args, parser)
-    _validate_acp_args(args, parser)
-    _validate_session_listing(args, parser)
-    if (
-        args.command
-        and args.command != 'acp'
-        and (
-            args.resume is not None
-            or args.continue_session
-            or args.worktree is not None
-            or args.agent is not None
-            or args.session_id is not None
-            or args.fork_session
-            or args.minimal
-            or args.plugin
-        )
-    ):
-        parser.error(
-            '--resume, --continue, --session-id, --fork-session, --worktree, --agent, --minimal, and --plugin cannot be'
-            ' combined with config, plugins, or sessions'
-        )
-    _validate_plugin_options(args, parser)
-    if args.update and (
-        args.command
-        or args.prompt is not None
-        or args.web
-        or args.resume is not None
-        or args.continue_session
-        or args.session_id is not None
-        or args.agent is not None
-        or args.worktree is not None
-        or args.model is not None
-        or args.request_limit is not None
-        or args.plugin
-    ):
-        parser.error(
-            '--update cannot be combined with config, plugins, sessions, --prompt, --web, --resume, --continue, '
-            '--session-id, --agent, --worktree, --model, --request-limit, or --plugin'
-        )
+    for mode, refused, message in _refusals(args):
+        if mode and (not refused or _given(args, refused)):
+            parser.error(message)
+    _validate_session_args(args, parser)
+    _validate_web_args(args, parser)
+    _validate_prompt_args(args, parser)
+
+
+def _validate_session_args(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
     # `--continue` resumes the session it finds at startup, so it is checked as a `--resume` would be.
     resume = '' if args.continue_session else args.resume
     if args.continue_session and args.session_id is not None and not args.fork_session:
@@ -1233,8 +1208,6 @@ def _validate_args(args: argparse.Namespace, parser: argparse.ArgumentParser) ->
     if args.worktree is not None and args.agent is not None:
         # The agent's `LocalWorkspace('.')` stays where Pax was launched, out of the worktree.
         parser.error('--worktree cannot be combined with --agent; start Pax inside the worktree instead')
-    _validate_web_args(args, parser)
-    _validate_prompt_args(args, parser)
 
 
 def _validate_web_args(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
