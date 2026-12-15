@@ -35,6 +35,7 @@ from pydantic_ai.messages import (
     FunctionToolResultEvent,
     InstructionDeltaPart,
     ModelMessage,
+    ModelRequest,
     ModelResponse,
     OperatorSource,
     RetryFeedbackPart,
