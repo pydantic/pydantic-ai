@@ -849,7 +849,7 @@ Available sub-agents:
 
     async def test_read_write(self, tmp_path: Path) -> None:
         assert 'hash:' not in await call(tmp_path, 'write_file', {'path': 'test.txt', 'content': 'one\ntwo\n'})
-        output = await call(tmp_path, 'read_file', {'path': 'test.txt', 'offset': 1, 'limit': 1})
+        output = await call(tmp_path, 'read_file', {'path': 'test.txt', 'offset': 2, 'limit': 1})
         assert 'two' in output and 'one' not in output and 'hash:' not in output
 
     async def test_long_reads_page_without_gaps(self, tmp_path: Path) -> None:
@@ -857,7 +857,7 @@ Available sub-agents:
         output = await call(tmp_path, 'read_file', {'path': 'big.py'})
         numbers = [int(line.split('\t')[0]) for line in output.splitlines()[1:-1]]
         assert numbers == list(range(1, len(numbers) + 1)) and len(numbers) < 2000
-        assert output.endswith(f'Use offset={len(numbers)} to continue reading.)\n')
+        assert output.endswith(f'Use offset={len(numbers) + 1} to continue reading.)\n')
         assert '[truncated' not in output
 
     async def test_batch_edit(self, tmp_path: Path) -> None:
@@ -874,7 +874,7 @@ Available sub-agents:
         (tmp_path / 'other.txt').write_text('One\n')
         assert await call(tmp_path, 'list_files', {'glob': '*.py'}) == 'test.py'
         output = await call(tmp_path, 'grep', {'pattern': 'one', 'ignore_case': True, 'file_type': 'py'})
-        assert output == 'test.py:1:One'
+        assert output == '[1 matching line in 1 file]\ntest.py:1:One'
 
     @pytest.mark.parametrize('read_only', [True, False], ids=['read-only', 'filesystem-only'])
     async def test_search_without_commands(self, tmp_path: Path, read_only: bool) -> None:
@@ -892,7 +892,7 @@ Available sub-agents:
         assert {'list_files', 'grep'} <= names
         assert 'shell' not in names
         assert await call_tool([Coder[None]()], 'grep', {'pattern': 'needle'}, workspace=workspace) == (
-            'notes.txt:1:needle'
+            '[1 matching line in 1 file]\nnotes.txt:1:needle'
         )
         assert await call_tool([Coder[None]()], 'list_files', {}, workspace=workspace) == 'notes.txt'
 

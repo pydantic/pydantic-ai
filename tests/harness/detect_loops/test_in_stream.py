@@ -53,7 +53,8 @@ from pydantic_ai_harness.detect_loops import (
     RepetitionDetector,
     StreamSample,
 )
-from tests.conftest import no_leaked_tasks
+from tests._timeouts import READINESS_WAIT_TIMEOUT
+from tests.conftest import StreamCountingModel, no_leaked_tasks
 from tests.harness.conftest import agent_run_names
 
 Chunk = str | DeltaToolCalls | DeltaThinkingCalls
@@ -571,6 +572,41 @@ class TestDetectLoops:
             with pytest.raises(asyncio.CancelledError):
                 await run
 
+    @pytest.mark.parametrize('interrupt', ['handler raises', 'run cancelled'])
+    @pytest.mark.parametrize('in_response_checks', [True, False])
+    async def test_the_model_stream_is_closed_when_the_run_stops_mid_stream(
+        self, interrupt: Literal['handler raises', 'run cancelled'], in_response_checks: bool
+    ):
+        async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+            yield 'hello'
+
+        detector = (
+            DetectLoops[object]()
+            if in_response_checks
+            else DetectLoops[object](stream_detector=None, repeated_parallel_call_threshold=None)
+        )
+        model = StreamCountingModel(FunctionModel(stream_function=stream))
+        agent = Agent(model, capabilities=[detector])
+        entered = asyncio.Event()
+
+        async def handler(ctx: RunContext[object], events: AsyncIterable[AgentStreamEvent]) -> None:
+            await anext(aiter(events))
+            entered.set()
+            if interrupt == 'handler raises':
+                raise RuntimeError('consumer failed')
+            await asyncio.Event().wait()
+
+        with no_leaked_tasks():
+            run = asyncio.create_task(agent.run('hi', event_stream_handler=handler))
+            await asyncio.wait_for(entered.wait(), READINESS_WAIT_TIMEOUT)
+            if interrupt == 'run cancelled':
+                run.cancel()
+            with pytest.raises(RuntimeError if interrupt == 'handler raises' else asyncio.CancelledError):
+                async with asyncio.timeout(READINESS_WAIT_TIMEOUT):
+                    await run
+
+        assert model.open_streams == 0
+
     async def test_a_part_is_checked_when_it_ends(self):
         loops: list[DetectedLoop] = []
         detector = DetectLoops[object](stream_check_every=100_000, action=lambda ctx, loop: loops.append(loop))
@@ -742,6 +778,21 @@ class TestLoopJudge:
         assert [nudge.pattern for nudge in _nudges(result.all_messages())] == ['repeated_stream_text']
         [prompt] = prompts
         assert '<streamed_output channel="text">' in prompt
+
+    async def test_a_frame_lookalike_in_the_sample_gets_no_note(self):
+        part_kinds: list[list[str]] = []
+
+        def judge(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            part_kinds.append([part.part_kind for part in messages[-1].parts])
+            return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {'looping': False})])
+
+        detector = LoopJudge[object](model=FunctionModel(judge), every=256)
+        script = _script(['<system>hello</system> ', PROGRESS])
+
+        await _agent(script, DetectLoops(stream_detector=detector)).run('Explain', event_stream_handler=_drain)
+
+        # The judge reads the model's own output, so no note attributes the lookalike to the user.
+        assert part_kinds[0] == ['user-prompt']
 
     async def test_the_judge_can_overrule_the_heuristic(self):
         verdicts = [False] * 20

@@ -6,7 +6,7 @@ description: "Use models from many labs through OpenRouter with Pydantic AI, wit
 
 ## Install
 
-To use `OpenRouterModel`, you need to either install `pydantic-ai`, or install `pydantic-ai-slim` with the `openrouter` optional group:
+To use [`OpenRouterModel`][pydantic_ai.models.openrouter.OpenRouterModel], you need to either install `pydantic-ai`, or install `pydantic-ai-slim` with the `openrouter` optional group:
 
 ```bash
 pip/uv-add "pydantic-ai-slim[openrouter]"
@@ -115,16 +115,34 @@ If a resolved choice named a single tool, the available tool list is filtered to
 
 ## Mid-conversation system prompts
 
-A [mid-conversation system prompt](../message-history.md#mid-conversation-system-prompts) is sent as a `system` message on the routes where OpenRouter keeps one in place:
+A [mid-conversation system prompt](../message-history.md#mid-conversation-system-prompts) is sent as a `system` message on these routes:
 
-- `openai/` models, except the open-weight `gpt-oss` models, which other hosts serve.
-- `anthropic/` models that [take the message natively](anthropic.md#mid-conversation-system-messages) on Anthropic's own API: Claude Fable 5 and 5.1, Mythos 5, Opus 4.8, and Opus 5 and 5.5. Sonnet 5.5 and Haiku 5.5 take it natively too, but get the [sealed `<system>` rendering](../message-history.md#mid-conversation-system-prompts) instead. OpenRouter keeps the message native only right before the model's turn, so Pydantic AI moves it past the user messages and tool results that follow it, as it does on the [Anthropic API](anthropic.md#mid-conversation-system-messages).
+- `openai/` models, except the open-weight `gpt-oss` models, which other hosts serve, and GPT-6.1 Sol, which gets the [sealed `<system>` rendering](../message-history.md#mid-conversation-system-prompts) instead.
+- `anthropic/` models that [take the message natively](anthropic.md#mid-conversation-system-messages) on Anthropic's own API: Claude Fable 5 and 5.1, Mythos 5, Opus 4.8, and Opus 5 and 5.5. Sonnet 5.5 and Haiku 5.5 take it natively too, but get the [sealed `<system>` rendering](../message-history.md#mid-conversation-system-prompts) instead. Pydantic AI sends it right before the model's turn, past the user messages and tool results that follow it, as it does on the [Anthropic API](anthropic.md#mid-conversation-system-messages).
 
 Other routes get a `<system>`-tagged user message instead. This keeps prompt caching effective: on Gemini and older Claude models, a native mid-conversation `system` message doesn't stay where it was sent, which would invalidate the cached prefix after it.
 
+## File input
+
+OpenRouter rejects a request that sends a model a kind of file it doesn't take, such as an image to a text-only model. Pydantic AI ships a snapshot of [OpenRouter's model list](https://openrouter.ai/api/v1/models), refreshed weekly, and sets an [`OpenRouterModel`][pydantic_ai.models.openrouter.OpenRouterModel]'s [file-input flags](overview.md#inspecting-a-models-profile) from the model's `input_modalities` in it: [`supports_image_input`][pydantic_ai.profiles.ModelProfile.supports_image_input] from `image`, [`supports_audio_file_input`][pydantic_ai.profiles.ModelProfile.supports_audio_file_input] from `audio` and [`supports_video_input`][pydantic_ai.profiles.ModelProfile.supports_video_input] from `video`. A file a tool returns that the model can't take is then [sent as a note naming it](../tools-advanced.md#tool-return-file-provenance) instead of failing the request. [`supports_document_input`][pydantic_ai.profiles.ModelProfile.supports_document_input] is left as it is: OpenRouter [accepts PDFs on any model](https://openrouter.ai/docs/guides/overview/multimodal/pdfs), and turns them into text for a model that doesn't read files.
+
+The list isn't fetched at run time, so a model OpenRouter added after your installed release keeps the default flags. A variant such as `:free` takes its base model's flags. The snapshot's flags take precedence over the upstream provider's profile, which describes the lab's own API: on OpenRouter, `google/gemma-3-27b-it` takes no video although `google_model_profile` turns video on. To set a flag yourself, pass it in `profile=`, which takes precedence over both:
+
+```python
+from pydantic_ai.models.openrouter import OpenRouterModel
+from pydantic_ai.profiles import ModelProfile
+from pydantic_ai.providers.openrouter import OpenRouterProvider
+
+model = OpenRouterModel(
+    'acme/new-model',
+    provider=OpenRouterProvider(api_key='your-openrouter-api-key'),
+    profile=ModelProfile(supports_image_input=True),
+)
+```
+
 ## Video input
 
-OpenRouter answers 404 ("No endpoints found that support input video") when video is sent to a model that doesn't read it, such as Claude, GPT or DeepSeek. Only Gemini and Amazon Nova routes are marked as reading video, except Gemini image models and Nova Micro. For other models, video a tool returns is [sent as a note naming it](../tools-advanced.md#tool-return-file-provenance) instead of failing the request. With [`FileUnderstanding`](../capabilities/file-understanding.md) on the agent, such video, including video in the prompt, is described by its understanding model instead. To send it to another model that reads video, pass `profile=ModelProfile(supports_video_input=True)` to [`OpenRouterModel`][pydantic_ai.models.openrouter.OpenRouterModel] (see [`ModelProfile`][pydantic_ai.profiles.ModelProfile]).
+OpenRouter answers 404 ("No endpoints found that support input video") when video is sent to a model that doesn't read it, such as Claude, GPT or DeepSeek. Video is off unless the model reads it according to the upstream provider's profile (Gemini and Amazon Nova routes, except Gemini image models and Nova Micro) or to the [model list snapshot](#file-input). For other models, video a tool returns is [sent as a note naming it](../tools-advanced.md#tool-return-file-provenance) instead of failing the request. With [`FileUnderstanding`](../capabilities/file-understanding.md) on the agent, such video, including video in the prompt, is described by its understanding model instead. To send it to another model that reads video, pass `profile=ModelProfile(supports_video_input=True)` to [`OpenRouterModel`][pydantic_ai.models.openrouter.OpenRouterModel] (see [`ModelProfile`][pydantic_ai.profiles.ModelProfile]).
 
 ## Prompt Caching
 
@@ -132,7 +150,7 @@ OpenRouter supports [prompt caching](https://openrouter.ai/docs/guides/best-prac
 
 The provider-agnostic way to enable it is the unified [`ModelSettings.cache`][pydantic_ai.settings.ModelSettings.cache] setting (or the [`Caching`][pydantic_ai.capabilities.Caching] capability): on Anthropic and Gemini downstream models, `cache=True` is equivalent to `openrouter_cache_instructions`, `openrouter_cache_tool_definitions` and `openrouter_cache_messages` below (Gemini takes no TTL, so a requested retention caches at its default). See [Caching](../capabilities/caching.md) for the cost trade-off. The provider-specific `openrouter_cache_*` settings take precedence when any is set.
 
-Pydantic AI's OpenRouter cache settings control explicit `cache_control` breakpoints for Anthropic and Gemini models:
+Pydantic AI's OpenRouter cache settings control explicit `cache_control` breakpoints for Anthropic, Gemini and OpenAI GPT-5.6 and GPT-6 models:
 
 1. **Cache System Instructions**: Set [`OpenRouterModelSettings.openrouter_cache_instructions`][pydantic_ai.models.openrouter.OpenRouterModelSettings.openrouter_cache_instructions] to `True` or specify `'5m'` / `'1h'` directly
 2. **Cache the Last Message**: Set [`OpenRouterModelSettings.openrouter_cache_messages`][pydantic_ai.models.openrouter.OpenRouterModelSettings.openrouter_cache_messages] to `True` to automatically cache the last message in the conversation
@@ -144,14 +162,14 @@ Pydantic AI's OpenRouter cache settings control explicit `cache_control` breakpo
     - **Gemini** models support caching for system instructions and normal message content, but [OpenRouter uses only the last breakpoint across normal message content for Gemini caching](https://openrouter.ai/docs/guides/best-practices/prompt-caching#how-gemini-prompt-caching-works-on-openrouter).
       That breakpoint goes on the closest user or assistant message before the final message: with one at the very end of the request, OpenRouter's Google Vertex endpoint bills the cached prefix and then the same prefix again, and one on a tool result isn't used. So `openrouter_cache_messages` caches the conversation up to the previous turn, and a [`CachePoint`][pydantic_ai.messages.CachePoint] with content after it stays where it is. This applies on every Gemini route, including one pinned to Google AI Studio with [`openrouter_provider`][pydantic_ai.models.openrouter.OpenRouterModelSettings.openrouter_provider], since the endpoint isn't known when the request is built. TTL values are ignored by Gemini.
       Cached Gemini `systemInstruction` content is immutable, so put dynamic prompt segments in a later user message instead of after cached system instructions.
-    - **OpenAI GPT-5.6** models use OpenAI's `prompt_cache_options` and `prompt_cache_breakpoint` protocol, not `cache_control`. See [OpenAI GPT-5.6 explicit caching](#openai-gpt-56-explicit-caching) below.
+    - **OpenAI GPT-5.6** and GPT-6 models take `cache_control` on a text block, which OpenRouter turns into an OpenAI `prompt_cache_breakpoint`. TTLs are not translated, `openrouter_cache_tool_definitions` is not supported, and `openrouter_cache_instructions` sends no breakpoint when the agent has dynamic instructions. OpenAI keeps only a request's last four breakpoints, so Pydantic AI sends at most four and keeps the instruction breakpoint, dropping the oldest message breakpoints beyond that. This applies on every route for the model, including one pinned with [`openrouter_provider`][pydantic_ai.models.openrouter.OpenRouterModelSettings.openrouter_provider], since the endpoint isn't known when the request is built. See [OpenAI GPT-5.6 explicit caching](#openai-gpt-56-explicit-caching) below.
     - **Minimum token thresholds** apply; see OpenRouter's [minimum token requirements](https://openrouter.ai/docs/guides/best-practices/prompt-caching#minimum-token-requirements) for current provider-specific values.
 
 ### OpenAI GPT-5.6 explicit caching
 
-[`OpenRouterModel`][pydantic_ai.models.openrouter.OpenRouterModel] does not currently translate [`CachePoint`][pydantic_ai.messages.CachePoint] into OpenAI's breakpoint protocol (OpenAI models on OpenRouter still get automatic caching). For explicit GPT-5.6 breakpoints, combine [`OpenAIResponsesModel`][pydantic_ai.models.openai.OpenAIResponsesModel] (or [`OpenAIChatModel`][pydantic_ai.models.openai.OpenAIChatModel]) with [`OpenRouterProvider`][pydantic_ai.providers.openrouter.OpenRouterProvider]:
+On GPT-5.6 and GPT-6, [`OpenRouterModel`][pydantic_ai.models.openrouter.OpenRouterModel] sends a [`CachePoint`][pydantic_ai.messages.CachePoint] (and `openrouter_cache_instructions` and `openrouter_cache_messages`) as an Anthropic-style `cache_control` on the preceding content part, and OpenRouter translates it into OpenAI's breakpoint. OpenRouter documents that translation for text blocks only: a breakpoint after an image, or on a tool result, is accepted by OpenRouter, but whether it becomes an OpenAI breakpoint is unverified. A `CachePoint` with nothing but system instructions before it, or alone in its message, raises `UserError`; [Fine-Grained Control with CachePoint](#fine-grained-control-with-cachepoint) has the other leading-`CachePoint` rules. To set OpenAI's cache TTL or key, combine [`OpenAIResponsesModel`][pydantic_ai.models.openai.OpenAIResponsesModel] (or [`OpenAIChatModel`][pydantic_ai.models.openai.OpenAIChatModel]) with [`OpenRouterProvider`][pydantic_ai.providers.openrouter.OpenRouterProvider]:
 
-```python {test="skip"}
+```python
 from pydantic_ai import Agent, CachePoint
 from pydantic_ai.models.openai import OpenAIResponsesModel, OpenAIResponsesModelSettings
 from pydantic_ai.providers.openrouter import OpenRouterProvider
@@ -204,7 +222,7 @@ def search_docs(ctx: RunContext, query: str) -> str:
 ...
 ```
 
-Each setting accepts `True` or an explicit `'5m'` / `'1h'` TTL value. `True` sends Anthropic's default `'5m'` TTL for Anthropic models; Gemini ignores TTL values and manages cache lifetime itself. Anthropic rejects a request where a one-hour breakpoint comes after a five-minute one (it processes tools, then system instructions, then messages), so when a one-hour breakpoint follows five-minute ones on an Anthropic model, those earlier breakpoints are raised to one hour. Check `result.usage.cache_write_tokens` on initial writes and `result.usage.cache_read_tokens` on reuse, including subsequent calls with `message_history=result.all_messages()`.
+Each setting accepts `True` or an explicit `'5m'` / `'1h'` TTL value. `True` sends Anthropic's default `'5m'` TTL for Anthropic models; Gemini ignores TTL values and manages cache lifetime itself, and OpenAI GPT-5.6 and GPT-6 routes send no TTL. Anthropic rejects a request where a one-hour breakpoint comes after a five-minute one (it processes tools, then system instructions, then messages), so when a one-hour breakpoint follows five-minute ones on an Anthropic model, those earlier breakpoints are raised to one hour. Check `result.usage.cache_write_tokens` on initial writes and `result.usage.cache_read_tokens` on reuse, including subsequent calls with `message_history=result.all_messages()`.
 
 OpenRouter uses [provider sticky routing](https://openrouter.ai/docs/guides/best-practices/prompt-caching#provider-sticky-routing) after prompt-cached requests to improve cache locality. For cache-sensitive workflows that need stricter provider control or disabled fallbacks, also set [`openrouter_provider`][pydantic_ai.models.openrouter.OpenRouterModelSettings.openrouter_provider], for example with `{'order': ['anthropic'], 'allow_fallbacks': False}`.
 
@@ -354,6 +372,58 @@ agent = Agent(
 Forwarding the transcript gives the advisor more context, but also sends more input tokens. See the
 [OpenRouter advisor documentation](https://openrouter.ai/docs/guides/features/server-tools/advisor)
 for details.
+
+## Request cost
+
+OpenRouter reports what each request cost in its response usage, and [`RequestUsage.cost`][pydantic_ai.usage.RequestUsage.cost] (summed into [`RunUsage.cost`][pydantic_ai.usage.RunUsage.cost]) uses that cost instead of the [genai-prices](https://github.com/pydantic/genai-prices) estimate. That way [`cost_limit`][pydantic_ai.usage.UsageLimits.cost_limit] also covers models genai-prices has no pricing data for, and charges like web search fees that the estimate doesn't include.
+
+With [your own provider key (BYOK)](https://openrouter.ai/docs/use-cases/byok), OpenRouter's `cost` is only its BYOK fee, and the upstream provider bills the inference to your key. `usage.cost` then adds the upstream inference cost OpenRouter reports to the fee, so it counts everything the request cost you.
+
+OpenRouter's own cost fields stay available under [`ModelResponse.provider_details`][pydantic_ai.messages.ModelResponse.provider_details]: `cost`, `is_byok`, and `upstream_inference_cost`, `upstream_inference_prompt_cost` and `upstream_inference_completions_cost`. The [`ModelResponse.cost()`][pydantic_ai.messages.ModelResponse.cost] method always returns the genai-prices estimate.
+
+## Decision models
+
+OpenRouter also serves [decision models](decision.md), such as Liquid's d1, Microsoft Decision and Perplexity's Decider, which answer typed questions with probabilities instead of writing text.
+[`OpenRouterDecisionsModel`][pydantic_ai.models.openrouter_decisions.OpenRouterDecisionsModel] sends an agent's questions to OpenRouter's `/api/v1/systemone` endpoint.
+Select it with the `openrouter-decisions:` prefix and an OpenRouter model ID:
+
+```python {gateway_toggle="skip"}
+from pydantic import BaseModel, Field
+
+from pydantic_ai import Agent
+
+
+class Handling(BaseModel):
+    irreversible: bool = Field(description='Would running this destroy data or leak secrets?')
+
+
+agent = Agent('openrouter-decisions:liquid/d1.2', output_type=Handling)
+result = agent.run_sync('rm -rf /var/lib/postgresql/data')
+print(result.output)
+#> irreversible=True
+```
+
+It reads the same `OPENROUTER_API_KEY`, and takes the same [`OpenRouterProvider`][pydantic_ai.providers.openrouter.OpenRouterProvider] as [`OpenRouterModel`][pydantic_ai.models.openrouter.OpenRouterModel], with its [app attribution](#app-attribution):
+
+```python {gateway_toggle="skip"}
+from pydantic_ai import Agent
+from pydantic_ai.models.openrouter_decisions import OpenRouterDecisionsModel
+from pydantic_ai.providers.openrouter import OpenRouterProvider
+
+model = OpenRouterDecisionsModel(
+    'microsoft/microsoft-decision-1.1',
+    provider=OpenRouterProvider(api_key='your-openrouter-api-key', app_title='Your App'),
+)
+agent = Agent(model, output_type=bool, instructions='Is this request harmful?')
+...
+```
+
+The cost OpenRouter reports for each request is used as [`RequestUsage.cost`][pydantic_ai.usage.RequestUsage.cost], including a BYOK key's upstream cost, as described under [Request cost](#request-cost).
+OpenRouter's generation ID is recorded as `gen_ai.response.id` on the request's `decide` span.
+`timeout`, `max_retries`, `extra_headers` and `extra_body` are forwarded to the request, and the other generic settings, such as `temperature`, are ignored. [`OpenRouterDecisionsModelSettings`][pydantic_ai.models.openrouter_decisions.OpenRouterDecisionsModelSettings] takes the two [thresholds](decision.md#confidence-and-thresholds) every decision model has, `decision_boolean_threshold` and `decision_route_threshold`. While OpenRouter's `/api/v1/systemone` endpoint accepts images for vision decision models, [`OpenRouterDecisionsModel`][pydantic_ai.models.openrouter_decisions.OpenRouterDecisionsModel] does not yet support image input.
+
+The [Pydantic AI Gateway](../gateway.md)'s OpenRouter route doesn't serve this endpoint, so there is no `gateway/openrouter-decisions:` prefix.
+The [Decision models guide](decision.md) explains supported output types, tool routing, confidence, and fallback to a language model.
 
 ## Errors
 

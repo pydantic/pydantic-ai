@@ -40,6 +40,7 @@ from pydantic_ai.tools import ToolDefinition
 
 from ..batch_utils import UNRUN_MESSAGES
 from ..conftest import try_import
+from .conftest import anthropic_2023_06_01_client
 
 with try_import() as imports_successful:
     import httpx2
@@ -208,6 +209,18 @@ async def test_anthropic_batch_group_is_the_credential_the_client_sends() -> Non
     )
 
 
+async def test_anthropic_batch_group_follows_the_http_client_headers() -> None:
+    async def group(**headers: str) -> str:
+        client = AsyncAnthropic(api_key='placeholder', http_client=httpx2.AsyncClient(headers=headers))
+        model = AnthropicModel('claude-sonnet-4-5', provider=AnthropicProvider(anthropic_client=client))
+        return (await model.batch_encode(_request())).group
+
+    first = await group(**{'x-routing': 'a'})
+    assert first != await group(**{'x-routing': 'b'})
+    assert first == await group(**{'X-Routing': 'a'})
+    assert first != await group()
+
+
 async def test_anthropic_batch_refuses_a_different_registered_client(allow_model_requests: None) -> None:
     first = AnthropicModel('claude-sonnet-4-5', provider=AnthropicProvider(api_key='first-key'))
     second = AnthropicModel('claude-sonnet-4-5', provider=AnthropicProvider(api_key='second-key'))
@@ -255,8 +268,8 @@ async def test_anthropic_batch_ignores_max_retries() -> None:
 
 
 async def test_anthropic_batch_preserves_supported_settings() -> None:
-
-    model = AnthropicModel('claude-sonnet-4-5', provider=AnthropicProvider(api_key='test'))
+    provider = AnthropicProvider(anthropic_client=anthropic_2023_06_01_client('test'))
+    model = AnthropicModel('claude-sonnet-4-5', provider=provider)
     request = await model.batch_encode(
         BatchRequest(
             custom_id='item',

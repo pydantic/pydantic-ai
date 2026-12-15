@@ -93,6 +93,22 @@ class DurabilityEngineSpec:
     [`RunCancelled.from_cancellation()`][pydantic_ai.exceptions.RunCancelled.from_cancellation] can recover it.
     """
 
+    control_flow_error_types: tuple[type[BaseException], ...] = ()
+    """Exceptions an engine raises for control flow, such as suspending, that core must let through rather than treat as a failure.
+
+    For example, the error the capability's `durable_sleep` raises to suspend the durable container until its timer
+    fires, for an engine that waits by ending the container's current attempt and running it again once the wait is over,
+    replaying its journal up to the wait. When one of them ends a wait between polls of a model's server-side job, the
+    job is left running for the replayed run to continue, rather than cancelled as on another error.
+    """
+
+    nondeterminism_error_types: tuple[type[BaseException], ...] = ()
+    """Exceptions the engine raises in the durable container to fail a replay that diverged from its history.
+
+    Code that turns a tool's error into something the model sees, such as Code Mode's sandbox,
+    re-raises these instead, so they fail the run as they do for a direct tool call.
+    """
+
     accepts_cancellation_token: bool = False
     """Whether a run inside the durable container may take a [`CancellationToken`][pydantic_ai.CancellationToken].
 
@@ -103,7 +119,60 @@ class DurabilityEngineSpec:
     point on replay. That loop must also reject delivery from any other thread or loop: its
     `call_soon_threadsafe()` must raise `NotImplementedError`, as Temporal's workflow loop does, so a
     token fired out of band raises a [`UserError`][pydantic_ai.exceptions.UserError] instead of
-    cancelling the run at an unrecorded point. An ordinary asyncio loop doesn't qualify.
+    cancelling the run at an unrecorded point. An ordinary asyncio loop doesn't qualify. Such a loop can't be
+    woken from another thread, so an engine that sets this also sets
+    [`thread_wakeable_loop`][pydantic_ai.durable_exec.DurabilityEngineSpec.thread_wakeable_loop] to `False`.
+    """
+
+    replays_orchestrator_code: bool = True
+    """Whether the engine replays durable-container code and needs each replay to take the recorded path.
+
+    This tells a capability that runs its own code in the durable container whether that code must not
+    branch on elapsed wall-clock time: a wall-clock limit that fires on one execution but not on its
+    replay would make them diverge. Temporal, Azure Durable Task, DBOS, Hatchet, AWS Lambda, Absurd,
+    and pgtask replay: each re-runs the container's code on recovery and matches its durable units to
+    the recorded ones by position, or for Absurd by name and occurrence count. Prefect sets it to
+    `False` because it caches task results by input rather than by position, and Render because a
+    retried run starts over with no recorded progress.
+
+    `True` by default, the safe assumption for an engine that doesn't declare it: such code then
+    behaves as it does under every durable engine that replays. Set it to `False` only for an engine
+    that runs container code once.
+    """
+
+    thread_wakeable_loop: bool = True
+    """Whether the event loop running durable-container code can be woken from another thread.
+
+    Set this to `False` when the container's loop doesn't run callbacks scheduled from other threads
+    with `call_soon_threadsafe()`, as with Temporal's workflow loop and the loop Azure Durable Task
+    orchestrators run on. This tells a capability whose async work completes on a thread of its own
+    whether to call that work through a blocking portal instead: a helper thread with an ordinary loop,
+    while the container's thread waits for each call. An engine that sets
+    [`accepts_cancellation_token`][pydantic_ai.durable_exec.DurabilityEngineSpec.accepts_cancellation_token]
+    has such a loop, so it sets this to `False`. This isn't checked: an engine spec written before this
+    field existed keeps its default of `True`.
+    """
+
+    steps_identified_by_start_order: bool = False
+    """Whether the engine identifies each recorded unit by the order units start in, rather than by a name the caller
+    gives it, and a replay returns recorded units without reproducing when they completed.
+
+    Set it on such an engine: concurrent work could otherwise start its units in another order on recovery and read
+    another unit's recorded result (#14500). Features then give that work units of their own where the engine can
+    scope them (see [`dispatch_concurrent_unit`][pydantic_ai.durable_exec.BaseDurabilityCapability.dispatch_concurrent_unit]),
+    run it one at a time where it can't, and [`ctx.in_flight`][pydantic_ai.tools.RunContext.in_flight] refuses (#16537).
+    Set on DBOS, Hatchet, AWS Lambda, Absurd and pgtask. The last three also suspend a run by ending it, which would
+    stop in-flight work too (#14493).
+    """
+
+    _suspends_by_ending_run: bool = False
+    """Private: whether the engine parks a run, for a durable sleep or a wait for an external event, by ending it.
+
+    The run is then started again once the wait is over and replays its recorded units up to the wait, so a task it
+    still had running, such as [`ctx.in_flight`][pydantic_ai.tools.RunContext.in_flight] work, is cancelled rather
+    than kept running across the wait, which
+    [`RunDurability.keeps_tasks_across_waits`][pydantic_ai.tools.RunDurability.keeps_tasks_across_waits] reports.
+    Set on AWS Lambda, Absurd and pgtask.
     """
 
     def __post_init__(self) -> None:

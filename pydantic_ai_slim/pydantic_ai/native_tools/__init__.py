@@ -114,7 +114,7 @@ The direct image API takes the wider
 [`ImageGenerationAspectRatio`][pydantic_ai.images.ImageGenerationAspectRatio], of which these ten are a subset.
 """
 
-ImageSize = Literal['auto', '1024x1024', '1024x1536', '1536x1024', '512', '1K', '2K', '4K']
+ImageSize = Literal['auto', '1024x1024', '1024x1536', '1536x1024', '512', '1K', '2K', '4K', '8K']
 """Supported sizes for image generation tools."""
 
 ImageQuality = Literal['low', 'medium', 'high', 'xhigh', 'max', 'auto']
@@ -124,6 +124,7 @@ ImageGenerationModelName = (
     Literal[
         'gpt-image-2.6-flare',
         'gpt-image-2.6-sunburst',
+        'gpt-image-2.5-flare',
         'gpt-image-2',
         'gpt-image-1.5',
         'gpt-image-1-mini',
@@ -317,6 +318,7 @@ class WebSearchTool(AbstractNativeTool):
     Supported by:
 
     * Anthropic
+    * DeepSeek (`DeepSeekChatModel` and `DeepSeekResponsesModel` with `deepseek-flash`)
     * OpenAI Responses
     * Groq
     * Google
@@ -615,6 +617,7 @@ class WebFetchTool(AbstractNativeTool):
     Supported by:
 
     * Anthropic
+    * DeepSeek (`DeepSeekChatModel` and `DeepSeekResponsesModel` with `deepseek-flash`)
     * Google
     """
 
@@ -800,7 +803,7 @@ class ImageGenerationTool(AbstractNativeTool):
 
     * OpenAI Responses. Defaults to the provider's image generation model selection.
       Known image generation models include `gpt-image-2.6-flare`, `gpt-image-2.6-sunburst`,
-      `gpt-image-2`, `gpt-image-1.5`, and `gpt-image-1-mini`.
+      `gpt-image-2.5-flare`, `gpt-image-2`, `gpt-image-1.5`, and `gpt-image-1-mini`.
 
     This selects the underlying image generation model used by the tool; it does
     not change the agent's conversational model.
@@ -812,7 +815,7 @@ class ImageGenerationTool(AbstractNativeTool):
     Supported by:
 
     * OpenAI Responses. Only supported for 'jpeg' and 'webp' output formats. Default: 100.
-    * Google (Vertex AI only). Only supported for 'jpeg' output format. Default: 75.
+    * Google GenerateContent (Vertex AI only). Only supported for 'jpeg' output format. Default: 75.
       Setting this will default `output_format` to 'jpeg' if not specified.
     """
 
@@ -822,7 +825,8 @@ class ImageGenerationTool(AbstractNativeTool):
     Supported by:
 
     * OpenAI Responses. Default: 'png'.
-    * Google (Vertex AI only). Default: 'png', or 'jpeg' if `output_compression` is set.
+    * Google GenerateContent (Vertex AI only). Default: 'png', or 'jpeg' if `output_compression` is set.
+    * Google Interactions. Supports 'png' (default) and 'jpeg'.
     """
 
     partial_images: Annotated[int, _moved_to_provider_settings('openai', 'partial_images')] = 0
@@ -852,7 +856,7 @@ class ImageGenerationTool(AbstractNativeTool):
     """The size of the generated image.
 
     * OpenAI Responses: 'auto' (default: model selects the size based on the prompt), '1024x1024', '1024x1536', '1536x1024'
-    * Google (Gemini 3 Pro Image and later): '512' (Gemini 3.1 Flash Image only), '1K' (default), '2K', '4K'
+    * Google (Gemini 3 Pro Image and later): '512' (Gemini 3.1 Flash Image only), '1K' (default), '2K', '4K', '8K' (Nano Banana 3 only)
     """
 
     aspect_ratio: ImageAspectRatio | None = None
@@ -941,6 +945,7 @@ class MCPServerTool(AbstractNativeTool):
     * OpenAI Responses
     * Anthropic
     * xAI
+    * Google Interactions
     """
 
     id: str
@@ -960,6 +965,7 @@ class MCPServerTool(AbstractNativeTool):
     * OpenAI Responses
     * Anthropic
     * xAI
+    * Google Interactions
     """
 
     description: str | None = None
@@ -979,6 +985,7 @@ class MCPServerTool(AbstractNativeTool):
     * OpenAI Responses
     * Anthropic
     * xAI
+    * Google Interactions
     """
 
     headers: dict[str, str] | None = None
@@ -990,6 +997,7 @@ class MCPServerTool(AbstractNativeTool):
 
     * OpenAI Responses
     * xAI
+    * Google Interactions
     """
 
     kind: str = 'mcp_server'
@@ -1057,6 +1065,7 @@ class FileSearchTool(AbstractNativeTool):
 
     Supported by:
 
+    * Google Interactions (maps to `top_k`)
     * OpenAI Responses (mapped to `max_num_results`; OpenAI accepts 1 to 50)
     * xAI (mapped to collections search `limit`, defaults to 10 server-side)
     """

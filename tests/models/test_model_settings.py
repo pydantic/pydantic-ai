@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 
 from pydantic_ai import Agent
+from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.direct import model_request as direct_model_request
 from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart
 from pydantic_ai.models import ModelRequestParameters
@@ -128,7 +129,7 @@ def test_wrapper_model_profile_delegation_is_dynamic():
 
 
 def test_settings_merge_hierarchy():
-    """Test the complete settings merge hierarchy: model -> agent -> run."""
+    """Test the complete settings merge hierarchy: model -> agent -> capability -> run."""
     # Create a function that captures the merged settings
     captured_settings = None
 
@@ -148,7 +149,16 @@ def test_settings_merge_hierarchy():
         top_k=30,  # overrides model
         frequency_penalty=0.1,  # new setting
     )
-    agent = Agent(model=model, model_settings=agent_settings)
+
+    # Capability settings (above agent, below run)
+    class CapabilitySettings(AbstractCapability[object]):
+        def get_model_settings(self) -> ModelSettings:
+            return ModelSettings(
+                top_k=35,  # overrides agent and model, overridden by run
+                frequency_penalty=0.15,  # overrides agent
+            )
+
+    agent = Agent(model=model, model_settings=agent_settings, capabilities=[CapabilitySettings()])
 
     # Run settings (highest priority)
     run_settings = ModelSettings(
@@ -169,7 +179,7 @@ def test_settings_merge_hierarchy():
     assert captured_settings['max_tokens'] == 200  # from agent_settings
     assert captured_settings['top_p'] == 0.8  # from model_settings
     assert captured_settings['seed'] == 456  # from run_settings
-    assert captured_settings['frequency_penalty'] == 0.1  # from agent_settings
+    assert captured_settings['frequency_penalty'] == 0.15  # from the capability
     assert captured_settings['presence_penalty'] == 0.2  # from run_settings
 
 

@@ -1,7 +1,6 @@
 from __future__ import annotations as _annotations
 
 import base64
-import math
 import re
 import warnings
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Generator, Iterator, Mapping, Sequence
@@ -16,6 +15,7 @@ import httpx2
 
 from .. import UnexpectedModelBehavior, _model_errors, _utils, usage
 from .._context_size import mark_context_input_tokens
+from .._file_input import files_outside_media_types
 from .._gateway_cost import fill_gateway_header_cost, gateway_reported_cost
 from .._run_context import RunContext
 from ..computer_use import COMPUTER_KIND, ComputerCallPart
@@ -44,6 +44,7 @@ from ..messages import (
     ModelResponse,
     ModelResponsePart,
     ModelResponseStreamEvent,
+    MultiModalContent,
     NativeToolCallPart,
     NativeToolReturnPart,
     SpeechPart,
@@ -67,16 +68,14 @@ from ..native_tools import (
     ComputerTool,
     FileSearchTool,
     ImageGenerationTool,
+    MCPServerTool,
     WebFetchTool,
     WebSearchTool,
 )
 from ..output import OutputObjectDefinition
 from ..profiles import ModelProfile, ModelProfileSpec, merge_profile
 from ..profiles.google import (
-    GOOGLE_THINKING_LEVEL_SCALE,
-    GOOGLE_THINKING_LEVELS,
     GoogleModelProfile,
-    GoogleThinkingLevel,
     _with_google_cloud_media_types,  # pyright: ignore[reportPrivateUsage]
 )
 from ..providers import Provider, infer_provider
@@ -86,6 +85,8 @@ from . import (
     Model,
     ModelRequestParameters,
     StreamedResponse,
+    _download_item,  # pyright: ignore[reportPrivateUsage]
+    _google_common,
     _sendable_request_parts,  # pyright: ignore[reportPrivateUsage]
     _suggest_known_model_id_from_provider_error,  # pyright: ignore[reportPrivateUsage]
     _unconverted_speech_part_error,  # pyright: ignore[reportPrivateUsage]
@@ -93,7 +94,6 @@ from . import (
     _UnpreparedPart,  # pyright: ignore[reportPrivateUsage]
     _unprojected_instruction_delta_error,  # pyright: ignore[reportPrivateUsage]
     check_allow_model_requests,
-    download_item,
     get_user_agent,
 )
 from ._decode_errors import MapStreamDecodeErrors, map_decode_errors
@@ -155,8 +155,6 @@ try:
         UrlContextMetadata,
         VideoMetadataDict,
     )
-
-    from ..providers.google import _LONG_DECODE_TIMEOUT  # pyright: ignore[reportPrivateUsage]
 except ImportError as _import_error:
     raise ImportError(
         'Please install `google-genai` to use the Google model, '
@@ -192,6 +190,8 @@ LatestGoogleModelNames = Literal[
     'gemini-3-pro-image',
     'gemini-3.1-flash-image',
     'gemini-3.1-flash-lite-image',
+    'gemini-nano-banana-2.1',
+    'gemini-nano-banana-3',
 ]
 """Latest Gemini models: per line, the newest model of the newest generation and of the previous one."""
 
@@ -228,10 +228,16 @@ _FINISH_REASON_MAP: dict[str, FinishReason | None] = {
     GoogleFinishReason.NO_IMAGE.value: 'error',
     GoogleFinishReason.IMAGE_RECITATION.value: 'content_filter',
     GoogleFinishReason.IMAGE_OTHER.value: None,
+    # Keyed by string: google-genai lists `MALFORMED_RESPONSE` from 3.0 and the rest from 3.3. Per the SDK, only Google
+    # Cloud sends `MODEL_ARMOR`, and only the Gemini API the last three.
     'MODEL_ARMOR': 'content_filter',
+    'MALFORMED_RESPONSE': 'error',
+    'MISSING_THOUGHT_SIGNATURE': 'error',
+    'ESCALATION': 'content_filter',
+    'PUP_LIMITED_DISABLED': 'content_filter',
 }
 
-_GOOGLE_IMAGE_SIZE = Literal['512', '1K', '2K', '4K']
+_GOOGLE_IMAGE_SIZE = Literal['512', '1K', '2K', '4K', '8K']
 _GOOGLE_IMAGE_SIZES: tuple[_GOOGLE_IMAGE_SIZE, ...] = get_args(_GOOGLE_IMAGE_SIZE)
 
 _GOOGLE_IMAGE_OUTPUT_FORMAT = Literal['png', 'jpeg', 'webp']
@@ -488,6 +494,16 @@ def _http_error(
     suggested_model_id = None
     if status == 'NOT_FOUND' and isinstance(message, str) and message.startswith(f'models/{model_name} is not found '):
         suggested_model_id = _suggest_known_model_id_from_provider_error(model_id_namespace, model_name)
+    hint = None
+    # The Gemini API rejects a model it serves only through Interactions, like `gemini-omni-1.1-flash`, with
+    # `400 INVALID_ARGUMENT`: "This model only supports Interactions API." (verified live 2026-11-26).
+    if (
+        status == 'INVALID_ARGUMENT'
+        and isinstance(message, str)
+        and 'only supports interactions api' in message.lower()
+    ):
+        # No `google-interactions:` prefix: it uses the Gemini API, and this function can't tell the client's transport.
+        hint = 'Use `GoogleInteractionsModel` for this model.'
     return _model_errors.google_status_error(
         model_name,
         status_code=status_code,
@@ -496,6 +512,7 @@ def _http_error(
         body=body,
         headers=headers,
         suggested_model_id=suggested_model_id,
+        hint=hint,
         in_stream=in_stream,
     )
 
@@ -538,8 +555,9 @@ def _move_caller_user_agent(headers: dict[str, str], client_headers: Mapping[str
 
     The SDK merges per-request headers into the client's by exact name, and adds its label only to a lowercase
     `user-agent`. So the caller's value, with several spellings joined into one, goes under `user-agent`, the one
-    line on a client that has no other spelling, and under each other spelling the client has. aiohttp folds those
-    into the last one, the SDK's `user-agent`.
+    line on a client that has no other spelling, and under each other spelling the client has (only before
+    google-genai 3.4, which folds every spelling into `user-agent`). aiohttp folds those into the last one, the SDK's
+    `user-agent`.
 
     The value is stripped because h11 rejects surrounding whitespace, and only the `user-agent` line gets the SDK's
     label in front of it. An empty value sends the client's `user-agent` without our label instead, because the SDK
@@ -560,15 +578,8 @@ def _move_caller_user_agent(headers: dict[str, str], client_headers: Mapping[str
 def _request_http_options(client: Client, model_settings: ModelSettings, headers: dict[str, str]) -> HttpOptionsDict:
     """The per-request HTTP options for `client`: headers, plus the `timeout` and `max_retries` settings."""
     # The SDK sends the client's timeout, which the provider pins to the HTTP client's read timeout, as
-    # `X-Server-Timeout`: a deadline for the whole request. A read timeout only bounds the wait between bytes,
-    # so the server would cut off a response that streams for longer. The SDK leaves the header alone when
-    # it's already set (in this exact spelling), so ask for at least Google's long-decode figure instead,
-    # unless the caller sent their own in `extra_headers`.
-    if caller_name := next((name for name in headers if name.lower() == 'x-server-timeout'), None):
-        headers['X-Server-Timeout'] = headers.pop(caller_name)
-    elif client_timeout_ms := client._api_client._http_options.timeout:  # pyright: ignore[reportPrivateUsage]
-        server_timeout = max(client_timeout_ms / 1000, _LONG_DECODE_TIMEOUT)
-        headers['X-Server-Timeout'] = str(math.ceil(server_timeout))
+    # `X-Server-Timeout`, and leaves a header already set in this exact spelling alone.
+    _google_common.set_server_timeout(headers, client._api_client._http_options.timeout)  # pyright: ignore[reportPrivateUsage]
     # With no user-agent from the caller, our per-request `user-agent` replaces the client's own, so carry over
     # a value the user set on a client they built, and add ours unless the client has it.
     client_headers = client._api_client._http_options.headers or {}  # pyright: ignore[reportPrivateUsage]
@@ -576,9 +587,12 @@ def _request_http_options(client: Client, model_settings: ModelSettings, headers
     if not _move_caller_user_agent(headers, client_headers) and get_user_agent() not in client_user_agent:
         headers['user-agent'] = f'{client_user_agent} {get_user_agent()}'.strip()
     http_options: HttpOptionsDict = {'headers': headers}
+    if (api_version := _google_common.caller_api_version(client)) is not None:
+        http_options['api_version'] = api_version
     if (timeout := model_settings.get('timeout')) is not None:
         if isinstance(timeout, int | float):
-            http_options['timeout'] = int(1000 * timeout)
+            # google-genai reads `0` as no timeout, so a timeout under 1 ms must not truncate to it.
+            http_options['timeout'] = int(1000 * timeout) or 1
         else:
             raise UserError('Google does not support setting ModelSettings.timeout to a httpx.Timeout')
     if (max_retries := model_settings.get('max_retries')) is not None:
@@ -598,71 +612,37 @@ def _request_http_options(client: Client, model_settings: ModelSettings, headers
     return http_options
 
 
-def _thinking_effort_to_level(thinking: ThinkingEffort) -> GoogleThinkingLevel:
-    """Normalize unified thinking effort to a Gemini thinking level."""
-    level_by_effort: dict[ThinkingEffort, GoogleThinkingLevel] = {
-        'minimal': 'MINIMAL',
-        'low': 'LOW',
-        'medium': 'MEDIUM',
-        'high': 'HIGH',
-        # Models whose level set lacks `XHIGH` snap these to `HIGH`. `google-genai`'s `ThinkingLevel` doesn't list
-        # `XHIGH` yet, so the SDK warns `XHIGH is not a valid ThinkingLevel` and sends it anyway.
-        'xhigh': 'XHIGH',
-        'max': 'XHIGH',
-    }
-    return level_by_effort[thinking]
-
-
 _GEMINI_2_5_PRO_MIN_THINKING_BUDGET = 128
 """The smallest `thinking_budget` Gemini 2.5 Pro accepts, as it can't turn thinking off.
 
 See https://ai.google.dev/gemini-api/docs/thinking#set-budget.
 """
 
-_GOOGLE_THINKING_LEVEL_ORDER: dict[GoogleThinkingLevel, int] = {
-    level: order for order, level in enumerate(GOOGLE_THINKING_LEVEL_SCALE)
-}
+
+def _still_thinking(config: ThinkingConfigDict, thinking_summary: bool | None) -> ThinkingConfigDict:
+    """A `thinking=False` config that leaves the model thinking, with thoughts only when `thinking_summary` asks."""
+    if thinking_summary:
+        config['include_thoughts'] = True
+    return config
 
 
-def _snap_thinking_level(
-    level: GoogleThinkingLevel, levels: frozenset[GoogleThinkingLevel] | None
-) -> GoogleThinkingLevel:
-    """Snap a thinking level to the nearest one the model accepts, on the `MINIMAL < LOW < MEDIUM < HIGH < XHIGH` scale.
-
-    Equidistant levels round down to the cheaper one. `None` means the model takes the default
-    `GOOGLE_THINKING_LEVELS`. Shared with the Live path, which differs only in where its level set
-    comes from.
-    """
-    if levels is None:
-        levels = GOOGLE_THINKING_LEVELS
-    if not levels:
-        raise UserError('`google_thinking_levels` must contain at least one level when `thinking` is set')
-    if unknown := levels - frozenset(GOOGLE_THINKING_LEVEL_SCALE):
-        raise UserError(
-            f'`google_thinking_levels` contains unknown levels: {sorted(unknown)!r}; '
-            f'expected a subset of {sorted(GOOGLE_THINKING_LEVEL_SCALE)!r}'
-        )
-    requested = _GOOGLE_THINKING_LEVEL_ORDER[level]
-    return min(
-        levels,
-        key=lambda candidate: (
-            abs(_GOOGLE_THINKING_LEVEL_ORDER[candidate] - requested),
-            _GOOGLE_THINKING_LEVEL_ORDER[candidate],
-        ),
+def _thinking_off_config(profile: GoogleModelProfile, thinking_summary: bool | None) -> ThinkingConfigDict:
+    """The thinking config for unified `thinking=False`."""
+    if not profile.get('google_supports_thinking_level', True):
+        # Older model behaviour (e.g. Gemini 2.5) uses thinking_budget=0, which Gemini 2.5 Pro rejects
+        # ("Budget 0 is invalid. This model only works in thinking mode."), so it gets its minimum budget.
+        if profile.get('thinking_always_enabled', False):
+            return _still_thinking(
+                ThinkingConfigDict(thinking_budget=_GEMINI_2_5_PRO_MIN_THINKING_BUDGET), thinking_summary
+            )
+        return ThinkingConfigDict(thinking_budget=0)
+    if profile.get('google_disables_thinking_with_zero_budget', False):
+        return ThinkingConfigDict(thinking_budget=0)
+    # Default Gemini 3+ behaviour represents `thinking=False` as its lowest supported thinking level.
+    return _still_thinking(
+        ThinkingConfigDict(thinking_level=cast(Any, _google_common.resolve_google_thinking_level('minimal', profile))),
+        thinking_summary,
     )
-
-
-def _resolve_google_thinking_level(thinking: ThinkingEffort, profile: GoogleModelProfile) -> GoogleThinkingLevel:
-    """Map unified thinking to the closest thinking level the model supports."""
-    levels = profile.get('google_thinking_levels')
-    if levels is None:
-        # Sparse profile without a level set: fall back to the boolean floor flag.
-        levels = (
-            GOOGLE_THINKING_LEVELS
-            if profile.get('google_supports_minimal_thinking_level', True)
-            else GOOGLE_THINKING_LEVELS - {'MINIMAL'}
-        )
-    return _snap_thinking_level(_thinking_effort_to_level(thinking), levels)
 
 
 def _batch_module():
@@ -783,7 +763,11 @@ class GoogleModel(Model[Client]):
         On the Gemini API, `gemini-2.5-flash-lite` also gets `google_minimal_thinking_budget=512`, and `gemini-2.5-flash`
         gets `thinking_always_enabled`, so `thinking=False` sends the minimum `thinking_budget` that its reroute target
         accepts instead of 0.
+
+        `deprecation` comes from the Gemini API's or Google Cloud's deprecation schedule, which date the same model
+        differently.
         """
+        profile = _google_common.with_deprecation(self._model_name, profile, google_cloud=self._is_google_cloud)
         if self._is_google_cloud:
             profile = merge_profile(
                 profile, GoogleModelProfile(google_supports_batch_api=False, google_supports_computer_use=False)
@@ -816,9 +800,9 @@ class GoogleModel(Model[Client]):
         """The model profile.
 
         When the client talks to the Gemini API, `gemini-3.1-flash-image` models default to
-        `google_thinking_levels` of `MINIMAL` and `HIGH`, and `gemini-4-neon` models to `LOW`, `MEDIUM`, `HIGH` and
-        `XHIGH`; on Vertex AI both keep the default levels. A `google_thinking_levels` set by the provider or the
-        `profile=` argument takes precedence.
+        `google_thinking_levels` of `MINIMAL` and `HIGH`, and `gemini-nano-banana-2.1` to `MINIMAL`, `MEDIUM` and
+        `HIGH`; on Vertex AI they keep the default levels. `gemini-nano-banana-3` takes `MINIMAL`, `MEDIUM` and `HIGH`
+        on both. A `google_thinking_levels` set by the provider or the `profile=` argument takes precedence.
 
         On Vertex AI, `gemini-3.1-pro-preview` can turn thinking off with `thinking_budget=0`, so it isn't
         marked always-on there and gets `google_disables_thinking_with_zero_budget`, unless the provider or
@@ -835,33 +819,8 @@ class GoogleModel(Model[Client]):
         if not profile.get('google_supports_computer_use', False):
             native_tools = profile.get('supported_native_tools', SUPPORTED_NATIVE_TOOLS) - {ComputerTool}
             profile = {**profile, 'supported_native_tools': native_tools}
-        # Google documents only `minimal` and `high` for this model on both APIs, but the Gemini API
-        # alone enforces that: verified live 2026-09-30, the Gemini API 400s `LOW` and `MEDIUM` for this
-        # id and its `-preview`, while Vertex (`global`, `us`, `eu`) accepts them. So the level set
-        # follows the client's transport, which `google_model_profile` can't see from the model name.
-        # https://ai.google.dev/gemini-api/docs/image-generation
-        # https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/thinking
-        if (
-            self._model_name.startswith('gemini-3.1-flash-image')
-            and 'google_thinking_levels' not in profile
-            and not self._is_google_cloud
-        ):
-            return {**profile, 'google_thinking_levels': frozenset(('MINIMAL', 'HIGH'))}
-        # Verified live 2026-11-18 against the Gemini API: `gemini-4-neon` accepts `LOW`, `MEDIUM`, `HIGH` and
-        # `XHIGH`, and returns 400 `Thinking level MINIMAL is not supported for this model`. Vertex is not probed and
-        # its thinking table doesn't list the model, so Vertex keeps the default levels.
-        # https://ai.google.dev/gemini-api/docs/thinking#thinking-levels
-        # https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/thinking
-        if (
-            self._model_name.startswith('gemini-4-neon')
-            and 'google_thinking_levels' not in profile
-            and not self._is_google_cloud
-        ):
-            return {
-                **profile,
-                'google_thinking_levels': frozenset(('LOW', 'MEDIUM', 'HIGH', 'XHIGH')),
-                'google_supports_minimal_thinking_level': False,
-            }
+        if not self._is_google_cloud:
+            profile = _google_common.with_gemini_api_thinking_levels(self._model_name, profile)
         # Google documents Gemini 3 Pro as unable to turn thinking off, and the Gemini API 400s
         # `thinking_budget=0` for it, but Vertex (`global`) accepts it and returns no thoughts: verified live
         # 2026-10-23 on `gemini-3.1-pro-preview` and its `-customtools` variant, 8 of 8 reasoning prompts.
@@ -899,6 +858,7 @@ class GoogleModel(Model[Client]):
                 f'`ImageGenerationTool` is not supported by model {self.model_name!r}. '
                 "Use a model with 'image' in the name, or `ImageGeneration(local=...)` for a local fallback."
             )
+        self._reject_mcp_server_tools(model_request_parameters)
         # Count only native tools this model supports, including the settings set on them.
         # `Model.prepare_request` swaps an unsupported one for its local fallback, drops it when
         # optional, or rejects it, so it never reaches the wire beside output tools. A supported one
@@ -924,6 +884,16 @@ class GoogleModel(Model[Client]):
                     'Use `output_type=PromptedOutput(...)` instead.'
                 )
         return super().prepare_request(model_settings, model_request_parameters)
+
+    def _reject_mcp_server_tools(self, params: ModelRequestParameters) -> None:
+        """Point a remote MCP server at the Interactions API, which serves it, before base validation rejects it."""
+        if _google_common.rejects_native_tool(self, params, MCPServerTool):
+            # The `google-interactions:` prefix uses the Gemini API, so a Google Cloud model isn't pointed at it.
+            prefix = '' if self._is_google_cloud else ', with the `google-interactions:` prefix,'
+            raise UserError(
+                f'`MCPServerTool` is not supported by `GoogleModel`. Use `GoogleInteractionsModel`{prefix} '
+                'or `MCP(local=True)` for a local fallback.'
+            )
 
     async def request(
         self,
@@ -1285,6 +1255,10 @@ class GoogleModel(Model[Client]):
         # An explicit thinking config replaces the unified one in `_translate_thinking`.
         return ('google_thinking_config',) if model_settings.get('google_thinking_config') else ()
 
+    def _settings_overriding_thinking_summary(self, model_settings: Mapping[str, object]) -> tuple[str, ...]:
+        # An explicit thinking config replaces the unified one in `_translate_thinking`, `include_thoughts` included.
+        return ('google_thinking_config',) if model_settings.get('google_thinking_config') else ()
+
     def _translate_thinking(
         self,
         model_settings: GoogleModelSettings,
@@ -1294,26 +1268,22 @@ class GoogleModel(Model[Client]):
         if config := model_settings.get('google_thinking_config'):
             return config
         thinking = model_request_parameters.thinking
+        thinking_summary = model_settings.get('thinking_summary')
         if thinking is None:
+            # Thoughts are left out unless asked for, so only `True` changes anything, and only on a model that thinks.
+            if thinking_summary and self._request_thinks(model_settings, model_request_parameters):
+                return ThinkingConfigDict(include_thoughts=True)
             return None
+        include_thoughts = thinking_summary is not False
         profile = self.profile
         supports_thinking_level = profile.get('google_supports_thinking_level', True)
         if thinking is False:
-            if not supports_thinking_level:
-                # Older model behaviour (e.g. Gemini 2.5) uses thinking_budget=0, which Gemini 2.5 Pro rejects
-                # ("Budget 0 is invalid. This model only works in thinking mode."), so it gets its minimum budget.
-                if profile.get('thinking_always_enabled', False):
-                    return ThinkingConfigDict(thinking_budget=_GEMINI_2_5_PRO_MIN_THINKING_BUDGET)
-                return ThinkingConfigDict(thinking_budget=0)
-            if profile.get('google_disables_thinking_with_zero_budget', False):
-                return ThinkingConfigDict(thinking_budget=0)
-            # Default Gemini 3+ behaviour represents `thinking=False` as its lowest supported thinking level.
-            return ThinkingConfigDict(thinking_level=cast(Any, _resolve_google_thinking_level('minimal', profile)))
+            return _thinking_off_config(profile, thinking_summary)
 
         if not supports_thinking_level:
             # Older model behaviour (e.g. Gemini 2.5) uses thinking_budget
             if thinking is True:
-                return ThinkingConfigDict(include_thoughts=True)
+                return ThinkingConfigDict(include_thoughts=include_thoughts)
             budget_map: dict[ThinkingEffort, int] = {
                 'minimal': profile.get('google_minimal_thinking_budget', _GEMINI_2_5_PRO_MIN_THINKING_BUDGET),
                 'low': 2048,
@@ -1322,13 +1292,14 @@ class GoogleModel(Model[Client]):
                 'xhigh': 24576,  # max for Flash; Pro goes to 32768 but we use a safe common max
                 'max': 24576,
             }
-            return ThinkingConfigDict(include_thoughts=True, thinking_budget=budget_map[thinking])
+            return ThinkingConfigDict(include_thoughts=include_thoughts, thinking_budget=budget_map[thinking])
 
         # Default Gemini 3+ behaviour uses thinking_level
         if thinking is True:
-            return ThinkingConfigDict(include_thoughts=True)
+            return ThinkingConfigDict(include_thoughts=include_thoughts)
         return ThinkingConfigDict(
-            include_thoughts=True, thinking_level=cast(Any, _resolve_google_thinking_level(thinking, profile))
+            include_thoughts=include_thoughts,
+            thinking_level=cast(Any, _google_common.resolve_google_thinking_level(thinking, profile)),
         )
 
     async def _build_content_and_config(
@@ -1338,8 +1309,6 @@ class GoogleModel(Model[Client]):
         model_request_parameters: ModelRequestParameters,
     ) -> tuple[list[ContentUnionDict], GenerateContentConfigDict]:
         tools, tool_config, image_config = self._get_tool_config(model_request_parameters, model_settings)
-        if model_request_parameters.function_tools and not self.profile.get('supports_tools', True):
-            raise UserError('Tools are not supported by this model.')
 
         # `google_cached_content` will strip `tools` (and `tool_config` / `system_instruction`)
         # below — resolve it up front so `prompted` output-mode sees the post-strip tool set
@@ -1447,14 +1416,17 @@ class GoogleModel(Model[Client]):
             parts = candidate.content.parts or []
 
         usage = _metadata_as_usage(response, provider=self._provider.name, provider_url=self._provider.base_url)
-        web_search_queries, returned_web_source = _grounding_searches(response)
-        _set_web_search_usage(
-            usage,
-            web_search_queries,
-            returned_web_source,
-            billed_per_prompt=self.profile.get('google_web_search_billed_per_prompt', False),
-        )
         grounding_metadata = candidate.grounding_metadata if candidate else None
+        web_search_queries, returned_web_source = _grounding_searches(response)
+        billed_per_prompt = self.profile.get('google_web_search_billed_per_prompt', False)
+        # A Gemini 3 response that searches and then calls a function carries `web_search` tool-call parts but no
+        # grounding metadata (https://github.com/pydantic/pydantic-ai/issues/15148, live on `gemini-3.8-flash`).
+        # Per-prompt billing (Gemini 2.5 and older) is excluded: it charges only when a web source came back, which
+        # these parts can't show, and `GoogleModel` doesn't send those models `include_server_side_tool_invocations`,
+        # without which live `gemini-2.5-flash` returned none (2026-12-11). See `_set_web_search_usage` for pricing.
+        if grounding_metadata is None and not billed_per_prompt:
+            web_search_queries = _tool_call_search_queries(response)
+        _set_web_search_usage(usage, web_search_queries, returned_web_source, billed_per_prompt=billed_per_prompt)
         url_context_metadata = candidate.url_context_metadata if candidate else None
 
         model_response = _process_response_from_parts(
@@ -1524,7 +1496,7 @@ class GoogleModel(Model[Client]):
         supports_tool_combination = self.profile.get('google_supports_tool_combination', False) and not (
             self._is_google_cloud
         )
-        contents: list[ContentUnionDict] = []
+        contents: list[ContentDict] = []
         system_parts: list[PartDict] = []
         computer = _requested_native_computer(model_request_parameters)
         # Gemini's original computer use calls, by tool call ID, to send back with their results.
@@ -1548,9 +1520,7 @@ class GoogleModel(Model[Client]):
                 case _:
                     assert_never(m)
 
-        # Google GenAI requires at least one user part in the message, and that function call turns
-        # come immediately after a user turn or after a function response turn.
-        if not contents or contents[0].get('role') == 'model':  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
+        if _needs_leading_user_turn(contents):
             contents.insert(0, {'role': 'user', 'parts': [{'text': ''}]})
 
         if instruction_parts := self._get_instruction_parts(messages, model_request_parameters):
@@ -1558,7 +1528,7 @@ class GoogleModel(Model[Client]):
                 system_parts.append({'text': part.content})
         system_instruction = ContentDict(role='user', parts=system_parts) if system_parts else None
 
-        return system_instruction, contents
+        return system_instruction, list[ContentUnionDict](contents)
 
     def _replayed_computer_calls(
         self, m: ModelResponse, computer: _google_computer.NativeComputer | None
@@ -1582,9 +1552,8 @@ class GoogleModel(Model[Client]):
     ) -> list[ContentDict]:
         """Map a request to user contents, and add its system prompts to `system_parts`."""
         message_parts: list[PartDict] = []
-        # Held back so the split below can't leave framed tool media sharing a `Content` with
-        # a `function_response`, which Gemini reads as model-authored (#4210) — the opposite
-        # of the attribution the framing exists to give it.
+        # Held back so the media stays together after the last `function_response`, rather than
+        # being interleaved between the returns.
         tool_return_media: list[PartDict] = []
 
         for part in _sendable_request_parts(m.parts):
@@ -1612,12 +1581,15 @@ class GoogleModel(Model[Client]):
             # After the last `function_response`, not after every part: a `ToolReturn.content`
             # user part trails the tool returns in the same request, and appending to the end
             # would put the developer's message between a call and the file it produced.
-            # Anywhere earlier and the split below would leave media sharing a `Content` with
-            # a later `function_response`.
             after_last_response = max(i for i, p in enumerate(message_parts) if 'function_response' in p) + 1
             message_parts[after_last_response:after_last_response] = tool_return_media
 
         return _split_function_responses(message_parts)
+
+    def _tool_files_named_by_identifier(self, part: ToolReturnPart) -> Sequence[MultiModalContent]:
+        return files_outside_media_types(
+            part.files, self.profile.get('google_supported_mime_types_in_tool_returns', ())
+        )
 
     async def _map_tool_return(
         self, part: ToolReturnPart, computer_call: _google_computer.GeminiFunctionCall | None = None
@@ -1724,7 +1696,7 @@ class GoogleModel(Model[Client]):
             return ('file', file.url, file.media_type)
         elif isinstance(file, FileUrl):
             if file.force_download or (not self._is_google_cloud and not _utils.is_google_files_api_url(file.url)):
-                downloaded_item = await download_item(file, data_format='bytes')
+                downloaded_item = await _download_item(file, data_format='bytes')
                 return ('inline', downloaded_item['data'], downloaded_item['data_type'])
             else:
                 return ('file', file.url, file.media_type)  # pragma: lax no cover
@@ -1750,7 +1722,12 @@ class GoogleModel(Model[Client]):
                 # Processing mode is independent of the source, including YouTube's native URI route.
                 part_dict['media_processing'] = vendor_metadata.pop('media_processing')
             # The remaining keys map to `video_metadata`, which only applies to video parts.
-            if vendor_metadata and isinstance(file, (BinaryContent, VideoUrl, UploadedFile)):
+            # An unknown media type (e.g. a Google file URI passed without `media_type`) may be a video.
+            is_video = isinstance(file, VideoUrl) or (
+                isinstance(file, (BinaryContent, UploadedFile))
+                and (file.media_type.startswith('video/') or file.media_type == 'application/octet-stream')
+            )
+            if vendor_metadata and is_video:
                 part_dict['video_metadata'] = VideoMetadataDict(**vendor_metadata)
         return part_dict
 
@@ -1840,6 +1817,8 @@ class GeminiStreamedResponse(StreamedResponse):
     )
     _pending_web_search_return: NativeToolReturnPart | None = field(default=None, init=False)
     _grounding_metadata: GroundingMetadata | None = field(default=None, init=False)
+    # Counted when the stream ends without grounding metadata; any chunk can carry a search.
+    _stream_search_queries: set[str] = field(default_factory=set[str], init=False)
     # google-genai streams a long decode's continuation requests as one stream, each request's chunks under its own
     # `response_id`. The first text or thinking of a new request starts a new part, as in the unary response, which
     # the SDK merges from each request's parts.
@@ -1856,12 +1835,17 @@ class GeminiStreamedResponse(StreamedResponse):
     async def _get_event_iterator(self) -> AsyncIterator[ModelResponseStreamEvent]:
         if self._provider_timestamp is not None:
             self.provider_details = {'timestamp': self._provider_timestamp}
+        # A stream that ends before a chunk reports a finish reason or a blocked prompt was cut off.
+        self.state = 'incomplete'
         try:
             async for chunk in MapStreamDecodeErrors(self._response, self._model_name, errors.UnknownApiResponseError):
                 for event in self._map_chunk(chunk):
                     yield event
             for event in self._map_trailing_grounding():
                 yield event
+            # Same fallback and exclusion as in `GoogleModel._process_response`.
+            if self._grounding_metadata is None and not self._web_search_billed_per_prompt:
+                _set_web_search_usage(self._usage, self._stream_search_queries, False, billed_per_prompt=False)
         except (errors.APIError, httpx2.TransportError, httpx2.HTTPStatusError) as e:
             raise _map_api_error(e, self._model_name, self._model_id_namespace) from e
 
@@ -1887,6 +1871,7 @@ class GeminiStreamedResponse(StreamedResponse):
             finish_reason, finish_details = finished
             self.provider_details = {**(self.provider_details or {}), **finish_details}
             self.finish_reason = finish_reason
+            self.state = 'complete'
 
         if candidate.grounding_metadata is not None:
             self._grounding_metadata = candidate.grounding_metadata
@@ -1915,6 +1900,7 @@ class GeminiStreamedResponse(StreamedResponse):
         )
         if (initial_input_tokens := _initial_input_tokens(chunk)) is not None:
             mark_context_input_tokens(self, initial_input_tokens)
+        self._stream_search_queries.update(_tool_call_search_queries(chunk))
         # Grounding is counted from each chunk alone, and `web_searches` isn't carried forward like the token
         # fields in `_usage_metadata_as_usage`: Gemini sends all grounding metadata once, on the final chunk,
         # with the last `usage_metadata`. Seen in every grounded stream cassette and in live streams on
@@ -1933,6 +1919,7 @@ class GeminiStreamedResponse(StreamedResponse):
         self._has_content_filter = True
         self.provider_details = {**(self.provider_details or {}), **blocked_details}
         self.finish_reason = 'content_filter'
+        self.state = 'complete'
         if chunk.response_id:  # pragma: no branch
             self.provider_response_id = chunk.response_id
 
@@ -2192,7 +2179,7 @@ def _apply_tool_choice(
 
 
 def _split_function_responses(message_parts: list[PartDict]) -> list[ContentDict]:
-    """Split a request's parts into user contents wherever `function_response` parts give way to other parts.
+    """Split a request's parts into user contents at every boundary between `function_response` parts and other parts.
 
     This works around a Gemini bug where content objects containing functionResponse parts are treated as
     role=model even when role=user is explicitly specified.
@@ -2203,7 +2190,7 @@ def _split_function_responses(message_parts: list[PartDict]) -> list[ContentDict
     contents: list[ContentDict] = []
     content_parts: list[PartDict] = []
     for part in message_parts:
-        if content_parts and 'function_response' in content_parts[-1] and 'function_response' not in part:
+        if content_parts and ('function_response' in content_parts[-1]) != ('function_response' in part):
             contents.append({'role': 'user', 'parts': content_parts})
             content_parts = []
 
@@ -2211,6 +2198,23 @@ def _split_function_responses(message_parts: list[PartDict]) -> list[ContentDict
 
     contents.append({'role': 'user', 'parts': content_parts})
     return contents
+
+
+def _needs_leading_user_turn(contents: list[ContentDict]) -> bool:
+    """Whether `contents` must start with a synthetic user turn for Gemini to accept it.
+
+    Gemini rejects empty `contents` and a function call turn that doesn't come right after a user turn or a function
+    response turn, and some models reject a request whose only turn is a model turn. It accepts `contents` that start
+    with a model turn of only text (and thoughts) when more turns follow. Verified on 2026-11-26 against the Gemini API
+    and Vertex AI with Gemini 2.5 Flash-Lite, 2.5 Flash, 2.5 Pro, 3 Flash Preview, 3.1 Pro Preview and 3.8 Flash, and
+    on 2026-11-27 against the Gemini API with Gemma 4 31B and Gemma 4 26B A4B.
+    """
+    if not contents:
+        return True
+    first = contents[0]
+    if first.get('role') != 'model':
+        return False
+    return len(contents) == 1 or not all('text' in part for part in first.get('parts') or [])
 
 
 def _content_model_response(
@@ -2258,11 +2262,17 @@ def _content_model_response(
                 part = _thinking_part_dict(item, item_signature)
             case NativeToolCallPart():
                 part = _native_tool_call_part_dict(
-                    item, accepts(m, item), item_signature, supports_tool_combination=supports_tool_combination
+                    item,
+                    accepts(m, item) and not _is_interactions_step(item),
+                    item_signature,
+                    supports_tool_combination=supports_tool_combination,
                 )
             case NativeToolReturnPart():
                 part = _native_tool_return_part_dict(
-                    item, accepts(m, item), item_signature, supports_tool_combination=supports_tool_combination
+                    item,
+                    accepts(m, item) and not _is_interactions_step(item),
+                    item_signature,
+                    supports_tool_combination=supports_tool_combination,
                 )
             case FilePart():
                 inline_data_dict: BlobDict = {'data': item.content.data, 'mime_type': item.content.media_type}
@@ -2336,6 +2346,15 @@ def _function_call_part_dict(
         # both reject a first function call without one (verified live, 2026-10-27).
         part['thought_signature'] = b'skip_thought_signature_validator'
     return part
+
+
+def _is_interactions_step(item: NativeToolCallPart | NativeToolReturnPart) -> bool:
+    """Whether `item` came from `GoogleInteractionsModel`, which shares the `google` canonical system.
+
+    Interactions native steps include tools and result shapes GenerateContent can't replay, such as remote MCP calls
+    or a string code execution result, so they're omitted, as Interactions omits GenerateContent's native parts.
+    """
+    return 'google_interactions_step_index' in (item.provider_details or {})
 
 
 def _native_tool_call_part_dict(
@@ -2567,21 +2586,10 @@ def _map_inline_data_part(inline_data: Blob, thought: bool | None) -> FilePart |
     return FilePart(content=BinaryContent.narrow_type(content))
 
 
-def _character_index(text: str, byte_index: int) -> int | None:
-    """Convert a Gemini UTF-8 byte offset to a Python string index."""
-    encoded = text.encode()
-    if not 0 <= byte_index <= len(encoded):
-        return None
-    try:
-        return len(encoded[:byte_index].decode())
-    except UnicodeDecodeError:
-        return None
-
-
 def _segment_anchor(text: str, segment: Segment, byte_offset: int = 0) -> ContentCitationAnchor | None:
     """Return the anchor of a segment's offsets in `text`, if they select the segment text Google reports for them."""
-    start = _character_index(text, (segment.start_index or 0) - byte_offset)
-    end = _character_index(text, (segment.end_index or 0) - byte_offset)
+    start = _google_common.character_index(text, (segment.start_index or 0) - byte_offset)
+    end = _google_common.character_index(text, (segment.end_index or 0) - byte_offset)
     if start is not None and end is not None and start < end and text[start:end] == segment.text:
         return ContentCitationAnchor(start=start, end=end)
     return None
@@ -2970,6 +2978,26 @@ def _grounding_searches(response: GenerateContentResponse) -> tuple[set[str], bo
     queries = {query for g in grounding for query in g.web_search_queries or [] if query.strip()}
     returned_web_source = any(chunk.web and chunk.web.uri for g in grounding for chunk in g.grounding_chunks or [])
     return queries, returned_web_source
+
+
+def _tool_call_search_queries(response: GenerateContentResponse) -> set[str]:
+    """Return the unique non-empty queries of the `web_search` tool-call parts.
+
+    A Gemini 3 response that searches and then calls a function has these parts but no grounding metadata.
+    """
+    return {
+        query
+        for candidate in response.candidates or []
+        if candidate.content
+        for part in candidate.content.parts or []
+        if part.tool_call and part.tool_call.tool_type == ToolType.GOOGLE_SEARCH_WEB
+        # `args` is untyped provider JSON, so `queries` may be missing, null or not a list.
+        # Pyright can't type the list's items; `isinstance(query, str)` checks each one.
+        for queries in [(part.tool_call.args or {}).get('queries')]
+        if isinstance(queries, list)
+        for query in queries  # pyright: ignore[reportUnknownVariableType]
+        if isinstance(query, str) and query.strip()
+    }
 
 
 def _set_web_search_usage(

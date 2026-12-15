@@ -1,11 +1,16 @@
 from __future__ import annotations
 
+import copy
 import inspect
-from collections.abc import Awaitable, Callable
-from dataclasses import KW_ONLY, dataclass, replace
-from functools import update_wrapper, wraps
-from typing import Any, Generic, ParamSpec, TypeVar, cast, get_type_hints
+from collections.abc import Awaitable, Callable, Iterable, Iterator, Sequence
+from contextlib import AbstractContextManager, nullcontext
+from dataclasses import KW_ONLY, dataclass, field, fields, replace
+from functools import partial, update_wrapper, wraps
+from itertools import accumulate
+from typing import TYPE_CHECKING, Any, Generic, ParamSpec, Self, TypeVar, cast, get_type_hints
+from weakref import WeakKeyDictionary
 
+from pydantic_ai._enqueue import RecordedSideEffects
 from pydantic_ai._function_schema import (
     FunctionSchema,
     extract_return_schema_type,
@@ -15,9 +20,16 @@ from pydantic_ai._function_schema import (
     validate_schema_signature,
 )
 from pydantic_ai._run_context import get_current_run_context
-from pydantic_ai.capabilities.abstract import AbstractCapability, leaf_capabilities
+from pydantic_ai.capabilities.abstract import (
+    AbstractCapability,
+    _history_processed,  # pyright: ignore[reportPrivateUsage]
+    _history_processing,  # pyright: ignore[reportPrivateUsage]
+    leaf_capabilities,
+)
+from pydantic_ai.capabilities.combined import CombinedCapability
+from pydantic_ai.capabilities.wrapper import WrapperCapability
 from pydantic_ai.exceptions import UserError
-from pydantic_ai.messages import ModelMessage
+from pydantic_ai.messages import ModelMessage, ModelRequestPart, ModelResponsePart
 from pydantic_ai.models import Model, ModelRequestContext, ModelRequestParameters
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import GenerateToolJsonSchema, RunContext
@@ -25,6 +37,9 @@ from pydantic_ai.usage import RunUsage
 
 from ._operation import CacheIdentity
 from ._operation_backend import BoundDurableOperation
+
+if TYPE_CHECKING:
+    from _typeshed import DataclassInstance
 
 ResultT = TypeVar('ResultT')
 P = ParamSpec('P')
@@ -66,6 +81,59 @@ class CapabilityOperationParams:
     _: KW_ONLY
     arguments: dict[str, Any]
     model_id: str | None = None
+    history_processed: bool = False
+    """Whether the operation is a `before_model_request` dispatched after a container already processed the history.
+
+    The unit sets the flag its body would see in-process, so a container under it dispatches only its children's
+    `before_model_request` rather than processing the history a second time.
+    """
+
+
+_HISTORY_PROCESSED_KEY = '_history_processed'
+
+
+def serialized_with_history_processed(
+    serialized_run_context: dict[str, Any], params: CapabilityOperationParams
+) -> dict[str, Any]:
+    """The serialized run context of an engine that serializes it, carrying `params.history_processed`.
+
+    Carried only when set, so the payload of any other operation is unchanged.
+    """
+    if not params.history_processed:
+        return serialized_run_context
+    return {**serialized_run_context, _HISTORY_PROCESSED_KEY: True}
+
+
+def dispatches_history_processed(declaration: CapabilityMethodDeclaration, capability: AbstractCapability[Any]) -> bool:
+    """Whether a dispatch of `declaration` on `capability` carries the history processed flag into its unit.
+
+    Only the default `before_model_request` of a container reads the flag, so it's carried only for an operation
+    on a container that takes and returns the request context, and the payload of any other operation is unchanged.
+    """
+    return (
+        declaration.returns_model_request_context
+        and isinstance(operation_capability(capability), WrapperCapability | CombinedCapability)
+        and _history_processed.get()
+    )
+
+
+def history_processed_scope(params: CapabilityOperationParams) -> AbstractContextManager[None]:
+    """Set the flag in the unit as the body would see it in-process, which a unit run apart from the run's context doesn't.
+
+    A payload without the flag leaves the unit's own as it is.
+    """
+    return _history_processing(done=True) if params.history_processed else nullcontext()
+
+
+def split_history_processed(serialized_run_context: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+    """The serialized run context without the carried `history_processed` flag, and the flag.
+
+    A payload dispatched before the flag was carried doesn't have it, and its unit runs as it did then.
+    """
+    if _HISTORY_PROCESSED_KEY not in serialized_run_context:
+        return serialized_run_context, False
+    serialized = dict(serialized_run_context)
+    return serialized, serialized.pop(_HISTORY_PROCESSED_KEY) is True
 
 
 @dataclass(frozen=True)
@@ -73,6 +141,7 @@ class CapabilityOperationResult(Generic[ResultT]):
     value: ResultT
     _: KW_ONLY
     usage_delta: RunUsage
+    side_effects: RecordedSideEffects = field(default=None, compare=False)
 
 
 def capability_operation_result_type(result_type: object) -> type[CapabilityOperationResult[Any]]:
@@ -104,7 +173,7 @@ class ModelRequestContextProjection:
     `on_model_request_error` hook reads as it would in-process."""
 
     @classmethod
-    def from_context(cls, context: ModelRequestContext) -> ModelRequestContextProjection:
+    def from_context(cls, context: ModelRequestContext) -> Self:
         return cls(
             messages=context.messages,
             model_settings=cast(dict[str, Any] | None, context.model_settings),
@@ -138,11 +207,223 @@ class ModelRequestContextProjection:
         context.attempt = self.attempt
 
 
+_Part = ModelRequestPart | ModelResponsePart
+
+
+@dataclass
+class _ObjectSource:
+    """Which object a message or part a durable hook returned is.
+
+    The one at `index` among the objects the hook was given, followed by those it returned before this one.
+    """
+
+    index: int
+    _: KW_ONLY
+    changed: list[str] = field(default_factory=list[str])
+    """The fields the hook changed on that object in place, which the returned copy carries."""
+
+
+@dataclass
+class _HistoryObjects:
+    """The messages a model request hook is given, and their parts, as they are before it runs."""
+
+    messages: list[ModelMessage]
+    parts: list[_Part]
+
+    @classmethod
+    def of(cls, messages: Iterable[ModelMessage]) -> _HistoryObjects:
+        messages = list(messages)
+        return cls(messages, [part for message in messages for part in message.parts])
+
+
+class _RecordedAppends(list[ModelMessage]):
+    """The `ModelRequestContext.messages` a durable hook gets, which records what it adds with `append`, `extend` or `+=`.
+
+    In a `before_model_request` chain those messages are added to history as well (see `HistoryMirroringMessages`),
+    which the workflow side does with what this records.
+    """
+
+    def __init__(self, messages: Iterable[ModelMessage], appended: list[ModelMessage]):
+        super().__init__(messages)
+        self._appended = appended
+
+    def append(self, message: ModelMessage) -> None:
+        super().append(message)
+        self._appended.append(message)
+
+    def extend(self, messages: Iterable[ModelMessage]) -> None:
+        messages = list(messages)
+        super().extend(messages)
+        self._appended.extend(messages)
+
+    def __iadd__(self, messages: Iterable[ModelMessage]) -> Self:
+        self.extend(messages)
+        return self
+
+
+def _changed_fields(value: DataclassInstance, before: DataclassInstance, *, skip: str | None = None) -> list[str]:
+    return [f.name for f in fields(value) if f.name != skip and getattr(value, f.name) != getattr(before, f.name)]
+
+
+class HookHistoryWatch:
+    """Inside a durable unit, what a model request hook does to the messages and parts it's given.
+
+    A plain run keeps a hook's history changes through object identity: the request holds the history's own messages
+    and parts, so a change made to them in place is a change to history, and `before_model_request` appends are added
+    to history too. In the unit the hook gets copies, so this records which given object each returned message and
+    part is, what the hook changed on it, and what it appended, for `_ModelRequestContextResult` to carry back.
+    """
+
+    def __init__(self, context: ModelRequestContext):
+        self._given = _HistoryObjects.of(context.messages)
+        # Compared with what the hook returns, to tell which fields it changed in place.
+        self._before = _HistoryObjects.of(copy.deepcopy(self._given.messages))
+        self._appended: list[ModelMessage] = []
+        context.messages = _RecordedAppends(context.messages, self._appended)
+
+    def result(self, context: ModelRequestContext) -> _ModelRequestContextResult:
+        """The projection of the request context the hook returned, with where its messages and parts came from."""
+        given = self._given
+        returned = [*context.messages, *self._appended]
+        # Positions by `id()`, which stays unique while every object here is alive; an object seen twice keeps the first.
+        message_positions: dict[int, int] = {}
+        for position, message in enumerate(given.messages):
+            message_positions.setdefault(id(message), position)
+        part_positions: dict[int, int] = {}
+        for position, part in enumerate(given.parts):
+            part_positions.setdefault(id(part), position)
+        # From the snapshot: the hook may have changed the given messages' parts in place.
+        part_starts = list(accumulate((len(message.parts) for message in self._before.messages), initial=0))
+
+        message_sources: list[_ObjectSource | None] = []
+        part_sources: list[list[_ObjectSource | None] | None] = []
+        next_part = len(given.parts)
+        for offset, message in enumerate(returned):
+            message_source = self._source(message, message_positions, self._before.messages, skip='parts')
+            message_positions.setdefault(id(message), len(given.messages) + offset)
+            message_sources.append(message_source)
+            sources: list[_ObjectSource | None] = []
+            for part in message.parts:
+                sources.append(self._source(part, part_positions, self._before.parts))
+                part_positions.setdefault(id(part), next_part)
+                next_part += 1
+            # A given message that kept the parts it had, unchanged, doesn't list them: most of the history.
+            kept_parts = (
+                message_source is not None
+                and (index := message_source.index) < len(given.messages)
+                and [source.index if source is not None else None for source in sources]
+                == list(range(part_starts[index], part_starts[index + 1]))
+                and not any(source is not None and source.changed for source in sources)
+            )
+            part_sources.append(None if kept_parts else sources)
+
+        return replace(
+            _ModelRequestContextResult.from_context(context),
+            # A plain list: the recording one can't be unpickled, as engines like DBOS journal results.
+            messages=list(context.messages),
+            message_sources=message_sources,
+            part_sources=part_sources,
+            appended_messages=list(self._appended),
+        )
+
+    @staticmethod
+    def _source(
+        value: DataclassInstance,
+        positions: dict[int, int],
+        before: Sequence[DataclassInstance],
+        *,
+        skip: str | None = None,
+    ) -> _ObjectSource | None:
+        index = positions.get(id(value))
+        if index is None:
+            return None
+        # An object first seen among the returned ones had its changes carried where it was first seen.
+        changed = _changed_fields(value, before[index], skip=skip) if index < len(before) else []
+        return _ObjectSource(index, changed=changed)
+
+
+@dataclass
+class _ModelRequestContextResult(ModelRequestContextProjection):
+    """The request context a durable model request hook returned, with what it did to the history's objects.
+
+    The hook ran on copies, so `apply` puts the history's own messages and parts back where the hook kept them,
+    with the changes it made to them in place, and adds what it appended to history through the live list, so
+    history holds what it would after a plain run. The fields default to `None`, so a result recorded before they
+    existed still loads, and is applied as it was then.
+    """
+
+    message_sources: list[_ObjectSource | None] | None = None
+    """Per returned message, then per appended one, the given or earlier returned message it is, if any."""
+    part_sources: list[list[_ObjectSource | None] | None] | None = None
+    """Per message in `message_sources`, the source of each of its parts, or `None` when it kept the parts it had."""
+    appended_messages: list[ModelMessage] | None = None
+    """What the hook added to `request_context.messages` with `append`, `extend` or `+=`."""
+
+    def apply_to_history(
+        self, context: ModelRequestContext, given: _HistoryObjects, model: Model | None = None
+    ) -> None:
+        """Apply the returned context to `context`, whose messages were `given` before the hook ran."""
+        live = context.messages
+        self.apply(context, model)
+        if self.message_sources is None or self.part_sources is None:
+            return
+        returned = [*self.messages, *(self.appended_messages or [])]
+        messages = list(given.messages)
+        parts = list(given.parts)
+        rebuilt: list[ModelMessage] = []
+        for copied, source, part_sources in zip(returned, self.message_sources, self.part_sources, strict=True):
+            message = copied if source is None else _carry(messages[source.index], copied, source)
+            if part_sources is None:
+                parts.extend(message.parts)
+            else:
+                _keep_parts(message, copied, part_sources, parts)
+            messages.append(message)
+            rebuilt.append(message)
+        context.messages = rebuilt[: len(self.messages)]
+        if appended := rebuilt[len(self.messages) :]:
+            # In a `before_model_request` chain this is the mirroring list, which adds them to history.
+            live.extend(appended)
+
+
+def _keep_parts(
+    message: ModelMessage, copied: ModelMessage, sources: list[_ObjectSource | None], parts: list[_Part]
+) -> None:
+    """Give `message` the parts of `copied`, with the live part objects in `parts` where `sources` names them.
+
+    Each kept part is added to `parts` as it is kept, as a later part of the same message can be the same object.
+    """
+    kept: list[_Part] = []
+    for part, source in zip(copied.parts, sources, strict=True):
+        kept.append(part if source is None else _carry(parts[source.index], part, source))
+        parts.append(kept[-1])
+    if len(kept) != len(message.parts) or any(part is not current for part, current in zip(kept, message.parts)):
+        # The parts of `copied`, a message of the same kind as `message`.
+        message.parts = cast(Any, kept)
+
+
+_CarriedT = TypeVar('_CarriedT')
+
+
+def _carry(live: _CarriedT, copied: object, source: _ObjectSource) -> _CarriedT:
+    """`live`, with the fields the hook changed on its copy set from `copied`."""
+    for name in source.changed:
+        setattr(live, name, getattr(copied, name))
+    return live
+
+
 @dataclass(frozen=True)
 class _ResolvedModelRequestContext:
     projection: ModelRequestContextProjection
     _: KW_ONLY
     model: Model | None = None
+
+    def apply(self, context: ModelRequestContext, given: _HistoryObjects) -> None:
+        """Apply the returned request context to the live `context`, whose messages were `given` before the hook ran."""
+        if isinstance(self.projection, _ModelRequestContextResult):
+            self.projection.apply_to_history(context, given, self.model)
+        else:
+            # Recorded by an engine that pickles results (DBOS) before hooks returned `_ModelRequestContextResult`.
+            self.projection.apply(context, self.model)
 
 
 @dataclass(frozen=True)
@@ -161,6 +442,14 @@ class CapabilityMethodDeclaration:
     @property
     def model_request_hook(self) -> bool:
         return self.model_request_parameter is not None
+
+    @property
+    def returns_model_request_context(self) -> bool:
+        """Whether the operation returns the request context it takes.
+
+        As `before_model_request` does, rather than a value of its own, as `after_model_request` does with its response.
+        """
+        return self.result_type is _ModelRequestContextResult
 
 
 class CapabilityCacheIdentity(CacheIdentity[CapabilityOperationParams]):
@@ -207,7 +496,7 @@ def _validate_operation_name(name: object) -> str:
 
 
 def durable_operation_dispatch(
-    ctx: RunContext[Any], capability_id: str | None, name: str
+    ctx: RunContext[Any], capability: AbstractCapability[Any], name: str
 ) -> Callable[[RunContext[Any], tuple[Any, ...], dict[str, Any]], Awaitable[Any]] | None:
     """The dispatcher the run installed for a capability's `@durable_operation(name)`, or `None` when it runs inline.
 
@@ -215,9 +504,87 @@ def durable_operation_dispatch(
     an operation leaves the workflow asks the same question `durable_operation` does.
     """
     operations = ctx._durable_operations  # pyright: ignore[reportPrivateUsage]
+    capability_id = capability.id
     if operations is None or capability_id is None:
         return None
-    return operations.get((capability_id, name))
+    dispatcher = operations.get((capability_id, name))
+    if dispatcher is None:
+        return None
+    # The dispatcher runs the capability the run registered under this `id`, or the agent's capability
+    # it was built from. Another instance sharing the `id`, such as one held in a registered
+    # capability's field, runs inline as itself, like a nested capability with an `id` of its own.
+    run_capabilities = ctx._run_capabilities_by_id or {}  # pyright: ignore[reportPrivateUsage]
+    # Compared by identity: capabilities are dataclasses, so an equal copy of the registered one would compare equal.
+    registered = run_capabilities.get(capability_id)
+    if registered is not None and _stands_for(registered, capability):
+        return dispatcher
+    agent = ctx.agent
+    if agent is not None and any(_stands_for(leaf, capability) for leaf in leaf_capabilities(agent.root_capability)):
+        return dispatcher
+    return None
+
+
+def _stands_for(registered: AbstractCapability[Any], capability: AbstractCapability[Any]) -> bool:
+    """Whether `registered` is `capability`, or a wrapper standing in for it."""
+    return registered is capability or (
+        isinstance(registered, WrapperCapability) and operation_capability(registered) is capability
+    )
+
+
+def operation_capability(capability: AbstractCapability[Any]) -> AbstractCapability[Any]:
+    """The capability that declares the durable operations `capability` binds and dispatches under its `id`.
+
+    A `WrapperCapability` sharing the `id` of the capability it wraps, as it does by default, is what the capability
+    tree registers in that capability's place, so the operations bound under the `id` are the wrapped capability's.
+    """
+    # The rule is per wrapper, not per hook. An operation dispatches where the wrapped capability's decorated method
+    # is called, so a wrapper's override of a hook runs in container code either way, and the wrapped hook dispatches
+    # only if the override delegates to it, like `super()` does. A wrapper that declares durable operations of its
+    # own keeps its place as the bound capability, as before: binding both under the one `id` could collide, so the
+    # wrapped capability's operations then run inline, inside the wrapper's own units. Dispatching them too is
+    # https://github.com/pydantic/pydantic-ai/issues/17048.
+    while (
+        isinstance(capability, WrapperCapability)
+        and capability.id is not None
+        and capability.wrapped.id == capability.id
+        and not _declares_durable_operations(type(capability))
+    ):
+        capability = capability.wrapped
+    return capability
+
+
+_DECLARES_DURABLE_OPERATIONS: WeakKeyDictionary[type[AbstractCapability[Any]], bool] = WeakKeyDictionary()
+"""Per capability class, whether it declares durable operations: asked on every dispatch through a wrapper."""
+
+
+def _declares_durable_operations(cls: type[AbstractCapability[Any]]) -> bool:
+    """Whether `collect_capability_operations` would find any operation on an instance of `cls`."""
+    declares = _DECLARES_DURABLE_OPERATIONS.get(cls)
+    if declares is None:
+        declares = bool(_overridden_base_hooks(cls)) or next(_marked_members(cls), None) is not None
+        _DECLARES_DURABLE_OPERATIONS[cls] = declares
+    return declares
+
+
+def dispatches_as_durable_operation(function: Callable[..., object]) -> bool:
+    """Whether `function` is a capability's `@durable_operation` method, bound or bound through one `functools.partial`, that the current run dispatches as its own durable unit."""
+    target: object = function
+    bound_args: tuple[object, ...] = ()
+    if isinstance(target, partial):
+        partial_function = cast('partial[object]', target)
+        target = partial_function.func
+        bound_args = (*partial_function.args, *partial_function.keywords.values())
+    capability: AbstractCapability[Any] | None = getattr(target, '__self__', None)
+    marker = get_durable_operation_marker(target)
+    if marker is None or not isinstance(capability, AbstractCapability):
+        return False
+    # As `_call_durable_operation` finds it: an explicit run context argument, else the ambient one.
+    ctx: RunContext[Any] | None = get_current_run_context()
+    for value in bound_args:
+        if isinstance(value, RunContext):
+            ctx = cast(RunContext[Any], value)
+            break
+    return ctx is not None and durable_operation_dispatch(ctx, capability, marker.name) is not None
 
 
 def durable_operation(name: str) -> Callable[[Callable[P, A]], Callable[P, A]]:
@@ -275,47 +642,59 @@ def durable_operation(name: str) -> Callable[[Callable[P, A]], Callable[P, A]]:
 
         @wraps(target)
         async def decorated(self: AbstractCapability[Any], *args: Any, **kwargs: Any) -> Any:
-            # Bind the call so context parameters are visible regardless of calling style.
-            bound = inspect.signature(target).bind(self, *args, **kwargs)
-
-            # Find the explicit or ambient run context that selects durable dispatch.
-            ctx: RunContext[Any] | None = get_current_run_context()
-            for value in bound.arguments.values():
-                if isinstance(value, RunContext):
-                    ctx = cast(RunContext[Any], value)
-                    break
-            if ctx is None:
-                # Agent runs and durable scopes set the ambient context. Calls outside either scope
-                # deliberately pass through to the undecorated method.
-                return await cast(Callable[..., Awaitable[Any]], target)(self, *args, **kwargs)
-
-            request_context = next(
-                (value for value in bound.arguments.values() if isinstance(value, ModelRequestContext)), None
-            )
-
-            # The run installs one dispatcher per bound operation on every context it builds. A
-            # context without them was never prepared by a run (or was rebuilt worker-side, past
-            # the boundary already), so the call belongs inline.
-            dispatcher = durable_operation_dispatch(ctx, self.id, marker.name)
-            if dispatcher is None:
-                result = await target.__get__(self, type(self))(*args, **kwargs)
-            else:
-                result = await dispatcher(
-                    ctx,
-                    cast(tuple[object, ...], args),
-                    cast(dict[str, object], kwargs),
-                )
-
-            # Apply worker-side model-request mutations back to the live context.
-            if request_context is not None and isinstance(result, _ResolvedModelRequestContext):
-                result.projection.apply(request_context, result.model)
-                return request_context
-            return result
+            return await _call_durable_operation(marker, self, args, kwargs)
 
         set_durable_operation_marker(decorated, marker)
         return cast(Callable[P, A], decorated)
 
     return decorate
+
+
+async def _call_durable_operation(
+    marker: Marker, capability: AbstractCapability[Any], args: tuple[Any, ...], kwargs: dict[str, Any]
+) -> Any:
+    """Call a `@durable_operation` method through the run's dispatcher, or inline when it has none."""
+    target = marker.function
+    # Bind the call so context parameters are visible regardless of calling style.
+    bound = inspect.signature(target).bind(capability, *args, **kwargs)
+
+    # Find the explicit or ambient run context that selects durable dispatch.
+    ctx: RunContext[Any] | None = get_current_run_context()
+    for value in bound.arguments.values():
+        if isinstance(value, RunContext):
+            ctx = cast(RunContext[Any], value)
+            break
+    if ctx is None:
+        # Agent runs and durable scopes set the ambient context. Calls outside either scope
+        # deliberately pass through to the undecorated method.
+        return await target(capability, *args, **kwargs)
+
+    request_context = next(
+        (value for value in bound.arguments.values() if isinstance(value, ModelRequestContext)), None
+    )
+    given: _HistoryObjects | None = None
+
+    # The run installs one dispatcher per bound operation on every context it builds. A
+    # context without them was never prepared by a run (or was rebuilt worker-side, past
+    # the boundary already), so the call belongs inline.
+    dispatcher = durable_operation_dispatch(ctx, capability, marker.name)
+    if dispatcher is None:
+        result = await target.__get__(capability, type(capability))(*args, **kwargs)
+    else:
+        if request_context is not None:
+            # Taken before dispatch: an engine that passes objects through lets the operation change them in place.
+            given = _HistoryObjects.of(request_context.messages)
+        result = await dispatcher(
+            ctx,
+            cast(tuple[object, ...], args),
+            cast(dict[str, object], kwargs),
+        )
+
+    # Apply worker-side model-request mutations back to the live context.
+    if request_context is not None and given is not None and isinstance(result, _ResolvedModelRequestContext):
+        result.apply(request_context, given)
+        return request_context
+    return result
 
 
 def base_hook_durable_operation(
@@ -346,77 +725,119 @@ def collect_capability_operations(
     The first phase finds overridden base hooks marked durable. The second finds directly marked
     methods, validates never-durable hooks and duplicate names, then builds typed declarations.
     """
+    handlers = _overridden_base_hooks(type(capability))
+    handlers.update(_marked_methods(capability, base_hooks=handlers))
+    return {
+        operation_name: _declaration(capability, operation_name, handler)
+        for operation_name, handler in handlers.items()
+    }
+
+
+def _overridden_base_hooks(cls: type[AbstractCapability[Any]]) -> dict[str, Callable[..., Awaitable[Any]]]:
+    """The overrides of base hooks marked durable, by operation name."""
     handlers: dict[str, Callable[..., Awaitable[Any]]] = {}
-    for base in type(capability).__mro__[1:]:
+    for base in cls.__mro__[1:]:
         for method_name, base_member in vars(base).items():
             marker = get_durable_operation_marker(base_member)
             if marker is None or not marker.base_hook:
                 continue
-            member = getattr(type(capability), method_name)
+            member = getattr(cls, method_name)
             if member is not base_member:
                 handlers[marker.name] = cast(Callable[..., Awaitable[Any]], member)
+    return handlers
 
-    for method_name, member in inspect.getmembers(type(capability)):
+
+def _marked_members(cls: type[AbstractCapability[Any]]) -> Iterator[tuple[str, object, Marker]]:
+    """The members of `cls` marked durable themselves, with their markers: not a durable base hook's own definition."""
+    for method_name, member in inspect.getmembers(cls):
         marker = get_durable_operation_marker(member)
-        if marker is None:
-            continue
-        if marker.base_hook and member is marker.function:
-            continue
+        if marker is not None and not (marker.base_hook and member is marker.function):
+            yield method_name, member, marker
+
+
+def _marked_methods(
+    capability: AbstractCapability[Any], *, base_hooks: dict[str, Callable[..., Awaitable[Any]]]
+) -> dict[str, Callable[..., Awaitable[Any]]]:
+    """The methods marked directly, by operation name, rejecting never-durable hooks and names already taken."""
+    handlers: dict[str, Callable[..., Awaitable[Any]]] = {}
+    for method_name, member, marker in _marked_members(type(capability)):
         if reason := _NEVER_DURABLE_HOOKS.get(method_name):
             raise UserError(reason)
-        if marker.name in handlers:
+        if marker.name in base_hooks or marker.name in handlers:
             raise UserError(
                 f'Duplicate durable operation name {marker.name!r} on capability {capability.id!r}. '
                 'Use `@durable_operation(name=...)` or change the hook key.'
             )
         handlers[marker.name] = cast(Callable[..., Awaitable[Any]], member)
+    return handlers
 
-    declarations: dict[str, CapabilityMethodDeclaration] = {}
-    for operation_name, handler in handlers.items():
-        original = get_durable_operation_marker(handler)
-        function = original.function if original is not None else handler
-        bound = function.__get__(capability, type(capability))
-        signature = inspect.signature(bound)
-        type_hints = get_type_hints(bound, include_extras=True)
-        ctx_parameter = find_typed_parameter(
-            function, type_hints, is_call_ctx, 'RunContext', callable_kind='Durable operation'
-        )
-        model_request_parameter = find_typed_parameter(
-            function,
-            type_hints,
-            lambda annotation: annotation is ModelRequestContext,
-            'ModelRequestContext',
-            callable_kind='Durable operation',
-        )
-        validate_schema_signature(function, signature, type_hints, ctx_parameter)
-        if (
-            model_request_parameter is not None
-            and signature.parameters[model_request_parameter].kind is inspect.Parameter.VAR_POSITIONAL
-        ):
-            raise UserError('ModelRequestContext cannot be used as a variadic positional parameter (`*args`)')
-        replacements = (
-            {model_request_parameter: ModelRequestContextProjection, 'return': ModelRequestContextProjection}
-            if model_request_parameter is not None
-            else {}
-        )
-        schema = _capability_operation_schema(
-            bound, signature, ctx_parameter, type_hints, annotation_replacements=replacements
-        )
-        result_type = (
-            ModelRequestContextProjection
-            if model_request_parameter is not None
-            else extract_return_schema_type(type_hints.get('return'), bound)
-        )
-        declarations[operation_name] = CapabilityMethodDeclaration(
-            name=operation_name,
-            function=function,
-            signature=signature,
-            schema=schema,
-            result_type=result_type,
-            ctx_parameter=ctx_parameter,
-            model_request_parameter=model_request_parameter,
-        )
-    return declarations
+
+def _declaration(
+    capability: AbstractCapability[Any], operation_name: str, handler: Callable[..., Awaitable[Any]]
+) -> CapabilityMethodDeclaration:
+    """The typed declaration of the operation `handler` implements."""
+    original = get_durable_operation_marker(handler)
+    function = original.function if original is not None else handler
+    bound = function.__get__(capability, type(capability))
+    signature = inspect.signature(bound)
+    type_hints = get_type_hints(bound, include_extras=True)
+    ctx_parameter = find_typed_parameter(
+        function, type_hints, is_call_ctx, 'RunContext', callable_kind='Durable operation'
+    )
+    model_request_parameter = find_typed_parameter(
+        function,
+        type_hints,
+        lambda annotation: annotation is ModelRequestContext,
+        'ModelRequestContext',
+        callable_kind='Durable operation',
+    )
+    validate_schema_signature(function, signature, type_hints, ctx_parameter)
+    if (
+        model_request_parameter is not None
+        and signature.parameters[model_request_parameter].kind is inspect.Parameter.VAR_POSITIONAL
+    ):
+        raise UserError('ModelRequestContext cannot be used as a variadic positional parameter (`*args`)')
+    # An override of a built-in hook returns what that hook returns, whatever its own annotation says: the response,
+    # for `after_model_request`. Any other operation on the request context returns the context.
+    hook_return_hint = _hook_return_hint(capability, handler) if model_request_parameter is not None else None
+    returns_model_request_context = model_request_parameter is not None and (
+        hook_return_hint is None or hook_return_hint is ModelRequestContext
+    )
+    replacements: dict[str, object] = {}
+    if model_request_parameter is not None:
+        replacements[model_request_parameter] = ModelRequestContextProjection
+    if returns_model_request_context:
+        replacements['return'] = ModelRequestContextProjection
+    schema = _capability_operation_schema(
+        bound, signature, ctx_parameter, type_hints, annotation_replacements=replacements
+    )
+    result_type = (
+        _ModelRequestContextResult
+        if returns_model_request_context
+        else extract_return_schema_type(hook_return_hint or type_hints.get('return'), bound)
+    )
+    return CapabilityMethodDeclaration(
+        name=operation_name,
+        function=function,
+        signature=signature,
+        schema=schema,
+        result_type=result_type,
+        ctx_parameter=ctx_parameter,
+        model_request_parameter=model_request_parameter,
+    )
+
+
+def _hook_return_hint(capability: AbstractCapability[Any], handler: Callable[..., Any]) -> object:
+    """What an override of a built-in model request hook returns, as the hook declares it, or `None` for another method.
+
+    The override's own annotation may be missing, `Any` or a union, but the hook still returns what it always does: the
+    request context from `before_model_request`, the response from `after_model_request`. The hook is found by the
+    attribute the override is set as, which is the hook's name however the function itself was named.
+    """
+    for name, hook in vars(AbstractCapability).items():
+        if inspect.isfunction(hook) and getattr(type(capability), name, None) is handler:
+            return get_type_hints(hook, localns={'ModelRequestContext': ModelRequestContext}).get('return')
+    return None
 
 
 def _capability_operation_schema(
@@ -520,6 +941,8 @@ def bind_declaration_body(
     no marker of its own and is bound as it stands. A replacement that doesn't carry the method at
     all falls back to the declared one, which is also what the lookup's default resolves to.
     """
+    # A wrapper standing in for the declaring capability runs the declaring capability's body.
+    capability = operation_capability(capability)
     member = getattr(type(capability), declaration.function.__name__, declaration.function)
     marker = get_durable_operation_marker(member)
     function = marker.function if marker is not None else member
@@ -543,10 +966,7 @@ async def call_declaration(
     kwargs: dict[str, Any] = {}
     for name, parameter in declaration.signature.parameters.items():
         if name == declaration.ctx_parameter:
-            if parameter.kind is inspect.Parameter.KEYWORD_ONLY:
-                kwargs[name] = run_context
-            else:
-                args.append(run_context)
+            _add_argument(args, kwargs, name, run_context, keyword=parameter.kind is inspect.Parameter.KEYWORD_ONLY)
             continue
         if parameter.kind is inspect.Parameter.VAR_KEYWORD:
             kwargs.update(arguments)
@@ -564,15 +984,28 @@ async def call_declaration(
         else:
             value = arguments.pop(name)
 
-        if parameter.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD):
-            args.append(value)
-        else:
-            kwargs[name] = value
+        _add_argument(
+            args,
+            kwargs,
+            name,
+            value,
+            keyword=parameter.kind not in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD),
+        )
     return await bound(*args, **kwargs)
+
+
+def _add_argument(args: list[Any], kwargs: dict[str, Any], name: str, value: Any, *, keyword: bool) -> None:
+    """Pass `value` for the parameter `name`: by keyword, or positionally after the arguments already in `args`."""
+    if keyword:
+        kwargs[name] = value
+    else:
+        args.append(value)
 
 
 async def recover_capability(ctx: RunContext[Any], *, capability_id: str) -> AbstractCapability[Any]:
     run_capabilities = ctx._run_capabilities_by_id or {}  # pyright: ignore[reportPrivateUsage]
+    # The registered capability, a wrapper standing in for the declaring one included: the operation runs as it, as it
+    # would inline, while `bind_declaration_body` runs the declaring capability's body.
     if capability := run_capabilities.get(capability_id):
         return capability
     agent = ctx.agent

@@ -32,6 +32,7 @@ from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.toolsets import AgentToolset
 from pydantic_ai_harness._combine import one_per_id
 from pydantic_ai_harness._durable import RetryRequest
+from pydantic_ai_harness._warn import positional_args_deprecated
 from pydantic_ai_harness._workspace import secondary_workspace
 from pydantic_ai_harness.artifact_scanning import ArtifactScanner
 from pydantic_ai_harness.memory._file import FileMemoryStore
@@ -77,7 +78,7 @@ _LoadedSnapshot: TypeAlias = tuple[MemoryFile | None, list[str], bool, str | Non
 type, and who wrote the snapshot."""
 
 _LoadedSnapshotWithoutSource: TypeAlias = tuple[MemoryFile | None, list[str], bool, str | None]
-"""What `Memory._load_snapshot` journaled up to v2.73.0, without the source, so a run journaled then still replays."""
+"""What `Memory._load_snapshot` journaled up to v2.74.0, without the source, so a run journaled then still replays."""
 
 _MEMORY_SOURCE: Final = ModelSource('agent in an earlier run')
 """Who wrote a memory snapshot: the agent, through its memory tools, in earlier runs: another model's text, with no
@@ -107,6 +108,21 @@ WriteMetadataFunc: TypeAlias = Callable[[RunContext[AgentDepsT]], Mapping[str, s
 """Resolves the metadata recorded with one `write_memory` write, or `None` to record none."""
 
 
+@positional_args_deprecated(
+    'store',
+    'store_resolver',
+    'agent_name',
+    'namespace',
+    'inject_memory',
+    'max_tokens',
+    'max_lines',
+    'max_memory_size',
+    'max_search_results',
+    'max_search_result_chars',
+    'max_search_files',
+    'guidance',
+    'injection_errors',
+)
 @dataclass
 class Memory(AbstractCapability[AgentDepsT]):
     """Persistent agent memory across sessions.
@@ -125,6 +141,7 @@ class Memory(AbstractCapability[AgentDepsT]):
 
     `FileMemoryStore` keeps Markdown files in the run's workspace, or in a workspace of its own."""
 
+    _: KW_ONLY
     store_resolver: Callable[[RunContext[AgentDepsT]], MemoryStore] | None = None
     """Optional per-run store resolver. Resolver failures always propagate."""
 
@@ -170,7 +187,6 @@ class Memory(AbstractCapability[AgentDepsT]):
     """Whether store failures during automatic injection are ignored or raised."""
 
     # Override the inherited default ID because durable-operation recovery needs a stable identity.
-    _: KW_ONLY
     id: str | None = 'memory'
 
     write_metadata: Mapping[str, str] | WriteMetadataFunc[AgentDepsT] | None = None
@@ -350,9 +366,10 @@ class Memory(AbstractCapability[AgentDepsT]):
 
         The snapshot is enqueued, so it is added to the conversation once and sent unchanged with every later
         request: history only ever grows. It is only added before the model has responded in this run, which
-        keeps it with the user's prompt: later requests carry tool results, where a block of user-channel
-        text reads as a new message from the user. If compaction later in the run drops the snapshot the run
-        started with, the same snapshot is enqueued again, without reading the store again.
+        keeps it with the user's prompt, placed before it so the question comes last: later requests carry tool
+        results, where a block of user-channel text reads as a new message from the user. If compaction later in
+        the run drops the snapshot the run started with, the same snapshot is enqueued again, at the end of the
+        request being sent, without reading the store again.
         """
         if not self.inject_memory:
             return request_context
@@ -415,9 +432,10 @@ class Memory(AbstractCapability[AgentDepsT]):
             )
             appended = _snapshot_to_append(ctx.messages, snapshot, latest)
             if appended is not None:
-                # When an earlier hook retried the first request, this lands after its retry feedback: still
-                # ahead of any response, so nothing the model has seen changes.
-                ctx.enqueue(_snapshot_part(appended, metadata, self._run_source))
+                # Context goes before the question. The request hasn't been sent, so the cached prefix holds. When
+                # an earlier hook retried the first request, the request being sent holds its retry feedback, not
+                # the prompt, so this lands after the feedback: still ahead of any response.
+                ctx.enqueue(_snapshot_part(appended, metadata, self._run_source), placement='before_prompt')
                 self._run_snapshot = appended
             self._record_injection(span, main, subfiles, files_truncated, snapshot, appended, withheld)
         return request_context

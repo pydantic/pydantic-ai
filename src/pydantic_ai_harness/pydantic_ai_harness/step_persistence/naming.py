@@ -17,11 +17,11 @@ import anyio
 from pydantic import BaseModel, Field, ValidationInfo, field_validator
 
 from pydantic_ai import Agent
-from pydantic_ai.models import Model
+from pydantic_ai.models import KnownModelName, Model
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai_harness._warn import HarnessDeprecationWarning
 
-from .conversations import ConversationSummary, SqliteConversationStore, conversation_text
+from .conversations import ConversationSummary, SqliteSessionStore, conversation_text
 
 warnings.warn(
     '`pydantic_ai_harness.step_persistence.naming` is deprecated: session naming is application policy, '
@@ -65,7 +65,7 @@ class NamingResult:
     tokens: int = 0
 
 
-async def generate_name(*, model: Model | str, prompt: str) -> NamingResult:
+async def generate_name(*, model: Model | KnownModelName | str, prompt: str) -> NamingResult:
     """One bounded tool-free request; the caller owns the timeout and model resolution."""
     agent = Agent(
         model,
@@ -92,7 +92,7 @@ class SessionNamer:
     def __init__(
         self,
         *,
-        store: SqliteConversationStore,
+        store: SqliteSessionStore,
         generate: Callable[[str], Awaitable[NamingResult | None]],
         enabled: Callable[[], bool] = lambda: True,
         timeout: float = 60,

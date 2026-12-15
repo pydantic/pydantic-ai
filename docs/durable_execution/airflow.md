@@ -37,7 +37,7 @@ durable_cache_path = s3://my-bucket/airflow-agent-cache
 
 Here is the smallest durable Pydantic AI agent as an Airflow task:
 
-```python {title="durable_agent_dag.py" test="skip" lint="skip"}
+```python {title="durable_agent_dag.py" test="skip - needs Airflow, which the docs tests do not install" lint="skip"}
 from datetime import timedelta
 
 from airflow.providers.common.ai.operators.agent import AgentOperator
@@ -64,7 +64,7 @@ durable_agent_dag()
 
 The same applies to the `@task.agent` decorator, where the decorated function returns the prompt:
 
-```python {title="durable_agent_decorator.py" test="skip" lint="skip"}
+```python {title="durable_agent_decorator.py" test="skip - needs Airflow, which the docs tests do not install" lint="skip"}
 from datetime import timedelta
 
 from airflow.providers.common.ai.toolsets.sql import SQLToolset

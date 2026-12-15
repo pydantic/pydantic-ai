@@ -1,0 +1,795 @@
+version: 1
+interactions:
+- request:
+    method: POST
+    uri: https://api.deepseek.com/chat/completions
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      content-length:
+      - "304"
+      content-type:
+      - application/json
+      host:
+      - api.deepseek.com
+    body:
+      type: json
+      content:
+        model: deepseek-flash
+        stream: false
+        messages:
+        - role: user
+          content: >-
+            Search the web for RFC 9110. After you have the results, open its
+            rfc-editor.org page and find the publication date on it. Answer in one short sentence.
+        reasoning_effort: medium
+        tools:
+        - type: deepseek_web_search
+  response:
+    status: 200
+    headers:
+      access-control-allow-credentials:
+      - "true"
+      content-type:
+      - application/json
+      strict-transport-security:
+      - max-age=31536000; includeSubDomains; preload
+      transfer-encoding:
+      - chunked
+      vary:
+      - >-
+        accept-encoding,origin, access-control-request-method,
+        access-control-request-headers
+    body:
+      type: json
+      content:
+        id: b3bf90b1-b5fb-4497-b5fb-6f9d4cc7d15f
+        object: chat.completion
+        created: 1796135417
+        model: deepseek-flash
+        choices:
+        - index: 0
+          message:
+            role: assistant
+            content: RFC 9110 was published in June 2022.
+            reasoning_content: |-
+              This shows June 2022. But user said open its rfc-editor.org page and find publication date. We did. Could answer one short sentence. Need cite? The final answer can mention June 2022. Since user wants short sentence. Maybe "RFC 9110 was published in June 2022." That's one short sentence. We can cite? Typically final answer should include citation to source lines maybe optional. But since this is API and they ask answer one short sentence, no citations needed? We should perhaps mention "June 2022". Ensure not overdo.
+
+              But let's revisit user: "Search the web for RFC 9110. After you have the results, open its rfc-editor.org page and find the publication date on it. Answer in one short sentence." We followed. Need final one short sentence. Could include publication date "June 2022" only. Let's craft: "RFC 9110 was published in June 2022." That is exactly one short sentence. Done.
+            server_tool_calls:
+            - index: 0
+              reasoning_content: >-
+                We need answer user asks search web for RFC 9110, after results open
+                rfc-editor.org page and find publication date. Need use search then open. Need likely
+                search query "RFC 9110". Let's do.
+              calls:
+              - index: 0
+                id: srvtoolu_ds_00_b89f04b0cafe4a1b9d1ea2b275beb152
+                type: deepseek_web_search
+                kind: deep_search
+                action:
+                  type: search
+                  queries:
+                  - RFC 9110
+                status: completed
+                sources:
+                - type: url
+                  url: https://dt-main.dev.ietf.org/doc/rfc9110/
+                  title: "RFC 9110: HTTP Semantics"
+                  snippet: |-
+                    # HTTP Semantics
+                    RFC 9110 also known as STD 97
+                    Document | Type | RFC - Internet Standard (June 2022) Errata IPR
+                    Authors | R. Fielding , M. Nottingham , J. Reschke
+                    Last updated | 2026-05-20
+                    HTTP Semantics
+                    Abstract
+                    The Hypertext Transfer Protocol (HTTP) is a stateless application-
+                       level protocol for distributed, collaborative, hypertext information
+                       systems.
+                    Protocol Version
+                  site_name: ietf.org
+                  site_icon: https://cdn.deepseek.com/site-icons/ietf.org
+                  published_at: 2026-05-19T16:00:00+00:00
+                - type: url
+                  url: https://www.rfc-editor.org/rfc/rfc9110.html
+                  title: "RFC 9110: HTTP Semantics"
+                  snippet: |-
+                    It began as a trivial mechanism for low-latency requests, with a single method (GET) to request transfer of a presumed hypertext document identified by a given pathname. As the Web grew, HTTP was extended to enclose requests and responses within messages, transfer arbitrary data formats using MIME-like media types, and route requests through intermediaries.
+                     unless the recipient has determined (through experience or configuration) that the sender incorrectly implements what is implied by those semantics. For example,
+                    For example,
+                    Resources
+                  site_name: » RFC Editor
+                  site_icon: https://cdn.deepseek.com/site-icons/rfc-editor.org
+                  published_at: 2002-06-05T16:00:00+00:00
+                - type: url
+                  url: "https://httpwg.org/specs/rfc9110.html#PUT"
+                  title: RFC9110
+                  snippet: |-
+                    It began as a trivial mechanism for low-latency requests, with a single method (GET) to request transfer of a presumed hypertext document identified by a given pathname. As the Web grew, HTTP was extended to enclose requests and responses within messages, transfer arbitrary data formats using MIME-like media types, and route requests through intermediaries.
+                    Additional requirements are placed on implementations, resource owners, and protocol element registrations when they apply beyond the scope of a single communication.
+                    For example,
+                    Resources
+                  site_name: IETF HTTP Working Group
+                  site_icon: https://cdn.deepseek.com/site-icons/httpwg.org
+                  published_at: 2002-06-05T16:00:00+00:00
+                - type: url
+                  url: https://www.rfc-editor.org/info/rfc9110/
+                  title: "RFC 9110: HTTP Semantics | RFC Editor"
+                  snippet: |-
+                    # RFC 9110: STD 97: HTTP Semantics
+                    It began as a trivial mechanism for low-latency requests, with a single method (GET) to request transfer of a presumed hypertext document identified by a given pathname.
+                    Hence,
+                    For example,
+                    The terms "sender" and "recipient" refer to any implementation that sends or receives a given message, respectively.¶
+                    The request might also contain header fields (Section 6.3) for request modifiers,
+                  site_name: » RFC Editor
+                  site_icon: https://cdn.deepseek.com/site-icons/rfc-editor.org
+                  published_at: 2022-06-05T16:00:00+00:00
+                - type: url
+                  url: "https://ftp.nic.ad.jp/mirror/ftp.rfc-editor.org/in-notes/rfc9110.html#1"
+                  title: "RFC 9110: HTTP Semantics - RFC 9110 | HTTP Semantics | June 2022"
+                  snippet: |-
+                    It began as a trivial mechanism for low-latency requests, with a single method (GET) to request transfer of a presumed hypertext document identified by a given pathname. As the Web grew, HTTP was extended to enclose requests and responses within messages, transfer arbitrary data formats using MIME-like media types, and route requests through intermediaries.
+                    Hence,
+                    Furthermore,
+                     unless the recipient has determined (through experience or configuration) that the sender incorrectly implements what is implied by those semantics. For example,
+                  site_name: Japan Network Information Center
+                  site_icon: https://cdn.deepseek.com/site-icons/nic.ad.jp
+                  published_at: 2002-06-05T16:00:00+00:00
+                - type: url
+                  url: "https://lists.w3.org/Archives/Public/ietf%2dhttp%2dwg/2022AprJun/0132.html#1"
+                  title: STD 97, RFC 9110 on HTTP Semantics
+                  snippet: |-
+                    # STD 97, RFC 9110 on HTTP Semantics
+                    M. Nottingham, Ed.,
+                    J. Reschke, Ed.
+                    Status:     Standards Track
+                    Stream:     IETF
+                    URL:        https://www.rfc-editor.org/info/rfc9110
+                    DOI:        10.17487/RFC9110
+                    The Hypertext Transfer Protocol (HTTP) is a stateless
+                    application-level protocol for distributed, collaborative, hypertext
+                    information systems.
+                  site_name: W3C
+                  site_icon: https://cdn.deepseek.com/site-icons/w3.org
+                  published_at: 2022-06-05T16:00:00+00:00
+                - type: url
+                  url: "https://ftp.nic.ad.jp/rfc/std/std97.txt#22"
+                  title: ""
+                  snippet: |-
+                    Internet Engineering Task Force (IETF)                  R. Fielding, Ed.
+                    Request for Comments: 9110                                         Adobe
+                    7538, 7615, 7694                              J. Reschke, Ed.
+                    Updates: 3864                                                 greenbytes
+                    Category: Standards Track                                      June 2022
+                    HTTP Semantics
+                    Abstract
+                    The Hypertext Transfer Protocol (HTTP) is a stateless application-
+                       level protocol for distributed, collaborative, hypertext information
+                       systems.
+                    Purpose
+                  site_name: Japan Network Information Center
+                  site_icon: https://cdn.deepseek.com/site-icons/nic.ad.jp
+                  published_at: null
+                - type: url
+                  url: https://ftp.ripe.net/mirrors/rfc/inline-errata/rfc9110.html
+                  title: rfc9110
+                  snippet: |-
+                    Internet Engineering Task Force (IETF)                  R. Fielding, Ed.
+                    Updates: 3864                                                 greenbytes
+                    Category: Standards Track                                      June 2022
+                    HTTP Semantics
+                    Abstract
+                    The Hypertext Transfer Protocol (HTTP) is a stateless application-
+                       level protocol for distributed, collaborative, hypertext information
+                       systems.  This document describes the overall architecture of HTTP,
+                       establishes common terminology, and defines aspects of the protocol
+                       that are shared by all versions.
+                  site_name: RIPE Network Coordination Centre
+                  site_icon: https://cdn.deepseek.com/site-icons/ripe.net
+                  published_at: null
+                - type: url
+                  url: "https://www.itu.int/itu-t/workprog/wp_a5_out.aspx?isn=8353#1"
+                  title: ITU-T work programme - Committed to connecting the world
+                  snippet: |-
+                    ITU-T A.5 justification information for referenced document IETF RFC 9110 (2022) in draft J.484
+                     | Name:  | IETF RFC 9110 (2022)
+                    Title:  | HTTP Semantics
+                    2.  | Status of approval:
+                    Standards track document - Proposed Standard approved June 2022. Also known as STD 97.
+                    3.  | Justification for the specific reference:
+                    a) Normative References/
+                  site_name: ITU
+                  site_icon: https://cdn.deepseek.com/site-icons/itu.int
+                  published_at: null
+            - index: 1
+              reasoning_content: "Search results show rfc-editor page result 3, URL maybe /info/rfc9110. Need open. The page likely says \"RFC 9110: HTTP Semantics\" and publication date June 2022 maybe \"June 2022\". Search snippet result 3 says publish_date 2022-06-06, but actual RFC page may display \"June 2022\". Need open."
+              calls:
+              - index: 0
+                id: srvtoolu_ds_01_4f2c1857485a422ab7f7847f01a00203
+                type: deepseek_web_search
+                kind: deep_search
+                action:
+                  type: open_page
+                  url: https://www.rfc-editor.org/info/rfc9110/
+                status: completed
+                page:
+                  url: https://www.rfc-editor.org/info/rfc9110/
+                  title: "RFC 9110: HTTP Semantics | RFC Editor"
+                  published_at: 2022-06-05T16:00:00+00:00
+            - index: 2
+              reasoning_content: >-
+                Open lines didn't show publication date in first 100. Need find "June 2022" or
+                "Publication".
+              calls:
+              - index: 0
+                id: srvtoolu_ds_02_54701322ad2549c4a5b5b0a97cbd1f92
+                type: deepseek_web_search
+                kind: deep_search
+                action:
+                  type: find_in_page
+                  url: https://www.rfc-editor.org/info/rfc9110/
+                  pattern: June 2022
+                status: completed
+                page:
+                  url: https://www.rfc-editor.org/info/rfc9110/
+                  title: null
+                  published_at: null
+              - index: 1
+                id: srvtoolu_ds_03_5866aec4f99f4cdda7c767c8c6a23ffe
+                type: deepseek_web_search
+                kind: deep_search
+                action:
+                  type: find_in_page
+                  url: https://www.rfc-editor.org/info/rfc9110/
+                  pattern: Publication
+                status: completed
+                page:
+                  url: https://www.rfc-editor.org/info/rfc9110/
+                  title: null
+                  published_at: null
+            - index: 3
+              reasoning_content: >-
+                Open page perhaps metadata near bottom or top not captured due lines? Let's
+                search for "2022" maybe.
+              calls:
+              - index: 0
+                id: srvtoolu_ds_04_aeb0a19b11c9454d9f8fc8451cab640f
+                type: deepseek_web_search
+                kind: deep_search
+                action:
+                  type: find_in_page
+                  url: https://www.rfc-editor.org/info/rfc9110/
+                  pattern: "2022"
+                status: completed
+                page:
+                  url: https://www.rfc-editor.org/info/rfc9110/
+                  title: null
+                  published_at: null
+            - index: 4
+              reasoning_content: >-
+                Weird page rendered maybe metadata omitted. Need perhaps view source or open
+                full page with num_lines. Open lines 0-422 all? Let's open with num_lines 500 maybe
+                lines omitted? Already 422 total. Search results indicated metadata but page
+                conversion maybe no date. Let's inspect around top/bottom, maybe publication date
+                not shown in extracted text due HTML tables. Need open URL perhaps with view_source
+                true.
+              calls:
+              - index: 0
+                id: srvtoolu_ds_05_84f977ed6089445ca51cda756cffaaf4
+                type: deepseek_web_search
+                kind: deep_search
+                action:
+                  type: open_page
+                  url: https://www.rfc-editor.org/info/rfc9110/
+                status: completed
+                page:
+                  url: https://www.rfc-editor.org/info/rfc9110/
+                  title: ""
+                  published_at: null
+            - index: 5
+              reasoning_content: Need source find "2022".
+              calls:
+              - index: 0
+                id: srvtoolu_ds_06_7efe93ddb48e472d9baa6be7450c9d2d
+                type: deepseek_web_search
+                kind: deep_search
+                action:
+                  type: find_in_page
+                  url: https://www.rfc-editor.org/info/rfc9110/
+                  pattern: "2022"
+                status: completed
+                page:
+                  url: https://www.rfc-editor.org/info/rfc9110/
+                  title: null
+                  published_at: null
+              - index: 1
+                id: srvtoolu_ds_07_c717ff32418c4440bcdce36484fe5d92
+                type: deepseek_web_search
+                kind: deep_search
+                action:
+                  type: find_in_page
+                  url: https://www.rfc-editor.org/info/rfc9110/
+                  pattern: June
+                status: completed
+                page:
+                  url: https://www.rfc-editor.org/info/rfc9110/
+                  title: null
+                  published_at: null
+              - index: 2
+                id: srvtoolu_ds_08_3aef5fc4cae74657b67882babd9bd37e
+                type: deepseek_web_search
+                kind: deep_search
+                action:
+                  type: find_in_page
+                  url: https://www.rfc-editor.org/info/rfc9110/
+                  pattern: Published
+                status: completed
+                page:
+                  url: https://www.rfc-editor.org/info/rfc9110/
+                  title: null
+                  published_at: null
+            - index: 6
+              reasoning_content: >-
+                Source likely dynamically rendered, no date in raw? Search result had date.
+                Maybe page has metadata in JSON not in source lines 0-460 maybe later. Need inspect
+                rest or use maybe URL rfc-editor.org/rfc/rfc9110.html. But user explicitly says
+                open its rfc-editor.org page and find publication date. Page may show "June 2022"
+                in rendered text omitted? Let's look at all rendered lines around end, maybe
+                metadata in header/sidebar. Open lines 100-250 etc.
+              calls:
+              - index: 0
+                id: srvtoolu_ds_09_402ad66a949a4e7185044212aa4c2377
+                type: deepseek_web_search
+                kind: deep_search
+                action:
+                  type: open_page
+                  url: https://www.rfc-editor.org/info/rfc9110/
+                status: completed
+                page:
+                  url: https://www.rfc-editor.org/info/rfc9110/
+                  title: "RFC 9110: HTTP Semantics | RFC Editor"
+                  published_at: null
+            - index: 7
+              reasoning_content: |-
+                Rendered page lacks metadata. Maybe page URL has date in a hidden sidebar not extracted due JS. We need "publication date on it." Could inspect page more thoroughly or use another URL /rfc/rfc9110.html which is rfc-editor.org page and has "June 2022". The user says "its rfc-editor.org page" likely info page. But date is on the RFC itself. Search result says June 2022, result 3 says publish_date 2022-06-06. Need accurate publication date. RFC 9110 was published June 2022. The RFC Editor info page may not show date, but the RFC text header says "June 2022". We can open https://www.rfc-editor.org/rfc/rfc9110.html and find. Or maybe info page metadata could be in JSON script not extracted. Let's inspect source for "rfc9110" or "date". Find raw source maybe date is in JSON serialized. We searched "2022" no result, so likely not in raw HTML? Wait source find for "2022" zero even in source. That means page source truly lacks date, perhaps because it fetches via JS. But page rendered text also no date.
+
+                Maybe publication date is on info page but hidden due CSS or dynamically loaded. Could use URL https://www.rfc-editor.org/info/rfc9110/ maybe not. Search result says publish_date 2022-06-06. We can report June 2022. But let's ensure publication date exact: RFC 9110 was published June 2022. The actual RFC has "June 2022". The page search snippet says "RFC - Internet Standard (June 2022)". User asks one short sentence. We can answer "RFC 9110 was published in June 2022." Need perhaps date June 2022 or June 6, 2022? Let's investigate. RFC Editor info page result 3 snippet says publish_date 2022-06-06. RFC text header likely "June 2022". The official publication date maybe June 2022; search index says 2022-06-06. Could answer "June 2022" or "June 6, 2022." The user asks publication date on the page; likely expected "June 2022." Let's maybe open RFC HTML and find "June 2022".
+              calls:
+              - index: 0
+                id: srvtoolu_ds_10_6e8aa744b62b4efaaf31833e2f70cd98
+                type: deepseek_web_search
+                kind: deep_search
+                action:
+                  type: open_page
+                  url: https://www.rfc-editor.org/rfc/rfc9110.html
+                status: completed
+                page:
+                  url: https://www.rfc-editor.org/rfc/rfc9110.html
+                  title: "RFC 9110: HTTP Semantics"
+                  published_at: null
+          logprobs: null
+          finish_reason: stop
+        usage:
+          prompt_tokens: 65736
+          completion_tokens: 1654
+          total_tokens: 67390
+          prompt_tokens_details:
+            cached_tokens: 50944
+          completion_tokens_details:
+            reasoning_tokens: 1090
+          prompt_cache_hit_tokens: 50944
+          prompt_cache_miss_tokens: 14792
+          server_tool_use:
+            tool_search: 1
+            tool_fetch: 3
+            tool_image_search: 0
+        system_fingerprint: bc19ba97cbe016479903222bb1578db6
+  recorded_at: 2026-12-01T14:30:40.556093+00:00
+- request:
+    method: POST
+    uri: https://api.deepseek.com/chat/completions
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      content-length:
+      - "15371"
+      content-type:
+      - application/json
+      host:
+      - api.deepseek.com
+    body:
+      type: json
+      content:
+        model: deepseek-flash
+        stream: false
+        messages:
+        - role: user
+          content: >-
+            Search the web for RFC 9110. After you have the results, open its
+            rfc-editor.org page and find the publication date on it. Answer in one short sentence.
+        - role: assistant
+          reasoning_content: |-
+            This shows June 2022. But user said open its rfc-editor.org page and find publication date. We did. Could answer one short sentence. Need cite? The final answer can mention June 2022. Since user wants short sentence. Maybe "RFC 9110 was published in June 2022." That's one short sentence. We can cite? Typically final answer should include citation to source lines maybe optional. But since this is API and they ask answer one short sentence, no citations needed? We should perhaps mention "June 2022". Ensure not overdo.
+
+            But let's revisit user: "Search the web for RFC 9110. After you have the results, open its rfc-editor.org page and find the publication date on it. Answer in one short sentence." We followed. Need final one short sentence. Could include publication date "June 2022" only. Let's craft: "RFC 9110 was published in June 2022." That is exactly one short sentence. Done.
+          content: RFC 9110 was published in June 2022.
+          server_tool_calls:
+          - index: 0
+            reasoning_content: >-
+              We need answer user asks search web for RFC 9110, after results open
+              rfc-editor.org page and find publication date. Need use search then open. Need likely
+              search query "RFC 9110". Let's do.
+            calls:
+            - index: 0
+              id: srvtoolu_ds_00_b89f04b0cafe4a1b9d1ea2b275beb152
+              status: completed
+              sources:
+              - type: url
+                url: https://dt-main.dev.ietf.org/doc/rfc9110/
+                title: "RFC 9110: HTTP Semantics"
+                snippet: |-
+                  # HTTP Semantics
+                  RFC 9110 also known as STD 97
+                  Document | Type | RFC - Internet Standard (June 2022) Errata IPR
+                  Authors | R. Fielding , M. Nottingham , J. Reschke
+                  Last updated | 2026-05-20
+                  HTTP Semantics
+                  Abstract
+                  The Hypertext Transfer Protocol (HTTP) is a stateless application-
+                     level protocol for distributed, collaborative, hypertext information
+                     systems.
+                  Protocol Version
+                site_name: ietf.org
+                site_icon: https://cdn.deepseek.com/site-icons/ietf.org
+                published_at: 2026-05-19T16:00:00+00:00
+              - type: url
+                url: https://www.rfc-editor.org/rfc/rfc9110.html
+                title: "RFC 9110: HTTP Semantics"
+                snippet: |-
+                  It began as a trivial mechanism for low-latency requests, with a single method (GET) to request transfer of a presumed hypertext document identified by a given pathname. As the Web grew, HTTP was extended to enclose requests and responses within messages, transfer arbitrary data formats using MIME-like media types, and route requests through intermediaries.
+                   unless the recipient has determined (through experience or configuration) that the sender incorrectly implements what is implied by those semantics. For example,
+                  For example,
+                  Resources
+                site_name: » RFC Editor
+                site_icon: https://cdn.deepseek.com/site-icons/rfc-editor.org
+                published_at: 2002-06-05T16:00:00+00:00
+              - type: url
+                url: "https://httpwg.org/specs/rfc9110.html#PUT"
+                title: RFC9110
+                snippet: |-
+                  It began as a trivial mechanism for low-latency requests, with a single method (GET) to request transfer of a presumed hypertext document identified by a given pathname. As the Web grew, HTTP was extended to enclose requests and responses within messages, transfer arbitrary data formats using MIME-like media types, and route requests through intermediaries.
+                  Additional requirements are placed on implementations, resource owners, and protocol element registrations when they apply beyond the scope of a single communication.
+                  For example,
+                  Resources
+                site_name: IETF HTTP Working Group
+                site_icon: https://cdn.deepseek.com/site-icons/httpwg.org
+                published_at: 2002-06-05T16:00:00+00:00
+              - type: url
+                url: https://www.rfc-editor.org/info/rfc9110/
+                title: "RFC 9110: HTTP Semantics | RFC Editor"
+                snippet: |-
+                  # RFC 9110: STD 97: HTTP Semantics
+                  It began as a trivial mechanism for low-latency requests, with a single method (GET) to request transfer of a presumed hypertext document identified by a given pathname.
+                  Hence,
+                  For example,
+                  The terms "sender" and "recipient" refer to any implementation that sends or receives a given message, respectively.¶
+                  The request might also contain header fields (Section 6.3) for request modifiers,
+                site_name: » RFC Editor
+                site_icon: https://cdn.deepseek.com/site-icons/rfc-editor.org
+                published_at: 2022-06-05T16:00:00+00:00
+              - type: url
+                url: "https://ftp.nic.ad.jp/mirror/ftp.rfc-editor.org/in-notes/rfc9110.html#1"
+                title: "RFC 9110: HTTP Semantics - RFC 9110 | HTTP Semantics | June 2022"
+                snippet: |-
+                  It began as a trivial mechanism for low-latency requests, with a single method (GET) to request transfer of a presumed hypertext document identified by a given pathname. As the Web grew, HTTP was extended to enclose requests and responses within messages, transfer arbitrary data formats using MIME-like media types, and route requests through intermediaries.
+                  Hence,
+                  Furthermore,
+                   unless the recipient has determined (through experience or configuration) that the sender incorrectly implements what is implied by those semantics. For example,
+                site_name: Japan Network Information Center
+                site_icon: https://cdn.deepseek.com/site-icons/nic.ad.jp
+                published_at: 2002-06-05T16:00:00+00:00
+              - type: url
+                url: "https://lists.w3.org/Archives/Public/ietf%2dhttp%2dwg/2022AprJun/0132.html#1"
+                title: STD 97, RFC 9110 on HTTP Semantics
+                snippet: |-
+                  # STD 97, RFC 9110 on HTTP Semantics
+                  M. Nottingham, Ed.,
+                  J. Reschke, Ed.
+                  Status:     Standards Track
+                  Stream:     IETF
+                  URL:        https://www.rfc-editor.org/info/rfc9110
+                  DOI:        10.17487/RFC9110
+                  The Hypertext Transfer Protocol (HTTP) is a stateless
+                  application-level protocol for distributed, collaborative, hypertext
+                  information systems.
+                site_name: W3C
+                site_icon: https://cdn.deepseek.com/site-icons/w3.org
+                published_at: 2022-06-05T16:00:00+00:00
+              - type: url
+                url: "https://ftp.nic.ad.jp/rfc/std/std97.txt#22"
+                title: ""
+                snippet: |-
+                  Internet Engineering Task Force (IETF)                  R. Fielding, Ed.
+                  Request for Comments: 9110                                         Adobe
+                  7538, 7615, 7694                              J. Reschke, Ed.
+                  Updates: 3864                                                 greenbytes
+                  Category: Standards Track                                      June 2022
+                  HTTP Semantics
+                  Abstract
+                  The Hypertext Transfer Protocol (HTTP) is a stateless application-
+                     level protocol for distributed, collaborative, hypertext information
+                     systems.
+                  Purpose
+                site_name: Japan Network Information Center
+                site_icon: https://cdn.deepseek.com/site-icons/nic.ad.jp
+                published_at: null
+              - type: url
+                url: https://ftp.ripe.net/mirrors/rfc/inline-errata/rfc9110.html
+                title: rfc9110
+                snippet: |-
+                  Internet Engineering Task Force (IETF)                  R. Fielding, Ed.
+                  Updates: 3864                                                 greenbytes
+                  Category: Standards Track                                      June 2022
+                  HTTP Semantics
+                  Abstract
+                  The Hypertext Transfer Protocol (HTTP) is a stateless application-
+                     level protocol for distributed, collaborative, hypertext information
+                     systems.  This document describes the overall architecture of HTTP,
+                     establishes common terminology, and defines aspects of the protocol
+                     that are shared by all versions.
+                site_name: RIPE Network Coordination Centre
+                site_icon: https://cdn.deepseek.com/site-icons/ripe.net
+                published_at: null
+              - type: url
+                url: "https://www.itu.int/itu-t/workprog/wp_a5_out.aspx?isn=8353#1"
+                title: ITU-T work programme - Committed to connecting the world
+                snippet: |-
+                  ITU-T A.5 justification information for referenced document IETF RFC 9110 (2022) in draft J.484
+                   | Name:  | IETF RFC 9110 (2022)
+                  Title:  | HTTP Semantics
+                  2.  | Status of approval:
+                  Standards track document - Proposed Standard approved June 2022. Also known as STD 97.
+                  3.  | Justification for the specific reference:
+                  a) Normative References/
+                site_name: ITU
+                site_icon: https://cdn.deepseek.com/site-icons/itu.int
+                published_at: null
+              type: deepseek_web_search
+              kind: deep_search
+              action:
+                type: search
+                queries:
+                - RFC 9110
+          - index: 1
+            reasoning_content: "Search results show rfc-editor page result 3, URL maybe /info/rfc9110. Need open. The page likely says \"RFC 9110: HTTP Semantics\" and publication date June 2022 maybe \"June 2022\". Search snippet result 3 says publish_date 2022-06-06, but actual RFC page may display \"June 2022\". Need open."
+            calls:
+            - index: 0
+              id: srvtoolu_ds_01_4f2c1857485a422ab7f7847f01a00203
+              status: completed
+              page:
+                url: https://www.rfc-editor.org/info/rfc9110/
+                title: "RFC 9110: HTTP Semantics | RFC Editor"
+                published_at: 2022-06-05T16:00:00+00:00
+              type: deepseek_web_search
+              kind: deep_search
+              action:
+                type: open_page
+                url: https://www.rfc-editor.org/info/rfc9110/
+          - index: 2
+            reasoning_content: >-
+              Open lines didn't show publication date in first 100. Need find "June 2022" or
+              "Publication".
+            calls:
+            - index: 0
+              id: srvtoolu_ds_02_54701322ad2549c4a5b5b0a97cbd1f92
+              status: completed
+              page:
+                url: https://www.rfc-editor.org/info/rfc9110/
+                title: null
+                published_at: null
+              type: deepseek_web_search
+              kind: deep_search
+              action:
+                type: find_in_page
+                url: https://www.rfc-editor.org/info/rfc9110/
+                pattern: June 2022
+            - index: 1
+              id: srvtoolu_ds_03_5866aec4f99f4cdda7c767c8c6a23ffe
+              status: completed
+              page:
+                url: https://www.rfc-editor.org/info/rfc9110/
+                title: null
+                published_at: null
+              type: deepseek_web_search
+              kind: deep_search
+              action:
+                type: find_in_page
+                url: https://www.rfc-editor.org/info/rfc9110/
+                pattern: Publication
+          - index: 3
+            reasoning_content: >-
+              Open page perhaps metadata near bottom or top not captured due lines? Let's
+              search for "2022" maybe.
+            calls:
+            - index: 0
+              id: srvtoolu_ds_04_aeb0a19b11c9454d9f8fc8451cab640f
+              status: completed
+              page:
+                url: https://www.rfc-editor.org/info/rfc9110/
+                title: null
+                published_at: null
+              type: deepseek_web_search
+              kind: deep_search
+              action:
+                type: find_in_page
+                url: https://www.rfc-editor.org/info/rfc9110/
+                pattern: "2022"
+          - index: 4
+            reasoning_content: >-
+              Weird page rendered maybe metadata omitted. Need perhaps view source or open
+              full page with num_lines. Open lines 0-422 all? Let's open with num_lines 500 maybe
+              lines omitted? Already 422 total. Search results indicated metadata but page
+              conversion maybe no date. Let's inspect around top/bottom, maybe publication date
+              not shown in extracted text due HTML tables. Need open URL perhaps with view_source
+              true.
+            calls:
+            - index: 0
+              id: srvtoolu_ds_05_84f977ed6089445ca51cda756cffaaf4
+              status: completed
+              page:
+                url: https://www.rfc-editor.org/info/rfc9110/
+                title: ""
+                published_at: null
+              type: deepseek_web_search
+              kind: deep_search
+              action:
+                type: open_page
+                url: https://www.rfc-editor.org/info/rfc9110/
+          - index: 5
+            reasoning_content: Need source find "2022".
+            calls:
+            - index: 0
+              id: srvtoolu_ds_06_7efe93ddb48e472d9baa6be7450c9d2d
+              status: completed
+              page:
+                url: https://www.rfc-editor.org/info/rfc9110/
+                title: null
+                published_at: null
+              type: deepseek_web_search
+              kind: deep_search
+              action:
+                type: find_in_page
+                url: https://www.rfc-editor.org/info/rfc9110/
+                pattern: "2022"
+            - index: 1
+              id: srvtoolu_ds_07_c717ff32418c4440bcdce36484fe5d92
+              status: completed
+              page:
+                url: https://www.rfc-editor.org/info/rfc9110/
+                title: null
+                published_at: null
+              type: deepseek_web_search
+              kind: deep_search
+              action:
+                type: find_in_page
+                url: https://www.rfc-editor.org/info/rfc9110/
+                pattern: June
+            - index: 2
+              id: srvtoolu_ds_08_3aef5fc4cae74657b67882babd9bd37e
+              status: completed
+              page:
+                url: https://www.rfc-editor.org/info/rfc9110/
+                title: null
+                published_at: null
+              type: deepseek_web_search
+              kind: deep_search
+              action:
+                type: find_in_page
+                url: https://www.rfc-editor.org/info/rfc9110/
+                pattern: Published
+          - index: 6
+            reasoning_content: >-
+              Source likely dynamically rendered, no date in raw? Search result had date.
+              Maybe page has metadata in JSON not in source lines 0-460 maybe later. Need inspect
+              rest or use maybe URL rfc-editor.org/rfc/rfc9110.html. But user explicitly says
+              open its rfc-editor.org page and find publication date. Page may show "June 2022"
+              in rendered text omitted? Let's look at all rendered lines around end, maybe
+              metadata in header/sidebar. Open lines 100-250 etc.
+            calls:
+            - index: 0
+              id: srvtoolu_ds_09_402ad66a949a4e7185044212aa4c2377
+              status: completed
+              page:
+                url: https://www.rfc-editor.org/info/rfc9110/
+                title: "RFC 9110: HTTP Semantics | RFC Editor"
+                published_at: null
+              type: deepseek_web_search
+              kind: deep_search
+              action:
+                type: open_page
+                url: https://www.rfc-editor.org/info/rfc9110/
+          - index: 7
+            reasoning_content: |-
+              Rendered page lacks metadata. Maybe page URL has date in a hidden sidebar not extracted due JS. We need "publication date on it." Could inspect page more thoroughly or use another URL /rfc/rfc9110.html which is rfc-editor.org page and has "June 2022". The user says "its rfc-editor.org page" likely info page. But date is on the RFC itself. Search result says June 2022, result 3 says publish_date 2022-06-06. Need accurate publication date. RFC 9110 was published June 2022. The RFC Editor info page may not show date, but the RFC text header says "June 2022". We can open https://www.rfc-editor.org/rfc/rfc9110.html and find. Or maybe info page metadata could be in JSON script not extracted. Let's inspect source for "rfc9110" or "date". Find raw source maybe date is in JSON serialized. We searched "2022" no result, so likely not in raw HTML? Wait source find for "2022" zero even in source. That means page source truly lacks date, perhaps because it fetches via JS. But page rendered text also no date.
+
+              Maybe publication date is on info page but hidden due CSS or dynamically loaded. Could use URL https://www.rfc-editor.org/info/rfc9110/ maybe not. Search result says publish_date 2022-06-06. We can report June 2022. But let's ensure publication date exact: RFC 9110 was published June 2022. The actual RFC has "June 2022". The page search snippet says "RFC - Internet Standard (June 2022)". User asks one short sentence. We can answer "RFC 9110 was published in June 2022." Need perhaps date June 2022 or June 6, 2022? Let's investigate. RFC Editor info page result 3 snippet says publish_date 2022-06-06. RFC text header likely "June 2022". The official publication date maybe June 2022; search index says 2022-06-06. Could answer "June 2022" or "June 6, 2022." The user asks publication date on the page; likely expected "June 2022." Let's maybe open RFC HTML and find "June 2022".
+            calls:
+            - index: 0
+              id: srvtoolu_ds_10_6e8aa744b62b4efaaf31833e2f70cd98
+              status: completed
+              page:
+                url: https://www.rfc-editor.org/rfc/rfc9110.html
+                title: "RFC 9110: HTTP Semantics"
+                published_at: null
+              type: deepseek_web_search
+              kind: deep_search
+              action:
+                type: open_page
+                url: https://www.rfc-editor.org/rfc/rfc9110.html
+        - role: user
+          content: Which RFC was that?
+        reasoning_effort: medium
+        tools:
+        - type: deepseek_web_search
+  response:
+    status: 200
+    headers:
+      access-control-allow-credentials:
+      - "true"
+      content-type:
+      - application/json
+      strict-transport-security:
+      - max-age=31536000; includeSubDomains; preload
+      transfer-encoding:
+      - chunked
+      vary:
+      - >-
+        accept-encoding,origin, access-control-request-method,
+        access-control-request-headers
+    body:
+      type: json
+      content:
+        id: 160e2914-26f6-4e27-abd8-515658538081
+        object: chat.completion
+        created: 1796135441
+        model: deepseek-flash
+        choices:
+        - index: 0
+          message:
+            role: assistant
+            content: That was RFC 9110, titled "HTTP Semantics."
+            reasoning_content: |-
+              We need answer user asks "Which RFC was that?" Need infer context: assistant previously said RFC 9110 published June 2022. User asks "Which RFC was that?" They likely ask which RFC was that? Maybe "Which RFC was that?" Could mean the previous answer referenced RFC 9110, so answer: RFC 9110. But perhaps they ask "Which RFC was that?" because previous answer didn't name? It did: "RFC 9110 was published..." Hmm. Need maybe they ask which RFC was that publication date? It's RFC 9110. But perhaps they ask "Which RFC was that?" Maybe wants the title? Let's parse conversation:
+              User: Search the web for RFC 9110. After results, open its rfc-editor page and find publication date. Answer one short sentence.
+              Assistant: RFC 9110 was published in June 2022.
+              User: Which RFC was that?
+
+              This could be a trick: The previous answer "RFC 9110 was published in June 2022." User asks "Which RFC was that?" Perhaps they are asking to identify RFC 9110's title. But wording "Which RFC was that?" after already mentioning RFC 9110? Maybe they are confused because assistant didn't explicitly say "RFC 9110" in a standalone? It did. Maybe they ask "Which RFC was that?" meaning maybe they think the publication date June 2022 refers to a different RFC? Or they want title. Need answer maybe "That was RFC 9110, HTTP Semantics." But user asks short? We can answer succinctly. But let's be careful: Maybe they want "Which RFC was that?" because they didn't see previous assistant answer? We can state: "That was RFC 9110, titled HTTP Semantics." Need maybe cite? No need maybe. But user asks after a previous search maybe expects answer. We can answer directly.
+
+              However, perhaps we need verify RFC 9110 publication date? Previous assistant claimed June 2022. RFC 9110 was published June 2022 indeed. User now asks "Which RFC was that?" They may be testing whether assistant remembers. We should answer: "That was RFC 9110, 'HTTP Semantics'." Could mention it's the one whose publication date is June 2022.
+
+              Need decide if use tools? User asks simple follow-up, no need web search. But maybe if we need confirm title. We know. But instructions: "Search the web for RFC 9110..." first turn done. Second asks which RFC. No need tool. But perhaps to be safe, we could search web to confirm title? Yet answer known. But no need. However maybe they want "Which RFC was that?" Could refer to "June 2022" publication maybe RFC 9110. We can state. Final one short sentence.
+          logprobs: null
+          finish_reason: stop
+        usage:
+          prompt_tokens: 1086
+          completion_tokens: 603
+          total_tokens: 1689
+          prompt_tokens_details:
+            cached_tokens: 0
+          completion_tokens_details:
+            reasoning_tokens: 589
+          prompt_cache_hit_tokens: 0
+          prompt_cache_miss_tokens: 1086
+        system_fingerprint: bc19ba97cbe016479903222bb1578db6
+  recorded_at: 2026-12-01T14:30:45.008881+00:00

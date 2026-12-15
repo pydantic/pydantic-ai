@@ -8,6 +8,7 @@ the wire (the methodology that surfaced the OpenRouter `enabled: True` miss).
 
 from __future__ import annotations
 
+import os
 import re
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
@@ -32,7 +33,11 @@ with try_import() as cerebras_imports:
     from pydantic_ai.providers.cerebras import CerebrasProvider
 
 with try_import() as google_imports:
+    from google.genai.types import ThinkingLevel as GoogleThinkingLevel
+
     from pydantic_ai.models.google import GoogleModel
+    from pydantic_ai.models.google_interactions import GoogleInteractionsModel
+    from pydantic_ai.providers.gateway import gateway_provider
     from pydantic_ai.providers.google import GoogleProvider
 
 with try_import() as mistral_imports:
@@ -55,10 +60,18 @@ _PROVIDER_SKIP_MARKS: dict[str, pytest.MarkDecorator] = {
     'groq': pytest.mark.skipif(not groq_imports(), reason='groq not installed'),
     'cerebras': pytest.mark.skipif(not cerebras_imports(), reason='cerebras (openai) not installed'),
     'google': pytest.mark.skipif(not google_imports(), reason='google-genai not installed'),
+    'google-interactions': pytest.mark.skipif(not google_imports(), reason='google-genai not installed'),
+    'gateway-google-cloud': pytest.mark.skipif(not google_imports(), reason='google-genai not installed'),
     'mistral': pytest.mark.skipif(not mistral_imports(), reason='mistral not installed'),
     'deepinfra': pytest.mark.skipif(not openai_imports(), reason='openai not installed'),
     'openai': pytest.mark.skipif(not openai_imports(), reason='openai not installed'),
 }
+
+
+# google-genai's `ThinkingLevel` enum lists `XHIGH` from 3.3; earlier releases warn and send the value anyway.
+_GOOGLE_XHIGH_WARNING = (
+    None if google_imports() and 'XHIGH' in GoogleThinkingLevel.__members__ else 'XHIGH is not a valid ThinkingLevel'
+)
 
 
 @dataclass(frozen=True)
@@ -101,6 +114,69 @@ class WireCase:
 
 
 CASES = [
+    WireCase(
+        id='google-interactions-unset',
+        provider='google-interactions',
+        model_name='gemini-3.8-flash',
+        absent=('generation_config',),
+        match_body=True,
+    ),
+    WireCase(
+        id='google-interactions-enabled',
+        provider='google-interactions',
+        model_name='gemini-3.8-flash',
+        thinking=True,
+        present={'generation_config': {'thinking_summaries': 'auto'}},
+        match_body=True,
+    ),
+    WireCase(
+        id='google-interactions-disabled',
+        provider='google-interactions',
+        model_name='gemini-3.8-flash',
+        thinking=False,
+        present={'generation_config': {'thinking_summaries': 'none', 'thinking_level': 'low'}},
+        match_body=True,
+    ),
+    WireCase(
+        id='google-interactions-high',
+        provider='google-interactions',
+        model_name='gemini-3.8-flash',
+        thinking='high',
+        present={'generation_config': {'thinking_summaries': 'auto', 'thinking_level': 'high'}},
+        match_body=True,
+    ),
+    WireCase(
+        id='google-interactions-gemini-4-neon-disabled',
+        provider='google-interactions',
+        model_name='gemini-4-neon',
+        thinking=False,
+        present={'generation_config': {'thinking_summaries': 'none', 'thinking_level': 'low'}},
+        match_body=True,
+    ),
+    WireCase(
+        id='google-interactions-gemini-4-neon-xhigh',
+        provider='google-interactions',
+        model_name='gemini-4-neon',
+        thinking='xhigh',
+        present={'generation_config': {'thinking_summaries': 'auto', 'thinking_level': 'xhigh'}},
+        match_body=True,
+    ),
+    WireCase(
+        id='google-interactions-gemini-3.1-flash-image-medium',
+        provider='google-interactions',
+        model_name='gemini-3.1-flash-image',
+        thinking='medium',
+        present={'generation_config': {'thinking_summaries': 'auto', 'thinking_level': 'high'}},
+        match_body=True,
+    ),
+    WireCase(
+        id='google-interactions-prefixed-minimal',
+        provider='google-interactions',
+        model_name='models/gemini-3.8-flash',
+        thinking='minimal',
+        present={'generation_config': {'thinking_summaries': 'auto', 'thinking_level': 'low'}},
+        match_body=True,
+    ),
     WireCase(
         id='groq-qwen3-disable',
         provider='groq',
@@ -357,8 +433,7 @@ CASES = [
         model_name='gemini-4-hydrogen',
         thinking='xhigh',
         present={'generationConfig.thinkingConfig.thinking_level': 'XHIGH'},
-        # `google-genai`'s `ThinkingLevel` enum doesn't list `XHIGH` yet; it warns and sends the value.
-        expect_warning='XHIGH is not a valid ThinkingLevel',
+        expect_warning=_GOOGLE_XHIGH_WARNING,
         match_body=True,
     ),
     WireCase(
@@ -367,7 +442,26 @@ CASES = [
         model_name='gemini-4-neon',
         thinking='xhigh',
         present={'generationConfig.thinkingConfig.thinking_level': 'XHIGH'},
-        expect_warning='XHIGH is not a valid ThinkingLevel',
+        expect_warning=_GOOGLE_XHIGH_WARNING,
+        match_body=True,
+    ),
+    # Vertex rejects `MINIMAL` on Neon as the Gemini API does, so `thinking=False` sends `LOW`, and it accepts `XHIGH`.
+    # Recorded through the Gateway's Google Cloud route, which forwards the Vertex request body.
+    WireCase(
+        id='gateway-google-cloud-gemini-4-neon-disabled',
+        provider='gateway-google-cloud',
+        model_name='gemini-4-neon',
+        thinking=False,
+        present={'generationConfig.thinkingConfig.thinking_level': 'LOW'},
+        match_body=True,
+    ),
+    WireCase(
+        id='gateway-google-cloud-gemini-4-neon-xhigh',
+        provider='gateway-google-cloud',
+        model_name='gemini-4-neon',
+        thinking='xhigh',
+        present={'generationConfig.thinkingConfig.thinking_level': 'XHIGH'},
+        expect_warning=_GOOGLE_XHIGH_WARNING,
         match_body=True,
     ),
     # Gemma 4 on the Gemini API takes only `MINIMAL` and `HIGH`, and 400s on any `thinking_budget` or other level.
@@ -482,6 +576,87 @@ CASES = [
         absent=('reasoning_effort',),
         match_body=True,
     ),
+    WireCase(
+        id='mistral-large-latest-disable',
+        provider='mistral',
+        model_name='mistral-large-latest',
+        thinking=False,
+        # `mistral-large-latest` aliases Large 4, so it gets Large 4's lowest effort too.
+        present={'reasoning_effort': 'low'},
+        match_body=True,
+    ),
+    # DeepSeek V4.1 Flash on Mistral reasons only when asked to, and accepts `'none'`/`'low'`/`'high'`/`'xhigh'`
+    # (and `'max'`, which the pinned `mistralai` can't send).
+    WireCase(
+        id='mistral-deepseek-v4-1-flash-thinking-true',
+        provider='mistral',
+        model_name='deepseek-v4-1-flash-1017',
+        thinking=True,
+        present={'reasoning_effort': 'high'},
+        thinks=True,
+        match_body=True,
+    ),
+    WireCase(
+        id='mistral-deepseek-v4-1-flash-disable',
+        provider='mistral',
+        model_name='deepseek-v4-1-flash-1017',
+        thinking=False,
+        present={'reasoning_effort': 'none'},
+        thinks=False,
+        match_body=True,
+    ),
+    WireCase(
+        id='mistral-deepseek-v4-1-flash-max',
+        provider='mistral',
+        model_name='deepseek-v4-1-flash-1017',
+        thinking='max',
+        present={'reasoning_effort': 'xhigh'},
+        thinks=True,
+        match_body=True,
+    ),
+    # GLM-5.3 on Mistral accepts `'low'`/`'high'` (and `'max'`) and rejects `'none'`, so like Large 4,
+    # `thinking=False` sends its lowest effort.
+    WireCase(
+        id='mistral-zai-glm-5-3-disable',
+        provider='mistral',
+        model_name='zai-glm-5-3',
+        thinking=False,
+        present={'reasoning_effort': 'low'},
+        match_body=True,
+    ),
+    WireCase(
+        id='mistral-zai-glm-5-3-flash-disable',
+        provider='mistral',
+        model_name='zai-glm-5-3-flash',
+        thinking=False,
+        present={'reasoning_effort': 'low'},
+        match_body=True,
+    ),
+    # `zai-glm-5`, `zai-glm-latest` and `glm-5-latest` alias `zai-glm-5-3`, so they get its lowest effort too.
+    WireCase(
+        id='mistral-zai-glm-5-disable',
+        provider='mistral',
+        model_name='zai-glm-5',
+        thinking=False,
+        present={'reasoning_effort': 'low'},
+        match_body=True,
+    ),
+    WireCase(
+        id='mistral-zai-glm-latest-disable',
+        provider='mistral',
+        model_name='zai-glm-latest',
+        thinking=False,
+        present={'reasoning_effort': 'low'},
+        match_body=True,
+    ),
+    WireCase(
+        id='mistral-glm-5-latest-disable',
+        provider='mistral',
+        model_name='glm-5-latest',
+        thinking=False,
+        present={'reasoning_effort': 'low'},
+        match_body=True,
+    ),
     # OpenAI's API answers any `reasoning_effort` on `gpt-5-search-api` with a 400, so `thinking` sends none. The
     # model still counts as always reasoning, so `temperature`, which it rejects too, stays dropped.
     WireCase(
@@ -526,6 +701,7 @@ def _build_model(
     mistral_api_key: str,
     deepinfra_api_key: str,
     openai_api_key: str,
+    gateway_api_key: str | None,
 ) -> Model:
     if case.provider == 'groq':
         return GroqModel(case.model_name, provider=GroqProvider(api_key=groq_api_key))
@@ -533,6 +709,15 @@ def _build_model(
         return CerebrasModel(case.model_name, provider=CerebrasProvider(api_key=cerebras_api_key))
     if case.provider == 'google':
         return GoogleModel(case.model_name, provider=GoogleProvider(api_key=gemini_api_key))
+    if case.provider == 'google-interactions':
+        return GoogleInteractionsModel(case.model_name, provider=GoogleProvider(api_key=gemini_api_key))
+    if case.provider == 'gateway-google-cloud':
+        provider = gateway_provider(
+            'google-cloud',
+            api_key=gateway_api_key or 'test-api-key',
+            base_url=os.getenv('PYDANTIC_AI_GATEWAY_BASE_URL', 'https://gateway.pydantic.info/proxy'),
+        )
+        return GoogleModel(case.model_name, provider=provider)
     if case.provider == 'mistral':
         return MistralModel(case.model_name, provider=MistralProvider(api_key=mistral_api_key))
     if case.provider == 'deepinfra':
@@ -555,6 +740,7 @@ async def test_reasoning_wire_contract(
     mistral_api_key: str,
     deepinfra_api_key: str,
     openai_api_key: str,
+    gateway_api_key: str | None,
     vcr: Cassette,
 ):
     """Reasoning settings produce the correct request wire body: a `thinking` disable signal where the model
@@ -567,6 +753,7 @@ async def test_reasoning_wire_contract(
         mistral_api_key=mistral_api_key,
         deepinfra_api_key=deepinfra_api_key,
         openai_api_key=openai_api_key,
+        gateway_api_key=gateway_api_key,
     )
     if case.groq_reasoning_effort is not None:
         settings = GroqModelSettings(groq_reasoning_effort=case.groq_reasoning_effort)
