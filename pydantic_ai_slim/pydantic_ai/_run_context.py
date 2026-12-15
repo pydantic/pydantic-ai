@@ -1973,8 +1973,9 @@ def _restore_context_var(var: ContextVar[Any], before: Any, token: Token[Any]) -
     try:
         var.reset(token)
     except ValueError:
-        # Created in another `Context`: set the value that was current before back in this one. A variable that had
-        # neither a value nor a default can't be unset, so it keeps the step's.
+        # Created in another `Context`: set the value that was current before back in this one, even where that was
+        # only the variable's default, so the step's value doesn't stay. A variable that had neither a value nor a
+        # default can't be unset, so it keeps the step's.
         if before is not _NO_VALUE:
             var.set(before)
 

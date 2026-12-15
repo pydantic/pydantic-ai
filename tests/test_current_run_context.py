@@ -481,6 +481,7 @@ def test_a_step_closed_in_another_context_sets_what_was_current_before_back():
     values that were current before it back there, so neither the run context nor a `wrap_run` value stays behind.
 
     A variable with neither a value nor a default before the step can't be unset there, so it keeps the step's.
+    Driven through `run_step_scope` directly: an eviction can't be brought about in-process through the public API.
     """
     run_context = RunContext(deps=None, model=TestModel(), usage=RunUsage())
     step = run_step_scope(run_context, [(STEP_VAR, 'A'), (NO_DEFAULT_VAR, 'A')])
