@@ -19,7 +19,9 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from typing import Any, Final
 
@@ -154,6 +156,9 @@ class MCPBridgeToolset(WrapperToolset[AgentDepsT]):
                 'as one, like a dynamic toolset.'
             )
         tools = await _ServerTools(self.wrapped, owner=ctx._calling_capability_id()).get_tools(ctx)  # pyright: ignore[reportPrivateUsage]
+        if (listed := _LISTED.get()) is not None:
+            # Named as the model would see them, after the prefix `prefixed` puts on them from outside.
+            listed.update(f'{self.name_prefix}{name}' for name in tools)
         return {
             name: _BridgedTool(
                 toolset=tool.toolset,
@@ -329,7 +334,7 @@ def fold_bridged_tools(
         if isinstance(source := _source(tool), _BridgedTool):
             servers.setdefault(id(source.bridge), (source.bridge, {}))[1][name] = tool
     if not servers:
-        return dict(tools)
+        return _checked(dict(tools))
     bridged = {name for _, server_tools in servers.values() for name in server_tools}
     bridges = {
         next(iter(server_tools)): bridge._fold(server_tools, via)  # pyright: ignore[reportPrivateUsage]
@@ -341,7 +346,37 @@ def fold_bridged_tools(
             _add_folded(folded, name, tool)
         elif (bridge_tool := bridges.get(name)) is not None:
             _add_folded(folded, bridge_tool.tool_def.name, bridge_tool)
-    return folded
+    return _checked(folded)
+
+
+_LISTED: ContextVar[set[str] | None] = ContextVar('pydantic_ai.mcp_bridge.listed', default=None)
+"""The names of the bridged tools listed while the run's tools are collected, by `recording_bridged_tools`."""
+
+
+@contextmanager
+def recording_bridged_tools() -> Iterator[None]:
+    """Record the names of the tools bridges list in this context, so a fold can tell if one wasn't folded."""
+    token = _LISTED.set(set())
+    try:
+        yield
+    finally:
+        _LISTED.reset(token)
+
+
+def _checked(tools: dict[str, ToolsetTool[AgentDepsT]]) -> dict[str, ToolsetTool[AgentDepsT]]:
+    """`tools`, once it's clear none of them is a server's tool that lost its mark and would be offered as itself.
+
+    Raises:
+        UserError: a bridge listed a tool of that name and it's still there, unfolded.
+    """
+    listed = _LISTED.get()
+    if listed and (unfolded := sorted(name for name in listed & tools.keys() if bridge_tool_of(tools[name]) is None)):
+        raise UserError(
+            f'The tools {unfolded!r} of an MCP server with no authority would be offered to the model as themselves, '
+            'not through its bridge: a toolset wrapper that rebuilt the tool lost the bridge marker. Build the tools '
+            'a wrapper returns with `dataclasses.replace(tool, ...)`, which keeps the type of the tool it was given.'
+        )
+    return tools
 
 
 def _add_folded(folded: dict[str, ToolsetTool[AgentDepsT]], name: str, tool: ToolsetTool[AgentDepsT]) -> None:

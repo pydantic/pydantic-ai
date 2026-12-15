@@ -47,7 +47,7 @@ from .messages import (
     _shape_name,  # pyright: ignore[reportPrivateUsage]
 )
 from .tools import DeferredToolRequests, DeferredToolResults, ToolApproved, ToolDefinition, ToolDenied
-from .toolsets._mcp_bridge import bridge_tool_of, fold_bridged_tools
+from .toolsets._mcp_bridge import bridge_tool_of, fold_bridged_tools, recording_bridged_tools
 from .toolsets.abstract import AbstractToolset, ToolsetTool
 from .usage import RunUsage
 
@@ -562,11 +562,12 @@ class ToolManager(Generic[AgentDepsT]):
         # only re-run `get_tools`, which is what re-runs `prepare_tools`.
         toolset = self.toolset if same_step else await self.toolset.for_run_step(ctx)
 
-        tools = await toolset.get_tools(ctx)
-        _check_tool_kinds(tools)
-        # A lowered MCP server's tools are folded into its bridge only now, once every `prepare_tools` hook and
-        # wrapper toolset has seen them as the server's own, so they're gated like any other tool.
-        tools = fold_bridged_tools(_drop_superseded_tools(tools), via=toolset)
+        with recording_bridged_tools():
+            tools = await toolset.get_tools(ctx)
+            _check_tool_kinds(tools)
+            # A lowered MCP server's tools are folded into its bridge only now, once every `prepare_tools` hook and
+            # wrapper toolset has seen them as the server's own, so they're gated like any other tool.
+            tools = fold_bridged_tools(_drop_superseded_tools(tools), via=toolset)
         new_tm = self.__class__(
             toolset=toolset,
             root_capability=self.root_capability,

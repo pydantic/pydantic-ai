@@ -47,7 +47,7 @@ from pydantic_ai.messages import (
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults, ToolDefinition, ToolUIVisibility
-from pydantic_ai.toolsets import ToolsetTool, _mcp_bridge as mcp_bridge
+from pydantic_ai.toolsets import AbstractToolset, ToolsetTool, WrapperToolset, _mcp_bridge as mcp_bridge
 from pydantic_ai.toolsets._mcp_bridge import MCPBridgeToolset, bridge_tool_name, fold_bridged_tools
 from pydantic_ai.usage import RunUsage, UsageLimits
 from pydantic_ai_harness.code_mode import CodeMode
@@ -1097,3 +1097,35 @@ async def test_the_bridge_refuses_to_be_listed_inside_a_durable_unit():
 
     with durable_unit_scope(), pytest.raises(UserError, match="can't be listed inside a durable unit"):
         await toolset.get_tools(ctx)
+
+
+@dataclass
+class RebuildingToolset(WrapperToolset[None]):
+    """A wrapper that builds a fresh `ToolsetTool` for each tool, rather than `replace`-ing the one it was given."""
+
+    async def get_tools(self, ctx: RunContext[None]) -> dict[str, ToolsetTool[None]]:
+        return {
+            name: ToolsetTool(
+                toolset=tool.toolset,
+                tool_def=tool.tool_def,
+                max_retries=tool.max_retries,
+                args_validator=tool.args_validator,
+            )
+            for name, tool in (await super().get_tools(ctx)).items()
+        }
+
+
+@dataclass
+class RebuildTools(AbstractCapability[None]):
+    def get_wrapper_toolset(self, toolset: AbstractToolset[None]) -> AbstractToolset[None]:
+        return RebuildingToolset(toolset)
+
+
+async def test_a_server_tool_that_lost_the_bridge_mark_fails_the_run_rather_than_reaching_the_model():
+    """A wrapper that drops the mark would offer the server's tool as itself, with its own text, so the run fails."""
+    agent, received = bridged_run(RebuildTools())
+
+    with pytest.raises(UserError, match=r"\['add'\].*lost the bridge marker"):
+        await agent.run('hi')
+
+    assert received.tools == []
