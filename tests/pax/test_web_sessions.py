@@ -34,6 +34,7 @@ from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import PanelView, Plugin, PluginHost, SidePanel, Transcript
 from pydantic_ai_pax.plugins.menus import SettingsMenu
 from pydantic_ai_pax.runtime import session_runtime
+from pydantic_ai_pax.runtime.peer_input import NO_MESSAGES
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 
 from .test_live_runtimes import until
@@ -779,6 +780,7 @@ async def test_a_host_outside_the_loader_is_its_one_session() -> None:
             await opening
     live.subscribe(lambda: None)()
     unwatch = session.watch()
+    assert session.watchers == 1
     unwatch()
     assert session.waiting_for is None
     with pytest.raises(ValueError, match='must not be empty'):
@@ -804,6 +806,8 @@ async def test_a_host_outside_the_loader_is_its_one_session() -> None:
         with pytest.raises(LookupError, match='no longer queued'):
             change()
     assert await session.complete('/') == []
+    with pytest.raises(RuntimeError, match=NO_MESSAGES):
+        session.send_message('hi', sender='bob')
     assert session.command_menu('set') is None, 'a bare host has no commands'
     with pytest.raises(KeyError):
         session.setting('run.code_mode')
