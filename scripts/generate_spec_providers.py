@@ -53,6 +53,7 @@ PROVIDER_NAMES = (
     'bedrock-mantle',
     'groq',
     'anthropic',
+    'claude-agent',
     'mistral',
     'cerebras',
     'cohere',

@@ -486,6 +486,33 @@ SPEC_PROVIDERS: tuple[SpecProvider, ...] = (
         ),
     ),
     SpecProvider(
+        class_key='ClaudeAgent',
+        names=('claude-agent',),
+        module='pydantic_ai.providers.claude_agent',
+        attribute='ClaudeAgentProvider',
+        packages=('anthropic', 'httpx2'),
+        arguments=(
+            SpecProviderArgument(
+                name='cli_path',
+                json_schema={
+                    'anyOf': [{'type': 'string'}, {'format': 'path', 'type': 'string'}, {'type': 'null'}],
+                    'title': 'Cli Path',
+                },
+                required=False,
+                secret=False,
+            ),
+            SpecProviderArgument(
+                name='cwd',
+                json_schema={
+                    'anyOf': [{'type': 'string'}, {'format': 'path', 'type': 'string'}, {'type': 'null'}],
+                    'title': 'Cwd',
+                },
+                required=False,
+                secret=False,
+            ),
+        ),
+    ),
+    SpecProvider(
         class_key='Mistral',
         names=('mistral',),
         module='pydantic_ai.providers.mistral',

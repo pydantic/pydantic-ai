@@ -35,9 +35,10 @@ class ClaudeAgentProvider(AnthropicProvider):
     """Provider for the user's logged-in Claude account, on any Claude subscription that includes Claude Code.
 
     Requests go to a process of Anthropic's official Claude Code, started through the
-    [Claude Agent SDK](https://code.claude.com/docs/en/agent-sdk/overview), not over the network from this process. Claude
-    Code signs them with the user's own login; Pydantic AI never handles the credentials. Each conversation keeps its process while the provider, the model or an
-    agent run using it is entered, so Claude Code's prompt cache carries over from one request to the next.
+    [Claude Agent SDK](https://code.claude.com/docs/en/agent-sdk/overview), not over the network from this process.
+    Claude Code signs them with the user's own login; Pydantic AI never handles the credentials. Each conversation keeps
+    its process while the provider, the model or an agent run using it is entered, so Claude Code's prompt cache carries
+    over from one request to the next.
     """
 
     def __init__(self, *, cli_path: str | Path | None = None, cwd: str | Path | None = None) -> None:

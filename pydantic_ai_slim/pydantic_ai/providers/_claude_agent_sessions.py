@@ -12,8 +12,8 @@ the history into it, so correctness never depends on the session that's kept.
 
 The model's function tools reach Claude Code as tools of an in-process MCP server. Claude Code calls them one at a
 time after the model's response ends; each call waits until the next request carries its result, so the turn
-continues in the same process. Claude Code's own tools, settings files, skills, MCP servers and connectors are off, except its `WebSearch` tool
-for a request with a `WebSearchTool`.
+continues in the same process. Claude Code's own tools, settings files, skills, MCP servers and connectors are off,
+except its `WebSearch` tool for a request with a `WebSearchTool`.
 """
 
 from __future__ import annotations as _annotations
@@ -220,7 +220,10 @@ class _Tool(BaseModel):
 
 
 class _WebSearchTool(BaseModel):
-    """Anthropic's web search tool, which `AnthropicModel` declares for a `WebSearchTool`: Claude Code's own replaces it."""
+    """Anthropic's web search tool, which `AnthropicModel` declares for a `WebSearchTool`.
+
+    Claude Code's own replaces it.
+    """
 
     model_config = ConfigDict(extra='ignore')
 
@@ -229,7 +232,8 @@ class _WebSearchTool(BaseModel):
     allowed_domains: None = None
     blocked_domains: None = None
     max_uses: None = None
-    # Claude Code's `WebSearch` is called by the model directly, so a request that lets only code execution call it is refused.
+    # Claude Code's `WebSearch` is called by the model directly, so a request that lets only code execution call it is
+    # refused.
     allowed_callers: list[Literal['direct']] | None = None
 
 
