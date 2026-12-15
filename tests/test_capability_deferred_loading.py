@@ -66,6 +66,7 @@ from pydantic_ai.messages import (
     ModelRequest,
     ModelResponse,
     RetryInfo,
+    TextContent,
     TextPart,
     ToolAvailabilityDeltaEvent,
     ToolAvailabilityDeltaPart,
@@ -4572,10 +4573,21 @@ async def test_loading_a_deferred_group_states_a_user_member_at_its_own_authorit
     await Agent(FunctionModel(respond), capabilities=[group]).run('hi')
 
     sent, instructions = seen[1]
-    # Framed as the user's data in history, not stated in the application's voice in the instructions.
-    assert 'from the user: the application attached it on the user' in repr(sent)
-    assert '<pyai:data kind="pydantic_ai.capability_instructions">' in repr(sent)
-    assert 'USER-MEMBER-INSTRUCTION' in repr(sent)
+    # Framed as the user's data in history, not stated in the application's voice in the instructions. Read from the
+    # parts' own text, as `repr` escapes the apostrophe in "user's" now that the frame tag carries double quotes.
+    texts: list[str] = []
+    for message in sent:
+        for part in message.parts:
+            content = getattr(part, 'content', None)
+            for item in content if isinstance(content, list) else [content]:  # pyright: ignore[reportUnknownVariableType]
+                if isinstance(item, str):
+                    texts.append(item)
+                elif isinstance(item, TextContent):
+                    texts.append(item.content)
+    text = '\n'.join(texts)
+    assert "from the user: the application attached it on the user's behalf" in text
+    assert '<pyai:data kind="pydantic_ai.capability_instructions">' in text
+    assert 'USER-MEMBER-INSTRUCTION' in text
     assert 'USER-MEMBER-INSTRUCTION' not in (instructions or '')
 
 
