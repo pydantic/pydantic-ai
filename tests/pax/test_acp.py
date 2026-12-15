@@ -1247,6 +1247,14 @@ async def test_v2_each_replaced_generation_closes_when_its_own_turns_end(
     gates = [asyncio.Event(), asyncio.Event()]
     started = [asyncio.Event(), asyncio.Event()]
     calls = 0
+    first_closed = asyncio.Event()
+    close = SessionPlugins.close
+
+    async def signalling_close(self: SessionPlugins[None], reason: SessionEndReason) -> None:
+        await close(self, reason)
+        first_closed.set()
+
+    monkeypatch.setattr(SessionPlugins, 'close', signalling_close)
 
     async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
         nonlocal calls
@@ -1278,8 +1286,11 @@ async def test_v2_each_replaced_generation_closes_when_its_own_turns_end(
             await conn.resume_session(session_id=session.session_id, cwd=str(workspace))
             gates[0].set()
             await asyncio.wait_for(started[1].wait(), timeout=READINESS_WAIT_TIMEOUT)
+            # The first generation closes once its own turn ends, while the second turn still runs.
+            await asyncio.wait_for(first_closed.wait(), timeout=READINESS_WAIT_TIMEOUT)
+            assert [(model.entered, model.open) for model in built] == [(1, 0), (1, 1)]
             await conn.close_session(session_id=session.session_id)
-    assert [(model.entered, model.open) for model in built] == [(1, 0), (1, 0)]
+            assert [(model.entered, model.open) for model in built] == [(1, 0), (1, 0)]
 
 
 async def test_v2_a_failed_resume_keeps_the_session_and_its_running_turn(
@@ -2666,6 +2677,34 @@ async def test_open_acp_router_serves_v1_clients_with_pax_session_config(tmp_pat
     assert res.stop_reason == 'end_turn'
     assert client.texts() == 'v1 ok'
     assert seen_instructions and 'Trusted v1 router rule.' in seen_instructions[0]
+
+
+async def test_stock_open_acp_router_runs_a_v2_session(tmp_path: Path) -> None:
+    """`pax acp --stock` opens a v2 session through its own `v2_session_config` and runs a prompt in it.
+
+    Not a VCR test: `FunctionModel` drives the run; this pins the stock router's v2 session wiring.
+    """
+    folder = tmp_path / 'project-v2'
+    folder.mkdir()
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        yield 'stock v2 ok'
+
+    store = SettingsStore(tmp_path / 'config.db')
+    async with open_acp_router(
+        workspace=tmp_path,
+        model=FunctionModel(stream_function=stream),
+        store=store,
+        usage_limits=UsageLimits(),
+        stock=True,
+    ) as router:
+        async with wire_router_v2(router) as (conn, client):
+            await conn.initialize(protocol_version=2, info=v2_schema.Implementation(name='zed', version='1.0.0'))
+            session = await conn.new_session(cwd=str(folder))
+            await conn.prompt(session_id=session.session_id, prompt=[v2_schema.TextContentBlock(text='hi')])
+            assert (await client.wait_for_idle()).stop_reason == 'end_turn'
+            await conn.close_session(session_id=session.session_id)
+    assert client.texts() == 'stock v2 ok'
 
 
 async def test_open_acp_router_serves_v2_session_config_and_closes_adapters_on_exit(
