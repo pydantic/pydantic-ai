@@ -64,7 +64,9 @@ print(PlanItem.model_validate(item).status.value)
 Key parameters:
 
 - `guidance=None`: `None` = built-in guidance, `''` = none, a string replaces it.
-- `store=None`: `None` = fresh in-memory plan per run. Pass a `PlanStore` to persist.
+- `store=None`: `None` = fresh in-memory plan per run. Under a durability capability (with no `store` or
+  `store_resolver`) the plan lives in the run's capability state instead, and plan tools run one at a time. Pass a
+  `PlanStore` to persist; under durable execution it must be reachable from every worker.
 - `store_resolver=None`: `Callable[[RunContext], PlanStore]`, wins over `store` (per-tenant stores).
 - `enable_subtasks=False`, `inject=True` (show the model the plan). `cache_ttl` is deprecated and ignored
   (an explicit `'5m'`/`'1h'` warns); turn on caching on the model (such as `anthropic_cache_messages`).

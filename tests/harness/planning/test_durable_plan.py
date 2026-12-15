@@ -10,16 +10,13 @@ from __future__ import annotations
 import re
 import uuid
 from collections.abc import Generator
-from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
 
 from pydantic_ai import Agent
-from pydantic_ai.capabilities import WrapperCapability
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
-from pydantic_ai.tools import RunContext
 from pydantic_ai_harness.planning import Planning
 from tests.conftest import try_import
 
@@ -66,21 +63,6 @@ if dbos_imports():
     async def _dbos_workflow() -> str:
         return (await _dbos_agent.run('plan it')).output
 
-    @dataclass
-    class _Guard(WrapperCapability[None]):
-        """A user's wrapper around their durability capability, as for instrumentation or a guard."""
-
-    _wrapped_dbos_agent = Agent(
-        FunctionModel(_plan_model),
-        name='planning_dbos_wrapped',
-        deps_type=type(None),
-        capabilities=[Planning(), _Guard(DBOSDurability())],
-    )
-
-    @DBOS.workflow()
-    async def _wrapped_dbos_workflow() -> str:
-        return (await _wrapped_dbos_agent.run('plan it')).output
-
 
 @pytest.fixture
 def dbos(tmp_path: Path) -> Generator[DBOS, None, None]:
@@ -109,42 +91,18 @@ async def test_dbos_plan_survives_tool_calls_and_recovery(dbos: DBOS) -> None:
 
 @pytest.mark.xdist_group(name='harness-dbos')
 @pytest.mark.skipif(not dbos_imports(), reason='dbos not installed')
-async def test_dbos_plan_survives_tool_calls_when_the_durability_capability_is_wrapped(dbos: DBOS) -> None:
-    """Core finds a durability capability inside a `WrapperCapability`, so the plan must be kept for it too."""
-    seen: list[bool] = []
-    original = Planning._keeps_run_plan  # pyright: ignore[reportPrivateUsage]
-
-    def spy(self: Planning[object], ctx: RunContext[object]) -> bool:
-        seen.append(original(self, ctx))
-        return seen[-1]
-
-    with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(Planning, '_keeps_run_plan', spy)
-        with SetWorkflowID(str(uuid.uuid4())):
-            _assert_plan_in_progress(await _wrapped_dbos_workflow())
-    # The first answer is asked before the run has its capability tree; every later one, in the run, must keep the plan.
-    assert len(seen) > 1 and all(seen[1:])
-
-
-@pytest.mark.xdist_group(name='harness-dbos')
-@pytest.mark.skipif(not dbos_imports(), reason='dbos not installed')
-async def test_dbos_does_not_ask_the_replay_patch_where_plan_tools_already_run_alone(
-    dbos: DBOS, monkeypatch: pytest.MonkeyPatch
-) -> None:
+async def test_dbos_does_not_ask_the_replay_patch_where_plan_tools_already_run_alone(dbos: DBOS) -> None:
     """DBOS runs function tools in workflow code, where plan tools already run alone, so no patch is asked or recorded.
 
     Not a VCR test: it pins which steps DBOS records; the model is a `FunctionModel`.
     """
-    asked: list[str] = []
-
-    async def record(ctx: object, patch_id: str) -> bool:  # pragma: no cover
-        asked.append(patch_id)
-        return True
-
-    monkeypatch.setattr('pydantic_ai_harness.planning._capability.replay_patched', record)
-    with SetWorkflowID(str(uuid.uuid4())):
+    workflow_id = str(uuid.uuid4())
+    with SetWorkflowID(workflow_id):
         _assert_plan_in_progress(await _dbos_workflow())
-    assert asked == []
+
+    # `DBOS.patch` records its marker as a step named `DBOS.patch-<name>`.
+    steps = await dbos.list_workflow_steps_async(workflow_id)
+    assert not [step['function_name'] for step in steps if 'patch' in step['function_name']]
 
 
 @pytest.mark.xdist_group(name='prefect')

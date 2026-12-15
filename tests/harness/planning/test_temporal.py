@@ -10,12 +10,14 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import AsyncIterator
+from dataclasses import dataclass
 from datetime import timedelta
 from uuid import uuid4
 
 import pytest
 
 from pydantic_ai import Agent
+from pydantic_ai.capabilities import WrapperCapability
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 
@@ -124,6 +126,56 @@ async def test_plan_written_in_one_activity_is_read_in_the_next_and_on_replay(cl
     await Replayer(workflows=[PlanningWorkflow], plugins=[PydanticAIPlugin()], workflow_runner=runner).replay_workflow(
         history
     )
+
+
+@dataclass
+class _Guard(WrapperCapability[None]):
+    """A user's wrapper around their durability capability, as for instrumentation or a guard."""
+
+
+wrapped_agent = Agent(
+    FunctionModel(_model),
+    name='planning_temporal_wrapped',
+    deps_type=type(None),
+    capabilities=[
+        Planning(),
+        _Guard(TemporalDurability(activity_config={'start_to_close_timeout': timedelta(seconds=30)})),
+    ],
+)
+
+
+@workflow.defn
+class WrappedPlanningWorkflow(PydanticAIWorkflow):
+    __pydantic_ai_agents__ = [wrapped_agent]
+
+    @workflow.run
+    async def run(self, prompt: str) -> str:
+        return (await wrapped_agent.run(prompt)).output
+
+
+async def test_plan_survives_activities_when_the_durability_capability_is_wrapped(client: Client) -> None:
+    """Core finds a durability capability inside a `WrapperCapability`, so the plan must be kept for it too.
+
+    Each plan tool call runs in its own activity, so a plan the run does not keep is lost between calls.
+    """
+    runner = SandboxedWorkflowRunner(
+        restrictions=SandboxRestrictions.default.with_passthrough_modules(__name__, 'annotated_types')
+    )
+    async with Worker(
+        client, task_queue='planning-temporal-wrapped', workflows=[WrappedPlanningWorkflow], workflow_runner=runner
+    ):
+        output = await client.execute_workflow(
+            WrappedPlanningWorkflow.run,
+            'plan it',
+            id=uuid4().hex,
+            task_queue='planning-temporal-wrapped',
+            execution_timeout=timedelta(seconds=120),
+        )
+    assert re.fullmatch(
+        r'Current plan:\n1\. \[~\] \[\w+\] step one\n2\. \[ \] \[\w+\] step two\n\n'
+        r'Summary: 0 completed, 1 in progress, 1 pending',
+        output,
+    ), output
 
 
 # The id `workflow.patched` records for the change, which a recorded history holds and so must never change.
