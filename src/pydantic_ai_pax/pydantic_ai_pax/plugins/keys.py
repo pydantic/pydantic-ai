@@ -53,7 +53,7 @@ _Check = Callable[[str], str | None]
 """Why a key value would be rejected, or `None` when it is fine, as `Dialogs.text`'s `check` says."""
 
 
-@dataclass(frozen=True, init=False)
+@dataclass(frozen=True, init=False, kw_only=True)
 class KeySlot:
     """One plugin's named `/keys` reference in the credential store, never the secret itself.
 

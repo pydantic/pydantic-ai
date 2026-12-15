@@ -232,13 +232,13 @@ def sign_in_command(name: str, method: _Method, *, status: SubcommandHandler | N
     `status` replaces the sign-in's own, for a plugin that can also connect another way, such as with a key.
     A callable `method` is only called when a subcommand runs, so it may need settings that are not set yet.
     """
-    service = '' if callable(method) else f' to {method.service}'
+    service = 'the service' if callable(method) else method.service
     handlers = sign_in_subcommands(method)
     if status is not None:
         handlers['status'] = status
     return Command.subcommands(
         name,
-        f'Sign in{service} in the browser, sign out, or show the sign-in (/{name} login|logout).',
+        f'Sign in to {service} in the browser, sign out, or show the sign-in (/{name} login|logout).',
         handlers,
         default='status',
         during_turn=True,

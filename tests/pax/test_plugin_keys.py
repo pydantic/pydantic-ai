@@ -376,5 +376,7 @@ async def test_key_slot_takes_every_field_by_keyword() -> None:
         assert KeySlot('demo-slot', **fields) == slot  # pyright: ignore[reportDeprecated]
     with pytest.raises(ValueError, match='Invalid KeySlot account'):
         Extended(account='Bad Name!', **fields)
+    with pytest.raises(TypeError):
+        Extended('demo-slot', 'DEMO_TOKEN', 'Demo', 'Run /demo setup.')  # pyright: ignore[reportCallIssue]
     with pytest.raises(TypeError, match="multiple values for argument 'account'"):
         KeySlot('demo-slot', account='demo-slot', **fields)  # pyright: ignore[reportCallIssue]

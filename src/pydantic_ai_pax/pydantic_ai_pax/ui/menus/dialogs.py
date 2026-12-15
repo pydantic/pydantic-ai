@@ -86,7 +86,8 @@ def runners_attribute(module: str, name: str) -> Runners:
     if name != 'RUNNERS':
         raise AttributeError(f'module {module!r} has no attribute {name!r}')
     warnings.warn(_RUNNERS_DEPRECATED, PydanticAIDeprecationWarning, stacklevel=3)
-    return current_runners()
+    # Its old default, not `current_runners()`: undoing a patch made inside `use_runners` must not pin those runners.
+    return TERMINAL
 
 
 def current_runners() -> Runners:

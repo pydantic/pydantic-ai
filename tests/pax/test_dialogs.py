@@ -542,6 +542,43 @@ def test_nested_use_runners_blocks_with_equal_runners_unwind_in_order() -> None:
     assert dialogs.current_runners() is TERMINAL
 
 
+async def test_use_runners_reaches_tasks_and_threads_started_before_it() -> None:
+    scripted = Script([], [], []).runners
+    entered, seen, task_done = threading.Event(), list[Runners](), anyio.Event()
+
+    def in_a_thread() -> None:
+        entered.wait(READINESS_WAIT_TIMEOUT)
+        seen.append(dialogs.current_runners())
+
+    async def in_a_task() -> None:
+        await to_thread.run_sync(entered.wait, READINESS_WAIT_TIMEOUT)
+        seen.append(dialogs.current_runners())
+        task_done.set()
+
+    thread = threading.Thread(target=in_a_thread)
+    thread.start()
+    async with anyio.create_task_group() as tasks:
+        tasks.start_soon(in_a_task)
+        await anyio.sleep(0)
+        with dialogs.use_runners(scripted):
+            entered.set()
+            await to_thread.run_sync(thread.join)
+            await task_done.wait()
+    assert seen == [scripted, scripted]
+
+
+def test_a_runners_patch_undone_inside_use_runners_leaves_the_terminal() -> None:
+    # pytest's `monkeypatch` deletes the attribute on undo; code that saves and restores it reads it first.
+    with dialogs.use_runners(Script([], [], []).runners), pytest.warns(PydanticAIDeprecationWarning):
+        saved = dialogs.RUNNERS
+        dialogs.RUNNERS = Script([], [], []).runners
+        dialogs.RUNNERS = saved
+    try:
+        assert dialogs.current_runners() is TERMINAL
+    finally:
+        del dialogs.RUNNERS
+
+
 async def test_an_undone_runners_patch_leaves_use_runners_in_charge() -> None:
     dialogs.RUNNERS = TERMINAL  # What undoing an old `RUNNERS` patch leaves.
     scripted = Script([], [], []).runners
