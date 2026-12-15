@@ -106,6 +106,7 @@ from tests.harness._rendering import sent_messages
 
 from .._deferred_tools import pending_agent
 from .._recording_durability import RecordingDurability
+from ._lockstep import TaskEvents, delegating_parent, run_in_lockstep
 
 WAIT = 10
 
@@ -313,6 +314,25 @@ class TestSubAgentsTaskControl:
         assert 'slow result' in report
         [backgrounded] = recorder.of(TaskBackgroundedEvent)
         assert backgrounded.reason == 'requested'
+
+    async def test_each_run_gets_its_own_tasks_when_two_runs_are_advanced_from_one_task(self) -> None:
+        """Two runs opened with `agent.iter()` in one task and advanced in turn: each step of each run applies the
+        values its own `wrap_run` set, so a task a run delegates belongs to that run. Its events reach that run's
+        listeners, its report reaches that run's model, and that run waits for it before it ends."""
+        child = Agent(TestModel(call_tools=[], custom_output_text='findings for a'), name='researcher', description='R')
+        events = TaskEvents()
+        parent = Agent(
+            delegating_parent(background=True),
+            deps_type=str,
+            capabilities=[SubAgents(agents=[SubAgent(child, name='researcher')], task_control=TaskControl()), events],
+        )
+
+        result_a, result_b = await run_in_lockstep(parent)
+
+        # Run `prompt-a` waited for its background task and got its report; `prompt-b` got nothing of it.
+        assert (result_a.output, result_b.output) == ('reported=True', 'reported=False')
+        assert {deps for deps, _ in events.seen} == {'A'}
+        assert {'sub_agents.task_backgrounded', 'sub_agents.task_completed'} <= {kind for _, kind in events.seen}
 
     # The engine gate admits it on Temporal, whose replay test is in `test_temporal.py`.
     @pytest.mark.parametrize('durable', [False, True])

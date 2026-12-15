@@ -52,7 +52,7 @@ from .._framing import SYSTEM_TAG, frame
 from .._instrumentation import annotate_tool_call_otel_metadata
 from .._parts_manager import tool_def_ui_visibility
 from .._run_context import (
-    _CURRENT_RUN_CONTEXT,  # pyright: ignore[reportPrivateUsage]
+    CURRENT_RUN_CONTEXT_VAR,
     ContextValues,
     RealtimeEventBuffer,
     context_window_fraction,
@@ -1300,10 +1300,10 @@ class RealtimeSession:
             self._apply_core(Closed())
             self._end_chat_spans_left_open()
             # The teardown runs in a copy of the caller's context, so its end-of-session and hang-up requests
-            # stay under the caller's span. Only `_CURRENT_RUN_CONTEXT` is cleared: the finished task keeps its
+            # stay under the caller's span. Only the current run context is cleared: the finished task keeps its
             # context, and that run context holds the session (via `realtime_session`) and its deps.
             teardown_context = contextvars.copy_context()
-            teardown_context.run(_CURRENT_RUN_CONTEXT.set, None)
+            teardown_context.run(CURRENT_RUN_CONTEXT_VAR.set, None)
             self._teardown = asyncio.create_task(self._finish_teardown(), context=teardown_context)
         elif asyncio.current_task() in self._background_tasks:
             # A tool closing the session is cancelled by the teardown, at the wait below of its own

@@ -1957,13 +1957,14 @@ def run_step_scope(run_context: RunContext[Any] | None, context_values: ContextV
 
     `context_values` are the values the run's `wrap_run` and `before_run` set: applied again for a step, never by
     running those hooks again. Where the run is already current, as for a run advanced on its own or a scope nested in
-    one of its steps, the context already holds its values and nothing is applied, so a value a step sets stays
-    current after it, as without this scope. Once the run's values have been applied over another run's, its own list
-    is the latest, so they are applied again for each step that isn't nested in another of its steps. Which run's values the context holds is told by the identity of the run's
-    own list (`RUN_STEP_VALUES_VAR`), not by its `run_id`, which two live runs can share. Where another run is current, as when the caller advances several runs
-    from one task, the step gets this run's values, and what was current before is restored after it. Either way, as
-    the step ends, the values it leaves current are kept in `context_values` when that's the run's own list and the
-    context still holds it, for its later steps and post-run hooks. Without a `run_context`, the current run context is left as it is.
+    one of its steps, the context already holds its values and nothing is applied, so a value a step sets stays current
+    after it, as without this scope. Once the run's values have been applied over another run's, its own list is the
+    latest, so they are applied again for each step that isn't nested in one of its steps that applied them. Which run's
+    values the context holds is told by the identity of the run's own list (`RUN_STEP_VALUES_VAR`), not by its `run_id`,
+    which two live runs can share. Where another run is current, as when the caller advances several runs from one task,
+    the step gets this run's values, and what was current before is restored after it. Either way, as the step ends, the
+    values it leaves current are kept in `context_values` when that's the run's own list and the context still holds it,
+    for its later steps and post-run hooks. Without a `run_context`, the current run context is left as it is.
 
     Restored by `reset` where possible. A step closed in a different `Context` than it was entered in, as a Temporal
     workflow evicted mid-step is, sets the values that were current before it back instead, where `reset` raises.
