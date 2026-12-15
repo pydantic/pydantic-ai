@@ -154,7 +154,7 @@ A run can wait for an approval or an answer without ending, through a [`HandleDe
 | [Absurd](../harness/absurd.md#waiting-for-approvals-and-answers) | Yes, until an Absurd event resolves it | No: waiting ends the run |
 | [pgtask](../harness/pgtask.md#waiting-for-approvals-and-answers) | Yes, until a pgtask signal resolves it | No: waiting ends the run |
 | [Azure Durable Task](../harness/azure-durable-task.md) | No: refused with a `UserError`; wait in your own orchestrator instead | Yes |
-| [Render Workflows](../harness/render-workflows.md) | No: refused with a `UserError` | Yes |
+| [Render Workflows](../harness/render-workflows.md#execution-limits) | No: refused with a `UserError`, as Render Workflows has no wait, signal or checkpoint to resume from | Yes |
 
 Where the wait is refused, end the run with [`DeferredToolRequests`](../deferred-tools.md) output and start a new run with the results, which works on every engine.
 

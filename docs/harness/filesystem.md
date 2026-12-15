@@ -380,6 +380,10 @@ or that the filesystem cannot encode, an over-long path name, a symlink loop,
 and a FIFO or other special file. Failures the model can do nothing about, such
 as a full disk or a workspace that is gone, still abort.
 
+Each tool's retries count until that tool next succeeds, so misses add up across
+calls to other tools. Raise `max_retries` for long runs, or use [Coder](coder.md), which
+reports a tool's last error to the model once its retries run out.
+
 When an OS error supplies a filename, `FileSystem` reports it relative to
 `root_dir`; paths outside `root_dir` become `<outside-workspace>`. `file_info`
 applies the same rule to absolute symlink targets.

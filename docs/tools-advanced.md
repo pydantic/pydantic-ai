@@ -221,7 +221,7 @@ Pydantic AI translates the `strict` flag into a native schema-enforcement featur
 | Provider | Behavior |
 |---|---|
 | OpenAI | Strict tool definitions. Enabled automatically when the tool's schema is strict-compatible; `strict=True` forces it. |
-| Anthropic | Strict tool definitions. Off unless you opt in with `strict=True`. |
+| Anthropic | Strict tool definitions. Off unless you opt in with `strict=True`. Some constraints reach the model only as description text, and Pydantic AI warns when that happens; see [Constraints in strict schemas](models/anthropic.md#strict-schema-constraints). |
 | Bedrock | Strict tool spec, on supported models. Off unless you opt in with `strict=True`. |
 | Mistral | Strict tool definitions. Off unless you opt in with `strict=True`. Not sent to models whose [profile](models/overview.md#inspecting-a-models-profile) sets a `json_schema_transformer`, such as GLM-5.3. |
 | Google (Gemini) | Gemini's [`VALIDATED` function-calling mode](https://ai.google.dev/gemini-api/docs/function-calling#function_calling_config), which ensures the model adheres to the declared schema. On **Gemini 2.5 and newer it is enabled by default** — `VALIDATED` needs no schema changes, so it's a free improvement — and you can opt out with `strict=False`. Gemini's mode is request-wide: any function or output tool with `strict=False` keeps the whole request on `AUTO`. `VALIDATED` is a preview Gemini feature. |
@@ -717,6 +717,8 @@ See [Cancelling a Run](agent.md#cancelling-a-run) for the full picture, includin
 The `args_validator` parameter lets you define custom validation that runs after Pydantic schema validation but before the tool executes. This is useful for business logic validation, cross-field validation, or validating arguments before requesting [human approval](deferred-tools.md) for deferred tools.
 
 The validator receives [`RunContext`][pydantic_ai.tools.RunContext] as its first argument, followed by the same parameters as the tool function. Return `None` on success, raise [`ModelRetry`][pydantic_ai.exceptions.ModelRetry] to ask the model to correct the arguments and try again, raise [`ToolFailed`][pydantic_ai.exceptions.ToolFailed] to report a terminal failure the model should adapt to instead of retrying, or raise [`ApprovalRequired`][pydantic_ai.exceptions.ApprovalRequired] / [`CallDeferred`][pydantic_ai.exceptions.CallDeferred] to [defer the call](deferred-tools.md) (see below).
+
+When the tool has positional-only or `*args` parameters, the validator can declare them the same way and is called the way the tool function is, unless it can take every argument by keyword (as through `**kwargs`). Then it gets them all by keyword, the `*args` one under its name.
 
 ```python {title="args_validator_approval.py"}
 from pydantic_ai import Agent, DeferredToolRequests, ModelRetry, RunContext

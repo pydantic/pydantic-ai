@@ -19,6 +19,8 @@ from pydantic_ai.durable_exec._capability_operation import (
     CapabilityMethodDeclaration,
     CapabilityOperationParams,
     capability_operation_result_type,
+    serialized_with_history_processed,
+    split_history_processed,
 )
 from pydantic_ai.durable_exec._operation import (
     DynamicToolsetCallToolParams,
@@ -256,7 +258,9 @@ class _CapabilityOperationTransport(
         return (
             _CapabilityOperationParams(
                 arguments=params.arguments,
-                serialized_run_context=self._durability.run_context_type.serialize_run_context(params.run_context),
+                serialized_run_context=serialized_with_history_processed(
+                    self._durability.run_context_type.serialize_run_context(params.run_context), params
+                ),
                 model_id=params.model_id,
             ),
             params.run_context.deps,
@@ -264,8 +268,11 @@ class _CapabilityOperationTransport(
 
     def load(self, payload: tuple[_CapabilityOperationParams, Any], *, runtime: object) -> CapabilityOperationParams:
         params, deps = payload
-        ctx = self._durability.deserialize_operation_run_context(params.serialized_run_context, deps)
-        return CapabilityOperationParams(ctx, arguments=params.arguments, model_id=params.model_id)
+        serialized_run_context, history_processed = split_history_processed(params.serialized_run_context)
+        ctx = self._durability.deserialize_operation_run_context(serialized_run_context, deps)
+        return CapabilityOperationParams(
+            ctx, arguments=params.arguments, model_id=params.model_id, history_processed=history_processed
+        )
 
 
 @dataclass(kw_only=True)

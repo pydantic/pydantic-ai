@@ -82,7 +82,9 @@ agent = Agent(
 Non-matching tools remain regular tool calls. Some tools always stay native even with `tools='all'`:
 tools annotated `ToolAnnotations(model_facing=True)` (`search_tools`, `load_capability`, `ComputerUse`'s `computer`; `model_facing=False` sandboxes even those kinds), undiscovered deferred (`defer_loading=True`) tools, `requires_approval=True` and external tools, native fallbacks, and other
 code-execution tools (any tool with `code_arg_name` metadata) -- including `Shell`'s `run_command`, `start_command`, and `shell`, and `CapabilityCreation`'s
-`author_capability`. `Shell`'s `check_command`/`stop_command` and all `FileSystem` tools are folded in.
+`author_capability`, and tools whose metadata sets `NATIVE_IN_CODE_MODE` -- including `Shell`'s `check_command`/`stop_command`.
+`CodeMode(native_capabilities=[FileSystem])` keeps every tool of the listed capability classes native; otherwise
+`FileSystem` tools are folded in.
 Provider-native tools (`native=True`) execute server-side and never reach `run_code`.
 
 With the default `tools='all'`, every tool from MCP or hosted-integration capabilities (for example

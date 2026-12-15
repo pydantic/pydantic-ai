@@ -66,7 +66,7 @@ class MyPlugin(Plugin[Settings]):
 
     async def on_session_start(self, event: SessionStart) -> None: ...
 
-    async def configure(self) -> str: ...
+    def settings_menu(self) -> SettingsMenu: ...
 ```
 
 The consequences:
@@ -133,7 +133,8 @@ and `workspaces` keeps one registry. Building those per session would open a sec
 server or reconfigure tracing under running sessions. `scope = 'process'` builds such
 a plugin once, by the first session that loads it, and joins it to every live session:
 
-- **`on_session_start` and `on_session_end` stay "load" and "unload".** They fire once
+- **`on_session_start` and `on_session_end` stay "load" and "unload".** `SessionStart.reason`
+  says why it loaded (`startup`, `enabled`, `reloaded`, `requested`). They fire once
   per instance, so for a process plugin once per process. Closing one session only
   detaches it there. It ends when unloaded, after every running turn that bound it, or
   when the last session closes.
