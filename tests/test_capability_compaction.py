@@ -7,6 +7,7 @@ provider, and the event types and run-context guards, which make no provider req
 from __future__ import annotations
 
 import copy
+import operator
 import pickle
 from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Callable, Sequence
 from contextlib import asynccontextmanager
@@ -71,12 +72,15 @@ from pydantic_ai.exceptions import (
 from pydantic_ai.messages import (
     CapabilityLoadDeltaEvent,
     CapabilityLoadDeltaPart,
+    CapabilityPart,
     CapabilitySource,
+    DataCapabilityPart,
     InstructionDeltaPart,
     LoadCapabilityCallPart,
     LoadCapabilityReturnPart,
     ModelMessagesTypeAdapter,
     ModelRequestPart,
+    OperatorSource,
     ToolAvailabilityDeltaEvent,
     sanitize_messages,
 )
@@ -3607,3 +3611,128 @@ async def test_a_run_without_a_compaction_part_records_nothing():
             ['TextPart'],
         ]
     )
+
+
+# Capability parts that survive compaction
+
+
+@dataclass(kw_only=True)
+class _BoardStatePart(
+    DataCapabilityPart[str], namespace='test_compaction', name='board_state', tag='board_state', keep_latest=('board',)
+):
+    board: str
+
+
+@dataclass(kw_only=True)
+class _NotePart(DataCapabilityPart[str], namespace='test_compaction', name='note', tag='note'):
+    pass
+
+
+def _board(board: str, content: str) -> _BoardStatePart:
+    return _BoardStatePart(content=content, source=OperatorSource(), board=board)
+
+
+def _board_history() -> list[ModelMessage]:
+    """Two boards with two states each, and a part whose kind has no survival policy."""
+    return [
+        ModelRequest(
+            parts=[
+                UserPromptPart('one'),
+                _board('a', 'a v1'),
+                _board('b', 'b v1'),
+                _NotePart(content='a note', source=OperatorSource()),
+            ]
+        ),
+        ModelResponse(parts=[TextPart('ok')]),
+        ModelRequest(parts=[UserPromptPart('two'), _board('a', 'a v2'), _board('b', 'b v2')]),
+        ModelResponse(parts=[TextPart('ok')]),
+    ]
+
+
+def _capability_contents(messages: Sequence[ModelMessage]) -> list[object]:
+    return [part.model_content() for message in messages for part in message.parts if isinstance(part, CapabilityPart)]
+
+
+async def test_the_latest_part_per_key_survives_a_compaction():
+    """After a compaction drops them, the latest part of each key is added again right after the summary."""
+    seen: list[list[ModelMessage]] = []
+    history = _board_history()
+    agent = Agent(seen_by(seen), capabilities=[RequestOnce(), Summarize()])
+    result = await agent.run('three', message_history=history)
+
+    messages = result.all_messages()
+    assert [[type(part).__name__ for part in message.parts] for message in messages] == snapshot(
+        [
+            ['CompactionPart'],
+            ['_BoardStatePart', '_BoardStatePart'],
+            ['TextPart'],
+            ['UserPromptPart'],
+            ['TextPart'],
+        ]
+    )
+    # Only the latest state of each board, as stored; the note's kind has no policy, so it's summarized away.
+    assert _capability_contents(messages) == ['a v2', 'b v2']
+    assert all(map(operator.is_, messages[1].parts, history[2].parts[1:]))
+    # The model gets them rendered, as text items of a user prompt.
+    [sent] = seen
+    assert 'a v2' in repr(sent) and 'b v2' in repr(sent)
+    assert 'a v1' not in repr(sent) and 'a note' not in repr(sent)
+    [record] = result.compactions
+    assert (record.messages_before, record.messages_after, record.kept_from) == (5, 4, 2)
+
+
+async def test_a_part_the_compaction_kept_is_not_added_again():
+    def keep_the_states(request: CompactionRequest) -> CompactionResult:
+        part = CompactionPart(content='summary')
+        return CompactionResult(messages=[ModelRequest(parts=[part]), *request.messages[2:]], part=part, handler='h')
+
+    agent = Agent(seen_by([]), capabilities=[RequestOnce(), Returns(keep_the_states)])
+    result = await agent.run('three', message_history=_board_history())
+
+    assert _capability_contents(result.all_messages()) == ['a v2', 'b v2']
+
+
+async def test_a_loaded_history_keeps_the_policy_of_a_kind_this_process_does_not_define():
+    """The policy is stored on each part, so a part loaded as an `UnknownCapabilityPart` still survives compaction."""
+    dumped = ModelMessagesTypeAdapter.dump_python(_board_history(), mode='json')
+    for message in dumped:
+        for part in message['parts']:
+            if part.get('kind') == 'test_compaction.board_state':
+                part['kind'] = 'elsewhere.board_state'
+    with pytest.warns(UserWarning, match="Unknown capability part kind 'elsewhere.board_state'"):
+        history = ModelMessagesTypeAdapter.validate_python(dumped)
+
+    agent = Agent(seen_by([]), capabilities=[RequestOnce(), Summarize()])
+    result = await agent.run('three', message_history=history)
+
+    assert _capability_contents(result.all_messages()) == ['a v2', 'b v2']
+
+
+async def test_the_latest_part_survives_an_in_request_provider_compaction():
+    """Added again once, on the request after the compaction response, where the load records go."""
+    provider = _InRequestCompaction(then_calls=2)
+    agent = Agent(provider.model(), deps_type=type(None), capabilities=[_forecaster()])
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('before'), _board('a', 'a v1'), _board('a', 'a v2')]),
+        ModelResponse(parts=[TextPart('ok')]),
+    ]
+    messages = (await agent.run('hi', message_history=history)).all_messages()
+
+    compacted_at = next(
+        index
+        for index, message in enumerate(messages)
+        if any(isinstance(part, CompactionPart) for part in message.parts)
+    )
+    assert _capability_contents(messages[compacted_at:]) == ['a v2']
+    after = messages[compacted_at + 1]
+    assert [type(part).__name__ for part in after.parts] == snapshot(
+        [
+            'ToolReturnPart',
+            '_BoardStatePart',
+            'CapabilityLoadDeltaPart',
+            'ToolAvailabilityDeltaPart',
+            'InstructionBaselinePart',
+            'InstructionDeltaPart',
+        ]
+    )
+    assert recorded_load_ids(messages) == ['weather']

@@ -55,7 +55,7 @@ def is_pinned(part: object) -> bool:
     """Return True if *part* carries the pin metadata marker, or is a `Memory` snapshot.
 
     A snapshot is what the run's `Memory` reads its memory from, so the harness strategies keep it as they keep a pin.
-    Interim: a provider's native compaction still drops it, until core lets a capability's parts survive compaction.
+    Its kind also declares `keep_latest`, so core adds the latest one again after any other compaction that drops it.
     """
     if isinstance(part, MemorySnapshotPart):
         return True

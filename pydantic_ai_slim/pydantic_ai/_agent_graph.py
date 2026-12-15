@@ -124,6 +124,7 @@ from ._capability_loads import (
     deferred_capability_ids,
     keep_loaded_state,
     keep_lowered_instructions,
+    keep_surviving_parts,
     latest_compaction_index,
 )
 from ._capability_parts import has_capability_parts
@@ -1333,7 +1334,8 @@ def _keep_capability_loads(
 
     Whichever capability compacted. Returns the compacted history with the records, and where its kept messages start
     now: the records go ahead of them, or, after a provider's compaction response and the requests following it, into
-    them, which ends the kept tail after them.
+    them, which ends the kept tail after them. The capability parts that must survive compaction it dropped are added
+    again in the same place (see `CapabilityPartSurvival`).
 
     The instructions of a load recorded again are stated with it, and the blocks below `'operator'` authority the
     compaction dropped are stated after it: the step's own were recorded before the attempt compacted, so the request
@@ -1343,6 +1345,7 @@ def _keep_capability_loads(
         original, compacted, kept_from=kept_from, deferred_ids=deferred_capability_ids(run_context)
     )
     messages = keep_lowered_instructions(original, messages, kept_from=kept_from)
+    messages = keep_surviving_parts(original, messages, kept_from=kept_from)
     if messages is not compacted:
         inserted = len(messages) - len(compacted)
         index = next(
@@ -6974,7 +6977,8 @@ def _keep_loaded_state_across_response_compaction(
     `_keep_capability_loads`). Restored when the next request is prepared rather than when the response is committed,
     which would put a request between the response's tool calls and their results, or after a final answer. A no-op
     once recorded. Returns the records ahead of `delivered`, the loads already on `request`: a discovery's reveal
-    right after a `CapabilityLoadDeltaPart` would pass for what that load revealed.
+    right after a `CapabilityLoadDeltaPart` would pass for what that load revealed. The capability parts that must
+    survive compaction it dropped go on `request` too, ahead of the records.
     """
     history = ctx.state.message_history
     index = latest_compaction_index(history)
@@ -6995,8 +6999,14 @@ def _keep_loaded_state_across_response_compaction(
         for part in message.parts
         if isinstance(part, _enqueue.CapabilityLoadRecord)
     ]
+    surviving = [
+        part
+        for message in keep_surviving_parts(history[:index], history, kept_from=len(history))
+        if id(message) not in existing
+        for part in message.parts
+    ]
     kept = len(request.parts) - len(delivered)
-    request.parts = [*request.parts[:kept], *records, *request.parts[kept:]]
+    request.parts = [*request.parts[:kept], *surviving, *records, *request.parts[kept:]]
     return [*records, *delivered]
 
 

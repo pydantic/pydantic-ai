@@ -438,6 +438,7 @@ The class arguments declare the part's kind and, for a data kind, how its conten
 | `tag` | Data kinds only, and required there. The lowercase snake_case tag a data part's content goes in. Prefer an existing tag that says what the content *is*, such as `tool_result`. System-voice tags such as `system`, names ending in `_diff`, and the reserved `pyai:` prefix are refused. |
 | `attributes` | Data kinds only. The typed fields whose values go on the tag as attributes, in that order: strings or integers, left off when `None`. Keep them to identity and outcome, such as whose output it is. |
 | `note` | Data kinds only. A fixed sentence in the application's voice that goes with each data part, naming its frame with `{frame}`, which renders as the tag, such as `<review_feedback>`. Name the frame, never its position: providers order system and user content their own way. |
+| `keep_latest` | The typed fields that key the parts of the kind whose latest one [survives compaction](#surviving-compaction), or `()` for the single latest part of the kind. |
 
 A data part from the example reaches the model as its note, then the tagged content:
 
@@ -546,6 +547,31 @@ Capability parts are stored in the message history like any other part, so they 
 The [UI adapters](../ui/overview.md) keep capability parts on the server: they aren't sent to the frontend, even with `manage_system_prompt='client'`, and [`sanitize_messages`][pydantic_ai.messages.sanitize_messages] drops one a client sends back whatever `strip_system_prompts` says, since a client could write one in the application's voice. A conversation whose model should keep seeing them keeps its history on the server, for example with [conversation storage](../persistence.md).
 
 Calling `ctx.enqueue` from a capability's hook or tool with a bare [`SystemPromptPart`][pydantic_ai.messages.SystemPromptPart], or with user text that contains something that looks like a framework frame (such as a `<system>` tag), emits a `UserWarning` pointing here. Application code, such as a tool registered on the agent or a function registered with [`Hooks`][pydantic_ai.capabilities.Hooks], enqueues either as before.
+
+### Surviving compaction {#surviving-compaction}
+
+A [compaction](compaction.md) replaces the history before it with a summary, so a part holding state the model should keep seeing, such as a memory snapshot or the current state of a task board, would be gone from the next request. A kind whose latest part must stay declares `keep_latest`, the typed fields whose values tell its parts apart:
+
+```python {title="surviving_compaction.py"}
+from dataclasses import dataclass
+
+from pydantic_ai import DataCapabilityPart
+
+
+@dataclass(kw_only=True)
+class TaskBoardPart(
+    DataCapabilityPart[str], namespace='tasks', tag='task_board', keep_latest=('board_id',)
+):
+    board_id: str
+
+
+print(TaskBoardPart.kind)
+#> tasks.task_board
+```
+
+After any compaction, whichever capability ran it, provider-native compaction included, Pydantic AI takes the latest part of the kind for each `board_id` since the previous compaction, and adds it again, as it was stored, if the compaction dropped it. It goes where the [capability loads the compaction dropped are recorded again](compaction.md#the-compaction-hook): right after a summary, or after a provider's compaction response. Earlier parts with the same key are superseded, so the compaction can drop them. Pass `keep_latest=()` to keep only the single latest part of the kind.
+
+The keyed fields hold strings or integers (or `None`), and an instruction kind with `keep_latest` can't have `'request'`-scoped parts. Like its rendering, a part stores its kind's policy as its [`survival`][pydantic_ai.messages.CapabilityPart.survival], so a history loaded by a process that doesn't define the kind keeps it across compaction too. A kind without `keep_latest` is compacted like any other part.
 
 ## Framing data in prompt text
 

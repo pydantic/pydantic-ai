@@ -13,6 +13,9 @@ Core's compaction step calls `keep_loaded_state` once per attempt, after whichev
 compacted, a provider's included. A provider compacting inside a model request runs no hook, so preparing the next
 request calls it too. It's a no-op on a history it already recorded the loads in, and a plain function of messages
 and capability ids, so it runs workflow-side in a durable run.
+
+The same steps call `keep_surviving_parts`, which adds again the capability parts whose kind declares a survival
+policy (see `CapabilityPartSurvival`) that the compaction dropped, in the same place.
 """
 
 from __future__ import annotations
@@ -24,6 +27,7 @@ from pydantic_ai._deferred_capabilities import LoadExchanges
 from pydantic_ai._instructions import restated_lowered_instructions
 from pydantic_ai.messages import (
     CapabilityLoadDeltaPart,
+    CapabilityPart,
     CompactionPart,
     LoadCapabilityCallPart,
     LoadCapabilityReturnPart,
@@ -228,6 +232,44 @@ def keep_loaded_state(
     """
     result = keep_capability_loads(original, compacted, kept_from=kept_from, deferred_ids=deferred_ids)
     return keep_tool_discoveries(original, result, index=_insert_index(compacted, kept_from))
+
+
+def _surviving_parts(messages: Sequence[ModelMessage]) -> list[CapabilityPart]:
+    """The latest part per key of each capability part kind with a `keep_latest` policy, in recording order.
+
+    Only the parts in the post-compaction window of *messages* count: one before it is no longer seen by the model.
+    """
+    latest: dict[tuple[str, tuple[object, ...]], CapabilityPart] = {}
+    for message in post_compaction_window(messages):
+        for part in message.parts:
+            if isinstance(part, CapabilityPart) and (key := part._survival_key()) is not None:  # pyright: ignore[reportPrivateUsage]
+                # Moved to the end, so the parts keep the order their latest ones were recorded in.
+                latest.pop(key, None)
+                latest[key] = part
+    return list(latest.values())
+
+
+def keep_surviving_parts(
+    original: Sequence[ModelMessage], compacted: list[ModelMessage], *, kept_from: int
+) -> list[ModelMessage]:
+    """Add again each capability part that must survive compaction that *compacted* dropped from *original*.
+
+    Such a part is the latest of its kind for its key, as its kind's `keep_latest` policy says, in *original*'s
+    post-compaction window. It's dropped when no capability part with its `record_id` is in *compacted*'s, and then
+    it's added again as stored, in a request of its own where the load records go. A no-op when nothing was dropped,
+    including on its own result.
+    """
+    kept = {
+        part.record_id
+        for message in post_compaction_window(compacted)
+        for part in message.parts
+        if isinstance(part, CapabilityPart)
+    }
+    dropped = [part for part in _surviving_parts(original) if part.record_id not in kept]
+    if not dropped:
+        return compacted
+    index = _insert_index(compacted, kept_from)
+    return [*compacted[:index], ModelRequest(parts=[*dropped]), *compacted[index:]]
 
 
 def keep_lowered_instructions(

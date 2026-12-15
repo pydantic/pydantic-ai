@@ -31,7 +31,14 @@ from pydantic_ai import (
     ToolReturn,
     capture_run_messages,
 )
-from pydantic_ai.capabilities import AbstractCapability, CompactionThreshold, LocalWorkspace, ToolSearch
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    CompactionRequest,
+    CompactionResult,
+    CompactionThreshold,
+    LocalWorkspace,
+    ToolSearch,
+)
 from pydantic_ai.exceptions import ToolFailed, UserError
 from pydantic_ai.messages import (
     AgentStreamEvent,
@@ -2667,6 +2674,49 @@ class TestInjection:
         contexts = _memory_contexts(second.all_messages())
         assert not any('- likes tea' in context for context in contexts)
         assert contexts[-1] == '<memory>[memory is empty]</memory>'
+
+    @pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
+    @pytest.mark.parametrize('compaction', ['core', 'summarizing'])
+    async def test_every_compacted_request_carries_the_latest_snapshot(self, compaction: str) -> None:
+        """The snapshot survives every compaction, so each request has it, once, whichever capability compacted."""
+        store = InMemoryMemoryStore()
+        await _seed(store, 'main/MEMORY.md', '- likes tea')
+        sent: list[list[ModelMessage]] = []
+
+        def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            sent.append(messages)
+            if len(sent) < 5:
+                return ModelResponse(parts=[ToolCallPart('lookup', {})])
+            return ModelResponse(parts=[TextPart('done')])
+
+        @dataclass
+        class KeepLastTwo(AbstractCapability[Any]):
+            """A compaction handler outside the harness, which knows nothing about the snapshot."""
+
+            async def compact_history(self, ctx: RunContext[Any], request: CompactionRequest) -> CompactionResult:
+                part = CompactionPart(content='Earlier turns.')
+                return CompactionResult(
+                    messages=[ModelRequest(parts=[part]), *request.messages[-2:]], part=part, handler='keep_last_two'
+                )
+
+        compactor: AbstractCapability[Any] = (
+            KeepLastTwo()
+            if compaction == 'core'
+            else SummarizingCompaction(model=TestModel(custom_output_text='Earlier turns.'), keep_messages=2)
+        )
+        agent = Agent(
+            FunctionModel(model), capabilities=[CompactionThreshold(tokens=1), compactor, Memory(store=store)]
+        )
+
+        @agent.tool_plain
+        def lookup() -> str:
+            return 'found'
+
+        result = await agent.run('what do I like?')
+
+        assert len(result.compactions) >= 3
+        assert [len(_memory_contexts(messages)) for messages in sent] == [1, 1, 1, 1, 1]
+        assert all('- likes tea' in _memory_contexts(messages)[0] for messages in sent)
 
     async def test_deferred_approval_resume_restores_a_snapshot_compaction_drops(self) -> None:
         store = InMemoryMemoryStore()
