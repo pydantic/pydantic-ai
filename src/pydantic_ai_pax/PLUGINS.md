@@ -3104,8 +3104,8 @@ and a named agent that doesn't inherit `spend_limits` has none. One prompt that 
 spend past its `run` ceiling. Turn delegation off (`/plugins configure coder`, `sub_agents`) to
 keep every request under one budget.
 
-A budget with neither ceiling only counts. `day` and `month` windows are refused when you save
-them: Pax keeps the counters in memory, so a daily total would start again from zero whenever
+A budget with neither ceiling only counts. `day`, `month` and `total` windows are refused when you
+save them: Pax keeps the counters in memory, so their counts would start again from zero whenever
 Pax restarts. For the same reason a `conversation` total covers what this Pax process spent on the
 conversation: resuming it after a restart, or changing these settings, starts its count again.
 Harness's own checks run when you save, too, so two `usd` ceilings on one counter are refused with

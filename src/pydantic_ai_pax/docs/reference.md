@@ -4781,7 +4781,7 @@ otherwise browser sign-in, which also signs new users up and works over SSH:
 The disabled built-in `spend_limits` stops a run or a conversation once it has spent the
 budget you set, such as `{"budgets": [{"usd": "2", "window": "run"}]}`, and shows each
 budget's spend in the status row (`spend: run $0.0125/$2.0000`). It keeps its counters in
-memory, so it offers `run` and `conversation` windows and refuses `day` or `month`. A delegated
+memory, so it offers `run` and `conversation` windows and refuses `day`, `month` and `total`. A delegated
 task is not charged to the budget of the prompt that started it; see
 [`spend_limits`](../PLUGINS.md#spend_limits-a-budget-per-run-or-conversation).
 Hosted integrations such as `github`, `slack`, `linear`, `logfire_mcp`, and

@@ -213,8 +213,9 @@ async def test_no_budgets_adds_no_status() -> None:
     [
         (
             {'budgets': [{'usd': '5', 'window': 'day'}]},
-            "window 'day' is not offered: Pax keeps spend in memory, so a day total would start again from zero",
+            "window 'day' is not offered: Pax keeps spend in memory, so its count would start again from zero",
         ),
+        ({'budgets': [{'usd': '5', 'window': 'total'}]}, "window 'total' is not offered"),
         ({'budgets': [{'usd': '5'}]}, 'Field required'),
         ({'budgets': [{'usd': '0', 'window': 'run'}]}, 'Input should be greater than 0'),
         ({'budgets': [{'usd': 'lots', 'window': 'run'}]}, 'Input should be a valid decimal'),

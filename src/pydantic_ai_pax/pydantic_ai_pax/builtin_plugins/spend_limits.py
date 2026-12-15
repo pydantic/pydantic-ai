@@ -4,7 +4,8 @@ The built-in `spend_limits` plugin, off by default: harness `SpendLimits`, built
 the `budgets` the user saved, and a status-row fragment showing each budget's spend against its ceiling.
 
 Pax keeps the counters in the plugin's `InMemorySpendStore`, so only the `run` and `conversation` windows are
-offered: a `day` or `month` window would start again from zero whenever Pax restarted, which a ceiling must not do.
+offered: a `day`, `month` or `total` window would start again from zero whenever Pax restarted, which a ceiling
+must not do.
 """
 
 from collections.abc import Sequence
@@ -57,7 +58,7 @@ class BudgetSetting(BaseModel):
     def _kept_in_memory(cls, window: Window) -> Window:
         if window not in ('run', 'conversation'):
             raise ValueError(
-                f'window {window!r} is not offered: Pax keeps spend in memory, so a {window} total would start '
+                f'window {window!r} is not offered: Pax keeps spend in memory, so its count would start '
                 "again from zero whenever Pax restarts. Use 'run' or 'conversation'."
             )
         return window
