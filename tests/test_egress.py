@@ -54,6 +54,7 @@ from pydantic_ai.messages import (
 from pydantic_ai.models import (
     _open_request_download_budget,  # pyright: ignore[reportPrivateUsage]
     download_item,
+    safe_download,
 )
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
@@ -257,7 +258,7 @@ async def download_under_egress(
 
     async def download(ctx: RunContext[None]) -> str:
         responses.append(
-            await pydantic_ai._ssrf.safe_download(
+            await safe_download(
                 url,
                 timeout=timeout,
                 allow_local=allow_local,
@@ -311,7 +312,7 @@ class TestEgressRouting:
 
         async def download(ctx: RunContext[None], url: str) -> str:
             networks.append(ctx.network)
-            return str((await pydantic_ai._ssrf.safe_download(url, allow_local=True)).status_code)
+            return str((await safe_download(url, allow_local=True)).status_code)
 
         async with proxied_origin() as (proxy, origin):
             agent = Agent(
