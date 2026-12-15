@@ -424,19 +424,19 @@ class PostgresStepStore:
         self, connection: PostgresConnection, rows: Sequence[Sequence[object]]
     ) -> tuple[dict[str, str], dict[str, str]]:
         """The stored messages and instructions the snapshot rows reference, each by SHA-256."""
-        msg_refs, inst_refs = collect_snapshot_refs(row[_MESSAGES_COLUMN] for row in rows)
+        message_refs, instruction_refs = collect_snapshot_refs(row[_MESSAGES_COLUMN] for row in rows)
         stored_messages: dict[str, str] = {}
-        if msg_refs:
+        if message_refs:
             found = await connection.fetch(
                 f'SELECT sha256, message FROM {self._messages_table} WHERE sha256 = ANY($1::text[])',
-                sorted(msg_refs),
+                sorted(message_refs),
             )
             stored_messages = {str(sha256): str(message) for sha256, message in found}
         stored_instructions: dict[str, str] = {}
-        if inst_refs:
+        if instruction_refs:
             found = await connection.fetch(
                 f'SELECT sha256, instructions FROM {self._instructions_table} WHERE sha256 = ANY($1::text[])',
-                sorted(inst_refs),
+                sorted(instruction_refs),
             )
             stored_instructions = {str(sha256): str(instructions) for sha256, instructions in found}
         return stored_messages, stored_instructions

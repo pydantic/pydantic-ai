@@ -331,15 +331,15 @@ class MongoStepStore:
 
     async def _load_messages(self, docs: list[_MongoDocument]) -> tuple[dict[str, str], dict[str, str]]:
         """The stored messages and instructions the snapshot documents reference, each by SHA-256."""
-        msg_refs, inst_refs = collect_snapshot_refs(doc.get('messages') for doc in docs)
+        message_refs, instruction_refs = collect_snapshot_refs(doc.get('messages') for doc in docs)
         stored_messages: dict[str, str] = {}
-        async for doc in self._find_message_docs(msg_refs):
+        async for doc in self._find_message_docs(message_refs):
             # A message that isn't text is left out, so reading its snapshot fails as a missing message.
             if isinstance(message := doc.get('message'), str):
                 stored_messages[str(doc['_id'])] = message
         stored_instructions: dict[str, str] = {}
-        if inst_refs:
-            async for doc in find_message_docs(self._db['snapshot_instructions'], inst_refs):
+        if instruction_refs:
+            async for doc in find_message_docs(self._db['snapshot_instructions'], instruction_refs):
                 if isinstance(instructions := doc.get('instructions'), str):
                     stored_instructions[str(doc['_id'])] = instructions
         return stored_messages, stored_instructions

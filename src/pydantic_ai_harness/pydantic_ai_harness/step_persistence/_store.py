@@ -392,14 +392,14 @@ def _store_messages(conn: sqlite3.Connection, snapshot_seq: int, messages: list[
         )
     conn.executemany('INSERT OR IGNORE INTO snapshot_messages (sha256, message) VALUES (?, ?)', keyed)
     if instructions:
-        msg_instructions = [
-            (msg_sha256, inst_sha256)
-            for (msg_sha256, _), message in zip(keyed, extracted)
-            if (inst_sha256 := instruction_ref(message)) is not None
+        message_instructions = [
+            (message_sha256, instructions_sha256)
+            for (message_sha256, _), message in zip(keyed, extracted)
+            if (instructions_sha256 := instruction_ref(message)) is not None
         ]
         conn.executemany(
             'INSERT OR IGNORE INTO snapshot_message_instructions (message_sha256, instructions_sha256) VALUES (?, ?)',
-            msg_instructions,
+            message_instructions,
         )
     conn.executemany(
         'INSERT INTO snapshot_message_refs (snapshot_seq, position, sha256) VALUES (?, ?, ?)',

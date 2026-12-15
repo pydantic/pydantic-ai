@@ -176,14 +176,14 @@ def _quote(attributes: str, body: str, tool_names: Sequence[str]) -> _Quote | No
     text = body.strip('\n')
     if not text.strip():
         return None
-    attrs = _attributes(attributes)
-    source = attrs.get('source')
+    parsed_attributes = _attributes(attributes)
+    source = parsed_attributes.get('source')
     if source == 'user':
         return _Quote(text, 'user')
     if source == 'tool':
-        return _Quote(text, 'tool', name=attrs.get('name'))
+        return _Quote(text, 'tool', name=parsed_attributes.get('name'))
     if source == 'file':
-        return _Quote(text, 'file', path=attrs.get('path'))
+        return _Quote(text, 'file', path=parsed_attributes.get('path'))
     if source in tool_names:
         return _Quote(text, 'tool', name=source)
     return _Quote(text)
