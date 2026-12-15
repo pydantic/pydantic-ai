@@ -1929,12 +1929,17 @@ def current_enclosing_runs() -> tuple[RunContext[Any], ...]:
 
 @contextmanager
 def tool_function_scope() -> Generator[None]:
-    """Mark the current run context as the one a tool function is called in, for `current_enclosing_runs`."""
-    token = _TOOL_FUNCTION_RUN_CONTEXT.set(_CURRENT_RUN_CONTEXT.get())
+    """Mark the current run context as the one a tool function is called in, for `current_enclosing_runs`.
+
+    Restored by setting the previous value rather than with a `reset` token: an abandoned tool coroutine is closed
+    in whatever `Context` collects it, where a token from the call's own `Context` raises.
+    """
+    previous = _TOOL_FUNCTION_RUN_CONTEXT.get()
+    _TOOL_FUNCTION_RUN_CONTEXT.set(_CURRENT_RUN_CONTEXT.get())
     try:
         yield
     finally:
-        _TOOL_FUNCTION_RUN_CONTEXT.reset(token)
+        _TOOL_FUNCTION_RUN_CONTEXT.set(previous)
 
 
 @contextmanager
