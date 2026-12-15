@@ -35,6 +35,7 @@ from pydantic_ai.toolsets._capability_owned import CapabilityOwnedToolset
 from pydantic_ai.toolsets._dynamic import DynamicToolset
 from pydantic_ai.workspaces import Workspace, WorkspaceBackend, WorkspaceRef
 
+from ._deactivation import raise_deactivation_errors
 from ._on_event import collect_on_event_methods, marked_listens_to
 from ._ordering import collect_leaves, is_innermost, sort_capabilities
 from .abstract import (
@@ -1540,14 +1541,6 @@ def _activation_combination(capability: AbstractCapability[AgentDepsT]) -> Combi
     while isinstance(capability, WrapperCapability) and type(capability).on_activate is WrapperCapability.on_activate:
         capability = capability.wrapped
     return capability if isinstance(capability, CombinedCapability) else None
-
-
-def raise_deactivation_errors(errors: Sequence[Exception]) -> None:
-    """Raise what `on_deactivate` raised once every capability was deactivated: one error as is, several as a group."""
-    if len(errors) == 1:
-        raise errors[0]
-    if errors:
-        raise ExceptionGroup('`on_deactivate` failed for several capabilities', list(errors))
 
 
 def _dispatch_tree(capability: AbstractCapability[AgentDepsT]) -> Iterator[AbstractCapability[AgentDepsT]]:
