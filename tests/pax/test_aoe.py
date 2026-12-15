@@ -917,3 +917,28 @@ async def test_deleting_a_conversation_forgets_its_mapping(env: Fixture, tmp_pat
     assert (env.state / INSTANCE).exists(), 'a reused ID is in use again'
     await loaded.dispatch(ConversationDeleted(conversation_id='deleted', reason='deleted'))
     assert [path.name for path in env.state.iterdir()] == ['other'], 'other instances keep theirs'
+
+
+async def test_a_parent_cycle_ends_the_walk(env: Fixture) -> None:
+    """`ps` on macOS lists `kernel_task` as PID 0 with PPID 0."""
+    env.system.processes = f'{os.getpid()} 0 python\n0 0 kernel_task\n'
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        assert not await anyio.to_thread.run_sync(aoe.nested, PANE_PID, abandon_on_cancel=True)
+
+
+async def test_runs_outside_aoe_leave_the_dropped_reporter_alone(env: Fixture, tmp_path: Path) -> None:
+    env.system.session_name = 'main'
+    session = make_session(tmp_path)
+    host = PluginHost[None](
+        name='aoe', console=Console(file=io.StringIO(), force_terminal=True), settings={}, conversation=session
+    )
+    loaded = load_plugin(aoe.AoePlugin, host)
+    plugin = loaded.plugin
+    assert isinstance(plugin, aoe.AoePlugin) and plugin.reporter is not None
+    dropped = plugin.reporter
+    session.plugins = loaded.capabilities
+    await loaded.dispatch(SessionStart(agent=Agent(TestModel())))
+    assert plugin.reporter is None
+    await session.prompt('Fix the parser')
+    assert not dropped.changed.is_set()
+    await loaded.dispatch(SessionEnd(reason='exit'))

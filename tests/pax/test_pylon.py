@@ -2,8 +2,10 @@
 
 import inspect
 import io
+import threading
 from collections.abc import Callable
 from pathlib import Path
+from types import SimpleNamespace
 
 import anyio
 import pytest
@@ -493,6 +495,17 @@ class TestShellIntegration:
         SignIn.error = RuntimeError('authorization denied')
         assert await command(loaded, 'login') == FAILED
         assert await for_run(loaded) is None
+
+
+async def test_the_key_is_resolved_off_the_event_loop(monkeypatch: pytest.MonkeyPatch) -> None:
+    on_loop: list[bool] = []
+
+    def resolve() -> None:
+        on_loop.append(threading.current_thread() is threading.main_thread())
+
+    monkeypatch.setattr(pylon, '_KEY_SLOT', SimpleNamespace(resolve=resolve))
+    assert await for_run(make_plugin({'auth': 'key'})) is None
+    assert on_loop == [False]
 
 
 def test_tools_default_to_read_only() -> None:

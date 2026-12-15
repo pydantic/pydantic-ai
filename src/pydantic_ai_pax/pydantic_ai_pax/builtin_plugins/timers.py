@@ -80,19 +80,25 @@ class TimersPlugin(Plugin[TimersSettings, DepsT]):
         return (self._status_segment,)
 
     async def on_session_start(self, event: SessionStart) -> None:
-        if self._runner is not None:
+        if self._runner is not None or not self.host.can_wake:
             return
         ready = anyio.Event()
         stop = anyio.Event()
         self._stop = stop
 
         async def _run() -> None:
-            async with self.timers.opened():
+            try:
+                async with self.timers.opened():
+                    ready.set()
+                    await stop.wait()
+            finally:
                 ready.set()
-                await stop.wait()
 
-        self._runner = asyncio.create_task(_run(), name='pax-timers')
+        self._runner = runner = asyncio.create_task(_run(), name='pax-timers')
         await ready.wait()
+        if runner.done():
+            self._runner = self._stop = None
+            runner.result()
 
     async def on_session_end(self, event: SessionEnd) -> None:
         runner, self._runner = self._runner, None
