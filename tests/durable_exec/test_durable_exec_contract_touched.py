@@ -509,7 +509,7 @@ def test_signed_off_fails_without_a_writers_signoff_on_the_current_fingerprint(
 def test_signed_off_fails_when_a_touched_core_file_cannot_be_fingerprinted(
     manifest_root: Path, capsys: pytest.CaptureFixture[str]
 ):
-    """Without the patch of a touched core file no sign-off can cover it, so the label job adds the label."""
+    """Without the patch of a touched core file no sign-off can cover it, so `--signed-off` fails."""
     gh = _fake_gh()
     pages = json.loads(gh.responses[f'repos/{REPO}/pulls/42/files?per_page=100'])
     del pages[0][0]['patch']
