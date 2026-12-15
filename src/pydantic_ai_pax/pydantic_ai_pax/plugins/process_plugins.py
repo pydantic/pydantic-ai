@@ -226,9 +226,9 @@ class LiveRuntime:
         return self._host.session_id
 
     @property
-    def workspace(self) -> Path:
+    def directory(self) -> Path:
         """The directory the session works in."""
-        return self._host.workspace
+        return self._host.directory
 
     @property
     def conversation(self) -> Conversation:
@@ -424,7 +424,7 @@ class JoinedSessions:
     async def open(self, conversation_id: str, /) -> LiveSession:
         raise RuntimeError(_OPENS_NONE)
 
-    async def new(self, *, workspace: Path | None = None) -> LiveSession:
+    async def new(self, *, directory: Path | None = None) -> LiveSession:
         raise RuntimeError(_OPENS_NONE)
 
     async def close(self, live_id: str, /) -> None:

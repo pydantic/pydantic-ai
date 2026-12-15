@@ -1676,9 +1676,9 @@ async def test_acp_scopes_plugins_to_session_cwd_and_closes_on_session_close(tmp
         '        f.write(line + "\\n")\n'
         'class ScopeProbe(Plugin):\n'
         '    async def on_session_start(self, event: SessionStart) -> None:\n'
-        '        await to_thread.run_sync(_append, f"start:{self.host.workspace}")\n'
+        '        await to_thread.run_sync(_append, f"start:{self.host.directory}")\n'
         '    async def on_session_end(self, event: SessionEnd) -> None:\n'
-        '        await to_thread.run_sync(_append, f"end:{event.reason}:{self.host.workspace}")\n',
+        '        await to_thread.run_sync(_append, f"end:{event.reason}:{self.host.directory}")\n',
         encoding='utf-8',
     )
 
@@ -1772,7 +1772,7 @@ async def test_acp_refuses_unchecked_named_delegate_when_sub_agents_enabled(tmp_
 
 
 async def test_acp_binds_live_session_for_process_scoped_plugins(tmp_path: Path) -> None:
-    """Process-scoped plugins see each ACP session's own `host.workspace` during that session's prompt."""
+    """Process-scoped plugins see each ACP session's own `host.directory` during that session's prompt."""
     first, second = tmp_path / 'first', tmp_path / 'second'
     first.mkdir()
     second.mkdir()
@@ -1785,7 +1785,7 @@ async def test_acp_binds_live_session_for_process_scoped_plugins(tmp_path: Path)
         '    def __init__(self, plugin):\n'
         '        self._plugin = plugin\n'
         '    def get_instructions(self):\n'
-        '        return lambda ctx: f"PROC_WS={self._plugin.host.workspace}"\n'
+        '        return lambda ctx: f"PROC_WS={self._plugin.host.directory}"\n'
         'class ProcWs(Plugin):\n'
         '    scope = "process"\n'
         '    def get_capabilities(self):\n'
@@ -2400,7 +2400,7 @@ async def test_acp_prompt_binds_the_live_session(tmp_path: Path) -> None:
             )
     assert response.stop_reason == 'end_turn'
     assert client.asked == ['pwd']
-    assert handled[0] is not None and handled[0].host.workspace == tmp_path.resolve()
+    assert handled[0] is not None and handled[0].host.directory == tmp_path.resolve()
 
 
 @pytest.mark.parametrize(
@@ -2534,7 +2534,7 @@ async def test_open_acp_router_serves_v2_session_config_and_closes_adapters_on_e
     assert idle.stop_reason == 'end_turn'
     assert client.texts() == 'v2 ok'
     assert seen_instructions and 'Trusted v2 router rule.' in seen_instructions[0]
-    assert handled and handled[0] is not None and handled[0].host.workspace == folder.resolve()
+    assert handled and handled[0] is not None and handled[0].host.directory == folder.resolve()
     assert closed_count == 1
 
     # Also verify `open_acp_router`'s own `finally: await router.aclose()` completes under a cancelled

@@ -464,7 +464,7 @@ export function reduce(state: State, action: Action): State {
 
 /** The orchestrator chat: a transcript of its own, kept by the same reducer as a session's. */
 export interface OrchestratorView {
-  /** Whether the `workspaces` plugin is on, which the orchestrator needs; `null` until the server says. */
+  /** Whether the `worktrees` plugin is on, which the orchestrator needs; `null` until the server says. */
   enabled: boolean | null
   /** The saved default model, which the orchestrator runs on; `null` when there is none. */
   model: string | null
