@@ -26,16 +26,16 @@ import anyio
 from pydantic import BaseModel, ConfigDict, Field
 
 from pydantic_ai.capabilities import AgentCapability
-from pydantic_ai.exceptions import UserError
 from pydantic_ai.tools import RunContext
 from pydantic_ai_harness.pylon import Pylon
 from pydantic_ai_pax.builtin_plugins.key_slot import builtin_key_slot
+from pydantic_ai_pax.builtin_plugins.settings_rows import choose_sign_in, read_only_row, server_instructions_row
 from pydantic_ai_pax.commands import Command
 from pydantic_ai_pax.config.api_keys import KeyReference
 from pydantic_ai_pax.mcp import OAuthSignIn
 from pydantic_ai_pax.plugins import DepsT, Plugin, PluginHost, SessionStart
-from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, ModelFieldSource, Option, SettingsMenu
-from pydantic_ai_pax.plugins.sign_in import is_signed_in, sign_in_now, sign_in_subcommands, status, warn_if_signed_out
+from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, ModelFieldSource, SettingsMenu
+from pydantic_ai_pax.plugins.sign_in import sign_in_subcommands, status, warn_if_signed_out
 from pydantic_ai_pax.ui.menus import dialogs as menu_dialogs
 
 PYLON_MCP_URL = 'https://mcp.usepylon.com'
@@ -104,34 +104,18 @@ class PylonSource(ModelFieldSource[PylonSettings], Generic[DepsT]):
                     note='name only',
                 )
             )
-        rows += [
-            FieldRow(
-                key='read_only',
-                label='Read-only tools',
-                description=PylonSettings.model_fields['read_only'].description or '',
-                default='true',
-                choices=('true', 'false'),
-                allow_custom=False,
+        return [
+            *rows,
+            read_only_row(
+                PylonSettings.model_fields['read_only'].description or '', label='Read-only tools', labels=None
             ),
-            FieldRow(
-                key='include_instructions',
-                label='Server instructions',
-                description=PylonSettings.model_fields['include_instructions'].description or '',
-                default='true',
-                choices=('true', 'false'),
-                allow_custom=False,
-            ),
+            server_instructions_row(PylonSettings.model_fields['include_instructions'].description or '', labels=None),
         ]
-        return rows
 
     def current(self, row: FieldRow) -> str:
         """Settings as typed; the key row shows the referenced name, never a value."""
         if row.key == 'key':
-            try:
-                reference = saved_key()
-            except UserError:
-                return '(invalid; choose again)'
-            return NOT_CHOSEN if reference is None else reference.name
+            return _KEY_SLOT.display(unset=NOT_CHOSEN)
         return super().current(row)
 
     def apply(self, row: FieldRow, raw: str) -> str:
@@ -200,25 +184,19 @@ class PylonPlugin(Plugin[PylonSettings, DepsT]):
         if self.settings.auth == 'browser':
             await warn_if_signed_out(SIGN_IN, self.host.console)
 
-    async def _for_run(self, _: RunContext[DepsT]) -> Pylon[DepsT] | None:
+    async def _for_run(self, ctx: RunContext[DepsT]) -> Pylon[DepsT] | None:
         settings = self.current_settings()
-        if settings.auth == 'browser':
-            # Checked per run, so signing in from the menu or `/pylon login` applies to the next prompt.
-            if not await is_signed_in(SIGN_IN):
-                return None
-            client, token = SIGN_IN.client(), None
-        else:
-            token = await anyio.to_thread.run_sync(_KEY_SLOT.resolve)
-            if token is None:
-                return None
-            client = None
-        return Pylon[DepsT](
+        pylon = partial(
+            Pylon[DepsT],
             defer_loading=True,
-            auth=token,
-            client=client,
             read_only=settings.read_only,
             include_instructions=settings.include_instructions,
         )
+        if settings.auth == 'browser':
+            # Checked per run, so signing in from the menu or `/pylon login` applies to the next prompt.
+            return await SIGN_IN.for_run(lambda client: pylon(auth=None, client=client))(ctx)
+        token = await anyio.to_thread.run_sync(_KEY_SLOT.resolve)
+        return None if token is None else pylon(auth=token)
 
     async def _key_command(self) -> str:
         messages = await pick_key(menu_dialogs.command_dialogs())
@@ -227,17 +205,7 @@ class PylonPlugin(Plugin[PylonSettings, DepsT]):
 
 async def _pick_auth(source: PylonSource[DepsT], dialogs: Dialogs) -> list[str]:
     """Pick how Pylon signs in, and sign in through the browser now when that is picked and needed."""
-    picked = await dialogs.choose(
-        title=f'Choose {_AUTH.label}',
-        options=[Option(value=choice, label=_AUTH.display(choice)) for choice in _AUTH.choices],
-        current=await anyio.to_thread.run_sync(source.current, _AUTH),
-    )
-    if picked is None:
-        return []
-    messages = [await anyio.to_thread.run_sync(source.apply, _AUTH, picked)]
-    if picked == 'browser' and not await is_signed_in(SIGN_IN):
-        messages.append(await sign_in_now(SIGN_IN, dialogs))
-    return messages
+    return await choose_sign_in(dialogs, source, _AUTH, lambda picked: SIGN_IN if picked == 'browser' else None)
 
 
 def _status(settings: PylonSettings) -> str:
@@ -250,12 +218,5 @@ def _status(settings: PylonSettings) -> str:
     return f'Pylon connects with {reference.name} from /keys; {options}.'
 
 
-async def pick_key(dialogs: Dialogs) -> list[str]:
-    """Pick a saved key or enter a new masked one through `dialogs`; only the key's name is saved for Pylon."""
-    try:
-        reference = await _KEY_SLOT.choose(dialogs, label=_KEY_LABEL)
-    except UserError as exc:  # The picked key was deleted meanwhile.
-        return [str(exc)]
-    if reference is None:
-        return []
-    return [f'Pylon connects with {reference.name} from /keys.']
+pick_key = _KEY_SLOT.pick_action(label=_KEY_LABEL, chosen=lambda key: f'Pylon connects with {key.name} from /keys.')
+"""Pick a saved key or enter a new masked one through `dialogs`; only the key's name is saved for Pylon."""
