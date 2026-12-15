@@ -1937,6 +1937,17 @@ ContextValues: TypeAlias = Sequence[tuple[ContextVar[Any], Any]]
 """Context variable values to make current together, like those a run's `wrap_run` and `before_run` set."""
 
 
+class RunStepValues(list[tuple[ContextVar[Any], Any]]):
+    """A run's own `wrap_run` and `before_run` values, kept as its steps last left them (see `run_step_scope`)."""
+
+    applied: bool = False
+    """Whether a step of the run has had these applied, because another run's values were current."""
+
+
+RUN_STEP_VALUES_VAR: ContextVar[RunStepValues | None] = ContextVar('pydantic_ai.run_step_values', default=None)
+"""The current run's own `RunStepValues`: which run's values the context holds, by the identity of that list."""
+
+
 @contextmanager
 def run_step_scope(run_context: RunContext[Any] | None, context_values: ContextValues = ()) -> Generator[None]:
     """Make `run_context`, and the run's `context_values` where needed, current for one of its steps.
@@ -1944,34 +1955,38 @@ def run_step_scope(run_context: RunContext[Any] | None, context_values: ContextV
     `context_values` are the values the run's `wrap_run` and `before_run` set: applied again for a step, never by
     running those hooks again. Where the run is already current, as for a run advanced on its own or a scope nested in
     one of its steps, the context already holds its values and nothing is applied, so a value a step sets stays
-    current after it, as without this scope. Where another run is current, as when the caller advances several runs
+    current after it, as without this scope. Which run's values the context holds is told by the identity of the run's
+    own list (`RUN_STEP_VALUES_VAR`), not by its `run_id`, which two live runs can share. Where another run is current, as when the caller advances several runs
     from one task, the step gets this run's values, and what was current before is restored after it. Either way, as
-    the step ends, the values it leaves current are kept in `context_values` when that's the run's own list, for its
-    later steps and post-run hooks. Without a `run_context`, the current run context is left as it is.
+    the step ends, the values it leaves current are kept in `context_values` when that's the run's own list and the
+    context still holds it, for its later steps and post-run hooks. Without a `run_context`, the current run context is left as it is.
 
     Restored by `reset` where possible. A step closed in a different `Context` than it was entered in, as a Temporal
     workflow evicted mid-step is, sets the values that were current before it back instead, where `reset` raises.
     """
-    applied = [] if _is_current_run(run_context) else list(context_values)
+    already_current = RUN_STEP_VALUES_VAR.get()
+    own = already_current if already_current is not None and already_current is context_values else None
+    if own is not None:
+        applied: list[tuple[ContextVar[Any], Any]] = []
+    else:
+        applied = list(context_values)
+        if isinstance(context_values, RunStepValues):
+            # The run's own values: mark the step as this run's, for scopes nested in it and for keeping its values.
+            context_values.applied = True
+            applied.append((RUN_STEP_VALUES_VAR, context_values))
     values = [*applied, (_CURRENT_RUN_CONTEXT, run_context)] if run_context is not None else applied
     entered = [(var, _value_before(var), var.set(value)) for var, value in values]
     try:
         yield
     finally:
-        if isinstance(context_values, list):
-            _keep_current_values(context_values)
+        # Only where the context still holds this run's values: not in another `Context` the step was closed in.
+        if (run_values := RUN_STEP_VALUES_VAR.get()) is not None and run_values is context_values:
+            _keep_current_values(run_values)
         for var, before, token in reversed(entered):
             _restore_context_var(var, before, token)
 
 
-def _is_current_run(run_context: RunContext[Any] | None) -> bool:
-    current = _CURRENT_RUN_CONTEXT.get()
-    if run_context is None or current is None:
-        return False
-    return current is run_context or (run_context.run_id is not None and current.run_id == run_context.run_id)
-
-
-def _keep_current_values(context_values: list[tuple[ContextVar[Any], Any]]) -> None:
+def _keep_current_values(context_values: RunStepValues) -> None:
     for index, (var, _) in enumerate(context_values):
         if (value := _value_before(var)) is not _NO_VALUE:
             context_values[index] = (var, value)

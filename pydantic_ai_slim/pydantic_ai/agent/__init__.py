@@ -90,8 +90,10 @@ from .._instructions import AgentInstructions, lowered_block_id
 from .._output import OutputToolset
 from .._run_context import (
     CURRENT_RUN_CONTEXT_VAR,
+    RUN_STEP_VALUES_VAR,
     ContextValues,
     RealtimeEventBuffer,
+    RunStepValues,
     check_realtime_durability,
     dispatch_event_stream,
     entered_in_run_step,
@@ -372,14 +374,14 @@ class _WrapRunHandoff:
     )
     """The context vars `wrap_run` and `before_run` set, to propagate to the caller's task."""
     body_context: contextvars.Context | None = None
-    step_values: list[tuple[ContextVar[Any], Any]] = dataclasses.field(
-        default_factory=list[tuple[ContextVar[Any], Any]]
-    )
-    """This run's `wrap_run` and `before_run` values, as its steps last left them, for the post-body lifecycle."""
     """The caller's context once the run body finished, to bring back into the `wrap_run` task."""
+    step_values: RunStepValues = dataclasses.field(default_factory=RunStepValues)
+    """This run's `wrap_run` and `before_run` values, as its steps last left them (see `run_step_scope`)."""
 
     async def do_run(self) -> AgentRunResult[Any]:
         with set_current_run_context(self.run_ctx):
+            # Carried into the caller's task with what `before_run` sets: which run's values that task holds.
+            RUN_STEP_VALUES_VAR.set(self.step_values)
             # A load from code in `before_run` takes effect on the run's first request.
             with capability_load_window(self.run_ctx.pending_messages):
                 await self.run_capability.before_run(self.run_ctx)
@@ -392,11 +394,21 @@ class _WrapRunHandoff:
         # The run body executes in the caller's task. Bring its latest ContextVar values back
         # into this wrapper task before running the post-body lifecycle, so error/after hooks and
         # the post-handler half of `wrap_run` observe state produced while the run was active.
+        # Whether the caller's task holds this run's latest values: its own, with no step of the run having had them
+        # applied over another run's, as for a run advanced on its own.
+        own_body = (
+            self.body_context is not None
+            and self.body_context.get(RUN_STEP_VALUES_VAR) is self.step_values
+            and not self.step_values.applied
+        )
         if self.body_context is not None:
-            _restore_body_context(self.body_context, self.wrap_context)
+            _restore_body_context(self.body_context, () if own_body else self.wrap_context)
         # The post-body lifecycle (`on_run_error`, `after_run` and the rest of `wrap_run`) is a step of this run, which
-        # this task runs to its end: this run's context is current for it, with the values its steps left current.
-        _set_context_vars(self.step_values)
+        # this task runs to its end: this run's context is current for it. Where the caller's task held this run's
+        # latest values as the body ended, those are the ones just restored, as without step scoping; otherwise it gets
+        # the values this run's steps last left current.
+        if not own_body:
+            _set_context_vars(self.step_values)
         CURRENT_RUN_CONTEXT_VAR.set(self.run_ctx)
         if self.run_error is not None:
             error = self.extract(self.run_error)
@@ -464,12 +476,13 @@ class _WrapRunHandoff:
                 run_error.__context__ = wrap_exc  # pragma: lax no cover
 
 
-def _step_context_values(wrap_context: ContextValues) -> list[tuple[ContextVar[Any], Any]]:
+def _step_context_values(wrap_context: ContextValues) -> RunStepValues:
     """The values `wrap_run` and `before_run` set, to apply again for each of the run's steps.
 
-    Without the current run context, which each step sets to the run's own explicitly (see `run_step_scope`).
+    Without the current run context, which each step sets to the run's own explicitly, or the marker of which run's
+    values are current, which `run_step_scope` sets (see there).
     """
-    return [(var, value) for var, value in wrap_context if var is not CURRENT_RUN_CONTEXT_VAR]
+    return [(var, value) for var, value in wrap_context if var not in (CURRENT_RUN_CONTEXT_VAR, RUN_STEP_VALUES_VAR)]
 
 
 def _restore_body_context(body_context: contextvars.Context, wrap_context: ContextValues) -> None:
@@ -477,10 +490,10 @@ def _restore_body_context(body_context: contextvars.Context, wrap_context: Conte
 
     Except the `user_id` binding: that task was started with this run's, and a run a post-body hook starts is for this
     run's user, not whichever the caller's task had bound. Nor the current run context, which `do_run` sets to the
-    run's own, or the variables `wrap_run` and `before_run` set: `do_run` sets those to the values this run's steps
-    last left current, while the caller's task can hold another run's.
+    run's own, or the marker of which run's values are current. Nor `wrap_context`'s variables, which the caller passes
+    when its task held another run's values as the body ended, and sets to this run's itself.
     """
-    skipped = {_run_user.USER_ID_VAR, CURRENT_RUN_CONTEXT_VAR, *(var for var, _ in wrap_context)}
+    skipped = {_run_user.USER_ID_VAR, CURRENT_RUN_CONTEXT_VAR, RUN_STEP_VALUES_VAR, *(var for var, _ in wrap_context)}
     for var in body_context:
         if var not in skipped:
             var.set(body_context[var])
@@ -553,7 +566,7 @@ async def _run_lifecycle_hooks(
 
     try:
         try:
-            handoff.step_values = _step_context_values(handoff.wrap_context)
+            handoff.step_values[:] = _step_context_values(handoff.wrap_context)
             yield _RunLifecycle(short_circuited=short_circuited, context_values=handoff.step_values)
         except BaseException as exc:
             handoff.run_error = handoff.extract(exc)

@@ -15,7 +15,7 @@ from typing import Any
 import pytest
 
 from pydantic_ai import Agent, AgentStreamEvent, ModelMessage, ModelRequestContext, ModelResponse, RunContext
-from pydantic_ai._run_context import get_current_run_context, run_step_scope
+from pydantic_ai._run_context import RunStepValues, get_current_run_context, run_step_scope
 from pydantic_ai.capabilities import AbstractCapability, ProcessHistory, RawToolArgs
 from pydantic_ai.capabilities.abstract import AgentNode, NodeResult, WrapNodeRunHandler, WrapRunHandler
 from pydantic_ai.messages import ToolCallPart
@@ -509,3 +509,38 @@ def test_a_step_closed_in_another_context_sets_what_was_current_before_back():
     assert closed_in.run(get_current_run_context) is None
     assert closed_in.run(STEP_VAR.get) is None
     assert closed_in.run(NO_DEFAULT_VAR.get) == 'A'
+
+
+async def test_each_step_sees_its_own_values_when_two_runs_share_a_run_id():
+    """Two live runs given the same `run_id`, advanced in turn from one task: each step still sees its own run's
+    `wrap_run` values, since which run's values are current isn't told by `run_id`."""
+    probe = StepProbe()
+    agent = build_step_agent(probe)
+    async with agent.iter('a', deps='A', run_id='shared') as run_a, agent.iter('b', deps='B', run_id='shared') as run_b:
+        runs: list[AgentRun[str, str]] = [run_a, run_b]
+        nodes: list[NodeResult[str]] = [run_a.next_node, run_b.next_node]
+        while not all(isinstance(node, End) for node in nodes):
+            for index, agent_run in enumerate(runs):
+                if not isinstance(node := nodes[index], End):
+                    nodes[index] = await agent_run.next(node)
+    assert {seen.deps for seen in probe.seen} == {'A', 'B'}
+    assert [seen for seen in probe.seen if seen.step_var != seen.deps] == []
+
+
+def test_a_step_closed_in_a_context_without_its_runs_values_keeps_none_of_that_contexts_values():
+    """A step closed in a `Context` that doesn't hold its run's values leaves the run's kept values as they were."""
+    run_context = RunContext(deps=None, model=TestModel(), usage=RunUsage())
+    run_values = RunStepValues([(STEP_VAR, 'A')])
+    step = run_step_scope(run_context, run_values)
+    entered_in = copy_context()
+    entered_in.run(step.__enter__)
+    entered_in.run(STEP_VAR.set, 'changed')
+    copy_context().run(step.__exit__, None, None, None)
+    assert run_values == [(STEP_VAR, 'A')]
+
+    step = run_step_scope(run_context, run_values)
+    entered_in = copy_context()
+    entered_in.run(step.__enter__)
+    entered_in.run(STEP_VAR.set, 'changed')
+    entered_in.run(step.__exit__, None, None, None)
+    assert run_values == [(STEP_VAR, 'changed')]
