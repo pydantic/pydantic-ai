@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import inspect
 from abc import ABC, abstractmethod
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from functools import cache
 from typing import Any, Generic, Literal, Protocol, TypeVar, cast
 
@@ -178,9 +178,13 @@ class CallableOperationBackend(DurableOperationBackend[ConfigT]):
         body: Callable[[], Awaitable[object]],
         cache_key: tuple[object, ...],
         config: ConfigT,
-        args_as_sent: Mapping[str, Any] | None = None,
     ) -> object:
         """Execute `body` as one named durable unit.
+
+        An override that also declares `args_as_sent: Mapping[str, Any] | None = None` is passed, for a tool call,
+        its arguments as the model or a dispatcher such as Code Mode sent them, before validation filled in defaults,
+        so a journal engine can tell a replayed call that differs from the one it recorded. They can hold secrets,
+        so store a digest of them, not the arguments.
 
         Args:
             operation_id: Typed identity of the semantic operation.
@@ -188,10 +192,6 @@ class CallableOperationBackend(DurableOperationBackend[ConfigT]):
             body: Encoded semantic operation body.
             cache_key: Opaque hash inputs for engines that identify cached work by hash.
             config: Engine-specific durable unit configuration.
-            args_as_sent: For a tool call, its arguments as the model or a dispatcher such as Code Mode sent them,
-                before validation filled in defaults, so a journal engine can tell a replayed call that differs
-                from the one it recorded. They can hold secrets, so store a digest of them, not the arguments.
-                Passed only to an override that declares it.
         """
         ...
 
