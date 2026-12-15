@@ -32,7 +32,7 @@ from pydantic_ai.workspaces import LocalWorkspaceBackend, Workspace, WorkspaceBa
 from pydantic_ai_harness.bubblewrap_sandbox import BubblewrapWorkspace
 from pydantic_ai_harness.coder import Coder
 from pydantic_ai_harness.guardrails import ToolGuardrail
-from pydantic_ai_harness.permissions import Permissions
+from pydantic_ai_harness.permissions import PermissionRule, Permissions
 from pydantic_ai_pax.cli.command_context import CommandContext
 from pydantic_ai_pax.config import PluginSettings, Settings, resolve_settings
 from pydantic_ai_pax.config.builtins import STOCK_PLUGINS
@@ -542,6 +542,25 @@ class TestIPythonCodeModeBehavior:
             assert isinstance(ended.error, UserError)
             assert '/permissions full' in str(ended.error)
             assert 'read-only' in str(ended.error)
+        finally:
+            await shell.close('exit')
+
+    async def test_managed_rules_refuse_ipython_backend_under_full_permissions(self, tmp_path: Path) -> None:
+        """A cell runs on the host unchecked, so it could get past a managed deny: the backend is refused."""
+        script = _ScriptedRunner({'go': ['1 + 1']})
+        shell = _make_shell(
+            tmp_path,
+            Agent(script.model()),
+            code_mode=True,
+            backend='ipython',
+            permissions='full',
+            plugins=(Permissions[None]('full', managed_rules=[PermissionRule('deny', command='rm')]),),
+        )
+        try:
+            ended = await shell.run_turn(TurnStart(text='go'), headless=True)
+            assert ended.outcome == 'failed'
+            assert isinstance(ended.error, UserError)
+            assert 'managed permission rules' in str(ended.error)
         finally:
             await shell.close('exit')
 

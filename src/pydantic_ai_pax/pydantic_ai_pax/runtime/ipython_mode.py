@@ -139,12 +139,21 @@ def _require_full_permissions(
     permissions: Sequence[Permissions[AgentDepsT]],
     permission_mode: Callable[[], PermissionMode] | None,
 ) -> None:
-    """Refuse IPython execution unless every active permission check allows `full` access."""
+    """Refuse IPython execution unless every active permission check allows `full` access with no managed rules.
+
+    A cell's code runs on the host unchecked, so it could do what a managed rule denies or asks about.
+    """
     if permission_mode is not None and (mode := permission_mode()) != 'full':
         _refuse_permissions(mode)
     for permission in permissions:
         if (mode := permission.mode_for(ctx)) != 'full':
             _refuse_permissions(mode)
+        if permission.managed_rules:
+            raise UserError(
+                'IPython code mode (`run.code_mode_backend = "ipython"`) runs full CPython on this machine without '
+                "tool permission checks, so it's refused while your organization's managed permission rules apply. "
+                'Switch back with `/set run.code_mode_backend monty`.'
+            )
 
 
 @dataclass(kw_only=True)
