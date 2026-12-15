@@ -655,8 +655,7 @@ run right away instead of queueing:
 - Menus and pickers (typed without further arguments): `/set`, `/settings`,
   `/system_prompt`, `/model`, `/model add`, `/model decision`, `/model settings`,
   `/model chains`, `/accounts`, `/tasks`, `/keys`, `/login`, `/resume`,
-  `/auto-compact`, and the `/google_workspace`, `/grain`, and `/pylon` settings
-  menus.
+  `/auto-compact`, and the `/google_workspace` settings menu.
 - Read-only status commands: `/help` (with or without arguments), `/usage`,
   `/cost`, `/forks`, `/cd`, `/workspace`, `/trust`, `/project` (and
   `/project list`), `/workspaces` (and `/workspaces list`), and bare sign-in
