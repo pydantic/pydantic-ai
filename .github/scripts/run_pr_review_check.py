@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import json
 import os
 import re
@@ -180,6 +181,36 @@ def build_prompt(
     return prompt
 
 
+# A finding that says a Python file doesn't parse. Models on the review chain have quoted text that isn't in the file,
+# such as `mat'...'` for `match=f'...'`, and reported it as a syntax error.
+SYNTAX_ERROR_CLAIM = re.compile(
+    r'\bsyntax\s*error\b|\binvalid\s+(python\s+)?syntax\b|\bis\s+(not\s+valid|invalid)\s+python\b', re.I
+)
+
+
+def parses(head: Path, path: str) -> bool:
+    """Whether the head's copy of a Python file parses on this runner's Python."""
+    file = head / path
+    if not path.endswith(('.py', '.pyi')) or file.is_symlink() or not file.is_file():
+        return False
+    try:
+        ast.parse(file.read_bytes(), filename=path)
+    except (SyntaxError, ValueError):
+        # Syntax newer than this runner's Python fails too, so such a file keeps its finding.
+        return False
+    return True
+
+
+def false_syntax_error(finding: ReviewFinding, head: Path | None) -> bool:
+    """A finding on the head's side that reports a syntax error in a Python file that parses."""
+    return (
+        head is not None
+        and finding.side == 'RIGHT'
+        and SYNTAX_ERROR_CLAIM.search(finding.body) is not None
+        and parses(head, finding.path)
+    )
+
+
 def check_result(
     check: ReviewCheck,
     files: list[str],
@@ -187,6 +218,7 @@ def check_result(
     usage: Usage,
     *,
     changed: Mapping[str, frozenset[tuple[str, int]]],
+    head: Path | None = None,
 ) -> tuple[CheckResult, str]:
     """Validate the model's result; a spent budget is an incomplete review, never a crash."""
     outcome: Literal['COMPLETE', 'INCOMPLETE'] = 'INCOMPLETE'
@@ -212,10 +244,14 @@ def check_result(
         else:
             # The result artifact is public, and a finding on a line the pull request did not change can describe a
             # weakness it did not add. A finding on a file outside this check is misplaced. Only the severity of
-            # either leaves this job, so the publisher can fail a blocking one.
+            # either leaves this job, so the publisher can fail a blocking one. So does a syntax error reported in a
+            # Python file that parses, which the model misread.
             # The labeler reports areas, never findings.
             for finding in [] if check.name == AREA_LABELER.name else result.findings:
-                if finding.path in files and (finding.side, finding.line) in changed.get(finding.path, frozenset()):
+                in_scope = finding.path in files and (finding.side, finding.line) in changed.get(
+                    finding.path, frozenset()
+                )
+                if in_scope and not false_syntax_error(finding, head):
                     findings.append(finding)
                 else:
                     dropped[finding.severity] += 1
@@ -313,7 +349,7 @@ def main() -> None:
             configured_chain=env.get('PR_REVIEW_MODEL_CHAIN', ''),
             restart_errors=RESTART_ERRORS,
             # A rejected answer hands the review to the next link; the last link's answer fails it below.
-            validate=lambda served: check_result(check, files, stream, served, changed=changed),
+            validate=lambda served: check_result(check, files, stream, served, changed=changed, head=head),
             # An answer that fails the schema first gets one correction turn on its own link, in the rest of the budget.
             correct=correction_runner(CORRECTION, cwd=workspace, deadline=deadline),
         )
@@ -325,7 +361,7 @@ def main() -> None:
             'pr_review_checks.cache_read_tokens': usage.tokens_by_kind['cache.read'],
             'pr_review_checks.seconds': usage.seconds,
         }
-        result, private_report = check_result(check, files, stream, usage, changed=changed)
+        result, private_report = check_result(check, files, stream, usage, changed=changed, head=head)
         values |= {
             'pr_review_checks.outcome': result.outcome,
             'pr_review_checks.findings': len(result.findings),
@@ -361,7 +397,8 @@ def main() -> None:
     (output / f'{check.name}.json').write_text(result.model_dump_json(), encoding='utf-8')
     print(
         f'{check.name}: {result.outcome}, {len(result.findings)} findings, '
-        f'{sum(result.dropped.values())} dropped outside its files or the changed lines, {usage.steps} steps, '
+        f'{sum(result.dropped.values())} dropped (outside its files or the changed lines, or a syntax error the file '
+        f'does not have), {usage.steps} steps, '
         f'{usage.tokens:,} tokens, {usage.seconds} s'
     )
 
