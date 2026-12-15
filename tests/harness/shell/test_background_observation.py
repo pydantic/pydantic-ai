@@ -10,13 +10,13 @@ import sys
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
-from typing import Literal, NoReturn, cast
+from typing import Literal, NoReturn
 
 import anyio
 import pytest
 from pydantic import TypeAdapter
 
-from pydantic_ai import Agent, ModelMessage, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
+from pydantic_ai import Agent, ModelMessage, ModelResponse, TextPart, ToolCallPart
 from pydantic_ai.capabilities import AbstractCapability, LocalWorkspace, WrapRunHandler, on_event
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import CapabilityEvent
@@ -44,7 +44,6 @@ from pydantic_ai_harness.shell import (
     ShellJobWatcher,
     ShellToolset,
 )
-from pydantic_ai_harness.shell._jobs import Job
 
 from ..._timeouts import READINESS_WAIT_TIMEOUT
 from .._recording_durability import RecordingDurability
@@ -1271,14 +1270,14 @@ class TestShellJobWatcherAndReports:
             if len(messages) == 1:
                 return ModelResponse(parts=[ToolCallPart('start_command', {'command': 'sleep 30'}, tool_call_id='s')])
             if len(messages) == 3:
-                started = str(cast(ToolReturnPart, messages[-1].parts[0]).content)
+                started = _tool_return_text(messages, 'start_command')
                 outputs.append(started)
                 command_id = re.search(r'[0-9a-f]{32}', started)
                 assert command_id is not None
                 return ModelResponse(
                     parts=[ToolCallPart('stop_command', {'command_id': command_id.group()}, tool_call_id='x')]
                 )
-            outputs.append(str(cast(ToolReturnPart, messages[-1].parts[0]).content))
+            outputs.append(_tool_return_text(messages, 'stop_command'))
             return ModelResponse(parts=[TextPart('done')])
 
         agent = Agent(streamed(respond), capabilities=[Shell(working_dir=tmp_path, denied_commands=[]), recorder])
@@ -1286,36 +1285,27 @@ class TestShellJobWatcherAndReports:
         assert len(outputs) == 2 and 'stopped' in outputs[1].lower()
         assert recorder.backgrounded == [] and recorder.collected == []
 
-    async def test_background_job_that_already_exited_is_not_announced(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    async def test_background_job_that_already_exited_is_not_announced(self) -> None:
         """Not a VCR test: a background `shell` job whose exit the call already read is settled, so it gets no notice."""
-
-        # The call's own status read already sees the command's exit, as it does for a fast command.
-        async def read_after_exit(job: Job) -> tuple[str | None, int | None]:
-            return f'{{"pid": {job.pid}, "exit_code": 0}}', 0
-
-        monkeypatch.setattr(Job, 'read_status', read_after_exit)
+        backend = _WindowsWorkspaceBackend()
+        # The job has already published its exit when the call reads its status, as a fast command does.
+        backend.status = b'{"pid": 42, "exit_code": 0}'
         recorder = _RecordingEvents()
         watcher = ShellJobWatcher(conversation_id=lambda: 'conv-a', can_wake=lambda: True, wake=lambda: None)
 
         def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             if len(messages) == 1:
                 return ModelResponse(
-                    parts=[ToolCallPart('shell', {'command': 'true', 'mode': 'background'}, tool_call_id='bg')]
+                    parts=[ToolCallPart('shell', {'command': 'exit 0', 'mode': 'background'}, tool_call_id='bg')]
                 )
             return ModelResponse(parts=[TextPart('done')])
 
         agent = Agent(
             streamed(respond),
-            capabilities=[
-                Shell(working_dir=tmp_path, denied_commands=[], tools=['shell']),
-                watcher.reports(),
-                recorder,
-            ],
+            capabilities=[Shell(denied_commands=[], tools=['shell']), watcher.reports(), recorder],
         )
         async with watcher.opened():
-            result = await agent.run('run it', conversation_id='conv-a')
+            result = await agent.run('run it', workspace=backend, conversation_id='conv-a')
             assert not watcher.busy('conv-a')
         assert recorder.backgrounded == []
         assert _job_notices(result.all_messages()) == []
