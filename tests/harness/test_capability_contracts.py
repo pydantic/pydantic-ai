@@ -35,6 +35,7 @@ from pydantic_ai.messages import (
     Authority,
     CapabilityInstructionSource,
     CapabilityPart,
+    CapabilitySource,
     InstructionBaselinePart,
     InstructionCapabilityPart,
     InstructionDeltaPart,
@@ -719,6 +720,16 @@ def test_pending_calls_backfill() -> None:
     assert len(pending) == 7, pending
 
 
+def test_effective_authority_reads_an_instruction_delta_from_its_source() -> None:
+    """Not a VCR test: the helper reads a part's fields, with no provider request."""
+    delta = InstructionDeltaPart(
+        id=InstructionId(CapabilityInstructionSource('notes')),
+        content='Noted.',
+        source=CapabilitySource('notes', authority='user'),
+    )
+    assert effective_authority(delta) == 'user'
+
+
 @pytest.mark.parametrize('name', _cases(DECLARES_STREAMS))
 def test_a_capability_declares_its_streams(name: str) -> None:
     declared = CASES[name].streams is not None
@@ -776,7 +787,7 @@ def effective_authority(part: ModelRequestPart) -> Authority:
         asked: Authority = 'operator' if part.rendering.voice == 'instruction' else 'none'
         return min(asked, part.source.authority, key=AUTHORITY_RANK.__getitem__)
     if isinstance(part, InstructionDeltaPart):
-        return part.authority
+        return part.source.authority
     if isinstance(part, (SystemPromptPart, InstructionBaselinePart, ModelSettingsDeltaPart)):
         return 'operator'
     if isinstance(part, UserPromptPart):
