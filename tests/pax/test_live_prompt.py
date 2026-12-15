@@ -499,6 +499,41 @@ async def test_interrupt_and_transcript_keys_pass_a_pending_image_paste(
         assert live.images.resolve(live.buffer.text) == ('a', [image])
 
 
+async def test_escape_on_an_edited_queued_prompt_waits_for_a_pending_image_paste(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Esc on a queued prompt being edited ends the edit, not the turn: it waits, so the image skips the draft it restores.
+
+    Not a VCR test: key handling during a paste is local and sends no model request.
+    """
+    async with editor() as (live, _, _):
+        image = BinaryContent(data=b'png', media_type='image/png')
+        release = _slow_clipboard(monkeypatch, image)
+        started = anyio.Event()
+
+        async def operation() -> None:
+            started.set()
+            await anyio.sleep_forever()
+
+        try:
+            async with anyio.create_task_group() as tasks:
+                tasks.start_soon(live.interrupts.run, operation())
+                await started.wait()
+                live.submit('queued')
+                live.buffer.replace('draft')
+                live.edit_queue_entry(live.queued_prompts()[0])
+                live.feed('ctrl-v')
+                live.feed('escape')
+                release.set()
+                await _pasted(live)
+                assert live.queued_messages == ('queued',)
+                assert live.buffer.text == 'draft'
+                assert live.interrupts.active
+                tasks.cancel_scope.cancel()
+        finally:
+            release.set()
+
+
 async def test_idle_interrupt_keys_wait_for_a_pending_image_paste(monkeypatch: pytest.MonkeyPatch) -> None:
     """With no turn to interrupt, Esc and Ctrl+C keep their place after the paste, as they did before.
 

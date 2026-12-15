@@ -496,12 +496,23 @@ class LivePrompt:
                 self.feed(key, data)
         self.paint()
 
+    def _interrupts_turn(self) -> bool:
+        """Whether Ctrl+C or Esc now cancels the running turn, with no edit or open overlay to take the key first."""
+        return (
+            self.interrupts.active
+            and self._editing is None
+            and self.calibration.test is None
+            and not self.delivery.active
+            and not self.queue_panel.open
+            and not (self.questions.focused or self.questions.routing)
+        )
+
     def _held_by_paste(self, key: str, data: str) -> bool:
         """Hold a key typed while a paste reads its images; transcript keys and an interrupt of running work pass."""
         if (
             self._pasted_keys is None
             or key in TRANSCRIPT_KEYS
-            or (key in ('ctrl-c', 'escape') and self.interrupts.active)
+            or (key in ('ctrl-c', 'escape') and self._interrupts_turn())
         ):
             return False
         self._pasted_keys.append((key, data))
