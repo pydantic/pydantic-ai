@@ -3845,6 +3845,7 @@ class TestClampOversizedMessages:
         assert part.tool_call_id == 'c1'
 
     async def test_typed_tool_call_subclasses_keep_their_args_shape(self):
+        """Not a VCR test: it pins typed-args shapes and fallback branches that no recorded exchange produces."""
         # Typed subclasses narrow `args` to a shape that `ModelMessagesTypeAdapter` validates when
         # persisted history is restored (e.g. `StepPersistence` resume); the `_clamped` object would
         # fail that, so only the strings in their args are clamped. A call cut off mid-stream has
@@ -3896,6 +3897,8 @@ class TestClampOversizedMessages:
         assert ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json(result)) == result
 
     async def test_typed_call_whose_strings_cut_into_an_invalid_shape_is_left_as_is(self):
+        """Not a VCR test: it pins typed-args shapes and fallback branches that no recorded exchange produces."""
+
         class CodeArgs(TypedDict):
             code: Annotated[str, Field(min_length=3_000)]
 
@@ -6845,7 +6848,10 @@ async def test_compaction_keeps_earlier_request_only_edits(inject_first: bool, c
 
 
 async def test_clamp_keeps_history_clamped_when_the_request_holds_copies():
-    """An earlier hook that copies the responses and adds a request-only message: both views are clamped."""
+    """An earlier hook that copies the responses and adds a request-only message: both views are clamped.
+
+    Not a VCR test: what is pinned is the run's stored history next to the request, which a cassette doesn't record.
+    """
 
     class CopyAndInject(AbstractCapability[object]):
         async def before_model_request(
@@ -6937,6 +6943,9 @@ async def test_clamped_call_keeps_its_pairing_and_a_stable_openai_wire(allow_mod
 
     The clamped call loses its item ID, as the API would use its stored copy, while its `call_id` and the other
     call's item are kept; after a restore and an appended turn the earlier input is sent unchanged.
+
+    Not a VCR test: it compares the outbound `input` across two runs and a restore to show a stable prefix, which
+    a frozen cassette can't show.
     """
     reply = ResponseOutputMessage(
         id='msg_1',
@@ -6962,7 +6971,11 @@ async def test_clamped_call_keeps_its_pairing_and_a_stable_openai_wire(allow_mod
 
 @pytest.mark.skipif(not anthropic_imports(), reason='anthropic not installed')
 async def test_clamped_call_keeps_its_pairing_and_a_stable_anthropic_wire(allow_model_requests: None):
-    """The same through Anthropic: `tool_use` and `tool_result` stay paired and the earlier messages unchanged."""
+    """The same through Anthropic: `tool_use` and `tool_result` stay paired and the earlier messages unchanged.
+
+    Not a VCR test: it compares the outbound `messages` across two runs and a restore to show a stable prefix,
+    which a frozen cassette can't show.
+    """
     usage = BetaUsage(input_tokens=1, output_tokens=1)
     reply = completion_message([BetaTextBlock(text='done', type='text')], usage)
     client = MockAnthropic.create_mock([reply, reply])
