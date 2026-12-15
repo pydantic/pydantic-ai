@@ -598,3 +598,18 @@ class Redraw:
 def test_key_sign_in_without_a_key_uses_the_conventional_name() -> None:
     """Not a VCR test: a settings property makes no model request."""
     assert DayAISettings(auth='key').key_name == 'DAY_AI_ACCESS_TOKEN'
+
+
+async def test_key_sign_in_chosen_in_the_menu_keeps_its_key_from_being_renamed(tmp_path: Path) -> None:
+    """Not a VCR test: settings and `/keys` make no model request."""
+    api_keys.save_key(name='DAY_AI_ACCESS_TOKEN', value='saved')
+    shell = Shell(tmp_path)
+    await shell.loader.enable('day_ai')
+    source = DayAISource(shell.host())
+    [auth, _] = source.rows()
+    source.apply(auth, 'browser')
+    source.apply(auth, 'key')
+    assert shell.saved()['key'] == {'name': 'DAY_AI_ACCESS_TOKEN'}
+    with pytest.raises(ValueError, match='day_ai'):
+        api_keys.rename_key(name='DAY_AI_ACCESS_TOKEN', new_name='OTHER', store=shell.store)
+    await shell.loader.close('exit')

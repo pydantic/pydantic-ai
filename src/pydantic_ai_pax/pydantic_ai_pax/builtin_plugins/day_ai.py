@@ -14,7 +14,7 @@ The sign-in runs only from that menu or `/day-ai login`, never while loading or 
 from collections.abc import Sequence
 from dataclasses import replace
 from functools import partial
-from typing import Generic, Literal
+from typing import Generic, Literal, cast
 
 from anyio import to_thread
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -62,15 +62,24 @@ class DayAISettings(BaseModel):
         default='browser', description="'browser' (the default) for browser sign-in, or the saved API key `key`."
     )
     key: KeyReference | None = Field(
-        default=None, description=f'The saved API key in /keys to connect with; `None` means {KEY_NAME}.'
+        default=None, description='The saved API key in /keys to connect with; always set with key sign-in.'
     )
     include_instructions: bool = Field(default=True, description="Forward the server's instructions to the agent.")
 
     @model_validator(mode='before')
     @classmethod
     def _older_auth(cls, data: object) -> object:
-        """Earlier builds saved `oauth`, `null` for an automatic choice, or the key's reference as `auth`."""
-        return older_auth(data, values={'oauth': 'browser', None: 'browser'}, key='key')
+        """Earlier builds saved `oauth`, `null` for an automatic choice, or the key's reference as `auth`.
+
+        Key sign-in always saves a reference, `DAY_AI_ACCESS_TOKEN` unless one is chosen, so `/keys` refuses to rename it.
+        """
+        data = older_auth(data, values={'oauth': 'browser', None: 'browser'}, key='key')
+        if not isinstance(data, dict):  # pragma: no cover -- settings are always JSON objects.
+            return data
+        saved = cast(dict[str, object], data)
+        if saved.get('auth') == 'key' and saved.get('key') is None:
+            return {**saved, 'key': {'name': KEY_NAME}}
+        return saved
 
     @property
     def key_name(self) -> str:
