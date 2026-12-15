@@ -286,7 +286,7 @@ async def test_start_stop_restart_logs_and_agent_use(tmp_path: Path) -> None:
     assert result.output == 'success (no tool calls)'
 
     logs = await run('/mcp logs local 50')
-    assert 'server booted' in logs and '[clai] started with 1 tools' in logs and '[clai] stopped' in logs
+    assert 'server booted' in logs and '[pax] started with 1 tools' in logs and '[pax] stopped' in logs
     assert logs.count('\n') <= 51
     assert len((await run('/mcp logs local 1')).splitlines()) == 2
     assert (
@@ -665,7 +665,7 @@ async def test_removing_a_server_removes_its_log(tmp_path: Path) -> None:
     store.put('local', StdioServer(type='stdio', command=sys.executable))
     await anyio.to_thread.run_sync(servers.log, 'local', 'café ✓')
     log = servers.log_path('local')
-    assert log.read_text(encoding='utf-8').endswith('[clai] café ✓\n')
+    assert log.read_text(encoding='utf-8').endswith('[pax] café ✓\n')
     await servers.remove('local')
     assert not log.exists()
 

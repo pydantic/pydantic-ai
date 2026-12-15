@@ -106,6 +106,7 @@ from pydantic_ai_pax.runtime.processes import git_executable
 from pydantic_ai_pax.runtime.project_identity import ProjectIdentity, git_checkout, project_identity
 from pydantic_ai_pax.runtime.project_instructions import ProjectInstructions
 from pydantic_ai_pax.runtime.repl_state import ReplStates
+from pydantic_ai_pax.runtime.saved_metadata import saved_metadata
 from pydantic_ai_pax.runtime.sessions_db import is_lock_error
 from pydantic_ai_pax.runtime.task_prompts import TASK_PROMPT, TaskPrompt
 from pydantic_ai_pax.runtime.workspace_trust import (
@@ -123,8 +124,10 @@ from pydantic_ai_pax.ui import telemetry
 DepsT = TypeVar('DepsT')
 OutputT = TypeVar('OutputT')
 
-STEERING = 'clai2_steering'
+STEERING = 'pax_steering'
 """Request metadata marking the user's steering message, so a UI can tell it from input a capability enqueues."""
+FORMER_STEERING = 'clai2_steering'
+"""`STEERING` in histories saved before the `pax_` name."""
 _CURRENT_SESSION_ID: ContextVar[str | None] = ContextVar('pax_session_id', default=None)
 
 
@@ -2882,7 +2885,7 @@ class Session(Generic[DepsT, OutputT]):
         return [
             _steering_text(part)
             for request in (*self._pending_steering, *queued)
-            if isinstance(request, ModelRequest) and (request.metadata or {}).get(STEERING)
+            if isinstance(request, ModelRequest) and saved_metadata(request.metadata, STEERING, FORMER_STEERING)
             for part in request.parts
             if isinstance(part, UserPromptPart)
         ]

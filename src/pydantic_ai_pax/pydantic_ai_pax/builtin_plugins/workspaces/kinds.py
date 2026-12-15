@@ -39,7 +39,7 @@ class WorktreeKind(BaseModel):
         ),
     )
     branch_prefix: str = Field(
-        default='clai-',
+        default='pax-',
         pattern=r'^[A-Za-z0-9][A-Za-z0-9._/-]{0,63}$',
         description="Each workspace's new branch is this prefix and the workspace's ID.",
     )

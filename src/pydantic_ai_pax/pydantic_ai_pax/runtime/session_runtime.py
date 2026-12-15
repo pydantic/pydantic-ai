@@ -632,15 +632,15 @@ def create_shell(
             menu=lambda: settings_menu(context, keys=(PERMISSIONS,), title='Permissions'),
         )
     )
-    commands.register(
-        Command(
-            name='system_prompt',
-            description='View the system prompt and edit your own instructions, sent after the built-in ones',
-            handler=lambda args: system_prompt_command(context, args, history=lambda: session.messages),
-            during_turn=True,
-            menu=lambda: system_prompt_menu(context, history=lambda: session.messages),
-        )
+    system_prompt = Command(
+        name='system-prompt',
+        description='View the system prompt and edit your own instructions, sent after the built-in ones',
+        handler=lambda args: system_prompt_command(context, args, history=lambda: session.messages),
+        during_turn=True,
+        menu=lambda: system_prompt_menu(context, history=lambda: session.messages),
     )
+    commands.register(system_prompt)
+    commands.register(replace(system_prompt, name='system_prompt', description='Deprecated: use /system-prompt'))
     commands.register(
         Command(
             name='model',
@@ -914,7 +914,7 @@ def create_shell(
     commands.register(
         Command(
             name='fork',
-            description='Fork this session from a chosen point, or run a copy in the background: /fork [@model] PROMPT',
+            description='Fork this session from a chosen point, or run a copy in the background: /fork [$model] PROMPT',
             handler=shell.forks.fork_command,
             complete=shell.forks.complete,
             raw=True,
@@ -1407,6 +1407,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             fire=self.loader.fire,
             models=self.context.store.models,
             branch=lambda: fork_conversation(self.session),
+            model_word=self._fork_model,
         )
         self.sessions.quiet = self.forks.quiet
         self.session.on_setup_error = self.capability_failed
@@ -1489,6 +1490,20 @@ class SessionRuntime(Generic[DepsT, OutputT]):
     def capability_failed(self, error: CapabilitySetupError) -> None:
         """Report that a failing settings-built capability is left out of later turns."""
         self.console.print(self.loader.suspend(error), style=theme.color(theme.WARNING), markup=False)
+
+    async def _fork_model(self, word: str) -> str | None:
+        """The model a `/fork $MODEL` word names, resolved as in a prompt; `/fork` has no `+EFFORT`."""
+        found = await parse_prompt_overrides(
+            word,
+            session_model=self.session.model or _model_label(self.agent),
+            expand_model=self.session.expand_model,
+            resolve_model=self.session.resolve_model,
+            settings_model=self.context.settings_model,
+            known_models=lambda: (*self.context.models(), *self.context.plugin_models()),
+        )
+        if found.effort is not None:
+            raise ValueError("/fork takes no +EFFORT: a fork runs at its model's saved effort.")
+        return found.model
 
     async def fork_session(self, model: str | None, history: Sequence[ModelMessage]) -> Session[DepsT, OutputT]:
         """A separately saved session configured like the foreground one, seeded with `history`."""

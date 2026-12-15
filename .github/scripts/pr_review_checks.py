@@ -106,7 +106,7 @@ SPECIALIST_CHECKS: tuple[SpecialistCheck, ...] = (
             r'|src/pydantic_ai_harness/pydantic_ai_harness/experimental/acp/.*'
             r'|src/pydantic_ai_pax/(web-ui/.*|pydantic_ai_pax/builtin_plugins/web/.*|pydantic_ai_pax/cli/(web|acp)\.py'
             r'|pydantic_ai_pax/runtime/live_registry\.py'
-            r'|clai2_web_README\.md|scripts/check_web_assets\.py)'
+            r'|WEB_UI\.md|scripts/check_web_assets\.py)'
             r'|docs/(ui/.*|input\.md|web\.md|harness/(pax|acp)\.md)'
             r'|tests/(test_vercel_ai|test_ag_ui|test_ui|test_ui_web)\.py|tests/pax/(test_web[^/]*\.py|browser/.*)'
         ),
