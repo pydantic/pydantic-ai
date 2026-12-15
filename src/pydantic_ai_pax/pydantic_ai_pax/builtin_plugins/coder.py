@@ -37,7 +37,7 @@ from pydantic_ai.exceptions import UserError
 from pydantic_ai.models import Model, ModelResolutionContext
 from pydantic_ai.tools import RunContext
 from pydantic_ai.workspaces import Workspace
-from pydantic_ai_harness.coder import Coder
+from pydantic_ai_harness.coder import MAX_IMAGE_SIDE, Coder
 from pydantic_ai_harness.file_system import FileSystem
 from pydantic_ai_harness.repo_context import RepoContext
 from pydantic_ai_harness.report_stale_files import ReportStaleFiles
@@ -64,7 +64,7 @@ from pydantic_ai_pax.plugins import (
     TurnEnd,
     TurnStart,
 )
-from pydantic_ai_pax.plugins.menus import FieldRow, ModelFieldSource, SettingsMenu
+from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, ModelFieldSource, SettingsMenu
 from pydantic_ai_pax.runtime.session import (
     LocalBackend,
     ModelDefaults,
@@ -303,6 +303,18 @@ class CoderSettings(BaseModel):
         return list(dict.fromkeys(libraries))
 
 
+def _description(key: str) -> str:
+    return CoderSettings.model_fields[key].description or ''
+
+
+_INSTRUCTIONS = FieldRow(
+    key='instructions',
+    label='Instructions',
+    description=f'{_description("instructions")}\nChoosing it opens a text editor.',
+    default='',
+)
+
+
 class CoderSource(ModelFieldSource[CoderSettings], Generic[DepsT]):
     """File access and delegation settings, saved through the same validated model."""
 
@@ -316,27 +328,14 @@ class CoderSource(ModelFieldSource[CoderSettings], Generic[DepsT]):
         settings = self.settings
         folders, disabled = settings.agent_folders, settings.disabled_skills
         return (
-            FieldRow(
-                key='unrestricted_filesystem',
-                label='Unrestricted filesystem',
-                description=CoderSettings.model_fields['unrestricted_filesystem'].description or '',
-                default='false',
-                choices=('true', 'false'),
-                allow_custom=False,
-            ),
-            FieldRow(
-                key='sub_agents',
-                label='Sub-agents',
-                description='Enable delegation.',
-                default='true',
-                choices=('true', 'false'),
-                allow_custom=False,
-            ),
+            self._toggle('unrestricted_filesystem', 'Unrestricted filesystem'),
+            self._toggle('sub_agents', 'Sub-agents', 'Enable delegation.'),
+            self._toggle('task_control', 'Task control'),
             FieldRow(
                 key='agent_folders',
                 label='Agent folders',
                 description='Manage sub-agent definition folders.\nChoosing it opens the folder list.\nAn empty list turns disk agents off.',
-                default='[]',
+                default=self._default('agent_folders'),
                 choice_labels={
                     '[]': 'None (off)',
                     **({json.dumps(folders): f'{len(folders)} selected'} if folders else {}),
@@ -345,14 +344,14 @@ class CoderSource(ModelFieldSource[CoderSettings], Generic[DepsT]):
             FieldRow(
                 key='skill_folders',
                 label='Skill folders',
-                description=CoderSettings.model_fields['skill_folders'].description or '',
-                default=json.dumps(DEFAULT_SKILL_FOLDERS),
+                description=_description('skill_folders'),
+                default=self._default('skill_folders'),
             ),
             FieldRow(
                 key='disabled_skills',
                 label='Skills',
                 description='Turn each skill on or off.\nChoosing it opens the skill list.',
-                default='[]',
+                default=self._default('disabled_skills'),
                 choice_labels={
                     '[]': 'All on',
                     **({json.dumps(disabled): f'{len(disabled)} off'} if disabled else {}),
@@ -361,50 +360,65 @@ class CoderSource(ModelFieldSource[CoderSettings], Generic[DepsT]):
             FieldRow(
                 key='sub_agent_models',
                 label='Sub-agent models',
-                description=CoderSettings.model_fields['sub_agent_models'].description or '',
-                default='{}',
+                description=_description('sub_agent_models'),
+                default=self._default('sub_agent_models'),
             ),
-            FieldRow(
-                key='review_agent',
-                label='Review specialist',
-                description=CoderSettings.model_fields['review_agent'].description or '',
-                default='false',
-                choices=('true', 'false'),
-                allow_custom=False,
-            ),
-            FieldRow(
-                key='require_verification',
-                label='Require verification',
-                description=CoderSettings.model_fields['require_verification'].description or '',
-                default='false',
-                choices=('true', 'false'),
-                allow_custom=False,
-            ),
-            FieldRow(
-                key='conversation_search',
-                label='Conversation search',
-                description=CoderSettings.model_fields['conversation_search'].description or '',
-                default='true',
-                choices=('true', 'false'),
-                allow_custom=False,
-            ),
-            FieldRow(
-                key='cache_notices',
-                label='Cache notices',
-                description=CoderSettings.model_fields['cache_notices'].description or '',
-                default='true',
-                choices=('true', 'false'),
-                allow_custom=False,
-            ),
-            FieldRow(
-                key='report_stale_files',
-                label='Stale file notices',
-                description=CoderSettings.model_fields['report_stale_files'].description or '',
-                default='false',
-                choices=('true', 'false'),
-                allow_custom=False,
-            ),
+            self._toggle('review_agent', 'Review specialist'),
+            self._toggle('require_verification', 'Require verification'),
+            self._toggle('conversation_search', 'Conversation search'),
+            self._toggle('cache_notices', 'Cache notices'),
+            self._toggle('report_stale_files', 'Stale file notices'),
+            _INSTRUCTIONS,
         )
+
+    def _default(self, key: str) -> str:
+        """The value a reset restores, as typed: the shipped declaration's, else the model's."""
+        shipped = self.host.default_settings
+        value = (
+            shipped[key] if key in shipped else CoderSettings.model_fields[key].get_default(call_default_factory=True)
+        )
+        return json.dumps(value)
+
+    def _toggle(self, key: str, label: str, description: str | None = None) -> FieldRow:
+        return FieldRow(
+            key=key,
+            label=label,
+            description=description or _description(key),
+            default=self._default(key),
+            choices=('true', 'false'),
+            allow_custom=False,
+        )
+
+    def current(self, row: FieldRow) -> str:
+        """Instructions show their first line, so several lines never reach the row."""
+        text = super().current(row)
+        if row.key == _INSTRUCTIONS.key and '\n' in text:
+            return f'{text.splitlines()[0]} …'
+        return text
+
+    async def edit_instructions(self, dialogs: Dialogs) -> list[str]:
+        """The Instructions row: edit them over several lines; an empty text resets them."""
+        current = await anyio.to_thread.run_sync(lambda: self.settings.instructions or '')
+        text = await dialogs.text(
+            title='Instructions',
+            label='Instructions',
+            initial=current,
+            multiline=True,
+            description=_description('instructions'),
+        )
+        if text is None or text == current:
+            return []
+        if not text:
+            return [await anyio.to_thread.run_sync(self.reset, _INSTRUCTIONS)]
+        return [await anyio.to_thread.run_sync(self.apply, _INSTRUCTIONS, text)]
+
+    def reset(self, row: FieldRow) -> str:
+        """Restore Pax's built-in value, else the model's default."""
+        shipped = self.host.default_settings
+        if row.key not in shipped:
+            return super().reset(row)
+        self.save(self._with(row.key, shipped[row.key]))
+        return f'Reset {row.label}.'
 
     def _with(self, key: str, value: JsonValue) -> CoderSettings:
         data: dict[str, JsonValue] = self.settings.model_dump(mode='json')
@@ -615,7 +629,7 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
                     'Return actionable findings with file paths.'
                 ),
                 capabilities=[
-                    FileSystem[object](read_only=True),
+                    FileSystem[object](read_only=True, max_image_side=MAX_IMAGE_SIDE),
                     RepoContext[object](walk_up='repo_root'),
                     NON_STRICT_SCHEMAS,
                 ],
@@ -777,5 +791,6 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
             actions={
                 'agent_folders': partial(edit_agent_folders, source),
                 'disabled_skills': partial(edit_skills, source, self._skill_definitions),
+                'instructions': source.edit_instructions,
             },
         )

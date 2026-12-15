@@ -167,3 +167,16 @@ def test_keys_typed_past_the_wait_end_it(monkeypatch: pytest.MonkeyPatch) -> Non
         os.write(leader, b'typed')
         assert terminal_background() == (None, False)
         assert [key.data for key in get_typeahead(get_app_session().input)] == ['t', 'y', 'p', 'e', 'd']
+
+
+def test_a_terminal_that_hangs_up_falls_back_to_colorfgbg(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv('COLORFGBG', '0;15')
+
+    def hung_up(fd: int, count: int) -> bytes:
+        raise OSError(5, 'Input/output error')
+
+    monkeypatch.setattr(background_module.os, 'read', hung_up)
+    with on_a_terminal() as leader:
+        os.write(leader, b'x')
+        assert terminal_background() == ('#FFFFFF', False)
+        drain_late_reply()
