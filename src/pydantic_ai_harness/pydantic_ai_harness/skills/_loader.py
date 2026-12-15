@@ -182,7 +182,7 @@ class SkillDefinition:
 
 
 SkipReason: TypeAlias = Literal[
-    'invalid', 'duplicate_name', 'not_a_directory', 'skill_package', 'unreadable', 'flagged'
+    'invalid', 'duplicate_name', 'not_a_directory', 'skill_package', 'unreadable', 'flagged', 'over_budget'
 ]
 """Why `Skills` left a path out of the catalog.
 
@@ -194,7 +194,41 @@ SkipReason: TypeAlias = Literal[
   `SKILL.md`, or such a library directory, such as a local one without permission, unless
   `missing_directories='error'`.
 - `'flagged'`: a skill whose description, `when_to_use` or body the `Skills(scanner=...)` artifact scan flagged.
+- `'over_budget'`: a `SKILL.md` past `Coder`'s bundled-discovery limit on the number of skills or their total bytes.
 """
+
+
+@dataclass(frozen=True, kw_only=True)
+class DiscoveryBudget:
+    """Limits on what one bundled-discovery load reads, so a large workspace cannot slow every run."""
+
+    skills: int
+    """Most skills kept; later ones are skipped as `'over_budget'`."""
+
+    total_bytes: int
+    """Most `SKILL.md` bytes read in all; a file that would pass it is skipped as `'over_budget'`."""
+
+    skill_bytes: int
+    """Largest `SKILL.md` read; a larger one is skipped as `'invalid'`."""
+
+    frontmatter_bytes: int
+    """Largest frontmatter parsed; a larger one is skipped as `'invalid'`."""
+
+
+class _OverBudgetError(Exception):
+    pass
+
+
+@dataclass
+class _BudgetUse:
+    budget: DiscoveryBudget
+    read_bytes: int = 0
+
+    def check(self, skill_file: str, size: int) -> None:
+        if size > self.budget.skill_bytes:
+            raise ValueError(f'{skill_file} is {size:,} bytes, over the {self.budget.skill_bytes:,}-byte limit.')
+        if self.read_bytes + size > self.budget.total_bytes:
+            raise _OverBudgetError(f'reading it would pass the {self.budget.total_bytes:,}-byte limit on all skills')
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -522,9 +556,13 @@ def _validate_name(name: str, source: str) -> str:
     return normalized
 
 
-def parse_skill(text: str, skill_file: str) -> SkillDefinition:
+def parse_skill(text: str, skill_file: str, *, max_frontmatter_bytes: int | None = None) -> SkillDefinition:
     """Parse one `SKILL.md`, read from `skill_file`, into a validated definition."""
     frontmatter_text, body = _extract_frontmatter(text, skill_file)
+    if max_frontmatter_bytes is not None and (size := len(frontmatter_text.encode())) > max_frontmatter_bytes:
+        raise ValueError(
+            f'{skill_file} has {size:,} bytes of frontmatter, over the {max_frontmatter_bytes:,}-byte limit.'
+        )
     frontmatter = _parse_frontmatter(frontmatter_text, skill_file)
 
     directory_name = posixpath.basename(posixpath.dirname(skill_file))
@@ -567,7 +605,7 @@ async def load_skill_libraries(
     duplicate_names: DuplicateNames,
     unknown_names: UnknownNames,
     confine_to_working_dir: bool = False,
-    max_skill_bytes: int | None = None,
+    budget: DiscoveryBudget | None = None,
 ) -> tuple[list[SkillDefinition], list[SkippedSkill]]:
     """Discover immediate child skill packages under configured directories in `workspace`.
 
@@ -593,10 +631,14 @@ async def load_skill_libraries(
     skipped.extend(entry for name, entry in skipped_discovered if name in selected_names)
 
     by_name: dict[str, SkillDefinition] = {}
+    use = None if budget is None else _BudgetUse(budget)
     for name, skill_file, size in discovered:
         if name not in selected_names:
             continue
-        skill = await _read_or_skip(workspace, skill_file, size=size, max_skill_bytes=max_skill_bytes)
+        if use is not None and name not in by_name and len(by_name) >= use.budget.skills:
+            skipped.append(_over_budget(skill_file, f'{use.budget.skills:,} skills were already loaded, the limit'))
+            continue
+        skill = await _read_or_skip(workspace, skill_file, size=size, use=use)
         if isinstance(skill, SkippedSkill):
             skipped.append(skill)
             continue
@@ -624,15 +666,21 @@ def _selected_names(
     return normalized_include if normalized_include is not None else available_names.difference(normalized_exclude)
 
 
+def _over_budget(skill_file: str, problem: str) -> SkippedSkill:
+    return SkippedSkill(path=skill_file, reason='over_budget', message=f'Skipping {skill_file}: {problem}.')
+
+
 async def _read_or_skip(
-    workspace: Workspace, skill_file: str, *, size: int | None = None, max_skill_bytes: int | None = None
+    workspace: Workspace, skill_file: str, *, size: int | None = None, use: _BudgetUse | None = None
 ) -> SkillDefinition | SkippedSkill:
-    """The skill at `skill_file`, or the entry that leaves it out because it is invalid or cannot be read.
+    """The skill at `skill_file`, or the entry that leaves it out because it is invalid, unreadable or over budget.
 
     A model-editable skill should not make unrelated valid skills unusable.
     """
     try:
-        return await _read_skill(workspace, skill_file, size=size, max_skill_bytes=max_skill_bytes)
+        return await _read_skill(workspace, skill_file, size=size, use=use)
+    except _OverBudgetError as error:
+        return _over_budget(skill_file, str(error))
     except ValueError as error:
         return SkippedSkill(path=skill_file, reason='invalid', message=f'Skipping {skill_file}: {error}')
     except PermissionError:
@@ -640,15 +688,20 @@ async def _read_or_skip(
 
 
 async def _read_skill(
-    workspace: Workspace, skill_file: str, *, size: int | None = None, max_skill_bytes: int | None = None
+    workspace: Workspace, skill_file: str, *, size: int | None = None, use: _BudgetUse | None = None
 ) -> SkillDefinition:
-    if max_skill_bytes is not None and size is not None and size > max_skill_bytes:
-        raise ValueError(f'{skill_file} is {size:,} bytes, over the {max_skill_bytes:,}-byte limit.')
+    if use is not None and size is not None:
+        use.check(skill_file, size)
+    data = await workspace.read_bytes(skill_file)
+    if use is not None:
+        # A backend may report no size, or the file may have grown since `stat`.
+        use.check(skill_file, len(data))
+        use.read_bytes += len(data)
     try:
-        text = await workspace.read_text(skill_file)
+        text = data.decode()
     except UnicodeDecodeError as error:
         raise ValueError(f'{skill_file} is not valid UTF-8: {error}') from error
-    return parse_skill(text, skill_file)
+    return parse_skill(text, skill_file, max_frontmatter_bytes=None if use is None else use.budget.frontmatter_bytes)
 
 
 def _validate_selection(

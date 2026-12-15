@@ -13,6 +13,7 @@ import subprocess
 import sys
 import warnings
 from collections.abc import AsyncIterator
+from dataclasses import replace
 from pathlib import Path
 from typing import NoReturn
 
@@ -50,6 +51,7 @@ from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.usage import RequestUsage, UsageLimits
 from pydantic_ai.workspaces import (
     AuthorityWorkspace,
+    FileEntry,
     LocalWorkspaceBackend,
     ReadOnlyWorkspace,
     Workspace,
@@ -64,11 +66,13 @@ from pydantic_ai_harness.file_system import FileSystem
 from pydantic_ai_harness.repo_context import RepoContext
 from pydantic_ai_harness.shell import Shell
 from pydantic_ai_harness.skills import Skills
+from pydantic_ai_harness.skills._loader import DiscoveryBudget
 from pydantic_ai_harness.sub_agents import DynamicAgents, SubAgents, TaskControl
 from pydantic_ai_harness.tool_output_limits import ToolOutputLimits
 from pydantic_ai_harness.wrap_up_at_limits import WrapUpAtLimits, wrapped_up_by
 from tests.harness._authority import untrusted
 from tests.harness._strict_requests import PROVIDERS, capturing_model, strict_tools
+from tests.harness.conftest import IsStr
 from tests.workspace_fakes import FakeWorkspace, FilesystemOnlyWorkspaceBackend
 
 
@@ -503,6 +507,109 @@ async def test_coder_bundled_skills_skip_oversized_skill_files_before_reading(tm
     assert '- good: Valid skill.' in instructions
     assert 'huge' not in instructions
     assert not any(path.endswith('huge/SKILL.md') for path in backend.read_paths)
+
+
+class _ReadRecordingBackend(LocalWorkspaceBackend):
+    def __init__(self, root: Path, *, sizes: bool = True) -> None:
+        super().__init__(root)
+        self.sizes = sizes
+        self.read_paths: list[str] = []
+
+    async def read_bytes(self, path: str) -> bytes:
+        self.read_paths.append(path)
+        return await super().read_bytes(path)
+
+    async def stat(self, path: str) -> FileEntry:
+        entry = await super().stat(path)
+        return entry if self.sizes or entry.is_dir else replace(entry, size=None)
+
+
+def _budgeted_skills(monkeypatch: pytest.MonkeyPatch, **limits: int) -> Skills[None]:
+    budget = DiscoveryBudget(
+        skills=100, total_bytes=8 * 1024 * 1024, skill_bytes=1024 * 1024, frontmatter_bytes=64 * 1024
+    )
+    monkeypatch.setattr('pydantic_ai_harness.coder._capability._BUNDLED_SKILLS_BUDGET', replace(budget, **limits))
+    [skills] = _bound_skills(Coder[None]())
+    return skills
+
+
+async def test_coder_bundled_skills_stop_at_100_skills(tmp_path: Path) -> None:
+    for index in range(101):
+        _write_skill(tmp_path / '.agents' / 'skills', f'skill-{index:03}', 'A skill.')
+    _write_skill(tmp_path / '.claude' / 'skills', 'skill-000', 'A skill.')
+    [bundled] = _bound_skills(Coder[None]())
+
+    catalog = await bundled.load(LocalWorkspaceBackend(tmp_path))
+
+    assert len(catalog.skills) == 100
+    last = tmp_path / '.agents' / 'skills' / 'skill-100' / 'SKILL.md'
+    assert [(entry.reason, entry.message) for entry in catalog.skipped] == [
+        ('over_budget', f'Skipping {last}: 100 skills were already loaded, the limit.')
+    ]
+
+
+async def test_coder_bundled_skills_skip_files_past_the_total_byte_limit_before_reading(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for name in ('first', 'second', 'third'):
+        _write_skill(tmp_path / '.agents' / 'skills', name, 'A skill.')
+    size = (tmp_path / '.agents' / 'skills' / 'first' / 'SKILL.md').stat().st_size
+    bundled = _budgeted_skills(monkeypatch, total_bytes=size * 2 + 1)
+    backend = _ReadRecordingBackend(tmp_path)
+
+    catalog = await bundled.load(backend)
+
+    assert [skill.name for skill in catalog.skills] == ['first', 'second']
+    third = f'{tmp_path}/.agents/skills/third/SKILL.md'
+    assert [(entry.reason, entry.message) for entry in catalog.skipped] == [
+        ('over_budget', f'Skipping {third}: reading it would pass the {size * 2 + 1:,}-byte limit on all skills.')
+    ]
+    assert third not in backend.read_paths
+
+
+async def test_coder_bundled_skills_cap_reads_on_a_backend_without_sizes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for name in ('first', 'second'):
+        _write_skill(tmp_path / '.agents' / 'skills', name, 'A skill.')
+    (tmp_path / '.agents' / 'skills' / 'large').mkdir()
+    (tmp_path / '.agents' / 'skills' / 'large' / 'SKILL.md').write_text('---\ndescription: Large.\n---\n\n' + 'x' * 200)
+    size = (tmp_path / '.agents' / 'skills' / 'first' / 'SKILL.md').stat().st_size
+    bundled = _budgeted_skills(monkeypatch, skill_bytes=size + 1, total_bytes=size + 1)
+
+    catalog = await bundled.load(_ReadRecordingBackend(tmp_path, sizes=False))
+
+    assert [skill.name for skill in catalog.skills] == ['first']
+    assert [(entry.reason, entry.message) for entry in catalog.skipped] == [
+        (
+            'invalid',
+            IsStr(
+                regex=r'Skipping .*/large/SKILL\.md: .*/large/SKILL\.md is [0-9,]+ bytes, over the [0-9]+-byte limit\.'
+            ),
+        ),
+        (
+            'over_budget',
+            IsStr(regex=r'Skipping .*/second/SKILL\.md: reading it would pass the [0-9]+-byte limit on all skills\.'),
+        ),
+    ]
+
+
+async def test_coder_bundled_skills_skip_oversized_frontmatter(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _write_skill(tmp_path / '.agents' / 'skills', 'short', 'A skill.')
+    _write_skill(tmp_path / '.agents' / 'skills', 'wordy', 'x' * 100)
+    bundled = _budgeted_skills(monkeypatch, frontmatter_bytes=64)
+
+    catalog = await bundled.load(LocalWorkspaceBackend(tmp_path))
+
+    assert [skill.name for skill in catalog.skills] == ['short']
+    assert [(entry.reason, entry.message) for entry in catalog.skipped] == [
+        (
+            'invalid',
+            IsStr(
+                regex=r'Skipping .*/wordy/SKILL\.md: .*/wordy/SKILL\.md has 113 bytes of frontmatter, over the 64-byte limit\.'
+            ),
+        )
+    ]
 
 
 async def test_coder_uses_a_given_sub_agents_in_place_of_the_bundled_one(tmp_path: Path) -> None:

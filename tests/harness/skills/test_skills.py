@@ -43,6 +43,7 @@ from pydantic_ai_harness import ArtifactScanner
 from pydantic_ai_harness.artifact_scanning import ArtifactFinding, ArtifactScanResult
 from pydantic_ai_harness.coder import Coder
 from pydantic_ai_harness.skills import Skills, SkippedSkill
+from pydantic_ai_harness.skills._loader import DiscoveryBudget
 from tests.harness._authority import untrusted
 from tests.harness.conftest import IsStr
 from tests.harness.file_system.test_windows_paths import DriveBackend
@@ -1083,22 +1084,24 @@ class TestSkillValidation:
             warnings.simplefilter('error')
             await _run(Skills('skills'), tmp_path)
 
-    async def test_plain_skills_loads_a_skill_file_over_the_bundled_cap(
+    async def test_plain_skills_loads_skills_over_the_bundled_budget(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """The discovery cap applies only to `Coder`'s bundled auto-discovery, leaving explicit `Skills` uncapped.
+        """The discovery budget applies only to `Coder`'s bundled auto-discovery, leaving explicit `Skills` uncapped.
 
         Not a VCR test: it loads skill files directly and makes no model request.
         """
-        monkeypatch.setattr('pydantic_ai_harness.coder._capability._MAX_BUNDLED_SKILL_BYTES', 64)
+        budget = DiscoveryBudget(skills=1, total_bytes=64, skill_bytes=64, frontmatter_bytes=8)
+        monkeypatch.setattr('pydantic_ai_harness.coder._capability._BUNDLED_SKILLS_BUDGET', budget)
         _write_skill(tmp_path / '.agents' / 'skills', 'large', description='Large skill.', body='x' * 200)
+        _write_skill(tmp_path / '.agents' / 'skills', 'other', description='Other skill.')
         [bundled] = [capability for capability in Coder().capabilities if isinstance(capability, Skills)]
         workspace = LocalWorkspaceBackend(tmp_path)
 
         plain = await Skills('.agents/skills').load(workspace)
         capped = await bundled.load(workspace)
 
-        assert [skill.name for skill in plain.skills] == ['large']
+        assert [skill.name for skill in plain.skills] == ['large', 'other']
         assert capped.skills == ()
 
     async def test_many_blank_lines_after_frontmatter_trim_cleanly(self, tmp_path: Path) -> None:
