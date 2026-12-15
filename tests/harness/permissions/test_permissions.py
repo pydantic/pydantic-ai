@@ -3130,11 +3130,15 @@ class TestInheritedBySubAgents:
             deps_type=type(None),
             capabilities=[Permissions[None](max_mode=from_messages, managed_rules=[rule])],
         )
-        ctx = DurableRunContext[None](None, agent=agent)
-        with carrying_managed_layer([]):
-            assert [(p.max_mode, p.managed_rules) for p in inherited_managed_permissions(ctx)] == [
-                ('read-only', [rule])
-            ]
+        # An engine subclass may give a rebuilt context a `capabilities` mapping; it is still a unit.
+        for ctx in (
+            DurableRunContext[None](None, agent=agent),
+            DurableRunContext[None](None, agent=agent, capabilities={}),
+        ):
+            with carrying_managed_layer([]):
+                assert [(p.max_mode, p.managed_rules) for p in inherited_managed_permissions(ctx)] == [
+                    ('read-only', [rule])
+                ]
 
     async def test_a_model_written_layer_is_refused_outside_durable_execution(self) -> None:
         seen: list[str] = []

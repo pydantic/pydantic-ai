@@ -16,6 +16,7 @@ from typing_extensions import TypedDict
 
 from pydantic_ai.capabilities import AbstractCapability, ValidatedToolArgs
 from pydantic_ai.capabilities.abstract import leaf_capabilities
+from pydantic_ai.durable_exec import DurableRunContext
 from pydantic_ai.exceptions import ApprovalRequired, ModelRetry, SkipToolExecution, UserError
 from pydantic_ai.messages import ModelMessage, ToolCallPart, ToolReturn, ToolReturnPart
 from pydantic_ai.tools import (
@@ -961,13 +962,18 @@ def _permissions(capabilities: Iterable[AbstractCapability[AgentDepsT]]) -> Iter
 
 
 def _run_capabilities(ctx: RunContext[AgentDepsT]) -> tuple[Iterable[AbstractCapability[AgentDepsT]], bool]:
-    """The run's capabilities, or inside a durable unit that doesn't carry them, the agent's own; and which."""
-    try:
-        return ctx.capabilities.values(), False
-    except UserError:
-        # Every durable engine's unit carries the live context or one rebuilt with its agent, except the deprecated
-        # `TemporalAgent` with a custom six-argument `temporalize_toolset_func`: there, nothing can be carried.
-        return (() if ctx.agent is None else leaf_capabilities(ctx.agent.root_capability)), True
+    """The run's capabilities, or inside a durable unit, the agent's own; and which.
+
+    A rebuilt `DurableRunContext` is a unit even when an engine subclass gives it a `capabilities` mapping.
+    """
+    if not isinstance(ctx, DurableRunContext):
+        try:
+            return ctx.capabilities.values(), False
+        except UserError:
+            pass
+    # Every durable engine's unit carries the live context or one rebuilt with its agent, except the deprecated
+    # `TemporalAgent` with a custom six-argument `temporalize_toolset_func`: there, nothing can be carried.
+    return (() if ctx.agent is None else leaf_capabilities(ctx.agent.root_capability)), True
 
 
 def _managed_layer(
