@@ -47,7 +47,7 @@ methods, each defaulting to nothing; Pax calls them once when the plugin loads.
   models=...) values from get_logins to add /login NAME and save those models
   once it succeeds. ModelProvider(settings_from='anthropic') gives its models
   Anthropic's /model settings controls.
-- Give the model standing instructions without a plugin: /system_prompt edits
+- Give the model standing instructions without a plugin: /system-prompt edits
   run.instructions, which Pax sends after its built-in, AGENTS.md, and plugin
   instructions, and shows the full system prompt read-only. A plugin adds
   instructions with get_capabilities instead.
@@ -65,7 +65,7 @@ methods, each defaulting to nothing; Pax calls them once when the plugin loads.
 
 Use the user-only `worktrees.remove_commands` setting to replace confirmed
 exit-time cleanup, not a plugin contribution. Automatic removal
-and `/workspaces destroy` stay on Git. See the [worktree removal reference](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/docs/reference.md#register-a-worktree-removal-command)
+and `/worktrees destroy` stay on Git. See the [worktree removal reference](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/docs/reference.md#register-a-worktree-removal-command)
 for repository-scoped argv configuration, placeholders, and shell functions.
 The exit picker defaults to keeping the checkout. **No, don't ask again for this
 worktree** saves that choice for this checkout in the settings database; a new

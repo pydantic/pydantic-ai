@@ -17,10 +17,10 @@ if TYPE_CHECKING:
 
 
 def required_workspaces(plugins: PluginCatalog | None) -> Workspaces:
-    """The configured workspaces; `RuntimeError` while the `workspaces` plugin is off."""
+    """The configured workspaces; `RuntimeError` while the `worktrees` plugin is off."""
     workspaces = configured(plugins)
     if workspaces is None:
-        raise RuntimeError('The `workspaces` plugin is off. Ask the user to turn it on.')
+        raise RuntimeError('The `worktrees` plugin is off. Ask the user to turn it on.')
     return workspaces
 
 
@@ -31,7 +31,7 @@ async def workspace_session(service: 'WebService', workspace_id: str, *, start: 
     moved to another folder, gets a new one there; without, that is a `RuntimeError`. `ValueError` when the
     checkout is gone. Under a per-workspace lock, so the page and the orchestrator asking at once start one.
     """
-    async with service.workspace_locks[workspace_id]:
+    async with service.workspace_locks.hold(workspace_id):
         workspaces = required_workspaces(service.host.plugins)
         workspace = await workspaces.get(workspace_id)
         session = None

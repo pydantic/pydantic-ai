@@ -276,7 +276,7 @@ class Settings(BaseModel):
         default='',
         description=(
             "Your own instructions, sent after Pax's built-in, AGENTS.md, and plugin instructions. "
-            '/system_prompt edits them.'
+            '/system-prompt edits them.'
         ),
     )
     repo_context_walk_up_roots: list[_UserPath] = Field(
