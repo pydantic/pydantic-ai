@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import json
 import time
+import unicodedata
 from collections.abc import Callable
 from functools import partial
+from typing import Literal
 
 import pytest
 from pydantic import BaseModel
@@ -672,15 +674,24 @@ class TestMaxChars:
         assert secret_data(max_chars=89_999)(text).action == 'block'
 
     @pytest.mark.parametrize(
-        'detector', [redact_secrets, redact_personal_data, blocked_keywords(['x'])], ids=['secret', 'pii', 'keywords']
+        'factory', [secret_data, personal_data, partial(blocked_keywords, ['x'])], ids=['secret', 'pii', 'keywords']
     )
-    def test_text_folding_18_times_longer_is_blocked_quickly(self, detector: TextDetector):
-        """U+FDFA folds to 18 characters, so a million of them would be matched as 18 million. A time bound."""
-        start = time.perf_counter()
-        result = detector('\ufdfa' * 1_000_000)
+    def test_text_folding_past_the_bound_is_normalized_one_slice_only(
+        self, factory: Callable[..., TextDetector], monkeypatch: pytest.MonkeyPatch
+    ):
+        """U+FDFA folds to 18 characters; measuring stops after the first slice instead of folding all of it."""
+        detector = factory(max_chars=10_000)
+        normalized: list[int] = []
+        normalize = unicodedata.normalize
 
-        assert time.perf_counter() - start < 0.5
-        assert result.action == 'block'
+        def counting(form: Literal['NFC', 'NFD', 'NFKC', 'NFKD'], text: str) -> str:
+            normalized.append(len(text))
+            return normalize(form, text)
+
+        monkeypatch.setattr(unicodedata, 'normalize', counting)
+
+        assert detector('\ufdfa' * 10_000).action == 'block'
+        assert normalized == [4096]
 
 
 class TestForText:
