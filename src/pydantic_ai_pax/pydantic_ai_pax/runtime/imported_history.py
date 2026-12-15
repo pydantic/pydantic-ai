@@ -288,9 +288,12 @@ def _saved_context(part: ModelRequestPart) -> _SavedContext | None:
     if not isinstance(part, UserPromptPart) or isinstance(part.content, str) or not part.content:
         return None
     first, *files = part.content
-    if not isinstance(first, TextContent) or not isinstance(first.metadata, dict):
+    if not isinstance(first, TextContent):
         return None
-    metadata = cast(dict[str, object], first.metadata)
+    raw: object = first.metadata
+    if not isinstance(raw, dict):
+        return None
+    metadata = cast(dict[str, object], raw)
     if metadata.get('origin') != IMPORTED_CONTEXT_ORIGIN:
         return None
     return _SavedContext(content=first.content, metadata=metadata, files=files)
