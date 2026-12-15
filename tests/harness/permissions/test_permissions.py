@@ -3289,13 +3289,15 @@ class TestInheritedBySubAgents:
             capabilities=[
                 SubAgents[object](agents=[SubAgent(child, name='child')], include_self=True, agent_folders=None),
                 durability,
-                *([Permissions[object](managed_rules=[PermissionRule('deny', tools=['x'])])] if managed else []),
+                # A single tool name, which is carried as a one-item list.
+                *([Permissions[object](managed_rules=[PermissionRule('deny', tools='x')])] if managed else []),
             ],
         )
         assert (await parent.run('go')).output == 'parent done'
         [(name, key)] = [(name, key) for name, key in durability.calls if '.delegate' in name]
         assert name.endswith('.delegate_with_permissions' if managed else '.delegate')
         assert ('managed_layer' in str(key[1])) is managed
+        assert ("'tools': ['x']" in str(key[1])) is managed
         assert ('managed_layer' in repr(durability.calls)) is managed
 
     def test_a_unit_without_an_agent_refuses_a_carried_layer(self) -> None:
