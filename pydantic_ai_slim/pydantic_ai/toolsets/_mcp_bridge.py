@@ -158,12 +158,15 @@ class MCPBridgeToolset(WrapperToolset[AgentDepsT]):
                 "can't be listed inside a durable unit. Don't put the `MCP` capability in a toolset an engine runs "
                 'as one, like a dynamic toolset.'
             )
+        # No fold follows if this step filters out every tool.
+        self._folded.tool_defs = []
         tools = await _ServerTools(self.wrapped, owner=ctx._calling_capability_id()).get_tools(ctx)  # pyright: ignore[reportPrivateUsage]
         if (listed := _LISTED.get()) is not None:
             # Named as the model would see them, after the prefix `prefixed` puts on them from outside.
             listed.update(f'{self.name_prefix}{name}' for name in tools)
         return {
             name: _BridgedTool(
+                original=tool,
                 toolset=tool.toolset,
                 tool_def=tool.tool_def,
                 max_retries=tool.max_retries,
@@ -173,6 +176,14 @@ class MCPBridgeToolset(WrapperToolset[AgentDepsT]):
             )
             for name, tool in tools.items()
         }
+
+    async def call_tool(
+        self, name: str, tool_args: dict[str, Any], ctx: RunContext[AgentDepsT], tool: ToolsetTool[AgentDepsT]
+    ) -> Any:
+        # A callable local strategy needs its FunctionToolsetTool back, with the prepared definition.
+        assert isinstance(tool, _BridgedTool)
+        original = replace(tool.original, tool_def=tool.tool_def)
+        return await self.wrapped.call_tool(name, tool_args, ctx, original)
 
     def _fold(
         self, tools: dict[str, ToolsetTool[AgentDepsT]], via: AbstractToolset[AgentDepsT]
@@ -295,6 +306,7 @@ class _BridgedTool(ToolsetTool[AgentDepsT]):
     """One of the server's tools on its way through the tool pass: the mark `fold_bridged_tools` looks for."""
 
     bridge: MCPBridgeToolset[AgentDepsT]
+    original: ToolsetTool[AgentDepsT]
 
 
 @dataclass(kw_only=True)

@@ -482,6 +482,34 @@ async def test_an_approval_nothing_resolves_fails_the_run_rather_than_running_th
         await agent.run('hi')
 
 
+async def test_a_callable_local_tool_runs_through_the_bridge():
+    def echo(text: str) -> str:
+        return text
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return bridge_call('echo', '{"text": "hello"}')
+        return ModelResponse(parts=[TextPart('Done.')])
+
+    agent = Agent(FunctionModel(respond), capabilities=[MCP(local=echo, id='docs').with_authority('none')])
+    result = await agent.run('hi')
+    (returned,) = tool_returns(result.all_messages())
+    assert returned.content == 'hello'
+
+
+async def test_hiding_the_last_server_tool_withdraws_the_catalog():
+    def first_step_only(ctx: RunContext[None], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
+        return tool_defs if ctx.run_step == 1 else []
+
+    agent, received = bridged_run(PrepareTools(first_step_only))
+    result = await agent.run('hi')
+    assert received.tools == [[BRIDGE_TOOL_DEF], []]
+    assert [part.content for part in statements(result.all_messages())] == [
+        f'Always search the docs first.\n\n{ADD_CATALOG}',
+        'Always search the docs first.',
+    ]
+
+
 async def test_a_prepare_tools_filter_applies_to_the_servers_tools():
     """A filter that hides `add` leaves it out of the catalog and not callable, as it would natively."""
 
