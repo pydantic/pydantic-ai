@@ -145,7 +145,7 @@ SPECIALIST_CHECKS: tuple[SpecialistCheck, ...] = (
         security_rubric=False,
         paths=re.compile(
             r'tests/.*|(.*/)?(pyproject\.toml|uv\.lock|package-lock\.json)'
-            r'|\.github/scripts/[^/]*\.lock|\.github/aw/actions-lock\.json'
+            r'|\.github/scripts/[^/]*\.lock|\.github/aw/actions-lock\.json|\.github/workflows/actions\.lock'
         ),
     ),
 )

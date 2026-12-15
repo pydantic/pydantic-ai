@@ -152,6 +152,9 @@ completed results from history. This shapes how you write agents for it:
   [`origin`](https://pydantic.dev/docs/ai/core-concepts/agent/#replaced-responses) of its events stays `1`.
 - **Drain running orchestrations before upgrading.** A release can change which operations run as
   activities, which breaks replay for orchestrations already in flight.
+  For example, with [`ModelFallback`](https://pydantic.dev/docs/ai/capabilities/model-fallback/) and a response handler in `fallback_on`, a
+  streamed response the handlers reject now makes another attempt instead of being accepted, which adds
+  activities to the run.
 - **Replay cost grows with run length.** Each replay re-runs the agent up to its latest step, so
   orchestrator CPU grows with the square of the number of model and tool steps. Keep very long
   conversations in separate orchestrations.

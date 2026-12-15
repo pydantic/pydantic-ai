@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import ClassVar
 
 from pydantic_ai.capabilities import (
     AbstractCapability,
     CapabilityOrdering,
+    DurableTraits,
     HandleDeferredToolCalls,
     WrapperCapability,
 )
@@ -42,7 +42,8 @@ class DenyUnanswered(AbstractCapability[AgentDepsT]):
 
     # It contributes no toolsets or durable operations and its handler is deterministic, so `SubAgents` and
     # `DynamicWorkflow` can add it to a child run under durable execution.
-    _safe_at_runtime: ClassVar[bool] = True
+    def durable_traits(self) -> DurableTraits:
+        return DurableTraits(safe_at_runtime=True)
 
     message: str = DEFAULT_MESSAGE
     """The tool result for a denied approval."""

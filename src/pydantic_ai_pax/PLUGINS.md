@@ -1800,11 +1800,7 @@ which every build reads. With `summarization` and `native` on (the default, tagg
 `compaction-native`), core `NativeCompaction` leads the chain, and `/compact` without a focus first runs it
 through `host.conversation.compact_history`, so the provider's compaction request reads the conversation's
 prompt cache; it declines on a model without `supports_compaction_on_demand`, a `FallbackModel`, or a focus,
-and a provider error falls back to the summary. With the experimental `background_compaction` on, which
-leaves `NativeCompaction` out since the background summary is the chain's first strategy, the chain also
-gets harness's `background_start`: it writes the summary in the background ahead of the threshold and swaps it in
-when compaction is due; `/compact` without a focus uses a held summary, with a focus drops it, and
-unloading the plugin cancels one still running. With `search_history` on and saved sessions, it also binds harness
+and a provider error falls back to the summary. With `search_history` on and saved sessions, it also binds harness
 `ConversationSearch(SnapshotHistorySource(<session step store>), scope='conversation')`, so the model
 can search what compaction dropped from the current conversation only; while `coder`'s `conversation_search`
 (on by default), another plugin, or a supplied agent already binds `ConversationSearch`, `compaction`
@@ -1818,8 +1814,7 @@ terminal through `host.plugins.edit_settings`, and `/auto-compact 150k` saves `t
 `/auto-compact 70%` saves `threshold` and clears `threshold_tokens`, through `host.plugins.save_settings`,
 so the plugin reloads for the next turn. `/plugins configure compaction` edits its settings (`threshold`
 and `threshold_tokens` as **Compact at**, `strategy`, `protected_tokens`, `context_window`,
-`summarization_model`, `search_history`, `native`, and the experimental `background_compaction` and
-`background_start`; see the [reference](docs/reference.md#compacting-the-conversation)) and reloads it
+`summarization_model`, `search_history` and `native`; see the [reference](docs/reference.md#compacting-the-conversation)) and reloads it
 for the next turn. A declaration under the same name changes them too:
 
 ```text
@@ -2264,7 +2259,7 @@ in a page, so `send` raises `ValueError` for it and nothing runs; send it with a
 
 `SessionView(client)` follows the stream as the page does: `items` (the transcript, the running turn
 included), `turn_items` (the items since the last turn the view saw start), `running`, `queue` (the
-input the server holds for later), `questions`, `dialogs`, `notices` (command results), `last_turn` (how
+input the server holds for later), `questions`, `dialogs`, `notices` (command results, the latest 100), `last_turn` (how
 it ended, with its usage), and `session`. `wait(timeout=)` returns `'idle'` once no turn runs, nothing
 sent through the view is still queued, and the server's queue is empty, `'asking'` while a question
 or dialog waits (question requests whose IDs are in `ignoring=` do not count, though the view is not
