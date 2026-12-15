@@ -1665,6 +1665,12 @@ async def test_run_code_multiline_shell_command_keyword_raw_string_runs(tmp_path
     )
 
 
+def test_guidance_example_reads_a_real_file() -> None:
+    """The speculative example's `read_file` path exists in the repository; no model is called, so not a VCR test."""
+    [path] = re.findall(r'read_file\(path="([^"]+)"\)', guidance('read-only'))
+    assert (Path(__file__).parents[2] / path).is_file()
+
+
 async def test_a_permissions_change_between_runs_appends_the_mount_guidance(tmp_path: Path) -> None:
     """`/permissions` narrowing the mount between runs appends the new guidance rather than rewriting the prompt."""
     held: list[PermissionMode] = ['full']

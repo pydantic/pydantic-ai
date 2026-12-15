@@ -208,7 +208,7 @@ class PylonPlugin(Plugin[PylonSettings, DepsT]):
                 return None
             client, token = SIGN_IN.client(), None
         else:
-            token = _KEY_SLOT.resolve()
+            token = await anyio.to_thread.run_sync(_KEY_SLOT.resolve)
             if token is None:
                 return None
             client = None

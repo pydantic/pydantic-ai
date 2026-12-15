@@ -50,6 +50,7 @@ from pydantic_ai_harness.sub_agents import (
     DelegationTasks,
     DelegationWorkspaceRequest,
     SubAgent,
+    SubAgents,
     TaskQuestionAskedEvent,
 )
 from pydantic_ai_pax.plugins import TaskInfo, TaskProgress, TaskRenderer
@@ -181,10 +182,10 @@ def question_row(event: AgentStreamEvent) -> Text | None:
     return row
 
 
-def resume_prompt(record: DelegationTask) -> str:
-    """What asks the agent to resume a task, once the user has allowed it to."""
+def resume_prompt(record: DelegationTask, *, tool: str) -> str:
+    """What asks the agent to resume a task with its delegate `tool`, once the user has allowed it to."""
     return (
-        f'Resume task {record.id} using delegate_task with agent_name={record.agent_name!r}, '
+        f'Resume task {record.id} using {tool} with agent_name={record.agent_name!r}, '
         f'resume={record.id!r}. Continue from its saved history and report the result.'
     )
 
@@ -336,11 +337,13 @@ class Tasks:
         prompt_task: PromptTask | None = None,
         show_task_models: Callable[[], bool] = lambda: True,
         task_renderers: Callable[[], Sequence[TaskRenderer]] = lambda: (),
+        delegate_tool: Callable[[], str] = lambda: SubAgents.tool_name,
     ) -> None:
         """`fire` tells plugins about the current conversation's tasks, while `listening` says one handles them.
 
         Without a `router`, it gets one of its own over `directory` and `step_store`. `send_input` enters
-        `resume`'s prompt, and `prompt_task` runs a task again with the user's message for `prompt`.
+        `resume`'s prompt naming `delegate_tool`, and `prompt_task` runs a task again with the user's message
+        for `prompt`.
         """
         self.presentation = TaskPresentation()
         self.console = console
@@ -353,6 +356,7 @@ class Tasks:
         self.prompt_task = prompt_task
         self.show_task_models = show_task_models
         self.task_renderers = task_renderers
+        self.delegate_tool = delegate_tool
         self._pending_rows: dict[str, DelegationStartedEvent] = {}
         """Start rows held until their child names its model, by task ID."""
         self._row_models: dict[str, str | None] = {}
@@ -713,7 +717,7 @@ class Tasks:
         stopped = record.user_stopped
         await self.owner.allow_resume(record.id)
         try:
-            self.send_input(resume_prompt(record))
+            self.send_input(resume_prompt(record, tool=self.delegate_tool()))
         except RuntimeError:
             # The shell's line-mode prompt takes no input: the user's stop still holds.
             record.user_stopped = stopped

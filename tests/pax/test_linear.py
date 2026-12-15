@@ -339,7 +339,7 @@ async def test_menu_sign_in_that_does_not_finish_leaves_linear_signed_out(
     await loader.close('exit')
 
 
-async def test_key_row_picks_a_saved_key_and_resets(tmp_path: Path, vault: Vault) -> None:
+async def test_key_row_picks_a_saved_key_and_resets(tmp_path: Path, vault: Vault, store: SettingsStore) -> None:
     save_key(name='GITHUB_TOKEN', value='gh')
     save_key(name='SHARED_LINEAR', value='lin_shared')
     loader, _, _ = make(tmp_path)
@@ -353,9 +353,9 @@ async def test_key_row_picks_a_saved_key_and_resets(tmp_path: Path, vault: Vault
     raw = load_credentials(account=ACCOUNT)
     assert raw is not None and json.loads(raw) == {'token': {'name': 'SHARED_LINEAR'}}
     assert 'lin_' not in json.dumps(saved(tmp_path)) and saved(tmp_path) == {}
-    assert key_users(name='SHARED_LINEAR') == ['linear']
+    assert key_users(name='SHARED_LINEAR', store=store) == ['linear']
     with pytest.raises(ValueError, match='used by linear'):
-        rename_key(name='SHARED_LINEAR', new_name='OTHER')
+        rename_key(name='SHARED_LINEAR', new_name='OTHER', store=store)
 
     menu = menu_of(loader)
     [key_row] = [row for row in menu.source.rows() if row.key == 'api_key']

@@ -1,6 +1,7 @@
 """The built-in `posthog` plugin: its settings menu, its `/keys` reference, and the connection it builds."""
 
 import io
+import threading
 from collections.abc import Callable, Sequence
 from dataclasses import replace
 from pathlib import Path
@@ -44,7 +45,7 @@ from pydantic_ai_pax.config.api_keys import KeyReference
 from pydantic_ai_pax.config.credential_store import load_credentials, save_credentials
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.mcp import OAuthSignIn, SignIn as MCPSignIn, TokenStore
-from pydantic_ai_pax.plugins import PluginHost, SessionStart
+from pydantic_ai_pax.plugins import PluginHost, SessionStart, load_plugin
 from pydantic_ai_pax.plugins.loader import PluginError, PluginLoader, PluginSettingsError
 from pydantic_ai_pax.plugins.menus import Option, SettingsMenu
 from pydantic_ai_pax.ui.menus import dialogs
@@ -255,7 +256,7 @@ async def test_enable_opens_the_menu_and_every_option_saves_immediately(
 
 
 async def test_reopening_repicks_a_saved_key_and_region_without_reinstalling(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, store: SettingsStore
 ) -> None:
     api_keys.save_key(name='SHARED_POSTHOG', value='shared-secret')
     shell = Shell(tmp_path, {'url': EU_URL, 'read_only': False})
@@ -281,7 +282,7 @@ async def test_reopening_repicks_a_saved_key_and_region_without_reinstalling(
     assert bearer() == 'Bearer replaced', 'replacing the key in /keys reaches the next request without a reload'
     assert await async_bearer() == 'Bearer replaced', 'async clients resolve it too, off the event loop'
     with pytest.raises(ValueError, match='used by posthog'):
-        api_keys.rename_key(name='SHARED_POSTHOG', new_name='OTHER')
+        api_keys.rename_key(name='SHARED_POSTHOG', new_name='OTHER', store=store)
 
 
 async def test_custom_region_url_is_validated_as_typed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -769,3 +770,18 @@ async def test_turning_it_on_in_the_plugins_menu_opens_its_settings_menu(
 class Redraw:
     def replace_items(self, items: object) -> None:
         pass
+
+
+async def test_session_start_checks_the_key_off_the_event_loop(monkeypatch: pytest.MonkeyPatch) -> None:
+    on_loop: list[bool] = []
+
+    def usable() -> str:
+        on_loop.append(threading.current_thread() is threading.main_thread())
+        return 'PostHog has no key yet.'
+
+    monkeypatch.setattr(posthog, '_usable_key', usable)
+    output = io.StringIO()
+    host = PluginHost[None](name='posthog', console=Console(file=output), settings={'auth': 'key'})
+    await load_plugin(posthog.PostHogPlugin, host).dispatch(SessionStart(agent=Agent(TestModel())))
+    assert on_loop == [False]
+    assert 'PostHog has no key yet.' in output.getvalue()
