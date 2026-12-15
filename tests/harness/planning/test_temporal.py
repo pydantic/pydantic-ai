@@ -7,6 +7,7 @@ again.
 
 from __future__ import annotations
 
+import json
 import re
 from datetime import timedelta
 from uuid import uuid4
@@ -20,14 +21,20 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 pytest.importorskip('temporalio')
 
 from temporalio import workflow
-from temporalio.client import Client
+from temporalio.client import Client, WorkflowHistory
 from temporalio.testing import WorkflowEnvironment
-from temporalio.worker import Replayer, Worker
+from temporalio.worker import Replayer, UnsandboxedWorkflowRunner, Worker
 from temporalio.worker.workflow_sandbox import SandboxedWorkflowRunner, SandboxRestrictions
 
-from pydantic_ai.durable_exec.temporal import PydanticAIPlugin, PydanticAIWorkflow, TemporalDurability
+from pydantic_ai.durable_exec.temporal import AgentPlugin, PydanticAIPlugin, PydanticAIWorkflow, TemporalDurability
 from pydantic_ai_harness.planning import Planning
 from tests.harness._temporal import skip_temporal_sandbox_on_314
+from tests.harness.planning.main_recorded_temporal_parallel_plan_call import (
+    MAIN_RECORDED_PARALLEL_PLAN_CALL_HISTORY,
+    MAIN_RECORDED_PARALLEL_PLAN_CALL_WORKFLOW_ID,
+    MainRecordedParallelPlanCallWorkflow,
+    main_recorded_parallel_plan_call_agent,
+)
 from tests.temporal_utils import temporal_dev_server_cache_dir
 
 pytestmark = [pytest.mark.temporal, pytest.mark.xdist_group(name='harness-temporal'), skip_temporal_sandbox_on_314]
@@ -106,3 +113,95 @@ async def test_plan_written_in_one_activity_is_read_in_the_next_and_on_replay() 
     await Replayer(workflows=[PlanningWorkflow], plugins=[PydanticAIPlugin()], workflow_runner=runner).replay_workflow(
         history
     )
+
+
+# The id `workflow.patched` records for the change, which a recorded history holds and so must never change.
+SEQUENTIAL_PLAN_TOOLS_PATCH = 'pydantic_ai_harness:planning_sequential_plan_tools'
+
+
+def _scheduled_together(history: WorkflowHistory) -> list[list[str]]:
+    """The activities each workflow task scheduled, by the last part of their names, leaving out tasks that scheduled none."""
+    batches: list[list[str]] = []
+    batch: list[str] = []
+    for event in history.events:
+        if event.HasField('workflow_task_completed_event_attributes'):
+            if batch:
+                batches.append(batch)
+            batch = []
+        elif event.HasField('activity_task_scheduled_event_attributes'):
+            batch.append(event.activity_task_scheduled_event_attributes.activity_type.name.split('__', 2)[-1])
+    if batch:
+        batches.append(batch)  # pragma: no cover
+    return batches
+
+
+def _patch_ids(history: WorkflowHistory) -> list[str]:
+    return [
+        json.loads(event.marker_recorded_event_attributes.details['patch-data'].payloads[0].data)['id']
+        for event in history.events
+        if event.HasField('marker_recorded_event_attributes')
+    ]
+
+
+@pytest.mark.parametrize('patched', [True, False], ids=['new-run', 'recorded-before-the-patch'])
+async def test_plan_tools_run_alone_unless_the_run_was_recorded_before_they_did(
+    patched: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A new run calls a plan tool on its own, apart from the tool the model called beside it; an older run calls both at once.
+
+    A run recorded before plan tools on the run's plan were `sequential` has no marker for the change, which
+    `workflow.patched` answers with `False` for: it keeps scheduling the calls together, as it recorded them.
+    """
+    if not patched:
+        real_patched = workflow.patched
+
+        def unpatched(patch_id: str) -> bool:
+            return patch_id != SEQUENTIAL_PLAN_TOOLS_PATCH and real_patched(patch_id)
+
+        monkeypatch.setattr(workflow, 'patched', unpatched)
+    workflow_id = uuid4().hex
+    async with await WorkflowEnvironment.start_local(download_dest_dir=temporal_dev_server_cache_dir()) as env:  # pyright: ignore[reportUnknownMemberType]
+        client = await Client.connect(env.client.service_client.config.target_host, plugins=[PydanticAIPlugin()])
+        async with Worker(
+            client,
+            task_queue='planning-temporal-patch',
+            workflows=[MainRecordedParallelPlanCallWorkflow],
+            plugins=[AgentPlugin(main_recorded_parallel_plan_call_agent)],
+            workflow_runner=UnsandboxedWorkflowRunner(),
+        ):
+            output = await client.execute_workflow(
+                MainRecordedParallelPlanCallWorkflow.run,
+                'Plan and note',
+                id=workflow_id,
+                task_queue='planning-temporal-patch',
+                execution_timeout=timedelta(seconds=120),
+            )
+        history = await client.get_workflow_handle(workflow_id).fetch_history()
+
+    assert output == 'done'
+    calls = [batch for batch in _scheduled_together(history) if any(name.endswith('call_tool') for name in batch)]
+    if patched:
+        assert calls == [['toolset__planning__call_tool'], ['toolset__notes__call_tool']]
+        assert SEQUENTIAL_PLAN_TOOLS_PATCH in _patch_ids(history)
+    else:
+        assert calls == [['toolset__planning__call_tool', 'toolset__notes__call_tool']]
+        assert SEQUENTIAL_PLAN_TOOLS_PATCH not in _patch_ids(history)
+
+
+async def test_history_recorded_before_sequential_plan_tools_replays_on_concurrent_calls() -> None:
+    """A workflow recorded when plan tools on the run's plan ran beside other tools replays with them still beside them.
+
+    The history was recorded on `main` at f7fc2f790f2c with `main_recorded_temporal_parallel_plan_call.py`: the plan
+    tool and the other tool are scheduled in one workflow task, and `main` records no marker for the change. The gate
+    keeps that path on replay. Without it the plan tool waits for the other one, so the replay finds no command for the
+    second activity the history scheduled.
+    """
+    history = WorkflowHistory.from_json(
+        MAIN_RECORDED_PARALLEL_PLAN_CALL_WORKFLOW_ID, MAIN_RECORDED_PARALLEL_PLAN_CALL_HISTORY.read_text()
+    )
+    replay = await Replayer(
+        workflows=[MainRecordedParallelPlanCallWorkflow],
+        plugins=[PydanticAIPlugin()],
+        workflow_runner=UnsandboxedWorkflowRunner(),
+    ).replay_workflow(history)
+    assert replay.replay_failure is None

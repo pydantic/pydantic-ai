@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, ClassVar, Literal
 
 from pydantic_ai._utils import is_str_dict
 from pydantic_ai.capabilities import AbstractCapability, CapabilityState, durable_operation
+from pydantic_ai.durable_exec._patches import replay_patched
 from pydantic_ai.messages import (
     DataCapabilityPart,
     ModelMessage,
@@ -67,6 +68,9 @@ _SUBTASK_GUIDANCE = (
 
 
 _PLAN_SOURCE = ModelSource('agent')
+
+_SEQUENTIAL_PLAN_TOOLS_PATCH = 'pydantic_ai_harness:planning_sequential_plan_tools'
+"""The replay patch for running plan tool calls one at a time when the plan is the run's capability state."""
 """Who wrote a recorded plan: the agent's model, whose plan tools stored the steps, so it has no authority."""
 
 
@@ -165,6 +169,13 @@ class Planning(AbstractCapability[AgentDepsT]):
     _plan_calls: set[str] = field(default_factory=set[str], init=False, repr=False, compare=False)
     """The ids of this run's plan tool calls that are running or replied with the plan."""
 
+    _sequential_plan_tools: bool | None = field(default=None, init=False, repr=False, compare=False)
+    """Whether this run's plan tools run one call at a time, as the run's durable engine answered in `before_run`.
+
+    `None` until asked, and for a run that doesn't keep its plan in its capability state, which the answer doesn't
+    concern. See `sequential_plan_tools`.
+    """
+
     _toolset: PlanningToolset[AgentDepsT] | None = field(default=None, init=False, repr=False, compare=False)
     """The one `planning` toolset, shared with every per-run copy so durable execution sees the leaf it registered."""
 
@@ -191,7 +202,28 @@ class Planning(AbstractCapability[AgentDepsT]):
         clone = copy(self)
         clone._resolved_store = clone._resolve_store(ctx)
         clone._plan_calls = set()
+        clone._sequential_plan_tools = None
         return clone
+
+    async def before_run(self, ctx: RunContext[AgentDepsT]) -> None:
+        """Ask the run's durable engine, once and before any tool runs, whether plan tools run one call at a time.
+
+        A durable run that keeps its plan in its capability state runs its plan tool calls one at a time. A run that an
+        engine recorded before that change scheduled them alongside other tool calls, and keeps doing so when it
+        replays, so its replay finds its recorded units where it recorded them.
+        """
+        if self._keeps_run_plan(ctx):
+            self._sequential_plan_tools = await replay_patched(ctx, _SEQUENTIAL_PLAN_TOOLS_PATCH)
+
+    def sequential_plan_tools(self, ctx: RunContext[AgentDepsT]) -> bool:
+        """Whether the run's plan tools, with the plan in its capability state, run one call at a time.
+
+        Asked of the run's copy of the capability, which holds the engine's answer from `before_run`. Elsewhere, such as
+        inside a durable unit in another process, or before `before_run` ran, it's `True`, the new behavior.
+        """
+        run_capability = find_run_capability(ctx, self, self._planning_toolset)
+        answer = None if run_capability is None else run_capability._sequential_plan_tools
+        return True if answer is None else answer
 
     def resolve_store(self, ctx: RunContext[AgentDepsT]) -> PlanStore:
         """Return the cached run store, or resolve one for direct toolset use."""

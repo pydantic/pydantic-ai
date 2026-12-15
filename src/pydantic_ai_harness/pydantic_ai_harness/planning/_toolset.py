@@ -535,7 +535,9 @@ class PlanningToolset(FunctionToolset[AgentDepsT]):
         Without a configured store, a durable agent's run keeps the plan in capability state, which is copied into
         each tool call when it starts and written back when it ends. Two plan tool calls running at once would each
         start from the plan before the other's change, and the second to finish would raise rather than lose it, so
-        they run one at a time, each starting from the plan the last one left.
+        they run one at a time, each starting from the plan the last one left. A run its durable engine recorded before
+        this, which `Planning.before_run` finds out, keeps scheduling them alongside other tool calls, so its replay
+        finds its recorded units where it recorded them.
 
         With a configured store, the same applies under an engine that runs function tools in workflow code, as DBOS
         does: there a plan tool's store calls are recorded steps in the workflow, and a plan tool makes several with
@@ -545,9 +547,10 @@ class PlanningToolset(FunctionToolset[AgentDepsT]):
         """
         tools = await super().get_tools(ctx)
         keeps_run_plan = self._capability.store is None and self._capability.store_resolver is None
-        if not (keeps_run_plan and run_durability(ctx) is not None) and (
-            self._operations is None or not _runs_function_tools_in_workflow_code(ctx)
-        ):
+        sequential_run_plan = (
+            keeps_run_plan and run_durability(ctx) is not None and self._capability.sequential_plan_tools(ctx)
+        )
+        if not sequential_run_plan and (self._operations is None or not _runs_function_tools_in_workflow_code(ctx)):
             return tools
         return {name: replace(tool, tool_def=replace(tool.tool_def, sequential=True)) for name, tool in tools.items()}
 
