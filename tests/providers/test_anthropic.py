@@ -67,7 +67,8 @@ _ENV_HEADERS = {'x-api-key': 'env-key', 'authorization': 'Bearer env-token', 'x-
     ('base_url', 'expected'),
     [
         ('https://llm.example.com', {'x-api-key': 'api-key', 'authorization': None, 'x-tenant': None}),
-        ('https://api.anthropic.com', _ENV_HEADERS),
+        ('http://api.anthropic.com', {'x-api-key': 'api-key', 'authorization': None, 'x-tenant': None}),
+        ('https://api.anthropic.com:443', _ENV_HEADERS),
         (None, _ENV_HEADERS),
     ],
 )
@@ -76,7 +77,8 @@ async def test_anthropic_provider_env_custom_headers(
 ) -> None:
     """`ANTHROPIC_CUSTOM_HEADERS` goes to Anthropic, never to a custom `base_url`, which gets the key passed in."""
     monkeypatch.setenv(
-        'ANTHROPIC_CUSTOM_HEADERS', 'Authorization: Bearer env-token\nx-api-key: env-key\nX-Tenant: acme'
+        'ANTHROPIC_CUSTOM_HEADERS',
+        'Authorization: Bearer env-token\nx-api-key: other-key\nX-Api-Key: env-key\nX-Tenant: acme',
     )
     sent: list[httpx2.Headers] = []
 

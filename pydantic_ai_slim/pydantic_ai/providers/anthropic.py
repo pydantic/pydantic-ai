@@ -180,16 +180,21 @@ def _computer_use_profile(model_name: str, profile: ModelProfile | None) -> Anth
     )
 
 
-def _without_env_custom_headers(auth: dict[str, str]) -> dict[str, str]:
-    """`default_headers` that drop the `ANTHROPIC_CUSTOM_HEADERS` the SDK adds, keeping the client's own `auth`.
+def _without_env_custom_headers(auth: dict[str, str]) -> dict[str, str] | None:
+    """`default_headers` that drop the `ANTHROPIC_CUSTOM_HEADERS` the SDK adds, except the client's own lowercase `auth`.
 
     Those headers are meant for Anthropic and may hold its or another service's token, so a client pointed elsewhere
-    must not send them.
+    must not send them. Each is replaced under its own name, as the SDK's header layering is case-insensitive.
     """
     env = os.environ.get('ANTHROPIC_CUSTOM_HEADERS', '')
     names = [line.partition(':')[0].strip() for line in env.split('\n') if ':' in line]
     # The SDK types `default_headers` as `str` values, but drops a header whose value is `omit`.
-    return cast(dict[str, str], {**dict.fromkeys(names, omit), **auth})
+    return cast(dict[str, str], {name: auth.get(name.lower(), omit) for name in names}) or None
+
+
+def _is_anthropic_origin(base_url: str) -> bool:
+    url = httpx2.URL(base_url)
+    return (url.scheme, url.host, url.port) == ('https', 'api.anthropic.com', None)
 
 
 class AnthropicProvider(Provider[AsyncAnthropicClient]):
@@ -336,8 +341,8 @@ class AnthropicProvider(Provider[AsyncAnthropicClient]):
                 self._http_client_factory = create_async_httpx2_client
             default_headers = (
                 None
-                if base_url is None or httpx2.URL(base_url).host == 'api.anthropic.com'
-                else _without_env_custom_headers({'X-Api-Key': api_key})
+                if base_url is None or _is_anthropic_origin(base_url)
+                else _without_env_custom_headers({'x-api-key': api_key})
             )
             self._client = AsyncAnthropic(
                 api_key=api_key, base_url=base_url, http_client=http_client, default_headers=default_headers

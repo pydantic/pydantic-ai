@@ -236,7 +236,7 @@ def gateway_provider(
                     auth_token=api_key,
                     base_url=base_url,
                     http_client=client,
-                    default_headers=_without_env_custom_headers({'Authorization': f'Bearer {api_key}'}),
+                    default_headers=_without_env_custom_headers({'authorization': f'Bearer {api_key}'}),
                 )
             )
 
