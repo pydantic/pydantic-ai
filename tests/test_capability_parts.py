@@ -214,6 +214,7 @@ def test_subclass_inherits_namespace_and_rendering() -> None:
         pytest.param(
             {'namespace': 'ok', 'attributes': ('capability',)}, 'uses `kind` and `capability`', id='frame-identity'
         ),
+        pytest.param({'namespace': 'ok', 'attributes': ('kind',)}, 'uses `kind` and `capability`', id='frame-kind'),
     ],
 )
 def test_invalid_declarations_are_refused(kwargs: dict[str, Any], message: str) -> None:
@@ -224,11 +225,20 @@ def test_invalid_declarations_are_refused(kwargs: dict[str, Any], message: str) 
             pass
 
 
-def test_instruction_kind_takes_no_tag_arguments() -> None:
+@pytest.mark.parametrize(
+    'kwargs',
+    [
+        pytest.param({'tag': 'x'}, id='tag'),
+        pytest.param({'note': 'A note.'}, id='note'),
+        pytest.param({'attributes': ('task_id',)}, id='attributes'),
+        pytest.param({'attribution_only': True}, id='attribution-only'),
+    ],
+)
+def test_instruction_kind_takes_no_tag_arguments(kwargs: dict[str, Any]) -> None:
     with pytest.raises(UserError, match='takes no `tag`, `note`, `attributes` or `attribution_only`'):
 
         @dataclass(kw_only=True)
-        class Bad(InstructionCapabilityPart, namespace='ok', tag='x'):
+        class Bad(InstructionCapabilityPart, namespace='ok', **kwargs):
             pass
 
 
