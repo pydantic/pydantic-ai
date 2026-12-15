@@ -1636,7 +1636,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
 
         toolsets = self._inherited_toolsets(ctx) if inherit_tools else None
         serving_model = ServingModelRecorder()
-        capabilities = self._child_capabilities(ctx, owner, record, serving_model, extra_capabilities)
+        capabilities = self._child_capabilities(ctx, sub_agent, owner, record, serving_model, extra_capabilities)
         own_budget, child_usage, usage_limits = self._child_budget(ctx, sub_agent, managed=managed or owner is not None)
 
         run_model, settings = self._run_model(ctx, sub_agent, key=key, is_self=is_self)
@@ -1716,6 +1716,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
     def _child_capabilities(
         self,
         ctx: RunContext[AgentDepsT],
+        sub_agent: SubAgent[AgentDepsT],
         owner: DelegationTasks | None,
         record: DelegationTask | None,
         serving_model: ServingModelRecorder,
@@ -1728,12 +1729,10 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         """
         # Interim: a general hook for capabilities to pass themselves on to child runs (#13135) replaces this.
         deny = find_deny_unanswered(ctx)
-        # A shared capability under the same `id` is the one meant for children.
-        shared = {c.id for c in self._shared_capabilities if isinstance(c, AbstractCapability)}
         capabilities: list[AgentCapability[AgentDepsT]] = [
             *self._shared_capabilities,
             *([deny] if deny is not None else []),
-            *(spend for spend in delegated_spend_limits(ctx) if spend.id not in shared),
+            *delegated_spend_limits(ctx, sub_agent.agent, self._shared_capabilities),
         ]
         if owner is not None and record is not None:
             capabilities.append(DelegationReports(owner, conversation_id=record.conversation_id, task_id=record.id))

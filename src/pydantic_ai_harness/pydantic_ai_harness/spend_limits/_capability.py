@@ -10,7 +10,7 @@ from datetime import datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from functools import cache, partial
 from hashlib import sha256
-from typing import TYPE_CHECKING, Any, Literal, TypeGuard
+from typing import TYPE_CHECKING, Any, Literal, TypeGuard, cast
 
 from pydantic import TypeAdapter
 
@@ -25,7 +25,7 @@ from pydantic_ai.models._continuation import (
     resumed_response,
 )
 from pydantic_ai.tools import AgentDepsT, RunContext
-from pydantic_ai_harness._run_capability import find_capabilities
+from pydantic_ai_harness._run_capability import find_capabilities, unwrap
 from pydantic_ai_harness._warn import NO_TOOLS, HarnessDeprecationWarning, positional_args_deprecated, tools_from_flag
 from pydantic_ai_harness.spend_limits._budget import (
     Budget,
@@ -52,7 +52,8 @@ from pydantic_ai_harness.spend_limits._store import (
 )
 
 if TYPE_CHECKING:
-    from pydantic_ai.capabilities import WrapModelRequestHandler
+    from pydantic_ai.agent import AbstractAgent
+    from pydantic_ai.capabilities import AgentCapability, WrapModelRequestHandler
     from pydantic_ai.models import ModelRequestContext
     from pydantic_ai.toolsets import AgentToolset
 
@@ -184,6 +185,9 @@ class SpendLimits(AbstractCapability[AgentDepsT]):
 
     _origin: RunIdentity | None = field(default=None, init=False, repr=False, compare=False)
     """The run that delegated this one, whose `run` and `conversation` windows it counts against."""
+
+    _source: SpendLimits[Any] | None = field(default=None, init=False, repr=False, compare=False)
+    """The `SpendLimits` this is a delegated copy of."""
 
     def __post_init__(self) -> None:
         """Validate the configuration and adapt `store` to `BatchSpendStore`."""
@@ -864,18 +868,42 @@ class SpendLimits(AbstractCapability[AgentDepsT]):
         return _default_price(response, failed_attempt=failed_attempt)
 
 
-def delegated_spend_limits(ctx: RunContext[Any]) -> list[SpendLimits[Any]]:
-    """The run's `SpendLimits`, for a run it delegates to, charging the run that started the delegation.
+def delegated_spend_limits(
+    ctx: RunContext[Any], agent: AbstractAgent[Any, Any], shared: Sequence[AgentCapability[Any]] = ()
+) -> list[SpendLimits[Any]]:
+    """The run's `SpendLimits`, for a run of `agent` it delegates to, charging the run that started the delegation.
 
-    Each copy keeps its `id`, so it replaces a delegate's own `SpendLimits` under that `id`: a `self` delegate
-    counts once rather than twice. One without an `id` has nothing to replace, and a durable run registers its
-    capabilities when the agent is built, so neither is passed on.
+    A copy keeps its `id` where the delegate holds the same `SpendLimits` under it, so a `self` delegate counts
+    once rather than twice. Where the delegate, or a `shared` capability, holds another one under that `id`, the
+    copy is renamed so both apply. One without an `id` cannot be told apart from the delegate's own, and a durable
+    run registers its capabilities when the agent is built, so neither is passed on.
     """
     found = [spend for spend in find_capabilities(ctx, SpendLimits) if spend.id is not None]
     if not found or ctx.durability.active:
         return []
+    held: dict[str | None, AbstractCapability[Any]] = {}
+
+    def hold(capability: AbstractCapability[Any]) -> None:
+        held[capability.id] = unwrap(capability)
+
+    agent.root_capability.apply(hold)
+    for capability in shared:
+        if isinstance(capability, AbstractCapability):
+            hold(cast('AbstractCapability[Any]', capability))
     run = RunIdentity(ctx.run_id, ctx.conversation_id)
-    return [replace_no_init(spend, _origin=spend._origin or run) for spend in found]  # pyright: ignore[reportPrivateUsage]
+    copies: list[SpendLimits[Any]] = []
+    for spend in found:
+        source = spend._source or spend  # pyright: ignore[reportPrivateUsage]
+        other = held.get(spend.id) not in (None, source)
+        copies.append(
+            replace_no_init(
+                spend,
+                id=f'{spend.id}.delegated' if other else spend.id,
+                _origin=spend._origin or run,  # pyright: ignore[reportPrivateUsage]
+                _source=source,
+            )
+        )
+    return copies
 
 
 def _default_price(response: ModelResponse, *, failed_attempt: bool) -> tuple[Decimal, bool, str | None]:

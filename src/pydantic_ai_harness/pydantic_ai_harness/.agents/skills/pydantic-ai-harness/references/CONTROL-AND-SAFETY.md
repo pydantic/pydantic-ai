@@ -622,7 +622,7 @@ Gotchas:
 - `SpendLimits` counts every billed response, including one a nested hook rejects, whatever the
   capability order; cached and `SkipModelRequest` responses aren't charged.
 - A local `SubAgents` or `DynamicWorkflow` delegate is charged to the delegating run: it gets each of that
-  run's `SpendLimits` (same `id`, replacing the delegate's own) keyed by the delegating run and conversation.
+  run's `SpendLimits`, keyed by the delegating run and conversation, alongside any `SpendLimits` of its own.
   Not for `id=None`, remote delegates, or delegates started inside a durable workflow.
 - Each response a `FallbackModel` or the `ModelFallback` capability rejected is charged as its own request,
   with its own `SpendRecordedEvent` (`failed_attempt=True`). `Spent.requests` can exceed `RunUsage.requests`.

@@ -27,8 +27,7 @@ def find_run_capability(
     def select(candidate: AbstractCapability[Any]) -> None:
         nonlocal found
         # A wrapper such as `prefix_tools()` may be visited in place of the capability it wraps.
-        while isinstance(candidate, WrapperCapability):
-            candidate = candidate.wrapped
+        candidate = unwrap(candidate)
         if isinstance(candidate, type(capability)) and candidate.get_toolset() is toolset:
             found = candidate
 
@@ -45,12 +44,11 @@ def find_capabilities(ctx: RunContext[Any], cls: type[CapabilityT]) -> list[Capa
         # A durable-run context does not carry capabilities across the engine
         # boundary, so there is nothing to find inside a durable unit.
         return []
-    found: list[CapabilityT] = []
-    candidate: AbstractCapability[Any] | None
-    for candidate in capabilities.values():
-        while candidate is not None:
-            if isinstance(candidate, cls):
-                found.append(candidate)
-                break
-            candidate = candidate.wrapped if isinstance(candidate, WrapperCapability) else None
-    return found
+    return [found for capability in capabilities.values() if isinstance(found := unwrap(capability), cls)]
+
+
+def unwrap(capability: AbstractCapability[Any]) -> AbstractCapability[Any]:
+    """`capability` with any `WrapperCapability` chain around it removed."""
+    while isinstance(capability, WrapperCapability):
+        capability = capability.wrapped
+    return capability

@@ -74,15 +74,24 @@ def _spent(requests: int) -> Spent:
     return Spent(tokens=10 * requests, requests=requests, unpriced_requests=requests)
 
 
-@pytest.mark.parametrize(('delegate_to', 'requests'), [('self', 5), ('helper', 3), ('workflow', 3)])
-async def test_delegated_spend_is_charged_to_the_first_run_once(delegate_to: str, requests: int) -> None:
+@pytest.mark.parametrize(
+    ('delegate_to', 'requested'),
+    [
+        ('self', ['parent', 'child', 'grandchild', 'child', 'parent']),
+        ('helper', ['parent', 'child', 'parent']),
+        ('workflow', ['parent', 'child', 'parent']),
+    ],
+)
+async def test_delegated_spend_is_charged_to_the_first_run_once(delegate_to: str, requested: list[str]) -> None:
     """A `self` delegate also delegates, so its child is charged to the first run too."""
     store = InMemorySpendStore()
+    prompts: list[str] = []
     limits = _counters(store, 'run', 'conversation', 'day')
-    await _agent(delegate_to, limits).run('parent', run_id='parent-run', conversation_id='parent-conv')
+    await _agent(delegate_to, limits, prompts=prompts).run('parent', run_id='parent-run', conversation_id='parent-conv')
 
+    assert prompts == requested
     keys = ['default|run|*|parent-run', 'default|conversation|*|parent-conv', 'default|day|*|2026-12-15']
-    assert await store.get_many(keys) == dict.fromkeys(keys, _spent(requests))
+    assert await store.get_many(keys) == dict.fromkeys(keys, _spent(len(requested)))
 
 
 @pytest.mark.parametrize('delegate_to', ['self', 'helper', 'workflow'])
@@ -109,9 +118,28 @@ async def test_every_spend_limits_of_the_parent_is_passed_on() -> None:
         assert await store.get_many(['default|run|*|parent-run']) == {'default|run|*|parent-run': _spent(3)}
 
 
-async def test_a_shared_spend_limits_under_the_same_id_is_the_delegate_own() -> None:
+@pytest.mark.parametrize('where', ['agent', 'shared'])
+async def test_a_delegate_keeps_its_own_spend_limits_under_the_same_id(where: str) -> None:
     parent, child = InMemorySpendStore(), InMemorySpendStore()
-    await _agent('helper', _counters(parent, 'total'), shared=_counters(child, 'total')).run('parent')
+    own = SpendLimits(budgets=[Budget[object](tokens=5, window='total')], store=child, on_unpriced='zero')
+    helper: Agent[object, str] = Agent(_model('helper'), name='helper', capabilities=[own] if where == 'agent' else [])
+    sub_agents = SubAgents[object](
+        agents=[SubAgent(helper)], agent_folders=None, shared_capabilities=[own] if where == 'shared' else []
+    )
+    agent = Agent(_model('helper'), capabilities=[_counters(parent, 'total'), sub_agents])
 
-    assert await parent.get_many(['default|total|*|total']) == {'default|total|*|total': _spent(2)}
+    await agent.run('parent')
+    with pytest.raises(SpendLimitExceeded, match='used 10 of 5 tokens'):
+        await agent.run('parent')
+
+    # The parent's copy charged the delegate's request, and the delegate's own ceiling refused its second.
+    assert await parent.get_many(['default|total|*|total']) == {'default|total|*|total': _spent(4)}
     assert await child.get_many(['default|total|*|total']) == {'default|total|*|total': _spent(1)}
+
+
+async def test_a_spend_limits_without_an_id_is_not_passed_on() -> None:
+    store = InMemorySpendStore()
+    limits = SpendLimits(budgets=[Budget[object](window='run')], store=store, on_unpriced='zero', id=None)
+    await _agent('helper', limits).run('parent', run_id='parent-run')
+
+    assert await store.get_many(['default|run|*|parent-run']) == {'default|run|*|parent-run': _spent(2)}
