@@ -177,9 +177,32 @@ def test_sessions_compact_stores_old_checkpoints_once(run_cli: CliRunner, tmp_pa
 
     result = run_cli(*options, 'sessions', 'compact')
     assert result.returncode == 0
-    assert result.stdout.startswith('Compacted 1 step checkpoints.')
+    assert result.stdout.startswith('Step checkpoints compacted: 1.')
     with closing(sqlite3.connect(database)) as conn:
         assert conn.execute('SELECT messages FROM snapshots').fetchall() == [('{"stored_messages": 0}',)]
+
+
+@pytest.mark.parametrize(
+    ('code', 'raised', 'match'),
+    [
+        (sqlite3.SQLITE_BUSY, SystemExit, 'stayed locked by another Pax; run it again'),
+        (sqlite3.SQLITE_IOERR, sqlite3.OperationalError, 'disk I/O error'),
+    ],
+)
+def test_sessions_compact_explains_only_a_locked_database(
+    monkeypatch: pytest.MonkeyPatch, code: int, raised: type[BaseException], match: str
+) -> None:
+    asyncio.run(SqliteStepStore(database=config_dir() / 'sessions.db').latest_snapshot(run_id='r1'))
+    error = sqlite3.OperationalError('database is locked' if code == sqlite3.SQLITE_BUSY else 'disk I/O error')
+    error.sqlite_errorcode = code
+
+    async def compact(self: SqliteStepStore) -> int:
+        raise error
+
+    monkeypatch.setattr(SqliteStepStore, 'compact_inline_snapshots', compact)
+    monkeypatch.setattr(sys, 'argv', ['pax', 'sessions', 'compact'])
+    with pytest.raises(raised, match=match):
+        cli.run()
 
 
 def test_cli_startup_interrupt(tmp_path: Path, run_cli: CliRunner, monkeypatch: pytest.MonkeyPatch) -> None:

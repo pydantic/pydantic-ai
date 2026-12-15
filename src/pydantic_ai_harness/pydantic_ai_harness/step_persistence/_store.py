@@ -1793,11 +1793,13 @@ class SqliteStepStore:
             while (row := conn.execute(next_sql, (seq,)).fetchone()) is not None:
                 (seq,) = row
                 with _atomically(conn, store_owned=self._connection is None, begin='BEGIN IMMEDIATE'):
-                    # No row when it was pruned or compacted since.
-                    for (history,) in conn.execute(
-                        f'SELECT messages FROM snapshots WHERE seq = ? AND {_INLINE_HISTORY}', (seq,)
-                    ):
-                        compacted += _compact_snapshot(conn, seq, history)
+                    # Unless it was pruned or compacted since.
+                    if (
+                        inline := conn.execute(
+                            f'SELECT messages FROM snapshots WHERE seq = ? AND {_INLINE_HISTORY}', (seq,)
+                        ).fetchone()
+                    ) is not None:
+                        compacted += _compact_snapshot(conn, seq, inline[0])
         return compacted
 
     async def latest_snapshot(self, *, run_id: str, include_interrupted: bool = False) -> ContinuableSnapshot | None:

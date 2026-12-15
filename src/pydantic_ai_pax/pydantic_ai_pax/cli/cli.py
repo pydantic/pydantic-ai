@@ -170,8 +170,11 @@ def _send_to_live_session(arguments: list[str]) -> None:
 
 def _compact_sessions(arguments: list[str], settings: Path | None) -> None:
     """`pax sessions compact`: store each message of step checkpoints saved before Pax 0.58 once, as newer ones are."""
+    import sqlite3
+
     from pydantic_ai_harness.step_persistence import SqliteStepStore
     from pydantic_ai_pax.paths import config_dir
+    from pydantic_ai_pax.runtime.sessions_db import is_lock_error
 
     argparse.ArgumentParser(
         prog='pax sessions compact',
@@ -179,12 +182,17 @@ def _compact_sessions(arguments: list[str], settings: Path | None) -> None:
     ).parse_args(arguments)
     database = (settings or config_dir() / 'config.db').with_name('sessions.db')
     store = SqliteStepStore(database=database, media_store=None)
-    compacted = asyncio.run(store.compact_inline_snapshots()) if database.exists() else 0
+    try:
+        compacted = asyncio.run(store.compact_inline_snapshots()) if database.exists() else 0
+    except sqlite3.OperationalError as exc:
+        if not is_lock_error(exc):
+            raise
+        raise SystemExit(f'{database} stayed locked by another Pax; run it again to compact the rest.') from exc
     if not compacted:
         print('No step checkpoints to compact.')
         return
     print(
-        f'Compacted {compacted} step checkpoints. To return the freed space to the disk, close every Pax '
+        f'Step checkpoints compacted: {compacted}. To return the freed space to the disk, close every Pax '
         f"and run `sqlite3 sessions.db 'VACUUM'` in {database.parent}."
     )
 
