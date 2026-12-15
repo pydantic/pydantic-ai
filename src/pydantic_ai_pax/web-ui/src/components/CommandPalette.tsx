@@ -1,11 +1,9 @@
-import { useContext, useEffect, useMemo, useRef, useState } from 'react'
+import { useContext, useEffect, useMemo, useState } from 'react'
 import { SessionContext } from '../api'
 import type { CompletionInfo } from '../protocol'
 import { SearchIcon } from './icons'
-
-function message(error: unknown): string {
-  return error instanceof Error ? error.message : String(error)
-}
+import { useEscape, useListNavigation } from '../hooks'
+import { errorMessage } from '../format'
 
 interface Entry {
   name: string
@@ -49,8 +47,6 @@ export function CommandPalette({
 }) {
   const [commands, setCommands] = useState<Entry[] | null>(null)
   const [query, setQuery] = useState('')
-  const [cursor, setCursor] = useState(0)
-  const list = useRef<HTMLDivElement>(null)
   // The shown session's commands: its plugins' and skills' come from its own folder.
   const session = useContext(SessionContext)
 
@@ -59,7 +55,7 @@ export function CommandPalette({
     session
       .complete('/')
       .then((found) => current && setCommands(found.map(entry).sort((a, b) => a.name.localeCompare(b.name))))
-      .catch((error: unknown) => current && onError(message(error)))
+      .catch((error: unknown) => current && onError(errorMessage(error)))
     return () => {
       current = false
     }
@@ -78,21 +74,8 @@ export function CommandPalette({
     return matches.sort((a, b) => rank(a) - rank(b))
   }, [commands, needle])
 
-  useEffect(() => {
-    list.current?.querySelector<HTMLElement>('.palette-item.active')?.scrollIntoView({ block: 'nearest' })
-  }, [cursor, shown])
-
   // Esc is the palette's alone, before the page's own handler can interrupt a turn.
-  useEffect(() => {
-    const close = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape' || document.querySelector('.dialog-overlay')) return
-      event.preventDefault()
-      event.stopImmediatePropagation()
-      onClose()
-    }
-    window.addEventListener('keydown', close, true)
-    return () => window.removeEventListener('keydown', close, true)
-  }, [onClose])
+  useEscape(onClose, { alone: true, underDialogs: true })
 
   const choose = (command: Entry | undefined, insert = false) => {
     if (!command) return
@@ -101,18 +84,11 @@ export function CommandPalette({
     else onRun(command.name)
   }
 
+  const { cursor, setCursor, list, keys: navigate } = useListNavigation(shown, (command) => choose(command))
   const keys = (event: React.KeyboardEvent) => {
-    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
-      event.preventDefault()
-      const step = event.key === 'ArrowDown' ? 1 : -1
-      setCursor((current) => (shown.length ? (current + step + shown.length) % shown.length : 0))
-    } else if (event.key === 'Enter') {
-      event.preventDefault()
-      choose(shown[cursor])
-    } else if (event.key === 'Tab') {
-      event.preventDefault()
-      choose(shown[cursor], true)
-    }
+    if (event.key !== 'Tab') return navigate(event)
+    event.preventDefault()
+    choose(shown[cursor], true)
   }
 
   return (

@@ -1,12 +1,10 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { api } from '../api'
 import { MOD } from '../platform'
 import type { Dialog } from '../protocol'
 import { CheckIcon, SearchIcon } from './icons'
-
-function message(error: unknown): string {
-  return error instanceof Error ? error.message : String(error)
-}
+import { useEscape, useListNavigation } from '../hooks'
+import { errorMessage } from '../format'
 
 /** What a plugin's settings menu asks, one dialog at a time, above everything else on the page. */
 export function DialogLayer({ dialogs, onError }: { dialogs: Dialog[]; onError: (message: string) => void }) {
@@ -26,26 +24,14 @@ function DialogBox({ dialog, onError }: { dialog: Dialog; onError: (message: str
     try {
       await api.answerDialog(dialog.id, value)
     } catch (error) {
-      if (value === null) onError(message(error))
-      else setProblem(message(error))
+      if (value === null) onError(errorMessage(error))
+      else setProblem(errorMessage(error))
       setSending(false)
     }
   }
 
-  // Registered once, so a re-render during the key press cannot drop it; it calls the latest `answer`.
-  const latest = useRef(answer)
-  latest.current = answer
-  useEffect(() => {
-    const cancel = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape') return
-      // Esc is the dialog's alone: not the plugins panel's, nor the page's, which would interrupt a turn.
-      event.preventDefault()
-      event.stopImmediatePropagation()
-      void latest.current(null)
-    }
-    window.addEventListener('keydown', cancel, true)
-    return () => window.removeEventListener('keydown', cancel, true)
-  }, [])
+  // Esc is the dialog's alone: not the plugins panel's, nor the page's, which would interrupt a turn.
+  useEscape(() => void answer(null), { alone: true })
 
   return (
     <div className="overlay dialog-overlay">
@@ -126,34 +112,19 @@ function Choose({
     () => dialog.options.filter((option) => !needle || option.label.toLowerCase().includes(needle)),
     [dialog.options, needle],
   )
-  const [cursor, setCursor] = useState(() =>
+  const { cursor, setCursor, list, keys } = useListNavigation(
+    shown,
+    (option) => onAnswer(option.value),
     Math.max(
       0,
       shown.findIndex((option) => option.value === dialog.current),
     ),
   )
-  const list = useRef<HTMLDivElement>(null)
-
-  useEffect(() => {
-    list.current?.querySelector<HTMLElement>('.dialog-option.active')?.scrollIntoView({ block: 'nearest' })
-  }, [cursor])
 
   // React's `autoFocus` focuses form controls only, so the list takes the keys once it opens.
   useEffect(() => {
     if (!searchable) list.current?.focus()
   }, [searchable])
-
-  const keys = (event: React.KeyboardEvent) => {
-    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
-      event.preventDefault()
-      const step = event.key === 'ArrowDown' ? 1 : -1
-      setCursor((current) => (shown.length ? (current + step + shown.length) % shown.length : 0))
-    } else if (event.key === 'Enter') {
-      event.preventDefault()
-      const option = shown[cursor]
-      if (option) onAnswer(option.value)
-    }
-  }
 
   return (
     <div className="dialog-choose" onKeyDown={keys}>
