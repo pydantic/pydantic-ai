@@ -163,41 +163,41 @@ def _batch_refusal(command: HookCommand, argv: str | list[str], args: Mapping[st
     return None
 
 
-class _Unpinned(Exception):
-    """Why a pinned command cannot run from a copy."""
+class _Refused(Exception):
+    """Why a project command does not run, as its stderr."""
+
+
+def _changed(path: Path) -> _Refused:
+    return _Refused(
+        f'{path} is not as you approved it; run /plugins enable {PROJECT_HOOKS} to approve it as it is now.'
+    )
 
 
 def _copy(file: Path, contents: bytes, root: Path, copies: Path) -> Path:
     """`file` with `contents` in `copies`, with the rest of its folder so a sibling it imports or sources is there.
 
-    A file in the project's top folder is copied alone, as its folder is the whole project.
+    A file in the project's top folder is copied alone, as its folder is the whole project. The copied folder is made
+    writable, so it takes the file and can be removed, and its relative symlinks point where the originals do.
     """
     folder = Path(os.path.normpath(file.parent))
     copies.mkdir(mode=0o700, parents=True)
     if folder == Path(os.path.normpath(root)):
         copy = copies / file.name
     else:
-        shutil.copytree(folder, copies / folder.name, symlinks=True)
-        _own(copies / folder.name, folder)
-        copy = copies / folder.name / file.name
+        copied = copies / folder.name
+        shutil.copytree(folder, copied, symlinks=True)
+        for directory, folders, files in os.walk(copied):
+            os.chmod(directory, 0o700)
+            for name in (*folders, *files):
+                link = Path(directory, name)
+                if link.is_symlink() and not os.path.isabs(target := os.readlink(link)):
+                    link.unlink()
+                    link.symlink_to((folder / link.relative_to(copied)).parent / target)
+        copy = copied / file.name
         copy.unlink()  # It may be a symlink, which writing would follow.
     copy.write_bytes(contents)
     copy.chmod(0o700)
     return copy
-
-
-def _own(copied: Path, folder: Path) -> None:
-    """Make `copied`, a copy of `folder`, writable and its relative symlinks point where the originals do.
-
-    Writable, it takes the script and can be removed, also when `folder` is read-only.
-    """
-    for directory, folders, files in os.walk(copied):
-        os.chmod(directory, 0o700)
-        for name in (*folders, *files):
-            link = Path(directory, name)
-            if link.is_symlink() and not os.path.isabs(target := os.readlink(link)):
-                link.unlink()
-                link.symlink_to((folder / link.relative_to(copied)).parent / target)
 
 
 def _approved(workspace: Path, settings: HooksSettings) -> bool:
@@ -319,22 +319,16 @@ class HooksPlugin(Plugin[HooksSettings, DepsT]):
         if self.root is None:
             return argv
         try:
-            checked = await anyio.to_thread.run_sync(self._verified, command, argv, self.root, copies)
-        except _Unpinned as exc:
-            return HookRun(outcome=refused, stderr=f'The hook is pinned, but {exc}.')
+            return await anyio.to_thread.run_sync(self._verified, command, argv, self.root, copies)
+        except _Refused as exc:
+            return HookRun(outcome=refused, stderr=str(exc))
         except OSError as exc:
             return HookRun(outcome=refused, stderr=f'The hook could not be copied to run: {exc}')
-        if not isinstance(checked, Path):
-            return checked
-        return HookRun(
-            outcome=refused,
-            stderr=f'{checked} is not as you approved it; run /plugins enable {PROJECT_HOOKS} to approve it as it is now.',
-        )
 
     def _verified(
         self, command: HookCommand, argv: str | list[str], root: Path, copies: Path | None
-    ) -> Path | str | list[str]:
-        """The first project file `command`, run as `argv`, runs without the contents `/plugins enable` approved.
+    ) -> str | list[str]:
+        """Raise `_Refused` for the first project file `command`, run as `argv`, runs without its approved contents.
 
         Otherwise the argv to run: `_pinned`'s copy when `copies` is set, else `argv` as it is. A word the tool call
         filled is the call's, such as a file it edits, so only words left as written count.
@@ -347,42 +341,45 @@ class HooksPlugin(Plugin[HooksSettings, DepsT]):
             try:
                 contents = read_regular_file(path)
             except OSError:
-                return path
-            digest = hashlib.sha256(contents).hexdigest()
-            if self.store is None or self.store.approved_sha256(path, HOOKS_FACTORY) != digest:
-                return path
+                raise _changed(path) from None
+            if (
+                self.store is None
+                or self.store.approved_sha256(path, HOOKS_FACTORY) != hashlib.sha256(contents).hexdigest()
+            ):
+                raise _changed(path)
             approved[path] = contents
         return argv if isinstance(argv, str) or copies is None else self._pinned(command, argv, approved, root, copies)
 
     def _pinned(
         self, command: HookCommand, argv: list[str], approved: Mapping[Path, bytes], root: Path, copies: Path
-    ) -> Path | list[str]:
+    ) -> list[str]:
         """`argv` running its program or script from a copy of the `approved` bytes, so a later write does not run.
 
         The script is the word as written right after an `_INTERPRETER` program, and `_copy` puts the copy in the new
-        folder `copies`. A script whose approved file was missing at the check is returned to refuse; with nothing to
-        pin, or a symlink, `_Unpinned` is raised.
+        folder `copies`. With nothing to pin, a symlink, or a script whose approved file was missing at the check,
+        `_Refused` is raised.
         """
         script = self.host.directory / argv[1] if len(argv) > 1 and command.command[1] == argv[1] else None
         if Path(argv[0]) in approved:
             index, path = 0, Path(argv[0])
-        elif script and _INTERPRETER.fullmatch(ntpath.basename(argv[0])) and self._known(script):
+        elif (
+            script
+            and _INTERPRETER.fullmatch(ntpath.basename(argv[0]))
+            and self.store is not None
+            and self.store.approved_sha256(script, HOOKS_FACTORY) is not None
+        ):
             index, path = 1, script
         else:
-            raise _Unpinned(
-                'nothing in it can be copied: pin runs a project program, or the project script right after an'
-                ' interpreter such as sh or python'
+            raise _Refused(
+                'The hook is pinned, but nothing in it can be copied: pin runs a project program, or the project'
+                ' script right after an interpreter such as sh or python.'
             )
         if path not in approved:
-            return path
+            raise _changed(path)
         if path.is_symlink():
             # A copy of a link's folder is not its target's, where an interpreter would look for imports.
-            raise _Unpinned(f'{path} is a symlink: pin the file it points to')
+            raise _Refused(f'The hook is pinned, but {path} is a symlink: pin the file it points to.')
         return [*argv[:index], str(_copy(path, approved[path], root, copies)), *argv[index + 1 :]]
-
-    def _known(self, path: Path) -> bool:
-        """Whether `/plugins enable` approved `path`'s contents."""
-        return self.store is not None and self.store.approved_sha256(path, HOOKS_FACTORY) is not None
 
     def _argv(self, argv: list[str], args: Mapping[str, object]) -> list[str]:
         """The arguments after the program with placeholders filled, so tool arguments never choose the program.
