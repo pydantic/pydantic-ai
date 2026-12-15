@@ -34,7 +34,7 @@ from pydantic_ai.messages import (
     TextPart,
     UserPromptPart,
 )
-from pydantic_ai.models import Model
+from pydantic_ai.models import AbstractModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.workspaces import AuthorityWorkspace, LocalWorkspaceBackend, WorkspaceBackend, WorkspaceRef
 from pydantic_ai.workspaces.workspace import workspace_layers
@@ -483,7 +483,7 @@ class Remote(AbstractCapability[None]):
 
     def __init__(self, *, exists: bool = True) -> None:
         self.backend = FakeWorkspace('remote', ref=WorkspaceRef(provider='remote', id='box') if exists else None)
-        self.models: list[Model] = []
+        self.models: list[AbstractModel] = []
 
     def get_workspace(self, ctx: RunContext[None], *, ref: WorkspaceRef | None) -> WorkspaceBackend:
         self.models.append(ctx.model)
