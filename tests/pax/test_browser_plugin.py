@@ -15,7 +15,7 @@ from pathlib import Path
 
 import anyio
 import pytest
-from pydantic import JsonValue
+from pydantic import JsonValue, ValidationError
 from rich.console import Console
 
 import pydantic_ai_pax.builtin_plugins.browser as browser_module
@@ -581,3 +581,9 @@ def test_settings_menu_edits_every_setting() -> None:
     for row in rows.values():
         source.reset(row)
     assert host.settings(BrowserSettings) == BrowserSettings()
+
+
+def test_settings_reject_blank_allowed_domains() -> None:
+    """Not a VCR test: `BrowserSettings` validation fails before any model request, so there is nothing to record."""
+    with pytest.raises(ValidationError, match='Name at least one domain'):
+        BrowserSettings.model_validate({'allowed_domains': [' ']})

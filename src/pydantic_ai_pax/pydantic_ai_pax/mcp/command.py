@@ -18,6 +18,7 @@ from pydantic_ai_pax.plugins.sign_in import sign_in_now, sign_out_now
 from pydantic_ai_pax.ui.menus.dialogs import TerminalDialogs
 from pydantic_ai_pax.ui.menus.field_menu import TERMINAL, Runners
 from pydantic_ai_pax.ui.menus.menu_worker import full_terminal
+from pydantic_ai_pax.ui.rendering.duration import format_duration
 
 _GLYPHS: dict[State, str] = {'running': '+', 'ready': 'o', 'stopped': '-', 'error': '!'}
 SERVER_SUBCOMMANDS = ('start', 'stop', 'restart', 'status', 'logs', 'auth', 'edit', 'remove', 'tools')
@@ -51,13 +52,7 @@ Examples
 
 
 def _uptime(seconds: float | None) -> str:
-    if seconds is None:
-        return '-'
-    minutes, remaining_seconds = divmod(int(seconds), 60)
-    hours, minutes = divmod(minutes, 60)
-    return (
-        f'{hours}h {minutes}m' if hours else f'{minutes}m {remaining_seconds}s' if minutes else f'{remaining_seconds}s'
-    )
+    return '-' if seconds is None else format_duration(seconds)
 
 
 def _tail(path: Path, limit: int) -> tuple[int, list[str]]:
