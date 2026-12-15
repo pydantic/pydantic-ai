@@ -3697,6 +3697,35 @@ async def test_a_restart_after_rewinding_past_a_run_never_raises_the_trust_the_s
     assert await _trusted_run(checkout, session.messages[:started], database) == ['none']
 
 
+async def test_cancelling_the_first_turn_after_lowering_trust_keeps_it_on_restart(
+    checkout: Path, provider: FakeProvider, tmp_path: Path
+) -> None:
+    """The first turn after the folder loses trust saves that level before the model finishes its reply."""
+    streaming = anyio.Event()
+
+    async def respond(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        yield 'partial reply'
+        streaming.set()
+        await anyio.sleep_forever()
+
+    database = tmp_path / 'settings.db'
+    session, plugin, seen = trust_session(checkout, database, trusted=True, stream=respond)
+    await plugin.command(['fake'])
+    ref = history_sandbox(session.messages)
+    assert ref is not None
+    session.trust = WorkspaceTrust(scope=trust_scope(checkout), trusted=False)
+    async with anyio.create_task_group() as tasks:
+        tasks.start_soon(session.prompt, 'go')
+        await streaming.wait()
+        tasks.cancel_scope.cancel()
+
+    assert seen == ['none']
+    partial = session.messages[-1]
+    assert isinstance(partial, ModelResponse)
+    assert (partial.text, partial.workspace_ref) == ('partial reply', ref)
+    assert await _trusted_run(checkout, session.messages, database) == ['none']
+
+
 async def test_a_sandbox_started_untrusted_keeps_the_folder_s_trust(
     checkout: Path, provider: FakeProvider, tmp_path: Path
 ) -> None:
