@@ -114,10 +114,10 @@ Twelve `async` methods fire outside the agent run, in the shell:
 |---|---|---|---|
 | `on_session_start` | Pax has started, before the first prompt, or the plugin loaded mid-session; for a session-scoped plugin, also when a live session opens (`host.live.open` or `new`, as the web UI does) or moves to another folder under `pax --web` ([Several live sessions](#several-live-sessions)); it fires on every load | `agent`, `conversation_chosen`, `reason`: `startup`, `enabled`, `reloaded`, or `requested` | no |
 | `on_session_end` | Pax is quitting, or the plugin is unloading; for a session-scoped plugin, also when its session closes (idle for an hour, or `host.live.close`, with `reason='exit'`) or moves to another folder under `pax --web` ([Several live sessions](#several-live-sessions)) | `reason`: `exit`, `eof`, or `error` | no |
-| `on_turn_start` | you pressed Enter on a prompt, a plugin sent one with `send_input`, or a background task woke the session | `text`, `automated` | yes: edit `event.text`, or `event.cancel()`; after the hook, any `$MODEL[+EFFORT]`/`+EFFORT` word left in `text` applies for that turn and is removed before the model sees the prompt |
+| `on_turn_start` | you pressed Enter on a prompt, a plugin sent one with `send_input`, a background task woke the session, or a resumed session continues a pending approval or question | `text`, `automated` | yes: edit `event.text`, or `event.cancel()`; after the hook, any `$MODEL[+EFFORT]`/`+EFFORT` word left in `text` applies for that turn and is removed before the model sees the prompt |
 | `on_turn_end` | the turn finished, failed, or was interrupted | `text`, `outcome`, `result`, `error` | no |
 | `on_conversation_changed` | the shell switched conversations, or the current one got a new title | `conversation_id`, `title` | no |
-| `on_conversation_deleted` | a saved conversation was deleted, or a new conversation claimed an explicit unused ID | `conversation_id`, `reason`: `deleted` or `reused`, `workspace` | no |
+| `on_conversation_deleted` | a saved conversation was deleted, or a new conversation claimed an explicit unused ID | `conversation_id`, `reason`: `deleted` or `reused`, `workspace`, `repository` | no |
 | `on_command_end` | a `/command` finished | `text`, `output`, `error` | no |
 | `on_plugin_load_failed` | startup loading finished, once per reported plugin failure | `plugin`, `error` | no |
 | `on_task_progress` | a delegated task of the current conversation started, streamed an event, or finished | `task`, `event` | no |
@@ -156,8 +156,9 @@ never for a background `/fork`, and a name from background naming waits until no
 command is running.
 
 `on_conversation_deleted` receives a `ConversationDeleted` event with `conversation_id`,
-`reason`, and `workspace`. The workspace is the deleted conversation's `Path` for `'deleted'`,
-the claiming session's for `'reused'`, or `None` if unknown. Pax sends `'deleted'`
+`reason`, `workspace`, and `repository`. The workspace is the deleted conversation's `Path` for `'deleted'`,
+the claiming session's for `'reused'`, or `None` if unknown. `repository` is the deleted conversation's saved
+common Git directory, or `None`. Pax sends `'deleted'`
 after a saved conversation is deleted in `/resume` (once the browser closes) or through
 `host.sessions.delete`, and `'reused'` when `--session-id`, `Session.clear(id)`, or a fork with an
 explicit ID claims an unused ID (after startup plugins load when `--session-id` ran before them),
@@ -1431,7 +1432,8 @@ since the last run applies. Pax enters the model it returns and closes it when
 the run ends, or, while tasks the run delegated still run, after a later run or
 when the session ends; one built for `/compact` or session naming closes when
 that request ends. Raise `UserError` naming the setup step when it cannot build
-the model; the run fails with that message.
+the model; the run fails with that message, unless a pool runs on other accounts
+(see below).
 
 The prefix starts with a lowercase letter, followed by lowercase letters, digits,
 and hyphens. It cannot be one Pydantic AI or Pax already runs, aliases included
@@ -1587,7 +1589,9 @@ are listed, if the user turns `accounts.pool` on; `PREFIX@default:MODEL`
 reaches your `resolve`, never `resolve_profile`. Pax cannot see your tokens, so it
 lists an account from the time it signed in until the user removes it there;
 removing one does not sign it out of your plugin, and the menu says so. Offer your
-own logout for that. The user's `accounts.list` setting can also name your accounts:
+own logout for that. A `@*` or pooled run builds each of your accounts' models first:
+a `UserError` from `resolve` or `resolve_profile` leaves that account out, and the
+first such error is raised when none is left. The user's `accounts.list` setting can also name your accounts:
 they are then listed, in its order, before their first sign-in (Enter signs in through
 your `/login`), they stay until the setting drops them, and `PREFIX@*:MODEL` and a pooled
 `PREFIX:MODEL` try only those, even one, failing when none is signed in.

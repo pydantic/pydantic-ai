@@ -1,6 +1,9 @@
-"""Atomically replace a private state file."""
+"""Atomically replace a private state file, and lock one across processes."""
 
 import os
+import sqlite3
+from collections.abc import Generator
+from contextlib import closing, contextmanager
 from pathlib import Path
 from uuid import uuid4
 
@@ -24,3 +27,12 @@ def write_private(path: Path, value: str, *, replace: bool = True) -> None:
             os.link(staging, path)
     finally:
         staging.unlink(missing_ok=True)
+
+
+@contextmanager
+def file_lock(path: Path) -> Generator[None]:
+    """Hold an exclusive cross-process lock on `path`, an SQLite file that holds nothing; `sqlite3.Error` if it can't."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with closing(sqlite3.connect(path, timeout=20)) as connection, connection:
+        connection.execute('BEGIN IMMEDIATE')
+        yield
