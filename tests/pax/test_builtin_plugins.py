@@ -54,6 +54,7 @@ CURATED = {
     'current_time',
     'label_cross_model_history',
     'refinement',
+    'advisor',
     'memory',
     'system_one',
     'detect_loops',
@@ -85,9 +86,11 @@ CURATED = {
     'web',
     'web_search',
     'sandbox',
+    'spend_limits',
     'workspaces',
 }
 OPT_IN = {
+    'advisor',
     'aoe',
     'browser',
     'cdp_browser',
@@ -105,6 +108,7 @@ OPT_IN = {
     'posthog',
     'pylon',
     'slack',
+    'spend_limits',
     'web',
     'web_search',
     'workspaces',

@@ -95,6 +95,7 @@ class CommandOptions(TypedDict, total=False):
     available: Callable[[], bool]
     during_turn: bool
     args_during_turn: bool
+    ahead: bool
     during_turn_subcommands: tuple[str, ...]
     live: bool
     overridable: bool

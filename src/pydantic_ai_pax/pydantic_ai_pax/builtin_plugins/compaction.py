@@ -30,6 +30,8 @@ from pydantic import (
     Field,
     JsonValue,
     SerializerFunctionWrapHandler,
+    field_serializer,
+    field_validator,
     model_serializer,
 )
 
@@ -99,12 +101,25 @@ class CompactionSettings(BaseModel):
     """What `/plugins add compaction pydantic_ai_pax.builtin_plugins.compaction '{...}'` may override."""
 
     model_config = ConfigDict(extra='forbid', frozen=True, strict=True)
-    strategy: Literal['summarization', 'truncation', 'reset'] = Field(
+    strategy: Literal['summarization', 'sliding_window', 'reset'] = Field(
         default='summarization',
-        description='`summarization` summarises older messages and falls back to truncation; `truncation` only drops '
+        description='`summarization` summarises older messages and falls back to a sliding window; `sliding_window` '
+        '(saved as `truncation`, its earlier name, which still loads) only drops '
         'them; `reset` clears the conversation without a model call and points the model at a work log of its '
         'earlier tool calls.',
     )
+
+    @field_validator('strategy', mode='before')
+    @classmethod
+    def renamed_strategy(cls, value: object) -> object:
+        """Read `truncation`, its earlier name, as `sliding_window`."""
+        return 'sliding_window' if value == 'truncation' else value
+
+    @field_serializer('strategy')
+    def saved_strategy(self, value: str) -> str:
+        """Save `sliding_window` as `truncation`, which every build sharing the settings database reads."""
+        return 'truncation' if value == 'sliding_window' else value
+
     threshold: float = Field(
         default=0.85,
         gt=0,
@@ -155,7 +170,7 @@ class CompactionSettings(BaseModel):
     search_history: bool = Field(
         default=False,
         description="Search this conversation's saved history for what compaction dropped. Needs saved sessions; "
-        "only takes effect when `coder`'s `session_recall` is off.",
+        "only takes effect when `coder`'s `conversation_search` is off.",
     )
 
     @model_serializer(mode='wrap')
@@ -224,7 +239,7 @@ class CompactionSource(ModelFieldSource[CompactionSettings]):
         recall_note = f'Currently inactive while {owner} provides conversation search.' if owner is not None else ''
         return (
             self._compact_at(),
-            row('strategy', 'Strategy', ('summarization', 'truncation', 'reset')),
+            row('strategy', 'Strategy', ('summarization', 'sliding_window', 'reset')),
             row('protected_tokens', 'Protected tokens'),
             row('context_window', 'Context window'),
             row('summarization_model', 'Summarization model'),
@@ -387,7 +402,7 @@ def build_chain(
 
     It compacts when compaction is requested: `build_threshold` requests it at `threshold_tokens` when
     set, else at `threshold` of the window. With a decision model as `judge`, `RelevanceCompaction` runs
-    first, reducing steps with the summarizer (or, for `truncation`, by cutting their tool results) down
+    first, reducing steps with the summarizer (or, for `sliding_window`, by cutting their tool results) down
     to half the threshold. With `explicit`, for `/compact`, a summary the model got wrong
     (`UnexpectedModelBehavior`) is raised rather than truncated, so the user sees why their compaction
     didn't summarize. `/compact` passes no `judge`: `RelevanceCompaction` keeps a history that already

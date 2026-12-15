@@ -806,6 +806,24 @@ async def test_forks_that_failed_or_were_cancelled() -> None:
     ]
 
 
+async def test_a_failed_command_shows_a_rejected_header_value_redacted() -> None:
+    """The browser's notice for a failed command hides a rejected header value, as the terminal's line does.
+
+    Not a VCR test: it fires `on_command_end` on a local web plugin and makes no model request.
+    """
+    host = PluginHost[None](name='web', console=Console(file=io.StringIO()), settings={}, conversation=Transcript())
+    plugin = WebPlugin.from_host(host)
+    error = RuntimeError("Client failed to connect: Illegal header value b'Bearer malformedVALUE9f3a2b'")
+    with plugin.service.hub.subscribe() as client:
+        await plugin.on_command_end(CommandEnd(text='/mcp tools web', error=error))
+        messages = [WIRE.validate_json(client.queue.get_nowait()) for _ in range(client.queue.qsize())]
+    assert [message for message in messages if isinstance(message, Notice)] == [
+        Notice(
+            text="Client failed to connect: Illegal header value '[redacted]'", level='error', command='/mcp tools web'
+        )
+    ]
+
+
 def test_the_browser_status_shows_the_known_window_before_a_request_measures_one() -> None:
     status = Status(context_tokens=0, model_window=200_000)
     host = PluginHost[None](
@@ -1310,7 +1328,7 @@ async def test_run_web_serves_an_agent_of_your_own(tmp_path: Path, monkeypatch: 
                 assert (await snapshot()).status.model == 'test'
             # A session opened from the browser is built by `live.build`, here driven in-process.
             [main] = shells
-            opened_session = await main.process.live.new(workspace=tmp_path)
+            opened_session = await main.process.live.new(directory=tmp_path)
             assert len(shells) == 2 and shells[1].agent is agent
             opened_session.send_input('Shout hello')
             await answered.wait()

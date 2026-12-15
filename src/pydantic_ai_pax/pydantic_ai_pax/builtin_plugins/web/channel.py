@@ -10,6 +10,7 @@ from anyio import to_thread
 
 from pydantic_ai import AgentStreamEvent
 from pydantic_ai.messages import BinaryContent, EnqueuedMessagesEvent, ModelMessage, UserContent, UserPromptPart
+from pydantic_ai.models._transport_errors import redact_echoed_header_value
 from pydantic_ai.usage import RunUsage
 from pydantic_ai_harness.ask_user import AskUserAnswer
 from pydantic_ai_pax.builtin_plugins.web.protocol import (
@@ -132,7 +133,7 @@ class SessionChannel:
         sessions = self.session.sessions
         return Snapshot(
             session=SessionInfo(
-                id=conversation.conversation_id, title=conversation.title, workspace=str(self.session.workspace)
+                id=conversation.conversation_id, title=conversation.title, workspace=str(self.session.directory)
             ),
             items=items,
             running=self.running,
@@ -200,6 +201,9 @@ class SessionChannel:
             self._queue_sent = queue
             self.publish(QueueChanged(queue=queue))
 
+    def publish_snapshot(self) -> None:
+        self.service.hub.publish_session(self.snapshot(), session=self.id)
+
     def publish_status(self) -> None:
         self._status_sent = time.monotonic()
         self.publish(StatusChanged(status=self.status()))
@@ -264,7 +268,7 @@ class SessionChannel:
         self.publish(
             TurnEnded(
                 outcome=outcome,
-                error=None if error is None else str(error) or type(error).__name__,
+                error=None if error is None else redact_echoed_header_value(str(error)) or type(error).__name__,
                 usage=None if usage is None else usage_info(usage),
             )
         )
@@ -290,7 +294,7 @@ class SessionChannel:
 
     def command_ended(self, event: CommandEnd) -> None:
         if event.error is not None:
-            self.publish(Notice(text=str(event.error), level='error', command=event.text))
+            self.publish(Notice(text=redact_echoed_header_value(str(event.error)), level='error', command=event.text))
         elif event.output:
             command = event.text.split(maxsplit=1)[0]
             usage = (
@@ -387,8 +391,6 @@ class SessionChannel:
         except (ValueError, RuntimeError):
             await conversation.commit_messages(messages)
             raise
-        finally:
-            self.service.hub.publish_session(self.snapshot(), session=self.id)
 
     def switch(self, key: Switch, on: bool) -> None:
         """Flip a run switch as `/set` typed at the prompt does; a running turn keeps the tools it started with."""
@@ -407,7 +409,7 @@ class SessionChannel:
 
     async def files(self, query: str) -> list[CompletionInfo]:
         """The files and folders in the session's folder that best match `query`, the text after an `@`."""
-        return await self.service.files.find(self.session.workspace, query)
+        return await self.service.files.find(self.session.directory, query)
 
     def answer(self, request_id: str, answers: Sequence[AskUserAnswer] | None) -> None:
         """Answer one of the session's open questions, or decline it with `None`."""

@@ -27,6 +27,7 @@ from pydantic import ValidationError
 from pydantic_ai import Agent, AgentStreamEvent
 from pydantic_ai.capabilities import AbstractCapability, Capability
 from pydantic_ai.messages import ModelMessage, ModelMessagesTypeAdapter, repair_messages
+from pydantic_ai.models._transport_errors import redact_echoed_header_value
 from pydantic_ai.usage import RunUsage
 from pydantic_ai_harness.ask_user import AskUser, AskUserAnswer
 from pydantic_ai_harness.compaction import SlidingWindowCompaction
@@ -67,11 +68,11 @@ _REPLACE_RETRIES = (0.05, 0.1, 0.2, 0.4) if sys.platform == 'win32' else ()
 
 INSTRUCTIONS = """\
 You are Pax's orchestrator. You manage workspaces: checkouts of a repository on their own branch, each \
-with a Pax session of its own that you give tasks to. Create them, give their agents tasks, watch them, steer \
-them, and report back to the user what they did. `workspace_list` shows the workspaces and the kinds you \
+with a Pax session of its own that you give tasks to. Create them, give their agents tasks, watch them, follow \
+up, and report back to the user what they did. `workspace_list` shows the workspaces and the kinds you \
 can make; `workspace_create` makes one (it does not start anything); `session_start` starts its session with \
 a prompt; `session_wait` waits for the turn to end, a question, or an approval; `session_read` shows the latest \
-items; `session_send` steers it with another prompt; `session_answer` answers its questions; \
+items; `session_send` queues another prompt for after the running turn; `session_answer` answers its questions; \
 `session_interrupt` stops a turn. When a session waits for the user to approve a tool call or a plan, tell them: only \
 they can approve it, in that session; `session_wait` then keeps waiting until they have answered and the \
 session moves on. Ask the user with `ask_user_question` when a choice is theirs. Never \
@@ -301,7 +302,7 @@ class Orchestrator:
             outcome = 'cancelled'
             raise
         except Exception as exc:  # noqa: BLE001 -- the turn fails in the chat, as a session turn does.
-            error = str(exc) or type(exc).__name__
+            error = redact_echoed_header_value(str(exc)) or type(exc).__name__
         finally:
             self._stopping = True
             self._turn.clear()
@@ -340,9 +341,11 @@ class Orchestrator:
         self.answerer.reply(request_id, answers)
 
     async def clear(self) -> None:
-        """Start a new orchestrator chat, forgetting this one; its workspaces are kept."""
+        """Start a new orchestrator chat, forgetting this one; its workspaces are kept, their sessions no longer followed."""
         if self.running:
             raise RuntimeError('Stop the orchestrator before starting a new chat.')
+        if self._tools is not None:
+            await self._tools.close()
         await to_thread.run_sync(functools.partial(self.path.unlink, missing_ok=True))
         self._unsaved = None
         self._translator.reset()

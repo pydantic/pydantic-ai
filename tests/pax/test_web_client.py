@@ -25,6 +25,7 @@ from pydantic_ai_pax.builtin_plugins.web.protocol import (
     DialogOpened,
     DialogShown,
     Item,
+    ItemAdded,
     MenuEdited,
     Option,
     PluginsChanged,
@@ -32,6 +33,9 @@ from pydantic_ai_pax.builtin_plugins.web.protocol import (
     QuestionClosed,
     QuestionInfo,
     Questions,
+    QueueChanged,
+    QueuedItem,
+    ServerMessage,
     Snapshot,
     TitleChanged,
     TurnEnded,
@@ -297,6 +301,75 @@ async def test_a_command_that_starts_ahead_of_an_earlier_prompt(monkeypatch: pyt
     assert await view.wait(timeout=0) == 'idle'
 
 
+async def test_queued_input_that_leaves_the_queue_without_a_turn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A prompt removed from the queue, steered into the running turn, or dropped by a switch no longer counts.
+
+    Input another page queued counts as the server lists it. The server's messages are applied by hand, as no
+    model request or recording can make it drop queued input at a chosen moment.
+    """
+    async with serving(Agent(TestModel()), tmp_path) as served:
+        view = served.view
+        snapshot = await served.client.state()
+        queued = QueuedItem(id='q', text='later', kind='prompt')
+
+        async def send(text: str) -> None:
+            pass
+
+        monkeypatch.setattr(view.client, 'send', send)
+        for gone in [QueueChanged(queue=[]), replace(snapshot, running=True, queue=[])]:
+            view.apply(TurnStarted(item=None))
+            await view.send('later')
+            view.apply(QueueChanged(queue=[queued]))
+            view.apply(gone)  # Removed, steered, or a conversation switch.
+            view.apply(TurnEnded(outcome='completed'))
+            assert await view.wait(timeout=0) == 'idle'
+
+        # Behind a running command, which ends with `PluginsChanged`, not a turn.
+        for item in [queued, QueuedItem(id='c', text='/compact', kind='command')]:
+            await view.send(item.text)
+            view.apply(QueueChanged(queue=[item]))
+            view.apply(QueueChanged(queue=[]))
+            assert await view.wait(timeout=0) == 'timeout', 'its command still runs'
+            view.apply(PluginsChanged())
+            assert await view.wait(timeout=0) == 'idle'
+
+        view.apply(replace(snapshot, queue=[]))
+        other = replace(queued, id='other')
+        view.apply(QueueChanged(queue=[other]))
+        assert await view.wait(timeout=0) == 'timeout', 'queued by another page'
+        view.apply(QueueChanged(queue=[other, queued]))
+        view.apply(QueueChanged(queue=[queued]))
+        assert await view.wait(timeout=0) == 'timeout', 'still one queued'
+        view.apply(QueueChanged(queue=[]))
+        assert await view.wait(timeout=0) == 'idle'
+
+
+@pytest.mark.parametrize(
+    ('text', 'ended'),
+    [
+        ('/tmp/project/file', [TurnStarted(item=None), TurnEnded(outcome='completed')]),
+        (' clear ', [PluginsChanged()]),
+    ],
+)
+async def test_inputs_count_as_what_the_session_runs(
+    text: str, ended: list[ServerMessage], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A path prompt ends with its turn and bare `clear` as `/clear`: message-state handling alone, so no VCR test."""
+    view = SessionView(WebClient(url='http://127.0.0.1:1/', token='x'))
+
+    async def send(text: str) -> None:
+        pass
+
+    monkeypatch.setattr(view.client, 'send', send)
+    await view.send(text)
+    assert await view.wait(timeout=0) == 'timeout'
+    for message in ended:
+        view.apply(message)
+    assert await view.wait(timeout=0) == 'idle'
+
+
 def test_a_wait_dialog_shows_its_latest_text() -> None:
     """The client's message-state handling alone, with no model or provider request, so no VCR test."""
     view = SessionView(WebClient(url='http://127.0.0.1:1/', token='x'))
@@ -310,8 +383,12 @@ async def test_messages_without_a_snapshot_or_a_prompt() -> None:
     view = SessionView(WebClient(url='http://127.0.0.1:1/', token='x'))
     view.apply(TitleChanged(title='Early'))
     assert view.session is None
+    answered = [Item(id='u', kind='user', text='Go'), Item(id='a', kind='assistant', text='Done')]
+    for item in answered:
+        view.apply(ItemAdded(item=item))
+    assert view.turn_items == answered
     view.apply(TurnStarted(item=None))  # A turn a finished delegated task woke.
-    assert view.running and view.items == []
+    assert view.running and view.items == answered and view.turn_items == []
 
 
 async def test_unknown_approval_action_does_not_crash_client(tmp_path: Path) -> None:

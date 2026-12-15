@@ -5,6 +5,7 @@ import json
 import logging
 import os
 import shlex
+import socket
 import stat
 import subprocess
 import sys
@@ -587,6 +588,25 @@ async def test_real_remote_server(tmp_path: Path, kind: str, path: str) -> None:
         process.wait()
 
 
+async def test_rejected_header_value_stays_out_of_a_failed_start_and_its_log(tmp_path: Path) -> None:
+    """The transport echoes a header value it rejects; neither the start message nor the server's log keeps it.
+
+    Not a VCR test: the rejection happens locally, before any model request.
+    """
+    with socket.socket() as listener:
+        listener.bind(('127.0.0.1', 0))
+        listener.listen()
+        url = HttpUrl(f'http://127.0.0.1:{listener.getsockname()[1]}/mcp')
+        store = MCPStore(tmp_path / 'config', workspace=tmp_path)
+        run = make_plugin({}, store).commands.execute_async
+        store.put('web', HTTPServer(type='http', url=url, headers={'Authorization': 'Bearer malformedVALUE9f3a2b\n'}))
+        started = await run('/mcp start web')
+        logs = await run('/mcp logs web')
+    assert started.startswith('Could not start web: RuntimeError: Client failed to connect')
+    assert 'malformedVALUE9f3a2b' not in started + logs
+    assert "Illegal header value '[redacted]'" in logs
+
+
 def test_remote_options_build_the_right_transport(tmp_path: Path) -> None:
     store = MCPStore(tmp_path / 'config', workspace=tmp_path)
     store.put('old', SSEServer(type='sse', url=HttpUrl('https://example.com/sse'), timeout=12))
@@ -637,3 +657,32 @@ async def test_a_server_that_cannot_connect_does_not_fail_the_prompt(tmp_path: P
     result = await Agent(TestModel(), deps_type=type(None), capabilities=plugin.capabilities).run('Use tools.')
     assert result.output == 'success (no tool calls)'
     assert '! broken' in await plugin.commands.execute_async('/mcp')
+
+
+async def test_removing_a_server_removes_its_log(tmp_path: Path) -> None:
+    store = MCPStore(tmp_path / 'config', workspace=tmp_path)
+    servers = MCPServers(store)
+    store.put('local', StdioServer(type='stdio', command=sys.executable))
+    await anyio.to_thread.run_sync(servers.log, 'local', 'café ✓')
+    log = servers.log_path('local')
+    assert log.read_text(encoding='utf-8').endswith('[clai] café ✓\n')
+    await servers.remove('local')
+    assert not log.exists()
+
+
+async def test_close_releases_every_server_when_one_fails(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    servers = MCPServers(MCPStore(tmp_path / 'config', workspace=tmp_path))
+    servers._connections = dict.fromkeys(['broken', 'later', 'fine'])  # pyright: ignore[reportPrivateUsage, reportAttributeAccessIssue]
+    released: list[str] = []
+
+    async def release(name: str) -> None:
+        released.append(name)
+        if name == 'broken':
+            raise RuntimeError('cannot stop broken')
+        if name == 'later':
+            raise ValueError('cannot stop later')
+
+    monkeypatch.setattr(servers, '_release', release)
+    with pytest.raises(RuntimeError, match='cannot stop broken'):
+        await servers.close()
+    assert released == ['broken', 'later', 'fine']

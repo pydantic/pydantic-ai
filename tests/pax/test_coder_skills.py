@@ -390,7 +390,7 @@ class TestSkillFoldersAboveTheLaunchDirectory:
     async def test_the_sessions_directory_is_searched_not_the_processs(
         self, tmp_path: Path, project: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Skills come from `host.workspace` and the repository around it, wherever the process is."""
+        """Skills come from `host.directory` and the repository around it, wherever the process is."""
         (project / '.git').mkdir()
         write_skill(project / '.agents' / 'skills', 'release')
         (project / 'src').mkdir()
@@ -400,7 +400,7 @@ class TestSkillFoldersAboveTheLaunchDirectory:
             name='coder',
             console=Console(file=io.StringIO()),
             settings={'repo_context': False, 'sub_agents': False, 'skill_folders': ['.agents/skills']},
-            workspace=lambda: project / 'src',
+            directory=lambda: project / 'src',
         )
         plugin = CoderPlugin[None].from_host(host)
         await plugin.prepare()

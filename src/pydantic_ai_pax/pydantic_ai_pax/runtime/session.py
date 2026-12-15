@@ -94,6 +94,7 @@ from pydantic_ai_pax.runtime.capability_guard import CapabilitySetupError, raise
 from pydantic_ai_pax.runtime.git_command import without_api_keys
 from pydantic_ai_pax.runtime.memory import release_freed_memory_soon
 from pydantic_ai_pax.runtime.monty_cells import MONTY_CELL, MontyCell, MontyCellNotes, MontyCellPart
+from pydantic_ai_pax.runtime.peer_input import PeerInput
 from pydantic_ai_pax.runtime.pending_deferred import (
     PendingCheckpoint,
     PendingDeferred,
@@ -113,6 +114,7 @@ from pydantic_ai_pax.runtime.workspace_trust import (
     local_workspace_roots,
     registered_capabilities,
     registered_local_workspaces,
+    trust_scope,
     works_in,
 )
 from pydantic_ai_pax.runtime.write_diffs import SqliteWriteDiffs, WriteDiff, WriteDiffs
@@ -141,11 +143,24 @@ def session_context(session_id: str) -> Generator[None]:
         _CURRENT_SESSION_ID.reset(token)
 
 
-_FOLDER_AUTHORITY: ContextVar[tuple[str, Authority, dict[str, Authority]] | None] = ContextVar(
-    'pax_folder_authority', default=None
-)
-"""The running session's folder (`Session.workspace`), the `authority` its `LocalWorkspace` gives its files, and the
-absolute paths its `untrusted_paths_authority` lowers."""
+@dataclass(frozen=True, kw_only=True)
+class _RunFolder:
+    """The running session's folder and the trust that sets the `authority` of its files."""
+
+    folder: str
+    """`Session.workspace`."""
+    authority: Authority
+    """The `authority` the session's `LocalWorkspace` gives the folder's files."""
+    lowered: dict[str, Authority] = field(default_factory=dict[str, Authority])
+    """The absolute paths its `untrusted_paths_authority` lowers."""
+    trust: WorkspaceTrust | None = None
+    """The session's folder trust; `None` for a host that decides the folder's authority itself."""
+    resolve_trust: Callable[[Path], Awaitable[WorkspaceTrust]] | None = None
+    """`Session.resolve_trust`, which looks up the trust of a folder in another trust scope."""
+
+
+_FOLDER_AUTHORITY: ContextVar[_RunFolder | None] = ContextVar('pax_folder_authority', default=None)
+"""The running session's folder and its trust, for `folder_authority`, `scope_authority` and the paths it lowers."""
 _TASK_MODELS: ContextVar[AsyncExitStack | None] = ContextVar('pax_task_models', default=None)
 """The models a task prompt resolves, closed once it and the tasks running when it ends have settled."""
 _SUPPRESSED_FALLBACK: ContextVar[frozenset[object]] = ContextVar('pax_suppressed_fallback', default=frozenset())
@@ -171,26 +186,65 @@ async def folder_authority(directory: str | Path) -> Authority:
 
     `'operator'` for any other directory, a subfolder included, and outside a session's run.
     """
+    return await _run_folder_authority(directory, elsewhere='operator')
+
+
+async def workspace_authority(directory: str | Path) -> Authority:
+    """The `authority` the running session gives the files in its folder, `directory`.
+
+    `'none'` if `directory` no longer resolves to the session's folder, as when a folder is replaced by a symlink
+    during the session: its files are no longer the ones the session's trust was decided for. `'operator'` outside a
+    session's run.
+    """
+    return await _run_folder_authority(directory, elsewhere='none')
+
+
+async def _run_folder_authority(directory: str | Path, *, elsewhere: Authority) -> Authority:
     if (folder := _FOLDER_AUTHORITY.get()) is None:
         return 'operator'
-    session_folder, authority, _ = folder
     resolved = await to_thread.run_sync(Path(directory).resolve)
-    return authority if str(resolved) == session_folder else 'operator'
+    return folder.authority if str(resolved) == folder.folder else elsewhere
 
 
-def set_folder_authority(folder: str, authority: Authority, path_authority: Mapping[str, Authority] | None) -> None:
-    """Make `folder`, its `authority` and the paths its `path_authority` lowers the running session's folder."""
+async def scope_authority(directory: Path) -> Authority:
+    """The most `authority` folder trust gives the files in `directory` during the running session's run.
+
+    In the session's trust scope, `'operator'`: the session's own decision is what `folder_authority` gives. In
+    another scope, such as a folder above a session outside a Git repository, the decision you made for that folder,
+    and `'none'` without one. `'operator'` outside a session's run, and for a host that decides trust itself.
+    """
+    if (folder := _FOLDER_AUTHORITY.get()) is None or folder.trust is None:
+        return 'operator'
+    scope = await to_thread.run_sync(trust_scope, directory)
+    if scope.key == folder.trust.scope.key:
+        return 'operator'
+    other = None if folder.resolve_trust is None else await folder.resolve_trust(directory)
+    # A host that can't look up another folder's decision leaves it undecided.
+    return 'none' if other is None else other.authority
+
+
+def set_folder_authority(
+    folder: str,
+    authority: Authority,
+    path_authority: Mapping[str, Authority] | None,
+    *,
+    trust: WorkspaceTrust | None = None,
+    resolve_trust: Callable[[Path], Awaitable[WorkspaceTrust]] | None = None,
+) -> None:
+    """Make `folder`, its `authority`, the paths its `path_authority` lowers and its trust the running session's folder."""
     root = Path(folder)
     lowered: dict[str, Authority] = {
         str(root / path): level for path, level in (path_authority or {}).items() if level == 'none'
     }
-    _FOLDER_AUTHORITY.set((folder, authority, lowered))
+    _FOLDER_AUTHORITY.set(
+        _RunFolder(folder=folder, authority=authority, lowered=lowered, trust=trust, resolve_trust=resolve_trust)
+    )
 
 
 def folder_lowered_paths() -> dict[str, Authority]:
     """The absolute paths the running session's folder lowers, such as `workspace.untrusted_paths`; empty outside a run."""
     folder = _FOLDER_AUTHORITY.get()
-    return {} if folder is None else folder[2]
+    return {} if folder is None else folder.lowered
 
 
 def run_folder_authority() -> Authority:
@@ -199,7 +253,7 @@ def run_folder_authority() -> Authority:
     For a workspace made from the session's folder, such as a `/workspace` copy of it, which takes the folder's trust.
     """
     folder = _FOLDER_AUTHORITY.get()
-    return 'operator' if folder is None else folder[1]
+    return 'operator' if folder is None else folder.authority
 
 
 class SessionStepStore(SqliteStepStore):
@@ -1303,6 +1357,10 @@ class Session(Generic[DepsT, OutputT]):
         summary: ConversationSummary | None = None,
     ) -> None:
         self.delegations: DelegationTasks | None = None
+        self.peer_input = PeerInput[DepsT]()
+        """Messages other local processes sent this session, which its runs read as peer data."""
+        self.reads_peer_input = not _would_flatten_group(plugins)
+        """Whether its last run read `peer_input`; one with a sole group capability cannot (#16708)."""
         self.runs_task: Callable[[DelegationTask], bool] = lambda record: record.status == 'running'
         """Whether a task of `delegations` runs for this session, so may run on its models; by default, any running one."""
         self.agent_folder: Path | None = None
@@ -1426,6 +1484,8 @@ class Session(Generic[DepsT, OutputT]):
         """Told the conversation so far, history included, after each model response of a streamed run."""
         self.on_usage_changed: Callable[[], None] | None = None
         """Told when recorded auxiliary usage or between-turn committed history changes, so the footer updates."""
+        self.on_history_replaced: Callable[[], Awaitable[None]] | None = None
+        """Told when the saved history changed other than by a turn adding to its end; the shell fires it to plugins."""
         self.on_context_window: Callable[[int], None] | None = None
         """Told the context window of each streamed request's model, when its profile knows one."""
         self.on_setup_error: Callable[[CapabilitySetupError], None] | None = None
@@ -1602,7 +1662,7 @@ class Session(Generic[DepsT, OutputT]):
                 ConversationDeleted(
                     conversation_id=conversation_id,
                     reason=reason,
-                    workspace=Path(target) if target else None,
+                    directory=Path(target) if target else None,
                     repository=Path(repository) if repository else None,
                 )
             )
@@ -1635,6 +1695,8 @@ class Session(Generic[DepsT, OutputT]):
             self._checkpoint.reset()
             self._auxiliary_usage.clear()
             self.unread_steering = []
+            # Peer messages were addressed to the conversation this replaces.
+            self.peer_input.pending.clear()
             telemetry.record('conversation cleared', messages=cleared)
             self.summary = ConversationSummary(id=conversation_id or str(uuid4()), workspace=self.workspace)
             if self.write_diffs is not None:
@@ -1702,6 +1764,7 @@ class Session(Generic[DepsT, OutputT]):
                 await to_thread.run_sync(self._copy_write_diffs, source.id, saved.id, copied)
             self._auxiliary_usage.clear()
             self.unread_steering = []
+            self.peer_input.pending.clear()
             if not truncated:
                 await self._copy_repl(source.id, self.summary.id)
             elif self.repl_states is not None:
@@ -1765,8 +1828,13 @@ class Session(Generic[DepsT, OutputT]):
             await self._checkpoint.drop()
         finally:
             self._running = False
+        await self._replaced()
+
+    async def _replaced(self) -> None:
         if self.on_usage_changed is not None:
             self.on_usage_changed()
+        if self.on_history_replaced is not None:
+            await self.on_history_replaced()
 
     async def compact_history(
         self,
@@ -1817,8 +1885,7 @@ class Session(Generic[DepsT, OutputT]):
             self._running = False
             await self._end_turn_models()
         if committed:
-            if self.on_usage_changed is not None:
-                self.on_usage_changed()
+            await self._replaced()
             release_freed_memory_soon()
         return result
 
@@ -1826,7 +1893,7 @@ class Session(Generic[DepsT, OutputT]):
         self,
         conversation_id: str,
         *,
-        allow_other_workspace: bool = False,
+        allow_other_directory: bool = False,
         record: bool = True,
         unarchive: bool = True,
         continuation: Continuation | None = None,
@@ -1853,7 +1920,7 @@ class Session(Generic[DepsT, OutputT]):
         with self.claim(continuation.conversation_id):
             notice = await self._restore(
                 continuation.conversation_id,
-                allow_other_workspace=allow_other_workspace,
+                allow_other_directory=allow_other_directory,
                 record=record,
                 unarchive=unarchive,
                 busy=continuation.busy,
@@ -1889,7 +1956,7 @@ class Session(Generic[DepsT, OutputT]):
         self,
         conversation_id: str,
         *,
-        allow_other_workspace: bool,
+        allow_other_directory: bool,
         record: bool,
         unarchive: bool,
         busy: SessionConflict | None = None,
@@ -1908,7 +1975,7 @@ class Session(Generic[DepsT, OutputT]):
                 raise ValueError('Session persistence is not configured')
             await self._flush_unsaved_turn()
             saved = await self.conversations.get(conversation_id=conversation_id)
-            if not allow_other_workspace:
+            if not allow_other_directory:
                 self.check_workspace(saved.summary.workspace)
             # Forking a fork again for a stale mark would pile up copies.
             forking = None if stale_fork_mark(saved.summary) else busy_conflict(saved.summary)
@@ -1947,6 +2014,7 @@ class Session(Generic[DepsT, OutputT]):
                 await to_thread.run_sync(partial(self.write_diffs.bind_store, self._write_diff_store(), load=True))
             self._auxiliary_usage = {entry.source: entry for entry in loaded_auxiliary}
             self.unread_steering = []
+            self.peer_input.pending.clear()
             self._record_resumed = partial(
                 telemetry.record,
                 'conversation resumed',
@@ -2406,7 +2474,13 @@ class Session(Generic[DepsT, OutputT]):
     def shell_line_scope(self) -> Generator[None]:
         """Give a `!` line's or a command's workspace, such as the sandbox's, the folder's trust, as a run's gets it."""
         with self._folder_authority():
-            set_folder_authority(self.workspace, self._authority(), None)
+            set_folder_authority(
+                self.workspace,
+                self._authority(),
+                None,
+                trust=self.trust or self.folder_trust,
+                resolve_trust=self.resolve_trust,
+            )
             yield
 
     def _authority(self) -> Authority:
@@ -2435,7 +2509,13 @@ class Session(Generic[DepsT, OutputT]):
             )
 
         session_paths = await path_authority_in(self.workspace)
-        set_folder_authority(self.workspace, authority, session_paths)
+        set_folder_authority(
+            self.workspace,
+            authority,
+            session_paths,
+            trust=self.trust or self.folder_trust,
+            resolve_trust=self.resolve_trust,
+        )
         folder = folder_pax_picked(Path(self.workspace), agent_folder=self.agent_folder)
         path_authority = session_paths if folder == Path(self.workspace) else await path_authority_in(folder)
         own = await to_thread.run_sync(
@@ -2485,7 +2565,7 @@ class Session(Generic[DepsT, OutputT]):
         model: str | None = None,
         override_active: bool = False,
     ) -> tuple[str | None, Sequence[str], list[AgentCapability[DepsT]], Literal['new'] | None]:
-        """`_bind` for a prompt, plus its task reports and Pax's `LocalWorkspace`, and the run's `workspace`.
+        """`_bind` for a prompt, plus its task reports, peer messages and Pax's `LocalWorkspace`, and the run's `workspace`.
 
         The `workspace` is `'new'` when `previous` last worked in a local directory none of the run's `LocalWorkspace`s
         has as its root. With `usage_limits` (`run.request_limit`), the last request the limits allow answers instead
@@ -2508,6 +2588,7 @@ class Session(Generic[DepsT, OutputT]):
                     priority='asap' if text is None else 'when_idle',
                 )
             )
+        before_workspace = len(capabilities)
         workspace: Literal['new'] | None = None
         roots: set[str] | None = None
         if await self._add_local_workspace(capabilities):
@@ -2517,8 +2598,17 @@ class Session(Generic[DepsT, OutputT]):
         if roots is not None and _stale_local_workspace(previous, roots):
             # A conversation resumed from another directory: work in this session's.
             workspace = 'new'
-        if self.usage_limits is not None and not _would_flatten_group(capabilities):
-            capabilities.append(_FallbackWrapUp[DepsT]())
+        # Beside a sole group, an append makes core flatten it (#16708): such a session takes no peer messages.
+        self.reads_peer_input = not _would_flatten_group(capabilities)
+        if not self.reads_peer_input and (unread := len(self.peer_input.pending)):
+            # Taken while the last run could read them; this one never will, so they are dropped, not held.
+            self.peer_input.pending.clear()
+            logging.getLogger(__name__).warning('Dropped %d peer message(s) this run cannot read (#16708)', unread)
+        if self.reads_peer_input:
+            # Before the workspace, so a sandbox plugin listed earlier still supplies it.
+            capabilities.insert(before_workspace, self.peer_input)
+            if self.usage_limits is not None:
+                capabilities.append(_FallbackWrapUp[DepsT]())
         return run_model, override_models or session_models, capabilities, workspace
 
     async def _save_running_turn(
@@ -2555,8 +2645,31 @@ class Session(Generic[DepsT, OutputT]):
         """
         if self._running:
             raise RuntimeError('A conversation can only run one prompt at a time')
-        # Set synchronously: an await here would open a window where a second prompt, `clear()` or
-        # `fork()` also sees no turn running and starts beside this one.
+        previous = self._messages
+        try:
+            result = await self._prompt(text, images=images, model=model, model_settings=model_settings)
+        except BaseException:
+            with move_on_after(5, shield=True):
+                await self._replaced_since(previous)
+            raise
+        await self._replaced_since(previous)
+        return result
+
+    async def _replaced_since(self, previous: Sequence[ModelMessage]) -> None:
+        """Report a turn whose compaction replaced messages it started with."""
+        if self._messages[: len(previous)] != previous:
+            await self._replaced()
+
+    async def _prompt(
+        self,
+        text: str | None,
+        *,
+        images: Sequence[BinaryContent],
+        model: str | None,
+        model_settings: AgentModelSettings[DepsT] | None,
+    ) -> AgentRunResult[OutputT]:
+        # Set synchronously, as `prompt` awaits this at once: an await here would open a window where a second
+        # prompt, `clear()` or `fork()` also sees no turn running and starts beside this one.
         self._running = self._in_turn = True
         try:
             if model is not None:
@@ -2823,14 +2936,11 @@ class Session(Generic[DepsT, OutputT]):
     ) -> AsyncIterable[AgentStreamEvent]:
         """`events` as they pass, reported to the observers the shell set.
 
-        `on_usage` hears of each new response, `on_context_usage` of the context size, `on_stream_event` of each event.
+        `on_usage` and `on_context_usage` hear of each new response, `on_stream_event` of each event.
         """
         reported: ModelResponse | None = None
         async for event in events:
-            if self.on_usage is not None:
-                reported = self._report_usage(self.on_usage, ctx.messages, reported)
-            if self.on_context_usage is not None:
-                _report_context_usage(ctx.messages, self.on_context_usage)
+            reported = self._report_new_response(ctx.messages, reported)
             await self._checkpoint.observe(ctx.run_id, ctx.messages, event)
             self._record_write_diff(event)
             if self.on_stream_event is not None:
@@ -2839,15 +2949,15 @@ class Session(Generic[DepsT, OutputT]):
         self._accepting_steering = False
         self._run_context = None
 
-    def _report_usage(
-        self,
-        on_usage: Callable[[Sequence[ModelMessage]], None],
-        messages: list[ModelMessage],
-        reported: ModelResponse | None,
+    def _report_new_response(
+        self, messages: list[ModelMessage], reported: ModelResponse | None
     ) -> ModelResponse | None:
-        """Report a newly-seen latest response to `on_usage`, returning the newest reported response."""
+        """Tell `on_usage` and `on_context_usage` of a newly-seen latest response, returning the newest seen."""
         latest = next((m for m in reversed(messages) if isinstance(m, ModelResponse)), None)
-        if latest is not None and latest is not reported:
-            on_usage(messages)
-            return latest
-        return reported
+        if latest is None or latest is reported:
+            return reported
+        if self.on_usage is not None:
+            self.on_usage(messages)
+        if self.on_context_usage is not None:
+            _report_context_usage(messages, self.on_context_usage)
+        return latest

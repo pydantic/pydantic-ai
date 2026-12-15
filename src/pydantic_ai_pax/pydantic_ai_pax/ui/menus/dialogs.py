@@ -15,10 +15,10 @@ from termflow.tui.menu import Menu
 from termflow.tui.pager import Pager
 from termflow.tui.textinput import TextInput
 
-from pydantic_ai_pax.plugins.menus import Action, Option, SettingsMenu
+from pydantic_ai_pax.plugins.menus import Action, Dialogs, Option, SettingsMenu
 from pydantic_ai_pax.ui.control_hints import ControlAction, ControlHints, HintContext
-from pydantic_ai_pax.ui.menus.field_menu import TERMINAL, FieldMenu, Runners, run_flow_async
-from pydantic_ai_pax.ui.menus.menu_worker import full_terminal, menu_key, run_worker
+from pydantic_ai_pax.ui.menus.field_menu import TERMINAL, FieldMenu, RowHandlers, Runners, run_flow_async
+from pydantic_ai_pax.ui.menus.menu_worker import full_terminal, menu_key, remote_dialogs, run_worker
 from pydantic_ai_pax.ui.prompt.prompt_selection import URL, trim_url
 from pydantic_ai_pax.ui.rendering.cells import cell_breaks
 from pydantic_ai_pax.ui.rendering.rendering import MAX_LINK, markdown_style
@@ -176,7 +176,7 @@ class TerminalDialogs:
             MenuBuilder(title)
             .style(markdown_style())
             .items([MenuItem('Cancel', value=None)])
-            .preview(lambda item: _linked('\n\n'.join([description, *shown]), width=_preview_width()))
+            .preview(lambda item: _linked('\n\n'.join([description, *shown]), width=preview_width()))
             .footer_hint(_footer('wait', ('cancel',)))
             .key_source(read_key)
             .build()
@@ -199,7 +199,7 @@ class TerminalDialogs:
         return True
 
 
-def _preview_width() -> int:
+def preview_width() -> int:
     """The width of the preview pane termflow lays out beside a list of its default width.
 
     This mirrors `Menu._frame` and `layout.two_columns` in termflow-md 1.0.0, which pass the preview no
@@ -276,6 +276,11 @@ RUNNERS: Runners = TERMINAL
 """How `run_settings_menu` shows its widgets when a caller passes no runners; tests swap in scripted ones."""
 
 
+def command_dialogs() -> Dialogs:
+    """Where a command asks: the web UI's dialogs while it runs the command, else the terminal's."""
+    return remote_dialogs() or TerminalDialogs(RUNNERS)
+
+
 async def run_settings_menu(menu: SettingsMenu, runners: Runners | None = None) -> list[str]:
     """Show `menu` until Esc or Save & close, with its actions asking through `TerminalDialogs`; the messages to show.
 
@@ -302,11 +307,10 @@ async def _run_menu(menu: SettingsMenu, runners: Runners, dialogs: TerminalDialo
 
     # Building the list reads the rows, which may read the keyring or `/keys`: off the loop, as each step is.
     fields = await to_thread.run_sync(partial(FieldMenu, menu.source, searchable=menu.searchable))
-    return await run_flow_async(
-        fields,
-        runners,
-        submenus={
-            **{key: acts(action) for key, action in menu.actions.items()},
-            **{key: opens(build) for key, build in menu.menus.items()},
-        },
+    # Looked up when chosen, so a row an action adds gets its action or menu while this list is still open.
+    submenus = RowHandlers(
+        menu.source,
+        lambda key: acts(menu.actions[key]) if key in menu.actions else opens(menu.menus[key]),
+        lambda key: key in menu.actions or key in menu.menus,
     )
+    return await run_flow_async(fields, runners, submenus=submenus)

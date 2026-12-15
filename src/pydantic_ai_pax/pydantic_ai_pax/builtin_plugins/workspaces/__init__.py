@@ -24,7 +24,7 @@ from pydantic_ai_pax.builtin_plugins.workspaces.manager import Workspaces
 from pydantic_ai_pax.builtin_plugins.workspaces.registry import Workspace
 from pydantic_ai_pax.commands import Command
 from pydantic_ai_pax.plugins import Plugin, PluginCatalog, PluginHost, enabled_settings
-from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, Option, SettingsMenu
+from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, ModelFieldSource, Option, SettingsMenu
 
 __all__ = (
     'KindName',
@@ -59,7 +59,7 @@ class WorkspacesPlugin(Plugin[WorkspacesSettings]):
     """Checkouts of a repository on their own branch: /workspaces makes, lists, and destroys them."""
 
     scope = 'process'
-    """One registry for the process; `host.workspace` follows the session that runs `/workspaces`."""
+    """One registry for the process; `host.directory` follows the session that runs `/workspaces`."""
 
     def __init__(self, host: PluginHost[None], settings: WorkspacesSettings) -> None:
         super().__init__(host, settings)
@@ -100,7 +100,7 @@ class WorkspacesPlugin(Plugin[WorkspacesSettings]):
                 return '\n'.join(describe(workspace) for workspace in listing)
             case ['create', kind, *rest] if len(rest) <= 2:
                 repo, ref = (*rest, '', '')[:2]
-                workspace = await self.workspaces.create(kind=kind, repo=repo, ref=ref, base=self.host.workspace)
+                workspace = await self.workspaces.create(kind=kind, repo=repo, ref=ref, base=self.host.directory)
                 return (
                     f'Created workspace {workspace.id} at {workspace.path} on branch {workspace.branch}. '
                     "Start a session there with the web UI's New session, or run Pax in it."
@@ -123,17 +123,17 @@ _FIELDS: dict[str, str] = {
 _TEARDOWN_LABELS = {'remove': 'Remove the checkout', 'keep': 'Keep the checkout'}
 
 
-class WorkspacesSource:
-    """The settings menu: each kind's options, then rows to add and remove kinds; a `plugins.menus.FieldSource`."""
+class WorkspacesSource(ModelFieldSource[WorkspacesSettings]):
+    """The settings menu: each kind's options, then rows to add and remove kinds."""
 
     title = 'Workspaces settings'
 
     def __init__(self, host: PluginHost[None]) -> None:
-        self._host = host
+        super().__init__(host, WorkspacesSettings, title=self.title)
 
     def rows(self) -> list[FieldRow]:
         rows: list[FieldRow] = []
-        for name in self._saved().kinds:
+        for name in self.settings.kinds:
             for field, label in _FIELDS.items():
                 info = WorktreeKind.model_fields[field]
                 rows.append(
@@ -154,30 +154,23 @@ class WorkspacesSource:
         return rows
 
     def current(self, row: FieldRow) -> str:
-        kinds = self._saved().kinds
+        kinds = self.settings.kinds
         if row.key in ('add', 'remove'):
             return ', '.join(kinds) or 'no kinds'
         name, _, field = row.key.partition('.')
         return str(kinds[name].model_dump()[field])
 
-    def problem(self, row: FieldRow, text: str) -> str | None:
-        try:
-            self._changed(row, text)
-        except ValidationError as exc:
-            return exc.errors()[0]['msg']
-        return None
-
     def apply(self, row: FieldRow, raw: str) -> str:
-        self._host.save_settings(self._changed(row, raw))
+        self.save(self.updated(row, raw))
         return f'{row.label}: {row.display(raw)}.'
 
     def reset(self, row: FieldRow) -> str:
-        self._host.save_settings(self._changed(row, row.default))
+        self.save(self.updated(row, row.default))
         return f'{row.label}: {row.display(row.default) or "(empty)"} (default).'
 
     async def add(self, dialogs: Dialogs) -> list[str]:
         """Ask for a new kind's name and add it with the default options."""
-        kinds = (await to_thread.run_sync(self._saved)).kinds
+        kinds = (await to_thread.run_sync(lambda: self.settings)).kinds
 
         def check(name: str) -> str | None:
             if name in kinds:
@@ -191,12 +184,12 @@ class WorkspacesSource:
         name = await dialogs.text(title='New workspace kind', label='Name', placeholder='docs-worktree', check=check)
         if not name:
             return []
-        await to_thread.run_sync(self._host.save_settings, WorkspacesSettings(kinds={**kinds, name: WorktreeKind()}))
+        await to_thread.run_sync(self.save, WorkspacesSettings(kinds={**kinds, name: WorktreeKind()}))
         return [f'Added workspace kind {name}.']
 
     async def remove(self, dialogs: Dialogs) -> list[str]:
         """Pick a kind and remove it, once confirmed."""
-        kinds = (await to_thread.run_sync(self._saved)).kinds
+        kinds = (await to_thread.run_sync(lambda: self.settings)).kinds
         name = await dialogs.choose(
             title='Remove a workspace kind', options=[Option(value=name, label=name) for name in kinds]
         )
@@ -205,14 +198,12 @@ class WorkspacesSource:
         ):
             return []
         remaining = {key: kind for key, kind in kinds.items() if key != name}
-        await to_thread.run_sync(self._host.save_settings, WorkspacesSettings(kinds=remaining))
+        await to_thread.run_sync(self.save, WorkspacesSettings(kinds=remaining))
         return [f'Removed workspace kind {name}.']
 
-    def _saved(self) -> WorkspacesSettings:
-        return self._host.settings(WorkspacesSettings)
-
-    def _changed(self, row: FieldRow, text: str) -> WorkspacesSettings:
-        saved = self._saved()
+    def updated(self, row: FieldRow, raw: str) -> WorkspacesSettings:
+        """Validate the settings with one kind's option, `KIND.FIELD`, changed to `raw`."""
+        saved = self.settings
         name, _, field = row.key.partition('.')
-        kind = WorktreeKind.model_validate(saved.kinds[name].model_dump() | {field: text})
+        kind = WorktreeKind.model_validate(saved.kinds[name].model_dump() | {field: raw})
         return WorkspacesSettings(kinds={**saved.kinds, name: kind})
