@@ -94,7 +94,7 @@ pydantic-ai-slim <installed> (latest <latest>), pydantic-ai-harness <installed o
 
 Every item has all four lines under its title, whatever its kind: for a docs item, "Needed for" is what the reader was looking for and "Today" what they found instead; for a bug, "Public API checked" names the public API that misbehaves.
 
-Write it about Pydantic AI, not about the repository: no code, file paths, names, prompts, data or anything else that identifies the project or its users. Then tell the user they can paste it into `#pydantic-ai` on [Pydantic Slack](https://logfire.pydantic.dev/docs/join-slack/), where the team picks it up and files the issues, and that sending it is up to them. A user who would rather file a bug themselves can [open one issue](https://github.com/pydantic/pydantic-ai/issues/new/choose) for it. For a question about the report or about Pydantic AI, point them to the same Slack channel, not to GitHub issues. Leave the block out when there is nothing to report.
+Write it about Pydantic AI, not about the repository: no code, file paths, names, prompts, data or anything else that identifies the project or its users. Then tell the user they can paste it into `#pydantic-ai` on [Pydantic Slack](https://logfire.pydantic.dev/docs/join-slack/), where the team picks it up and files the issues, and that sending it is up to them. A user who would rather file a bug item themselves can [open an issue](https://github.com/pydantic/pydantic-ai/issues/new/choose) for that bug. For a question about the report or about Pydantic AI, point them to the same Slack channel, not to GitHub issues. Leave the block out when there is nothing to report.
 
 ## 6. Report
 
