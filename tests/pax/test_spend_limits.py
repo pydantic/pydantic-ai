@@ -6,7 +6,6 @@ the settings, not a provider exchange. The declaration and settings tests make n
 
 import io
 from collections.abc import AsyncIterator
-from decimal import Decimal
 from pathlib import Path
 
 import pytest
@@ -23,11 +22,8 @@ from pydantic_ai_harness.spend_limits import SpendLimitExceeded, SpendLimits, Un
 from pydantic_ai_pax import DEFAULT_PLUGINS, Session, chat
 from pydantic_ai_pax.app import create_stock_agent
 from pydantic_ai_pax.builtin_plugins.spend_limits import (
-    BudgetSetting,
     SpendLimitsPlugin,
     SpendLimitsSettings,
-    _figure,  # pyright: ignore[reportPrivateUsage]
-    _Reading,  # pyright: ignore[reportPrivateUsage]
     settings_source,
 )
 from pydantic_ai_pax.cli import headless
@@ -61,7 +57,8 @@ async def short_reply(messages: list[ModelMessage], info: AgentInfo) -> AsyncIte
 async def tool_then_reply(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
     """Call a tool first, so the run makes a second request after the first one was charged."""
     yield REPLY
-    if len(messages) == 1:  # pragma: no branch -- a budget stops the run before a second response
+    # A budget stops the run before a second response.
+    if len(messages) == 1:  # pragma: no branch
         yield {0: DeltaToolCall(name='look')}
 
 
@@ -209,9 +206,14 @@ async def test_unpriced_responses_are_marked_not_silently_zero() -> None:
     assert footer(plugin) == 'spend: run >=$0.0000/$1.0000 (1 unpriced), conversation 1,050/5,000 tokens'
 
 
-def test_a_lower_bound_under_a_hundredth_of_a_cent_rounds_down() -> None:
-    reading = _Reading(usd=Decimal('0.00004'), tokens=0, unpriced=1)
-    assert _figure(BudgetSetting(usd=Decimal(1), window='run'), reading) == 'run >=$0.0000/$1.0000 (1 unpriced)'
+async def test_a_lower_bound_under_a_hundredth_of_a_cent_rounds_down() -> None:
+    session = Session(agent(short_reply, model_name='gpt-4.1-nano'), deps=None)
+    plugin = make_plugin(session, budgets=[{'usd': '1', 'window': 'conversation'}])
+    await turn(plugin, session, 'one')
+    assert footer(plugin) == 'spend: conversation <$0.0001/$1.0000'
+    with session.agent.override(model=FunctionModel(stream_function=short_reply)), pytest.warns(UnpricedModelWarning):
+        await turn(plugin, session, 'two')
+    assert footer(plugin) == 'spend: conversation >=$0.0000/$1.0000 (1 unpriced)'
 
 
 async def test_unpriced_responses_can_stop_the_run() -> None:
@@ -313,7 +315,8 @@ async def test_headless_run_stopped_by_a_budget_exits_nonzero_with_the_reason(
         messages: list[ModelMessage], info: AgentInfo
     ) -> AsyncIterator[str | DeltaToolCalls]:
         yield REPLY
-        if len(messages) == 1:  # pragma: no branch -- a budget stops the run before a second response
+        # A budget stops the run before a second response.
+        if len(messages) == 1:  # pragma: no branch
             yield {0: DeltaToolCall(name='no_such_tool')}
 
     stock = create_stock_agent(FunctionModel(stream_function=unknown_tool_then_reply, model_name=PRICED))
