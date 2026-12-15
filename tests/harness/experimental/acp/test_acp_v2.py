@@ -823,6 +823,28 @@ class TestV2ToolsAndTerminalStreaming:
             )
         ]
 
+    async def test_a_turn_failing_mid_command_closes_its_terminal(self) -> None:
+        """A turn that errors while a command runs closes its terminal and tool call before the `error` idle."""
+        toolset = FunctionToolset[None]()
+
+        @toolset.tool
+        async def shell(ctx: RunContext[None], command: str) -> str:
+            await ctx.emit(CommandStartedEvent(command=command, pid=7))
+            raise RuntimeError('boom')
+
+        agent = Agent(TestModel(), deps_type=type(None), capabilities=[_ToolCapability(toolset)])
+        adapter = PydanticAIACPv2Agent(agent)
+        client = V2WireClient()
+        sid = await _start_v2(adapter, client)
+        await adapter.prompt(session_id=sid, prompt=[_v2_text('run')])
+        assert (await client.wait_for_idle()).stop_reason == 'error'
+        assert any(
+            isinstance(u, v2_schema.SessionTerminalUpdate)
+            and u.exit_status == v2_schema.TerminalExitStatus(exit_code=None)
+            for u in client.updates
+        )
+        assert [u.status for u in client.updates if isinstance(u, v2_schema.SessionToolCallUpdate)][-1] == 'failed'
+
 
 class TestV2ApprovalsAndCancellation:
     async def test_command_approvals_use_tool_call_subjects_and_always_policies(self) -> None:
@@ -1268,7 +1290,8 @@ class TestV2ApprovalsAndCancellation:
             # Cancelled before returning.
             return 'done'  # pragma: no cover
 
-        adapter = PydanticAIACPv2Agent(agent)
+        store = InMemorySessionStore()
+        adapter = PydanticAIACPv2Agent(agent, session_store=store)
         client = V2WireClient()
         sid = await _start_v2(adapter, client)
         await adapter.prompt(session_id=sid, prompt=[_v2_text('go')])
@@ -1278,6 +1301,11 @@ class TestV2ApprovalsAndCancellation:
 
         history = adapter.session_history(sid)
         assert history is not None and prompts(history) == ['go']
+        stored = await store.load(sid)
+        assert stored is not None and stored.messages == history
+        assert any(
+            isinstance(u, v2_schema.SessionToolCallUpdate) and u.status == 'cancelled' for u in stored.v2_updates
+        )
         returns = [part for m in history for part in m.parts if isinstance(part, ToolReturnPart)]
         assert [part.tool_name for part in returns] == ['write', 'slow_tool']
         assert returns[0].content == 'written'
