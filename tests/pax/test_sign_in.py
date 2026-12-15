@@ -494,12 +494,15 @@ async def test_dialogs_go_by_keyword_and_the_method_can_follow_settings() -> Non
 
 async def test_the_deprecated_runners_still_show_the_waiting_screen() -> None:
     service = Service()
-    with pytest.warns(PydanticAIDeprecationWarning, match='Module-level `RUNNERS` is deprecated, use `use_runners`'):
+    with pytest.warns(
+        PydanticAIDeprecationWarning, match='Module-level `RUNNERS` is deprecated; pass a `Dialogs` through `dialogs=`'
+    ):
         assert sign_in.RUNNERS is not None
     sign_in.RUNNERS = runners(UNTIL_CLOSED)
     try:
         with pytest.warns(
-            PydanticAIDeprecationWarning, match='Module-level `RUNNERS` is deprecated, use `use_runners`'
+            PydanticAIDeprecationWarning,
+            match='Module-level `RUNNERS` is deprecated; pass a `Dialogs` through `dialogs=`',
         ):
             assert await wait_for_sign_in(service)
     finally:

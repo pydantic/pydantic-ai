@@ -519,12 +519,15 @@ def plugin(cls: type[Plugin[Settings]], *, terminal: bool) -> Plugin[BaseModel]:
 
 
 async def test_the_deprecated_runners_global_still_shows_terminal_dialogs() -> None:
-    with pytest.warns(PydanticAIDeprecationWarning, match='Module-level `RUNNERS` is deprecated, use `use_runners`'):
+    with pytest.warns(
+        PydanticAIDeprecationWarning, match='Module-level `RUNNERS` is deprecated; pass a `Dialogs` through `dialogs=`'
+    ):
         assert dialogs.RUNNERS is TERMINAL
     dialogs.RUNNERS = Script([], [pick(True)], []).runners
     try:
         with pytest.warns(
-            PydanticAIDeprecationWarning, match='Module-level `RUNNERS` is deprecated, use `use_runners`'
+            PydanticAIDeprecationWarning,
+            match='Module-level `RUNNERS` is deprecated; pass a `Dialogs` through `dialogs=`',
         ):
             assert await TerminalDialogs().confirm(title='Go?', yes='Go', no='Stay')
     finally:

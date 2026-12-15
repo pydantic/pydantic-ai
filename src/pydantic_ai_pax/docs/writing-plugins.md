@@ -1084,8 +1084,9 @@ For a token row, `await choose_key(name=..., label=..., dialogs=...)` (from `pyd
 offers the saved `/keys` by name, or a masked input when no keys are saved. Pass
 the `Dialogs` your settings menu action receives, so it asks wherever the menu was
 opened. `check`, if given, works as `Dialogs.text`'s does: it returns why a value
-would be rejected, or `None`. A typed value is checked as it is typed; a picked key
-it rejects raises `ValueError` with that reason. It saves a new value under `name` only after confirming a
+would be rejected, or `None`. A typed value is checked as it is typed, on every
+edit, so keep `check` cheap and synchronous and validate with the service after
+`choose_key` returns; a picked key it rejects raises `ValueError` with that reason. It saves a new value under `name` only after confirming a
 replacement, and returns a `KeyReference` to persist in place of the secret, or
 `None` when the user backed out. The built-in `slack` plugin is a complete
 example.
@@ -1892,11 +1893,10 @@ assert plugin.capabilities == ()
 declared. A plugin that reads the history gets a `Transcript` by default; pass
 `conversation=Transcript(messages=[...], model=TestModel())` to seed it.
 
-To answer a plugin's terminal dialogs and menus in a test, wrap the code that
-opens them, or a fixture's `yield`, in `with use_runners(runners):` (from
-`pydantic_ai_pax.ui.menus.dialogs`), where `runners` is a
-`pydantic_ai_pax.ui.menus.field_menu.Runners` whose functions return scripted
-results. It applies process-wide, to every task and thread, until the block ends.
+To answer a plugin's dialogs in a test, give it your own `Dialogs`, whose
+methods return scripted answers: call a settings menu action with it, and pass
+it as `dialogs=` to `sign_in_now`, `wait_for_sign_in`, and `run_subcommand`,
+and as `dialogs` to `choose_key` and `KeySlot.choose`.
 
 `load_plugin` cannot await `prepare`, so it raises `TypeError` for a plugin that
 has one. Load that plugin with `prepare_plugin`, which awaits it:

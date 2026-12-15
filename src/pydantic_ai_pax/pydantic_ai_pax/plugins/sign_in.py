@@ -134,7 +134,7 @@ _Method = SignInMethod | Callable[[], SignInMethod]
 
 
 RUNNERS: Runners
-"""Deprecated: use `use_runners` from `pydantic_ai_pax.ui.menus.dialogs`; reading it warns."""
+"""Deprecated: pass a `Dialogs` through `dialogs=`; reading it warns."""
 
 
 def __getattr__(name: str) -> Runners:

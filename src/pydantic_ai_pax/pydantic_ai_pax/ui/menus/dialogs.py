@@ -55,9 +55,10 @@ _shown_through: list[tuple[object, Runners]] = []
 
 @contextmanager
 def use_runners(runners: Runners) -> Generator[None]:
-    """Show terminal dialogs and menus through `runners` within the block, such as scripted ones in tests.
+    """Show terminal dialogs and menus through `runners` within the block: a seam for Pax's own tests.
 
-    It applies in every task and thread, including ones started before the block, as plugins' are.
+    It applies in every task and thread, including ones started before the block, as plugins' are. Plugins pass
+    a `Dialogs` through `dialogs=` instead.
     """
     block = (object(), runners)  # Its own marker: another block may use equal runners.
     _shown_through.append(block)
@@ -68,7 +69,7 @@ def use_runners(runners: Runners) -> Generator[None]:
 
 
 # TODO(1.0): remove with the module-level `RUNNERS` here and in `plugins.sign_in`.
-_RUNNERS_DEPRECATED = 'Module-level `RUNNERS` is deprecated, use `use_runners` from `pydantic_ai_pax.ui.menus.dialogs`.'
+_RUNNERS_DEPRECATED = 'Module-level `RUNNERS` is deprecated; pass a `Dialogs` through `dialogs=` instead.'
 
 
 def deprecated_runners(namespace: dict[str, object]) -> Runners | None:
@@ -96,7 +97,7 @@ def current_runners() -> Runners:
 
 
 RUNNERS: Runners
-"""Deprecated: use `use_runners`. Declared only, so reading it goes through `__getattr__`, which warns."""
+"""Deprecated: pass a `Dialogs` through `dialogs=`. Declared only, so reading it goes through `__getattr__`, which warns."""
 
 
 def __getattr__(name: str) -> Runners:
