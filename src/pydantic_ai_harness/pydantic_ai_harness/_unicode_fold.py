@@ -43,7 +43,7 @@ def adds_past(text: str, max_added_chars: int) -> bool:
 
     The NFKC form is measured in 4,096-character slices. It stops early only once the rest of the text could not
     take the excess back: each composition removes at most one of its characters. Characters cannot compose
-    across a slice edge, so the count can come out high by one per edge; never low.
+    across a slice edge, so the count can come out a few characters high per edge; never low.
     """
     if text.isascii():
         return False
