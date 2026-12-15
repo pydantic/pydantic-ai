@@ -1155,7 +1155,8 @@ class TestStopReason:
 
         @agent.tool_plain
         def spin() -> str:
-            return 'again'  # pragma: no cover - the refusal is raised before the tool call runs
+            # The refusal is raised before the tool call runs.
+            return 'again'  # pragma: no cover
 
         store = InMemorySessionStore()
         adapter: PydanticAIACPAgent[None, str] = PydanticAIACPAgent(agent, session_store=store)
