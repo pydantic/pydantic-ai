@@ -155,9 +155,10 @@ def render_instruction_change(
 
 @dataclass(repr=False)
 class SeededNote(UserPromptPart):
-    """The application's own text about the history around it, added to a conversation as it's seeded or replayed.
+    """The application's own text, added to a conversation as it's seeded or replayed.
 
-    A note on text that resembles an application frame, or the announcement of what those notes mean. Never stored.
+    A note on text that resembles an application frame, the announcement of what those notes mean, or a system prompt
+    replayed where it was sent. The first two are never stored.
     Its content is the text `<system>`-tagged, so a seeder that doesn't look for it seeds it as user text that says
     where it came from; one whose protocol takes the operator's own text in history seeds `note` there when
     `system_role` is set.
@@ -169,11 +170,23 @@ class SeededNote(UserPromptPart):
     system_role: bool = False
     """Whether the note goes in as the operator's own message, as the notes sent during the session do."""
 
+    describes: Literal['next', 'previous'] | None = None
+    """The item a lookalike note is about: the one after it, or, for a tool result's, the one before. `None` for the
+    announcement and for an application system prompt replayed where it was sent."""
+
     __repr__ = dataclasses_no_defaults_repr
 
 
-def _seeded_note(text: str, *, timestamp: datetime, system_role: bool) -> SeededNote:
-    return SeededNote(content=frame(SYSTEM_TAG, text), timestamp=timestamp, note=text, system_role=system_role)
+def _seeded_note(
+    text: str, *, timestamp: datetime, system_role: bool, describes: Literal['next', 'previous'] | None = None
+) -> SeededNote:
+    return SeededNote(
+        content=frame(SYSTEM_TAG, text),
+        timestamp=timestamp,
+        note=text,
+        system_role=system_role,
+        describes=describes,
+    )
 
 
 def _with_lookalike_notes(messages: Sequence[ModelMessage], *, system_role: bool) -> tuple[list[ModelMessage], bool]:
@@ -257,7 +270,9 @@ def _lookalike_note(
         frame_tag=naming.get('frame_tag'),
     )
     timestamp = getattr(part, 'timestamp', None) or now_utc()
-    return _seeded_note(text, timestamp=timestamp, system_role=system_role)
+    return _seeded_note(
+        text, timestamp=timestamp, system_role=system_role, describes='previous' if preceding else 'next'
+    )
 
 
 def announce_seeded_notes(

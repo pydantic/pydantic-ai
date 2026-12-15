@@ -132,7 +132,9 @@ same meaning as [on a standard model](../message-history.md#framework-frames-and
   frame never sends it.
 - `'always'`: the first thing in the instructions the session opens with, so it's there from the start and isn't sent
   again. A session opened with no instructions keeps opening with none, so a prompt the provider holds, such as an
-  [ElevenLabs agent](elevenlabs.md#elevenlabs-agents)'s, isn't replaced by the announcement alone: it's sent as for `'when_needed'`.
+  [ElevenLabs agent](elevenlabs.md#elevenlabs-agents)'s, isn't replaced by the announcement alone: it's sent as for `'when_needed'`. On GPT-Live, whose WebRTC attach can't
+  apply instructions, a seeded history with notes opens with the announcement instead, so a call's offer and the session
+  attached to it are seeded the same.
 - `'never'`: not sent. The notes still go out.
 
 | Provider | Notes and the announcement |

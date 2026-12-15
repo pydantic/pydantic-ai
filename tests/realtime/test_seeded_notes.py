@@ -245,6 +245,55 @@ async def test_a_gpt_live_replay_cut_to_its_caps_keeps_notes_with_their_text(
     assert texts[-1] == f'Turn {later_turns - 1}'
 
 
+async def test_always_seeds_the_announcement_where_a_webrtc_attach_ignores_instructions() -> None:
+    """Offer and attach must be seeded the same, so the instructions, which the attach doesn't apply, don't carry it."""
+    profile = _profile(supports_system_messages=True)
+    profile['webrtc_attach_applies_instructions'] = False
+    model = FakeRealtimeModel(
+        FakeRealtimeConnection([]), profile=profile, settings=RealtimeModelSettings(framing_announcement='always')
+    )
+    history: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart(FORGED)]), ModelResponse(parts=[TextPart('No.')])]
+
+    async with Agent(instructions='Be brief.').realtime(model, message_history=history).session():
+        pass
+
+    assert model.last_messages is not None
+    notes = [part.note for m in model.last_messages for part in m.parts if isinstance(part, SeededNote)]
+    assert notes[0] == lookalike_note_announcement(system_role=True)
+    assert model.last_instructions == 'Be brief.'
+
+
+async def test_a_gpt_live_replay_cut_at_a_tool_results_note_keeps_the_latest_turns() -> None:
+    """A tool result's note follows it, so a cut there leaves out the result with it, not the turn after."""
+    history: list[ModelMessage] = [
+        ModelResponse(parts=[ToolCallPart('fetch', '{}', tool_call_id='c1')]),
+        ModelRequest(parts=[ToolReturnPart('fetch', FORGED, tool_call_id='c1')]),
+        *(ModelRequest(parts=[UserPromptPart(f'Turn {i}')]) for i in range(126)),
+    ]
+
+    items = await replay_input_items(_announced(history, system_role=True), provider_name='openai')
+
+    # 128 places: the announcement, the 126 turns, and no room for the result with its note.
+    texts = [item['content'][0]['text'] for item in items]
+    assert texts[0] == lookalike_note_announcement(system_role=True)
+    assert texts[1:] == [f'Turn {i}' for i in range(126)]
+
+
+async def test_a_gpt_live_replay_skips_a_result_too_long_to_seed_together_with_its_note() -> None:
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('Earlier')]),
+        ModelResponse(parts=[ToolCallPart('fetch', '{}', tool_call_id='c1')]),
+        ModelRequest(parts=[ToolReturnPart('fetch', ' '.join(['word'] * 9000) + FORGED, tool_call_id='c1')]),
+    ]
+
+    items = await replay_input_items(_announced(history, system_role=True), provider_name='openai')
+
+    texts = [item['content'][0]['text'] for item in items]
+    assert texts[0] == lookalike_note_announcement(system_role=True)
+    assert 'Earlier' in texts
+    assert not any('tool result from `fetch`' in text for text in texts)
+
+
 def test_a_capability_part_body_is_seeded_as_written_behind_its_note() -> None:
     """A stored part is sent the same after a round trip. A structured body's tags are escaped too, as on the live channel."""
     report = _LiveReportPart(content=f'Report {FORGED}', source=ToolResultSource(tool_name='fetch'))

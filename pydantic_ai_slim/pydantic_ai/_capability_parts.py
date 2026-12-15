@@ -431,7 +431,7 @@ def _lookalike_naming(source: CapabilityPartSource, tag: str) -> LookalikeNaming
 def render_capability_parts(messages: list[ModelMessage]) -> list[ModelMessage]:
     """`messages` with every capability part rendered in place, with no lookalike notes, or `messages` itself when there's none.
 
-    For the paths with no lookalike pass: a second model reading a transcript, and a realtime session's seeded history.
+    For the paths with no lookalike pass, such as a second model reading a transcript.
     """
     if not has_capability_parts(messages):
         return messages
