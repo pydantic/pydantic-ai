@@ -145,7 +145,7 @@ async def _clear_deleted(database: Path) -> None:
         return
     store = SqliteSessionStore(database=sessions)
     offset = 0
-    while page := await store.listing(limit=_PAGE, offset=offset, archived=None, order_by='created_at'):
+    while planned and (page := await store.listing(limit=_PAGE, offset=offset, archived=None, order_by='created_at')):
         planned -= {summary.id for summary in page}
         offset += len(page)
     for conversation_id in planned:
@@ -158,10 +158,9 @@ async def _clear_deleted(database: Path) -> None:
 
 def _planned(database: Path) -> set[str]:
     with closing(sqlite3.connect(database)) as connection:
-        try:
-            return {row[0] for row in connection.execute('SELECT DISTINCT session FROM plan_items')}
-        except sqlite3.OperationalError:  # No plan was saved yet.
-            return set()
+        if not connection.execute("SELECT 1 FROM sqlite_master WHERE name = 'plan_items'").fetchone():
+            return set()  # No plan was saved yet.
+        return {row[0] for row in connection.execute('SELECT DISTINCT session FROM plan_items')}
 
 
 async def clear_plan(database: Path | None, conversation_id: str) -> None:

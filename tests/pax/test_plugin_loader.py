@@ -2886,7 +2886,7 @@ class Owner(Plugin):
 
 
 class Sharer(Plugin):
-    credentials = (SHARED_SLOT,)
+    credentials = (KeySlot(SHARED_SLOT.account, default_name='OTHER_KEY', service='Other', setup='Run /other.'),)
 
 
 ACCOUNTS = (OWN_SLOT.storage_account, SHARED_SLOT.storage_account, 'mcp-removed')

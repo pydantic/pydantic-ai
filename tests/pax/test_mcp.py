@@ -704,5 +704,10 @@ async def test_a_large_log_moves_aside_when_its_server_starts(tmp_path: Path) ->
     await servers.start('broken')
     assert previous.read_text() == 'x' * 1_000_001
     assert not log.read_text().startswith('x')
+    log.write_text('y' * 1_000_001)
+    await servers.stop('broken')
+    with pytest.raises(Exception):
+        await servers.list_tools('broken')
+    assert previous.read_text().startswith('y' * 1_000_001), '`/mcp tools` starts the server too'
     await servers.remove('broken')
     assert not log.exists() and not previous.exists()

@@ -4,7 +4,7 @@ import hashlib
 import re
 import sqlite3
 from collections.abc import Generator
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
@@ -20,7 +20,7 @@ from pydantic_ai_pax.runtime.worktrees import (
     add_worktree,
     clone_or_fetch,
     commit_of,
-    has_linked_worktrees,
+    holds_work,
     remove_worktree,
     repository_root,
 )
@@ -95,7 +95,7 @@ class LocalWorktrees:
         return Checkout(path=path.resolve(), root=root.resolve(), branch=branch)
 
     async def destroy(self, workspace: Workspace, *, branch: bool = False) -> None:
-        """Also delete the clone a remote repository's workspace was made from, once no worktree of it is left."""
+        """Also delete the clone a remote repository's workspace was made from, once it holds no worktree or unpushed work."""
         path, root = workspace.path.resolve(), workspace.root.resolve()
         if path.parent != root or path.name != workspace.id:
             raise ValueError(f'Refusing to remove {path}: it is not the folder of workspace {workspace.id} in {root}.')
@@ -105,8 +105,9 @@ class LocalWorktrees:
             with _clone_lock(clone) if clone else nullcontext():
                 if path.exists():
                     remove_worktree(path=path, branch=workspace.branch if branch else None)
-                if clone and clone.exists() and not has_linked_worktrees(clone):
-                    remove_checkout(clone)
+                if clone and clone.exists() and not holds_work(clone):
+                    with suppress(OSError):  # A file still open on Windows keeps it until the next destroy.
+                        remove_checkout(clone)
 
         await to_thread.run_sync(remove)
 
@@ -120,5 +121,5 @@ def _clone_lock(clone: Path) -> Generator[None]:
     try:
         with file_lock(clone.with_name(f'{clone.name}.lock')):
             yield
-    except sqlite3.Error:
+    except sqlite3.OperationalError:
         raise ValueError(f'Another Pax is using {clone}. Try again.') from None

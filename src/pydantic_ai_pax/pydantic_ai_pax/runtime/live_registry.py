@@ -327,7 +327,7 @@ def _socket_path(directory: Path, pid: int) -> tuple[Path, int | None]:
     """The process's socket path, with the inode of an owned socket already there."""
     _private_directory(directory)
     path = _socket_directory() / f'{pid}.sock'
-    if len(os.fsencode(_staged(path))) >= 104:
+    if len(os.fsencode(path)) >= 104:
         raise OSError('Pax control socket path is too long')
     if not path.exists() and not path.is_symlink():
         return path, None
@@ -337,8 +337,8 @@ def _socket_path(directory: Path, pid: int) -> tuple[Path, int | None]:
 
 
 def _staged(path: Path) -> Path:
-    """A name beside `path` that only this bind uses, so a failure before the socket is in place removes only it."""
-    return path.with_name(f'{path.name}.{secrets.token_hex(4)}')
+    """A name beside `path`, no longer than it, that only this bind uses: a failure before it is in place removes only it."""
+    return path.with_name(f'{path.stem}.{secrets.token_hex(2)}')
 
 
 def _put_in_place(staged: Path, path: Path) -> int:
@@ -347,7 +347,8 @@ def _put_in_place(staged: Path, path: Path) -> int:
         inode = staged.lstat().st_ino
         os.link(staged, path)
     finally:
-        staged.unlink(missing_ok=True)
+        with suppress(OSError):  # Left over, it names no socket anyone looks for.
+            staged.unlink(missing_ok=True)
     return inode
 
 

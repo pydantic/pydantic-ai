@@ -195,11 +195,12 @@ def remove_worktree(*, path: Path, branch: str | None = None) -> None:
         raise ValueError(f'Cannot remove worktree {path}: {exc}') from exc
 
 
-def has_linked_worktrees(repo: Path) -> bool:
-    """Whether `repo` has linked worktrees, after forgetting those whose folders are gone; `True` when Git fails."""
+def holds_work(repo: Path) -> bool:
+    """Whether `repo` has linked worktrees, or commits or stashes no remote branch has; `True` when Git fails."""
     try:
-        _git('-C', str(repo), 'worktree', 'prune')
-        return '\nworktree ' in _git('-C', str(repo), 'worktree', 'list', '--porcelain')
+        return '\nworktree ' in _git('-C', str(repo), 'worktree', 'list', '--porcelain') or bool(
+            _git('-C', str(repo), 'rev-list', '-n1', '--branches', '--glob=refs/stash', '--not', '--remotes')
+        )
     except (OSError, subprocess.CalledProcessError):
         return True
 

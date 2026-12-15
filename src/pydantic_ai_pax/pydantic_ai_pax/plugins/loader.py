@@ -36,7 +36,9 @@ from pydantic_ai_pax.config.plugin_requirements import (
     withheld,
 )
 from pydantic_ai_pax.config.settings_store import SettingsStore, canonical_plugin_declarations, canonical_plugin_id
+from pydantic_ai_pax.mcp.tokens import OAuthSignIn, account as token_account
 from pydantic_ai_pax.models.profiles import provider_of
+from pydantic_ai_pax.pkce import PKCESignIn
 from pydantic_ai_pax.plugins import (
     _HANDLERS,  # pyright: ignore[reportPrivateUsage] -- same package
     ComposerAnswerer,
@@ -1148,9 +1150,15 @@ class SessionPlugins(Generic[DepsT]):
                 )
                 await self._load_released(entry)
                 return f'Disabled {name}. Delete {entry.path} to remove the plugin itself.'
+        # Before the declaration goes, so a credential that cannot be forgotten leaves a removal to retry.
+        kept = {
+            _account(credential)
+            for session in (self, *self._process.sessions)
+            for plugin in session.loaded_plugins()
+            for credential in type(plugin).credentials
+        }
+        await to_thread.run_sync(_forget, [credential for credential in owned if _account(credential) not in kept])
         self._process.store.delete_plugin(name)
-        kept = [credential for loaded in self._loaded.values() for credential in type(loaded.plugin).credentials]
-        await to_thread.run_sync(_forget, [credential for credential in owned if credential not in kept])
         shipped = self._project.get(name) or self._process.builtin.get(name)
         # Read the restored entry, not `shipped`: a `--minimal` launch shows it disabled until `/plugins enable`.
         if shipped is not None and (restored := self._entry(name)).declaration.enabled and restored.included_in is None:
@@ -1612,6 +1620,17 @@ def _info(entry: PluginEntry[DepsT], *, yielded_to: str | None = None) -> Plugin
         settings_model=None if settings is None else model,
         settings=settings,
     )
+
+
+def _account(credential: KeySlot | SignInMethod) -> object:
+    """What `credential` forgets: its credential-store account where Pax knows it, else the object itself."""
+    if isinstance(credential, KeySlot):
+        return credential.storage_account
+    if isinstance(credential, OAuthSignIn):
+        return token_account(credential.name)
+    if isinstance(credential, PKCESignIn):
+        return credential.account
+    return credential
 
 
 def _forget(owned: Sequence[KeySlot | SignInMethod]) -> None:

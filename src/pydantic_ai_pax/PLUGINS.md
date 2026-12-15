@@ -2299,7 +2299,7 @@ Pax with a `model` option still load; the option is ignored.
 A local path is checked out from that repository. A URL is cloned once into
 `$XDG_STATE_HOME/pydantic-ai-pax/workspaces/clones/` and fetched again for each new workspace, with
 your own Git credentials; a REF names `origin`'s branch first. Destroying the last workspace checked out
-from a clone deletes the clone. The new branch tracks nothing, so the
+from a clone deletes the clone, unless it holds commits or stashes that no remote branch has. The new branch tracks nothing, so the
 first push names its remote branch.
 
 **The registry.** Each workspace has a folder in `$XDG_STATE_HOME/pydantic-ai-pax/workspaces/registry/`

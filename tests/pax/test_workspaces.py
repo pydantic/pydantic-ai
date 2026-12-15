@@ -42,7 +42,7 @@ from pydantic_ai_pax.runtime.worktrees import (
     add_worktree,
     clone_or_fetch,
     commit_of,
-    has_linked_worktrees,
+    holds_work,
     remove_worktree,
     repository_root,
 )
@@ -438,7 +438,7 @@ def test_git_helpers_report_failures(repository: Path, tmp_path: Path, monkeypat
         remove_worktree(path=repository)
     with pytest.raises(ValueError, match='Cannot fetch x: no git'):
         clone_or_fetch(url='x', path=tmp_path / 'clone')
-    assert has_linked_worktrees(repository), 'a clone Git cannot read is kept'
+    assert holds_work(repository), 'a clone Git cannot read is kept'
 
 
 def test_branch_prefixes_git_refuses() -> None:
@@ -522,9 +522,12 @@ async def test_destroying_the_last_workspace_of_a_clone_deletes_the_clone(direct
     [clone] = clones(directory)
     await workspaces.destroy(first.id)
     assert (clone / '.git').is_dir(), 'another workspace still uses the clone'
+    git(second.path, 'commit', '--allow-empty', '-m', 'Unpushed')
     await workspaces.destroy(second.id)
+    assert (clone / '.git').is_dir(), 'its kept branch has a commit no remote has'
+    git(clone, 'branch', '-D', second.branch)
+    await workspaces.destroy((await workspaces.create(kind='clones')).id)
     assert not clone.exists()
-    assert (await workspaces.create(kind='clones')).path.is_dir(), 'the next workspace clones it again'
 
 
 async def test_a_clone_another_pax_holds_too_long_is_refused(
