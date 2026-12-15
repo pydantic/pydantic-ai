@@ -86,8 +86,9 @@ class ClaudeAgentModelSettings(AnthropicModelSettings, total=False):
 class ClaudeAgentModel(AnthropicModel):
     """A model that runs on the user's logged-in Claude account, on any Claude subscription that includes Claude Code.
 
-    Each request goes to a Claude Code process started through the Claude Agent SDK, which signs it with the user's own
-    login; this process never sees the credentials. The agent's instructions replace Claude Code's own coding-agent
+    Each request goes to a process of Anthropic's official Claude Code, started through the Claude Agent SDK, which
+    signs it with the login the user set up with `claude auth login`; this process never sees the credentials, and
+    Pydantic AI has no Claude sign-in flow of its own. The agent's instructions replace Claude Code's own coding-agent
     system prompt, after the Agent SDK identity line and billing block Claude Code always puts first. Its function
     tools reach Claude Code as tools that Pydantic AI runs, and Claude Code's own tools, settings files, skills and MCP
     servers are turned off.
