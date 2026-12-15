@@ -21,9 +21,9 @@ from opentelemetry import propagate
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from pydantic import JsonValue
 
-from pydantic_ai import Agent, Tool
+from pydantic_ai import Agent, DeferredToolRequests, Tool
 from pydantic_ai.capabilities import AbstractCapability, Instrumentation, LocalWorkspace
-from pydantic_ai.messages import ModelMessage, ModelResponse, ToolCallPart, ToolReturnPart
+from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart, ToolReturnPart, UserPromptPart
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.test import TestModel
@@ -57,6 +57,7 @@ from pydantic_ai_pax.runtime.permissions import (
     approval_question,
     approval_reason,
     permissions_command,
+    plain_requests,
     protected_paths,
     session_permissions,
 )
@@ -751,9 +752,6 @@ async def test_a_denied_plain_ask_tells_the_model(tmp_path: Path) -> None:
 
 
 async def test_a_plain_ask_without_a_reason_uses_the_managed_wording(tmp_path: Path) -> None:
-    from pydantic_ai import DeferredToolRequests, ToolCallPart
-    from pydantic_ai_pax.runtime.permissions import plain_requests
-
     call = ToolCallPart('lookup', {}, tool_call_id='c1')
     requests = DeferredToolRequests(approvals=[call], metadata={'c1': {'permissions': {'person_only': True}}})
     [plain] = plain_requests(requests)
@@ -790,8 +788,6 @@ async def _run(
 
 
 def _delegate_then_run(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-    from pydantic_ai.messages import TextPart, ToolCallPart, ToolReturnPart, UserPromptPart
-
     first = next(part for part in messages[0].parts if isinstance(part, UserPromptPart))
     returned = [part for part in messages[-1].parts if isinstance(part, ToolReturnPart)]
     if returned:
