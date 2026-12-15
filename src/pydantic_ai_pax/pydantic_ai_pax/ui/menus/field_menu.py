@@ -23,6 +23,7 @@ from pydantic_ai_pax.plugins.menus import (
     first_error as first_error,
 )
 from pydantic_ai_pax.ui import telemetry
+from pydantic_ai_pax.ui.menus.frame import pane_width
 from pydantic_ai_pax.ui.menus.menu_worker import menu_key, run_worker
 from pydantic_ai_pax.ui.menus.slash_search import slash_search
 from pydantic_ai_pax.ui.menus.text_editor import TextEditor, edit_text
@@ -226,7 +227,7 @@ class FieldMenu:
         """Size the sample to the panel; the typed-value and keep rows have none."""
         if not isinstance(item.value, str) or item.value in (CUSTOM, KEEP):
             return ''
-        return render(item.value, width=max(20, terminal_size()[0] - _PREVIEW_LIST_WIDTH - 4))
+        return render(item.value, width=pane_width(terminal_size()[0], _PREVIEW_LIST_WIDTH))
 
     def initial(self, row: FieldRow) -> str:
         """The text the editor starts with: the current value, so Enter keeps it.
