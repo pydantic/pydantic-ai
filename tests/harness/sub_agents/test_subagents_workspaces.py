@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator, Callable
 from pathlib import Path
-from typing import Literal
+from typing import Literal, cast
 
 import anyio
 import pytest
@@ -388,7 +388,7 @@ async def test_rejected_resume_directory_does_not_consume_call_budget(tmp_path: 
     returned = capability.get_toolset()
     # `SubAgents` counts the calls that reach its toolset, in the wrapper it returns around the delegate tool.
     assert isinstance(returned, CountedDelegations)
-    toolset: CountedDelegations[object] = returned
+    toolset = cast('CountedDelegations[object]', returned)  # `isinstance` can't narrow the deps type argument
     ctx = RunContext(deps=object(), model=TestModel(), usage=RunUsage(), conversation_id='parent', run_id='one-run')
     tool = (await toolset.get_tools(ctx))['delegate_task']
 
