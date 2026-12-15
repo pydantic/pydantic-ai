@@ -14,7 +14,6 @@ from __future__ import annotations as _annotations
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
 
 import pytest
 
@@ -150,14 +149,18 @@ async def test_below_operator_a_specs_text_is_framed_data_at_its_authority(autho
 @pytest.mark.parametrize('authority', [None, 'operator'])
 async def test_the_default_authority_keeps_the_spec_in_the_applications_voice(authority: Authority | None):
     model, received = model_and_received()
-    kwargs: dict[str, Any] = {} if authority is None else {'authority': authority}
-    agent = Agent.from_spec(
-        SPEC,
-        model=model,
-        instructions='Application instructions.',
-        custom_capability_types=[SpecNotes],
-        **kwargs,
-    )
+    if authority is None:
+        agent = Agent.from_spec(
+            SPEC, model=model, instructions='Application instructions.', custom_capability_types=[SpecNotes]
+        )
+    else:
+        agent = Agent.from_spec(
+            SPEC,
+            model=model,
+            instructions='Application instructions.',
+            custom_capability_types=[SpecNotes],
+            authority=authority,
+        )
     result = await agent.run('Hi')
 
     assert received.instructions == snapshot(

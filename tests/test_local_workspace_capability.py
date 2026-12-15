@@ -1,4 +1,7 @@
-"""Tests for the built-in [`LocalWorkspace`][pydantic_ai.capabilities.LocalWorkspace] capability."""
+"""Tests for the built-in [`LocalWorkspace`][pydantic_ai.capabilities.LocalWorkspace] capability.
+
+Not VCR tests: they check local workspace authority and file access with `TestModel`, which no provider request records.
+"""
 
 from __future__ import annotations
 
