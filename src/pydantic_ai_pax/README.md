@@ -226,7 +226,8 @@ conversation), `memory` (notes the model keeps for later sessions in the
 same project), `github`, `linear`, `notion`, `slack`, `google_workspace`, `logfire_mcp`,
 `web_search` (keyless web search; your queries go to [Keenable](https://keenable.ai)),
 `browser` (a headless Chromium the model drives; it needs the `playwright` extra),
-and `macroscope` (local Macroscope code review with `/review`).
+`macroscope` (local Macroscope code review with `/review`), and `spend_limits`, which caps what
+a run or a conversation spends.
 `pax --minimal` starts with only `coder`, `ask_user`, and `persistence`, for one launch. At
 startup, Pax names each plugin it doesn't ship and the tools it adds.
 

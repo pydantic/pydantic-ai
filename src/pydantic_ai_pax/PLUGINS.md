@@ -1425,6 +1425,7 @@ settings using the former import paths are redirected to the new modules.
 | `web` (off until enabled) | `pydantic_ai_pax.builtin_plugins.web` | `{}` | this session in your browser; see [below](#web-this-session-in-your-browser) |
 | `workspaces` (off until enabled) | `pydantic_ai_pax.builtin_plugins.workspaces` | `{}` | checkouts for sessions of their own; see [below](#workspaces-checkouts-for-sessions-of-their-own) |
 | `sandbox` | `pydantic_ai_pax.builtin_plugins.sandbox` | `{}` | `/workspace` (deprecated alias `/sandbox`): runs a new conversation in a sandbox, a VM on this machine (`local smol` or `local boxlite`) or a cloud one, signed in to GitHub as your `gh` login; `/computer-use` lets the model use its desktop; `/workspace bubblewrap on\|off` saves `bubblewrap`, wrapping this folder's commands on Linux; see [Sandboxes](docs/reference.md#sandboxes-workspace), [Bubblewrap](docs/reference.md#bubblewrap-workspace-bubblewrap) and [Computer use](docs/reference.md#computer-use-computer-use) |
+| `spend_limits` (off until enabled) | `pydantic_ai_pax.builtin_plugins.spend_limits` | `{}` | stops a run or conversation once it has spent its budget, and shows the totals in the status row; see [below](#spend_limits-a-budget-per-run-or-conversation) |
 
 The hosted integrations (`github`, `slack`, `linear`, `notion`, `pylon`,
 `google_workspace`, `day_ai`, `ordinal`, `logfire_mcp`, `posthog`, and `grain`)
@@ -3126,6 +3127,63 @@ The plugin has no settings. To pass `Macroscope` options such as `base`, `comman
 or `timeout`, declare `pydantic_ai_harness.macroscope:Macroscope` under the same id
 (which replaces the built-in and its `/review` command, and is eager unless you add
 `"defer_loading": true`); `/plugins remove macroscope` brings the built-in back.
+
+### `spend_limits`: a budget per run or conversation
+
+`spend_limits` (`pydantic_ai_pax.builtin_plugins.spend_limits`) gives the agent harness's
+[`SpendLimits`](../pydantic_ai_harness/pydantic_ai_harness/spend_limits/README.md) capability,
+built with `SpendLimits.from_spec` from the budgets you save. It starts disabled; turning it on
+(Space in `/plugins`, or `/plugins enable spend_limits`) opens its settings menu, and `c` in
+`/plugins` or `/plugins configure spend_limits` opens it again.
+
+| Row | Setting | Default | Does |
+|---|---|---|---|
+| Budgets | `budgets` | `[]` | a JSON list of budgets, each with a `window` and a `usd` or `tokens` ceiling |
+| Unpriced models | `on_unpriced` | `zero` | what a response from a model with no known price does: `zero` counts it as $0 and marks the total, `raise` stops the run |
+
+Each budget takes these keys:
+
+| Key | Meaning |
+|---|---|
+| `window` | `run` (one prompt, with its tool calls and retries, but not its delegated tasks) or `conversation`; required |
+| `usd` | ceiling in US dollars, as a string or a number |
+| `tokens` | ceiling in total tokens |
+| `name` | tells apart two budgets on one window, such as a strict and a loose one |
+
+A task the model delegates with `delegate_task` runs as its own run and conversation, so it is not
+charged to the prompt or conversation that started it: a `self` delegate gets an allowance of its own,
+and a named agent that doesn't inherit `spend_limits` has none. One prompt that delegates can
+spend past its `run` ceiling. Turn delegation off (`/plugins configure coder`, `sub_agents`) to
+keep every request under one budget.
+
+A budget with neither ceiling only counts. `day`, `month` and `total` windows are refused when you
+save them: Pax keeps the counters in memory, so their counts would start again from zero whenever
+Pax restarts. For the same reason a `conversation` total covers what this live session spent on the
+conversation: resuming it after a restart or after its session closed idle (an hour with no
+activity), or changing these settings, starts its count again.
+Harness's own checks run when you save, too, so two `usd` ceilings on one counter are refused with
+the reason.
+
+```text
+/plugins add spend_limits pydantic_ai_pax.builtin_plugins.spend_limits '{"budgets": [{"usd": "2", "window": "run"}, {"usd": "10", "window": "conversation"}]}'
+```
+
+Prices come from [genai-prices](https://github.com/pydantic/genai-prices), one response at a
+time. Once a recorded response reaches a ceiling, the next model request is refused: the request
+that crossed it completes, so a total can end a little past its ceiling. The turn then fails with
+harness's `SpendLimitExceeded` message, such as `Budget 'default' exhausted for this run: spent
+$2.0125 of $2`, and a line pointing to `/plugins configure spend_limits`. A headless `pax -p` run
+prints the message on stderr and exits with status 1. The next prompt starts a new run, so a `run`
+budget applies to it afresh.
+
+The status row shows each budget's spend in the shown conversation against its ceiling, as
+`spend: run $0.0125/$2.0000, conversation $0.3100/$10.0000`; a token ceiling reads `1,050/5,000
+tokens`. A response with no known price, from a local or custom model, counts as $0 under
+`zero`, so a USD total is marked as a lower bound, `>=$0.0000/$2.0000 (1 unpriced)`; a token count
+is exact either way. With no
+budgets the plugin adds nothing to the row. The row's own [`cost`](docs/reference.md#usage-and-cost) figure is
+the retained history's price, which a rewind or compaction changes; these totals count every
+billed response and never go down.
 
 ## Managing plugins
 
