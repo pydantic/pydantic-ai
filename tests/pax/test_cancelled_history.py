@@ -227,7 +227,7 @@ async def test_compact_beside_a_sole_group_adds_no_clamp(tmp_path: Path) -> None
 
     class SandboxGroup(CombinedCapability[None]):
         def get_workspace(self, ctx: RunContext[None], *, ref: WorkspaceRef | None) -> WorkspaceBackend:
-            return LocalWorkspaceBackend(tmp_path)  # pragma: no cover
+            return LocalWorkspaceBackend(tmp_path)
 
     agent = Agent(TestModel(), deps_type=type(None))
     group = SandboxGroup([AbstractCapability[None]()])
