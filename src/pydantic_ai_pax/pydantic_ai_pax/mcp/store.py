@@ -11,8 +11,6 @@ in after the check is not read. This follows Code Puppy's `/mcp trust`.
 """
 
 import hashlib
-import os
-import stat
 from collections.abc import Iterable, Mapping
 from contextlib import suppress
 from pathlib import Path
@@ -22,6 +20,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from pydantic_ai_pax.config.credential_store import write_private
 from pydantic_ai_pax.config.hooks import command_files, project_program
+from pydantic_ai_pax.config.private_files import read_regular_file
 from pydantic_ai_pax.config.project_settings import find_project_file
 from pydantic_ai_pax.config.settings_store import file_sha256
 from pydantic_ai_pax.mcp.settings import HTTPServer, Server, Servers, SSEServer, StdioServer
@@ -186,7 +185,7 @@ class MCPStore:
         if not _regular(path):
             return 'A symlink, which is never trusted.'
         try:
-            return _read_regular(path)
+            return read_regular_file(path, follow_symlinks=False)
         except OSError as exc:
             return f'Cannot read it: {exc}'
 
@@ -268,18 +267,6 @@ def _without(trusted: Mapping[str, str], keys: Iterable[str]) -> dict[str, str]:
 
 def _regular(path: Path) -> bool:
     return not (path.is_symlink() or path.parent.is_symlink())
-
-
-def _read_regular(path: Path) -> bytes:
-    """The file's bytes; an `OSError` when it is now a symlink, or anything but a regular file.
-
-    `O_NONBLOCK` so opening a FIFO a repository ships returns at once instead of waiting for a writer.
-    """
-    flags = os.O_RDONLY | getattr(os, 'O_BINARY', 0) | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
-    with os.fdopen(os.open(path, flags), 'rb') as file:
-        if not stat.S_ISREG(os.fstat(file.fileno()).st_mode):
-            raise OSError(f'{path} is not a regular file')
-        return file.read()
 
 
 def _digest(content: bytes) -> str:

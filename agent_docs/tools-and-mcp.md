@@ -86,7 +86,7 @@ Each rule names its source. A PR that changes one changes documented behavior.
 - Arguments to an MCP tool are checked only to be an object (`TOOL_SCHEMA_VALIDATOR`). The server validates them.
 - Entering is reference counted, and exit is shielded so it closes the session inside a cancelled scope (#15651). The session opens on the first enter, or on the first request when `tools=` is given (#15520).
 - The tool list is cached while the toolset is entered and dropped by `notifications/tools/list_changed`; a listing in flight when the notification arrives is not cached (#14563, #16415). A pre-built `Client` gets no invalidation handler.
-- Handlers that FastMCP keeps alive hold the toolset weakly, and a kept-alive stdio session connects without the ambient `RunContext`, so a dropped toolset stops its server (#14666, #14889).
+- Handlers that FastMCP keeps alive hold the toolset weakly, and a kept-alive stdio session connects without the ambient `RunContext` or `user_id`, so a dropped toolset stops its server (#14666, #14889).
 - `auth` or `headers` given as a function makes the toolset a template: each run connects through its own copy, and the template never connects (#10846).
 - `MCPToolset` leaves server instructions off by default, because the model reads them with the application's (`'operator'`) authority. With an `id` they use `on_change='append'` (#4123, #10791). The `MCP` capability includes them by default, at the capability's authority, which `with_authority()` lowers (#14457).
 - Sampling on a kept-alive stdio session runs in the run that is making requests when there is exactly one (#15398).
