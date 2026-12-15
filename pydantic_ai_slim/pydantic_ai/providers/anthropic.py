@@ -332,8 +332,9 @@ def _removed_keywords(before: JsonValue, after: JsonValue, keyword: str, *, name
     """The schema keywords whose information `after` lost from `before`.
 
     Mirrors the rewrites of the SDK's `transform_schema()` (`anthropic/lib/_parse/_transform.py`, checked against
-    1.15.0): `oneOf` becomes `anyOf`, an object's `additionalProperties` becomes `false`, a `$ref` drops its siblings,
-    and unsupported keywords fold into the description. Compare against that file when an SDK bump changes them.
+    1.15.0 and 2.21.0): `oneOf` becomes `anyOf`, an object's `additionalProperties` becomes `false`, a `$ref` drops its
+    siblings, and unsupported keywords fold into the description. Compare against that file when an SDK bump changes
+    them.
 
     `keyword` names the keyword `before` is the value of, and `name_map` marks a map of names to schemas, like
     `properties`.
@@ -353,18 +354,25 @@ validates against it. The SDK drops the `description` beside a `$ref`.
 """
 
 
+def _is_unconstraining_keyword(key: str, before: dict[str, JsonValue], after: dict[str, JsonValue]) -> bool:
+    """Whether the SDK's removal of `key` from the schema `before`, which became `after`, loses no constraint."""
+    return (
+        key in _NON_CONSTRAINT_KEYWORDS
+        # The SDK replaces the `additionalProperties` of an object, and `AnthropicJsonSchemaTransformer` warns
+        # about a `dict` field's own.
+        or (key == 'additionalProperties' and before.get('type') == 'object')
+        # From SDK 2.x, `type` beside a primitive `enum` or `const` is dropped: the literals already restrict it.
+        or (key == 'type' and ('enum' in after or 'const' in after))
+    )
+
+
 def _removed_dict_keywords(
     before: dict[str, JsonValue], after: dict[str, JsonValue], keyword: str, name_map: bool
 ) -> set[str]:
     removed: set[str] = set()
     for key, value in before.items():
         # In a map of names to schemas, these are a property or definition name, and its schema still counts.
-        if not name_map and (
-            key in _NON_CONSTRAINT_KEYWORDS
-            # The SDK replaces the `additionalProperties` of an object, and `AnthropicJsonSchemaTransformer` warns
-            # about a `dict` field's own.
-            or (key == 'additionalProperties' and before.get('type') == 'object')
-        ):
+        if not name_map and _is_unconstraining_keyword(key, before, after):
             continue
         child_keyword = keyword if name_map else key
         # The SDK rewrites `oneOf` as `anyOf` with the same members, unless the schema has an `anyOf` already.

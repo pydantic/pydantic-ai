@@ -366,6 +366,11 @@ def test_no_warning_unless_the_tool_asks_for_strict(case: str):
         ),
         pytest.param(_DISCRIMINATED_UNION_SCHEMA, None, id='discriminated-union'),
         pytest.param(
+            {'type': 'object', 'properties': {'kind': {'type': 'string', 'enum': ['cat', 'dog']}}},
+            None,
+            id='type-beside-enum',
+        ),
+        pytest.param(
             {
                 'type': 'object',
                 'properties': {'home': {'$ref': '#/$defs/Address', 'description': 'Home address'}},
