@@ -1944,44 +1944,6 @@ async def test_child_tool_call_budget_counts_from_the_calls_approved_at_launch()
     assert usage.tool_calls == 3
 
 
-async def test_parallel_children_tool_call_budgets_start_after_the_delegations_in_flight() -> None:
-    # Both `delegate_task` calls are reserved when each child launches, so they're inside its starting point: each
-    # child's budget of two covers its own call plus its sibling's, but not the two delegations as well.
-    def parent_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        if len(messages) == 1:
-            return ModelResponse(
-                parts=[
-                    ToolCallPart(
-                        'delegate_task', {'agent_name': 'worker', 'task': f'inspect {i}'}, tool_call_id=f'delegate_{i}'
-                    )
-                    for i in range(2)
-                ]
-            )
-        return ModelResponse(parts=[TextPart('parent finished')])
-
-    child = Agent(TestModel(custom_output_text='evidence'), deps_type=object, name='worker')
-
-    @child.tool_plain
-    def work() -> str:
-        return 'done'
-
-    owner = DelegationTasks()
-    usage = RunUsage()
-    async with owner.opened():
-        with owner.bind():
-            parent = Agent(
-                FunctionModel(parent_fn),
-                capabilities=[
-                    SubAgents(
-                        agents=[SubAgent(child, usage_limits=UsageLimits(tool_calls_limit=2))], agent_folders=None
-                    )
-                ],
-            )
-            await parent.run('go', conversation_id='root', usage=usage, usage_limits=UsageLimits(tool_calls_limit=10))
-            assert [record.outcome for record in owner.records.values()] == ['ok', 'ok']
-    assert usage.tool_calls == 4
-
-
 async def test_child_tool_call_budget_does_not_count_failed_calls() -> None:
     # The child's first call asks for a retry, so its budget of one call is still free for the retry.
     async def child_stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:

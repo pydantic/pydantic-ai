@@ -20,7 +20,13 @@ from pydantic_ai_harness.sub_agents import DynamicAgents, SubAgent, SubAgents, T
 from tests.conftest import try_import
 from tests.harness._deferred_tools import QUESTION, call_then_echo
 from tests.harness.sub_agents._background import EventKinds, background_parent
-from tests.harness.sub_agents._delegation import budgeted_children, delegate_each, delegate_in_parallel, worker
+from tests.harness.sub_agents._delegation import (
+    PARENT_LIMITS,
+    budgeted_children,
+    delegate_each,
+    delegate_in_parallel,
+    worker,
+)
 from tests.harness.sub_agents._dynamic import POET_CALLS, POET_RESULT, creator
 
 with try_import() as imports_successful:
@@ -208,7 +214,7 @@ async def test_parallel_children_tool_call_budgets_start_after_the_delegations_i
 
     @DBOS.workflow(name='subagents_budgeted_children')
     async def workflow() -> str:
-        return (await agent.run('go')).output
+        return (await agent.run('go', usage_limits=PARENT_LIMITS)).output
 
     workflow_id = str(uuid.uuid4())
     with SetWorkflowID(workflow_id):

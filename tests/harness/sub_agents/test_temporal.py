@@ -38,7 +38,7 @@ from tests.harness.sub_agents._background import (
     background_worker,
     reset_worker,
 )
-from tests.harness.sub_agents._delegation import budgeted_children, delegate_each, delegate_in_parallel
+from tests.harness.sub_agents._delegation import PARENT_LIMITS, budgeted_children, delegate_each, delegate_in_parallel
 from tests.harness.sub_agents._dynamic import POET_CALLS, POET_RESULT, creator
 from tests.temporal_utils import temporal_dev_server_cache_dir
 
@@ -396,11 +396,14 @@ budgeted_children_agent = Agent(
 class BudgetedChildrenWorkflow:
     @workflow.run
     async def run(self, prompt: str) -> str:
-        return (await budgeted_children_agent.run(prompt)).output
+        return (await budgeted_children_agent.run(prompt, usage_limits=PARENT_LIMITS)).output
 
 
-async def test_parallel_children_tool_call_budgets_start_after_the_delegations_in_flight(client: Client) -> None:
-    """Each managed child's budget starts after the delegations in flight at launch, and the run replays."""
+async def test_parallel_children_stay_within_their_tool_call_budgets(client: Client) -> None:
+    """Parallel managed children each make their call within their budget, and the run replays.
+
+    A Temporal delegation reads none of the parent's reservations at launch, so this doesn't pin the starting point.
+    """
     BUDGETED_WORKS.clear()
     workflow_id = 'test_subagents_temporal_budgeted_children'
     async with Worker(

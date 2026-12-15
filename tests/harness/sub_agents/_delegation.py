@@ -77,13 +77,17 @@ def delegate_in_parallel(agent_name: str, count: int) -> FunctionModel:
     return FunctionModel(respond)
 
 
+PARENT_LIMITS = UsageLimits(tool_calls_limit=10)
+"""A parent `tool_calls_limit`, so the parent reserves its in-flight `delegate_task` calls against the shared usage."""
+
+
 def budgeted_children(works: list[str], *, managed: bool = True) -> SubAgents[None]:
     """`SubAgents` whose `worker` makes one tool call on a budget of two, appending `'work'` to `works` per call.
 
     `managed` gives it a `TaskControl`, so each child shares the parent's usage instead of counting its own.
 
-    Two delegations in parallel each fit: their own call and their sibling's, but not also the two `delegate_task`
-    calls in flight when they launched, which their budgets start after.
+    Run under `PARENT_LIMITS`, two delegations in parallel each fit: their own call and their sibling's, but not also
+    the two `delegate_task` calls in flight when they launched, which their budgets start after.
     """
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
