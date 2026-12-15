@@ -104,6 +104,8 @@ PROTECTED_COMMANDS = (
             'sessions send',
             # It deletes saved runs' recovery checkpoints.
             'sessions prune',
+            # Builds before 0.58 can't read the checkpoints it rewrites.
+            'sessions compact',
         )
     ),
     # It can set `core.hooksPath`, which points a repository's hooks at any folder, without naming `.git/config`.

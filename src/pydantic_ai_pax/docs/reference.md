@@ -101,7 +101,7 @@ Plugins add their own commands, such as `/notion login` or `/google-workspace`. 
 | `pax sessions` | On Unix, list live sessions by unique ID prefix, folder name, status, title, and workspace |
 | `pax sessions send TARGET TEXT` | On Unix, message a live session as a peer; see [Sessions](#sessions) |
 | `pax sessions prune --older-than DAYS` | Delete the step data of runs that finished more than DAYS ago, in the sessions beside the settings database (`--database`, before or after `prune`, picks another); see [Sessions](#sessions) |
-| `pax sessions compact` | Shrink the step checkpoints saved in `sessions.db` before Pax 0.58; takes `--database`; see [Storage and recovery limits](#storage-and-recovery-limits) |
+| `pax sessions compact` | Shrink the step checkpoints saved in `sessions.db` before Pax 0.58, in the sessions beside the settings database (`--database`, before or after `compact`, picks another); see [Storage and recovery limits](#storage-and-recovery-limits) |
 | `pax acp` | Serve Pax's coding agent to an editor or another Agent Client Protocol client on stdin and stdout; takes `-m`, `--request-limit`, `--database`, `-x`/`--plugin`, and `--stock`; see [Serving it over ACP](#serving-it-over-acp) |
 
 ### Settings
@@ -2984,7 +2984,7 @@ Outside `full`, a change to Pax's own settings always asks, and only you can app
 folder `--database` names, to any `.pax/` or `.clai/` folder, to `~/.gitconfig` or `$XDG_CONFIG_HOME/git/config`, or to a
 repository's `.git/hooks/`, `.git/config` or worktree `config.worktree`, or a submodule's `config`, `config.worktree` or `hooks/` under `.git/modules/` or `.git/worktrees/*/modules/` (where `core.hooksPath` can move the hooks); a shell command
 that names one of these in an argument or redirection, unless it only reads them with a program such as `cat` or
-`grep`; `pax config set` or `reset`, `pax --login`, `pax plugins add`, `enable`, `disable`, or `remove`, `pax sessions send`, which can start a turn in another session, and `pax sessions prune`; and `git config`,
+`grep`; `pax config set` or `reset`, `pax --login`, `pax plugins add`, `enable`, `disable`, or `remove`, `pax sessions send`, which can start a turn in another session, `pax sessions prune`, and `pax sessions compact`; and `git config`,
 which can set `core.hooksPath` (reads such as `git config --get` ask too, as does any `git` command with a later
 `config` word, such as `git add config`), `git init`, which can copy a template's hooks in, `git remote add` or `set-url`, which change where a push goes, `git --config-env` and a `GIT_CONFIG_COUNT` setting, which set config such as an alias that runs `git config`, and `git apply --unsafe-paths`, which writes where the patch says. Under `auto`, Code Mode's `run_code`
 mounts the workspace read-only, so `pathlib` can't make such a change unasked. A session no one
@@ -4073,7 +4073,8 @@ and can need free disk of up to twice the file's size.
 Step checkpoints saved before Pax 0.58 each hold their whole conversation. `pax sessions compact`
 stores those messages once, as newer checkpoints do, while sessions keep running; run `VACUUM`
 afterwards to shrink the file.
-Pax builds before 0.58 can't read the compacted checkpoints.
+Pax builds before 0.58 can't read the compacted checkpoints, so outside `full` the agent asks before
+running it from its shell.
 
 ### Forking a conversation: `/fork`
 

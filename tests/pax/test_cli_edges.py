@@ -195,12 +195,15 @@ def test_sessions_prune_deletes_runs_finished_before_the_cutoff(
         assert 'DAYS is a whole number of days, from 0 to 36500' in result.stderr
 
 
-@pytest.mark.parametrize('settings', [None, 'elsewhere/config.db'])
-def test_sessions_compact_stores_old_checkpoints_once(run_cli: CliRunner, tmp_path: Path, settings: str | None) -> None:
+@pytest.mark.parametrize('database_at', [None, 'before', 'after'])
+def test_sessions_compact_stores_old_checkpoints_once(
+    run_cli: CliRunner, tmp_path: Path, database_at: Literal['before', 'after'] | None
+) -> None:
     """Not a VCR test: local CLI and SQLite state, with no provider request to record."""
-    options = [] if settings is None else ['--database', str(tmp_path / settings)]
-    database = config_dir() / 'sessions.db' if settings is None else tmp_path / 'elsewhere' / 'sessions.db'
-    assert run_cli(*options, 'sessions', 'compact').stdout == 'No step checkpoints to compact.\n'
+    option = ['--database', str(tmp_path / 'custom' / 'config.db')] if database_at else []
+    command = ['sessions', 'compact', *option] if database_at == 'after' else [*option, 'sessions', 'compact']
+    database = (tmp_path / 'custom' if database_at else config_dir()) / 'sessions.db'
+    assert run_cli(*command).stdout == 'No step checkpoints to compact.\n'
     asyncio.run(SqliteStepStore(database=database).latest_snapshot(run_id='r1'))
     with closing(sqlite3.connect(database)) as conn, conn:
         # A checkpoint as Pax saved it before 0.58, with its history inline.
@@ -209,7 +212,7 @@ def test_sessions_compact_stores_old_checkpoints_once(run_cli: CliRunner, tmp_pa
             ('r1', 0, '2026-01-01T00:00:00+00:00', '[]'),
         )
 
-    result = run_cli(*options, 'sessions', 'compact')
+    result = run_cli(*command)
     assert result.returncode == 0
     assert result.stdout == (
         'Step checkpoints compacted: 1. To return the freed space to the disk, close every Pax '

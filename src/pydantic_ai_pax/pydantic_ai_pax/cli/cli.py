@@ -199,19 +199,23 @@ def _days(value: str) -> int:
     return int(value)
 
 
-def _compact_sessions(arguments: list[str], settings: Path | None) -> None:
-    """`pax sessions compact`: store each message of step checkpoints saved before Pax 0.58 once, as newer ones are."""
+def _compact_sessions(arguments: list[str], *, settings: Path | None) -> None:
+    """`pax sessions compact`: store each message of step checkpoints saved before Pax 0.58 once, as newer ones are.
+
+    The sessions are the ones beside the `settings` database, where Pax opens them.
+    """
     import sqlite3
 
     from pydantic_ai_harness.step_persistence import SqliteStepStore
-    from pydantic_ai_pax.paths import config_dir
+    from pydantic_ai_pax.config.settings_store import SettingsStore
     from pydantic_ai_pax.runtime.sessions_db import is_lock_error
 
-    argparse.ArgumentParser(
+    parser = argparse.ArgumentParser(
         prog='pax sessions compact',
         description='Shrink the step checkpoints Pax saved in sessions.db before 0.58. Sessions keep running meanwhile.',
-    ).parse_args(arguments)
-    database = (settings or config_dir() / 'config.db').with_name('sessions.db')
+    )
+    parser.add_argument('--database', type=Path, default=settings, help='Settings database the sessions are beside')
+    database = SettingsStore(parser.parse_args(arguments).database).path.with_name('sessions.db')
     store = SqliteStepStore(database=database, media_store=None)
     try:
         compacted = asyncio.run(store.compact_inline_snapshots()) if database.exists() else 0
@@ -371,7 +375,7 @@ def run(*, splash: Splash | None = None, launcher_env: dict[str, str | None] | N
         if args.arguments[:1] == ['prune']:
             _prune_sessions(args.arguments[1:], settings=args.database)
         elif args.arguments[:1] == ['compact']:
-            _compact_sessions(args.arguments[1:], args.database)
+            _compact_sessions(args.arguments[1:], settings=args.database)
         elif args.arguments:
             _send_to_live_session(args.arguments[1:])
         else:
