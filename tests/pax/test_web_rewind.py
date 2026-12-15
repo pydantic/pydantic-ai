@@ -28,6 +28,7 @@ from pydantic_ai_pax.plugins import Plugin, TurnEnd
 from pydantic_ai_pax.runtime import image_codec
 from pydantic_ai_pax.runtime.image_codec import decode_images
 from tests._timeouts import READINESS_WAIT_TIMEOUT
+from tests.function_model_prefix import COMPACTION_REWRITES_HISTORY
 from tests.pax.test_web import TOKEN, MakeWeb, Web, encoded, make_web, png, receive_until
 from tests.pax.test_web_queue import ORIGIN, waiting_agent
 
@@ -237,6 +238,7 @@ def test_history_replaced_outside_a_turn_reaches_the_browser(make_web: MakeWeb) 
         assert running.result(timeout=READINESS_WAIT_TIMEOUT) == 'exit'
 
 
+@pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
 @pytest.mark.parametrize('outcome', ['completed', 'failed', 'cancelled'])
 def test_a_turn_that_compacts_its_history_sends_the_browser_a_snapshot(make_web: MakeWeb, outcome: str) -> None:
     """Prompts a turn's compaction drops leave the browser, which no longer offers to edit them, however the turn ends."""
