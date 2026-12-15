@@ -17,7 +17,7 @@ from collections.abc import Awaitable, Callable, Generator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, Literal, TypeGuard
+from typing import Any, Literal, Self, TypeGuard
 
 from pydantic import BaseModel, ValidationError
 
@@ -63,6 +63,7 @@ from pydantic_ai_pax.config import PERMISSION_MODES, PERMISSIONS_SETTING as SETT
 from pydantic_ai_pax.config.project_settings import PROJECT_FILES
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.paths import DIRECTORY_NAME, LEGACY_DIRECTORY_NAME, config_dir
+from pydantic_ai_pax.plugins import PluginHost
 from pydantic_ai_pax.plugins.process_plugins import handled_session
 from pydantic_ai_pax.runtime.live_registry import discovery_directories
 from pydantic_ai_pax.runtime.task_prompts import is_delegate_tool
@@ -323,6 +324,25 @@ class ToolHoldGuard(AbstractCapability[AgentDepsT]):
     """Availability check run on capability load; `None` skips the check."""
     upload_hold: Callable[[RunContext[AgentDepsT], ValidatedToolArgs], Awaitable[str | None]] | None = None
     """Why a call's uploads are held for approval in every mode, or `None` when they aren't."""
+
+    @classmethod
+    def for_host(
+        cls,
+        host: PluginHost[AgentDepsT],
+        *,
+        capability_id: str,
+        reason: str,
+        check_available: Callable[[], Awaitable[str | None]] | None = None,
+        upload_hold: Callable[[RunContext[AgentDepsT], ValidatedToolArgs], Awaitable[str | None]] | None = None,
+    ) -> Self:
+        """A guard reading the permission mode from `host`'s `run.permissions` setting."""
+        return cls(
+            capability_id=capability_id,
+            permission_mode=lambda: host_permission_mode(host.setting),
+            reason=reason,
+            check_available=check_available,
+            upload_hold=upload_hold,
+        )
 
     async def before_tool_execute(
         self,
