@@ -15,9 +15,11 @@ from pydantic_ai.models.anthropic import AnthropicModel
 from pydantic_ai.models.openai import OpenAIChatModel
 from pydantic_ai.providers.anthropic import AnthropicProvider
 from pydantic_ai.providers.openai_compatible import OpenAICompatibleProvider
+from pydantic_ai.providers.vllm import VLLMProvider
 from pydantic_ai_pax.config import api_keys
 from pydantic_ai_pax.config.api_keys import KeyReference
-from pydantic_ai_pax.config.credential_store import save_codex_credentials
+from pydantic_ai_pax.config.credential_store import save_credentials
+from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.models import compatible
 from pydantic_ai_pax.ui.menus.model_menu import ModelSettingsSource, open_add_model_menu
 from tests.pax.menu_script import QUIET, make_context
@@ -147,7 +149,7 @@ async def test_corrupt_connection_recovery(tmp_path: Path, monkeypatch: pytest.M
     def invalid(*, account: str) -> str:
         return 'invalid'
 
-    monkeypatch.setattr(compatible, 'load_codex_credentials', invalid)
+    monkeypatch.setattr(compatible, 'load_credentials', invalid)
     with pytest.raises(UserError, match='Stored connection'):
         compatible.model('openai-compatible:test')
 
@@ -169,7 +171,7 @@ async def test_broken_manifest_recovery(tmp_path: Path, monkeypatch: pytest.Monk
     def broken(*, account: str) -> str:
         raise UserError('Broken manifest')
 
-    monkeypatch.setattr(compatible, 'load_codex_credentials', broken)
+    monkeypatch.setattr(compatible, 'load_credentials', broken)
     monkeypatch.setattr(compatible, 'prompt_connection', no_prompt)
     assert await compatible.connect(context, 'openai-compatible') == 'Connection cancelled.'
 
@@ -310,14 +312,14 @@ async def test_connect_defaults_the_context_window_from_the_server(
 
 
 async def test_saved_vllm_connection_keeps_working_and_migrates(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, store: SettingsStore
 ) -> None:
     """A connection saved as `vllm` before the rename still runs `vllm:` models and becomes `openai-compatible`'s."""
     context, _ = make_context(tmp_path)
     api_keys.save_key(name='LAB_KEY', value='lab-secret')
     with pytest.raises(UserError, match=r'/model add > openai-compatible, then use openai-compatible:my/model'):
         compatible.model('vllm:my/model')
-    save_codex_credentials(account='vllm', value='{"url": "http://lab:8000/v1", "token": {"name": "LAB_KEY"}}')
+    save_credentials(account='vllm', value='{"url": "http://lab:8000/v1", "token": {"name": "LAB_KEY"}}')
     legacy = compatible.model('vllm:my/model')
     assert isinstance(legacy, OpenAIChatModel)
     assert (legacy.system, legacy.base_url, legacy.client.api_key) == (
@@ -325,6 +327,8 @@ async def test_saved_vllm_connection_keeps_working_and_migrates(
         'http://lab:8000/v1/',
         'lab-secret',
     )
+    vllm = VLLMProvider(base_url='http://lab:8000/v1', api_key='lab-secret')
+    assert legacy.profile == OpenAIChatModel('my/model', provider=vllm).profile
 
     async def discovery(connection: compatible.Connection, *, provider: str) -> dict[str, int | None]:
         assert connection.token == KeyReference(name='LAB_KEY')
@@ -341,7 +345,12 @@ async def test_saved_vllm_connection_keeps_working_and_migrates(
     migrated = compatible.model('openai-compatible:my/model')
     assert isinstance(migrated, OpenAIChatModel)
     assert migrated.client.api_key == 'lab-secret'
-    assert api_keys.key_users(name='LAB_KEY') == ['openai-compatible', 'vllm']
+    # Only the deprecated `vllm:` prefix keeps vLLM's profile (#17828).
+    server = OpenAICompatibleProvider('openai-compatible', base_url='http://lab:8000/v1', api_key='lab-secret')
+    assert migrated.profile == OpenAIChatModel('my/model', provider=server).profile != legacy.profile
+    # A self-hosted server may serve an open-weight model under a closed model's name.
+    assert compatible.model('openai-compatible:gpt-4o').profile.get('may_tokenize_special_tokens_in_content') is True
+    assert api_keys.key_users(name='LAB_KEY', store=store) == ['openai-compatible', 'vllm']
 
 
 @pytest.mark.parametrize('token', ['', 'test-secret'])

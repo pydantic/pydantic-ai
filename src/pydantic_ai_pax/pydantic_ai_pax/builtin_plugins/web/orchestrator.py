@@ -11,9 +11,12 @@ import asyncio
 import functools
 import hashlib
 import os
+import sqlite3
+import sys
 import tempfile
 import time
 from collections.abc import Callable, Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -22,10 +25,13 @@ from anyio import get_cancelled_exc_class, to_thread
 from pydantic import ValidationError
 
 from pydantic_ai import Agent, AgentStreamEvent
-from pydantic_ai.capabilities import Capability
+from pydantic_ai.capabilities import AbstractCapability, Capability
 from pydantic_ai.messages import ModelMessage, ModelMessagesTypeAdapter, repair_messages
+from pydantic_ai.models._transport_errors import redact_echoed_header_value
 from pydantic_ai.usage import RunUsage
 from pydantic_ai_harness.ask_user import AskUser, AskUserAnswer
+from pydantic_ai_harness.compaction import SlidingWindowCompaction
+from pydantic_ai_pax.builtin_plugins.compaction import build_threshold, configured_settings
 from pydantic_ai_pax.builtin_plugins.web.live import BrowserAnswerer
 from pydantic_ai_pax.builtin_plugins.web.protocol import (
     EventTranslator,
@@ -42,8 +48,12 @@ from pydantic_ai_pax.builtin_plugins.web.protocol import (
     usage_info,
 )
 from pydantic_ai_pax.builtin_plugins.workspaces import configured
+from pydantic_ai_pax.config.private_files import file_lock
+from pydantic_ai_pax.config.settings_store import SettingsStore
+from pydantic_ai_pax.models.context_window import saved_context_window
 from pydantic_ai_pax.paths import state_dir
 from pydantic_ai_pax.plugins import TurnOutcome
+from pydantic_ai_pax.runtime.session import SavedContextWindows
 from pydantic_ai_pax.runtime.strict_schemas import NON_STRICT_SCHEMAS
 
 if TYPE_CHECKING:
@@ -53,13 +63,16 @@ if TYPE_CHECKING:
 HISTORY = 'orchestrator.json'
 """The conversation's file in Pax's state directory."""
 
+_REPLACE_RETRIES = (0.05, 0.1, 0.2, 0.4) if sys.platform == 'win32' else ()
+"""Seconds to wait before each new try at replacing the file another process holds open, which only Windows refuses."""
+
 INSTRUCTIONS = """\
 You are Pax's orchestrator. You manage workspaces: checkouts of a repository on their own branch, each \
-with a Pax session of its own that you give tasks to. Create them, give their agents tasks, watch them, steer \
-them, and report back to the user what they did. `workspace_list` shows the workspaces and the kinds you \
+with a Pax session of its own that you give tasks to. Create them, give their agents tasks, watch them, follow \
+up, and report back to the user what they did. `workspace_list` shows the workspaces and the kinds you \
 can make; `workspace_create` makes one (it does not start anything); `session_start` starts its session with \
 a prompt; `session_wait` waits for the turn to end, a question, or an approval; `session_read` shows the latest \
-items; `session_send` steers it with another prompt; `session_answer` answers its questions; \
+items; `session_send` queues another prompt for after the running turn; `session_answer` answers its questions; \
 `session_interrupt` stops a turn. When a session waits for the user to approve a tool call or a plan, tell them: only \
 they can approve it, in that session; `session_wait` then keeps waiting until they have answered and the \
 session moves on. Ask the user with `ask_user_question` when a choice is theirs. Never \
@@ -99,20 +112,36 @@ def read_saved(path: Path) -> Saved:
 
 
 def write_saved(path: Path, messages: list[ModelMessage], *, revision: str | None) -> Saved:
-    """Replace `path` with `messages` through a new file only you can read; `ChatChanged` if it is not at `revision`."""
-    if _revision(path)[1] != revision:
-        raise ChatChanged
-    path.parent.mkdir(parents=True, exist_ok=True)
+    """Replace `path` with `messages` through a new file only you can read; `ChatChanged` if it is not at `revision`.
+
+    Checked and replaced under a lock every Pax takes to save it, so two saves from one revision can't both land.
+    """
     data = ModelMessagesTypeAdapter.dump_json(messages)
+    try:
+        with file_lock(path.with_name(f'.{HISTORY}.lock')):
+            if _revision(path)[1] != revision:
+                raise ChatChanged
+            _replace(path, data)
+    except sqlite3.Error as exc:
+        raise OSError(f'could not lock it: {exc}') from None
+    return Saved(messages=messages, revision=hashlib.sha256(data).hexdigest())
+
+
+def _replace(path: Path, data: bytes) -> None:
     descriptor, name = tempfile.mkstemp(dir=path.parent, prefix=f'.{HISTORY}.', suffix='.tmp')
     try:
         with os.fdopen(descriptor, 'wb') as file:
             file.write(data)
+        for delay in _REPLACE_RETRIES:
+            try:
+                os.replace(name, path)
+                return
+            except PermissionError:  # Windows refuses while another process has `path` open.
+                time.sleep(delay)
         os.replace(name, path)
     except BaseException:
         os.unlink(name)
         raise
-    return Saved(messages=messages, revision=hashlib.sha256(data).hexdigest())
 
 
 class Orchestrator:
@@ -154,7 +183,7 @@ class Orchestrator:
         return self._saved
 
     def enabled(self) -> bool:
-        """Whether the `workspaces` plugin is on, which the orchestrator's tools work over."""
+        """Whether the `worktrees` plugin is on, which the orchestrator's tools work over."""
         return configured(self.host.plugins) is not None
 
     async def state(self) -> OrchestratorState:
@@ -188,7 +217,7 @@ class Orchestrator:
             from pydantic_ai_pax.builtin_plugins.web.workspace_tools import WorkspaceTools
 
             self._tools = WorkspaceTools(self.service)
-            sessions = session_tools.SessionTools(self.host, publish=self._publish)
+            sessions = session_tools.SessionTools(self.service, publish=self._publish)
             self._agent = Agent(
                 name='orchestrator',
                 deps_type=type(None),
@@ -201,15 +230,35 @@ class Orchestrator:
             )
         return self._agent
 
+    def _compaction(self) -> list[AbstractCapability[None]]:
+        """A turn's compaction, which keeps the file and context bounded by dropping the oldest messages.
+
+        It compacts past the saved `compaction` settings' threshold, or their defaults while that plugin is off, over
+        the windows `/model settings` saved. Read for each turn: a changed setting reloads only the `compaction`
+        plugin, not this agent.
+        """
+        compaction = configured_settings(self.host.plugins)
+        database = self.host.settings_database
+        windows = (
+            []
+            if database is None
+            else [SavedContextWindows[None](functools.partial(saved_context_window, SettingsStore(database)))]
+        )
+        return [
+            build_threshold(compaction),
+            SlidingWindowCompaction[None](keep_tokens=compaction.protected_tokens),
+            *windows,
+        ]
+
     # What the browser does.
 
     async def send(self, text: str) -> None:
-        """Start a turn with `text`; one runs at a time, and only while the `workspaces` plugin is on."""
+        """Start a turn with `text`; one runs at a time, and only while the `worktrees` plugin is on."""
         text = text.strip()
         if not text:
             raise ValueError('Type a message for the orchestrator.')
         if not self.enabled():
-            raise RuntimeError('Turn the `workspaces` plugin on first.')
+            raise RuntimeError('Turn the `worktrees` plugin on first.')
         saved = await self.load()
         if self.running:  # Checked after the read, as another request may have started a turn meanwhile.
             raise RuntimeError('The orchestrator is still working. Wait for it, or stop it.')
@@ -232,7 +281,12 @@ class Orchestrator:
             model = await self.host.default_model()
             if model is None:
                 raise RuntimeError('Choose a model with /model first.')
-            async with self.agent().iter(prompt, message_history=messages, model=model) as run:
+            async with (
+                nullcontext() if isinstance(model, str) else model,
+                self.agent().iter(
+                    prompt, message_history=messages, model=model, capabilities=self._compaction()
+                ) as run,
+            ):
                 try:
                     async for node in run:
                         if Agent.is_model_request_node(node) or Agent.is_call_tools_node(node):
@@ -248,10 +302,11 @@ class Orchestrator:
             outcome = 'cancelled'
             raise
         except Exception as exc:  # noqa: BLE001 -- the turn fails in the chat, as a session turn does.
-            error = str(exc) or type(exc).__name__
+            error = redact_echoed_header_value(str(exc)) or type(exc).__name__
         finally:
             self._stopping = True
             self._turn.clear()
+            self._translator.reset()
             try:
                 if messages is not saved.messages:  # Nothing ran, such as without a model: nothing to save.
                     self._saved = await to_thread.run_sync(
@@ -259,8 +314,10 @@ class Orchestrator:
                     )
                     self._unsaved = None
             except ChatChanged:
-                # Not written over: what the other Pax saved is the chat now.
+                # Not written over: what the other Pax saved is the chat now, and the page shows it.
                 self._unsaved = None
+                self._saved = await to_thread.run_sync(read_saved, self.path)
+                self._send(self._state(self._saved.messages, await self.host.default_model_name()))
                 outcome, error = (
                     'failed',
                     'Another Pax process changed the orchestrator chat during this turn, so it was not kept.',
@@ -284,11 +341,14 @@ class Orchestrator:
         self.answerer.reply(request_id, answers)
 
     async def clear(self) -> None:
-        """Start a new orchestrator chat, forgetting this one; its workspaces are kept."""
+        """Start a new orchestrator chat, forgetting this one; its workspaces are kept, their sessions no longer followed."""
         if self.running:
             raise RuntimeError('Stop the orchestrator before starting a new chat.')
+        if self._tools is not None:
+            await self._tools.close()
         await to_thread.run_sync(functools.partial(self.path.unlink, missing_ok=True))
         self._unsaved = None
+        self._translator.reset()
         self._send(await self.state())
 
     async def close(self) -> None:

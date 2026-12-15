@@ -26,12 +26,13 @@ from typing_extensions import override
 
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.models.openai import OpenAIChatModel
+from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.providers.openai import OpenAIAPIKey
 from pydantic_ai.providers.openai_compatible import OpenAICompatibleProvider
 from pydantic_ai.providers.vllm import VLLMProvider
 from pydantic_ai_pax.cli.command_context import CommandContext
 from pydantic_ai_pax.config.api_keys import KeyReference, prompt_api_key, resolve_key, save_key_connection
-from pydantic_ai_pax.config.credential_store import load_codex_credentials
+from pydantic_ai_pax.config.credential_store import load_credentials
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.models import COMPATIBLE, DEPRECATED_CONNECTIONS
 from pydantic_ai_pax.models.profiles import parse_model
@@ -178,7 +179,7 @@ def model(name: str, *, base_url: str | None = None) -> 'OpenAIChatModel | Anthr
         setup = f'/login {ref.account}'
     else:
         setup = f'/model add > {provider}' + (f', then use {provider}:{ref.name}' if provider != ref.provider else '')
-    raw = load_codex_credentials(account=ref.account)
+    raw = load_credentials(account=ref.account)
     if raw is None:
         raise UserError(f'Connect first through {setup}.')
     try:
@@ -209,10 +210,15 @@ def model(name: str, *, base_url: str | None = None) -> 'OpenAIChatModel | Anthr
         # The Anthropic SDK adds `/v1` itself; the key placeholder keeps `ANTHROPIC_API_KEY` from being sent.
         root = (base_url or api_url(connection.url)).rstrip('/').removesuffix('/v1')
         return AnthropicModel(ref.name, provider=CompatibleProvider(base_url=root, api_key=key))
-    # A deprecated `vllm:` model keeps its provider name, which decides what its saved history sends back.
-    openai = RetryingProvider(
-        ref.provider, base_url=base_url or api_url(connection.url), api_key=key, profile=VLLMProvider.model_profile
+    # A deprecated `vllm:` model keeps its provider name, which decides what its saved history sends back, and vLLM's
+    # profile. Any other server gets core's OpenAI-compatible defaults, but may serve an open-weight model under a
+    # closed model's name, so its chat-template special tokens are still escaped.
+    profile = (
+        VLLMProvider.model_profile
+        if ref.provider in DEPRECATED_CONNECTIONS
+        else ModelProfile(may_tokenize_special_tokens_in_content=True)
     )
+    openai = RetryingProvider(ref.provider, base_url=base_url or api_url(connection.url), api_key=key, profile=profile)
     return OpenAIChatModel(ref.name, provider=openai)
 
 
@@ -226,7 +232,7 @@ def choose(names: list[str], provider: str) -> str | None:  # pragma: no cover -
 def _saved(provider: str) -> str | None:
     """The saved connection, else for `openai-compatible` the one a deprecated `vllm` connection saved."""
     legacy = [old for old, new in DEPRECATED_CONNECTIONS.items() if new == provider]
-    return next(filter(None, (load_codex_credentials(account=name) for name in (provider, *legacy))), None)
+    return next(filter(None, (load_credentials(account=name) for name in (provider, *legacy))), None)
 
 
 async def connect(context: CommandContext, provider: str) -> str:

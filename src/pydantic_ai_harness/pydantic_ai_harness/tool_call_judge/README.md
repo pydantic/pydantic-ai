@@ -79,7 +79,7 @@ print(result.output)
 #> ...
 ```
 
-A blocked call is not an error. The model receives `denial_message` in place of the tool's result and carries on, so the run continues without the call.
+A blocked call is not an error. The model receives `denial_message` in place of the tool's result and carries on, so the run continues without the call. The judge's own output is only the verdict, so no text the judge model wrote reaches the agent; `denial_message` is your own text, or the library's fixed default.
 
 The judging model returns only the literal `yes`, `no`, or `unsure`, not a free-text explanation. That keeps the response contract small and lets typed non-text models answer. Where a provider reports its own answer confidence in response metadata, it is read from there rather than asked for as another output field.
 
@@ -94,7 +94,7 @@ The judging model returns only the literal `yes`, `no`, or `unsure`, not a free-
 | `{'risk': 'high'}` | tools whose metadata includes those pairs |
 | `lambda ctx, tool_def: ...` | whatever the predicate returns |
 
-Calls to tools the selector does not match run unjudged, and cost nothing.
+Calls to tools the selector does not match run unjudged, and cost nothing. A run that never had a tool named in a `tools` list warns when it ends, naming it, as a typo or a toolset prefix would otherwise leave those calls unjudged with no sign.
 
 Native tools that the provider executes server-side (hosted web search, code execution) never transit the client, so they are not judged.
 
@@ -166,7 +166,7 @@ judge = ToolCallJudge(
 )
 ```
 
-The judge then also receives a `<conversation>` block: user messages, assistant messages, tool calls, and tool results rendered as a transcript and clamped to the most recent `conversation_window` tokens (estimated at ~4 characters per token). System prompts and thinking parts are left out, so the judge is shown observable behavior rather than the agent's configuration or private reasoning.
+The judge then also receives a `<conversation>` block: user messages, assistant messages, tool calls, and tool results rendered as a transcript, with a sub-agent's task and the delegating agent's messages as `delegating agent:` lines rather than `user:` ones, and clamped to the most recent `conversation_window` tokens (estimated at ~4 characters per token). System prompts and thinking parts are left out, so the judge is shown observable behavior rather than the agent's configuration or private reasoning.
 
 Turning it on widens the judge's own prompt-injection surface, because that transcript includes third-party content. The judge instructions label both blocks as untrusted data, and the `<` of every opening or closing framework tag inside either block is escaped (`<tool_call>`, `<conversation>`, and Pydantic AI framing tags such as `<system>`), so content cannot end its block or forge another. Everything else is embedded as written. Each transcript entry starts at column 0 with its role, a line break inside an entry's content is followed by a two-space indent so that content can't start a new entry, and a line the window cuts has its first characters blanked for the same reason. That reduces the risk but does not remove it, so the judge is one filter among the controls a sensitive tool needs.
 
@@ -252,6 +252,8 @@ Every judged call opens a `judge tool call` span on the run's tracer:
 | `tool_call_judge.confidence` | answer confidence from provider metadata, when reported |
 | `tool_call_judge.error.type` | exception type when the judge failed |
 | `tool_call_judge.arguments` | validated arguments, only when `trace_include_content` is on |
+
+Each run, whether it succeeds or fails, ends with a `tool_call_judge coverage` span whose `pydantic_ai.tool_call_judge.matched_calls` is how many calls the selector matched in that run.
 
 The internal judge agent is not instrumented, so its prompt (which contains the call's arguments) is not recorded even when global instrumentation is on. Its usage is still added to the outer run's usage.
 

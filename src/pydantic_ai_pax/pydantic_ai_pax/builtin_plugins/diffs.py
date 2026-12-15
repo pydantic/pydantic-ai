@@ -6,7 +6,6 @@ from pydantic_ai_pax.commands import Command
 from pydantic_ai_pax.plugins import ConversationChanged, ConversationDeleted, DepsT, NoSettings, Plugin, PluginHost
 from pydantic_ai_pax.runtime.diff_review import (
     DiffScope,
-    delete_checkpoint,
     format_notes_for_prompt,
     write_checkpoint_ref,
 )
@@ -48,7 +47,7 @@ class DiffsPlugin(Plugin[NoSettings, DepsT]):
             raise ValueError("/diffs reviews this machine's checkout, but this conversation works in a sandbox.")
         conversation_id = conversation.conversation_id
         notes = await open_diff_browser(
-            self.host.workspace,
+            self.host.directory,
             conversation_id=conversation_id,
             persistent=lambda: conversation.conversation_id == conversation_id and conversation.title is not None,
             memory_checkpoints=self._checkpoints,
@@ -66,11 +65,7 @@ class DiffsPlugin(Plugin[NoSettings, DepsT]):
         for stale in [cid for cid in self._checkpoints if cid != event.conversation_id]:
             del self._checkpoints[stale]
         if event.title is not None and (oid := self._checkpoints.pop(event.conversation_id, None)) is not None:
-            await write_checkpoint_ref(self.host.workspace, conversation_id=event.conversation_id, tree_oid=oid)
+            await write_checkpoint_ref(self.host.directory, conversation_id=event.conversation_id, tree_oid=oid)
 
     async def on_conversation_deleted(self, event: ConversationDeleted) -> None:
         self._checkpoints.pop(event.conversation_id, None)
-        workspace = event.workspace or self.host.workspace
-        await delete_checkpoint(workspace, event.conversation_id)
-        if workspace != self.host.workspace:
-            await delete_checkpoint(self.host.workspace, event.conversation_id)

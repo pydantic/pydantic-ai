@@ -15,6 +15,7 @@ from rich.console import Console
 
 from pydantic_ai import (
     Agent,
+    AgentRunResult,
     FunctionToolCallEvent,
     ModelMessage,
     ModelRequest,
@@ -49,9 +50,10 @@ from pydantic_ai.workspaces import WorkspaceRef
 from pydantic_ai_harness.computer_use import ActionsPerformedEvent, Display, SupportsDisplay
 from pydantic_ai_pax import Session
 from pydantic_ai_pax.builtin_plugins import sandbox
-from pydantic_ai_pax.builtin_plugins.sandbox import SandboxPlugin, _Sandbox, history_sandbox  # pyright: ignore[reportPrivateUsage]
+from pydantic_ai_pax.builtin_plugins.sandbox import SandboxCommandPart, SandboxPlugin, _Sandbox, history_sandbox  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai_pax.builtin_plugins.sandbox.computer_use import (
     COMPUTER_USE,
+    computer_use_state,
     format_action,
     format_actions,
     render_computer_event,
@@ -109,6 +111,15 @@ def render_plain(renderable: object) -> str:
 # ---------------------------------------------------------------------------
 # Action formatting & terminal rendering
 # ---------------------------------------------------------------------------
+
+
+def test_computer_use_state_reads_the_former_metadata_key() -> None:
+    """Saved history from before the `pax_` keys still says whether the sandbox has a desktop; no model request."""
+    assert computer_use_state([ModelResponse(parts=[], metadata={'clai2_computer_use': True})]) is True
+    assert (
+        computer_use_state([ModelResponse(parts=[], metadata={'clai2_computer_use': True, COMPUTER_USE: False})])
+        is False
+    )
 
 
 def test_action_formatting_and_rendering() -> None:
@@ -180,6 +191,15 @@ def test_action_formatting_and_rendering() -> None:
 
 
 # ---------------------------------------------------------------------------
+def recorded_command(messages: list[ModelMessage]) -> str:
+    """The command the latest exchange in `messages` records, which must be a `SandboxCommandPart` alone."""
+    request = messages[-2]
+    assert isinstance(request, ModelRequest)
+    [part] = request.parts
+    assert isinstance(part, SandboxCommandPart)
+    return part.content
+
+
 # End-to-end `/computer-use` toggle, resume & `/workspace delete`
 # ---------------------------------------------------------------------------
 
@@ -232,7 +252,7 @@ async def test_computer_use_end_to_end_toggle_and_resume(
     result = await session.prompt('click and type')
     assert 'computer' in seen_tools[-1]
     assert result.response.workspace_ref == ref
-    assert result.response.metadata == {'clai2_computer_use': True, 'pax_sandbox_authority': 'operator'}
+    assert result.response.metadata == {'pax_computer_use': True, 'pax_sandbox_authority': 'operator'}
     assert display.actions == [Click(x=120, y=240), TypeText(text='hi')]
     [first_req] = [m for m in result.new_messages() if isinstance(m, ModelRequest)][:1]
     assert 'also has a desktop' in (first_req.instructions or '')
@@ -243,6 +263,7 @@ async def test_computer_use_end_to_end_toggle_and_resume(
     # Toggling `/computer-use` off disables the `computer` tool while keeping the sandbox running, and survives resume and compaction.
     disabled = await plugin.computer_use_command([])
     assert 'Computer use is off' in disabled
+    assert recorded_command(plugin.host.conversation.messages) == '/computer-use off'
     assert [segment() for segment in plugin.get_status_segments()] == ['fake sandbox', '']
     await session.prompt('without desktop')
     assert 'computer' not in seen_tools[-1]
@@ -263,6 +284,7 @@ async def test_computer_use_end_to_end_toggle_and_resume(
     # Toggling `/computer-use` back on re-enables immediately without recreating the sandbox.
     re_enabled = await plugin.computer_use_command([])
     assert 'Computer use is on' in re_enabled
+    assert recorded_command(plugin.host.conversation.messages) == '/computer-use on'
     assert len(provider.created) == 1
     await session.prompt('back with desktop')
     assert 'computer' in seen_tools[-1]
@@ -375,7 +397,6 @@ async def test_computer_use_toggle_upgrade_and_errors(
     assert len(provider.created) == created
 
 
-@pytest.mark.moves_cache_prefix(reason='`/permissions full` mid-conversation adds the `computer` tool')
 async def test_the_computer_tool_needs_full_permissions(
     checkout: Path, provider: FakeProvider, display: FakeDisplay
 ) -> None:
@@ -391,7 +412,7 @@ async def test_the_computer_tool_needs_full_permissions(
         native = [type(tool).__name__ for tool in info.model_request_parameters.native_tools]
         offered.append([tool.name for tool in info.function_tools] + native)
         instructions.append(info.instructions or '')
-        if 'computer' not in offered[-1] or isinstance(messages[-1].parts[-1], ToolReturnPart):
+        if 'computer' not in offered[-1] or any(isinstance(part, ToolReturnPart) for part in messages[-1].parts):
             yield 'done'
         else:
             if revoke_mid_turn:
@@ -399,16 +420,31 @@ async def test_the_computer_tool_needs_full_permissions(
             args = json.dumps({'actions': planned}) if planned else '{'
             yield {0: DeltaToolCall(name='computer', json_args=args, tool_call_id='cu')}
 
+    def refusal(result: AgentRunResult[str]) -> str:
+        [content] = [
+            part.content
+            for message in result.new_messages()
+            for part in message.parts
+            if isinstance(part, ToolReturnPart) and part.tool_call_id == 'cu'
+        ]
+        return str(content)
+
     session = on_screen(loaded, checkout, model=FunctionModel(stream_function=respond))
-    needs_full = 'The model gets the computer tool only under /permissions full.'
+    needs_full = 'The computer tool works only under /permissions full.'
     assert needs_full in await plugin.computer_use_command(['on'])
     assert needs_full in await plugin.command(['fake'])
 
-    # The screen can change anything, so outside `full` there is no `computer` tool, as harness offers none on a
-    # read-only workspace; the model is told why.
-    await session.prompt('click it')
-    assert 'computer' not in offered[-1]
+    # The screen can change anything, so outside `full` a `computer` call is refused; the model is told why. The tool
+    # stays declared, so switching to `full` between turns doesn't move the cached prefix.
+    planned[:] = [{'type': 'click', 'x': 1, 'y': 2}]
+    assert (
+        refusal(await session.prompt('click it'))
+        == 'The computer tool does nothing until the user runs /permissions full.'
+    )
+    assert {'computer', 'ComputerTool'} <= set(offered[-1])
     assert 'only once the user runs /permissions full' in instructions[-1]
+    assert display.actions == []
+    planned.clear()
 
     settings[PERMISSIONS_SETTING] = 'full'
     assert needs_full not in await plugin.computer_use_command(['on'])
@@ -421,11 +457,12 @@ async def test_the_computer_tool_needs_full_permissions(
     await session.prompt('click it now')
     assert display.actions == [Click(x=1, y=2)]
 
-    # `/permissions` can leave `full` while a turn runs: the steps after that offer no computer tool of any kind.
+    # `/permissions` can leave `full` while a turn runs: the tool stays declared, so the cached prefix holds, but a
+    # call after that does nothing.
     revoke_mid_turn.append(True)
-    await session.prompt('click again')
-    assert {'computer', 'ComputerTool'} <= set(offered[-2])
-    assert {'computer', 'ComputerTool'}.isdisjoint(offered[-1])
+    assert 'until the user runs /permissions full' in refusal(await session.prompt('click again'))
+    assert {'computer', 'ComputerTool'} <= set(offered[-2]) == set(offered[-1])
+    assert display.actions == [Click(x=1, y=2)]
     await plugin.on_session_end(SessionEnd(reason='exit'))
 
 
@@ -549,6 +586,18 @@ async def test_the_status_row_links_to_the_desktop_while_it_is_on(
     assert len(linked.links) == 3, 'one mint at a time'
     await plugin.on_session_end(SessionEnd(reason='exit'))
     await plugin_of(resumed_loaded).on_session_end(SessionEnd(reason='exit'))
+
+
+async def test_delete_stops_a_link_still_coming(checkout: Path, linked: LinkedProvider) -> None:
+    plugin = plugin_of(load(checkout))
+    await plugin.command(['fake'])
+    linked.booted = anyio.Event()
+    await plugin.computer_use_command(['on'])
+    await anyio.wait_all_tasks_blocked()
+    await plugin.command(['delete'])
+    linked.booted.set()
+    await anyio.wait_all_tasks_blocked()
+    assert linked.links == [] and row(plugin)[1] == ''
 
 
 async def test_a_link_still_coming_for_one_sandbox_does_not_hold_up_another(

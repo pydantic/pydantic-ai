@@ -22,9 +22,9 @@ agent's commands and file tools in a bubblewrap wrapper around this folder (`bub
 import asyncio
 import logging
 import re
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 from time import monotonic
 from typing import TypeGuard, get_args
@@ -38,7 +38,15 @@ from rich.console import RenderableType
 from pydantic_ai import AgentStreamEvent, RunContext
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.exceptions import UserError
-from pydantic_ai.messages import Authority, ModelMessage, ModelRequest, ModelResponse
+from pydantic_ai.messages import (
+    Authority,
+    DataCapabilityPart,
+    InstructionPart,
+    ModelMessage,
+    ModelRequest,
+    ModelResponse,
+    UserSource,
+)
 from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.toolsets import FunctionToolset
@@ -90,7 +98,6 @@ from pydantic_ai_pax.plugins import (
     TurnStart,
 )
 from pydantic_ai_pax.plugins.keys import choose_key
-from pydantic_ai_pax.runtime.imported_history import imported_context
 from pydantic_ai_pax.runtime.session import (
     ConversationWorkspace,
     LocalWrapper,
@@ -102,11 +109,21 @@ from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.rendering.status import StatusLink, StatusSegment
 from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
 
-__all__ = ('SandboxPlugin', 'SandboxSettings')
+__all__ = ('SandboxCommandPart', 'SandboxPlugin', 'SandboxSettings')
+
+
+@dataclass(kw_only=True)
+class SandboxCommandPart(
+    DataCapabilityPart[str],
+    namespace='pax',
+    tag='pax_command',
+    note='The accompanying {frame} names a Pax command the user ran, not a message to answer.',
+):
+    """`/workspace PROVIDER` or `/computer-use on|off`, saved where it changed the conversation's sandbox."""
 
 
 class SandboxSettings(BaseModel):
-    """The `sandbox` plugin's settings; `/workspace bubblewrap on|off` sets `bubblewrap`."""
+    """The `workspace` plugin's settings; `/workspace bubblewrap on|off` sets `bubblewrap`."""
 
     model_config = ConfigDict(extra='forbid', frozen=True)
 
@@ -211,11 +228,14 @@ class _Sandbox:
         return self.backend
 
     async def close(self) -> None:
-        """Close what the provider opened for the workspace; the next `open` reopens it."""
+        """Close what the provider opened for the workspace; the next `open` reopens it. A failed close is logged."""
         backends = [*self._detached, *([self.backend] if self.backend is not None else [])]
         self.backend, self._detached = None, []
         for backend in backends:
-            await self.provider.close(backend)
+            try:
+                await self.provider.close(backend)
+            except Exception:
+                logger.warning('Could not close %s sandbox %s', self.provider.title, self.ref.id, exc_info=True)
 
 
 @dataclass
@@ -223,12 +243,14 @@ class _ConversationSandbox(ConversationWorkspace[None]):
     """Supplies the run's workspace when the run's history names a sandbox."""
 
     plugin: 'SandboxPlugin' = field(repr=False)
+    id: str | None = field(default='conversation_sandbox', kw_only=True)
 
     def supplies(self, messages: Sequence[ModelMessage]) -> bool:
         return history_sandbox(messages) is not None
 
-    def get_instructions(self) -> Callable[[RunContext[None]], str]:
-        return self._instructions
+    def get_instructions(self) -> Callable[[RunContext[None]], InstructionPart]:
+        """Where the tools run; a change, such as `/workspace bubblewrap` or `/permissions full`, is appended."""
+        return lambda ctx: InstructionPart(self._instructions(ctx), dynamic=True, name='workspace', on_change='append')
 
     def local_wrapper(self) -> LocalWrapper[None] | None:
         return wrap_in_bubblewrap if self.plugin.bubblewrap() else None
@@ -245,7 +267,7 @@ class _ConversationSandbox(ConversationWorkspace[None]):
             desktop = (
                 ' The sandbox also has a desktop, which you see and control with the `computer` tool.'
                 if self.plugin.full_access()
-                else ' The sandbox also has a desktop, but you get the `computer` tool for it only once the user '
+                else ' The sandbox also has a desktop, but the `computer` tool for it works only once the user '
                 'runs /permissions full.'
             )
         return (
@@ -284,7 +306,7 @@ class _ConversationSandbox(ConversationWorkspace[None]):
         """
         if re.fullmatch(KEY_NAME, name) is None:
             return f'{name!r} is not an environment variable name: use capitals, digits, and underscores.'
-        if name in _SET_BY_CLAI:
+        if name in _SET_BY_PAX:
             return f'Pax sets {name} in the sandbox itself, so it cannot be replaced.'
         ref = _owned(ctx.workspace.ref)
         assert ref is not None  # `_in_sandbox` offers the tool only there.
@@ -351,11 +373,11 @@ class _ConversationSandbox(ConversationWorkspace[None]):
         if (ref := history_sandbox(messages)) is None:
             return None
         return ShellLineWorkspace(
-            workspace=self._workspace(ref, messages),
+            workspace=_TrustSavingWorkspace(self._workspace(ref, messages), save=partial(self.plugin.sync_trust, ref)),
             name=f'the {self.plugin.sandbox(ref, messages).provider.title} sandbox',
         )
 
-    def _workspace(self, ref: WorkspaceRef, messages: Sequence[ModelMessage]) -> WorkspaceBackend:
+    def _workspace(self, ref: WorkspaceRef, messages: Sequence[ModelMessage]) -> Workspace:
         """The sandbox `ref` names, with the variables `request_env` gave it; agent runs and `!` lines both use it."""
         sandbox = self.plugin.sandbox(ref, messages)
         # The provider's backend stays unwrapped on `_Sandbox`, as `provider.close` keys its clients by it.
@@ -397,6 +419,26 @@ class _EnvWorkspace(WrapperWorkspace):
         return await super().run(command, shell=shell, env={**self._env, **(env or {})}, timeout=timeout, cwd=cwd)
 
 
+class _TrustSavingWorkspace(WrapperWorkspace):
+    """Saves the trust its sandbox is held to before each command, as a run does before it starts; for `!` lines."""
+
+    def __init__(self, wrapped: Workspace, *, save: Callable[[], Awaitable[None]]) -> None:
+        super().__init__(wrapped)
+        self._save = save
+
+    async def run(
+        self,
+        command: WorkspaceCommand,
+        *,
+        shell: bool = False,
+        env: Mapping[str, str] | None = None,
+        timeout: float | None = None,
+        cwd: str | None = None,
+    ) -> CommandResult:
+        await self._save()
+        return await super().run(command, shell=shell, env=env, timeout=timeout, cwd=cwd)
+
+
 BUBBLEWRAP_INSTRUCTIONS = (
     "Your shell and file tools run in a bubblewrap wrapper on the user's machine. They can write only inside the "
     'working directory and see the rest of the machine read-only. Each command gets its own empty /tmp and /run, '
@@ -410,7 +452,7 @@ class SandboxPlugin(Plugin[SandboxSettings]):
     `/workspace bubblewrap` wraps this folder's commands in bubblewrap instead, keeping every conversation in place.
     """
 
-    # Tagged, so a build without bubblewrap uses the default instead of failing to load `sandbox`.
+    # Tagged, so a build without bubblewrap uses the default instead of failing to load `workspace`.
     requires = {'bubblewrap': [BUBBLEWRAP_FEATURE]}
 
     def __init__(self, host: PluginHost[None], settings: SandboxSettings) -> None:
@@ -446,7 +488,7 @@ class SandboxPlugin(Plugin[SandboxSettings]):
         return self.host.setting(PERMISSIONS_SETTING) == 'full'
 
     def _needs_full(self) -> str:
-        return '' if self.full_access() else ' The model gets the computer tool only under /permissions full.'
+        return '' if self.full_access() else ' The computer tool works only under /permissions full.'
 
     def get_commands(self) -> Sequence[Command]:
         return (
@@ -553,9 +595,8 @@ class SandboxPlugin(Plugin[SandboxSettings]):
         Only trust a run, a `!` command or history had is saved. If `sessions.db` fails, the sandbox's runs get `'none'` until it
         answers, the sandbox stays held to `levels` for the next save, and `UserError` is raised.
         """
-        if self._trust_store is None:
+        if self._trust_store is None or (sandbox := self.sandbox(ref)).deleted:
             return
-        sandbox = self.sandbox(ref)
         level = sandbox.hold(*levels)
         try:
             saved = await self._trust_store.lower(ref, level)
@@ -712,14 +753,14 @@ class SandboxPlugin(Plugin[SandboxSettings]):
 
     async def _record_computer_use(self, sandbox: _Sandbox, *, on: bool) -> None:
         """Save `/computer-use on|off` as an exchange, as `/workspace` saves its own."""
-        state = 'on' if on else 'off'
-        request = imported_context(
-            f'The user ran /computer-use {state}.', source='clai', kind=f'computer-use-{state}', at=datetime.now(UTC)
-        )
+        request = SandboxCommandPart(content=f'/computer-use {"on" if on else "off"}', source=UserSource())
         messages = self.host.conversation.messages
         # The trust the sandbox is held to goes with this response too, since a `/compact` can keep it and drop every
         # response that recorded the trust.
-        metadata = {COMPUTER_USE: on, SANDBOX_AUTHORITY: sandbox.hold(*_recorded_authority(messages))}
+        metadata = {
+            COMPUTER_USE: on,
+            SANDBOX_AUTHORITY: sandbox.hold(run_folder_authority(), *_recorded_authority(messages)),
+        }
         response = ModelResponse(parts=[], workspace_ref=sandbox.ref, metadata=metadata)
         await self.host.conversation.commit_messages([*messages, ModelRequest(parts=[request]), response])
 
@@ -744,20 +785,25 @@ class SandboxPlugin(Plugin[SandboxSettings]):
         if (missing := provider.missing(desktop=desktop)) is not None:
             raise ValueError(missing)
         github = await to_thread.run_sync(_github)
-        checkout = await to_thread.run_sync(snapshot, self.host.workspace)
+        checkout = await to_thread.run_sync(snapshot, self.host.directory)
         # A command runs with the editor and status row put away, so these lines are all the user sees meanwhile.
         self._progress(f'Starting the sandbox in {provider.title}...')
         ref, backend = await _create(provider, github, desktop=desktop)
+        sandbox = self._sandboxes[ref] = _Sandbox(provider=provider, ref=ref, desktop=desktop, backend=backend)
         try:
             # Saved before seeding, which can take minutes, so a Pax that dies meanwhile leaves a conversation
             # naming the sandbox, which `/workspace delete` can delete. The request is Pax's, not a prompt the user
             # typed, so `/rewind` cannot cut the history back to before it. The response only names the sandbox:
             # it is empty, so providers send nothing for it, and the run's instructions say where the tools run.
-            request = imported_context(
-                f'The user ran /workspace {provider.name}.', source='clai', kind='sandbox', at=datetime.now(UTC)
-            )
-            response = ModelResponse(parts=[], workspace_ref=ref, metadata={COMPUTER_USE: True} if desktop else None)
+            # It records the trust of the folder the sandbox copies, which is saved before anything can resume it.
+            request = SandboxCommandPart(content=f'/workspace {provider.name}', source=UserSource())
+            metadata = {
+                SANDBOX_AUTHORITY: sandbox.hold(run_folder_authority()),
+                **({COMPUTER_USE: True} if desktop else {}),
+            }
+            response = ModelResponse(parts=[], workspace_ref=ref, metadata=metadata)
             await conversation.commit_messages([ModelRequest(parts=[request]), response])
+            await self._sync_conversation_trust()
             if github is not None and provider.token_in_sandbox:
                 # After the commit, so a sandbox holding the token is named for `/workspace delete` even if this fails.
                 await give_github_login(backend, github)
@@ -765,6 +811,7 @@ class SandboxPlugin(Plugin[SandboxSettings]):
             # Without a login the sandbox cannot clone from GitHub, so the whole history goes over in the bundle.
             await seed(backend, checkout if github is not None else replace(checkout, clone_url=None))
         except BaseException:
+            del self._sandboxes[ref]
             with anyio.CancelScope(shield=True):
                 try:
                     await provider.delete(ref)
@@ -774,7 +821,6 @@ class SandboxPlugin(Plugin[SandboxSettings]):
                     await provider.close(backend)
             raise
         self._armed_for = None
-        self._sandboxes[ref] = _Sandbox(provider=provider, ref=ref, desktop=desktop, backend=backend)
         self._mint_in_background()
         return _started(provider, ref, checkout, github=github, desktop=desktop, needs_full=self._needs_full())
 
@@ -783,8 +829,18 @@ class SandboxPlugin(Plugin[SandboxSettings]):
         if sandbox is None:
             return 'This conversation has no sandbox.'
         await sandbox.provider.delete(sandbox.ref)
-        await sandbox.close()
+        if (minting := self._minting.pop(sandbox.ref, None)) is not None:
+            minting.cancel()
+            await asyncio.wait([minting])
+        # Marked first, so nothing reopens it while it closes.
         sandbox.deleted = True
+        sandbox.env.clear()
+        await sandbox.close()
+        if self._trust_store is not None:
+            try:
+                await self._trust_store.forget(sandbox.ref)
+            except UserError:
+                logger.warning("Could not delete the deleted sandbox's saved trust", exc_info=True)
         return f'Deleted {sandbox.provider.title} sandbox {sandbox.ref.id}. Run /new to start another conversation.'
 
     async def on_session_end(self, event: SessionEnd) -> None:
@@ -815,7 +871,7 @@ def _saved_bubblewrap(database: Path, name: str, current: bool) -> bool:
         return current
 
 
-_SET_BY_CLAI = frozenset({'GH_TOKEN', *SANDBOX_ENV})
+_SET_BY_PAX = frozenset({'GH_TOKEN', *SANDBOX_ENV})
 """What `request_env` refuses: `GH_TOKEN` is Pax's GitHub login (a proxy's stand-in, or unset so the saved token is used)."""
 
 
