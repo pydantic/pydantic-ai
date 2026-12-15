@@ -48,7 +48,7 @@ from typing import Annotated, Any, assert_never
 from pydantic import Field, TypeAdapter, ValidationError
 from typing_extensions import TypedDict
 
-from .._deferred_capabilities import CAPABILITY_LOAD_KIND
+from .._deferred_capabilities import CAPABILITY_LOAD_KIND, unloaded_reveals
 from .._run_context import AgentDepsT, RunContext
 from .._tool_search import _NO_MATCHES_MESSAGE, TOOL_SEARCH_KIND  # pyright: ignore[reportPrivateUsage]
 from ..exceptions import ModelRetry, UserError
@@ -71,6 +71,7 @@ from ..native_tools._tool_search import (
 )
 from ..tools import (
     Tool,
+    ToolAnnotations,
     ToolDefinition,
     ToolSelector,
     matches_tool_selector,
@@ -244,11 +245,16 @@ def discovered_tool_names_in_order(messages: Sequence[ModelMessage]) -> tuple[st
 
 
 def _discovered_tool_names_in_order(messages: Sequence[ModelMessage]) -> tuple[str, ...]:
-    """Parse discovery evidence from an already-selected message window."""
+    """Parse discovery evidence from an already-selected message window.
+
+    A capability's unload ends the reveals of its loads, so its tools count as discovered again only once a later
+    load reveals them.
+    """
     discovered: dict[str, None] = {}
+    ended = unloaded_reveals(messages)
     for msg in messages:
         if isinstance(msg, ModelRequest):
-            discovered.update(dict.fromkeys(_request_discoveries(msg)))
+            discovered.update(dict.fromkeys(_request_discoveries(msg, ended)))
         elif isinstance(msg, ModelResponse):
             discovered.update(dict.fromkeys(_response_discoveries(msg)))
         else:
@@ -256,11 +262,12 @@ def _discovered_tool_names_in_order(messages: Sequence[ModelMessage]) -> tuple[s
     return tuple(discovered)
 
 
-def _request_discoveries(request: ModelRequest) -> Iterator[str]:
-    """The tool names a request's parts record as discovered, in order."""
+def _request_discoveries(request: ModelRequest, ended: set[int]) -> Iterator[str]:
+    """The tool names a request's parts record as discovered, in order, leaving out the reveals in `ended`."""
     for part in request.parts:
         if isinstance(part, ToolAvailabilityDeltaPart):
-            yield from part.tools_added
+            if id(part) not in ended:
+                yield from part.tools_added
         elif isinstance(part, ToolSearchReturnPart):
             yield from (match['name'] for match in part.discovered_tools)
         elif isinstance(part, ToolReturnPart) and part.tool_name == _SEARCH_TOOLS_NAME:
@@ -447,6 +454,7 @@ class ToolSearchToolset(WrapperToolset[AgentDepsT]):
             parameters_json_schema=schema,
             tool_kind=TOOL_SEARCH_KIND,
             unless_native=unless_native,
+            annotations=ToolAnnotations(model_facing=True),
         )
 
         return _SearchTool(

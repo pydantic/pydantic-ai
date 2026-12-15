@@ -167,7 +167,7 @@ def session_config(session: ACPSession) -> ACPSessionConfig[None]:
 
 Each helper returns a core `Toolset` capability wrapping the client-backed toolset. Pass it in `capabilities`, not `toolsets`. To use a bare toolset directly, construct `ACPFileSystemToolset` or `ACPTerminalToolset` instead. These wrappers add no telemetry spans; core already traces their tool calls.
 
-Each helper returns `None` when the client did not advertise the capability, so the `or` falls back to local and the agent works either way. The tool names match the local `FileSystem`/`Shell`, so rich rendering (next section) is identical. `acp_terminal` runs the command in the editor's environment and returns its captured output (see [Limitations](#cancellation-and-limitations)).
+Each helper returns `None` when the client did not advertise the capability, so the `or` falls back to local and the agent works either way. The tool names match the local `FileSystem`/`Shell`, so rich rendering (next section) is identical. The editor's `write_file` also has the same tool kind, so [`Permissions`](../../permissions/) and [`PlanMode`](../../plan_mode/) gate it like `FileSystem`'s. `acp_terminal` runs the command in the editor's environment and returns its captured output (see [Limitations](#cancellation-and-limitations)).
 
 If a client advertises filesystem reads but not writes, `acp_filesystem` keeps editor-native reads and sends writes through the session's workspace (`ACPSessionConfig.workspace`), bounded by `session.cwd`; without one, they go to this machine at `session.cwd`. Use this only when that workspace shares the editor's disk; for a remote editor, those writes land on the agent's side.
 
@@ -185,7 +185,7 @@ The lifecycle the client sees is `pending` (awaiting approval) -> `in_progress` 
 
 ## Rich tool rendering
 
-By default the adapter recognizes the harness `FileSystem` and `Shell` tool calls by name and annotates them with an ACP `kind` (`read`/`edit`/`search`/`execute`), the file `locations` they touch, and an inline diff for edits, so the editor renders click-to-file links and diff views instead of opaque JSON. Pass `tool_presenter` to add rendering for your own tools (optionally with `chain_presenters` ahead of the default), or `lambda _call: None` to disable it.
+By default the adapter recognizes the harness `FileSystem` and `Shell` tool calls by name and annotates them with a descriptive `title` (such as the command text for shell calls, `Read <path>`, `Edit <path>`, or `Search '<pattern>'`), an ACP `kind` (`read`/`edit`/`search`/`execute`), the file `locations` they touch, and an inline diff for edits, so the editor renders readable labels, click-to-file links, and diff views instead of bare tool names and opaque JSON. Tool completions include bounded text `content` alongside `raw_output` without overwriting start-time diffs. When the client advertises `_meta.terminal_output`, `execute` tool calls register a display-only terminal (`terminal_info`), stream live `Shell` output (`CommandOutputEvent`) via `terminal_output`, and close with `terminal_exit`. Pass `tool_presenter` to add rendering for your own tools (optionally with `chain_presenters` ahead of the default), or `lambda _call: None` to disable it.
 
 ## MCP servers
 
@@ -241,9 +241,11 @@ To advertise ids Pydantic AI's `infer_model` does not understand (for example OA
 
 Each completed turn reports its token counts (input/output/total, plus cached tokens) on the ACP `PromptResponse`, summed across any approval pauses. This is an UNSTABLE ACP field, so clients that don't support it simply ignore it.
 
+Each completed turn that made a model request also ends with a `usage_update` session notification. `used` is the context size the next request starts from (estimated with `estimate_context_tokens`: the latest response's reported context plus anything committed after it), rather than the turn-wide usage, and `size` is the context window of the model that served that request, falling back to `DEFAULT_CONTEXT_WINDOW` when it cannot be resolved. The notification is not persisted in the session transcript or replayed by `session/load`.
+
 ## Cancellation and limitations
 
-- **Cancellation.** `session/cancel` and `session/close` cancel the in-flight turn; close waits for it to unwind before returning. Cooperative async tools stop promptly. A synchronous tool already running in a worker thread cannot be force-stopped, so its side effects may complete after the turn reports `cancelled`; prefer async tools for cancellation-sensitive work.
+- **Cancellation.** `session/cancel` and `session/close` cancel the in-flight turn; close waits for it to unwind before returning. A cancelled turn is kept in the session history up to where it stopped (its prompt and every completed tool call), so the next prompt knows what already ran; a call cut short is marked interrupted. Cooperative async tools stop promptly. A synchronous tool already running in a worker thread cannot be force-stopped, so its side effects may complete after the turn reports `cancelled`; prefer async tools for cancellation-sensitive work.
 - **Usage limits.** ACP turns have no request limit by default. Pass `usage_limits=UsageLimits(...)` to bound model requests, tokens, tool calls, or cost. Reaching a configured limit ends the turn with `max_tokens` for a token limit, or `max_turn_requests` for a request, tool-call, or cost limit. The messages exchanged before the limit are committed, so the next turn sees which tools already ran, except tool calls the limit stopped before they ran. The response for that turn reports the usage of every model response received before the limit.
 - **Approval detection.** Tools that require approval are recognized when they live in a `FunctionToolset` (which the harness `FileSystem`/`Shell` and `@agent.tool` both use). A tool whose approval requirement is decided dynamically per call (by raising `ApprovalRequired` from its body) starts as `in_progress`, and any side effects it ran *before* raising have already happened by the time the client is asked; use an `ApprovalRequiredToolset` (which gates before the tool body runs) for actions that must not partially execute before approval. A tool added only per run (via a capability's `for_run()`, or the callable arm of an `AgentToolset`) is not recognized up front, but the run reports exactly which calls paused for approval, and the adapter corrects their announced status to `pending` before asking the client.
 - **Overwrite diffs.** `write_file` renders an overwrite as if creating a new file (no prior contents), so the diff understates what it replaced.
@@ -251,6 +253,10 @@ Each completed turn reports its token counts (input/output/total, plus cached to
 - **Images.** Prompt image blocks are off by default and must be enabled via `prompt_capabilities` with a model that accepts them (see [Prompt content types](#prompt-content-types)). The harness `FileSystem.read_file` is text-only, so the agent cannot open image files from the workspace itself.
 - **Slash commands.** The adapter does not yet advertise any commands (`available_commands`), so no slash commands appear in the client.
 - **MCP servers.** Client-offered MCP servers are passed to your `session_config` to turn into toolsets (advertise the transports with `mcp_capabilities`); the adapter does not auto-connect them. Resource metadata is not yet wired end-to-end.
+
+## Telemetry
+
+The adapter emits no spans of its own. It runs the agent through its normal run, so core's agent run, model request, and tool spans cover each prompt turn, and it translates the run's stream events into ACP session updates for the client. A session store failure is logged as an error through `logging` and does not fail the turn; a cancellation that lands during the save is logged as a warning and the prompt answers `cancelled`.
 
 ## API
 

@@ -107,6 +107,17 @@ def test_default_footer_order_and_field_styles_survive_reordering() -> None:
     assert (theme.LITHIUM, '42') in status.toolbar()
 
 
+def test_queued_shows_the_oldest_wait_after_a_minute() -> None:
+    status = Status(fields=lambda: ['queued'], clock=lambda: 10_000.0, queued=lambda: 2, queued_at=lambda: 9_941.0)
+    assert status.text() == 'queued: 2'
+    status.queued_at = lambda: 10_000.0 - 21 * 60 - 59
+    assert status.text() == 'queued: 2, oldest waiting 21m'
+    status.queued_at = lambda: 10_000.0 - 3_725
+    assert status.text() == 'queued: 2, oldest waiting 1h 2m'
+    status.queued = lambda: 0
+    assert status.text() == ''
+
+
 async def test_conditional_fields_empty_layout_and_narrow_terminal() -> None:
     status = Status(fields=lambda: ['cost', 'workspace', 'plugins', 'updates', 'live', 'queued', 'assistant_age'])
     assert status.text() == ''
@@ -276,6 +287,14 @@ def test_text_age_uses_only_finite_numeric_local_metadata(saved: object, expecte
     assert status.last_text_at == expected
 
 
+def test_text_age_reads_the_key_saved_before_pax() -> None:
+    """A response saved under `clai2_last_text_at` still restores the text age; no model request."""
+    response = ModelResponse(parts=[TextPart('saved text')], metadata={'clai2_last_text_at': 142})
+    status = Status()
+    status.restore_text_age([response])
+    assert status.last_text_at == 142
+
+
 def test_only_nonempty_assistant_text_refreshes_age() -> None:
     now = 100.0
     status = Status(fields=lambda: ['assistant_age'], clock=lambda: now)
@@ -301,7 +320,7 @@ def test_only_nonempty_assistant_text_refreshes_age() -> None:
     status.observe(PartDeltaEvent(index=0, delta=TextPartDelta(' world')))
     assert status.last_text_at == 142
     child = Status(last_text_at=999, model='child')
-    status.subagent = lambda: child
+    status.sub_agent = lambda: child
     now = 150
     assert status.text() == 'last text: 8s'
     now = 100
@@ -473,7 +492,7 @@ async def test_child_text_never_refreshes_the_main_clock_or_borrows_it(tmp_path:
             group.create_task(shell.run_turn(TurnStart(text='parent')))
             await asyncio.wait_for(child_started.wait(), timeout=10)
             assert shell.status.last_text_at == 100
-            assert shell.status.subagent() is not None
+            assert shell.status.sub_agent() is not None
             assert ('last text: 50s' in shell.status.text()) is enabled
             release.set()
         assert shell.status.last_text_at == 200

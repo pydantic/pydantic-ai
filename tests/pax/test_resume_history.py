@@ -18,12 +18,14 @@ from pydantic_ai.messages import (
     ModelRequest,
     ModelResponse,
     NativeToolCallPart,
+    NativeToolReturnPart,
     RetryFeedbackPart,
     RetryInfo,
     SystemPromptPart,
     TextPart,
     ThinkingPart,
     ToolCallPart,
+    ToolResultSource,
     ToolReturnPart,
     UserPromptPart,
 )
@@ -32,7 +34,9 @@ from pydantic_ai_harness.step_persistence.conversations import SqliteSessionStor
 from pydantic_ai_pax import chat
 from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.settings_store import SettingsStore
+from pydantic_ai_pax.runtime.monty_cells import MontyCell, MontyCellPart
 from pydantic_ai_pax.runtime.session import Session
+from pydantic_ai_pax.runtime.shell_parts import ShellOutputPart
 from pydantic_ai_pax.ui.prompt.prompt_surface import LEAVE, PromptSurface
 from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.rendering.history import render_history, turn_starts
@@ -108,6 +112,7 @@ async def test_prompts_answers_thinking_and_tool_calls_render_like_a_live_turn()
                 ThinkingPart('pondering'),
                 TextPart('**checking**'),
                 NativeToolCallPart(tool_name='web_search', tool_call_id='w1'),
+                NativeToolReturnPart('web_search', [{'url': 'https://ai.pydantic.dev/'}], tool_call_id='w1'),
                 ToolCallPart('grep', {'pattern': 'needle', 'path': 'src'}, tool_call_id='g1'),
                 ToolCallPart('lookup', {'key': 'value'}, tool_call_id='l1'),
             ]
@@ -123,10 +128,30 @@ async def test_prompts_answers_thinking_and_tool_calls_render_like_a_live_turn()
     ]
     text = await rendered(messages)
     assert '> look\n  [attachment]' in text
-    assert text.index('Thinking pondering') < text.index('checking') < text.index("● grep 'needle' in 'src'")
+    assert text.index('checking') < text.index('● web_search (provider)') < text.index("● grep 'needle' in 'src'")
+    assert '● web_search (provider)\n  ⎿ 1 result: ai.pydantic.dev\n' in text
+    assert text.index('Thinking pondering') < text.index('checking')
     assert text.index("● grep 'needle' in 'src'") < text.index('● lookup key="value"') < text.index('found it')
-    assert 'system' not in text and 'web_search' not in text and 'output invalid' not in text
+    assert 'system' not in text and 'output invalid' not in text
     assert 'pondering' not in await rendered(messages, thinking=False)
+
+
+async def test_saved_shell_output_is_shown_on_resume() -> None:
+    messages: list[ModelMessage] = [
+        ModelRequest(
+            parts=[
+                ShellOutputPart(
+                    command='git status',
+                    exit_code=0,
+                    content='Exit code 0\n\nstdout:\nchanged\x1b\x07\n\nstderr:\n',
+                    source=ToolResultSource(tool_name='user_shell'),
+                ),
+            ]
+        )
+    ]
+    text = await rendered(messages)
+    assert r'changed\x1b\x07' in text
+    assert text.index('$ git status') < text.index('Exit code 0') < text.index('changed')
 
 
 def saved_prior(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Session[None, str]:
@@ -137,6 +162,26 @@ def saved_prior(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Session[None
         conversations=SqliteSessionStore(database=tmp_path / 'sessions.db'),
         workspace=tmp_path,
     )
+
+
+async def test_saved_monty_cell_resumes_as_its_part(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A cell sent with a prompt loads back as a `MontyCellPart` and is shown ahead of it; no provider is involved."""
+    prior = saved_prior(tmp_path, monkeypatch)
+    cell = MontyCell(code='x = 1', returned='{"result": 1}').part()
+    prior._monty_notes.append((prior.summary.id, cell))  # pyright: ignore[reportPrivateUsage]
+    await prior.prompt('what is x?')
+    resumed = saved_prior(tmp_path, monkeypatch)
+    await resumed.resume(prior.conversation_id)
+    [loaded] = [
+        part
+        for message in resumed.messages
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, MontyCellPart)
+    ]
+    assert (loaded.code, loaded.content, loaded.source) == (cell.code, cell.content, cell.source)
+    text = await rendered(list(resumed.messages))
+    assert text.index('x = 1') < text.index('-> 1') < text.index('what is x?')
 
 
 async def test_resume_replaces_the_live_panel_with_the_restored_conversation(
@@ -303,3 +348,36 @@ async def test_fork_replay_on_released_compact_surface_prints_every_reply(tmp_pa
     assert plain.index('first reply') < plain.index('> second prompt') < plain.index('second reply')
     assert 'third prompt' not in plain and 'third reply' not in plain
     assert surface.transcript.printed(width=80) == ''
+
+
+@pytest.mark.parametrize(
+    'saved',
+    [
+        ShellOutputPart(
+            command='git status', exit_code=0, content='Exit code 0', source=ToolResultSource(tool_name='user_shell')
+        ),
+        MontyCell(code='x = 1', returned='Exit code 0').part(),
+    ],
+)
+async def test_saved_user_output_follows_the_tool_call_group_before_it(saved: ShellOutputPart | MontyCellPart) -> None:
+    messages: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('look')], run_id='a'),
+        ModelResponse(
+            parts=[
+                ToolCallPart('shell', {'command': 'ls'}, tool_call_id='s1'),
+                ToolCallPart('shell', {}, tool_call_id='s2'),
+            ],
+            run_id='a',
+        ),
+        ModelRequest(
+            parts=[ToolReturnPart('shell', 'x', tool_call_id='s1'), ToolReturnPart('shell', 'y', tool_call_id='s2')],
+            run_id='a',
+        ),
+        ModelRequest(parts=[saved]),
+    ]
+    output = io.StringIO()
+    console = Console(file=output, width=80)
+    renderer = StreamRenderer(console, stop_loading=lambda: None, smooth=False, tool_calls='grouped')
+    await render_history(messages, console=console, renderer=renderer)
+    text = Text.from_ansi(output.getvalue()).plain
+    assert text.index('● shell 2') < text.index('Exit code 0')

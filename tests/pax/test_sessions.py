@@ -1,5 +1,6 @@
 """Saved sessions restore context, never tool execution or executable configuration."""
 
+import json
 import logging
 import os
 import sqlite3
@@ -13,7 +14,7 @@ import anyio
 import pytest
 from rich.console import Console
 
-from pydantic_ai import Agent, AgentStreamEvent, FunctionToolCallEvent, ModelRetry, RunContext
+from pydantic_ai import Agent, AgentStreamEvent, FunctionToolCallEvent, ModelRequestContext, ModelRetry, RunContext
 from pydantic_ai.agent import WrapperAgent
 from pydantic_ai.capabilities import (
     AbstractCapability,
@@ -34,9 +35,13 @@ from pydantic_ai.messages import (
     ToolReturnPart,
     UserPromptPart,
 )
+from pydantic_ai.models import ModelRequestParameters
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.models.wrapper import WrapperModel
+from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.tools import ToolDefinition
+from pydantic_ai.usage import RunUsage
 from pydantic_ai.workspaces import LocalWorkspaceBackend, WorkspaceBackend, WorkspaceRef
 from pydantic_ai_harness import Coder
 from pydantic_ai_harness.step_persistence import (
@@ -52,14 +57,25 @@ from pydantic_ai_harness.step_persistence.conversations import (
     SessionConflict,
     SqliteSessionStore,
 )
+from pydantic_ai_harness.sub_agents import DelegationTask
 from pydantic_ai_pax import DEFAULT_PLUGINS, create_agent
 from pydantic_ai_pax.app import STOCK_PLUGINS, create_stock_agent
 from pydantic_ai_pax.cli.command_context import CommandContext
 from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import ConversationChanged, ConversationDeleted, PluginHost, load_plugin
-from pydantic_ai_pax.runtime.session import Session, SessionStepStore
+from pydantic_ai_pax.runtime.session import (
+    Continuation,
+    ConversationWorkspace,
+    SelectionFallback,
+    Session,
+    SessionStepStore,
+)
 from pydantic_ai_pax.runtime.sessions import PersistencePlugin, Sessions
+from pydantic_ai_pax.runtime.tasks import TaskRouter, Tasks
+from pydantic_ai_pax.runtime.write_diffs import SqliteWriteDiffs
+from pydantic_ai_pax.ui.rendering.status import Status
+from tests.harness.step_persistence._histories import CountingMediaStore, lookup_twice
 from tests.pax.test_session_browser import repository
 
 
@@ -140,7 +156,7 @@ async def test_cross_workspace_and_bad_id_leave_active_session_unchanged(tmp_pat
     with pytest.raises(ValueError, match='belongs to'):
         await second.resume(first.summary.id)
     assert second.messages == []
-    await second.resume(first.summary.id, allow_other_workspace=True)
+    await second.resume(first.summary.id, allow_other_directory=True)
     assert second.workspace == str((tmp_path / 'elsewhere').resolve())
     assert second.summary.workspace == first.workspace
     previous = second.messages
@@ -543,6 +559,60 @@ async def test_step_store_still_raises_errors_other_than_a_lock(tmp_path: Path) 
         await store.append_event(StepEvent(run_id='r1', kind='run_started', step_index=0))
 
 
+async def test_session_step_store_serializes_only_new_messages_per_step(tmp_path: Path) -> None:
+    """Unit test, not VCR: local SQLite snapshot bookkeeping that sends no model request."""
+    media = CountingMediaStore(database=tmp_path / 'media.db')
+    store = SessionStepStore(database=tmp_path / 'sessions.db', media_store=media, media_threshold_bytes=1)
+    agent = Agent(FunctionModel(lookup_twice), deps_type=type(None), capabilities=[StepPersistence(store=store)])
+
+    @agent.tool
+    def lookup(ctx: RunContext[None], q: str) -> str:
+        return q
+
+    result = await agent.run('start')
+    assert media.puts == 6  # full snapshots across 3 boundaries would serialize 9 parts (2 + 3 + 4)
+    runs = await store.list_runs()
+    latest = await store.latest_snapshot(run_id=runs[0].run_id)
+    assert latest is not None
+    assert latest.messages == result.all_messages()
+
+    # A subclass overriding only `save_snapshot` on top of `SessionStepStore` still runs its override.
+    class RedactingSessionStore(SessionStepStore):
+        async def save_snapshot(self, snapshot: ContinuableSnapshot) -> None:
+            messages = [
+                replace(m, parts=[UserPromptPart(content='redacted')]) if isinstance(m, ModelRequest) else m
+                for m in snapshot.messages
+            ]
+            await super().save_snapshot(replace(snapshot, messages=messages))
+
+    redacting = RedactingSessionStore(database=tmp_path / 'redacting.db', media_store=None)
+    redacting_agent = Agent(
+        FunctionModel(lookup_twice), deps_type=type(None), capabilities=[StepPersistence(store=redacting)]
+    )
+
+    @redacting_agent.tool_plain
+    def lookup_redacting(q: str) -> str:
+        return q
+
+    await redacting_agent.run(
+        'start',
+        model=FunctionModel(
+            lambda m, _i: (
+                ModelResponse(parts=[ToolCallPart('lookup_redacting', {'q': 'x'}, tool_call_id='call-1')])
+                if len(m) == 1
+                else ModelResponse(parts=[TextPart('done')])
+            )
+        ),
+    )
+    redacting_runs = await redacting.list_runs()
+    redacting_latest = await redacting.latest_snapshot(run_id=redacting_runs[0].run_id)
+    assert redacting_latest is not None
+    first = redacting_latest.messages[0]
+    assert isinstance(first, ModelRequest) and isinstance(first.parts[0], UserPromptPart)
+    assert first.parts[0].content == 'redacted'
+    assert len(await redacting.list_snapshots(run_id=redacting_runs[0].run_id)) == 2
+
+
 async def test_step_store_still_raises_an_operational_error_sqlite_did_not_raise(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -689,7 +759,7 @@ async def test_resume_from_another_directory_runs_in_this_session_directory(tmp_
     first = Session(agent, deps=None, conversations=conversations, workspace=original)
     await first.prompt('first')
     second = Session(agent, deps=None, conversations=conversations, workspace=elsewhere)
-    await second.resume(first.summary.id, allow_other_workspace=True)
+    await second.resume(first.summary.id, allow_other_directory=True)
     await second.prompt('second')
     await second.prompt('third')
     assert working_dirs == [str(original.resolve()), str(elsewhere.resolve()), str(elsewhere.resolve())]
@@ -716,7 +786,7 @@ async def test_a_session_saved_in_a_git_checkout_records_it(tmp_path: Path) -> N
 
     # Elsewhere it keeps the checkout it saved; outside Git, a session records none.
     elsewhere = Session(agent, deps=None, conversations=conversations, workspace=plain)
-    await elsewhere.resume(session.conversation_id, allow_other_workspace=True)
+    await elsewhere.resume(session.conversation_id, allow_other_directory=True)
     await elsewhere.prompt('second')
     assert elsewhere.summary.checkout == checkout
     await elsewhere.clear()
@@ -952,7 +1022,7 @@ async def test_stock_agent_rebuilds_only_when_plugin_snapshot_changes(tmp_path: 
     bound = session.agent
     assert bound is not agent
     # Logfire Agent Control addresses an agent by its name, so a rebuild keeps it.
-    assert agent.name == bound.name == 'clai2'
+    assert agent.name == bound.name == 'pax'
     assert model.last_model_request_parameters is not None
     assert 'delegate_task' in {tool.name for tool in model.last_model_request_parameters.function_tools}
     session.plugins = [coder]
@@ -1141,9 +1211,9 @@ async def test_session_fork_at_earlier_point_keeps_original_and_diverges_indepen
     explicit_repl = session.repl_states.path(explicit_id)
     assert explicit_repl is not None and explicit_repl.read_bytes() == b'branch-b-repl'
     assert replayed == 1
-    assert deletes == [ConversationDeleted(conversation_id=explicit_id, reason='reused')]
+    assert deletes == [ConversationDeleted(conversation_id=explicit_id, reason='reused', directory=tmp_path.resolve())]
 
-    # Out-of-range message counts fail fast; truncated fork with `repl_states = None` and no `on_resumed` works.
+    # Out-of-range message counts fail fast; forks with `repl_states = None` and no `on_resumed` work.
     with pytest.raises(ValueError, match='out of range'):
         await session.fork(message_count=-1)
     with pytest.raises(ValueError, match='out of range'):
@@ -1152,5 +1222,288 @@ async def test_session_fork_at_earlier_point_keeps_original_and_diverges_indepen
     session.on_resumed = None
     quiet_fork = await session.fork(message_count=2)
     assert quiet_fork.id != explicit_id
+    assert (await session.fork()).id != quiet_fork.id
     assert len(session.messages) == 2
     assert replayed == 1
+
+
+async def test_a_session_without_saved_conversations_runs_plainly() -> None:
+    """The profile's context window, and a plain prompt."""
+    windows: list[int] = []
+    session = Session(Agent(TestModel(profile=ModelProfile(context_window=1234))), deps=None)
+    session.on_context_window = windows.append
+    result = await session.prompt('hi')
+    assert set(windows) == {1234}
+    assert result.output == 'success (no tool calls)'
+    assert [type(message) for message in session.messages] == [ModelRequest, ModelResponse]
+
+
+async def test_the_selection_fallback_leaves_models_off_the_selection_alone() -> None:
+    fallback = SelectionFallback[None]('test')
+    assert fallback.get_model() is None
+    ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage())
+    request_context = ModelRequestContext(
+        model=WrapperModel(TestModel()),
+        messages=[],
+        model_settings=None,
+        model_request_parameters=ModelRequestParameters(),
+    )
+    assert await fallback.prepare_model_request(ctx, request_context) is request_context
+    response = ModelResponse(parts=[])
+    assert await fallback.after_model_request(ctx, request_context=request_context, response=response) is response
+
+
+def test_a_conversation_workspace_runs_shell_lines_locally_by_default() -> None:
+    class Sometimes(ConversationWorkspace[None]):
+        def supplies(self, messages: Sequence[ModelMessage]) -> bool:
+            raise NotImplementedError
+
+    assert Sometimes().shell_line_workspace([]) is None
+
+
+async def test_sessions_of_a_session_without_a_repl_fork_and_delete(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = SqliteSessionStore(database=tmp_path / 'sessions.db')
+    for conversation in ('older', 'saved'):
+        await store.save(
+            summary=ConversationSummary(id=conversation, workspace=str(tmp_path)),
+            messages=[ModelRequest.user_text_prompt('hi'), ModelResponse(parts=[TextPart('hello')])],
+        )
+    session = Session[None, str](Agent(TestModel(), deps_type=type(None)), deps=None, workspace=tmp_path)
+    sessions = Sessions(
+        session=session,
+        store=store,
+        context=CommandContext(
+            settings=Settings(), store=SettingsStore(tmp_path / 'config.db'), apply_setting=lambda _key, _settings: None
+        ),
+    )
+    try:
+        assert session.repl_states is None
+        copy = await sessions.fork('saved')
+        rows = SqliteWriteDiffs(database=tmp_path / 'sessions.db', conversation_id=copy.id)
+        await anyio.to_thread.run_sync(rows.replace, {'w1': ('a.py', '-a', False)})
+        await sessions.delete(copy.id)
+        assert await anyio.to_thread.run_sync(rows.load) == {}
+        assert len(await sessions.listing(archived=None, backfill_names=False)) == 2
+        # A conversation whose fork another live session shows is shown there rather than resumed here.
+
+        async def show_live(conversation_id: str) -> str | None:
+            return '' if conversation_id == 'fork' else None
+
+        async def continuation(conversation_id: str) -> Continuation:
+            return Continuation(conversation_id='fork')
+
+        monkeypatch.setattr(sessions, 'show_live', show_live)
+        monkeypatch.setattr(session, 'continuation', continuation)
+        assert await sessions.resume('saved') == ''
+    finally:
+        sessions.close()
+
+
+async def test_unsaved_session_retains_write_diffs_on_replace_and_clear_resets_them() -> None:
+    """`replace_messages` keeps only the diffs whose call survives, and `clear` resets the recorder.
+
+    Not a VCR test: local session and SQLite state, with no provider request to record.
+    """
+    write = ModelRequest(parts=[ToolReturnPart(tool_name='write_file', tool_call_id='w1', content='ok')])
+    session = Session(Agent(TestModel()), deps=None, message_history=[write])
+    session.track_write_diffs({'w1': ('a.py', '-a', False), 'gone': ('b.py', '-b', False)})
+    assert session.write_diff_entries() == {'w1': ('a.py', '-a', False)}
+    summary = ModelRequest(parts=[UserPromptPart('summary')])
+    session.replace_messages([summary, write])
+    assert session.write_diff_entries() == {'w1': ('a.py', '-a', False)}
+    session.replace_messages([summary])
+    assert session.write_diff_entries() == {}
+    assert session.write_diffs is not None
+    session.write_diffs.seed_committed({'w2': ('c.py', '-c', False)})
+    await session.clear(notify=False)
+    assert session.write_diff_entries() == {}
+    assert session.messages == []
+
+
+async def test_unsaved_clear_with_id_skips_write_diff_store() -> None:
+    """Clearing an unsaved session under an explicit ID has no side store to delete.
+
+    Not a VCR test: local session and SQLite state, with no provider request to record.
+    """
+    session = Session(Agent(TestModel()), deps=None, message_history=[ModelRequest(parts=[UserPromptPart('hi')])])
+    session.track_write_diffs()
+    await session.clear('fresh-id', notify=False)
+    assert session.summary.id == 'fresh-id'
+    assert session.write_diff_entries() == {}
+
+
+async def test_fork_without_write_diff_recorder_skips_store_copy(tmp_path: Path) -> None:
+    """A saved session with no recorder forks without copying any side-store rows.
+
+    Not a VCR test: local session and SQLite state, with no provider request to record.
+    """
+    session = saved_session(tmp_path)
+    await session.prompt('first')
+    assert session.write_diffs is None
+    source = session.summary.id
+    rows = SqliteWriteDiffs(database=tmp_path / 'sessions.db', conversation_id=source)
+    await anyio.to_thread.run_sync(rows.replace, {'w1': ('a.py', '-a', False)})
+    forked = await session.fork(message_count=None, notify=False)
+    assert forked.id != source
+    store = SqliteWriteDiffs(database=tmp_path / 'sessions.db', conversation_id=forked.id)
+    assert await anyio.to_thread.run_sync(store.load) == {}
+
+
+async def test_clear_to_a_saved_id_deletes_its_write_diffs(tmp_path: Path) -> None:
+    """Clearing to an explicit ID drops any write diffs a deleted conversation left under it.
+
+    Not a VCR test: local session and SQLite state, with no provider request to record.
+    """
+    session = saved_session(tmp_path)
+    session.track_write_diffs()
+    stale = SqliteWriteDiffs(database=tmp_path / 'sessions.db', conversation_id='fresh-id')
+    await anyio.to_thread.run_sync(stale.replace, {'w1': ('a.py', '-a', False)})
+    await session.clear('fresh-id', notify=False)
+    assert await anyio.to_thread.run_sync(stale.load) == {}
+    assert session.write_diff_entries() == {}
+
+
+async def test_busy_resume_fork_copies_the_write_diffs_still_in_its_history(tmp_path: Path) -> None:
+    """Resuming a busy session as a fork copies the source's write diffs whose calls the fork keeps.
+
+    Not a VCR test: local session and SQLite state, with no provider request to record.
+    """
+    write = ModelRequest(parts=[ToolReturnPart(tool_name='write_file', tool_call_id='w1', content='ok')])
+    first = saved_session(tmp_path)
+    assert first.conversations is not None
+    head = await first.conversations.save(
+        summary=replace(first.summary, outcome='running', owner_pid=os.getpid()), messages=[write]
+    )
+    database = tmp_path / 'sessions.db'
+    source = SqliteWriteDiffs(database=database, conversation_id=head.id)
+    await anyio.to_thread.run_sync(source.replace, {'w1': ('a.py', '-a', False), 'gone': ('b.py', '-b', False)})
+    second = saved_session(tmp_path)
+    second.track_write_diffs()
+    assert 'Resumed a fork of it instead' in await second.resume(head.id)
+    assert second.summary.id != head.id
+    assert second.write_diff_entries() == {'w1': ('a.py', '-a', False)}
+    fork = SqliteWriteDiffs(database=database, conversation_id=second.summary.id)
+    assert await anyio.to_thread.run_sync(fork.load) == {'w1': ('a.py', '-a', False)}
+
+
+async def test_sessions_fork_copies_the_write_diffs_it_keeps(tmp_path: Path) -> None:
+    """`Sessions.fork`, as the web UI's Fork uses it, copies the source's diffs whose calls the copy keeps.
+
+    Not a VCR test: local session and SQLite state, with no provider request to record.
+    """
+    store = SqliteSessionStore(database=tmp_path / 'sessions.db')
+    write = ModelRequest(parts=[ToolReturnPart(tool_name='write_file', tool_call_id='w1', content='ok')])
+    await store.save(summary=ConversationSummary(id='saved', workspace=str(tmp_path)), messages=[write])
+    rows = SqliteWriteDiffs(database=tmp_path / 'sessions.db', conversation_id='saved')
+    await anyio.to_thread.run_sync(rows.replace, {'w1': ('a.py', '-a', False), 'gone': ('b.py', '-b', False)})
+    session = Session[None, str](Agent(TestModel(), deps_type=type(None)), deps=None, workspace=tmp_path)
+    sessions = Sessions(
+        session=session,
+        store=store,
+        context=CommandContext(
+            settings=Settings(), store=SettingsStore(tmp_path / 'config.db'), apply_setting=lambda _key, _settings: None
+        ),
+    )
+    try:
+        copy = await sessions.fork('saved')
+    finally:
+        sessions.close()
+    copied = SqliteWriteDiffs(database=tmp_path / 'sessions.db', conversation_id=copy.id)
+    assert await anyio.to_thread.run_sync(copied.load) == {'w1': ('a.py', '-a', False)}
+
+
+async def test_committing_a_shorter_history_drops_its_write_diffs_from_the_store(tmp_path: Path) -> None:
+    """`commit_messages`, as compaction persists through it, keeps the diffs whose call survives and drops the rest.
+
+    Not a VCR test: local session and SQLite state, with no provider request to record.
+    """
+    write = ModelRequest(parts=[ToolReturnPart(tool_name='write_file', tool_call_id='w1', content='ok')])
+    summary = ModelRequest(parts=[UserPromptPart('summary')])
+    session = saved_session(tmp_path)
+    await session.commit_messages([write])
+    session.track_write_diffs({'w1': ('a.py', '-a', False)})
+    rows = SqliteWriteDiffs(database=tmp_path / 'sessions.db', conversation_id=session.summary.id)
+    await session.commit_messages([summary, write])
+    assert session.write_diff_entries() == {'w1': ('a.py', '-a', False)}
+    assert await anyio.to_thread.run_sync(rows.load) == {'w1': ('a.py', '-a', False)}
+    await session.commit_messages([summary])
+    assert session.write_diff_entries() == {}
+    assert await anyio.to_thread.run_sync(rows.load) == {}
+
+
+async def test_fork_copies_the_write_diffs_its_history_keeps(tmp_path: Path) -> None:
+    """`Session.fork`, as `/fork` and `--fork-session` use it, copies only the diffs whose calls the fork keeps.
+
+    Not a VCR test: local session and SQLite state, with no provider request to record.
+    """
+    first = ModelRequest(parts=[ToolReturnPart(tool_name='write_file', tool_call_id='w1', content='ok')])
+    second = ModelRequest(parts=[ToolReturnPart(tool_name='write_file', tool_call_id='w2', content='ok')])
+    entries = {'w1': ('a.py', '-a', False), 'w2': ('b.py', '-b', False)}
+    session = saved_session(tmp_path)
+    await session.commit_messages([first, second])
+    session.track_write_diffs(entries)
+    await session.commit_messages([first, second])
+    database = tmp_path / 'sessions.db'
+    full = await session.fork(notify=False)
+    assert session.write_diff_entries() == entries
+    full_rows = SqliteWriteDiffs(database=database, conversation_id=full.id)
+    assert await anyio.to_thread.run_sync(full_rows.load) == entries
+    truncated = await session.fork(message_count=1, notify=False)
+    assert session.write_diff_entries() == {'w1': ('a.py', '-a', False)}
+    truncated_rows = SqliteWriteDiffs(database=database, conversation_id=truncated.id)
+    assert await anyio.to_thread.run_sync(truncated_rows.load) == {'w1': ('a.py', '-a', False)}
+
+
+async def test_deleting_a_conversation_deletes_its_delegated_tasks(tmp_path: Path) -> None:
+    """Its tasks and their descendants leave the task directory, its index and the router; others' stay.
+
+    Not a VCR test: local session, SQLite and task-directory state, with no provider request to record.
+    """
+    store = SqliteSessionStore(database=tmp_path / 'sessions.db')
+    for conversation in ('gone', 'kept'):
+        await store.save(
+            summary=ConversationSummary(id=conversation, workspace=str(tmp_path)),
+            messages=[ModelRequest.user_text_prompt('hi'), ModelResponse(parts=[TextPart('hello')])],
+        )
+    directory = tmp_path / 'sessions.db.tasks'
+    router = TaskRouter(directory=directory)
+    session = Session[None, str](Agent(TestModel(), deps_type=type(None)), deps=None, workspace=tmp_path)
+    view = Tasks(console=Console(file=StringIO()), conversation_id=lambda: session.conversation_id, router=router)
+    parent, child, other = (
+        DelegationTask(
+            id=task_id, parent_id=parent_id, agent_name='worker', prompt='inspect', conversation_id=conversation
+        )
+        for task_id, parent_id, conversation in (
+            ('a' * 32, None, 'gone'),
+            ('b' * 32, 'a' * 32, 'gone'),
+            ('c' * 32, None, 'kept'),
+        )
+    )
+    sessions = Sessions(
+        session=session,
+        store=store,
+        context=CommandContext(
+            settings=Settings(), store=SettingsStore(tmp_path / 'config.db'), apply_setting=lambda _key, _settings: None
+        ),
+        tasks=router,
+    )
+    try:
+        async with router.opened(view=view) as owner:
+            for record in (parent, child, other):
+                record.status, record.outcome = 'finished', 'ok'
+                await owner.restore(record)
+                router.progress[record.id] = Status(activity='done')
+                router.partial[record.id] = 'streamed'
+                router.partial_truncated.add(record.id)
+                router.started[record.id] = view
+            await sessions.delete('gone')
+            assert list(owner.records) == list(router.progress) == list(router.partial) == [other.id]
+            assert router.partial_truncated == set(router.started) == {other.id}
+        assert sorted(path.name for path in directory.glob('*.json')) == [f'{other.id}.json']
+        assert list(json.loads((directory / '.index').read_bytes())['tasks']) == [other.id]
+        async with router.opened(view=view) as reopened:
+            assert list(reopened.records) == [other.id]
+    finally:
+        sessions.close()

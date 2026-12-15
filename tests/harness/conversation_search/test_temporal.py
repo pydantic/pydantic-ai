@@ -1,0 +1,91 @@
+"""`ConversationSearch` under `TemporalDurability` beside capabilities that make the run re-collect toolsets."""
+
+from __future__ import annotations
+
+from datetime import timedelta
+from uuid import uuid4
+
+import pytest
+
+try:
+    from temporalio import workflow
+    from temporalio.client import Client
+    from temporalio.testing import WorkflowEnvironment
+    from temporalio.worker import Worker
+    from temporalio.worker.workflow_sandbox import SandboxedWorkflowRunner, SandboxRestrictions
+
+    from pydantic_ai.durable_exec.temporal import PydanticAIPlugin, PydanticAIWorkflow, TemporalDurability
+except ImportError:  # pragma: lax no cover
+    pytest.skip('temporalio not installed', allow_module_level=True)
+
+from pydantic_ai import Agent
+from pydantic_ai.capabilities import AbstractCapability, Capability
+from pydantic_ai.models.test import TestModel
+from pydantic_ai_harness import ConversationSearch, ToolBudgets
+from pydantic_ai_harness.conversation_search import SnapshotHistorySource
+from pydantic_ai_harness.step_persistence import InMemoryStepStore
+from tests.harness._temporal import ignore_source_reads_left_open, skip_temporal_sandbox_on_314
+from tests.temporal_utils import temporal_dev_server_cache_dir
+
+pytestmark = [
+    pytest.mark.temporal,
+    pytest.mark.xdist_group(name='harness-temporal'),
+    skip_temporal_sandbox_on_314,
+    ignore_source_reads_left_open,
+]
+
+
+def _agent(name: str, companion: AbstractCapability[None]) -> Agent[None, str]:
+    return Agent(
+        TestModel(call_tools=['search_conversation_history'], custom_output_text='ok'),
+        name=name,
+        deps_type=type(None),
+        capabilities=[
+            companion,
+            ConversationSearch(SnapshotHistorySource(InMemoryStepStore()), scope='conversation'),
+            TemporalDurability(),
+        ],
+    )
+
+
+budgeted_agent = _agent('budgeted_search', ToolBudgets(per_tool={'search_conversation_history': 3}))
+deferred_agent = _agent('deferred_search', Capability(id='billing', description='Billing tools.', defer_loading=True))
+
+
+@workflow.defn
+class BudgetedSearchWorkflow(PydanticAIWorkflow):
+    __pydantic_ai_agents__ = [budgeted_agent]
+
+    @workflow.run
+    async def run(self) -> str:
+        return (await budgeted_agent.run('hi')).output
+
+
+@workflow.defn
+class DeferredSearchWorkflow(PydanticAIWorkflow):
+    __pydantic_ai_agents__ = [deferred_agent]
+
+    @workflow.run
+    async def run(self) -> str:
+        return (await deferred_agent.run('hi')).output
+
+
+async def test_search_runs_beside_capabilities_that_recollect_toolsets() -> None:
+    workflows = [BudgetedSearchWorkflow, DeferredSearchWorkflow]
+    runner = SandboxedWorkflowRunner(
+        restrictions=SandboxRestrictions.default.with_passthrough_modules(__name__, 'annotated_types', 'coverage')
+    )
+    async with await WorkflowEnvironment.start_local(download_dest_dir=temporal_dev_server_cache_dir()) as env:  # pyright: ignore[reportUnknownMemberType]
+        client = await Client.connect(env.client.service_client.config.target_host, plugins=[PydanticAIPlugin()])
+        async with Worker(client, task_queue='search', workflows=workflows, workflow_runner=runner):
+            outputs = [
+                await client.execute_workflow(
+                    workflow_type.__name__,
+                    result_type=str,
+                    id=uuid4().hex,
+                    task_queue='search',
+                    execution_timeout=timedelta(seconds=60),
+                )
+                for workflow_type in workflows
+            ]
+    assert outputs == ['ok', 'ok']

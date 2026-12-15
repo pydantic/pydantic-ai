@@ -35,6 +35,14 @@ Default choices:
 - `Tool(...)` in `tools=[...]` when the tool should be reusable across agents
 - `FunctionToolset` when multiple related tools should be managed as a group
 
+## Share Thread-Bound Resources With Sync Tools
+
+Sync tools run on worker threads, and parallel tool calls (and concurrent runs) can run them at the same time. Thread-bound or non-thread-safe resources, such as a SQLAlchemy `scoped_session` (its session is thread-local, so a tool on a worker thread doesn't get the session the calling code set up) or one shared `Session`, break in confusing ways. `UseThreadExecutor` doesn't help: it only bounds the pool, and tools still run on its worker threads, possibly concurrently ([docs](https://pydantic.dev/docs/ai/tools-toolsets/tools-advanced/#parallel-tool-calls-concurrency)).
+
+- Carry the session factory (a `sessionmaker`, not a session) in `deps`, and have each DB tool open its own session, e.g. `with ctx.deps.session_factory() as session:`, so nothing depends on which thread runs it.
+- Or make the tool `async def` and use an async driver/`AsyncSession`, so it runs on the event loop.
+- If tools must share one non-thread-safe resource, guard it with a `threading.Lock`; `sequential=True` serializes tools only within one run, not across concurrent runs. A library that needs single-thread affinity goes behind an `async def` tool that dispatches to a module-level `ThreadPoolExecutor(max_workers=1)` with `run_in_executor`.
+
 ## Describe Enum Options to the Model
 
 An `Enum` parameter or field reaches the model as a bare list of values. Mix in `UseEnumMemberDocstrings` to
@@ -179,7 +187,7 @@ When each user has their own credentials for the MCP server (a multi-user or mul
 
 When you need to manage the toolset lifecycle yourself, share an MCP server across multiple agents, or use FastMCP-specific configuration that doesn't fit the capability shape, use [`MCPToolset`](https://pydantic.dev/docs/ai/mcp/client/) directly and pass it via `toolsets=[...]`. Its `tool_error_behavior` controls how a tool error from the server surfaces: `'retry'` (default) raises `ModelRetry`, `'failed'` raises `ToolFailed` (recorded as `outcome='failed'`), and `'error'` raises the raw `fastmcp` `ToolError`. For SEP-1686 tools with optional task support, set `prefer_tasks=False` to use normal calls; required tasks still use task-augmented execution. By default the toolset connects and lists its tools once per run, even when the model uses none of them; to avoid that for rarely used servers (such as deferred ones), pass the tools from `await toolset.list_tools()`, taken ahead of time, as `MCPToolset(url, tools=tools)`: `get_tools` then builds from that list without connecting, and the session opens lazily at the first tool call and stays open until the toolset exits. The list is used as given, so refreshing it is up to the app, and it can't be combined with `include_instructions=True`.
 
-An agent inside an MCP server can use `MCPSamplingModel(ctx.session)` to request inference from the connected client. It accepts prior function tool calls, results, and retries via `message_history` using the MCP 2025-11-25 sampling format. This preserves completed tool exchanges; it does not enable new tool calls or multimodal tool results. It sends its request in the middle of the tool call, so the client must connect with FastMCP 3 or a FastMCP 4 `Client(..., mode='legacy')`; on FastMCP 4's default (2026-07-28) protocol the request fails with `NoBackChannelError`. See [MCP sampling](https://pydantic.dev/docs/ai/mcp/server/#mcp-sampling) and [how the server asks](https://pydantic.dev/docs/ai/mcp/client/#how-the-server-asks).
+An agent inside an MCP server can use `MCPSamplingModel(ctx.session)` to request inference from the connected client. It accepts prior function tool calls, results, and retries via `message_history` using the MCP 2025-11-25 sampling format. This preserves completed tool exchanges; it does not enable new tool calls or multimodal tool results, and a request with function or output tools raises `ModelFeatureUnsupportedError`. It sends its request in the middle of the tool call, so the client must connect with FastMCP 3 or a FastMCP 4 `Client(..., mode='legacy')`; on FastMCP 4's default (2026-07-28) protocol the request fails with `NoBackChannelError`. See [MCP sampling](https://pydantic.dev/docs/ai/mcp/server/#mcp-sampling) and [how the server asks](https://pydantic.dev/docs/ai/mcp/client/#how-the-server-asks).
 
 ## Search with DuckDuckGo, Tavily, or Exa
 
