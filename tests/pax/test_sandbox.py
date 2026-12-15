@@ -18,7 +18,7 @@ import stat
 import struct
 import subprocess
 import sys
-import time
+import threading
 import uuid
 import zlib
 from collections.abc import AsyncIterator, Callable, Iterator, Mapping
@@ -126,6 +126,7 @@ from pydantic_ai_pax.runtime.session import ConversationWorkspace, ShellLineWork
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from pydantic_ai_pax.runtime.shell_parts import ShellOutputPart
 from pydantic_ai_pax.runtime.workspace_trust import WorkspaceTrust, trust_scope
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.function_model_prefix import REQUEST_SCOPED_PROMPT_DROPPED
 from tests.pax.dialog_script import Back, Pick, ScriptedDialogs, Type
 
@@ -1164,23 +1165,53 @@ async def test_a_sandbox_that_cannot_be_attached_fails_the_run_off_the_event_loo
     assert provider.key_reads_on_loop == [False]
 
 
-async def test_concurrent_attaches_reopen_the_sandbox_once(
-    checkout: Path, provider: FakeProvider, monkeypatch: pytest.MonkeyPatch
+class _WatchedLock:
+    """A sandbox's `_opening` lock, which says when a second caller waits for it."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._tries = 0
+        self.contended = threading.Event()
+
+    def __enter__(self) -> None:
+        self._tries += 1
+        if self._tries == 2:
+            self.contended.set()
+        self._lock.acquire()
+
+    def __exit__(self, *exc_info: object) -> None:
+        self._lock.release()
+
+
+@pytest.mark.parametrize('second', ['attach', 'close'])
+async def test_an_attach_still_running_is_shared_and_closed(
+    checkout: Path, provider: FakeProvider, monkeypatch: pytest.MonkeyPatch, second: Literal['attach', 'close']
 ) -> None:
-    """A run and the watch link's mint attaching at once share one backend, which `close` closes."""
+    """Another attach, as the watch link's mint makes beside a run, or a `close` waits for an attach still reopening.
+
+    So the sandbox is reopened once, and the backend that attach makes is closed.
+    """
+    reopening, release = threading.Event(), threading.Event()
     reopen = provider.reopen
 
-    def slow_reopen(ref: WorkspaceRef, *, desktop: bool = False) -> FakeSandboxBackend:
-        time.sleep(0.05)  # real-wait: gives the second worker time to reach `open` while the first reopens.
+    def blocked_reopen(ref: WorkspaceRef, *, desktop: bool = False) -> FakeSandboxBackend:
+        reopening.set()
+        release.wait(READINESS_WAIT_TIMEOUT)
         return reopen(ref, desktop=desktop)
 
-    monkeypatch.setattr(provider, 'reopen', slow_reopen)
+    monkeypatch.setattr(provider, 'reopen', blocked_reopen)
     ref = WorkspaceRef(provider='fake', id='sbx-9')
     held = plugin_of(load(checkout)).sandbox(ref)
+    lock = _WatchedLock()
+    monkeypatch.setattr(held, '_opening', lock)
     async with anyio.create_task_group() as tg:
-        for _ in range(2):
-            tg.start_soon(held.attach)
-    await held.close()
+        tg.start_soon(held.attach)
+        assert await to_thread.run_sync(reopening.wait, READINESS_WAIT_TIMEOUT)
+        tg.start_soon(held.attach if second == 'attach' else held.close)
+        assert await to_thread.run_sync(lock.contended.wait, READINESS_WAIT_TIMEOUT)
+        release.set()
+    if second == 'attach':
+        await held.close()
     assert provider.reopened == provider.closed == [ref]
 
 

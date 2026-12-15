@@ -262,8 +262,9 @@ class _ConversationSandbox(ConversationWorkspace[None]):
         return history_sandbox(messages) is not None
 
     async def attach(self, messages: Sequence[ModelMessage]) -> None:
-        if (ref := _owned(history_sandbox(messages))) is not None:
-            await self.plugin.sandbox(ref, messages).attach()
+        ref = history_sandbox(messages)
+        assert ref is not None  # Pax attaches only while `supplies` is true.
+        await self.plugin.sandbox(ref, messages).attach()
 
     def get_instructions(self) -> Callable[[RunContext[None]], InstructionPart]:
         """Where the tools run; a change, such as `/workspace bubblewrap` or `/permissions full`, is appended."""
