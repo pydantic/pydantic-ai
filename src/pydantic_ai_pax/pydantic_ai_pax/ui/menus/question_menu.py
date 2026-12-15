@@ -1,9 +1,10 @@
 """Inline question picker state and terminal rendering, shared by plugins and the shell."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
+from functools import cache
 
-from rich.console import Console
+from rich.console import Console, ConsoleDimensions
 from rich.text import Text
 from termflow.tui.layout import truncate
 from termflow.tui.terminal import raw_mode
@@ -173,13 +174,9 @@ class QuestionMenu:
                 # Details can outgrow the pinned rows; keep them scrollable before confirmation.
                 console.print(Text(self.details, style=theme.color(theme.MUTED)))
             with raw_mode():
-                while True:
-                    surface.paint(self.frame(width=console.width, height=console.height), select_pinned=True)
-                    key = key_source()
-                    if isinstance(key, TranscriptKey):
-                        # Scrolling the transcript or copying painted text must not answer or edit the question.
-                        surface.transcript_key(key.key, key.data)
-                        continue
+                for key in answer_keys(
+                    surface, console, lambda: self.frame(width=console.width, height=console.height), key_source
+                ):
                     if key == 'ctrl-c' or (key == 'escape' and not self.editing_custom):
                         return None
                     result = self.choose(key)
@@ -195,6 +192,35 @@ class QuestionMenu:
                 surface.release()
 
 
+def answer_keys(
+    surface: PromptSurface, console: Console, rows: Callable[[], tuple[str, ...]], key_source: Callable[[], QuestionKey]
+) -> Iterator[str | Paste]:
+    """Pin `rows()` and yield the keys that answer, building rows again only after a key or a `console` resize.
+
+    An idle poll repaints the same rows, which the surface skips unless output streamed meanwhile. Scrolling the
+    transcript or copying painted text goes to the surface and never answers.
+    """
+    shown: tuple[str, ...] = ()
+    drawn: ConsoleDimensions | None = None
+    while True:
+        if drawn != (current := console.size):
+            shown, drawn = rows(), current
+        surface.paint(shown, select_pinned=True)
+        key = key_source()
+        if key == '':
+            continue
+        drawn = None
+        if isinstance(key, TranscriptKey):
+            surface.transcript_key(key.key, key.data)
+        else:
+            yield key
+
+
+@cache
+def _measure() -> Console:
+    return Console()
+
+
 def _wrap(text: str, *, width: int) -> list[str]:
     """Fold `text` to plain rows of at most `width` cells, keeping its own line breaks."""
-    return [line.plain for line in Text(text).wrap(Console(), width=max(1, width), overflow='fold')]
+    return [line.plain for line in Text(text).wrap(_measure(), width=max(1, width), overflow='fold')]
