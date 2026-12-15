@@ -64,7 +64,7 @@ they agree in the same PR.
   waits for its tools, so neither may open a browser or wait on a sign-in. Use
   `plugins/sign_in.py`: a `SignInMethod` (`mcp.OAuthSignIn` for MCP OAuth),
   `sign_in_now` from a menu or `/NAME login`, and no tools while signed out.
-- **A built-in that moves some conversations elsewhere, as `sandbox` does,
+- **A built-in that moves some conversations elsewhere, as `workspace` does,
   subclasses `ConversationWorkspace`** and answers `supplies` from the run's own
   history, the same history `get_workspace` resolves from. It answers
   `shell_line_workspace` from that history too, so `!` lines run where the runs do.
@@ -152,7 +152,7 @@ Plugins load and unload while Pax runs. The rules that make that safe:
   `PluginLoader` is the former name of `SessionPlugins`, kept for tests; built with
   `store=` and no `process=`, it gets a process of its own, as one-session hosts do.
 - **`Plugin.scope = 'process'` builds a plugin once per process.** `observability`,
-  `workspaces`, and `web` are. The first session to load one builds it and fires
+  `worktrees`, and `web` are. The first session to load one builds it and fires
   `on_session_start`; it then joins every live session (capabilities, commands, and
   each moment, dispatched per session with `host.live.current()` naming it). It ends
   once, when unloaded (after every running turn that bound it) or when the last
@@ -187,13 +187,13 @@ Plugins load and unload while Pax runs. The rules that make that safe:
   `ProcessPlugins`, the task owner and router, the namer, the Codex providers, and
   `live`. `SessionRuntime` (`runtime/session_runtime.py`) holds what each live session
   has: its `Session`, commands, `SessionPlugins`, status, interrupts, input queue,
-  forks, and folder (`Session.workspace`, which plugins read as `host.workspace`).
+  forks, and folder (`Session.workspace`, which plugins read as `host.directory`).
   `Terminal` holds what only the terminal has, whichever session it shows.
   A per-session value on `PaxProcess` leaks between sessions; a process value on a
   runtime is built twice or closes with one session. Module-level mutable state is
   process state too, so keep it off modules. Never call `os.chdir` or read
   `Path.cwd()` for a session's folder after startup: pass `Session.workspace` (or
-  `host.workspace`). `Path.cwd` stays only as the default of hosts built outside the
+  `host.directory`). `Path.cwd` stays only as the default of hosts built outside the
   shell, and for `--worktree` setup and cleanup around the session.
 - **The terminal shows one live session at a time.** `Terminal` (`ui/prompt/terminal.py`)
   owns the terminal console, the `LivePrompt`, the line prompt, the transcript, input
@@ -337,7 +337,7 @@ plugin overrides `prepare`, `load_plugin(CompactionPlugin, ...)` raises `TypeErr
 skipping `prepare`. Harness owns the trigger; do not add
 threshold math or an orchestrator in Pax. Register the usage gauge after the
 chain so yellow means the compacted request still exceeds the threshold.
-With `native` on, `summarization` and no background compaction, `NativeFirst` (core `NativeCompaction`) leads the
+With `native` on and `summarization`, `NativeFirst` (core `NativeCompaction`) leads the
 automatic chain. `/compact` without a focus first runs it through `host.conversation.compact_history`, not
 `compact_now`, so the provider's request carries the conversation's tools and prompt cache. That agent also holds
 the automatic chain, so `_NATIVE_ONLY` makes `NativeFirst` raise `_NotNative` when it declines, fails, or saves
@@ -347,13 +347,7 @@ when harness `estimate_message_tokens` (provider-reported usage) says it shrank,
 reports the saving out of the status row's `estimate_context_tokens` figure (capped at the per-message sum), and passes `runtime/agent_instrumentation.tracer()` so it is traced. Only `ModelAPIError`,
 `FallbackExceptionGroup`, and `UsageLimitExceeded` select truncation after a
 summary failure; other exceptions propagate. Its `configure` is a `FieldMenu`
-over `CompactionSettings`; the loader's reload builds the new chain. Background
-compaction is harness `FallbackCompaction(background_start=...)`, not Pax code: the plugin
-only passes the setting, closes the chain in `on_session_end`, discards the summaries of
-conversations other than the shown one and its running tasks at each turn end and conversation
-change (not per task event, which would build one for every streamed event), and has `/compact` try the
-chain's `take_background_compaction` (without a focus) or `discard_background_compaction`
-(with one) before the capped chain. `threshold` and `threshold_tokens` are one **Compact at** row
+over `CompactionSettings`; the loader's reload builds the new chain. `threshold` and `threshold_tokens` are one **Compact at** row
 (`COMPACT_AT`) in `CompactionSource`, not a second picker. Bare `/auto-compact` opens that menu with
 `host.plugins.edit_settings`, and `/auto-compact VALUE` saves through `host.plugins.save_settings`; either
 reloads the plugin from its own handler, which then only formats its reply, since its instance has been

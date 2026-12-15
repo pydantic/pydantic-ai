@@ -467,7 +467,7 @@ class _ProjectSkills(WrapperCapability[DepsT]):
     """
 
     project: LocalBackend = field(kw_only=True)
-    """The session's directory (`PluginHost.workspace`), where the commands' skills are read."""
+    """The session's directory (`PluginHost.directory`), where the commands' skills are read."""
 
     skills: Skills[DepsT] | None = field(kw_only=True)
     """`coder`'s `Skills` for the project directory, which the group holds; `None`, and an empty group, where they
@@ -535,7 +535,7 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
         self._saved_models = await self._offered_models()
         if not self.settings.skill_folders:
             return
-        directory = self.host.workspace
+        directory = self.host.directory
         self._skills_repository = await self._repository(directory)
         libraries = await self._skill_libraries(self._skills_repository)
         self._skill_workspace = local_workspace_backend(directory)

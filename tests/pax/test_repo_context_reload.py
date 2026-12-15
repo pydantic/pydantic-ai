@@ -1,4 +1,4 @@
-"""The built-in `repo_context` plugin shows when a turn reloaded an instruction file, and `/system_prompt` shows the new instructions."""
+"""The built-in `repo_context` plugin shows when a turn reloaded an instruction file, and `/system-prompt` shows the new instructions."""
 
 import sys
 from collections.abc import AsyncIterator

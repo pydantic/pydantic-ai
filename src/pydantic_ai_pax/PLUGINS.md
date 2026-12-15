@@ -769,7 +769,7 @@ command line, so pass any other value through the JSON payload on stdin, whose
 discarded. Each command runs in a process group of its own: a timeout or an
 interrupted turn stops the whole group, while anything a command that exits on
 its own leaves running in the background carries on. Every run is a
-`clai hook EVENT` span, with the command, the tool, and the outcome (`ok`,
+`pax hook EVENT` span, with the command, the tool, and the outcome (`ok`,
 `blocked`, `failed`, or `timeout`); a failed, blocked, or timed-out run marks
 its span as an error. When tracing leaves out content, the span keeps
 the command as configured, without filled placeholders, and leaves out stderr.
@@ -1418,6 +1418,7 @@ settings using the former import paths are redirected to the new modules.
 | `current_time` | `pydantic_ai_pax.builtin_plugins.current_time` | `{}` | harness `AnnounceCurrentTime` in this machine's time zone: today's date, appended to the history when it changes |
 | `label_cross_model_history` | `pydantic_ai_pax.builtin_plugins.label_cross_model_history` | `{}` | harness [`LabelCrossModelHistory`](../../docs/harness/label-cross-model-history.md): once the conversation has answers from another model, as after `/model` or importing a Claude Code or Codex session, tells the model they are not its own; the same model on another account counts as the same |
 | `refinement` | `pydantic_ai_pax.builtin_plugins.refinement` | `{}` | `/refine` (review and revise the last answer) and `/reflect` (propose `AGENTS.md`, skill, hook, or plugin edits from session and repo-history friction) |
+| `advisor` (off until enabled) | `pydantic_ai_pax.builtin_plugins.advisor` | `{}` | an `advisor` tool the model calls to consult a second model you choose, built from your saved keys and sign-ins; see [below](#advisor-consult-a-second-model) |
 | `memory` (off until enabled) | `pydantic_ai_pax.builtin_plugins.memory` | `{}` | harness [`Memory`](../../docs/harness/memory.md) with a `FileMemoryStore` in Pax's state folder, one per project (a repository's main checkout, so its worktrees share it), and `/memory`, which shows where; none in your home folder or `/`, nor on Windows; see [Memory across sessions](docs/reference.md#memory-across-sessions) |
 | `system_one` | `pydantic_ai_pax.builtin_plugins.system_one` | `{}` | while the `run.decision_model` setting names a decision model, the `system_one` tool and `smart_search` judged by it; nothing while unset; `compaction` reads the same setting on its own; see [A decision model](docs/reference.md#a-decision-model) |
 | `detect_loops` | `pydantic_ai_pax.builtin_plugins.detect_loops` | `{}` | nudges the model to change its approach when it repeats the same tool calls or responses; see [Loop detection](docs/reference.md#loop-detection) |
@@ -1442,14 +1443,15 @@ settings using the former import paths are redirected to the new modules.
 | `posthog` (off until enabled) | `pydantic_ai_pax.builtin_plugins.posthog` | `{}` | PostHog analytics tools; see [below](#posthog-posthog-analytics-signed-in-for-pax) |
 | `grain` (off until enabled) | `pydantic_ai_pax.builtin_plugins.grain` | `{}` | Grain meeting tools; see [below](#grain-meetings-with-a-saved-sign-in) |
 | `linear` (off until enabled) | `pydantic_ai_pax.builtin_plugins.linear` | `{}` | Linear's hosted MCP tools; see [Linear](#linear-issues-and-projects) |
+| `pydantic_ai_docs` (off until enabled) | `pydantic_ai_pax.builtin_plugins.pydantic_ai_docs` | `{}` | the `read_pyai_docs` tool: a Pydantic AI docs page on demand, from the repository's own `docs/` in a Pydantic AI checkout; see [below](#pydantic_ai_docs-pydantic-ai-docs-on-demand) |
 | `web_search` (off until enabled) | `pydantic_ai_pax.builtin_plugins.web_search` | `{}` | web search and page reading through [Keenable](https://keenable.ai), with no key; your queries go to Keenable; see [below](#web_search-keyless-web-search-through-keenable) |
 | `browser` (off until enabled) | `pydantic_ai_pax.builtin_plugins.browser` | `{}` | deferred harness `PlaywrightBrowser`: high-level Playwright tools (`navigate`, `snapshot`, `click`, `type_text`, `screenshot`) driving a Playwright-managed Chromium, refusing private and loopback addresses by default and holding calls outside `full` or in plan mode; needs the `playwright` extra; see [below](#browser-a-headless-chromium-the-model-drives) |
 | `macroscope` (off until enabled) | `pydantic_ai_pax.builtin_plugins.macroscope` | `{}` | deferred harness `Macroscope` (`run_macroscope_review` tool, held outside `full` or in plan mode) and `/review`: runs the local `macroscope` CLI on the current branch, uploading its diff to Macroscope; see [below](#macroscope-local-code-review-through-macroscope) |
 | `herdr` | `pydantic_ai_pax.builtin_plugins.herdr` | `{}` | reports status inside a herdr pane; see [Herdr integration](#herdr-integration) |
 | `aoe` (off until enabled) | `pydantic_ai_pax.builtin_plugins.aoe` | `{}` | lets Agent of Empires track Pax; see [Agent of Empires integration](#agent-of-empires-integration) |
 | `web` (off until enabled) | `pydantic_ai_pax.builtin_plugins.web` | `{}` | this session in your browser; see [below](#web-this-session-in-your-browser) |
-| `workspaces` (off until enabled) | `pydantic_ai_pax.builtin_plugins.workspaces` | `{}` | checkouts for sessions of their own; see [below](#workspaces-checkouts-for-sessions-of-their-own) |
-| `sandbox` | `pydantic_ai_pax.builtin_plugins.sandbox` | `{}` | `/workspace` (deprecated alias `/sandbox`): runs a new conversation in a sandbox, a VM on this machine (`local smol` or `local boxlite`) or a cloud one, signed in to GitHub as your `gh` login; `/computer-use` lets the model use its desktop; `/workspace bubblewrap on\|off` saves `bubblewrap`, wrapping this folder's commands on Linux; see [Sandboxes](docs/reference.md#sandboxes-workspace), [Bubblewrap](docs/reference.md#bubblewrap-workspace-bubblewrap) and [Computer use](docs/reference.md#computer-use-computer-use) |
+| `worktrees` (off until enabled) | `pydantic_ai_pax.builtin_plugins.workspaces` | `{}` | checkouts for sessions of their own; see [below](#worktrees-checkouts-for-sessions-of-their-own) |
+| `workspace` | `pydantic_ai_pax.builtin_plugins.sandbox` | `{}` | `/workspace` (deprecated alias `/sandbox`): runs a new conversation in a sandbox, a VM on this machine (`local smol` or `local boxlite`) or a cloud one, signed in to GitHub as your `gh` login; `/computer-use` lets the model use its desktop; `/workspace bubblewrap on\|off` saves `bubblewrap`, wrapping this folder's commands on Linux; see [Sandboxes](docs/reference.md#sandboxes-workspace), [Bubblewrap](docs/reference.md#bubblewrap-workspace-bubblewrap) and [Computer use](docs/reference.md#computer-use-computer-use) |
 | `spend_limits` (off until enabled) | `pydantic_ai_pax.builtin_plugins.spend_limits` | `{}` | stops a run or conversation once it has spent its budget, and shows the totals in the status row; see [below](#spend_limits-a-budget-per-run-or-conversation) |
 
 The hosted integrations (`github`, `slack`, `linear`, `notion`, `pylon`,
@@ -1460,8 +1462,9 @@ loads one with `load_capability` when a task needs it, and its tools and the
 server's instructions arrive then. Each still connects at the start of every
 run, so a missing key or sign-in is reported as before.
 [`web_search`](#web_search-keyless-web-search-through-keenable),
-[`browser`](#browser-a-headless-chromium-the-model-drives), and
-[`macroscope`](#macroscope-local-code-review-through-macroscope) are deferred
+[`browser`](#browser-a-headless-chromium-the-model-drives),
+[`macroscope`](#macroscope-local-code-review-through-macroscope), and
+[`pydantic_ai_docs`](#pydantic_ai_docs-pydantic-ai-docs-on-demand) are deferred
 the same way.
 
 ### Other harness capabilities
@@ -1797,11 +1800,7 @@ which every build reads. With `summarization` and `native` on (the default, tagg
 `compaction-native`), core `NativeCompaction` leads the chain, and `/compact` without a focus first runs it
 through `host.conversation.compact_history`, so the provider's compaction request reads the conversation's
 prompt cache; it declines on a model without `supports_compaction_on_demand`, a `FallbackModel`, or a focus,
-and a provider error falls back to the summary. With the experimental `background_compaction` on, which
-leaves `NativeCompaction` out since the background summary is the chain's first strategy, the chain also
-gets harness's `background_start`: it writes the summary in the background ahead of the threshold and swaps it in
-when compaction is due; `/compact` without a focus uses a held summary, with a focus drops it, and
-unloading the plugin cancels one still running. With `search_history` on and saved sessions, it also binds harness
+and a provider error falls back to the summary. With `search_history` on and saved sessions, it also binds harness
 `ConversationSearch(SnapshotHistorySource(<session step store>), scope='conversation')`, so the model
 can search what compaction dropped from the current conversation only; while `coder`'s `conversation_search`
 (on by default), another plugin, or a supplied agent already binds `ConversationSearch`, `compaction`
@@ -1815,8 +1814,7 @@ terminal through `host.plugins.edit_settings`, and `/auto-compact 150k` saves `t
 `/auto-compact 70%` saves `threshold` and clears `threshold_tokens`, through `host.plugins.save_settings`,
 so the plugin reloads for the next turn. `/plugins configure compaction` edits its settings (`threshold`
 and `threshold_tokens` as **Compact at**, `strategy`, `protected_tokens`, `context_window`,
-`summarization_model`, `search_history`, `native`, and the experimental `background_compaction` and
-`background_start`; see the [reference](docs/reference.md#compacting-the-conversation)) and reloads it
+`summarization_model`, `search_history` and `native`; see the [reference](docs/reference.md#compacting-the-conversation)) and reloads it
 for the next turn. A declaration under the same name changes them too:
 
 ```text
@@ -2027,13 +2025,13 @@ above the composer from
 `edit_queued` and `remove_queued`, and hears of every change through `host.live.subscribe`. Edit and Retry on a
 prompt rewind its conversation while it is not `LiveSession.busy`, which the `live` message tells the page. A steered
 message shows in the transcript once core delivers it (`EnqueuedMessagesEvent`). The process's working directory never changes: each session reads its own as
-`host.workspace`. `/resume ID` typed in a session still moves that session to the directory `ID`
+`host.directory`. `/resume ID` typed in a session still moves that session to the directory `ID`
 was saved in, and `/cd DIRECTORY` (an existing absolute path) starts a new conversation
 there (`host.sessions.follows_workspace`); its session-scoped plugins load again, each getting
 `on_session_end` and then `on_session_start`, as on `/plugins reload`, and process-scoped ones
 stay loaded. Nothing moves while a turn, a background
 `/fork`, or a delegated task runs. `pax --web --resume ID` starts in that session's directory.
-The [wire protocol](clai2_web_README.md#wire-protocol) names each message's session and lists the
+The [wire protocol](WEB_UI.md#wire-protocol) names each message's session and lists the
 routes for one session.
 
 A session whose directory is gone opens read-only, as does one another Pax is running, until
@@ -2045,7 +2043,7 @@ shows that session, even mid-turn, instead of copying it, and the session shown 
 Shell lines (`!`) run only in the terminal. A bare
 command that declares its menu (`host.command_menu`), such as `/set`, `/theme`, or `/spinner`,
 opens that menu in the page instead and runs nothing: `/set` and `/settings` open the Settings
-window's General section, `/system_prompt` its System prompt section, `/update` its About section,
+window's General section, `/system-prompt` its System prompt section, `/update` its About section,
 the others a dialog, except where a section lists the command, as Keys & accounts lists `/keys`,
 `/login`, and `/accounts`, and MCP servers lists `/mcp`. Its edits go through the menu's own
 source, as in the terminal, which prints what each one saved. Any other bare command that opens a
@@ -2112,7 +2110,7 @@ the browser at its next status update, which an idle session sends only when a p
 runs; reloading the page shows it at once.
 
 Typing `@` in the composer, at its start or after a space, lists the files and folders in the shown
-session's folder (`host.workspace`) that best match what follows (`GET /api/sessions/ID/files?q=`):
+session's folder (`host.directory`) that best match what follows (`GET /api/sessions/ID/files?q=`):
 the files Git tracks or would add in a checkout, so `.gitignore` applies, or elsewhere a walk that
 skips hidden folders, `node_modules`, and `__pycache__`. Picking one puts `@PATH` in the prompt, sent as text for the agent to read with
 its tools. The `/complete` route, the terminal's Tab completion, is unchanged.
@@ -2123,7 +2121,7 @@ menu, from `host.command_menu('set')`, grouped by the part of each key before it
 **MCP servers** (`#settings/mcp`) is `/mcp`'s menu, from `host.command_menu('mcp')`: one row
 per server, each an action whose dialogs run `/mcp`'s subcommands; see
 [Connect MCP servers](#connect-mcp-servers).
-**System prompt** is `/system_prompt`'s menu, the one the terminal runs: your instructions in a
+**System prompt** is `/system-prompt`'s menu, the one the terminal runs: your instructions in a
 multi-line dialog (`Dialogs.text(multiline=True)`), a paragraph to append, and the full system
 prompt the model last received in a read-only one (`Dialogs.view`). **About** is `/update`'s
 menu, the one bare `/update` opens in the terminal: the running version with a note saying whether
@@ -2261,28 +2259,28 @@ in a page, so `send` raises `ValueError` for it and nothing runs; send it with a
 
 `SessionView(client)` follows the stream as the page does: `items` (the transcript, the running turn
 included), `turn_items` (the items since the last turn the view saw start), `running`, `queue` (the
-input the server holds for later), `questions`, `dialogs`, `notices` (command results), `last_turn` (how
+input the server holds for later), `questions`, `dialogs`, `notices` (command results, the latest 100), `last_turn` (how
 it ended, with its usage), and `session`. `wait(timeout=)` returns `'idle'` once no turn runs, nothing
 sent through the view is still queued, and the server's queue is empty, `'asking'` while a question
 or dialog waits (question requests whose IDs are in `ignoring=` do not count, though the view is not
 `'idle'` while one is open), `'timeout'`, or `'closed'` once the connection ended. `send`, `answer`,
 and `answer_dialog` go through the view so `wait` counts what they started or closed.
 
-### `workspaces`: checkouts for sessions of their own
+### `worktrees`: checkouts for sessions of their own
 
-The built-in `workspaces` plugin (`pydantic_ai_pax.builtin_plugins.workspaces`) starts disabled.
-Enable it with `/plugins enable workspaces`. A workspace is a checkout of a repository on its own
+The built-in `worktrees` plugin (`pydantic_ai_pax.builtin_plugins.workspaces`) starts disabled.
+Enable it with `/plugins enable worktrees`. A worktree is a checkout of a repository on its own
 branch, for sessions of their own: the web UI lists it under its repository, on its branch, as any
 other worktree, and its sessions are live sessions of the same Pax.
 
 | Command | Does |
 |---|---|
-| `/workspaces` or `/workspaces list` | every workspace: its ID, kind, branch, and folder |
-| `/workspaces create KIND [REPO [REF]]` | check out REPO at REF on a new branch named after the workspace's ID; the kind's own repository and ref fill in what is left out; a relative REPO is in the session's folder |
-| `/workspaces destroy ID` | remove the checkout (or keep it, as the kind says) and forget it; the branch is kept. Before removing the checkout it closes this Pax's live sessions there, so run it from a session outside the checkout: in one of its own, it refuses. A kept checkout's sessions go on |
+| `/worktrees` or `/worktrees list` | every worktree: its ID, kind, branch, and folder |
+| `/worktrees create KIND [REPO [REF]]` | check out REPO at REF on a new branch named after the worktree's ID; the kind's own repository and ref fill in what is left out; a relative REPO is in the session's folder |
+| `/worktrees destroy ID` | remove the checkout (or keep it, as the kind says) and forget it; the branch is kept. Before removing the checkout it closes this Pax's live sessions there, so run it from a session outside the checkout: in one of its own, it refuses. A kept checkout's sessions go on |
 
-**Kinds.** The settings are named kinds of workspace, each a backend with its options, edited in
-the settings menu (`/plugins configure workspaces`, or the web UI's plugins panel), which also adds
+**Kinds.** The settings are named kinds of worktree, each a backend with its options, edited in
+the settings menu (`/plugins configure worktrees`, or the web UI's plugins panel), which also adds
 and removes kinds. `local-worktree` is the only backend so far: a linked Git worktree on this
 machine. The default settings have one kind of that name:
 
@@ -2291,7 +2289,7 @@ machine. The default settings have one kind of that name:
 | `repo` | empty | the repository when `create` names none: a local path, or a URL |
 | `ref` | empty | the branch, tag, or commit to start from when `create` names none; empty is the repository's `HEAD` |
 | `root` | empty | the folder checkouts go in, an absolute path; empty is `.worktrees/` in the repository, as for `pax --worktree` |
-| `branch_prefix` | `clai-` | each workspace's branch is this prefix and its ID |
+| `branch_prefix` | `pax-` | each worktree's branch is this prefix and its ID |
 | `teardown` | `remove` | `destroy` removes the checkout, uncommitted changes included, or `keep`s it |
 
 A session in a workspace runs on the model any new session starts with. Settings saved by an older
@@ -2312,9 +2310,9 @@ anything that is not a worktree. A `create` whose record fails to save, or is ca
 checkout and deletes its new branch.
 
 **From another plugin.** `pydantic_ai_pax.builtin_plugins.workspaces` exports `Workspaces`, what
-`/workspaces` calls, built from the kinds: `Workspaces(kinds=settings.kinds)`. Read the user's kinds
-from `host.plugins` (the `workspaces` row's `settings`, a `WorkspacesSettings`). Its methods:
-`listing()`, `get(id)`, `create(kind=, repo=, ref=, base=host.workspace)` (a relative `repo` is in
+`/worktrees` calls, built from the kinds: `Workspaces(kinds=settings.kinds)`. Read the user's kinds
+from `host.plugins` (the `worktrees` row's `settings`, a `WorkspacesSettings`). Its methods:
+`listing()`, `get(id)`, `create(kind=, repo=, ref=, base=host.directory)` (a relative `repo` is in
 `base`), `attach(id, conversation)`, which records the session run there, and
 `destroy(id, live=host.live)`, which closes the live sessions in the checkout before it removes it
 (refusing, with none closed, when the session asking is one of them), each returning
@@ -2323,7 +2321,7 @@ which with `branch=True`, as a failed or cancelled `create` calls it, also delet
 `configured(host.plugins)` builds that `Workspaces` from the loaded plugin's settings, or returns
 `None` while it is off.
 
-**In the web UI.** While `workspaces` is on, the sidebar lists each workspace's checkout under its
+**In the web UI.** While `worktrees` is on, the sidebar lists each worktree's checkout under its
 repository's project, as a worktree group named after its branch, even before any session ran
 there, so **New session** in that group starts one in the checkout. A search lists sessions only.
 
@@ -2337,7 +2335,7 @@ destroying one, clean up saved sessions by archiving them), and only the tools b
 `ask_user_question`. It has no shell, file, code mode, or other Pax tools, and the session's agent,
 in the terminal or the browser, gets none of these.
 
-It works over the `workspaces` plugin's registry and kinds, so it needs that plugin on; while it is
+It works over the `worktrees` plugin's registry and kinds, so it needs that plugin on; while it is
 off, the chat says so and **Enable workspaces** turns it on. It works for the whole Pax, not one
 session, so it runs on the model a new session starts with (`host.default_model()`: the saved
 default, which `/set model NAME` changes, else the agent's own). One turn runs at a time, with a small
@@ -2383,7 +2381,7 @@ orchestrator's current turn picked the option `Destroy ID`, without `Keep ID`, f
 the model is told to ask that way. Its questions show only in the orchestrator chat and only you
 answer them there, never the terminal, so the model cannot give the answer itself.
 `session_start` and `session_send` send prompts only: a `/command` would run in the workspace's
-session with no one there to confirm it (`/workspaces destroy` there, for one), and a `!` shell line
+session with no one there to confirm it (`/worktrees destroy` there, for one), and a `!` shell line
 runs only in the terminal, so the tools refuse both before starting a session, and the model asks you
 to run it yourself. A settings dialog you open in the page never shows to the orchestrator.
 
@@ -2510,14 +2508,14 @@ its settings menu. Open it again later with `c` in `/plugins`,
 `/plugins configure google_workspace`, or:
 
 ```text
-/google_workspace
+/google-workspace
 ```
 
 The settings menu is full-screen with one row per setting. Up/Down moves, Space
 cycles eligible choices, Enter edits a row, `r` puts a row back to its default, and
 **Save & close** or Esc leaves. Each change is saved to the plugin's declaration as soon as you make it and applies
-from the next turn, without reloading. Run `/google_workspace` again at any time
-to change a setting or pick a different key; `/google_workspace status` shows the key and options without opening it. The same rows show in the
+from the next turn, without reloading. Run `/google-workspace` again at any time
+to change a setting or pick a different key; `/google-workspace status` shows the key and options without opening it. The same rows show in the
 [web UI](#web-this-session-in-your-browser)'s plugins panel, where Access token key
 and Products have a **Change…** button: the key picker, the masked token prompt,
 and the products checklist open as dialogs in the page.
@@ -2543,7 +2541,7 @@ named key, such as GitHub integrations all using `GITHUB_TOKEN`. While the plugi
 refers to a key, `/keys` refuses to rename it; pick another key here first. To
 replace the token itself, edit the key in `/keys`.
 
-The plugin loads without a token so that `/google_workspace` is available, and
+The plugin loads without a token so that `/google-workspace` is available, and
 prints which key it is missing. Each turn looks the key up again, because Google
 access tokens expire after about an hour: replacing the value in `/keys` applies
 from the next turn. If the key is missing or was deleted, the turn fails with a
@@ -2688,8 +2686,8 @@ Tokens are kept out of plugin settings, which are stored in plaintext:
   keeps using the browser even when `DAY_AI_ACCESS_TOKEN` is saved. Choosing
   **browser sign-in** in the menu signs in: if you are not signed in yet, the
   browser opens right away, behind a waiting screen. Esc
-  cancels it, and a failed sign-in is reported in the menu. `/day_ai login`
-  signs in the same way at any time, `/day_ai logout` signs out, and `/day_ai`
+  cancels it, and a failed sign-in is reported in the menu. `/day-ai login`
+  signs in the same way at any time, `/day-ai logout` signs out, and `/day-ai`
   shows whether you are signed in, or which key a key setup uses. Loading and prompts never open the browser:
   until you sign in, runs have no Day AI tools and the session start says how to
   sign in. Signing in applies to the next prompt, without a reload.
@@ -2988,6 +2986,58 @@ The settings can also be given up front:
 /plugins add grain pydantic_ai_pax.builtin_plugins.grain '{"read_only": false, "include_instructions": true}'
 ```
 
+### `advisor`: consult a second model
+
+`advisor` (`pydantic_ai_pax.builtin_plugins.advisor`) gives the model harness's
+[`Advisor`](../pydantic_ai_harness/pydantic_ai_harness/advisor/README.md): an `advisor` tool it
+calls to ask a second model, usually a stronger one, about a hard or high-impact decision. The
+model decides when to call it; ask for a consultation in your prompt when you want one. It starts
+disabled. Turning it on (Space in `/plugins`, or `/plugins enable advisor`) opens its settings menu,
+and `/plugins configure advisor` (or `c` in `/plugins`) opens it again later.
+
+| Row | Setting | Default | Does |
+|---|---|---|---|
+| Advisor model | `model` | not set | the model to consult, named as in `/model`: `PROVIDER[@ACCOUNT]:MODEL` or `chain:NAME` |
+
+Until a model is set, the plugin adds no tool and loading it prints a line naming
+`/plugins configure advisor`.
+
+Pax builds the advisor model at the start of every prompt the way `/model` builds a model, so
+a `/keys` entry saved for it in `/model settings`, a `/login` sign-in, an account (`@work`), a
+plugin's model prefix, or a saved chain all work, and a change to any of them applies to the next
+prompt. What `/model settings` saved for that model, such as its effort, temperature, or a
+`custom_params` entry like `store: false`, applies to every consultation, beneath the advisor's own
+`max_tokens`. An `anthropic:` or `openrouter:` advisor with no key, endpoint, or account saved for
+it is the exception: Pax leaves that name to core, so the provider's own advisor tool can run, and
+when it is consulted as a separate request instead, its saved settings don't apply yet (#18177).
+A name Pax cannot build, such as a chain that no longer exists, fails the prompt with an error
+that names the model and `/plugins configure advisor`. `/plugins add` with
+`pydantic_ai_harness.advisor:Advisor` would instead build the model from environment variables
+alone.
+
+What the advisor sees, and where it goes:
+
+- Usually the model writes a consultation prompt, and Pax sends only that prompt to the advisor
+  model's provider, with the advisor's own instructions and none of the agent's tools. That prompt
+  can carry anything from the conversation the model chooses to include, so choosing an advisor on
+  another provider sends that text to that provider too.
+- When the advisor is named as `anthropic:MODEL` or `openrouter:MODEL` with no key, endpoint, or
+  account saved for it, and the conversation's model runs on the same service and supports it, that
+  service's own advisor tool runs inside the model's request instead. It sees the whole transcript.
+  On Anthropic, nothing leaves Anthropic; on OpenRouter, the transcript goes through OpenRouter to
+  the advisor model's upstream provider.
+
+A consultation's requests and tokens count toward the run's usage and its `run.request_limit`, as
+the agent's own requests do. `/cost`, `/usage`, and the status row's cost are read from the
+conversation's saved responses, and a consultation's response is not one of them, so they leave
+out what consultations cost.
+
+The setting can also be given up front:
+
+```text
+/plugins add advisor pydantic_ai_pax.builtin_plugins.advisor '{"model": "anthropic:claude-opus-4-8"}'
+```
+
 ### `web_search`: keyless web search through Keenable
 
 `web_search` (`pydantic_ai_pax.builtin_plugins.web_search`) gives the agent harness's
@@ -3210,6 +3260,45 @@ budgets the plugin adds nothing to the row. The row's own [`cost`](docs/referenc
 the retained history's price, which a rewind or compaction changes; these totals count every
 billed response and never go down.
 
+### `pydantic_ai_docs`: Pydantic AI docs on demand
+
+`pydantic_ai_docs` (`pydantic_ai_pax.builtin_plugins.pydantic_ai_docs`) gives the agent harness's
+[`PydanticAIDocs`](../pydantic_ai_harness/pydantic_ai_harness/pydantic_ai_docs/README.md)
+capability: a `read_pyai_docs` tool that returns one Pydantic AI docs page
+(capabilities, hooks, tools, advanced tools, toolsets, or the agent) as markdown,
+for writing or changing Pydantic AI code without relying on what the model
+remembers. It starts disabled; `/plugins enable pydantic_ai_docs` turns it on for
+the next prompt. Once enabled, the model sees one catalog line and loads the tool
+with `load_capability` when it needs it.
+
+Where the pages come from is decided at the start of each run:
+
+- When the repository the session works in has a `docs/` folder at its root (the
+  folder with `.git`, or the session's folder outside a repository) holding every
+  page the tool serves, as a Pydantic AI checkout does, the pages are read from
+  it, so they match the code you are working on. A `docs/` with only some of
+  them, such as a project's own `docs/agent.md`, does not count.
+- Otherwise the capability's defaults apply: the checkout the
+  `PYDANTIC_AI_HARNESS_DOCS_PATH` environment variable names, else the page on
+  GitHub at the tag of the installed `pydantic_ai` release, which needs network
+  access.
+
+A page the local `docs/` lacks, or that a [sandbox](docs/reference.md#sandboxes-workspace)
+conversation cannot see, is fetched from GitHub the same way. Pages reach the
+model as tool output, the same as a file `read_file` returns, whether or not you
+[trust the folder](docs/reference.md#folder-trust); the tool's instructions are
+fixed text, and nothing from the repository goes into them.
+
+The plugin has no settings. To read another Git ref of the GitHub docs, such as
+`main`, declare `PydanticAIDocs` under the same id, which takes the built-in's place:
+
+```text
+/plugins add pydantic_ai_docs pydantic_ai_harness.pydantic_ai_docs:PydanticAIDocs '{"remote_ref": "main"}'
+```
+
+That declaration is not deferred: its tool is in every request.
+`/plugins remove pydantic_ai_docs` brings the built-in back.
+
 ## Managing plugins
 
 `/plugins` on its own opens a full-screen menu, the same kind Code Puppy uses
@@ -3338,7 +3427,9 @@ What "load" and "unload" mean for your plugin:
 ## Writing plugins
 
 How to write a plugin, everything it can declare, and how to test it: see
-[Writing Pax plugins](docs/writing-plugins.md).
+[Writing Pax plugins](docs/writing-plugins.md). Defining a plugin class checks it: a `scope`
+other than `'session'` or `'process'` raises `ValueError`, and a `Plugin[...]` settings argument
+that is not a pydantic `BaseModel` raises `TypeError`. Every moment's event but `TurnStart` is frozen.
 
 ## OpenAI- and Anthropic-compatible servers
 
@@ -3458,7 +3549,7 @@ validation. A project override takes precedence again on the next startup.
 
 ```python
 from rich.console import Console
-from pydantic_ai_pax import theme
+from pydantic_ai_pax.ui.rendering import theme
 
 Console().print('Ready for your next prompt.', style=theme.color(theme.INFO))
 ```
@@ -3753,7 +3844,7 @@ What applies under `pax acp`:
 - `prepare()`, `get_capabilities()` (tools, instructions, agent-run hooks, and workspaces;
   a plugin-supplied workspace is preserved instead of replaced by a local workspace), and
   `get_model_providers()`
-- Loaded per ACP session with `host.workspace` set to the folder the client opened
+- Loaded per ACP session with `host.directory` set to the folder the client opened
   (`session.cwd`): `on_session_start` fires when the session opens (once for process-scoped
   plugins) and `on_session_end` fires on `session/close` or when the ACP server stops
 

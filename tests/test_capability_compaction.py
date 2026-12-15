@@ -1310,6 +1310,7 @@ RESUMED_RUN_COMPACTION_NEW_MESSAGES: dict[int, list[ModelMessage]] = {
                 conversation_id=IsStr(),
             ),
             ModelRequest(
+                metadata={'__pydantic_ai__': {'compacted_size': IsInstance(int)}},
                 parts=[
                     ToolReturnPart(
                         tool_name='my_tool', content='tool result', tool_call_id='call_1', timestamp=IsDatetime()
@@ -1365,6 +1366,7 @@ RESUMED_RUN_COMPACTION_NEW_MESSAGES: dict[int, list[ModelMessage]] = {
                 conversation_id=IsStr(),
             ),
             ModelRequest(
+                metadata={'__pydantic_ai__': {'compacted_size': IsInstance(int)}},
                 parts=[
                     ToolReturnPart(
                         tool_name='my_tool', content='tool result', tool_call_id='call_2', timestamp=IsDatetime()
@@ -1629,6 +1631,8 @@ async def test_context_overflow_after_the_retry_falls_back_as_before():
     # The primary's compaction was discarded with its attempt, and the fallback was sent the history as it was.
     assert result.compactions == []
     assert not any(isinstance(part, CompactionPart) for message in result.all_messages() for part in message.parts)
+    # Nor does it leave its size record on the request it would have ended with, which the estimate would read.
+    assert not any('compacted_size' in str(message.metadata) for message in result.all_messages())
 
 
 async def test_context_overflow_of_a_compacted_attempt_compacts_again():
