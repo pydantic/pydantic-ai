@@ -22,6 +22,7 @@ import pytest
 from inline_snapshot import snapshot
 
 from pydantic_ai import Agent, RunContext, UserError
+from pydantic_ai._run_context import get_current_run_context
 from pydantic_ai.capabilities import AbstractCapability, Capability, LocalWorkspace, WrapperCapability
 from pydantic_ai.capabilities.abstract import CapabilityOrdering, WrapRunHandler
 from pydantic_ai.durable_exec import (
@@ -183,6 +184,28 @@ async def test_ensure_runs_once_before_hooks_and_every_side_shares_one_environme
     assert [(backend.name, backend.create_calls, backend.attach_calls) for backend in used] == snapshot(
         [('fresh', 1, 0)]
     )
+
+
+async def test_a_backend_finds_the_runs_context_inside_the_unit() -> None:
+    """A backend method takes no `ctx`, so the workspace unit installs the run's context as the current one."""
+    seen: list[RunContext[Any] | None] = []
+
+    class ContextReadingWorkspace(FakeWorkspace):
+        async def exists(self, path: str) -> bool:
+            seen.append(get_current_run_context())
+            return await super().exists(path)
+
+    class Supplier(AbstractCapability[Any]):
+        def get_workspace(self, ctx: RunContext[Any], *, ref: WorkspaceRef | None) -> WorkspaceBackend | None:
+            return ContextReadingWorkspace('ctx', ref=ref)
+
+    agent = Agent(TestModel(), name='ws', capabilities=[Supplier(), FakeDurability()])
+    result = await agent.run('go')
+
+    # After the run there is no current run context outside the unit, so only the unit can have installed it.
+    assert get_current_run_context() is None
+    assert await result.workspace.exists('note.txt') is False
+    assert [ctx.run_id if ctx is not None else None for ctx in seen] == [result.run_id]
 
 
 async def test_working_dir_and_resolve_answer_locally_after_ensure() -> None:

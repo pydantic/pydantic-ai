@@ -35,6 +35,7 @@ from pydantic_ai.messages import (
     TextPart,
     ToolCallPart,
     ToolReturn,
+    ToolReturnPart,
 )
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
@@ -62,7 +63,7 @@ from pydantic_ai_harness.shell._policy import is_interactive_command
 from pydantic_ai_harness.shell._toolset import ShellToolset
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 
-from .._tool_calls import call_tool
+from .._tool_calls import call_tool, scripted_model
 
 
 def _env_toolset(
@@ -100,6 +101,24 @@ def _shell_toolset(
         persist_cwd=False,
         allow_interactive=False,
     )
+
+
+async def test_start_command_declares_that_it_starts_a_background_command(tmp_path: Path) -> None:
+    """`RequireVerification` reads this key, and `BackgroundTools` reads `background`, which must stay unset."""
+    toolset = ShellToolset(
+        allowed_commands=[],
+        denied_commands=[],
+        denied_operators=[],
+        default_timeout=10,
+        max_output_chars=50_000,
+        persist_cwd=False,
+        allow_interactive=False,
+        tools=['start_command'],
+    )
+    tools = await toolset.get_tools(_ctx(tmp_path))
+    metadata = tools['start_command'].tool_def.metadata
+    assert metadata is not None
+    assert metadata['starts_background_command'] is True and 'background' not in metadata
 
 
 async def test_command_tools_declare_temporal_budget(tmp_path: Path) -> None:
@@ -151,6 +170,10 @@ async def _call_shell_tool(toolset: ShellToolset[None], working_dir: Path, name:
     ctx = _ctx(working_dir)
     tools = await toolset.get_tools(ctx)
     result = await toolset.call_tool(name, tool_args, ctx, tools[name])
+    if isinstance(result, ToolReturn):
+        # A cap below the truncation marker's length leaves a bare tail, which comes back marked `truncated`.
+        assert result.metadata == {'truncated': True}
+        result = result.return_value
     assert isinstance(result, str)
     return result
 
@@ -1144,8 +1167,17 @@ class TestRunCommand:
             persist_cwd=False,
             allow_interactive=False,
         )
-        result = await ts.run_command(_ctx(shell_dir), 'sleep 10', timeout_seconds=0.5)
+        result = await ts.run_command(_ctx(shell_dir), 'sleep 10', timeout=0.5)
         assert 'timed out after 0.5s' in result
+
+    def test_run_command_schema_says_timeout_and_still_takes_timeout_seconds(self) -> None:
+        """Not a VCR test: it asserts the published argument schema and its validation alias, which no recording pins."""
+        toolset = Shell[None]().get_toolset()
+        assert isinstance(toolset, ShellToolset)
+        schema = toolset.tools['run_command'].function_schema
+        assert set(schema.json_schema['properties']) == {'command', 'timeout'}
+        assert schema.json_schema['properties']['timeout']['description'] == 'Maximum seconds to wait (default: 30).'
+        assert schema.validator.validate_python({'command': 'ls', 'timeout_seconds': 1})['timeout'] == 1
 
     async def test_persist_cwd_disabled_no_update(self, shell_dir: Path) -> None:
         ts = ShellToolset(
@@ -1499,7 +1531,8 @@ class TestBackgroundCommands:
         assert len(result.return_value) <= 40
         assert result.return_value.endswith('[REDACTED:TMP_TOKEN]-tail')
         assert _SECRET not in result.return_value
-        assert result.metadata == {'exit_code': 3}
+        # The cap is below the marker's length, so the cut tail is flagged beside the exit code the tool set.
+        assert result.metadata == {'exit_code': 3, 'truncated': True}
 
     async def test_start_and_check_finished(self, shell_dir: Path) -> None:
         ts = ShellToolset(
@@ -1821,11 +1854,11 @@ async def _tools_offered_to_model(cwd: Path, *, shell_first: bool) -> tuple[dict
 
 
 class TestCodeModeInterop:
-    """`run_command` and `start_command` take a command line, so CodeMode leaves them native.
+    """CodeMode leaves every command tool native.
 
-    Folding them into `run_code` would make the model write a Monty script whose argument is a
-    shell script quoted as a Python string. The command-id tools carry no command line, so they
-    stay sandboxed like any other tool.
+    Folding `run_command` or `start_command` into `run_code` would make the model write a Monty script whose
+    argument is a shell script quoted as a Python string. `check_command` and `stop_command` stay beside
+    `start_command`, so a background command's id never crosses between a tool result and generated code.
     """
 
     @pytest.mark.parametrize('shell_first', [True, False], ids=['shell-first', 'code-mode-first'])
@@ -1835,24 +1868,10 @@ class TestCodeModeInterop:
             pytest.skip('Agent.run() requires asyncio')
         tools, catalog = await _tools_offered_to_model(tmp_path, shell_first=shell_first)
 
-        assert 'run_command' in tools
-        assert 'start_command' in tools
-        assert 'async def check_command' in catalog
-        assert 'async def run_command' not in catalog
-        assert 'async def start_command' not in catalog
-
-    @pytest.mark.parametrize('shell_first', [True, False], ids=['shell-first', 'code-mode-first'])
-    async def test_command_id_tools_are_still_sandboxed(self, tmp_path: Path, shell_first: bool) -> None:
-
-        if sniffio.current_async_library() != 'asyncio':  # pragma: no cover
-            pytest.skip('Agent.run() requires asyncio')
-        tools, catalog = await _tools_offered_to_model(tmp_path, shell_first=shell_first)
-
-        assert 'check_command' not in tools
-        assert 'stop_command' not in tools
         assert 'run_code' in tools
-        assert 'async def check_command' in catalog
-        assert 'async def stop_command' in catalog
+        for name in ('run_command', 'start_command', 'check_command', 'stop_command'):
+            assert name in tools
+            assert f'async def {name}' not in catalog
 
 
 class TestStopEscalation:
@@ -2805,7 +2824,7 @@ class TestDetachedJobRoundTrip:
             result = await call_tool(
                 [Shell[None](tools=['run_command'], denied_commands=[])],
                 'run_command',
-                {'command': wait, 'timeout_seconds': 10},
+                {'command': wait, 'timeout': 10},
                 workspace=LocalWorkspaceBackend(tmp_path),
             )
             assert 'exit code' not in result and 'timed out' not in result
@@ -2926,6 +2945,17 @@ stop command the result names. Commands run in PowerShell, not `sh`. No notifica
 """)
 
 
+async def test_start_command_still_starts_a_command_under_background_tools(tmp_path: Path) -> None:
+    """`BackgroundTools` runs a tool marked `background` as a background task; `start_command` is not one."""
+    output = await call_tool(
+        [Shell[None](denied_commands=[], tools=['start_command']), BackgroundTools()],
+        'start_command',
+        {'command': 'true'},
+        workspace=LocalWorkspaceBackend(tmp_path),
+    )
+    assert output.startswith("Started background command: 'true'")
+
+
 class _RefusedReads(_WindowsCommandsBackend):
     """A workspace that refuses its first `refusals` reads with `error`, as Windows refuses an open that does not
     share delete while a publish holds `status.json` open for `DELETE`."""
@@ -2995,3 +3025,19 @@ class TestJobStatusReads:
         with pytest.raises(type(error)) as exc_info:
             await self._job_on(backend).status()
         assert (exc_info.value, backend.reads) == (error, reads)
+
+
+async def test_a_cap_below_the_marker_keeps_the_shell_exit_code_beside_the_truncated_flag(tmp_path: Path) -> None:
+    agent = Agent(
+        scripted_model([('shell', {'command': 'echo hello world'})]),
+        deps_type=type(None),
+        capabilities=[LocalWorkspace(tmp_path), Shell[None](denied_commands=[], tools=['shell'], max_output_chars=5)],
+    )
+    result = await agent.run('go')
+    [metadata] = [
+        part.metadata
+        for message in result.all_messages()
+        for part in message.parts
+        if isinstance(part, ToolReturnPart) and part.tool_name == 'shell'
+    ]
+    assert metadata == {'exit_code': 0, 'truncated': True}

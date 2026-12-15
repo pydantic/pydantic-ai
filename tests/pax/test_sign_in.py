@@ -2,7 +2,9 @@
 
 import gc
 import io
+import os
 import socket
+import subprocess
 import threading
 import webbrowser
 from collections.abc import AsyncIterator, Callable
@@ -12,6 +14,7 @@ from types import SimpleNamespace
 
 import anyio
 import httpx
+import httpx2
 import pytest
 import uvicorn
 from fastmcp import FastMCP
@@ -46,6 +49,7 @@ from pydantic_ai_pax.ui.menus.field_menu import Runners
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.pax.dialog_script import Asked, Back, Finish, ScriptedDialogs
 from tests.pax.menu_script import UNTIL_CLOSED, Script
+from tests.pax.planted_programs import simulate_windows_webbrowser
 
 pytestmark = pytest.mark.anyio
 
@@ -299,37 +303,60 @@ async def test_oauth_runs_never_open_a_browser_and_sign_in_is_only_on_request(
     assert not await anyio.to_thread.run_sync(method.signed_in)
 
 
+def use_browsers(monkeypatch: pytest.MonkeyPatch, *controllers: webbrowser.BaseBrowser) -> None:
+    """Make `controllers` all the browsers `webbrowser` knows, in the order it tries them."""
+    monkeypatch.setattr(webbrowser, '_tryorder', [])
+    monkeypatch.setattr(webbrowser, '_browsers', {})
+    for index, controller in enumerate(controllers):
+        webbrowser.register(f'browser-{index}', None, controller)
+
+
 @pytest.mark.parametrize(
-    ('platform', 'controller', 'filename', 'refused'),
+    ('platform', 'controllers', 'filename', 'refused'),
     [
-        ('win32', webbrowser.BackgroundBrowser('firefox'), 'firefox.exe', 'firefox.exe'),
+        ('win32', [webbrowser.BackgroundBrowser('firefox')], 'firefox.exe', 'firefox.exe'),
         # Not a `GenericBrowser`, as Windows' Edge entry is not, and a name with an extension is started as written.
-        ('win32', webbrowser.Chrome('MicrosoftEdge.exe'), 'MicrosoftEdge.exe', 'MicrosoftEdge.exe'),
-        ('win32', webbrowser.GenericBrowser(['opener.cmd', '%s']), 'opener.cmd', 'opener.cmd'),
-        ('win32', webbrowser.BackgroundBrowser('firefox'), 'firefox', None),
+        ('win32', [webbrowser.Chrome('MicrosoftEdge.exe')], 'MicrosoftEdge.exe', 'MicrosoftEdge.exe'),
+        ('win32', [webbrowser.GenericBrowser(['opener.cmd', '%s'])], 'opener.cmd', 'opener.cmd'),
+        ('win32', [webbrowser.BackgroundBrowser('firefox')], 'firefox', None),
+        # A drive alone is no folder: Windows reads `C:firefox` from that drive's working directory.
+        ('win32', [webbrowser.BackgroundBrowser('C:firefox')], 'firefox.exe', 'firefox.exe'),
         # A program given with its folder is not looked up.
-        ('win32', webbrowser.BackgroundBrowser('./firefox'), 'firefox.exe', None),
+        ('win32', [webbrowser.BackgroundBrowser('./firefox')], 'firefox.exe', None),
         # Windows' default browser has no program name.
-        ('win32', webbrowser.GenericBrowser(''), '.exe', None),
-        ('linux', webbrowser.BackgroundBrowser('firefox'), 'firefox.exe', None),
+        ('win32', [webbrowser.GenericBrowser('')], '.exe', None),
+        # A later browser, which `webbrowser.open` goes on to when the ones before it fail.
+        (
+            'win32',
+            [webbrowser.GenericBrowser(''), webbrowser.BackgroundBrowser('firefox')],
+            'firefox.exe',
+            'firefox.exe',
+        ),
+        (
+            'win32',
+            [webbrowser.BackgroundBrowser('./chrome'), webbrowser.BackgroundBrowser('firefox')],
+            'firefox.exe',
+            'firefox.exe',
+        ),
+        ('linux', [webbrowser.BackgroundBrowser('firefox')], 'firefox.exe', None),
     ],
 )
 async def test_a_browser_in_the_working_directory(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     platform: str,
-    controller: webbrowser.BaseBrowser,
+    controllers: list[webbrowser.BaseBrowser],
     filename: str,
     refused: str | None,
 ) -> None:
-    """Windows would start it instead of the browser `BROWSER` names, and FastMCP's handler takes no path to one."""
+    """Windows could start it instead of the browser `webbrowser` names, and FastMCP's handler takes no path to one."""
     handled: list[str] = []
 
     async def redirect_handler(self: OAuth, authorization_url: str) -> None:
         handled.append(authorization_url)
 
     monkeypatch.setattr(OAuth, 'redirect_handler', redirect_handler)
-    monkeypatch.setattr(webbrowser, 'get', lambda: controller)
+    use_browsers(monkeypatch, *controllers)
     monkeypatch.setattr('pydantic_ai_pax.mcp.client.sys', SimpleNamespace(platform=platform))
     monkeypatch.chdir(tmp_path)
     (tmp_path / filename).write_text('')
@@ -344,10 +371,44 @@ async def test_a_browser_in_the_working_directory(
         with pytest.raises(RuntimeError) as raised:
             await auth.redirect_handler(url)
         assert str(raised.value) == (
-            f'The folder Pax runs in holds {refused}, which Windows would run as your browser. '
+            f'The folder Pax runs in holds {refused}, which Windows could run as your browser. '
             'Move it out, or start Pax from another folder.'
         )
         assert handled == shown == []
+
+
+@pytest.mark.parametrize(
+    'browsers',
+    [
+        pytest.param(None, id='default-browser-fails'),
+        pytest.param(('missing-browser', 'firefox'), id='first-of-BROWSER-is-missing'),
+    ],
+)
+async def test_no_fallback_browser_comes_from_the_working_directory(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, browsers: tuple[str, ...] | None
+) -> None:
+    """When a browser fails on Windows, FastMCP's `webbrowser.open` goes on to the next one, by bare name.
+
+    Simulated on POSIX: `webbrowser` registers its browsers as on Windows, and the only one it finds besides
+    Windows' default is a file in the working directory. `Popen` is replaced, so nothing starts a process.
+    """
+    handed: list[object] = []
+
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / 'firefox.exe').touch()
+    monkeypatch.delenv('BROWSER', raising=False)
+    if browsers is not None:
+        monkeypatch.setenv('BROWSER', os.pathsep.join(browsers))
+    simulate_windows_webbrowser(monkeypatch, webbrowser.BaseBrowser)
+    monkeypatch.setattr(subprocess, 'Popen', handed.append)
+    monkeypatch.setattr('pydantic_ai_pax.mcp.client.sys', SimpleNamespace(platform='win32'))
+    shown: list[str] = []
+    auth = Shown('plugin_example', callback_host='127.0.0.1', show=shown.append)
+    transport = httpx2.MockTransport(lambda request: httpx2.Response(302))
+    monkeypatch.setattr(auth, 'httpx_client_factory', partial(httpx2.AsyncClient, transport=transport))
+    with pytest.raises(RuntimeError, match=r'The folder Pax runs in holds firefox\.exe'):
+        await auth.redirect_handler('https://auth.example/authorize')
+    assert handed == shown == []
 
 
 # The in-process MCP server, not Pax's client, leaves a session stream for the collector (`mcp.server.streamable_http`).
@@ -357,7 +418,7 @@ async def test_a_browser_in_the_working_directory(
 async def test_a_refused_browser_reaches_the_sign_in_error(
     oauth_server: str, browser: list[str], monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    monkeypatch.setattr(webbrowser, 'get', lambda: webbrowser.BackgroundBrowser('firefox'))
+    use_browsers(monkeypatch, webbrowser.BackgroundBrowser('firefox'))
     monkeypatch.setattr('pydantic_ai_pax.mcp.client.sys', SimpleNamespace(platform='win32'))
     monkeypatch.chdir(tmp_path)
     (tmp_path / 'firefox.exe').write_text('')

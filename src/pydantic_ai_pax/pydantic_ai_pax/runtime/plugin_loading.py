@@ -236,12 +236,13 @@ class _Served(AbstractToolset[DepsT]):
 
 @dataclass
 class _ToolsOnly(WrapperToolset[DepsT]):
-    """The tools alone, while their plugin stays loaded: instructions arrive with its binding on the next prompt."""
+    """The tools alone, while their plugin stays loaded: instructions arrive with its binding on the next prompt.
+
+    `_Served` never asks it for instructions; anyone exposing a `_ToolsOnly` elsewhere must keep that, or the
+    plugin's instructions would be sent twice.
+    """
 
     loaded: Callable[[], bool]
-
-    async def get_instructions(self, ctx: RunContext[DepsT]) -> None:
-        return None
 
     async def get_tools(self, ctx: RunContext[DepsT]) -> dict[str, ToolsetTool[DepsT]]:
         return await super().get_tools(ctx) if self.loaded() else {}
