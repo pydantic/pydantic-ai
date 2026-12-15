@@ -12,11 +12,11 @@ from dataclasses import replace
 import anyio
 
 from ._run_context import AgentDepsT, RunContext
+from .capabilities._deactivation import raise_deactivation_errors
 from .capabilities.abstract import AbstractCapability
 from .capabilities.combined import (
     CombinedCapability,
     _deactivate_in_order,  # pyright: ignore[reportPrivateUsage]
-    raise_deactivation_errors,
 )
 
 
