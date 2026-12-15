@@ -11,9 +11,17 @@ from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCall
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.tools import RunContext
 from pydantic_ai.usage import RequestUsage, UsageLimits
+from pydantic_ai_harness import HarnessDeprecationWarning
 from pydantic_ai_harness.code_mode import CodeMode
 from pydantic_ai_harness.dynamic_workflow import DynamicWorkflow
-from pydantic_ai_harness.spend_limits import Budget, InMemorySpendStore, SpendLimitExceeded, SpendLimits, Spent
+from pydantic_ai_harness.spend_limits import (
+    Budget,
+    InMemorySpendStore,
+    SpendLimitExceeded,
+    SpendLimits,
+    SpendSnapshot,
+    Spent,
+)
 from pydantic_ai_harness.sub_agents import SubAgent, SubAgents
 from tests.harness.sub_agents._sent import sent_texts
 
@@ -122,7 +130,7 @@ async def test_every_spend_limits_of_the_parent_is_passed_on() -> None:
 
 
 @pytest.mark.parametrize('where', ['agent', 'function', 'shared', 'shared-function'])
-async def test_a_delegate_keeps_its_own_spend_limits_under_the_same_id(where: str) -> None:
+async def test_a_delegate_keeps_its_own_spend_limits(where: str) -> None:
     parent, child = InMemorySpendStore(), InMemorySpendStore()
     own = SpendLimits(budgets=[Budget[object](tokens=5, window='total')], store=child, on_unpriced='zero')
 
@@ -175,7 +183,7 @@ def _chain(*limits: list[SpendLimits[object]]) -> Agent[object, str]:
 
 
 async def test_renamed_copies_do_not_collide_down_a_chain_of_delegates() -> None:
-    """Each delegate holds its own `SpendLimits` under the default id, so the copies passed down are renamed apart."""
+    """Each agent holds its own `SpendLimits` under the default id; the copies passed down take ids of their own."""
     stores = [InMemorySpendStore() for _ in range(3)]
     await _chain(*([_counters(store, 'total')] for store in stores)).run('go')
 
@@ -213,7 +221,7 @@ async def test_a_renamed_copy_brings_no_tools(own: bool) -> None:
     assert ('get_spend' in offered['child']) is own
 
 
-async def test_a_self_delegate_keeps_the_tools_of_the_copy_that_replaces_its_own() -> None:
+async def test_a_self_delegate_keeps_its_own_get_spend() -> None:
     offered: dict[str, list[str]] = {}
     sub_agents = SubAgents[object](include_self=True, max_depth=3, agent_folders=None)
     await Agent(_model('self', offered=offered), capabilities=[_tooled(), sub_agents]).run('parent')
@@ -272,3 +280,18 @@ async def test_a_copy_does_not_replace_the_delegate_override() -> None:
             await agent.run('parent')
 
     assert await child.get_many(['default|total|*|total']) == {'default|total|*|total': _spent(1)}
+
+
+@pytest.mark.parametrize('delegate_to', ['self', 'helper'])
+async def test_spend_is_reported_only_by_the_delegate_own_spend_limits(delegate_to: str) -> None:
+    """A copy enforces and accrues but does not report: a `self` delegate reports each response once, a helper none.
+
+    `on_spend` is called with each `SpendRecordedEvent`, so counting it counts the events.
+    """
+    prompts: list[str] = []
+    reported: list[SpendSnapshot] = []
+    with pytest.warns(HarnessDeprecationWarning, match='on_spend'):
+        limits = SpendLimits(budgets=[Budget[object](window='run')], on_unpriced='zero', on_spend=reported.append)
+    await _agent(delegate_to, limits, prompts=prompts).run('parent')
+
+    assert len(reported) == (len(prompts) if delegate_to == 'self' else prompts.count('parent'))

@@ -450,6 +450,36 @@ class SpendLimits(AbstractCapability[AgentDepsT]):
         # Resolved only once the response is accrued, so a failing ceiling callable cannot drop the spend.
         statuses = [_status(budget, key, accrued[key], resolve_ceilings(budget, ctx)) for budget, key in keyed]
 
+        # A delegated copy enforces and accrues; the delegate's own `SpendLimits` reports, as it did before.
+        error = (
+            None
+            if self._origin is not None
+            else await self._report(ctx, response, usd, priced, statuses, failed_attempt)
+        )
+
+        if price_error is not None:
+            # Raised after the store and `on_spend` have seen the response, for the reason
+            # `_price_of` gives. Ahead of the `on_unpriced` handling below, which would
+            # otherwise report a broken pricing function as an unknown model. Raising from
+            # a wrapper rather than from `after_model_request` does not change that: the
+            # accrual is already committed above.
+            if error is None:
+                error = UserError(f'`SpendLimits.price` {price_error} for a response.')
+
+        if not priced and error is None:
+            error = self._handle_unpriced(response, usd)
+        return error
+
+    async def _report(
+        self,
+        ctx: RunContext[AgentDepsT],
+        response: ModelResponse,
+        usd: Decimal,
+        priced: bool,
+        statuses: list[BudgetStatus],
+        failed_attempt: bool,
+    ) -> Exception | None:
+        """Emit `SpendRecordedEvent` for an accrued response and call `on_spend`, returning what `on_spend` raised."""
         error: Exception | None = None
         snapshot = SpendSnapshot(
             model=response.model_name,
@@ -492,18 +522,6 @@ class SpendLimits(AbstractCapability[AgentDepsT]):
                     await result
             except Exception as exc:
                 error = exc
-
-        if price_error is not None:
-            # Raised after the store and `on_spend` have seen the response, for the reason
-            # `_price_of` gives. Ahead of the `on_unpriced` handling below, which would
-            # otherwise report a broken pricing function as an unknown model. Raising from
-            # a wrapper rather than from `after_model_request` does not change that: the
-            # accrual is already committed above.
-            if error is None:
-                error = UserError(f'`SpendLimits.price` {price_error} for a response.')
-
-        if not priced and error is None:
-            error = self._handle_unpriced(response, usd)
         return error
 
     async def _accrue_boundaries(
