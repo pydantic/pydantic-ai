@@ -1709,6 +1709,26 @@ A run inside the durable workflow or flow asks the capabilities it adds too: tho
 
 Prefer this over raising from a hook. A `for_agent` that looks for a durability capability among its siblings can't see a deprecated wrapper agent such as `TemporalAgent`, and can't tell whether a run that adds the capability is inside the workflow. A `before_run` refusal never runs for an [on-demand capability](on-demand.md) the model loads mid-run, while `durable_unsupported_reason` was asked when the agent was built.
 
+### Declaring durable traits {#durable-traits}
+
+A capability tells durable execution engines what they need to know about it by overriding [`durable_traits`][pydantic_ai.capabilities.AbstractCapability.durable_traits], which returns a [`DurableTraits`][pydantic_ai.capabilities.DurableTraits]. The defaults mean no special needs, so most capabilities don't override it.
+
+- `runs_concurrent_work`: the capability runs durable work alongside the run's own, as a parallel input guard or `DynamicWorkflow` does. Engines that need to prepare for it, such as DBOS registering its unit workflow, do so only for agents that have one.
+- `operations_need_id`: set it to `False` when an id-less instance should bind no [durable operations](#durable-capability-operations); the capability must then refuse its own id-less runs inside a durable workflow or flow.
+- `safe_at_runtime`: set it to `True` when the capability only observes the run, like [`Instrumentation`][pydantic_ai.capabilities.Instrumentation], so it can be passed to `agent.run(capabilities=[...])` inside a durable workflow or flow, whatever it overrides.
+- `replay_patches`: not read yet.
+
+```python {title="observer_capability.py"}
+from pydantic_ai.capabilities import AbstractCapability, DurableTraits
+
+
+class Observer(AbstractCapability[None]):
+    def durable_traits(self) -> DurableTraits:
+        return DurableTraits(safe_at_runtime=True)
+```
+
+Return the same value every time for the same instance: engines read it when the agent is built, before any run. Engines visit every capability in the tree with [`apply`][pydantic_ai.capabilities.AbstractCapability.apply], so a container declares only its own traits. A [wrapper](#wrapping-capabilities) forwards the wrapped capability's, except `safe_at_runtime`, which describes what the wrapper itself contributes.
+
 ## Wrapping capabilities
 
 [`WrapperCapability`][pydantic_ai.capabilities.WrapperCapability] wraps another capability and delegates all methods to it — similar to [`WrapperToolset`][pydantic_ai.toolsets.WrapperToolset] for toolsets. Subclass it to override specific methods while delegating the rest:

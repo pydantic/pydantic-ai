@@ -458,6 +458,8 @@ If your engine identifies each recorded unit by the order units start in, rather
 
 To also give a response's concurrent tool calls units of their own, override [`isolates_tool_calls`][pydantic_ai.durable_exec.BaseDurabilityCapability.isolates_tool_calls] to return true in a durable context. The capability then dispatches those calls from its `before_node_run` and runs them from its `wrap_tool_execute`, so an engine that overrides either calls `super()`. Output tools and `durable=False` tools, which aren't dispatched as units, run one at a time, as do the calls a tool makes itself, such as `CodeMode`'s. An engine that can't scope units leaves all of this alone: features run work one at a time on it.
 
+A capability says what it needs from durable execution in its [`durable_traits()`][pydantic_ai.capabilities.AbstractCapability.durable_traits]. Read the traits when your durability capability binds to the agent, walking its capabilities with [`apply`][pydantic_ai.capabilities.AbstractCapability.apply]: a container declares only its own. One whose [`runs_concurrent_work`][pydantic_ai.capabilities.DurableTraits.runs_concurrent_work] is true dispatches work as above, so register anything its units need then, as `DBOSDurability` registers its unit workflow only for agents that have one.
+
 ## Waiting a provider's `Retry-After`
 
 A model error can say how long to wait before the request is attempted again, in its

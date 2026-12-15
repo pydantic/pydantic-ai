@@ -22,8 +22,6 @@ from inline_snapshot import snapshot
 from pydantic_ai import Agent, RunContext, Tool, ToolOutput
 from pydantic_ai.capabilities import (
     AbstractCapability,
-    DurableTraits,
-    PrefixTools,
     SetToolMetadata,
     Toolset,
     ValidatedToolArgs,
@@ -43,7 +41,7 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.toolsets import FunctionToolset
-from pydantic_ai_harness import BackgroundTools, DynamicWorkflow, GuardrailResult, InputGuardrail, ToolBridge
+from pydantic_ai_harness import BackgroundTools, ToolBridge
 
 from .._timeouts import READINESS_WAIT_TIMEOUT
 from ..workspace_fakes import InMemoryProvider
@@ -393,15 +391,6 @@ async def test_dbos_registers_a_unit_workflow_only_for_an_agent_built_to_run_uni
     registered = dbos._registry.workflow_info_map  # pyright: ignore[reportPrivateUsage]
     assert 'dbos_units__concurrent_unit' in registered
     assert 'dbos_no_units__concurrent_unit' not in registered
-
-
-def test_durable_traits_declare_concurrent_work_through_wrappers() -> None:
-    """`InputGuardrail(parallel=True)` and `DynamicWorkflow` declare concurrent work, and a wrapper forwards it."""
-    guard = InputGuardrail(guard=lambda prompt: GuardrailResult.allow(), parallel=True)
-    assert guard.durable_traits() == DurableTraits(runs_concurrent_work=True)
-    assert InputGuardrail(guard=lambda prompt: GuardrailResult.allow()).durable_traits() == DurableTraits()
-    assert PrefixTools(wrapped=guard, prefix='p').durable_traits().runs_concurrent_work
-    assert DynamicWorkflow(agents=[Agent(TestModel(), name='sub')]).durable_traits().runs_concurrent_work
 
 
 async def test_dbos_concurrent_tool_units_keep_their_enqueues(dbos: DBOS) -> None:

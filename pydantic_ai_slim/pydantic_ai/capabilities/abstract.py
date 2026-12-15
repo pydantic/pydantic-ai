@@ -240,7 +240,10 @@ class DurableTraits:
     _: KW_ONLY
 
     replay_patches: tuple[str, ...] = ()
-    """IDs of the replay patches the capability asks about, which a run asks in a fixed order before any is used."""
+    """IDs of the replay patches the capability asks about.
+
+    Not read yet: until a run asks them up front, declaring them has no effect.
+    """
 
     runs_concurrent_work: bool = False
     """Whether the capability runs durable work alongside the run's own, such as a parallel guard or sub-agents.
@@ -380,7 +383,7 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         Read when a durability capability binds to the agent, and when a run binds its capabilities before `for_run`.
         Return the same value for the same instance: it describes the capability, not a run. Engines walk the tree
         with [`apply`][pydantic_ai.capabilities.AbstractCapability.apply], so a container declares only its own
-        traits, and a wrapper forwards the wrapped capability's.
+        traits, and a wrapper forwards the wrapped capability's, apart from `safe_at_runtime`.
         """
         return DurableTraits()
 
