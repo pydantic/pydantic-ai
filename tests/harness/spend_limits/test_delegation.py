@@ -152,9 +152,8 @@ async def test_a_spend_limits_without_an_id_is_not_passed_on() -> None:
     assert await store.get_many(['default|run|*|parent-run']) == {'default|run|*|parent-run': _spent(2)}
 
 
-async def test_renamed_copies_do_not_collide_down_a_chain_of_delegates() -> None:
-    """Each delegate holds its own `SpendLimits` under the default id, so the copies passed down are renamed apart."""
-    stores = [InMemorySpendStore() for _ in range(3)]
+def _chain(*limits: list[SpendLimits[object]]) -> Agent[object, str]:
+    """Agents each delegating once to the next, the first with `limits[0]` and so on; every response uses 10 tokens."""
 
     def delegating(to: str | None) -> FunctionModel:
         def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -166,17 +165,19 @@ async def test_renamed_copies_do_not_collide_down_a_chain_of_delegates() -> None
 
         return FunctionModel(respond)
 
-    leaf: Agent[object, str] = Agent(delegating(None), name='leaf', capabilities=[_counters(stores[2], 'total')])
-    middle: Agent[object, str] = Agent(
-        delegating('leaf'),
-        name='middle',
-        capabilities=[_counters(stores[1], 'total'), SubAgents[object](agents=[SubAgent(leaf)], agent_folders=None)],
-    )
-    top = Agent(
-        delegating('middle'),
-        capabilities=[_counters(stores[0], 'total'), SubAgents[object](agents=[SubAgent(middle)], agent_folders=None)],
-    )
-    await top.run('go')
+    agent: Agent[object, str] | None = None
+    for depth in reversed(range(len(limits))):
+        sub_agents = [SubAgents[object](agents=[SubAgent(agent)], agent_folders=None)] if agent is not None else []
+        to = None if agent is None else agent.name
+        agent = Agent(delegating(to), name=f'agent{depth}', capabilities=[*limits[depth], *sub_agents])
+    assert agent is not None
+    return agent
+
+
+async def test_renamed_copies_do_not_collide_down_a_chain_of_delegates() -> None:
+    """Each delegate holds its own `SpendLimits` under the default id, so the copies passed down are renamed apart."""
+    stores = [InMemorySpendStore() for _ in range(3)]
+    await _chain(*([_counters(store, 'total')] for store in stores)).run('go')
 
     key = 'default|total|*|total'
     assert [await store.get_many([key]) for store in stores] == [{key: _spent(n)} for n in (5, 3, 1)]
@@ -235,3 +236,11 @@ async def test_a_counter_the_delegate_own_spend_limits_writes_is_charged_once(wi
     else:
         # The copy's run counter is the parent's, which the helper's own does not write.
         assert await store.get_many(['default|run|*|parent-run']) == {'default|run|*|parent-run': _spent(3)}
+
+
+async def test_a_shared_counter_is_charged_once_two_delegations_down() -> None:
+    """The first and second agents share a store; the third has no `SpendLimits` and gets both copies."""
+    store = InMemorySpendStore(dedup_retain=None)
+    await _chain([_counters(store, 'day')], [_counters(store, 'day')], []).run('go')
+
+    assert await store.get_many(['default|day|*|2026-12-15']) == {'default|day|*|2026-12-15': _spent(5)}

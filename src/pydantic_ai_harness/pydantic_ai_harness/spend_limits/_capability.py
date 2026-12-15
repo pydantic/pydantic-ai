@@ -862,7 +862,11 @@ class SpendLimits(AbstractCapability[AgentDepsT]):
                     tools=spend.tools if copy_id == spend.id else NO_TOOLS,
                     _origin=spend._origin or run,
                     _source=source,
-                    _shadows=tuple(other for other in own if other is not source and other.store is spend.store),
+                    # Those it inherited still write the same keys a hop down, through their own copies.
+                    _shadows=(
+                        *spend._shadows,
+                        *(other for other in own if other is not source and other.store is spend.store),
+                    ),
                 )
             )
         return copies
