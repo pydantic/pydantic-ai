@@ -18,6 +18,10 @@ from uuid import NAMESPACE_URL, uuid4, uuid5
 import anyio
 
 from pydantic_ai import AgentStreamEvent, CapabilityEvent, capture_run_messages
+
+# Private import, under a recorded waiver until #18151's public shape: there is no public read of the tool calls
+# reserved against a shared usage.
+from pydantic_ai._tool_call_reservations import reserved_tool_calls
 from pydantic_ai.agent import AbstractAgent, AgentRunResult, EventStreamHandler
 from pydantic_ai.capabilities import AbstractCapability, AgentCapability, HookTimeoutError
 from pydantic_ai.durable_exec import BaseDurabilityCapability, DurableRunContext
@@ -60,7 +64,7 @@ from pydantic_ai.toolsets import AbstractToolset, FunctionToolset
 # Private import: pydantic-ai has no public way to tell capability-contributed
 # toolsets apart from the agent's own in `agent.toolsets`.
 from pydantic_ai.toolsets._capability_owned import CapabilityOwnedToolset
-from pydantic_ai.usage import RunUsage, UsageLimits, reserved_tool_calls
+from pydantic_ai.usage import RunUsage, UsageLimits
 from pydantic_ai.workspaces import (
     AuthorityWorkspace,
     LocalWorkspaceBackend,
