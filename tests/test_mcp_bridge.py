@@ -498,6 +498,21 @@ async def test_a_prepare_tools_filter_applies_to_the_servers_tools():
     assert all('"name": "add"' not in str(part) for part in statements(result.all_messages()))
 
 
+async def test_a_prepare_tools_hook_runs_once_per_step_over_the_whole_tool_list():
+    """The server's tools are resolved once per step, so a hook sees each step's full list once, as without a bridge."""
+    calls: list[list[str]] = []
+
+    def record(ctx: RunContext[None], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
+        calls.append(sorted(tool_def.name for tool_def in tool_defs))
+        return tool_defs
+
+    agent, received = bridged_run(PrepareTools(record))
+    agent.tool_plain(add_checked)
+    await agent.run('hi')
+
+    assert calls == [['add', 'add_checked']] * len(received.tools)
+
+
 async def test_a_filter_keyed_on_the_owning_capability_applies_to_the_servers_tools():
     """The server's tools carry the capability that owns the bridge, as they would natively."""
 
