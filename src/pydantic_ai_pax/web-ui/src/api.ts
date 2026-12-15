@@ -154,6 +154,8 @@ export function sessionApi(id: string | null) {
     /** The files this session changed in `scope`, each with its diff unless `diffs` is off, for the Changes panel. */
     changes: (scope: ChangeScope, diffs = true) =>
       call<Changes>('GET', `${base}/changes?scope=${scope}${diffs ? '' : '&diffs=false'}`),
+    /** Plugins' side panels as this session shows them. */
+    panels: () => call<PanelInfo[]>('GET', `${base}/panels`),
     complete: (text: string) => call<CompletionInfo[]>('GET', `${base}/complete?text=${encodeURIComponent(text)}`),
     /** The files and folders in the session's folder that best match `query`, the text after an `@`. */
     files: (query: string) => call<CompletionInfo[]>('GET', `${base}/files?q=${encodeURIComponent(query)}`),
@@ -212,11 +214,10 @@ export const api = {
     call<void>('POST', `/api/plugins/${encodeURIComponent(name)}/settings`, { changes, reset }),
   pluginMenu: (name: string) => call<void>('POST', `/api/plugins/${encodeURIComponent(name)}/menu`),
   task: (id: string) => call<TaskTranscript>('GET', `/api/tasks/${id}`),
-  taskAction: (id: string, action: 'stop' | 'background') => call<void>('POST', `/api/tasks/${id}/${action}`),
+  taskAction: (id: string, action: 'stop' | 'background' | 'resume') => call<void>('POST', `/api/tasks/${id}/${action}`),
   steer: (id: string, text: string) => call<{ steered: boolean }>('POST', `/api/tasks/${id}/steer`, { text }),
   /** Run a finished task again with `text` as your message, on its own; it answers once the task runs. */
   promptTask: (id: string, text: string) => call<void>('POST', `/api/tasks/${id}/prompt`, { text }),
-  panels: () => call<PanelInfo[]>('GET', '/api/panels'),
   /** Make a workspace's session live, starting one in its checkout if it has none; it answers its conversation ID. */
   openWorkspace: (id: string) => call<Opened>('POST', `/api/workspaces/${encodeURIComponent(id)}/open`),
 }

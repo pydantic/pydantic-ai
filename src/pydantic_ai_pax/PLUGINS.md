@@ -238,7 +238,14 @@ contents: any change to a file unloads its servers until you accept again, and
 a repository cannot trust itself. A stdio server whose `command` is a relative
 path (such as `./scripts/mcp-server`) resolves against the folder holding
 `.mcp.json`, `.pax`, or `.clai`, while its `cwd` stays relative to the session's
-folder; trust covers the project MCP file's bytes, not the programs it invokes.
+folder. Trust also covers the contents of the repository files a stdio server
+runs: its `command` when that is a path inside the project, and each argument
+that names a file there, such as the script in `python scripts/server.py` or
+`uv run server.py`. A change to one unloads the servers the same way. That
+includes a file the server writes, such as `./data.db` in
+`--db-path ./data.db`: keep such a file outside the repository, or pass it in
+one word, as in `--db-path=./data.db`, which names no file and is not checked. In the `/mcp` menu, trust
+covers the bytes you reviewed, not the file as it is when you accept.
 A symlinked project file or `.pax`/`.clai` folder is never trusted, so a
 repository cannot point at a file you trusted elsewhere. `/mcp stop` on a
 project server lasts for the session; edit the project file to change it
@@ -746,20 +753,24 @@ Warnings and spans show the first 1,000 characters of a command.
 A project's table is code from the repository, so it gets the same approval as a
 project's plugins. It is listed in `/plugins` as `project_hooks` (project), off,
 and runs only after `/plugins enable project_hooks`. The approval covers the
-table exactly as it is, and the contents of each program inside the project that
-a list command runs, such as `["./scripts/guard-paths.sh"]`: once the file's
-`hooks` or one of those programs change, they stay off until you enable
-`project_hooks` again, and removing them stops them too. Pax checks such a
-program every time it starts it. One that changed does not start: it is reported
-as a failed command, or for `before_tool` as a blocked one, which stops the call
-instead of letting it through. The check runs just before the start, so a change
-landing between the two is not caught. A string command is approved as written:
-the programs it runs are not checked. Nor does the approval cover a program
-outside the project, such as `sh` or `/usr/bin/python3`, a file such a program
-reads, or a script passed to another program, as in `["python",
-"scripts/check.py"]`; make the script a list command's program to have the
-approval cover it. A table cannot be approved while one of its programs is
-missing or unreadable. Pax remembers one approved project table at a time, and
+table exactly as it is, and the contents of each file inside the project that a
+command runs: a list command's program, such as `["./scripts/guard-paths.sh"]`,
+and each word of a command naming a file there, such as the script in
+`["python", "scripts/check.py"]` or `"sh scripts/check.sh"`. Once the file's
+`hooks` or one of those files change, they stay off until you enable
+`project_hooks` again, and removing them stops them too. Pax checks those files
+every time it starts the command, taking a word from the session's folder; a
+word a tool call's argument filled in is the call's, so it is not checked. A
+file passed as a plain argument, such as `["ruff", "check", "src/app.py"]`, needs
+approving again after every edit too: pass a file the agent edits through a
+`{name}` placeholder or name its folder instead. One that changed, or a file
+that appeared since, does not start: it is reported as a failed command, or for
+`before_tool` as a blocked one, which stops the call instead of letting it
+through. The check runs just before the start, so a change landing between the
+two is not caught. Nor does the approval cover a program outside the project,
+such as `sh` or `/usr/bin/python3`, a file such a program reads without naming
+it, such as a module it imports, or a path a shell string builds at run time. A
+table cannot be approved while one of its programs is missing or unreadable. Pax remembers one approved project table at a time, and
 it runs only in sessions whose project file declares that very table. Headless
 runs use the same approval, so they only run a project table you already
 approved. A project cannot list the hooks plugin's module in its `plugins`,
@@ -1281,7 +1292,7 @@ Three ways to install one:
 
    ```text
    /plugins add notify my_package.notify
-   /plugins add coder pydantic_ai_harness.coder:Coder '{"unrestricted_filesystem": true}'
+   /plugins add exa pydantic_ai_harness.exa:ExaSearch '{"max_results": 5}'
    ```
 3. From inside Pax, clone a trusted Git repository:
 
@@ -1389,6 +1400,7 @@ settings using the former import paths are redirected to the new modules.
 | `plugin_loading` | `pydantic_ai_pax.builtin_plugins.plugin_loading` | `{}` | `load_plugin(name)`: loads a drop-in plugin the model wrote, through the `/plugins reload` path, with its tools callable from the next step and its instructions from the next prompt (appended, for a capability with only tools and instructions); asks first unless `/permissions full` with plan mode off, and a headless run denies a call that needs approval; see [Loading a plugin the model wrote](docs/reference.md#loading-a-plugin-the-model-wrote) |
 | `diffs` | `pydantic_ai_pax.builtin_plugins.diffs` | `{}` | `/diffs`: browse Git diffs with review checkpoints and line-anchored notes added to the prompt draft; see [Reviewing diffs](docs/reference.md#reviewing-diffs-diffs) |
 | `planning` (off until enabled) | `pydantic_ai_pax.builtin_plugins.planning` | `{}` | harness `Planning`: a todo plan the model keeps per saved conversation, in `plan.db` beside `sessions.db`, drawn under each plan tool call that changes it; see [Planning](docs/reference.md#planning-a-todo-plan-per-conversation) |
+| `memory` (off until enabled) | `pydantic_ai_pax.builtin_plugins.memory` | `{}` | harness [`Memory`](../../docs/harness/memory.md) with a `FileMemoryStore` in Pax's state folder, one per project (a repository's main checkout, so its worktrees share it), and `/memory`, which shows where; none in your home folder or `/`, nor on Windows; see [Memory across sessions](docs/reference.md#memory-across-sessions) |
 | `hooks` | `pydantic_ai_pax.builtin_plugins.hooks` | `{}` | runs your commands before and after tool calls and turns; see [lifecycle hooks](#lifecycle-hooks-commands-from-settings) |
 | `sandbox` | `pydantic_ai_pax.builtin_plugins.sandbox` | `{}` | `/workspace` (deprecated alias `/sandbox`): runs a new conversation in a sandbox, a VM on this machine (`local smol` or `local boxlite`) or a cloud one, signed in to GitHub as your `gh` login; `/computer-use` lets the model use its desktop; `/workspace bubblewrap on\|off` saves `bubblewrap`, wrapping this folder's commands on Linux; see [Sandboxes](docs/reference.md#sandboxes-workspace), [Bubblewrap](docs/reference.md#bubblewrap-workspace-bubblewrap) and [Computer use](docs/reference.md#computer-use-computer-use) |
 | `slack` (off until enabled) | `pydantic_ai_pax.builtin_plugins.slack` | `{}` | Slack's hosted tools as you, read-only by default; see [below](#slack-your-slack-workspace-as-you) |
@@ -1638,7 +1650,10 @@ hold a parent's `RunContext` or call its event emitter after that run has ended;
 background reports go through the task owner's currently attached parent queue.
 When a direct background child finishes while the interactive stock CLI is idle,
 the shell starts an automated continuation with no user message. Its `turn_start`
-and `turn_end` hooks receive empty text. The editor preserves drafts and gives
+and `turn_end` hooks receive empty text. Resuming a session that stopped at a
+pending approval or question likewise continues it in a no-prompt turn (a question is asked again; an approval
+is checked again under the current permissions), so that
+turn also reports `automated=True` with empty text. The editor preserves drafts and gives
 queued user input priority. Reports arriving during a run stay on its native queue.
 
 Saved settings that need features absent from this build use defaults; see
@@ -1747,7 +1762,9 @@ can search what compaction dropped from the current conversation only; while `co
 (on by default), another plugin, or a supplied agent already binds `ConversationSearch`, `compaction`
 yields to it via `plugins/compatibility.py` (`YIELDS`), so this setting only takes effect when none of
 those provides it, whatever the strategy. `/plugins disable compaction` turns automatic compaction, `/compact`,
-and its context warning off. Its settings menu edits both triggers as one **Compact at** row (`70%` or `150k`), whose
+and its context warning off. Its `threshold`, `threshold_tokens`, `protected_tokens` and `context_window` also
+bound the web orchestrator's chat, which truncates whatever the `strategy`, and at the defaults while the plugin
+is off (see **Its conversation** under the web plugin). Its settings menu edits both triggers as one **Compact at** row (`70%` or `150k`), whose
 choices are shares of the window labelled with their tokens; bare `/auto-compact` opens that menu in the
 terminal through `host.plugins.edit_settings`, and `/auto-compact 150k` saves `threshold_tokens` and
 `/auto-compact 70%` saves `threshold` and clears `threshold_tokens`, through `host.plugins.save_settings`,
@@ -1938,7 +1955,9 @@ worktree under its repository by the checkout saved with it (`ConversationSummar
 page lists them by project, or all together, in the order they were created
 (`ConversationSummary.created_at`). Archived ones are left out except in its Archived view
 (`GET /api/sessions?include_archived=true`; `POST /api/sessions/ID/archive` and `/unarchive`, and
-`POST /api/sessions/archive` for a branch's or project's sessions at once). A session imported from
+`POST /api/sessions/archive` for a branch's or project's sessions at once). Archiving or deleting one an idle
+live session holds closes it first, even while a browser keeps it; the terminal's, the launch, and the
+default session (the one a page opened or started last), one a page shows, and a busy one, are refused (`LiveEntry.kept`). A session imported from
 Claude Code or Codex carries that agent's name (`source`), shown beside its title.
 
 Under `pax --web`, clicking a session opens it live (`POST /api/sessions/ID/open`, which calls
@@ -1992,7 +2011,7 @@ notice instead of closing as cancelled; `/login openai-codex` and a plugin's `re
 page instead.
 
 In a restored transcript, a captured `!command` shows its saved output without running again.
-Pax saves the command as user text and the output as a separate, untrusted `ShellOutputPart`.
+Pax saves the command and its output as one untrusted `ShellOutputPart`.
 See [reading the conversation](docs/writing-plugins.md#reach-the-conversation-and-the-status-row-hostconversation-hoststatus).
 
 The sidebar's **Workers** tree, under the current session, is what `/tasks` shows, from
@@ -2097,7 +2116,8 @@ view. A panel sits on the right, resized by dragging its left edge; the browser 
 one is open and how wide. A page that allows the web UI to frame it shows inside the panel;
 others open in a window beside this one, which follows the panel as its page changes. The page's
 own `Content-Security-Policy` admits frames from `https:` and loopback `http:` pages only.
-Opening a side panel closes the Changes panel or Monty, which use the same column.
+Opening a side panel closes the Changes panel or Monty, which use the same column. The page lists the
+panels of the session it shows (`GET /api/sessions/ID/panels`), each view awaited as that session's.
 
 One menu edits a plugin at a time: while the terminal shows its menu, or an action's dialogs
 are open in the page, other edits to that plugin are refused until it closes. The panel cannot
@@ -2298,8 +2318,8 @@ neither waits for nor cancels it; a later run that prompts the same workspace ta
 | `session_wait(workspace, timeout=300)` | wait, up to an hour, until the turn ends (then its final answer), the session asks something, or an approval first waits for you; also names the other workspaces this run prompted that are still busy |
 | `session_interrupt(workspace)` | stop the running turn |
 | `session_answer(workspace, request, answers=None)` | answer a question request, not an approval (below); no `answers` declines |
-| `sessions_find(query='', project='', older_than_days=None, include_archived=False, limit=50)` | saved sessions of every project, from `host.sessions`, as a table: ID, title (with `(from Claude Code)` or `(from Codex)` for an imported one), project, worktree, last active, archived |
-| `sessions_archive(ids)` | archive them, reporting each one archived and each refused (the current session, running ones) with the reason |
+| `sessions_find(query='', project='', older_than_days=None, include_archived=False, limit=50)` | saved sessions of every project, from `host.sessions`, as a table: ID, title (with `(from Claude Code)` or `(from Codex)` for an imported one), project, worktree, last active, live state (`no` when not live), archived |
+| `sessions_archive(ids)` | archive them, closing an idle live one first as the sidebar does, reporting each one archived and each refused (the current session, busy ones) with the reason |
 | `sessions_unarchive(ids)` | list them again |
 
 **Cleaning up sessions is archiving.** Archiving can be undone, so it needs no confirmation; the
@@ -2332,7 +2352,11 @@ alone, in Pydantic AI's message-history JSON. It survives a reload and a restart
 among the saved sessions or in `/resume`. Every Pax with the web UI has the same chat: each turn
 starts from the file as it is then, which an open page catches up to, and saves it when it ends,
 unless another Pax changed the file meanwhile: that turn then fails and is not kept, rather than
-writing over the other Pax's.
+writing over the other Pax's, and the page shows the other Pax's chat. Saves take a lock beside the file,
+so two Pax processes never both save over the same chat.
+Past the threshold the `compaction` plugin's saved settings set (its defaults while it is off), against
+the context window `/model settings` saved for the model, the orchestrator drops its oldest messages,
+leaving a note in their place, so the file and its context stay bounded.
 A turn the file cannot take fails with the reason; until a save works, this Pax's chat goes on from
 it rather than from the file. That save replaces the file unless another Pax changed it meanwhile,
 in which case the turns not saved are dropped in favour of the file.

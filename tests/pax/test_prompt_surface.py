@@ -24,6 +24,8 @@ from pydantic_ai_pax.ui.prompt.prompt_selection import REPEAT_INTERVAL, MouseRep
 from pydantic_ai_pax.ui.prompt.prompt_surface import (
     ENTER,
     FRAME_INTERVAL,
+    INLINE_OFF,
+    KEYS_ON,
     LEAVE,
     MAX_HELD_OSC,
     MODES_OFF,
@@ -1530,6 +1532,55 @@ def test_releasing_the_inline_panel_mid_turn_moves_it_to_full_screen() -> None:
     screen.surface.release(turn_running=True)
     assert screen.terminal.alternate
     assert screen.lines()[0] == 'streamed'
+
+
+def test_releasing_an_inline_widget_under_its_hold_erases_its_rows_once_the_hold_ends() -> None:
+    """`ask_user` releases the panel inside the hold that kept it on screen."""
+    screen = Screen(width=40, height=10, inline=True)
+    screen.surface.paint(ROWS)
+    screen.surface.release()
+    with screen.surface.held(leave_screen=False):
+        screen.surface.paint(('Question?', '> answer'))
+        screen.surface.release()
+    assert not any(row in screen.lines() for row in ('Question?', '> answer'))
+    assert screen.terminal.getvalue().endswith(INLINE_OFF), 'the cursor shows and lines wrap again'
+
+
+@pytest.mark.parametrize('inline', [True, False])
+def test_a_two_row_terminal_keeps_the_last_pinned_row(inline: bool) -> None:
+    screen = Screen(width=40, height=2, inline=inline)
+    screen.surface.paint(ROWS)
+    assert 'FOOTER' in screen.lines()
+    assert KEYS_ON in screen.terminal.getvalue()
+    start = len(screen.terminal.getvalue())
+    screen.surface.paint(ROWS)
+    assert screen.terminal.getvalue()[start:] == '', 'an unchanged panel is not painted again'
+
+
+def test_a_shorter_terminal_moves_the_inline_panel_without_erasing_earlier_output() -> None:
+    """Rows pushed off the top are not where a count would erase from."""
+    screen = Screen(width=40, height=10, inline=True)
+    screen.terminal.write(''.join(f'shell {index}\r\n' for index in range(5)))
+    screen.surface.paint(ROWS)
+    assert screen.lines()[:5] == [f'shell {index}' for index in range(5)]
+    screen.terminal.resize(width=40, height=8)
+    screen.surface.paint(ROWS)
+    assert screen.terminal.main is not None
+    assert [''.join(row).rstrip() for row in screen.terminal.main[0]][:5] == [f'shell {index}' for index in range(5)]
+
+
+def test_clearing_the_inline_panel_clears_earlier_output_on_screen() -> None:
+    """Ctrl+L and `/clear` leave a clean screen, as on the alternate one."""
+    screen = Screen(width=40, height=10, inline=True)
+    screen.terminal.write('$ clai2\r\n')
+    screen.surface.paint(ROWS)
+    screen.write('answer\n')
+    screen.surface.clear()
+    screen.surface.paint(ROWS)
+    assert not screen.terminal.alternate
+    assert screen.lines() == ['', *ROWS, *[''] * 5]
+    screen.write('after\n')
+    assert screen.lines()[:3] == ['after', '', 'TOP']
 
 
 def test_an_empty_transcript_view_has_one_unjoined_row_boundary() -> None:

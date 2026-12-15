@@ -63,30 +63,41 @@ class CodexProviderHold:
 
     def __init__(self, providers: 'dict[str, OpenAICodexProvider]') -> None:
         self.providers = providers
-        self._stack = AsyncExitStack()
-        self._held: set[OpenAICodexProvider] = set()
+        self._held: dict[OpenAICodexProvider, AsyncExitStack] = {}
         self._lock = Lock()
 
     async def hold(self, provider: 'OpenAICodexProvider') -> 'OpenAICodexProvider':
-        """Enter `provider` once on this stack, leaving it open until `aclose`."""
+        """Enter `provider` once while it is cached, leaving it open until `release` or `aclose`."""
         async with self._lock:
-            if provider not in self._held:
-                await self._stack.enter_async_context(provider)
-                self._held.add(provider)
+            if provider in self.providers.values():
+                await self._enter(provider)
         return provider
+
+    async def release(self, provider: 'OpenAICodexProvider') -> None:
+        """Drop the hold on `provider`, closing it once nothing else has it entered, even if it was never held."""
+        with CancelScope(shield=True):
+            async with self._lock:
+                await self._enter(provider)
+                await self._held.pop(provider).aclose()
 
     async def aclose(self) -> None:
         """Close every held provider and any cached provider created synchronously without being entered."""
         with CancelScope(shield=True):
-            async with self._lock:
+            async with self._lock, AsyncExitStack() as stack:
                 try:
                     for provider in self.providers.values():
-                        if provider not in self._held:
-                            await self._stack.enter_async_context(provider)
+                        await self._enter(provider)
                 finally:
                     self.providers.clear()
+                    for held in self._held.values():
+                        stack.push_async_callback(held.aclose)
                     self._held.clear()
-                    await self._stack.aclose()
+
+    async def _enter(self, provider: 'OpenAICodexProvider') -> None:
+        if provider not in self._held:
+            stack = AsyncExitStack()
+            await stack.enter_async_context(provider)
+            self._held[provider] = stack
 
     async def __aenter__(self) -> Self:
         return self
@@ -113,14 +124,21 @@ class ModelResolver:
     codex_providers: 'dict[str, OpenAICodexProvider]' = field(default_factory=dict[str, 'OpenAICodexProvider'])
     """The native Codex provider per account, which the process's sessions share; sign-ins prompt on `console`."""
     hold_codex_provider: 'Callable[[OpenAICodexProvider], Awaitable[OpenAICodexProvider]] | None' = None
-    """Hold one entry on a cached Codex provider for the owning process's lifetime."""
+    """Hold one entry on a cached Codex provider until it is released or the process closes."""
+    release_codex_provider: 'Callable[[OpenAICodexProvider], Awaitable[None]] | None' = None
+    """Release a dropped Codex provider's hold, closing it."""
     _auth: 'CodexAuth | None' = None
 
     def codex_auth(self) -> 'CodexAuth':
         if self._auth is None:
             from pydantic_ai_pax.auth import CodexAuth
 
-            self._auth = CodexAuth(self.console, providers=self.codex_providers, hold=self.hold_codex_provider)
+            self._auth = CodexAuth(
+                self.console,
+                providers=self.codex_providers,
+                hold=self.hold_codex_provider,
+                release=self.release_codex_provider,
+            )
         return self._auth
 
     async def login(self, args: list[str], dialogs: Dialogs | None = None) -> str:

@@ -578,6 +578,10 @@ async def test_cannot_delete_saved_default_model(
     store = SettingsStore(tmp_path / 'config.db')
     store.set('model', 'saved:default')
     store.save_model_settings('saved:default', {'max_tokens': 5})
+    # The saved default's reason wins over the naming model's on the same model.
+    store.set('sessions.naming_model', 'saved:default')
+    store.add_model(name='system-one:nimble')
+    store.set('run.decision_model', 'system-one:nimble')
     context = CommandContext(
         settings=Settings(model=current),
         store=store,
@@ -588,6 +592,8 @@ async def test_cannot_delete_saved_default_model(
     assert await model_command(context, [], console=QUIET) == 'No changes.'
     output = capsys.readouterr().out
     assert 'saved:default (saved default)' in output
+    assert 'system-one:nimble (in use)' in output
+    assert 'sessions.naming_model uses this model' not in output
     assert 'This is your saved default model.' in output
     assert '/set model' in output
     assert 'Delete saved:default?' not in output
