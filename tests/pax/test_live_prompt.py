@@ -450,13 +450,12 @@ async def test_interrupt_and_transcript_keys_pass_a_pending_image_paste(
 ) -> None:
     """A slow clipboard read leaves the turn interruptible and the transcript scrollable; the interrupt drops the paste."""
     async with editor() as (live, _, _):
-        reading, release, returned = ThreadEvent(), ThreadEvent(), ThreadEvent()
+        image = BinaryContent(data=b'png', media_type='image/png')
+        release = ThreadEvent()
 
         def slow() -> list[BinaryContent]:
-            reading.set()
             assert release.wait(READINESS_WAIT_TIMEOUT), 'the event loop waited for the clipboard'
-            returned.set()
-            return [BinaryContent(data=b'png', media_type='image/png')]
+            return [image]
 
         scrolled: list[str] = []
 
@@ -467,28 +466,36 @@ async def test_interrupt_and_transcript_keys_pass_a_pending_image_paste(
         monkeypatch.setattr('pydantic_ai_pax.ui.prompt.live_prompt.clipboard_images', slow)
         started, done = anyio.Event(), anyio.Event()
 
+        async def operation() -> None:
+            started.set()
+            await anyio.sleep_forever()
+
         async def run() -> None:
-            assert not await live.interrupts.run(started.set() or anyio.sleep_forever())
+            assert not await live.interrupts.run(operation())
             done.set()
 
         try:
             async with anyio.create_task_group() as tasks:
                 tasks.start_soon(run)
                 await started.wait()
-                live.feed('ctrl-v')
-                live.feed('a', 'a')
-                live.feed('mouse', '\x1b[<64;1;1M')
+                # The held Ctrl+V starts a second paste as the held keys replay, which the interrupt drops too.
+                for typed in ('ctrl-v', 'a', 'ctrl-v', 'b', 'mouse'):
+                    live.feed(typed, typed)
                 assert scrolled == ['mouse']
-                await in_worker(reading.wait)
+                await anyio.wait_all_tasks_blocked()
                 live.feed(key)
+                assert live.buffer.text == 'ab'
+                # A paste started before the dropped ones finish keeps its keys until its own image is read.
+                live.feed('ctrl-v')
+                live.feed('c', 'c')
                 await done.wait()
+                await anyio.wait_all_tasks_blocked()
+                assert live.buffer.text == 'ab'
         finally:
             release.set()
-        await in_worker(returned.wait)
-        await anyio.wait_all_tasks_blocked()
-        assert live.buffer.text == 'a'
-        live.feed('b', 'b')
-        assert live.buffer.text == 'ab'
+        await _pasted(live)
+        text, images = live.images.resolve(live.buffer.text)
+        assert (text.replace(' ', ''), images) == ('abc', [image])
 
 
 async def test_empty_paste_reads_the_clipboard_image(monkeypatch: pytest.MonkeyPatch) -> None:

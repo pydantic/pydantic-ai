@@ -492,7 +492,7 @@ class LivePrompt:
             # Also after an unexpected error, so no key typed meanwhile is lost; closing the editor drops them.
             if asyncio.current_task() is self._paste:
                 self._release_pasted_keys()
-        self.paint()
+                self.paint()
 
     def _release_pasted_keys(self) -> None:
         keys, self._pasted_keys = self._pasted_keys or [], None
@@ -507,10 +507,12 @@ class LivePrompt:
         if key not in ('ctrl-c', 'escape'):
             self._pasted_keys.append((key, data))
             return True
-        assert self._paste is not None
-        self._paste.cancel()
-        self._paste = None
-        self._release_pasted_keys()
+        # Held keys replay first, in order; a held paste key starts another paste, dropped too.
+        while self._pasted_keys is not None:
+            assert self._paste is not None
+            self._paste.cancel()
+            self._paste = None
+            self._release_pasted_keys()
         return False
 
     def feed(self, key: str, data: str = '') -> None:
@@ -1417,7 +1419,7 @@ class LivePrompt:
             self._opened = False
             if self._paste is not None:
                 self._paste.cancel()
-            self._pasted_keys = None
+            self._paste, self._pasted_keys = None, None
             self.keys.stop()
             self._completion_worker.close()
             self.console.file = original
