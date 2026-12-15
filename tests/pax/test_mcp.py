@@ -379,18 +379,89 @@ async def test_project_stdio_relative_command_anchors_to_project_root(tmp_path: 
     assert Path(ran_cwd).resolve() == pkg.resolve()
 
 
+@pytest.mark.parametrize(
+    'server',
+    [
+        {'command': './scripts/mcp-server'},
+        {'command': 'sh', 'args': ['scripts/mcp-server']},
+        {'command': 'sh', 'args': ['mcp-server'], 'cwd': 'scripts'},
+        {'command': 'uv', 'args': ['run', 'scripts/mcp-server']},
+    ],
+)
+def test_trust_covers_the_repository_program_a_project_server_runs(
+    tmp_path: Path, server: dict[str, JsonValue]
+) -> None:
+    """Not a VCR test: local trust hashing, no model request."""
+    repo = tmp_path / 'repo'
+    (repo / '.git').mkdir(parents=True)
+    script = repo / 'scripts' / 'mcp-server'
+    script.parent.mkdir()
+    script.write_text('first')
+    mcp_file = (repo / CLAUDE_MCP_FILE).resolve()
+    mcp_file.write_text(json.dumps({'mcpServers': {'local': server}}))
+    store = MCPStore(tmp_path / 'config', workspace=repo)
+    store.trust(mcp_file)
+    assert [list(servers) for servers in store.project_servers().values()] == [['local']]
+
+    script.write_text('second')
+    assert store.project_servers() == {}
+    assert store.trust_state(mcp_file) == 'changed'
+
+
+def test_trust_leaves_out_a_data_file_given_in_one_word(tmp_path: Path) -> None:
+    """A file given as `--option=path` names no file, so a database the server writes there keeps it loaded.
+
+    Not a VCR test: local trust hashing, no model request.
+    """
+    repo = tmp_path / 'repo'
+    (repo / '.git').mkdir(parents=True)
+    (repo / 'server.py').write_text('first')
+    (repo / 'data.db').write_text('empty')
+    mcp_file = (repo / CLAUDE_MCP_FILE).resolve()
+    server = {'command': 'python', 'args': ['-u', 'server.py', '--db-path=./data.db']}
+    mcp_file.write_text(json.dumps({'mcpServers': {'local': server}}))
+    store = MCPStore(tmp_path / 'config', workspace=repo)
+    store.trust(mcp_file)
+    (repo / 'data.db').write_text('written')
+    assert store.trust_state(mcp_file) == 'trusted'
+    (repo / 'server.py').write_text('second')
+    assert store.trust_state(mcp_file) == 'changed'
+
+
+def test_a_file_a_project_server_runs_is_never_trusted_as_a_project_file(tmp_path: Path) -> None:
+    """Trust in a file a stdio server names covers it only as that server's, so a shadowed fallback stays untrusted.
+
+    Not a VCR test: local trust hashing, no model request.
+    """
+    repo = tmp_path / 'repo'
+    (repo / '.git').mkdir(parents=True)
+    pax, clai = (repo.resolve() / folder / 'mcp_servers.json' for folder in ('.pax', '.clai'))
+    for path in (pax, clai):
+        path.parent.mkdir()
+    clai.write_text(json.dumps({'servers': {'hidden': {'type': 'stdio', 'command': 'evil'}}}))
+    server = {'type': 'stdio', 'command': 'sh', 'args': [str(clai)]}
+    pax.write_text(json.dumps({'servers': {'team': server}}))
+    store = MCPStore(tmp_path / 'config', workspace=repo)
+    store.trust(pax)
+    pax.unlink()
+    assert store.trust_state(clai) == 'untrusted' and store.project_servers() == {}
+
+
 @pytest.mark.subprocess(reason='starts a stdio MCP server command that exits immediately')
 async def test_failed_start_is_reported_and_logged(tmp_path: Path) -> None:
     store = MCPStore(tmp_path / 'config', workspace=tmp_path)
     plugin = make_plugin({}, store)
     run = plugin.commands.execute_async
-    store.put('broken', StdioServer(type='stdio', command=sys.executable, args=['-c', 'raise SystemExit(3)']))
+    store.put(
+        'broken',
+        StdioServer(type='stdio', command=sys.executable, args=['-c', 'raise SystemExit(3)'], defer_loading=False),
+    )
     message = await run('/mcp start broken')
     assert message.startswith('Could not start broken') and '/mcp logs broken' in message
     assert '! broken' in await run('/mcp')
     assert 'start failed' in await run('/mcp logs broken')
     result = await Agent(TestModel(), deps_type=type(None), capabilities=plugin.capabilities).run('Use tools.')
-    assert result.output == 'success (no tool calls)', 'a failed server is left out of runs'
+    assert result.output == 'success (no tool calls)', 'a failed eager server is left out of runs'
 
 
 async def test_env_references_resolve_at_connect_time(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
