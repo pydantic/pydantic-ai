@@ -242,7 +242,13 @@ place; a capability function that supplies none leaves the launch directory in
 use. Commands get Pax's environment minus LLM provider API keys. To keep the
 file tools inside the launch directory, set **Unrestricted filesystem** to
 `false` in `/plugins configure coder`. Shell commands are not restricted either
-way.
+way. `R` on a row of that menu restores the launch's built-in value (here `true`), not the
+setting's own default.
+
+**Instructions** in the same menu adds your own guidance after Pax's coding
+instructions (`instructions`). Enter opens a multi-line editor (your `$EDITOR` in
+the terminal, a text area in the web UI); the row shows the first line followed by
+` …`, and saving empty text removes them.
 
 ### Verifying edits
 
@@ -649,8 +655,7 @@ run right away instead of queueing:
 - Menus and pickers (typed without further arguments): `/set`, `/settings`,
   `/system-prompt`, `/model`, `/model add`, `/model decision`, `/model settings`,
   `/model chains`, `/accounts`, `/tasks`, `/keys`, `/login`, `/resume`,
-  `/auto-compact`, and the `/google-workspace`, `/grain`, and `/pylon` settings
-  menus.
+  `/auto-compact`, and the `/google-workspace` settings menu.
 - Read-only status commands: `/help` (with or without arguments), `/usage`,
   `/cost`, `/forks`, `/cd`, `/workspace`, `/trust`, `/project` (and
   `/project list`), `/workspaces` (and `/workspaces list`), and bare sign-in
@@ -3330,7 +3335,8 @@ history is preserved and running tasks keep their original snapshot.
 
 Saved Coder declarations that omit `sub_agents` still default to `false`. Enable
 `sub_agents` in `/plugins configure coder` to opt in, or use `/plugins remove coder`
-to restore the stock declaration. Explicit `false` remains an opt-out. Custom agents
+to restore the stock declaration. `R` on the **Sub-agents** row restores this launch's
+built-in value: `true` in the CLI. Explicit `false` remains an opt-out. Custom agents
 are not rebuilt and must bind delegation and its accompanying capabilities themselves.
 
 #### Managed tasks in the interactive stock CLI
@@ -3440,7 +3446,7 @@ settings they cannot read while preserving them for the next compatible build.
 Pax loads custom agents from disk, in Claude Markdown (`*.md`) or Codex TOML
 (`*.toml`) format. Choose folders in `/plugins configure coder` under
 **Agent folders**. The list saves each change immediately; no JSON editing is
-needed. These folders contain sub-agent definitions, not files for code search.
+needed. `R` on the row restores the built-in `["agents"]`. These folders contain sub-agent definitions, not files for code search.
 
 - **Add directory path** (`a`) accepts one local directory. An unprefixed
   directory name is saved as a path, so entering `agents` here means
@@ -3534,7 +3540,7 @@ already in the background remain owned by the session.
 Supplied agents keep their existing delegation behavior. The managed task UI is
 not installed on them or on headless invocations; a headless stock run still has
 the task tools, and waits for its background children's reports before it ends.
-Turn off `task_control` in `/plugins configure coder` to keep `delegate_task`
+Turn off **Task control** (`task_control`) in `/plugins configure coder` to keep `delegate_task`
 without the task tools or background delegation. The setting is tagged
 `coder-task-control`, so a Pax build without it ignores a saved value instead
 of failing to load `coder`. Saved Coder `sub_agents: false`

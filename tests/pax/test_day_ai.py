@@ -345,6 +345,17 @@ async def test_day_ai_login_signs_in_and_the_next_run_connects_without_a_reload(
     await shell.loader.close('exit')
 
 
+async def test_day_ai_status_reports_the_key_in_key_mode(tmp_path: Path) -> None:
+    shell = Shell(tmp_path, terminal=False, settings={'auth': {'name': 'WORK_DAY_AI'}})
+    await shell.loader.enable('day_ai')
+    assert await shell.commands.execute_async('/day-ai') == (
+        f'Day AI uses WORK_DAY_AI, which is missing from /keys, so runs fail. {day_ai.SETUP}'
+    )
+    api_keys.save_key(name='WORK_DAY_AI', value='saved')
+    assert await shell.commands.execute_async('/day-ai status') == 'Day AI uses WORK_DAY_AI from /keys.'
+    await shell.loader.close('exit')
+
+
 async def test_choosing_the_browser_when_already_signed_in_does_not_open_it(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -514,7 +525,7 @@ async def test_the_sign_in_action_signs_in_through_the_dialogs_it_is_given(tmp_p
         'choose',
         'Choose Sign-in',
         AUTH_OPTIONS,
-        'GONE',
+        'key',
     )
     assert (wait.kind, wait.title) == ('wait', 'Signing in to Day AI')
     assert shell.saved() == {'auth': 'oauth', 'include_instructions': True}

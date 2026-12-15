@@ -170,7 +170,7 @@ _KEY_CONSUMERS = {
     'vllm': '/model add',
     'openrouter': '/model add',
     'google-workspace': '/google-workspace',
-    'pylon': '/pylon',
+    'pylon': '/pylon key',
     'ordinal': '/ordinal',
     'notion': '/plugins configure notion',
     'slack': '/plugins configure slack',

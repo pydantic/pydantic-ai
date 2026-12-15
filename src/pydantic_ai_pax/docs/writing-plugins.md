@@ -1242,6 +1242,11 @@ or the default `config.db`). A host built outside the shell has `None` unless it
 supplies `settings_database=`. Process-scoped plugins see the same path in every
 session; it does not follow `host.live.current()`.
 
+`host.default_settings` holds the settings of Pax's built-in declaration with this plugin's id, when its
+factory matches the loaded one: `DEFAULT_PLUGINS`' for custom launchers, `STOCK_PLUGINS`' for the CLI. It is
+never a repository's `.pax/settings.json` declaration, and it is empty for every other plugin. A settings menu can
+reset a row to it rather than to the model's default, as `coder`'s does.
+
 `host.workspace` is the directory the session works in: where its runs' file and
 shell tools work, and where its `AGENTS.md`, skills, `.pax/settings.json`, and MCP
 project files are read. Never read `Path.cwd()` or call `os.chdir`: Pax does not
