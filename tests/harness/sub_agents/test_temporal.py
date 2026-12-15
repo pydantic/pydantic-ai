@@ -29,7 +29,7 @@ except ImportError:  # pragma: lax no cover
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import SetToolMetadata
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart, ToolReturnPart, UserPromptPart
-from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
+from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.usage import RunUsage, UsageLimits
 from pydantic_ai_harness.sub_agents import DynamicAgents, SubAgent, SubAgents, TaskControl
 from tests.harness.sub_agents._background import (
@@ -444,11 +444,7 @@ def _unbounded_children() -> SubAgents[None]:
         calls = sum(isinstance(part, ToolCallPart) for message in messages for part in message.parts)
         return ModelResponse(parts=[ToolCallPart('work', tool_call_id=f'work_{calls}')])
 
-    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls]:
-        calls = sum(isinstance(part, ToolCallPart) for message in messages for part in message.parts)
-        yield {0: DeltaToolCall(name='work', json_args='{}', tool_call_id=f'work_{calls}')}
-
-    child = Agent(FunctionModel(respond, stream_function=stream), name='worker')
+    child = Agent(FunctionModel(respond), name='worker')
 
     @child.tool_plain
     def work() -> str:
