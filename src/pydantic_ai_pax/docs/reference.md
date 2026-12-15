@@ -2065,7 +2065,7 @@ tool side effects cannot be undone.
 ### Rewinding a conversation
 
 Between turns, press Esc twice within half a second to open **Rewind conversation**.
-Use Up/Down to choose an earlier prompt, then Enter to rewind. The newest prompt
+Use Up/Down to choose an earlier prompt, or press `/` to search them, then Enter to rewind. The newest prompt
 is selected first. Esc or Ctrl+C closes the menu without changing your draft or
 conversation. An empty conversation shows a disabled placeholder.
 
@@ -3801,7 +3801,8 @@ The browser follows Code Puppy's project/session design:
   recent, message-count, and token-count sorting. `m` loads another 200 summaries.
 - `r` sets a manual title, which the namer will not overwrite. `d` asks for
   confirmation before deletion. The active session cannot be deleted.
-- Esc goes back; Ctrl+C closes. Narrow screens show one focused pane at a time.
+- Esc goes back, and from a transcript keeps the search; Ctrl+C closes. The footer drops the
+  hints that do not fit but keeps the one that closes. Narrow screens show one focused pane at a time.
 - Selecting a session from another directory resumes immediately, without
   confirmation. It does not change directories or move the saved conversation out
   of its original project group. A Claude Code or Codex session is the exception: it
