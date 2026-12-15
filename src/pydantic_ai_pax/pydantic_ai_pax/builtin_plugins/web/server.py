@@ -12,8 +12,6 @@ import uvicorn
 
 from pydantic_ai_pax.builtin_plugins.web.app import ASGIApp
 
-"""Addresses that only this machine reaches."""
-
 
 class _Server(uvicorn.Server):
     """A uvicorn server that leaves Pax's Ctrl+C handling alone."""

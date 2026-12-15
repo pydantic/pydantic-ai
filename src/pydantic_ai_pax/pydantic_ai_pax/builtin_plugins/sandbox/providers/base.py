@@ -184,14 +184,16 @@ def github_secret_name() -> str:
     return f'{SECRET_PREFIX}{uuid.uuid4().hex.upper()}'
 
 
-async def verify_github_stand_in(backend: SandboxBackend, variable: str, github: GitHubCredential, title: str) -> str:
+async def verify_github_stand_in(
+    backend: SandboxBackend, variable: str, github: GitHubCredential, title: str, sandbox: str = 'sandbox'
+) -> str:
     """The stand-in the provider's proxy put in the sandbox's `variable` for `github.token`.
 
     Raises if it put nothing there, or the token itself, which would then sit in every command's environment.
     """
     stand_in = (await backend.run(['printenv', variable])).stdout.strip()
     if not stand_in or stand_in == github.token:
-        raise RuntimeError(f'{title} did not give the sandbox a stand-in for the GitHub token')
+        raise RuntimeError(f'{title} did not give the {sandbox} a stand-in for the GitHub token')
     return stand_in
 
 
@@ -229,11 +231,11 @@ class ClientProvider(ABC, Generic[ClientT]):
     async def _rollback(
         self, client: ClientT, backend: SandboxBackend | None, *first: Callable[[], Awaitable[object]] | None
     ) -> None:
-        """Undo a failed `create`: `first`, then delete the sandbox `backend` recorded, if any, then close `client`."""
-        ref = None
-        if backend is not None:
-            self._clients.pop(backend, None)
-            ref = backend.ref
+        """Undo a failed `create`: `first`, then delete the sandbox `backend` recorded, if any, then close `client`.
+
+        A secret holding the GitHub token goes in `first`, so it goes even if deleting the sandbox fails.
+        """
+        ref = None if backend is None else backend.ref
         await undo(*first, None if ref is None else partial(self._destroy, client, ref), partial(self._aclose, client))
 
     async def close(self, backend: SandboxBackend) -> None:

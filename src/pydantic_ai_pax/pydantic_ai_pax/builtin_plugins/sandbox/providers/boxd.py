@@ -82,10 +82,9 @@ class BoxdProvider(ClientProvider['boxd.AsyncBoxd']):
             backend = self._backend(client, secrets=None if secret is None else [secret], desktop=desktop)
             machine = await backend.get_sandbox()
             if github is not None and secret is not None:
-                stand_in = await verify_github_stand_in(backend, secret, github, self.title)
+                stand_in = await verify_github_stand_in(backend, secret, github, self.title, 'machine')
                 await client.machines.update_spec(machine.id, {'env': {'GH_TOKEN': stand_in}})
         except BaseException:
-            # The secret, which holds the token, first, so it goes even if deleting the machine fails.
             await self._rollback(
                 client, backend, None if secret is None else partial(client.secrets.delete, secret, scope=_SCOPE)
             )

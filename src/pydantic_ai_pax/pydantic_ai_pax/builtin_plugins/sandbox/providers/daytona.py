@@ -105,7 +105,6 @@ class DaytonaProvider(ClientProvider['daytona.AsyncDaytona']):
                 # `set_labels` replaces them all, so the harness's own label is kept.
                 await sandbox.set_labels({**sandbox.labels, SECRET_LABEL: secret.id})
         except BaseException:
-            # The secret, which holds the token, first, so it goes even if deleting the sandbox fails.
             await self._rollback(
                 client, backend, None if secret is None else partial(_delete_secret, client, secret.id)
             )

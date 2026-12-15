@@ -1722,7 +1722,7 @@ class TestBoxd:
             monkeypatch.setenv('PAX_GITHUB_' + '0' * 32, 'gho_x')
             raised = RuntimeError
         provider = boxd_provider.BoxdProvider(working_dir=str(tmp_path / 'workspace'))
-        with pytest.raises(raised):
+        with pytest.raises(raised, match=None if raised is not RuntimeError else 'did not give the machine a stand-in'):
             await provider.create(github=GitHubCredential(login='Ada', token='gho_x'))
         assert account.secrets == {}
         assert all(machine.status == 'destroyed' for machine in fake.machines.values())
