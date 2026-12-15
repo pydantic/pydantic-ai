@@ -801,16 +801,16 @@ else the script written right after a shell, Python, Node, Ruby, Perl, PHP,
 PowerShell or Lua program, as in `["sh", "scripts/guard.sh"]`, then runs from a
 private copy of the bytes checked, made with the rest of its folder and its
 subfolders (keep a pinned script in a small folder of its own) unless that is
-the session's folder or one above it, such as the project's top folder. Pinning holds or refuses: a pinned command does not
-run, refused like a changed file, when it has no such program or script, as
-with an option before its script (`["bash", "-e", "guard.sh"]`; use `set -e`
-inside instead), or when its program or script is a symlink. The copies are in
-Pax's state folder under `hooks/`, removed once the command ends; one left by a
-Pax that was killed mid-run can be deleted. A pinned script's `$0` or
-`__file__` is its copy's path, so a script that finds the project or a
-top-level sibling from its own path, or a program that finds files beside it,
-such as `.venv/bin/python`, breaks when pinned. Nor does the approval cover a
-program outside the project,
+the session's folder or one above it, such as the project's top folder. Pinning
+holds or refuses: a pinned command does not run, refused like a changed file,
+when it has no such program or script, as with an option before its script
+(`["bash", "-e", "guard.sh"]`; use `set -e` inside instead), or when its program
+or script is a symlink. The copies are in Pax's state folder under `hooks/`,
+removed once the command ends; one left by a Pax that was killed mid-run can be
+deleted. A pinned script's `$0` or `__file__` is its copy's path, so a script
+that finds the project or a top-level sibling from its own path, or a program
+that finds files beside it, such as `.venv/bin/python`, breaks when pinned. Nor
+does the approval cover a program outside the project,
 such as `sh` or `/usr/bin/python3`, a file such a program reads without naming
 it, such as a module it imports, or a path a shell string builds at run time. A
 table cannot be approved while one of its programs is missing or unreadable. Pax remembers one approved project table at a time, and

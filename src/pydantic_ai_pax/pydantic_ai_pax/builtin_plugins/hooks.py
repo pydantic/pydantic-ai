@@ -148,7 +148,7 @@ async def _run(command: str | list[str], *, cwd: Path, stdin: IO[bytes], stderr:
 
 
 def _batch_refusal(command: HookCommand, argv: str | list[str], args: Mapping[str, object]) -> str | None:
-    """Why a `.bat` or `.cmd` program, or `cmd` itself, on Windows cannot take a value filled into `argv`, if it cannot."""
+    """Why a `.bat` or `.cmd` program, or `cmd` itself, cannot take a value filled into `argv` on Windows, if so."""
     # Windows drops trailing dots and spaces from a file name.
     base = '' if isinstance(argv, str) else ntpath.basename(argv[0].rstrip('. ')).lower()
     if sys.platform != 'win32' or not (ntpath.splitext(base)[1] in ('.bat', '.cmd') or base in ('cmd', 'cmd.exe')):
@@ -176,8 +176,9 @@ def _changed(path: Path) -> _Refused:
 def _copy(file: Path, contents: bytes, cwd: Path, copies: Path) -> Path:
     """`file` with `contents` in `copies`, with the rest of its folder so a sibling it imports or sources is there.
 
-    A file in the session's folder `cwd`, or a folder above it, is copied alone, as that folder is the whole project. The copied folder is made
-    writable, so it takes the file and can be removed, and its relative symlinks point where the originals do.
+    A file in the session's folder `cwd`, or a folder above it, is copied alone, as that folder is the whole project.
+    The copied folder is made writable, so it takes the file and can be removed, and its relative symlinks point where
+    the originals do.
     """
     folder = Path(os.path.normpath(file.parent))
     copies.mkdir(mode=0o700, parents=True)
