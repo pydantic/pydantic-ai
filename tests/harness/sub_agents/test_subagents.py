@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterable
-from dataclasses import dataclass, field
+from collections.abc import AsyncIterable, Callable
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Literal
 
@@ -16,10 +16,19 @@ from pydantic_ai.capabilities import (
     AbstractCapability,
     BatchModelRequests,
     HandleDeferredToolCalls,
+    Hooks,
     LocalWorkspace,
+    PrepareTools,
     WrapperCapability,
 )
-from pydantic_ai.exceptions import ModelAPIError, ModelRetry, UnexpectedModelBehavior, UsageLimitExceeded, UserError
+from pydantic_ai.exceptions import (
+    ApprovalRequired,
+    ModelAPIError,
+    ModelRetry,
+    UnexpectedModelBehavior,
+    UsageLimitExceeded,
+    UserError,
+)
 from pydantic_ai.messages import (
     AgentStreamEvent,
     ModelMessage,
@@ -32,7 +41,7 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
-from pydantic_ai.tools import AgentDepsT, RunContext
+from pydantic_ai.tools import AgentDepsT, RunContext, ToolDefinition
 from pydantic_ai.toolsets import FunctionToolset
 from pydantic_ai.usage import RunUsage, UsageLimits
 from pydantic_ai.workspaces import (
@@ -45,7 +54,15 @@ from pydantic_ai.workspaces import (
 )
 from pydantic_ai_harness import DenyUnanswered, HarnessDeprecationWarning
 from pydantic_ai_harness.deny_unanswered import DEFAULT_QUESTION_MESSAGE
-from pydantic_ai_harness.sub_agents import ModelOption, SubAgent, SubAgents, SubAgentToolset
+from pydantic_ai_harness.permissions import PermissionRule, Permissions
+from pydantic_ai_harness.sub_agents import (
+    ModelOption,
+    SubAgent,
+    SubAgents,
+    SubAgentToolset,
+    delegated_requests,
+    delegated_results,
+)
 
 from ...batch_utils import FAST_BATCH_SETTINGS, SlowBatchTestModel
 from .._deferred_tools import asking_agent, deferring_agent, pending_agent
@@ -1488,3 +1505,169 @@ class TestIncludeSelf:
         assert isinstance(merged, SubAgents)
         assert merged.include_self
         assert '- self: ' in str(merged.get_instructions())
+
+
+def _ask_permission() -> AbstractCapability[object]:
+    return Permissions(rules=[PermissionRule('ask', tools=['gated'])])
+
+
+def _hook_requires_approval() -> AbstractCapability[object]:
+    hooks = Hooks[object]()
+
+    @hooks.on.before_tool_execute
+    async def _gate(
+        ctx: RunContext[object], *, call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, Any]
+    ) -> dict[str, Any]:
+        if tool_def.name == 'gated' and not ctx.tool_call_approved:
+            raise ApprovalRequired
+        return args
+
+    return hooks
+
+
+def _prepare_marks_unapproved() -> AbstractCapability[object]:
+    async def _mark(ctx: RunContext[object], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
+        return [
+            replace(tool_def, kind='unapproved') if tool_def.name == 'gated' else tool_def for tool_def in tool_defs
+        ]
+
+    return PrepareTools(_mark)
+
+
+_APPROVAL_CAPABILITIES = [
+    pytest.param(_ask_permission, id='permissions'),
+    pytest.param(_hook_requires_approval, id='hooks'),
+    pytest.param(_prepare_marks_unapproved, id='prepare_tools'),
+]
+
+
+def _calls_gated_once(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    """A child model that calls the inherited `gated` tool, then replies with the tool's result."""
+    for part in messages[-1].parts:
+        if isinstance(part, ToolReturnPart):
+            return ModelResponse(parts=[TextPart(f'child saw: {part.content}')])
+    return ModelResponse(parts=[ToolCallPart('gated', {'x': 'child'}, tool_call_id='g1')])
+
+
+class TestInheritToolsApprovals:
+    """With `inherit_tools`, approvals the parent's capabilities require for its tools also apply in the child."""
+
+    @staticmethod
+    def _parent(
+        approval: Callable[[], AbstractCapability[object]],
+        child: Agent[object, Any],
+        ran: list[str],
+        *,
+        forward: bool,
+    ) -> Agent[object, str | DeferredToolRequests]:
+        with pytest.warns(HarnessDeprecationWarning, match='inherit_tools'):
+            sub_agents: SubAgents[object] = SubAgents(
+                agents=[SubAgent(child)], inherit_tools=True, forward_deferred_calls=forward
+            )
+        parent: Agent[object, str | DeferredToolRequests] = Agent(
+            _delegate_then_finish(child.name or ''),
+            output_type=[str, DeferredToolRequests],
+            capabilities=[approval(), sub_agents],
+        )
+
+        @parent.tool_plain
+        def gated(x: str) -> str:
+            ran.append(x)
+            return 'gated ran'
+
+        return parent
+
+    @pytest.mark.parametrize('approval', _APPROVAL_CAPABILITIES)
+    async def test_forwarded_to_the_parent_and_runs_once_approved(
+        self, approval: Callable[[], AbstractCapability[object]]
+    ) -> None:
+        ran: list[str] = []
+        child = Agent(FunctionModel(_calls_gated_once), name='helper', output_type=[str, DeferredToolRequests])
+        parent = self._parent(approval, child, ran, forward=True)
+
+        first = await parent.run('go')
+        assert isinstance(first.output, DeferredToolRequests)
+        flat = delegated_requests(first.output)
+        assert [(call.tool_name, call.tool_call_id) for call in flat.approvals] == [('gated', 'c1:g1')]
+        assert ran == []
+
+        second = await parent.run(
+            message_history=first.all_messages(),
+            deferred_tool_results=delegated_results(first.output, flat.build_results(approve_all=True)),
+        )
+        assert second.output == 'all done'
+        assert ran == ['child']
+        assert _delegate_returns(second) == ['child saw: gated ran']
+
+    @pytest.mark.parametrize('approval', _APPROVAL_CAPABILITIES)
+    async def test_refused_without_forwarding(self, approval: Callable[[], AbstractCapability[object]]) -> None:
+        ran: list[str] = []
+        child = Agent(FunctionModel(_calls_gated_once), name='helper', output_type=[str, DeferredToolRequests])
+        parent = self._parent(approval, child, ran, forward=False)
+
+        result = await parent.run('go')
+        assert result.output == 'all done'
+        assert ran == []
+        [returned] = _delegate_returns(result)
+        assert returned.startswith("Sub-agent 'helper' ended with `DeferredToolRequests`")
+
+    @pytest.mark.parametrize('approval', _APPROVAL_CAPABILITIES)
+    async def test_child_without_deferred_output_does_not_run_the_tool(
+        self, approval: Callable[[], AbstractCapability[object]]
+    ) -> None:
+        ran: list[str] = []
+        child = Agent(FunctionModel(_calls_gated_once), name='helper')
+        parent = self._parent(approval, child, ran, forward=True)
+
+        with pytest.raises(UserError, match='`DeferredToolRequests` is not among output types'):
+            await parent.run('go')
+        assert ran == []
+
+    async def test_ungated_tool_runs_and_counts_once(self) -> None:
+        ran: list[str] = []
+        child = Agent(FunctionModel(_calls_gated_once), name='helper')
+        with pytest.warns(HarnessDeprecationWarning, match='inherit_tools'):
+            sub_agents: SubAgents[object] = SubAgents(agents=[SubAgent(child)], inherit_tools=True)
+        parent: Agent[object, str] = Agent(_delegate_then_finish('helper'), capabilities=[sub_agents])
+
+        @parent.tool_plain
+        def gated(x: str) -> str:
+            ran.append(x)
+            return 'gated ran'
+
+        result = await parent.run('go')
+        assert result.output == 'all done'
+        assert ran == ['child']
+        assert _delegate_returns(result) == ['child saw: gated ran']
+        # The delegation and the inherited call, each counted once.
+        assert result.usage.tool_calls == 2
+
+    async def test_tools_the_parent_hides_are_not_inherited(self) -> None:
+        offered: list[str] = []
+
+        def worker_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            offered.extend(tool.name for tool in info.function_tools)
+            return ModelResponse(parts=[TextPart('sub done')])
+
+        async def _hide(ctx: RunContext[object], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
+            return [tool_def for tool_def in tool_defs if tool_def.name != 'hidden']
+
+        worker = Agent(FunctionModel(worker_fn), name='worker')
+        with pytest.warns(HarnessDeprecationWarning, match='inherit_tools'):
+            sub_agents: SubAgents[object] = SubAgents(agents=[SubAgent(worker)], inherit_tools=True)
+        parent: Agent[object, str] = Agent(
+            _delegate_then_finish('worker'), capabilities=[PrepareTools(_hide), sub_agents]
+        )
+
+        @parent.tool_plain
+        def shown() -> str:
+            return 'S'  # pragma: no cover - listed but not called in this test
+
+        @parent.tool_plain
+        def hidden() -> str:
+            return 'H'  # pragma: no cover - never offered to the sub-agent
+
+        result = await parent.run('go')
+        assert result.output == 'all done'
+        assert 'shown' in offered
+        assert 'hidden' not in offered
