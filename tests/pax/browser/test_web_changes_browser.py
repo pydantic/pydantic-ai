@@ -146,6 +146,14 @@ async def test_changes_panel_lists_the_files_of_two_turns(page: Page, changes_ui
     await expect(docstring).to_have_count(1)
     await expect(docstring).to_contain_text('"""Say hello."""')
 
+    # Folded by hand in one scope, a file follows its size again in another.
+    head = panel.locator('.changes-file-head').filter(has_text='a.py')
+    await head.click()
+    await expect(head).to_have_attribute('aria-expanded', 'false')
+    await panel.get_by_role('tab', name='This session').click()
+    await expect(files).to_have_text(['Aa.py+3 −0', 'Ab.py+2 −0', 'Ac.py+2 −0'])
+    await expect(head).to_have_attribute('aria-expanded', 'true')
+
     # Past the most one answer lists, the rest are counted, not listed.
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(changes_module, 'MAX_FILES', 1)
