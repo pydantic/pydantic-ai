@@ -4,6 +4,7 @@ The built-in `google_workspace` plugin: Google's hosted Workspace MCP servers, t
 """
 
 from collections.abc import Sequence
+from dataclasses import replace
 from typing import Generic, get_args
 
 from anyio import to_thread
@@ -20,7 +21,7 @@ from pydantic_ai_pax.plugins import DepsT, Plugin, PluginHost, SessionStart
 from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, ModelFieldSource, Option, SettingsMenu
 
 TOKEN_LABEL = 'GOOGLE_ACCESS_TOKEN'
-"""The `/keys` name used until `/google_workspace` picks another; a label, not an environment variable."""
+"""The `/keys` name used until `/google-workspace` picks another; a label, not an environment variable."""
 
 ACCOUNT = 'google-workspace'
 """Credential-store account holding the chosen key's name, never its value."""
@@ -46,7 +47,7 @@ class GoogleWorkspaceSettings(BaseModel):
 
 
 _KEY_SLOT = builtin_key_slot(
-    ACCOUNT, default_name=TOKEN_LABEL, service='Google Workspace', setup='Run /google_workspace again.'
+    ACCOUNT, default_name=TOKEN_LABEL, service='Google Workspace', setup='Run /google-workspace again.'
 )
 
 
@@ -65,7 +66,7 @@ def missing(name: str) -> str:
     """Explain how to supply the token, naming the key the plugin is looking for."""
     return (
         f'Google Workspace needs a Google OAuth access token in /keys as {name}. '
-        'Run /google_workspace to choose a saved key or enter one.'
+        'Run /google-workspace to choose a saved key or enter one.'
     )
 
 
@@ -94,7 +95,7 @@ _AT_LEAST_ONE = 'Google Workspace needs at least one product.'
 
 
 class SettingsSource(ModelFieldSource[GoogleWorkspaceSettings], Generic[DepsT]):
-    """The `/google_workspace` rows. Every edit is saved to the plugin declaration as it is made."""
+    """The `/google-workspace` rows. Every edit is saved to the plugin declaration as it is made."""
 
     title = 'Google Workspace'
 
@@ -153,8 +154,8 @@ class SettingsSource(ModelFieldSource[GoogleWorkspaceSettings], Generic[DepsT]):
         return super().current(row)
 
     def problem(self, row: FieldRow, text: str) -> str | None:
-        """Only the true/false rows take typed values, and their choices are fixed."""
-        return None if text in _BOOLEAN else 'Choose true or false.'
+        """The token and products are chosen through their actions; the other rows are checked by the model."""
+        return None if row.key in ('token', 'services') else super().problem(row, text)
 
     def apply(self, row: FieldRow, raw: str) -> str:
         """Save one true/false option."""
@@ -201,15 +202,15 @@ class SettingsSource(ModelFieldSource[GoogleWorkspaceSettings], Generic[DepsT]):
 
 
 class GoogleWorkspacePlugin(Plugin[GoogleWorkspaceSettings, DepsT]):
-    """Load without a token so `/google_workspace` is available to supply one; every run needs it."""
+    """Load without a token so `/google-workspace` is available to supply one; every run needs it."""
 
     def get_capabilities(self) -> Sequence[AgentCapability[DepsT]]:
-        def token(ctx: RunContext[DepsT]) -> str:
+        async def token(ctx: RunContext[DepsT]) -> str:
             # `GoogleWorkspace` drops the tools for a run whose token is empty; failing says why instead.
-            return access_token()
+            return await to_thread.run_sync(access_token)
 
         def workspace(ctx: RunContext[DepsT]) -> GoogleWorkspace[DepsT]:
-            # Built per run so `/google_workspace` edits apply to the next turn without a reload.
+            # Built per run so `/google-workspace` edits apply to the next turn without a reload.
             settings = self.current_settings()
             return GoogleWorkspace[DepsT](
                 # A fixed id, not the one derived from the products, so a loaded capability stays loaded
@@ -225,14 +226,15 @@ class GoogleWorkspacePlugin(Plugin[GoogleWorkspaceSettings, DepsT]):
         return (workspace,)
 
     def get_commands(self) -> Sequence[Command]:
-        return (
-            Command(
-                name='google_workspace',
-                description='Google Workspace settings: products, read-only tools, and the /keys token',
-                handler=self._command,
-                during_turn=True,
-            ),
+        command = Command.subcommands(
+            'google-workspace',
+            'Google Workspace settings: products, read-only tools, and the /keys token (/google-workspace status)',
+            {'status': lambda: to_thread.run_sync(_status, self.current_settings(), abandon_on_cancel=True)},
+            default=self.configure,
+            usage='Usage: /google-workspace [status] (bare opens the settings menu)',
+            during_turn=True,
         )
+        return (command, replace(command, name='google_workspace', description='Deprecated: use /google-workspace'))
 
     def settings_menu(self) -> SettingsMenu:
         source = SettingsSource(self.host)
@@ -242,11 +244,12 @@ class GoogleWorkspacePlugin(Plugin[GoogleWorkspaceSettings, DepsT]):
 
     async def on_session_start(self, event: SessionStart) -> None:
         try:
-            access_token()
+            await to_thread.run_sync(access_token, abandon_on_cancel=True)
         except UserError as exc:
             self.host.warn(str(exc))
 
-    async def _command(self, args: list[str]) -> str:
-        if args:
-            raise ValueError('Usage: /google_workspace (opens the settings menu)')
-        return await self.configure()
+
+def _status(settings: GoogleWorkspaceSettings) -> str:
+    name = load_connection().token.name
+    connection = f'Google Workspace uses {name} from /keys.' if name in load_keys() else missing(name)
+    return f'{connection} Products: {", ".join(settings.services)}; read-only tools {str(settings.read_only).lower()}.'

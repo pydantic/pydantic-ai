@@ -5,18 +5,18 @@ from __future__ import annotations
 import secrets
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Annotated, ClassVar, Literal, TypeAlias
+from typing import TYPE_CHECKING, Annotated, Literal, TypeAlias
 
 import anyio
 import pydantic_core
 from pydantic import Field, TypeAdapter
 
 from pydantic_ai import Agent
-from pydantic_ai._framing import second_model_prompt
 from pydantic_ai._utils import is_str_dict
-from pydantic_ai.capabilities import AbstractCapability, durable_operation
+from pydantic_ai.capabilities import AbstractCapability, DurableTraits, durable_operation
 from pydantic_ai.capabilities._internal_agent import parent_instrumentation
 from pydantic_ai.exceptions import UserError
+from pydantic_ai.framing import second_model_prompt
 from pydantic_ai.in_flight import InFlightRegistry, InFlightWork
 from pydantic_ai.messages import (
     CompactionPart,
@@ -259,8 +259,8 @@ class TrajectoryJudge(AbstractCapability[AgentDepsT]):
     """Optional observability callback invoked with each verdict after it is processed
     (after any steering has been enqueued)."""
 
-    _durable_operations_need_id: ClassVar[bool] = False
-    """An id-less judge binds no durable operation; `before_run` rejects it inside a workflow or flow instead."""
+    def durable_traits(self) -> DurableTraits:
+        return DurableTraits(operations_need_id=False)
 
     _judge: Agent[None, object] = field(init=False, repr=False, compare=False)
     _steps: int = field(default=0, init=False, repr=False, compare=False)

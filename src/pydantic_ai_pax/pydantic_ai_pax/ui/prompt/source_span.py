@@ -36,7 +36,7 @@ def _hidden_ranges(source: str) -> list[range]:
             end = -1 if closer in absent else scan.find(closer, at + 2)
             if end != -1:
                 hidden.append(range(at + 2, end))
-                skip_to = end
+                skip_to = end + 1
             else:
                 absent.add(closer)  # nothing later closes it either, so later openers skip the search
     return hidden

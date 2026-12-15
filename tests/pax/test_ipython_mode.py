@@ -6,7 +6,7 @@ import importlib.util
 import io
 import os
 import sys
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Iterator, Sequence
 from pathlib import Path
 
 import pytest
@@ -34,7 +34,8 @@ from pydantic_ai_harness.coder import Coder
 from pydantic_ai_harness.guardrails import ToolGuardrail
 from pydantic_ai_harness.permissions import Permissions
 from pydantic_ai_pax.cli.command_context import CommandContext
-from pydantic_ai_pax.config import Settings, resolve_settings
+from pydantic_ai_pax.config import PluginSettings, Settings, resolve_settings
+from pydantic_ai_pax.config.builtins import STOCK_PLUGINS
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import TurnStart
@@ -136,8 +137,20 @@ class _BubblewrapWorkspacePlugin(AbstractCapability[object]):
         return BubblewrapWorkspace(Workspace(LocalWorkspaceBackend(self.root)))
 
 
+def _guidance(messages: list[ModelMessage], info: AgentInfo) -> str:
+    """The instructions, followed by the changes to them appended to the history, as the model sees them."""
+    appended = [
+        part.content
+        for message in messages
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, UserPromptPart) and isinstance(part.content, str) and part.content.startswith('<system>')
+    ]
+    return '\n'.join([info.instructions or '', *appended])
+
+
 class _ScriptedRunner:
-    """Scripts tool calls per prompt and records returns, instructions, and visible tool names."""
+    """Scripts tool calls per prompt and records returns, instructions with their appended changes, and visible tool names."""
 
     def __init__(self, calls_by_prompt: dict[str, list[str | tuple[str, dict[str, object]]]]) -> None:
         self.calls_by_prompt = calls_by_prompt
@@ -152,21 +165,21 @@ class _ScriptedRunner:
     def respond(self, messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         request = messages[-1]
         assert isinstance(request, ModelRequest)
-        part = request.parts[-1]
+        part = next(part for part in request.parts if isinstance(part, UserPromptPart | ToolReturnPart))
+        guidance = _guidance(messages, info)
         if isinstance(part, UserPromptPart):
             assert isinstance(part.content, str)
             self._active_prompt = part.content
             self._step = 0
-            self.instructions.append(info.instructions or '')
+            self.instructions.append(guidance)
             self.tool_names.append(sorted(tool.name for tool in info.function_tools))
             for tool in info.function_tools:
                 if tool.name == 'run_code' and tool.description is not None:
                     self.run_code_descriptions.append(tool.description)
         else:
-            assert isinstance(part, ToolReturnPart)
             self.results.append(part.content)
         assert self._active_prompt is not None
-        self.step_instructions_by_prompt.setdefault(self._active_prompt, []).append(info.instructions or '')
+        self.step_instructions_by_prompt.setdefault(self._active_prompt, []).append(guidance)
         calls = self.calls_by_prompt[self._active_prompt]
         if self._step < len(calls):
             item = calls[self._step]
@@ -197,6 +210,7 @@ def _make_shell(
     backend: str = 'ipython',
     permissions: str = 'full',
     plugins: tuple[AbstractCapability[None], ...] = (),
+    builtin_plugins: Sequence[PluginSettings] = (),
 ) -> SessionRuntime[None, str]:
     settings = resolve_settings(
         {
@@ -215,7 +229,7 @@ def _make_shell(
         settings=settings,
         store=SettingsStore(workspace / 'config.db'),
         project=ProjectSettings(),
-        builtin_plugins=[],
+        builtin_plugins=builtin_plugins,
         headless=True,
         workspace=workspace,
     )
@@ -323,9 +337,6 @@ class TestIPythonCodeModeBehavior:
         finally:
             await shell.close('exit')
 
-    @pytest.mark.moves_cache_prefix(
-        reason='resuming a conversation on a fresh IPython kernel adds a restart notice to instructions'
-    )
     async def test_resumed_session_with_prior_run_code_warns_model_kernel_was_restarted(
         self, tmp_path: Path, use_shared_kernel: IPythonKernel
     ) -> None:
@@ -360,9 +371,6 @@ class TestIPythonCodeModeBehavior:
         finally:
             await resumed_shell.close('exit')
 
-    @pytest.mark.moves_cache_prefix(
-        reason='a follow-up turn in a fork starts a fresh per-run kernel and adds the restart notice'
-    )
     async def test_fork_after_run_code_warns_model_kernel_was_restarted(
         self, tmp_path: Path, use_shared_kernel: IPythonKernel
     ) -> None:
@@ -757,6 +765,19 @@ class TestIPythonCodeModeBehavior:
         await agent.run('no-code')
         assert script.tool_names == [['run_code']]
 
+    async def test_stock_plugins_allow_ipython_backend(self, tmp_path: Path) -> None:
+        """Pax's default plugins hide no permissions or tool guards, so stock Pax can use the IPython backend.
+
+        No model request is made: the refusal is decided from the capabilities before any, so no cassette applies.
+        """
+        shell = _make_shell(tmp_path, Agent(TestModel()), builtin_plugins=STOCK_PLUGINS)
+        try:
+            await shell.loader.load_all()
+            refusals = [cap.refusal for cap in shell.run_plugins() if isinstance(cap, WorkspaceIPythonCodeMode)]
+            assert refusals == [None]
+        finally:
+            await shell.close('exit')
+
 
 @requires_ipython
 @pytest.mark.subprocess(
@@ -866,3 +887,29 @@ class TestIPythonKernelLifecycle:
             _assert_process_gone(child_pid)
         finally:
             await shell.close('exit')
+
+
+@requires_ipython
+@pytest.mark.parametrize('setting', [('run.code_mode_backend', 'monty'), ('run.code_mode', 'false')])
+async def test_leaving_ipython_code_mode_shuts_its_kernel_down_by_the_next_turn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, setting: tuple[str, str]
+) -> None:
+    """Not a VCR test: it checks when the local kernel is shut down, which no model request shows."""
+    shell = _make_shell(tmp_path, Agent(TestModel(call_tools=[])), code_mode=True, backend='ipython')
+    try:
+        shell.run_plugins()
+        kernel = shell.speculation._ipython_kernel  # pyright: ignore[reportPrivateUsage]
+        assert kernel is not None
+        closed: list[bool] = []
+
+        async def close() -> None:
+            closed.append(True)
+
+        monkeypatch.setattr(kernel, 'close', close)
+        shell.context.set_setting(list(setting))
+        assert closed == []
+        assert shell.speculation._ipython_kernel is kernel  # pyright: ignore[reportPrivateUsage]
+        await shell.run_turn(TurnStart(text='hello'), headless=True)
+        assert closed == [True]
+    finally:
+        await shell.close('exit')
