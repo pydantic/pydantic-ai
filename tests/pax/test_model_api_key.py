@@ -134,6 +134,7 @@ def test_each_provider_names_its_key_variable(monkeypatch: pytest.MonkeyPatch) -
     assert key_profiles.key_variables('google-cloud') == key_profiles.key_variables('litellm') == ()
     assert key_profiles.key_variables('cloudflare') == ('CLOUDFLARE_API_TOKEN',)
     assert key_profiles.key_variables('cloudflare-decisions') == ('CLOUDFLARE_API_TOKEN',)
+    assert key_profiles.key_variables('cloudflare-clairic') == ('CLOUDFLARE_API_TOKEN',)
     assert key_profiles.key_variables('openrouter-decisions') == ('OPENROUTER_API_KEY',)
     assert [key_profiles.key_variables(provider) for provider in ('orcarouter', 'refuseless')] == [
         ('ORCAROUTER_API_KEY',),
