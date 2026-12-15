@@ -27,7 +27,7 @@ import anyio
 from pydantic import Discriminator, Field, Tag, ValidationError
 from pydantic_core import PydanticCustomError, PydanticSerializationError, to_jsonable_python
 
-from pydantic_ai import AbstractToolset, FunctionToolset, ToolsetTool, WrapperToolset
+from pydantic_ai import AbstractToolset, FunctionToolset, ToolsetTool, WrapperToolset, _usage_attribution
 from pydantic_ai._agent_graph import build_validation_context
 from pydantic_ai._cancel import RunCancellation
 from pydantic_ai._compaction_requests import CompactionRequests, RequestedCompaction
@@ -467,8 +467,7 @@ async def run_args_validator(tool: ToolsetTool[AgentDepsT], args: dict[str, Any]
 
 @dataclass(kw_only=True)
 class _CarriesUsage:
-    # Set only by a tool call's child workflow, and left out of the payload otherwise, so other results record as
-    # they did before it existed.
+    # Child workflows and MCP sampling carry their usage here. Other results keep their original wire shape.
     usage_delta: Annotated[RunUsage | None, Field(exclude_if=lambda usage: usage is None)] = field(
         default=None, compare=False
     )
@@ -714,8 +713,19 @@ async def record_tool_call_result(coro: Awaitable[Any]) -> CallToolResult:
     return replace(result, side_effects=effects) if effects else result
 
 
+async def record_mcp_tool_usage(ctx: RunContext[Any], coro: Awaitable[CallToolResult]) -> CallToolResult:
+    """Record sampling in the tool result, including when the server uses an already open session."""
+    return await record_child_workflow_usage(ctx, coro)
+
+
+def apply_mcp_tool_usage(ctx: RunContext[Any], result: CallToolResult, requests_before: int) -> None:
+    """In-process calls count sampling live. Only restored results and remote calls need it added."""
+    if ctx.usage.requests == requests_before and (usage := tool_call_usage_delta(result)) is not None:
+        _usage_attribution.record_usage(ctx.usage, usage)
+
+
 async def record_child_workflow_usage(ctx: RunContext[Any], coro: Awaitable[CallToolResult]) -> CallToolResult:
-    """Run a tool call in its child workflow, carrying what it adds to `ctx.usage` in its recorded result."""
+    """Carry what the tool adds to `ctx.usage` in its recorded result."""
     # A custom run context may not carry `usage` across the boundary, and reading it would then raise.
     usage: RunUsage | None = ctx.__dict__.get('usage')
     if usage is None:
@@ -729,7 +739,7 @@ async def record_child_workflow_usage(ctx: RunContext[Any], coro: Awaitable[Call
 
 
 def tool_call_usage_delta(result: CallToolResult) -> RunUsage | None:
-    """What a tool call's child workflow added to its usage, or `None` for a result that carries none."""
+    """What a tool call added to its usage, or `None` for a result that carries none."""
     return result.usage_delta if isinstance(result, _CarriesUsage) else None
 
 

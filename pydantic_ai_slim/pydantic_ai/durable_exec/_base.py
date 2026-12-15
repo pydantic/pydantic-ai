@@ -158,12 +158,14 @@ from ._toolset import (
     DynamicToolsResult,
     Instructions,
     ToolConfig,
+    apply_mcp_tool_usage,
     apply_unit_side_effects,
     call_dynamic_tool,
     discovered_fingerprint_of,
     get_dynamic_tools,
     guard_run_context,
     opts_out_of_durable_unit,
+    record_mcp_tool_usage,
     record_tool_call_result,
     resolve_tool_durable_config,
     run_args_validator,
@@ -2388,9 +2390,12 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
             assert params.tool is not None
             with self._durable_run_context_scope(params.ctx) as durable_ctx:
                 async with toolset_for_unit(toolset, durable_ctx) as unit_toolset:
-                    return await record_tool_call_result(
+                    result = record_tool_call_result(
                         unit_toolset.call_tool(params.name, params.tool_args, durable_ctx, params.tool)
                     )
+                    if toolset.sampling_model is not None:
+                        return await record_mcp_tool_usage(durable_ctx, result)
+                    return await result
 
         backend = self.get_durable_operation_backend()
         call_operation = DurableOperation(
@@ -2425,11 +2430,14 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
             tool: ToolsetTool[AgentDepsT],
             config: Any,
         ) -> Any:
+            requests_before = ctx.usage.requests
             with self._tool_call_payload_errors(name), unit_bodies_run_here() as run_here:
                 payload = await call_tool(
                     ToolsetCallToolParams(name, tool_args=tool_args, ctx=ctx, tool=tool), config=config
                 )
-            return await self._recorded_tool_result(payload, ctx, run_here=run_here)
+            apply_mcp_tool_usage(ctx, payload, requests_before)
+            await apply_unit_side_effects(ctx, tool_call_side_effects(payload), run_here=run_here)
+            return self._unwrap_tool_result(payload)
 
         return DurableMCPToolset(
             toolset,
