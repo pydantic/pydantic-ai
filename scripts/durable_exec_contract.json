@@ -5419,6 +5419,17 @@
         "pydantic_ai_slim/pydantic_ai/durable_exec/prefect/_cache_policies.py::<module>"
       ]
     },
+    "CapabilityPart.survival": {
+      "engines": [
+        "prefect"
+      ],
+      "kinds": [
+        "attribute_read"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/prefect/_cache_policies.py::_unset_newer_fields"
+      ]
+    },
     "CapabilitySource": {
       "engines": [
         "prefect"
