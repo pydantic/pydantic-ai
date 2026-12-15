@@ -352,7 +352,7 @@ async def discover_autoload_files(
     resolved_extras: Sequence[ResolvedExtraSource] = (),
     autoload_symlink_roots: Sequence[Path] = (),
     authority_of: Callable[[Path], Awaitable[Authority]] | None = None,
-    walk_up_exclude: Collection[Path] = (),
+    exclude_files: Collection[Path] = (),
 ) -> tuple[list[LoadedContextFile], set[str]]:
     """Collect autoloaded instruction files in precedence order: `'before'` extras, walk-up, then `'after'` extras.
 
@@ -375,7 +375,7 @@ async def discover_autoload_files(
         loaded_extra_dirs=loaded_extra_dirs,
     )
     for directory in directories_up_to(working_dir, home_dir):
-        candidate = await _dir_context_file(workspace, directory, filenames, autoload_symlink_roots, walk_up_exclude)
+        candidate = await _dir_context_file(workspace, directory, filenames, autoload_symlink_roots, exclude_files)
         if candidate is None:
             continue
         target, label = candidate
@@ -426,15 +426,19 @@ async def _dir_context_file(
     return None
 
 
-async def dir_context_file_path(workspace: Workspace, directory: Path, filenames: Sequence[str]) -> Path | None:
-    """Return the path of the first existing instruction file in `directory`, without reading it."""
-    candidate = await _dir_context_file(workspace, directory, filenames)
+async def dir_context_file_path(
+    workspace: Workspace, directory: Path, filenames: Sequence[str], exclude: Collection[Path] = ()
+) -> Path | None:
+    """Return the path of the first existing instruction file in `directory` not in `exclude`, without reading it."""
+    candidate = await _dir_context_file(workspace, directory, filenames, exclude=exclude)
     return None if candidate is None else candidate[1]
 
 
-async def find_dir_context_file(workspace: Workspace, directory: Path, filenames: Sequence[str]) -> ContextFile | None:
-    """Return the first existing instruction file in `directory`, or `None`."""
-    path = await dir_context_file_path(workspace, directory, filenames)
+async def find_dir_context_file(
+    workspace: Workspace, directory: Path, filenames: Sequence[str], exclude: Collection[Path] = ()
+) -> ContextFile | None:
+    """Return the first existing instruction file in `directory` not in `exclude`, or `None`."""
+    path = await dir_context_file_path(workspace, directory, filenames, exclude)
     if path is None:
         return None
     content = (await workspace.read_bytes(str(path))).decode('utf-8', errors='replace')

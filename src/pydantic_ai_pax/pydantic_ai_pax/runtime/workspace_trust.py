@@ -418,14 +418,15 @@ def _scan_repository_files(directory: Path) -> tuple[RepositoryFiles, tuple[str,
     agents: list[str] = []
     prompt_found: list[str] = []
     prompt_separate: list[str] = []
-    claude_global = Path(CLAUDE_GLOBAL_FILE).expanduser().resolve()
+    # `os.path.realpath`, unlike `Path.resolve` before Python 3.13, doesn't raise on a symlink loop.
+    claude_global = os.path.realpath(Path(CLAUDE_GLOBAL_FILE).expanduser())
     for folder in repository_directories(start):
         # Each folder contributes its first instruction file, as `repo_context` loads it.
         name = next(
             (
                 name
                 for name in INSTRUCTION_FILENAMES
-                if os.path.isfile(folder / name) and (folder / name).resolve() != claude_global
+                if os.path.isfile(folder / name) and os.path.realpath(folder / name) != claude_global
             ),
             None,
         )

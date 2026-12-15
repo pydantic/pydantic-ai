@@ -179,7 +179,7 @@ class RepoContextPlugin(Plugin[RepoContextSettings, DepsT]):
         return replace(
             self._repo_context(),
             home_dir=home_dir,
-            walk_up_exclude=(Path(CLAUDE_GLOBAL_FILE).expanduser(),),
+            exclude_files=(Path(CLAUDE_GLOBAL_FILE).expanduser(),),
             # Outside every listed root, still load the repository's own instruction files, without reading above it.
             walk_up='repo_root' if settings.walk_up and home_dir is None else None,
             autoload_symlink_roots=[Path(root).expanduser() for root in symlink_roots],
