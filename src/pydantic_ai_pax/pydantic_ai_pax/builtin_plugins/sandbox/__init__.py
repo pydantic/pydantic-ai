@@ -225,10 +225,16 @@ class _Sandbox:
                 f"This conversation's {self.provider.title} sandbox was deleted. Run /new to start another."
             )
         with self._opening:
-            if self.backend is None:
-                if (missing := self.provider.missing(desktop=self.desktop)) is not None:
+            while self.backend is None:
+                desktop = self.desktop
+                if (missing := self.provider.missing(desktop=desktop)) is not None:
                     raise UserError(f'This conversation runs in a {self.provider.title} sandbox. {missing}')
-                self.backend = self.provider.reopen(self.ref, desktop=self.desktop)
+                backend = self.provider.reopen(self.ref, desktop=desktop)
+                # `add_desktop`, on the event loop, doesn't wait for the lock: one it made meanwhile reopens with the desktop.
+                if desktop == self.desktop:
+                    self.backend = backend
+                else:
+                    self._detached.append(backend)
             return self.backend
 
     async def attach(self) -> SandboxBackend:
@@ -765,7 +771,6 @@ class SandboxPlugin(Plugin[SandboxSettings]):
                 f'Run /workspace delete, /new, /computer-use, then /workspace {sandbox.provider.name}.'
             )
         sandbox.add_desktop()
-        await sandbox.attach()
         await self._record_computer_use(sandbox, on=True)
         self._mint_in_background(reached_only=False)
         return 'Computer use is on: the model can see and control the desktop.' + self._needs_full()

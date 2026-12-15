@@ -1220,6 +1220,32 @@ async def test_an_attach_still_running_is_shared_and_closed(
     assert provider.reopened == provider.closed == [ref]
 
 
+async def test_a_desktop_added_while_attaching_is_attached(
+    checkout: Path, provider: FakeProvider, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`/computer-use on` while a worker still reopens the sandbox without the desktop gets it reopened with one."""
+    reopening, release = threading.Event(), threading.Event()
+    reopen = provider.reopen
+
+    def blocked_reopen(ref: WorkspaceRef, *, desktop: bool = False) -> FakeSandboxBackend:
+        reopening.set()
+        release.wait(READINESS_WAIT_TIMEOUT)
+        return reopen(ref, desktop=desktop)
+
+    monkeypatch.setattr(provider, 'reopen', blocked_reopen)
+    ref = WorkspaceRef(provider='fake', id='sbx-9')
+    plugin = plugin_of(load(checkout))
+    held = plugin.sandbox(ref)
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(held.attach)
+        assert await to_thread.run_sync(reopening.wait, READINESS_WAIT_TIMEOUT)
+        held.add_desktop()
+        release.set()
+    assert provider.reopened_desktop == [False, True]
+    await plugin.on_session_end(SessionEnd(reason='exit'))
+    assert provider.closed == [ref, ref]
+
+
 async def test_a_shell_line_attaches_its_sandbox_off_the_event_loop(
     checkout: Path, provider: FakeProvider, tmp_path: Path
 ) -> None:
