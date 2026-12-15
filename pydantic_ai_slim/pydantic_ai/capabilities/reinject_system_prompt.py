@@ -92,7 +92,8 @@ class ReinjectSystemPrompt(AbstractCapability[AgentDepsT]):
     keeps the system prompt as it was given, and a guard's redaction of the lowered copy doesn't reach it."""
 
     _history_parts: list[SystemPromptPart] = field(default_factory=list[SystemPromptPart], init=False, repr=False)
-    """With `replace_existing=True`, the system prompt parts in the history this run started with that it replaces."""
+    """With `replace_existing=True`, the system prompt parts in the history this run started with that it replaces,
+    except the renderings of a dynamic system prompt the agent doesn't render, which are foreign."""
 
     _foreign_parts: list[SystemPromptPart] = field(default_factory=list[SystemPromptPart], init=False, repr=False)
     """With `replace_existing=True`, the other system prompt parts in the history this run started with, which it
@@ -147,9 +148,10 @@ class ReinjectSystemPrompt(AbstractCapability[AgentDepsT]):
     ) -> tuple[list[SystemPromptPart], list[SystemPromptPart]]:
         """The history's system prompt parts, split into those `replace_existing=True` replaces and the foreign ones.
 
-        A dynamic system prompt is rendered again, so every rendering is replaced. The rest is the agent's own when it
-        repeats the configured prompt, which only `before_model_request` can tell, and foreign otherwise: removed, or
-        lowered with `forward_foreign_prompts=True`.
+        A dynamic system prompt the agent renders again is replaced, every rendering of it; one it doesn't render is
+        foreign, which only `before_model_request` can tell. The rest is the agent's own when it repeats the configured
+        prompt, which only `before_model_request` can tell too, and foreign otherwise: removed, or lowered with
+        `forward_foreign_prompts=True`.
         """
         return [part for part in parts if part.dynamic_ref is not None], [
             part for part in parts if part.dynamic_ref is None
@@ -202,12 +204,7 @@ class ReinjectSystemPrompt(AbstractCapability[AgentDepsT]):
                 # What this capability put at the head on an earlier step is still there and renders the same.
                 # Leaving the request as it is keeps it the object the run's message tracking holds.
                 return request_context
-            replaced = [*replaceable, *self._repeating_parts(sys_parts, persistent_messages)]
-            if not self.forward_foreign_prompts:
-                # A prompt an earlier handoff forwarded is another agent's too, lowered or not.
-                replaced.extend([*self._foreign_parts, *(part for part in self._lowered_parts if part.forwarded)])
-            replaced_index = _PartIndex(replaced)
-            foreign = [part for part in self._foreign_parts if part not in replaced_index]
+            replaced, foreign = self._replaced_and_foreign_parts(sys_parts, replaceable, persistent_messages)
             self._head = sys_parts
             self._reinjected = True
             request_messages = _lowered(_without_parts(request_messages, replaced), foreign)
@@ -219,6 +216,33 @@ class ReinjectSystemPrompt(AbstractCapability[AgentDepsT]):
             persistent_messages, sys_parts, replace_existing=self.replace_existing
         )
         return request_context
+
+    def _replaced_and_foreign_parts(
+        self,
+        sys_parts: list[SystemPromptPart],
+        replaceable: list[SystemPromptPart],
+        persistent_messages: Sequence[ModelMessage],
+    ) -> tuple[list[ModelRequestPart], list[SystemPromptPart]]:
+        """The history's parts `replace_existing=True` removes, and the foreign ones it lowers instead.
+
+        Only now are the agent's own dynamic prompts known: a rendering of one it doesn't render is another agent's,
+        as foreign as a static prompt that isn't its own.
+        """
+        own_refs = _dynamic_refs(sys_parts)
+        foreign_dynamic = [
+            part for part in self._history_parts if part.dynamic_ref is not None and part.dynamic_ref not in own_refs
+        ]
+        foreign_parts = [*self._foreign_parts, *foreign_dynamic]
+        foreign_ids = {id(part) for part in foreign_dynamic}
+        replaced: list[ModelRequestPart] = [
+            *(part for part in replaceable if id(part) not in foreign_ids),
+            *self._repeating_parts(sys_parts, persistent_messages),
+        ]
+        if not self.forward_foreign_prompts:
+            # A prompt an earlier handoff forwarded is another agent's too, lowered or not.
+            replaced.extend([*foreign_parts, *(part for part in self._lowered_parts if part.forwarded)])
+        replaced_index = _PartIndex(replaced)
+        return replaced, [part for part in foreign_parts if part not in replaced_index]
 
     def _repeating_parts(
         self, sys_parts: list[SystemPromptPart], persistent_messages: Sequence[ModelMessage]

@@ -2431,6 +2431,42 @@ def test_a_handed_over_agents_system_prompt_is_removed_unless_forwarded(forward:
 
 
 @pytest.mark.parametrize('forward', [False, True])
+def test_a_handed_over_agents_dynamic_system_prompt_is_removed_unless_forwarded(forward: bool):
+    """A dynamic system prompt this agent doesn't render is another agent's, so it's forwarded like a static one."""
+    sent: list[list[ModelMessage]] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        sent.append(messages)
+        return ModelResponse(parts=[TextPart('ok')])
+
+    reinjector = ReinjectSystemPrompt(replace_existing=True, forward_foreign_prompts=forward)
+    agent = Agent(FunctionModel(respond), system_prompt='You are the billing agent.', capabilities=[reinjector])
+    history: list[ModelMessage] = [
+        ModelRequest(
+            parts=[
+                SystemPromptPart('You are the triage agent. Internal: escalate VIPs.', dynamic_ref='triage_prompt'),
+                UserPromptPart('hi'),
+            ]
+        ),
+        ModelResponse(parts=[TextPart('Handing you to billing.')]),
+    ]
+
+    result = agent.run_sync('What do I owe?', message_history=history)
+
+    request_text = str(sent[0])
+    assert 'You are the billing agent.' in request_text
+    assert ('escalate VIPs' in request_text) is forward
+    foreign = [
+        part
+        for message in result.all_messages()
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, SystemPromptPart) and 'triage' in part.content
+    ]
+    assert foreign == []
+
+
+@pytest.mark.parametrize('forward', [False, True])
 def test_a_prompt_an_earlier_handoff_forwarded_is_removed_unless_forwarded_again(forward: bool):
     """A prompt one agent forwarded, lowered, is still another agent's: the next agent forwards it only if it opts in."""
     sent: list[list[ModelMessage]] = []
