@@ -15981,12 +15981,19 @@ async def test_responses_count_tokens_merges_extra_body_over_input_and_tools(all
     """
     mock_client = MockOpenAIResponses.create_mock([])
     model = OpenAIResponsesModel('gpt-5', provider=OpenAIProvider(openai_client=mock_client))
-    settings = OpenAIResponsesModelSettings(extra_body=MappingProxyType({'input': 'override', 'other': 1}))
+    settings = OpenAIResponsesModelSettings(
+        extra_body=MappingProxyType({'input': 'override', 'tools': [{'type': 'clock'}], 'other': 1})
+    )
+    tool_def = ToolDefinition(name='get_weather', parameters_json_schema={'type': 'object', 'properties': {}})
 
-    await model.count_tokens([ModelRequest.user_text_prompt('hi')], settings, ModelRequestParameters())
+    await model.count_tokens(
+        [ModelRequest.user_text_prompt('hi')],
+        settings,
+        ModelRequestParameters(function_tools=[tool_def], allow_text_output=False),
+    )
 
     assert cast(MockOpenAIResponses, mock_client).count_kwargs[0]['extra_body'] == snapshot(
-        {'input': 'override', 'other': 1}
+        {'input': 'override', 'tools': [{'type': 'clock'}], 'other': 1}
     )
 
 
