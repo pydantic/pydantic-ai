@@ -24,6 +24,7 @@ from pydantic_ai_pax.app import create_stock_agent
 from pydantic_ai_pax.config import PluginSettings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
+from pydantic_ai_pax.runtime.process import PaxProcess
 from pydantic_ai_pax.runtime.session import Session
 from pydantic_ai_pax.runtime.session_runtime import create_shell
 
@@ -89,7 +90,7 @@ def _session(build: _Builder) -> Session[None, str]:
     return session
 
 
-def _shell(tmp_path: Path, build: _Builder):
+def _shell(tmp_path: Path, build: _Builder, process: PaxProcess[None] | None = None):
     shell = create_shell(
         Agent(TestModel()),
         deps=None,
@@ -97,10 +98,11 @@ def _shell(tmp_path: Path, build: _Builder):
         usage_limits=None,
         console=Console(file=io.StringIO()),
         settings=None,
-        store=SettingsStore(tmp_path / 'config.db'),
+        store=None if process else SettingsStore(tmp_path / 'config.db'),
         builtin_plugins=(),
         project=ProjectSettings(),
         headless=True,
+        process=process,
     )
     shell.session.resolve_model = build
     return shell
@@ -312,11 +314,50 @@ async def test_shell_close_closes_the_session_models(tmp_path: Path) -> None:
         shell.session.delegations.records['task'] = DelegationTask(
             id='task', agent_name='worker', prompt='hello', conversation_id='another'
         )
+        shell.process.tasks.started['task'] = shell.tasks
         await shell.session.prompt('hello')
         assert build.entries == [1]  # The task may still run on it.
         del shell.session.delegations.records['task']
     await shell.close('exit')
     assert build.closed == [True]
+
+
+async def test_closing_the_models_finishes_though_its_caller_is_cancelled() -> None:
+    build = _Builder()
+    session = _session(build)
+    async with DelegationTasks().opened() as session.delegations:
+        session.delegations.records['task'] = DelegationTask(
+            id='task', agent_name='worker', prompt='hello', conversation_id='another'
+        )
+        await session.prompt('hello')
+        del session.delegations.records['task']
+    with anyio.CancelScope() as scope:
+        scope.cancel()
+        await session.close_models()
+    assert build.closed == [True]
+
+
+async def test_a_task_another_session_runs_keeps_none_of_this_sessions_models(tmp_path: Path) -> None:
+    """Sessions of one process, as in `pax --web`, share the task owner: only their own tasks hold their models."""
+    build = _Builder()
+    shell = _shell(tmp_path, build)
+    other = _shell(tmp_path, _Builder(), process=shell.process)
+    shell.session.model = 'a:x'
+    router = shell.process.tasks
+    async with (
+        router.opened(view=shell.tasks) as shell.session.delegations,
+        router.opened(view=other.tasks) as other.session.delegations,
+    ):
+        task = 'b' * 32
+        router.owner.records[task] = DelegationTask(
+            id=task, agent_name='worker', prompt='hello', conversation_id=other.session.summary.id
+        )
+        router.started[task] = other.tasks
+        await shell.session.prompt('hello')
+        assert build.closed == [True]
+        del router.owner.records[task]
+    await other.close('exit')
+    await shell.close('exit')
 
 
 async def test_a_fork_closes_its_models_after_its_turn(tmp_path: Path) -> None:

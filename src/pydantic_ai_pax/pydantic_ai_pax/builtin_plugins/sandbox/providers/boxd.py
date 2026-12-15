@@ -89,13 +89,16 @@ class BoxdProvider:
                 await client.machines.update_spec(machine.id, {'env': {'GH_TOKEN': stand_in}})
         except BaseException:
             with anyio.CancelScope(shield=True):
+                # The secret, which holds the token, first, so it goes even if deleting the machine fails.
                 try:
-                    if backend is not None and backend.ref is not None:
-                        await self.delete(backend.ref)
-                    elif secret is not None:
+                    if secret is not None:
                         await client.secrets.delete(secret, scope=_SCOPE)
                 finally:
-                    await client.close()
+                    try:
+                        if backend is not None and backend.ref is not None:
+                            await self.delete(backend.ref)
+                    finally:
+                        await client.close()
             raise
         return WorkspaceRef(provider=self.name, id=machine.id), backend
 
