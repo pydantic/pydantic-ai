@@ -966,7 +966,7 @@ CASES: dict[str, CapabilityCase] = {
                 *('capability__workspace__call',) * 4,
             ),
             prefect=(
-                *('Capability: workspace.call',) * 7,
+                *('Capability: workspace.call',) * 9,
                 'Call Tool: write_file',
                 *('Capability: workspace.call',) * 4,
                 'Call Tool: edit_file',
