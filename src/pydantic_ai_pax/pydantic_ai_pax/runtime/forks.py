@@ -55,8 +55,8 @@ _STATUS_STYLES: dict[ForkStatus, str] = {
 _PROMPT_PREVIEW = 60
 _HOOK_TIMEOUT = 5
 """Seconds a cancelled fork gives each of its `turn_end` and `fork_end` hooks."""
-_CLOSE_TIMEOUT = 3 * _HOOK_TIMEOUT
-"""Seconds `Forks.close` waits for forks to unwind: both hooks, with room to spare."""
+_CLOSE_TIMEOUT = 4 * _HOOK_TIMEOUT
+"""Seconds `Forks.close` waits for forks to unwind: the model close and both hooks, with room to spare."""
 
 
 @dataclass(kw_only=True)
