@@ -9,7 +9,8 @@ latest messages from before it that Claude Code kept, and sent after the summary
 Besides the user's and the model's messages, the chain holds what Claude Code's harness added to the
 conversation: `attachment` entries with the text it `rendered` for the model (files, reminders, and
 messages queued while the model worked), and `isMeta` user messages (skill bodies, command output,
-sub-agent reports). Each sub-agent keeps its own transcript in `<session-id>/subagents/`.
+sub-agent reports). Listings of Claude Code's own setup, such as its skills and tools, become a
+one-line note. Each sub-agent keeps its own transcript in `<session-id>/subagents/`.
 """
 
 from __future__ import annotations
@@ -153,19 +154,20 @@ def messages(path: Path) -> list[ModelMessage]:
     for agent_id, task in agents.items():
         line = f'- Claude Code agent {agent_id} is task {task.id} ({_agent_type(task)}: {task.prompt})'
         (stopped if _read(path, agent_id, agents).output is None else reported).append(line)
-    # What the session's files name is data, so the note says only that the list follows.
-    closing = _CLOSING + (
-        "\n\nClaude Code's sub-agents were imported as tasks, by task ID. A report that isn't above, such as one "
-        "from before a compaction, is its task's output; one that stopped before it reported has none. The list follows."
-        if agents
-        else ''
-    )
     sections = [
         *(['These reported:', *reported] if reported else []),
         *(['These stopped before they reported:', *stopped] if stopped else []),
     ]
     listing = (
         ClaudeCodeNoticePart(content='\n'.join(sections), source=CLAUDE_CODE, type='sub_agents') if sections else None
+    )
+    # What the session's files name is data, so the note only names the part that lists them.
+    closing = _CLOSING + (
+        "\n\nClaude Code's sub-agents were imported as tasks, by task ID. A report that isn't above, such as one "
+        "from before a compaction, is its task's output; one that stopped before it reported has none. "
+        f'The accompanying `<{listing.rendering.tag}>` lists them.'
+        if listing
+        else ''
     )
     opening = _OPENING.format(subject='This conversation', source=_source(path.stem))
     return framed(
