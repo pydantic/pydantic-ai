@@ -28,6 +28,7 @@ from pydantic_ai.messages import (
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.tools import RunContext
 from pydantic_ai_harness import GuardrailResult, InputGuardrail, OutputBlocked, OutputGuardrail
+from pydantic_ai_harness._unicode_fold import fold, fold_spans
 from pydantic_ai_harness.guardrails import ToolGuardrail, ToolResultInfo
 from pydantic_ai_harness.guardrails.detectors import (
     DEFAULT_PII_PATTERNS,
@@ -645,6 +646,36 @@ class TestUnicodeEvasion:
 
     def test_personal_data_sees_through_a_hidden_character(self):
         assert redact_personal_data('mail ann\u200b@example.com').replacement == 'mail [redacted:email]'
+
+    @pytest.mark.parametrize('marks', ['\u0301\u0316', '\u0f73'], ids=['combining-marks', 'decomposing-to-marks'])
+    def test_a_long_run_of_combining_marks_is_folded_in_linear_time(self, marks: str):
+        """NFKC orders and composes a run of non-starters in quadratic time, so folding caps the run first (#18284).
+
+        A time bound, as in `test_a_run_of_header_lines_is_scanned_in_linear_time`. Uncapped, this run takes over a
+        second.
+        """
+        text = 'a' + marks * (40_000 // len(marks))
+        start = time.perf_counter()
+        redact_secrets(text)
+        blocked_keywords(['Atlas'])(text)
+
+        assert time.perf_counter() - start < 0.5
+
+    def test_a_keyword_before_a_long_run_of_combining_marks_is_found_and_redacted_with_them(self):
+        text = '\uff21\uff54\u200b\uff4c\uff41\uff53' + '\u0316' * 40 + ' ships'
+        assert blocked_keywords(['Atlas'], whole_words=True)(text).action == 'block'
+        assert secret_data(only=[], extra={'name': 'Atlas'})(text).replacement == '[redacted:name] ships'
+
+    @pytest.mark.parametrize(('marks', 'action'), [(29, 'block'), (30, 'allow')])
+    def test_a_mark_past_the_thirtieth_non_starter_does_not_compose(self, marks: int, action: str):
+        """Unicode's Stream-Safe Text Format ends a run at 30 non-starters, so the acute accent here stays apart."""
+        text = 'cafe' + '\u0316' * marks + '\u0301'
+        assert blocked_keywords(['caf\u00e9'])(text).action == action
+
+    def test_folding_with_spans_caps_a_run_where_folding_does(self):
+        """U+0F73 decomposes to two non-starters, so the run is capped before its last mark, not 30 marks after U+0F73."""
+        text = 'x\u0334\u0f73' + '\u0301' * 27 + '\u0316'
+        assert fold_spans(text)[0] == fold(text)
 
 
 class TestForText:
