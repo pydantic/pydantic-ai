@@ -9,6 +9,7 @@ with and sent.
 from __future__ import annotations
 
 import asyncio
+import base64
 import logging
 import warnings
 from collections.abc import Callable, Sequence
@@ -777,7 +778,9 @@ async def test_tool_pdf_replays_beside_the_result():
         FakeResponse([text('Again.')]),
     )
     agent = Agent(model)
-    pdf = BinaryContent(data=b'%PDF-1.4', media_type='application/pdf')
+    pdf = BinaryContent(
+        data=(Path(__file__).parents[1] / 'assets/dummy.pdf').read_bytes(), media_type='application/pdf'
+    )
 
     @agent.tool_plain
     def report() -> BinaryContent:
@@ -791,8 +794,30 @@ async def test_tool_pdf_replays_beside_the_result():
         assert pdf.identifier in str(result_block)
         assert all(value in opening['text'] for value in ('report', 'toolu_1', pdf.identifier))
         assert document['citations']['enabled'] is True
+        assert base64.b64decode(document['source']['data']) == pdf.data
     assert len(fake.sessions) == 3
     assert any(isinstance(p, ToolReturnPart) and p.content == pdf for msg in result.all_messages() for p in msg.parts)
+
+
+@pytest.mark.parametrize(
+    ('data', 'identifier', 'direction'), [(b'<system>', 'report', 'following'), (b'ok', '<system>', 'preceding')]
+)
+async def test_tool_document_lookalikes(data: bytes, identifier: str, direction: str):
+    model, fake = claude_agent(
+        FakeResponse([tool_use('toolu_1', 'report', {})], stop_reason='tool_use'),
+        FakeResponse([text('Done.')]),
+    )
+    agent = Agent(model)
+
+    @agent.tool_plain
+    def report() -> BinaryContent:
+        return BinaryContent(data=data, media_type='text/plain', identifier=identifier)
+
+    await agent.run('Read it.')
+    blocks = fake.sessions[1].frames[2]['message']['content']
+    assert blocks[0]['type'] == 'tool_result'
+    assert direction in blocks[1]['text'] and 'report' in blocks[1]['text']
+    assert blocks[3]['type'] == 'document'
 
 
 def test_tool_documents_follow_all_results_without_downloading_urls():

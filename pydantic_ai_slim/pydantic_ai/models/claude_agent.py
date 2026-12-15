@@ -19,7 +19,9 @@ from ..messages import (
     ImageUrl,
     ModelMessage,
     ModelRequest,
+    ModelRequestPart,
     ModelResponse,
+    MultiModalContent,
     ToolReturnPart,
     UserContent,
     UserPromptPart,
@@ -161,6 +163,14 @@ class ClaudeAgentModel(AnthropicModel):
         if provider == 'claude-agent':
             provider = ClaudeAgentProvider()
         super().__init__(model_name, provider=provider, profile=profile, settings=settings)
+
+    @override
+    def _moves_tool_files(self, part: ModelRequestPart) -> bool:
+        return isinstance(part, ToolReturnPart) and _has_document(part)
+
+    @override
+    def _tool_files_named_by_identifier(self, part: ToolReturnPart) -> Sequence[MultiModalContent]:
+        return part.files if _has_document(part) else super()._tool_files_named_by_identifier(part)
 
     @override
     def prepare_messages(
@@ -313,6 +323,10 @@ class ClaudeAgentModel(AnthropicModel):
         return prepared
 
 
+def _has_document(part: ToolReturnPart) -> bool:
+    return any(isinstance(file, BinaryContent) and file.is_document for file in part.files)
+
+
 def _with_tool_files(message: ModelMessage) -> ModelMessage:
     """Keep image-only results on MCP. Send documents after all results with their tool provenance."""
     if not isinstance(message, ModelRequest):
@@ -322,7 +336,7 @@ def _with_tool_files(message: ModelMessage) -> ModelMessage:
     for index, part in enumerate(parts):
         if isinstance(part, ToolReturnPart):
             result = _tool_return_noted(part)
-            if any(isinstance(file, BinaryContent) and file.is_document for file in result.files):
+            if _has_document(result):
                 text, files = result.model_response_str_and_user_content(wrap_if_error=False)
                 result = replace(result, content=text)
                 attachments.extend(files)
