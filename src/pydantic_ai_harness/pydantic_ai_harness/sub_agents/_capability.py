@@ -99,8 +99,9 @@ _SELF_DESCRIPTION = (
 class _UserDefinition(AbstractCapability[object]):
     """States a disk definition at `'user'` authority in its sub-agent's own conversation, as framed data.
 
-    Its body never goes in the sub-agent's instructions. On the run's first request it goes right before the task the
-    parent passed, and again after a compaction dropped it.
+    Its body never goes in the sub-agent's instructions. It goes in the run's first request, and again after a
+    compaction dropped it: before the user's prompt when the request holds one, and otherwise, as in a delegated run
+    whose task is the delegating agent's message, after the task. Either way it's framed data at its own authority.
     """
 
     part: SubAgentDefinitionPart

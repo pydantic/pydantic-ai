@@ -880,13 +880,15 @@ Available sub-agents:
 A later <pyai:context> element with the same id replaces the earlier one and stays in effect until replaced again.\
 """)
         assert _framed(seen.parent[-1]) == ['<sub_agent_listing>researcher: Researches topics.</sub_agent_listing>']
-        # The sub-agent gets its definition framed in its user turn, ahead of the task, and only the operator's note
-        # that every delegated task gets as instructions.
+        # The sub-agent gets its definition framed in its user turn, after the task (the delegating agent's message),
+        # and only the operator's note that every delegated task gets as instructions.
         [child_request] = seen.child[0]
         assert isinstance(child_request, ModelRequest)
         assert child_request.instructions == AGENT_TASK_INSTRUCTIONS
-        assert _framed(seen.child[0]) == ['<agent_definition>You research. Cite sources.</agent_definition>']
-        assert [part.content for part in child_request.parts if isinstance(part, UserPromptPart)][-1] == 'Look up X.'
+        assert _framed(seen.child[0]) == [
+            '<agent_message>Look up X.</agent_message>',
+            '<agent_definition>You research. Cite sources.</agent_definition>',
+        ]
         [listing] = _parts_of(result.all_messages(), SubAgentListingPart)
         assert (listing.agent_name, listing.source.authority) == ('researcher', 'user')
         assert isinstance(listing.source, WorkspaceSource)
@@ -965,7 +967,9 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
         [child_request] = seen.child[0]
         assert isinstance(child_request, ModelRequest)
         assert child_request.instructions == f'You research. Cite sources.\n\n{AGENT_TASK_INSTRUCTIONS}'
-        assert _framed(seen.child[0]) == []
+        # The operator definition adds no framed part of its own: the only frame is the task, which every delegated
+        # run gets as the delegating agent's message.
+        assert _framed(seen.child[0]) == ['<agent_message>Look up X.</agent_message>']
 
     async def test_a_user_definition_gets_no_tools_from_the_resolver(self, tmp_path: Path) -> None:
         folder = tmp_path / '.agents' / 'agents'
