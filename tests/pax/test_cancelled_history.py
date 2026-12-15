@@ -8,7 +8,7 @@ from typing import TypeVar
 import anyio
 import pytest
 
-from pydantic_ai import Agent, AgentStreamEvent, PartDeltaEvent, RunContext
+from pydantic_ai import Agent, AgentStreamEvent, ModelRequestContext, PartDeltaEvent, RunContext
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.exceptions import ModelHTTPError
 from pydantic_ai.messages import (
@@ -109,6 +109,7 @@ def small_limit(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_clamps_at_openai_limit() -> None:
+    """Not a VCR test: it pins the configured 1 MiB limit, and no request is sent."""
     assert ClampOversizedParts[None]().max_part_chars == 1_048_576
 
 
@@ -150,14 +151,28 @@ def _history(*, interrupted: bool) -> list[ModelMessage]:
 @pytest.mark.parametrize('interrupted', [False, True])
 async def test_continue_after_oversized_tool_call_arguments(interrupted: bool) -> None:
     """Not a VCR test: an oversized call would make an unwieldy cassette; `_openai_codex` replays OpenAI's 400 body."""
-    session = Session(
-        Agent(FunctionModel(stream_function=_openai_codex)),
-        deps=None,
-        message_history=_history(interrupted=interrupted),
-    )
+    seen: list[int] = []
+
+    class AgentHook(AbstractCapability[None]):
+        """Stands in for the agent's own hooks, such as compaction's, which must see the clamped history."""
+
+        async def before_model_request(
+            self, ctx: RunContext[None], request_context: ModelRequestContext
+        ) -> ModelRequestContext:
+            seen.extend(
+                len(part.args_as_json_str())
+                for message in request_context.messages
+                for part in message.parts
+                if isinstance(part, ToolCallPart)
+            )
+            return request_context
+
+    agent = Agent(FunctionModel(stream_function=_openai_codex), deps_type=type(None), capabilities=[AgentHook()])
+    session = Session(agent, deps=None, message_history=_history(interrupted=interrupted))
 
     result = await session.prompt('continue')
 
     assert result.output == 'continuing'
+    assert seen and max(seen) <= LIMIT
     calls = [part for message in session.messages for part in message.parts if isinstance(part, ToolCallPart)]
     assert calls and all(isinstance(call, RunCodeCallPart) and len(call.args_as_json_str()) <= LIMIT for call in calls)

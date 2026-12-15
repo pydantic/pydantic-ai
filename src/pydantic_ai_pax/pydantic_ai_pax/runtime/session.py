@@ -346,6 +346,10 @@ class ClampOversizedParts(ClampOversizedMessages[DepsT]):
 
     max_part_chars: int | None = 1_048_576
 
+    def get_ordering(self) -> CapabilityOrdering:
+        """Outermost, so compaction and every other hook sees the clamped history."""
+        return CapabilityOrdering(position='outermost')
+
 
 @dataclass
 class _FallbackWrapUp(WrapUpAtLimits[DepsT]):
