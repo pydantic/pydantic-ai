@@ -10,7 +10,7 @@ from __future__ import annotations
 import gc
 import weakref
 from collections.abc import AsyncIterable, AsyncIterator, Callable
-from typing import Annotated, Literal, Self, cast
+from typing import Annotated, Literal, Self
 
 import anyio
 import pytest
@@ -201,46 +201,80 @@ def _with_set_or_list(tags: set[int] | list[str]) -> str:
     return 'ok'
 
 
+def _lookup(function: Callable[..., str]) -> Tool[object]:
+    return Tool[object](function, name='lookup')
+
+
 # A tool as one deploy and the next define it, the arguments each deploy's model calls it with, and whether the
 # replay diverges from the recorded call.
 _REPLAYS: dict[
     str,
     tuple[
-        Callable[..., str] | Tool[object],
+        Tool[object],
         dict[str, object],
-        Callable[..., str] | Tool[object],
+        Tool[object],
         dict[str, object] | None,
         bool,
     ],
 ] = {
-    'nested-default-added': (_with_query, {'query': {'term': 'a'}}, _with_query_with_defaults, None, False),
-    'nested-value-changed': (_with_query, {'query': {'term': 'a'}}, _with_query, {'query': {'term': 'b'}}, True),
-    'union-variant-default-added': (_with_pet, {'pet': {'kind': 'dog'}}, _with_pet_with_defaults, None, False),
-    'default-changed': (_with_limit, {}, _with_higher_limit, None, True),
+    'nested-default-added': (
+        _lookup(_with_query),
+        {'query': {'term': 'a'}},
+        _lookup(_with_query_with_defaults),
+        None,
+        False,
+    ),
+    'nested-value-changed': (
+        _lookup(_with_query),
+        {'query': {'term': 'a'}},
+        _lookup(_with_query),
+        {'query': {'term': 'b'}},
+        True,
+    ),
+    'union-variant-default-added': (
+        _lookup(_with_pet),
+        {'pet': {'kind': 'dog'}},
+        _lookup(_with_pet_with_defaults),
+        None,
+        False,
+    ),
+    'default-changed': (_lookup(_with_limit), {}, _lookup(_with_higher_limit), None, False),
     'same-named-model-default-added': (
-        _with_same_named_model,
+        _lookup(_with_same_named_model),
         {'named': 'a'},
-        _with_same_named_model_with_defaults,
+        _lookup(_with_same_named_model_with_defaults),
         None,
         False,
     ),
     'schema-only-argument-added': (_SCHEMA_ONLY, {'query': 'x'}, _SCHEMA_ONLY, {'query': 'x', 'limit': 5}, True),
-    'mapping-key-added': (_with_filters, {'filters': {}}, _with_filters, {'filters': {'customer': 'other'}}, True),
-    'zero-for-false-default': (_with_number_or_flag, {}, _with_number_or_flag, {'value': 0}, True),
-    'one-model-default-added': (_with_one_model, {'term': 'a'}, _with_one_model_with_defaults, None, False),
-    'dict-value-default-added': (
-        _with_queries,
-        {'queries': {'x': {'term': 'a'}}},
-        _with_queries_with_defaults,
+    'mapping-key-added': (
+        _lookup(_with_filters),
+        {'filters': {}},
+        _lookup(_with_filters),
+        {'filters': {'customer': 'other'}},
+        True,
+    ),
+    'zero-for-false-default': (_lookup(_with_number_or_flag), {}, _lookup(_with_number_or_flag), {'value': 0}, True),
+    'one-model-default-added': (
+        _lookup(_with_one_model),
+        {'term': 'a'},
+        _lookup(_with_one_model_with_defaults),
         None,
         False,
     ),
-    'set-reordered': (_with_set, {'tags': ['a', 'b']}, _with_set, {'tags': ['b', 'a']}, False),
-    'list-reordered': (_with_list, {'tags': ['a', 'b']}, _with_list, {'tags': ['b', 'a']}, True),
+    'dict-value-default-added': (
+        _lookup(_with_queries),
+        {'queries': {'x': {'term': 'a'}}},
+        _lookup(_with_queries_with_defaults),
+        None,
+        False,
+    ),
+    'set-reordered': (_lookup(_with_set), {'tags': ['a', 'b']}, _lookup(_with_set), {'tags': ['b', 'a']}, True),
+    'list-reordered': (_lookup(_with_list), {'tags': ['a', 'b']}, _lookup(_with_list), {'tags': ['b', 'a']}, True),
     'union-list-reordered': (
-        _with_set_or_list,
+        _lookup(_with_set_or_list),
         {'tags': ['a', 'b']},
-        _with_set_or_list,
+        _lookup(_with_set_or_list),
         {'tags': ['b', 'a']},
         True,
     ),
@@ -682,13 +716,11 @@ class TestReplay:
 
     @pytest.mark.parametrize('case', _REPLAYS)
     async def test_replay_compares_arguments_with_the_recorded_call(self, pgtask_db: PGTaskDatabase, case: str) -> None:
-        """A replay diverges when a recorded argument differs, not when a field is new or a set's items are reordered."""
+        """A replay diverges when the arguments as sent differ, not when the tool gains a field or changes a default."""
         before, before_args, after, after_args, diverges = _REPLAYS[case]
         tools = [FunctionToolset[object](id='tools'), FunctionToolset[object](id='tools')]
-        for toolset, function in zip(tools, (before, after)):
-            toolset.add_tool(
-                cast(Tool[object], function) if isinstance(function, Tool) else Tool[object](function, name='lookup')
-            )
+        for toolset, tool in zip(tools, (before, after)):
+            toolset.add_tool(tool)
         replayed = _tool_calling_model(ToolCallPart('lookup', after_args or before_args, 'c'))
         agents = [
             Agent(

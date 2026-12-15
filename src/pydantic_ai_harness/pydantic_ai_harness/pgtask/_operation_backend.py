@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from functools import partial
 from typing import Any
 
@@ -12,6 +12,7 @@ from pydantic_ai.durable_exec import (
     DurableOperationId,
     JournalCallableOperationBackend,
     RoleBasedOperationConfig,
+    ToolsetCallToolId,
 )
 
 from .._non_retryable import step_recording_non_retryable
@@ -74,13 +75,14 @@ class PGTaskOperationBackend(JournalCallableOperationBackend[None]):
         body: Callable[[], Awaitable[object]],
         cache_key: tuple[object, ...],
         config: None,
+        args_as_sent: Mapping[str, Any] | None = None,
     ) -> object:
-        del config
+        del cache_key, config
         steps = current_task_steps()
         assert steps is not None
         step: Step = steps.step
-        if (call := tool_call_args(operation_id, cache_key)) is not None:
-            step = partial(step_checking_args, step=steps.step, call=call)
+        if isinstance(operation_id, ToolsetCallToolId):
+            step = partial(step_checking_args, step=steps.step, args=tool_call_args(args_as_sent))
         if isinstance(operation_id, MODEL_OPERATION_IDS):
             # The task's `retry_delay` is set where its handler is registered, out of reach here, so a wait is
             # capped at a minute. Each model request waits at most as many times as the task has attempts left

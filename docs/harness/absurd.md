@@ -191,10 +191,9 @@ with a different step sequence: let them finish on the previous version before u
   either once deployed: in-flight tasks re-run the steps whose names changed.
 - A tool call that a replay reaches with different arguments than the call its saved step recorded, for
   example after a code change or when a Code Mode snippet takes another branch, fails the run with
-  `ReplayDivergenceError` instead of returning the other call's saved result. Each saved step keeps a hash of each
-  of the call's argument values, and a field the tool's validator fills in with its default isn't compared, so adding an optional parameter or model field to a
-  function tool doesn't fail in-flight tasks. Removing or renaming one, changing a default, or adding an argument to an
-  MCP tool does.
+  `ReplayDivergenceError` instead of returning the other call's saved result. Each saved step keeps a hash of
+  each argument value as the model or the snippet sent it, before defaults are filled in, so adding an optional
+  parameter or changing a default doesn't fail in-flight tasks.
 - A checkpointed tool's return value is stored as JSON, so it must be JSON-serializable.
 - A step is checkpointed after it runs, so a crash between a tool's side effect and its checkpoint
   re-runs the tool. Keep side effects in tools and in an `event_stream_handler` idempotent.

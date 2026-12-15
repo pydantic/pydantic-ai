@@ -600,6 +600,14 @@ class RunContext(Generic[RunContextAgentDepsT]):
     tool its own name. `emit` resolves the tool's owning capability by this name.
     """
 
+    _tool_call_args: dict[str, Any] | None = field(default=None, repr=False, compare=False)
+    """Private implementation detail — not part of the public API; do not read or write.
+
+    The current tool call's arguments as the model or a dispatcher such as Code Mode sent them, before validation,
+    set when the executing `ToolManager` builds the call's context. Durable tool calls pass them to the engine as
+    `args_as_sent`.
+    """
+
     _answered_by: str | None = field(default=None, repr=False, compare=False)
     """Private implementation detail — not part of the public API; do not read or write.
 

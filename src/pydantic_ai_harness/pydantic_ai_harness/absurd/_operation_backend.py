@@ -1,8 +1,8 @@
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from functools import partial
-from typing import TypeGuard
+from typing import Any, TypeGuard
 
 from absurd_sdk import AsyncTaskContext
 
@@ -11,6 +11,7 @@ from pydantic_ai.durable_exec import (
     DurableOperationId,
     JournalCallableOperationBackend,
     RoleBasedOperationConfig,
+    ToolsetCallToolId,
 )
 from pydantic_ai.messages import _FILE_DIGESTS_KEY  # pyright: ignore[reportPrivateUsage]
 
@@ -21,7 +22,7 @@ from .._non_retryable import (
     recorded_failure,
     step_recording_non_retryable,
 )
-from .._replay_divergence import checked_replay, tool_call_args, with_args
+from .._replay_divergence import checked_replay, tool_call_args, unwrapped, with_args
 from .._retry_after import (
     MINIMUM_RETRY_AFTER_CAP,
     MODEL_OPERATION_IDS,
@@ -31,7 +32,7 @@ from .._retry_after import (
 )
 from ._context import current_async_task_context
 
-# A tool-call checkpoint holds the raw return value, next to the call's arguments. A `ToolReturn`,
+# A tool-call checkpoint holds the raw return value, next to the call's hashed arguments. A `ToolReturn`,
 # a result carrying `side_effects`, or a result holding file items (whose record a raw value can't carry) has no raw
 # form, so it goes under this key.
 #
@@ -165,8 +166,9 @@ class AbsurdOperationBackend(JournalCallableOperationBackend[None]):
         body: Callable[[], Awaitable[object]],
         cache_key: tuple[object, ...],
         config: None,
+        args_as_sent: Mapping[str, Any] | None = None,
     ) -> object:
-        del config
+        del cache_key, config
         task_ctx = current_async_task_context()
         assert task_ctx is not None
         # Absurd retries a task, not a step, whatever the error, so a step that a retry can't fix records its failure.
@@ -180,19 +182,20 @@ class AbsurdOperationBackend(JournalCallableOperationBackend[None]):
                 maximum=maximum,
             )
             return await step_recording_non_retryable(name, body, step=step)
-        call = tool_call_args(operation_id, cache_key)
-        if call is None:
+        if not isinstance(operation_id, ToolsetCallToolId):
             return await step_recording_non_retryable(name, body, step=task_ctx.step)
+
+        args = tool_call_args(args_as_sent)
 
         handle = await task_ctx.begin_step(name)
         if handle.done:
-            return _from_checkpoint(checked_replay(name, call, handle.state))
+            return _from_checkpoint(checked_replay(name, args, handle.state))
         try:
             payload = await body()
         except Exception as error:
             if not journals_failure(error):
                 raise
-            await task_ctx.complete_step(handle, with_args(call, recorded_failure(error)))
+            await task_ctx.complete_step(handle, with_args(args, recorded_failure(error)))
             raise
         assert is_str_dict(payload)
         kind = payload.get('kind')
@@ -200,5 +203,6 @@ class AbsurdOperationBackend(JournalCallableOperationBackend[None]):
             return payload
         # Fail on a result kind this backend doesn't know, rather than silently not checkpointing it.
         assert kind in _RAW_RESULT_KINDS | _CONTROL_FLOW_KINDS, kind
-        stored = await task_ctx.complete_step(handle, with_args(call, _to_checkpoint(payload)))
-        return _from_checkpoint(checked_replay(name, call, stored))
+        return _from_checkpoint(
+            unwrapped(await task_ctx.complete_step(handle, with_args(args, _to_checkpoint(payload))))
+        )

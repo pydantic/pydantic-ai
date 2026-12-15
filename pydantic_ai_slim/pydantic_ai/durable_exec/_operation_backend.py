@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import inspect
 from abc import ABC, abstractmethod
-from collections.abc import Awaitable, Callable, Sequence
-from typing import Generic, Literal, Protocol, TypeVar, cast
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from functools import cache
+from typing import Any, Generic, Literal, Protocol, TypeVar, cast
 
 # Re-exported from here, where `durable_exec` has always exposed them.
 from .._run_context import durable_unit_scope as durable_unit_scope, in_durable_unit as in_durable_unit
@@ -10,8 +12,10 @@ from ._operation import (
     DurableOperation,
     DurableOperationConfig,
     DurableOperationId,
+    DynamicToolsetCallToolParams,
     OperationConfigRole,
     ParameterTransports,
+    ToolsetCallToolParams,
     resolve_tool_operation_config,
 )
 from ._operation_names import DurableOperationNamer, JournalOperationNamer
@@ -132,12 +136,18 @@ class CallableOperationBackend(DurableOperationBackend[ConfigT]):
                 with durable_unit_scope():
                     return operation.result_codec.dump(await operation.handler(params))
 
+            as_sent = (
+                params.ctx._tool_call_args  # pyright: ignore[reportPrivateUsage]
+                if isinstance(params, ToolsetCallToolParams | DynamicToolsetCallToolParams)
+                else None
+            )
             payload = await self.execute(
                 operation_id=operation.operation_id,
                 name=invocation_name.operation_name,
                 body=body,
                 cache_key=cache_key,
                 config=resolved_config,
+                **({'args_as_sent': as_sent} if as_sent is not None and _takes_args_as_sent(type(self)) else {}),
             )
             return operation.result_codec.load(payload)
 
@@ -164,6 +174,7 @@ class CallableOperationBackend(DurableOperationBackend[ConfigT]):
         body: Callable[[], Awaitable[object]],
         cache_key: tuple[object, ...],
         config: ConfigT,
+        args_as_sent: Mapping[str, Any] | None = None,
     ) -> object:
         """Execute `body` as one named durable unit.
 
@@ -173,8 +184,18 @@ class CallableOperationBackend(DurableOperationBackend[ConfigT]):
             body: Encoded semantic operation body.
             cache_key: Opaque hash inputs for engines that identify cached work by hash.
             config: Engine-specific durable unit configuration.
+            args_as_sent: For a tool call, its arguments as the model or a dispatcher such as Code Mode sent them,
+                before validation filled in defaults, so a journal engine can tell a replayed call that differs
+                from the one it recorded. Store only a hash of them: they can hold secrets. Passed only to an
+                override that declares it.
         """
         ...
+
+
+@cache
+def _takes_args_as_sent(backend: type[CallableOperationBackend[Any]]) -> bool:
+    """Whether `backend.execute` declares `args_as_sent`, which an override written before it existed doesn't."""
+    return 'args_as_sent' in inspect.signature(backend.execute).parameters
 
 
 class JournalCallableOperationBackend(CallableOperationBackend[ConfigT]):
