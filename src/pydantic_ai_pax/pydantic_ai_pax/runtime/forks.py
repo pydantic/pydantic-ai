@@ -436,6 +436,9 @@ class Forks(Generic[DepsT, OutputT]):
         so a fork that swallows its cancellation cannot hang shutdown.
         """
         tasks = [record.task for record in self._records.values() if not record.task.done()]
+        if not tasks:
+            # No timer then: a cancelled one keeps its context, and so this session, until it would have fired.
+            return
         for task in tasks:
             task.cancel()
         with move_on_after(_CLOSE_TIMEOUT, shield=True):
