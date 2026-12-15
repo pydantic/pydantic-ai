@@ -36,7 +36,7 @@ from pydantic_ai.capabilities import (
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.models import Model, ModelResolutionContext
 from pydantic_ai.tools import RunContext
-from pydantic_ai.workspaces import LocalWorkspaceBackend, Workspace
+from pydantic_ai.workspaces import Workspace
 from pydantic_ai_harness.coder import Coder
 from pydantic_ai_harness.file_system import FileSystem
 from pydantic_ai_harness.repo_context import RepoContext
@@ -66,10 +66,11 @@ from pydantic_ai_pax.plugins import (
 )
 from pydantic_ai_pax.plugins.menus import FieldRow, ModelFieldSource, SettingsMenu
 from pydantic_ai_pax.runtime.session import (
+    LocalBackend,
     ModelDefaults,
     SessionModels,
+    local_workspace_backend,
     resolve_model_name,
-    supports_local_workspace,
 )
 from pydantic_ai_pax.runtime.strict_schemas import NON_STRICT_SCHEMAS
 from pydantic_ai_pax.runtime.tasks import REVIEW_AGENT_NAME, review_workspace
@@ -451,7 +452,7 @@ class _ProjectSkills(WrapperCapability[DepsT]):
     the run's workspace as before.
     """
 
-    project: LocalWorkspaceBackend = field(kw_only=True)
+    project: LocalBackend = field(kw_only=True)
     """The session's directory (`PluginHost.workspace`), where the commands' skills are read."""
 
     skills: Skills[DepsT] | None = field(kw_only=True)
@@ -467,7 +468,7 @@ class _ProjectSkills(WrapperCapability[DepsT]):
         # Combined with another `Skills`, the group serves that one's libraries too, so it is kept as it is.
         held = self.wrapped.capabilities if isinstance(self.wrapped, CombinedCapability) else [self.wrapped]
         alone = len(held) == (self.skills is not None) and all(capability is self.skills for capability in held)
-        if not alone or not isinstance(ctx.workspace.backend, LocalWorkspaceBackend):
+        if not alone or not isinstance(ctx.workspace.backend, LocalBackend):
             return await super().for_run(ctx)
         skills = await self.skills_in(Path(await ctx.workspace.working_dir()))
         if skills is self.skills or skills is None:
@@ -500,7 +501,7 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
         super().__init__(host, settings)
         self._skills: Skills[DepsT] | None = None
         self._skills_repository: tuple[Path, ...] = ()
-        self._skill_workspace: LocalWorkspaceBackend | None = None
+        self._skill_workspace: LocalBackend | None = None
         self._skill_definitions: tuple[SkillDefinition, ...] = ()
         self._skill_notices: tuple[str, ...] = ()
         self._skill_commands: SkillCommands[DepsT] | None = None
@@ -518,13 +519,12 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
         its command arrives when the plugin loads again.
         """
         self._saved_models = await self._offered_models()
-        # Without a local workspace (Windows), the folders cannot be read here or by the run.
-        if not self.settings.skill_folders or not supports_local_workspace():
+        if not self.settings.skill_folders:
             return
         directory = self.host.workspace
         self._skills_repository = await self._repository(directory)
         libraries = await self._skill_libraries(self._skills_repository)
-        self._skill_workspace = LocalWorkspaceBackend(directory)
+        self._skill_workspace = local_workspace_backend(directory)
         self._skill_commands = SkillCommands[DepsT](
             project=self._skills_repository[0], repository=self._skills_repository[-1], load=self._command_skills
         )
