@@ -172,10 +172,10 @@ The reviewer works in the workspace you pass. [`ReadOnlyWorkspace`](https://pyda
    apply, and none applies to a `Skills` passed as
    `skills=`, which reads what it names without them: a library or `SKILL.md` that
    resolves outside the working directory is skipped (a `.claude/skills` symlinked
-   to a shared checkout elsewhere is skipped too; pass it as `skills=` instead), and
-   one load looks at most at 100 skill directories and reads at most 8 MiB of `SKILL.md` files, each at most 1 MiB
-   with at most 64 KiB of frontmatter, skipping the rest with a warning (a backend that reports no size reads a file
-   before it can tell, so an oversized one is read once, then skipped and counted). An explicit `Skills` with the same capability ID replaces the
+   to a shared checkout elsewhere is skipped too; pass it as `skills=` instead). One load looks at no more than
+   100 skill directories and reads no more than 8 MiB of `SKILL.md` files, each at most 1 MiB with at most 64 KiB of
+   frontmatter; the rest are skipped with a warning. A backend that reports no size reads a file before it can tell,
+   so an oversized one is read once, counted, then skipped. An explicit `Skills` with the same capability ID replaces the
    bundled one. For a separate ID, pass `skills=False` to avoid overlapping discovery. Each skill's authority comes from
    its `SKILL.md` in the workspace, so a skill below `'operator'` is offered as data through `list_skills` and
    `load_skill` instead of the catalog the model reads as your instructions. Pass your own `Skills` as `skills=` to use it
