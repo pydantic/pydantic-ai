@@ -1261,8 +1261,7 @@ async def test_v2_each_replaced_generation_closes_when_its_own_turns_end(
         turn, calls = calls, calls + 1
         started[turn].set()
         await gates[turn].wait()
-        # The second turn is cancelled by the close.
-        yield 'ok'  # pragma: no cover
+        yield 'ok'
 
     async def resolve(self: object, name: str) -> EnteredModel:
         built.append(EnteredModel(stream_function=stream, model_name=name))
