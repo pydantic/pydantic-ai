@@ -105,7 +105,7 @@ A [`Model`][pydantic_ai.models.Model] instance can't be serialized into a task. 
 
 ### Capabilities at Runtime
 
-Hatchet registers its tasks before the worker starts, so a per-run capability (`agent.run(capabilities=[...])`) inside a durable task follows the same rules as on [Temporal](temporal.md#capabilities-at-runtime): one that only adds hooks, instructions or settings is allowed, and one that needs registering (an executing toolset, `@durable_operation` methods, toolset or model wrapping, model choice or a workspace) raises a `UserError`.
+Hatchet registers its tasks before the worker starts, so a per-run capability (`agent.run(capabilities=[...])`) inside a durable task follows the same rules as on [Temporal](../harness/temporal.md#capabilities-at-runtime): one that only adds hooks, instructions or settings is allowed, and one that needs registering (an executing toolset, `@durable_operation` methods, toolset or model wrapping, model choice or a workspace) raises a `UserError`.
 
 ### Dynamic Toolsets
 
