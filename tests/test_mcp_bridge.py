@@ -497,6 +497,7 @@ async def test_a_callable_local_tool_runs_through_the_bridge():
     assert returned.content == 'hello'
 
 
+@pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
 async def test_hiding_the_last_server_tool_withdraws_the_catalog():
     def first_step_only(ctx: RunContext[None], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
         return tool_defs if ctx.run_step == 1 else []
