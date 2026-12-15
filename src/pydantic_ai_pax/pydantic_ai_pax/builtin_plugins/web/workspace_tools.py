@@ -140,6 +140,8 @@ def confirmed(ctx: RunContext[None], workspace_id: str) -> bool:
     """
     destroy, keep = f'Destroy {workspace_id}', f'Keep {workspace_id}'
     approved = False
+    # Relies on each orchestrator turn being a fresh run: history loaded from the saved chat has other run IDs. If a run
+    # is ever resumed from saved state, take the answer from the in-memory result, not the file.
     for message in ctx.messages:
         if not isinstance(message, ModelRequest) or message.run_id != ctx.run_id:
             continue
