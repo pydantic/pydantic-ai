@@ -990,6 +990,7 @@ def test_tail_records_skip_the_cut_line(tmp_path: Path) -> None:
 
 
 def test_claude_session_with_a_late_first_prompt_is_listed_and_resumes_by_id(tmp_path: Path) -> None:
+    """No VCR: discovery parses a local Claude Code transcript without making a model request."""
     path = write_jsonl(
         claude_code_sessions.home() / 'projects' / '-work' / 'late.jsonl',
         [
