@@ -225,7 +225,7 @@ async def test_an_untrusted_project_servers_instructions_are_stated_as_data(
     ]
     assert stated == [
         InstructionDeltaPart(
-            id=InstructionId(CapabilityInstructionSource('mcp_repo')),
+            id=InstructionId(CapabilityInstructionSource(''), name='id:mcp_repo'),
             content=NOTE,
             source=CapabilitySource('mcp_repo', authority='none'),
         )
