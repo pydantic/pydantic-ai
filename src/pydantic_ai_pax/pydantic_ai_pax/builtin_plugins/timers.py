@@ -8,11 +8,12 @@ prompt to wake.
 
 import asyncio
 from collections.abc import Sequence
+from dataclasses import dataclass
 
 import anyio
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from pydantic_ai.capabilities import AgentCapability
+from pydantic_ai.capabilities import AbstractCapability, AgentCapability
 from pydantic_ai.tools import RunContext
 from pydantic_ai_harness.timers import TimerRegistry, Timers
 from pydantic_ai_pax.commands import Command
@@ -62,7 +63,7 @@ class TimersPlugin(Plugin[TimersSettings, DepsT]):
     def get_capabilities(self) -> Sequence[AgentCapability[DepsT]]:
         if not self.host.can_wake:
             return ()
-        return (self._for_run,)
+        return (_RunTimers[DepsT](self),)
 
     def get_commands(self) -> Sequence[Command]:
         return (
@@ -79,19 +80,25 @@ class TimersPlugin(Plugin[TimersSettings, DepsT]):
         return (self._status_segment,)
 
     async def on_session_start(self, event: SessionStart) -> None:
-        if self._runner is not None:
+        if self._runner is not None or not self.host.can_wake:
             return
         ready = anyio.Event()
         stop = anyio.Event()
         self._stop = stop
 
         async def _run() -> None:
-            async with self.timers.opened():
+            try:
+                async with self.timers.opened():
+                    ready.set()
+                    await stop.wait()
+            finally:
                 ready.set()
-                await stop.wait()
 
-        self._runner = asyncio.create_task(_run(), name='pax-timers')
+        self._runner = runner = asyncio.create_task(_run(), name='pax-timers')
         await ready.wait()
+        if runner.done():
+            self._runner = self._stop = None
+            runner.result()
 
     async def on_session_end(self, event: SessionEnd) -> None:
         runner, self._runner = self._runner, None
@@ -149,7 +156,8 @@ class TimersPlugin(Plugin[TimersSettings, DepsT]):
             return f'Cancelled timer {target}.'
         raise ValueError('Usage: /timers [cancel <id|all>]')
 
-    def _for_run(self, ctx: RunContext[DepsT]) -> Timers[DepsT] | None:
+    def run_timers(self, ctx: RunContext[DepsT]) -> Timers[DepsT] | None:
+        """`Timers` for a run of the shown conversation while the registry is open, else `None`."""
         conversation_id = self.host.conversation.conversation_id
         if not self.host.can_wake or not self.timers.is_open or ctx.conversation_id != conversation_id:
             return None
@@ -162,3 +170,18 @@ class TimersPlugin(Plugin[TimersSettings, DepsT]):
             min_delay_seconds=self.settings.min_delay_seconds,
             max_delay_seconds=self.settings.max_delay_seconds,
         )
+
+
+@dataclass
+class _RunTimers(AbstractCapability[DepsT]):
+    """`TimersPlugin.run_timers` for each run.
+
+    Code mode can't see what this builds before the run and trusts it, so it must bind no `FileSystem`,
+    `Permissions` or tool guard.
+    """
+
+    plugin: TimersPlugin[DepsT]
+
+    async def for_run(self, ctx: RunContext[DepsT]) -> AbstractCapability[DepsT]:
+        timers = self.plugin.run_timers(ctx)
+        return self if timers is None else await timers.for_run(ctx)
