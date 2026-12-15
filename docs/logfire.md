@@ -381,10 +381,10 @@ A part a capability enqueued, a [`CapabilityPart`][pydantic_ai.messages.Capabili
 
 - its `kind`
 - the `capability_id` of the capability that enqueued it, or `null` if the application created it
-- its `source`: the `source_kind`, plus the `tool_name` and `tool_call_id` of a tool result, the `capability_id` of a capability source, or the `harness` of an imported one
+- its `source`: the `source_kind` and the source's own `authority`, plus the `tool_name` and `tool_call_id` of a tool result, the `capability_id` of a capability source, or the `harness` of an imported one. The source's `authority` says why a part was lowered, such as by a capability's authority ceiling or a workspace file's authority.
 - the `authority` it reached the model with, the lower of its source's and the one its kind asks for
 
-It holds ids rather than text, so it's recorded whether or not `include_content` is enabled. A workspace file's `path` and a model source's `author` can quote content, so they're added to `source` only with `include_content`. The id of an MCP server derived from its URL is replaced with `[REDACTED]`. It's on the stored history in `pydantic_ai.all_messages`. A model request span's `gen_ai.input.messages` records the history as sent, where a capability part has usually been rendered into plain prompt parts that don't carry it.
+It holds ids rather than text, so it's recorded whether or not `include_content` is enabled. A workspace file's `path`, and a model source's `author`, which the capability sets and can name a person or a peer agent, are added to `source` only with `include_content`. The id of an MCP server derived from its URL is replaced with `[REDACTED]`. It's on the stored history in `pydantic_ai.all_messages`. A model request span's `gen_ai.input.messages` records the history as sent, where a capability part has usually been rendered into plain prompt parts that don't carry it.
 
 ```json
 {
@@ -393,7 +393,7 @@ It holds ids rather than text, so it's recorded whether or not `include_content`
     "part_kind": "capability",
     "kind": "system_reminders.reminder",
     "capability_id": "system_reminders",
-    "source": {"source_kind": "operator"},
+    "source": {"source_kind": "operator", "authority": "operator"},
     "authority": "operator"
   }
 }
