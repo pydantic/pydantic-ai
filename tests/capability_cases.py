@@ -1052,7 +1052,7 @@ _PENDING_STREAMS = tuple(
     ProcessEventStream ProcessHistory PromptInjectionDefender PruneToolResults PydanticAIDocs Pylon
     RaiseContentFilterError ReinjectSystemPrompt RelevanceCompaction RenderSandbox RepairToolArguments RepoContext
     ReportContextUsage ReportStaleFiles ReportToolErrors RequireVerification Researcher ResetCompaction
-    ResolveModelId RetryOnModelErrors SelectModel Shell Skills Slack SlidingWindowCompaction SmartSearch SmolSandbox
+    ResolveModelId RetryOnModelErrors SelectModel Shell ShellJobReports Skills Slack SlidingWindowCompaction SmartSearch SmolSandbox
     SpendLimits SpritesSandbox StackOne StepPersistence StreamGuardrail SubAgents SummarizingCompaction Thinking
     TieredCompaction ToolBridge Timers ToolBudgets ToolCallJudge ToolGuardrail ToolOutputLimits ToolSearch Toolset
     TrajectoryJudge UseThreadExecutor WarnNearLimits WarnOnCacheBusts WebFetch WebSearch WorkLog WrapUpAtLimits
