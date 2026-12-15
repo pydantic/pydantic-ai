@@ -94,7 +94,11 @@ def current_runners() -> Runners:
     return deprecated_runners(globals()) or (_shown_through[-1][1] if _shown_through else TERMINAL)
 
 
-def __getattr__(name: str) -> object:
+RUNNERS: Runners
+"""Deprecated: use `use_runners`. Declared only, so reading it goes through `__getattr__`, which warns."""
+
+
+def __getattr__(name: str) -> Runners:
     return runners_attribute(__name__, name)
 
 

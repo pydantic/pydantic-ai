@@ -496,14 +496,14 @@ async def test_the_deprecated_runners_still_show_the_waiting_screen() -> None:
     service = Service()
     with pytest.warns(PydanticAIDeprecationWarning, match='Module-level `RUNNERS` is deprecated, use `use_runners`'):
         assert sign_in.RUNNERS is not None
-    sign_in.RUNNERS = runners(UNTIL_CLOSED)  # pyright: ignore[reportAttributeAccessIssue]
+    sign_in.RUNNERS = runners(UNTIL_CLOSED)
     try:
         with pytest.warns(
             PydanticAIDeprecationWarning, match='Module-level `RUNNERS` is deprecated, use `use_runners`'
         ):
             assert await wait_for_sign_in(service)
     finally:
-        del sign_in.RUNNERS  # pyright: ignore[reportAttributeAccessIssue]
+        del sign_in.RUNNERS
     with pytest.raises(AttributeError, match="has no attribute 'MISSING'"):
         sign_in.MISSING
     with use_runners(runners(CLOSE)):

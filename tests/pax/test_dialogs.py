@@ -521,14 +521,14 @@ def plugin(cls: type[Plugin[Settings]], *, terminal: bool) -> Plugin[BaseModel]:
 async def test_the_deprecated_runners_global_still_shows_terminal_dialogs() -> None:
     with pytest.warns(PydanticAIDeprecationWarning, match='Module-level `RUNNERS` is deprecated, use `use_runners`'):
         assert dialogs.RUNNERS is TERMINAL
-    dialogs.RUNNERS = Script([], [pick(True)], []).runners  # pyright: ignore[reportAttributeAccessIssue]
+    dialogs.RUNNERS = Script([], [pick(True)], []).runners
     try:
         with pytest.warns(
             PydanticAIDeprecationWarning, match='Module-level `RUNNERS` is deprecated, use `use_runners`'
         ):
             assert await TerminalDialogs().confirm(title='Go?', yes='Go', no='Stay')
     finally:
-        del dialogs.RUNNERS  # pyright: ignore[reportAttributeAccessIssue]
+        del dialogs.RUNNERS
     assert dialogs.current_runners() is TERMINAL
 
 
@@ -543,7 +543,7 @@ def test_nested_use_runners_blocks_with_equal_runners_unwind_in_order() -> None:
 
 
 async def test_an_undone_runners_patch_leaves_use_runners_in_charge() -> None:
-    dialogs.RUNNERS = TERMINAL  # pyright: ignore[reportAttributeAccessIssue]  # What undoing an old `RUNNERS` patch leaves.
+    dialogs.RUNNERS = TERMINAL  # What undoing an old `RUNNERS` patch leaves.
     scripted = Script([], [], []).runners
     try:
         with warnings.catch_warnings():
@@ -551,7 +551,7 @@ async def test_an_undone_runners_patch_leaves_use_runners_in_charge() -> None:
             with dialogs.use_runners(scripted):
                 assert dialogs.current_runners() is scripted
     finally:
-        del dialogs.RUNNERS  # pyright: ignore[reportAttributeAccessIssue]
+        del dialogs.RUNNERS
 
 
 async def test_a_declared_menu_is_what_configure_shows(monkeypatch: pytest.MonkeyPatch) -> None:

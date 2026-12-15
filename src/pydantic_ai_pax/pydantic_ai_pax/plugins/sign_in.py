@@ -24,6 +24,7 @@ from pydantic_ai_pax.commands import Command, SubcommandHandler
 from pydantic_ai_pax.plugins.menus import Dialogs
 from pydantic_ai_pax.plugins.process_plugins import handled_session
 from pydantic_ai_pax.ui.menus.dialogs import TerminalDialogs, deprecated_runners, runners_attribute
+from pydantic_ai_pax.ui.menus.field_menu import Runners
 from pydantic_ai_pax.ui.rendering import theme
 
 __all__ = (
@@ -132,7 +133,11 @@ _Method = SignInMethod | Callable[[], SignInMethod]
 """A `SignInMethod`, or a zero-argument callable returning one when it depends on current plugin settings."""
 
 
-def __getattr__(name: str) -> object:
+RUNNERS: Runners
+"""Deprecated: use `use_runners` from `pydantic_ai_pax.ui.menus.dialogs`; reading it warns."""
+
+
+def __getattr__(name: str) -> Runners:
     return runners_attribute(__name__, name)
 
 
