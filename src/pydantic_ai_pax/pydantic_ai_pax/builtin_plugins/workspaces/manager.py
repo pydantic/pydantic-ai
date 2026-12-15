@@ -1,6 +1,6 @@
 """`Workspaces`: make, list, and destroy workspaces of the configured kinds, keeping the registry current.
 
-This is what the `/workspaces` command and the web UI's orchestrator both call. A workspace's sessions run
+This is what the `/worktrees` command and the web UI's orchestrator both call. A workspace's sessions run
 in the Pax that opens them, in its checkout, as any other session does.
 """
 

@@ -442,7 +442,7 @@ def _overrides_get_workspace(
 
 
 class ConversationWorkspace(AbstractCapability[DepsT]):
-    """A capability that supplies the run's workspace in some conversations only, such as the `sandbox` plugin's.
+    """A capability that supplies the run's workspace in some conversations only, such as the `workspace` plugin's.
 
     Pax asks `supplies` before each run, with the history the run continues. While it is false, Pax attaches
     the session's directory as it would without this capability; while it is true, `get_workspace` supplies

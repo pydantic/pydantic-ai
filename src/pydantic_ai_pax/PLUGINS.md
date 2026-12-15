@@ -1450,8 +1450,8 @@ settings using the former import paths are redirected to the new modules.
 | `herdr` | `pydantic_ai_pax.builtin_plugins.herdr` | `{}` | reports status inside a herdr pane; see [Herdr integration](#herdr-integration) |
 | `aoe` (off until enabled) | `pydantic_ai_pax.builtin_plugins.aoe` | `{}` | lets Agent of Empires track Pax; see [Agent of Empires integration](#agent-of-empires-integration) |
 | `web` (off until enabled) | `pydantic_ai_pax.builtin_plugins.web` | `{}` | this session in your browser; see [below](#web-this-session-in-your-browser) |
-| `workspaces` (off until enabled) | `pydantic_ai_pax.builtin_plugins.workspaces` | `{}` | checkouts for sessions of their own; see [below](#workspaces-checkouts-for-sessions-of-their-own) |
-| `sandbox` | `pydantic_ai_pax.builtin_plugins.sandbox` | `{}` | `/workspace` (deprecated alias `/sandbox`): runs a new conversation in a sandbox, a VM on this machine (`local smol` or `local boxlite`) or a cloud one, signed in to GitHub as your `gh` login; `/computer-use` lets the model use its desktop; `/workspace bubblewrap on\|off` saves `bubblewrap`, wrapping this folder's commands on Linux; see [Sandboxes](docs/reference.md#sandboxes-workspace), [Bubblewrap](docs/reference.md#bubblewrap-workspace-bubblewrap) and [Computer use](docs/reference.md#computer-use-computer-use) |
+| `worktrees` (off until enabled) | `pydantic_ai_pax.builtin_plugins.workspaces` | `{}` | checkouts for sessions of their own; see [below](#worktrees-checkouts-for-sessions-of-their-own) |
+| `workspace` | `pydantic_ai_pax.builtin_plugins.sandbox` | `{}` | `/workspace` (deprecated alias `/sandbox`): runs a new conversation in a sandbox, a VM on this machine (`local smol` or `local boxlite`) or a cloud one, signed in to GitHub as your `gh` login; `/computer-use` lets the model use its desktop; `/workspace bubblewrap on\|off` saves `bubblewrap`, wrapping this folder's commands on Linux; see [Sandboxes](docs/reference.md#sandboxes-workspace), [Bubblewrap](docs/reference.md#bubblewrap-workspace-bubblewrap) and [Computer use](docs/reference.md#computer-use-computer-use) |
 | `spend_limits` (off until enabled) | `pydantic_ai_pax.builtin_plugins.spend_limits` | `{}` | stops a run or conversation once it has spent its budget, and shows the totals in the status row; see [below](#spend_limits-a-budget-per-run-or-conversation) |
 
 The hosted integrations (`github`, `slack`, `linear`, `notion`, `pylon`,
@@ -2271,21 +2271,21 @@ or dialog waits (question requests whose IDs are in `ignoring=` do not count, th
 `'idle'` while one is open), `'timeout'`, or `'closed'` once the connection ended. `send`, `answer`,
 and `answer_dialog` go through the view so `wait` counts what they started or closed.
 
-### `workspaces`: checkouts for sessions of their own
+### `worktrees`: checkouts for sessions of their own
 
-The built-in `workspaces` plugin (`pydantic_ai_pax.builtin_plugins.workspaces`) starts disabled.
-Enable it with `/plugins enable workspaces`. A workspace is a checkout of a repository on its own
+The built-in `worktrees` plugin (`pydantic_ai_pax.builtin_plugins.workspaces`) starts disabled.
+Enable it with `/plugins enable worktrees`. A worktree is a checkout of a repository on its own
 branch, for sessions of their own: the web UI lists it under its repository, on its branch, as any
 other worktree, and its sessions are live sessions of the same Pax.
 
 | Command | Does |
 |---|---|
-| `/workspaces` or `/workspaces list` | every workspace: its ID, kind, branch, and folder |
-| `/workspaces create KIND [REPO [REF]]` | check out REPO at REF on a new branch named after the workspace's ID; the kind's own repository and ref fill in what is left out; a relative REPO is in the session's folder |
-| `/workspaces destroy ID` | remove the checkout (or keep it, as the kind says) and forget it; the branch is kept. Before removing the checkout it closes this Pax's live sessions there, so run it from a session outside the checkout: in one of its own, it refuses. A kept checkout's sessions go on |
+| `/worktrees` or `/worktrees list` | every worktree: its ID, kind, branch, and folder |
+| `/worktrees create KIND [REPO [REF]]` | check out REPO at REF on a new branch named after the worktree's ID; the kind's own repository and ref fill in what is left out; a relative REPO is in the session's folder |
+| `/worktrees destroy ID` | remove the checkout (or keep it, as the kind says) and forget it; the branch is kept. Before removing the checkout it closes this Pax's live sessions there, so run it from a session outside the checkout: in one of its own, it refuses. A kept checkout's sessions go on |
 
-**Kinds.** The settings are named kinds of workspace, each a backend with its options, edited in
-the settings menu (`/plugins configure workspaces`, or the web UI's plugins panel), which also adds
+**Kinds.** The settings are named kinds of worktree, each a backend with its options, edited in
+the settings menu (`/plugins configure worktrees`, or the web UI's plugins panel), which also adds
 and removes kinds. `local-worktree` is the only backend so far: a linked Git worktree on this
 machine. The default settings have one kind of that name:
 
@@ -2294,7 +2294,7 @@ machine. The default settings have one kind of that name:
 | `repo` | empty | the repository when `create` names none: a local path, or a URL |
 | `ref` | empty | the branch, tag, or commit to start from when `create` names none; empty is the repository's `HEAD` |
 | `root` | empty | the folder checkouts go in, an absolute path; empty is `.worktrees/` in the repository, as for `pax --worktree` |
-| `branch_prefix` | `clai-` | each workspace's branch is this prefix and its ID |
+| `branch_prefix` | `clai-` | each worktree's branch is this prefix and its ID |
 | `teardown` | `remove` | `destroy` removes the checkout, uncommitted changes included, or `keep`s it |
 
 A session in a workspace runs on the model any new session starts with. Settings saved by an older
@@ -2315,8 +2315,8 @@ anything that is not a worktree. A `create` whose record fails to save, or is ca
 checkout and deletes its new branch.
 
 **From another plugin.** `pydantic_ai_pax.builtin_plugins.workspaces` exports `Workspaces`, what
-`/workspaces` calls, built from the kinds: `Workspaces(kinds=settings.kinds)`. Read the user's kinds
-from `host.plugins` (the `workspaces` row's `settings`, a `WorkspacesSettings`). Its methods:
+`/worktrees` calls, built from the kinds: `Workspaces(kinds=settings.kinds)`. Read the user's kinds
+from `host.plugins` (the `worktrees` row's `settings`, a `WorkspacesSettings`). Its methods:
 `listing()`, `get(id)`, `create(kind=, repo=, ref=, base=host.directory)` (a relative `repo` is in
 `base`), `attach(id, conversation)`, which records the session run there, and
 `destroy(id, live=host.live)`, which closes the live sessions in the checkout before it removes it
@@ -2326,7 +2326,7 @@ which with `branch=True`, as a failed or cancelled `create` calls it, also delet
 `configured(host.plugins)` builds that `Workspaces` from the loaded plugin's settings, or returns
 `None` while it is off.
 
-**In the web UI.** While `workspaces` is on, the sidebar lists each workspace's checkout under its
+**In the web UI.** While `worktrees` is on, the sidebar lists each worktree's checkout under its
 repository's project, as a worktree group named after its branch, even before any session ran
 there, so **New session** in that group starts one in the checkout. A search lists sessions only.
 
@@ -2340,7 +2340,7 @@ destroying one, clean up saved sessions by archiving them), and only the tools b
 `ask_user_question`. It has no shell, file, code mode, or other Pax tools, and the session's agent,
 in the terminal or the browser, gets none of these.
 
-It works over the `workspaces` plugin's registry and kinds, so it needs that plugin on; while it is
+It works over the `worktrees` plugin's registry and kinds, so it needs that plugin on; while it is
 off, the chat says so and **Enable workspaces** turns it on. It works for the whole Pax, not one
 session, so it runs on the model a new session starts with (`host.default_model()`: the saved
 default, which `/set model NAME` changes, else the agent's own). One turn runs at a time, with a small
@@ -2386,7 +2386,7 @@ orchestrator's current turn picked the option `Destroy ID`, without `Keep ID`, f
 the model is told to ask that way. Its questions show only in the orchestrator chat and only you
 answer them there, never the terminal, so the model cannot give the answer itself.
 `session_start` and `session_send` send prompts only: a `/command` would run in the workspace's
-session with no one there to confirm it (`/workspaces destroy` there, for one), and a `!` shell line
+session with no one there to confirm it (`/worktrees destroy` there, for one), and a `!` shell line
 runs only in the terminal, so the tools refuse both before starting a session, and the model asks you
 to run it yourself. A settings dialog you open in the page never shows to the orchestrator.
 
