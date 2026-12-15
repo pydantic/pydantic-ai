@@ -13,16 +13,16 @@ Like the hosted integrations it is deferred, one line in the capability catalog 
 
 import os
 from collections.abc import Sequence
+from dataclasses import dataclass
 from pathlib import Path
 
 from anyio import to_thread
 
-from pydantic_ai.capabilities import AgentCapability
+from pydantic_ai.capabilities import AbstractCapability, AgentCapability
 from pydantic_ai.tools import RunContext
 from pydantic_ai_harness.pydantic_ai_docs import PydanticAIDocs, PydanticAIDocsTopic
 from pydantic_ai_pax.config.project_settings import repository_directories
 from pydantic_ai_pax.plugins import DepsT, NoSettings, Plugin
-from pydantic_ai_pax.runtime.session import WorkspacelessCapability
 
 DESCRIPTION = (
     'Read Pydantic AI documentation (capabilities, hooks, tools, toolsets, agents) before writing or changing '
@@ -46,9 +46,23 @@ class PydanticAIDocsPlugin(Plugin[NoSettings, DepsT]):
     """Harness `PydanticAIDocs`, deferred, reading the repository's own docs when it is a Pydantic AI checkout."""
 
     def get_capabilities(self) -> Sequence[AgentCapability[DepsT]]:
-        return (WorkspacelessCapability(self._for_run),)
+        return (_RunDocs[DepsT](self),)
 
-    async def _for_run(self, _ctx: RunContext[DepsT]) -> PydanticAIDocs[DepsT]:
-        # Looked up each run, as the session's folder can change (`/new` in another one under `pax --web`).
+    async def docs(self) -> PydanticAIDocs[DepsT]:
+        """Harness `PydanticAIDocs` on the session's checkout now, as its folder can change (`/new` under `pax --web`)."""
         local = await to_thread.run_sync(local_docs, self.host.workspace)
         return PydanticAIDocs[DepsT](local_docs_path=local, defer_loading=True, description=DESCRIPTION)
+
+
+@dataclass
+class _RunDocs(AbstractCapability[DepsT]):
+    """`PydanticAIDocsPlugin.docs` for each run.
+
+    Code mode can't see what this builds before the run and trusts it, so it must bind no `FileSystem`,
+    `Permissions` or tool guard.
+    """
+
+    plugin: PydanticAIDocsPlugin[DepsT]
+
+    async def for_run(self, ctx: RunContext[DepsT]) -> AbstractCapability[DepsT]:
+        return await (await self.plugin.docs()).for_run(ctx)
