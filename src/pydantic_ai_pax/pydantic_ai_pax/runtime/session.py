@@ -59,6 +59,7 @@ from pydantic_ai.models import Model, ModelRequestContext, ModelResolutionContex
 from pydantic_ai.models.wrapper import WrapperModel
 from pydantic_ai.output import OutputSpec
 from pydantic_ai.settings import ModelSettings, merge_model_settings
+from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai.workspaces import LocalWorkspaceBackend, WorkspaceBackend, WorkspaceRef
 from pydantic_ai_harness._workspace import WorkingDirWorkspace
@@ -76,7 +77,7 @@ from pydantic_ai_harness.step_persistence.conversations import (
     SqliteSessionStore,
     ensure_inactive,
 )
-from pydantic_ai_harness.sub_agents import DelegationReports, DelegationTasks
+from pydantic_ai_harness.sub_agents import DelegationReports, DelegationTask, DelegationTasks
 from pydantic_ai_harness.wrap_up_at_limits import WrapUpAtLimits
 from pydantic_ai_pax.config import DEFAULT_UNTRUSTED_PATHS
 from pydantic_ai_pax.models.agent_settings import settings_beneath
@@ -86,18 +87,25 @@ from pydantic_ai_pax.runtime.auxiliary_usage import (
     AuxiliaryUsage,
     AuxiliaryUsageStore,
     has_recorded_usage,
-    is_lock_error,
     merge_auxiliary_usage,
     usage_from_messages,
 )
 from pydantic_ai_pax.runtime.capability_guard import CapabilitySetupError, raised_here, setup_errors
 from pydantic_ai_pax.runtime.git_command import without_api_keys
 from pydantic_ai_pax.runtime.memory import release_freed_memory_soon
-from pydantic_ai_pax.runtime.monty_cells import MONTY_CELL, MontyCell
+from pydantic_ai_pax.runtime.monty_cells import MONTY_CELL, MontyCell, MontyCellNotes, MontyCellPart
+from pydantic_ai_pax.runtime.pending_deferred import (
+    PendingCheckpoint,
+    PendingDeferred,
+    PendingDeferredStore,
+    pending_notice,
+    unanswered_deferred_results,
+)
 from pydantic_ai_pax.runtime.processes import git_executable
 from pydantic_ai_pax.runtime.project_identity import ProjectIdentity, git_checkout, project_identity
 from pydantic_ai_pax.runtime.project_instructions import ProjectInstructions
 from pydantic_ai_pax.runtime.repl_state import ReplStates
+from pydantic_ai_pax.runtime.sessions_db import is_lock_error
 from pydantic_ai_pax.runtime.task_prompts import TASK_PROMPT, TaskPrompt
 from pydantic_ai_pax.runtime.workspace_trust import (
     WorkspaceTrust,
@@ -107,6 +115,7 @@ from pydantic_ai_pax.runtime.workspace_trust import (
     registered_local_workspaces,
     works_in,
 )
+from pydantic_ai_pax.runtime.write_diffs import SqliteWriteDiffs, WriteDiff, WriteDiffs
 from pydantic_ai_pax.ui import telemetry
 
 DepsT = TypeVar('DepsT')
@@ -319,7 +328,7 @@ def supplies_workspace(
     include_dynamic: bool = True,
     messages: Sequence[ModelMessage] = (),
 ) -> bool:
-    """Whether a plugin, such as a sandbox, supplies the workspace of a run over `messages`, so clai adds no `LocalWorkspace`.
+    """Whether a plugin, such as a sandbox, supplies the workspace of a run over `messages`, so Pax adds no `LocalWorkspace`.
 
     A plugin counts when it has a leaf, loaded up front, that overrides `get_workspace`. With
     `include_dynamic`, a capability function counts too, as its capability is known only once the run starts.
@@ -878,9 +887,9 @@ def agent_capabilities(agent: AbstractAgent[DepsT, OutputT]) -> list[AgentCapabi
 
 
 def command_env() -> dict[str, str]:
-    """The environment clai's commands get: this process's, minus LLM API keys.
+    """The environment Pax's commands get: this process's, minus LLM API keys.
 
-    clai is a local coding CLI, so the model's commands see the user's shell environment the way
+    Pax is a local coding CLI, so the model's commands see the user's shell environment the way
     the user's own commands would; only provider credentials are held back.
     """
     return without_api_keys(os.environ)
@@ -1284,6 +1293,8 @@ class Session(Generic[DepsT, OutputT]):
         summary: ConversationSummary | None = None,
     ) -> None:
         self.delegations: DelegationTasks | None = None
+        self.runs_task: Callable[[DelegationTask], bool] = lambda record: record.status == 'running'
+        """Whether a task of `delegations` runs for this session, so may run on its models; by default, any running one."""
         self.agent_folder: Path | None = None
         """Where the launch imported the agent (`--agent`), which a `LocalWorkspace('.')` it builds pins its root to.
 
@@ -1308,6 +1319,10 @@ class Session(Generic[DepsT, OutputT]):
         self.step_store: StepStore | None = step_store(conversations) if conversations else None
         self.auxiliary_store: AuxiliaryUsageStore | None = (
             AuxiliaryUsageStore(database=conversations.database) if conversations else None
+        )
+        self._checkpoint = PendingCheckpoint(
+            PendingDeferredStore(database=conversations.database) if conversations else None,
+            lambda: self.summary.id,
         )
         self._auxiliary_usage: dict[str, AuxiliaryUsage] = {}
         self._auxiliary_lock = Lock()
@@ -1366,6 +1381,8 @@ class Session(Generic[DepsT, OutputT]):
         self._stack_tasks: dict[AsyncExitStack, set[str]] = {}
         """The delegated tasks that resolved a model onto each stack, as on falling back: it stays open until they settle."""
         self._models_lock = Lock()
+        self.write_diffs: WriteDiffs | None = None
+        """Records `write_file` diffs to save beside the history; `None` records none."""
         self.saved_context_window: Callable[[str], int | None] | None = None
         """The context window `/model settings` saved for a model name, which each run's requests use as its window."""
         self.saved_model_settings: Callable[[str], AgentModelSettings[DepsT] | None] | None = None
@@ -1392,7 +1409,7 @@ class Session(Generic[DepsT, OutputT]):
         self._pending_steering: list[ModelRequest] = []
         self.unread_steering: list[str] = []
         """The steering the last turn's model never read, as the turn ended first; a new or resumed conversation clears it."""
-        self._monty_notes: list[tuple[str, str]] = []
+        self._monty_notes: list[tuple[str, MontyCellPart]] = []
         """Cells the user ran in Monty since the last prompt, with the conversation they ran in."""
         self.on_context_usage: Callable[[int], None] | None = None
         self.on_usage: Callable[[Sequence[ModelMessage]], None] | None = None
@@ -1410,9 +1427,61 @@ class Session(Generic[DepsT, OutputT]):
         return self._running
 
     @property
+    def pending_deferred_store(self) -> PendingDeferredStore | None:
+        """Where pauses left waiting on an approval or question are saved; `None` without saved conversations."""
+        return self._checkpoint.store
+
+    @property
+    def pending_deferred(self) -> DeferredToolRequests | None:
+        """Deferred approvals or questions left pending when the resumed session stopped; `None` when none."""
+        return self._checkpoint.requests
+
+    async def dismiss_pending_deferred(self) -> None:
+        """Drop pending deferred requests after a cancelled re-ask and settle the saved pause.
+
+        Settling records that the user declined the re-ask, so a later restart falls back to interrupted
+        history instead of asking again.
+        """
+        self._checkpoint.requests = None
+        self._mark_interrupted()
+        await self._checkpoint.settle()
+
+    async def settle_pending_checkpoint(self) -> None:
+        """Settle the saved pause after the user interrupted it, so restart never re-asks it."""
+        await self._checkpoint.settle()
+
+    @property
     def messages(self) -> list[ModelMessage]:
         """Return a snapshot of the conversation's message list."""
         return list(self._messages)
+
+    def _write_diff_store(self, conversation_id: str | None = None) -> SqliteWriteDiffs | None:
+        """The side store for `conversation_id` (this conversation's by default), when saved."""
+        if self.conversations is None:
+            return None
+        return SqliteWriteDiffs(
+            database=self.conversations.database, conversation_id=conversation_id or self.summary.id
+        )
+
+    def track_write_diffs(self, seed: Mapping[str, WriteDiff] | None = None) -> None:
+        """Record `write_file` diffs from now on, starting from the `seed` entries still in the history."""
+        self.write_diffs = WriteDiffs()
+        self.write_diffs.bind_store(self._write_diff_store())
+        if seed:
+            self.write_diffs.seed_committed(seed)
+            self.write_diffs.retain(self._messages)
+
+    def write_diff_entries(self) -> dict[str, WriteDiff]:
+        """The committed write diffs, by tool-call ID."""
+        return self.write_diffs.committed_entries() if self.write_diffs is not None else {}
+
+    def _copy_write_diffs(self, source_id: str, target_id: str, messages: list[ModelMessage]) -> None:
+        """Copy `source_id`'s diffs still in `messages` to `target_id` and bind to its store. Blocking."""
+        assert self.write_diffs is not None
+        source = self._write_diff_store(source_id)
+        assert source is not None
+        source.copy_to(target_id, messages)
+        self.write_diffs.bind_store(self._write_diff_store(target_id), load=True)
 
     def locate_part(self, part: TextPart) -> tuple[ModelResponse, int] | None:
         """The latest response holding `part`, with its index there; `None` when none does.
@@ -1514,6 +1583,7 @@ class Session(Generic[DepsT, OutputT]):
         *,
         reason: ConversationDeletedReason = 'deleted',
         workspace: str | Path | None = None,
+        repository: str | Path | None = None,
     ) -> None:
         """Tell `on_delete` that `conversation_id` was deleted or claimed fresh, so plugins can drop its state."""
         if self.on_delete is not None:
@@ -1523,6 +1593,7 @@ class Session(Generic[DepsT, OutputT]):
                     conversation_id=conversation_id,
                     reason=reason,
                     workspace=Path(target) if target else None,
+                    repository=Path(repository) if repository else None,
                 )
             )
 
@@ -1545,12 +1616,19 @@ class Session(Generic[DepsT, OutputT]):
                     await to_thread.run_sync(self.repl_states.delete, conversation_id)
                 if self.auxiliary_store is not None:
                     await self.auxiliary_store.delete(conversation_id)
+                if self._checkpoint.store is not None:
+                    await self._checkpoint.store.delete(conversation_id)
+            if conversation_id is not None and (store := self._write_diff_store(conversation_id)) is not None:
+                await to_thread.run_sync(store.delete)
             cleared = len(self._messages)
             self._messages = []
+            self._checkpoint.reset()
             self._auxiliary_usage.clear()
             self.unread_steering = []
             telemetry.record('conversation cleared', messages=cleared)
             self.summary = ConversationSummary(id=conversation_id or str(uuid4()), workspace=self.workspace)
+            if self.write_diffs is not None:
+                await to_thread.run_sync(partial(self.write_diffs.bind_store, self._write_diff_store(), load=True))
         finally:
             self._running = False
         if conversation_id is not None and notify:
@@ -1589,6 +1667,8 @@ class Session(Generic[DepsT, OutputT]):
             await self._flush_unsaved_turn()
             source = self.summary
             copied = list(self._messages[:count])
+            if self._checkpoint.requests is not None:
+                copied = interrupted_history(copied)
             truncated = count < len(self._messages)
             title = (
                 source.title
@@ -1607,6 +1687,9 @@ class Session(Generic[DepsT, OutputT]):
             saved = await self.conversations.save(summary=await self._with_checkout(copy), messages=copied)
             self.summary = saved
             self._messages = copied
+            self._checkpoint.reset()
+            if self.write_diffs is not None:
+                await to_thread.run_sync(self._copy_write_diffs, source.id, saved.id, copied)
             self._auxiliary_usage.clear()
             self.unread_steering = []
             if not truncated:
@@ -1649,6 +1732,8 @@ class Session(Generic[DepsT, OutputT]):
         if self._running:
             raise RuntimeError('Cannot replace the history of a running conversation')
         self._messages = list(messages)
+        if self.write_diffs is not None:
+            self.write_diffs.retain(self._messages)
 
     async def _persist_messages(self, messages: Sequence[ModelMessage]) -> None:
         if self.conversations is not None:
@@ -1656,6 +1741,9 @@ class Session(Generic[DepsT, OutputT]):
             self.summary = await self.conversations.save(summary=await self._with_checkout(summary), messages=messages)
             self._unsaved_turn = False
         self._messages = list(messages)
+        if self.write_diffs is not None:
+            self.write_diffs.retain(self._messages)
+            await to_thread.run_sync(self.write_diffs.sync_store)
 
     async def commit_messages(self, messages: Sequence[ModelMessage]) -> None:
         """Persist a between-turn history replacement before publishing it."""
@@ -1664,6 +1752,7 @@ class Session(Generic[DepsT, OutputT]):
         self._running = True
         try:
             await self._persist_messages(messages)
+            await self._checkpoint.drop()
         finally:
             self._running = False
         if self.on_usage_changed is not None:
@@ -1731,6 +1820,8 @@ class Session(Generic[DepsT, OutputT]):
         record: bool = True,
         unarchive: bool = True,
         continuation: Continuation | None = None,
+        unattended: bool = False,
+        fork: bool = False,
     ) -> str:
         """Restore a saved head without invoking the model or replaying tools.
 
@@ -1743,7 +1834,10 @@ class Session(Generic[DepsT, OutputT]):
         and plugin renderers load. `unarchive=False` leaves an
         archived session archived, for a restore that continues in a fork of it. One another live session
         of this Pax holds raises `ValueError`. `continuation` is what `continuation(conversation_id)` returned to a
-        caller that claimed it already, so it is not looked up again.
+        caller that claimed it already, so it is not looked up again. `unattended=True` (no one to ask, as in
+        headless `-p --resume`) words a restored pending pause as denied, because the coming turn's prompt
+        fails it closed instead of re-asking. `fork=True` (startup `--fork-session`) restores the pause as
+        interrupted history instead of restoring it for re-ask, so the notice matches what the fork keeps.
         """
         continuation = continuation or await self.continuation(conversation_id)
         with self.claim(continuation.conversation_id):
@@ -1753,6 +1847,8 @@ class Session(Generic[DepsT, OutputT]):
                 record=record,
                 unarchive=unarchive,
                 busy=continuation.busy,
+                unattended=unattended,
+                fork=fork,
             )
         # Restoring parsed the whole saved history, and the one it replaced is freed.
         release_freed_memory_soon()
@@ -1787,6 +1883,8 @@ class Session(Generic[DepsT, OutputT]):
         record: bool,
         unarchive: bool,
         busy: SessionConflict | None = None,
+        unattended: bool = False,
+        fork: bool = False,
     ) -> str:
         """Restore `conversation_id`, or a new fork of it when a live process runs it.
 
@@ -1804,16 +1902,9 @@ class Session(Generic[DepsT, OutputT]):
                 self.check_workspace(saved.summary.workspace)
             # Forking a fork again for a stale mark would pile up copies.
             forking = None if stale_fork_mark(saved.summary) else busy_conflict(saved.summary)
-            messages = saved.messages
-            interrupted = saved.summary.outcome in ('running', 'failed', 'cancelled')
-            if saved.summary.outcome == 'running' and saved.summary.run_id and self.step_store:
-                snapshot = await self.step_store.latest_snapshot(run_id=saved.summary.run_id, include_interrupted=True)
-                if snapshot is not None:
-                    messages = snapshot.messages
-            warning = ''
-            if interrupted:
-                warning = ' Interrupted session: inspect external effects before continuing. No tools were replayed.'
-                messages = interrupted_history(messages)
+            messages, warning, pending = await self._restore_messages(
+                saved.summary, saved.messages, forking=forking, unattended=unattended, fork=fork
+            )
             summary = saved.summary
             notice = f'Resumed {summary.title} ({summary.id}).{warning}'
             if busy is not None:
@@ -1831,6 +1922,8 @@ class Session(Generic[DepsT, OutputT]):
                 copy = replace(fork_summary(saved.summary), forked_from=saved.summary.id)
                 summary = await self.conversations.save(summary=copy, messages=messages)
                 await self._copy_repl(saved.summary.id, summary.id)
+                if self.write_diffs is not None:
+                    await to_thread.run_sync(self._copy_write_diffs, saved.summary.id, summary.id, list(messages))
                 notice = (
                     f'{forking} Resumed a fork of it instead: {summary.title} ({summary.id}). '
                     'The original keeps running there and may still change files. No tools were replayed.'
@@ -1838,7 +1931,10 @@ class Session(Generic[DepsT, OutputT]):
             assert self.auxiliary_store is not None
             loaded_auxiliary = await self.auxiliary_store.get(summary.id)
             self._messages = list(messages)
+            self._checkpoint.requests = None if pending is None else pending.requests
             self.summary = summary
+            if forking is None and self.write_diffs is not None:
+                await to_thread.run_sync(partial(self.write_diffs.bind_store, self._write_diff_store(), load=True))
             self._auxiliary_usage = {entry.source: entry for entry in loaded_auxiliary}
             self.unread_steering = []
             self._record_resumed = partial(
@@ -1855,6 +1951,36 @@ class Session(Generic[DepsT, OutputT]):
             return notice
         finally:
             self._running = False
+
+    async def _restore_messages(
+        self,
+        summary: ConversationSummary,
+        saved_messages: list[ModelMessage],
+        *,
+        forking: SessionConflict | None,
+        unattended: bool = False,
+        fork: bool = False,
+    ) -> tuple[list[ModelMessage], str, PendingDeferred | None]:
+        """Resolve restored messages, notice suffix, and matching pending deferred state for `summary`."""
+        # A restore about to be forked (busy-fork or startup `--fork-session`), or continued in another folder than
+        # the paused model saw, drops the pause as interrupted history: its calls must not run where their paths
+        # and permission rules differ, and the notice carries the interrupted wording.
+        restorable = forking is None and not fork and summary.workspace == self.workspace
+        pending = await self._checkpoint.restore(summary, restorable=restorable)
+        if pending is not None:
+            return pending.messages, pending_notice(pending.requests, unattended=unattended), pending
+        messages = saved_messages
+        if summary.outcome == 'running' and summary.run_id and self.step_store:
+            snapshot = await self.step_store.latest_snapshot(run_id=summary.run_id, include_interrupted=True)
+            if snapshot is not None:
+                messages = snapshot.messages
+        if summary.outcome in ('running', 'failed', 'cancelled'):
+            return (
+                interrupted_history(messages),
+                ' Interrupted session: inspect external effects before continuing. No tools were replayed.',
+                None,
+            )
+        return messages, '', None
 
     def check_workspace(self, workspace: str) -> None:
         """Refuse a conversation from another directory unless the `/resume` browser confirmed it."""
@@ -1877,6 +2003,9 @@ class Session(Generic[DepsT, OutputT]):
         self._messages = interrupted_history(self._messages)
 
     async def _save_turn(self, *, outcome: Literal['running', 'completed', 'failed', 'cancelled']) -> None:
+        if self.write_diffs is not None:
+            self.write_diffs.commit(self._messages)
+            await to_thread.run_sync(self.write_diffs.sync_store)
         if self.conversations is None:
             return
         self.summary = await self.conversations.save(
@@ -2124,10 +2253,8 @@ class Session(Generic[DepsT, OutputT]):
             return model
 
     def _task_ids(self, *, running: bool) -> frozenset[str]:
-        # `delegations` is the process-wide owner: a task started before a `/new` or `/resume` belongs to
-        # another conversation yet may run on this session's models.
         records = self.delegations.records.values() if self.delegations is not None else ()
-        return frozenset(r.id for r in records if not running or r.status == 'running')
+        return frozenset(r.id for r in records if not running or self.runs_task(r))
 
     async def _end_turn_models(self) -> None:
         self._in_turn = False
@@ -2166,10 +2293,11 @@ class Session(Generic[DepsT, OutputT]):
                     logging.getLogger(__name__).warning('Could not close a retired model', exc_info=True)
 
     async def close_models(self) -> None:
-        """Close the models this session resolved, as when it ends."""
+        """Close the models this session resolved, as when it ends, though its caller is cancelled."""
         self._retired_models.append((self._models_stack, frozenset()))
         self._models_stack, self._resolved = AsyncExitStack(), {}
-        await self._close_retired_models(all_of_them=True)
+        with move_on_after(5, shield=True):
+            await self._close_retired_models(all_of_them=True)
 
     def steer(self, text: str, *, images: Sequence[BinaryContent] = ()) -> bool:
         """Deliver input to the active run, or decline when no run is accepting input."""
@@ -2207,13 +2335,12 @@ class Session(Generic[DepsT, OutputT]):
                     conversation_id=self.summary.id,
                     capabilities=capabilities,
                     metadata={MONTY_CELL: True},
-                    event_stream_handler=self._stream,
+                    event_stream_handler=self._stream_events,
                 )
         finally:
-            self._run_context = self._last_context = None
             self._running = False
             await self._end_turn_models()
-        self._monty_notes.append((self.summary.id, cell.note()))
+        self._monty_notes.append((self.summary.id, cell.part()))
         return cell
 
     async def prompt_task(self, *, agent_name: str, task_id: str, text: str) -> None:
@@ -2267,7 +2394,7 @@ class Session(Generic[DepsT, OutputT]):
 
     @contextmanager
     def shell_line_scope(self) -> Generator[None]:
-        """Give a `!` line's workspace, such as the sandbox's, the folder's trust, as a run's workspace gets it."""
+        """Give a `!` line's or a command's workspace, such as the sandbox's, the folder's trust, as a run's gets it."""
         with self._folder_authority():
             set_folder_authority(self.workspace, self._authority(), None)
             yield
@@ -2334,19 +2461,11 @@ class Session(Generic[DepsT, OutputT]):
         """The root of the agent's own workspace the last run set up for `folder`, which the footer can't resolve."""
         return self._set_up_root[1] if self._set_up_root and self._set_up_root[0] == folder else None
 
-    def _take_monty_notes(self) -> list[str]:
-        """The notes for cells run in this conversation since the last prompt; others are dropped."""
+    def _take_monty_notes(self) -> list[MontyCellPart]:
+        """The cells run in this conversation since the last prompt; others are dropped."""
         notes = [note for conversation_id, note in self._monty_notes if conversation_id == self.summary.id]
         self._monty_notes.clear()
         return notes
-
-    def _prompt_content(self, text: str | None, images: Sequence[BinaryContent]) -> str | Sequence[UserContent] | None:
-        """What a prompt sends: `text` and `images`, after the notes on the cells run since the last prompt."""
-        content: str | Sequence[UserContent] | None = [*([text] if text else []), *images] if images else text
-        if content is not None and (notes := self._take_monty_notes()):
-            # Monty holds what the user's cells did; tell the model before this prompt.
-            content = [*notes, *([content] if isinstance(content, str) else content)]
-        return content
 
     async def _bind_prompt(
         self,
@@ -2392,6 +2511,22 @@ class Session(Generic[DepsT, OutputT]):
             capabilities.append(_FallbackWrapUp[DepsT]())
         return run_model, override_models or session_models, capabilities, workspace
 
+    async def _save_running_turn(
+        self, *, run_id: str, text: str | None, previous: Sequence[ModelMessage], submitted: Sequence[ModelMessage]
+    ) -> None:
+        if self.conversations is None:
+            return
+        candidate = replace(self.summary, run_id=run_id, owner_pid=os.getpid(), model=self.model)
+        if self.summary.revision == 0:
+            candidate = replace(candidate, title=_first_title(text))
+        accepted: list[ModelMessage] = [*previous, *submitted]
+        self.summary = await self.conversations.save(
+            summary=await self._with_checkout(replace(candidate, outcome='running')), messages=accepted
+        )
+        # `accepted` holds every earlier turn, one left unsaved by a locked database included.
+        self._unsaved_turn = False
+        self._messages = accepted
+
     async def prompt(
         self,
         text: str | None,
@@ -2416,8 +2551,12 @@ class Session(Generic[DepsT, OutputT]):
         try:
             if model is not None:
                 _refuse_override_if_group(self.plugins, stock=isinstance(self._base_agent, StockAgent))
-            content = self._prompt_content(text, images)
+            content: str | Sequence[UserContent] | None = [*([text] if text else []), *images] if images else text
             submitted = [ModelRequest(parts=[UserPromptPart(content)])] if content is not None else []
+            pending = self._checkpoint.take()
+            deferred_results = (
+                unanswered_deferred_results(pending) if pending is not None and content is not None else None
+            )
             self._accepting_steering = True
             with session_context(self.summary.id), self._folder_authority():
                 return await self._execute_prompt_turn(
@@ -2428,12 +2567,15 @@ class Session(Generic[DepsT, OutputT]):
                     model=model,
                     override_active=model is not None,
                     model_settings=model_settings,
+                    pending=pending,
+                    deferred_results=deferred_results,
                 )
         finally:
             # The teardown owner: `_running` clears only here, together with the models settle, so a
             # second prompt cannot enter its models while this turn's stack is still closing. Held
             # steering was already named for close in `_execute_prompt_turn`'s finally.
             self._accepting_steering = False
+            self._checkpoint.end_turn()
             self._run_context = self._last_context = None
             self._pending_steering.clear()
             self._running = False
@@ -2451,21 +2593,28 @@ class Session(Generic[DepsT, OutputT]):
         model: str | None,
         override_active: bool,
         model_settings: AgentModelSettings[DepsT] | None,
+        pending: DeferredToolRequests | None,
+        deferred_results: DeferredToolResults | None,
     ) -> AgentRunResult[OutputT]:
         """Save and run one submitted turn; `prompt` owns turn setup and the teardown `finally`."""
         try:
             run_id = str(uuid4())
-            candidate = replace(self.summary, run_id=run_id, owner_pid=os.getpid(), model=self.model)
-            if self.conversations is not None:
-                if self.summary.revision == 0:
-                    candidate = replace(candidate, title=_first_title(text))
-                accepted: list[ModelMessage] = [*previous, *submitted]
-                self.summary = await self.conversations.save(
-                    summary=await self._with_checkout(replace(candidate, outcome='running')), messages=accepted
+            try:
+                await self._begin_turn(
+                    run_id=run_id,
+                    text=text,
+                    content=content,
+                    previous=previous,
+                    submitted=submitted,
+                    pending=pending,
+                    deferred_results=deferred_results,
                 )
-                # `accepted` holds every earlier turn, one left unsaved by a locked database included.
-                self._unsaved_turn = False
-                self._messages = accepted
+            except Exception:
+                # Ownership stays with the caller until `_begin_turn` succeeds: a strict-delete lock
+                # error (or a locked running-turn save) must keep the pause in memory, so a follow-up
+                # prompt still fails it closed instead of running on top of unprocessed tool calls.
+                self._checkpoint.requests = pending
+                raise
             with (
                 capture_run_messages() as messages,
                 self.delegations.bind() if self.delegations is not None else nullcontext(),
@@ -2477,6 +2626,10 @@ class Session(Generic[DepsT, OutputT]):
                     run_model, active_models, capabilities, workspace = await self._bind_prompt(
                         text, previous, model=model, override_active=override_active
                     )
+                    if content is not None and self._monty_notes:
+                        # Monty holds what the user's cells did; tell the model before this prompt.
+                        capabilities.append(MontyCellNotes(self._take_monty_notes))
+                    self._checkpoint.tracking = True
                     result = await self._run_prompt_turn(
                         content,
                         previous=previous,
@@ -2488,10 +2641,12 @@ class Session(Generic[DepsT, OutputT]):
                         run_id=run_id,
                         capabilities=capabilities,
                         workspace=workspace,
+                        deferred_results=deferred_results,
                     )
                     self._accepting_steering = False
                     self._messages = result.all_messages()
                     await self._save_completed_turn()
+                    await self._checkpoint.clear()
                     return result
                 except get_cancelled_exc_class() as cancelled:
                     self._accepting_steering = False
@@ -2509,6 +2664,7 @@ class Session(Generic[DepsT, OutputT]):
                 except Exception as exc:
                     self._accepting_steering = False
                     self._report_setup_errors(exc)
+                    await self._checkpoint.clear()
                     if self.conversations is not None:
                         self._messages = messages or self._messages
                         self._mark_interrupted()
@@ -2543,6 +2699,7 @@ class Session(Generic[DepsT, OutputT]):
         run_id: str,
         capabilities: list[AgentCapability[DepsT]],
         workspace: Literal['new'] | None,
+        deferred_results: DeferredToolResults | None,
     ) -> AgentRunResult[OutputT]:
         """Run one turn, suppressing the bound session fallback while an override runs."""
         suppressed: frozenset[object] = frozenset()
@@ -2567,7 +2724,34 @@ class Session(Generic[DepsT, OutputT]):
                 workspace=workspace,
                 usage_limits=self.usage_limits,
                 event_stream_handler=self._stream,
+                deferred_tool_results=deferred_results,
             )
+
+    async def _begin_turn(
+        self,
+        *,
+        run_id: str,
+        text: str | None,
+        content: str | Sequence[UserContent] | None,
+        previous: Sequence[ModelMessage],
+        submitted: Sequence[ModelMessage],
+        pending: DeferredToolRequests | None,
+        deferred_results: DeferredToolResults | None,
+    ) -> None:
+        """Persist the running turn head, strictly deleting any restored checkpoint before the run."""
+        if pending is None or content is not None:
+            await self._checkpoint.clear()
+        # A prompt submitted over a restored pause is kept in the running head: if run setup fails before
+        # core incorporates it, the failure handler still has it (and a crash keeps it) instead of dropping it.
+        await self._save_running_turn(run_id=run_id, text=text, previous=previous, submitted=submitted)
+        # A restored pause carries its results straight into the run (no results event on this
+        # path), so strictly delete its checkpoint here, before any restored call executes; a lock
+        # error stops the run. An early cancel before execution then finds no row to settle: the
+        # pause is gone, so restart still falls back interrupted and never re-asks it.
+        # `_restore_messages` flags cancelled rows for cleanup without restoring them, so only a
+        # live restored pause (`pending is not None`) reaches this delete.
+        if pending is not None and content is None:
+            await self._checkpoint.delete_strict()
 
     def _unread_steering(self) -> list[str]:
         pending = self._last_context.pending_messages if self._last_context is not None else None
@@ -2602,19 +2786,27 @@ class Session(Generic[DepsT, OutputT]):
         for request in self._pending_steering:
             ctx.enqueue(request, priority='asap')
         self._pending_steering.clear()
+        try:
+            await self._stream_events(ctx, events)
+        finally:
+            self._accepting_steering = False
+            self._run_context = None
+
+    async def _stream_events(self, ctx: RunContext[DepsT], events: AsyncIterable[AgentStreamEvent]) -> None:
+        """Stream `events` to the observers without taking steering, as for a Monty cell."""
         if self.on_context_window is not None and (window := await self._context_window(ctx)):
             self.on_context_window(window)
         # Preserve a supplied agent's handler instead of replacing its observers.
         handler = self.agent.event_stream_handler
-        try:
-            if handler is not None:
-                await handler(ctx, self._observed(ctx, events))
-            else:
-                async for _ in self._observed(ctx, events):
-                    pass
-        finally:
-            self._accepting_steering = False
-            self._run_context = None
+        if handler is not None:
+            await handler(ctx, self._observed(ctx, events))
+        else:
+            async for _ in self._observed(ctx, events):
+                pass
+
+    def _record_write_diff(self, event: AgentStreamEvent) -> None:
+        if self.write_diffs is not None:
+            self.write_diffs.record(event)
 
     async def _observed(
         self, ctx: RunContext[DepsT], events: AsyncIterable[AgentStreamEvent]
@@ -2626,14 +2818,26 @@ class Session(Generic[DepsT, OutputT]):
         reported: ModelResponse | None = None
         async for event in events:
             if self.on_usage is not None:
-                latest = next((m for m in reversed(ctx.messages) if isinstance(m, ModelResponse)), None)
-                if latest is not None and latest is not reported:
-                    reported = latest
-                    self.on_usage(ctx.messages)
+                reported = self._report_usage(self.on_usage, ctx.messages, reported)
             if self.on_context_usage is not None:
                 _report_context_usage(ctx.messages, self.on_context_usage)
+            await self._checkpoint.observe(ctx.run_id, ctx.messages, event)
+            self._record_write_diff(event)
             if self.on_stream_event is not None:
                 await self.on_stream_event(event)
             yield event
         self._accepting_steering = False
         self._run_context = None
+
+    def _report_usage(
+        self,
+        on_usage: Callable[[Sequence[ModelMessage]], None],
+        messages: list[ModelMessage],
+        reported: ModelResponse | None,
+    ) -> ModelResponse | None:
+        """Report a newly-seen latest response to `on_usage`, returning the newest reported response."""
+        latest = next((m for m in reversed(messages) if isinstance(m, ModelResponse)), None)
+        if latest is not None and latest is not reported:
+            on_usage(messages)
+            return latest
+        return reported

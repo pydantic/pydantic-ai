@@ -77,7 +77,11 @@ async def open_configured_stock_agent(
             console = Console(file=sink, force_terminal=False)
             store = SettingsStore(config / 'config.db')
             models = ModelResolver(
-                console=console, store=store, codex_providers=codex.providers, hold_codex_provider=codex.hold
+                console=console,
+                store=store,
+                codex_providers=codex.providers,
+                hold_codex_provider=codex.hold,
+                release_codex_provider=codex.release,
             )
             model_defaults = ModelDefaults[None](lambda name: default_model_settings(model=name, saved={}))
             loader = SessionPlugins[None](

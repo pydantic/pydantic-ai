@@ -33,7 +33,7 @@ from pydantic_ai_harness.step_persistence.conversations import ConversationOrder
 from pydantic_ai_harness.sub_agents import DelegationOutcome
 from pydantic_ai_pax.commands import Command, Commands
 from pydantic_ai_pax.config.plugin_requirements import Requirements, declared_requirements
-from pydantic_ai_pax.models import CLAI_PROVIDERS, LOGIN_ALIASES, LOGINS
+from pydantic_ai_pax.models import LOGIN_ALIASES, LOGINS, PAX_PROVIDERS
 from pydantic_ai_pax.plugins.menus import (
     Action,
     ChoicePreview,
@@ -244,7 +244,7 @@ class Conversation(Protocol):
         ...
 
     def replace_messages(self, messages: Sequence[ModelMessage]) -> None:
-        """Swap the retained history, as `/compact` does after summarising it."""
+        """Swap the retained history in memory; `commit_messages` also persists and publishes it."""
         ...
 
     async def resolved_model(self) -> Model | str | None:
@@ -459,6 +459,16 @@ class PluginCatalog(Protocol):
         open, in the terminal or for another edit.
         """
         ...
+
+
+def enabled_settings(plugins: PluginCatalog | None, name: str, model: type[ModelT]) -> ModelT | None:
+    """The saved settings of plugin `name` while it is on, as `model`, for another plugin; `None` while it is off."""
+    rows = plugins.listing() if plugins is not None else []
+    row = next((row for row in rows if row.name == name and row.status == 'on'), None)
+    if row is None or row.settings is None:
+        return None
+    # Validated again rather than checked with `isinstance`: `/plugins reload` makes a new settings class.
+    return model.model_validate(row.settings.model_dump())
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -885,6 +895,8 @@ class ConversationDeleted:
     """`'deleted'` when a saved conversation was deleted; `'reused'` when a new conversation claimed an unused ID."""
     workspace: Path | None = None
     """The deleted conversation's workspace, or the claiming session's for `'reused'`. `None` if unknown."""
+    repository: Path | None = None
+    """The deleted conversation's common Git directory as saved, which outlives a removed worktree. `None` if unknown."""
 
 
 @dataclass(kw_only=True)
@@ -1037,7 +1049,7 @@ class TurnStart:
 
     text: str
     automated: bool = False
-    """Whether an internal wake-up started this turn (such as a task report) rather than a user prompt."""
+    """Whether no user prompt started this turn: an internal wake-up (such as a task report), or the continuation of a pending approval or question a resumed session left waiting."""
     cancelled: bool = False
     cancel_reason: str | None = None
 
@@ -1184,7 +1196,7 @@ def _runs_already(prefix: str) -> bool:
     An unknown prefix raises `ValueError` without importing anything; a known one whose SDK is missing
     raises `ImportError`, and is still taken.
     """
-    if prefix in CLAI_PROVIDERS:
+    if prefix in PAX_PROVIDERS:
         return True
     try:
         infer_provider_class(prefix)
@@ -1232,6 +1244,14 @@ class ComposerAnswerer(Protocol):
     async def __call__(
         self, request: AskUserRequest, /, *, approval: bool, preamble: RenderableType | None
     ) -> AskUserResponse | None: ...
+
+
+def _no_shell(plugin: str) -> RuntimeError:
+    return RuntimeError(f'Plugin {plugin!r} has no shell to run a prompt in.')
+
+
+def _no_prompt(plugin: str) -> RuntimeError:
+    return RuntimeError(f'Plugin {plugin!r} has no prompt to enter input at.')
 
 
 class PluginHost(Generic[DepsT]):
@@ -1396,7 +1416,7 @@ class PluginHost(Generic[DepsT]):
         with no shell to run it, such as in a test, unless the host was built with `submit_prompt=`.
         """
         if self._submit_prompt is None:
-            raise RuntimeError(f'Plugin {self.name!r} has no shell to run a prompt in.')
+            raise _no_shell(self.name)
         self._submit_prompt(text)
 
     def transcript_blocks(self) -> Sequence[TranscriptBlock]:
@@ -1433,7 +1453,7 @@ class PluginHost(Generic[DepsT]):
         which take no images, or when the images would exceed the 32 MiB that may wait to be sent.
         """
         if self._send_input is None:
-            raise RuntimeError(f'Plugin {self.name!r} has no prompt to enter input at.')
+            raise _no_prompt(self.name)
         self._send_input(text, images)
 
     @property
