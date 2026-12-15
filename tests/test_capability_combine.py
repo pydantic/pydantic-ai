@@ -1470,7 +1470,11 @@ async def test_a_run_level_bundled_default_keeps_the_agents_namesake(
     expected: str,
     wrap: Callable[[AbstractCapability[Any]], AbstractCapability[Any]],
 ) -> None:
-    """A default a run-level bundle adds doesn't replace what the agent configured under its `id`."""
+    """A default a run-level bundle adds doesn't replace what the agent configured under its `id`.
+
+    Not a VCR test: bundled-default precedence is settled before any provider-visible request, so a recording can't
+    observe it.
+    """
 
     @dataclass
     class Hint(AbstractCapability[Any]):

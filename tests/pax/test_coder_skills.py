@@ -580,6 +580,7 @@ class TestSkillCatalog:
     async def test_coder_does_not_load_the_workspace_skills_a_second_time(self, project: Path) -> None:
         # `Coder` loads the workspace's skills by default; Pax turns that off and supplies its own `Skills`, so
         # `skill_folders=[]` leaves a skill in `.agents/skills` out and `disabled_skills` still hides one.
+        # Not a VCR test: it checks which skills Pax's agent loads, before any provider request.
         write_skill(project / '.agents' / 'skills', 'review', description='Project review.')
         write_skill(project / '.claude' / 'skills', 'release', description='Project release.')
         off, _ = await load_coder({'skill_folders': []})

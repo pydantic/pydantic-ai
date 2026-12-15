@@ -1,3 +1,9 @@
+"""`Coder`: bundled capabilities, workspace skills and tools.
+
+Not VCR tests: they pin what `Coder` binds and loads from the workspace, which a recording can't observe, using
+`FunctionModel`/`TestModel` or no model at all.
+"""
+
 import copy
 import importlib
 import json
