@@ -137,6 +137,9 @@ _GPT_6_2_MODEL_PREFIXES = ('gpt-6.2-sol', 'gpt-6.2-astra')
 
 _GPT_6_3_MODEL_PREFIXES = ('gpt-6.3-astra',)
 
+_RESPONSES_AUDIO_INPUT_MODEL_PREFIXES = ('gpt-6.3-astra',)
+"""The models live-verified to take `input_audio` on Responses, kept apart from the family's other facts."""
+
 _INSTRUCTIONS_AFTER_INPUT_MODEL_PREFIXES = (*_GPT_6_2_MODEL_PREFIXES, *_GPT_6_3_MODEL_PREFIXES)
 """The models that put the top-level `instructions` after `input`, outside the cached prefix."""
 

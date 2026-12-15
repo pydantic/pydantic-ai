@@ -33,7 +33,6 @@ from pydantic_ai.models import Model
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.usage import RunUsage
 from pydantic_ai_pax import Session, StreamRenderer, plugins as plugins_module
-from pydantic_ai_pax.builtin_plugins.web.host_session import HostSession, HostSessions
 from pydantic_ai_pax.commands import Command, CommandOptions
 from pydantic_ai_pax.config import api_keys
 from pydantic_ai_pax.plugins import (
@@ -369,8 +368,6 @@ def test_plugins_all_exports_curated_public_surface() -> None:
         JoinedSessions,
         LiveRuntime,
         LiveRuntimes,
-        HostSession,
-        HostSessions,
     ],
 )
 def test_the_plugin_api_takes_every_argument_by_name(api: type) -> None:

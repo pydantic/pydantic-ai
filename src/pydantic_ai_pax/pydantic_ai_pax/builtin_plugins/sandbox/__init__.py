@@ -488,7 +488,7 @@ class SandboxPlugin(Plugin[SandboxSettings]):
         return self.host.setting(PERMISSIONS_SETTING) == 'full'
 
     def _needs_full(self) -> str:
-        return '' if self.full_access() else ' The model gets the computer tool only under /permissions full.'
+        return '' if self.full_access() else ' The computer tool works only under /permissions full.'
 
     def get_commands(self) -> Sequence[Command]:
         return (

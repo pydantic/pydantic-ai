@@ -161,7 +161,7 @@ if TYPE_CHECKING:
     from .ssh_workspace import SSHWorkspace, SSHWorkspaceBackend
     from .stackone import StackOne
     from .step_persistence import StepPersistence
-    from .sub_agents import DelegationReports, SubAgent, SubAgents
+    from .sub_agents import DelegatedTask, DelegationReports, SubAgent, SubAgents
     from .system_reminders import RestateChangedInstructions, SystemReminders
     from .temporal import TemporalDurability
     from .timers import Timers
@@ -235,6 +235,7 @@ __all__ = [
     'DaytonaSandboxBackend',
     'DBOSDurability',
     'DeduplicateFileReads',
+    'DelegatedTask',
     'DelegationReports',
     'DenyUnanswered',
     'DetectLoops',
@@ -418,6 +419,7 @@ _LAZY_EXPORTS = {
     'DEFAULT_ALLOWLIST_REACH': 'cdp_browser',
     'DEFAULT_RESOLVED_KINDS': 'cdp_browser',
     'RUN_SCOPED_TOOL_NAMES': 'shell',
+    'DelegatedTask': 'sub_agents',
     'DelegationReports': 'sub_agents',
     'DenyUnanswered': 'deny_unanswered',
     'DetectLoops': 'detect_loops',
