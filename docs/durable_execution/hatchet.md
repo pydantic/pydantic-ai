@@ -101,7 +101,11 @@ A function tool's arguments reach its durable task as JSON. A `SecretStr`, `Secr
 
 ### Model Selection at Runtime
 
-A [`Model`][pydantic_ai.models.Model] instance can't be serialized into a task. Register the models a run may switch to with `models=` and refer to them by key; model name strings cross as written and are built on the worker.
+A [`Model`][pydantic_ai.models.Model] instance can't be serialized into a task. Register the models a run may switch to with `models=` and refer to them by key; model name strings cross as written and are built on the worker. To use a test model with an agent built at module level, register it in your test setup with `register_model()` on the same `HatchetDurability` instance, which the worker must share, then select it by key with `agent.run(model=...)` or [`agent.override(model=...)`][pydantic_ai.agent.Agent.override].
+
+### Capabilities at Runtime
+
+Hatchet registers its tasks before the worker starts, so a per-run capability (`agent.run(capabilities=[...])`) inside a durable task follows the same rules as on [Temporal](temporal.md#capabilities-at-runtime): one that only adds hooks, instructions or settings is allowed, and one that needs registering (an executing toolset, `@durable_operation` methods, toolset or model wrapping, model choice or a workspace) raises a `UserError`.
 
 ### Dynamic Toolsets
 

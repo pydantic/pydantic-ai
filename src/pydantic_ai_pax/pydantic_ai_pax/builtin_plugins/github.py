@@ -205,11 +205,14 @@ class GitHubSource(ModelFieldSource[GitHubSettings], Generic[DepsT]):
     def __init__(self, host: PluginHost[DepsT]) -> None:
         """Every edit goes through `host.save_settings`."""
         super().__init__(host, GitHubSettings, title=self.title)
+        self._checked: tuple[GitHubSettings, str | None] | None = None
 
     def rows(self) -> list[FieldRow]:
-        """Every option, with sign-in marked when no token is available."""
-        problem = _token_problem(self.settings)
-        return [replace(_LOGIN, note='no token') if problem else _LOGIN, *_ROWS[1:]]
+        """Every option, with sign-in marked when no token is available, checked again only after a save."""
+        settings = self.settings
+        if self._checked is None or self._checked[0] != settings:
+            self._checked = (settings, _token_problem(settings))
+        return [replace(_LOGIN, note='no token') if self._checked[1] else _LOGIN, *_ROWS[1:]]
 
     def current(self, row: FieldRow) -> str:
         """The value as the user would type it."""
@@ -229,6 +232,10 @@ class GitHubSource(ModelFieldSource[GitHubSettings], Generic[DepsT]):
         if row.key == 'enterprise_url':
             return super().updated(_HOST, enterprise_url(raw))
         return super().updated(row, raw)
+
+    def save(self, settings: GitHubSettings) -> None:
+        self._checked = None
+        super().save(settings)
 
 
 def _options(row: FieldRow) -> list[Option]:
@@ -306,9 +313,10 @@ async def _gh_login(hostname: str, show: Callable[[str], None], messages: list[s
         messages.append(await anyio.to_thread.run_sync(login.finish, abandon_on_cancel=True))
     finally:
         stop.set()
-        for login in started:
-            if login.process.poll() is None:
-                login.cancel()
+        with anyio.CancelScope(shield=True):
+            for login in started:
+                if login.process.poll() is None:
+                    await anyio.to_thread.run_sync(login.cancel)
 
 
 def _open(url: str) -> None:

@@ -74,7 +74,7 @@ agent = Agent(
 )
 ```
 
-A guard returns `True` (allow), `False` (block), or a `GuardrailResult`, and may be async, for example to call a moderation API. Any other return value is read for truthiness with a `HarnessDeprecationWarning`, so a classifier label such as `'unsafe'` lets the value through; a future release will raise `UserError`. Wrap NumPy or tensor score comparisons in `bool(...)`.
+A guard returns `True` (allow), `False` (block), or a `GuardrailResult`, and may be async, for example to call a moderation API. Any other return value raises `UserError`, since a classifier label such as `'unsafe'` read for truthiness would let the value through. Wrap NumPy or tensor score comparisons in `bool(...)`.
 
 `OutputGuardrail` receives the output unchanged, not stringified. A typed output arrives as the Pydantic model instance, so read a field or call `output.model_dump_json()`; `str(MyModel(...))` gives a repr that hides field contents from regex checks.
 
@@ -172,10 +172,12 @@ An input guard rewrites the prompt in place, so the model receives the broken co
 - `credit_card` matches 13 to 19 digits in any grouping, starting with 2 to 6 and passing Luhn. Some digit runs pass by chance, so a list of numbers can lose a value.
 - `iban` matches a country code and two check digits, allows spaces only where the printed form puts them, and verifies the ISO 7064 mod-97 check digits.
 - An AWS *secret* access key is not in the defaults: forty prefix-less base64 characters would match ordinary base64. Pass a pattern anchored on the name beside it (`aws_secret_access_key = ...`) through `extra=` if keys reach your agent that way.
-- `only=` selects patterns without reordering them: `iban` always runs before `credit_card`, so a spaced account number is not labelled a card.
+- Every pattern matches the input before any redaction, and overlapping matches become one placeholder named for the match that starts first, with list order breaking a tie. A spaced IBAN starts with its country code, so it is labelled `iban`, not `credit_card`. `only=` selects patterns without reordering them. Overlapping `extra=` patterns merge too: `extra={'a': 'ab', 'b': 'bc'}` turns `abc` into one `[redacted:a]`.
 - `private_key` matches real newlines or the escaped `\n` of a JSON or `.env` file, and covers a block pasted without its `END` marker.
 
 **What these do not do.** A regex finds credentials by shape. It does not find prompt injection, which is ordinary language, or understand context, so a redactor will sometimes take a string that only looks like a key. Use detectors as one layer among other controls.
+
+Detectors match text as a reader sees it: NFKC-normalized, with default-ignorable characters such as a zero-width space or a soft hyphen removed, so full-width letters or an invisible character inside a match do not hide it. A redaction replaces the original span, hidden characters included. An encoded value, such as base64 or hex, still gets past any regex.
 
 ## `GuardrailResult`
 
@@ -249,7 +251,7 @@ OutputGuardrail(guard=must_cite_sources)
 A guard may take a [`RunContext`][pydantic_ai.tools.RunContext] first for run state, such as `deps` for tenant- or role-aware policy or message history. It is detected from the signature:
 
 - A required second positional parameter, or `*args` alongside another parameter, means `RunContext` comes first.
-- If the second parameter has a default, the first one's annotation decides: `RunContext` (also in a union or `Annotated`) means the run context, any other type the guarded value. No annotation, `Any`, `object`, or an unresolvable type still gets `RunContext`, with a `HarnessDeprecationWarning` unless the unresolved annotation names `RunContext`.
+- If the second parameter has a default, the first one's annotation decides: `RunContext` (also in a union or `Annotated`) means the run context, any other type the guarded value. No annotation, `Any`, `object`, or an unresolvable type raises `UserError`, unless the unresolved annotation names `RunContext`: annotate the first parameter.
 - Keyword-only parameters are left to the guard. A guard that needs only the prompt declares no `RunContext`.
 
 ```python
@@ -564,6 +566,8 @@ Tool spans add a `guardrail.tool` attribute. `approve` records `guardrail deferr
 - For a request rebuilt with a new prompt part, only the part sent to the model is rewritten.
 
 `ToolGuardrail` is also `position='innermost'`: last among argument hooks, so it sees arguments after every other capability modified them, and first among result hooks, so it sees the raw result before a capability such as [`ToolOutputLimits`](tool-output-limits.md) truncates or offloads it. Its `result_guard` also screens `ModelRetry` messages from capabilities ordered inside it (such as another `position='innermost'` capability listed after it), except those from their error hooks; retries from capabilities ordered outside it are not screened.
+
+With `defer_loading=True` on its own, `ToolGuardrail` does nothing until the model loads it, and it warns about that. Keep it always on, or defer it inside the `CombinedCapability` of the tools it guards.
 
 ## Relationship to `pydantic-ai-shields`
 

@@ -255,8 +255,12 @@ class DurableTraits:
     """
 
     safe_at_runtime: bool = False
-    """Whether the capability can be added per run when a durability capability is bound, as
-    [`Instrumentation`][pydantic_ai.capabilities.Instrumentation] can."""
+    """Whether the capability can always be added per run when a durability capability is bound, as
+    [`Instrumentation`][pydantic_ai.capabilities.Instrumentation] can.
+
+    `True` skips the engines' structural check of a per-run capability (executing toolsets, `@durable_operation`
+    methods, toolset wrapping, a workspace, or choosing or wrapping the model).
+    """
 
 
 @dataclass(frozen=True)
@@ -267,6 +271,8 @@ class _LoweredInstructionSource(Generic[AgentDepsT]):
     own: bool = True
     """Whether the block includes the capability's own `get_instructions()`, which an overriding wrapper or container
     replaces; its toolsets' instructions are always included."""
+    gate: AbstractCapability[AgentDepsT] | None = None
+    """The deferred group holding the block back: it is stated only once that group is loaded."""
 
 
 _history_processed: ContextVar[bool] = ContextVar('pydantic_ai.capabilities.history_processed', default=False)
@@ -575,6 +581,16 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         answer yet: `ModelFallback` only learns in `for_agent` that it supplies the model.
         """
         return type(self).get_model is not AbstractCapability.get_model
+
+    @property
+    def _can_wrap_model(self) -> bool:
+        """Whether this capability can wrap the agent's model: whether it overrides `get_wrapper_model`."""
+        return type(self).get_wrapper_model is not AbstractCapability.get_wrapper_model
+
+    @property
+    def _can_wrap_toolset(self) -> bool:
+        """Whether this capability can wrap the run's toolset: whether it overrides `get_wrapper_toolset`."""
+        return type(self).get_wrapper_toolset is not AbstractCapability.get_wrapper_toolset
 
     @property
     def _has_prepare_model_request(self) -> bool:
