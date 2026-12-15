@@ -66,6 +66,13 @@ class IgnoresCheck(ScriptedDialogs):
         )
 
 
+class RefusesSilently:
+    """A deprecated raising check whose `ValueError` says nothing."""
+
+    def __call__(self, value: str) -> None:
+        raise ValueError
+
+
 def bot_problem(value: str) -> str | None:
     return 'Bot tokens are refused.' if value.startswith('bot-') else None
 
@@ -179,6 +186,15 @@ async def test_check_refuses_a_picked_or_typed_value_the_service_would_reject(mo
         with pytest.raises(ValueError, match='Bot tokens are refused'):
             await choose_key(
                 name='DEMO_TOKEN', label='Demo token', dialogs=ScriptedDialogs([Pick(value='BOT')]), check=reject_bots
+            )
+    # One raising a bare `ValueError()`, from an instance with no `__qualname__`, is still named and refuses.
+    with pytest.warns(PydanticAIDeprecationWarning, match=r'Key check `<.*RefusesSilently object at .*>` raises'):
+        with pytest.raises(ValueError, match=r'^This value is not accepted.$'):
+            await choose_key(
+                name='DEMO_TOKEN',
+                label='Demo token',
+                dialogs=ScriptedDialogs([Pick(value='BOT')]),
+                check=RefusesSilently(),
             )
 
     real_load_keys = api_keys.load_keys
