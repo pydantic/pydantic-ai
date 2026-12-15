@@ -389,7 +389,7 @@ class SessionPlugins(Generic[DepsT]):
         self.enabled = enabled
         self._agent_includes = agent_includes
         self._agent_yields = agent_yields
-        self._supplied = supplied or ()
+        self._supplied = supplied if supplied is not None else ()
         self.kept = kept
         """Plugins still listed with `enabled=False`, and never taken from an unapproved project declaration."""
         self._base = PluginHost[None](
