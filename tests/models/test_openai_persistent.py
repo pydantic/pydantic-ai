@@ -20,7 +20,7 @@ from pydantic_ai import (
     ModelResponse,
     NativeToolCallPart,
     NativeToolReturnPart,
-    OutputTokenLimitExceeded,
+    OutputRetriesExceeded,
     ThinkingPart,
     UserError,
     UserPromptPart,
@@ -198,18 +198,18 @@ async def test_persistent_reasoning_overrides_unified_thinking(allow_model_reque
 
 
 async def test_persistent_reasoning_expiry_in_agent_run(allow_model_requests: None):
-    """`Agent.run` raises on an expired turn with no output, and keeps the expired response in the run's messages."""
+    """`Agent.run` re-prompts an expired turn with no output, and keeps the expired response in the run's messages.
+
+    Stopping the run on expiry instead is #18195.
+    """
     agent = Agent(_model(MockOpenAIResponses.create_mock(_expired())), model_settings=DEADLINE)
-    with (
-        capture_run_messages() as messages,
-        pytest.raises(OutputTokenLimitExceeded, match='reasoning_deadline_exceeded'),
-    ):
+    with capture_run_messages() as messages, pytest.raises(OutputRetriesExceeded):
         await agent.run('start')
-    expired = messages[-1]
+    expired = messages[1]
     assert isinstance(expired, ModelResponse)
     assert expired.finish_reason == 'length'
     assert (expired.provider_details or {})['finish_reason'] == 'reasoning_deadline_exceeded'
-    assert _timing_items(messages) == TIMING
+    assert _timing_items(messages[:2]) == TIMING
 
 
 @pytest.mark.parametrize(
