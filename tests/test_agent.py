@@ -3492,8 +3492,8 @@ def test_output_type_union_function_member_any_arg(
     """A union output function whose argument is `Any` runs when the model picks it, also after a hook replaced the
     value with one no member's type matches. A value another member's type matches still reaches that member.
 
-    Not a VCR test: the dispatch happens in-memory after validation, and a hook's replacement value is not something a
-    provider can be made to produce.
+    Not a VCR test: a provider cannot be made to pick a given union member on demand, and a hook's replacement value is
+    not something a provider can produce, so the dispatch is pinned in-memory with a `FunctionModel`.
     """
 
     def replace_output(ctx: RunContext[Any], /, *, output_context: OutputContext, output: Any) -> object:
