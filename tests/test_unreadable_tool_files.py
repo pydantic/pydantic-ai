@@ -550,6 +550,7 @@ ALL_VIDEO = [
     'video/x-matroska',
     'video/x-ms-wmv',
 ]
+RESPONSES_AUDIO = ['audio/mp4', 'audio/mpeg', 'audio/ogg', 'audio/wav', 'audio/webm']
 DOCUMENTS_BUT_OFFICE = ['application/pdf', 'text/csv', 'text/html', 'text/markdown', 'text/plain']
 GEMINI_IMAGES = [
     'image/avif',
@@ -638,6 +639,7 @@ GEMINI_IMAGES = [
                     'document_media_types': ALL_DOCUMENTS,
                     'audio': False,
                     'video': False,
+                    'audio_media_types': RESPONSES_AUDIO,
                     'image_media_types': COMMON_IMAGES,
                 }
             ),
@@ -854,12 +856,29 @@ def test_adapter_narrowing_applies_over_the_user_profile():
 
 
 @pytest.mark.skipif(not google_available(), reason='google not installed')
-def test_vertex_reads_tiff_where_the_gemini_api_does_not():
-    gemini_api = GoogleModel('gemini-3-flash-preview', provider=GoogleProvider(api_key='test'))
-    vertex = GoogleModel('gemini-3-flash-preview', provider=GoogleCloudProvider(project='test', location='us-central1'))
+def test_tiff_support_differs_by_gemini_family_and_transport():
+    """Gemini 2.5 rejected TIFF on the Gemini API only; Gemini 3 reads it on both; older models weren't probed."""
+    vertex = GoogleCloudProvider(project='test', location='us-central1')
+    gemini_2_0_api = GoogleModel('gemini-2.0-flash', provider=GoogleProvider(api_key='test'))
+    gemini_2_5_api = GoogleModel('gemini-2.5-flash', provider=GoogleProvider(api_key='test'))
+    gemini_2_5_vertex = GoogleModel('gemini-2.5-flash', provider=vertex)
+    gemini_3_api = GoogleModel('gemini-3-flash-preview', provider=GoogleProvider(api_key='test'))
+    gemini_3_vertex = GoogleModel('gemini-3-flash-preview', provider=vertex)
 
-    assert 'image/tiff' not in gemini_api.profile.get('supported_image_media_types', ())
-    assert 'image/tiff' in vertex.profile.get('supported_image_media_types', ())
+    assert 'image/tiff' not in gemini_2_0_api.profile.get('supported_image_media_types', ())
+    assert 'image/tiff' not in gemini_2_5_api.profile.get('supported_image_media_types', ())
+    assert 'image/tiff' in gemini_2_5_vertex.profile.get('supported_image_media_types', ())
+    assert 'image/tiff' in gemini_3_api.profile.get('supported_image_media_types', ())
+    assert 'image/tiff' in gemini_3_vertex.profile.get('supported_image_media_types', ())
+
+
+@pytest.mark.skipif(not openai_available(), reason='openai not installed')
+def test_gateway_gemini_3_keeps_tiff_out():
+    """TIFF was recorded only on Google's own APIs, so a gateway serving Gemini 3 still judges it unreadable."""
+    model = OpenRouterModel('google/gemini-3-flash-preview', provider=OpenRouterProvider(api_key='test'))
+
+    assert 'image/tiff' not in model.profile.get('supported_image_media_types', ())
+    assert 'image/png' in model.profile.get('supported_image_media_types', ())
 
 
 @pytest.mark.skipif(not google_available(), reason='google not installed')

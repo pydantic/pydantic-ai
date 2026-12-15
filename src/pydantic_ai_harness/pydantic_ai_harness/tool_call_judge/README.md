@@ -94,19 +94,21 @@ The judging model returns only the literal `yes`, `no`, or `unsure`, not a free-
 | `{'risk': 'high'}` | tools whose metadata includes those pairs |
 | `lambda ctx, tool_def: ...` | whatever the predicate returns |
 
-Calls to tools the selector does not match run unjudged, and cost nothing.
+Calls to tools the selector does not match run unjudged, and cost nothing. A run that never had a tool named in a `tools` list warns when it ends, naming it, as a typo or a toolset prefix would otherwise leave those calls unjudged with no sign.
 
 Native tools that the provider executes server-side (hosted web search, code execution) never transit the client, so they are not judged.
 
 ## Uncertainty and failure
 
-`on_uncertain` covers every case where the judge did not produce a usable `yes` or `no`: the model answered `unsure`, it raised, it exceeded the run's usage limits, or its output failed validation.
+`on_uncertain` covers every case where the judge did not produce a usable `yes` or `no`: the model answered `unsure`, it raised, it passed `timeout`, it exceeded the run's usage limits, or its output failed validation.
 
 | `on_uncertain` | What happens |
 |---|---|
 | `'block'` (default) | the call does not run; the model sees `denial_message` |
 | `'allow'` | the call runs |
 | `'ask'` | the call becomes a human approval request |
+
+`timeout` is the number of seconds the whole judgement may take, the judge's own retries included. It is `None` by default, which sets no deadline. A request timeout in the judge model's settings bounds each request instead, so retries multiply it. A judgement that passes `timeout` counts as a failed model call: the span records `model_result='error'` with `error.type='TimeoutError'`, and `on_uncertain` decides the call.
 
 `'block'` is the default because a judge that is down or overloaded should not be a way to get a call through. Use `'ask'` when a person is available: an uncertain judge escalates instead of guessing, and the call reaches the caller in the run's [`DeferredToolRequests`](https://pydantic.dev/docs/ai/tools-toolsets/deferred-tools/) output. Include `DeferredToolRequests` in the agent's output type when you use it.
 
@@ -210,9 +212,13 @@ Each judge's model usage is added to the outer run's usage and respects its usag
 
 Judging adds a model request in the path of every selected tool call, before the tool runs. Scope `tools` to the calls where the answer can change what happens.
 
+With `defer_loading=True` on its own, `ToolCallJudge` does nothing until the model loads it, and it warns about that. Keep it always on, or defer it inside the `CombinedCapability` of the tools it guards.
+
 ## Durable execution
 
 Inside a durable workflow or flow (Temporal, DBOS, Prefect) the judgement is a durable operation. It is checkpointed under the name `<agent>__capability__<id>.judge`, so a replay reuses the recorded verdict instead of asking the model again: the same call is allowed or blocked the same way every time, and the judge is billed once.
+
+A judgement that passes `timeout` is recorded the same way. The durable operation returns the timeout instead of raising it, so the engine does not retry the judgement with a fresh deadline, and a replay reuses the recorded timeout instead of asking the model again.
 
 The judgement is made from `before_tool_execute`, which runs in orchestration context rather than inside a checkpointed unit. Without the checkpoint, the model call would be re-made and billed on every replay, and could answer differently, allowing the same call on one replay and blocking it on the next.
 
@@ -247,9 +253,11 @@ Every judged call opens a `judge tool call` span on the run's tracer:
 | `tool_call_judge.error.type` | exception type when the judge failed |
 | `tool_call_judge.arguments` | validated arguments, only when `trace_include_content` is on |
 
+Each run, whether it succeeds or fails, ends with a `tool_call_judge coverage` span whose `pydantic_ai.tool_call_judge.matched_calls` is how many calls the selector matched in that run.
+
 The internal judge agent is not instrumented, so its prompt (which contains the call's arguments) is not recorded even when global instrumentation is on. Its usage is still added to the outer run's usage.
 
-A blocked call's `ToolReturnPart` carries the answer, the confidence, and the question under a `tool_call_judge` key in its `metadata`, which the application can read and the model cannot see.
+A blocked call's `ToolReturnPart` carries the answer, the confidence, and the question under a `tool_call_judge` key in its `metadata`, which the application can read and the model cannot see. An `on_uncertain='ask'` escalation records the same three under the same key in `DeferredToolRequests.metadata`, keyed by the call's `tool_call_id`, so an approval UI or handler can tell a judge escalation from a routine approval and show the question. `answer` is `None` when the judge failed.
 
 Pass `on_verdict` to observe the same decisions from application code:
 
@@ -273,4 +281,4 @@ Unlike [`OutputGuardrail`](https://github.com/pydantic/pydantic-ai/tree/main/src
 
 ## Agent specs
 
-`ToolCallJudge` publishes an agent-spec schema for a string model identifier, the question, the serializable `tools` forms (`'all'`, a name list, a metadata match), `include_conversation`, `conversation_window`, `on_uncertain`, `denial_message`, and the standard capability fields. A live `Model`, a predicate selector, and the `on_verdict` callback are code-only.
+`ToolCallJudge` publishes an agent-spec schema for a string model identifier, the question, the serializable `tools` forms (`'all'`, a name list, a metadata match), `include_conversation`, `conversation_window`, `on_uncertain`, `denial_message`, `timeout`, and the standard capability fields. A live `Model`, a predicate selector, and the `on_verdict` callback are code-only.

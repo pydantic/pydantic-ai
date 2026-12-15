@@ -94,10 +94,10 @@ class GrainConnection:
     """What `/grain` changes mid-session: the settings, the chosen key, and the `Grain` built from them."""
 
     def __init__(self, host: PluginHost[None]) -> None:
-        """Read the saved settings and key choice."""
+        """Read the saved settings; `GrainPlugin.prepare` reads the key choice."""
         self.host = host
         self.settings = host.settings(GrainSettings)
-        self.key = saved_key()
+        self.key: KeyReference | None = None
         self._built: tuple[Hashable, Grain[None]] | None = None
 
     @property
@@ -166,6 +166,9 @@ class GrainPlugin(Plugin[GrainSettings]):
             during_turn=True,
         )
 
+    async def prepare(self) -> None:
+        self.connection.key = await to_thread.run_sync(saved_key)
+
     @property
     def command(self) -> Command:
         """The `/grain` command registered by this plugin."""
@@ -184,8 +187,8 @@ class GrainPlugin(Plugin[GrainSettings]):
             searchable=False,
         )
 
-    async def configure(self) -> str:
-        message = await super().configure()
+    async def _configure(self) -> str:
+        message = await super()._configure()
         if self.host.console.is_terminal:
             # Closing the terminal menu counts as configuring it; the web UI's panel has no close to hook.
             await to_thread.run_sync(self.connection.mark_configured)

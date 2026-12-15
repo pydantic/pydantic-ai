@@ -6,7 +6,6 @@ from pydantic_ai_pax.commands import Command
 from pydantic_ai_pax.plugins import ConversationChanged, ConversationDeleted, DepsT, NoSettings, Plugin, PluginHost
 from pydantic_ai_pax.runtime.diff_review import (
     DiffScope,
-    delete_checkpoint,
     format_notes_for_prompt,
     write_checkpoint_ref,
 )
@@ -70,4 +69,3 @@ class DiffsPlugin(Plugin[NoSettings, DepsT]):
 
     async def on_conversation_deleted(self, event: ConversationDeleted) -> None:
         self._checkpoints.pop(event.conversation_id, None)
-        await delete_checkpoint(self.host.workspace, event.conversation_id)
