@@ -197,6 +197,19 @@
       ]
     }
   },
+  "pydantic_ai_slim/pydantic_ai/_deferred_capabilities.py": {
+    "CodeUnloadedCache": {
+      "engines": [
+        "durable_exec"
+      ],
+      "kinds": [
+        "import"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_run_context.py::<module>"
+      ]
+    }
+  },
   "pydantic_ai_slim/pydantic_ai/_durable_replay.py": {
     "record_durable_unit": {
       "engines": [
@@ -850,6 +863,19 @@
       "sites": [
         "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::_as_capability",
         "pydantic_ai_slim/pydantic_ai/durable_exec/_capability_operation.py::call_declaration",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_run_context.py::<module>",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_run_context.py::DurableRunContext.__init__",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_run_context.py::DurableRunContext._expose_field"
+      ]
+    },
+    "RunContext._code_unloaded_cache": {
+      "engines": [
+        "durable_exec"
+      ],
+      "kinds": [
+        "attribute_read"
+      ],
+      "sites": [
         "pydantic_ai_slim/pydantic_ai/durable_exec/_run_context.py::<module>",
         "pydantic_ai_slim/pydantic_ai/durable_exec/_run_context.py::DurableRunContext.__init__",
         "pydantic_ai_slim/pydantic_ai/durable_exec/_run_context.py::DurableRunContext._expose_field"

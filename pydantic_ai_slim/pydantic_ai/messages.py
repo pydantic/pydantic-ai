@@ -4066,10 +4066,7 @@ class ToolAvailabilityDeltaPart:
             _otel_messages.TextPart(type='text', content=f'Tool availability changed: {changes}', kind=self.part_kind)
         ]
 
-    def __setstate__(self, state: dict[str, Any]) -> None:
-        # A part pickled before `tools_removed` existed, as a durable engine's codec or a stored workflow input holds
-        # it, has no entry for it, and a `default_factory` field has no class default to fall back on.
-        self.__dict__.update({'tools_removed': [], **state})
+    __setstate__ = _utils.dataclass_setstate
 
     __repr__ = _utils.dataclasses_no_defaults_repr
 
@@ -4175,10 +4172,7 @@ class CapabilityLoadDeltaPart:
             _otel_messages.TextPart(type='text', content=f'Loaded capabilities changed: {changes}', kind=self.part_kind)
         ]
 
-    def __setstate__(self, state: dict[str, Any]) -> None:
-        # A part pickled before `unloaded` existed, as a durable engine's codec or a stored workflow input holds it, has
-        # no entry for it, and a `default_factory` field has no class default to fall back on.
-        self.__dict__.update({'unloaded': [], **state})
+    __setstate__ = _utils.dataclass_setstate
 
     __repr__ = _utils.dataclasses_no_defaults_repr
 
@@ -7973,6 +7967,9 @@ def _sanitize_request_parts(
     stripped, and whether a [`CapabilityPart`][pydantic_ai.messages.CapabilityPart] was dropped. Retry feedback is kept,
     in a form that can't carry client-written system text; see `_client_safe_retry_feedback`.
     """
+    # Imported here: `_deferred_capabilities` imports this module.
+    from ._deferred_capabilities import without_tool_removals
+
     stripped_system_prompt = False
     dropped_capability_part = False
     new_parts: list[ModelRequestPart] = []
@@ -7988,7 +7985,7 @@ def _sanitize_request_parts(
             stripped_system_prompt = True
             continue
         if strip_system_prompts:
-            part = _without_tool_removals(_client_safe_retry_feedback(part))
+            part = without_tool_removals(_client_safe_retry_feedback(part))
         if isinstance(part, UserPromptPart) and not isinstance(part.content, str):
             filtered_content = _filter_user_content(
                 part.content,
@@ -8032,17 +8029,6 @@ def _without_client_unload(part: ModelRequestPart) -> ModelRequestPart | None:
     ):
         return part
     return replace(part, unloaded=[], reloadable=None, prepared_tools=None) if part.loaded else None
-
-
-def _without_tool_removals(part: ModelRequestPart) -> ModelRequestPart:
-    """`part` without the tools a `ToolAvailabilityDeltaPart` records as removed.
-
-    Only the server records a removal, as part of an unload it made, and it renders to the model as a system-voice
-    notice naming the tools.
-    """
-    if isinstance(part, ToolAvailabilityDeltaPart) and part.tools_removed:
-        return replace(part, tools_removed=[])
-    return part
 
 
 def _filter_user_content(

@@ -13,7 +13,7 @@ from pydantic_ai._deferred_capabilities import (
     LoadCapabilityArgs,
     LoadCapabilityCallPart,
     LoadCapabilityReturn,
-    code_unloaded_capability_ids,
+    context_code_unloaded_capability_ids,
 )
 from pydantic_ai._enqueue import CapabilityLoadRecord, PendingMessage, PendingMessageQueue
 from pydantic_ai._instructions import resolve_sourced_instructions
@@ -179,7 +179,7 @@ class DeferredCapabilityLoaderToolset(WrapperToolset[AgentDepsT]):
 
 def _revoked_capability_ids(ctx: RunContext[Any]) -> set[str]:
     """The capabilities the application unloaded for good in `ctx.messages`, which the model can't load again."""
-    return {id_ for id_, reloadable in code_unloaded_capability_ids(ctx.messages).items() if not reloadable}
+    return {id_ for id_, reloadable in context_code_unloaded_capability_ids(ctx).items() if not reloadable}
 
 
 async def resolve_loaded_capability_instructions(

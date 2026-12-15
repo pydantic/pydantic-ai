@@ -495,8 +495,9 @@ def _prune_duplicate_tool_reveals(
     are dropped, and already-discovered names from earlier steps are removed the same way.
     `discovered_tool_names` is updated here so the durable set always matches the emitted deltas
     deterministically. A tool a capability's unload recorded as removed isn't already discovered: a reveal of it, from
-    the capability's reload, is recorded again, and `removed_tool_names` (which this updates) forgets it. Must run exactly once per executor pass: it is not idempotent (a second
-    pass would see every name as already discovered and drop the deltas it just kept).
+    the capability's reload, is recorded again, and `removed_tool_names` (which this updates) forgets it. Must run
+    exactly once per executor pass: it is not idempotent (a second pass would see every name as already discovered
+    and drop the deltas it just kept).
     """
     for index in sorted(parts_by_index):
         parts = parts_by_index[index]

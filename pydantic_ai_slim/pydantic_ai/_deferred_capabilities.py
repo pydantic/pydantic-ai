@@ -8,7 +8,7 @@ import re
 from collections.abc import Collection, Sequence
 from dataclasses import KW_ONLY, dataclass, field, replace
 from functools import cache
-from typing import TYPE_CHECKING, Annotated, Literal, NotRequired
+from typing import TYPE_CHECKING, Annotated, Any, Literal, NotRequired
 
 import pydantic
 from typing_extensions import TypedDict
@@ -27,6 +27,7 @@ from .messages import (
 )
 
 if TYPE_CHECKING:
+    from ._run_context import RunContext
     from .messages import ModelMessage, ModelRequestPart, ModelResponsePart
     from .tools import ToolDefinition
 
@@ -348,6 +349,32 @@ def code_unloaded_capability_ids(messages: Sequence[ModelMessage]) -> dict[str, 
     return _fold_unloads(post_compaction_window(messages), revoked)
 
 
+@dataclass
+class CodeUnloadedCache:
+    """`code_unloaded_capability_ids` of a `RunContext`'s history, folded once rather than on every read.
+
+    Read on every refused tool call, every `load_capability` call and every deferred capability's tool preparation,
+    so a step that refuses many calls would otherwise scan the whole history for each. Held by one step's
+    `RunContext` and the copies made from it, and folded again when `messages` is another list, or the same one
+    grown or with a different last message.
+    """
+
+    _key: tuple[int, ...] | None = None
+    _value: dict[str, bool] = field(default_factory=dict[str, bool])
+
+    def get(self, messages: Sequence[ModelMessage]) -> dict[str, bool]:
+        key = (id(messages), len(messages), *((id(messages[-1]), len(messages[-1].parts)) if messages else ()))
+        if key != self._key:
+            self._value, self._key = code_unloaded_capability_ids(messages), key
+        return self._value
+
+
+def context_code_unloaded_capability_ids(ctx: RunContext[Any]) -> dict[str, bool]:
+    """`code_unloaded_capability_ids(ctx.messages)`, folded once per history for the step `ctx` belongs to."""
+    messages = ctx.messages
+    return ctx._code_unloaded_cache.get(messages)  # pyright: ignore[reportPrivateUsage]
+
+
 def code_unloaded_prepared_tools(messages: Sequence[ModelMessage]) -> dict[str, PreparedToolsRecord | None]:
     """What the latest unload of each capability `code_unloaded_capability_ids` finds recorded of its tools.
 
@@ -431,6 +458,17 @@ def _with_fields(tool_def: ToolDefinition, fields: dict[str, pydantic.JsonValue]
 def _tool_defs_hash(tool_defs: Sequence[ToolDefinition]) -> str:
     dumped = json.dumps([_tool_def_json(tool_def) for tool_def in tool_defs], sort_keys=True, separators=(',', ':'))
     return hashlib.sha256(dumped.encode()).hexdigest()[:16]
+
+
+def without_tool_removals(part: ModelRequestPart) -> ModelRequestPart:
+    """`part` without the tools a `ToolAvailabilityDeltaPart` records as removed, for a part a client supplied.
+
+    Only the server records a removal, as part of an unload it made, and it renders to the model as a system-voice
+    notice naming the tools. The part keeps its reveals.
+    """
+    if isinstance(part, ToolAvailabilityDeltaPart) and part.tools_removed:
+        return replace(part, tools_removed=[])
+    return part
 
 
 def _fold_unloads(messages: Sequence[ModelMessage], unloaded: dict[str, bool]) -> dict[str, bool]:

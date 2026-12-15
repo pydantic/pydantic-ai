@@ -19,6 +19,7 @@ from pydantic_ai import (
     RetryModelRequest,
     RunContext,
     ToolOutput,
+    _deferred_capabilities,
 )
 from pydantic_ai._deferred_capabilities import (
     LoadCapabilityCallPart,
@@ -290,6 +291,48 @@ async def test_a_non_reloadable_unload_is_folded_from_history_when_the_conversat
     assert resumed.catalogs == [[]] * 3
     assert _tool_returns(second.new_messages())['refund_status'] == _REFUSED_FOR_GOOD
     assert len(_records(second.all_messages())) == 1
+
+
+async def test_refusing_many_calls_to_an_unloaded_capabilitys_tools_folds_the_history_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The unloads in history are folded once for a step, however many of its calls are refused."""
+    agent = Script(['load_capability', 'close_for_good']).agent()
+    _with_unloading_tool(agent)
+    history = (await agent.run('Was I refunded?')).all_messages()
+
+    folds: list[int] = []
+    fold = _deferred_capabilities.code_unloaded_capability_ids
+
+    def counting_fold(messages: Any) -> dict[str, bool]:
+        folds.append(len(messages))
+        return fold(messages)
+
+    monkeypatch.setattr(_deferred_capabilities, 'code_unloaded_capability_ids', counting_fold)
+
+    async def refused(calls: int) -> int:
+        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if isinstance(messages[-1].parts[-1], UserPromptPart):
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart('refund_status', {'order_id': f'A{i}'}, tool_call_id=f'call-{i}')
+                        for i in range(calls)
+                    ]
+                )
+            return make_text_response('done')
+
+        folds.clear()
+        result = await Agent(FunctionModel(model_fn), capabilities=[_refunds()]).run('Again?', message_history=history)
+        returns = [
+            part.content
+            for message in result.new_messages()
+            for part in message.parts
+            if isinstance(part, ToolReturnPart)
+        ]
+        assert returns == [_REFUSED_FOR_GOOD] * calls
+        return len(folds)
+
+    assert await refused(5) == await refused(1)
 
 
 async def test_model_cannot_load_a_capability_the_application_unloaded_for_good() -> None:

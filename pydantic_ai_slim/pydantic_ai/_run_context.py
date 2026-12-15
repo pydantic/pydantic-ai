@@ -25,6 +25,7 @@ from ._appended_messages import AppendedMessages
 from ._cancel import current_run_clock
 from ._compaction_requests import CompactionRequests, RequestedCompaction
 from ._context_size import context_tokens
+from ._deferred_capabilities import CodeUnloadedCache
 from ._enqueue import (
     EnqueueContent,
     EnqueueGuard,
@@ -484,6 +485,13 @@ class RunContext(Generic[RunContextAgentDepsT]):
     recreated for each agent run and reconstructed identically on durable replay/recovery — not on
     the process-shared toolset instance, so whether a wrapper schedules its `get_tools` activity/step
     depends only on the run's own history and stays replay-deterministic.
+    """
+
+    _code_unloaded_cache: CodeUnloadedCache = field(default_factory=CodeUnloadedCache, repr=False, compare=False)
+    """Private implementation detail — not part of the public API; do not read or write.
+
+    The capabilities unloaded from code in `messages`, folded once per history for the step this context belongs to
+    and the copies made from it; read through `context_code_unloaded_capability_ids`.
     """
 
     tool_manager: ToolManager[RunContextAgentDepsT] | None = None
@@ -1704,8 +1712,10 @@ class RunContext(Generic[RunContextAgentDepsT]):
         It takes effect on the model request that follows: the capability's instructions are withdrawn, the model is
         told in a note that it was unloaded, its tools are refused with an error, and its model settings and hooks stop
         applying. Its tools keep the definitions the model was last given, as its `prepare_tools` left them: the record
-        holds what that hook changed in them, in `prepared_tools`, and a hash to check them against. Nothing already in history is edited, so the unload survives
-        [resuming the conversation](../capabilities/on-demand.md#resumable-across-runs) and the cached prefix stays intact.
+        holds what that hook changed in them, in `prepared_tools`, and a hash to check them against. Nothing already in
+        history is edited, so the unload survives
+        [resuming the conversation](../capabilities/on-demand.md#resumable-across-runs) and the cached prefix stays
+        intact.
 
         With `reloadable=True`, the capability stays in the catalog, and the model can load it again with
         `load_capability`. With `reloadable=False`, it leaves the catalog and `load_capability` refuses it. Either way,

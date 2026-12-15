@@ -33,6 +33,7 @@ from pydantic_ai._deferred_capabilities import (
     LoadCapabilityCallPart,
     LoadCapabilityReturnPart,
     code_unloaded_capability_ids,
+    without_tool_removals,
 )
 from pydantic_ai._instrumentation import record_exception
 from pydantic_ai._utils import copy_dataclass_fields, is_str_dict
@@ -54,6 +55,7 @@ from pydantic_ai.messages import (
     ModelRequest,
     ModelRequestPart,
     ModelResponse,
+    ModelResponsePart,
     ModelResponseRejectedEvent,
     ModelSettingsDeltaPart,
     NativeToolCallPart,
@@ -650,15 +652,7 @@ def _drop_tool_removals(messages: Sequence[ModelMessage]) -> list[ModelMessage]:
         if isinstance(message, ModelRequest) and any(
             isinstance(part, ToolAvailabilityDeltaPart) and part.tools_removed for part in message.parts
         ):
-            message = replace(
-                message,
-                parts=[
-                    replace(part, tools_removed=[])
-                    if isinstance(part, ToolAvailabilityDeltaPart) and part.tools_removed
-                    else part
-                    for part in message.parts
-                ],
-            )
+            message = replace(message, parts=[without_tool_removals(part) for part in message.parts])
         result.append(message)
     return result
 
@@ -690,7 +684,9 @@ def _drop_revoked_capability_loads(
     return result
 
 
-def _without_revoked_load(part: Any, revoked: set[str], dropped_calls: Collection[str]) -> Any | None:
+def _without_revoked_load(
+    part: ModelRequestPart | ModelResponsePart, revoked: set[str], dropped_calls: Collection[str]
+) -> ModelRequestPart | ModelResponsePart | None:
     """`part` without the loads of the `revoked` capabilities, or `None` if nothing is left of it."""
     if isinstance(part, (LoadCapabilityCallPart, LoadCapabilityReturnPart)):
         return None if part.tool_call_id in dropped_calls else part
@@ -817,8 +813,7 @@ def _answering_parts(
     for part in message.parts:
         if isinstance(part, CapabilityLoadDeltaPart):
             continue
-        if isinstance(part, ToolAvailabilityDeltaPart) and part.tools_removed:
-            part = replace(part, tools_removed=[])
+        part = without_tool_removals(part)
         if _is_tool_result_part(part):
             if part.tool_call_id not in answerable:
                 dropped += part.tool_call_id not in resubmitted_results

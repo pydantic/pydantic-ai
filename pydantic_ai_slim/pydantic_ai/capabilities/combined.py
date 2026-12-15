@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any, Self, cast
 from pydantic import ValidationError
 from typing_extensions import TypeIs
 
-from pydantic_ai._deferred_capabilities import code_unloaded_capability_ids
+from pydantic_ai._deferred_capabilities import context_code_unloaded_capability_ids
 from pydantic_ai._enqueue import PendingMessageQueue
 from pydantic_ai._history_mirroring import keep_mirroring
 from pydantic_ai._instructions import (
@@ -1478,6 +1478,14 @@ class _DeferredNativeTool:
         return self.native_tool
 
 
+def native_tool_capability_id(native_tool: object) -> str | None:
+    """The id of the deferred capability that declared `native_tool`, one of a run's native tools or their factories.
+
+    `None` for a native tool no deferred capability declared.
+    """
+    return native_tool.capability.id if isinstance(native_tool, _DeferredNativeTool) else None
+
+
 def _ctx_for_active_cap(
     capability: AbstractCapability[AgentDepsT], ctx: RunContext[AgentDepsT]
 ) -> RunContext[AgentDepsT] | None:
@@ -1494,7 +1502,7 @@ def _unloaded_from_code(capability: AbstractCapability[AgentDepsT], ctx: RunCont
     are offered as the hook last left them while it was loaded, rebuilt from the definitions its toolset gives without
     the hook, so they stay the same bytes even if the hook would now shape them differently.
     """
-    if capability.id in code_unloaded_capability_ids(ctx.messages):
+    if capability.id in context_code_unloaded_capability_ids(ctx):
         return True
     queue = ctx.pending_messages
     return isinstance(queue, PendingMessageQueue) and any(

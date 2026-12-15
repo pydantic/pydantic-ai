@@ -6,8 +6,8 @@ from typing import TYPE_CHECKING, Any
 
 from pydantic_ai._agent_graph import (
     ModelRequestNode,
-    _with_unload_withdrawals,  # pyright: ignore[reportPrivateUsage]
     mark_deferred_pause,
+    with_unload_withdrawals,
 )
 from pydantic_ai._appended_messages import append_to_history
 from pydantic_ai._enqueue import (
@@ -122,7 +122,7 @@ def _record_capability_unloads_at_end(
     if not unloads:
         return
     request = ModelRequest(
-        parts=_with_unload_withdrawals(ctx.messages, unloads),
+        parts=with_unload_withdrawals(ctx.messages, unloads),
         run_id=ctx.run_id,
         conversation_id=ctx.conversation_id,
         timestamp=now_utc(),

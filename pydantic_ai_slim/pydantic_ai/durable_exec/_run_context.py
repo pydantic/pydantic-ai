@@ -9,6 +9,7 @@ from pydantic import TypeAdapter
 from typing_extensions import TypeVar
 
 from pydantic_ai import messages as _messages
+from pydantic_ai._deferred_capabilities import CodeUnloadedCache
 from pydantic_ai._enqueue import EnqueueGuard
 from pydantic_ai._mcp_apps import app_resource_uri
 from pydantic_ai._run_context import AnchoredEvidence, CapabilityEventT, CustomEventT, ToolNamePath
@@ -178,6 +179,9 @@ class DurableRunContext(RunContext[AgentDepsT]):
             self.__dict__.setdefault(name, None)
         for name, default in _DEFAULTED_UNLESS_CARRIED:
             self.__dict__.setdefault(name, default)
+        # A memo of what `messages` records, not run state: each context gets its own, so one that carries `messages`
+        # reads it as in-process.
+        self.__dict__['_code_unloaded_cache'] = CodeUnloadedCache()
         for name, wire_type, adapter in _REHYDRATORS:
             if isinstance(value := self.__dict__.get(name), wire_type):
                 self.__dict__[name] = adapter.validate_python(value)

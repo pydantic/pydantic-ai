@@ -88,7 +88,7 @@ from pydantic_ai.capabilities.abstract import AbstractCapability, ModelSelector
 from pydantic_ai.capabilities.capability import Capability
 from pydantic_ai.capabilities.combined import (
     CombinedCapability,
-    _DeferredNativeTool,  # pyright: ignore[reportPrivateUsage]
+    native_tool_capability_id,
 )
 from pydantic_ai.capabilities.compaction import CompactionModelRequest, CompactionRequest, CompactionResult
 from pydantic_ai.capabilities.wrapper import WrapperCapability
@@ -4299,7 +4299,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             baseline.model_request_parameters, unloads
         )
         baseline.restore(request_context)
-        parts = _with_unload_withdrawals(request_context.messages, unloads)
+        parts = with_unload_withdrawals(request_context.messages, unloads)
         for target in _history_recording_targets(ctx, request_context.messages):
             target.parts = [*target.parts, *parts]
         self._capability_load_records.extend(unloads)
@@ -4838,7 +4838,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         owned = [
             (factory, tool)
             for factory, tool in self._native_tool_factories
-            if isinstance(factory, _DeferredNativeTool) and factory.capability.id in unloaded
+            if native_tool_capability_id(factory) in unloaded
         ]
         if not owned:
             return parameters
@@ -4904,7 +4904,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         # resolved below, so the request states the capabilities' instructions as after any other load.
         if loads := _enqueue.run_queue(run_context).pop_capability_loads():
             await _record_prepared_tools_of_unloads(ctx, run_context, loads)
-            parts = _with_unload_withdrawals(messages, loads)
+            parts = with_unload_withdrawals(messages, loads)
             for target in _history_recording_targets(ctx, messages):
                 target.parts = [*target.parts, *parts]
             self._capability_load_records.extend(loads)
@@ -6991,11 +6991,11 @@ def _deliver_capability_loads(
     queue = ctx.state.pending_messages
     assert isinstance(queue, _enqueue.PendingMessageQueue)
     if loads := queue.pop_capability_loads():
-        request.parts = [*request.parts, *_with_unload_withdrawals(ctx.state.message_history, loads)]
+        request.parts = [*request.parts, *with_unload_withdrawals(ctx.state.message_history, loads)]
     return loads
 
 
-def _with_unload_withdrawals(
+def with_unload_withdrawals(
     messages: Sequence[_messages.ModelMessage], records: Sequence[_enqueue.CapabilityLoadRecord]
 ) -> list[_enqueue.CapabilityLoadRecord | _messages.InstructionDeltaPart]:
     """`records`, with the withdrawal of the instructions an unload among them takes out of scope ahead of it.
@@ -7120,7 +7120,7 @@ async def _record_unloads_before_resumed_calls(
     assert isinstance(queue, _enqueue.PendingMessageQueue)
     if not (unloads := queue.pop_capability_unloads()):
         return
-    request = _messages.ModelRequest(parts=_with_unload_withdrawals(ctx.state.message_history, unloads))
+    request = _messages.ModelRequest(parts=with_unload_withdrawals(ctx.state.message_history, unloads))
     fill_run_metadata(request, run_id=ctx.state.run_id, conversation_id=ctx.state.conversation_id)
     mark_deferred_pause(request)
     ctx.state.appended_messages.append(ctx.state.message_history, request)
