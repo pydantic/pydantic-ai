@@ -145,6 +145,9 @@ def isolated_environment(
     monkeypatch.setenv('XDG_STATE_HOME', str(tmp_path / 'state'))
     # Away from this repository's own files, such as the Agent Skills the `coder` plugin would load.
     monkeypatch.chdir(tmp_path_factory.mktemp('work'))
+    # main() sets AI_AGENT directly. Record even an absent key so teardown removes it again.
+    monkeypatch.setenv('AI_AGENT', '')
+    monkeypatch.delenv('AI_AGENT')
     monkeypatch.delenv('PAX_MODEL', raising=False)
     monkeypatch.delenv('CLAI_MODEL', raising=False)
     # Claude Code and Codex sessions are read from the isolated home, never the developer's own.
