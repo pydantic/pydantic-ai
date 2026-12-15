@@ -1680,7 +1680,8 @@ async def test_model_fallback_judging_a_streamed_response_is_gated_by_a_patch(
 
     A task recorded while `ModelFallback` accepted streamed responses as is has a later checkpoint behind its
     first model request, so the code after the upgrade must accept the response too, with the warning it gave then,
-    and its replay must find no second attempt. A task with nothing recorded after the response takes the patch. Faking `replay_patched` off stands in for the code before the upgrade, which never asked it.
+    and its replay must find no second attempt. A task with nothing recorded after the response takes the patch.
+    Faking `replay_patched` off stands in for the code before the upgrade, which never asked it.
     """
     agent = Agent(
         FunctionModel(stream_function=always_announce, model_name='announcing'),
