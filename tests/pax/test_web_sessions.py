@@ -766,7 +766,7 @@ def test_the_orchestrator_runs_on_the_saved_default_model(make_fleet: MakeFleet)
     assert (fleet.portal.call(bare.default_model), fleet.portal.call(bare.default_model_name)) == (None, None)
 
 
-async def test_a_host_outside_the_loader_is_its_one_session() -> None:
+async def test_a_host_outside_the_loader_is_its_one_session(monkeypatch: pytest.MonkeyPatch) -> None:
     """A `web` plugin built on a bare host, as in a test, shows that host as its only live session."""
     host = PluginHost[None](name='web', console=Console(file=io.StringIO()), settings={}, conversation=Transcript())
     service = WebService(host=host)
@@ -812,6 +812,19 @@ async def test_a_host_outside_the_loader_is_its_one_session() -> None:
     with pytest.raises(KeyError):
         session.setting('run.code_mode')
     assert service.live_message().sessions[0].state == 'idle'
+    current: list[object] = []
+
+    async def view() -> PanelView:
+        current.append(live.current())
+        return PanelView(note='')
+
+    class Panels:
+        def side_panels(self) -> dict[str, tuple[SidePanel, ...]]:
+            return {'panel': (SidePanel(id='p', title='P', view=view),)}
+
+    monkeypatch.setattr(host, 'plugins', Panels())
+    await service.panels(None, origin='http://localhost')
+    assert current == [session], 'its panels are viewed as the host session'
     service.close()
 
 
