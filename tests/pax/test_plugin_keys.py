@@ -198,6 +198,7 @@ async def test_the_flows_result_is_returned() -> None:
 
 
 async def test_key_slot_menu_row_value_and_action() -> None:
+    """Not a VCR test: scripted dialogs and local credential state make no model request."""
     slot = KeySlot('demo-slot', default_name='DEMO_TOKEN', service='Demo', setup='Run /demo setup.')
     pick = slot.pick_action(
         label='Demo key', chosen=lambda key: f'Uses {key.name}.', unchanged=['Unchanged.'], check=reject_bots
