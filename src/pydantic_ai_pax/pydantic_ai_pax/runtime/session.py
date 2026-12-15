@@ -460,13 +460,13 @@ class ConversationWorkspace(AbstractCapability[DepsT]):
     async def attach(self, messages: Sequence[ModelMessage]) -> None:
         """Attach the workspace of a run continuing `messages` before the run asks `get_workspace`, which can't do I/O.
 
-        Pax awaits it before each run while `supplies` is true; an error fails the run.
+        Pax awaits it before each run and `!` line while `supplies` is true; an error fails the run or line.
         """
 
     def shell_line_workspace(self, messages: Sequence[ModelMessage]) -> 'ShellLineWorkspace | None':
         """Where a `!command` line typed in a conversation continuing `messages` runs, while `supplies` is true.
 
-        `None` runs it on this machine, in the session's directory. Pax asks it in a worker thread, so it may do I/O.
+        `None` runs it on this machine, in the session's directory.
         """
         return None
 
@@ -519,6 +519,16 @@ def shell_line_workspace(
         if supplier.supplies(messages):
             return supplier.shell_line_workspace(messages)
     return None
+
+
+async def attach_conversation_workspace(
+    plugins: Sequence[AgentCapability[DepsT]], messages: Sequence[ModelMessage]
+) -> None:
+    """Await `attach` on the `ConversationWorkspace` supplying the workspace of a run or `!` line over `messages`."""
+    for supplier in _conversation_workspaces(plugins):
+        if supplier.supplies(messages):
+            await supplier.attach(messages)
+            return
 
 
 def unreachable_workspace(
@@ -2509,10 +2519,7 @@ class Session(Generic[DepsT, OutputT]):
         """
         configured = self.configured_capabilities
         authority = self._authority()
-        for supplier in _conversation_workspaces(configured):
-            if supplier.supplies(self._messages):
-                await supplier.attach(self._messages)
-                break
+        await attach_conversation_workspace(configured, self._messages)
 
         async def path_authority_in(working_dir: Path | str) -> dict[str, Authority] | None:
             return await to_thread.run_sync(

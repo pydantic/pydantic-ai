@@ -69,8 +69,8 @@ they agree in the same PR.
   history, the same history `get_workspace` resolves from. It answers
   `shell_line_workspace` from that history too, so `!` lines run where the runs do.
   `get_workspace` does no I/O: what it needs that reads keys, files or the network
-  goes in the async `attach`, which Pax awaits before each run, with blocking reads
-  in a worker thread. `shell_line_workspace` runs in a worker thread and may do I/O.
+  goes in the async `attach` (blocking reads in a worker thread), which Pax awaits
+  before each run and each `!` line, so `shell_line_workspace` does none either.
   To change how commands run in the session's own folder while keeping each
   conversation there, as `/workspace bubblewrap` does, return a wrapper from
   `local_wrapper` instead of supplying the workspace, and wrap `!` lines alike in
