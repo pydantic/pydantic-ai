@@ -3618,13 +3618,13 @@ async def test_a_run_without_a_compaction_part_records_nothing():
 
 @dataclass(kw_only=True)
 class _BoardStatePart(
-    DataCapabilityPart[str], namespace='test_compaction', name='board_state', tag='board_state', keep_latest=('board',)
+    DataCapabilityPart[str], namespace='test_capability_compaction', name='board', tag='board', keep_latest=('board',)
 ):
     board: str
 
 
 @dataclass(kw_only=True)
-class _NotePart(DataCapabilityPart[str], namespace='test_compaction', name='note', tag='note'):
+class _NotePart(DataCapabilityPart[str], namespace='test_capability_compaction', name='note', tag='note'):
     pass
 
 
@@ -3697,9 +3697,9 @@ async def test_a_loaded_history_keeps_the_policy_of_a_kind_this_process_does_not
     dumped = ModelMessagesTypeAdapter.dump_python(_board_history(), mode='json')
     for message in dumped:
         for part in message['parts']:
-            if part.get('kind') == 'test_compaction.board_state':
-                part['kind'] = 'elsewhere.board_state'
-    with pytest.warns(UserWarning, match="Unknown capability part kind 'elsewhere.board_state'"):
+            if part.get('kind') == 'test_capability_compaction.board':
+                part['kind'] = 'elsewhere.board'
+    with pytest.warns(UserWarning, match="Unknown capability part kind 'elsewhere.board'"):
         history = ModelMessagesTypeAdapter.validate_python(dumped)
 
     agent = Agent(seen_by([]), capabilities=[RequestOnce(), Summarize()])
