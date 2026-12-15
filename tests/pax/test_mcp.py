@@ -1,6 +1,5 @@
 """MCP configuration, storage, lifecycle, and core-managed tool execution."""
 
-import importlib.util
 import io
 import json
 import logging
@@ -42,7 +41,6 @@ from pydantic_ai_pax.mcp import (
     SSEServer,
     StdioServer,
     http_client,
-    store as mcp_store,
 )
 from pydantic_ai_pax.plugins import LoadedPlugin, PluginHost, SessionEnd, SessionStart, collect
 from pydantic_ai_pax.plugins.loader import PluginLoader
@@ -690,15 +688,22 @@ async def test_close_releases_every_server_when_one_fails(tmp_path: Path, monkey
     assert released == ['broken', 'later', 'fine']
 
 
-def test_project_files_are_read_in_binary_mode(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_project_files_are_read_in_binary_mode(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """On Windows, a text-mode descriptor would turn CRLF into LF and stop at Ctrl+Z, changing the trusted digest.
 
-    Not a VCR test: the open flags are local state with no model request.
+    Not a VCR test: reading a project file makes no model request.
     """
     binary = 1 << 24
+    flags: list[int] = []
+    real_open = os.open
+
+    def recording_open(path: Path, mode: int) -> int:
+        flags.append(mode)
+        return real_open(path, mode & ~binary)
+
     monkeypatch.setattr(os, 'O_BINARY', binary, raising=False)
-    spec = importlib.util.spec_from_file_location('isolated_mcp_store', mcp_store.__file__)
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    assert module._OPEN_FLAGS & binary
+    monkeypatch.setattr(os, 'open', recording_open)
+    project = tmp_path / '.mcp.json'
+    project.write_bytes(b'{}\r\n\x1a')
+    assert MCPStore(tmp_path / 'config', workspace=tmp_path).read(project) == b'{}\r\n\x1a'
+    assert flags and flags[-1] & binary

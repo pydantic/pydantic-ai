@@ -265,13 +265,13 @@ def _regular(path: Path) -> bool:
     return not (path.is_symlink() or path.parent.is_symlink())
 
 
-_OPEN_FLAGS = os.O_RDONLY | getattr(os, 'O_BINARY', 0) | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
-"""`O_NONBLOCK` so opening a FIFO a repository ships returns at once instead of waiting for a writer."""
-
-
 def _read_regular(path: Path) -> bytes:
-    """The file's bytes; an `OSError` when it is now a symlink, or anything but a regular file."""
-    with os.fdopen(os.open(path, _OPEN_FLAGS), 'rb') as file:
+    """The file's bytes; an `OSError` when it is now a symlink, or anything but a regular file.
+
+    `O_NONBLOCK` so opening a FIFO a repository ships returns at once instead of waiting for a writer.
+    """
+    flags = os.O_RDONLY | getattr(os, 'O_BINARY', 0) | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
+    with os.fdopen(os.open(path, flags), 'rb') as file:
         if not stat.S_ISREG(os.fstat(file.fileno()).st_mode):
             raise OSError(f'{path} is not a regular file')
         return file.read()

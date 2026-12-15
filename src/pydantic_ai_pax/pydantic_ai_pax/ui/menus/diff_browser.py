@@ -185,11 +185,6 @@ def _colored(text: str, *, role: str, bold: bool = False) -> str:
     return f'{theme.sgr(role, bold=bold)}{_safe(text)}{_RESET}'
 
 
-def _fit_hints(hints: Sequence[str], width: int) -> str:
-    """Join as many leading hints as fit alongside the final close hint, cut to `width` cells."""
-    return _head_cells(fit_hints(hints[:-1], width=width, last=hints[-1]), width)
-
-
 def _compact_path(path: str, max_width: int) -> str:
     """Keep the trailing filename visible when a long relative path exceeds `max_width`."""
     safe = _safe(path)
@@ -953,7 +948,7 @@ class DiffBrowser:
                 'Ctrl+G refresh',
                 'Esc close',
             ]
-        return _colored(_fit_hints(hints, width), role=theme.MUTED)
+        return _colored(_head_cells(fit_hints(hints[:-1], width=width, last=hints[-1]), width), role=theme.MUTED)
 
     def handle_key(self, key: QuestionKey) -> BrowserAction | None:
         """Process one decoded key or paste; return a `BrowserAction` when leaving the loop, else `None`."""
