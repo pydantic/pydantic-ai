@@ -346,7 +346,10 @@ async def test_configured_chains_are_listed_but_changed_only_in_settings(tmp_pat
 def test_picker_footer_fits_the_terminal_and_keeps_esc(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], columns: int
 ) -> None:
-    """The footer leaves room for the `/ search - ` prefix in front of it."""
+    """The footer leaves room for the `/ search - ` prefix in front of it.
+
+    Not a VCR test: rendering the picker makes no model request.
+    """
     monkeypatch.setenv('COLUMNS', str(columns))
     keys(monkeypatch, 'model_picker', ['escape'])
     assert build_model_picker(chain_context(tmp_path)).run().cancelled
@@ -360,7 +363,10 @@ def test_picker_footer_fits_the_terminal_and_keeps_esc(
 
 
 def test_chain_member_search_after_slash(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """In the chain editor's "Add a model" list, plain letters do not filter and `/` starts the search."""
+    """In the chain editor's "Add a model" list, plain letters do not filter and `/` starts the search.
+
+    Not a VCR test: the chain menus are driven with scripted keys and make no model request.
+    """
     context = chain_context(tmp_path)
     context.store.add_model(name='openai:gpt-4.1')
     keys(monkeypatch, 'chain_menu', ['a', *'zz', '/', *'gpt-4', 'enter', 'end', 'enter'])

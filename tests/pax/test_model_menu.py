@@ -917,7 +917,9 @@ def test_model_menus_search_after_slash(
 
 
 @pytest.mark.parametrize('columns', [80, 120])
-def test_model_picker_preview_wraps_to_its_pane(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, columns: int) -> None:
+def test_model_picker_preview_wraps_to_its_pane(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], columns: int
+) -> None:
     """Termflow cuts preview lines at the pane, so the preview wraps to the pane's width, long names included.
 
     Not a VCR test: rendering the picker makes no model request.
@@ -925,10 +927,11 @@ def test_model_picker_preview_wraps_to_its_pane(tmp_path: Path, monkeypatch: pyt
     context, _ = make_context(tmp_path)
     name = 'openrouter:anthropic/claude-sonnet-with-a-name-longer-than-the-pane'
     context.store.add_model(name=name)
-    monkeypatch.setattr('pydantic_ai_pax.ui.menus.dialogs.terminal_size', lambda: (columns, 60))
-    menu = build_model_picker(context, focus=name)
-    menu._size = lambda: (columns, 60)  # pyright: ignore[reportPrivateUsage]
-    frame = Text.from_ansi('\n'.join(menu._frame())).plain.splitlines()  # pyright: ignore[reportPrivateUsage]
+    monkeypatch.setenv('COLUMNS', str(columns))
+    monkeypatch.setenv('LINES', '60')
+    monkeypatch.setattr('pydantic_ai_pax.ui.menus.model_picker.menu_key', lambda: Key.ESCAPE)
+    assert build_model_picker(context, focus=name).run().cancelled
+    frame = Text.from_ansi(capsys.readouterr().out.replace('\r\n', '\n')).plain.splitlines()
     pane = [line.partition(' \u2502 ')[2] for line in frame if ' \u2502 ' in line]
     assert name in ''.join(pane)
     assert ' '.join(' '.join(pane).split()).endswith('removes this model and its settings after confirmation.')
