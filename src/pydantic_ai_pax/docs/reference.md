@@ -2772,7 +2772,8 @@ tools become synchronous functions inside the kernel (no `await`), while
 `write_file` and `edit_file` stay native and `shell` still folds in. The kernel
 runs full CPython on this machine with your local permissions (not a sandbox),
 requires `/permissions full`, keeps state in memory across `run_code` calls and
-prompts for the live session, and is shut down on `/new`, `/resume`, or exit.
+prompts for the live session, and is shut down on `/new`, `/resume`, exit, or at
+the next prompt after code mode is turned off or switched to Monty.
 Read-only, bubblewrapped, remote, and VM `/workspace` sandboxes refuse the
 IPython backend, and Monty-only features (eager and speculative execution,
 saved `sessions.repl/` state, workspace mounts, and `/monty`) do not apply.

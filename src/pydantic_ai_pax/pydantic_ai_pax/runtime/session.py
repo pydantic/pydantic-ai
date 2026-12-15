@@ -2842,14 +2842,11 @@ class Session(Generic[DepsT, OutputT]):
     ) -> AsyncIterable[AgentStreamEvent]:
         """`events` as they pass, reported to the observers the shell set.
 
-        `on_usage` hears of each new response, `on_context_usage` of the context size, `on_stream_event` of each event.
+        `on_usage` and `on_context_usage` hear of each new response, `on_stream_event` of each event.
         """
         reported: ModelResponse | None = None
         async for event in events:
-            if self.on_usage is not None:
-                reported = self._report_usage(self.on_usage, ctx.messages, reported)
-            if self.on_context_usage is not None:
-                _report_context_usage(ctx.messages, self.on_context_usage)
+            reported = self._report_new_response(ctx.messages, reported)
             await self._checkpoint.observe(ctx.run_id, ctx.messages, event)
             self._record_write_diff(event)
             if self.on_stream_event is not None:
@@ -2858,15 +2855,15 @@ class Session(Generic[DepsT, OutputT]):
         self._accepting_steering = False
         self._run_context = None
 
-    def _report_usage(
-        self,
-        on_usage: Callable[[Sequence[ModelMessage]], None],
-        messages: list[ModelMessage],
-        reported: ModelResponse | None,
+    def _report_new_response(
+        self, messages: list[ModelMessage], reported: ModelResponse | None
     ) -> ModelResponse | None:
-        """Report a newly-seen latest response to `on_usage`, returning the newest reported response."""
+        """Tell `on_usage` and `on_context_usage` of a newly-seen latest response, returning the newest seen."""
         latest = next((m for m in reversed(messages) if isinstance(m, ModelResponse)), None)
-        if latest is not None and latest is not reported:
-            on_usage(messages)
-            return latest
-        return reported
+        if latest is None or latest is reported:
+            return reported
+        if self.on_usage is not None:
+            self.on_usage(messages)
+        if self.on_context_usage is not None:
+            _report_context_usage(messages, self.on_context_usage)
+        return latest
