@@ -3998,6 +3998,93 @@ async def test_durability_activation_hooks_fire_at_the_same_points_when_the_work
     assert replay.replay_failure is None
 
 
+# --- A per-step drop, deactivated at the step that drops it ---
+
+_per_step_hook_calls: list[str] = []
+
+
+class _DroppedPerStep(AbstractCapability[None]):
+    """A deferred capability whose hooks log the step they fire at."""
+
+    def __init__(self) -> None:
+        self.id = 'ledger'
+        self.description = 'Loaded by the model.'
+        self.defer_loading = True
+
+    async def on_activate(self, ctx: RunContext[None]) -> None:
+        _per_step_hook_calls.append(f'activate at step {ctx.run_step}')
+
+    async def on_deactivate(self, ctx: RunContext[None]) -> None:
+        _per_step_hook_calls.append(f'deactivate at step {ctx.run_step}')
+
+
+_dropped_per_step = _DroppedPerStep()
+
+
+def _per_step_drop_model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    if len(messages) == 1:
+        return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'ledger'})])
+    if len(messages) == 3:
+        return ModelResponse(parts=[ToolCallPart('checkpoint', {})])
+    return ModelResponse(parts=[TextPart('done')])
+
+
+_per_step_drop_agent = Agent(
+    FunctionModel(_per_step_drop_model_fn),
+    name='per_step_drop_agent',
+    capabilities=[
+        DynamicCapability(
+            lambda ctx: _dropped_per_step if ctx.run_step <= 1 else None, per_run_step=True, id='per_step'
+        ),
+        TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG),
+    ],
+)
+
+
+@_per_step_drop_agent.tool_plain
+def checkpoint() -> str:
+    return 'saved'
+
+
+@workflow.defn
+class PerStepDropWorkflow:
+    @workflow.run
+    async def run(self, prompt: str) -> str:
+        return (await _per_step_drop_agent.run(prompt)).output
+
+
+@pytest.mark.moves_cache_prefix(reason='a loaded capability that leaves mid-run takes its tools out of the request')
+async def test_durability_per_step_drop_deactivates_at_the_same_step_when_the_workflow_replays(client: Client):
+    """A capability a per-step factory drops is deactivated once per execution, at the step that drops it.
+
+    A worker that recovers the workflow replays its history, past the drop and the tool call after it, and runs the
+    hooks again in workflow code at the same steps. Unsandboxed, so the module-level list sees both executions.
+    """
+    _per_step_hook_calls.clear()
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[PerStepDropWorkflow],
+        plugins=[AgentPlugin(_per_step_drop_agent)],
+        workflow_runner=UnsandboxedWorkflowRunner(),
+    ):
+        handle = await client.start_workflow(
+            PerStepDropWorkflow.run, args=['hi'], id=f'per-step-drop-{uuid.uuid4()}', task_queue=TASK_QUEUE
+        )
+        assert await handle.result() == 'done'
+    first = list(_per_step_hook_calls)
+    _per_step_hook_calls.clear()
+
+    history = await handle.fetch_history()
+    replay = await Replayer(
+        workflows=[PerStepDropWorkflow], plugins=[PydanticAIPlugin()], workflow_runner=UnsandboxedWorkflowRunner()
+    ).replay_workflow(history)
+
+    assert replay.replay_failure is None
+    assert first == ['activate at step 1', 'deactivate at step 2']
+    assert _per_step_hook_calls == first
+
+
 # --- A durable hook behind a `WrapperCapability` ---
 
 _WRAPPED_HOOKS_PATCH = 'pydantic_ai:dispatch_wrapped_capability_operations'
