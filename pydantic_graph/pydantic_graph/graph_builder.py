@@ -31,6 +31,7 @@ from contextlib import (
     contextmanager,
 )
 from dataclasses import dataclass, field, replace
+from functools import partial
 from types import NoneType
 from typing import (
     TYPE_CHECKING,
@@ -1603,7 +1604,8 @@ class GraphBuilder(Generic[StateT, DepsT, GraphInputT, GraphOutputT]):
                 continue
             if infer_missing and self._edges_by_source.get(destination.id):
                 continue
-            type_hints = get_type_hints(destination.call, localns=parent_namespace, include_extras=True)
+            call = _step_callable_for_hints(destination.call)
+            type_hints = get_type_hints(call, localns=parent_namespace, include_extras=True)
             try:
                 return_hint = type_hints['return']
             except KeyError:
@@ -1955,6 +1957,16 @@ class GraphBuilder(Generic[StateT, DepsT, GraphInputT, GraphOutputT]):
             intermediate_join_nodes=intermediate_join_nodes,
             auto_instrument=self.auto_instrument,
         )
+
+
+def _step_callable_for_hints(call: Callable[..., object]) -> Callable[..., object]:
+    while not (inspect.isfunction(call) or inspect.ismethod(call) or inspect.isclass(call)):
+        if 'return' in inspect.get_annotations(call):
+            break
+        if not isinstance(call, partial):
+            return type(call).__call__
+        call = call.func
+    return call
 
 
 def _first_instance(values: list[Any], cls: type[T]) -> T | None:
