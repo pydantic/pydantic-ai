@@ -294,6 +294,8 @@ def _input_modalities_profile(model_name: str) -> ModelProfile | None:
 class OpenRouterProvider(_OpenAISDKProvider):
     """Provider for OpenRouter API."""
 
+    credential_env_vars = ('OPENROUTER_API_KEY',)
+
     @property
     def name(self) -> str:
         return 'openrouter'
@@ -524,7 +526,7 @@ class OpenRouterProvider(_OpenAISDKProvider):
                 provided.
         """
         api_key = secret_value(api_key)
-        api_key = api_key or os.getenv('OPENROUTER_API_KEY')
+        api_key = api_key or self.credential_from_env()
         if not api_key and openai_client is None:
             raise UserError(
                 'Set the `OPENROUTER_API_KEY` environment variable or pass it via `OpenRouterProvider(api_key=...)`'
