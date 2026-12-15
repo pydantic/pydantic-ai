@@ -212,7 +212,7 @@ async def test_workspace_identity_is_recorded_without_content(tmp_path: Path) ->
 
 @pytest.mark.parametrize('include_content', [True, False])
 async def test_no_content_reaches_telemetry_from_workspace_calls(tmp_path: Path, include_content: bool) -> None:
-    """The file path and command of a call on the run's workspace."""
+    """The file path of a call on the run's workspace. A command's text is never recorded."""
     settings, exporter = redacted_setup(include_content)
     agent = Agent(
         TestModel(call_tools=['use_workspace']),
@@ -227,7 +227,7 @@ async def test_no_content_reaches_telemetry_from_workspace_calls(tmp_path: Path,
 
     await agent.run('go')
 
-    check(exporter, include_content, {'workspace_path', 'workspace_command'})
+    check(exporter, include_content, {'workspace_path'})
 
 
 async def test_span_metadata_keys_copy_only_the_named_keys_without_content() -> None:

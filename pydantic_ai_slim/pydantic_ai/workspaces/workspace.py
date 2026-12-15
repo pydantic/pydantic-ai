@@ -633,10 +633,9 @@ class Workspace(WorkspaceBackend):
         backend = self._backend
         if not isinstance(backend, SupportsCommands):
             raise UserError('This workspace does not support command execution.')
-        content: dict[str, AttributeValue] = (
-            {'process.command_line': command} if isinstance(command, str) else {'process.command_args': command}
-        )
-        with self._span('run', content=content) as span:
+        # No command text: a wrapper can rewrite the command, as a sandbox does with `env`, before the call that
+        # opens the span sees it.
+        with self._span('run', content={}) as span:
             result = await self._run_on_backend(backend, command, shell=shell, env=env, timeout=timeout, cwd=cwd)
             span.set_attribute('process.exit.code', result.exit_code)
             return result

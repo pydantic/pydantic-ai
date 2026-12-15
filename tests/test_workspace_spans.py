@@ -97,8 +97,8 @@ async def test_operations_are_traced(tmp_path: Path, include_content: bool, inst
         {'name': 'workspace realpath', 'status': 'UNSET', 'file.path': '<root>/docs'},
         {'name': 'workspace exists', 'status': 'UNSET', 'file.path': '<root>/missing.txt'},
         {'name': 'workspace remove', 'status': 'UNSET', 'file.path': '<root>/docs'},
-        {'name': 'workspace run', 'status': 'UNSET', 'process.command_args': ('sh', '-c', 'exit 3'), 'process.exit.code': 3},
-        {'name': 'workspace run', 'status': 'UNSET', 'process.command_line': 'exit 4', 'process.exit.code': 4},
+        {'name': 'workspace run', 'status': 'UNSET', 'process.exit.code': 3},
+        {'name': 'workspace run', 'status': 'UNSET', 'process.exit.code': 4},
     ]), False: snapshot([
         {'name': 'workspace make_dir', 'status': 'UNSET'},
         {'name': 'workspace write_bytes', 'status': 'UNSET', 'file.size': 5},
