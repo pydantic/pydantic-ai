@@ -143,7 +143,7 @@ def process_running(pid: int, *, since: datetime) -> bool:
         )
         return any(len(row) > 1 and row[1] == str(pid) for row in csv.reader(result.stdout.splitlines()))
     started = _process_started(pid)
-    saved = since if since.tzinfo else since.replace(tzinfo=UTC)
+    saved = _aware(since)
     if started is not None and started > saved + _CLOCK_SLACK:
         return False
     return _posix_process_exists(pid)
@@ -650,11 +650,12 @@ class SqliteSessionStore:
         Conversation heads are kept, and so are the runs a head may still recover from (its `run_id` while its
         outcome is `running`, `failed` or `cancelled`) and every run with a kept run below it, so deleting the
         conversation later still finds them. Runs are deleted in small transactions, so other processes keep writing.
-        Returns how many runs were deleted.
+        A naive `finished_before`, or event timestamp, is taken as UTC. Returns how many runs were deleted.
         """
         return await run_sync(self._prune_runs, finished_before)
 
     def _prune_runs(self, finished_before: datetime) -> int:
+        cutoff = _aware(finished_before)
         with self._connection() as conn:
             if not {'runs', 'events'} <= _tables(conn):
                 return 0
@@ -663,7 +664,7 @@ class SqliteSessionStore:
                 for run_id, timestamp in conn.execute(
                     "SELECT run_id, timestamp FROM events WHERE kind IN ('run_completed', 'run_failed')"
                 )
-                if datetime.fromisoformat(timestamp) < finished_before
+                if _aware(datetime.fromisoformat(timestamp)) < cutoff
             }
             finished -= {
                 row[0]
@@ -690,6 +691,11 @@ class SqliteSessionStore:
 
 _PRUNE_BATCH = 100
 """Runs `prune_runs` deletes per transaction."""
+
+
+def _aware(moment: datetime) -> datetime:
+    """`moment`, taken as UTC when naive."""
+    return moment if moment.tzinfo else moment.replace(tzinfo=UTC)
 
 
 def _depth(parents: dict[str, str | None], run_id: str) -> int:

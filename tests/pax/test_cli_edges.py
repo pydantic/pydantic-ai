@@ -157,12 +157,22 @@ def test_cli_recovers_unsupported_theme_without_losing_unknown_settings(
 def test_sessions_rejects_ignored_arguments(run_cli: CliRunner, args: list[str]) -> None:
     result = run_cli(*args)
     assert result.returncode == 2
-    assert '`sessions` takes only `send` or `prune` and no chat or settings options' in result.stderr
+    assert (
+        '`sessions` takes only `send`, or `prune` with `--database`, and no chat or settings options' in result.stderr
+    )
 
 
-def test_sessions_prune_deletes_runs_finished_before_the_cutoff(run_cli: CliRunner) -> None:
-    """Not a VCR test: local SQLite state, with no model request."""
-    steps = SqliteStepStore(database=config_dir() / 'sessions.db')
+@pytest.mark.parametrize('custom', [False, True])
+def test_sessions_prune_deletes_runs_finished_before_the_cutoff(
+    run_cli: CliRunner, tmp_path: Path, custom: bool
+) -> None:
+    """It prunes the sessions beside the default or a `--database` settings database.
+
+    Not a VCR test: local SQLite state, with no model request.
+    """
+    database = ['--database', str(tmp_path / 'custom' / 'config.db')] if custom else []
+    folder = tmp_path / 'custom' if custom else config_dir()
+    steps = SqliteStepStore(database=folder / 'sessions.db')
 
     async def finish(run_id: str, age: int) -> None:
         await steps.register_run(RunRecord(run_id=run_id))
@@ -171,9 +181,9 @@ def test_sessions_prune_deletes_runs_finished_before_the_cutoff(run_cli: CliRunn
 
     asyncio.run(finish('old', 31))
     asyncio.run(finish('new', 29))
-    result = run_cli('sessions', 'prune', '--older-than', '30')
+    result = run_cli(*database, 'sessions', 'prune', '--older-than', '30')
     assert result.returncode == 0
-    assert 'Deleted the step data of 1 finished runs.' in result.stdout
+    assert 'Deleted the step data of 1 finished run.' in result.stdout
     assert [run.run_id for run in asyncio.run(steps.list_runs())] == ['new']
     for days in ('-1', '36501'):
         result = run_cli('sessions', 'prune', '--older-than', days)

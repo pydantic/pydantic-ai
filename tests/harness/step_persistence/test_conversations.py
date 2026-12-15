@@ -367,7 +367,7 @@ async def test_delete_removes_delegated_runs(tmp_path: Path) -> None:
 
 
 async def test_prune_runs_deletes_finished_runs_before_the_cutoff(tmp_path: Path) -> None:
-    """Runs a head may recover from, or with a kept run below them, stay; offsets compare as instants.
+    """Runs a head may recover from, or with a kept run below them, stay; offsets compare as instants, naive as UTC.
 
     Not a VCR test: local SQLite state, with no model request.
     """
@@ -394,6 +394,7 @@ async def test_prune_runs_deletes_finished_runs_before_the_cutoff(tmp_path: Path
         ('old-failed', None, 'run_failed', old),
         ('old-child', 'old-done', 'run_completed', old),
         ('old-offset', None, 'run_completed', offset),
+        ('old-naive', None, 'run_completed', old.replace(tzinfo=None)),
         ('old-running', None, None, old),
         ('new-done', None, 'run_completed', now),
         *((f'recover-{outcome}', None, 'run_failed', old) for outcome in outcomes),
@@ -412,7 +413,8 @@ async def test_prune_runs_deletes_finished_runs_before_the_cutoff(tmp_path: Path
         )
         if end is not None:
             await steps.append_event(StepEvent(run_id=run_id, kind=end, step_index=1, timestamp=at))
-    assert await store.prune_runs(finished_before=cutoff) == 4
+    # A naive cutoff, like a naive event time, is UTC.
+    assert await store.prune_runs(finished_before=cutoff.replace(tzinfo=None)) == 5
     kept = [
         'new-child',
         'new-done',
