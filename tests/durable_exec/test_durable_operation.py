@@ -34,7 +34,13 @@ from pydantic_ai import (
 )
 from pydantic_ai._model_request_attempts import AttemptTiming
 from pydantic_ai._utils import aclose_if_supported
-from pydantic_ai.capabilities import AbstractCapability, Capability, PrepareTools, ProcessEventStream
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    Capability,
+    DynamicCapability,
+    PrepareTools,
+    ProcessEventStream,
+)
 from pydantic_ai.durable_exec import (
     DurabilityEngineSpec,
     JournalCallableOperationBackend,
@@ -139,6 +145,7 @@ from tests._timeouts import READINESS_WAIT_TIMEOUT
 from ..conftest import no_leaked_tasks
 from ..continuation_utils import ScriptedContinuationModel, StreamSegment, scripted_response
 from ..workspace_fakes import FakeWorkspace
+from .test_durable_unit_side_effects import JournalDurability as ReplayingJournalDurability
 
 JOURNAL_OPERATION_NAMES = {
     'compat__model.request',
@@ -960,6 +967,50 @@ async def test_an_on_activate_that_suspends_durably_suspends_the_load_instead_of
 
     with pytest.raises(_Suspended, match='waiting for an external event'):
         await agent.run('go')
+
+
+@pytest.mark.moves_cache_prefix(reason='a loaded capability that leaves mid-run takes its tools out of the request')
+async def test_a_per_step_drop_deactivates_at_the_same_step_when_the_run_replays() -> None:
+    """`on_deactivate` for a capability a per-step factory drops fires once, at the step that drops it, on replay too.
+
+    Not a VCR test: the replay comes from a journal of the run's durable units, which no recorded provider exchange
+    can reproduce. The hooks run in journal-level code, so a replay runs them again where the original run did.
+    """
+    journal: dict[tuple[str, int], object] = {}
+
+    @dataclass
+    class Billing(AbstractCapability[None]):
+        log: list[str]
+
+        async def on_activate(self, ctx: RunContext[None]) -> None:
+            self.log.append(f'activate at step {ctx.run_step}')
+
+        async def on_deactivate(self, ctx: RunContext[None]) -> None:
+            self.log.append(f'deactivate at step {ctx.run_step}')
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'billing'})])
+        return ModelResponse(parts=[TextPart('done')])
+
+    async def run() -> list[str]:
+        log: list[str] = []
+        billing = Billing(log, id='billing', description='Bills.', defer_loading=True)
+        factory = DynamicCapability[None](
+            lambda ctx: billing if ctx.run_step <= 1 else None, per_run_step=True, id='per-step'
+        )
+        agent = Agent(FunctionModel(respond), name='drops', capabilities=[factory, ReplayingJournalDurability(journal)])
+        await agent.run('go')
+        return log
+
+    first = await run()
+    recorded = dict(journal)
+    replayed = await run()
+
+    assert first == ['activate at step 1', 'deactivate at step 2']
+    assert replayed == first
+    # The replay ran no unit again: every result came from the journal.
+    assert journal == recorded
 
 
 async def _ignore_events(ctx: RunContext[None], stream: AsyncIterable[AgentStreamEvent]) -> None:

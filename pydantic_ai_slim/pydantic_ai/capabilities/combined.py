@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import AsyncIterable, Awaitable, Callable, Iterable, Mapping, Sequence
+from collections.abc import AsyncIterable, Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
 from copy import copy
 from dataclasses import dataclass, field, replace
 from datetime import datetime
@@ -761,10 +761,7 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
         errors = await _deactivate_in_order(
             [capability for key, capability in reversed(activated.items()) if key in mine], ctx
         )
-        if len(errors) == 1:
-            raise errors[0]
-        if errors:
-            raise ExceptionGroup('`on_deactivate` failed for several capabilities', errors)
+        raise_deactivation_errors(errors)
 
     def _prepare_run_context(self, ctx: RunContext[AgentDepsT]) -> None:
         for capability in self._dispatch:
@@ -1548,6 +1545,42 @@ def _activation_combination(capability: AbstractCapability[AgentDepsT]) -> Combi
     while isinstance(capability, WrapperCapability) and type(capability).on_activate is WrapperCapability.on_activate:
         capability = capability.wrapped
     return capability if isinstance(capability, CombinedCapability) else None
+
+
+def raise_deactivation_errors(errors: Sequence[Exception]) -> None:
+    """Raise what `on_deactivate` raised once every capability was deactivated: one error as is, several as a group."""
+    if len(errors) == 1:
+        raise errors[0]
+    if errors:
+        raise ExceptionGroup('`on_deactivate` failed for several capabilities', list(errors))
+
+
+def _dispatch_tree(capability: AbstractCapability[AgentDepsT]) -> Iterator[AbstractCapability[AgentDepsT]]:
+    """`capability` and every capability it dispatches its hooks to, through wrappers and combinations."""
+    yield capability
+    if isinstance(capability, WrapperCapability):
+        yield from _dispatch_tree(capability.wrapped)
+    elif isinstance(capability, CombinedCapability):
+        for child in capability._dispatch:
+            yield from _dispatch_tree(child)
+
+
+async def deactivate_departed(ctx: RunContext[AgentDepsT]) -> None:
+    """Deactivate each activated capability the run no longer has, as a per-step `DynamicCapability` drops one.
+
+    In reverse order of activation and shielded from cancellation, each dropped from the run's activation record, so
+    loading it again activates it again. Every one is deactivated, and what their `on_deactivate` raised is raised
+    afterwards, as at the end of the run.
+    """
+    activated = ctx._activated_capabilities  # pyright: ignore[reportPrivateUsage]
+    root = ctx.root_capability
+    assert root is not None, 'a run step has its root capability'
+    present = {id(capability) for capability in _dispatch_tree(root)}
+    departed = [capability for key, capability in reversed(activated.items()) if key not in present]
+    errors: list[Exception] = []
+    with anyio.CancelScope(shield=True):
+        errors = await _deactivate_in_order(departed, ctx)
+    raise_deactivation_errors(errors)
 
 
 async def _deactivate_in_order(

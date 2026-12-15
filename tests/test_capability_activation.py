@@ -815,6 +815,126 @@ async def test_a_failing_on_activate_refuses_the_load_from_a_per_step_dynamic_ca
     assert 'billing: deactivate' not in log
 
 
+def _until_step(capability: AbstractCapability[None], last_step: int, *, back_from: int | None = None):
+    """A per-step factory that returns `capability` up to `last_step`, and again from `back_from` on."""
+
+    def factory(ctx: RunContext[None]) -> AbstractCapability[None] | None:
+        if ctx.run_step <= last_step or (back_from is not None and ctx.run_step >= back_from):
+            return capability
+        return None
+
+    return factory
+
+
+_LEAVES_MID_RUN = 'a loaded capability that leaves mid-run takes its tools out of the request'
+
+
+@pytest.mark.moves_cache_prefix(reason=_LEAVES_MID_RUN)
+async def test_a_capability_a_per_step_dynamic_capability_drops_deactivates_at_that_step() -> None:
+    log: list[str] = []
+    billing = _recorder('billing', log, deferred=True)
+    agent = Agent(
+        FunctionModel(_loads(log, 'billing')),
+        capabilities=[DynamicCapability[None](_until_step(billing, 1), per_run_step=True)],
+    )
+
+    await agent.run('hi')
+
+    # Deactivated as the next step drops it, before that step's request, and before its toolset is exited.
+    assert log == snapshot(
+        [
+            'model request',
+            'billing: toolset enter',
+            'billing: activate (active=True)',
+            'billing: deactivate',
+            'billing: toolset exit',
+            'model request',
+        ]
+    )
+
+
+@pytest.mark.moves_cache_prefix(reason=_LEAVES_MID_RUN)
+async def test_a_capability_loaded_again_after_a_per_step_drop_activates_again() -> None:
+    log: list[str] = []
+    billing = _recorder('billing', log, deferred=True, with_toolset=False)
+    responses = iter(
+        [
+            ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'billing'})]),
+            ModelResponse(parts=[ToolCallPart('wait', {})]),
+            ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'billing'})]),
+            ModelResponse(parts=[TextPart('done')]),
+        ]
+    )
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        log.append('model request')
+        return next(responses)
+
+    agent = Agent(
+        FunctionModel(model_fn),
+        capabilities=[DynamicCapability[None](_until_step(billing, 1, back_from=3), per_run_step=True)],
+    )
+
+    @agent.tool_plain
+    def wait() -> str:
+        return 'waited'
+
+    await agent.run('hi')
+
+    assert log == snapshot(
+        [
+            'model request',
+            'billing: activate (active=True)',
+            'billing: deactivate',
+            'model request',
+            'model request',
+            'billing: activate (active=True)',
+            'model request',
+            'billing: deactivate',
+        ]
+    )
+
+
+async def test_capabilities_activated_inside_a_per_step_dynamic_capability_deactivate_in_strict_reverse_order() -> None:
+    log: list[str] = []
+    billing = _recorder('billing', log, deferred=True, with_toolset=False)
+    agent = Agent(
+        FunctionModel(_loads(log, 'billing')),
+        capabilities=[
+            DynamicCapability[None](lambda ctx: billing, per_run_step=True),
+            _recorder('audit', log, with_toolset=False),
+        ],
+    )
+
+    await agent.run('hi')
+
+    # `billing` was loaded after `audit` was activated, so it's deactivated first.
+    assert [line for line in log if 'activate' in line] == snapshot(
+        ['audit: activate (active=True)', 'billing: activate (active=True)', 'billing: deactivate', 'audit: deactivate']
+    )
+
+
+@pytest.mark.moves_cache_prefix(reason=_LEAVES_MID_RUN)
+async def test_a_failing_on_deactivate_at_a_per_step_drop_fails_the_run_once_and_the_rest_still_deactivate() -> None:
+    log: list[str] = []
+    billing = _recorder('billing', log, deferred=True, fail_deactivate=True, with_toolset=False)
+    agent = Agent(
+        FunctionModel(_loads(log, 'billing')),
+        capabilities=[
+            DynamicCapability[None](_until_step(billing, 1), per_run_step=True),
+            _recorder('audit', log, with_toolset=False),
+        ],
+    )
+
+    with pytest.raises(RuntimeError, match='billing cannot deactivate'):
+        await agent.run('hi')
+
+    # Raised as at the end of the run; it's out of the activation record, so the end of the run doesn't call it again.
+    assert [line for line in log if 'activate' in line] == snapshot(
+        ['audit: activate (active=True)', 'billing: activate (active=True)', 'billing: deactivate', 'audit: deactivate']
+    )
+
+
 async def test_a_single_capability_without_a_combination_is_activated() -> None:
     log: list[str] = []
     capability = _recorder('audit', log, with_toolset=False)
