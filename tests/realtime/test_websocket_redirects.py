@@ -64,11 +64,11 @@ async def server() -> AsyncIterator[RedirectServer]:
         yield redirects
 
 
-def _pinned(server: RedirectServer) -> Callable[..., Any]:
+def _pinned(server: RedirectServer) -> Callable[..., _websocket.RealtimeConnect]:
     """The real `RealtimeConnect`, aimed at the local server whatever URL the model builds."""
     dial = _websocket.RealtimeConnect
 
-    def pinned(uri: str, **kwargs: Any) -> Any:
+    def pinned(uri: str, **kwargs: Any) -> _websocket.RealtimeConnect:
         return dial(f'ws://127.0.0.1:{server.port}/start', **kwargs)
 
     return pinned
