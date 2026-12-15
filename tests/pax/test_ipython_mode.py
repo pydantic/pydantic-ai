@@ -6,7 +6,7 @@ import importlib.util
 import io
 import os
 import sys
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Iterator, Sequence
 from pathlib import Path
 
 import pytest
@@ -34,7 +34,8 @@ from pydantic_ai_harness.coder import Coder
 from pydantic_ai_harness.guardrails import ToolGuardrail
 from pydantic_ai_harness.permissions import Permissions
 from pydantic_ai_pax.cli.command_context import CommandContext
-from pydantic_ai_pax.config import Settings, resolve_settings
+from pydantic_ai_pax.config import PluginSettings, Settings, resolve_settings
+from pydantic_ai_pax.config.builtins import STOCK_PLUGINS
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import TurnStart
@@ -209,6 +210,7 @@ def _make_shell(
     backend: str = 'ipython',
     permissions: str = 'full',
     plugins: tuple[AbstractCapability[None], ...] = (),
+    builtin_plugins: Sequence[PluginSettings] = (),
 ) -> SessionRuntime[None, str]:
     settings = resolve_settings(
         {
@@ -227,7 +229,7 @@ def _make_shell(
         settings=settings,
         store=SettingsStore(workspace / 'config.db'),
         project=ProjectSettings(),
-        builtin_plugins=[],
+        builtin_plugins=builtin_plugins,
         headless=True,
         workspace=workspace,
     )
@@ -762,6 +764,19 @@ class TestIPythonCodeModeBehavior:
         )
         await agent.run('no-code')
         assert script.tool_names == [['run_code']]
+
+    async def test_stock_plugins_allow_ipython_backend(self, tmp_path: Path) -> None:
+        """Pax's default plugins hide no permissions or tool guards, so stock Pax can use the IPython backend.
+
+        No model request is made: the refusal is decided from the capabilities before any, so no cassette applies.
+        """
+        shell = _make_shell(tmp_path, Agent(TestModel()), builtin_plugins=STOCK_PLUGINS)
+        try:
+            await shell.loader.load_all()
+            refusals = [cap.refusal for cap in shell.run_plugins() if isinstance(cap, WorkspaceIPythonCodeMode)]
+            assert refusals == [None]
+        finally:
+            await shell.close('exit')
 
 
 @requires_ipython

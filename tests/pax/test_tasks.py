@@ -42,6 +42,7 @@ from pydantic_ai.messages import (
     UserPromptPart,
 )
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
+from pydantic_ai.models.test import TestModel
 from pydantic_ai.usage import RequestUsage, RunUsage
 from pydantic_ai_harness.coder import Coder
 from pydantic_ai_harness.sub_agents import (
@@ -326,8 +327,6 @@ async def test_presentation_classifies_capability_owned_tool() -> None:
         async for event in stream:
             events.append(event)
 
-    from pydantic_ai.models.test import TestModel
-
     child = Agent(TestModel(custom_output_text='child'), deps_type=object, name='worker')
     parent = Agent(
         FunctionModel(function=respond, stream_function=stream),
@@ -506,8 +505,6 @@ def test_terminal_row_outcomes(success: bool) -> None:
 
 
 async def test_presentation_keeps_ordinary_tool_events() -> None:
-    from pydantic_ai.models.test import TestModel
-
     def ordinary() -> str:
         return 'tool result'
 
@@ -553,6 +550,47 @@ async def test_task_commands_and_plugin_lifetime(tmp_path: Path) -> None:
         )
         assert 'Resume requested' in await shell.tasks_command(['resume', 'aaaa'])
         assert record.id in shell.editor.queued_messages[0]
+    await shell.forks.close()
+
+
+async def test_resume_names_the_configured_delegate_tool(tmp_path: Path) -> None:
+    """`/tasks resume` names a renamed delegate tool; no model is called, so there is nothing to record."""
+    child = Agent(TestModel(), name='worker')
+    agent = Agent(
+        FunctionModel(stream_function=ForkModel().respond),
+        capabilities=[SubAgents(agents=[SubAgent(child)], tool_name='hand_off', agent_folders=None)],
+    )
+    shell = create_shell(
+        agent,
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=Console(file=io.StringIO(), width=200),
+        settings=None,
+        store=SettingsStore(tmp_path / 'config.db'),
+        builtin_plugins=(),
+        project=ProjectSettings(),
+        headless=True,
+    )
+    record = task()
+    record.conversation_id, record.status = shell.session.summary.id, 'finished'
+    shell.tasks.owner.records[record.id] = record
+    entered: list[str] = []
+    shell.tasks.send_input = entered.append
+    async with shell.tasks.owner.opened():
+        assert 'hand_off(resume=' in await shell.tasks_command(['resume', 'aaaa'])
+        await shell.tasks.resume(record.id)
+        shell.editor = LivePrompt(
+            history=InMemoryHistory(),
+            console=shell.console,
+            commands=shell.commands,
+            images=shell.images,
+            interrupts=shell.interrupts,
+            toolbar=lambda: [],
+        )
+        assert 'Resume requested' in await shell.tasks_command(['resume', 'aaaa'])
+    assert entered and 'using hand_off with' in entered[0]
+    assert 'using hand_off with' in shell.editor.queued_messages[0]
     await shell.forks.close()
 
 

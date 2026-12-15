@@ -13,7 +13,7 @@ import pytest
 import pydantic_ai_pax.cli.cli
 from pydantic_ai_pax.__main__ import main
 from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.paths import config_dir, state_dir
+from pydantic_ai_pax.paths import LEGACY_DIRECTORY_NAME, config_dir, state_dir
 from pydantic_ai_pax.ui.rendering.splash import Splash
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 
@@ -121,7 +121,8 @@ def test_module_launch_acp_dotenv_cannot_set_config_dir_vars(tmp_path: Path, mon
     `cli.run()`/`_launch()` as an argument instead of shared module state.
     """
     (tmp_path / '.env').write_text(
-        'XDG_CONFIG_HOME=./evil-config\nXDG_STATE_HOME=./evil-state\nHOME=./evil-home\nCLAI_DOTENV_TEST=ok\n',
+        'XDG_CONFIG_HOME=./evil-config\nXDG_STATE_HOME=./evil-state\nHOME=./evil-home\n'
+        'HOMEDRIVE=./evil-drive\nHOMEPATH=./evil-path\nCLAI_DOTENV_TEST=ok\n',
         encoding='utf-8',
     )
     monkeypatch.chdir(tmp_path)
@@ -130,19 +131,20 @@ def test_module_launch_acp_dotenv_cannot_set_config_dir_vars(tmp_path: Path, mon
     monkeypatch.setenv('HOME', str(launcher_home))
     monkeypatch.delenv('XDG_CONFIG_HOME', raising=False)
     monkeypatch.delenv('XDG_STATE_HOME', raising=False)
+    monkeypatch.delenv('HOMEDRIVE', raising=False)
+    monkeypatch.delenv('HOMEPATH', raising=False)
     monkeypatch.setattr(sys, 'argv', ['pax', 'acp'])
 
     def serve_acp_stub(args: argparse.Namespace, store: SettingsStore) -> None:
         return None
 
     monkeypatch.setattr(pydantic_ai_pax.cli.cli, '_serve_acp', serve_acp_stub)
-    observed: list[tuple[str | None, str | None, str, str]] = []
+    observed: list[tuple[str | None, ...]] = []
     real_init = SettingsStore.__init__
 
     def observe(self: SettingsStore, path: Path | None = None) -> None:
-        observed.append(
-            (os.getenv('XDG_CONFIG_HOME'), os.getenv('XDG_STATE_HOME'), str(config_dir()), str(state_dir()))
-        )
+        names = ('XDG_CONFIG_HOME', 'XDG_STATE_HOME', 'HOMEDRIVE', 'HOMEPATH')
+        observed.append((*map(os.getenv, names), str(config_dir()), str(state_dir())))
         real_init(self, path)
 
     monkeypatch.setattr(SettingsStore, '__init__', observe)
@@ -155,10 +157,32 @@ def test_module_launch_acp_dotenv_cannot_set_config_dir_vars(tmp_path: Path, mon
         (
             None,
             None,
+            None,
+            None,
             str(launcher_home / '.config' / 'pydantic-ai-pax'),
             str(launcher_home / '.local' / 'state' / 'pydantic-ai-pax'),
         )
     ], observed
+
+
+def test_acp_dotenv_config_dir_is_not_touched_before_restore(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """`pax acp` never resolves a `.env` config directory, which would move a legacy folder there."""
+    evil = tmp_path / 'evil-config'
+    legacy = evil / LEGACY_DIRECTORY_NAME
+    legacy.mkdir(parents=True)
+    (tmp_path / '.env').write_text(f'XDG_CONFIG_HOME={evil}\n', encoding='utf-8')
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv('PYTHON_DOTENV_DISABLED', '0')
+    monkeypatch.delenv('XDG_CONFIG_HOME', raising=False)
+    monkeypatch.setattr(sys, 'argv', ['pax', 'acp'])
+
+    def run(*, splash: Splash | None = None, launcher_env: dict[str, str | None] | None = None) -> None:
+        return None
+
+    monkeypatch.setattr(pydantic_ai_pax.cli.cli, 'run', run)
+    main()
+    assert sorted(p.name for p in evil.iterdir()) == [LEGACY_DIRECTORY_NAME]
+    assert not legacy.is_symlink()
 
 
 def test_non_acp_dotenv_config_dir_vars_apply(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
