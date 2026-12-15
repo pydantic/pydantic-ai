@@ -1372,6 +1372,8 @@ bound as an [on-demand capability](https://pydantic.dev/docs/ai/capabilities/on-
 `plugin_<name>`, that Pax loads from code on the next prompt: its instructions are appended to the
 conversation. On `--resume`, Pax restores the group from the saved load or, even before the next
 prompt, from the conversation's plugin modes in the same settings database.
+If a plugin was enabled elsewhere while this conversation was closed, Pax has no record of its
+load here. Resuming can then add its instructions to the standing prompt and change the cached prefix.
 Reloading it appends what changed; disabling it appends a withdrawal note, which doesn't remove the
 earlier text from the history. Only a capability that contributes instructions alone joins the
 group; one returned as a function, deferred itself, with tools, declaring a class authority below operator, or

@@ -92,10 +92,14 @@ class Recorder:
 class Live:
     """One live session of a process: its loader, its conversation, and a prompt that binds what is loaded now."""
 
-    def __init__(self, tmp_path: Path, model: Recorder, *, process: ProcessPlugins[None], name: str) -> None:
+    def __init__(
+        self, tmp_path: Path, model: Recorder, *, process: ProcessPlugins[None], name: str, docs: bool = True
+    ) -> None:
         self.store = process.store
         self.store.plugins_dir.mkdir(exist_ok=True)
-        self.agent = Agent(model.model, deps_type=type(None), instructions=BASE, capabilities=[PaxDocs()])
+        self.agent = Agent(
+            model.model, deps_type=type(None), instructions=BASE, capabilities=[PaxDocs()] if docs else []
+        )
         self.session = Session(self.agent, deps=None, workspace=tmp_path)
         self.loader: PluginLoader[None] = PluginLoader(
             process=process,
@@ -678,4 +682,31 @@ async def test_reusing_a_conversation_id_discards_stale_pending_modes(tmp_path: 
     await session.loader.fire(ConversationDeleted(conversation_id=conversation, reason='reused'))
     await session.prompt('Fork')
     assert model.instructions[0] == model.instructions[1]
+    await session.loader.close('exit')
+
+
+@pytest.mark.moves_cache_prefix(reason='The first deferred plugin adds the loader tool once.')
+async def test_first_deferred_plugin_moves_the_prefix_only_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ..function_model_prefix import RequestRecorder, function_model_prefix_violations, patch_models
+
+    requests = RequestRecorder()
+    patch_models(monkeypatch, requests)
+    model = Recorder()
+    process = ProcessPlugins[None](store=SettingsStore(tmp_path / 'config.db'))
+    session = Live(tmp_path, model, process=process, name='custom', docs=False)
+    await session.loader.load_all()
+    await session.prompt('Before')
+    write(session, greeter())
+    await session.loader.enable('greeter')
+    await session.prompt('First load')
+    await session.prompt('After')
+    assert model.tools == [[], ['load_capability'], ['load_capability']]
+    assert loaded() in model.appended(1)
+    before, first, after = requests.requests
+    assert before.model is first.model is after.model
+    assert after.messages[: len(first.messages)] == first.messages
+    assert len(after.messages) > len(first.messages)
+    assert [v.pair_index for v in function_model_prefix_violations(requests.requests)] == [1]
     await session.loader.close('exit')

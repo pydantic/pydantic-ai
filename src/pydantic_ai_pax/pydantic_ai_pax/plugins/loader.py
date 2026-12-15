@@ -1229,6 +1229,7 @@ class SessionPlugins(Generic[DepsT]):
         """Dispatch to every loaded plugin. `turn_start` fails closed; the rest report and continue.
 
         Process-scoped plugins get it as this session's, with `host.live.current()` naming it.
+        Conversation changes restore plugin modes; deletions clear stored modes for that conversation.
         """
         if isinstance(event, ConversationDeleted):
             self._process.store.clear_deferred_plugins(event.conversation_id)

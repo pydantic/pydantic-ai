@@ -33,6 +33,8 @@ agent = Agent(
 )
 ```
 
+Adding the first deferred capability to an agent mid-conversation adds `load_capability`, which changes the prompt prefix once.
+
 On the first turn, the refund workflow is collapsed to a catalog entry. The model sees its base instructions, the framework-managed `load_capability` tool, and the catalog appended to the instructions:
 
 ```text

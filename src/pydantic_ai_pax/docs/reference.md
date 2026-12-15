@@ -691,7 +691,8 @@ A plugin turned off mid-turn finishes its cleanup when the turn ends. While a
 delegated task is running, `/plugins` still refuses changes, as between turns.
 After the first request, enabling a plugin appends its plain instruction-only
 capabilities. On resume, Pax restores these groups from recorded loads or the
-same settings database. Startup plugins, capabilities with tools or hooks, and
+same settings database. A plugin enabled elsewhere while the conversation was
+closed can change the prefix on resume. Startup plugins, capabilities with tools or hooks, and
 the first group on an agent without a loader can change the cached prefix. See
 [PLUGINS.md](../PLUGINS.md#where-plugins-live) for the details.
 
