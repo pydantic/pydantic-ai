@@ -2,6 +2,7 @@
 
 `TestDBOS` (`tests/harness/test_durable_tool_io.py`) and `TestTemporal` (`tests/harness/test_durable_temporal_replay.py`)
 run the suite end to end; these check the judgements their engines don't reach, such as a `restart` recovery.
+They run a stand-in engine and scripted model, with no provider exchange to record, so none is a VCR test.
 Each drives the suite through its public `test_case` and `test_scenario`, with a stand-in `DurableEngine` that returns
 the `EngineRun`s and recoveries a test scripts, and the `support` and `recovery` tables and `cases` it declares.
 """
@@ -16,6 +17,7 @@ import pytest
 
 from pydantic_ai import Agent, CustomEvent
 from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai.capabilities.conformance import CALLS, SCENARIO_RUNS, Calls, CapabilityBuilder, ScenarioRun
 from pydantic_ai.durable_exec import (
     JSON_CODEC,
     BaseDurabilityCapability,
@@ -35,7 +37,6 @@ from pydantic_ai.durable_exec.conformance import (
 )
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.models.function import FunctionModel
-from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.tools import RunContext
 from pydantic_ai.toolsets import AbstractToolset, FunctionToolset
 
@@ -92,35 +93,29 @@ class _Said(CustomEvent):
     text: str
 
 
-@dataclass
-class _Script:
-    made: tuple[tuple[str, dict[str, object]], ...] = (('work', {}),)
-    follow_ups: int = 0
-    observed: tuple[str, ...] = ()
-    model_profile: ModelProfile | None = None
-
-    def build(self, directory: Path, /) -> Sequence[AbstractCapability[None] | AbstractToolset[None]]:
-        return []
+def _builds_nothing(directory: Path, /) -> Sequence[AbstractCapability[None]]:
+    return []
 
 
-@dataclass
-class _Works(_Script):
-    """A script whose `work` call runs `act`, with the run's context."""
+def _refused_at_build(directory: Path, /) -> Sequence[AbstractCapability[None]]:
+    raise REFUSAL
 
-    act: Callable[[RunContext[None]], Awaitable[None]] = field(kw_only=True)
 
-    def build(self, directory: Path, /) -> Sequence[AbstractCapability[None] | AbstractToolset[None]]:
+def _script(follow_ups: int = 0) -> Calls:
+    return Calls((('work', {}),), build=_builds_nothing, follow_ups=follow_ups)
+
+
+def _works(act: Callable[[RunContext[None]], Awaitable[None]]) -> Calls:
+    """Calls whose `work` call runs `act`, with the run's context."""
+
+    def build(directory: Path, /) -> Sequence[AbstractToolset[None]]:
         async def work(ctx: RunContext[None]) -> str:
-            await self.act(ctx)
+            await act(ctx)
             return 'ok'
 
         return [FunctionToolset([work], id='work')]
 
-
-@dataclass
-class _RefusedAtBuild(_Script):
-    def build(self, directory: Path, /) -> Sequence[AbstractCapability[None] | AbstractToolset[None]]:
-        raise REFUSAL
+    return Calls((('work', {}),), build=build)
 
 
 @dataclass
@@ -183,12 +178,12 @@ async def _breaks(
     engine: _Engine,
     *counts: dict[str, int],
     directory: Path,
-    script: _Script | None = None,
+    script: Calls | None = None,
     can_fork_mid_run: bool = True,
     overrides: Mapping[str, object] | None = None,
 ) -> list[str]:
     """How the run and its recovery break a `supported` cell: what its failure message lists, or nothing."""
-    suite = _suite(cases={'case': script or _Script()}, **(overrides or {}))
+    suite = _suite(cases={'case': script or _script()}, **(overrides or {}))
     try:
         await _judge(suite, engine, *counts, directory=directory, can_fork_mid_run=can_fork_mid_run)
     except AssertionError as error:
@@ -204,7 +199,7 @@ async def test_a_supported_cell_must_not_break(tmp_path: Path) -> None:
     other = EngineRun('', 'other')
     engine = _Engine([other, other])
     with pytest.raises(AssertionError, match="case under stand-in: the run returned 'other', not 'done'"):
-        await _judge(_suite(cases={'case': _Script()}), engine, {}, {}, {}, directory=tmp_path)
+        await _judge(_suite(cases={'case': _script()}), engine, {}, {}, {}, directory=tmp_path)
     assert await _breaks(_Engine([EngineRun('', ANSWER)] * 2), {}, {}, {}, directory=tmp_path) == []
 
 
@@ -218,7 +213,7 @@ async def test_a_limited_cell_checks_its_limit(tmp_path: Path) -> None:
         assert run.units == ['tool']
 
     cell = Support('limited', 'runs in the foreground', check=check, issue=1)
-    suite = _suite({'case': cell}, cases={'case': _Script()})
+    suite = _suite({'case': cell}, cases={'case': _script()})
     held = EngineRun('', ANSWER, ['tool'])
     await _judge(suite, _Engine([held, held]), {}, {}, {}, directory=tmp_path)
     exceeded = EngineRun('', ANSWER, ['model'])
@@ -232,7 +227,7 @@ async def test_a_refused_cell_must_refuse_before_it_records_anything(tmp_path: P
     It judges synthetic runs from a stand-in engine, with no provider exchange to record, so it isn't a VCR test.
     """
     cell = Support('refused', 'unit', match='inside a durable', issue=1)
-    suite = _suite({'case': cell}, cases={'case': _Script()})
+    suite = _suite({'case': cell}, cases={'case': _script()})
     refused = EngineRun('', REFUSAL, ['model'])
     await _judge(suite, _Engine([refused, refused]), {}, {}, directory=tmp_path)
     answered = EngineRun('', ANSWER)
@@ -248,7 +243,7 @@ async def test_a_broken_cell_must_still_show_its_symptom(tmp_path: Path) -> None
 
     It judges synthetic runs from a stand-in engine, with no provider exchange to record, so it isn't a VCR test.
     """
-    suite = _suite({'case': Support('broken', 'loses an event', match='lost', issue=1)}, cases={'case': _Script()})
+    suite = _suite({'case': Support('broken', 'loses an event', match='lost', issue=1)}, cases={'case': _script()})
     run = EngineRun('', ANSWER, observed=['event:a'])
     await _judge(suite, _Engine([run, EngineRun('', ANSWER)]), {}, {}, {}, directory=tmp_path)
     with pytest.raises(AssertionError, match='it now passes'):
@@ -260,7 +255,7 @@ async def test_an_untested_cell_fails(tmp_path: Path) -> None:
 
     It judges synthetic runs from a stand-in engine, with no provider exchange to record, so it isn't a VCR test.
     """
-    suite = _suite({'case': Support('untested', 'no suite', issue=1)}, cases={'case': _Script()})
+    suite = _suite({'case': Support('untested', 'no suite', issue=1)}, cases={'case': _script()})
     run = EngineRun('', ANSWER)
     with pytest.raises(pytest.fail.Exception, match='run it, or declare it'):
         await _judge(suite, _Engine([run, run]), {}, {}, {}, directory=tmp_path)
@@ -271,7 +266,7 @@ async def test_an_unlisted_cell_can_be_pending(tmp_path: Path) -> None:
 
     It judges synthetic runs from a stand-in engine, with no provider exchange to record, so it isn't a VCR test.
     """
-    suite = _suite(unlisted='pending', cases={'case': _Script()})
+    suite = _suite(unlisted='pending', cases={'case': _script()})
     run = EngineRun('', ANSWER)
     await _judge(suite, _Engine([run, run]), {}, {}, {}, directory=tmp_path)
     other = EngineRun('', 'other')
@@ -302,7 +297,7 @@ async def test_the_first_run_must_answer_once_and_record_the_pinned_units(tmp_pa
     ]
     followed = EngineRun('', ANSWER, ['model', 'tool', 'model', 'model'])
     engine = _Engine([followed, followed, followed])
-    assert await _breaks(engine, {}, {}, {}, directory=tmp_path, script=_Script(follow_ups=1), overrides=pinned) == []
+    assert await _breaks(engine, {}, {}, {}, directory=tmp_path, script=_script(follow_ups=1), overrides=pinned) == []
     assert engine.afters == [None, 2]
     drifted = EngineRun('', ANSWER, ['model', 'other'])
     assert await _breaks(_Engine([drifted, drifted, drifted]), {}, {}, {}, directory=tmp_path, overrides=pinned) == [
@@ -321,7 +316,7 @@ async def test_pinned_units_need_the_model_request_unit(tmp_path: Path) -> None:
     def expected_units(self: DurableEngineSuite, name: str) -> tuple[str, ...]:
         return ('tool',)
 
-    suite = _suite(cases={'case': _Script()}, expected_units=expected_units)
+    suite = _suite(cases={'case': _script()}, expected_units=expected_units)
     run = EngineRun('', ANSWER, ['model', 'tool', 'model'])
     with pytest.raises(pytest.fail.Exception, match="`expected_units` pins 'case', but `model_request_unit` returns"):
         await _judge(suite, _Engine([run, run]), {}, {}, {}, directory=tmp_path)
@@ -337,13 +332,13 @@ async def test_the_first_run_must_observe_what_a_scenario_expects(tmp_path: Path
         await ctx.emit(_Said(text='a'))
 
     run = EngineRun('', ANSWER)
-    scenarios = {'scenario': _Works(act=say, observed=('event:b',))}
+    scenarios = {'scenario': ScenarioRun(_works(say), observed=('event:b',))}
     suite = _suite(scenarios=scenarios)
     engine = _Engine([run, run], executes=True, reruns=True)
     with pytest.raises(AssertionError) as error:
         await _judge(suite, engine, {}, {}, {}, directory=tmp_path, name='scenario')
     assert "the run observed ['event:a'], not ['event:b']" in str(error.value)
-    scenarios = {'scenario': _Works(act=say, observed=('event:a',))}
+    scenarios = {'scenario': ScenarioRun(_works(say), observed=('event:a',))}
     engine = _Engine([run, run], executes=True, reruns=True)
     await _judge(_suite(scenarios=scenarios), engine, {}, {}, {}, directory=tmp_path, name='scenario')
 
@@ -360,6 +355,16 @@ async def test_the_defaults_pin_nothing_and_count_nothing(tmp_path: Path) -> Non
     assert suite.expected_requests('case') is None
     run = EngineRun('', ANSWER, ['model'])
     assert await _breaks(_Engine([run, run]), {}, {}, {}, directory=tmp_path) == []
+
+
+def test_a_suite_runs_the_public_cases_and_scenarios_by_default() -> None:
+    """A suite that doesn't set `cases` or `scenarios` runs every public case and scenario, so it can't run nothing.
+
+    It reads the suite's class attributes, with no provider exchange to record, so it isn't a VCR test.
+    """
+    assert DurableEngineSuite.cases is CALLS
+    assert DurableEngineSuite.scenarios is SCENARIO_RUNS
+    assert CALLS and SCENARIO_RUNS
 
 
 async def test_a_pinned_run_must_make_exactly_its_requests(tmp_path: Path) -> None:
@@ -504,11 +509,122 @@ async def test_a_refusal_when_the_case_is_built_is_judged_by_its_cell(tmp_path: 
 
     It judges synthetic runs from a stand-in engine, with no provider exchange to record, so it isn't a VCR test.
     """
-    cases = {'case': _RefusedAtBuild()}
+    cases = {'case': Calls((('work', {}),), build=_refused_at_build)}
     refused = _suite({'case': Support('refused', 'unit', match='inside a durable', issue=1)}, cases=cases)
     await refused.test_case('case', _Engine([]), True, dict, tmp_path)
     with pytest.raises(AssertionError, match='the run raised UserError'):
         await _suite(cases=cases).test_case('case', _Engine([]), True, dict, tmp_path)
+
+
+def _needs_a_missing_dependency(directory: Path, /) -> Sequence[AbstractCapability[None]]:
+    raise ModuleNotFoundError("No module named 'missing_sdk'", name='missing_sdk')
+
+
+def _hints_at_a_missing_dependency(directory: Path, /) -> Sequence[AbstractCapability[None]]:
+    missing = ModuleNotFoundError("No module named 'missing_sdk'", name='missing_sdk')
+    raise ImportError('Install it with: pip install "missing-sdk"') from missing
+
+
+def _imports_a_missing_name(directory: Path, /) -> Sequence[AbstractCapability[None]]:
+    raise ImportError("cannot import name 'gone' from 'installed_sdk'")
+
+
+@pytest.mark.parametrize('build', [_needs_a_missing_dependency, _hints_at_a_missing_dependency])
+async def test_a_case_whose_dependency_is_missing_is_skipped(
+    build: CapabilityBuilder, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A case whose build can't find its optional dependency is skipped, not judged: no engine ran it.
+
+    It runs a stand-in engine and build, with no provider exchange to record, so it isn't a VCR test.
+    """
+    monkeypatch.delenv('PYDANTIC_AI_REQUIRE_CONFORMANCE_EXTRAS', raising=False)
+    suite = _suite(cases={'case': Calls((('work', {}),), build=build)})
+    with pytest.raises(pytest.skip.Exception, match='case needs `missing_sdk`, from an optional dependency'):
+        await suite.test_case('case', _Engine([]), True, dict, tmp_path)
+
+
+async def test_a_missing_dependency_fails_when_extras_are_required(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`PYDANTIC_AI_REQUIRE_CONFORMANCE_EXTRAS` turns the skip into a failure, naming the missing module.
+
+    It runs a stand-in engine and build, with no provider exchange to record, so it isn't a VCR test.
+    """
+    monkeypatch.setenv('PYDANTIC_AI_REQUIRE_CONFORMANCE_EXTRAS', 'true')
+    suite = _suite(cases={'case': Calls((('work', {}),), build=_needs_a_missing_dependency)})
+    with pytest.raises(
+        pytest.fail.Exception, match=r'case needs `missing_sdk`.*`PYDANTIC_AI_REQUIRE_CONFORMANCE_EXTRAS`'
+    ):
+        await suite.test_case('case', _Engine([]), True, dict, tmp_path)
+
+
+async def test_an_import_error_that_is_no_missing_module_fails(tmp_path: Path) -> None:
+    """A name a mismatched version lacks is a broken install, not a missing extra: the case fails.
+
+    It runs a stand-in engine and build, with no provider exchange to record, so it isn't a VCR test.
+    """
+    suite = _suite(cases={'case': Calls((('work', {}),), build=_imports_a_missing_name)})
+    with pytest.raises(ImportError, match="cannot import name 'gone'"):
+        await suite.test_case('case', _Engine([]), True, dict, tmp_path)
+
+
+def _misses_its_own_module(directory: Path, /) -> Sequence[AbstractCapability[None]]:
+    raise ModuleNotFoundError("No module named 'pydantic_ai_harness.gone'", name='pydantic_ai_harness.gone')
+
+
+async def test_a_module_missing_from_the_suites_own_packages_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A module missing from `pydantic_ai` or `pydantic_ai_harness` is a broken install, not an extra: the case fails.
+
+    It runs a stand-in engine and build, with no provider exchange to record, so it isn't a VCR test.
+    """
+    monkeypatch.delenv('PYDANTIC_AI_REQUIRE_CONFORMANCE_EXTRAS', raising=False)
+    suite = _suite(cases={'case': Calls((('work', {}),), build=_misses_its_own_module)})
+    with pytest.raises(ModuleNotFoundError, match=r'pydantic_ai_harness\.gone'):
+        await suite.test_case('case', _Engine([]), True, dict, tmp_path)
+
+
+@pytest.mark.parametrize('value', ['0', 'false', ''])
+async def test_extras_are_optional_unless_required(value: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """`0`, `false` or an empty value leave a missing extra a skip.
+
+    It runs a stand-in engine and build, with no provider exchange to record, so it isn't a VCR test.
+    """
+    monkeypatch.setenv('PYDANTIC_AI_REQUIRE_CONFORMANCE_EXTRAS', value)
+    suite = _suite(cases={'case': Calls((('work', {}),), build=_needs_a_missing_dependency)})
+    with pytest.raises(pytest.skip.Exception):
+        await suite.test_case('case', _Engine([]), True, dict, tmp_path)
+
+
+async def test_an_unknown_value_of_the_extras_variable_is_rejected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A value the suite doesn't know, such as `yes`, is an error rather than silently leaving extras optional.
+
+    It runs a stand-in engine and build, with no provider exchange to record, so it isn't a VCR test.
+    """
+    monkeypatch.setenv('PYDANTIC_AI_REQUIRE_CONFORMANCE_EXTRAS', 'yes')
+    suite = _suite(cases={'case': Calls((('work', {}),), build=_needs_a_missing_dependency)})
+    with pytest.raises(ValueError, match='must be `1`, `true`, `0` or `false`'):
+        await suite.test_case('case', _Engine([]), True, dict, tmp_path)
+
+
+@dataclass
+class _BrokenEngine(_Engine):
+    def durability(self) -> BaseDurabilityCapability[None]:
+        raise ModuleNotFoundError("No module named 'engine_sdk'", name='engine_sdk')
+
+
+async def test_a_missing_module_in_the_engine_fails(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Only a case's build can skip it: the engine's own code failing to import fails every cell.
+
+    It runs a stand-in engine and build, with no provider exchange to record, so it isn't a VCR test.
+    """
+    monkeypatch.delenv('PYDANTIC_AI_REQUIRE_CONFORMANCE_EXTRAS', raising=False)
+    suite = _suite(cases={'case': Calls((('work', {}),), build=_builds_nothing)})
+    with pytest.raises(ModuleNotFoundError, match='engine_sdk'):
+        await suite.test_case('case', _BrokenEngine([]), True, dict, tmp_path)
 
 
 async def test_a_refused_unit_records_no_result(tmp_path: Path) -> None:
@@ -572,7 +688,7 @@ async def test_a_nested_run_on_the_suite_model_is_answered_and_counted(tmp_path:
 
     nested = {'model.unprompted_request': 1}
     run = EngineRun('', ANSWER)
-    script = _Works(act=ask)
+    script = _works(ask)
 
     def expected_requests(self: DurableEngineSuite, name: str) -> dict[str, int]:
         return nested
@@ -600,7 +716,7 @@ async def test_a_restart_makes_a_nested_request_once_more(tmp_path: Path) -> Non
     run = EngineRun('', ANSWER)
     restart = Recovery('restart', 'reruns the entry task', issue=1)
     engine = _Engine([run, run], executes=True, reruns=True)
-    script = _Works(act=ask)
+    script = _works(ask)
     assert await _breaks(engine, {}, {}, {}, directory=tmp_path, script=script, overrides={'recovery': restart}) == []
 
 
@@ -623,6 +739,6 @@ async def test_each_nested_request_on_the_suite_model_is_counted_under_its_own_k
 
     run = EngineRun('', ANSWER)
     engine = _Engine([run, run], executes=True)
-    script = _Works(act=ask)
+    script = _works(ask)
     pinned = {'expected_requests': expected_requests}
     assert await _breaks(engine, {}, {}, {}, directory=tmp_path, script=script, overrides=pinned) == []

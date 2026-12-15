@@ -9,7 +9,7 @@ import subprocess
 import sys
 import threading
 from collections.abc import Generator
-from contextlib import closing, contextmanager, suppress
+from contextlib import closing, contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -17,16 +17,23 @@ from typing import Literal
 
 import anyio
 import pytest
+from anyio.abc import SocketListener, SocketStream
+from anyio.streams.buffered import BufferedByteReceiveStream
 
 from pydantic_ai_pax.commands import plugins_command
 from pydantic_ai_pax.config import PluginSettings
 from pydantic_ai_pax.config.plugin_requirements import Requirements
 from pydantic_ai_pax.config.settings_store import SettingsStore
+from pydantic_ai_pax.plugins import SessionStartReason, git as plugin_git
 from pydantic_ai_pax.plugins.git import clone_repository, parse_repository
 from pydantic_ai_pax.plugins.loader import PluginError
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 
 from .test_plugin_loader import SEGMENT, Harness
+
+pytestmark = pytest.mark.filterwarnings(r'ignore:`\w+` overrides `Plugin\.configure\(\)`')
+
+SSH_HELPER = Path(__file__).with_name('plugin_git_ssh.py')
 
 PLUGIN = """\
 from collections.abc import Sequence
@@ -248,6 +255,44 @@ async def test_add_git_plugin_lifecycle(tmp_path: Path, repository: Path, entryp
     await restarted.loader.close('exit')
 
 
+async def test_add_git_plugin_clones_without_holding_up_other_changes(
+    tmp_path: Path, repository: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The clone runs without the change lock; saving and loading take it.
+
+    Not a VCR test: loading plugins makes no model request.
+    """
+    harness = Harness(tmp_path)
+    cloning, release = anyio.Event(), anyio.Event()
+
+    async def clone(url: str, destination: Path) -> tuple[int, bytes]:
+        cloning.set()
+        await release.wait()
+        return await clone_repository(url, destination)
+
+    locked: list[bool] = []
+    save_plugin, load = harness.store.save_plugin, harness.loader.load
+
+    def save(declaration: PluginSettings, *, requires: Requirements | None = None, overwrite: bool = True) -> None:
+        locked.append(harness.loader.process.changing.locked())
+        save_plugin(declaration, requires=requires, overwrite=overwrite)
+
+    async def locked_load(name: str, *, reason: SessionStartReason, fresh: bool = False) -> None:
+        locked.append(harness.loader.process.changing.locked())
+        await load(name, reason=reason, fresh=fresh)
+
+    monkeypatch.setattr(plugin_git, 'clone_repository', clone)
+    monkeypatch.setattr(harness.store, 'save_plugin', save)
+    monkeypatch.setattr(harness.loader, 'load', locked_load)
+    async with anyio.create_task_group() as tasks:
+        tasks.start_soon(harness.loader.command, ['add', repository.as_uri()])
+        await cloning.wait()
+        assert not harness.loader.process.changing.locked()
+        release.set()
+    assert 'git_hello' in harness.commands and locked == [True, True]
+    await harness.loader.close('exit')
+
+
 @pytest.mark.skipif(sys.platform == 'win32', reason='requires creating a directory symlink without special privileges')
 async def test_add_git_plugin_under_a_symlinked_plugins_folder(tmp_path: Path, repository: Path) -> None:
     """The checkout path is saved resolved, and still counts as inside a plugins folder reached through a symlink."""
@@ -390,7 +435,7 @@ async def test_add_usage_mentions_git_urls(tmp_path: Path) -> None:
     harness = Harness(tmp_path)
     with pytest.raises(ValueError, match='Usage: /plugins add GIT_URL'):
         await harness.loader.command(['add'])
-    with pytest.raises(ValueError, match=r'Usage: plugins list\|add ID MODULE\[:ATTR\] \[JSON\]'):
+    with pytest.raises(ValueError, match=r'^Usage: /plugins \[list\|add GIT_URL\|add ID MODULE\[:ATTR\] \[JSON\]\|'):
         await harness.loader.command(['add', 'one', 'module:Factory', '{}', 'extra'])
     assert harness.store.plugins() == []
 
@@ -559,6 +604,30 @@ def test_exclusive_save_preserves_legacy_aliases(tmp_path: Path, saved_id: str, 
     assert store.plugins() == [existing.model_copy(update={'id': 'observability'})]
 
 
+async def accept_ssh_helper(listener: SocketListener) -> tuple[SocketStream, int, int]:
+    """Accept the fake SSH helper, which runs until the returned stream closes."""
+    stream = await listener.accept()
+    git_pid, ssh_pid = map(int, (await BufferedByteReceiveStream(stream).receive_until(b'\n', 64)).split())
+    return stream, git_pid, ssh_pid
+
+
+@pytest.mark.skipif(sys.platform == 'win32', reason='uses a Unix socket')
+@pytest.mark.subprocess(reason='the helper must exit on its own once the test hangs up')
+async def test_ssh_helper_exits_when_the_test_hangs_up() -> None:
+    with TemporaryDirectory(prefix='clai-git-') as directory, anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        socket_path = str(Path(directory) / 'ready')
+        async with (
+            await anyio.create_unix_listener(socket_path) as listener,
+            await anyio.open_process(
+                [sys.executable, str(SSH_HELPER), socket_path], env={'GIT_TERMINAL_PROMPT': '0'}
+            ) as process,
+        ):
+            stream, _, ssh_pid = await accept_ssh_helper(listener)
+            assert ssh_pid == process.pid
+            await stream.aclose()
+            assert await process.wait() == 0
+
+
 @pytest.mark.skipif(sys.platform == 'win32', reason='uses an SSH helper with POSIX process groups and a Unix socket')
 @pytest.mark.parametrize('interrupt', ['cancel', 'timeout'])
 async def test_clone_terminates_git_and_ssh_helper(
@@ -584,24 +653,18 @@ async def test_clone_terminates_git_and_ssh_helper(
     monkeypatch.setattr('pydantic_ai_pax.plugins.git.fail_after', controlled_timeout)
     git_pid: int | None = None
     ssh_pid: int | None = None
+    helper: SocketStream | None = None
     try:
         # The shorter path fits macOS's Unix socket path limit, unlike pytest's per-test directory.
         with TemporaryDirectory(prefix='clai-git-') as directory:
             socket_path = str(Path(directory) / 'ready')
-            monkeypatch.setenv(
-                'GIT_SSH_COMMAND',
-                shlex.join([sys.executable, str(Path(__file__).with_name('plugin_git_ssh.py')), socket_path]),
-            )
+            monkeypatch.setenv('GIT_SSH_COMMAND', shlex.join([sys.executable, str(SSH_HELPER), socket_path]))
             monkeypatch.setenv('GIT_SSH_VARIANT', 'ssh')
             listener = await anyio.create_unix_listener(socket_path)
             with anyio.fail_after(READINESS_WAIT_TIMEOUT):
                 async with listener, anyio.create_task_group() as group:
                     group.start_soon(install)
-                    async with await listener.accept() as ready:
-                        data = bytearray()
-                        async for chunk in ready:
-                            data.extend(chunk)
-                    git_pid, ssh_pid = map(int, data.decode().split())
+                    helper, git_pid, ssh_pid = await accept_ssh_helper(listener)
                     if interrupt == 'cancel':
                         group.cancel_scope.cancel()
                     else:
@@ -614,9 +677,8 @@ async def test_clone_terminates_git_and_ssh_helper(
             # A helper reparented to init may briefly be a zombie, but it must no longer be running.
             assert all(state.strip().startswith('Z') for state in states.stdout.splitlines())
     finally:
-        if git_pid is not None:
-            with suppress(ProcessLookupError):
-                os.killpg(git_pid, signal.SIGKILL)
+        if helper is not None:
+            await helper.aclose()
     assert harness.store.plugins() == []
     assert not (harness.store.plugins_dir / '_git' / 'demo_plugin').exists()
 
@@ -635,26 +697,18 @@ async def test_cancelled_clone_is_not_held_by_a_descendant_when_taskkill_fails(
         'pydantic_ai_pax.runtime.processes.taskkill_path',
         lambda: str(tmp_path / 'missing-taskkill.exe') if taskkill == 'launch_failure' else false,
     )
-    git_pid: int | None = None
-    ssh_pid: int | None = None
+    helper: SocketStream | None = None
     watchdog: threading.Timer | None = None
     try:
         with TemporaryDirectory(prefix='clai-git-') as directory:
             socket_path = str(Path(directory) / 'ready')
-            monkeypatch.setenv(
-                'GIT_SSH_COMMAND',
-                shlex.join([sys.executable, str(Path(__file__).with_name('plugin_git_ssh.py')), socket_path]),
-            )
+            monkeypatch.setenv('GIT_SSH_COMMAND', shlex.join([sys.executable, str(SSH_HELPER), socket_path]))
             monkeypatch.setenv('GIT_SSH_VARIANT', 'ssh')
             listener = await anyio.create_unix_listener(socket_path)
             with anyio.fail_after(READINESS_WAIT_TIMEOUT):
                 async with listener, anyio.create_task_group() as group:
                     group.start_soon(harness.loader.command, ['add', 'ssh://example.invalid/demo-plugin.git'])
-                    async with await listener.accept() as ready:
-                        data = bytearray()
-                        async for chunk in ready:
-                            data.extend(chunk)
-                    git_pid, ssh_pid = map(int, data.decode().split())
+                    helper, _, ssh_pid = await accept_ssh_helper(listener)
                     # Shielded cleanup ignores the deadline above, so end a hang by releasing stderr instead.
                     watchdog = threading.Timer(READINESS_WAIT_TIMEOUT / 3, os.kill, (ssh_pid, signal.SIGKILL))
                     watchdog.start()
@@ -663,9 +717,8 @@ async def test_cancelled_clone_is_not_held_by_a_descendant_when_taskkill_fails(
     finally:
         if watchdog is not None:
             watchdog.cancel()
-        if git_pid is not None:
-            with suppress(ProcessLookupError):
-                os.killpg(git_pid, signal.SIGKILL)
+        if helper is not None:
+            await helper.aclose()
     assert harness.store.plugins() == []
     assert not (harness.store.plugins_dir / '_git' / 'demo_plugin').exists()
 

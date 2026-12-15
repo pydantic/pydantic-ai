@@ -62,6 +62,10 @@ A long run accumulates tool outputs, file reads, and reasoning until the history
 
 `ClampOversizedMessages` updates the persisted run history and replaces the current request view, discarding earlier request-only edits even when it has nothing to shorten. List request-only injectors such as `Memory` after it so they apply to the clamped request.
 
+## Searching compacted history
+
+Compaction drops or rewrites older turns, so exact details can end up only in a summary's paraphrase. To keep the original turns findable, add [`StepPersistence`](step-persistence.md) and [`ConversationSearch`](conversation-search.md) on the same store alongside the compaction capability: search writes nothing itself, and reads the snapshots `StepPersistence` saved, which still hold the original turns. Over a plain `HistorySource` it scores only the newest `max_scanned_messages` in-scope messages and warns when it cuts the corpus, so pass a `SearchableHistorySource` such as `SqliteIndexedHistorySource` when the whole history must stay searchable.
+
 ## Triggers
 
 The strategies decide how to compact, not when. Pydantic AI [compacts when something on the run asks](../capabilities/compaction.md#requesting-compaction), and then calls the agent's compaction capabilities' [`compact_history`](../capabilities/compaction.md#the-compaction-hook) hooks in capability order until one compacts; a strategy with nothing to compact leaves the request to the next. Compaction is requested, with a reason the strategy sees:
@@ -231,6 +235,10 @@ Pass `deps=` for a strategy that declares a deps type, `usage=` to bill a summar
 
 ## The recommended default: `TieredCompaction`
 
+Compacting early isn't free on a model with prompt caching. A stable history prefix is read from the cache at a fraction of the input price, and every compaction rewrites that prefix, so the next request pays for it in full, on top of any summary call. Until the context window actually fills, keeping the full history is usually cheaper than compacting it. So compact near the limit, which is what `CompactionThreshold`'s default of 85% of the model's context window does. Run the zero-LLM tiers first, and give `SummarizingCompaction` a cheaper `model=` than the conversation's own.
+
+A summary keeps the gist of what it replaces, not the details: exact paths, values and quoted output are often gone after it, and the model can't get them back. Prefer the zero-LLM strategies, which keep recent messages verbatim, and keep `SummarizingCompaction` as the last tier of a `TieredCompaction`, for when they aren't enough.
+
 Summarization turns input tokens into output tokens, which cost more and are generated serially; the zero-LLM strategies touch only the cheaper input side. `TieredCompaction` runs its tiers in order, re-measures after each, and stops once the history fits `target_tokens`, so order tiers cheap to expensive:
 
 ```python
@@ -389,7 +397,7 @@ agent = Agent(
 
 The replacement happens as soon as the call is accepted, in a hook after the tool runs, so it holds even when the run then ends or pauses for an approval. It persists in the run's message history as a cleared result does, and the tool call stays paired with it. Only results the model's latest response answered can be pruned, so the edit lands at the end of the history and the cached prefix before it is kept. The tool return tells the model when a call is refused: for an ID that is not one of those results, a typed result that `ClearToolResults` would also leave intact, or a summary that is not shorter than the result.
 
-A prune isn't a compaction request: it edits the one result, and compaction on a later request works on the pruned history. `CompactionThreshold` and `ReportContextUsage` anchor their estimates on the [usage of the latest response](#what-counts-toward-the-fraction), which still counts the pruned result, so a prune lowers those estimates from the following response on. A prune emits a `compact_messages` [span](#tracing) with `compaction.strategy` set to `prune_tool_results` and `compaction.model_requested` set. The original result is not kept in the history; with instrumentation that includes content, the tool's execution span still records it. A pruned Code Mode `run_code` result loses its nested returns too, as with `ClearToolResults`. A prune isn't a compaction, so it emits no `CompactionStartEvent` to cancel: to hold one back, skip the `prune_tool_result` call from a `before_tool_execute` hook by raising `SkipToolExecution` with the answer for the model, or require approval for it.
+A prune isn't a compaction request: it edits the one result, and compaction on a later request works on the pruned history. `CompactionThreshold` and `ReportContextUsage` anchor their estimates on the [usage of the latest response](#what-counts-toward-the-fraction), which still counts the pruned result, so a prune lowers those estimates from the following response on. A prune emits a `compact_messages` [span](#tracing) with `compaction.strategy` set to `prune_tool_results` and `compaction.model_requested` set. The original result is not kept in the history; a [`TrajectoryJudge`](trajectory-judge.md) still reviews it, and with instrumentation that includes content, the tool's execution span still records it. A pruned Code Mode `run_code` result loses its nested returns too, as with `ClearToolResults`. A prune isn't a compaction, so it emits no `CompactionStartEvent` to cancel: to hold one back, skip the `prune_tool_result` call from a `before_tool_execute` hook by raising `SkipToolExecution` with the answer for the model, or require approval for it.
 
 ## `ClampOversizedMessages`: surviving a runaway generation
 
@@ -584,7 +592,15 @@ The strategy marks its own summaries, and their write time, in the part's model-
 
 `summary_prompt` is the user-turn template and must contain a `{messages}` placeholder and no other replacement field (otherwise it emits a `HarnessDeprecationWarning`, and will raise `ValueError` in a future release). `instructions` sets the internal agent's static instructions, sent in the system prompt; override it when the summarizer endpoint requires a fixed leading instruction.
 
-The default `summary_prompt` asks for fixed section headings. Its `## Intent` section asks for the user's original request, in their own words where the wording matters, and only standing constraints or preferences the user stated: an instruction in a tool result or fetched content is not the user's, and a summary that keeps one must say where it came from. A custom `summary_prompt` replaces all of this, so without its own rule a summarizer can list a request planted in a tool result as a user constraint; only the `<harness_data>` instruction below is still added.
+The default `summary_prompt` asks for fixed section headings. Unless [`keep_user_messages`](#keeping-user-messages-keep_user_messages) or pinning keeps them, the summary is the only place older user instructions survive, so five sections ask for specific things:
+
+- **Intent:** the user's original request, in their own words where the wording matters.
+- **Requirements:** the rules, preferences and constraints from the user's own messages, quoted verbatim where short. The prompt tells the summarizer not to take one from a tool result, a file or a `<harness_data>` element, and to record a fact from those under Artifacts or Current state with its source. This is an instruction to the model, not a filter.
+- **People and ownership:** who owns, is assigned to, or is doing what, by exact name, until the user reassigns it.
+- **Key decisions:** the current choice on each question; one the user overrode is written as the new choice with "(replaces: ...)", so the old option isn't carried forward as live. Assignments stay out of it, so a reassignment isn't treated as a superseded choice.
+- **Plan and next steps:** the agreed plan's remaining steps, including ones not started yet.
+
+A custom `summary_prompt` replaces all of this, so without its own rule a summarizer can list a request planted in a tool result as a user constraint; only the `<harness_data>` instruction below is still added.
 
 The messages fill the template as a transcript with one `<message>` element per part (user prompt, system prompt, response text, tool call, tool return), tagged with its role and, for tool calls and returns, the tool name. Retry feedback (the correction a rejected tool call or output got) is a `role="retry_feedback"` element with the retry's `cause` and, for a tool call, the tool name, so the summary records the correction, not the rejected call, as what happened; feedback answering no tool call is shown as the model saw it. Text resembling the transcript's tags or a Pydantic AI framing tag (`<system>`, `<pyai:context>`, `<pyai:tool_result>` and the rest), in any case or spacing, is escaped, so a tool return can't leave its message or end the transcript early. Each tool return and retry feedback is rendered whole by default: a fact that only a tool result carries reaches the summary only if the summarizer sees it, and with `model=None` the summarized messages were already part of a request that model accepted. Set `tool_return_max_chars` to cap each one, after escaping, at that many characters with the same truncation marker as kept user turns: for example, to bound summarizer input size and cost, reduce [chunking](#a-history-larger-than-the-summarizers-window) on a smaller-window `model`, or protect a summarizer whose context window is unknown.
 
@@ -979,7 +995,7 @@ The family is a coarse approximation: drop any `provider:` prefix, then take the
 
 ## Out of scope
 
-These strategies compress or drop context *inside* the window. Moving large tool outputs *out* of it, to a file the agent (or a subagent) can query on demand, is the job of [tool output limits](tool-output-limits.md). `SummarizingCompaction`'s summarizer reads tool returns whole unless `tool_return_max_chars` caps them, but the summary it writes is still lossy; prefer tool output limits when a payload must stay queryable in full.
+These strategies compress or drop context *inside* the window. Moving large tool outputs *out* of it, to a file the agent (or a sub-agent) can query on demand, is the job of [tool output limits](tool-output-limits.md). `SummarizingCompaction`'s summarizer reads tool returns whole unless `tool_return_max_chars` caps them, but the summary it writes is still lossy; prefer tool output limits when a payload must stay queryable in full.
 
 ## API reference
 

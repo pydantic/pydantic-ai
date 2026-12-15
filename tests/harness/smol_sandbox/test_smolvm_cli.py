@@ -117,6 +117,43 @@ async def _booted(working_dir: str) -> SmolvmCliBackend:
 
 
 class TestSmolvmCliBackend:
+    async def test_default_vm_has_no_network(self, fake_smolvm: FakeSmolvm, working_dir: str) -> None:
+        backend = SmolvmCliBackend(working_dir=working_dir)
+        await backend.working_dir()
+        assert backend.ref is not None
+        try:
+            assert fake_smolvm.created == [['--name', backend.ref.id]]
+            # No later call, such as `machine update --net`, turns the network on.
+            assert [command[2] for command in fake_smolvm.commands] == ['create', 'start', 'exec', 'exec']
+            assert all('--net' not in command for command in fake_smolvm.commands)
+        finally:
+            await delete_machine(backend.ref.id)
+
+    async def test_exec_script_names_only_configured_env(
+        self, fake_smolvm: FakeSmolvm, working_dir: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv('SMOL_SANDBOX_HOST_CANARY', 'host-value')
+        backend = SmolvmCliBackend(working_dir=working_dir, env={'SMOL_SANDBOX_CONFIGURED': 'configured-value'})
+        result = await backend.run(
+            ['sh', '-c', 'printf "%s:%s" "$SMOL_SANDBOX_CONFIGURED" "${SMOL_SANDBOX_HOST_CANARY-unset}"']
+        )
+        assert result == CommandResult(exit_code=0, stdout='configured-value:unset', stderr='')
+        # The script and arguments the backend hands `machine exec` name the configured variables, and no host one.
+        # The `smolvm` process itself inherits the host environment; whether it forwards any of it into the VM is
+        # not tested here.
+        script = fake_smolvm.scripts[-1]
+        assert 'SMOL_SANDBOX_CONFIGURED=configured-value' in script
+        assert 'SMOL_SANDBOX_HOST_CANARY=host-value' not in script
+        # Neither `-e` nor `--secret-env` carries a variable to the VM beside the script.
+        exec_flags = {
+            arg
+            for command in fake_smolvm.commands
+            if command[2] == 'exec'
+            for arg in command[5 : command.index('--')]
+            if arg.startswith('-')
+        }
+        assert exec_flags == {'--name', '--workdir', '--interactive', '--timeout'}
+
     async def test_commands_go_on_stdin(self, fake_smolvm: FakeSmolvm, working_dir: str) -> None:
         backend = await _booted(working_dir)
         assert backend.ref is not None

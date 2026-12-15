@@ -14,6 +14,7 @@ import inspect
 import json
 import math
 import typing
+import warnings
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal, assert_never, get_args
 
@@ -49,6 +50,7 @@ from pydantic_ai_harness._message_text import capability_part_text, tool_return_
 from pydantic_ai_harness._warn import warn_default_changed
 from pydantic_ai_harness.compaction._summary import SUMMARY_PREFIX
 from pydantic_ai_harness.conversation_search._source import (
+    HistoryMatches,
     HistorySource,
     RunScopedHistorySource,
     SearchableHistorySource,
@@ -60,23 +62,31 @@ from pydantic_ai_harness.conversation_search._source import (
 _DESCRIPTION_INTRO = """\
 Search persisted conversation history: earlier turns of this conversation \
 (including messages that context compaction dropped from the live context) and \
-past runs reachable under the configured scope.
+past runs and saved conversations reachable under the configured scope.
 
 When the conversation is compacted, older messages are replaced by a summary in \
 the active context, but the persisted step history keeps the originals. Use this \
 tool to find specific details the live context no longer carries.
 
+Past runs can hold what was asked of the agent, its tool calls and their results, \
+its final answers, and any feedback it received.
+
 """
 
-_DESCRIPTION_WHEN = """\
+_IN_CONTEXT_BULLET = '- The information is still in the current conversation context\n'
+
+_DESCRIPTION_WHEN = (
+    """\
 When to use:
 - You need to recall exact details from earlier in the conversation
 - The conversation summary or a compaction receipt lacks a detail you need
 - You need specific code, file paths, or decisions from a past run
 
 When NOT to use:
-- The information is still in the current conversation context
-- You need external or real-time information (use web tools instead)"""
+"""
+    + _IN_CONTEXT_BULLET
+    + '- You need external or real-time information (use web tools instead)'
+)
 
 SEARCH_HISTORY_DESCRIPTION = (
     _DESCRIPTION_INTRO
@@ -110,9 +120,19 @@ SearchScope = Literal['all', 'conversation']
 """How much of the store one search may reach.
 
 `conversation` restricts the corpus to runs whose `conversation_id` matches the calling
-run's. `all` searches everything the source holds and must only be used when the store
-is already isolated to one principal; otherwise, a run can retrieve verbatim excerpts
-from other conversations in the store.
+run's. `all` searches everything the source holds and must only be used when the source is
+limited to one principal: a step store holding one principal's history, or a
+`ConversationStoreHistorySource` built with that principal's `conversation_scope`.
+Otherwise, a run can retrieve verbatim excerpts from other principals' conversations.
+"""
+
+SearchWhen = Literal['when_needed', 'always']
+"""How readily the model is told to search earlier turns and past runs.
+
+`when_needed` tells it to search when the task depends on earlier work, and, even when the task looks fully
+specified, to check first if it names someone or something there's history with. `always` tells it to search
+before acting, which costs more per task, and the tool description then drops its "information is still in
+the current conversation context" reason not to search.
 """
 
 SCOPE_DEFAULT_CHANGE_IMPACT = (
@@ -143,6 +163,12 @@ def check_scope(scope: SearchScope) -> None:
     """Reject an unknown `scope`: only `conversation` filters, so any other value would search every run."""
     if scope not in get_args(SearchScope):
         raise ValueError(f"`scope` must be 'all' or 'conversation', got {scope!r}.")
+
+
+def check_search_when(search_when: SearchWhen) -> None:
+    """Reject an unknown `search_when`: any other value would silently get the `when_needed` text."""
+    if search_when not in get_args(SearchWhen):
+        raise ValueError(f"`search_when` must be 'when_needed' or 'always', got {search_when!r}.")
 
 
 def _echo_query(query: str) -> str:
@@ -290,8 +316,8 @@ def _display_line(message: ModelMessage, position: int | None, terms: frozenset[
 
 
 @dataclass
-class _RunSection:
-    """One run's slice of the corpus.
+class Section:
+    """One run's slice of the corpus, or one stored conversation's for a `ConversationStoreHistorySource`.
 
     `messages` and `index_lines` are index-aligned. `first_index` is the position of
     `messages[0]` in the run's full record, so excerpt numbering matches a `run_id` search
@@ -308,14 +334,14 @@ class _RunSection:
         return _display_line(self.messages[index], self.first_index + index, terms)
 
 
-def _newest_sections(loaded: list[tuple[str, list[ModelMessage], int]], limit: int) -> tuple[list[_RunSection], int]:
+def newest_sections(loaded: list[tuple[str, list[ModelMessage], int]], limit: int) -> tuple[list[Section], int]:
     """Sections holding the newest `limit` of the `(label, messages, first_index)` runs, and the total message count.
 
     Runs arrive oldest first, so this walks them backwards and cuts the oldest run that crosses
     `limit`, keeping its numbering. Only kept messages are rendered for the index.
     """
     total = sum(len(messages) for _, messages, _ in loaded)
-    sections: list[_RunSection] = []
+    sections: list[Section] = []
     for label, messages, first_index in reversed(loaded):
         if limit == 0:
             break
@@ -323,7 +349,7 @@ def _newest_sections(loaded: list[tuple[str, list[ModelMessage], int]], limit: i
         kept = messages[skipped:]
         limit -= len(kept)
         sections.append(
-            _RunSection(
+            Section(
                 label=label,
                 messages=kept,
                 index_lines=[format_message(message, terms=None) for message in kept],
@@ -332,6 +358,46 @@ def _newest_sections(loaded: list[tuple[str, list[ModelMessage], int]], limit: i
         )
     sections.reverse()
     return sections, total
+
+
+def rank_windows(
+    query: str, sections: list[Section], params: Bm25Params, *, limit: int, context_lines: int
+) -> tuple[bool, list[tuple[Section, range, int, float]]]:
+    """The best `limit` matches over `sections`, as `(section, window, match, score)`, indices into the section.
+
+    Ranking is BM25 over every message of `sections`. A window stays within its section, and a message already
+    shown by a better match is not matched again. The first value says whether any message matched, which can be
+    true with no windows when `limit` is zero.
+    """
+    # Documents are index-aligned across the flattened sections.
+    flat_index_lines: list[str] = []
+    locations: list[tuple[int, int]] = []
+    for section_index, section in enumerate(sections):
+        for line_index, line in enumerate(section.index_lines):
+            flat_index_lines.append(line)
+            locations.append((section_index, line_index))
+
+    windows: list[tuple[Section, range, int, float]] = []
+    shown: set[tuple[int, int]] = set()
+    ranked = bm25_rank(query, flat_index_lines, params)
+    for doc_index, score in ranked:
+        if len(windows) == limit:
+            break
+        section_index, line_index = locations[doc_index]
+        if (section_index, line_index) in shown:
+            continue
+        section = sections[section_index]
+        window = range(max(0, line_index - context_lines), min(len(section.messages), line_index + context_lines + 1))
+        # Record the whole emitted window so a neighbouring match whose context
+        # overlaps this one is skipped instead of repeating the same lines.
+        shown.update((section_index, index) for index in window)
+        windows.append((section, window, line_index, score))
+    return bool(ranked), windows
+
+
+def _searched_note(searched: int, total: int) -> str:
+    """Say the corpus was cut, so the model never reads "no matches" as "never said"."""
+    return f'the newest {searched} of {total} persisted messages; older messages were not searched'
 
 
 def _construction_stacklevel() -> int:
@@ -378,6 +444,7 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
         bm25_b: float = DEFAULT_BM25_B,
         scope: SearchScope | None = None,
         max_scanned_messages: int = DEFAULT_MAX_SCANNED_MESSAGES,
+        search_when: SearchWhen = 'when_needed',
     ) -> None:
         # `None` means the caller did not choose. It resolves to `conversation` and warns once
         # here, for the same reason `ConversationSearch` does: this default was `all`, and the
@@ -395,6 +462,7 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
             scope = 'conversation'
         super().__init__(id=tool_id)
         check_scope(scope)
+        check_search_when(search_when)
         if max_matches < 0:
             raise ValueError(f'max_matches must be non-negative, got {max_matches!r}.')
         if context_lines < 0:
@@ -414,11 +482,17 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
             _reject_scan_options(max_scanned_messages=max_scanned_messages, bm25_k1=bm25_k1, bm25_b=bm25_b)
         self._source = source
         self._max_scanned_messages = max_scanned_messages
+        # One warning per instance, so a retrying model does not repeat it on every call. A
+        # `ConversationSearch` hands its own flag in here and reads it back, since it builds a
+        # toolset per search.
+        self._scan_limit_warned = False
         self._max_matches = max_matches
         self._context_lines = context_lines
         self._params = Bm25Params(k1=bm25_k1, b=bm25_b)
         self._scope: SearchScope = scope
         description = _SEARCHABLE_DESCRIPTION if searchable else SEARCH_HISTORY_DESCRIPTION
+        if search_when == 'always':
+            description = description.replace(_IN_CONTEXT_BULLET, '')
         if scope == 'conversation':
             description += _CONVERSATION_SCOPE_NOTE
         self.add_function(
@@ -524,6 +598,9 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
             limit=self._max_matches,
             context_lines=self._context_lines,
         )
+        cut: str | None = None
+        if isinstance(matches, HistoryMatches) and matches.searched_messages < matches.total_messages:
+            cut = _searched_note(matches.searched_messages, matches.total_messages)
         # Drop matches the source labeled with a conversation or run the search did not ask for.
         matches = [
             match
@@ -533,7 +610,7 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
         ][: self._max_matches]
         echoed = _echo_query(query)
         if not matches:
-            return f"No matches for '{echoed}' in persisted history."
+            return f"No matches for '{echoed}' in {cut or 'persisted history'}."
         terms = frozenset(tokenize(query))
         results: list[str] = []
         for match in matches:
@@ -544,47 +621,45 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
             )
             label = _section_label(match.run_id, match.conversation_id)
             results.append(f'[{label}]\n{excerpt}' if label else excerpt)
-        return f"Found {len(results)} match(es) for '{echoed}':\n\n" + '\n\n---\n\n'.join(results)
+        where = '' if cut is None else f' in {cut}'
+        return f"Found {len(results)} match(es) for '{echoed}'{where}:\n\n" + '\n\n---\n\n'.join(results)
 
-    def _render_matches(self, query: str, sections: list[_RunSection], total_messages: int) -> str:
-        # Rank on the untruncated rendering so terms past the display cutoff stay
-        # findable, then show excerpts clipped around the query terms. Documents are
-        # index-aligned across the flattened sections; context windows stay within one section.
-        flat_index_lines: list[str] = []
-        locations: list[tuple[int, int]] = []
-        for section_index, section in enumerate(sections):
-            for line_index, line in enumerate(section.index_lines):
-                flat_index_lines.append(line)
-                locations.append((section_index, line_index))
-
-        ranked = bm25_rank(query, flat_index_lines, self._params)
-        echoed = _echo_query(query)
-        searched = f'{total_messages} persisted messages'
-        if len(flat_index_lines) < total_messages:
-            # Say the corpus was cut, so the model never reads "no matches" as "never said".
-            searched = (
-                f'the newest {len(flat_index_lines)} of {total_messages} persisted messages; '
-                'older messages were not searched'
+    def _describe_searched_scope(self, total_messages: int, scanned_messages: int) -> str:
+        """Describe the scored corpus, warning once per toolset when the scan limit cut it."""
+        if scanned_messages >= total_messages:
+            return f'{total_messages} persisted messages'
+        # Say the corpus was cut, so the model never reads "no matches" as "never said".
+        searched = _searched_note(scanned_messages, total_messages)
+        # The model sees the cut in the tool result; the developer who set up a long session does not,
+        # so surface it once rather than on every truncated search. A `ConversationSearch` builds a
+        # toolset per search, so it hands this flag in and reads it back.
+        if not self._scan_limit_warned:
+            self._scan_limit_warned = True
+            warnings.warn(
+                f'`ConversationSearch` scored the newest {scanned_messages} of '
+                f'{total_messages} in-scope messages because max_scanned_messages='
+                f'{self._max_scanned_messages}; older messages were not searched. Raise '
+                'max_scanned_messages or pass a SqliteIndexedHistorySource to search the whole history.',
+                UserWarning,
+                stacklevel=2,
             )
-        if not ranked:
+        return searched
+
+    def _render_matches(self, query: str, sections: list[Section], total_messages: int) -> str:
+        # Rank on the untruncated rendering so terms past the display cutoff stay
+        # findable, then show excerpts clipped around the query terms.
+        matched, windows = rank_windows(
+            query, sections, self._params, limit=self._max_matches, context_lines=self._context_lines
+        )
+        echoed = _echo_query(query)
+        searched = self._describe_searched_scope(total_messages, sum(len(section.index_lines) for section in sections))
+        if not matched:
             return f"No matches for '{echoed}' in {searched}."
 
         terms = frozenset(tokenize(query))
         results: list[str] = []
-        shown: set[tuple[int, int]] = set()
-        for doc_index, score in ranked:
-            if len(results) == self._max_matches:
-                break
-            section_index, line_index = locations[doc_index]
-            if (section_index, line_index) in shown:
-                continue
-            section = sections[section_index]
-            start = max(0, line_index - self._context_lines)
-            end = min(len(section.messages), line_index + self._context_lines + 1)
-            # Record the whole emitted window so a neighbouring match whose context
-            # overlaps this one is skipped instead of repeating the same lines.
-            shown.update((section_index, index) for index in range(start, end))
-            excerpt = '\n'.join(section.display_line(index, terms) for index in range(start, end))
+        for section, window, _, score in windows:
+            excerpt = '\n'.join(section.display_line(index, terms) for index in window)
             results.append(f'[score: {score:.1f} | {section.label}]\n{excerpt}')
 
         header = f"Found {len(results)} match(es) for '{echoed}' in {searched}:\n\n"
@@ -592,7 +667,7 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
 
     async def _load_sections(
         self, source: HistorySource, run_id: str | None, conversation_id: str | None
-    ) -> tuple[list[_RunSection], int]:
+    ) -> tuple[list[Section], int]:
         """The sections to score, newest `max_scanned_messages` only, and how many messages are in scope in total."""
         runs = await source.list_runs()
         if conversation_id is not None:
@@ -611,4 +686,4 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
             if not messages:
                 continue
             loaded.append((_section_label(run.run_id, run.conversation_id), messages, inherited))
-        return _newest_sections(loaded, self._max_scanned_messages)
+        return newest_sections(loaded, self._max_scanned_messages)

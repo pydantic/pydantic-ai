@@ -551,7 +551,10 @@ def _douwebot_review(
         ),
         pytest.param(
             _douwebot_review(
-                17, 'APPROVED', ReviewResult(verdict='APPROVE', comments=[], discussion=''), engine='opencode-refuseless'
+                17,
+                'APPROVED',
+                ReviewResult(verdict='APPROVE', comments=[], discussion=''),
+                engine='opencode-refuseless',
             ),
             False,
             '',
@@ -650,6 +653,25 @@ def _douwebot_review(
         ),
         pytest.param(
             _douwebot_review(
+                10,
+                'DISMISSED',
+                ReviewResult(verdict='REQUEST_CHANGES', comments=[FINDING], discussion=''),
+                inline=False,
+            ),
+            False,
+            '',
+            id='dismissed-body-findings',
+        ),
+        pytest.param(
+            _douwebot_review(
+                11, 'DISMISSED', ReviewResult(verdict='REQUEST_CHANGES', comments=[FINDING], discussion='')
+            ),
+            True,
+            'review-11',
+            id='dismissed-inline-findings',
+        ),
+        pytest.param(
+            _douwebot_review(
                 8,
                 'CHANGES_REQUESTED',
                 ReviewResult(verdict='REQUEST_CHANGES', comments=[FINDING], discussion=''),
@@ -699,15 +721,42 @@ def test_prior_findings_skip_only_heads_that_already_have_douwebot_findings(
     assert output.read_text(encoding='utf-8') == f'review_url={expected}\n'
 
 
+# Callers on a pull request event never restore a cache, so they install every run.
+NO_CACHE_CALLERS = {'bots.yml', 'pr-review-checks.yml'}
+CALLS_SETUP_TOOLS = re.compile(r"""uses: ["']?\./(?:\.gh-aw-detector/)?\.github/actions/setup-douwebot-tools""")
+
+
 def test_setup_douwebot_tools_installs_opencode_from_its_lockfile():
     """Every install gets the OpenCode build that `package-lock.json` pins, and a lockfile change misses the cache."""
     steps = {step['name']: step for step in yaml.safe_load((SETUP_TOOLS / 'action.yml').read_text())['runs']['steps']}
-    install = steps['Install fallback tools on cache miss']['run']
+    install = steps['Install fallback tools']['run']
     assert not any(line.lstrip().startswith('npm install') for line in install.splitlines())
     assert 'cp "$GITHUB_ACTION_PATH/package.json" "$GITHUB_ACTION_PATH/package-lock.json" "$tools/opencode/"' in install
     assert 'npm ci --prefix "$tools/opencode" --ignore-scripts' in install
     assert 'ln -f "$opencode/cli-linux-x64/bin/opencode" "$opencode/cli/bin/opencode.exe"' in install
-    assert "'.github/actions/setup-douwebot-tools/package-lock.json'" in steps['Restore fallback tools']['with']['key']
+    sources = [*WORKFLOW.parent.glob('*.yml'), *(WORKFLOW.parent / 'shared').glob('*.md')]
+    callers = {
+        path.relative_to(WORKFLOW.parent).as_posix(): path.read_text(encoding='utf-8').replace('.gh-aw-detector/', '')
+        for path in sources
+        if CALLS_SETUP_TOOLS.search(path.read_text(encoding='utf-8'))
+    }
+    assert NO_CACHE_CALLERS < callers.keys()
+    keys: dict[str, list[str]] = {}
+    for caller, text in callers.items():
+        if caller in NO_CACHE_CALLERS:
+            assert 'tools-restore' not in text, caller
+            continue
+        assert 'id: tools-restore' in text, caller
+        assert 'path: ${{ runner.temp }}/douwebot-tools' in text, caller
+        assert 'cache-hit: ${{ steps.tools-restore.outputs.cache-hit }}' in text, caller
+        assert "actions/setup-douwebot-tools/package-lock.json'" in text, caller
+        if caller != 'ci.yml':
+            assert "github.ref == 'refs/heads/main'" in text, caller
+        keys[caller] = re.findall(r'key: (douwebot-tools-[^\n]*)', text)
+    assert {caller: len(found) for caller, found in keys.items()} == dict.fromkeys(keys, 1)
+    assert len({found[0] for found in keys.values()}) == 1, 'every caller restores the key the warm job saves'
+    warm = yaml.safe_load((WORKFLOW.parent / 'ci.yml').read_text(encoding='utf-8'))['jobs']['warm-douwebot-tools']
+    assert warm['if'] == "github.event_name == 'push' && github.ref == 'refs/heads/main'"
 
     manifest = json.loads((SETUP_TOOLS / 'package.json').read_text())
     lock = json.loads((SETUP_TOOLS / 'package-lock.json').read_text())
@@ -717,7 +766,11 @@ def test_setup_douwebot_tools_installs_opencode_from_its_lockfile():
         assert entry['resolved'].startswith('https://registry.npmjs.org/'), path
         assert entry['integrity'].startswith('sha512-'), path
     version = manifest['dependencies']['@opencode/cli']
-    assert locked['node_modules/@opencode/cli']['version'] == locked['node_modules/@opencode/cli-linux-x64']['version'] == version
+    assert (
+        locked['node_modules/@opencode/cli']['version']
+        == locked['node_modules/@opencode/cli-linux-x64']['version']
+        == version
+    )
 
 
 @pytest.mark.skipif(shutil.which('jq') is None, reason='the step reads the payload with jq')
@@ -726,9 +779,7 @@ def test_setup_douwebot_tools_installs_opencode_from_its_lockfile():
     [(None, 'true'), ({'fork': True}, 'true'), ({'fork': False}, 'false')],
     ids=['head-repo-gone', 'fork', 'same-repository'],
 )
-def test_at_claude_counts_a_gone_head_repository_as_a_fork(
-    tmp_path: Path, repo: dict[str, bool] | None, is_fork: str
-):
+def test_at_claude_counts_a_gone_head_repository_as_a_fork(tmp_path: Path, repo: dict[str, bool] | None, is_fork: str):
     """`at-claude` skips a pull request unless `get-pr-info` reports that it is not from a fork."""
     workflow = yaml.safe_load(WORKFLOW.with_name('at-claude.yml').read_text(encoding='utf-8'))
     (step,) = [step for step in workflow['jobs']['get-pr-info']['steps'] if step.get('id') == 'pr-info']
