@@ -903,3 +903,28 @@ def test_the_module_imports_without_posix_open_flags(monkeypatch: pytest.MonkeyP
     spec = importlib.util.spec_from_file_location('aoe_without_posix_flags', aoe.__file__)
     assert spec is not None and spec.loader is not None
     spec.loader.exec_module(importlib.util.module_from_spec(spec))
+
+
+async def test_a_parent_cycle_ends_the_walk(env: Fixture) -> None:
+    """`ps` on macOS lists `kernel_task` as PID 0 with PPID 0."""
+    env.system.processes = f'{os.getpid()} 0 python\n0 0 kernel_task\n'
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        assert not await anyio.to_thread.run_sync(aoe.nested, PANE_PID, abandon_on_cancel=True)
+
+
+async def test_runs_outside_aoe_leave_the_dropped_reporter_alone(env: Fixture, tmp_path: Path) -> None:
+    env.system.session_name = 'main'
+    session = make_session(tmp_path)
+    host = PluginHost[None](
+        name='aoe', console=Console(file=io.StringIO(), force_terminal=True), settings={}, conversation=session
+    )
+    loaded = load_plugin(aoe.AoePlugin, host)
+    plugin = loaded.plugin
+    assert isinstance(plugin, aoe.AoePlugin) and plugin.reporter is not None
+    dropped = plugin.reporter
+    session.plugins = loaded.capabilities
+    await loaded.dispatch(SessionStart(agent=Agent(TestModel())))
+    assert plugin.reporter is None
+    await session.prompt('Fix the parser')
+    assert not dropped.changed.is_set()
+    await loaded.dispatch(SessionEnd(reason='exit'))

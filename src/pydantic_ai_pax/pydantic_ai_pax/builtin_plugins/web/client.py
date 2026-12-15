@@ -31,6 +31,7 @@ from pydantic_ai_pax.builtin_plugins.web.protocol import (
     Dialog,
     DialogClosed,
     DialogOpened,
+    DialogShown,
     Item,
     ItemLog,
     ItemMessage,
@@ -47,6 +48,7 @@ from pydantic_ai_pax.builtin_plugins.web.protocol import (
     TurnEnded,
     TurnStarted,
 )
+from pydantic_ai_pax.commands import expand_bare_command, is_command_input
 
 _MESSAGE: TypeAdapter[ServerMessage] = TypeAdapter(ServerMessage)
 _SNAPSHOT = TypeAdapter(Snapshot)
@@ -268,6 +270,8 @@ class SessionView:
                 self.questions.pop(message.id, None)
             case DialogOpened():
                 self.dialogs[message.dialog.id] = message.dialog
+            case DialogShown() if message.id in self.dialogs:
+                self.dialogs[message.id].shown = message.text
             case DialogClosed():
                 self.dialogs.pop(message.id, None)
             case Notice():
@@ -291,7 +295,7 @@ class SessionView:
 
     async def send(self, text: str) -> None:
         """Enter a prompt or `/command`, counted as queued until it starts."""
-        sent = _Sent(command=text.strip().startswith('/'))
+        sent = _Sent(command=is_command_input(expand_bare_command(text.strip())))
         self._queued.append(sent)
         try:
             await self.client.send(text)
