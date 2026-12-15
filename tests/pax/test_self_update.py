@@ -23,6 +23,7 @@ import httpx
 import pytest
 from packaging.requirements import Requirement
 from rich.console import Console
+from termflow.tui import MenuItem
 from termflow.tui.menu import MenuResult
 
 from pydantic_ai import Agent, _display as display, _version_check as version_check
@@ -2133,3 +2134,23 @@ def test_announcement_shows_even_when_it_cannot_be_remembered(
     # Nor does a later launch: with nothing remembered, no banner has announced the check.
     monkeypatch.setattr(version_check, '_announced_here', threading.Event())
     assert checked_latest(transport=transport) is None
+
+
+def test_the_about_menu_waits_for_the_check_only_when_it_opens(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Cycling the channel starts a new check; the menu must not stall on it again."""
+    context, _ = make_context(tmp_path)
+    updates = Updates(channel=lambda: context.settings.update_channel, current=TOOL, spawn=lambda check: None)
+    waits: list[float] = []
+    check = updates.check
+
+    def recorded(*, wait: float = 0.0, max_age: float = ABOUT_MAX_AGE) -> UpdateCheck | None:
+        waits.append(wait)
+        return check(wait=0.0, max_age=max_age)
+
+    monkeypatch.setattr(updates, 'check', recorded)
+    menu = FieldMenu(AboutSource(context, updates))
+    built = menu.build()
+    for _ in range(2):
+        menu.cycle(built, MenuItem('Update channel', value=menu.rows[1].key))
+    assert context.settings.update_channel == 'stable'
+    assert waits == [update_menu_module.CHECK_WAIT, 0.0, 0.0, 0.0]

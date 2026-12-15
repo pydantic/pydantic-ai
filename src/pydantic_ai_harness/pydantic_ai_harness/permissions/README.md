@@ -87,8 +87,28 @@ A `PermissionDecision` with `remember=True` lets later calls of the same tool on
 In a [durable](https://pydantic.dev/docs/ai/capabilities/durable_execution/overview/) run, `approval_ask` takes a resume token so the engine can record its answer:
 
 - **Temporal** ([`TemporalDurability`](https://pydantic.dev/docs/ai/capabilities/durable_execution/temporal/)) and **Absurd** ([`AbsurdDurability`](https://pydantic.dev/docs/ai/harness/absurd/#waiting-for-approvals-and-answers)): `approval_ask` runs in the activity or step that records its answer, so the approver must return quickly.
-- **AWS Lambda** ([`AWSLambdaDurability`](https://pydantic.dev/docs/ai/harness/aws-lambda/#approvals)): `approval_ask` runs in the step that records its answer, so the approver must return quickly; the callback created for the wait stays open until it expires, so set `HandleDeferredToolCalls(..., timeout=...)`. To wait for a person instead, write a handler that takes the token and hands it off, and call `permission_requests` to extract the held calls. Resolving the token can approve or deny calls, but cannot remember approvals: only `ask_permissions` and `approval_ask` record `remember=True`.
+- **AWS Lambda** ([`AWSLambdaDurability`](https://pydantic.dev/docs/ai/harness/aws-lambda/#approvals)): `approval_ask` runs in the step that records its answer, so the approver must return quickly; the callback created for the wait stays open until it expires, so set `HandleDeferredToolCalls(..., timeout=...)`. To wait for a person instead, write a handler that takes the token and hands it off, and call `permission_requests` to extract the held calls. Resolving the token can approve or deny calls; record the person's approvals, and `remember=True`, with `approval_metadata` (see [Who approved](#who-approved)).
 - **Other durable engines**: refuse resume-token handlers with a `UserError` (see [Engines](https://pydantic.dev/docs/ai/capabilities/handle-deferred-tool-calls/#engines)). Pass the two-parameter handler `HandleDeferredToolCalls(lambda ctx, requests: ask_permissions(requests, approve))` instead.
+
+## Who approved
+
+Every approval records who gave it in its call's metadata: `ask_permissions` and `approval_ask` record the person's answers as `'person'`, and [`ApprovalReviewer`](https://pydantic.dev/docs/ai/harness/approval-reviewer/) records its own as `'agent'`. `approved_by(ctx.tool_call_metadata)` reads the record in a tool, or `approved_by(results.metadata[call_id])` from a handler's results.
+
+A call only a person may approve (`PermissionRequest.person_only`: a [protected change](#protected-paths), a [managed rule or `max_mode`](#limits-from-outside-the-run)) runs only on an approval recorded as `'person'`. An `'agent'` approval leaves it held for a person, and an approval that records no one refuses it, with a denial telling the model so. When your own code collects the person's answer, as a UI adapter or a token resolver does, add the record to the results:
+
+```python {test="skip - fragment: adapter is your UI adapter, and the top-level await runs inside its request handler" lint="skip"}
+from pydantic_ai.tools import ToolApproved
+from pydantic_ai_harness.permissions import approval_metadata
+
+results = adapter.deferred_tool_results  # what the person answered in the UI
+if results is not None:
+    for call_id, answer in results.approvals.items():
+        if answer is True or isinstance(answer, ToolApproved):
+            results.metadata[call_id] = approval_metadata('person')
+await adapter.run_stream(deferred_tool_results=results)
+```
+
+`approval_metadata('person', remember=True)` also remembers the approval, as `PermissionDecision(remember=True)` does. The record is a claim by the code that answered, not proof that a person did: authorize whoever answers before recording them as the person, and build the record yourself rather than passing on metadata a client sent.
 
 ## Which calls are checked
 
@@ -221,14 +241,41 @@ permissions = Permissions(
 
 - A **file write** to a matching path asks. The path is matched as resolved against the working directory and, where the workspace can follow symlinks, as where it leads. A hard link isn't followed, but making one names the protected file, so that asks. A relative glob also matches the end of a path, so `.git/hooks` covers every repository's hooks. A glob that matches a folder also covers everything in it, as in `.gitignore`. Case is ignored, as macOS and Windows file systems do by default.
 - A **command** asks when one of its words names a matching path or the folder that directly holds one, as `cp x .git/` may write `.git/config`, or when it matches one of `protected_commands`, by the same word matching as an ask rule's `command`. Words are split as the shell would, so quotes and, on POSIX, backslash escapes keep a space in a path, and on Windows backslashes are separators.
-    - **Every word counts**: redirection targets, `--option=value` values, a value attached to a short option, as in `-o.pax/x` or `-vt.git/hooks`, a PowerShell parameter's `-Path:value`, and the parts of an interpreter's one-liner, as in `python -c "open('.pax/x', 'w')"`. So do the words of a script a shell runs with `-c`, as in `sh -c '...'`, or one `eval` runs. On Windows, so do those of a script `pwsh` or `powershell` runs, with `-Command` or, with none, as the words that are no switch up to a `-File`, as Windows PowerShell reads them, that `cmd` runs with `/c`, `/k` or `/r`, or that `Invoke-Expression` or `iex` runs, which includes a string piped into `iex`. This is best effort. `~` and environment variables are expanded as in this process, except `$PWD`, which is the working directory, so a variable the shell sets differently, as `Shell(env=...)` can, is not seen. A recursive `**/` may stand for any folders, none included, as in zsh or with bash's `globstar`.
+    - **Every word counts**: redirection targets, `--option=value` values, a value attached to a short option, as in `-o.pax/x` or `-vt.git/hooks`, a PowerShell parameter's `-Path:value`, and the parts of an interpreter's one-liner, as in `python -c "open('.pax/x', 'w')"`. So do the words of a script a shell runs with `-c`, as in `sh -c '...'`, or one `eval` runs. On Windows, so do those of a script `pwsh` or `powershell` runs, with `-Command` or, with none, as the words that are no switch up to a `-File`, as Windows PowerShell reads them, that `cmd` runs with `/c`, `/k` or `/r`, or that `Invoke-Expression` or `iex` runs, which includes a string piped into `iex`. The base64 script of a PowerShell's `-EncodedCommand`, spelled as `-e` and any longer prefix of its name, or `-ec`, is decoded and counts too, and a value that is not base64 UTF-16LE text counts as protected. This is best effort. `~` and environment variables are expanded as in this process, except `$PWD`, which is the working directory, so a variable the shell sets differently, as `Shell(env=...)` can, is not seen. A recursive `**/` may stand for any folders, none included, as in zsh or with bash's `globstar`.
     - **Wildcards and braces**: a word with wildcards, such as `.git/hook?/pre-commit` or `.pa[x]/x`, asks when a path it could expand to matches, and on POSIX braces are expanded, as in `.pa{x,y}/x`. As in POSIX shells by default, a wildcard doesn't match a name's leading `.`, so `cp dist/* out/` runs while `cp dist/.* out/` asks, but a pattern's group, such as bash's `@(...)` or zsh's `*(D)`, may match one. On Windows, PowerShell's wildcards match a leading `.`, so any wildcard may.
     - **A command that can't be checked asks**: one too long, one whose words expand to too much text, one nesting scripts too deep, one with a word holding too many short options or wildcards, or braces that expand to too many words, or with too many words holding a wildcard, one with a wildcard that could expand to `.` or `..`, such as `.*`, as it changes where the rest of the path leads, and one that mentions an option letting wildcards match a leading `.`, such as `dotglob`, `GLOBIGNORE` or zsh's `globdots`, as a persistent shell keeps it for the commands after. Inside a durable run, where a replay may run in a process with another environment, nothing is expanded, so a command with a word that would need it asks too.
     - **Reading commands run**: a command made only of programs that read the files they name (`cat`, `grep`, `head`, `ls`, and a few more), run by name rather than by a path such as `./cat` and without redirection.
-    - **Not seen**: a program that walks into folders itself, as `find . -delete` or `rm -r` on a folder above one does, a path a command builds at run time, as with `cd .git && ...`, a relative path in a folder an earlier approved `cd` left a persistent shell (`Shell(persist_cwd=True)`) in, a `$(...)` substitution, a variable the command sets itself, or a script the agent wrote, and an option letting wildcards match a leading `.` that was set some other way, as by a shell's rc file or an earlier command a person approved. Nor are, on any platform, a script read from standard input, as in `echo ... | sh` or `pwsh -Command -`, a script file, and a script handed to another program, as `su -c`, `watch`, `script -c`, `forfiles` or `Start-Process` do. On Windows, a script block in braces, as in `pwsh -Command {...}`, the backtick and caret escapes, and `-EncodedCommand` are not seen either.
+    - **Not seen**: a program that walks into folders itself, as `find . -delete` or `rm -r` on a folder above one does, a path a command builds at run time, as with `cd .git && ...`, a relative path in a folder an earlier approved `cd` left a persistent shell (`Shell(persist_cwd=True)`) in, a `$(...)` substitution, a variable the command sets itself, or a script the agent wrote, and an option letting wildcards match a leading `.` that was set some other way, as by a shell's rc file or an earlier command a person approved. Nor are, on any platform, a script read from standard input, as in `echo ... | sh` or `pwsh -Command -`, a script file, and a script handed to another program, as `su -c`, `watch`, `script -c`, `forfiles` or `Start-Process` do. On Windows, a script block in braces, as in `pwsh -Command {...}`, and the backtick and caret escapes are not seen either.
 - A rule's allow does not let such a call run, and a rule's deny still refuses it. The call is held as soon as its arguments are valid, before a tool registered with `requires_approval=True` or another capability defers it. The held request's `PermissionRequest.person_only` is `True`, its `protected_matches` lists each `ProtectedMatch`, a glob of `protected_paths` with the location it matched (for a command, maybe the folder holding a protected path or where a copied file would land), and an [`ApprovalReviewer`](https://pydantic.dev/docs/ai/harness/approval-reviewer/) never reviews it. A `PermissionDecision(remember=True)` doesn't cover later calls either, so a person approves each one.
 
 The check is best effort, by the command's text. It keeps an agent from changing these paths without a person noticing, and is not a sandbox: use [one](https://pydantic.dev/docs/ai/core-concepts/workspace/) when the agent must not reach a path.
+
+## Limits from outside the run
+
+When one party configures an agent and another runs it, such as an organization rolling a coding agent out to its developers, `max_mode` and `managed_rules` set limits that the person running it can't loosen with `mode` or `rules`:
+
+```python
+from pydantic_ai_harness.permissions import PermissionRule, Permissions
+
+permissions = Permissions(
+    'full',
+    max_mode='read-only',
+    managed_rules=[
+        PermissionRule('deny', command='curl', reason='Use the corporate proxy.'),
+        PermissionRule('ask', command='git push'),
+        PermissionRule('allow', command='git status'),
+    ],
+)
+```
+
+- **`max_mode`** is the widest mode `mode` may take, or a function returning it for a run. `mode_for()` returns the stricter of the two, so with the example above the agent runs in `'read-only'`, and the managed `'allow'` lets `git status` through without asking. A wider `mode` acts as `max_mode`. Like `mode`, it holds only file writes and commands, so add a managed `'ask'` or `'deny'` for other tools that can change things, such as a code execution tool.
+- **`managed_rules`** are checked before `rules`. A managed `'deny'` refuses a call even when it was approved, and a managed `'ask'` holds a call even when a rule in `rules` allows it. A managed `'deny'` matched only inside quoted text, as in `sh -c "curl ..."`, still refuses the call instead of asking, so a commit message that names a denied command is refused too. A command too long to check, over 64 KiB, is refused while any managed `'deny'` about commands applies, with a reason saying so, since it can't be checked against one.
+- Every `'deny'`, managed or not, is checked before any `'ask'`, so approving a call never runs one that a rule in `rules` denies: the person running the agent can still make it stricter.
+- `max_mode` is checked on its own, before the `'ask'` rules in `rules` and before the person's `mode`, so what it holds stays for a person only. Only an `'allow'` in `managed_rules` skips the blanket ask of a `'read-only'` `max_mode`, and it doesn't skip a `'deny'` or `'ask'` in `rules`, a stricter `mode`, or `protected_paths`.
+- A call held by a managed rule or by `max_mode` is `person_only`, like a change to a protected path, and is held the same way, as soon as its arguments are valid, so a tool registered with `requires_approval=True` is held for a person too: an [`ApprovalReviewer`](https://pydantic.dev/docs/ai/harness/approval-reviewer/) never reviews it, and `remember=True` doesn't cover later calls. It runs only on an approval recorded as the person's: see [Who approved](#who-approved). A managed `'ask'` on a tool that is neither a command nor a file write takes the plain approval flow, with `{'permissions': {'person_only': True}}` in its deferred request's metadata.
+- Several `Permissions` on one agent each check every call, so a second `Permissions('full')` can't loosen the first. A run-level capability with the same explicit `id` replaces the agent-level one instead, so keep managed capabilities' IDs, and what may replace them, under the operator's control.
+
+Output tools, such as a `ToolOutput` function, end the run instead of calling a tool, so no rule checks them: keep side effects a managed rule must reach in function tools. A sub-agent is held to these limits when the parent's `Permissions` reaches it, through `SubAgents(shared_capabilities=[...])`. Like the rest of `Permissions`, they are checked in the agent's process, on a machine the person running it may control: they keep an agent within an organization's settings, and are not a sandbox.
 
 ## Changing the mode during a run
 
@@ -248,7 +295,7 @@ permissions = Permissions(lambda ctx: current)
 | Attribute | Value |
 | --- | --- |
 | `permissions.decision` | `allow`, `ask`, or `deny` |
-| `permissions.source` | what decided: `rule`, `protected` (a call that changes a protected path or runs a protected command), `mode`, `approved` (a held call a person approved), or `remembered` (an approval given with `remember=True`) |
+| `permissions.source` | what decided: `rule`, `protected` (a call that changes a protected path or runs a protected command), `mode`, `approved` (a held call a person approved, or a person-only call refused because its approval records no person), or `remembered` (an approval given with `remember=True`) |
 | `permissions.mode` | the permission mode in effect |
 | `permissions.reason` | the rule's reason, or why the mode asks, only when `trace_include_content` is on |
 

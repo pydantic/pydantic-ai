@@ -24,9 +24,10 @@ from pydantic_ai.tools import RunContext
 from pydantic_ai_harness.slack import Slack
 from pydantic_ai_pax import slack_app
 from pydantic_ai_pax.builtin_plugins.key_slot import builtin_key_slot
-from pydantic_ai_pax.config.api_keys import KeyReference
+from pydantic_ai_pax.commands import Command
+from pydantic_ai_pax.config.api_keys import KeyReference, load_keys
 from pydantic_ai_pax.pkce import PKCESignIn
-from pydantic_ai_pax.plugins import DepsT, Plugin, PluginHost, SessionStart, TurnStart
+from pydantic_ai_pax.plugins import DepsT, Plugin, PluginHost, SessionStart
 from pydantic_ai_pax.plugins.keys import browser_sign_in
 from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, ModelFieldSource, SettingsMenu
 from pydantic_ai_pax.ui.browser import open_browser
@@ -70,36 +71,58 @@ class _NotSetUpError(UserError):
 
 
 class SlackPlugin(Plugin[SlackSettings, DepsT]):
-    """`Slack` with a token resolved from `/keys` before each turn; without one, the turn has no Slack tools."""
-
-    def __init__(self, host: PluginHost[DepsT], settings: SlackSettings) -> None:
-        super().__init__(host, settings)
-        self.token: str | None = None
+    """`Slack` with a token resolved for each run; a run without one gets no Slack tools."""
 
     def get_capabilities(self) -> Sequence[AgentCapability[DepsT]]:
+        return (self._for_run,)
+
+    def get_commands(self) -> Sequence[Command]:
         return (
-            Slack[DepsT](
-                defer_loading=True,
-                auth=self._current_token,
-                read_only=self.settings.read_only,
-                include_instructions=self.settings.include_instructions,
+            Command.subcommands(
+                'slack',
+                'Show how Slack connects (/slack status); settings: /plugins configure slack.',
+                {'status': self._status},
+                default='status',
+                during_turn=True,
             ),
         )
+
+    async def _status(self) -> str:
+        return await to_thread.run_sync(status, self.current_settings(), abandon_on_cancel=True)
+
+    async def on_session_start(self, event: SessionStart) -> None:
+        await self._token(self.settings)  # Says now why Slack's tools are off, not only at the first run.
+
+    async def _for_run(self, ctx: RunContext[DepsT]) -> Slack[DepsT] | None:
+        settings = self.current_settings()
+        token = await self._token(settings)
+        if token is None:
+            return None
+        return Slack[DepsT](
+            defer_loading=True,
+            auth=token,
+            read_only=settings.read_only,
+            include_instructions=settings.include_instructions,
+        )
+
+    async def _token(self, settings: SlackSettings) -> str | None:
+        """The token runs connect with now, or `None`, with a warning when Slack is set up but cannot connect."""
+        try:
+            if settings.auth == 'browser':
+                return await signed_in_token(settings)
+            # `/keys` takes a cross-process lock that can wait up to 20 seconds; keep it off the event loop.
+            return await to_thread.run_sync(connected_token)
+        except _NotSetUpError:
+            return None  # Not set up yet: `/plugins` and the settings menu say so, so runs stay quiet.
+        except UserError as exc:
+            self.host.warn(f'Slack tools are off. {exc}')
+            return None
 
     def settings_menu(self) -> SettingsMenu:
         return SettingsMenu(
             source=SlackSource(self.host),
             actions={'token': self._pick_token, 'client_id': self._set_up_app, 'account': self._sign_in},
         )
-
-    async def on_session_start(self, event: SessionStart) -> None:
-        await self._refresh()
-
-    async def on_turn_start(self, event: TurnStart) -> None:
-        await self._refresh()
-
-    def _current_token(self, ctx: RunContext[DepsT]) -> str | None:
-        return self.token
 
     async def _pick_token(self, dialogs: Dialogs) -> list[str]:
         """The User token row: pick a saved key, or save a new user token in `/keys`; Slack keeps only its name."""
@@ -110,7 +133,6 @@ class SlackPlugin(Plugin[SlackSettings, DepsT]):
                 return []
         except (ValueError, UserError) as exc:
             return [str(exc)]
-        await self._refresh()  # A token change needs no reload, so nothing else picks it up before the next turn.
         return [f'Slack uses the saved key {reference.name}. Manage it in /keys.']
 
     async def _set_up_app(self, dialogs: Dialogs) -> list[str]:
@@ -143,21 +165,7 @@ class SlackPlugin(Plugin[SlackSettings, DepsT]):
                 return ['Slack sign-in cancelled.']
         except UserError as exc:
             return [str(exc)]
-        await self._refresh()  # Signing in again saves no settings, so no reload picks up the new token.
         return ['Signed in to Slack. Tokens are kept in the OS credential store and renew themselves.']
-
-    async def _refresh(self) -> None:
-        try:
-            if self.settings.auth == 'browser':
-                self.token = await signed_in_token(self.settings)
-            else:
-                # `/keys` takes a cross-process lock that can wait up to 20 seconds; keep it off the event loop.
-                self.token = await to_thread.run_sync(connected_token)
-        except _NotSetUpError:
-            self.token = None  # Not set up yet: `/plugins` and the settings menu say so, so turns stay quiet.
-        except UserError as exc:
-            self.token = None
-            self.host.warn(f'Slack tools are off. {exc}')
 
 
 async def signed_in_token(settings: SlackSettings) -> str:
@@ -175,6 +183,26 @@ def connected_token() -> str:
             raise UserError(f'Pax does not read {TOKEN_NAME} from the environment. {SETUP}')
         raise _NotSetUpError(SETUP)
     return token
+
+
+def status(settings: SlackSettings) -> str:
+    """How the next run connects, as one line; reads the credential store, so call it off the loop."""
+    if settings.auth == 'browser':
+        if settings.client_id is None:
+            return 'Slack has no app for browser sign-in yet. Run /plugins configure slack.'
+        if slack_app.session(settings.client_id, read_only=settings.read_only).signed_in():
+            return 'Slack uses the browser sign-in.'
+        return 'Not signed in to Slack. Run /plugins configure slack to sign in.'
+    try:
+        connection = saved_connection()
+    except UserError as exc:
+        return str(exc)
+    if connection is None:
+        return f'Slack has no user token. {SETUP}'
+    name = connection.token.name
+    if name in load_keys():
+        return f'Slack uses {name} from /keys.'
+    return f'Slack uses {name}, which is missing from /keys. {SETUP}'
 
 
 def saved_connection() -> SlackConnection | None:

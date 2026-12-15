@@ -36,6 +36,8 @@ _LOGFIRE_SERVICE_NAME = 'logfire-service-name'
 """The `applied_migrations` row recording that a saved Logfire `service_name` left the old default."""
 _EXTENDED_BINDINGS_KEY = 'input.bindings.v2'
 """Companion settings row for binding actions and keys added after v2.78/v2.79, which older builds ignore."""
+MODEL_PREFERENCES = ('model', 'sessions.naming_model', 'run.decision_model')
+"""Preferences naming a saved model or chain, which removing or renaming it would leave dangling."""
 _LEGACY_BINDING_ACTIONS: tuple[Literal['send', 'steer', 'newline'], ...] = ('send', 'steer', 'newline')
 _LEGACY_BINDING_DEFAULTS: dict[str, str] = {'send': 'enter', 'steer': 'alt-enter', 'newline': 'shift-enter'}
 _LEGACY_BINDABLE_KEYS: frozenset[str] = frozenset(
@@ -123,6 +125,10 @@ def read_regular_file(path: Path) -> bytes:
         if not stat.S_ISREG(os.fstat(file.fileno()).st_mode):
             raise OSError(f'{path} is not a regular file')
         return file.read()
+
+
+def _approved_key(path: Path, scope: str | None) -> str:
+    return str(path) if scope is None else f'{scope}\0{path}'
 
 
 def file_sha256(path: Path) -> str:
@@ -251,8 +257,13 @@ class SettingsStore:
         return row[0] if row else None
 
     def keep_worktree(self, path: Path, *, checkout: str) -> None:
-        """Suppress exit cleanup for this checkout, replacing any earlier checkout at the same path."""
+        """Suppress exit cleanup for this checkout, replacing any earlier checkout at the same path.
+
+        Choices for checkouts that no longer exist are forgotten.
+        """
         with self._connect() as connection:
+            gone = [row for row in connection.execute('SELECT path FROM kept_worktrees') if not os.path.exists(row[0])]
+            connection.executemany('DELETE FROM kept_worktrees WHERE path = ?', gone)
             connection.execute(
                 'INSERT INTO kept_worktrees VALUES (?, ?) ON CONFLICT(path) DO UPDATE SET checkout = excluded.checkout',
                 (str(path), checkout),
@@ -307,7 +318,7 @@ class SettingsStore:
             connection.execute('INSERT OR IGNORE INTO models VALUES (?)', (name,))
 
     def remove_model(self, *, name: str) -> bool:
-        """Forget a model and its overrides; return `False` if it is the saved default."""
+        """Forget a model and its overrides; return `False` if a saved `model`, naming or decision model names it."""
         with self._connect() as connection:
             return self._remove_model(connection, name)
 
@@ -315,8 +326,7 @@ class SettingsStore:
     def _remove_model(connection: sqlite3.Connection, name: str) -> bool:
         # Keep the default check and the deletes atomic across Pax sessions.
         connection.execute('BEGIN IMMEDIATE')
-        row = connection.execute("SELECT value_json FROM settings WHERE key = 'model'").fetchone()
-        if row is not None and _JSON.validate_json(row[0]) == name:
+        if _model_in_use(connection, name):
             return False
         connection.execute('DELETE FROM models WHERE name = ?', (name,))
         connection.execute('DELETE FROM model_settings WHERE model = ?', (name,))
@@ -346,15 +356,14 @@ class SettingsStore:
             connection.execute('INSERT OR IGNORE INTO models VALUES (?)', (f'chain:{name}',))
 
     def rename_chain(self, *, old: str, new: str) -> bool:
-        """Rename a chain with its `/model` entry and settings; return `False` if it is the saved default.
+        """Rename a chain with its `/model` entry and settings; return `False` if a saved model preference names it.
 
         Raises `ValueError` if another session took `new` since the name was checked.
         """
         with self._connect() as connection:
             # Keep the checks and the renames atomic across Pax sessions, as removal does.
             connection.execute('BEGIN IMMEDIATE')
-            row = connection.execute("SELECT value_json FROM settings WHERE key = 'model'").fetchone()
-            if row is not None and _JSON.validate_json(row[0]) == f'chain:{old}':
+            if _model_in_use(connection, f'chain:{old}'):
                 return False
             taken = 'SELECT 1 FROM model_chains WHERE name = ? UNION SELECT 1 FROM models WHERE name = ?'
             if connection.execute(taken, (new, f'chain:{new}')).fetchone() is not None:
@@ -446,7 +455,7 @@ class SettingsStore:
         Text that is not JSON comes back as a string, which `stored_requirements` treats as unreadable.
         """
         with self._connect() as connection:
-            return self._requirements_row(connection, _stored_plugin_id(plugin_id))
+            return self._requirements_row(connection, _declared_plugin_id(connection, plugin_id))
 
     def save_plugin(
         self, plugin: PluginSettings, *, requires: Requirements | None = None, overwrite: bool = True
@@ -461,16 +470,16 @@ class SettingsStore:
         stored_factory = _CURRENT_PACKAGE.sub('pydantic_clai2', plugin.factory)
         plugin = plugin.model_copy(update={'id': _stored_plugin_id(current_id), 'factory': stored_factory})
         with self._connect() as connection:
-            if not overwrite:
-                connection.execute('BEGIN IMMEDIATE')
-                if connection.execute('SELECT 1 FROM plugins WHERE id IN (?, ?)', (current_id, plugin.id)).fetchone():
-                    raise ValueError(f'Plugin {current_id} already exists; it has not been changed.')
-            old = connection.execute('SELECT declaration FROM plugins WHERE id = ?', (plugin.id,)).fetchone()
+            connection.execute('BEGIN IMMEDIATE')
+            declared_id = _declared_plugin_id(connection, current_id)
+            old = connection.execute('SELECT declaration FROM plugins WHERE id = ?', (declared_id,)).fetchone()
+            if old is not None and not overwrite:
+                raise ValueError(f'Plugin {current_id} already exists; it has not been changed.')
             saved = _saved_declaration(old[0]) if old is not None else {}
             # Tags without a declaration were left by a build that deleted it without knowing this table,
             # and tags on another factory's declaration describe that plugin, not this one.
             same_plugin = old is not None and saved.get('factory') == plugin.factory
-            old_row = self._requirements_row(connection, plugin.id) if same_plugin else None
+            old_row = self._requirements_row(connection, declared_id) if same_plugin else None
             settings = saved.get('settings')
             row = merged_requirements(
                 old_settings=settings if same_plugin and isinstance(settings, dict) else {},
@@ -493,9 +502,9 @@ class SettingsStore:
         The existence and identity checks and the write are one immediate transaction, so a store that removes or
         replaces the plugin between them cannot win.
         """
-        plugin_id = _stored_plugin_id(plugin.id)
         with self._connect() as connection:
             connection.execute('BEGIN IMMEDIATE')
+            plugin_id = _declared_plugin_id(connection, plugin.id)
             row = connection.execute('SELECT declaration FROM plugins WHERE id = ?', (plugin_id,)).fetchone()
             if row is None:
                 return
@@ -545,18 +554,25 @@ class SettingsStore:
             connection.execute('DELETE FROM plugins WHERE id IN (?, ?)', (current_id, stored_id))
             connection.execute('DELETE FROM plugin_requirements WHERE id IN (?, ?)', (current_id, stored_id))
 
-    def approved_sha256(self, path: Path) -> str | None:
-        """The SHA-256 of the file at `path` as `/plugins enable` last approved it, or `None` if it never did."""
-        with self._connect() as connection:
-            row = connection.execute('SELECT sha256 FROM approved_files WHERE path = ?', (str(path),)).fetchone()
-        return row[0] if row else None
+    def approved_sha256(self, path: Path, scope: str | None = None) -> str | None:
+        """The SHA-256 of the file at `path` as `/plugins enable` last approved it for `scope`, or `None` if it never did.
 
-    def approve_files(self, digests: Mapping[Path, str]) -> None:
-        """Remember each file's SHA-256 as approved now, by its absolute path."""
+        A `scope` falls back to the file's unscoped approval, which hook files had before they got their own scope.
+        """
+        keys = (_approved_key(path, scope), str(path))
+        with self._connect() as connection:
+            rows = dict(connection.execute('SELECT path, sha256 FROM approved_files WHERE path IN (?, ?)', keys))
+        return next((rows[key] for key in keys if key in rows), None)
+
+    def approve_files(self, digests: Mapping[Path, str], scope: str | None = None) -> None:
+        """Remember each file's SHA-256 as approved now, by its absolute path and `scope`.
+
+        A `scope`, such as the hooks plugin's, keeps its approvals apart: they never approve a plugin's own file.
+        """
         with self._connect() as connection:
             connection.executemany(
                 'INSERT INTO approved_files VALUES (?, ?) ON CONFLICT(path) DO UPDATE SET sha256 = excluded.sha256',
-                [(str(path), digest) for path, digest in digests.items()],
+                [(_approved_key(path, scope), digest) for path, digest in digests.items()],
             )
 
     def approved_project_settings(self, root: Path) -> dict[str, str]:
@@ -605,6 +621,12 @@ class SettingsStore:
             row = connection.execute('SELECT settings_json FROM model_settings WHERE model = ?', (model,)).fetchone()
         return _JSON_OBJECT.validate_json(row[0]) if row else {}
 
+    def all_model_settings(self) -> dict[str, dict[str, JsonValue]]:
+        """Saved overrides for every model that has any."""
+        with self._connect() as connection:
+            rows = connection.execute('SELECT model, settings_json FROM model_settings ORDER BY model').fetchall()
+        return {model: _JSON_OBJECT.validate_json(settings) for model, settings in rows}
+
     def save_model_settings(self, model: str, settings: dict[str, JsonValue]) -> None:
         """Replace one model's overrides; an empty dict removes the row."""
         with self._connect() as connection:
@@ -621,6 +643,21 @@ class SettingsStore:
     def plugins_dir(self) -> Path:
         """Folder scanned for drop-in plugins, next to the settings database."""
         return self.path.parent / 'plugins'
+
+
+def _declared_plugin_id(connection: sqlite3.Connection, plugin_id: str) -> str:
+    """The row `plugins()` reads for a plugin: its current ID over the legacy alias new rows are stored under."""
+    current_id = canonical_plugin_id(plugin_id)
+    stored_id = _stored_plugin_id(current_id)
+    row = connection.execute('SELECT 1 FROM plugins WHERE id = ?', (current_id,)).fetchone()
+    return current_id if row is not None else stored_id
+
+
+def _model_in_use(connection: sqlite3.Connection, name: str) -> bool:
+    """Whether a saved model preference names `name`."""
+    placeholders = ', '.join('?' * len(MODEL_PREFERENCES))
+    rows = connection.execute(f'SELECT value_json FROM settings WHERE key IN ({placeholders})', MODEL_PREFERENCES)
+    return any(_JSON.validate_json(row[0]) == name for row in rows)
 
 
 def _migrate_logfire_service_name(connection: sqlite3.Connection) -> None:
