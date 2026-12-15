@@ -34,6 +34,7 @@ from pydantic_ai.messages import (
     TextPart,
     UserPromptPart,
 )
+from pydantic_ai.models import Model
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.workspaces import AuthorityWorkspace, LocalWorkspaceBackend, WorkspaceBackend, WorkspaceRef
 from pydantic_ai.workspaces.workspace import workspace_layers
@@ -482,8 +483,10 @@ class Remote(AbstractCapability[None]):
 
     def __init__(self, *, exists: bool = True) -> None:
         self.backend = FakeWorkspace('remote', ref=WorkspaceRef(provider='remote', id='box') if exists else None)
+        self.models: list[Model] = []
 
     def get_workspace(self, ctx: RunContext[None], *, ref: WorkspaceRef | None) -> WorkspaceBackend:
+        self.models.append(ctx.model)
         return self.backend
 
 
@@ -531,18 +534,27 @@ async def test_a_shell_line_makes_no_environment_that_no_run_records(folder: Pat
     assert not (folder / 'ran').exists()
 
 
-async def test_a_shell_line_chooses_the_workspace_on_the_sessions_model(folder: Path, tmp_path: Path) -> None:
-    """An agent with no model of its own is asked on the session's, as its runs are."""
+@pytest.mark.parametrize('resolves', [False, True], ids=['name-core-infers', 'name-pax-resolves'])
+async def test_a_shell_line_chooses_the_workspace_on_the_sessions_model(
+    folder: Path, tmp_path: Path, resolves: bool
+) -> None:
+    """An agent with no model of its own is asked on the session's, as its runs are: the `Model` Pax resolves the
+    session's model name to, or the name itself when Pax leaves it to core."""
     remote = Remote()
+    resolved = TestModel()
     agent = Agent(None, deps_type=type(None), capabilities=[remote])
     shell, _ = bang_shell(load(folder), folder, tmp_path, agent)
     shell.session.agent_folder = folder
     shell.session.model = 'test'
+    if resolves:
+        shell.session.resolve_model = lambda name: resolved
     for line in ('!touch ran', '/exit'):
         shell.send_input(line)
     assert await shell.run() == 'exit'
 
     assert remote.backend.commands == ['touch ran']
+    assert (remote.models[0] is resolved) is resolves
+    assert isinstance(remote.models[0], TestModel)
 
 
 class _OwnRuns(WrapperAgent[None, str]):

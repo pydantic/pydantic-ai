@@ -66,22 +66,30 @@ async def test_the_history_names_the_workspace_and_nothing_of_a_run_happens() ->
     assert hooks.seen == ['for_run', 'before_run']  # A run calls them, so their absence above means something.
 
 
-async def test_a_capability_function_supplies_the_workspace() -> None:
-    """A workspace only a capability function supplies is found, so it isn't mistaken for none."""
+async def test_a_capability_function_supplies_the_workspace_and_sees_what_a_run_gives_it() -> None:
+    """A workspace only a capability function supplies is found, and the function sees the caller's `deps` and the
+    history's `conversation_id`, as in a run, so one keyed on either picks the workspace the run would."""
     capability = WorkspaceCapability()
-    calls: list[str] = []
+    seen: list[tuple[str, str | None]] = []
 
-    def supply(ctx: RunContext[None]) -> AbstractCapability[None]:
-        calls.append('called')
+    def supply(ctx: RunContext[str]) -> AbstractCapability[str]:
+        seen.append((ctx.deps, ctx.conversation_id))
         return capability
 
-    agent = Agent(TestModel())
+    agent = Agent(TestModel(), deps_type=str)
+    history = [
+        ModelRequest(parts=[UserPromptPart('go')], conversation_id='conversation-1'),
+        ModelResponse(parts=[TextPart('done')], conversation_id='conversation-1'),
+    ]
 
-    workspace = await select_workspace_outside_run(agent, capabilities=[supply])
+    workspace = await select_workspace_outside_run(agent, deps='ours', message_history=history, capabilities=[supply])
 
     assert workspace is not None
     assert workspace.backend is capability.backend
-    assert calls == ['called']
+    assert seen == [('ours', 'conversation-1')]
+
+    await agent.run('again', deps='ours', message_history=history, capabilities=[supply])
+    assert seen[1] == seen[0]  # What the next run's capability function sees.
 
 
 async def test_an_agent_without_a_workspace_has_none() -> None:
