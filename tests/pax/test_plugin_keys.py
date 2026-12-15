@@ -374,3 +374,14 @@ async def test_a_storage_failure_while_saving_is_reported_not_offered_as_a_repla
     with pytest.raises(UserError, match='Stored API keys are invalid'):
         await choose_key(name='DEMO_TOKEN', label='Demo token', dialogs=dialogs)
     assert [asked.kind for asked in dialogs.asked] == ['text'], 'no replacement prompt'
+
+
+async def test_a_key_slot_check_runs_off_the_event_loop() -> None:
+    """A plugin's `check` through `KeySlot.choose` runs in a worker thread. Not a VCR test: no provider request runs."""
+    slot = KeySlot('demo', default_name='DEMO_TOKEN', service='Demo', setup='Run /plugins configure demo.')
+    threads: list[threading.Thread] = []
+    reference = await slot.choose(
+        ScriptedDialogs([Type(text='typed-token')]), check=lambda value: threads.append(threading.current_thread())
+    )
+    assert reference == KeyReference(name='DEMO_TOKEN')
+    assert len(threads) == 1 and threads[0] is not threading.main_thread()

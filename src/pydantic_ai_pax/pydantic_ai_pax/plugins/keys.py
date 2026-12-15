@@ -149,7 +149,8 @@ async def choose_key(
 ) -> KeyReference | None:
     """Pick a saved key, or save a new masked value under `name`; `None` means cancelled.
 
-    `check` raises `ValueError` for a value the service would reject, whether picked or typed. Replacing an
+    `check` raises `ValueError` for a value the service would reject, whether picked or typed. It runs in a worker
+    thread, so it must be a blocking, thread-safe callable, and it is abandoned if the user cancels. Replacing an
     existing `name` asks first, because every plugin and connection naming that key would change with it.
     """
     return await pick_key(name=name, label=label, dialogs=dialogs, check=check) or None
