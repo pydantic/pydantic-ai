@@ -21,7 +21,7 @@ from pydantic_ai.messages import (
     ModelSource,
     UserPromptPart,
 )
-from pydantic_ai_harness.guardrails._capability import is_input_block
+from pydantic_ai_harness.guardrails._capability import InputBlocked
 
 if TYPE_CHECKING:
     from pydantic_ai._instructions import AgentInstructions
@@ -86,6 +86,14 @@ def parent_message(text: str) -> ParentMessagePart:
     return ParentMessagePart(content=text, source=_DELEGATING_AGENT)
 
 
+_INPUT_BLOCKED_KEY = 'input_guardrail'
+"""Key on the `metadata` of the refusal that ends a sub-agent's run on a task an `InputGuardrail` blocked.
+
+It lets a run resuming from that history tell the task before it was refused from the guard's verdict, as recorded in
+the history, without running the guard again. Only sub-agent runs record it: other `InputGuardrail` refusals are left
+as the guard made them.
+"""
+
 BLOCKED_TASK_NOTE = 'An earlier task I sent you was blocked by a guardrail, so it is left out.'
 """What a sub-agent reads, as the delegating agent's message, in place of a task or message an input guardrail blocked."""
 
@@ -98,8 +106,13 @@ def drop_blocked_tasks(messages: list[ModelMessage]) -> None:
     system prompts, are kept. A request already holding only the note is left as it is.
     """
     for index, (request, response) in enumerate(pairwise(list(messages))):
-        if isinstance(request, ModelRequest) and isinstance(response, ModelResponse) and is_input_block(response):
+        if isinstance(request, ModelRequest) and isinstance(response, ModelResponse) and _is_input_block(response):
             messages[index] = _with_note(request)
+
+
+def _is_input_block(response: ModelResponse) -> bool:
+    """Whether `response` is the refusal a sub-agent's run recorded for a task its `InputGuardrail` blocked."""
+    return (response.metadata or {}).get(_INPUT_BLOCKED_KEY) == 'blocked'
 
 
 def _with_note(request: ModelRequest) -> ModelRequest:
@@ -190,7 +203,9 @@ class DelegatedTask(AbstractCapability[Any]):
         except SkipModelRequest as skip:
             # An input guardrail, which sits innermost, blocked this request: it is already in history, and loses its
             # task now, however the run is driven, as a streamed run can end on the refusal without another node.
-            if is_input_block(skip.response):
+            if isinstance(skip, InputBlocked):
+                # The marker is recorded on the refusal here, so only a sub-agent's run carries it in history.
+                skip.response.metadata = {**(skip.response.metadata or {}), _INPUT_BLOCKED_KEY: 'blocked'}
                 request = ctx.messages[-1]
                 assert isinstance(request, ModelRequest), 'a request is recorded before its hooks run'
                 ctx.messages[-1] = _with_note(request)

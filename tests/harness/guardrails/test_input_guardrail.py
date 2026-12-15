@@ -341,6 +341,16 @@ class TestInputGuardrail:
 
         assert result.output == 'Request blocked by input guardrail.'
 
+    async def test_block_leaves_the_refusal_response_unmarked(self):
+        agent = Agent(
+            TestModel(custom_output_text='would be model output'),
+            capabilities=[InputGuardrail(guard=lambda _: GuardrailResult.block('nope'))],
+        )
+        refusal = (await agent.run('hello')).all_messages()[-1]
+
+        assert isinstance(refusal, ModelResponse)
+        assert refusal.metadata is None
+
     async def test_block_with_custom_message(self):
         agent = Agent(
             TestModel(custom_output_text='would be model output'),
