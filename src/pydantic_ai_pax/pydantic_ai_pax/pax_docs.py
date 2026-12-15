@@ -75,6 +75,7 @@ _HARNESS_DOCS = (
     'notion',
     'opensandbox_sandbox',
     'ordinal',
+    'peers',
     'permissions',
     'plan_mode',
     'planning',
