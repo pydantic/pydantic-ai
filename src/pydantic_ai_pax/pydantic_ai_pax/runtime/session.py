@@ -1085,6 +1085,29 @@ def workspace_path_authority(
     return {**granted, **lowered} or None
 
 
+async def enter_run_folder(
+    folder: str,
+    authority: Authority,
+    *,
+    global_files: Sequence[str],
+    untrusted: Callable[[], Sequence[str]],
+    trust: WorkspaceTrust | None,
+    resolve_trust: Callable[[Path], Awaitable[WorkspaceTrust]] | None = None,
+    working_dir: str | Path | None = None,
+) -> dict[str, Authority] | None:
+    """Compute `folder`'s `workspace_path_authority` off the event loop, then `set_folder_authority` with it; return it.
+
+    It is computed in `working_dir`, by default `folder`.
+    """
+    path_authority = await to_thread.run_sync(
+        lambda: workspace_path_authority(
+            global_files, untrusted(), working_dir=working_dir or folder, authority=authority
+        )
+    )
+    set_folder_authority(folder, authority, path_authority, trust=trust, resolve_trust=resolve_trust)
+    return path_authority
+
+
 def local_workspace(
     configured: Sequence[AgentCapability[DepsT]],
     directory: str | Path,
@@ -2514,11 +2537,12 @@ class Session(Generic[DepsT, OutputT]):
                 )
             )
 
-        session_paths = await path_authority_in(self.workspace)
-        set_folder_authority(
+        untrusted = self.untrusted_paths()
+        session_paths = await enter_run_folder(
             self.workspace,
             authority,
-            session_paths,
+            global_files=self.global_instruction_files(),
+            untrusted=lambda: untrusted,
             trust=self.trust or self.folder_trust,
             resolve_trust=self.resolve_trust,
         )
