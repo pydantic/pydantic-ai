@@ -590,7 +590,7 @@ How a managed child (`task_control`, `forward_usage=True`) is held to the parent
 | Engine | How a managed child's tool-call budget is enforced |
 | --- | --- |
 | None, or DBOS | The child shares the parent's usage, including the tool calls in flight, so the tree stays within the shared limit. |
-| Temporal | Each child runs in its own durable unit on a copy of the parent's usage as of its start, and the parent counts its calls when it returns. The shared limit can be exceeded by up to the number of concurrently running children times the limit remaining at their start, and a child stopped by the limit returns none of its calls to the parent ([#18168](https://github.com/pydantic/pydantic-ai/issues/18168)). |
+| Temporal | Each child runs in its own child workflow, so the shared tool-call limit is checked per child: concurrent children can together exceed it by up to the number of children times the limit remaining when they start, and a child stopped by the limit reports none of its usage to the parent ([#18168](https://github.com/pydantic/pydantic-ai/issues/18168)). |
 | Prefect | No managed children: Prefect refuses `task_control`, and each unmanaged child counts its own usage. |
 
 ### Delegates as child workflows
