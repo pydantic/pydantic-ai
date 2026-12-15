@@ -3882,7 +3882,10 @@ def test_speech_part_content():
 
 
 def test_speech_part_source_follows_its_speaker():
-    """What the user said carries the user's authority; what the assistant said is the model's own words."""
+    """What the user said carries the user's authority; what the assistant said is the model's own words.
+
+    Not a VCR test: a part's `source` is read locally, and no request records it.
+    """
     user, assistant = SpeechPart(speaker='user', transcript='Hi'), SpeechPart(speaker='assistant', transcript='Hello')
 
     assert user.source == UserSource()
