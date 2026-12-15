@@ -441,8 +441,9 @@ class Permissions(AbstractCapability[AgentDepsT]):
             return False
         if not await self.review(ctx, replace(call, args=args)):
             return False
-        unchanged = self._modes(ctx) == (person, ceiling)
-        return unchanged and (await self._decide(ctx, person, ceiling, tool_def=tool_def, args=args)).review
+        # Read the modes last: they may change while the review or this decision awaits.
+        decided = await self._decide(ctx, person, ceiling, tool_def=tool_def, args=args)
+        return decided.review and self._modes(ctx) == (person, ceiling)
 
     def _settle(self, ctx: RunContext[AgentDepsT], tool_name: str, decision: _Decision) -> _Decision:
         """Allow a call asked about that was approved, remembering it if asked to, or was remembered before."""
