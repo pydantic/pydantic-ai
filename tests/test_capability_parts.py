@@ -816,20 +816,18 @@ def test_envelope_field_cannot_be_an_attribute() -> None:
 
 
 @dataclass(kw_only=True)
-class BoardStatePart(
-    DataCapabilityPart[str], namespace='test_parts', tag='board_state', keep_latest=('board', 'column')
-):
+class BoardPart(DataCapabilityPart[str], namespace='test_parts', tag='board', keep_latest=('board', 'column')):
     board: str
     column: int
 
 
 def test_keep_latest_is_stamped_on_each_part_and_inherited() -> None:
     @dataclass(kw_only=True)
-    class ArchivedBoardStatePart(BoardStatePart, name='archived_board_state'):
+    class ArchivedBoardPart(BoardPart, name='archived_board'):
         pass
 
     @dataclass(kw_only=True, slots=True)
-    class SlottedStatePart(DataCapabilityPart, namespace='test_slots', tag='slotted_state', keep_latest=()):
+    class SlottedSurvivorPart(DataCapabilityPart, namespace='test_slots', tag='slotted_survivor', keep_latest=()):
         pass
 
     @dataclass(kw_only=True)
@@ -837,9 +835,9 @@ def test_keep_latest_is_stamped_on_each_part_and_inherited() -> None:
         pass
 
     expected = CapabilityPartSurvival(keep_latest=('board', 'column'))
-    assert BoardStatePart(content='x', source=OperatorSource(), board='b', column=1).survival == expected
-    assert ArchivedBoardStatePart(content='x', source=OperatorSource(), board='b', column=1).survival == expected
-    assert SlottedStatePart(content='x', source=OperatorSource()).survival == CapabilityPartSurvival(keep_latest=())
+    assert BoardPart(content='x', source=OperatorSource(), board='b', column=1).survival == expected
+    assert ArchivedBoardPart(content='x', source=OperatorSource(), board='b', column=1).survival == expected
+    assert SlottedSurvivorPart(content='x', source=OperatorSource()).survival == CapabilityPartSurvival(keep_latest=())
     assert LatestNudgePart(content='Be brief.', source=OperatorSource()).survival == CapabilityPartSurvival(
         keep_latest=()
     )
@@ -849,14 +847,14 @@ def test_keep_latest_is_stamped_on_each_part_and_inherited() -> None:
 
 
 def test_keep_latest_round_trips_with_the_part_whether_or_not_its_kind_is_imported() -> None:
-    part = BoardStatePart(content='Two cards.', source=OperatorSource(), board='b', column=1)
+    part = BoardPart(content='Two cards.', source=OperatorSource(), board='b', column=1)
     messages: list[ModelMessage] = [ModelRequest(parts=[part])]
     dumped = ModelMessagesTypeAdapter.dump_python(messages, mode='json')
     assert dumped[0]['parts'][0]['survival'] == {'keep_latest': ['board', 'column']}
     assert ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json(messages)) == messages
 
-    dumped[0]['parts'][0]['kind'] = 'elsewhere.board_state'
-    with pytest.warns(UserWarning, match="Unknown capability part kind 'elsewhere.board_state'"):
+    dumped[0]['parts'][0]['kind'] = 'elsewhere.board'
+    with pytest.warns(UserWarning, match="Unknown capability part kind 'elsewhere.board'"):
         loaded = ModelMessagesTypeAdapter.validate_python(dumped)
     unknown = loaded[0].parts[0]
     assert isinstance(unknown, UnknownCapabilityPart)
