@@ -578,7 +578,7 @@ class RunInstrumentation:
             # span the context carries. Only the stored one: a durable unit's context can't look the run up.
             run_span = self._ctx._run_span  # pyright: ignore[reportPrivateUsage]
             parent = (
-                set_span_in_context(NonRecordingSpan(run_span.span_context()))
+                self._parent_context(run_span)
                 if run_span is not None and not get_current_span().get_span_context().is_valid
                 else None
             )
