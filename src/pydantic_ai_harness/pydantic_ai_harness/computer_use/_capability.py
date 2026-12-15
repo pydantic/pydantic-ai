@@ -489,7 +489,11 @@ class ComputerUse(AbstractCapability[AgentDepsT]):
     """
 
     id: str | None = 'computer_use'
-    """The capability's fixed ID. An agent controls one screen, so it has one `ComputerUse`."""
+    """The capability's fixed ID. An agent controls one screen, so it has one `ComputerUse`.
+
+    It also makes the `shell` instruction block addressable, so a change to it is appended to the history. Without
+    one, core can't append changes to the block and rewrites the instructions instead.
+    """
 
     description: str | None = (
         'See and control the screen of the computer you work on. Load it when the work needs the screen: using a '
