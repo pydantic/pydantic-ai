@@ -50,7 +50,7 @@ class PydanticAIDocsPlugin(Plugin[NoSettings, DepsT]):
 
     async def docs(self) -> PydanticAIDocs[DepsT]:
         """Harness `PydanticAIDocs` on the session's checkout now, as its folder can change (`/new` under `pax --web`)."""
-        local = await to_thread.run_sync(local_docs, self.host.workspace)
+        local = await to_thread.run_sync(local_docs, self.host.directory)
         return PydanticAIDocs[DepsT](local_docs_path=local, defer_loading=True, description=DESCRIPTION)
 
 

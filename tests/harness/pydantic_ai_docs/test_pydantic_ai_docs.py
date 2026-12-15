@@ -185,12 +185,16 @@ class TestPydanticAIDocsToolset:
 
         assert result == '# Agent remote'
 
-    @pytest.mark.parametrize('link', ['hooks.md', 'model_aliases/aliases.json'])
+    @pytest.mark.parametrize(
+        ('link', 'expected'),
+        [('hooks.md', '{}'), ('model_aliases/aliases.json', '# Hooks local {{ openai:best }}')],
+        ids=['page', 'aliases'],
+    )
     async def test_a_local_page_linking_outside_the_checkout_is_fetched_instead(
-        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, link: str
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, link: str, expected: str
     ) -> None:
         # Valid as either a page or the alias file.
-        _install_fake_httpx(monkeypatch, text='{}')
+        requested = _install_fake_httpx(monkeypatch, text='{}')
         secret = tmp_path / 'secret'
         secret.write_text('{"openai:best": "openai:hunter2"}', encoding='utf-8')
         docs = tmp_path / 'repo' / 'docs'
@@ -204,7 +208,8 @@ class TestPydanticAIDocsToolset:
 
         result = await _call_docs_tool(toolset, workspace, 'read_pyai_docs', topic=PydanticAIDocsTopic.hooks)
 
-        assert 'hunter2' not in result
+        assert result == expected
+        assert [url.rpartition('/docs/')[2] for url in requested] == [link]
 
     async def test_remote_error_without_local_checkout(self, monkeypatch: pytest.MonkeyPatch) -> None:
         _install_fake_httpx(monkeypatch, error=httpx2.ConnectError('boom'))

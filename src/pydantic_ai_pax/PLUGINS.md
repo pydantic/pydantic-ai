@@ -3288,7 +3288,7 @@ Where the pages come from is decided at the start of each run:
   GitHub at the tag of the installed `pydantic_ai` release, which needs network
   access.
 
-A page the local `docs/` lacks, or that a [sandbox](docs/reference.md#sandboxes-sandbox)
+A page the local `docs/` lacks, or that a [sandbox](docs/reference.md#sandboxes-workspace)
 conversation cannot see, is fetched from GitHub the same way. Pages reach the
 model as tool output, the same as a file `read_file` returns, whether or not you
 [trust the folder](docs/reference.md#folder-trust); the tool's instructions are
