@@ -6,7 +6,7 @@ Browser sign-ins go through `pydantic_ai_pax.plugins.sign_in`.
 
 import asyncio
 import concurrent.futures
-from collections.abc import Callable, Coroutine
+from collections.abc import Callable, Coroutine, Sequence
 from dataclasses import dataclass, field
 from typing import ClassVar, TypeVar
 
@@ -24,7 +24,7 @@ from pydantic_ai_pax.config.api_keys import (
 )
 from pydantic_ai_pax.config.credential_store import PLUGIN_KEY_PREFIX, load_credentials
 from pydantic_ai_pax.pkce import PKCESignIn, finish_write
-from pydantic_ai_pax.plugins.menus import Dialogs
+from pydantic_ai_pax.plugins.menus import Action, Dialogs
 from pydantic_ai_pax.plugins.sign_in import wait_for_sign_in
 from pydantic_ai_pax.ui.menus.key_picker import pick_key
 from pydantic_ai_pax.ui.menus.menu_worker import worker_stopping
@@ -101,6 +101,33 @@ class KeySlot:
             return None
         await finish_write(asyncio.to_thread(self.save, reference))
         return reference
+
+    def pick_action(
+        self,
+        *,
+        label: str,
+        chosen: Callable[[KeyReference], str],
+        unchanged: Sequence[str] = (),
+        check: Callable[[str], None] = lambda value: None,
+    ) -> Action:
+        """A settings menu action running `choose`: `[chosen(reference)]`, `unchanged` when cancelled, or the error."""
+
+        async def pick(dialogs: Dialogs) -> list[str]:
+            try:
+                reference = await self.choose(dialogs, label=label, check=check)
+            except (ValueError, UserError) as exc:  # Rejected by `check`, or deleted from `/keys` since it was picked.
+                return [str(exc)]
+            return list(unchanged) if reference is None else [chosen(reference)]
+
+        return pick
+
+    def display(self, *, unset: str, invalid: str = '(invalid; choose again)') -> str:
+        """The chosen key's name for a settings menu row, `unset` when none is chosen, `invalid` when unreadable. Blocking."""
+        try:
+            reference = self.load()
+        except UserError:
+            return invalid
+        return unset if reference is None else reference.name
 
     def note(self, *, unset: str = '') -> str:
         """Short status note for a settings menu `FieldRow`: `unset` when none chosen, empty when present in `/keys`. Blocking."""

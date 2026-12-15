@@ -1417,7 +1417,7 @@ settings using the former import paths are redirected to the new modules.
 | `coder` | `pydantic_ai_pax.builtin_plugins.coder` | `{"unrestricted_filesystem": true, "repo_context": false, "sub_agents": false, "agent_folders": ["agents"]}` | the file and shell tools, task delegation and disk agents, Agent Skills with a `/command` each, and repo-scoped `search_conversation_history` recall over saved sessions; `pax`'s own agent turns on `sub_agents` |
 | `ask_user` | `pydantic_ai_pax.builtin_plugins.ask_user_menu` | `{}` | the `ask_user_question` tool: multiple-choice questions answered from the terminal |
 | `cdp_browser` (off until enabled) | `pydantic_ai_pax.builtin_plugins.cdp_browser` | `{}` | deferred harness `CDPBrowser` (`browser_cdp` tool): drives a local Chrome or Chromium tab with raw DevTools Protocol commands; starts no browser until loaded and used, then keeps one for the session (delegated tasks share its tab, one command at a time); uploads files from the workspace, and asks first, in any mode, for a file outside it; reports a clear error on load if Chrome is missing; enable with `/plugins enable cdp_browser` or configure with `/plugins configure cdp_browser` |
-| `repo_context` | `pydantic_ai_pax.builtin_plugins.repo_context` | `{}` | reads the instruction files (`AGENTS.override.md`, else `AGENTS.md`, else `CLAUDE.md`) of the launch directory and its ancestors into the instructions, and a subdirectory's as the agent works there |
+| `repo_context` | `pydantic_ai_pax.builtin_plugins.repo_context` | `{}` | reads the instruction files (`AGENTS.override.md`, else `AGENTS.md`, else `CLAUDE.md`, else `.claude/CLAUDE.md`) of the launch directory and its ancestors into the instructions, and a subdirectory's as the agent works there |
 | `current_time` | `pydantic_ai_pax.builtin_plugins.current_time` | `{}` | harness `AnnounceCurrentTime` in this machine's time zone: today's date, appended to the history when it changes |
 | `label_cross_model_history` | `pydantic_ai_pax.builtin_plugins.label_cross_model_history` | `{}` | harness [`LabelCrossModelHistory`](../../docs/harness/label-cross-model-history.md): once the conversation has answers from another model, as after `/model` or importing a Claude Code or Codex session, tells the model they are not its own; the same model on another account counts as the same |
 | `refinement` | `pydantic_ai_pax.builtin_plugins.refinement` | `{}` | `/refine` (review and revise the last answer) and `/reflect` (propose `AGENTS.md`, skill, hook, or plugin edits from session and repo-history friction) |
@@ -1711,7 +1711,7 @@ Saved settings that need features absent from this build use defaults; see
 
 `repo_context` wraps harness `RepoContext` with the launch directory as the
 workspace and the filenames Codex and Claude Code read: one instruction file per directory,
-the first of `AGENTS.override.md`, `AGENTS.md`, and `CLAUDE.md`. In a trusted folder, where it loads the
+the first of `AGENTS.override.md`, `AGENTS.md`, `CLAUDE.md`, and `.claude/CLAUDE.md`. In a trusted folder, where it loads the
 working directory's file, it also tells the model the files are already in its context (and, with
 `nested_traversal` on and `nested_inject` set to `contents`, that a subdirectory's are added when it
 works there), as `Coder` does for the `RepoContext` it bundles. Its settings:
@@ -3131,7 +3131,8 @@ cloud metadata address `169.254.169.254`, `localhost`, and the RFC 1918 ranges,
 also when a hostname resolves to one; so are `file:` URLs. By default, this also
 means the browser cannot open a local development server (see
 `block_private_addresses` below). `allowed_domains`
-narrows it further, to the sites you list and their subdomains:
+narrows it further, to the sites you list and their subdomains (name at least one;
+leave it unset to allow every public host):
 
 ```text
 /plugins add browser pydantic_ai_pax.builtin_plugins.browser '{"allowed_domains": ["example.com"]}'

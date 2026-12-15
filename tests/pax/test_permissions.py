@@ -658,6 +658,7 @@ async def test_a_reviewer_that_says_safe_still_asks(tmp_path: Path, config_home:
         'pydantic-ai-pax config reset model',
         'uvx pydantic-clai2 plugins add x',
         'pax sessions send abc12345 hi',
+        'pax sessions prune --older-than 30',
         'git config core.hooksPath /tmp/hooks',
         'git -c alias.cfg=config cfg core.hooksPath hooks',
         "git -c 'alias.cfg=!git config core.hooksPath hooks' cfg",

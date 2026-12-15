@@ -386,8 +386,8 @@ def gateway_openai_ws_cassette(
 ) -> Iterator[tuple[Provider[Any], RealtimeCassette]]:
     """An OpenAI realtime provider that routes through the Pydantic AI Gateway, cassette-backed.
 
-    The gateway relays OpenAI's realtime WebSocket verbatim, so the same OpenAI transport (and its
-    `websockets` reference) is patched; only the provider's base URL and bearer key differ. Recording
+    The gateway relays OpenAI's realtime WebSocket verbatim, so the same `RealtimeConnect` dial
+    is patched; only the provider's base URL and bearer key differ. Recording
     needs a real `PYDANTIC_AI_GATEWAY_API_KEY`; offline replay never dials, so a placeholder is enough.
     """
     if not (gateway_imports_successful() and openai_imports_successful()):  # pragma: no cover

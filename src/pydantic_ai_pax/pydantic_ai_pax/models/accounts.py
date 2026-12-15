@@ -21,12 +21,9 @@ from pydantic_ai_pax.config.api_keys import (
 )
 from pydantic_ai_pax.config.credential_store import has_credentials, load_credentials, profile_accounts
 from pydantic_ai_pax.config.settings_store import SettingsStore, StoredAccount
-from pydantic_ai_pax.models import CONNECTIONS, DEPRECATED_CONNECTIONS, hosted
+from pydantic_ai_pax.models import CONNECTIONS, DEPRECATED_CONNECTIONS, LOGINS, hosted
 from pydantic_ai_pax.models.profiles import ALL, DEFAULT, account, parse_model, provider_of, with_profile
 from pydantic_ai_pax.plugins import PluginLogin
-
-SUBSCRIPTIONS = ('openai-codex', 'github-copilot')
-"""Sign-ins Pax ships, whose default account is a browser or device login."""
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -103,13 +100,13 @@ def _environment(row: StoredAccount) -> bool:
     from pydantic_ai_pax.models.key_profiles import key_variables
     from pydantic_ai_pax.models.model_catalog import runnable_providers
 
-    if row.profile is not None or row.provider in (*SUBSCRIPTIONS, *CONNECTIONS):
+    if row.profile is not None or row.provider in (*LOGINS, *CONNECTIONS):
         return False
     return row.provider in runnable_providers() and any(os.environ.get(name) for name in key_variables(row.provider))
 
 
 def _found() -> list[tuple[str, str | None]]:
-    defaults = (*SUBSCRIPTIONS, *CONNECTIONS, *hosted.ENDPOINTS)
+    defaults = (*LOGINS, *CONNECTIONS, *hosted.ENDPOINTS)
     found: list[tuple[str, str | None]] = [
         (provider, None) for provider in defaults if has_credentials(account=provider)
     ]
@@ -226,7 +223,7 @@ class LoginChoice:
 
 def login_choices(plugins: Mapping[str, PluginLogin]) -> list[LoginChoice]:
     """Sign-ins first, then connections, then providers that take an API key."""
-    choices = [LoginChoice(login=name, provider=name, kind='subscription', profiles=True) for name in SUBSCRIPTIONS]
+    choices = [LoginChoice(login=name, provider=name, kind='subscription', profiles=True) for name in LOGINS]
     for name, plugin in sorted(plugins.items()):
         choices.append(
             LoginChoice(

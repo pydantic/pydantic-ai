@@ -20,13 +20,14 @@ from pydantic_ai_pax.config import api_keys
 from pydantic_ai_pax.config.api_keys import KeyReference
 from pydantic_ai_pax.config.credential_store import save_credentials
 from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.models import compatible
+from pydantic_ai_pax.models import compatible, connections
+from pydantic_ai_pax.models.connections import save_token_connection
 from pydantic_ai_pax.ui.menus.model_menu import ModelSettingsSource, open_add_model_menu
 from tests.pax.dialog_script import Type, script_command_dialogs
 from tests.pax.menu_script import QUIET, make_context
 
 
-def first(names: list[str], provider: str) -> str:
+def first(names: list[str], *, label: str) -> str:
     return names[0]
 
 
@@ -66,9 +67,11 @@ def test_url_and_credentials() -> None:
             compatible.api_url(url)
     with pytest.raises(UserError, match='Connect first'):
         compatible.model('openai-compatible:test')
-    compatible.save_connection(compatible.Connection(url='http://localhost:8000', token=SecretStr('test-token')))
+    save_token_connection(
+        compatible.Connection(url='http://localhost:8000', token=SecretStr('test-token')), account='openai-compatible'
+    )
     assert compatible.model('openai-compatible:my/model').model_name == 'my/model'
-    compatible.save_connection(compatible.Connection(url='http://localhost:8000'))
+    save_token_connection(compatible.Connection(url='http://localhost:8000'), account='openai-compatible')
     assert compatible.model('openai-compatible:anonymous').model_name == 'anonymous'
 
 
@@ -89,10 +92,10 @@ async def test_connect(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome:
     monkeypatch.setattr(compatible, 'PromptSession', Prompt)
     monkeypatch.setattr(compatible, 'discover', discovery)
 
-    def choose(names: list[str], provider: str) -> str | None:
+    def choose(names: list[str], *, label: str) -> str | None:
         return None if outcome == 'cancel' else names[0]
 
-    monkeypatch.setattr(compatible, 'choose', choose)
+    monkeypatch.setattr(connections, 'choose_discovered_model', choose)
     result = await compatible.connect(context, 'openai-compatible')
     assert result == ('Saved model. Applied.' if outcome == 'ok' else 'Connection cancelled.')
     assert [asked.secret for asked in dialogs.asked] == ([] if outcome == 'eof' else [True])
@@ -107,12 +110,12 @@ async def test_connect(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome:
 async def test_saved_connection(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, action: str | None) -> None:
     context, _ = make_context(tmp_path)
     connection = compatible.Connection(url='http://localhost:8000', token=SecretStr('test'))
-    compatible.save_connection(connection)
+    save_token_connection(connection, account='openai-compatible')
 
     def pick(provider: str) -> str | None:
         return action
 
-    monkeypatch.setattr(compatible, 'connection_action', pick)
+    monkeypatch.setattr(connections, 'connection_action', pick)
 
     async def prompt(provider: str) -> compatible.Connection:
         assert action == 'configure'
@@ -124,7 +127,7 @@ async def test_saved_connection(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 
     monkeypatch.setattr(compatible, 'prompt_connection', prompt)
     monkeypatch.setattr(compatible, 'discover', discovery)
-    monkeypatch.setattr(compatible, 'choose', first)
+    monkeypatch.setattr(connections, 'choose_discovered_model', first)
     assert await compatible.connect(context, 'openai-compatible') == (
         'Connection cancelled.' if action is None else 'Saved model. Applied.'
     )
@@ -132,7 +135,7 @@ async def test_saved_connection(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 
 async def test_provider_menu_connection(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     context, _ = make_context(tmp_path)
-    keys = iter([*'openai-com', 'enter', *'anthropic-com', 'enter'])
+    keys = iter(['/', *'openai-com', 'enter', '/', *'anthropic-com', 'enter'])
     monkeypatch.setattr('pydantic_ai_pax.ui.menus.model_menu.menu_key', lambda: next(keys))
     results = iter(['Connection cancelled.', 'Saved model. Applied.'])
     providers: list[str] = []
@@ -152,7 +155,8 @@ async def test_corrupt_connection_recovery(tmp_path: Path, monkeypatch: pytest.M
     def invalid(*, account: str) -> str:
         return 'invalid'
 
-    monkeypatch.setattr(compatible, 'load_credentials', invalid)
+    for module in (compatible, connections):
+        monkeypatch.setattr(module, 'load_credentials', invalid)
     with pytest.raises(UserError, match='Stored connection'):
         compatible.model('openai-compatible:test')
 
@@ -192,7 +196,9 @@ def gateway_model(
     monkeypatch: pytest.MonkeyPatch, statuses: list[int], delays: list[float], headers: dict[str, str] | None = None
 ) -> OpenAIChatModel:
     """The saved connection's client, answering with `statuses` in turn and recording backoff without sleeping."""
-    compatible.save_connection(compatible.Connection(url='http://localhost:8000', token=SecretStr('test-token')))
+    save_token_connection(
+        compatible.Connection(url='http://localhost:8000', token=SecretStr('test-token')), account='openai-compatible'
+    )
     calculate = compatible.RetryingClient._calculate_retry_timeout  # pyright: ignore[reportPrivateUsage]
 
     def no_wait(self: compatible.RetryingClient, *args: object, **kwargs: object) -> float:
@@ -249,7 +255,7 @@ async def test_403_retries_are_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
 
 async def test_provider_owns_its_http_client() -> None:
     """Checks the client lifecycle, without sending a request."""
-    compatible.save_connection(compatible.Connection(url='http://localhost:8000'))
+    save_token_connection(compatible.Connection(url='http://localhost:8000'), account='openai-compatible')
     model = compatible.model('openai-compatible:my/model')
     async with model:
         pass
@@ -306,7 +312,7 @@ async def test_connect_defaults_the_context_window_from_the_server(
 
     monkeypatch.setattr(compatible, 'prompt_connection', prompt)
     monkeypatch.setattr(compatible, 'discover', discovery)
-    monkeypatch.setattr(compatible, 'choose', first)
+    monkeypatch.setattr(connections, 'choose_discovered_model', first)
     assert await compatible.connect(context, 'openai-compatible') == 'Saved model. Applied.'
     assert context.store.model_settings('openai-compatible:my/model').get('context_window') == expected
     source = ModelSettingsSource(context.store, 'openai-compatible:my/model')
@@ -340,9 +346,9 @@ async def test_saved_vllm_connection_keeps_working_and_migrates(
     def browse(provider: str) -> str:
         return 'browse'
 
-    monkeypatch.setattr(compatible, 'connection_action', browse)
+    monkeypatch.setattr(connections, 'connection_action', browse)
     monkeypatch.setattr(compatible, 'discover', discovery)
-    monkeypatch.setattr(compatible, 'choose', first)
+    monkeypatch.setattr(connections, 'choose_discovered_model', first)
     assert await compatible.connect(context, 'openai-compatible') == 'Saved model. Applied.'
     assert context.settings.model == 'openai-compatible:my/model'
     migrated = compatible.model('openai-compatible:my/model')
@@ -375,7 +381,7 @@ def test_anthropic_model(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv('ANTHROPIC_API_KEY', 'never-sent')
     with pytest.raises(UserError, match='Connect first through /model add > anthropic-compatible'):
         compatible.model('anthropic-compatible:glm-5.3')
-    compatible.save_connection(compatible.Connection(url='http://localhost:8000'), account='anthropic-compatible')
+    save_token_connection(compatible.Connection(url='http://localhost:8000'), account='anthropic-compatible')
     built = compatible.model('anthropic-compatible:glm-5.3')
     assert isinstance(built, AnthropicModel)
     assert isinstance(built.client, AsyncAnthropic)
@@ -396,7 +402,7 @@ def test_anthropic_model(monkeypatch: pytest.MonkeyPatch) -> None:
 @pytest.mark.usefixtures('allow_model_requests')
 async def test_anthropic_compatible_thinking_stays_off_anthropic(recorded_on: str, *, replayed: bool) -> None:
     """Signed thinking from a compatible server is not sent to Anthropic, unlike Anthropic's own."""
-    compatible.save_connection(compatible.Connection(url='http://localhost:8000'), account='anthropic-compatible')
+    save_token_connection(compatible.Connection(url='http://localhost:8000'), account='anthropic-compatible')
     server = compatible.model('anthropic-compatible:glm-5.3')
     assert (server.system, server.canonical_system) == ('anthropic-compatible', 'anthropic-compatible')
     system = server.system if recorded_on != 'anthropic' else 'anthropic'

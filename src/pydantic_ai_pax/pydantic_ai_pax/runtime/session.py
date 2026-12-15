@@ -457,6 +457,12 @@ class ConversationWorkspace(AbstractCapability[DepsT]):
         """Whether the workspace of a run continuing `messages` comes from this capability."""
         return False
 
+    async def attach(self, messages: Sequence[ModelMessage]) -> None:
+        """Attach the workspace of a run continuing `messages` before the run asks `get_workspace`, which can't do I/O.
+
+        Pax awaits it before each run and `!` line while `supplies` is true; an error fails the run or line.
+        """
+
     def shell_line_workspace(self, messages: Sequence[ModelMessage]) -> 'ShellLineWorkspace | None':
         """Where a `!command` line typed in a conversation continuing `messages` runs, while `supplies` is true.
 
@@ -513,6 +519,16 @@ def shell_line_workspace(
         if supplier.supplies(messages):
             return supplier.shell_line_workspace(messages)
     return None
+
+
+async def attach_conversation_workspace(
+    plugins: Sequence[AgentCapability[DepsT]], messages: Sequence[ModelMessage]
+) -> None:
+    """Await `attach` on the `ConversationWorkspace` supplying the workspace of a run or `!` line over `messages`."""
+    for supplier in _conversation_workspaces(plugins):
+        if supplier.supplies(messages):
+            await supplier.attach(messages)
+            return
 
 
 def unreachable_workspace(
@@ -1083,6 +1099,29 @@ def workspace_path_authority(
         if not ((resolved := _resolved(Path(path))) and any(resolved.is_relative_to(cap) for cap in caps))
     }
     return {**granted, **lowered} or None
+
+
+async def enter_run_folder(
+    folder: str,
+    authority: Authority,
+    *,
+    global_files: Sequence[str],
+    untrusted: Callable[[], Sequence[str]],
+    trust: WorkspaceTrust | None,
+    resolve_trust: Callable[[Path], Awaitable[WorkspaceTrust]] | None = None,
+    working_dir: str | Path | None = None,
+) -> dict[str, Authority] | None:
+    """Compute `folder`'s `workspace_path_authority` off the event loop, then `set_folder_authority` with it; return it.
+
+    It is computed in `working_dir`, by default `folder`.
+    """
+    path_authority = await to_thread.run_sync(
+        lambda: workspace_path_authority(
+            global_files, untrusted(), working_dir=working_dir or folder, authority=authority
+        )
+    )
+    set_folder_authority(folder, authority, path_authority, trust=trust, resolve_trust=resolve_trust)
+    return path_authority
 
 
 def local_workspace(
@@ -2496,12 +2535,15 @@ class Session(Generic[DepsT, OutputT]):
     async def _add_local_workspace(self, capabilities: list[AgentCapability[DepsT]]) -> bool:
         """Add Pax's `LocalWorkspace` to a run's `capabilities` unless a configured one supplies it; whether it did.
 
+        A `ConversationWorkspace` that supplies the run's workspace is awaited to `attach` it first.
+
         The agent's own `LocalWorkspace` in the folder Pax picked gets the same setup (`agent_workspace`). With
         `agent_folder` set (`--agent`), Pax adds none of its own and returns `False`. It reads `trust` once: its
         authority goes to the run's `folder_authority`, the agent's own workspace and Pax's.
         """
         configured = self.configured_capabilities
         authority = self._authority()
+        await attach_conversation_workspace(configured, self._messages)
 
         async def path_authority_in(working_dir: Path | str) -> dict[str, Authority] | None:
             return await to_thread.run_sync(
@@ -2514,11 +2556,12 @@ class Session(Generic[DepsT, OutputT]):
                 )
             )
 
-        session_paths = await path_authority_in(self.workspace)
-        set_folder_authority(
+        untrusted = self.untrusted_paths()
+        session_paths = await enter_run_folder(
             self.workspace,
             authority,
-            session_paths,
+            global_files=self.global_instruction_files(),
+            untrusted=lambda: untrusted,
             trust=self.trust or self.folder_trust,
             resolve_trust=self.resolve_trust,
         )

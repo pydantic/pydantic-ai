@@ -12,6 +12,7 @@ from pydantic_ai_pax.commands import set_completions
 from pydantic_ai_pax.config import api_keys
 from pydantic_ai_pax.config.credential_store import credentials_path, load_credentials, save_credentials
 from pydantic_ai_pax.models import compatible, openrouter
+from pydantic_ai_pax.models.connections import save_token_connection
 from pydantic_ai_pax.ui.menus import set_menu
 from pydantic_ai_pax.ui.menus.key_picker import TypedKey
 from tests.pax.dialog_script import Answer, Back, Pick, Type, script_command_dialogs
@@ -179,7 +180,7 @@ async def test_provider_typed_key_is_saved_with_the_connection(
         server = await compatible.prompt_connection()
         assert server is not None
         assert api_keys.load_keys() == {}, 'nothing is saved before a model is chosen'
-        compatible.save_connection(server)
+        save_token_connection(server, account=provider)
         saved = compatible.Connection.model_validate_json(load_credentials(account=provider) or '').token
     else:
         method = iter(['down', 'enter'])
@@ -187,7 +188,7 @@ async def test_provider_typed_key_is_saved_with_the_connection(
         router = await openrouter.prompt_connection(console=QUIET)
         assert router is not None
         assert api_keys.load_keys() == {}, 'nothing is saved before a model is chosen'
-        openrouter.save_connection(router)
+        save_token_connection(router, account=provider)
         saved = openrouter.Connection.model_validate_json(load_credentials(account=provider) or '').token
     assert saved == api_keys.KeyReference(name=name)
     assert api_keys.load_keys()[name].get_secret_value() == 'typed-secret'
@@ -198,7 +199,7 @@ def test_a_typed_key_another_session_saved_meanwhile_is_not_overwritten() -> Non
     pending = TypedKey(name='OPENROUTER', value=SecretStr('mine'), replace=False)
     api_keys.save_key(name='OPENROUTER', value='theirs')
     with pytest.raises(UserError, match='Another session saved OPENROUTER in /keys meanwhile'):
-        openrouter.save_connection(openrouter.Connection(token=pending.value, pending_key=pending))
+        save_token_connection(openrouter.Connection(token=pending.value, pending_key=pending), account='openrouter')
     assert api_keys.load_keys()['OPENROUTER'].get_secret_value() == 'theirs'
     assert load_credentials(account='openrouter') is None
 
