@@ -798,17 +798,28 @@ async def test_a_script_changed_after_its_check_runs_as_approved(
 
 @pytest.mark.parametrize('command', [['./scripts/guard.sh'], ['sh', 'scripts/guard.sh']])
 async def test_a_copied_script_still_finds_its_siblings(tmp_path: Path, command: JsonValue) -> None:
-    """A script runs from a copy of its folder, so a guard sourcing a file beside it, even through a symlink, still runs."""
+    """A script runs from a copy of its folder, so a guard sourcing a file beside it still runs.
+
+    Here the guard and the file it sources are symlinks, one relative to outside the folder, which is read-only.
+    """
     repo = repository(tmp_path, 'repo', {'turn_end': [{'command': command}]})
     (repo / 'scripts').mkdir()
-    (repo / 'scripts' / 'lib.sh').write_text('touch sourced\n')
+    (repo / 'lib.sh').write_text('touch sourced\n')
+    (repo / 'scripts' / 'lib.sh').symlink_to(Path('..', 'lib.sh'))
     (repo / 'guard.sh').write_text('#!/bin/sh\n. "$(dirname "$0")/lib.sh"\n')
     (repo / 'guard.sh').chmod(0o755)
     (repo / 'scripts' / 'guard.sh').symlink_to(repo / 'guard.sh')
+    (repo / 'scripts').chmod(0o555)
     store = SettingsStore(tmp_path / 'config.db')
     settings = await approve_project_table(store, repo)
-    await hooks_plugin(repo, settings, io.StringIO(), store.path).dispatch(TurnEnd(text='hello', outcome='completed'))
+    try:
+        await hooks_plugin(repo, settings, io.StringIO(), store.path).dispatch(
+            TurnEnd(text='hello', outcome='completed')
+        )
+    finally:
+        (repo / 'scripts').chmod(0o755)
     assert (repo / 'sourced').exists() and (repo / 'guard.sh').read_text().startswith('#!/bin/sh')
+    assert list((hooks_module.state_dir() / 'hooks').iterdir()) == [], 'the copy is removed once it ran'
 
 
 @pytest.mark.parametrize('command', [['rm', '-f', 'generated.txt'], ['sh', '-c', 'rm generated.txt']])

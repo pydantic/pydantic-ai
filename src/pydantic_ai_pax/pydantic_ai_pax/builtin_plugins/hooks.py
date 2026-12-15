@@ -158,11 +158,26 @@ def _copy(file: Path, contents: bytes, root: Path, copies: Path) -> Path:
         copy = copies / file.name
     else:
         shutil.copytree(folder, copies / folder.name, symlinks=True)
+        _own(copies / folder.name, folder)
         copy = copies / folder.name / file.name
         copy.unlink()  # It may be a symlink, which writing would follow.
     copy.write_bytes(contents)
     copy.chmod(0o700)
     return copy
+
+
+def _own(copied: Path, folder: Path) -> None:
+    """Make `copied`, a copy of `folder`, writable and its relative symlinks point where the originals do.
+
+    Writable, it takes the script and can be removed, also when `folder` is read-only.
+    """
+    for directory, folders, files in os.walk(copied):
+        os.chmod(directory, 0o700)
+        for name in (*folders, *files):
+            link = Path(directory, name)
+            if link.is_symlink() and not os.path.isabs(target := os.readlink(link)):
+                link.unlink()
+                link.symlink_to((folder / link.relative_to(copied)).parent / target)
 
 
 def _approved(workspace: Path, settings: HooksSettings) -> bool:
