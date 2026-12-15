@@ -12,7 +12,7 @@ from contextvars import ContextVar
 from dataclasses import KW_ONLY, dataclass, field as dataclass_field, replace
 from functools import partial
 from itertools import pairwise
-from typing import Any, Generic, Literal, TypeVar
+from typing import Any, Generic, Literal, Protocol, TypeVar
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
 import anyio
@@ -401,11 +401,30 @@ class RecordedDelegation:
     outcome: DelegationOutcome = 'ok'
 
 
-RecordDelegation = Callable[..., Awaitable[RecordedDelegation]]
-"""Runs one delegation in a durable unit of its own: context, agent name, task, model key, created agent's spec, the
-delegating run's level in its delegation tree, whether it is a task, under an owner's usage rules, and a
-`task_authority` keyword only when a listener changed the one the sub-agent has, so the unit's input is unchanged
-otherwise."""
+class RecordDelegation(Protocol):
+    """Runs one delegation in a durable unit of its own, so its arguments stay checked."""
+
+    def __call__(
+        self,
+        ctx: RunContext[Any],
+        agent_name: str,
+        task: str,
+        model: str | None,
+        spec: DynamicAgentSpec | None,
+        level: int,
+        managed: bool,
+        /,
+        **overrides: TaskAuthority,
+    ) -> Awaitable[RecordedDelegation]:
+        """Record a delegation, rebuilding a created agent from its spec.
+
+        `level` is the delegating run's level in its delegation tree, and `managed` whether the delegation is a task
+        under an owner's usage rules.
+
+        A `task_authority` override is passed only when a listener changed the one the sub-agent has, so the unit's
+        input is unchanged otherwise.
+        """
+        ...
 
 
 @dataclass(frozen=True)

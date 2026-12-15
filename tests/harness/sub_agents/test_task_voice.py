@@ -556,7 +556,10 @@ class TestSubAgentsTaskAuthorityUser:
         assert ('user', 'Hurry.') in rendered(seen[-1])
 
     def test_an_invalid_task_authority_is_rejected_where_it_is_set(self) -> None:
-        """A typo fails closed, naming the levels, instead of reading as the user's voice."""
+        """A typo fails closed, naming the levels, instead of reading as the user's voice.
+
+        Not a VCR test: it checks `task_authority` validation at construction only, with no provider request.
+        """
         child = Agent(TestModel(), name='child')
         for build in (
             lambda: SubAgent(agent=child, task_authority='usr'),  # pyright: ignore[reportArgumentType]
