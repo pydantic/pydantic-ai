@@ -744,18 +744,6 @@ def test_the_table_wins_over_a_generic_announcement(monkeypatch: pytest.MonkeyPa
     assert _display.detect_coding_agent() == 'crush'
 
 
-def test_pax_names_itself_even_inside_another_agent(monkeypatch: pytest.MonkeyPatch):
-    """Pax sets `AI_AGENT=pax`; when Pax runs inside Claude Code, the agent running the code is Pax.
-
-    Not a VCR test: detection only reads environment variables and makes no model or HTTP request.
-    """
-    monkeypatch.setenv('CLAUDECODE', '1')
-    monkeypatch.setenv('AI_AGENT', 'pax')
-
-    assert _display.detect_coding_agent() == 'pax'
-    assert _display.known_coding_agent() == 'pax'
-
-
 def test_a_value_matched_signal_does_not_match_another_value(monkeypatch: pytest.MonkeyPatch):
     """`REPL_ID` and an interactive `REPLIT_MODE` are a person in the Replit IDE, not an agent."""
     monkeypatch.setenv('REPL_ID', 'abc123')

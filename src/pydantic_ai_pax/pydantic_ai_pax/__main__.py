@@ -53,8 +53,6 @@ def main() -> None:
     from pydantic_ai_pax.ui.rendering.splash import Splash
 
     os.environ['PYDANTIC_AI_NO_BANNER'] = '1'
-    # Names Pax as the agent to Pydantic AI code it runs, in its version check's `User-Agent` (`agent/pax`).
-    os.environ['AI_AGENT'] = 'pax'
     enabled = len(sys.argv) == 1 and not (os.getenv('PAX_NO_SPLASH') or os.getenv('CLAI_NO_SPLASH'))
     if enabled and (database := config_dir() / 'config.db').exists():
         try:

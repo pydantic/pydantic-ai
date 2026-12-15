@@ -208,7 +208,7 @@ def checked_latest(*, transport: 'httpx.BaseTransport | None' = None) -> str | N
     try:
         with httpx.Client(transport=transport, timeout=TIMEOUT, follow_redirects=True) as client:
             response = client.get(
-                _version_check.VERSION_CHECK_URL, headers={'User-Agent': _version_check.user_agent()}
+                _version_check.VERSION_CHECK_URL, headers={'User-Agent': _version_check.user_agent(pax=True)}
             ).raise_for_status()
         body = response.json()
         _version_check.record_response(checked_at, body)

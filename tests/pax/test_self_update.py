@@ -316,8 +316,9 @@ def test_checked_latest_asks_the_version_check_once_a_day(announced: Path, monke
     assert str(request.url) == VERSION_CHECK_URL
     pax = f'pydantic-ai-pax/{running().version}'
     assert request.headers['user-agent'].startswith('pydantic-ai/')
-    # Pax is named because it's installed, last of the products, and the coding agent always ends the header.
-    assert request.headers['user-agent'].split()[-2:] == [pax, 'agent/codex']
+    # Pax itself makes this request, even when launched from Codex.
+    assert request.headers['user-agent'].split()[-2:] == [pax, 'agent/pax']
+    assert 'agent/codex' not in request.headers['user-agent']
     # The banner reads what Pax found, and counts Pax's request as the day's check.
     cache = json.loads(announced.read_text(encoding='utf-8'))
     assert cache['latest'] == {'pydantic-ai': '99.0.0', 'pydantic-ai-harness': '98.0.0'}

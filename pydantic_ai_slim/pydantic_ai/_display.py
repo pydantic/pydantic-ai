@@ -123,8 +123,6 @@ _CODING_AGENTS: tuple[tuple[str, tuple[str, ...]], ...] = (
     # any one of its own. Ordered, first match wins, most specific first. Lifted from the two
     # projects that maintain this table against the agents' own source: Dart's
     # `package:unified_analytics` and `am-i-vibing`, which Astro uses to answer this same question.
-    # Pax names itself, and comes first: it may itself be running inside another agent listed below.
-    ('pax', ('AI_AGENT=pax',)),
     ('claude-code', ('CLAUDECODE', 'CLAUDE_CODE', 'CLAUDE_CODE_IS_COWORK')),
     ('codex', ('CODEX_THREAD_ID', 'CODEX_CI', 'CODEX_SANDBOX')),
     ('gemini-cli', ('GEMINI_CLI', 'GEMINI_AGENT')),

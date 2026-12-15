@@ -414,12 +414,6 @@ def test_harness_notice_requires_an_installed_harness(monkeypatch: pytest.Monkey
             id='known-name',
         ),
         pytest.param(
-            'AI_AGENT',
-            'pax',
-            'pydantic-ai/2.45.0 (CPython 3.14.1; TestOS; test-cpu) pydantic-ai-harness/0.8.0 agent/pax',
-            id='pax',
-        ),
-        pytest.param(
             None,
             None,
             'pydantic-ai/2.45.0 (CPython 3.14.1; TestOS; test-cpu) pydantic-ai-harness/0.8.0',

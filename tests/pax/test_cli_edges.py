@@ -15,7 +15,6 @@ from pathlib import Path
 import pytest
 
 import pydantic_ai_pax.ui.rendering.splash
-from pydantic_ai import _display
 from pydantic_ai.models import infer_model_profile
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai_pax.__main__ import main
@@ -196,28 +195,6 @@ def test_startup_saved_splash(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, s
     monkeypatch.setattr(cli, 'run', run)
     main()
     assert requested == [enabled]
-
-
-def test_startup_names_pax_as_the_agent(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """`main` sets `AI_AGENT=pax`, even inside another agent, so the version check reports `agent/pax`.
-
-    Not a VCR test: startup only sets environment variables and makes no model or HTTP request.
-    """
-    monkeypatch.setenv('XDG_CONFIG_HOME', str(tmp_path))
-    monkeypatch.setenv('PAX_NO_SPLASH', '1')
-    monkeypatch.setenv('PYDANTIC_AI_NO_BANNER', '1')  # `main` sets both; these restore them after the test.
-    monkeypatch.setenv('AI_AGENT', 'some-outer-agent')
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(sys, 'argv', ['clai2'])
-    seen: list[str | None] = []
-
-    def run(*, splash: Splash | None = None, launcher_env: dict[str, str | None] | None = None) -> None:
-        seen.append(os.environ.get('AI_AGENT'))
-
-    monkeypatch.setattr(cli, 'run', run)
-    main()
-    assert seen == ['pax']
-    assert _display.known_coding_agent() == 'pax'
 
 
 @pytest.mark.parametrize(
