@@ -185,8 +185,9 @@ def create_web_app(
             if something in front of the app already authenticates requests.
         include_usage: Whether each reply's message metadata reports its token usage, for the chat UI to
             show, as [`VercelAIAdapter.include_usage`][pydantic_ai.ui.vercel_ai.VercelAIAdapter.include_usage]
-            does. The counts include the instructions and tool definitions the agent is given, so pass
-            `False` when the people who can reach the UI shouldn't learn how large those are.
+            does. On by default, unlike `create_api_app()` on its own. The counts include the instructions and
+            tool definitions the agent is given, so pass `False` when the people who can reach the UI shouldn't
+            learn how large those are.
 
     Returns:
         A configured Starlette application ready to be served

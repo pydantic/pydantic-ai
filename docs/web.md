@@ -154,6 +154,8 @@ Tools that [require approval](deferred-tools.md#human-in-the-loop-tool-approval)
 
 The chat endpoint reports the token usage of each reply in its message metadata, as [`VercelAIAdapter`](ui/vercel-ai.md#token-usage) does with [`include_usage=True`][pydantic_ai.ui.vercel_ai.VercelAIAdapter.include_usage]. The counts include the instructions and tool definitions the agent is given, so anyone who can reach the UI can tell roughly how large they are. Pass `include_usage=False` to [`to_web()`][pydantic_ai.agent.Agent.to_web] to keep them on the server.
 
+The chat API on its own, built with `create_api_app()` from `pydantic_ai.ui._web.api` to deploy behind your own frontend, leaves usage out unless you pass `include_usage=True`.
+
 ## Reaching the UI under a hostname
 
 The app answers only to requests whose `Host` header is an IP address (`127.0.0.1`, `[::1]`, or a LAN address like `192.168.1.5`) or `localhost` — including names under it, like `my-app.localhost`. Any other `Host` gets a `421 Misdirected Request`. Hostnames are compared in ASCII form, so an internationalized name goes in the list as punycode (`xn--bcher-kva.example`), which is what the browser sends.
