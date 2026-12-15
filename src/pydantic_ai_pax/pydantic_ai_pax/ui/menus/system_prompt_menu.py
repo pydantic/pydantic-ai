@@ -7,6 +7,7 @@ terminal and the web UI show the same rows, each asking through its own `Dialogs
 """
 
 from collections.abc import Callable, Sequence
+from itertools import takewhile
 
 from anyio import to_thread
 
@@ -44,18 +45,10 @@ _ADDED = (
 def sent_instructions(messages: Sequence[ModelMessage]) -> str | None:
     """What the model received with the latest request in `messages` it answered; `None` before any.
 
-    That is the conversation's system prompt parts, which an agent's `system_prompt` adds to its first
-    request and history repeats, then the instructions of the request the latest response answers, then
-    the instruction changes appended since, such as an edited AGENTS.md. A request after that response,
-    such as a final tool return, was never sent.
+    That is the system prompt parts it still saw, then the instructions of the request the latest response
+    answers, then the instruction changes appended since, such as an edited AGENTS.md. A request after that
+    response, such as a final tool return, was never sent.
     """
-    parts = [
-        part.content
-        for message in messages
-        if isinstance(message, ModelRequest)
-        for part in message.parts
-        if isinstance(part, SystemPromptPart)
-    ]
     answered = [
         (index, request)
         for index, (request, response) in enumerate(zip(messages, messages[1:]))
@@ -64,9 +57,45 @@ def sent_instructions(messages: Sequence[ModelMessage]) -> str | None:
     if not answered:
         return None
     index, latest = answered[-1]
-    changes = [change.render() for change in _appended_changes(messages[: index + 1])]
+    sent = messages[: index + 1]
+    changes = [change.render() for change in _appended_changes(sent)]
     instructions = [latest.instructions] if latest.instructions else []
-    return '\n\n'.join([*parts, *instructions, *changes])
+    return '\n\n'.join([*_system_prompts(sent), *instructions, *changes])
+
+
+def _system_prompts(messages: Sequence[ModelMessage]) -> list[str]:
+    """The system prompt parts the last request in `messages` was sent with, in history order.
+
+    The opening requests' leading parts are the standing prompt, which a compaction keeps; another part counts from
+    the latest compaction on, and a `'request'`-scoped one only in its own request, adjacent requests counted as one.
+    """
+    standing = _standing_prompt(messages)
+    parts = [(part, message) for message in messages for part in message.parts]
+    compacted = max((i for i, (part, _) in enumerate(parts) if _compacts(part)), default=-1)
+    latest = list(takewhile(lambda m: isinstance(m, ModelRequest), reversed(messages)))
+    later = [
+        part
+        for part, message in parts[compacted + 1 :]
+        if isinstance(part, SystemPromptPart)
+        and (part.scope == 'conversation' or any(message is request for request in latest))
+        and not any(part is kept for kept in standing)
+    ]
+    return [part.content for part in [*standing, *later]]
+
+
+def _compacts(part: object) -> bool:
+    """Whether `part` is a compaction that took effect; one without a summary or encrypted content is a no-op."""
+    return isinstance(part, CompactionPart) and (bool(part.encrypted_content) or part.has_content())
+
+
+def _standing_prompt(messages: Sequence[ModelMessage]) -> list[SystemPromptPart]:
+    """The conversation-scoped system prompt parts the history opens with, its opening requests counted as one."""
+    parts = [part for message in takewhile(lambda m: isinstance(m, ModelRequest), messages) for part in message.parts]
+    end = next(
+        (i for i, part in enumerate(parts) if not isinstance(part, SystemPromptPart) or part.scope == 'request'),
+        len(parts),
+    )
+    return [part for part in parts[:end] if isinstance(part, SystemPromptPart)]
 
 
 def _appended_changes(messages: Sequence[ModelMessage]) -> list[InstructionDeltaPart]:
@@ -79,7 +108,7 @@ def _appended_changes(messages: Sequence[ModelMessage]) -> list[InstructionDelta
     loaded = {InstructionId(CapabilityInstructionSource(name)) for name in parse_loaded_capabilities(messages)}
     changes: list[InstructionDeltaPart] = []
     for part in (part for message in messages for part in message.parts):
-        if isinstance(part, CompactionPart):
+        if _compacts(part):
             changes = []
         elif isinstance(part, InstructionBaselinePart):
             changes = [change for change in changes if change.id in loaded]

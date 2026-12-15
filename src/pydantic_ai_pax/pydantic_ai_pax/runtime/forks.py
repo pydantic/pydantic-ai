@@ -52,6 +52,10 @@ _STATUS_STYLES: dict[ForkStatus, str] = {
     'cancelled': theme.MUTED,
 }
 _PROMPT_PREVIEW = 60
+_HOOK_TIMEOUT = 5
+"""Seconds a cancelled fork gives each of its `turn_end` and `fork_end` hooks."""
+_CLOSE_TIMEOUT = 3 * _HOOK_TIMEOUT
+"""Seconds `Forks.close` waits for forks to unwind: both hooks, with room to spare."""
 
 
 @dataclass(kw_only=True)
@@ -300,10 +304,10 @@ class Forks(Generic[DepsT, OutputT]):
             except asyncio.CancelledError:
                 record = self._finish(fork_id, 'cancelled', session)
                 self._notify(f'{record.tag} cancelled after {record.elapsed:.1f}s', theme.MUTED)
-                with move_on_after(5, shield=True):
+                with move_on_after(_HOOK_TIMEOUT, shield=True):
                     await self._fire(TurnEnd(text=prompt, outcome='cancelled'))
                 # Its own budget, so a slow `turn_end` handler cannot cost the page the cancelled fork.
-                with move_on_after(5, shield=True):
+                with move_on_after(_HOOK_TIMEOUT, shield=True):
                     await self._fire(ForkEnd(fork=record.info(self._clock())))
                 raise
             except Exception as exc:  # noqa: BLE001 -- a failed fork reports and never reaches the shell.
@@ -400,11 +404,16 @@ class Forks(Generic[DepsT, OutputT]):
         return len(running)
 
     async def close(self) -> None:
-        """Cancel and join every fork task, including ones waiting to print."""
+        """Cancel and join every fork task, including ones waiting to print.
+
+        Shielded, so forks finish their cleanup even when the caller is cancelled, and bounded by `_CLOSE_TIMEOUT`,
+        so a fork that swallows its cancellation cannot hang shutdown.
+        """
         tasks = [record.task for record in self._records.values() if not record.task.done()]
         for task in tasks:
             task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
+        with move_on_after(_CLOSE_TIMEOUT, shield=True):
+            await asyncio.gather(*tasks, return_exceptions=True)
 
     def status_command(self, args: list[str]) -> str:
         """`/forks`: print the table and return the totals line."""
