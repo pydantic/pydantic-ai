@@ -235,7 +235,7 @@ async def test_reopening_repicks_a_saved_key_and_resets_options_without_reinstal
     assert set(api_keys.load_keys()) == {'NOTION_API_KEY', 'TEAM_NOTION'}
 
 
-async def test_a_chosen_key_is_resolved_each_run_and_fails_closed(tmp_path: Path) -> None:
+async def test_a_chosen_key_is_resolved_each_run_and_fails_closed(tmp_path: Path, store: SettingsStore) -> None:
     api_keys.save_key(name='NOTION_API_KEY', value='ntn-first')
     notion.select_key(KeyReference(name='NOTION_API_KEY'))
     shell = Shell(tmp_path, {'auth': 'key'})
@@ -243,9 +243,9 @@ async def test_a_chosen_key_is_resolved_each_run_and_fails_closed(tmp_path: Path
     assert (await shell.built()).auth == 'ntn-first'
     api_keys.save_key(name='NOTION_API_KEY', value='ntn-second')
     assert (await shell.built()).auth == 'ntn-second', 'replacing the key in /keys reaches every consumer'
-    assert api_keys.key_users(name='NOTION_API_KEY') == ['notion']
+    assert api_keys.key_users(name='NOTION_API_KEY', store=store) == ['notion']
     with pytest.raises(ValueError, match='used by notion'):
-        api_keys.rename_key(name='NOTION_API_KEY', new_name='OTHER')
+        api_keys.rename_key(name='NOTION_API_KEY', new_name='OTHER', store=store)
     api_keys.delete_key(name='NOTION_API_KEY')
     with pytest.raises(UserError, match='NOTION_API_KEY is missing'):
         await shell.built()

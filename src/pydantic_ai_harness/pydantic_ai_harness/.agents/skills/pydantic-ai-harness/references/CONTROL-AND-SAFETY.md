@@ -477,6 +477,14 @@ for a command, the location may be the folder holding a protected path or where 
 A deny rule still refuses it. It is checked best effort, by the command's
 text. Writes through a `CodeMode` mount aren't checked against `protected_paths` in `'full'` or `'auto'`.
 
+`max_mode` and `managed_rules` are limits from whoever configures the agent for the people who run it, such as an
+organization's managed settings. `mode_for()` is the stricter of `mode` and `max_mode`. Managed rules are checked
+before `rules`, and every deny (managed or not) before any ask, so a managed deny refuses even an approved call and a
+managed ask holds what `rules` allows. Only a managed allow skips a `'read-only'` `max_mode`'s blanket ask, and it
+never loosens the person's own `rules` or `mode`. What a managed rule or `max_mode` holds is `person_only`: it runs
+only on an approval recorded as the person's, `approval_metadata('person')`, as `ask_permissions` records; an
+`ApprovalReviewer` records its own as an agent's. A sub-agent is held to them only when the `Permissions` reaches it through `SubAgents(shared_capabilities=[...])`.
+
 ```python {test="skip"}
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import HandleDeferredToolCalls, LocalWorkspace
@@ -671,6 +679,10 @@ print(agent.run_sync('Set up storage').output)
   Notes reach the user channel in `answer_note` frames and remain user turns during compaction.
   See [Adding notes to an answer](https://pydantic.dev/docs/ai/harness/ask-user/#adding-notes-to-an-answer)
   for supported content, validation and provenance; annotate tool results with `AskUserResult` from `pydantic_ai_harness.ask_user`.
+- Answer from another agent: `AskUserResponse(answering_agent='the orchestrating agent', ...)`. The answer, or the decline,
+  comes back in an `<agent_answer answering_agent="...">` frame with a note that it is from an agent, not the user; notes are
+  rejected on such a response. The name is a nonblank single line of at most 100 printable characters; its tags are
+  neutralized. The default `None` means the user answered.
 - An answer that does not fit (unknown header/label, several picks on single-select, missing
   answer) raises `ValueError` and fails the run; call `check_response(request, response)` (from
   `pydantic_ai_harness.ask_user`) first.
