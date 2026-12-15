@@ -1095,3 +1095,18 @@ agent = Agent('{{ openai:medium }}', toolsets=[toolset])
 ```
 
 The toolset emits Pydantic AI `instructions` that nudge the agent to call the matching `harness_*` tool before generating. Pass `add_instructions=False` to suppress and supply routing guidance from your own system prompt.
+
+### WikiVectors {#wikivectors-tools}
+
+[`wikivectors`](https://pypi.org/project/wikivectors/) gives agents grounded access to current English Wikipedia (updated within the hour) via [WikiVectors](https://wikivectors.com) as a Pydantic AI `FunctionToolset`. `wikivectors_toolset()` registers five agent-callable tools: `search_wikipedia` returns ranked paragraphs with page links, permalinks and revision IDs (CC BY-SA 4.0); `get_wikipedia_pages` looks up pages by exact title; `answer_wikipedia_question` returns a short cited answer (or `answered: false` rather than guessing); `check_wikipedia_claims` evaluates up to 10 typed claims (`yes_no`, `choice`, `number`, `text`) in parallel; and `get_wikipedia_page_facts` returns structured infobox facts with optional historical `as_of` dates.
+
+You will need to install `wikivectors[pydantic-ai]` and set your WikiVectors API key in the `WIKIVECTORS_API_KEY` environment variable (1,000 free calls/month, no card, at <https://wikivectors.com>), or pass `api_key=` to `wikivectors_toolset()`. Pass `limit=` to change the default search result count, or `only=[...]` to expose a subset of tools. See the [WikiVectors Pydantic AI docs](https://wikivectors.com/docs/frameworks#pydantic-ai) and [runnable example](https://github.com/wikivectors/examples/tree/main/pydantic-ai-agent).
+
+```python {test="skip - needs wikivectors, which the docs tests do not install" lint="skip"}
+from pydantic_ai import Agent
+from wikivectors.pydantic_ai import wikivectors_toolset
+
+toolset = wikivectors_toolset(limit=3)
+
+agent = Agent('{{ openai:medium }}', toolsets=[toolset])
+```
