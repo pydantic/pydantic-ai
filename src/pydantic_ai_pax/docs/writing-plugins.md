@@ -96,7 +96,7 @@ contributes nothing:
 | `get_side_panels()` | pages the web UI shows beside the conversation |
 | `settings_menu()` | the settings menu `/plugins` opens, declared so any surface can show it |
 | `configure()` | opens the declared menu; call it, but overriding it is deprecated and ignored from 1.0 |
-| `on_session_start` / `on_session_end` / `on_turn_start` / `on_turn_end` / `on_conversation_changed` / `on_conversation_deleted` / `on_command_end` / `on_plugin_load_failed` / `on_task_progress` / `on_fork_end` / `on_install_progress` / `on_transcript_selection` | handlers for Pax's own moments |
+| `on_session_start` / `on_session_end` / `on_turn_start` / `on_turn_end` / `on_conversation_changed` / `on_conversation_deleted` / `on_history_replaced` / `on_command_end` / `on_plugin_load_failed` / `on_task_progress` / `on_fork_end` / `on_install_progress` / `on_transcript_selection` | handlers for Pax's own moments |
 
 The class says what settings it takes, and `self.host` is what it can reach at
 runtime: the console, the conversation, the status row, the full screen, its
@@ -106,9 +106,9 @@ call `super().__init__(host, settings)` first. Each live session gets its own
 instance unless the class sets `scope = 'process'`; see
 [Several live sessions](#several-live-sessions).
 
-### React to Pax's moments: `on_session_start`, `on_session_end`, `on_turn_start`, `on_turn_end`, `on_conversation_changed`, `on_conversation_deleted`, `on_command_end`, `on_plugin_load_failed`, `on_task_progress`, `on_fork_end`, `on_install_progress`, `on_transcript_selection`
+### React to Pax's moments: `on_session_start`, `on_session_end`, `on_turn_start`, `on_turn_end`, `on_conversation_changed`, `on_conversation_deleted`, `on_history_replaced`, `on_command_end`, `on_plugin_load_failed`, `on_task_progress`, `on_fork_end`, `on_install_progress`, `on_transcript_selection`
 
-Twelve `async` methods fire outside the agent run, in the shell:
+Thirteen `async` methods fire outside the agent run, in the shell:
 
 | Method | When | Event fields | Can change things? |
 |---|---|---|---|
@@ -118,6 +118,7 @@ Twelve `async` methods fire outside the agent run, in the shell:
 | `on_turn_end` | the turn finished, failed, or was interrupted | `text`, `outcome`, `result`, `error` | no |
 | `on_conversation_changed` | the shell switched conversations, or the current one got a new title | `conversation_id`, `title` | no |
 | `on_conversation_deleted` | a saved conversation was deleted, or a new conversation claimed an explicit unused ID | `conversation_id`, `reason`: `deleted` or `reused`, `directory`, `repository` | no |
+| `on_history_replaced` | the current conversation's saved history changed other than by a turn adding to its end | `conversation_id` | no |
 | `on_command_end` | a `/command` finished | `text`, `output`, `error` | no |
 | `on_plugin_load_failed` | startup loading finished, once per reported plugin failure | `plugin`, `error` | no |
 | `on_task_progress` | a delegated task of the current conversation started, streamed an event, or finished | `task`, `event` | no |
@@ -164,6 +165,11 @@ after a saved conversation is deleted in `/resume` (once the browser closes) or 
 explicit ID claims an unused ID (after startup plugins load when `--session-id` ran before them),
 so a plugin that keeps state per conversation can drop any rows left under that ID while plugins
 tracking real deletions can check `event.reason == 'deleted'`. A failure is printed and Pax goes on.
+
+`on_history_replaced` receives a `HistoryReplaced` event with the `conversation_id` whose saved history
+changed other than by a turn adding to its end: after `/compact`, a turn whose compaction replaced older
+messages, the terminal's rewind, a terminal `!` line, and any other `host.conversation.commit_messages`.
+Read `host.conversation.messages` for the history now saved. The web UI uses it to redraw open pages.
 
 `on_command_end` receives a `CommandEnd` event once a `/command` has run, typed at the prompt,
 opened mid-turn, or entered with `host.send_input`: `text` is the command as entered, `output`
@@ -1822,6 +1828,7 @@ A `LiveSession` is one live session:
 | `watchers` | how many `watch()` calls have not stopped yet |
 | `watch()` | count a watcher, such as a browser showing it, until you call the function it returns; a watched session is never closed for being idle |
 | `send_input(text, images=())` | enter `text` at its prompt, with `images` attached, as its `host.send_input` does |
+| `send_message(text, sender=, steer=False)` | deliver `text` as the peer `sender`'s words with no authority, never as typed input: `'started'` on an idle session, else `'queued'` until its run would end, or `'steered'` into its next model request. Raises `RuntimeError` where it takes no messages (a line-mode or headless prompt, or `sessions.accept_messages` off) and `ValueError` for blank or oversized text or a full queue |
 | `interrupt()` | cancel its running turn or command; `False` when nothing was running |
 | `await complete(text)` | what Tab offers at its prompt for `text` |
 

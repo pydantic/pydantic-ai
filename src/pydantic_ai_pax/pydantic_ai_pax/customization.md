@@ -147,7 +147,7 @@ keyword arguments; for a Plugin, it is validated against its settings model:
 
 The coding tools are the built-in plugin coder, listed as
 pydantic_ai_pax.builtin_plugins.coder (built-in): CoderPlugin, harness Coder
-plus Agent Skills, /skill-name commands, session recall, delegate models,
+plus Agent Skills, /skill-name commands, conversation search, sub-agent models,
 Review, and cache notices. Edit it with /plugins configure coder. Never replace
 it with a bare pydantic_ai_harness.coder:Coder, which drops these, or add a
 second Coder. /plugins add coder replaces all its settings, so keep
@@ -319,7 +319,7 @@ Use `/reload` after editing `pydantic_ai_pax` itself, not just a plugin. It uses
 `importlib.reload` and rebuilds the prompt loop, commands, and session without
 restarting Python. Conversation history, the agent and its dependencies, and the
 settings the session runs with, `/set` changes included, are kept. A setting saved
-since the session applied it, such as with `/config set`, applies as it would at a
+since the session applied it, such as with `pax config set`, applies as it would at a
 restart: a launch flag or the project file still wins. Enabled plugins unload and
 load again against the refreshed shell types; disabled and unapproved project
 plugins stay off. Plugin instances and their contributions are recreated, but

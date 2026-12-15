@@ -14,6 +14,7 @@ from typing import Generic
 
 import anyio
 from pydantic import (
+    AliasChoices,
     BaseModel,
     ConfigDict,
     Field,
@@ -102,6 +103,9 @@ REQUIRE_VERIFICATION_FEATURE = 'coder-require-verification'
 SESSION_RECALL_FEATURE = 'coder-session-recall'
 """Builds without session recall ignore its saved opt-out."""
 
+_SAVED_KEYS = {'conversation_search': 'session_recall', 'sub_agent_models': 'delegate_models'}
+"""Settings renamed for #16764, by the key they are saved under, which older builds read."""
+
 CACHE_NOTICES_FEATURE = 'coder-cache-notices'
 """Builds without prompt-cache notices ignore its saved preference."""
 
@@ -176,8 +180,9 @@ class CoderSettings(BaseModel):
         default=True,
         description='With sub-agents, let the model run tasks in the background and steer, answer, or cancel them.',
     )
-    delegate_models: dict[str, DelegateModel] = Field(
+    sub_agent_models: dict[str, DelegateModel] = Field(
         default_factory=dict,
+        validation_alias=AliasChoices('sub_agent_models', 'delegate_models'),
         description=(
             'With Sub-agents enabled, offer named models or saved chains to delegate_task, '
             'in place of the saved /model list.'
@@ -210,8 +215,9 @@ class CoderSettings(BaseModel):
         default=False,
         description='Send the model back to run tests, lint, type checks, or a build when it finishes after editing code.',
     )
-    session_recall: bool = Field(
+    conversation_search: bool = Field(
         default=True,
+        validation_alias=AliasChoices('conversation_search', 'session_recall'),
         description=(
             'Let the model search this conversation and earlier saved sessions in this repository. By default only '
             'sessions held with the current model are searched; once saved, even as true, every unarchived session '
@@ -247,7 +253,7 @@ class CoderSettings(BaseModel):
         # Harness compares skill names after NFKC normalization, so a name typed another way still matches.
         return [unicodedata.normalize('NFKC', value) for value in values]
 
-    @field_validator('delegate_models')
+    @field_validator('sub_agent_models')
     @classmethod
     def valid_delegate_keys(cls, values: dict[str, DelegateModel]) -> dict[str, DelegateModel]:
         for key in values:
@@ -257,9 +263,12 @@ class CoderSettings(BaseModel):
 
     @model_serializer(mode='wrap')
     def _only_chosen(self, handler: SerializerFunctionWrapHandler) -> dict[str, JsonValue]:
-        """Save only the settings someone chose, so menu edits never pin the other defaults."""
+        """Save only the settings someone chose, so menu edits never pin the other defaults.
+
+        Renamed settings keep their saved key, so every build sharing the database still reads them.
+        """
         dumped: dict[str, JsonValue] = handler(self)
-        return {key: value for key, value in dumped.items() if key in self.model_fields_set}
+        return {_SAVED_KEYS.get(key, key): value for key, value in dumped.items() if key in self.model_fields_set}
 
     def folders(self, *, home: Path) -> list[str]:
         """Explicit selections and project names precede automatic personal counterparts."""
@@ -349,14 +358,14 @@ class CoderSource(ModelFieldSource[CoderSettings], Generic[DepsT]):
                 },
             ),
             FieldRow(
-                key='delegate_models',
-                label='Delegate models',
-                description=_description('delegate_models'),
-                default=self._default('delegate_models'),
+                key='sub_agent_models',
+                label='Sub-agent models',
+                description=_description('sub_agent_models'),
+                default=self._default('sub_agent_models'),
             ),
             self._toggle('review_agent', 'Review specialist'),
             self._toggle('require_verification', 'Require verification'),
-            self._toggle('session_recall', 'Session recall'),
+            self._toggle('conversation_search', 'Conversation search'),
             self._toggle('cache_notices', 'Cache notices'),
             self._toggle('report_stale_files', 'Stale file notices'),
             _INSTRUCTIONS,
@@ -585,12 +594,12 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
     async def _offered_models(self) -> tuple[str, ...]:
         """What `/model` lists, for delegation to offer, when it holds a model besides the active one.
 
-        Empty when `delegate_models` is configured, so that menu stays the only one, or when sub-agents are off.
+        Empty when `sub_agent_models` is configured, so that menu stays the only one, or when sub-agents are off.
         Read when the plugin loads, so the menu in the tool schema changes only when the saved models do and
         `/reload` or a new session reads them.
         """
         database = self.host.settings_database
-        if self.settings.delegate_models or not self.settings.sub_agents or database is None:
+        if self.settings.sub_agent_models or not self.settings.sub_agents or database is None:
             return ()
         names = await anyio.to_thread.run_sync(SettingsStore(database).models)
         names = [name for name in names if _is_clean_name(name)]
@@ -605,7 +614,7 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
         settings = self.settings
         if not settings.sub_agents:
             return False
-        has_options = bool(settings.delegate_models or self._saved_models or settings.review_agent)
+        has_options = bool(settings.sub_agent_models or self._saved_models or settings.review_agent)
         if not has_options and self._cache_monitor is None:
             return True
         agents: list[SubAgent[object]] = []
@@ -627,7 +636,7 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
             )
             agents.append(SubAgent(reviewer, read_only=True, resumable=False, can_ask_questions=False))
         models: dict[str, ModelOption] = {}
-        if settings.delegate_models:
+        if settings.sub_agent_models:
             # Keep `model_settings` unloaded at startup until delegate overrides are configured.
             from pydantic_ai_pax.models.model_settings import ModelSettingsForm
 
@@ -637,7 +646,7 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
                     description=option.description,
                     settings=ModelSettingsForm.model_validate(option.settings).to_model_settings(),
                 )
-                for key, option in settings.delegate_models.items()
+                for key, option in settings.sub_agent_models.items()
             }
         elif self._saved_models:
             models = {name: ModelOption(name) for name in self._saved_models}
@@ -689,9 +698,9 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
                 ),
                 self._skill_commands,
             ]
-        if settings.session_recall:
+        if settings.conversation_search:
             capabilities.extend(
-                recall_capabilities(self.host, cross_model='session_recall' in settings.model_fields_set)
+                recall_capabilities(self.host, cross_model='conversation_search' in settings.model_fields_set)
             )
         return capabilities
 

@@ -979,7 +979,7 @@ async def test_settings_other_than_the_model_and_run_reach_every_live_session(
     assert other.context.settings.thinking == Settings().thinking
 
     # A session that fails to follow is logged; the setting stays saved, and the others still follow.
-    def broken(key: str, source: Settings) -> None:
+    def broken(key: str) -> None:
         raise RuntimeError('cannot follow')
 
     monkeypatch.setattr(other.context, 'adopt', broken)

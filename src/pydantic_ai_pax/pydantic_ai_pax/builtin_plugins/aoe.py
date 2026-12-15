@@ -19,6 +19,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Sequence
+from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
@@ -33,6 +34,7 @@ from pydantic_ai_pax.builtin_plugins.run_waits import RunWaits, RunWaitsCapabili
 from pydantic_ai_pax.paths import state_dir
 from pydantic_ai_pax.plugins import (
     ConversationChanged,
+    ConversationDeleted,
     Plugin,
     PluginHost,
     SessionEnd,
@@ -279,6 +281,13 @@ class Mappings:
         finally:
             os.close(descriptor)
 
+    def forget(self, conversation_id: str) -> None:
+        """Remove each instance's record of `conversation_id`."""
+        for path in self.directory.iterdir() if self.directory.is_dir() else ():
+            with suppress(OSError):
+                if path.read_text(encoding='utf-8').strip() == conversation_id:
+                    path.unlink()
+
 
 class _CurrentSession(BaseModel):
     """The part of `aoe session current --json` this plugin reads."""
@@ -523,6 +532,11 @@ class AoePlugin(Plugin[AoeSettings]):
     async def on_conversation_changed(self, event: ConversationChanged) -> None:
         if self.reporter is not None:
             self.reporter.update()
+
+    async def on_conversation_deleted(self, event: ConversationDeleted) -> None:
+        # A reused ID is in use again, so a mapping to it is current.
+        if event.reason == 'deleted':
+            await run_sync(Mappings(state_directory()).forget, event.conversation_id)
 
     async def on_session_end(self, event: SessionEnd) -> None:
         # Failed loads also call this, so it must tolerate a session that never started.

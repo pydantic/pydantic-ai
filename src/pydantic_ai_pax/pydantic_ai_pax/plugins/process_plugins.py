@@ -41,6 +41,7 @@ from pydantic_ai_pax.plugins import (
     ForkInfo,
     LiveSession,
     LoadedPlugin,
+    MessageDelivery,
     PluginHost,
     QueuedInput,
     SessionCatalog,
@@ -50,6 +51,7 @@ from pydantic_ai_pax.plugins import (
 from pydantic_ai_pax.plugins.factories import forget_file, import_file
 from pydantic_ai_pax.plugins.menus import SettingsMenu
 from pydantic_ai_pax.plugins.user_waits import UserWaits
+from pydantic_ai_pax.runtime.peer_input import NO_MESSAGES
 from pydantic_ai_pax.ui.prompt.prompt_queue import NOT_QUEUED
 from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.rendering.status import Status
@@ -152,6 +154,8 @@ class PromptInputs(Protocol):
     def remove_queued(self, input_id: str) -> None: ...
 
     def steer(self, text: str) -> bool: ...
+
+    def send_message(self, text: str, *, sender: str, steer: bool) -> MessageDelivery: ...
 
     @property
     def handling(self) -> bool:
@@ -315,6 +319,12 @@ class LiveRuntime:
         """Send `text` to the running turn now; `False` when nothing takes it."""
         inputs = self._inputs()
         return inputs is not None and inputs.steer(text)
+
+    def send_message(self, text: str, /, *, sender: str, steer: bool = False) -> MessageDelivery:
+        """Deliver `text` from the peer `sender` as its words, never as typed input."""
+        if (inputs := self._inputs()) is None:
+            raise RuntimeError(NO_MESSAGES)
+        return inputs.send_message(text, sender=sender, steer=steer)
 
     @property
     def watchers(self) -> int:
