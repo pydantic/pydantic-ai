@@ -4053,7 +4053,10 @@ class CountedRequestsWorkflow:
 
 
 async def test_durability_capability_state_is_refused_inside_an_activity(client: Client):
-    """The hook reads the state in the workflow; the tool's activity can't reach it, so reading it there raises."""
+    """The hook reads the state in the workflow; the tool's activity can't reach it, so reading it there raises.
+
+    Not a VCR test: it pins the activities Temporal schedules and replays; the model is a `FunctionModel`.
+    """
     async with Worker(
         client,
         task_queue=TASK_QUEUE,
@@ -4119,7 +4122,10 @@ class CopyCallsWorkflow:
 
 
 async def test_durability_copy_capability_state_crosses_into_activities(client: Client):
-    """Each tool activity gets the value the workflow holds, and its change comes back in the activity's result."""
+    """Each tool activity gets the value the workflow holds, and its change comes back in the activity's result.
+
+    Not a VCR test: it pins the activities Temporal schedules and replays; the model is a `FunctionModel`.
+    """
     async with Worker(
         client,
         task_queue=TASK_QUEUE,

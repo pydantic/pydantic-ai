@@ -1013,18 +1013,15 @@ def guard_run_context(ctx: RunContext[AgentDepsT], *, unit_noun: str, container_
         # A tool call the unit makes through the run's tool manager, as `SubAgents` does, runs on the unit's context,
         # so what it changes and enqueues is recorded in this unit's result rather than applied to the run directly,
         # where a replay that returns this unit's recorded result without running it would lose it.
-        guarded.tool_manager = replace(tool_manager, ctx=replace(tool_manager.ctx, **_unit_fields(guarded)))
+        unit_ctx = replace(
+            tool_manager.ctx,
+            pending_messages=guarded.pending_messages,
+            _compaction_requests=guarded._compaction_requests,  # pyright: ignore[reportPrivateUsage]
+            _cancellation=guarded._cancellation,  # pyright: ignore[reportPrivateUsage]
+            _run_state=guarded._run_state,  # pyright: ignore[reportPrivateUsage]
+        )
+        guarded.tool_manager = replace(tool_manager, ctx=unit_ctx)
     return guarded
-
-
-def _unit_fields(guarded: RunContext[Any]) -> dict[str, Any]:
-    """The fields `guard_run_context` replaces, to apply them to the context of the run's tool manager too."""
-    return {
-        'pending_messages': guarded.pending_messages,
-        '_compaction_requests': guarded._compaction_requests,  # pyright: ignore[reportPrivateUsage]
-        '_cancellation': guarded._cancellation,  # pyright: ignore[reportPrivateUsage]
-        '_run_state': guarded._run_state,  # pyright: ignore[reportPrivateUsage]
-    }
 
 
 def unwrap_recorded_tool_call_result(result: Any) -> Any:

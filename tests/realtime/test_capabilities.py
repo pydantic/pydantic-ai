@@ -223,7 +223,7 @@ async def test_capability_state_ends_with_the_session() -> None:
             self.contexts.append(ctx)
             self.calls(ctx).append(1)
 
-        async def after_run(self, ctx: RunContext[None], *, result: AgentRunResult[Any]) -> AgentRunResult[Any]:
+        async def after_run(self, ctx: RunContext[None], *, result: AgentRunResult[str]) -> AgentRunResult[str]:
             self.seen_after_run.extend(self.calls(ctx))
             return result
 

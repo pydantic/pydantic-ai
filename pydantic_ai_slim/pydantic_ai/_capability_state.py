@@ -431,12 +431,21 @@ class CapabilityStateValues:
         if source is resolved:
             return
         handle = self._handle(resolved)
+        previous = self._handles.get(id(source))
+        live_copies = self._live_copies.setdefault(id(source), {})
+        owners = [source]
+        if previous is not None and previous[1] is not handle and id(previous[1]) not in live_copies:
+            # A retired copy, such as one a per-step capability made on an earlier step: its values move to the new
+            # copy, as `scope='run'` state outlasts a deactivation, and a retired owner left behind would hold a
+            # second value under the same `state_key`.
+            owners.insert(0, previous[1])
         self._handles[id(source)] = (source, handle)
-        self._live_copies.setdefault(id(source), {})[id(handle)] = handle
+        live_copies[id(handle)] = handle
         # State read in `for_run`, before the copy existed, moves to it.
-        if (moved := self._values.pop(id(source), None)) is not None:
-            _, values = self._values.setdefault(id(handle), (handle, {}))
-            values.update(moved[1])
+        for owner in owners:
+            if (moved := self._values.pop(id(owner), None)) is not None:
+                _, values = self._values.setdefault(id(handle), (handle, {}))
+                values.update(moved[1])
 
     def retire(self, capability: AbstractCapability[Any]) -> None:
         """Record that `capability` and what it wraps left the run's tree, such as when a per-step capability is replaced."""
