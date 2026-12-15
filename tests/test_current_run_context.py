@@ -7,7 +7,8 @@ each hook and that a task or sub-agent run restores the outer one, never appears
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterable
+from collections.abc import AsyncIterable, AsyncIterator
+from contextlib import asynccontextmanager
 from contextvars import Context, ContextVar, copy_context
 from dataclasses import dataclass, field
 from typing import Any
@@ -15,7 +16,13 @@ from typing import Any
 import pytest
 
 from pydantic_ai import Agent, AgentStreamEvent, ModelMessage, ModelRequestContext, ModelResponse, RunContext
-from pydantic_ai._run_context import RUN_STEP_VALUES_VAR, RunStepValues, get_current_run_context, run_step_scope
+from pydantic_ai._run_context import (
+    RUN_STEP_VALUES_VAR,
+    RunStepValues,
+    entered_in_run_step,
+    get_current_run_context,
+    run_step_scope,
+)
 from pydantic_ai.capabilities import AbstractCapability, ProcessHistory, RawToolArgs
 from pydantic_ai.capabilities.abstract import AgentNode, NodeResult, WrapNodeRunHandler, WrapRunHandler
 from pydantic_ai.messages import ToolCallPart
@@ -340,8 +347,8 @@ async def test_each_step_sees_its_own_run_context_with_two_runs_advanced_from_on
         nodes: list[NodeResult[str]] = [run_a.next_node, run_b.next_node]
         while not all(isinstance(node, End) for node in nodes):
             for index, agent_run in enumerate(runs):
-                if not isinstance(node := nodes[index], End):
-                    nodes[index] = await _stream_step(agent_run, node)
+                node = nodes[index]
+                nodes[index] = node if isinstance(node, End) else await _stream_step(agent_run, node)
     assert run_a.result is not None and run_b.result is not None
 
     assert {seen.location for seen in probe.seen} == {
@@ -424,8 +431,8 @@ async def test_a_value_a_step_sets_carries_to_its_own_runs_later_steps():
         nodes: list[NodeResult[str]] = [run_a.next_node, run_b.next_node]
         while not all(isinstance(node, End) for node in nodes):
             for index, agent_run in enumerate(runs):
-                if not isinstance(node := nodes[index], End):
-                    nodes[index] = await agent_run.next(node)
+                node = nodes[index]
+                nodes[index] = node if isinstance(node, End) else await agent_run.next(node)
 
     for deps in ('A', 'B'):
         values = [value for run, _, value in seen if run == deps]
@@ -453,8 +460,8 @@ async def test_each_steps_spans_are_under_its_own_runs_span_with_two_runs_advanc
         nodes: list[NodeResult[str]] = [run_a.next_node, run_b.next_node]
         while not all(isinstance(node, End) for node in nodes):
             for index, agent_run in enumerate(runs):
-                if not isinstance(node := nodes[index], End):
-                    nodes[index] = await agent_run.next(node)
+                node = nodes[index]
+                nodes[index] = node if isinstance(node, End) else await agent_run.next(node)
 
     def run_of(span: ReadableSpan) -> str:
         """Which run a span is for, from the content it records: the prompt, or the deps the tool returns."""
@@ -521,8 +528,8 @@ async def test_each_step_sees_its_own_values_when_two_runs_share_a_run_id():
         nodes: list[NodeResult[str]] = [run_a.next_node, run_b.next_node]
         while not all(isinstance(node, End) for node in nodes):
             for index, agent_run in enumerate(runs):
-                if not isinstance(node := nodes[index], End):
-                    nodes[index] = await agent_run.next(node)
+                node = nodes[index]
+                nodes[index] = node if isinstance(node, End) else await agent_run.next(node)
     assert {seen.deps for seen in probe.seen} == {'A', 'B'}
     assert [seen for seen in probe.seen if seen.step_var != seen.deps] == []
 
@@ -619,3 +626,35 @@ def test_a_step_running_beside_another_step_of_its_run_applies_its_runs_values()
     assert beside.run(STEP_VAR.get) == 'latest'
     beside.run(beside_step.__exit__, None, None, None)
     first.run(first_step.__exit__, None, None, None)
+
+
+def test_a_value_the_closing_context_lacks_stays_as_the_run_kept_it():
+    """A step's run keeps the value it had for a variable the context it closes in has no value for."""
+    run_context = RunContext(deps=None, model=TestModel(), usage=RunUsage())
+    run_values = RunStepValues([(NO_DEFAULT_VAR, 'kept')])
+
+    def step() -> None:
+        RUN_STEP_VALUES_VAR.set(run_values)
+        with run_step_scope(run_context, run_values):
+            pass
+
+    copy_context().run(step)
+    assert run_values == [(NO_DEFAULT_VAR, 'kept')]
+
+
+async def test_an_exception_a_context_manager_suppresses_on_exit_in_a_step_is_not_raised():
+    """`entered_in_run_step` exits the context manager as a step of the run, and leaves an exception it suppresses
+    suppressed."""
+    run_context = RunContext(deps=None, model=TestModel(), usage=RunUsage())
+    exited_in: list[RunContext[Any] | None] = []
+
+    @asynccontextmanager
+    async def suppressing() -> AsyncIterator[None]:
+        try:
+            yield
+        except ValueError:
+            exited_in.append(get_current_run_context())
+
+    async with entered_in_run_step(suppressing(), run_context):
+        raise ValueError('suppressed')
+    assert exited_in == [run_context]

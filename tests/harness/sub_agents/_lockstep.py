@@ -49,9 +49,6 @@ def _respond(messages: list[ModelMessage], *, background: bool) -> ModelResponse
 def delegating_parent(*, background: bool) -> FunctionModel:
     """The parent model both runs use: see `_respond`."""
 
-    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        return _respond(messages, background=background)
-
     async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
         [part] = _respond(messages, background=background).parts
         if isinstance(part, TextPart):
@@ -60,7 +57,7 @@ def delegating_parent(*, background: bool) -> FunctionModel:
             assert isinstance(part, ToolCallPart)
             yield {0: DeltaToolCall(name=part.tool_name, json_args=part.args_as_json_str())}
 
-    return FunctionModel(respond, stream_function=stream)
+    return FunctionModel(stream_function=stream)
 
 
 async def run_in_lockstep(agent: Agent[str, str]) -> tuple[AgentRunResult[str], AgentRunResult[str]]:
@@ -70,7 +67,7 @@ async def run_in_lockstep(agent: Agent[str, str]) -> tuple[AgentRunResult[str], 
         nodes: list[NodeResult[str]] = [run_a.next_node, run_b.next_node]
         while not all(isinstance(node, End) for node in nodes):
             for index, agent_run in enumerate(runs):
-                if not isinstance(node := nodes[index], End):
-                    nodes[index] = await agent_run.next(node)
+                node = nodes[index]
+                nodes[index] = node if isinstance(node, End) else await agent_run.next(node)
     assert run_a.result is not None and run_b.result is not None
     return run_a.result, run_b.result

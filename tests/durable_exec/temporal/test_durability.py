@@ -3772,8 +3772,8 @@ class StepScopeWorkflow:
             nodes: list[NodeResult[str]] = [run_a.next_node, run_b.next_node]
             while not all(isinstance(node, End) for node in nodes):
                 for index, agent_run in enumerate(runs):
-                    if not isinstance(node := nodes[index], End):
-                        nodes[index] = await agent_run.next(node)
+                    node = nodes[index]
+                    nodes[index] = node if isinstance(node, End) else await agent_run.next(node)
         assert run_a.result is not None and run_b.result is not None
         return list(_step_scope_seen), [run_a.result.output, run_b.result.output]
 
