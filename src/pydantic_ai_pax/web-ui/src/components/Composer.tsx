@@ -516,7 +516,7 @@ export const Composer = forwardRef<ComposerHandle, Props>(function Composer(
               </button>
               {models && (
                 <div className="menu model-menu" role="menu">
-                  {models.length === 0 && <div className="menu-empty">No saved models. Add one with /model add in the terminal.</div>}
+                  {models.length === 0 && <div className="menu-empty">No saved models. Enter /model to add one.</div>}
                   {models.map((name) => (
                     <button key={name} onClick={() => void pickModel(name)}>
                       <span>{name}</span>

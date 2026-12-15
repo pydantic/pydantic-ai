@@ -152,7 +152,7 @@ class HooksPlugin(Plugin[HooksSettings, DepsT]):
         self.root = None if settings.project is None else Path(settings.project)
         # The approval of a project's table is saved with your settings, which every repository shares:
         # it runs only while the session's project file declares that very table.
-        self.active = self.root is None or _approved(host.workspace, settings)
+        self.active = self.root is None or _approved(host.directory, settings)
         database = host.settings_database
         self.store = None if self.root is None or database is None else SettingsStore(database)
 
@@ -201,7 +201,7 @@ class HooksPlugin(Plugin[HooksSettings, DepsT]):
         tool: str | None = None,
     ) -> HookRun:
         """Run `command` with the event's JSON payload on stdin; report anything but success, never raise."""
-        workspace = self.host.workspace
+        workspace = self.host.directory
         payload = {'event': event, 'session_id': self.host.session_id, 'cwd': str(workspace), **fields}
         configured = command.command
         argv = configured if isinstance(configured, str) else self._argv(configured, args or {})
@@ -210,9 +210,9 @@ class HooksPlugin(Plugin[HooksSettings, DepsT]):
         # Filled placeholders and stderr can carry conversation content, which tracing may be told to leave out.
         content = instrumentation is not None and instrumentation.include_content
         traced = shown if content else configured if isinstance(configured, str) else ' '.join(configured)
-        attributes = {'clai.hook.event': event, 'clai.hook.command': traced, 'clai.hook.tool': tool or ''}
+        attributes = {'pax.hook.event': event, 'pax.hook.command': traced, 'pax.hook.tool': tool or ''}
         span_context = (
-            instrumentation.tracer.start_as_current_span(f'clai hook {event}', attributes=attributes)
+            instrumentation.tracer.start_as_current_span(f'pax hook {event}', attributes=attributes)
             if instrumentation is not None
             else nullcontext(INVALID_SPAN)
         )
@@ -263,7 +263,7 @@ class HooksPlugin(Plugin[HooksSettings, DepsT]):
         configured = command.command
         if isinstance(configured, list):
             configured = [configured[0], *(word for word, run in zip(configured[1:], argv[1:]) if word == run)]
-        for path in command_files(configured, root, self.host.workspace):
+        for path in command_files(configured, root, self.host.directory):
             if self.store is None or self.store.approved_sha256(path, HOOKS_FACTORY) != file_sha256(path):
                 return path
         return None
@@ -315,7 +315,7 @@ class HooksPlugin(Plugin[HooksSettings, DepsT]):
         content: bool,
     ) -> None:
         """Record the outcome on the span, and print anything but success."""
-        span.set_attribute('clai.hook.outcome', done.outcome)
+        span.set_attribute('pax.hook.outcome', done.outcome)
         if done.outcome == 'ok':
             return
         if done.outcome == 'blocked':

@@ -31,11 +31,15 @@ if TYPE_CHECKING:
 
 KEY_NAME = 'DAYTONA_API_KEY'
 
-SECRET_PREFIX = 'CLAI_GITHUB_'
+SECRET_PREFIX = 'PAX_GITHUB_'
 """The start of the name of each GitHub secret Pax makes."""
+FORMER_SECRET_PREFIX = 'CLAI_GITHUB_'
+"""`SECRET_PREFIX` of secrets made before the `pax` name."""
 
-SECRET_LABEL = 'clai-github-secret'
+SECRET_LABEL = 'pax-github-secret'
 """The sandbox label naming its GitHub secret, so `delete` deletes the secret too."""
+FORMER_SECRET_LABEL = 'clai-github-secret'
+"""`SECRET_LABEL` on sandboxes made before the `pax` name."""
 
 DESKTOP_PORT = 6080
 """Where the desktop's noVNC page and its websockify proxy listen in the sandbox (live, 2026-11-25)."""
@@ -165,7 +169,8 @@ class DaytonaProvider:
         client = await to_thread.run_sync(self._client)
         try:
             try:
-                secret = (await client.get(ref.id)).labels.get(SECRET_LABEL)
+                labels = (await client.get(ref.id)).labels
+                secret = labels.get(SECRET_LABEL, labels.get(FORMER_SECRET_LABEL))
             except daytona.DaytonaNotFoundError:
                 secret = await _secret_of(client, ref)
             # The secret goes first: its id is only in the sandbox's label, so a failure here leaves the sandbox
@@ -187,14 +192,16 @@ async def _secret_of(client: 'daytona.AsyncDaytona', ref: WorkspaceRef) -> str |
 
     Per the daytona 0.226.1 SDK, `secret.list` pages with `next_cursor`, and `name` filters by partial match.
     """
-    cursor: str | None = None
-    while True:
-        page = await client.secret.list(cursor=cursor, name=SECRET_PREFIX)
-        for secret in page.items:
-            if secret.description == ref.id:
-                return secret.id
-        if (cursor := page.next_cursor) is None:
-            return None
+    for prefix in (SECRET_PREFIX, FORMER_SECRET_PREFIX):
+        cursor: str | None = None
+        while True:
+            page = await client.secret.list(cursor=cursor, name=prefix)
+            for secret in page.items:
+                if secret.description == ref.id:
+                    return secret.id
+            if (cursor := page.next_cursor) is None:
+                break
+    return None
 
 
 async def _delete_secret(client: 'daytona.AsyncDaytona', secret_id: str) -> None:

@@ -215,7 +215,7 @@ class MCPStore:
         A server's `command`, and each argument naming a repository file, such as the script `uv run` or an
         interpreter runs, whichever launcher runs it; `command_files` cannot tell a script from a file it writes.
         """
-        root = _root(path)
+        root = project_root(path)
         files = (
             file
             for server in servers.values()
@@ -225,7 +225,7 @@ class MCPStore:
         return list(dict.fromkeys(files))
 
 
-def _root(path: Path) -> Path:
+def project_root(path: Path) -> Path:
     """The folder holding `.pax`/`.clai` for `.pax/mcp_servers.json` (or `.clai/`), or the one holding `.mcp.json`."""
     return path.parent if path.name == CLAUDE_MCP_FILE.name else path.parent.parent
 
@@ -237,7 +237,7 @@ def _servers(path: Path, content: bytes) -> Servers:
         servers = model.model_validate_json(content).servers
     except ValidationError as exc:
         raise ValueError(f'{path}: {exc}') from exc
-    root = _root(path)
+    root = project_root(path)
     return {
         name: server.model_copy(update={'command': project_program(server.command, root)})
         if isinstance(server, StdioServer)

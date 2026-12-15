@@ -83,7 +83,7 @@ async def test_cli_send_starts_an_idle_session_on_peer_data(
     fleet.agents['home'] = Agent(FunctionModel(stream_function=stream), instructions='Be brief.')
     with anyio.fail_after(READINESS_WAIT_TIMEOUT):
         async with fleet.live.serving():
-            home = await fleet.live.new(workspace=fleet.folder('home'))
+            home = await fleet.live.new(directory=fleet.folder('home'))
             monkeypatch.setattr(sys, 'argv', ['pax', 'sessions', 'send', home.id[:8], '--as', 'bob', '/clear'])
             await anyio.to_thread.run_sync(cli.run)
             assert capsys.readouterr().out == 'started\n'
@@ -115,7 +115,7 @@ async def test_a_running_session_queues_or_steers_without_touching_its_prompt(
     fleet.agents['home'] = Agent(FunctionModel(stream_function=stream), instructions='Be brief.')
     with anyio.fail_after(READINESS_WAIT_TIMEOUT):
         async with fleet.live.serving():
-            home = await fleet.live.new(workspace=fleet.folder('home'))
+            home = await fleet.live.new(directory=fleet.folder('home'))
             home.send_input('go')
             await started.wait()
             path = await socket()
@@ -154,7 +154,7 @@ async def test_unknown_sessions_and_bad_messages_are_refused(
     fleet = Fleet(tmp_path)
     with anyio.fail_after(READINESS_WAIT_TIMEOUT):
         async with fleet.live.serving():
-            home = await fleet.live.new(workspace=fleet.folder('home'))
+            home = await fleet.live.new(directory=fleet.folder('home'))
             with pytest.raises(ControlProtocolError, match=match):
                 await request(await socket(), SendRequest(session=session or home.id, text=text, sender='bob'))
             assert fleet.runtimes[home.id].idle
@@ -165,7 +165,7 @@ async def test_sessions_accept_messages_off_refuses_them(tmp_path: Path) -> None
     fleet = Fleet(tmp_path)
     with anyio.fail_after(READINESS_WAIT_TIMEOUT):
         async with fleet.live.serving():
-            home = await fleet.live.new(workspace=fleet.folder('home'))
+            home = await fleet.live.new(directory=fleet.folder('home'))
             fleet.runtimes[home.id].context.settings = Settings(model=None, session_accept_messages=False)
             with pytest.raises(ControlProtocolError, match=NO_MESSAGES):
                 await request(await socket(), SendRequest(session=home.id, text='hi', sender='bob'))
@@ -200,7 +200,7 @@ async def test_a_closing_session_refuses_messages(tmp_path: Path) -> None:
     fleet = Fleet(tmp_path, builtin=(RECORDER, PluginSettings(id='gate', factory='tests.pax.test_live_runtimes:Gate')))
     with anyio.fail_after(READINESS_WAIT_TIMEOUT):
         async with fleet.live.serving():
-            held = await fleet.live.new(workspace=fleet.folder('held'))
+            held = await fleet.live.new(directory=fleet.folder('held'))
             runtime = fleet.runtimes[held.id]
             async with anyio.create_task_group() as group:
                 group.start_soon(fleet.live.close, held.id)
@@ -347,7 +347,7 @@ async def test_a_message_too_late_for_a_completed_run_starts_the_next(tmp_path: 
     fleet.agents['home'] = agent
     with anyio.fail_after(READINESS_WAIT_TIMEOUT):
         async with fleet.live.serving():
-            home = await fleet.live.new(workspace=fleet.folder('home'))
+            home = await fleet.live.new(directory=fleet.folder('home'))
             runtime = fleet.runtimes[home.id]
             home.send_input('go')
             await until(fleet.live, lambda: peer_parts(runtime.session.messages) != [] and runtime.idle)
@@ -372,7 +372,7 @@ async def test_a_message_sent_during_a_failed_run_waits_for_the_next_prompt(tmp_
     fleet.agents['home'] = agent
     with anyio.fail_after(READINESS_WAIT_TIMEOUT):
         async with fleet.live.serving():
-            home = await fleet.live.new(workspace=fleet.folder('home'))
+            home = await fleet.live.new(directory=fleet.folder('home'))
             runtime = fleet.runtimes[home.id]
             home.send_input('go')
             await until(fleet.live, lambda: failed != [] and runtime.idle)

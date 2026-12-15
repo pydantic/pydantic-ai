@@ -20,7 +20,13 @@ from pydantic_ai_harness.sub_agents import DynamicAgents, SubAgent, SubAgents, T
 from tests.conftest import try_import
 from tests.harness._deferred_tools import QUESTION, call_then_echo
 from tests.harness.sub_agents._background import EventKinds, background_parent
-from tests.harness.sub_agents._delegation import delegate_each, worker
+from tests.harness.sub_agents._delegation import (
+    PARENT_LIMITS,
+    budgeted_children,
+    delegate_each,
+    delegate_in_parallel,
+    worker,
+)
 from tests.harness.sub_agents._dynamic import POET_CALLS, POET_RESULT, creator
 
 with try_import() as imports_successful:
@@ -156,7 +162,7 @@ async def test_child_workflow_rejects_options_that_need_the_parent_run(
 
 
 async def test_background_task_runs_in_the_foreground_and_survives_recovery(dbos: DBOS) -> None:
-    """DBOS has no `ctx.in_flight` until #14500, so nothing would wait for a background task."""
+    """DBOS has no `ctx.in_flight` (see #16537), so nothing would wait for a background task."""
     events = EventKinds()
     calls: list[str] = []
 
@@ -194,6 +200,34 @@ async def test_background_task_runs_in_the_foreground_and_survives_recovery(dbos
         [recovered] = await handle.get_result(polling_interval_sec=0.01)
     assert recovered.endswith('(ok):\nfrom the worker')
     assert calls == ['worker'], 'recovery ran the task again'
+
+
+async def test_parallel_children_tool_call_budgets_start_after_the_delegations_in_flight(dbos: DBOS) -> None:
+    """Each managed child's budget starts after the delegations in flight at launch, also on recovery."""
+    works: list[str] = []
+    agent = Agent(
+        delegate_in_parallel('worker', 2),
+        name='subagents_budgeted_children',
+        deps_type=type(None),
+        capabilities=[budgeted_children(works), DBOSDurability[None]()],
+    )
+
+    @DBOS.workflow(name='subagents_budgeted_children')
+    async def workflow() -> str:
+        return (await agent.run('go', usage_limits=PARENT_LIMITS)).output
+
+    workflow_id = str(uuid.uuid4())
+    with SetWorkflowID(workflow_id):
+        output = await workflow()
+    assert output.count('worked') == 2
+    assert works == ['work', 'work']
+
+    # Re-execute the workflow function from its last step, the way recovery does.
+    steps = await dbos.list_workflow_steps_async(workflow_id)
+    handle = await DBOS.fork_workflow_async(workflow_id, len(steps))
+    recovered = await handle.get_result(polling_interval_sec=0.01)
+    assert recovered.count('worked') == 2
+    assert works == ['work', 'work'], 'recovery ran the children again'
 
 
 async def test_parent_deny_unanswered_reaches_a_durable_child_in_the_workflow(dbos: DBOS) -> None:
