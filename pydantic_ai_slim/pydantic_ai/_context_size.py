@@ -50,8 +50,8 @@ _INITIAL_INPUT_TOKENS_KEY = 'initial_input_tokens'
 # the compacted history's size. Responses rather than messages, as a request is sent merged with the ones next to it.
 _COMPACTION_KEPT_RESPONSES_KEY = 'compaction_kept_responses'
 # Internal, not public API: on the request a compaction with its part in a request ends with, the compacted history's
-# `[leading messages it kept unchanged, responses]`. A conversation store keeps the messages that compaction replaced, so
-# `_token_estimate` reads it back to find those in a reloaded history, which the compacted request never sent.
+# estimated tokens. A conversation store keeps the messages that compaction replaced, so `_token_estimate` estimates a
+# reloaded history beyond it, which the compacted request never sent.
 _COMPACTED_SIZE_KEY = 'compacted_size'
 # Internal, not public API: on a response a durable model unit returned, the context window of the model that served
 # it, as `{'model_name': ..., 'tokens': ...}`. Measured inside the unit, so a replay reads the recorded window rather
@@ -77,16 +77,13 @@ def marked_context_input_tokens(response: ModelResponse | StreamedResponse) -> i
     return None
 
 
-def mark_compacted_size(request: ModelRequest, prefix: int, responses: int) -> None:
-    """Record on the request a compaction ends with the leading messages it kept unchanged and the responses it holds.
-
-    Responses rather than messages, as a request is sent merged with the ones next to it.
-    """
+def mark_compacted_size(request: ModelRequest, tokens: int) -> None:
+    """Record on the request a compaction ends with the estimated tokens of the compacted history up to it."""
     metadata = dict(request.metadata or {})
     namespace = metadata.get(_PYDANTIC_AI_METADATA_KEY)
     metadata[_PYDANTIC_AI_METADATA_KEY] = {
         **(namespace if _utils.is_str_dict(namespace) else {}),
-        _COMPACTED_SIZE_KEY: [prefix, responses],
+        _COMPACTED_SIZE_KEY: tokens,
     }
     request.metadata = metadata
 
@@ -104,15 +101,11 @@ def unmark_compacted_size(request: ModelRequest) -> None:
     request.metadata = metadata or None
 
 
-def compacted_size(request: ModelRequest) -> tuple[int, int] | None:
-    """The leading messages and responses of the compacted history ending in this request, if a compaction recorded them."""
+def compacted_size(request: ModelRequest) -> int | None:
+    """The estimated tokens of the compacted history ending in this request, if a compaction recorded them."""
     namespace = (request.metadata or {}).get(_PYDANTIC_AI_METADATA_KEY)
     size = namespace.get(_COMPACTED_SIZE_KEY) if _utils.is_str_dict(namespace) else None
-    match size:
-        case [int() as prefix, int() as responses] if prefix >= 0 and responses >= 0:
-            return prefix, responses
-        case _:
-            return None
+    return size if isinstance(size, int) and not isinstance(size, bool) and size >= 0 else None
 
 
 def mark_compaction_kept_responses(holder: ModelMessage, kept: int) -> None:

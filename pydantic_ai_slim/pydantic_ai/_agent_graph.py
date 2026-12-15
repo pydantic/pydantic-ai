@@ -166,6 +166,7 @@ from ._run_context import (
     set_current_run_context,
 )
 from ._telemetry import current_run_span
+from ._token_estimate import estimate_token_count
 from ._unsupported_settings import suppress_warnings as suppress_unsupported_setting_warnings
 from .conversation import Conversation
 from .durable_exec._patches import replay_patched
@@ -1059,7 +1060,7 @@ class _AttemptCompaction:
     """The error compacting failed with, which fails the attempt."""
     billed: _messages.ModelResponse | None = None
     """The record the compaction's usage was committed with, at the provider boundary."""
-    size: tuple[_messages.ModelRequest, int, int] | None = None
+    size: tuple[_messages.ModelRequest, int] | None = None
     """The compacted size recorded on the compacted history's last request, removed if the attempt is discarded."""
 
     def commit(self, ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[Any, Any]]) -> None:
@@ -1267,20 +1268,15 @@ def _mark_kept_responses(committed: Sequence[_messages.ModelMessage], holder: in
 
 
 async def _compacted_size(
-    run_context: RunContext[Any],
-    history: Sequence[_messages.ModelMessage],
-    committed: Sequence[_messages.ModelMessage],
-    holder: int,
-    *,
-    sends: bool,
-) -> tuple[_messages.ModelRequest, int, int] | None:
-    """The request a compaction ends with, the leading messages it kept unchanged and the responses it left, to record.
+    run_context: RunContext[Any], committed: Sequence[_messages.ModelMessage], holder: int, *, sends: bool
+) -> tuple[_messages.ModelRequest, int] | None:
+    """The request a compaction ends with and the compacted history's estimated tokens, to record on it.
 
     `None` when the compaction isn't sent or isn't recorded.
     A conversation store keeps the messages the compaction replaced, so a reloaded history can hold more than the
-    compacted request sent: the size estimate finds them with this. Only for a part in a request: a provider trims
-    the history before a part in a response itself, so a reload sends no more than the compaction left. A durable run
-    recorded before the record replays without it, so its estimates don't change.
+    compacted request sent: the size estimate counts the difference with this. Only for a part in a request: a
+    provider trims the history before a part in a response itself, so a reload sends no more than the compaction left.
+    A durable run recorded before the record replays without it, so its estimates don't change.
     """
     if not (
         sends
@@ -1292,10 +1288,7 @@ async def _compacted_size(
 
     if not await replay_patched(run_context, COMPACTED_SIZE_PATCH):
         return None
-    kept = {id(message) for message in committed}
-    prefix = next((i for i, message in enumerate(history) if id(message) not in kept), len(history))
-    # Responses after the kept prefix: the prefix stays at the start of a stored history, apart from the compacted tail.
-    return last, prefix, sum(isinstance(message, _messages.ModelResponse) for message in committed[prefix:])
+    return last, estimate_token_count(committed)
 
 
 def _drop_added_request(
@@ -5407,7 +5400,6 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         _mark_kept_responses(committed, position.message_index)
         compaction.size = await _compacted_size(
             run_context,
-            ctx.state.message_history,
             committed,
             position.message_index,
             sends=not ctx.deps.compaction_only,

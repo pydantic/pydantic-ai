@@ -7412,3 +7412,44 @@ async def test_a_reloaded_history_is_estimated_as_what_it_sends(tool_call: bool,
         estimate = estimate_context_tokens(conversation.messages)
         assert abs(estimate - estimate_token_count(conversation.messages)) <= 3, (estimate, request_sizes)
     assert max(request_sizes) <= 1500, request_sizes
+
+
+@pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
+async def test_a_reloaded_history_counts_what_a_tool_loop_compaction_replaced():
+    """A compaction partway through a tool loop, or twice in one run, replaced tool results the next run reloads.
+
+    The store keeps those results wherever the compacted history branched off, so each reload is estimated as what it
+    sends however many compactions its runs made. Without that, the first reload is estimated at 1878 tokens
+    against 2079, and the last at 6049 against 6237.
+    """
+    calls = 0
+
+    def reply(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal calls
+        calls += 1
+        parts = [TextPart('ok')] if calls % 9 == 0 else [ToolCallPart('lookup', {})]
+        return ModelResponse(parts=parts, usage=RequestUsage(input_tokens=estimate_token_count(messages)))
+
+    agent = Agent(
+        FunctionModel(reply), capabilities=[CompactionThreshold(tokens=1500), SlidingWindowCompaction(keep_tokens=100)]
+    )
+
+    @agent.tool_plain
+    def lookup() -> str:
+        return 'x ' * 500
+
+    store = InMemoryConversationStore()
+    conversation = None
+    for prompt in ('a ' * 100, 'b ' * 100, 'c ' * 100):
+        result = await agent.run(prompt, conversation=conversation)
+        await store.save(result)
+        conversation = await store.load(result.conversation_id)
+        assert conversation is not None
+        estimate = estimate_context_tokens(conversation.messages)
+        assert abs(estimate - estimate_token_count(conversation.messages)) <= 3, estimate
+    compactions = [
+        message.run_id
+        for message in conversation.messages
+        if isinstance(message, ModelRequest) and '__pydantic_ai__' in (message.metadata or {})
+    ]
+    assert max(compactions.count(run_id) for run_id in compactions) >= 2, 'a run compacted twice'
