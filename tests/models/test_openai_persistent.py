@@ -9,7 +9,7 @@ and the refused settings.
 from __future__ import annotations as _annotations
 
 import asyncio
-from typing import Any, cast
+from typing import cast
 
 import pytest
 from cassetter import Cassette, RecordMode
@@ -44,13 +44,13 @@ with try_import() as imports_successful:
 
 pytestmark = pytest.mark.skipif(not imports_successful(), reason='openai not installed')
 
-TIMING: list[dict[str, Any]] = [
+TIMING: list[dict[str, str]] = [
     {'type': 'reasoning_deadline', 'id': 'rd', 'deadline': '2026-12-12T12:00:00Z', 'reason': 'activated'},
     {'type': 'current_time_reminder', 'id': 'ctr', 'current_time': '2026-12-11T12:00:00Z'},
     {'type': 'clock_call', 'id': 'cc', 'call_id': 'call'},
     {'type': 'clock_call_output', 'id': 'cco', 'call_id': 'call', 'output': '2026-12-11T12:01:00Z'},
 ]
-REASONING: dict[str, Any] = {'type': 'reasoning', 'id': 'rs', 'summary': [], 'encrypted_content': 'sealed'}
+REASONING: dict[str, object] = {'type': 'reasoning', 'id': 'rs', 'summary': [], 'encrypted_content': 'sealed'}
 TIMING_TYPES = {item['type'] for item in TIMING}
 DEADLINE: OpenAIResponsesModelSettings = {'openai_reasoning_deadline': '24h'}
 START = ModelRequest(parts=[UserPromptPart('start')])
@@ -85,7 +85,9 @@ async def _first_response(settings: OpenAIResponsesModelSettings = DEADLINE) -> 
     )
 
 
-async def _replayed_input(history: list[ModelMessage], settings: OpenAIResponsesModelSettings) -> list[Any]:
+async def _replayed_input(
+    history: list[ModelMessage], settings: OpenAIResponsesModelSettings
+) -> list[dict[str, object]]:
     client = MockOpenAIResponses.create_mock(response_message([]))
     await _model(client).request(history, settings, ModelRequestParameters())
     return get_mock_responses_kwargs(client)[0]['input']
@@ -299,7 +301,7 @@ async def test_persistent_reasoning_background_live(allow_model_requests: None, 
     assert {'type': 'clock'} in body['tools']
 
 
-def _timing_items(messages: list[ModelMessage]) -> list[dict[str, Any]]:
+def _timing_items(messages: list[ModelMessage]) -> list[dict[str, object]]:
     return [
         (part.provider_details or {})['timing_item']
         for message in messages
