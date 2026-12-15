@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import AsyncIterator
 from datetime import timedelta
 from uuid import uuid4
 
@@ -38,6 +39,18 @@ from tests.harness.planning.main_recorded_temporal_parallel_plan_call import (
 from tests.temporal_utils import temporal_dev_server_cache_dir
 
 pytestmark = [pytest.mark.temporal, pytest.mark.xdist_group(name='harness-temporal'), skip_temporal_sandbox_on_314]
+
+
+@pytest.fixture(scope='module')
+async def temporal_env() -> AsyncIterator[WorkflowEnvironment]:
+    """One local dev server for the module: starting it is the expensive part, and every test uses its own ids and queues."""
+    async with await WorkflowEnvironment.start_local(download_dest_dir=temporal_dev_server_cache_dir()) as env:  # pyright: ignore[reportUnknownMemberType]
+        yield env
+
+
+@pytest.fixture
+async def client(temporal_env: WorkflowEnvironment) -> Client:
+    return await Client.connect(temporal_env.client.service_client.config.target_host, plugins=[PydanticAIPlugin()])
 
 
 def _tool_returns(messages: list[ModelMessage]) -> list[ToolReturnPart]:
@@ -85,22 +98,20 @@ class PlanningWorkflow(PydanticAIWorkflow):
         return (await agent.run(prompt)).output
 
 
-async def test_plan_written_in_one_activity_is_read_in_the_next_and_on_replay() -> None:
+async def test_plan_written_in_one_activity_is_read_in_the_next_and_on_replay(client: Client) -> None:
     workflow_id = uuid4().hex
     runner = SandboxedWorkflowRunner(
         restrictions=SandboxRestrictions.default.with_passthrough_modules(__name__, 'annotated_types')
     )
-    async with await WorkflowEnvironment.start_local(download_dest_dir=temporal_dev_server_cache_dir()) as env:  # pyright: ignore[reportUnknownMemberType]
-        client = await Client.connect(env.client.service_client.config.target_host, plugins=[PydanticAIPlugin()])
-        async with Worker(client, task_queue='planning-temporal', workflows=[PlanningWorkflow], workflow_runner=runner):
-            output = await client.execute_workflow(
-                PlanningWorkflow.run,
-                'plan it',
-                id=workflow_id,
-                task_queue='planning-temporal',
-                execution_timeout=timedelta(seconds=120),
-            )
-        history = await client.get_workflow_handle(workflow_id).fetch_history()
+    async with Worker(client, task_queue='planning-temporal', workflows=[PlanningWorkflow], workflow_runner=runner):
+        output = await client.execute_workflow(
+            PlanningWorkflow.run,
+            'plan it',
+            id=workflow_id,
+            task_queue='planning-temporal',
+            execution_timeout=timedelta(seconds=120),
+        )
+    history = await client.get_workflow_handle(workflow_id).fetch_history()
 
     # Both steps added at once made it into the plan, and the next call changed the plan the first two left.
     assert re.fullmatch(
@@ -145,7 +156,7 @@ def _patch_ids(history: WorkflowHistory) -> list[str]:
 
 @pytest.mark.parametrize('patched', [True, False], ids=['new-run', 'recorded-before-the-patch'])
 async def test_plan_tools_run_alone_unless_the_run_was_recorded_before_they_did(
-    patched: bool, monkeypatch: pytest.MonkeyPatch
+    patched: bool, monkeypatch: pytest.MonkeyPatch, client: Client
 ) -> None:
     """A new run calls a plan tool on its own, apart from the tool the model called beside it; an older run calls both at once.
 
@@ -160,23 +171,21 @@ async def test_plan_tools_run_alone_unless_the_run_was_recorded_before_they_did(
 
         monkeypatch.setattr(workflow, 'patched', unpatched)
     workflow_id = uuid4().hex
-    async with await WorkflowEnvironment.start_local(download_dest_dir=temporal_dev_server_cache_dir()) as env:  # pyright: ignore[reportUnknownMemberType]
-        client = await Client.connect(env.client.service_client.config.target_host, plugins=[PydanticAIPlugin()])
-        async with Worker(
-            client,
+    async with Worker(
+        client,
+        task_queue='planning-temporal-patch',
+        workflows=[MainRecordedParallelPlanCallWorkflow],
+        plugins=[AgentPlugin(main_recorded_parallel_plan_call_agent)],
+        workflow_runner=UnsandboxedWorkflowRunner(),
+    ):
+        output = await client.execute_workflow(
+            MainRecordedParallelPlanCallWorkflow.run,
+            'Plan and note',
+            id=workflow_id,
             task_queue='planning-temporal-patch',
-            workflows=[MainRecordedParallelPlanCallWorkflow],
-            plugins=[AgentPlugin(main_recorded_parallel_plan_call_agent)],
-            workflow_runner=UnsandboxedWorkflowRunner(),
-        ):
-            output = await client.execute_workflow(
-                MainRecordedParallelPlanCallWorkflow.run,
-                'Plan and note',
-                id=workflow_id,
-                task_queue='planning-temporal-patch',
-                execution_timeout=timedelta(seconds=120),
-            )
-        history = await client.get_workflow_handle(workflow_id).fetch_history()
+            execution_timeout=timedelta(seconds=120),
+        )
+    history = await client.get_workflow_handle(workflow_id).fetch_history()
 
     assert output == 'done'
     calls = [batch for batch in _scheduled_together(history) if any(name.endswith('call_tool') for name in batch)]
@@ -247,29 +256,27 @@ class TwoAddsWorkflow(PydanticAIWorkflow):
         return (await two_adds_agent.run('plan it')).output
 
 
-async def _run_two_adds(mode: str) -> tuple[str, WorkflowHistory]:
+async def _run_two_adds(client: Client, mode: str) -> tuple[str, WorkflowHistory]:
     workflow_id = uuid4().hex
-    async with await WorkflowEnvironment.start_local(download_dest_dir=temporal_dev_server_cache_dir()) as env:  # pyright: ignore[reportUnknownMemberType]
-        client = await Client.connect(env.client.service_client.config.target_host, plugins=[PydanticAIPlugin()])
-        async with Worker(
-            client,
+    async with Worker(
+        client,
+        task_queue='planning-temporal-two-adds',
+        workflows=[TwoAddsWorkflow],
+        plugins=[AgentPlugin(two_adds_agent)],
+        workflow_runner=UnsandboxedWorkflowRunner(),
+    ):
+        output = await client.execute_workflow(
+            TwoAddsWorkflow.run,
+            mode,
+            id=workflow_id,
             task_queue='planning-temporal-two-adds',
-            workflows=[TwoAddsWorkflow],
-            plugins=[AgentPlugin(two_adds_agent)],
-            workflow_runner=UnsandboxedWorkflowRunner(),
-        ):
-            output = await client.execute_workflow(
-                TwoAddsWorkflow.run,
-                mode,
-                id=workflow_id,
-                task_queue='planning-temporal-two-adds',
-                execution_timeout=timedelta(seconds=120),
-            )
-        return output, await client.get_workflow_handle(workflow_id).fetch_history()
+            execution_timeout=timedelta(seconds=120),
+        )
+    return output, await client.get_workflow_handle(workflow_id).fetch_history()
 
 
 async def test_overlapping_plan_calls_of_a_run_recorded_before_the_patch_keep_the_last_write(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, client: Client
 ) -> None:
     """Two plan calls scheduled together by an older run complete, and the one that finished last replaces the plan.
 
@@ -283,7 +290,7 @@ async def test_overlapping_plan_calls_of_a_run_recorded_before_the_patch_keep_th
         return patch_id != SEQUENTIAL_PLAN_TOOLS_PATCH and real_patched(patch_id)
 
     monkeypatch.setattr(workflow, 'patched', patched)
-    output, history = await _run_two_adds('parallel')
+    output, history = await _run_two_adds(client, 'parallel')
 
     assert [batch for batch in _scheduled_together(history) if len(batch) > 1] == [
         ['toolset__planning__call_tool', 'toolset__planning__call_tool']
@@ -293,12 +300,12 @@ async def test_overlapping_plan_calls_of_a_run_recorded_before_the_patch_keep_th
     ), output
 
 
-async def test_the_patch_is_not_asked_when_the_run_executes_tool_calls_one_at_a_time() -> None:
+async def test_the_patch_is_not_asked_when_the_run_executes_tool_calls_one_at_a_time(client: Client) -> None:
     """A run in `'sequential'` mode already runs plan tools alone, so no patch marker is recorded for it.
 
     Not a VCR test: it pins what the durable engine records; the model is a `FunctionModel`.
     """
-    output, history = await _run_two_adds('sequential')
+    output, history = await _run_two_adds(client, 'sequential')
 
     assert SEQUENTIAL_PLAN_TOOLS_PATCH not in _patch_ids(history)
     assert re.fullmatch(
