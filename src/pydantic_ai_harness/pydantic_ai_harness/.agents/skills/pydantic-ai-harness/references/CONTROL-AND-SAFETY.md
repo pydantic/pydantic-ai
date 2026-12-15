@@ -334,7 +334,8 @@ result.flagged, result.summary()  # True, 'injection (ignore_instructions)'
 ```
 
 Threats: `injection`, `role_override`, `exfiltration`, `html_comment`, `invisible_unicode` (plus
-`custom` for `extra_patterns`). With a scanner: `write_memory` refuses flagged text with a
+`custom` for `extra_patterns`, and `oversized` for text, or its NFKC form, over `max_chars`, default
+1,000,000, which is flagged unscanned whatever `threats` says). With a scanner: `write_memory` refuses flagged text with a
 `ToolFailed`-style result (nothing stored); a flagged `MEMORY.md` is replaced by a notice in the
 snapshot; `read_memory` refuses a flagged file; flagged `search_memory` snippets become a notice; a
 flagged skill is skipped with a `UserWarning` and `SkippedSkill(reason='flagged', scan=...)`.

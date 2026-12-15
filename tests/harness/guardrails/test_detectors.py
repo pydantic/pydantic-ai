@@ -665,12 +665,11 @@ class TestMaxChars:
         with pytest.raises(UserError, match='max_chars must be positive, got 0'):
             factory(max_chars=0)
 
-    def test_a_slice_keeps_the_marks_of_its_last_base(self):
-        """The NFKC form is measured in slices, but `e` and its accent compose to one character across the edge."""
-        text = 'a' * 4095 + 'e\u0301' + '\ufdfa'
+    def test_the_nfkc_form_is_summed_over_slices(self):
+        text = '\ufdfa' * 5000
 
-        assert secret_data(max_chars=4114)(text) == GuardrailResult.allow()
-        assert secret_data(max_chars=4113)(text).action == 'block'
+        assert secret_data(max_chars=90_000)(text) == GuardrailResult.allow()
+        assert secret_data(max_chars=89_999)(text).action == 'block'
 
     @pytest.mark.parametrize(
         'detector', [redact_secrets, redact_personal_data, blocked_keywords(['x'])], ids=['secret', 'pii', 'keywords']

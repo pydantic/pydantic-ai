@@ -41,23 +41,18 @@ def check_max_chars(max_chars: int) -> None:
 def longer_than(text: str, max_chars: int) -> bool:
     """Whether `text`, or its NFKC form, is longer than `max_chars`, normalizing no further than that bound.
 
-    The NFKC form is measured in slices of about 4,096 characters, each starting at a character with no combining
-    class so marks stay with their base. A starter that composes with the one before it, as Hangul jamo do, is
-    counted apart at a slice start, so the length can be over by at most one per slice.
+    The NFKC form is measured in 4,096-character slices. Characters cannot compose across a slice edge, so text
+    whose NFKC form is just under the bound can count as over it; none counts as shorter.
     """
     if len(text) > max_chars:
         return True
     if text.isascii():
         return False
-    length = start = 0
-    while start < len(text):
-        end = min(start + 4096, len(text))
-        while end < len(text) and unicodedata.combining(text[end]):
-            end += 1
-        length += len(unicodedata.normalize('NFKC', text[start:end]))
+    length = 0
+    for start in range(0, len(text), 4096):
+        length += len(unicodedata.normalize('NFKC', text[start : start + 4096]))
         if length > max_chars:
             return True
-        start = end
     return False
 
 

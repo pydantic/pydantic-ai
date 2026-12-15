@@ -123,7 +123,7 @@ detectors.redact_personal_data  # rewrites emails, card numbers, IBANs, US SSNs
 detectors.blocked_keywords(['internal-only'])  # refuses text containing any of them
 ```
 
-The redactors rewrite rather than refuse: an agent that quoted a key back has still done the work, and blocking would lose it while leaving the key in the history. They are `secret_data()` and `personal_data()` with defaults; call the factories to narrow or extend them:
+The redactors rewrite rather than refuse, except text over `max_chars` (below): an agent that quoted a key back has still done the work, and blocking would lose it while leaving the key in the history. They are `secret_data()` and `personal_data()` with defaults; call the factories to narrow or extend them:
 
 ```python
 from pydantic_ai_harness.guardrails.detectors import secret_data
@@ -179,7 +179,7 @@ An input guard rewrites the prompt in place, so the model receives the broken co
 
 Detectors match text as a reader sees it: NFKC-normalized, with default-ignorable characters such as a zero-width space or a soft hyphen removed, so full-width letters or an invisible character inside a match do not hide it. A redaction replaces the original span, hidden characters included. An encoded value, such as base64 or hex, still gets past any regex.
 
-Each detector blocks text longer than its `max_chars`, 1,000,000 by default, without scanning it, and so does text that NFKC normalization makes longer: one character can fold to 18, so the bound keeps a match over the fold from taking seconds. Pass a larger `max_chars` to the factory if you expect longer text.
+Each detector blocks text longer than its `max_chars`, 1,000,000 by default, without scanning it, and so does text that NFKC normalization makes longer: one character can fold to 18, so the bound keeps a match over the fold from taking seconds. The normalized length is measured in slices, so text just under the bound can count as over it. Pass a larger `max_chars` to the factory if you expect longer text.
 
 ## `GuardrailResult`
 

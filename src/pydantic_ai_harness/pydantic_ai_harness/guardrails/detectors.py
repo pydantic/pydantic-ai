@@ -391,7 +391,7 @@ def secret_data(
 ) -> TextDetector:
     """Build a detector that rewrites credentials out of text.
 
-    It redacts rather than refuses: an agent that quotes a key back has still
+    It redacts rather than refuses, except text over `max_chars`: an agent that quotes a key back has still
     done the work, and blocking the answer would lose it while leaving the key
     in the message history.
 

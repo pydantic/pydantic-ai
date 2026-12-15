@@ -77,7 +77,7 @@ The built-in patterns are in `DEFAULT_ARTIFACT_PATTERNS`. Text is NFKC-normalize
 ## Options
 
 - `threats`: the built-in categories to look for, all of them by default. Narrow it where a category matches ordinary content, for example `ArtifactScanner(threats=['injection', 'exfiltration', 'invisible_unicode'])` for skill libraries that use HTML comments for linter directives.
-- `max_chars`: the longest text scanned, 1,000,000 characters by default, also counted after NFKC normalization, which can make text up to 18 times longer. Longer text gets one `oversized` finding, so `Memory` refuses it and `Skills` withholds it.
+- `max_chars`: the longest text scanned, 1,000,000 characters by default, also counted after NFKC normalization, which can make text up to 18 times longer, measured in slices so text just under the bound can count as over it. Longer text gets one `oversized` finding, so `Memory` refuses it and `Skills` withholds it.
 - `extra_patterns`: additional `name -> regex` patterns, reported under the `custom` threat and matched case-insensitively against the normalized text, so a pattern containing a default-ignorable character such as an emoji's U+FE0F never matches.
 
 ```python
