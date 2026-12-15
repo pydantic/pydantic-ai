@@ -20,7 +20,7 @@ from __future__ import annotations as _annotations
 
 import re
 from bisect import bisect_right
-from collections.abc import AsyncIterator, Callable, Sequence
+from collections.abc import AsyncIterator, Callable, Iterable, Sequence
 from copy import copy
 from dataclasses import dataclass, field, replace
 from itertools import groupby
@@ -58,7 +58,31 @@ if TYPE_CHECKING:
 ZERO_WIDTH_JOINER: Final = '\u200d'
 
 _LITERAL_TOKEN_TAILS: Final[tuple[tuple[str, tuple[str, ...]], ...]] = (
-    ('<', ('start_of_turn>', 'end_of_turn>')),
+    (
+        '<',
+        (
+            'start_of_turn>',
+            'end_of_turn>',
+            # Seed-OSS
+            'seed:bos>',
+            'seed:eos>',
+            # Seed-Coder
+            '[begin▁of▁sentence]>',
+            '[end▁of▁sentence]>',
+            # Baichuan 1
+            'reserved_102>',
+            'reserved_103>',
+            # Baichuan 2
+            'reserved_106>',
+            'reserved_107>',
+            # Nemotron: the first two in Mini and 4, the others in Nano v2 and H
+            'extra_id_0>',
+            'extra_id_1>',
+            'SPECIAL_10>',
+            'SPECIAL_11>',
+            'SPECIAL_12>',
+        ),
+    ),
     (
         '[',
         (
@@ -345,6 +369,8 @@ class StreamRestorer:
     args_parts: set[int] = field(default_factory=set[int])
     tool_call_ids: dict[int, str] = field(default_factory=dict[int, str])
     """Each tool call's id, for the delta that sends its held arguments: UI adapters need it on every delta."""
+    unflushed_text_parts: set[int] = field(default_factory=set[int])
+    """The text parts fed since `flush_text` last ran: only these can hold text for it to send."""
 
     def restore(self, event: ModelResponseStreamEvent) -> ModelResponseStreamEvent:
         if isinstance(event, PartStartEvent):
@@ -381,6 +407,7 @@ class StreamRestorer:
         return event
 
     def _text_restorer(self, index: int) -> _StreamedTextRestorer:
+        self.unflushed_text_parts.add(index)
         restorer = self.restorers.get(index)
         if not isinstance(restorer, _StreamedTextRestorer):
             restorer = self.restorers[index] = _StreamedTextRestorer()
@@ -412,16 +439,19 @@ class StreamRestorer:
 
         Tool call arguments stay held: parallel calls' deltas interleave, and JSON arguments never end in a joiner.
         """
-        return self._flush(lambda index: index not in self.args_parts)
+        unflushed, self.unflushed_text_parts = self.unflushed_text_parts, set[int]()
+        # The parts manager starts parts in index order, so sorting keeps the order `flush` sends them in, not the
+        # order they were fed.
+        return self._flush(sorted(unflushed - self.args_parts))
 
     def flush(self) -> list[PartDeltaEvent]:
         """Send what's held for every part, at the end of the stream."""
-        return self._flush(lambda index: True)
+        return self._flush(self.restorers)
 
-    def _flush(self, include: Callable[[int], bool]) -> list[PartDeltaEvent]:
+    def _flush(self, indexes: Iterable[int]) -> list[PartDeltaEvent]:
         events: list[PartDeltaEvent] = []
-        for index, restorer in self.restorers.items():
-            if include(index) and (held := restorer.flush()):
+        for index in indexes:
+            if held := self.restorers[index].flush():
                 delta = (
                     ToolCallPartDelta(args_delta=held, tool_call_id=self.tool_call_ids.get(index))
                     if index in self.args_parts

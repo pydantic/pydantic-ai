@@ -37,6 +37,7 @@ with try_import() as imports_successful:
     from openai.types import responses
 
     from pydantic_ai.models.bedrock_mantle import BedrockMantleResponsesModel
+    from pydantic_ai.models.deepseek import DeepSeekResponsesModel
     from pydantic_ai.models.openai import OpenAIResponsesModel
     from pydantic_ai.models.openai_codex import OpenAICodexModel
     from pydantic_ai.providers.azure import AzureProvider
@@ -84,7 +85,7 @@ def _model(interaction: dict[str, Any], client: AsyncOpenAI) -> OpenAIResponsesM
     if host.startswith('bedrock-mantle.'):
         return BedrockMantleResponsesModel(model_name, provider=BedrockMantleProvider(openai_client=client))
     if host == 'api.deepseek.com':
-        return OpenAIResponsesModel(model_name, provider=DeepSeekProvider(openai_client=client))
+        return DeepSeekResponsesModel(model_name, provider=DeepSeekProvider(openai_client=client))
     if host == 'api.meta.ai':
         return OpenAIResponsesModel(model_name, provider=MetaProvider(openai_client=client))
     if host.endswith('.openai.azure.com') or (host == 'gateway.pydantic.info' and url.path.startswith('/proxy/azure/')):
@@ -145,10 +146,11 @@ def _comparable_details(part: ModelResponsePart) -> dict[str, Any]:
     # (`output_item.added`, `output_item.done` and the terminal response), so only its presence compares.
     if isinstance(part, ThinkingPart):
         return {'signature': part.signature is not None}
-    if isinstance(part, CompactionPart) and part.provider_details:
+    if isinstance(part, CompactionPart):
         return {
+            'encrypted_content': part.encrypted_content is not None,
             'provider_details': part.provider_details
-            | {'encrypted_content': 'encrypted_content' in part.provider_details}
+            and part.provider_details | {'encrypted_content': 'encrypted_content' in part.provider_details},
         }
     if isinstance(part, TextPart) and part.provider_details and 'logprobs' in part.provider_details:
         # The `output_text.done` event keeps the logprobs of the deltas where the terminal response rounds them

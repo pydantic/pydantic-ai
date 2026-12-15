@@ -31,12 +31,14 @@ for narrowing the defaults.
 from __future__ import annotations
 
 import re
+from bisect import bisect_left
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import replace
 from typing import Literal
 
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import ToolReturn
+from pydantic_ai_harness._unicode_fold import FoldMap, fold, fold_spans
 from pydantic_ai_harness.guardrails._shared import GuardrailResult, TextDetector as TextDetector
 from pydantic_ai_harness.guardrails._tool_guardrail import ToolResultInfo
 from pydantic_ai_harness.guardrails._tool_return_text import (
@@ -72,7 +74,12 @@ DEFAULT_SECRET_PATTERNS: Mapping[str, str] = {
     'slack_app_token': r'\bxapp-\d-[A-Za-z0-9-]{10,}',
     'stripe_key': r'\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{20,}',
     'stripe_webhook_secret': r'\bwhsec_[A-Za-z0-9]{20,}',
-    'google_api_key': r'\bAIza[A-Za-z0-9_-]{35}',
+    # AI Studio has issued `AQ.` keys since May 2026, beside legacy `AIza` keys.
+    # Known ones carry 50 characters after `AQ.`, but Google does not document a
+    # length. The floor keeps a dotted name such as `AQ.average_response_time`
+    # from being taken for a key. The ceiling keeps the scan linear, and the
+    # match must end there, so a longer run is left whole, not half redacted.
+    'google_api_key': r'\b(?:AIza[A-Za-z0-9_-]{35}|AQ\.[A-Za-z0-9_-]{40,200}(?![A-Za-z0-9_-]))',
     'google_oauth_secret': r'\bGOCSPX-[A-Za-z0-9_-]{20,}',
     # A `-` directly before `eyJ` ends the header segment, so a failed match does
     # not rescan the rest of the token from each `eyJ` in it. A header segment
@@ -124,7 +131,7 @@ DEFAULT_SECRET_PATTERNS: Mapping[str, str] = {
         rf'|{_NEWLINE}{_PEM_BODY})'
     ),
 }
-"""Credential shapes worth redacting, in the order they are applied.
+"""Credential shapes worth redacting, in tie-break order for overlapping matches that start together.
 
 Prefixed and left-anchored on a word boundary, so false positives are rare: a
 prefix is also a substring of ordinary text, and `sk-` without the boundary
@@ -138,8 +145,8 @@ than shipped as a default.
 """
 
 DEFAULT_PII_PATTERNS: Mapping[str, str] = {
-    # Before `credit_card`, whose digit groups would otherwise claim the middle
-    # of a spaced IBAN and label it as a card number. The country code is drawn
+    # A spaced IBAN starts with its country code, before any digit group
+    # `credit_card` could claim, so the merged span is labelled an IBAN. The country code is drawn
     # from the IBAN registry rather than any two letters: the set is closed, and
     # anchoring on it is what keeps a build id or a patent number from reading
     # as an account. Case-insensitive, since the printed form is uppercase but
@@ -186,7 +193,7 @@ DEFAULT_PII_PATTERNS: Mapping[str, str] = {
         r'(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63})*\.[A-Za-z]{2,24}\b'
     ),
 }
-"""Personal data shapes, in the order they are applied.
+"""Personal data shapes, in tie-break order for overlapping matches that start together.
 
 Narrower than the secret set, because these overlap ordinary text. `email`
 matches anything shaped like an address, which includes `git@github.com` in a
@@ -252,10 +259,9 @@ def _compile(
 
 def _select_only(patterns: Mapping[str, str], only: Iterable[str]) -> dict[str, str]:
     """The `patterns` named in `only`, in the order of `patterns`; raises on a name it does not have."""
-    # `only` filters, it does not reorder. Both mappings document an application order
-    # that other patterns depend on -- `iban` before `credit_card` is what stops a spaced
-    # account number being labelled a card -- and building the dict by iterating `only`
-    # handed that order to the caller's argument order instead.
+    # `only` filters, it does not reorder: list order names the placeholder when two
+    # matches start together, and building the dict by iterating `only` would hand that
+    # choice to the caller's argument order instead.
     requested = set(only)
     for name in requested:
         if name not in patterns:
@@ -280,24 +286,90 @@ def _require_text(value: object) -> str:
     return value
 
 
-def _redactor(
-    compiled: tuple[tuple[str, re.Pattern[str], Callable[[str], bool] | None], ...], placeholder: str
-) -> TextDetector:
-    """A detector that rewrites every match and allows text with none."""
+def _spans(
+    text: str,
+    folding: tuple[str, FoldMap],
+    pattern: re.Pattern[str],
+    valid: Callable[[str], bool] | None,
+) -> list[tuple[int, int]]:
+    """The spans of `text` that `pattern` validly matches, on `text` itself or on its `folding`.
+
+    Both are searched: folding can remove a boundary a pattern needs, as a zero-width space before a key does.
+    """
+    folded, fold_map = folding
+
+    def found(source: str) -> list[re.Match[str]]:
+        return [m for m in pattern.finditer(source) if m.end() > m.start() and (valid is None or valid(m.group()))]
+
+    spans = [m.span() for m in found(text)]
+    if folded != text:
+        spans += [fold_map.source(*m.span()) for m in found(folded)]
+    return spans
+
+
+_Compiled = tuple[tuple[str, re.Pattern[str], Callable[[str], bool] | None], ...]
+
+
+def _redact_once(
+    text: str, compiled: _Compiled, placeholder: str, opaque: list[tuple[int, int]]
+) -> tuple[str, list[tuple[int, int]]]:
+    """`text` with every match on it and its fold merged and replaced, and the placeholders' spans in the result.
+
+    A match overlapping an `opaque` span, a placeholder an earlier pass inserted, is skipped, so a pattern
+    never redacts a placeholder's own text.
+    """
+    folding = fold_spans(text)
+    opaque_starts = [start for start, _ in opaque]
+
+    def clear(start: int, end: int) -> bool:
+        i = bisect_left(opaque_starts, end) - 1
+        return i < 0 or opaque[i][1] <= start
+
+    matches = sorted(
+        (start, rank, end, name)
+        for rank, (name, pattern, valid) in enumerate(compiled)
+        for start, end in _spans(text, folding, pattern, valid)
+        if clear(start, end)
+    )
+    replaced: list[tuple[int, int, str]] = []
+    for start, _, end, name in matches:
+        if replaced and start < replaced[-1][1]:
+            replaced[-1] = (replaced[-1][0], max(replaced[-1][1], end), replaced[-1][2])
+        else:
+            replaced.append((start, end, placeholder.replace('{name}', name)))
+    parts: list[str] = []
+    spans: list[tuple[int, int]] = []
+    kept = length = 0
+    edges = sorted([(start, end, None) for start, end in opaque] + replaced, key=lambda edge: edge[0])
+    for start, end, out in edges:
+        parts.append(text[kept:start])
+        length += start - kept
+        piece = text[start:end] if out is None else out
+        parts.append(piece)
+        if piece:
+            spans.append((length, length + len(piece)))
+        length += len(piece)
+        kept = end
+    return ''.join(parts) + text[kept:], spans
+
+
+def _redactor(compiled: _Compiled, placeholder: str) -> TextDetector:
+    """A detector that rewrites every match and allows text with none.
+
+    Every pattern matches the unchanged text, so one redaction cannot hide part of another match. Overlapping
+    matches become one placeholder, named for the earliest, and on a tie for the pattern listed first. The pass
+    repeats on its output, at most once per pattern, so a boundary a placeholder exposes is checked too; the
+    placeholders themselves are never matched again.
+    """
 
     def detect(text: object) -> GuardrailResult:
-        text = _require_text(text)
-        cleaned = text
-        for name, pattern, valid in compiled:
-            substitution = placeholder.replace('{name}', name)
-
-            def replace(match: re.Match[str], valid: Callable[[str], bool] | None = valid, out: str = substitution):
-                # A function rather than a template string: `re.sub` reads
-                # backreferences in a replacement, so a placeholder containing
-                # `\g<0>` would re-emit the very text being redacted.
-                return out if valid is None or valid(match.group()) else match.group()
-
-            cleaned = pattern.sub(replace, cleaned)
+        text = cleaned = _require_text(text)
+        opaque: list[tuple[int, int]] = []
+        for _ in compiled:
+            redacted, opaque = _redact_once(cleaned, compiled, placeholder, opaque)
+            if redacted == cleaned:
+                break
+            cleaned = redacted
         return GuardrailResult.replace(cleaned) if cleaned != text else GuardrailResult.allow()
 
     return detect
@@ -350,6 +422,34 @@ redact_personal_data = personal_data()
 """`personal_data()` with every default pattern, for the common case."""
 
 
+def _keyword_patterns(
+    terms: tuple[str, ...], *, whole_words: bool, flags: int
+) -> tuple[tuple[re.Pattern[str], ...], tuple[re.Pattern[str], ...], tuple[re.Pattern[str], ...]]:
+    """The raw keywords, their non-empty folds, and only the folds that differ from the keyword.
+
+    Raw keywords match the raw text, so one made of hidden characters still finds them; folded keywords
+    match the folded text, so hiding or widening a keyword's letters does not dodge it. Text that is its
+    own fold needs only the folds that differ, since the raw pass covers the rest.
+    """
+
+    def compile_keyword(keyword: str) -> re.Pattern[str]:
+        # `(?<!\w)`/`(?!\w)` rather than `\b`: a boundary needs a word character on
+        # one side, so `\bC\+\+\b` never matches `C++` and the keyword would be
+        # silently inert.
+        return re.compile(rf'(?<!\w){re.escape(keyword)}(?!\w)' if whole_words else re.escape(keyword), flags)
+
+    folds = [(term, fold(term)) for term in terms]
+    return (
+        tuple(map(compile_keyword, terms)),
+        tuple(compile_keyword(folded) for _, folded in folds if folded),
+        tuple(compile_keyword(folded) for term, folded in folds if folded and folded != term),
+    )
+
+
+def _first_match(patterns: Iterable[re.Pattern[str]], text: str) -> re.Match[str] | None:
+    return next((match for pattern in patterns if (match := pattern.search(text))), None)
+
+
 def blocked_keywords(
     keywords: Iterable[str],
     *,
@@ -378,23 +478,18 @@ def blocked_keywords(
     terms = tuple(keywords)
     if any(not keyword for keyword in terms):
         raise UserError('blocked_keywords() was given an empty keyword, which would match every input.')
-    compiled = tuple(
-        # `(?<!\w)`/`(?!\w)` rather than `\b`: a boundary needs a word character on
-        # one side, so `\bC\+\+\b` never matches `C++` and the keyword would be
-        # silently inert.
-        re.compile(rf'(?<!\w){re.escape(keyword)}(?!\w)' if whole_words else re.escape(keyword), flags)
-        for keyword in terms
-    )
-    if not compiled:
+    if not terms:
         raise UserError('blocked_keywords() was given no keywords, so it would never match anything.')
+
+    raw, folded_terms, changed_terms = _keyword_patterns(terms, whole_words=whole_words, flags=flags)
 
     def detect(text: object) -> GuardrailResult:
         text = _require_text(text)
-        for pattern in compiled:
-            match = pattern.search(text)
-            if match:
-                return GuardrailResult.block(message or f'Blocked term: {match.group()!r}.')
-        return GuardrailResult.allow()
+        folded = fold(text)
+        match = _first_match(raw, text) or _first_match(changed_terms if folded == text else folded_terms, folded)
+        return (
+            GuardrailResult.block(message or f'Blocked term: {match.group()!r}.') if match else GuardrailResult.allow()
+        )
 
     return detect
 

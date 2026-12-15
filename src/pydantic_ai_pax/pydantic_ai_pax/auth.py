@@ -24,12 +24,12 @@ from pydantic_ai.providers.openai_codex import (
 from pydantic_ai_pax.config.credential_store import (
     credentials_path,
     has_credentials,
-    load_codex_credentials,
+    load_credentials,
     replace_credentials,
-    save_codex_credentials,
+    save_credentials,
 )
 from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.models import LOGIN_ALIASES, codex as codex_models, github_copilot, login_names
+from pydantic_ai_pax.models import LOGIN_ALIASES, SignInCancelled, codex as codex_models, github_copilot, login_names
 from pydantic_ai_pax.models.accounts import remember
 from pydantic_ai_pax.models.profiles import ALL, DEFAULT, account, parse_model, split_profile, with_profile
 from pydantic_ai_pax.plugins import PluginLogin
@@ -44,8 +44,6 @@ from pydantic_ai_pax.ui.rendering.rendering import markdown_style
 CODEX = 'openai-codex'
 _CREDENTIALS = TypeAdapter(OpenAICodexCredentials)
 _PASTE_PROMPT = 'Paste the URL the browser lands on (or finish there): '
-_CANCELLED = 'sign-in cancelled.'
-"""How a cancelled Codex sign-in's message ends; `login_command` adds no models after one."""
 _NOT_CONNECTED = (
     f'Codex is not connected. Run /login {CODEX} to sign in with ChatGPT, /login to see every other sign-in '
     f'(such as {github_copilot.ACCOUNT}), or /model add to use another provider with an API key '
@@ -70,7 +68,7 @@ async def login_command(
     """`/login NAME[@PROFILE]` signs in to Pax's subscriptions or one a plugin adds; bare `/login` asks which.
 
     `@PROFILE` signs in another account, used by models named `PROVIDER@PROFILE:MODEL`. Providers that
-    take an API key or a connection (`openrouter`, `vllm`, `openai`, ...) sign in to a profile too.
+    take an API key or a connection (`openrouter`, `openai-compatible`, `openai`, ...) sign in to a profile too.
     A plugin sign-in that succeeds saves its `models` to `store`. So does a GitHub Copilot sign-in, with every
     model the account serves, and `select_default` decides whether its preferred one becomes current.
     A Codex sign-in saves every model its catalog lists, or `CODEX_MODELS` when the catalog cannot be read.
@@ -96,11 +94,15 @@ async def login_command(
         profile = None
     plugin = plugins.get(name)
     message = await _sign_in(name, profile=profile, codex=codex, plugins=plugins, store=store, dialogs=dialogs)
-    # A plugin keeps its own tokens; for the rest, a saved login is what tells success from a cancelled prompt.
-    if store is not None and (plugin is not None or has_credentials(account=account(name, profile))):
+    # A plugin keeps its own tokens; skip recording or adding models after a cancelled sign-in.
+    if (
+        store is not None
+        and not isinstance(message, SignInCancelled)
+        and (plugin is not None or has_credentials(account=account(name, profile)))
+    ):
         remember(store, login=name, profile=profile, plugin=plugin)
         message += await _add_subscription_models(
-            name, message=message, store=store, codex=codex, profile=profile, select_default=select_default
+            name, store=store, codex=codex, profile=profile, select_default=select_default
         )
     return message
 
@@ -108,16 +110,15 @@ async def login_command(
 async def _add_subscription_models(
     name: str,
     *,
-    message: str,
     store: SettingsStore,
     codex: 'CodexAuth',
     profile: str | None,
     select_default: Callable[[str], bool],
 ) -> str:
     """After a subscription sign-in that was not cancelled, save its models; the text to add to `message`."""
-    if name == github_copilot.ACCOUNT and message != github_copilot.CANCELLED:
+    if name == github_copilot.ACCOUNT:
         return ' ' + await _add_copilot_models(store, profile=profile, select_default=select_default)
-    if name == CODEX and not message.endswith(_CANCELLED):
+    if name == CODEX:
         return ' ' + await _add_codex_models(store, codex=codex, profile=profile)
     return ''
 
@@ -125,7 +126,8 @@ async def _add_subscription_models(
 async def _add_codex_models(store: SettingsStore, *, codex: 'CodexAuth', profile: str | None) -> str:
     """Save every model a Codex login can use, or the built-in list when its catalog cannot be read."""
     try:
-        names = await codex_models.discover(codex.account_provider(account(CODEX, profile)))
+        provider = await codex.hold_provider(codex.account_provider(account(CODEX, profile)))
+        names = await codex_models.discover(provider)
         models = [with_profile(f'{CODEX}:{name}', profile) for name in names]
         added = f'Added {len(models)} Codex models.'
     except UserError as exc:
@@ -191,7 +193,7 @@ async def _plugin_login(login: PluginLogin, *, profile: str | None, store: Setti
         raise ValueError(f'The {login.name} sign-in does not support profiles. Run /login {login.name}.')
     else:
         message = await login.profile_handler(profile)
-    if store is not None:
+    if store is not None and not isinstance(message, SignInCancelled):
         for model in login.models:
             store.add_model(name=with_profile(model, profile))
     return message
@@ -238,9 +240,7 @@ class CodexCredentials(OpenAICodexCredentialSource):
 
     async def load(self) -> OpenAICodexCredentials:
         """Load credentials without falling back to another application's tokens."""
-        value = await anyio.to_thread.run_sync(
-            partial(load_codex_credentials, account=self.account), abandon_on_cancel=True
-        )
+        value = await anyio.to_thread.run_sync(partial(load_credentials, account=self.account), abandon_on_cancel=True)
         if value is None:
             if self.account != CODEX:
                 raise UserError(f'Codex is not connected. Run /login {self.account}.')
@@ -268,7 +268,7 @@ class CodexCredentials(OpenAICodexCredentialSource):
         """Save a new sign-in, creating the login."""
         value = _CREDENTIALS.dump_json(credentials).decode()
         await anyio.to_thread.run_sync(
-            partial(save_codex_credentials, value=value, account=self.account), abandon_on_cancel=True
+            partial(save_credentials, value=value, account=self.account), abandon_on_cancel=True
         )
 
 
@@ -282,16 +282,21 @@ class CodexAuth:
         read_line: ReadLine | None = None,
         login_timeout: float = 300,
         providers: dict[str, OpenAICodexProvider] | None = None,
+        hold: Callable[[OpenAICodexProvider], Awaitable[OpenAICodexProvider]] | None = None,
+        release: Callable[[OpenAICodexProvider], Awaitable[None]] | None = None,
     ) -> None:
         """Defer all credential access until login or a Codex request; `read_line` defaults to one under `console`.
 
-        `providers` is the cache the process's sessions share, so each account refreshes its tokens once.
+        `providers` is the cache the process's sessions share, so each account refreshes its tokens once;
+        `hold` keeps one entry on each cached provider until `forget` releases it through `release` or the process closes.
         """
         self.console = console
         self.read_line = read_line or partial(line_input.read_line, console=console, hidden=True)
         self.login_timeout = login_timeout
         self.source = CodexCredentials()
         self._providers: dict[str, OpenAICodexProvider] = {} if providers is None else providers
+        self._hold = hold
+        self._release = release
 
     @property
     def provider(self) -> OpenAICodexProvider | None:
@@ -319,9 +324,9 @@ class CodexAuth:
             except TimeoutError:
                 raise UserError(f'Codex login timed out. Run /login {name} to try again.') from None
             if credentials is None:
-                return f'{who} {_CANCELLED}'
+                return SignInCancelled(f'{who} sign-in cancelled.')
             await source.save_login(credentials)
-            self.forget(name)
+            await self.forget(name)
             return await anyio.to_thread.run_sync(self._connected, name, profile)
         self.console.print(
             f'Sign in to {who} in your browser. Waiting up to five minutes.', style=theme.color(theme.INFO)
@@ -342,7 +347,7 @@ class CodexAuth:
             with fail_after(self.login_timeout):
                 credentials = await self._receive(flow)
             await source.save_login(credentials)
-            self.forget(name)
+            await self.forget(name)
         except TimeoutError:
             raise UserError(f'Codex login timed out. Run /login {name} to try again.') from None
         finally:
@@ -415,7 +420,7 @@ class CodexAuth:
             await asyncio.gather(callback, paste, return_exceptions=True)
 
     async def _exchange_paste(self, flow: OpenAICodexOAuthFlow) -> OpenAICodexCredentials:
-        """Prompt until something is pasted; Esc or Ctrl-C abandons the login."""
+        """Prompt until something is pasted; Esc or Ctrl+C abandons the login."""
         while True:
             text = await self.read_line(_PASTE_PROMPT)
             if text is None:
@@ -423,15 +428,22 @@ class CodexAuth:
             if text := text.strip():
                 return await flow.exchange_code(code_from_paste(text=text, state=flow.state))
 
-    def forget(self, account: str) -> None:
-        """Drop an account's cached providers after it signs in or out, so the next request reads its sign-in."""
-        for key in [key for key in self._providers if key.partition(' ')[0] == account]:
-            del self._providers[key]
+    async def forget(self, account: str) -> None:
+        """Drop and release an account's cached providers after it signs in or out, so the next request reads its sign-in."""
+        keys = [key for key in self._providers if key.partition(' ')[0] == account]
+        for provider in [self._providers.pop(key) for key in keys]:
+            if self._release is not None:
+                await self._release(provider)
 
-    def model(self, name: str, *, base_url: str | None = None) -> OpenAICodexModel:
+    async def hold_provider(self, provider: OpenAICodexProvider) -> OpenAICodexProvider:
+        """Hold one entry on cached `provider` until it is released or the process closes, when a hold hook is wired."""
+        return await self._hold(provider) if self._hold is not None else provider
+
+    async def model(self, name: str, *, base_url: str | None = None) -> OpenAICodexModel:
         """Reuse each profile's core provider so it owns refresh and credential persistence."""
         ref = parse_model(name)
-        return OpenAICodexModel(ref.name, provider=self.account_provider(ref.account, base_url))
+        provider = await self.hold_provider(self.account_provider(ref.account, base_url))
+        return OpenAICodexModel(ref.name, provider=provider)
 
     def account_provider(self, account: str, base_url: str | None = None) -> OpenAICodexProvider:
         """The core provider for `openai-codex` or `openai-codex@PROFILE`, shared by models and usage checks.

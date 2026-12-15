@@ -28,6 +28,7 @@ from pydantic_ai_harness.file_system import FileChangeRequestedEvent, FileEdited
 from pydantic_ai_pax import StreamRenderer
 from pydantic_ai_pax.ui.prompt.prompt_surface import PromptSurface
 from pydantic_ai_pax.ui.rendering import theme
+from pydantic_ai_pax.ui.rendering.compact_renderer import CompactStreamRenderer
 from tests.conftest import no_leaked_tasks
 
 
@@ -136,6 +137,22 @@ async def test_a_part_follows_its_console_to_another_file() -> None:
     assert 'half a line' in after.getvalue() and 'shown before' not in after.getvalue()
 
 
+@pytest.mark.parametrize('renderer_cls', [StreamRenderer, CompactStreamRenderer])
+async def test_a_partial_line_moves_to_the_new_surface_once(renderer_cls: type[StreamRenderer]) -> None:
+    """The line still arriving leaves the old surface's source, and the new surface starts without a blank row."""
+    before, after = (PromptSurface(output=io.StringIO(), size=lambda: (100, 30)) for _ in range(2))
+    console = Console(file=before, force_terminal=True, color_system='truecolor', width=100)
+    renderer = renderer_cls(console, stop_loading=lambda: None, smooth=False)
+    await renderer.on_stream_event(PartStartEvent(index=0, part=TextPart('shown before\nhalf a ')))
+    console.file = after
+    await renderer.on_stream_event(PartDeltaEvent(index=0, delta=TextPartDelta(content_delta='line')))
+    await renderer.finish()
+    old = '\n'.join(Text.from_ansi(row).plain for row in before.transcript.frame(width=60, height=30).rows)
+    new = [Text.from_ansi(row).plain for row in after.transcript.frame(width=100, height=30).rows]
+    assert 'shown before' in old and 'half a' not in old
+    assert new[0] == 'half a line'
+
+
 @pytest.mark.parametrize('terminal', [False, True])
 @pytest.mark.parametrize('thinking', [False, True])
 async def test_echo_prompt_resumes_active_part(thinking: bool, terminal: bool) -> None:
@@ -215,6 +232,53 @@ async def test_echo_prompt_stands_apart_from_answers() -> None:
     assert marker.color.triplet.hex == theme.LITHIUM.lower()
     assert first.bold and first.color is None
     assert second.bold
+    assert marker.bgcolor is None and first.bgcolor is None, 'the default theme has no tint'
+
+
+@pytest.mark.parametrize(
+    ('name', 'tint'),
+    [
+        pytest.param('tokyo_night', '#2e303f', id='dark-palette-lightens'),
+        pytest.param('github_light', '#f6f6f7', id='light-palette-darkens'),
+    ],
+)
+async def test_echo_prompt_has_a_background_only_the_prompt_carries(
+    name: str, tint: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The prompt's background, indented rows included, moves from the palette's towards its text; answers keep none."""
+    monkeypatch.setenv('COLORTERM', 'truecolor')
+    output = io.StringIO()
+    console = Console(file=output, force_terminal=True, color_system='truecolor', no_color=False, width=80)
+    with theme.use(lambda: name):
+        renderer = StreamRenderer(console, stop_loading=lambda: None)
+        await renderer.echo_prompt('first\nsecond')
+        await renderer.on_stream_event(PartStartEvent(index=0, part=TextPart('answer')))
+        await renderer.finish()
+    echoed = Text.from_ansi(output.getvalue())
+    assert echoed.plain.startswith('> first\n  second\n\nanswer')
+    marker, first, indent, second, answer = (
+        echoed.get_style_at_offset(Console(), offset) for offset in (0, 2, 8, 10, echoed.plain.index('answer'))
+    )
+    for style in (marker, first, indent, second):
+        assert style.bgcolor is not None and style.bgcolor.triplet is not None
+        assert style.bgcolor.triplet.hex == tint.lower()
+    assert first.bold and second.bold
+    assert answer.bgcolor is None
+
+
+async def test_echo_prompt_has_no_tint_without_truecolor(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Rounded to 256 colours, `tokyo_night`'s tint would be teal, so the prompt keeps the bold text alone."""
+    monkeypatch.setenv('COLORTERM', '')
+    output = io.StringIO()
+    console = Console(file=output, force_terminal=True, color_system='256', no_color=False, width=80)
+    with theme.use(lambda: 'tokyo_night'):
+        renderer = StreamRenderer(console, stop_loading=lambda: None)
+        await renderer.echo_prompt('first')
+        await renderer.finish()
+    echoed = Text.from_ansi(output.getvalue())
+    marker, first = (echoed.get_style_at_offset(Console(), offset) for offset in (0, 2))
+    assert marker.bgcolor is None and first.bgcolor is None
+    assert first.bold
 
 
 async def test_echo_prompt_wraps_under_its_text_at_every_width() -> None:

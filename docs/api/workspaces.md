@@ -7,6 +7,7 @@
             - WrapperWorkspace
             - ReadOnlyWorkspace
             - AuthorityWorkspace
+            - lowest_authority_under
             - LocalWorkspaceBackend
             - WindowsWorkspaceBackend
             - UnavailableWorkspace
@@ -15,6 +16,8 @@
             - SupportsCommands
             - SupportsFilesystem
             - SupportsRealpath
+            - SupportsMove
+            - SupportsCopy
             - SupportsPlatform
             - SupportsRunInDirectory
             - WorkspacePlatform

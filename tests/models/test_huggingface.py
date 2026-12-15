@@ -21,6 +21,7 @@ from pydantic_ai import (
     ImageUrl,
     ModelAPIError,
     ModelConnectionError,
+    ModelEmptyResponseError,
     ModelMessage,
     ModelOverloadedError,
     ModelRequest,
@@ -40,7 +41,7 @@ from pydantic_ai import (
     UserPromptPart,
     VideoUrl,
 )
-from pydantic_ai.exceptions import ModelHTTPError
+from pydantic_ai.exceptions import ModelFeatureUnsupportedError, ModelHTTPError
 from pydantic_ai.messages import PartDeltaEvent, PartStartEvent, ThinkingPartDelta
 from pydantic_ai.models import ModelRequestParameters, ToolDefinition
 from pydantic_ai.result import RunUsage
@@ -237,6 +238,32 @@ Hello! 👋 How can I help you today?\
 
 
 @pytest.mark.vcr()
+@pytest.mark.parametrize(
+    ('stream', 'expected_output'),
+    [pytest.param(False, snapshot('Paris'), id='run'), pytest.param(True, snapshot('Paris'), id='stream')],
+)
+async def test_default_route_reports_the_router(
+    allow_model_requests: None, huggingface_api_key: str, stream: bool, expected_output: str
+):
+    """Without `provider_name`, the router picks the provider, and the response reports the router as its URL."""
+    agent = Agent(
+        HuggingFaceModel('meta-llama/Llama-3.1-8B-Instruct', provider=HuggingFaceProvider(api_key=huggingface_api_key))
+    )
+    prompt = 'What is the capital of France? Answer with one word.'
+    if stream:
+        async with agent.run_stream(prompt) as result:
+            output = await result.get_output()
+        response = result.response
+    else:
+        run_result = await agent.run(prompt)
+        output = run_result.output
+        response = run_result.response
+
+    assert output == expected_output
+    assert response.provider_url == 'https://router.huggingface.co'
+
+
+@pytest.mark.vcr()
 async def test_request_simple_usage(allow_model_requests: None, huggingface_api_key: str):
     model = HuggingFaceModel(
         'deepseek-ai/DeepSeek-R1',
@@ -278,6 +305,7 @@ async def test_request_structured_response(allow_model_requests: None, huggingfa
                         tool_name='final_result',
                         args='{"response":[2,3,5]}',
                         tool_call_id='call_7qxjvbuxpm6017n3jcq1uqwt',
+                        tool_kind='output',
                     )
                 ],
                 usage=RequestUsage(input_tokens=19, output_tokens=29, cost=Decimal('0.000260')),
@@ -298,6 +326,7 @@ async def test_request_structured_response(allow_model_requests: None, huggingfa
                         tool_name='final_result',
                         content='Final result processed.',
                         tool_call_id='call_7qxjvbuxpm6017n3jcq1uqwt',
+                        tool_kind='output',
                         timestamp=IsNow(tz=UTC),
                     )
                 ],
@@ -1111,23 +1140,29 @@ text 2\
 
 
 @pytest.mark.parametrize(
-    'content_item, error_message',
+    'content_item, error_message, feature',
     [
-        (AudioUrl(url='url'), 'AudioUrl is not supported for Hugging Face'),
-        (DocumentUrl(url='url'), 'DocumentUrl is not supported for Hugging Face'),
-        (VideoUrl(url='url'), 'VideoUrl is not supported for Hugging Face'),
-        (UploadedFile(file_id='file-123', provider_name='anthropic'), 'UploadedFile is not supported for Hugging Face'),
+        (AudioUrl(url='url'), 'AudioUrl is not supported for Hugging Face', 'audio_input'),
+        (DocumentUrl(url='url'), 'DocumentUrl is not supported for Hugging Face', 'document_input'),
+        (VideoUrl(url='url'), 'VideoUrl is not supported for Hugging Face', 'video_input'),
+        (
+            UploadedFile(file_id='file-123', provider_name='anthropic'),
+            'UploadedFile is not supported for Hugging Face',
+            'uploaded_file_input',
+        ),
     ],
 )
-async def test_unsupported_media_types(allow_model_requests: None, content_item: Any, error_message: str):
+async def test_unsupported_media_types(allow_model_requests: None, content_item: Any, error_message: str, feature: str):
     model = HuggingFaceModel(
         'Qwen/Qwen2.5-VL-72B-Instruct',
         provider=HuggingFaceProvider(api_key='x'),
     )
     agent = Agent(model)
 
-    with pytest.raises(NotImplementedError, match=error_message):
+    with pytest.raises(NotImplementedError, match=error_message) as exc_info:
         await agent.run(['hello', content_item])
+    assert isinstance(exc_info.value, ModelFeatureUnsupportedError)
+    assert exc_info.value.feature == feature
 
 
 def test_unsupported_media_type_in_tool_return_is_replaced_by_a_note():
@@ -1487,7 +1522,7 @@ async def test_hf_model_reasoning_field_thinking_part_round_trip(allow_model_req
 async def test_cache_point_filtering():
     """Test that CachePoint is filtered out in HuggingFace message mapping."""
     # Test the static method directly
-    msg = await HuggingFaceModel._map_user_prompt(UserPromptPart(content=['text', CachePoint()]))  # pyright: ignore[reportPrivateUsage]
+    msg = await HuggingFaceModel._map_user_prompt(UserPromptPart(content=['text', CachePoint()]), model_name='hf')  # pyright: ignore[reportPrivateUsage]
 
     # CachePoint should be filtered out
     assert msg['role'] == 'user'
@@ -1497,7 +1532,7 @@ async def test_cache_point_filtering():
 async def test_map_user_prompt_with_text_content():
     """Test that UserPromptPart with text content is mapped correctly."""
     msg = await HuggingFaceModel._map_user_prompt(  # pyright: ignore[reportPrivateUsage]
-        UserPromptPart(content=['hello', TextContent(content='there', metadata={'id': 'h01'})])
+        UserPromptPart(content=['hello', TextContent(content='there', metadata={'id': 'h01'})]), model_name='hf'
     )
 
     assert msg.content[0].text == snapshot('hello')  # pyright: ignore[reportAttributeAccessIssue, reportOptionalSubscript, reportUnknownMemberType]
@@ -1526,3 +1561,42 @@ async def test_non_json_response_body_raises_model_api_error(allow_model_request
 
     assert exc_info.value.__cause__ is error
     assert exc_info.value.message.startswith('Failed to decode response as JSON')
+
+
+async def test_empty_choices_raise_model_empty_response_error(allow_model_requests: None):
+    """A completion without choices is a model error rather than an `IndexError`.
+
+    Mocked because no provider returns a completion without choices on demand.
+    """
+    response = completion_message(
+        ChatCompletionOutputMessage.parse_obj_as_instance({'content': 'unused', 'role': 'assistant'})  # pyright: ignore[reportUnknownMemberType]
+    )
+    response.choices = []
+    model = HuggingFaceModel(
+        'hf-model', provider=HuggingFaceProvider(hf_client=MockHuggingFace.create_mock(response), api_key='x')
+    )
+
+    with pytest.raises(ModelEmptyResponseError, match='Empty response from huggingface: no choices') as exc_info:
+        await Agent(model).run('hello')
+    assert exc_info.value.model_name == 'hf-model'
+    assert exc_info.value.body == snapshot(
+        {
+            'choices': [],
+            'created': 1704067200,
+            'id': '123',
+            'model': 'hf-model',
+            'system_fingerprint': None,
+            'usage': None,
+            'object': 'chat.completion',
+        }
+    )
+
+
+async def test_empty_stream_raises_model_empty_response_error(allow_model_requests: None):
+    """Mocked because no provider sends an empty stream on demand."""
+    mock_client = MockHuggingFace.create_stream_mock([[]])
+    model = HuggingFaceModel('hf-model', provider=HuggingFaceProvider(hf_client=mock_client, api_key='x'))
+
+    with pytest.raises(ModelEmptyResponseError, match='Streamed response ended without content or tool calls'):
+        async with Agent(model).run_stream('hello'):
+            pass

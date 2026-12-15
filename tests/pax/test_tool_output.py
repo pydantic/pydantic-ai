@@ -30,8 +30,8 @@ from pydantic_ai_harness.shell import CommandFinishedEvent, CommandOutputEvent, 
 from pydantic_ai_pax import StreamRenderer
 from pydantic_ai_pax.runtime.sandbox_calls import DelegationToolCallEvent
 from pydantic_ai_pax.ui.prompt.prompt_surface import PromptSurface
-from pydantic_ai_pax.ui.rendering import theme
-from tests.pax.test_speculative_mode import streamed
+from pydantic_ai_pax.ui.rendering import theme, tool_output
+from tests.pax.function_models import streamed
 
 
 async def test_shell_header_includes_argument_once() -> None:
@@ -92,8 +92,8 @@ async def test_shell_sgr_colors_across_chunks_and_lines() -> None:
         ('list_files', {'path': '/tmp', 'glob': '*.cpp', 'limit': 10}, '● list_files /tmp *.cpp first 10'),
         ('list_files', {'recursive': False}, '● list_files . not recursive'),
         ('read_file', {'path': '/tmp/example.cpp'}, '● read_file /tmp/example.cpp'),
-        ('read_file', {'path': 'main.py', 'offset': 20, 'limit': 15}, '● read_file main.py lines 21-35'),
-        ('read_file', {'path': 'main.py', 'offset': 20}, '● read_file main.py from line 21'),
+        ('read_file', {'path': 'main.py', 'offset': 20, 'limit': 15}, '● read_file main.py lines 20-34'),
+        ('read_file', {'path': 'main.py', 'offset': 20}, '● read_file main.py from line 20'),
         ('read_file', {'path': 'main.py', 'limit': 5000}, '● read_file main.py lines 1-2000'),
     ],
 )
@@ -639,3 +639,33 @@ async def test_a_live_command_expands_to_what_the_shell_tool_returned_without_it
     rows = [Text.from_ansi(row).plain.rstrip() for row in surface.transcript.frame(width=80, height=24).rows]
     start = next(index for index, row in enumerate(rows) if row.startswith('  ⎿ exit 0'))
     assert rows[start + 1 : start + 5] == ['    one', '    two', '    three', '']
+
+
+async def test_a_newline_less_preview_line_and_refused_calls_stay_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(tool_output, '_MAX_PREVIEW_LINE', 8)
+    output = io.StringIO()
+    renderer = StreamRenderer(Console(file=output, width=80), stop_loading=lambda: None, show_tool_output=True)
+    await renderer.on_stream_event(CommandStartedEvent(tool_call_id='long', command='yes', pid=1))
+    for _ in range(3):
+        await renderer.on_stream_event(CommandOutputEvent(tool_call_id='long', text='y' * 5))
+    await renderer.on_stream_event(
+        CommandFinishedEvent(
+            tool_call_id='long',
+            pid=1,
+            output_path='/l.log',
+            status_path='/s',
+            exit_code=0,
+            truncated=False,
+            line_count=1,
+        )
+    )
+    assert output.getvalue().rstrip().splitlines()[-2:] == ['y' * 8, '  ⎿ exit 0 · 1 line · log /l.log']
+    # A refused call's header state must not hide the header of a later call that reuses its id.
+    await renderer.on_stream_event(
+        FunctionToolCallEvent(part=ToolCallPart('shell', {'command': 'rm -rf /'}, tool_call_id='r'))
+    )
+    await renderer.on_stream_event(
+        FunctionToolResultEvent(part=ToolReturnPart('shell', 'Refused.', tool_call_id='r', outcome='failed'))
+    )
+    await renderer.on_stream_event(CommandStartedEvent(tool_call_id='r', command='ls', pid=2))
+    assert '● shell ls' in output.getvalue()

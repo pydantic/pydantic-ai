@@ -90,6 +90,7 @@ from ..models import (
     Model,
     ModelRequestParameters,
     _conversation_summary_text,  # pyright: ignore[reportPrivateUsage]
+    _within_request_download_budget,  # pyright: ignore[reportPrivateUsage]
     infer_model,
     parse_model_id,
 )
@@ -149,6 +150,7 @@ from .codec import (
     ToolCall,
     ToolResult,
     TruncateOutput,
+    UpdateTools,
 )
 from .model import RealtimeClientSecret, RealtimeModel, RealtimeProviderSession, WebRTCAnswer, WebRTCSession
 from .profiles import RealtimeModelProfileSpec
@@ -1031,20 +1033,8 @@ class OpenAILiveConnection(RealtimeConnection):
         if isinstance(content, str):
             await self._send_text(content, input_index)
             return True
-        if isinstance(content, InstructionChangeContext):
-            # The agent's instructions are the backend's, not Live's (see `OpenAILiveResponsesDelegation`), and only
-            # the backend's settings can be updated once the session has started. Its instructions can only be
-            # replaced, so the change is appended to them, as a standard model would receive it after its prefix.
-            instructions = '\n\n'.join(
-                text for text in (self._backend.get('instructions'), content.system_prompt) if text
-            )
-            await self._send_event(
-                {
-                    'type': _SESSION_UPDATE_EVENT,
-                    'session': {'delegation': {'type': 'responses', 'responses': {'instructions': instructions}}},
-                }
-            )
-            self._backend['instructions'] = instructions
+        if isinstance(content, (InstructionChangeContext, UpdateTools)):
+            await self._update_backend(content)
             return True
         if isinstance(content, AppendVoiceInstructions):
             await self._append_voice_instructions(content.text)
@@ -1095,6 +1085,31 @@ class OpenAILiveConnection(RealtimeConnection):
                 self._input_audio_end, self._audio_end = booked
                 raise
         return True
+
+    async def _update_backend(self, content: InstructionChangeContext | UpdateTools) -> None:
+        """Update the delegation backend's instructions or tools, the agent's, with `session.update`.
+
+        The agent's instructions and tools are the backend's, not Live's (see `OpenAILiveResponsesDelegation`), and only
+        the backend's settings can be updated once the session has started. A redial starts the new session with the
+        update too.
+        """
+        responses: dict[str, Any]
+        if isinstance(content, InstructionChangeContext):
+            # The backend's instructions can only be replaced, so the change is appended to them, as a standard model
+            # would receive it after its prefix.
+            instructions = '\n\n'.join(
+                text for text in (self._backend.get('instructions'), content.system_prompt) if text
+            )
+            responses = {'instructions': instructions}
+        else:
+            # The backend calls the tools, so its list is the one replaced. It also holds the native tools, which stay.
+            tools = [tool_def_to_live(tool) for tool in content.tools]
+            tools += [tool for tool in self._backend.get('tools', ()) if tool['type'] != 'function']
+            responses = {'tools': tools}
+        await self._send_event(
+            {'type': _SESSION_UPDATE_EVENT, 'session': {'delegation': {'type': 'responses', 'responses': responses}}}
+        )
+        self._backend.update(responses)
 
     async def _append_voice_instructions(self, text: str) -> None:
         if (tokens := await _context_tokens_over_cap(text)) is not None:
@@ -2259,6 +2274,7 @@ def _b64(data: bytes) -> str:
 _UserContentPart = ResponseInputTextContentParam | ResponseInputImageContentParam | ResponseInputFileContentParam
 
 
+@_within_request_download_budget
 async def _tool_result_follow_up(result: ToolResult, *, provider_name: str) -> dict[str, Any] | None:
     """The backend input message carrying a tool result's `content`, sent after its output.
 
@@ -2285,12 +2301,13 @@ def _text_part(text: str | TextContent) -> ResponseInputTextContentParam:
     return {'type': 'input_text', 'text': text if isinstance(text, str) else text.content}
 
 
-async def _tool_result_media(
-    item: MultiModalContent, *, provider_name: str
-) -> ResponseInputImageContentParam | ResponseInputFileContentParam:
+_LiveMediaPart = ResponseInputImageContentParam | ResponseInputFileContentParam
+
+
+async def _tool_result_media(item: MultiModalContent, *, provider_name: str) -> _LiveMediaPart:
     """One media item of a tool result as a Responses content part, mapped as `OpenAIResponsesModel` maps it.
 
-    Only images and documents are carried: a Responses input message has no part for audio or video.
+    Only images and documents are carried: the delegated backend reads neither audio nor video.
     """
     if isinstance(item, (AudioUrl, VideoUrl)):
         kind = f'`{type(item).__name__}` content'
@@ -2304,9 +2321,15 @@ async def _tool_result_media(
         # An opaque Files-API id reports `application/octet-stream` and goes as `input_file`, as it does on
         # `OpenAIResponsesModel`: the backend reads what the id actually holds.
         _utils.validate_uploaded_file_provider(item, system=provider_name, model_type_name='OpenAILiveModel')
-        return uploaded_file_to_response_content(item)
+        return cast(_LiveMediaPart, uploaded_file_to_response_content(item))
     else:
-        return await OpenAIResponsesModel._map_file_to_response_content(item, 'tool returns')  # pyright: ignore[reportPrivateUsage]
+        # Audio and video were refused above; `provider_name` is only what the signature asks for.
+        return cast(
+            _LiveMediaPart,
+            await OpenAIResponsesModel._map_file_to_response_content(  # pyright: ignore[reportPrivateUsage]
+                item, 'tool returns', model_name=provider_name
+            ),
+        )
     raise UserError(
         f'OpenAI GPT-Live cannot send {kind} in a tool result to its delegated backend, which takes only text, '
         'images, and documents. Describe it in text instead.'
@@ -2410,7 +2433,9 @@ def _check_seeded_history(expected: list[dict[str, Any]], session: SessionResour
         'An OpenAI GPT-Live session takes its history when it starts, which on a WebRTC call is when '
         '`answer_webrtc_offer()` starts it, so the sideband must be opened with the same `message_history`. '
         'Bind the history once with `agent.realtime(model, message_history=...)` and use that for both the '
-        'offer and the session, or pass the same history to `answer_webrtc_offer()` and `connect_webrtc()`.'
+        'offer and the session, or pass the same history to `answer_webrtc_offer()` and `connect_webrtc()`. '
+        'History processors, such as `ProcessHistory`, run for both, so they must change the history the same way '
+        'each time.'
     )
 
 
@@ -2849,9 +2874,10 @@ class OpenAILiveModel(RealtimeModel):
                 forwards_output_audio=False,
                 reattach=attach,
                 reconnect=settings.get('reconnect'),
+                # What the offer started the backend with, which an update builds on: its native tools stay.
                 backend=(
-                    {'instructions': delegation.responses.instructions}
-                    if delegation and delegation.type == 'responses' and delegation.responses.instructions
+                    delegation.responses.model_dump(mode='json', include={'instructions', 'tools'}, exclude_none=True)
+                    if delegation and delegation.type == 'responses'
                     else None
                 ),
             )

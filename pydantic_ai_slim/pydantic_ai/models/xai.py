@@ -1,11 +1,13 @@
 """xAI model implementation using [xAI SDK](https://github.com/xai-org/xai-sdk-python)."""
 
+import copy
 import hashlib
+import hmac
 import json
 from collections import defaultdict
 from collections.abc import AsyncGenerator, AsyncIterator, Generator, Iterable, Iterator, Mapping, Sequence
 from contextlib import asynccontextmanager, contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from functools import cached_property
 from typing import Any, Literal, assert_never, cast
@@ -17,11 +19,12 @@ from ..exceptions import (
     ModelAPIError,
     ModelConnectionError,
     ModelContextWindowExceededError,
+    ModelEmptyResponseError,
     ModelHTTPError,
     ModelTimeoutError,
     TransportPhase,
-    UnexpectedModelBehavior,
     UserError,
+    _FeatureUnsupportedNotImplementedError,  # pyright: ignore[reportPrivateUsage]
 )
 from ..messages import (
     AudioUrl,
@@ -36,6 +39,7 @@ from ..messages import (
     ImageUrl,
     InstructionBaselinePart,
     InstructionDeltaPart,
+    InstructionPart,
     MarkerCitationAnchor,
     ModelMessage,
     ModelRequest,
@@ -43,6 +47,7 @@ from ..messages import (
     ModelResponse,
     ModelResponsePart,
     ModelResponseStreamEvent,
+    MultiModalContent,
     NativeToolCallPart,
     NativeToolReturnPart,
     SpeechPart,
@@ -63,13 +68,13 @@ from ..models import (
     Model,
     ModelRequestParameters,
     StreamedResponse,
+    _download_item,  # pyright: ignore[reportPrivateUsage]
     _sendable_request_parts,  # pyright: ignore[reportPrivateUsage]
     _unconverted_speech_part_error,  # pyright: ignore[reportPrivateUsage]
     _unprepared_part_error,  # pyright: ignore[reportPrivateUsage]
     _UnpreparedPart,  # pyright: ignore[reportPrivateUsage]
     _unprojected_instruction_delta_error,  # pyright: ignore[reportPrivateUsage]
     check_allow_model_requests,
-    download_item,
 )
 from ..native_tools import (
     AbstractNativeTool,
@@ -86,6 +91,7 @@ from ..providers import Provider, infer_provider
 from ..settings import ModelSettings, ThinkingLevel
 from ..tools import ToolDefinition
 from ..usage import RequestUsage
+from ._history_digest import Hasher, continuation_digest, history_hasher, with_history_digest
 from ._tool_choice import resolve_tool_choice, support_tool_forcing, tool_forcing_unavailable_reason
 
 try:
@@ -278,10 +284,26 @@ class XaiModelSettings(ModelSettings, total=False):
     """A unique identifier representing your end-user, which can help xAI to monitor and detect abuse."""
 
     xai_store_messages: bool
-    """Whether to store messages on xAI's servers for conversation continuity."""
+    """Whether to store messages on xAI's servers for conversation continuity.
+
+    A response stored this way records a digest of what it was created from
+    ([`history_digest`][pydantic_ai.messages.ModelResponse.history_digest]), so a later request can continue from it
+    with `xai_previous_response_id`.
+    """
 
     xai_previous_response_id: str
-    """The ID of the previous response to continue the conversation."""
+    """The ID of a stored response to continue the conversation from, such as an earlier response's
+    [`provider_response_id`][pydantic_ai.messages.ModelResponse.provider_response_id].
+
+    The stored response holds the messages it was created from, the instructions included. When the response is in the
+    `message_history`, only the messages after it are sent, without the instructions. If the instructions or the
+    history before it have changed since, or the response was stored without a digest (by an earlier release), the
+    request starts over instead: it sends the whole history and the instructions, and doesn't continue from the
+    response. Without the response in the `message_history`, the request
+    sends what it's given, the instructions included, so the model may see the instructions twice. A conversation
+    started from an id with no stored response in the history should keep passing that id on later turns: the response
+    it produced is unsigned, so naming that response instead starts over and drops the earlier context.
+    """
 
     xai_include_encrypted_content: bool
     """Whether to include the encrypted content in the response.
@@ -389,6 +411,7 @@ class XaiModel(Model[AsyncClient]):
     _unsupported_file_inputs = frozenset({'audio', 'video'})
     # Tool results are text-only here, so a tool's files go on the user channel, framed.
     _relocates_tool_files = True
+    _names_every_tool_file = True
 
     # Every Grok model rejects `presence_penalty` and `frequency_penalty` with a 400 (verified live 2026-11-04).
     unsupported_settings = frozenset(
@@ -406,6 +429,7 @@ class XaiModel(Model[AsyncClient]):
 
     _model_name: str
     _provider: Provider[AsyncClient]
+    _history_digest_key: bytes | None
 
     def __init__(
         self,
@@ -414,6 +438,7 @@ class XaiModel(Model[AsyncClient]):
         provider: Literal['xai'] | Provider[AsyncClient] = 'xai',
         profile: ModelProfileSpec | None = None,
         settings: ModelSettings | None = None,
+        history_digest_key: bytes | None = None,
     ):
         """Initialize the xAI model.
 
@@ -422,8 +447,14 @@ class XaiModel(Model[AsyncClient]):
             provider: The provider to use for API calls. Defaults to `'xai'`.
             profile: Optional model profile specification. Defaults to a profile picked by the provider based on the model name.
             settings: Optional model settings.
+            history_digest_key: A secret to key each stored response's
+                [`history_digest`][pydantic_ai.messages.ModelResponse.history_digest] with (an HMAC-SHA256), so
+                stored history can't be used to test guesses at content redacted from it later. Every model
+                continuing the same conversations needs the same key; a response recorded with another key, or
+                none, is resent rather than continued from.
         """
         self._model_name = model_name
+        self._history_digest_key = history_digest_key
 
         if isinstance(provider, str):
             provider = infer_provider(provider)
@@ -473,14 +504,23 @@ class XaiModel(Model[AsyncClient]):
         self,
         messages: list[ModelMessage],
         model_request_parameters: ModelRequestParameters,
+        *,
+        continued: ModelResponse | None,
+        instruction_parts: list[InstructionPart] | None,
     ) -> list[chat_types.chat_pb2.Message]:
-        """Convert pydantic_ai messages to xAI SDK messages."""
+        """Convert pydantic_ai messages to xAI SDK messages.
+
+        `continued` is the stored response a request continues from, which `messages` follow: the server holds it and
+        what it was created from, the instructions included, so they aren't sent.
+        """
         xai_messages: list[chat_types.chat_pb2.Message] = []
         # xAI expects tool results in the same order as tool calls.
         #
         # Pydantic AI doesn't guarantee tool-result part ordering, so we track
         # tool call order as we walk message history and reorder tool results.
         pending_tool_call_ids: list[str] = []
+        if continued is not None:
+            pending_tool_call_ids.extend(_tool_call_ids(continued))
 
         for message in messages:
             match message:
@@ -492,16 +532,12 @@ class XaiModel(Model[AsyncClient]):
                     xai_messages.extend(mapped_request_parts)
                 case ModelResponse():
                     xai_messages.extend(self._map_response_parts(message))
-                    pending_tool_call_ids.extend(
-                        part.tool_call_id
-                        for part in message.parts
-                        if isinstance(part, ToolCallPart) and part.tool_call_id
-                    )
+                    pending_tool_call_ids.extend(_tool_call_ids(message))
                 case _:
                     assert_never(message)
 
         # Insert instructions as system messages after existing system messages if present
-        if instruction_parts := self._get_instruction_parts(messages, model_request_parameters):
+        if continued is None and instruction_parts:
             system_prompt_count = next(
                 (i for i, m in enumerate(xai_messages) if m.role != chat_types.chat_pb2.MessageRole.ROLE_SYSTEM),
                 len(xai_messages),
@@ -560,6 +596,16 @@ class XaiModel(Model[AsyncClient]):
         ):  # pragma: no branch
             xai_messages.append(user_msg)
         return xai_messages
+
+    def _user_files_named_by_identifier(self, part: UserPromptPart) -> Sequence[MultiModalContent]:
+        """The documents of user prompt `part`, which `_map_user_prompt` uploads under their identifier."""
+        if isinstance(part.content, str):
+            return ()
+        return [
+            item
+            for item in part.content
+            if isinstance(item, DocumentUrl) or (isinstance(item, BinaryContent) and item.is_document)
+        ]
 
     def _map_response_parts(self, response: ModelResponse) -> list[chat_types.chat_pb2.Message]:
         """Map ModelResponse parts to xAI assistant messages (one message per part).
@@ -824,11 +870,15 @@ class XaiModel(Model[AsyncClient]):
             case BinaryContent():
                 return await self._map_binary_content(item)
             case AudioUrl():
-                raise NotImplementedError('AudioUrl is not supported in xAI user prompts')
+                raise _FeatureUnsupportedNotImplementedError(
+                    self.model_name, 'audio_input', 'AudioUrl is not supported in xAI user prompts'
+                )
             case DocumentUrl():
                 return await self._map_document_url(item)
             case VideoUrl():
-                raise NotImplementedError('VideoUrl is not supported in xAI user prompts')
+                raise _FeatureUnsupportedNotImplementedError(
+                    self.model_name, 'video_input', 'VideoUrl is not supported in xAI user prompts'
+                )
             case UploadedFile():
                 self._validate_uploaded_file_provider(item)
                 return file(item.file_id)
@@ -846,7 +896,7 @@ class XaiModel(Model[AsyncClient]):
             detail = item.vendor_metadata['detail']
         image_url = item.url
         if item.force_download:
-            downloaded = await download_item(item, data_format='base64_uri', type_format='extension')
+            downloaded = await _download_item(item, data_format='base64_uri', type_format='extension')
             image_url = downloaded['data']
         return image(image_url, detail=detail)
 
@@ -858,25 +908,29 @@ class XaiModel(Model[AsyncClient]):
                 image_detail = item.vendor_metadata['detail']
             return image(item.data_uri, detail=image_detail)
         elif item.is_audio:
-            raise NotImplementedError('BinaryContent with audio is not supported in xAI user prompts')
+            raise _FeatureUnsupportedNotImplementedError(
+                self.model_name, 'audio_input', 'BinaryContent with audio is not supported in xAI user prompts'
+            )
         elif item.is_document:
             # Upload document to xAI files API and reference it
             filename = item.identifier or f'document.{item.format}'
             file_id = await self._upload_file_to_xai(item.data, filename)
             return file(file_id)
         elif item.is_video:
-            raise NotImplementedError('BinaryContent with video is not supported in xAI user prompts')
+            raise _FeatureUnsupportedNotImplementedError(
+                self.model_name, 'video_input', 'BinaryContent with video is not supported in xAI user prompts'
+            )
         else:  # pragma: no cover
             raise RuntimeError(f'Unsupported binary content type: {item.media_type}')
 
     async def _map_document_url(self, item: DocumentUrl) -> chat_types.Content:
         # Download on every request, so each one is checked against its own `force_download` permission,
         # then upload to xAI files API (skipped when these bytes were uploaded before)
-        downloaded = await download_item(item, data_format='bytes')
+        downloaded = await _download_item(item, data_format='bytes')
         filename = item.identifier or 'document'
-        # Add the document extension for the downloaded media type, when one is known
+        # Add the document extension for the downloaded media type, when one is known and the identifier lacks it
         extension = _document_format(downloaded['data_type'])
-        if extension:
+        if extension and not filename.lower().endswith(f'.{extension}'):
             filename = f'{filename}.{extension}'
 
         file_id = await self._upload_file_to_xai(downloaded['data'], filename)
@@ -955,7 +1009,13 @@ class XaiModel(Model[AsyncClient]):
             The xAI SDK chat object, ready to call .sample() or .stream() on.
         """
         # Convert messages to xAI format
-        xai_messages = await self._map_messages(messages, model_request_parameters)
+        instruction_parts = self._get_instruction_parts(messages, model_request_parameters)
+        continued, messages, model_settings = _continuation(
+            messages, model_settings, instruction_parts, self._history_digest_key
+        )
+        xai_messages = await self._map_messages(
+            messages, model_request_parameters, continued=continued, instruction_parts=instruction_parts
+        )
 
         # Resolve tool_choice and filter function tools
         filtered_tool_defs, resolved_tool_choice = self._get_tool_choice(model_settings, model_request_parameters)
@@ -1058,10 +1118,14 @@ class XaiModel(Model[AsyncClient]):
             model_request_parameters,
         )
 
-        chat = await self._create_chat(messages, cast(XaiModelSettings, model_settings or {}), model_request_parameters)
+        settings = cast(XaiModelSettings, model_settings or {})
+        # What the digest covers is taken before the request goes out, so redacting the shared history while it is
+        # pending can't change what a response is signed over from what xAI was sent.
+        history = self._history_to_record(messages, settings, model_request_parameters)
+        chat = await self._create_chat(messages, settings, model_request_parameters)
         with _map_api_errors(self.model_name):
             response = await chat.sample()
-        return self._process_response(response)
+        return with_history_digest(self._process_response(response), history, bind_response_id=True)
 
     @asynccontextmanager
     async def request_stream(
@@ -1078,14 +1142,41 @@ class XaiModel(Model[AsyncClient]):
             model_request_parameters,
         )
 
-        chat = await self._create_chat(messages, cast(XaiModelSettings, model_settings or {}), model_request_parameters)
+        settings = cast(XaiModelSettings, model_settings or {})
+        history = self._history_to_record(messages, settings, model_request_parameters)
+        chat = await self._create_chat(messages, settings, model_request_parameters)
         response_stream = chat.stream()
         try:
-            yield await self._process_streamed_response(response_stream, model_request_parameters)
+            streamed_response = await self._process_streamed_response(
+                response_stream, model_request_parameters, history=history
+            )
+            yield streamed_response
         finally:
             aclose = getattr(response_stream, 'aclose', None)
             if aclose is not None:  # pragma: no branch
                 await aclose()
+
+    def _history_to_record(
+        self,
+        messages: Sequence[ModelMessage],
+        settings: XaiModelSettings,
+        model_request_parameters: ModelRequestParameters,
+    ) -> Hasher | None:
+        """What a stored response is created from, to digest with it, so a later request can continue from it.
+
+        `messages` is the whole history, also when the request continued from an earlier response, since the server
+        holds that one and what it was created from too. The instructions go first, as the server holds them. `None`
+        when the request started from a response it can't verify, or the messages aren't stored.
+        """
+        if not settings.get('xai_store_messages'):
+            return None
+        instruction_parts = self._get_instruction_parts(messages, model_request_parameters)
+        continued, _, sent = _continuation(list(messages), settings, instruction_parts, self._history_digest_key)
+        if continued is None and sent.get('xai_previous_response_id'):
+            # Started from a response this request can't verify (an id of the application's own): xAI holds a history
+            # the digest wouldn't cover, so a response of it is not signed, and only continues by id.
+            return None
+        return _history_hasher(messages, instruction_parts, self._history_digest_key)
 
     def _process_response(self, response: chat_types.Response) -> ModelResponse:
         """Convert xAI SDK response to pydantic_ai ModelResponse.
@@ -1192,6 +1283,8 @@ class XaiModel(Model[AsyncClient]):
         self,
         response: AsyncIterator[tuple[chat_types.Response, Any]],
         model_request_parameters: ModelRequestParameters,
+        *,
+        history: Hasher | None = None,
     ) -> 'XaiStreamedResponse':
         """Process a streamed response, and prepare a streaming response to return."""
         peekable_response: _utils.PeekableAsyncStream[
@@ -1201,7 +1294,7 @@ class XaiModel(Model[AsyncClient]):
         with _map_api_errors(self.model_name):
             first_item = await peekable_response.peek()
         if isinstance(first_item, _utils.Unset):
-            raise UnexpectedModelBehavior('Streamed response ended without content or tool calls')
+            raise ModelEmptyResponseError(self.model_name, 'Streamed response ended without content or tool calls')
 
         first_response, _ = first_item
 
@@ -1211,6 +1304,7 @@ class XaiModel(Model[AsyncClient]):
             _response=peekable_response,
             _timestamp=first_response.created,
             _provider=self._provider,
+            _history=history,
         )
         streamed_response.canonical_system = self._canonical_system_stamp
         return streamed_response
@@ -1227,6 +1321,8 @@ class XaiStreamedResponse(StreamedResponse):
     ]
     _timestamp: datetime
     _provider: Provider[AsyncClient]
+    _history: Hasher | None = None
+    """What this response was created from, digested with its parts as `ModelResponse.history_digest`."""
     # State to avoid re-emitting duplicate events.
     _encrypted_contents: dict[int, str] = field(default_factory=dict[int, str], init=False)
     _seen_tool_call_ids: set[str] = field(default_factory=set[str], init=False)
@@ -1250,6 +1346,19 @@ class XaiStreamedResponse(StreamedResponse):
     _tool_return_parts: dict[str, NativeToolReturnPart] = field(
         default_factory=dict[str, NativeToolReturnPart], init=False
     )
+
+    def get(self) -> ModelResponse:
+        response = super().get()
+        if self._history is None:
+            return response
+        # The stream keeps building on the parts it hands out, so a caller editing one snapshot's parts would change what
+        # a later snapshot is signed over: each snapshot gets its own copy.
+        response = replace(response, parts=copy.deepcopy(response.parts))
+        # A snapshot taken mid-stream already carries the provider's response id, so signing it would let a client keep
+        # it, and have the id restore the full response after xAI finishes.
+        if response.state != 'complete' or response.finish_reason is None:
+            return response
+        return with_history_digest(response, self._history, bind_response_id=True)
 
     def get_stream_cancel_errors(self) -> tuple[type[BaseException], ...]:
         return (grpc.RpcError,)
@@ -1825,7 +1934,7 @@ def _get_tool_result_content(content: str) -> dict[str, Any] | str | None:
     if content:
         try:
             return json.loads(content)
-        except (json.JSONDecodeError, TypeError):
+        except (ValueError, RecursionError, TypeError):  # also integers past the digit limit, and deeply nested JSON
             return content
     return None
 
@@ -1841,7 +1950,7 @@ def _parse_tool_args(arguments: str) -> dict[str, Any]:
     """
     try:
         return json.loads(arguments)
-    except (json.JSONDecodeError, TypeError):
+    except (ValueError, RecursionError, TypeError):  # also integers past the digit limit, and deeply nested JSON
         return {}
 
 
@@ -1964,3 +2073,52 @@ def _map_logprobs(logprobs: chat_types.chat_pb2.LogProbs) -> dict[str, Any]:
             for lp in logprobs.content
         ]
     }
+
+
+def _tool_call_ids(response: ModelResponse) -> list[str]:
+    return [part.tool_call_id for part in response.parts if isinstance(part, ToolCallPart) and part.tool_call_id]
+
+
+def _history_hasher(
+    messages: Sequence[ModelMessage], instruction_parts: Sequence[InstructionPart] | None, key: bytes | None
+) -> Hasher:
+    """The history a stored response is created from: the instructions it was sent with, then the messages.
+
+    It's an HMAC with `key`, the model's `history_digest_key`, when there is one.
+    """
+    return history_hasher(messages, key, leading_instructions=[part.content for part in instruction_parts or ()])
+
+
+def _continuation(
+    messages: list[ModelMessage],
+    settings: XaiModelSettings,
+    instruction_parts: list[InstructionPart] | None,
+    history_digest_key: bytes | None,
+) -> tuple[ModelResponse | None, list[ModelMessage], XaiModelSettings]:
+    """The stored response a request continues from, the messages it sends, and its settings.
+
+    With `xai_previous_response_id` naming a response in `messages` whose digest still matches the history before it
+    and the instructions, only the messages after it go out: the server holds the rest. When they don't match, the
+    request starts over: it sends everything and drops the setting, since the server would otherwise continue from
+    its own copy of what changed. Without the response in `messages`, the request is sent as given.
+    """
+    previous_response_id = settings.get('xai_previous_response_id')
+    if not previous_response_id:
+        return None, messages, settings
+    for index in range(len(messages) - 1, -1, -1):
+        response = messages[index]
+        if isinstance(response, ModelResponse) and response.provider_response_id == previous_response_id:
+            # Compared as bytes in constant time: the digest can come from client-held history, and a non-ASCII `str`
+            # makes `hmac.compare_digest` raise.
+            if response.history_digest is not None and hmac.compare_digest(
+                response.history_digest.encode(),
+                continuation_digest(
+                    _history_hasher(messages[:index], instruction_parts, history_digest_key),
+                    response.parts,
+                    previous_response_id,
+                ).encode(),
+            ):
+                return response, messages[index + 1 :], settings
+            restarted = {key: value for key, value in settings.items() if key != 'xai_previous_response_id'}
+            return None, messages, cast(XaiModelSettings, restarted)
+    return None, messages, settings

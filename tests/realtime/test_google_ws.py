@@ -280,7 +280,7 @@ async def test_proactive_audio_on_the_default_client(
     assert isinstance(part, SpeechPart) and part.transcript
 
 
-@pytest.mark.parametrize('model_name', [_MODEL, 'gemini-3.8-live'])
+@pytest.mark.parametrize('model_name', [_MODEL, 'gemini-3.8-live', 'gemini-4-live'])
 async def test_image_then_typed_question(
     gemini_ws_cassette: tuple[Provider[Any], RealtimeCassette], assets_path: Path, model_name: str
 ) -> None:
@@ -315,7 +315,7 @@ async def test_image_then_typed_question(
     assert 'kiwi' in (response.parts[0].transcript or '').lower()
 
 
-@pytest.mark.parametrize('model_name', [_MODEL, 'gemini-3.8-live'])
+@pytest.mark.parametrize('model_name', [_MODEL, 'gemini-3.8-live', 'gemini-4-live'])
 async def test_image_then_spoken_question(
     gemini_ws_cassette: tuple[Provider[Any], RealtimeCassette], assets_path: Path, model_name: str
 ) -> None:
@@ -539,7 +539,7 @@ async def test_tool_call_round(gemini_ws_cassette: tuple[Provider[Any], Realtime
     assert session.usage.total_tokens == final.usage.total_tokens
 
 
-@pytest.mark.parametrize('model_name', [_MODEL, 'gemini-3.8-live'])
+@pytest.mark.parametrize('model_name', [_MODEL, 'gemini-3.8-live', 'gemini-4-live'])
 async def test_tool_exception_still_answers_the_call(
     gemini_ws_cassette: tuple[Provider[Any], RealtimeCassette], model_name: str
 ) -> None:
@@ -592,7 +592,13 @@ async def test_tool_exception_still_answers_the_call(
 
 @pytest.mark.parametrize(
     ('model_name', 'async_tool_calls'),
-    [('gemini-3.1-flash-live-preview', False), ('gemini-3.8-live', False), ('gemini-3.8-live', True)],
+    [
+        ('gemini-3.1-flash-live-preview', False),
+        ('gemini-3.8-live', False),
+        ('gemini-3.8-live', True),
+        ('gemini-4-live', False),
+        ('gemini-4-live', True),
+    ],
 )
 async def test_tool_result_image(
     gemini_ws_cassette: tuple[Provider[Any], RealtimeCassette],
@@ -1059,6 +1065,7 @@ def test_profile_allow_seeding() -> None:
         supports_async_tool_calls=True,  # deprecated, derived from `async_tool_call_mode`
         # Gemini Live renders an opted-in return schema natively (the declaration's `response`).
         supports_tool_return_schema=True,
+        supports_tool_updates=False,
         # Search grounding only: Live models reject or silently ignore code execution and URL context.
         supported_native_tools=frozenset({WebSearchTool}),
         # Gemini Live never reports user speech start/end; a UI must key off interruption events.

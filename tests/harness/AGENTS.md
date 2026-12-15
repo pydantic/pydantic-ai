@@ -18,3 +18,5 @@ change a capability's tests. For async behavior, follow the harness
   `from pydantic_ai_harness.file_system._toolset import _sanitize_recoverable_error`). When a
   branch is only reachable by calling a private helper directly, mark it
   `# pragma: no cover` rather than reaching into the helper from a test.
+  The exception is a `pydantic_ai.durable_exec.conformance` helper that recorded histories depend on, such as
+  `_scripted_model`: import it privately, as a copy would have to stay in step or the histories stop replaying.
