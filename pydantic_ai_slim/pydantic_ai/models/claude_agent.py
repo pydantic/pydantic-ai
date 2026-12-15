@@ -170,7 +170,14 @@ class ClaudeAgentModel(AnthropicModel):
 
     @override
     def _tool_files_named_by_identifier(self, part: ToolReturnPart) -> Sequence[MultiModalContent]:
-        return part.files if _has_document(part) else super()._tool_files_named_by_identifier(part)
+        if _has_document(part):
+            return part.files
+        # URL substitution also writes the identifier into the tool result.
+        return [
+            file
+            for file in part.files
+            if isinstance(file, DocumentUrl) or (isinstance(file, ImageUrl) and not file.force_download)
+        ]
 
     @override
     def prepare_messages(

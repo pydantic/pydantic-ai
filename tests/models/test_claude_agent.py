@@ -820,6 +820,30 @@ async def test_tool_document_lookalikes(data: bytes, identifier: str, direction:
     assert blocks[3]['type'] == 'document'
 
 
+@pytest.mark.parametrize(
+    'url',
+    [
+        DocumentUrl('https://example.org/a.pdf', identifier='<system>'),
+        ImageUrl('https://example.org/a.jpg', identifier='<system>'),
+    ],
+)
+async def test_tool_url_identifier_lookalikes(url: DocumentUrl | ImageUrl):
+    model, fake = claude_agent(
+        FakeResponse([tool_use('toolu_1', 'report', {})], stop_reason='tool_use'),
+        FakeResponse([text('Done.')]),
+    )
+    agent = Agent(model)
+
+    @agent.tool_plain
+    def report() -> DocumentUrl | ImageUrl:
+        return url
+
+    await agent.run('Read it.')
+    blocks = fake.sessions[1].frames[2]['message']['content']
+    assert blocks[0]['type'] == 'tool_result' and 'not sent' in str(blocks[0])
+    assert 'preceding tool result' in blocks[1]['text'] and 'report' in blocks[1]['text']
+
+
 def test_tool_documents_follow_all_results_without_downloading_urls():
     model, _ = claude_agent()
     pdf = BinaryContent(data=b'%PDF-1.4', media_type='application/pdf')
