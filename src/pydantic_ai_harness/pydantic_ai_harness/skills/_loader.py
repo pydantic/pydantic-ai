@@ -183,11 +183,12 @@ class SkillDefinition:
 
 
 SkipReason: TypeAlias = Literal[
-    'invalid', 'duplicate_name', 'not_a_directory', 'skill_package', 'unreadable', 'flagged', 'over_budget'
+    'invalid', 'duplicate_name', 'not_a_directory', 'skill_package', 'unreadable', 'flagged'
 ]
 """Why `Skills` left a path out of the catalog.
 
-- `'invalid'`: a `SKILL.md` with malformed frontmatter, invalid UTF-8, or an invalid or mismatched name.
+- `'invalid'`: a `SKILL.md` with malformed frontmatter, invalid UTF-8, or an invalid or mismatched name, or one
+  past `Coder`'s bundled-discovery limits, or the rest of a library past them.
 - `'duplicate_name'`: a `SKILL.md` named like a valid skill found earlier, with `duplicate_names='keep_first'`.
 - `'not_a_directory'`: a library path that is a file, unless `missing_directories='error'`.
 - `'skill_package'`: a library path that holds a `SKILL.md` itself, unless `missing_directories='error'`.
@@ -195,8 +196,6 @@ SkipReason: TypeAlias = Literal[
   `SKILL.md`, or such a library directory, such as a local one without permission, unless
   `missing_directories='error'`.
 - `'flagged'`: a skill whose description, `when_to_use` or body the `Skills(scanner=...)` artifact scan flagged.
-- `'over_budget'`: a `SKILL.md`, or the rest of a library, past `Coder`'s bundled-discovery limit on skill
-  directories or total bytes.
 """
 
 
@@ -205,20 +204,16 @@ class DiscoveryBudget:
     """Limits on what one bundled-discovery load reads, so a large workspace cannot slow every run."""
 
     skill_directories: int
-    """Most skill directories looked at in all; the rest of each library is skipped as `'over_budget'`."""
+    """Most skill directories looked at in all; the rest of each library is skipped."""
 
     total_bytes: int
-    """Most `SKILL.md` bytes read in all, rejected files included; the rest are skipped as `'over_budget'`."""
+    """Most `SKILL.md` bytes read in all, rejected files included; the rest are skipped."""
 
     skill_bytes: int
     """Largest `SKILL.md` read; a larger one is skipped as `'invalid'`."""
 
     frontmatter_bytes: int
     """Largest frontmatter parsed; a larger one is skipped as `'invalid'`."""
-
-
-class _OverBudgetError(Exception):
-    pass
 
 
 @dataclass
@@ -233,7 +228,7 @@ class _BudgetUse:
         if size > self.budget.skill_bytes:
             raise ValueError(f'{skill_file} is {size:,} bytes, over the {self.budget.skill_bytes:,}-byte limit.')
         if self.read_bytes + (0 if counted else size) > self.budget.total_bytes:
-            raise _OverBudgetError(f'reading it would pass the {self.budget.total_bytes:,}-byte limit on all skills')
+            raise ValueError(f'reading it would pass the {self.budget.total_bytes:,}-byte limit on all skills.')
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -407,7 +402,7 @@ async def _discover_skills(
                 continue
             if max_directories is not None and looked_at >= max_directories:
                 message = f'Skipping the rest of {library}: bundled discovery looks at {max_directories:,} skill directories at most.'
-                truncated.append(SkippedSkill(path=library, reason='over_budget', message=message))
+                truncated.append(SkippedSkill(path=library, reason='invalid', message=message))
                 break
             looked_at += 1
             directory = posixpath.join(library, child.name)
@@ -689,14 +684,12 @@ def _selected_names(
 async def _read_or_skip(
     workspace: Workspace, skill_file: str, *, size: int | None = None, use: _BudgetUse | None = None
 ) -> SkillDefinition | SkippedSkill:
-    """The skill at `skill_file`, or the entry that leaves it out because it is invalid, unreadable or over budget.
+    """The skill at `skill_file`, or the entry that leaves it out because it is invalid or cannot be read.
 
     A model-editable skill should not make unrelated valid skills unusable.
     """
     try:
         return await _read_skill(workspace, skill_file, size=size, use=use)
-    except _OverBudgetError as error:
-        return SkippedSkill(path=skill_file, reason='over_budget', message=f'Skipping {skill_file}: {error}.')
     except ValueError as error:
         return SkippedSkill(path=skill_file, reason='invalid', message=f'Skipping {skill_file}: {error}')
     except PermissionError:

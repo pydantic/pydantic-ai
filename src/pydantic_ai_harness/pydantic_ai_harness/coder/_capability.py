@@ -224,14 +224,14 @@ The first skill with a name wins, so `.agents` precedes `.claude`.
 """
 
 
-BUNDLED_SKILLS_BUDGET = DiscoveryBudget(
+_BUNDLED_SKILLS_BUDGET = DiscoveryBudget(
     skill_directories=100, total_bytes=8 * 1024 * 1024, skill_bytes=1024 * 1024, frontmatter_bytes=64 * 1024
 )
 """What `Coder`'s bundled `Skills` reads from a workspace in one load."""
 
 
 def _workspace_skills() -> Skills[AgentDepsT]:
-    return Skills[AgentDepsT]._bundled(SKILL_FOLDERS, budget=BUNDLED_SKILLS_BUDGET)  # pyright: ignore[reportPrivateUsage]
+    return Skills[AgentDepsT]._bundled(SKILL_FOLDERS, budget=_BUNDLED_SKILLS_BUDGET)  # pyright: ignore[reportPrivateUsage]
 
 
 _CapabilityT = TypeVar('_CapabilityT', bound=AbstractCapability[Any])
