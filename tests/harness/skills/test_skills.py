@@ -882,11 +882,11 @@ class TestUserLevelSkills:
         messages = result.all_messages()
         listing = _parts_of(messages, SkillListingPart)
         loaded = _parts_of(messages, SkillPart)
-        assert [(part.skill, part.source.authority, part.source.path) for part in listing] == [
-            ('alpha', 'user', 'SKILL.md')
-        ]
+        [entry] = listing
+        assert isinstance(entry.source, WorkspaceSource)
+        assert (entry.skill, entry.source.authority, entry.source.path) == ('alpha', 'user', 'SKILL.md')
         assert [(part.skill, part.source.authority) for part in loaded] == [('alpha', 'user')]
-        assert all(isinstance(part.source, WorkspaceSource) for part in [*listing, *loaded])
+        assert all(isinstance(part.source, WorkspaceSource) for part in loaded)
 
     async def test_a_user_skill_is_listed_once_per_conversation(self, tmp_path: Path) -> None:
         _write_skill(tmp_path / 'skills', 'alpha', description='Alpha help.')

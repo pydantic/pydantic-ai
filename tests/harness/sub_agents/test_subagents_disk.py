@@ -813,6 +813,12 @@ class _Seen:
     child: list[list[ModelMessage]] = field(default_factory=list[list[ModelMessage]])
     child_tools: list[ToolDefinition] = field(default_factory=list[ToolDefinition])
 
+    @property
+    def first_parent_request(self) -> ModelRequest:
+        request = self.parent[0][0]
+        assert isinstance(request, ModelRequest)
+        return request
+
 
 def _delegating(seen: _Seen, agent_name: str | None) -> tuple[FunctionModel, FunctionModel]:
     """A parent model that delegates to `agent_name` once, if given, and a child model that answers."""
@@ -870,7 +876,7 @@ class TestUserLevelDiskAgents:
         for text in [*parent_voice, *_application_voice(seen.child[-1], seen.child_tools)]:
             assert 'research' not in text.lower()
             assert 'cite' not in text.lower()
-        assert seen.parent[0][0].instructions == snapshot("""\
+        assert seen.first_parent_request.instructions == snapshot("""\
 <pyai:context id="capability:sub_agents">
 You can delegate self-contained tasks to these sub-agents using the `delegate_task` tool. Each runs in its own fresh context and does not see this conversation, so pass everything it needs.
 
@@ -914,7 +920,7 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
 
         [message] = [str(warning.message) for warning in _user_warnings(record)]
         assert 'planted.md' in message
-        instructions = seen.parent[0][0].instructions or ''
+        instructions = seen.first_parent_request.instructions or ''
         # `'operator'`: in the instructions, as before.
         assert '- planner: Plans work.' in instructions
         assert '- the sub-agents listed in the conversation as `<sub_agent_listing>` data' in instructions
@@ -939,7 +945,7 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
         with pytest.warns(UserWarning, match="Disk sub-agent 'researcher' is shadowed"):
             await Agent(parent, capabilities=[cap]).run('go', workspace=workspace)
 
-        instructions = seen.parent[0][0].instructions or ''
+        instructions = seen.first_parent_request.instructions or ''
         assert '- researcher: Researches topics.' in instructions
         assert _framed(seen.parent[0]) == []
 
@@ -953,7 +959,7 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
 
         result = await Agent(parent, capabilities=[cap]).run('go', workspace=LocalWorkspaceBackend(tmp_path))
 
-        assert seen.parent[0][0].instructions == snapshot("""\
+        assert seen.first_parent_request.instructions == snapshot("""\
 <pyai:context id="capability:sub_agents">
 You can delegate self-contained tasks to these sub-agents using the `delegate_task` tool. Each runs in its own fresh context and does not see this conversation, so pass everything it needs.
 
