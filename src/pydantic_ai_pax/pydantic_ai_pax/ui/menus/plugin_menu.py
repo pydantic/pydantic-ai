@@ -102,13 +102,13 @@ class PluginMenu(Generic[DepsT]):
             return '\n'.join(line for line in (self._notice(), done) if line)
         word, role = _status(entry)
         lines = [
-            _paint(theme.ACCENT, entry.name),
+            *self._wrap(entry.name, theme.ACCENT),
             f'{_paint(role, word)}{_paint(theme.MUTED, f" · {entry.origin}")}',
             '',
             *self._description(entry),
-            self._field('source', entry.declaration.factory if entry.path is None else str(entry.path)),
-            self._field('provides', plugin_summary(entry.loaded) if entry.loaded else 'nothing while off'),
-            self._field('settings', self._settings_hint(entry)),
+            *self._field('source', entry.declaration.factory if entry.path is None else str(entry.path)),
+            *self._field('provides', plugin_summary(entry.loaded) if entry.loaded else 'nothing while off'),
+            *self._field('settings', self._settings_hint(entry)),
         ]
         if entry.ignored:
             lines += ['', _paint(theme.WARNING, 'notice', bold=True), *self._wrap(entry.ignored, theme.WARNING)]
@@ -189,13 +189,16 @@ class PluginMenu(Generic[DepsT]):
         return max((len(entry.name) for entry in self._loader.entries()), default=0)
 
     def _list_width(self) -> int:
-        """Pointer, glyph, name, status, and origin, with a little air before the divider."""
-        return max(30, 2 + 2 + self._name_width() + 2 + _STATUS_WIDTH + 1 + 10)
+        """Pointer, glyph, name, status, and origin, with a little air before the divider, in at most half the screen."""
+        natural = 2 + 2 + self._name_width() + 2 + _STATUS_WIDTH + 1 + 10
+        return max(30, min(natural, (terminal_size()[0] - 1) // 2))
+
+    def _pane_width(self) -> int:
+        return max(20, terminal_size()[0] - 1 - self._list_width() - 3)
 
     def _wrap(self, text: str, role: str) -> list[str]:
         """Wrap long text to the details pane so errors and notices are read, not clipped."""
-        width = max(20, terminal_size()[0] - 1 - self._list_width() - 3)
-        return [_paint(role, line) for line in textwrap.wrap(text, width)]
+        return [_paint(role, line) for line in textwrap.wrap(text, self._pane_width())]
 
     def _description(self, entry: PluginEntry[DepsT]) -> list[str]:
         """The plugin's docstring summary and a blank line, or nothing when it has none."""
@@ -212,9 +215,10 @@ class PluginMenu(Generic[DepsT]):
             return 'press c to configure'
         return 'none' if entry.loaded else 'turn on to see'
 
-    @staticmethod
-    def _field(label: str, value: str) -> str:
-        return f'{_paint(theme.MUTED, f"{label:<9}")}{value}'
+    def _field(self, label: str, value: str) -> list[str]:
+        """A labelled value, wrapped under itself to the details pane."""
+        first, *rest = textwrap.wrap(value, max(1, self._pane_width() - 9)) or ['']
+        return [f'{_paint(theme.MUTED, f"{label:<9}")}{first}', *(' ' * 9 + line for line in rest)]
 
     def _find(self, item: MenuItem) -> PluginEntry[DepsT] | None:
         name = item.value

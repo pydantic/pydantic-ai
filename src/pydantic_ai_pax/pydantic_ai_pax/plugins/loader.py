@@ -895,7 +895,7 @@ class SessionPlugins(Generic[DepsT]):
         await checkpoint()
 
     async def unload(self, name: str, *, reason: SessionEndReason = 'exit') -> None:
-        """Fire `session_end`, then drop everything the plugin registered.
+        """Drop everything the plugin registered, then fire `session_end`.
 
         During a turn the plugin is dropped now, but `session_end` waits for the turn to end:
         the running agent still uses the capabilities it bound when the turn started. A
