@@ -19,7 +19,6 @@ from pydantic import BaseModel
 from rich.console import Console
 from rich.text import Text
 from termflow.ansi import make_link
-from termflow.tui import MenuItem
 from termflow.tui.menu import Menu, MenuResult
 from termflow.tui.pager import Pager
 from termflow.tui.textinput import TextInput, TextInputResult
@@ -35,7 +34,7 @@ from pydantic_ai_pax.ui.menus.field_menu import Runners
 from pydantic_ai_pax.ui.menus.menu_worker import holding_output
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.pax.dialog_script import Back, Pick, ScriptedDialogs, Type
-from tests.pax.menu_script import UNTIL_CLOSED, Script, pick, typed
+from tests.pax.menu_script import UNTIL_CLOSED, Script, labels, pick, preview, typed
 
 CLOSED = MenuResult(cancelled=True)
 
@@ -48,16 +47,6 @@ def shows(menus: list[Menu], result: MenuResult) -> Runners:
         return result
 
     return Runners(run_list=run, run_choice=run)
-
-
-def labels(menu: Menu) -> list[str]:
-    return [item.label for item in menu._items]  # pyright: ignore[reportPrivateUsage]
-
-
-def preview(menu: Menu, item: MenuItem) -> str:
-    render = menu._preview  # pyright: ignore[reportPrivateUsage]
-    assert render is not None
-    return render(item)
 
 
 @pytest.mark.parametrize('keyboard', KEYBOARD_LABELS)
