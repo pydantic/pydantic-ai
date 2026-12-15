@@ -126,14 +126,18 @@ class MCPStore:
         return [path for path in found if path is not None]
 
     def trust_state(self, path: Path) -> TrustState:
-        """Whether the file's current bytes, and the repository files its servers run, are the ones the user accepted."""
+        """Whether the file's current bytes, and the repository files its servers run, are the ones the user accepted.
+
+        A run file with no recorded digest, as for a file accepted before Pax hashed them, was never accepted.
+        """
         accepted = self.load().trusted_projects
         if _key(path) not in accepted or not _regular(path):
             return 'untrusted'
         try:
-            return 'changed' if self._read_trusted(path, accepted) is None else 'trusted'
+            result = self._read_trusted(path, accepted)
         except ValueError:  # Accepted bytes that declare no valid servers run nothing.
             return 'trusted'
+        return result if isinstance(result, str) else 'trusted'
 
     def trust(self, *paths: Path, reviewed: Mapping[Path, bytes | str] | None = None) -> None:
         """Accept the files' bytes, as `reviewed` by `read` or else as they are now: all of them, or none.
@@ -194,20 +198,21 @@ class MCPStore:
         """
         accepted = self.load().trusted_projects
         loaded = ((path, self._read_trusted(path, accepted)) for path in self.project_files())
-        return {path: servers for path, servers in loaded if servers is not None}
+        return {path: servers for path, servers in loaded if not isinstance(servers, str)}
 
-    def _read_trusted(self, path: Path, accepted: Mapping[str, str]) -> Servers | None:
-        """The file's servers when its bytes, and the repository files they run, are the accepted ones.
+    def _read_trusted(self, path: Path, accepted: Mapping[str, str]) -> Servers | Literal['changed', 'untrusted']:
+        """The file's servers when its bytes, and the repository files they run, are the accepted ones; else why not.
 
         The file's bytes are read once, so it cannot be swapped between the hash check and parsing.
         """
         content = self.read(path)
         if not isinstance(content, bytes) or accepted.get(_key(path)) != _digest(content):
-            return None
+            return 'changed'
         servers = _servers(path, content)
-        if any(accepted.get(_runs_key(path, file)) != file_sha256(file) for file in self._runs(path, servers)):
-            return None
-        return servers
+        runs = {_runs_key(path, file): file_sha256(file) for file in self._runs(path, servers)}
+        if any(accepted.get(key, digest) != digest for key, digest in runs.items()):
+            return 'changed'
+        return servers if runs.keys() <= accepted.keys() else 'untrusted'
 
     def _runs(self, path: Path, servers: Servers) -> list[Path]:
         """The repository files the stdio `servers` of the project file at `path` run, from the folder each starts in.

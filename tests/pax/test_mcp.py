@@ -429,6 +429,23 @@ def test_trust_leaves_out_a_data_file_given_in_one_word(tmp_path: Path) -> None:
     assert store.trust_state(mcp_file) == 'changed'
 
 
+def test_a_file_trusted_before_its_run_files_were_hashed_is_untrusted(tmp_path: Path) -> None:
+    """A file accepted with no digest for the script its server runs was never reviewed with it, so it is not `changed`.
+
+    Not a VCR test: local trust hashing, no model request.
+    """
+    repo = tmp_path / 'repo'
+    (repo / '.git').mkdir(parents=True)
+    (repo / 'server.py').write_text('first')
+    mcp_file = (repo / CLAUDE_MCP_FILE).resolve()
+    mcp_file.write_text(json.dumps({'mcpServers': {'local': {'command': 'python', 'args': ['server.py']}}}))
+    store = MCPStore(tmp_path / 'config', workspace=repo)
+    store.trust(mcp_file)
+    data = store.load()
+    store.save(data.model_copy(update={'trusted_projects': {str(mcp_file): data.trusted_projects[str(mcp_file)]}}))
+    assert store.trust_state(mcp_file) == 'untrusted' and store.project_servers() == {}
+
+
 def test_a_file_a_project_server_runs_is_never_trusted_as_a_project_file(tmp_path: Path) -> None:
     """Trust in a file a stdio server names covers it only as that server's, so a shadowed fallback stays untrusted.
 
