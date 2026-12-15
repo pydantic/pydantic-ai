@@ -174,6 +174,7 @@ export function App() {
   const closeCommandPalette = useCallback(() => setCommandPalette(false), [])
   // Each session's unsent text draft, by conversation ID, kept across session switches and reloads.
   const [drafts, setDrafts] = useState<Drafts>(loadDrafts)
+  const [orchestratorDraft, setOrchestratorDraft] = useState('')
   const draftRevisions = useRef(new Map<string, number>())
   const draftKey = shown ?? ''
   const draft = drafts.get(draftKey) ?? ''
@@ -329,7 +330,7 @@ export function App() {
     const request = ++panelRequest.current
     panelsLoading.current = true
     try {
-      const found = await api.panels()
+      const found = await session.panels()
       if (request === panelRequest.current)
         setPanels((current) => (JSON.stringify(current) === JSON.stringify(found) ? current : found))
     } catch {
@@ -337,7 +338,7 @@ export function App() {
     } finally {
       if (request === panelRequest.current) panelsLoading.current = false
     }
-  }, [])
+  }, [session])
   const shownPanel = panels.find((panel) => panelKey(panel) === sidePanel) ?? null
   const firstPanel = panels[0]
   useEffect(() => {
@@ -795,6 +796,8 @@ export function App() {
             onShowSidebar={sidebar ? null : () => setSidebar(true)}
             onOpenSession={show}
             onError={showError}
+            draft={orchestratorDraft}
+            onDraft={setOrchestratorDraft}
           />
         ) : (
           <>

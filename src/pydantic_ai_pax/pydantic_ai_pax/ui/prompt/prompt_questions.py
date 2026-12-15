@@ -250,7 +250,7 @@ class PromptQuestions:
             decline = '' if self.menu.editing_custom else ' - Ctrl+C decline'
             return (
                 *frame[:-1],
-                frame[-1].replace('Enter', send_label).replace('Esc decline', 'Esc composer'),
+                truncate(frame[-1].replace('Enter', send_label).replace('Esc decline', 'Esc composer'), width),
                 truncate(f'{question_label} composer - {newline_label} newline{decline}', width),
             )
         if self.routing:
