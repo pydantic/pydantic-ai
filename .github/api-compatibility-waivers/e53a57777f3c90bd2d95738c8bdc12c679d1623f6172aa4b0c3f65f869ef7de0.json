@@ -1,5 +1,0 @@
-{
-  "against": "v2.81.0",
-  "reason": "False positive: `AbsurdDurability.engine_spec` sets the now-public `steps_identified_by_start_order=True` instead of the private `_steps_identified_by_start_order=True`, the same value (ruling 1843), and the private `_suspends_by_ending_run=True` from #17426. Every public field keeps its value.",
-  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/16455"
-}

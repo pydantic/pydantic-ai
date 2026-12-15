@@ -2460,7 +2460,10 @@ def test_decorated_capability_requires_explicit_stable_id() -> None:
 
 
 def test_capabilities_added_to_runs_internally_are_safe_at_runtime() -> None:
-    """The wrapper agents' workspace refusal and a UI adapter's default visibility can be added to a run inside one."""
+    """The wrapper agents' workspace refusal and a UI adapter's default visibility can be added to a run inside one.
+
+    Not a VCR test: it inspects the capabilities' declarations directly, with no provider exchange to record.
+    """
     refusal = RejectWorkspaceInContainer[None](spec=RecordingDurability.engine_spec, capability='RecordingDurability')
     assert refusal.durable_traits().safe_at_runtime
     assert _DefaultUIVisibility[None]('public').durable_traits().safe_at_runtime
