@@ -45,14 +45,14 @@ with workflow.unsafe.imports_passed_through():
     try:
         from logfire.testing import CaptureLogfire
 
-        from pydantic_evals.evaluators import EvaluationReason, Evaluator, EvaluatorContext
+        from pydantic_evals.evaluators import Evaluator, EvaluatorContext
         from pydantic_evals.online import OnlineEvaluator, SamplingContext, wait_for_evaluations
         from pydantic_evals.online_capability import OnlineEvaluation
         from pydantic_evals.otel import SpanTreeRecordingError
     except ImportError:  # pragma: lax no cover
         pytest.skip('pydantic_evals not installed', allow_module_level=True)
 
-    from ..online_evaluation_helpers import Answer
+    from ..online_evaluation_helpers import Answer, QuoteInputs
     from ._shared import workflow_activity_raises
 
 pytestmark = [pytest.mark.xdist_group(name='temporal-online-evaluation')]
@@ -225,12 +225,6 @@ async def test_online_evaluation_dispatch_failure_is_retried_per_activity_retry_
                 )
     assert _sampling_attempts == ['failed run'] * 3 + ['completed run'] * 3
     assert _evaluated == []
-
-
-@dataclass
-class QuoteInputs(Evaluator):
-    def evaluate(self, ctx: EvaluatorContext) -> EvaluationReason:
-        return EvaluationReason(value=True, reason=f'judged {ctx.inputs}')
 
 
 def _content_agent(worker: str, instrument: InstrumentationSettings | None) -> Agent[None, str]:
