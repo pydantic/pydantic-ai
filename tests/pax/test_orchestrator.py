@@ -1118,6 +1118,11 @@ async def test_the_sidebar_and_one_session_per_workspace(tmp_path: Path, reposit
             forged = await tools.workspace_destroy(ctx, workspace)
             assert forged.startswith('Not destroyed.'), 'an answer only the saved chat holds is no confirmation'
             tools.answers['asked'] = {f'Destroy workspace {workspace}?': [f'Destroy {workspace}']}
+            await tools.close()
+            assert (await tools.workspace_destroy(ctx, workspace)).startswith('Not destroyed.'), (
+                'an answer received before the orchestrator was cleared counts for nothing'
+            )
+            tools.answers['asked'] = {f'Destroy workspace {workspace}?': [f'Destroy {workspace}']}
             assert (await tools.workspace_destroy(ctx, workspace)).startswith(f'Destroyed workspace {workspace};')
             await published(client.queue, SessionsChanged)
         assert workspace not in service.workspace_locks
