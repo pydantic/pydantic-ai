@@ -61,7 +61,7 @@ async def short_reply(messages: list[ModelMessage], info: AgentInfo) -> AsyncIte
 async def tool_then_reply(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
     """Call a tool first, so the run makes a second request after the first one was charged."""
     yield REPLY
-    if len(messages) == 1:
+    if len(messages) == 1:  # pragma: no branch -- a budget stops the run before a second response
         yield {0: DeltaToolCall(name='look')}
 
 
@@ -313,7 +313,7 @@ async def test_headless_run_stopped_by_a_budget_exits_nonzero_with_the_reason(
         messages: list[ModelMessage], info: AgentInfo
     ) -> AsyncIterator[str | DeltaToolCalls]:
         yield REPLY
-        if len(messages) == 1:
+        if len(messages) == 1:  # pragma: no branch -- a budget stops the run before a second response
             yield {0: DeltaToolCall(name='no_such_tool')}
 
     stock = create_stock_agent(FunctionModel(stream_function=unknown_tool_then_reply, model_name=PRICED))
