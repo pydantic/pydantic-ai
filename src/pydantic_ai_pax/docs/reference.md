@@ -243,7 +243,13 @@ place; a capability function that supplies none leaves the launch directory in
 use. Commands get Pax's environment minus LLM provider API keys. To keep the
 file tools inside the launch directory, set **Unrestricted filesystem** to
 `false` in `/plugins configure coder`. Shell commands are not restricted either
-way.
+way. `R` on a row of that menu restores the launch's built-in value (here `true`), not the
+setting's own default.
+
+**Instructions** in the same menu adds your own guidance after Pax's coding
+instructions (`instructions`). Enter opens a multi-line editor (your `$EDITOR` in
+the terminal, a text area in the web UI); the row shows the first line followed by
+` …`, and saving empty text removes them.
 
 ### Verifying edits
 
@@ -650,8 +656,7 @@ run right away instead of queueing:
 - Menus and pickers (typed without further arguments): `/set`, `/settings`,
   `/system_prompt`, `/model`, `/model add`, `/model decision`, `/model settings`,
   `/model chains`, `/accounts`, `/tasks`, `/keys`, `/login`, `/resume`,
-  `/auto-compact`, and the `/google_workspace`, `/grain`, and `/pylon` settings
-  menus.
+  `/auto-compact`, and the `/google_workspace` settings menu.
 - Read-only status commands: `/help` (with or without arguments), `/usage`,
   `/cost`, `/forks`, `/cd`, `/workspace`, `/trust`, `/project` (and
   `/project list`), `/workspaces` (and `/workspaces list`), and bare sign-in
@@ -2066,7 +2071,7 @@ tool side effects cannot be undone.
 ### Rewinding a conversation
 
 Between turns, press Esc twice within half a second to open **Rewind conversation**.
-Use Up/Down to choose an earlier prompt, then Enter to rewind. The newest prompt
+Use Up/Down to choose an earlier prompt, or press `/` to search them, then Enter to rewind. The newest prompt
 is selected first. Esc or Ctrl+C closes the menu without changing your draft or
 conversation. An empty conversation shows a disabled placeholder.
 
@@ -3074,7 +3079,7 @@ compaction is off and runs as before. From the next start or `/reload`, the mode
   of `yes` and of `no`, and a question with `options` the probability of each option;
 - judges harness `RelevanceCompaction`, which leads the `compaction` plugin's chain (the `compaction` plugin
   reads `run.decision_model` itself, so this holds with `system_one` off): it keeps, reduces, or drops
-  each older step by what the task still needs, reducing with the summary (or, with `strategy` `truncation`,
+  each older step by what the task still needs, reducing with the summary (or, with `strategy` `sliding_window`,
   by cutting tool results), and a failed judgment falls back to the rest of the chain. `/compact` runs the
   chain without it: it keeps a history that already fits its target, which would leave `/compact` nothing to do.
   With `strategy` `reset`, which calls no model, it doesn't run.
@@ -3178,7 +3183,7 @@ You can also redeclare the plugin with your own settings;
 
 | Key | Default | Does |
 |---|---|---|
-| `strategy` | `"summarization"` | `"truncation"` skips the summary and only drops older messages; `"reset"` clears the conversation and points the model at a work log of its earlier tool calls ([below](#resetting-the-conversation)) |
+| `strategy` | `"summarization"` | `"sliding_window"` (saved as `"truncation"`, its old name, which older builds read) skips the summary and only drops older messages; `"reset"` clears the conversation and points the model at a work log of its earlier tool calls ([below](#resetting-the-conversation)) |
 | `threshold` | `0.85` | fraction of the window above which the fallback chain runs |
 | `threshold_tokens` | unset | tokens above which the fallback chain runs, in place of `threshold` |
 | `protected_tokens` | `50000` | tokens of the most recent messages never compacted; `reset` keeps the last two messages instead |
@@ -3390,7 +3395,8 @@ history is preserved and running tasks keep their original snapshot.
 
 Saved Coder declarations that omit `sub_agents` still default to `false`. Enable
 `sub_agents` in `/plugins configure coder` to opt in, or use `/plugins remove coder`
-to restore the stock declaration. Explicit `false` remains an opt-out. Custom agents
+to restore the stock declaration. `R` on the **Sub-agents** row restores this launch's
+built-in value: `true` in the CLI. Explicit `false` remains an opt-out. Custom agents
 are not rebuilt and must bind delegation and its accompanying capabilities themselves.
 
 #### Managed tasks in the interactive stock CLI
@@ -3500,7 +3506,7 @@ settings they cannot read while preserving them for the next compatible build.
 Pax loads custom agents from disk, in Claude Markdown (`*.md`) or Codex TOML
 (`*.toml`) format. Choose folders in `/plugins configure coder` under
 **Agent folders**. The list saves each change immediately; no JSON editing is
-needed. These folders contain sub-agent definitions, not files for code search.
+needed. `R` on the row restores the built-in `["agents"]`. These folders contain sub-agent definitions, not files for code search.
 
 - **Add directory path** (`a`) accepts one local directory. An unprefixed
   directory name is saved as a path, so entering `agents` here means
@@ -3594,7 +3600,7 @@ already in the background remain owned by the session.
 Supplied agents keep their existing delegation behavior. The managed task UI is
 not installed on them or on headless invocations; a headless stock run still has
 the task tools, and waits for its background children's reports before it ends.
-Turn off `task_control` in `/plugins configure coder` to keep `delegate_task`
+Turn off **Task control** (`task_control`) in `/plugins configure coder` to keep `delegate_task`
 without the task tools or background delegation. The setting is tagged
 `coder-task-control`, so a Pax build without it ignores a saved value instead
 of failing to load `coder`. Saved Coder `sub_agents: false`
@@ -3861,7 +3867,8 @@ The browser follows Code Puppy's project/session design:
   recent, message-count, and token-count sorting. `m` loads another 200 summaries.
 - `r` sets a manual title, which the namer will not overwrite. `d` asks for
   confirmation before deletion. The active session cannot be deleted.
-- Esc goes back; Ctrl+C closes. Narrow screens show one focused pane at a time.
+- Esc goes back, and from a transcript keeps the search; Ctrl+C closes. The footer drops the
+  hints that do not fit but keeps the one that closes. Narrow screens show one focused pane at a time.
 - Selecting a session from another directory resumes immediately, without
   confirmation. It does not change directories or move the saved conversation out
   of its original project group. A Claude Code or Codex session is the exception: it
@@ -5117,7 +5124,9 @@ model/tool names and tool definitions may still be recorded. Logfire's normal
 scrubbing remains enabled. Set `httpx` to `true` to trace HTTP requests made with
 `httpx` and `httpx2` while the plugin is active. With `include_content=true`,
 Logfire also captures HTTP headers and request and response bodies; with it off,
-those are not captured. HTTP instrumentation is process-wide, unlike agent tracing.
+those are not captured, and a failed request's exception keeps only its type, unless
+HTTPX was already instrumented by another owner. HTTP instrumentation is process-wide,
+unlike agent tracing.
 
 More options choose where telemetry goes, what it covers, and what it reads. `token` names a
 `/keys` entry holding a Logfire write token, which then takes the place of
