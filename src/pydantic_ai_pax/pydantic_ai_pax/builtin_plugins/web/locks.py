@@ -20,6 +20,10 @@ class KeyedLocks(Generic[K]):
     def __len__(self) -> int:
         return len(self._locks)
 
+    def __contains__(self, key: object) -> bool:
+        """Whether a task holds or awaits `key`'s lock."""
+        return key in self._locks
+
     @asynccontextmanager
     async def hold(self, key: K) -> AsyncGenerator[None]:
         lock = self._locks.setdefault(key, Lock())

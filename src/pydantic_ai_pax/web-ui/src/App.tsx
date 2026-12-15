@@ -174,6 +174,7 @@ export function App() {
   const closeCommandPalette = useCallback(() => setCommandPalette(false), [])
   // Each session's unsent text draft, by conversation ID, kept across session switches and reloads.
   const [drafts, setDrafts] = useState<Drafts>(loadDrafts)
+  const [orchestratorDraft, setOrchestratorDraft] = useState('')
   // A draft's revision while a send of it is pending, so an edit meanwhile keeps the send from restoring or clearing it.
   const draftRevisions = useRef(new Map<string, { revision: number; sends: number }>())
   const draftKey = shown ?? ''
@@ -222,6 +223,13 @@ export function App() {
       setAttached((all) => ({ ...all, [shown ?? '']: update(all[shown ?? ''] ?? NO_ATTACHMENTS) })),
     [shown],
   )
+  /** Drop a deleted session's draft and images, saved or not. */
+  const forgetSession = useCallback((id: string) => {
+    saveSessionDraft(id, '')
+    draftRevisions.current.delete(id)
+    setDrafts((all) => setSessionDraft(all, id, ''))
+    setAttached(({ [id]: _, ...rest }) => rest)
+  }, [])
   const composer = useRef<ComposerHandle>(null)
   // A file dropped beside the composer must not open in the tab, losing every session's draft.
   useEffect(() => {
@@ -337,7 +345,7 @@ export function App() {
     const request = ++panelRequest.current
     panelsLoading.current = true
     try {
-      const found = await api.panels()
+      const found = await session.panels()
       if (request === panelRequest.current)
         setPanels((current) => (JSON.stringify(current) === JSON.stringify(found) ? current : found))
     } catch {
@@ -345,7 +353,7 @@ export function App() {
     } finally {
       if (request === panelRequest.current) panelsLoading.current = false
     }
-  }, [])
+  }, [session])
   const shownPanel = panels.find((panel) => panelKey(panel) === sidePanel) ?? null
   const firstPanel = panels[0]
   useEffect(() => {
@@ -788,6 +796,7 @@ export function App() {
           onPlugins={openPlugins}
           onSettings={openSettings}
           onError={showError}
+          onDeleted={forgetSession}
           tasks={chat.tasks}
           worker={workerTask?.id ?? null}
           onWorker={openWorker}
@@ -802,6 +811,8 @@ export function App() {
             onShowSidebar={sidebar ? null : () => setSidebar(true)}
             onOpenSession={show}
             onError={showError}
+            draft={orchestratorDraft}
+            onDraft={setOrchestratorDraft}
           />
         ) : (
           <>

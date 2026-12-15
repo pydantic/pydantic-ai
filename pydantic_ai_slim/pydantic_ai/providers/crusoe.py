@@ -1,6 +1,5 @@
 from __future__ import annotations as _annotations
 
-import os
 from typing import overload
 
 from pydantic import SecretStr
@@ -35,6 +34,8 @@ else:
 
 class CrusoeProvider(_OpenAISDKProvider):
     """Provider for Crusoe Serverless Inference API."""
+
+    credential_env_vars = ('CRUSOE_API_KEY',)
 
     @property
     def name(self) -> str:
@@ -124,7 +125,7 @@ class CrusoeProvider(_OpenAISDKProvider):
             http_client: An existing `httpx2.AsyncClient` or legacy `httpx.AsyncClient` to use for making HTTP requests.
         """
         api_key = secret_value(api_key)
-        api_key = api_key or os.getenv('CRUSOE_API_KEY')
+        api_key = api_key or self.credential_from_env()
         if not api_key and openai_client is None:
             raise UserError(
                 'Set the `CRUSOE_API_KEY` environment variable or pass it via '

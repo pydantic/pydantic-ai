@@ -7,15 +7,19 @@ agent gets them (`web.orchestrator`), never the session's.
 
 from collections.abc import Awaitable, Callable, Sequence
 from datetime import UTC, datetime, timedelta
+from typing import TYPE_CHECKING
 
 from anyio import to_thread
 
 from pydantic_ai_harness.step_persistence.conversations import ConversationSummary
 from pydantic_ai_pax.builtin_plugins.web.protocol import ServerMessage, SessionsChanged
 from pydantic_ai_pax.builtin_plugins.web.workspace_tools import reported
-from pydantic_ai_pax.plugins import PluginHost, SessionCatalog
+from pydantic_ai_pax.plugins import SessionCatalog
 from pydantic_ai_pax.runtime.imported_sessions import imported_from
-from pydantic_ai_pax.runtime.project_identity import ProjectIdentity, placements, resolved_identities
+from pydantic_ai_pax.runtime.project_identity import placements, resolved_identities
+
+if TYPE_CHECKING:
+    from pydantic_ai_pax.builtin_plugins.web.service import WebService
 
 SCAN = 5000
 """The most saved sessions one `sessions_find` reads, newest first, before filtering by project and age."""
@@ -32,24 +36,16 @@ worktrees is not available here."""
 
 
 class SessionTools:
-    """The tools, over the host's saved sessions; each change tells the sidebar to list them again."""
+    """The tools, over the saved sessions the web UI lists; each change tells the sidebar to list them again."""
 
-    def __init__(
-        self,
-        host: PluginHost[None],
-        *,
-        publish: Callable[[ServerMessage], None],
-        identities: dict[str, ProjectIdentity],
-    ) -> None:
-        """`identities` is what Git said of each workspace, shared with the sidebar's listing."""
-        self.host = host
+    def __init__(self, service: 'WebService', *, publish: Callable[[ServerMessage], None]) -> None:
+        self.service = service
         self.publish = publish
-        self.identities = identities
 
     def catalog(self) -> SessionCatalog:
-        if self.host.sessions is None:
+        if self.service.host.sessions is None:
             raise RuntimeError('This Pax does not save sessions.')
-        return self.host.sessions
+        return self.service.host.sessions
 
     def tools(self) -> list[Callable[..., Awaitable[str]]]:
         """Every tool, `reported`, for an agent."""
@@ -63,7 +59,7 @@ class SessionTools:
         include_archived: bool = False,
         limit: int = 50,
     ) -> str:
-        """Saved sessions of every project, newest first: ID, title, project, worktree, last active, archived.
+        """Saved sessions of every project, newest first: ID, title, project, worktree, last active, live, archived.
 
         `query` matches titles and conversation text; `project` a project's name, or a worktree's branch or folder;
         `older_than_days` keeps only sessions last active longer ago than that.
@@ -74,10 +70,10 @@ class SessionTools:
         if older_than_days is not None:
             cutoff = now - timedelta(days=older_than_days)
             entries = [entry for entry in entries if entry.updated_at < cutoff]
+        identities = self.service.identities
         workspaces = {entry.workspace for entry in entries}
-        known = dict(self.identities)
-        self.identities.update(await to_thread.run_sync(resolved_identities, workspaces, known))
-        places = placements(entries, identities=self.identities)
+        identities.update(await to_thread.run_sync(resolved_identities, workspaces, dict(identities)))
+        places = placements(entries, identities=identities)
         needle = project.casefold()
         placed = [(entry, places[entry.workspace]) for entry in entries]
         found = [
@@ -88,16 +84,18 @@ class SessionTools:
         if not found:
             return 'No saved sessions match.'
         shown = found[: max(limit, 1)]
-        current = self.host.conversation.conversation_id
+        sessions = self.service.live_message().sessions
+        live = {entry.id: entry.state for entry in sessions}
+        current = {entry.id for entry in sessions if entry.kept}
         lines = [
             f'{len(shown)} of {len(found)} matching sessions, newest first.',
-            '| id | title | project | worktree | last active | archived |',
-            '|---|---|---|---|---|---|',
+            '| id | title | project | worktree | last active | live | archived |',
+            '|---|---|---|---|---|---|---|',
         ]
         lines += [
-            f'| {entry.id} | {_cell(entry.title)}{_from(entry)}{" (current session)" if entry.id == current else ""} '
+            f'| {entry.id} | {_cell(entry.title)}{_from(entry)}{" (current session)" if entry.id in current else ""} '
             f'| {_cell(place.name)} | {_cell(place.checkout or entry.workspace)} | {_active(entry.updated_at, now)} '
-            f'| {"yes" if entry.archived_at is not None else "no"} |'
+            f'| {live.get(entry.id, "no")} | {"yes" if entry.archived_at is not None else "no"} |'
             for entry, place in shown
         ]
         return '\n'.join(lines)
@@ -105,7 +103,7 @@ class SessionTools:
     async def sessions_archive(self, ids: list[str]) -> str:
         """Archive saved sessions by ID: hidden from the sidebar and `/resume`, nothing deleted.
 
-        `sessions_unarchive` undoes it. The current session and running ones are refused, with the reason.
+        `sessions_unarchive` undoes it. An idle live one closes first; the current session and busy ones are refused.
         """
         return await self._change(ids, archived=True)
 
@@ -119,7 +117,9 @@ class SessionTools:
         refused: list[str] = []
         for conversation_id in dict.fromkeys(ids):
             try:
-                summary = await (catalog.archive(conversation_id) if archived else catalog.unarchive(conversation_id))
+                summary = await (
+                    self.service.archive_saved(conversation_id) if archived else catalog.unarchive(conversation_id)
+                )
             except (LookupError, ValueError) as exc:
                 refused.append(f'- {conversation_id}: {exc}')
             else:

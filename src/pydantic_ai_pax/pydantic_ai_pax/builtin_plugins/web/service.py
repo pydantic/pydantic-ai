@@ -5,6 +5,7 @@ and each one's channel is made when it is first seen and dropped once it is gone
 """
 
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
 from functools import partial
 from typing import Literal
@@ -16,6 +17,7 @@ from termflow.themes import PALETTES
 
 from pydantic_ai import AgentRunResult, AgentStreamEvent, RunContext
 from pydantic_ai.capabilities import AbstractCapability, WrapRunHandler
+from pydantic_ai_harness.step_persistence.conversations import ConversationSummary
 from pydantic_ai_harness.sub_agents import DelegationTasks
 from pydantic_ai_pax.builtin_plugins.ask_user_menu import TerminalAnswerer
 from pydantic_ai_pax.builtin_plugins.web.channel import SessionChannel
@@ -76,6 +78,7 @@ from pydantic_ai_pax.plugins import (
 )
 from pydantic_ai_pax.plugins.loader import PluginError
 from pydantic_ai_pax.plugins.menus import SettingsMenu
+from pydantic_ai_pax.plugins.process_plugins import LiveRuntime, handling
 from pydantic_ai_pax.runtime.live_runtimes import LiveRuntimes
 from pydantic_ai_pax.runtime.monty_cells import is_monty_cell
 from pydantic_ai_pax.runtime.project_identity import (
@@ -87,6 +90,7 @@ from pydantic_ai_pax.runtime.project_identity import (
 )
 from pydantic_ai_pax.runtime.session import busy_elsewhere
 from pydantic_ai_pax.runtime.session_workspace import workspace_directory
+from pydantic_ai_pax.runtime.sessions import Sessions
 from pydantic_ai_pax.runtime.task_prompts import is_task_prompt
 from pydantic_ai_pax.runtime.worktrees import new_worktree
 from pydantic_ai_pax.ui.menus.update_menu import VERSION
@@ -212,9 +216,22 @@ class WebService:
                     busy=channel.session.busy,
                     title=channel.session.conversation.title,
                     workspace=str(channel.session.workspace),
+                    kept=self._kept(channel),
                 )
                 for channel in self.channels()
             ]
+        )
+
+    def _focused(self) -> str | None:
+        """The live ID of the session the terminal shows; `None` while none does."""
+        return self.live.focused if isinstance(self.live, LiveRuntimes) else None
+
+    def _kept(self, channel: SessionChannel) -> bool:
+        """Whether archiving or deleting it is refused even while idle: the terminal's, launch, default, or a page's shown."""
+        return (
+            channel.session.id == self._focused()
+            or channel.id in (self.host.session_id, self._default_id())
+            or any(client.shown == channel.id for client in self.hub.connected())
         )
 
     def _state(self, channel: SessionChannel) -> LiveState:
@@ -249,7 +266,9 @@ class WebService:
         that one sends no second snapshot.
         """
         client.watching = set(conversation_ids)
-        self.follow(client)
+        client.shown = next(iter(conversation_ids), None)
+        # Every page hears which sessions it may archive now, though no watcher count may have changed.
+        self.live_changed()
 
     def follow(self, client: Client, *, snapshots: bool = True) -> None:
         """Count `client` as a watcher of exactly the live sessions it shows, sending each new one's snapshot.
@@ -283,7 +302,8 @@ class WebService:
         return {held[name].session.id: held[name] for name in client.watching if name in held}
 
     def unwatch(self, client: Client) -> None:
-        """`client` left: it no longer keeps any session from closing for being idle."""
+        """`client` left: it no longer keeps any session from closing for being idle, or from being archived."""
+        client.shown = None
         for unwatch in client.unwatch.values():
             unwatch()
         client.unwatch.clear()
@@ -510,8 +530,13 @@ class WebService:
             self.hub.publish(PluginsChanged())
 
     def open_plugin_menu(self, name: str) -> None:
-        """Open a plugin's own settings menu in the terminal, as `/plugins configure NAME` typed there does."""
-        self.default().session.send_input(f'/plugins configure {self._plugin(name).name}')
+        """Open a plugin's own settings menu in the terminal, as `/plugins configure NAME` typed there does.
+
+        It goes to the session the terminal shows; the default one runs without a terminal once the page opened another.
+        """
+        focused = self._focused()
+        shown = next((channel for channel in self.channels() if channel.session.id == focused), None)
+        (shown or self.default()).session.send_input(f'/plugins configure {self._plugin(name).name}')
 
     async def plugin_menu(self, name: str, *, path: Sequence[str] = ()) -> MenuInfo:
         """A plugin's declared settings menu, or the one `path`'s rows open from it, with every row's current value."""
@@ -673,24 +698,30 @@ class WebService:
 
     # Side panels.
 
-    async def panels(self, *, origin: str) -> list[PanelInfo]:
-        """Every loaded plugin's side panels as they are now, for a page served from `origin`."""
+    async def panels(self, conversation_id: str | None, *, origin: str) -> list[PanelInfo]:
+        """The side panels the session holding `conversation_id` declares, for a page served from `origin`.
+
+        Handled as that session, so its project's plugins are listed and a process-scoped one's view follows it.
+        `None` lists the default session's, or the host's while no session is live.
+        """
+        session = self._default() if conversation_id is None else self.session(conversation_id)
         found: list[PanelInfo] = []
-        declared = {} if self.host.plugins is None else self.host.plugins.side_panels()
-        for plugin, panels in declared.items():
-            for panel in panels:
-                view = await _view(panel)
-                found.append(
-                    PanelInfo(
-                        plugin=plugin,
-                        id=panel.id,
-                        title=panel.title,
-                        icon=panel.icon,
-                        url=view.url,
-                        note=view.note,
-                        embed=view.url is not None and await self.frames(view.url, ancestor=origin),
+        with _handling(None if session is None else session.session):
+            declared = {} if self.host.plugins is None else self.host.plugins.side_panels()
+            for plugin, panels in declared.items():
+                for panel in panels:
+                    view = await _view(panel)
+                    found.append(
+                        PanelInfo(
+                            plugin=plugin,
+                            id=panel.id,
+                            title=panel.title,
+                            icon=panel.icon,
+                            url=view.url,
+                            note=view.note,
+                            embed=view.url is not None and await self.frames(view.url, ancestor=origin),
+                        )
                     )
-                )
         return found
 
     # The sidebar's sessions.
@@ -776,11 +807,13 @@ class WebService:
         saved = await self.catalog.saved(conversation_id)
         continuable = await self._continuable(saved.summary.workspace)
         busy = continuable and await to_thread.run_sync(busy_elsewhere, saved.summary)
+        catalog = self.catalog
+        write_diffs = await catalog.write_diffs(saved.summary.id) if isinstance(catalog, Sessions) else None
         return Transcript(
             id=saved.summary.id,
             title=saved.summary.title,
             workspace=saved.summary.workspace,
-            items=history_items(saved.messages),
+            items=history_items(saved.messages, write_diffs=write_diffs),
             openable=continuable and not busy,
             missing=self.catalog.follows_workspace and not continuable,
             owner_pid=saved.summary.owner_pid if busy else None,
@@ -805,12 +838,13 @@ class WebService:
         return copy.id
 
     async def delete(self, conversation_id: str) -> None:
+        await self._close_idle(conversation_id)
         await self.catalog.delete(conversation_id)
         self.hub.publish(SessionsChanged())
 
     async def archive(self, conversation_id: str, *, archived: bool) -> None:
         """Archive a session, hiding it from the sidebar, or unarchive it."""
-        await (self._archive(conversation_id) if archived else self.catalog.unarchive(conversation_id))
+        await (self.archive_saved(conversation_id) if archived else self.catalog.unarchive(conversation_id))
         self.hub.publish(SessionsChanged())
 
     async def archive_all(self, ids: Sequence[str]) -> None:
@@ -819,7 +853,7 @@ class WebService:
         refused: list[str] = []
         for conversation_id in unique:
             try:
-                await self._archive(conversation_id)
+                await self.archive_saved(conversation_id)
             except (LookupError, ValueError) as exc:
                 refused.append(f'{conversation_id!r}: {exc}')
         if len(refused) < len(unique):
@@ -827,22 +861,25 @@ class WebService:
         if refused:
             raise ValueError(f'Archived {len(unique) - len(refused)} of {len(unique)} sessions. ' + ' '.join(refused))
 
-    async def _archive(self, conversation_id: str) -> None:
-        """Archive a session; one live here closes first while it is idle and no browser shows it.
+    async def archive_saved(self, conversation_id: str) -> ConversationSummary:
+        """Archive a session, closing it first if an idle one holds it, as `_close_idle` judges; what was archived."""
+        await self._close_idle(conversation_id)
+        return await self.catalog.archive(conversation_id)
 
-        One that is shown or busy, as idle closing judges it, a command, background `/fork`, or delegated task
-        included, stays live, so the catalog refuses it, as it does the current one.
+    async def _close_idle(self, conversation_id: str) -> None:
+        """Close the live session holding `conversation_id` while it is idle, so the catalog can archive or delete it.
+
+        Browsers keeping it do not hold it open. A `_kept` one, and a busy one, as idle closing judges it, a command,
+        background `/fork`, or delegated task included, stay live, so the catalog refuses them.
         """
         live = self.live
-        holder = live.runtime(conversation_id) if isinstance(live, LiveRuntimes) else None
         if (
-            holder is not None
-            and conversation_id != self.host.session_id
-            and not holder.live_session.watchers
+            isinstance(live, LiveRuntimes)
+            and (holder := live.runtime(conversation_id)) is not None
+            and not self._kept(self.channel(holder.live_session))
             and holder.idle
         ):
             await live.close(holder.live_session.id)
-        await self.catalog.archive(conversation_id)
 
 
 def continuable(workspace: str, *, here: str, follows: bool) -> bool:
@@ -869,6 +906,11 @@ def _resolve_identities(
     repositories = {found[folder].key: found[folder] for folder in workspaces} if list_worktrees else {}
     linked = [root for identity in repositories.values() for root in worktree_roots(identity)]
     return linked, {**found, **resolved_identities(linked, found)}
+
+
+def _handling(session: LiveSession | None) -> AbstractContextManager[None]:
+    """Handle the block as `session`, which a process-scoped plugin's host then follows, where Pax runs several."""
+    return handling(session) if isinstance(session, LiveRuntime) else nullcontext()
 
 
 async def _view(panel: SidePanel) -> PanelView:

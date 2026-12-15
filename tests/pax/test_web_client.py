@@ -21,6 +21,9 @@ from pydantic_ai_pax.builtin_plugins.web.app import HEADER
 from pydantic_ai_pax.builtin_plugins.web.client import NOTICES, SessionView, WebClient, _error  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai_pax.builtin_plugins.web.protocol import (
     ApprovalInfo,
+    Dialog,
+    DialogOpened,
+    DialogShown,
     Item,
     MenuEdited,
     Notice,
@@ -30,6 +33,7 @@ from pydantic_ai_pax.builtin_plugins.web.protocol import (
     QuestionClosed,
     QuestionInfo,
     Questions,
+    ServerMessage,
     Snapshot,
     TitleChanged,
     TurnEnded,
@@ -293,6 +297,39 @@ async def test_a_command_that_starts_ahead_of_an_earlier_prompt(monkeypatch: pyt
     view.apply(TurnStarted(item=None))
     view.apply(TurnEnded(outcome='completed'))
     assert await view.wait(timeout=0) == 'idle'
+
+
+@pytest.mark.parametrize(
+    ('text', 'ended'),
+    [
+        ('/tmp/project/file', [TurnStarted(item=None), TurnEnded(outcome='completed')]),
+        (' clear ', [PluginsChanged()]),
+    ],
+)
+async def test_inputs_count_as_what_the_session_runs(
+    text: str, ended: list[ServerMessage], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A path prompt ends with its turn and bare `clear` as `/clear`: message-state handling alone, so no VCR test."""
+    view = SessionView(WebClient(url='http://127.0.0.1:1/', token='x'))
+
+    async def send(text: str) -> None:
+        pass
+
+    monkeypatch.setattr(view.client, 'send', send)
+    await view.send(text)
+    assert await view.wait(timeout=0) == 'timeout'
+    for message in ended:
+        view.apply(message)
+    assert await view.wait(timeout=0) == 'idle'
+
+
+def test_a_wait_dialog_shows_its_latest_text() -> None:
+    """The client's message-state handling alone, with no model or provider request, so no VCR test."""
+    view = SessionView(WebClient(url='http://127.0.0.1:1/', token='x'))
+    view.apply(DialogOpened(dialog=Dialog(id='d', kind='wait', title='Sign in')))
+    view.apply(DialogShown(id='d', text='Code: 1234'))
+    view.apply(DialogShown(id='gone', text='ignored'))
+    assert view.dialogs == {'d': Dialog(id='d', kind='wait', title='Sign in', shown='Code: 1234')}
 
 
 async def test_messages_without_a_snapshot_or_a_prompt() -> None:

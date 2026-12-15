@@ -24,7 +24,7 @@ from pydantic_ai.exceptions import UserError
 from pydantic_ai.models import Model
 from pydantic_ai.providers import Provider, infer_provider_class
 from pydantic_ai_pax.config.api_keys import KeyReference, load_keys, prompt_api_key, resolve_key, save_key_connection
-from pydantic_ai_pax.config.credential_store import credentials_path, load_codex_credentials
+from pydantic_ai_pax.config.credential_store import credentials_path, load_credentials
 from pydantic_ai_pax.models import COMPATIBLE, CONNECTIONS, DEPRECATED_CONNECTIONS, SignInCancelled, hosted
 from pydantic_ai_pax.models.profiles import account, parse_model
 from pydantic_ai_pax.plugins.keys import choose_key
@@ -65,6 +65,7 @@ KEY_VARIABLES = {
     'litellm': (),  # LiteLLM reads the key of the provider it routes to.
     'heroku': ('HEROKU_INFERENCE_KEY',),
     'huggingface': ('HF_TOKEN',),
+    'openrouter-decisions': ('OPENROUTER_API_KEY',),
     'vercel': ('VERCEL_AI_GATEWAY_API_KEY', 'VERCEL_OIDC_TOKEN'),
     'voyageai': ('VOYAGE_API_KEY',),
 }
@@ -197,7 +198,7 @@ def model(name: str, *, base_url: str | None = None, api_key: str | None = None)
     if key is not None:
         provider = build_provider(ref.provider, key=key, base_url=base_url)
         return hosted.model(f'{ref.provider}:{ref.name}', provider_factory=lambda _: provider)
-    raw = load_codex_credentials(account=ref.account)
+    raw = load_credentials(account=ref.account)
     if raw is None:
         if ref.profile is None and ref.provider in hosted.ENDPOINTS:
             return hosted.model(name, provider_factory=partial(build_provider, base_url=base_url))

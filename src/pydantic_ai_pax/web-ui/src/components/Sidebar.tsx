@@ -1,7 +1,6 @@
 import { forwardRef, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from 'react'
 import type { KeyboardEvent as ReactKeyboardEvent, MouseEvent as ReactMouseEvent, ReactNode } from 'react'
 import { ApiError, api } from '../api'
-import { saveSessionDraft } from '../drafts'
 import { MOD } from '../platform'
 import { Logo } from './Logo'
 import type { LiveEntry, Project, SessionEntry, TaskEntry, ThemeInfo } from '../protocol'
@@ -80,6 +79,8 @@ interface Props {
   onPlugins: () => void
   onSettings: () => void
   onError: (message: string) => void
+  /** A session was deleted, so its draft and images go too. */
+  onDeleted: (id: string) => void
   /** The current session's delegated tasks, shown under it. */
   tasks: TaskEntry[]
   /** The worker open in the main pane. */
@@ -155,6 +156,7 @@ export const Sidebar = forwardRef<SidebarHandle, Props>(function Sidebar(
     onPlugins,
     onSettings,
     onError,
+    onDeleted,
     tasks,
     worker,
     onWorker,
@@ -334,8 +336,16 @@ export const Sidebar = forwardRef<SidebarHandle, Props>(function Sidebar(
     }
   }
 
-  /** Whether a row can be archived: not the open session, nor one running here or elsewhere. */
-  const archivable = (row: Row) => row.id !== shown && !(row.id in live) && !WORKING.includes(states[row.id] ?? null)
+  /** Why a row cannot be archived or deleted, as the server refuses it; `null` when it can, an idle live one closing first. */
+  const refusal = (row: Row, verb: string): string | null =>
+    row.id === shown
+      ? `The open session cannot be ${verb}`
+      : live[row.id]?.kept
+        ? `Pax keeps this session open (the terminal's, the launch, the last-opened, or one another page shows), so it cannot be ${verb}`
+        : WORKING.includes(states[row.id] ?? null)
+          ? `A running session cannot be ${verb}`
+          : null
+  const archivable = (row: Row) => refusal(row, 'archived') === null
   // A search lists only a group's matching sessions, so it cannot archive all of them.
   const archiveAll = (found: Row[]) =>
     act(() => api.archiveAll(found.filter((row) => !row.archived && archivable(row)).map((row) => row.id)))
@@ -453,13 +463,7 @@ export const Sidebar = forwardRef<SidebarHandle, Props>(function Sidebar(
               <>
                 <button
                   disabled={!archivable(session)}
-                  title={
-                    session.id === shown || session.id in live
-                      ? 'A session open in Pax cannot be archived'
-                      : !archivable(session)
-                        ? 'A running session cannot be archived'
-                        : 'Hide it; nothing is deleted'
-                  }
+                  title={refusal(session, 'archived') ?? 'Hide it; nothing is deleted'}
                   onClick={() => void act(() => api.archive(session.id))}
                 >
                   Archive
@@ -477,13 +481,13 @@ export const Sidebar = forwardRef<SidebarHandle, Props>(function Sidebar(
             )}
             <button
               className="danger"
-              disabled={session.id in live || session.id === shown}
-              title={session.id in live || session.id === shown ? 'A session open in Pax cannot be deleted' : undefined}
+              disabled={!archivable(session)}
+              title={refusal(session, 'deleted') ?? undefined}
               onClick={() =>
                 window.confirm(`Delete "${session.title}"? This cannot be undone.`) &&
                 void act(async () => {
                   await api.remove(session.id)
-                  saveSessionDraft(session.id, '')
+                  onDeleted(session.id)
                 })
               }
             >
