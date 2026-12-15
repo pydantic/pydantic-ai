@@ -4,6 +4,7 @@ import json
 import os
 import stat
 import subprocess
+import threading
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field, replace
 from io import StringIO
@@ -462,3 +463,30 @@ async def test_a_cancelled_save_removes_the_new_checkout_and_branch(
     assert scope.cancelled_caught
     assert list((repository / '.worktrees').iterdir()) == []
     assert git(repository, 'branch', '--list', 'clai-*') == ''
+
+
+async def test_a_save_cancelled_mid_write_keeps_the_record_and_checkout(
+    directory: Path, repository: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    workspaces = workspaces_in(directory)
+    save = workspaces.registry.save
+    saving, release = threading.Event(), threading.Event()
+
+    def stalled(workspace: Workspace) -> None:
+        saving.set()
+        release.wait()
+        save(workspace)
+
+    async def create() -> None:
+        await workspaces.create(kind='local-worktree', repo=str(repository))
+
+    monkeypatch.setattr(workspaces.registry, 'save', stalled)
+    with anyio.CancelScope() as scope:
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(create)
+            await anyio.to_thread.run_sync(saving.wait)
+            scope.cancel()
+            release.set()
+    [workspace] = await workspaces.listing()
+    assert workspace.path.exists()
+    assert git(repository, 'branch', '--list', workspace.branch)
