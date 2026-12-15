@@ -5275,7 +5275,7 @@ async def test_attributed_capability_id_names_the_capability_whose_hook_or_tool_
             )
         return make_text_response('done')
 
-    agent = Agent(FunctionModel(model_fn), capabilities=[Probe(), Probe(id=None)])
+    agent = Agent(FunctionModel(model_fn), deps_type=type(None), capabilities=[Probe(), Probe(id=None)])
 
     @agent.tool
     def agent_tool(ctx: RunContext[None]) -> str:
