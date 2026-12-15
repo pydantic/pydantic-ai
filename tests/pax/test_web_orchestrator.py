@@ -79,6 +79,8 @@ async def orchestrating(messages: list[ModelMessage], info: AgentInfo) -> AsyncI
         await anyio.sleep_forever()
     if 'fail' in prompt:
         raise RuntimeError('the model broke')
+    if 'reject' in prompt:
+        raise RuntimeError("Illegal header value b'Bearer malformedVALUE9f3a2b'")
     if 'hello' in prompt:
         yield 'Hello.'
         return
@@ -280,6 +282,22 @@ def test_it_forgets_a_turns_parts_after_the_turn_and_on_clear(
         translator.translate(PartStartEvent(index=0, part=TextPart('')))
         assert web_.post('/api/orchestrator/clear').status_code == 204
         assert translator.translate(stale) == []
+
+
+def test_a_failed_turn_hides_a_rejected_header_value(make_web: MakeWeb) -> None:
+    """A header value the transport rejected and echoed does not reach the page.
+
+    Not a VCR test: the model's failure is injected locally and no provider request is made.
+    """
+    web_ = orchestrated(make_web)
+    with web_.client.websocket_connect(
+        f'/ws?token={TOKEN}&protocol={PROTOCOL}', headers={'origin': 'http://testserver'}
+    ) as socket:
+        opened(socket)
+        assert web_.post('/api/orchestrator/input', {'text': 'Now reject'}).status_code == 204
+        assert orchestrator_until(socket, TurnEnded)[1] == TurnEnded(
+            outcome='failed', error="Illegal header value '[redacted]'"
+        )
 
 
 def test_the_orchestrator_needs_workspaces(make_web: MakeWeb) -> None:
