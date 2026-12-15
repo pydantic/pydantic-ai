@@ -2,8 +2,10 @@
 
 import inspect
 import io
+import threading
 from collections.abc import Callable
 from pathlib import Path
+from types import SimpleNamespace
 
 import anyio
 import pytest
@@ -28,7 +30,7 @@ from pydantic_ai_pax import DEFAULT_PLUGINS
 from pydantic_ai_pax.builtin_plugins import pylon
 from pydantic_ai_pax.commands import Commands
 from pydantic_ai_pax.config import api_keys
-from pydantic_ai_pax.config.credential_store import load_codex_credentials, save_codex_credentials
+from pydantic_ai_pax.config.credential_store import load_credentials, save_credentials
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.mcp import OAuthSignIn, SignIn as MCPSignIn, TokenStore, http_client
 from pydantic_ai_pax.plugins import LoadedPlugin, PluginHost, SessionStart, load_plugin
@@ -170,11 +172,11 @@ class TestDeclarationAndConnection:
 
     async def test_key_mode_passes_the_capability_options(self) -> None:
         api_keys.save_key(name='SHARED_PYLON', value='secret')
-        save_codex_credentials(account='pylon', value='{"token": {"name": "SHARED_PYLON"}}')
+        save_credentials(account='pylon', value='{"token": {"name": "SHARED_PYLON"}}')
         capability = await built(make_plugin({'read_only': True, 'include_instructions': False}))
         assert capability.client is None and capability.read_only and not capability.include_instructions
 
-    async def test_shared_key_is_referenced_and_resolved_each_run(self) -> None:
+    async def test_shared_key_is_referenced_and_resolved_each_run(self, store: SettingsStore) -> None:
         api_keys.save_key(name='SHARED_PYLON', value='first')
         assert await pylon.pick_key(ScriptedDialogs([Pick(value='SHARED_PYLON')])) == [
             'Pylon connects with SHARED_PYLON from /keys.'
@@ -186,17 +188,17 @@ class TestDeclarationAndConnection:
             'replacing the key in /keys reaches the next run without a reload'
         )
         with pytest.raises(ValueError, match='used by pylon'):
-            api_keys.rename_key(name='SHARED_PYLON', new_name='OTHER')
+            api_keys.rename_key(name='SHARED_PYLON', new_name='OTHER', store=store)
 
     def test_deleted_key_fails_the_run_closed(self) -> None:
         api_keys.save_key(name='PYLON_ACCESS_TOKEN', value='secret')
-        save_codex_credentials(account='pylon', value='{"token": {"name": "PYLON_ACCESS_TOKEN"}}')
+        save_credentials(account='pylon', value='{"token": {"name": "PYLON_ACCESS_TOKEN"}}')
         api_keys.delete_key(name='PYLON_ACCESS_TOKEN')
         with pytest.raises(UserError, match='PYLON_ACCESS_TOKEN is missing'):
             pylon_tools(make_plugin())
 
     def test_invalid_saved_reference_fails_closed(self) -> None:
-        save_codex_credentials(account='pylon', value='{"token": "inline-secret"}')
+        save_credentials(account='pylon', value='{"token": "inline-secret"}')
         with pytest.raises(UserError, match='/pylon key'):
             pylon.saved_key()
         assert config().current(config().rows()[1]) == '(invalid; choose again)'
@@ -247,7 +249,7 @@ class TestKeyAction:
         [text] = asked.asked
         assert (text.kind, text.title, text.secret) == ('text', KEY_LABEL, True), 'no saved keys: straight to typing'
         assert api_keys.load_keys()['PYLON_ACCESS_TOKEN'].get_secret_value() == 'pylon-secret'
-        raw = load_codex_credentials(account='pylon')
+        raw = load_credentials(account='pylon')
         assert raw is not None and 'pylon-secret' not in raw
         assert pylon.saved_key() == api_keys.KeyReference(name='PYLON_ACCESS_TOKEN')
 
@@ -368,7 +370,7 @@ class TestSettingsMenu:
 
     async def test_reset_forgets_the_key_and_restores_defaults(self, monkeypatch: pytest.MonkeyPatch) -> None:
         api_keys.save_key(name='SHARED_PYLON', value='secret')
-        save_codex_credentials(account='pylon', value='{"token": {"name": "SHARED_PYLON"}}')
+        save_credentials(account='pylon', value='{"token": {"name": "SHARED_PYLON"}}')
         loaded = make_plugin({'read_only': False}, terminal=True)
         script = Script(lists=[reset('key'), reset('read_only'), CLOSE], choices=[], texts=[])
         monkeypatch.setattr(dialogs, 'RUNNERS', script.runners)
@@ -388,7 +390,7 @@ class TestSettingsMenu:
 
     async def test_menu_edits_reach_the_running_capability(self, monkeypatch: pytest.MonkeyPatch) -> None:
         api_keys.save_key(name='SHARED_PYLON', value='secret')
-        save_codex_credentials(account='pylon', value='{"token": {"name": "SHARED_PYLON"}}')
+        save_credentials(account='pylon', value='{"token": {"name": "SHARED_PYLON"}}')
         loaded = make_plugin(terminal=True)
         script = Script(lists=[pick('read_only'), CLOSE], choices=[pick('false')], texts=[])
         monkeypatch.setattr(dialogs, 'RUNNERS', script.runners)
@@ -493,6 +495,17 @@ class TestShellIntegration:
         SignIn.error = RuntimeError('authorization denied')
         assert await command(loaded, 'login') == FAILED
         assert await for_run(loaded) is None
+
+
+async def test_the_key_is_resolved_off_the_event_loop(monkeypatch: pytest.MonkeyPatch) -> None:
+    on_loop: list[bool] = []
+
+    def resolve() -> None:
+        on_loop.append(threading.current_thread() is threading.main_thread())
+
+    monkeypatch.setattr(pylon, '_KEY_SLOT', SimpleNamespace(resolve=resolve))
+    assert await for_run(make_plugin({'auth': 'key'})) is None
+    assert on_loop == [False]
 
 
 def test_tools_default_to_read_only() -> None:

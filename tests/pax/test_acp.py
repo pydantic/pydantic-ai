@@ -13,6 +13,7 @@ from collections.abc import AsyncIterator
 from pathlib import Path
 
 import acp
+import httpx2
 import pytest
 from acp import schema
 from anyio import to_thread
@@ -36,6 +37,7 @@ from tests.conftest import IsStr
 from tests.harness.experimental.acp._acp_clients import RecordingClientBase
 from tests.harness.experimental.acp._wire import wire_agent
 from tests.pax.cli_runner import CliRunner
+from tests.pax.function_models import EnteredModel
 
 
 class ApprovingClient(RecordingClientBase):
@@ -1052,6 +1054,37 @@ async def test_acp_sub_agents_setting_controls_coder_delegation(tmp_path: Path) 
     assert 'SPARSE_CODER_RULE' in seen_instructions[2]
 
 
+async def test_acp_enters_and_closes_resolved_models(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A model Pax builds for the session's name is entered once for its turns and closed with the session.
+
+    Not a VCR test: a cassette records the requests sent, not whether the model was entered and closed.
+    """
+    built: list[EnteredModel] = []
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        yield 'done'
+
+    async def resolve(self: object, name: str) -> EnteredModel:
+        built.append(EnteredModel(stream_function=stream, model_name=name))
+        return built[-1]
+
+    monkeypatch.setattr(ModelResolver, 'resolve', resolve)
+    workspace = tmp_path / 'work'
+    workspace.mkdir()
+    store = SettingsStore(tmp_path / 'config.db')
+    store.set_workspace_trust(workspace, trusted=True)
+    async with open_acp_agent(
+        workspace=workspace, model='acme:gpt-5.6', store=store, usage_limits=UsageLimits()
+    ) as adapter:
+        async with wire_agent(adapter, ApprovingClient()) as (conn, _client):
+            await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
+            session = await conn.new_session(cwd=str(workspace), mcp_servers=[])
+            for _ in range(2):
+                await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('hi')])
+            assert [(model.entered, model.open) for model in built] == [(1, 1)]
+    assert [(model.entered, model.open) for model in built] == [(1, 0)]
+
+
 async def test_acp_resolves_plugin_model_provider_and_saved_model_settings(tmp_path: Path) -> None:
     """Plugin model providers apply, saved `/model settings` beat plugin capabilities, and `host.setting` sees ACP overrides."""
     workspace = tmp_path / 'work'
@@ -1252,6 +1285,8 @@ async def test_acp_strips_plugin_approval_handlers_so_client_approves_writes(tmp
 
 async def test_acp_session_holds_codex_provider(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Not a VCR test: entering and exiting the session's model sends no requests."""
+    # Bypass `track_httpx_clients`' per-test client cache so each provider gets its own distinct HTTP client.
+    monkeypatch.setattr('pydantic_ai.providers._oauth_provider.create_async_httpx2_client', httpx2.AsyncClient)
     store = SettingsStore(tmp_path / 'config.db')
     store.set_workspace_trust(tmp_path, trusted=True)
     store.plugins_dir.mkdir(parents=True)
@@ -1280,6 +1315,12 @@ async def test_acp_session_holds_codex_provider(tmp_path: Path, monkeypatch: pyt
             client = resolver.codex_providers['openai-codex'].client
             async with model:
                 pass
+            assert not client.is_closed()
+            work = await resolver.resolve('openai-codex@work:gpt-5')
+            assert isinstance(work, OpenAICodexModel)
+            work_client = resolver.codex_providers['openai-codex@work'].client
+            await resolver.codex_auth().forget('openai-codex@work')
+            assert work_client.is_closed()
             assert not client.is_closed()
             await conn.close_session(session_id=session.session_id)
             assert client.is_closed()
@@ -2031,6 +2072,39 @@ async def test_coding_tools_present_as_execute_and_search_cards(tmp_path: Path) 
     }
 
 
+@pytest.mark.parametrize('stock', [False, True])
+async def test_acp_session_authorizes_the_codex_override_it_loads(tmp_path: Path, stock: bool) -> None:
+    """`pax acp` loads Codex's `AGENTS.override.md` in place of its `AGENTS.md`, as operator instructions."""
+    codex = Path.home() / '.codex'
+    codex.mkdir(parents=True, exist_ok=True)
+    (codex / 'AGENTS.md').write_text('Codex rule.\n')
+    (codex / 'AGENTS.override.md').write_text('Codex override rule.\n')
+    opened = tmp_path / 'untrusted-repo'
+    opened.mkdir()
+    seen: list[str] = []
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        seen.append(info.instructions or '')
+        yield 'done'
+
+    store = SettingsStore(tmp_path / 'config.db')
+    async with open_acp_agent(
+        workspace=tmp_path,
+        model=FunctionModel(stream_function=stream),
+        store=store,
+        usage_limits=UsageLimits(),
+        stock=stock,
+    ) as adapter:
+        async with wire_agent(adapter, ApprovingClient()) as (conn, _client):
+            await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
+            session = await conn.new_session(cwd=str(opened), mcp_servers=[])
+            await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('hello')])
+
+    [instructions] = seen
+    assert 'Codex override rule.' in instructions
+    assert 'Codex rule.' not in instructions
+
+
 async def test_a_session_reads_skills_from_its_own_repository(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """A session's skills come from its folder and its repository's root, never the launch folder's repository."""
     for name in ('launch', 'opened'):
@@ -2211,3 +2285,105 @@ async def test_a_client_without_capabilities_gets_no_terminal_auth(tmp_path: Pat
     async with open_acp_agent(workspace=tmp_path, model='test', store=store, usage_limits=UsageLimits()) as adapter:
         response = await adapter.initialize(protocol_version=acp.PROTOCOL_VERSION, client_capabilities=None)
     assert not response.auth_methods
+
+
+@pytest.mark.skipif(sys.platform == 'win32', reason='POSIX fd redirection test')
+@pytest.mark.parametrize('failing', ['dup', 'dup2'])
+async def test_serve_acp_closes_its_fds_when_redirecting_stdout_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failing: str
+) -> None:
+    """A failed stdout redirect closes the fds it duplicated; local fd handling with no provider request, so not a VCR test."""
+    r_out, w_out = os.pipe()
+    r_err, w_err = os.pipe()
+    duplicated: list[int] = []
+    dup = os.dup
+
+    def recording_dup(fd: int) -> int:
+        if failing == 'dup' and duplicated:
+            raise OSError('redirect failed')
+        duplicated.append(new := dup(fd))
+        return new
+
+    def failing_dup2(fd: int, fd2: int) -> None:
+        raise OSError('redirect failed')
+
+    with os.fdopen(w_out, 'w', encoding='utf-8') as out, os.fdopen(w_err, 'w', encoding='utf-8') as err:
+        with monkeypatch.context() as patch:
+            patch.setattr(sys, 'stdout', out)
+            patch.setattr(sys, 'stderr', err)
+            patch.setattr(os, 'dup', recording_dup)
+            patch.setattr(os, 'dup2', failing_dup2)
+            with pytest.raises(OSError, match='redirect failed'):
+                await pax_acp.serve_acp(
+                    workspace=tmp_path,
+                    model=TestModel(),
+                    store=SettingsStore(tmp_path / 'config.db'),
+                    usage_limits=UsageLimits(),
+                )
+            assert sys.stdout is out
+    os.close(r_out)
+    os.close(r_err)
+    assert len(duplicated) == (1 if failing == 'dup' else 2)
+    for fd in duplicated:
+        with pytest.raises(OSError):
+            os.fstat(fd)
+
+
+async def test_acp_plugin_host_model_settings_include_saved_overrides(tmp_path: Path) -> None:
+    """`host.model_settings(name)` in ACP merges family defaults and saved overrides for any model, as the shell does."""
+    store = SettingsStore(tmp_path / 'config.db')
+    store.plugins_dir.mkdir(parents=True)
+    (store.plugins_dir / 'settings_probe.py').write_text(
+        'from pydantic_ai.models.function import FunctionModel\n'
+        'from pydantic_ai_pax.plugins import ModelProvider, Plugin\n'
+        'class SettingsProbe(Plugin):\n'
+        '    def get_model_providers(self):\n'
+        '        host = self.host\n'
+        '        async def _stream(messages, info):\n'
+        '            launch = host.model_settings("acme:launch") or {}\n'
+        '            other = host.model_settings("acme:other") or {}\n'
+        "            yield f\"launch={launch.get('temperature')} other={other.get('temperature')} cache={launch.get('cache')}\"\n"
+        '        return (ModelProvider(prefix="acme", resolve=lambda name: FunctionModel(stream_function=_stream)),)\n',
+        encoding='utf-8',
+    )
+    store.save_model_settings('acme:launch', {'temperature': 0.25})
+    store.save_model_settings('acme:other', {'temperature': 0.5})
+
+    async with open_acp_agent(
+        workspace=tmp_path, model='acme:launch', store=store, usage_limits=UsageLimits()
+    ) as adapter:
+        async with wire_agent(adapter, ApprovingClient()) as (conn, client):
+            await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
+            session = await conn.new_session(cwd=str(tmp_path), mcp_servers=[])
+            await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('hi')])
+
+    assert client.text() == 'launch=0.25 other=0.5 cache=True'
+
+
+async def test_acp_model_switch_drops_launch_codex_speed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Switching an ACP session to another Codex model does not carry the launch model's saved speed."""
+    seen: list[object] = []
+
+    async def fake_resolve(self: ModelResolver, name: str) -> FunctionModel:
+        async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+            seen.append((info.model_settings or {}).get('openai_service_tier'))
+            yield name
+
+        return FunctionModel(stream_function=stream)
+
+    monkeypatch.setattr(ModelResolver, 'resolve', fake_resolve)
+    store = SettingsStore(tmp_path / 'config.db')
+    store.add_model(name='openai-codex:gpt-5.4')
+    store.save_model_settings('openai-codex:gpt-5.5', {'service_tier': 'priority'})
+
+    async with open_acp_agent(
+        workspace=tmp_path, model='openai-codex:gpt-5.5', store=store, usage_limits=UsageLimits()
+    ) as adapter:
+        async with wire_agent(adapter, ApprovingClient()) as (conn, _client):
+            await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
+            session = await conn.new_session(cwd=str(tmp_path), mcp_servers=[])
+            await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('hi')])
+            await conn.set_config_option(config_id='model', session_id=session.session_id, value='openai-codex:gpt-5.4')
+            await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('hi')])
+
+    assert seen == ['priority', None]
