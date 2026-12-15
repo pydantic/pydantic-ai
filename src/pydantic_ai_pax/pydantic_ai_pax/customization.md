@@ -137,7 +137,7 @@ class. For a bare capability class, the optional JSON supplies constructor
 keyword arguments; for a Plugin, it is validated against its settings model:
 
 ```text
-/plugins add coder pydantic_ai_harness.coder:Coder '{"unrestricted_filesystem": true}'
+/plugins add search my_package.search
 /plugins list
 /plugins disable search
 /plugins enable search
@@ -145,31 +145,32 @@ keyword arguments; for a Plugin, it is validated against its settings model:
 /plugins remove search
 ```
 
-The coding tools are themselves the built-in plugin named coder, shown by
-/plugins list as pydantic_ai_harness.coder:Coder (built-in). Do not add a
-second Coder under another name. To change its options, declare coder again
-with the same name and different JSON; that replaces the built-in. Keep
-"repo_context": false in that JSON: the second built-in, repo_context
-(pydantic_ai_pax.builtin_plugins.repo_context), already reads the instruction files from the
-launch directory, and Coder's bundled RepoContext would load it again. Pax
-enables task delegation in the stock Coder plugin. When the active plugin
-capabilities change, Pax rebuilds its stock agent before the next prompt with
-those capabilities bound to it. A delegated task gets a fresh conversation with
-the same plugin tools, instructions, and guardrails. Supplied agents are unchanged
-and still receive plugins per run; self-delegation on them requires capabilities
-bound at agent construction. Saved Coder declarations that omit "sub_agents"
-still default to false; set "sub_agents": true in /plugins configure coder to
-opt in. An explicit false remains an opt-out. To run without coding tools,
-/plugins disable coder; to stop reading the instruction file,
-/plugins disable repo_context. /plugins remove coder resets the
-built-in to its defaults rather than removing it. A repository's
+The coding tools are the built-in plugin coder, listed as
+pydantic_ai_pax.builtin_plugins.coder (built-in): CoderPlugin, harness Coder
+plus Agent Skills, /skill-name commands, session recall, delegate models,
+Review, and cache notices. Edit it with /plugins configure coder. Never replace
+it with a bare pydantic_ai_harness.coder:Coder, which drops these, or add a
+second Coder. /plugins add coder replaces all its settings, so keep
+"repo_context": false there; the repo_context built-in already reads the
+instruction files from the launch directory, and Coder's bundled RepoContext
+would load it again. Pax enables task delegation in the stock Coder plugin. When
+the active plugin capabilities change, Pax rebuilds its stock agent before the
+next prompt with those capabilities bound to it. A delegated task gets a fresh
+conversation with the same plugin tools, instructions, and guardrails. Supplied
+agents are unchanged and still receive plugins per run; self-delegation on them
+requires capabilities bound at agent construction. Old
+pydantic_ai_harness.coder:Coder declarations that omit "sub_agents" keep
+delegation off; /plugins configure coder turns it on. To run without coding
+tools, /plugins disable coder; to stop reading the instruction file,
+/plugins disable repo_context. /plugins remove coder resets the built-in to its
+defaults rather than removing it. A repository's
 .pax/settings.json (or .clai/) declares plugins; they show as (project), rank
 above built-ins, and stay off until /plugins enable NAME. Its "hooks" table
 (commands run before and after tool calls and as a turn starts and ends) is the
 project plugin project_hooks, approved the same way; any change to the table,
-or to a program inside the project that a list command runs, such as
-["./scripts/check.sh"],
-needs approval again (a string command is approved as written), and so does
+or to a file inside the project that a command runs, such as
+["./scripts/check.sh"] or "sh scripts/check.sh",
+needs approval again, and so does
 any change to a project plugin's file. The user's own table is the settings of
 the built-in hooks plugin (pydantic_ai_pax.builtin_plugins.hooks). Outside a session,
 pax plugins only lists declarations, since the agent can run pax too.
