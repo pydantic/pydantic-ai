@@ -315,12 +315,7 @@ async def test_valid_tool_call_id_is_sent_unchanged(allow_model_requests: None, 
     assert sent == [ANTHROPIC_TOOL_CALL_ID, ANTHROPIC_TOOL_CALL_ID]
 
 
-async def test_foreign_tool_call_id_is_hashed_when_continuing_a_suspended_response(allow_model_requests: None) -> None:
-    """A unit test, not a VCR one: a `pause_turn` continuation over a foreign ID needs a mocked client.
-
-    Continuing a suspended response skips `prepare_messages` unless the history holds instruction state or
-    capability parts, so the ID fitting has to run on that path too.
-    """
+async def _sent_tool_ids_continuing(profile: ModelProfile) -> list[str]:
     history = _history(GEMINI_TOOL_CALL_ID)[:-1] + [
         ModelResponse(parts=[TextPart(content='Checking.')], state='suspended', provider_name='anthropic')
     ]
@@ -328,18 +323,32 @@ async def test_foreign_tool_call_id_is_hashed_when_continuing_a_suspended_respon
         completion_message([BetaTextBlock(text=_REPLY, type='text')], BetaUsage(input_tokens=5, output_tokens=5))
     )
     model = AnthropicModel(
-        'claude-haiku-5-5',
-        provider=AnthropicProvider(anthropic_client=mock_client),
-        profile={'restricts_tool_call_id_characters': True},
+        'claude-haiku-5-5', provider=AnthropicProvider(anthropic_client=mock_client), profile=profile
     )
     await Agent(model).run(None, message_history=history)
     (kwargs,) = get_mock_chat_completion_kwargs(mock_client)
-    sent = [
+    return [
         block.get('id') or block['tool_use_id']
         for message in kwargs['messages']
         if isinstance(message['content'], list)
         for block in message['content']
         if block['type'] in ('tool_use', 'tool_result')
     ]
-    assert len(sent) == 2
-    assert all(re.fullmatch(r'[a-zA-Z0-9_-]+', tool_id) for tool_id in sent)
+
+
+async def test_foreign_tool_call_id_is_hashed_when_continuing_a_suspended_response(allow_model_requests: None) -> None:
+    """A unit test, not a VCR one: a `pause_turn` continuation over a foreign ID needs a mocked client.
+
+    Continuing a suspended response skips `prepare_messages` unless the history holds instruction state,
+    capability parts or an ID the profile restricts, so the ID fitting has to run on that path too, and send
+    the hashes the first request sent.
+    """
+    first_request = await _sent_tool_ids(_history(GEMINI_TOOL_CALL_ID), stream=False)
+    assert await _sent_tool_ids_continuing({'restricts_tool_call_id_characters': True}) == first_request
+
+
+async def test_foreign_tool_call_id_is_sent_as_stored_when_continuing_without_the_flag(
+    allow_model_requests: None,
+) -> None:
+    """A unit test, not a VCR one: the flag-off side of the continuation, where the history isn't rewritten."""
+    assert await _sent_tool_ids_continuing({}) == [GEMINI_TOOL_CALL_ID, GEMINI_TOOL_CALL_ID]

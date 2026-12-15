@@ -595,6 +595,10 @@ class FallbackModel(Model):
         first, *rest = (model._durable_unit_messages(messages, merged) for model in self.models)
         return first if all(trimmed == first for trimmed in rest) else messages
 
+    def _restricts_tool_call_id_characters(self) -> bool:
+        # Each inner model fits its own IDs when `FallbackModel` dispatches to it.
+        return False
+
     def prepare_messages(
         self,
         messages: list[ModelMessage],
