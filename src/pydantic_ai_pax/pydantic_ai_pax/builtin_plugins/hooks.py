@@ -57,16 +57,16 @@ _PLACEHOLDER = re.compile(r'\{(\w+)\}')
 _BATCH_VALUE = re.compile(r'[A-Za-z0-9_ .:/\\@+-]*')
 """What a value filled into the arguments of a `.bat` or `.cmd` program, or of `cmd` itself, may hold on Windows."""
 _INTERPRETERS = [
-    (re.compile(f'(?:{name})' + r'(?:\.exe)?', re.IGNORECASE), re.compile(inline))
-    for name, inline in (
-        (r'(?:ba|da|k|z)?sh|fish', r'-\w*c\w*|--command'),
-        (r'pythonw?[\d.]*|py', r'-\w*[cm]\w*'),
-        (r'node|bun|deno', r'-[ep]|--eval|--print'),
-        (r'ruby|perl', r'-\w*[eE]\w*'),
-        (r'php', r'-[rBRE]'),
-        (r'pwsh|powershell', r'(?i)-(?:c|command|e|ec|encodedcommand)'),
-        (r'lua', r'-e'),
-    )
+    (re.compile(r'(?:(?:ba|da|k|z)?sh|fish)(?:\.exe)?', re.IGNORECASE), re.compile(r'-\w*c\w*|--command')),
+    (re.compile(r'(?:pythonw?[\d.]*|py)(?:\.exe)?', re.IGNORECASE), re.compile(r'-\w*[cm]\w*')),
+    (re.compile(r'(?:node|bun|deno)(?:\.exe)?', re.IGNORECASE), re.compile(r'-[ep]|--eval|--print')),
+    (re.compile(r'(?:ruby|perl)(?:\.exe)?', re.IGNORECASE), re.compile(r'-\w*[eE]\w*')),
+    (re.compile(r'php(?:\.exe)?', re.IGNORECASE), re.compile(r'-[rBRE]')),
+    (
+        re.compile(r'(?:pwsh|powershell)(?:\.exe)?', re.IGNORECASE),
+        re.compile(r'-(?:c|command|e|ec|encodedcommand)', re.IGNORECASE),
+    ),
+    (re.compile(r'lua(?:\.exe)?', re.IGNORECASE), re.compile(r'-e')),
 ]
 """Programs that run a script they are given, which a pinned project hook runs from a copy, each with the options
 after which no word is a script, as they take inline code or a module, as with `sh -c` or `python -m`."""
