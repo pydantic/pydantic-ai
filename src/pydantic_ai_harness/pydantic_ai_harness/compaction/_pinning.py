@@ -46,7 +46,7 @@ _PINNED_TAG = register_tag('pinned')
 class PinnedPart(DataCapabilityPart[str], namespace='compaction', name='pinned', tag='pinned'):
     """A tool- or model-sourced pin, preserved verbatim across compaction.
 
-    Reaches the model as `<pinned>` data on the user channel with a note in the application's
+    Reaches the model as `<pyai:data kind="compaction.pinned">` data on the user channel with a note in the application's
     voice naming who wrote it (`ToolResultSource` or `ModelSource`), never attributed to the user.
     Find pins in history with [`is_pinned`][pydantic_ai_harness.compaction.is_pinned] or this type.
     """

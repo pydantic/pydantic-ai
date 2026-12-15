@@ -1135,7 +1135,7 @@ def test_a_data_kind_with_both_a_note_and_attribution_only_is_rejected() -> None
     with pytest.raises(UserError, match='has both a `note` and `attribution_only`'):
 
         @dataclass(kw_only=True)
-        class TwoNotesPart(  # pyright: ignore[reportUnusedClass]
+        class TwoNotesPart(
             DataCapabilityPart,
             namespace='test_parts',
             tag='two_notes',
