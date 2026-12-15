@@ -1584,7 +1584,7 @@ async def test_tool_call_content_delivered_in_two_drains_keeps_enqueue_order():
     A `before_model_request` hook enqueues `b` through the tool call's own context, between the delivery ahead of the
     hooks and the one after them.
     """
-    tool_contexts: list[RunContext[Any]] = []
+    tool_contexts: list[RunContext[object]] = []
 
     def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         if any(isinstance(msg, ModelResponse) for msg in messages):
@@ -1592,9 +1592,9 @@ async def test_tool_call_content_delivered_in_two_drains_keeps_enqueue_order():
         return ModelResponse(parts=[ToolCallPart(tool_name='inject_msg', args='{}', tool_call_id='call-1')])
 
     @dataclass
-    class EnqueueForTheCall(AbstractCapability[Any]):
+    class EnqueueForTheCall(AbstractCapability[object]):
         async def before_model_request(
-            self, ctx: RunContext[Any], request_context: ModelRequestContext
+            self, ctx: RunContext[object], request_context: ModelRequestContext
         ) -> ModelRequestContext:
             if tool_contexts and any(isinstance(part, ToolReturnPart) for part in ctx.messages[-1].parts):
                 tool_contexts.pop().enqueue('b')
@@ -1632,9 +1632,9 @@ async def test_content_a_task_enqueues_while_the_request_hooks_run_waits_for_the
         return ModelResponse(parts=[ToolCallPart(tool_name='inject_msg', args='{}', tool_call_id='call-1')])
 
     @dataclass
-    class WaitForLateContent(AbstractCapability[Any]):
+    class WaitForLateContent(AbstractCapability[object]):
         async def before_model_request(
-            self, ctx: RunContext[Any], request_context: ModelRequestContext
+            self, ctx: RunContext[object], request_context: ModelRequestContext
         ) -> ModelRequestContext:
             if any(isinstance(part, ToolReturnPart) for part in ctx.messages[-1].parts):
                 first_delivered.set()
@@ -1683,9 +1683,9 @@ async def test_outside_enqueue_while_the_request_hooks_run_lands_one_request_lat
         return ModelResponse(parts=[TextPart(content='done')])
 
     @dataclass
-    class EnqueueBoth(AbstractCapability[Any]):
+    class EnqueueBoth(AbstractCapability[object]):
         async def before_model_request(
-            self, ctx: RunContext[Any], request_context: ModelRequestContext
+            self, ctx: RunContext[object], request_context: ModelRequestContext
         ) -> ModelRequestContext:
             if ctx.run_step == 1:
                 ctx.enqueue('from the hook')
