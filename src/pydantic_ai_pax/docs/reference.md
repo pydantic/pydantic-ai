@@ -38,7 +38,7 @@ everything it does, in detail. For an overview with screenshots, start with the
 | `/project [approve NAME...\|all \| revoke NAME...\|all]` | Review what `.pax/settings.json` sets, and approve or revoke its keys for this repository |
 | `/trust [yes\|no]` | Show whether you trust this session's folder, or trust it or not; see [Folder trust](#folder-trust) |
 | `/set [KEY [VALUE]]` | Change a setting; no arguments opens the menu (alias `/settings`) |
-| `/config show\|get\|set\|reset` | Read or write saved settings; writes apply at the next start or `/reload` |
+| `/config show\|get\|set\|reset` | Read this session's settings, or write them as `/set` does |
 | `/system_prompt` | View the system prompt and edit your own instructions |
 | `/theme [NAME]` | Pick a colour palette |
 | `/spinner [NAME [SECONDS]]` | Pick the working animation; `/spinner init` writes a starter `spinners.json` |
@@ -658,11 +658,11 @@ run right away instead of queueing:
   `/auto-compact`, and the `/google_workspace` settings menu.
 - Read-only status commands: `/help` (with or without arguments), `/usage`,
   `/cost`, `/forks`, `/cd`, `/workspace`, `/trust`, `/project` (and
-  `/project list`), `/workspaces` (and `/workspaces list`), and bare sign-in
-  status commands (`/linear`, `/day_ai`, `/notion`, `/posthog`, `/logfire`,
-  `/logfire_mcp`, `/ordinal`).
+  `/project list`), `/config` (and `/config show`), `/workspaces` (and
+  `/workspaces list`), and bare sign-in status commands (`/linear`, `/day_ai`,
+  `/notion`, `/posthog`, `/logfire`, `/logfire_mcp`, `/ordinal`).
 - Quick controls (with or without arguments): `/theme`, `/spinner`, `/timers`,
-  `/effort`, `/fast`, `/config`, `/web`, `/permissions`, `/plan`, `/input`, and
+  `/effort`, `/fast`, `/web`, `/permissions`, `/plan`, `/input`, and
   `/diffs`.
 
 The turn keeps running: its output is held while a full-screen menu is open
@@ -800,9 +800,8 @@ turns it off until you enable it again (Pax checks such a file each time it
 starts the command), and removing the table stops
 its commands (the listing keeps `project_hooks` until you remove it).
 
-The project file is read-only from inside Pax. `/set KEY VALUE` writes your user
-settings and applies for the current session; `/config set` writes your user
-settings and applies at the next start or `/reload`. Either way the project value returns at the
+The project file is read-only from inside Pax. `/set KEY VALUE` and `/config set` write your user
+settings and apply for the current session; the project value returns at the
 next start. In the `/set` menu a value the project
 sets carries a muted `project` mark after it, and the details panel names the
 origin. Pax prints the file it found when it starts.
@@ -1292,7 +1291,7 @@ and preserve conversation history; splash changes apply at next startup.
 
 Precedence is defaults, SQLite overrides, the project file, `PAX_MODEL`, then
 explicit CLI flags. Settings are validated before writes. `/set` updates the
-active settings snapshot; legacy `/config` writes apply at the next start or `/reload`; plugin
+active settings snapshot, as `/config set` does; plugin
 changes apply on the next prompt. `--request-limit` controls the full prompt's
 model-request budget.
 
@@ -2627,7 +2626,7 @@ All other choices come from Termflow's bundled registry, including
 no new palettes. `/theme NAME` and `/set display.theme NAME` apply the same
 validated preference immediately and save it for future sessions. Tab completes
 these names. The `/set` theme row also lets you reset immediately;
-`/config reset display.theme` removes the saved override for the next start or `/reload`.
+`/config reset display.theme` does the same.
 
 For a bundled palette, Markdown and newly opened menus use Termflow's
 `to_render_style()`, and shell roles use its colours. Where a role or code colour
@@ -5560,7 +5559,7 @@ After editing `pydantic_ai_pax` source, run `/reload` without arguments. It uses
 and session with the updated code. The Python process, agent, dependencies passed
 to `chat`, conversation messages, and the settings the session runs with, `/set`
 changes included, are kept. A setting saved since the session applied it, with
-`/config set`, `pax config set`, or `/set model` or `/set run.*` in another live
+`pax config set`, or `/set model` or `/set run.*` in another live
 session, applies as it would at a restart: a launch flag such as `--model`, or the
 project file, still wins. `/reload` keeps the project settings file it read at
 launch; a restart reads it again.
