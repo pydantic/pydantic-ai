@@ -54,6 +54,7 @@ CURATED = {
     'current_time',
     'label_cross_model_history',
     'refinement',
+    'advisor',
     'memory',
     'system_one',
     'detect_loops',
@@ -89,6 +90,7 @@ CURATED = {
     'workspaces',
 }
 OPT_IN = {
+    'advisor',
     'aoe',
     'browser',
     'cdp_browser',

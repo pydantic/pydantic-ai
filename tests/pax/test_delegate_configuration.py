@@ -138,7 +138,7 @@ async def test_review_resolves_models_settings_and_policy_directory(tmp_path: Pa
         name='coder',
         console=console,
         settings=settings,
-        workspace=lambda: candidate,
+        directory=lambda: candidate,
         resolve_model=resolver.resolve,
         model_settings=context.model_settings,
     )
