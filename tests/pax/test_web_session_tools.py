@@ -108,14 +108,15 @@ def test_the_orchestrator_archives_sessions_older_than_three_days(make_web: Make
     found, archived = [event.text for event in seen if isinstance(event, ToolDone)]
     assert found.splitlines()[:3] == [
         '4 of 4 matching sessions, newest first.',
-        '| id | title | project | worktree | last active | archived |',
-        '|---|---|---|---|---|---|',
+        '| id | title | project | worktree | last active | live | archived |',
+        '|---|---|---|---|---|---|---|',
     ]
     rows = {line.split(' | ')[1]: line for line in found.splitlines()[3:]}
     assert list(rows) == ['Feature old', 'Alpha old', 'New session (current session)', 'Beta old']
+    assert '| idle | no |' in rows['New session (current session)']
     assert rows['Feature old'].split(' | ')[2:4] == ['alpha', 'feature']
     assert rows['Alpha old'].split(' | ')[2:4] == ['alpha', 'main']
-    assert '(5 days ago) | no |' in rows['Alpha old']
+    assert '(5 days ago) | no | no |' in rows['Alpha old']
     assert archived.splitlines() == [
         'Archived 3 sessions:',
         f'- {old["Feature old"]} (Feature old)',
@@ -139,7 +140,7 @@ def test_finding_and_unarchiving(make_web: MakeWeb, tmp_path: Path) -> None:
     """Search by text or project, cut to `limit`; archive and unarchive by ID, refusing unknown ones."""
     web_ = make_web(Agent(TestModel()))
     published: list[ServerMessage] = []
-    tools = SessionTools(web_.plugin.host, publish=published.append)
+    tools = SessionTools(web_.plugin.service, publish=published.append)
 
     def call(tool: Callable[..., Awaitable[str]], *args: object, **kwargs: object) -> str:
         return web_.portal.call(functools.partial(tool, *args, **kwargs))
@@ -162,7 +163,7 @@ def test_finding_and_unarchiving(make_web: MakeWeb, tmp_path: Path) -> None:
 
     both = call(tools.sessions_find, limit=1).splitlines()
     assert both[0] == '1 of 2 matching sessions, newest first.'
-    assert ' | Docs (from Claude Code) | beta | ' in both[3] and '(today) | no |' in both[3]
+    assert ' | Docs (from Claude Code) | beta | ' in both[3] and '(today) | no | no |' in both[3]
     [row] = call(tools.sessions_find, project='ALPHA').splitlines()[3:]
     assert row.startswith(f'| {parser} | Parser / fix | alpha | {alpha} | ') and '(1 day ago)' in row
     assert call(tools.sessions_find, query='nothing like it') == 'No saved sessions match.'

@@ -9,7 +9,7 @@ driven by the repo's `AGENTS.md` and `agent_docs/*.md`:
 | `douwebot` | `bots.yml` | only when a `User` with `write` or `admin` permission applies the **`douwebot` label** to a same-repository PR. Claude Opus 5.5 reviews. A rejected Claude subscription window reruns the review with `refuseless/deepseek-v4.1-flash-fast` and its [OpenCode Go fallback](#opencode-falls-back-from-refuseless-to-opencode-go). Deletes the label when it finishes. A trusted publisher posts structured findings as one formal `APPROVE`, `REQUEST_CHANGES`, or incomplete `COMMENT` review. |
 | `douwebot:review-agent-config` | `bots.yml` | one explicit review request for one PR head; the labeling sender must be a `User` with current `write` or `admin` permission. The label is not standing approval. |
 
-`douwebot` treats every finding as blocking unless its comment starts with `Optional:`. Repository-rule violations in `AGENTS.md` or `agent_docs/*.md` are blocking and cannot be marked `Optional:`. It returns `REQUEST_CHANGES` while any blocking finding remains outstanding, including unaddressed findings from earlier review rounds, without duplicating comments. It returns `APPROVE` after a complete review with no outstanding blocking findings; optional findings may remain, always inline, so that resolving their threads settles them. The prompt keeps an approval's discussion empty: discussion has no thread, so nothing would settle a point made there. Incomplete coverage returns `INCOMPLETE`, which the publisher records as `COMMENT`. A host-verified closed PR or moved head needs no publication and ends successfully. A new review cannot clear douwebot findings already on a head, so a later request for that head skips the review and comments with a link to the review that left them; an approval's optional findings stop blocking once their threads are resolved; a head with a clean approval, an incomplete review or a failed run is reviewed again, an incomplete one to complete its coverage even when its findings already block the head. The reviewer assesses choices against issue guidance and repository standards; a missing issue link or separate human sign-off alone does not block review. Both review labels use the OpenCode fallback. It has read, grep and glob tools, but no live GitHub or Git commands. It uses the prefetched review context and returns `INCOMPLETE` if missing information prevents a complete review.
+`douwebot` treats every finding as blocking unless its comment starts with `Optional:`. Repository-rule violations in `AGENTS.md` or `agent_docs/*.md` are blocking and cannot be marked `Optional:`. It returns `REQUEST_CHANGES` while any blocking finding remains outstanding, including unaddressed findings from earlier review rounds, without duplicating comments. It returns `APPROVE` after a complete review with no outstanding blocking findings; optional findings may remain, always inline, so that resolving their threads settles them. The prompt keeps an approval's discussion empty: discussion has no thread, so nothing would settle a point made there. Incomplete coverage returns `INCOMPLETE`, which the publisher records as `COMMENT`. A host-verified closed PR or moved head needs no publication and ends successfully. A new review cannot clear douwebot findings already on a head, so a later request for that head skips the review and comments with a link to the review that left them, unless a maintainer dismissed that review and it left no inline findings; an approval's optional findings stop blocking once their threads are resolved; a head with a clean approval, an incomplete review or a failed run is reviewed again, an incomplete one to complete its coverage even when its findings already block the head. The reviewer assesses choices against issue guidance and repository standards; a missing issue link or separate human sign-off alone does not block review. Both review labels use the OpenCode fallback. It has read, grep and glob tools, but no live GitHub or Git commands. It uses the prefetched review context and returns `INCOMPLETE` if missing information prevents a complete review.
 
 `.github/scripts/douwebot_opencode_result.py` unwraps a Markdown code fence that ends the OpenCode answer.
 It then validates the JSON object that ends the answer, so prose before the object passes, even prose that holds a `{`.
@@ -88,9 +88,10 @@ job with `main`'s script. Expect the script change's first real run to be on `ma
 
 A run on a pull request event restores a cache from the PR's own `refs/pull/<number>/merge` scope
 before `main`'s, and the PR's own `CI` run can write to that scope. So a job that holds secrets
-restores no cache on such an event. `setup-douwebot-tools` restores its cache only
-when `github.ref` is `refs/heads/main`, and installs its pinned tools otherwise. Give `setup-uv`
-`enable-cache: false` in such a job: its default, `auto`, caches on `pull_request`.
+restores no cache on such an event. `setup-douwebot-tools` caches nothing. A job that caches its tools
+restores them with its own `actions/cache/restore` step, only when `github.ref` is `refs/heads/main`, and
+passes `cache-hit` to the action; a job on a pull request event installs the pinned tools every run.
+Give `setup-uv` `enable-cache: false` in such a job: its default, `auto`, caches on `pull_request`.
 
 A job with a write or `id-token` permission, or with no `permissions:` block at the job or workflow
 level, restores no cache on any event. The `stale` job of `stale.yml` is exempt.
@@ -145,6 +146,33 @@ therefore cannot earn the trusted-actor bypass for the opening. A failed sweep l
 to read the same events again, at most 3 hours back. When no sweep succeeds for longer than that,
 the guard never judges the older events. A close lands up to one interval after its event, later
 when GitHub delays the schedule.
+
+# `./` or `$/` for a local action
+
+The workflow lockfile tool follows `$/` into a local action and locks the remote actions it uses, but cannot
+follow `./`. A `./` action therefore runs shell steps only: a remote `uses:` inside it stays outside the lockfile.
+
+`$/` resolves to the commit of the running workflow, which is the pull request's merge commit on a
+pull request event. `workflow_dispatch` runs any ref. So choose by the job's privilege, as
+[Privileged pull request workflows run only on same-repository branches](#privileged-pull-request-workflows-run-only-on-same-repository-branches)
+defines it:
+
+- **A job with a read-only token and no secret** calls `$/.github/actions/<name>`. It already runs the
+  pull request's copy. `ci.yml`, `pax-web.yml`, `pax-web-bundle.yml` and `live-service-images-daily.yml`
+  call `setup-uv` and `build-pax-web-ui` this way.
+- **A privileged job** checks out the default branch and calls `./.github/actions/<name>` for a
+  shell-only action (any job may call one with `./`): `setup-douwebot-tools`, `fetch-dynamic-prompt` and `install-subprocess-isolation-deps`.
+  When it needs a remote action, it calls that action itself: the disabled `harness-localstack-integration` job
+  calls `astral-sh/setup-uv`. Never call `$/` from such a job, and never add a `uses:` of a remote action
+  to a shell-only action or an `if: false` step that restates one.
+
+A privileged job that runs on `schedule` or `workflow_dispatch` only may check out the workflow's own commit
+(`job.workflow_sha`, or no `ref`) instead of the default branch. A manual run then uses the ref it was started
+on, which only a user with write access can pick; `test_write_permission_caches.py` allows it.
+
+Nothing tests that a job with a read-only token and no secret calls `$/`.
+
+zizmor's `self-repository` audit, which asks for `$/` everywhere, is off in `.github/zizmor.yml`.
 
 # Scripts' Python dependencies install from a hash-locked file
 
@@ -297,7 +325,10 @@ A clean douwebot approval is the latest non-dismissed completed verdict on the c
 review-body findings on that head. The one exception is an inline finding that an approval marks optional with the
 `Optional:` prefix: it stops blocking once its review thread is resolved. Blocking findings, unresolved optional ones
 and review-body findings still block, resolved or not. A clean retry may
-supersede an empty incomplete review, but cannot erase earlier findings. PR Bots uses a read-only
+supersede an empty incomplete review, but cannot erase earlier findings. A maintainer can set aside a review's
+body findings by dismissing that review. Dismissal doesn't set aside its inline findings: they still block, and a
+dismissed approval's `Optional:` findings no longer stop blocking when resolved, because the review is no longer an
+approval. The head still needs a clean approval of its own. PR Bots uses a read-only
 reviewer and a trusted publisher that binds the result to its run and head. The gate verifies that
 receipt, so `CI Review` cannot stand in for douwebot even though both can use the same bot account.
 Maintainer-authorized protected-configuration reviews satisfy the same rule.
@@ -537,6 +568,11 @@ A run moves to the next link when OpenCode exited non-zero and one of these hold
 - A Mistral or Refuseless link rate-limited the run after it took steps: the stream has a `step_finish` event, and its last
   `error` event is a `provider.rate-limit`. The job log says that model rate-limited the run after it took steps, and
   names the link that restarts it.
+- A Refuseless link answered 400 or 404, which OpenCode 2.2.5 types `provider.invalid-request`, before or after the run
+  took steps. Refuseless's [docs](https://docs.refuseless.com/guides/errors.md) name one 400, `bad_request`, and the job log does not
+  hold its body, so the cause of a 400 is unknown. They name 404 `model_not_found` for a model id Refuseless no longer
+  serves. The next link can still serve, so the job log says that model refused the run with that status, and names
+  the link that restarts it. A Go, Mistral or Zen link handles a 400 or 404 like any other error of its type.
 
 `PR Review Checks`, `Community Demand`, `Feature Digest`, and threat detection (`gh_aw_opencode_detect.py`) also pass
 `restart_errors`:
@@ -574,7 +610,7 @@ A run moves to the next link when OpenCode exited non-zero and one of these hold
 
 The next link runs the whole run again from scratch, as its own `Attempt`. Each link runs a run at most once.
 `douwebot` and `Category Classify` pass no `restart_errors`, so on their chain Refuseless hands a run on before its
-first step, or restarts it after a `provider.rate-limit`, and a `provider.quota` after a step fails the job. Go,
+first step, or restarts it after a `provider.rate-limit` or a 400 or 404, and a `provider.quota` after a step fails the job. Go,
 the last link there, never restarts a run. The chain leaves out a link without its key.
 
 OpenCode 2.2.5 types any HTTP 402, and a 429 whose message names a quota, balance, usage or budget limit,
@@ -695,7 +731,7 @@ the `PR Review Checks` cases included:
   run on after `provider.quota`, its [402 codes](https://docs.refuseless.com/guides/errors.md), or
   `provider.rate-limit`, its 429 codes, before the run's first step, and after `provider.transport`,
   `provider.internal` or `provider.auth` there, so an outage or a rejected key does not fail the run. It restarts it after a `provider.rate-limit` once
-  it took steps. It also restarts a run after the `PR Review Checks` failures that restart a Go link, a quota spent
+  it took steps, and after a 400 or 404 `provider.invalid-request`, before or after steps. It also restarts a run after the `PR Review Checks` failures that restart a Go link, a quota spent
   mid-run included. Its string error codes do not print in the job log. A Refuseless run sends Refuseless the same content a Go run
   sends Go, and Refuseless's [docs](https://docs.refuseless.com) say nothing about data retention or training.
 - A Mistral link runs Mistral's Vibe CLI instead of OpenCode, with the key of the Mistral Pro subscription its
@@ -816,15 +852,21 @@ job's image: on another one it never finds the key and downloads the whole envir
 Edit the variable under **Settings → Secrets and variables → Actions → Variables**. The next
 scheduled run reads the new value without a pull request.
 
-# Code owners review dependency and CI config changes
+# Code owners review dependency, CI config and agent instruction changes
 
-`.github/CODEOWNERS` owns two scopes:
+`.github/CODEOWNERS` owns three scopes:
 
 - **Dependency and build config**, owned by `@DouweM`, `@adtyavrdhn`, `@mpfaffenberger` and
   `@dsfaccini`: every `pyproject.toml` and `uv.lock`, `.pre-commit-config.yaml` and `Makefile`.
 - **Everything under `.github/`**, owned by `@dsfaccini` only: workflows, actions, scripts and the
-  rest of the directory. `CODEOWNERS` itself is the exception: `@DouweM` and `@adtyavrdhn` own it
-  too, so the lead maintainers see every ownership change.
+  rest of the directory, with two exceptions. `@DouweM` and `@adtyavrdhn` also own `CODEOWNERS`
+  itself, so the lead maintainers see every ownership change. `api-compatibility-waivers/` has no
+  owner, so a PR that adds a waiver requests no review for it.
+- **Agent instructions and config**, owned by `@dsfaccini`: every `CLAUDE.md` and `AGENTS.md`,
+  everything under an `agent_docs/` directory at any depth, and everything under the root
+  `.agents/`, `.claude/`, `.gemini/` and `.macroscope/`. The skills a package ships in its own
+  `.agents/` directory stay outside this scope. These lines follow the other scopes, so every such
+  file requests `@dsfaccini`.
 
 Code areas, such as the durable runtime and its harness engines, are not listed here. Ownership
 of code areas is moving to per-area review, where each area a PR touches gets an `area-review:<id>`
@@ -915,7 +957,7 @@ The agent job runs every setup step before a step that checks out a PR:
 gh-aw runs threat detection only on its Copilot, Claude and Codex engines.
 `shared/engine-refuseless.md` sets `safe-outputs.threat-detection.engine: false` and runs our own detector as detection post-steps.
 `.github/scripts/gh_aw_opencode_detect.py` runs the chain [`PR_REVIEW_MODEL_CHAIN`](#pr_review_model_chain-replaces-the-pr-review-checks-chain) names (or, when unset, the default chain).
-The post-steps check the script out from the default branch and install OpenCode (and Vibe when the chain names a `mistral/` link) with `setup-douwebot-tools`.
+The post-steps check the script out from the default branch and install OpenCode (and Vibe when the chain names a `mistral/` link) with `setup-douwebot-tools`, after restoring its cache with their own `actions/cache/restore` step.
 
 - Keep the detector step's id `detection_agentic_execution`. gh-aw's conclusion step reads that step's outcome.
 - The detector sends the prompt gh-aw renders to `GH_AW_PROMPT`. It checks the agent's outputs, never the PR under review.
