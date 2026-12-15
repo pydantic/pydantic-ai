@@ -400,7 +400,6 @@ def test_shell_output_is_a_history_item() -> None:
         [
             ModelRequest(
                 parts=[
-                    UserPromptPart('The user ran a local shell command (not an agent tool call):\n$ git status'),
                     ShellOutputPart(
                         command='git status',
                         exit_code=1,
@@ -412,11 +411,10 @@ def test_shell_output_is_a_history_item() -> None:
         ]
     )
     assert [(item.kind, item.name, item.text) for item in items] == [
-        ('user', '', 'The user ran a local shell command (not an agent tool call):\n$ git status'),
         ('tool', 'shell', content[:RESULT_CHARS] + f'\n… {len(content) - RESULT_CHARS} more characters'),
     ]
-    assert json.loads(items[1].args) == {'command': 'git status'}
-    assert items[1].exit_code == 1
+    assert json.loads(items[0].args) == {'command': 'git status'}
+    assert items[0].exit_code == 1
 
 
 def test_a_reloaded_edit_without_a_diff() -> None:
@@ -1564,5 +1562,5 @@ def test_dump_names_the_session_of_a_per_session_message() -> None:
     live = LiveChanged(sessions=[LiveEntry(id='c1', state='queued', busy=True, title=None, workspace='/w')])
     assert json.loads(dump(live)) == {
         'type': 'live',
-        'sessions': [{'id': 'c1', 'state': 'queued', 'busy': True, 'title': None, 'workspace': '/w'}],
+        'sessions': [{'id': 'c1', 'state': 'queued', 'busy': True, 'title': None, 'workspace': '/w', 'kept': False}],
     }

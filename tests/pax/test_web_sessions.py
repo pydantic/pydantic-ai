@@ -2,7 +2,7 @@
 
 import io
 import json
-from collections.abc import AsyncIterator, Callable, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -26,12 +26,14 @@ from pydantic_ai_pax.builtin_plugins.web.app import HEADER, create_app
 from pydantic_ai_pax.builtin_plugins.web.host_session import HostSessions
 from pydantic_ai_pax.builtin_plugins.web.protocol import PROTOCOL
 from pydantic_ai_pax.builtin_plugins.web.service import Observer, WebService
+from pydantic_ai_pax.builtin_plugins.web.session_tools import SessionTools
 from pydantic_ai_pax.cli.self_update import Updates
 from pydantic_ai_pax.commands import Command
 from pydantic_ai_pax.config import PluginSettings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.plugins import PluginHost, Transcript
+from pydantic_ai_pax.plugins import PanelView, Plugin, PluginHost, SidePanel, Transcript
+from pydantic_ai_pax.plugins.menus import SettingsMenu
 from pydantic_ai_pax.runtime import session_runtime
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 
@@ -39,12 +41,37 @@ from .test_live_runtimes import until
 from .test_self_update import _updates  # pyright: ignore[reportPrivateUsage]
 from .test_web import HOSTS, TOKEN, QuestionModel, static_dir
 from .test_web_parts import REQUEST
+from .test_web_settings import Counter
 
 GLOBAL = {'snapshot', 'orchestrator', 'live', 'sessions', 'plugins', 'settings', 'theme', 'update'}
 """Message types every browser gets, without a `session`."""
 GPT = 'openai:gpt-5.6'
 """A saved model with settings of its own, as `/effort` shows them."""
 WEB = PluginSettings(id='web', factory='pydantic_ai_pax.builtin_plugins.web', settings={'open_browser': False})
+SHOWN = PluginSettings(id='shown', factory='tests.pax.test_web_sessions:Shown')
+PROJECT = PluginSettings(id='project', factory='tests.pax.test_web_sessions:Project')
+
+
+class Shown(Plugin):
+    """A process-scoped side panel naming the session it is shown for, as Logfire's live view follows one."""
+
+    scope = 'process'
+
+    def get_side_panels(self) -> Sequence[SidePanel]:
+        return (SidePanel(id='session', title='Session', view=self.view),)
+
+    async def view(self) -> PanelView:
+        return PanelView(note=self.host.session_id or '')
+
+
+class Project(Plugin):
+    """A session-scoped side panel only folder `b` offers, as a plugin of that project alone would."""
+
+    def get_side_panels(self) -> Sequence[SidePanel]:
+        return (SidePanel(id='b', title='B', view=self.view),) if self.host.workspace.name == 'b' else ()
+
+    async def view(self) -> PanelView:
+        return PanelView(note='b')
 
 
 class Gate:
@@ -168,8 +195,11 @@ def make_fleet(tmp_path: Path) -> Iterator[MakeFleet]:
     with start_blocking_portal() as portal:
         made: list[Fleet] = []
 
-        def make(agents: Callable[[BlockingPortal], dict[str, Agent[None, str]]] = lambda _: {}) -> Fleet:
-            made.append(Fleet(root=tmp_path, portal=portal, agents=agents(portal)))
+        def make(
+            agents: Callable[[BlockingPortal], dict[str, Agent[None, str]]] = lambda _: {},
+            builtin: tuple[PluginSettings, ...] = (),
+        ) -> Fleet:
+            made.append(Fleet(root=tmp_path, portal=portal, agents=agents(portal), builtin=builtin))
             return made[-1]
 
         yield make
@@ -229,6 +259,14 @@ def live_states(message: dict[str, JsonValue]) -> dict[str, JsonValue]:
     assert isinstance(sessions, list)
     return {
         entry['id']: entry['state'] for entry in sessions if isinstance(entry, dict) and isinstance(entry['id'], str)
+    }
+
+
+def live_kept(message: dict[str, JsonValue]) -> dict[str, JsonValue]:
+    sessions = message['sessions']
+    assert isinstance(sessions, list)
+    return {
+        entry['id']: entry['kept'] for entry in sessions if isinstance(entry, dict) and isinstance(entry['id'], str)
     }
 
 
@@ -420,8 +458,8 @@ def test_session_routes(make_fleet: MakeFleet) -> None:
         messages(socket, until=kind('turn_ended', session=q))
 
 
-def test_archiving_closes_an_idle_session_no_browser_shows(make_fleet: MakeFleet) -> None:
-    """An idle session opened earlier closes as it is archived; one a browser shows, or one running, is refused."""
+def test_archiving_closes_an_idle_session_a_browser_keeps_in_the_background(make_fleet: MakeFleet) -> None:
+    """An idle session opened earlier closes as it is archived; the current one, or one running, is refused."""
     gate: list[Gate] = []
 
     def agents(portal: BlockingPortal) -> dict[str, Agent[None, str]]:
@@ -440,14 +478,11 @@ def test_archiving_closes_an_idle_session_no_browser_shows(make_fleet: MakeFleet
         messages(socket, until=kind('turn_ended', session=b))
         # `turn_ended` is sent as the run returns; b handles the turn's end a while longer, so it is not idle yet.
         fleet.portal.call(until, fleet.launch.process.live, lambda: fleet.runtimes['b'].idle)
-        refused = fleet.post('/api/sessions/archive', {'ids': [b]})
-        assert (refused.status_code, 'is open in another live session' in refused.json()['detail']) == (400, True)
         refused = fleet.post('/api/sessions/archive', {'ids': [a]})
         assert (refused.status_code, 'current session cannot be archived' in refused.json()['detail']) == (400, True)
+        watch(socket, a, b)
         fleet.post(f'/api/sessions/{c}/input', {'text': 'go'})
         fleet.portal.call(gate[0].started.wait)
-        watch(socket, a)
-        messages(socket, until=snapshot_of(a))
         assert fleet.post('/api/sessions/archive', {'ids': [b]}).status_code == 204
         assert b not in [session.conversation.conversation_id for session in fleet.service.live.listing()]
         saved = fleet.portal.call(lambda: fleet.launch.process.conversations.get(conversation_id=b))
@@ -836,3 +871,103 @@ def test_a_browser_connecting_while_no_session_is_live(tmp_path: Path, monkeypat
     ) as socket:
         assert json.loads(socket.receive_text()) == {'type': 'live', 'sessions': []}
         assert json.loads(socket.receive_text())['type'] == 'orchestrator'
+    assert client.get('/api/panels', headers={HEADER: TOKEN}).json() == []
+
+
+def test_side_panels_and_command_menus_follow_the_session_named(make_fleet: MakeFleet) -> None:
+    """Each session's panels are its own, and a bare command opens the menu its own session declares."""
+    fleet = make_fleet(builtin=(SHOWN, PROJECT))
+    a = fleet.launch.session.conversation_id
+    b = fleet.new('b')
+    notes = {each: [panel['note'] for panel in fleet.get(f'/api/sessions/{each}/panels').json()] for each in (a, b)}
+    assert notes == {a: [a], b: [b, 'b']}
+    assert fleet.get('/api/sessions/nope/panels').status_code == 404
+    menu = SettingsMenu(source=Counter(counted=[]))
+    fleet.runtimes['b'].commands.register(Command(name='pick', description='', handler=lambda _: '', menu=lambda: menu))
+    assert fleet.post(f'/api/sessions/{b}/input', {'text': '/pick'}).json() == {'menu': 'pick'}
+    assert fleet.get(f'/api/sessions/{b}/commands/pick/fields').status_code == 200
+    assert fleet.post(f'/api/sessions/{a}/input', {'text': '/pick'}).json() == {'menu': None}
+
+
+def test_a_plugins_own_menu_opens_in_the_session_the_terminal_shows(
+    make_fleet: MakeFleet, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Not in the default session the page opened last, which runs with no terminal."""
+    fleet = make_fleet(builtin=(SHOWN,))
+    live = fleet.launch.process.live
+    live.focused = fleet.launch.loader.live_session.id
+    b = fleet.new('b')
+    assert fleet.service.default().id == b
+    entered: list[tuple[str, str]] = []
+
+    def entering(name: str) -> Callable[[str], None]:
+        return lambda text: entered.append((name, text))
+
+    for name, runtime in fleet.runtimes.items():
+        monkeypatch.setattr(runtime.loader.live_session, 'send_input', entering(name))
+    assert fleet.post('/api/plugins/shown/menu').status_code == 204
+    assert entered == [('home', '/plugins configure shown')]
+
+
+def test_archiving_and_deleting_close_an_idle_session_a_browser_keeps(make_fleet: MakeFleet) -> None:
+    """The sidebar, `DELETE`, and the orchestrator's tools all close an idle watched session before changing it."""
+    fleet = make_fleet()
+    a = fleet.launch.session.conversation_id
+    b, c, e, t, d = fleet.new('b'), fleet.new('c'), fleet.new('e'), fleet.new('t'), fleet.new('d')
+    fleet.launch.process.live.focused = fleet.runtimes['t'].loader.live_session.id
+    tools = SessionTools(fleet.service, publish=lambda _: None)
+    with fleet.socket() as socket:
+        connected(socket)
+        watch(socket, d, a, b, c, e, t)
+        for each in (a, b, c, e, t, d):
+            fleet.post(f'/api/sessions/{each}/input', {'text': 'hi'})
+            messages(socket, until=kind('turn_ended', session=each))
+        fleet.portal.call(until, fleet.launch.process.live, lambda: all(r.idle for r in fleet.runtimes.values()))
+        kept = {entry.id: entry.kept for entry in fleet.service.live_message().sessions}
+        assert kept == {a: True, b: False, c: False, e: False, t: True, d: True}, "the launch, terminal's, and default"
+        rows = {line.split(' | ')[0][2:]: line for line in fleet.portal.call(tools.sessions_find).splitlines()[3:]}
+        assert [each for each in rows if '(current session) |' in rows[each]] == [d, t, a]
+        assert '| idle | no |' in rows[b]
+        assert fleet.post(f'/api/sessions/{t}/archive').status_code == 400
+        assert fleet.client.delete(f'/api/sessions/{t}', headers={HEADER: TOKEN}).status_code == 400
+        assert fleet.post(f'/api/sessions/{b}/archive').status_code == 204
+        assert fleet.client.delete(f'/api/sessions/{c}', headers={HEADER: TOKEN}).status_code == 204
+        assert fleet.portal.call(tools.sessions_archive, [e]).startswith('Archived 1 session:')
+        assert fleet.portal.call(tools.sessions_archive, [d]).startswith('Archived 0'), 'the default session stays'
+    live = {session.conversation.conversation_id for session in fleet.service.live.listing()}
+    assert live == {a, t, d}
+    store = fleet.launch.process.conversations
+    assert all(fleet.portal.call(lambda x=x: store.get(conversation_id=x)).summary.archived_at for x in (b, e))
+
+
+def test_a_session_another_page_shows_is_never_archived_or_deleted(make_fleet: MakeFleet) -> None:
+    """A page's shown session, the first it watches, is kept, and stays kept as it switches conversation."""
+    fleet = make_fleet()
+    a = fleet.launch.session.conversation_id
+    b, c = fleet.new('b'), fleet.new('c')
+
+    def kept() -> dict[str, bool]:
+        return {entry.id: entry.kept for entry in fleet.service.live_message().sessions}
+
+    with fleet.socket() as page, fleet.socket() as other:
+        connected(page)
+        connected(other)
+        watch(other, b, a)
+        fleet.post(f'/api/sessions/{b}/input', {'text': 'hi'})
+        messages(other, until=kind('turn_ended', session=b))
+        fleet.portal.call(until, fleet.launch.process.live, lambda: fleet.runtimes['b'].idle)
+        assert kept()[b] and fleet.client.delete(f'/api/sessions/{b}', headers={HEADER: TOKEN}).status_code == 400
+        assert fleet.post(f'/api/sessions/{b}/archive').status_code == 400
+        fleet.post(f'/api/sessions/{b}/input', {'text': '/new'})
+        switched = at(
+            messages(other, until=lambda m: m['type'] == 'snapshot' and at(m, 'session', 'id') not in (a, b))[-1],
+            'session',
+            'id',
+        )
+        assert isinstance(switched, str) and kept()[switched]
+        watch(other, a, switched)
+        messages(other, until=lambda m: m['type'] == 'live' and not live_kept(m)[switched])
+        assert not kept()[switched], 'kept in the background only'
+        watch(other, switched)
+        messages(other, until=lambda m: m['type'] == 'live' and live_kept(m)[switched] is True)
+    assert {each for each, held in kept().items() if held} == {a, c}, 'a page that left keeps nothing'
