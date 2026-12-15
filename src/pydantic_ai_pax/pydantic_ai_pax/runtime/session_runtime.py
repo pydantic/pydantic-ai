@@ -1505,6 +1505,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         child.tool_retries = self.session.tool_retries
         child.instructions = self.session.instructions
         child.trust = self.session.trust
+        child.resolve_trust = self.session.resolve_trust
         child.folder_trust = self.session.folder_trust
         child.track_write_diffs(self.session.write_diff_entries())
         child.agent_folder = self.session.agent_folder
