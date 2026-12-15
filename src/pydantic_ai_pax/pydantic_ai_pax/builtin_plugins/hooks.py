@@ -40,8 +40,9 @@ from pydantic_ai_pax.config.hooks import (
     command_files,
     project_program,
 )
+from pydantic_ai_pax.config.private_files import read_regular_file
 from pydantic_ai_pax.config.project_settings import load_project_settings
-from pydantic_ai_pax.config.settings_store import SettingsStore, read_regular_file
+from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.paths import state_dir
 from pydantic_ai_pax.plugins import DepsT, Plugin, PluginHost, TurnEnd, TurnStart
 from pydantic_ai_pax.runtime import agent_instrumentation
