@@ -20,10 +20,12 @@ from tests.harness.sub_agents._sent import sent_texts
 NOW = datetime(2026, 12, 15, tzinfo=UTC)
 
 
-def _model(delegate_to: str, prompts: list[str] | None = None) -> FunctionModel:
+def _model(
+    delegate_to: str, prompts: list[str] | None = None, offered: dict[str, list[str]] | None = None
+) -> FunctionModel:
     """A run delegates once to `delegate_to` (`parent` to `child`, a `self` child to `grandchild`), then answers.
 
-    Every response uses 10 tokens, and each request's prompt is appended to `prompts`.
+    Every response uses 10 tokens, each request's prompt is appended to `prompts`, and each run's tools go in `offered`.
     """
     tasks = {'parent': 'child', 'child': 'grandchild'} if delegate_to == 'self' else {'parent': 'child'}
 
@@ -31,6 +33,8 @@ def _model(delegate_to: str, prompts: list[str] | None = None) -> FunctionModel:
         prompt = sent_texts(messages[:1])[-1]
         if prompts is not None:
             prompts.append(prompt)
+        if offered is not None:
+            offered.setdefault(prompt, [tool.name for tool in info.function_tools])
         usage = RequestUsage(input_tokens=5, output_tokens=5)
         if prompt in tasks and len(messages) == 1:
             call = (
@@ -191,3 +195,19 @@ async def test_a_delegate_with_its_own_usage_limits_still_stops_the_parent() -> 
     with pytest.raises(SpendLimitExceeded, match='used 10 of 10 tokens'):
         await Agent(model, capabilities=[limits, sub_agents]).run('parent')
     assert prompts == ['parent']
+
+
+@pytest.mark.parametrize('own', [True, False])
+async def test_a_renamed_copy_brings_no_tools(own: bool) -> None:
+    """The parent's `get_spend` neither clashes with the delegate's own nor appears on a delegate that has none."""
+    offered: dict[str, list[str]] = {}
+    model = _model('helper', offered=offered)
+
+    def tooled() -> SpendLimits[object]:
+        return SpendLimits(budgets=[Budget[object](window='run')], tools=['get_spend'], on_unpriced='zero')
+
+    helper: Agent[object, str] = Agent(model, name='helper', capabilities=[tooled()] if own else [])
+    sub_agents = SubAgents[object](agents=[SubAgent(helper)], agent_folders=None)
+    await Agent(model, capabilities=[tooled(), sub_agents]).run('parent')
+
+    assert ('get_spend' in offered['child']) is own

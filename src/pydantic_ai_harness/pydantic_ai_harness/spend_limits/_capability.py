@@ -883,8 +883,15 @@ def delegated_spend_limits(
     if not found or ctx.durability.active:
         return []
     run = RunIdentity(ctx.run_id, ctx.conversation_id)
+    # A renamed copy is there for its hooks: its tools would clash with the delegate's own or change its tool list.
     return [
-        replace_no_init(spend, id=copy_id, _origin=spend._origin or run, _source=spend._source or spend)  # pyright: ignore[reportPrivateUsage]
+        replace_no_init(
+            spend,
+            id=copy_id,
+            tools=spend.tools if copy_id == spend.id else NO_TOOLS,
+            _origin=spend._origin or run,  # pyright: ignore[reportPrivateUsage]
+            _source=spend._source or spend,  # pyright: ignore[reportPrivateUsage]
+        )
         for spend, copy_id in zip(found, _copy_ids(found, _held(agent, shared)))
     ]
 
