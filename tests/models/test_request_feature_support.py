@@ -60,6 +60,7 @@ ProfileFlag = Literal[
     'supports_image_input',
     'supports_document_input',
     'supports_audio_file_input',
+    'supports_video_input',
 ]
 
 OUTPUT_SCHEMA = {'type': 'object', 'properties': {'answer': {'type': 'string'}}, 'required': ['answer']}
@@ -73,6 +74,7 @@ BARE = ModelRequestParameters()
 
 PDF = BinaryContent(b'%PDF-1.4\n%probe\n', media_type='application/pdf', identifier='probe_pdf')
 WAV = BinaryContent(b'RIFF\x24\x00\x00\x00WAVEfmt ', media_type='audio/wav', identifier='probe_wav')
+MP4 = BinaryContent(b'\x00\x00\x00\x18ftypmp42probe', media_type='video/mp4', identifier='probe_video')
 PNG = BinaryContent(b'\x89PNG\r\n\x1a\nprobe', media_type='image/png', identifier='probe_png')
 
 
@@ -165,6 +167,7 @@ FEATURES = [
     Feature(
         'audio_input', RequestShape(('probe', WAV), parameters=BARE), PROMPT_PARTS, flag='supports_audio_file_input'
     ),
+    Feature('video_input', RequestShape(('probe', MP4), parameters=BARE), PROMPT_PARTS, flag='supports_video_input'),
     Feature(
         'replayed_signed_thinking',
         RequestShape(history=_replayed_answer(with_thinking=True), parameters=BARE),
@@ -200,7 +203,8 @@ DECISION_MODELS = frozenset(
 FEATURE_CASES = [*(case for case in CASES if case.id not in DECISION_MODELS), SNOWFLAKE_WITHOUT_TOOLS]
 
 PROMPT_FILE_SENT_AS_IS = (
-    "documented: a file in a user prompt is sent as it is, whatever the model's flag says (`supports_audio_file_input`)"
+    "documented: a file in a user prompt is sent as it is, whatever the model's file-input flag says "
+    '(`tools-advanced.md`, `ModelProfile.supports_image_input`)'
 )
 
 SENT_DESPITE_FLAG: dict[tuple[str, str], str] = {
@@ -208,6 +212,8 @@ SENT_DESPITE_FLAG: dict[tuple[str, str], str] = {
     ('CloudflareChatModel', 'document_input'): 'tracked gap: https://github.com/pydantic/pydantic-ai/issues/15904',
     ('OpenAIChatModel', 'audio_input'): PROMPT_FILE_SENT_AS_IS,
     ('OpenRouterModel', 'audio_input'): PROMPT_FILE_SENT_AS_IS,
+    ('OpenRouterModel', 'video_input'): PROMPT_FILE_SENT_AS_IS,
+    ('BedrockConverseModel', 'video_input'): PROMPT_FILE_SENT_AS_IS,
 }
 """Why each feature that's sent although its profile flag is off is allowed to be sent."""
 
