@@ -1125,6 +1125,9 @@ class TestABlockedTaskIsNotReplayedAsTheUsers:
         """A refused request whose prompt came from an earlier request, such as tool results alone, has nothing to drop."""
         guarded = Agent(scripted(text('unused')), capabilities=[InputGuardrail(guard=lambda prompt: False)])
         refusal = (await guarded.run(TASK)).all_messages()[-1]
+        assert isinstance(refusal, ModelResponse)
+        # Recorded as a sub-agent's refusal is, so `drop_blocked_tasks` reaches the tool-result-only request.
+        refusal.metadata = {'input_guardrail': 'blocked'}
         history: list[ModelMessage] = [
             ModelRequest(parts=[UserPromptPart('Look it up.')]),
             ModelResponse(parts=[ToolCallPart('lookup', {}, tool_call_id='call-1')]),
