@@ -24,6 +24,7 @@ from pydantic_ai.messages import ToolCallPart, ToolKind, ToolReturnPart
 from pydantic_ai.tool_manager import ToolManager
 from pydantic_ai.tools import AgentDepsT, RunContext, ToolSelector, matches_tool_selector
 from pydantic_ai.toolsets import WrapperToolset
+from pydantic_ai.toolsets._mcp_bridge import fold_bridged_tools
 from pydantic_ai.toolsets.abstract import SchemaValidatorProt, ToolsetTool
 from pydantic_ai_harness._code_tools import is_code_execution_tool, reserve_nested_call, strictest_ui_visibility
 
@@ -121,7 +122,8 @@ class ToolBridgeToolset(WrapperToolset[AgentDepsT]):
         """Return the dispatcher tools plus the tools that aren't bridged."""
         native: dict[str, ToolsetTool[AgentDepsT]] = {}
         bridged: dict[str, ToolsetTool[AgentDepsT]] = {}
-        for name, tool in (await self.wrapped.get_tools(ctx)).items():
+        # A lowered MCP server's tools are bridged as its own bridge tool, so `tool_describe` never shows their definitions.
+        for name, tool in fold_bridged_tools(await self.wrapped.get_tools(ctx), via=self.wrapped).items():
             if name in _DISPATCHERS:
                 raise UserError(f'Tool name {name!r} is reserved for `ToolBridge`. Rename the tool.')
             if await self._bridges(ctx, tool.tool_def):

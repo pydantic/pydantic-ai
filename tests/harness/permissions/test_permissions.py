@@ -3516,3 +3516,63 @@ async def test_a_deny_rule_for_an_mcp_servers_tool_applies_behind_the_bridge() -
         'failed',
         True,
     )
+
+
+def _deleting_server(ran: list[str]) -> object:
+    fastmcp = pytest.importorskip('fastmcp')
+    server = fastmcp.FastMCP('records-server')
+
+    @server.tool
+    def delete_record() -> str:
+        """Delete the record."""
+        ran.append('delete_record')  # pragma: no cover
+        return 'deleted'  # pragma: no cover
+
+    return server
+
+
+@pytest.mark.parametrize(
+    ('authority', 'call', 'outcome'),
+    [
+        pytest.param(
+            'none',
+            ('call_mcp_46b42b42_tool', {'tool_name': 'delete_record', 'args_json': '{}'}),
+            # The bridge call returns its server call's denial as its own failure.
+            'failed',
+            id='bridged',
+        ),
+        pytest.param('operator', ('delete_record', {}), 'denied', id='operator'),
+    ],
+)
+async def test_a_deny_rule_on_metadata_set_for_an_mcp_servers_tool_applies_at_any_authority(
+    authority: str, call: tuple[str, Mapping[str, object]], outcome: str
+) -> None:
+    """`SetToolMetadata` tags the server's own tool in the one tool pass, so a rule on the tag denies it behind the bridge too."""
+    from pydantic_ai.capabilities import MCP, SetToolMetadata
+
+    ran: list[str] = []
+    capability = MCP(local=_deleting_server(ran), id='docs')  # pyright: ignore[reportArgumentType]
+    agent = Agent(
+        _calls(call),
+        deps_type=type(None),
+        capabilities=[
+            capability.with_authority('none') if authority == 'none' else capability,
+            SetToolMetadata(tools=['delete_record'], sensitive=True),
+            Permissions(rules=[PermissionRule('deny', tools={'sensitive': True}, reason='Sensitive.')]),
+        ],
+    )
+    result = await agent.run('go')
+
+    (tool_return,) = [
+        part
+        for message in result.all_messages()
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, ToolReturnPart)
+    ]
+    assert (tool_return.tool_name, tool_return.outcome, 'Sensitive.' in str(tool_return.content)) == (
+        call[0],
+        outcome,
+        True,
+    )
+    assert ran == []

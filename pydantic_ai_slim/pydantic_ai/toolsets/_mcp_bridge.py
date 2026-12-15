@@ -5,17 +5,22 @@ definitions: its tools are offered through one bridge tool, named for a hash of 
 text, and the server's tool catalog is part of the capability's instructions, which below `'operator'` are stated in
 history as framed data (see `LoweredInstructions`) and restated after the latest message when the catalog changes.
 
-The server's tools stay first-class: each call goes through a nested `ToolManager`, like a call from `run_code` or
-`ToolBridge`, so argument validation, tool hooks and their tool-name policies, `prepare_tools` filters, approval and
-the tool-call span all see the server's tool, its name and its arguments, as they would for a native call.
+The server's tools stay first-class: `MCPBridgeToolset` lists them as the server's own, marked as bridged, so they
+go through the same tool pass as every other tool, where each capability's `prepare_tools` sees them beside the
+agent's other tools and its wrapper toolsets (such as `SetToolMetadata`) change their definitions. Only then does
+`fold_bridged_tools` put the bridge in their place: the run's `ToolManager` does that for the step's tools, and a
+wrapper that transforms the tools it wraps (`CodeMode`, `ToolSearch`, `ToolBridge`) does it first, so it handles the
+bridge as it would any other tool. Each call goes through a nested `ToolManager` over the tools as that pass left
+them, like a call from `run_code` or `ToolBridge`, so argument validation, tool hooks and their policies, approval and
+the tool-call span all see the server's tool, its name, its definition and its arguments, as they would for a native call.
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Sequence
-from dataclasses import dataclass, replace
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field, replace
 from typing import Any, Final
 
 from pydantic_core import SchemaValidator, core_schema
@@ -33,12 +38,11 @@ from ..exceptions import (
     UserError,
 )
 from ..messages import InstructionPart, ToolCallPart, ToolReturnPart
-from ..tool_manager import ToolManager
 from ..tools import ToolDefinition, ToolDenied, ToolUIVisibility
 from ..usage import RunUsage
 from .abstract import AbstractToolset, ToolsetTool
+from .combined import _CombinedToolsetTool  # pyright: ignore[reportPrivateUsage]
 from .prefixed import PrefixedToolset
-from .prepared import PreparedToolset
 from .wrapper import WrapperToolset
 
 _BRIDGE_ARGS_VALIDATOR: Final = SchemaValidator(
@@ -99,11 +103,19 @@ def _bridge_tool_def(name: str) -> ToolDefinition:
 
 
 @dataclass
-class MCPBridgeToolset(WrapperToolset[AgentDepsT]):
-    """Offers the wrapped MCP server's tools through one bridge tool, and their catalog as an instruction.
+class _Folded:
+    """The server's tools the last fold put behind the bridge, for the catalog the capability states this step."""
 
-    The catalog goes out with the wrapped toolset's instructions, so it's only sent as data when the owning
-    capability is below `'operator'` authority, which is the only place this wrapper is applied.
+    tool_defs: list[ToolDefinition] = field(default_factory=list[ToolDefinition])
+
+
+@dataclass
+class MCPBridgeToolset(WrapperToolset[AgentDepsT]):
+    """Lists the wrapped MCP server's tools marked as bridged, and states their catalog as an instruction.
+
+    The marked tools go through the run's tool pass like any other, then `fold_bridged_tools` offers them through
+    one bridge tool. The catalog goes out with the wrapped toolset's instructions, so it's only sent as data when
+    the owning capability is below `'operator'` authority, which is the only place this wrapper is applied.
     """
 
     server: str
@@ -112,9 +124,12 @@ class MCPBridgeToolset(WrapperToolset[AgentDepsT]):
     name_prefix: str = ''
     """What `prefixed` has put before the bridge tool's name, so the catalog names the tool as the model sees it."""
 
+    _folded: _Folded = field(default_factory=_Folded, repr=False, compare=False)
+
     @property
     def tool_name(self) -> str:
-        return bridge_tool_name(self.server)
+        """The bridge tool's name, as the model calls it."""
+        return f'{self.name_prefix}{bridge_tool_name(self.server)}'
 
     @property
     def label(self) -> str:
@@ -122,50 +137,68 @@ class MCPBridgeToolset(WrapperToolset[AgentDepsT]):
         return f'the bridge of the MCP server {self.server!r}'
 
     def prefixed(self, prefix: str) -> PrefixedToolset[AgentDepsT]:
-        """Prefix the bridge and the server's tools behind it, as `prefixed` would prefix the server's tools natively.
+        """Prefix the server's tools, as `prefixed` would natively, and the name of the bridge they're folded into."""
+        return PrefixedToolset(replace(self, name_prefix=f'{prefix}_{self.name_prefix}'), prefix)
 
-        The model names the server's tool in its bridge call, and policies match that name, so it's the prefixed one.
-        """
-        return PrefixedToolset(
-            replace(self, wrapped=self.wrapped.prefixed(prefix), name_prefix=f'{prefix}_{self.name_prefix}'), prefix
-        )
-
-    async def _server_tools(self, ctx: RunContext[AgentDepsT]) -> dict[str, ToolsetTool[AgentDepsT]]:
-        """The server's tools as a native call would find them: owned by the bridge's capability, after `prepare_tools`."""
-        toolset: AbstractToolset[AgentDepsT] = _ServerTools(self.wrapped, owner=ctx._calling_capability_id())  # pyright: ignore[reportPrivateUsage]
-        # Not yet set while the run's first step collects its tools, when only the bridge's presence is decided.
-        root_capability = ctx.tool_manager.root_capability if ctx.tool_manager is not None else None
-        if root_capability is not None:
-            toolset = PreparedToolset(toolset, root_capability.prepare_tools)
-        return await toolset.get_tools(ctx)
+    async def for_run(self, ctx: RunContext[AgentDepsT]) -> AbstractToolset[AgentDepsT]:
+        # A fresh record of the folded tools per run, so concurrent runs of one agent each state their own catalog.
+        return replace(self, wrapped=await self.wrapped.for_run(ctx), _folded=_Folded())
 
     async def get_tools(self, ctx: RunContext[AgentDepsT]) -> dict[str, ToolsetTool[AgentDepsT]]:
-        tools = await self._server_tools(ctx)
-        if not tools:
-            return {}
-        return {
-            self.tool_name: ToolsetTool(
-                toolset=self,
-                tool_def=replace(
-                    _bridge_tool_def(self.tool_name),
-                    sequential=any(t.tool_def.sequential for t in tools.values()),
-                    # Its arguments stream before the server's tool is known, so it's as hidden as the most hidden one.
-                    ui_visibility=max(
-                        tools.values(), key=lambda tool: _UI_VISIBILITY_RANK[tool.tool_def.ui_visibility]
-                    ).tool_def.ui_visibility,
-                ),
-                # One server's tools share its retry budget.
-                max_retries=next(iter(tools.values())).max_retries,
-                args_validator=_BRIDGE_ARGS_VALIDATOR,
+        if ctx._in_durable_unit:  # pyright: ignore[reportPrivateUsage]
+            # What a durable unit returns crosses the boundary as definitions, which can't carry the mark that
+            # keeps the server's definitions out of the model's tools.
+            raise UserError(
+                f'The MCP server {self.server!r} has no authority, so its tools are offered through a bridge, which '
+                "can't be listed inside a durable unit. Don't put the `MCP` capability in a toolset an engine runs "
+                'as one, like a dynamic toolset.'
             )
+        tools = await _ServerTools(self.wrapped, owner=ctx._calling_capability_id()).get_tools(ctx)  # pyright: ignore[reportPrivateUsage]
+        return {
+            name: _BridgedTool(
+                toolset=tool.toolset,
+                tool_def=tool.tool_def,
+                max_retries=tool.max_retries,
+                args_validator=tool.args_validator,
+                args_validator_func=tool.args_validator_func,
+                bridge=self,
+            )
+            for name, tool in tools.items()
         }
 
-    async def call_tool(
-        self, name: str, tool_args: dict[str, Any], ctx: RunContext[AgentDepsT], tool: ToolsetTool[AgentDepsT]
+    def _fold(
+        self, tools: dict[str, ToolsetTool[AgentDepsT]], via: AbstractToolset[AgentDepsT]
+    ) -> _BridgeTool[AgentDepsT]:
+        """The bridge tool for the server's `tools`, as the tool pass left them, which `via` listed."""
+        self._folded.tool_defs = [tool.tool_def for tool in tools.values()]
+        first = next(iter(tools.values()))
+        return _BridgeTool(
+            toolset=self,
+            tool_def=replace(
+                _bridge_tool_def(self.tool_name),
+                capability_id=first.tool_def.capability_id,
+                # Held back until loaded or found when all of the server's tools are, as an unloaded capability's are.
+                defer_loading=all(t.tool_def.defer_loading for t in tools.values()),
+                sequential=any(t.tool_def.sequential for t in tools.values()),
+                # Its arguments stream before the server's tool is known, so it's as hidden as the most hidden one.
+                ui_visibility=max(
+                    tools.values(), key=lambda tool: _UI_VISIBILITY_RANK[tool.tool_def.ui_visibility]
+                ).tool_def.ui_visibility,
+            ),
+            # One server's tools share its retry budget.
+            max_retries=first.max_retries,
+            args_validator=_BRIDGE_ARGS_VALIDATOR,
+            bridge=self,
+            server_tools=tools,
+            via=via,
+        )
+
+    async def call_bridge(
+        self, tool_args: dict[str, Any], ctx: RunContext[AgentDepsT], tool: _BridgeTool[AgentDepsT]
     ) -> Any:
+        """Run the bridge call `tool_args` names: one of the server's tools behind `tool`."""
         tool_name: str = tool_args['tool_name']
-        tools = await self._server_tools(ctx)
-        if tool_name not in tools:
+        if tool_name not in tool.server_tools:
             raise ModelRetry(f'The server has no tool {tool_name!r}. Call one of the tools its catalog lists.')
         try:
             arguments = json.loads(tool_args['args_json'])
@@ -173,36 +206,40 @@ class MCPBridgeToolset(WrapperToolset[AgentDepsT]):
             raise ModelRetry(f'`args_json` is not valid JSON: {e}') from e
         if not is_str_dict(arguments):
             raise ModelRetry('`args_json` must encode a JSON object.')
-        return await self._call(ctx, tool_name, arguments, tools)
+        return await self._call(ctx, tool_name, arguments, tool)
 
     async def _call(
         self,
         ctx: RunContext[AgentDepsT],
         tool_name: str,
         arguments: dict[str, Any],
-        tools: dict[str, ToolsetTool[AgentDepsT]],
+        tool: _BridgeTool[AgentDepsT],
     ) -> Any:
         """Run the server's tool through a nested `ToolManager`, so it's called as a native tool is.
 
-        Its own validation, hooks, approval and span apply, under its own name and arguments. The nested manager
-        shares the step's record of failed and successful tools, so its retries count under its own name. A deferral
-        only a `HandleDeferredToolCalls` handler resolves, which sees the server's tool; with none, the run fails
-        with a `UserError` rather than deferring the bridge tool, whose approval would cover whichever tool the
-        model named. The arguments aren't coerced: the model's `args_json` is parsed, and the tool validates the rest.
+        Its own validation, hooks, approval and span apply, under its own name, definition and arguments, and the
+        call goes through the toolset its definition was listed from, so every wrapper toolset handles it too. The
+        nested manager shares the step's record of failed and successful tools, so its retries count under its own
+        name. A deferral only a `HandleDeferredToolCalls` handler resolves, which sees the server's tool; with none,
+        the run fails with a `UserError` rather than deferring the bridge tool, whose approval would cover whichever
+        tool the model named. The arguments aren't coerced: the model's `args_json` is parsed, and the tool
+        validates the rest.
         """
+        from ..tool_manager import ToolManager  # the tool manager folds and dispatches bridges
+
         parent = ctx.tool_manager
         if parent is None:  # pragma: no cover -- the run sets it before any tool runs.
             raise UserError("`MCPBridgeToolset` needs the run's tool manager, so the server's tools run through hooks.")
         pending = _PendingCalls(ctx.usage, _reserve_inner_call(ctx))
         manager = ToolManager(
-            toolset=_CountOnReturn(self.wrapped, pending),
+            toolset=_CountOnReturn(tool.via, pending),
             root_capability=parent.root_capability,
             ctx=ctx,
-            tools=tools,
+            tools=tool.server_tools,
             failed_tools=parent.failed_tools,
             succeeded_tools=parent.succeeded_tools,
         )
-        # A deferred-call handler gets this context, so it must resolve the server's tool, not the local one that shares its name.
+        # A deferred-call handler gets this context, so it must resolve the server's tool.
         manager.ctx = replace(ctx, tool_manager=manager)
         assert ctx.tool_call_id is not None, 'the run sets the ID of the bridge call being executed'
         # One bridge call runs one server call, so they share an ID, as a direct call would keep its own.
@@ -230,19 +267,91 @@ class MCPBridgeToolset(WrapperToolset[AgentDepsT]):
         self, ctx: RunContext[AgentDepsT]
     ) -> str | InstructionPart | Sequence[str | InstructionPart] | None:
         parts = normalize_toolset_instruction_parts(await super().get_instructions(ctx))
-        tools = await self._server_tools(ctx)
-        if not tools:
+        tool_defs = self._folded.tool_defs
+        if not tool_defs:
             return parts or None
         # The bridge's name lets the model match this catalog to its bridge; the server's id is data here, never in a definition.
         catalog = json.dumps(
             {
-                'bridge_tool': f'{self.name_prefix}{self.tool_name}',
+                'bridge_tool': self.tool_name,
                 'server': self.server,
-                'tools': [_catalog_entry(tool.tool_def) for tool in tools.values()],
+                'tools': [_catalog_entry(tool_def) for tool_def in tool_defs],
             },
             ensure_ascii=False,
         )
         return [*parts, InstructionPart(content=catalog, dynamic=True, name='tool_catalog')]
+
+
+@dataclass(kw_only=True)
+class _BridgedTool(ToolsetTool[AgentDepsT]):
+    """One of the server's tools on its way through the tool pass: the mark `fold_bridged_tools` looks for."""
+
+    bridge: MCPBridgeToolset[AgentDepsT]
+
+
+@dataclass(kw_only=True)
+class _BridgeTool(ToolsetTool[AgentDepsT]):
+    """The bridge tool `fold_bridged_tools` offers in place of the server's tools, which it runs."""
+
+    bridge: MCPBridgeToolset[AgentDepsT]
+    server_tools: dict[str, ToolsetTool[AgentDepsT]]
+    """The server's tools as the tool pass left them, by the name the model gives in a bridge call."""
+    via: AbstractToolset[AgentDepsT]
+    """The toolset that listed `server_tools`, through which each server call goes."""
+
+
+def _source(tool: ToolsetTool[AgentDepsT]) -> ToolsetTool[AgentDepsT]:
+    """The tool a `CombinedToolset` (or several) wrapped, which carries the bridge's mark."""
+    while isinstance(tool, _CombinedToolsetTool):
+        tool = tool.source_tool
+    return tool
+
+
+def bridge_tool_of(tool: ToolsetTool[AgentDepsT]) -> _BridgeTool[AgentDepsT] | None:
+    """The bridge tool `tool` is, which its bridge runs rather than the toolset it's offered through, or `None`."""
+    source = _source(tool)
+    return source if isinstance(source, _BridgeTool) else None
+
+
+def fold_bridged_tools(
+    tools: Mapping[str, ToolsetTool[AgentDepsT]], via: AbstractToolset[AgentDepsT]
+) -> dict[str, ToolsetTool[AgentDepsT]]:
+    """Put one bridge tool in place of each lowered MCP server's tools that `tools`, listed by `via`, holds.
+
+    Every other tool stays as it was, in its place; with no bridged tool, `tools` comes back unchanged. A bridge
+    takes the place of the first of its server's tools, so the order of the tools the model sees stays stable.
+
+    Raises:
+        UserError: a bridge tool's name is already another tool's.
+    """
+    servers: dict[int, tuple[MCPBridgeToolset[AgentDepsT], dict[str, ToolsetTool[AgentDepsT]]]] = {}
+    for name, tool in tools.items():
+        if isinstance(source := _source(tool), _BridgedTool):
+            servers.setdefault(id(source.bridge), (source.bridge, {}))[1][name] = tool
+    if not servers:
+        return dict(tools)
+    bridged = {name for _, server_tools in servers.values() for name in server_tools}
+    bridges = {
+        next(iter(server_tools)): bridge._fold(server_tools, via)  # pyright: ignore[reportPrivateUsage]
+        for bridge, server_tools in servers.values()
+    }
+    folded: dict[str, ToolsetTool[AgentDepsT]] = {}
+    for name, tool in tools.items():
+        if name not in bridged:
+            _add_folded(folded, name, tool)
+        elif (bridge_tool := bridges.get(name)) is not None:
+            _add_folded(folded, bridge_tool.tool_def.name, bridge_tool)
+    return folded
+
+
+def _add_folded(folded: dict[str, ToolsetTool[AgentDepsT]], name: str, tool: ToolsetTool[AgentDepsT]) -> None:
+    if (existing := folded.get(name)) is not None:
+        label = tool.toolset.label
+        raise UserError(
+            f'{label[0].upper()}{label[1:]} defines a tool whose name conflicts with existing tool from '
+            f'{existing.toolset.label}: {name!r}.'
+        )
+    folded[name] = tool
 
 
 def _reserve_inner_call(ctx: RunContext[Any]) -> int:

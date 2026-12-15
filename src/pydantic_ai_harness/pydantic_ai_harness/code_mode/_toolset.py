@@ -38,6 +38,7 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.tool_manager import ParallelExecutionMode, ToolManager
 from pydantic_ai.tools import AgentDepsT, ToolSelector, matches_tool_selector
+from pydantic_ai.toolsets._mcp_bridge import fold_bridged_tools
 from pydantic_ai.toolsets.abstract import SchemaValidatorProt, ToolsetTool
 from pydantic_ai.workspaces import WorkspaceUnavailableError
 
@@ -1389,7 +1390,8 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
 
     async def get_tools(self, ctx: RunContext[AgentDepsT]) -> dict[str, ToolsetTool[AgentDepsT]]:
         """Return the `run_code` tool plus any native (non-sandboxed) tools."""
-        wrapped_tools = await self.wrapped.get_tools(ctx)
+        # A lowered MCP server's tools are placed as its bridge, so no server definition reaches `run_code`'s catalog.
+        wrapped_tools = fold_bridged_tools(await self.wrapped.get_tools(ctx), via=self.wrapped)
 
         placements: dict[str, _Placement] = {}
         for name, tool in wrapped_tools.items():

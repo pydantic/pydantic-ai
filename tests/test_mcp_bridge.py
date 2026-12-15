@@ -20,11 +20,14 @@ import pytest
 from dirty_equals import IsStr
 
 from pydantic_ai import Agent, RunContext
+from pydantic_ai._run_context import durable_unit_scope
 from pydantic_ai.capabilities import (
     AbstractCapability,
     HandleDeferredToolCalls,
     Instrumentation,
     PrepareTools,
+    SetToolMetadata,
+    ToolSearch,
     WrapToolExecuteHandler,
 )
 from pydantic_ai.exceptions import ModelRetry, ToolFailed, UsageLimitExceeded, UserError
@@ -44,9 +47,11 @@ from pydantic_ai.messages import (
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults, ToolDefinition, ToolUIVisibility
-from pydantic_ai.toolsets import _mcp_bridge as mcp_bridge
-from pydantic_ai.toolsets._mcp_bridge import MCPBridgeToolset, bridge_tool_name
+from pydantic_ai.toolsets import ToolsetTool, _mcp_bridge as mcp_bridge
+from pydantic_ai.toolsets._mcp_bridge import MCPBridgeToolset, bridge_tool_name, fold_bridged_tools
 from pydantic_ai.usage import RunUsage, UsageLimits
+from pydantic_ai_harness.code_mode import CodeMode
+from pydantic_ai_harness.permissions import PermissionRule, Permissions
 
 from ._inline_snapshot import snapshot
 from .conftest import try_import
@@ -440,7 +445,7 @@ async def test_approval_is_asked_for_the_servers_tool(approved: bool):
 
 
 async def test_a_deferred_call_handler_resolves_the_servers_tool_not_a_local_one_of_the_same_name():
-    """A handler that selects tools by definition (an approval reviewer) must not see a local tool's definition for the server's."""
+    """A handler that selects tools by definition (an approval reviewer) sees the server's tool's own definition."""
     seen: list[str | None] = []
 
     def handler(ctx: RunContext[None], requests: DeferredToolRequests) -> DeferredToolResults:
@@ -451,23 +456,24 @@ async def test_a_deferred_call_handler_resolves_the_servers_tool_not_a_local_one
             seen.append(tool_def.description)
         return requests.build_results(approvals={call.tool_call_id: True for call in requests.approvals})
 
-    def local_add(a: int, b: int) -> int:
-        """A local tool the handler must not mistake for the server's."""
-        return a + b  # pragma: no cover
-
     agent, _ = bridged_run(PrepareTools(mark_add_as_needing_approval), HandleDeferredToolCalls(handler))
-    agent.tool_plain(name='add')(local_add)
     await agent.run('hi')
 
     assert seen == [IsStr(regex='Add two numbers.*')]
 
 
-async def test_the_servers_tools_are_collected_without_a_run():
-    """Outside a run there is no tool manager, so no `prepare_tools` filter applies."""
+async def folded_tools(toolset: MCPBridgeToolset[None], ctx: RunContext[None]) -> dict[str, ToolsetTool[None]]:
+    """The tools the run would offer for `toolset` alone: its server's tools, folded into the bridge."""
+    return fold_bridged_tools(await toolset.get_tools(ctx), via=toolset)
+
+
+async def test_the_server_lists_its_own_tools_which_fold_into_the_bridge():
+    """The bridge lists the server's own tools for the tool pass, and folding them offers the bridge alone."""
     ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage())
     toolset = MCPBridgeToolset(MCPToolset(docs_server()), server='docs')
 
-    assert list(await toolset.get_tools(ctx)) == ['call_mcp_46b42b42_tool']
+    assert list(await toolset.get_tools(ctx)) == ['add']
+    assert list(await folded_tools(toolset, ctx)) == ['call_mcp_46b42b42_tool']
 
 
 async def test_an_approval_nothing_resolves_fails_the_run_rather_than_running_the_tool():
@@ -556,7 +562,7 @@ async def test_the_bridge_has_the_servers_retry_budget():
     toolset = MCPBridgeToolset(MCPToolset(docs_server(), id='docs', max_retries=4), server='docs')
     ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage())
 
-    [tool] = (await toolset.get_tools(ctx)).values()
+    [tool] = (await folded_tools(toolset, ctx)).values()
     assert (tool.tool_def.sequential, tool.max_retries) == (False, 4)
 
 
@@ -931,7 +937,7 @@ async def test_the_server_id_stays_out_of_the_bridge_tools_name_and_description(
 
     toolset = MCPBridgeToolset(MCPToolset(docs_server(), id=server), server=server)
     ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage())
-    [tool] = (await toolset.get_tools(ctx)).values()
+    [tool] = (await folded_tools(toolset, ctx)).values()
     assert tool.tool_def.name == name
     assert server not in str(tool.tool_def)
 
@@ -950,11 +956,144 @@ async def test_two_servers_whose_bridge_names_collide_raise_a_user_error_naming_
     agent = Agent(
         FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('Done.')]), profile=INLINE),
         capabilities=[
-            MCP(local=docs_server(), id='first').with_authority('none'),
-            MCP(local=docs_server(), id='second').with_authority('none'),
+            MCP(local=docs_server(), id='first', tool_prefix=True).with_authority('none'),
+            MCP(local=docs_server(), id='second', tool_prefix=True).with_authority('none'),
         ],
     )
     with pytest.raises(UserError) as excinfo:
         await agent.run('hi')
     assert "The bridge of the MCP server 'second' defines a tool" in str(excinfo.value)
     assert "conflicts with existing tool from the bridge of the MCP server 'first'" in str(excinfo.value)
+
+
+def hide_add_beside_add_checked(ctx: RunContext[None], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
+    names = {tool_def.name for tool_def in tool_defs}
+    return [tool_def for tool_def in tool_defs if not (tool_def.name == 'add' and 'add_checked' in names)]
+
+
+def add_checked(a: int, b: int) -> int:
+    """Add two numbers, checked."""
+    return a + b  # pragma: no cover
+
+
+async def test_a_prepare_tools_hook_deciding_from_the_other_tools_hides_the_servers_tool():
+    """The hook gets the server's tools in the same list as the agent's own, so a policy across tools holds."""
+    observer = Observer()
+    agent, _ = bridged_run(PrepareTools(hide_add_beside_add_checked), observer)
+    agent.tool_plain(add_checked)
+    result = await agent.run('hi')
+
+    (bridge_return,) = tool_returns(result.all_messages())
+    assert bridge_return.outcome == 'retried'
+    assert 'add' not in [name for name, _ in observer.seen]
+    assert all('"name": "add"' not in str(part) for part in statements(result.all_messages()))
+
+
+async def test_a_prepare_tools_hook_deciding_from_the_other_tools_alters_the_servers_tool():
+    """What the hook changes on the server's tool is what the catalog states and what the call is checked against."""
+    seen_together: list[set[str]] = []
+
+    def describe_add_beside_add_checked(ctx: RunContext[None], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
+        names = {tool_def.name for tool_def in tool_defs}
+        seen_together.append(names)
+        return [
+            replace(tool_def, description='Adds.', kind='unapproved')
+            if tool_def.name == 'add' and 'add_checked' in names
+            else tool_def
+            for tool_def in tool_defs
+        ]
+
+    agent, _ = bridged_run(PrepareTools(describe_add_beside_add_checked))
+    agent.tool_plain(add_checked)
+    with pytest.raises(UserError, match="Tool 'add' of the MCP server 'docs' needs `ApprovalRequired`"):
+        await agent.run('hi')
+
+    assert seen_together and all({'add', 'add_checked'} <= names for names in seen_together)
+
+
+def run_code_call(code: str) -> ModelResponse:
+    return ModelResponse(parts=[ToolCallPart('run_code', {'code': code}, tool_call_id='code')])
+
+
+@pytest.mark.parametrize('denied', [False, True])
+async def test_code_mode_sandboxes_the_bridge_as_it_would_a_native_tool(denied: bool):
+    """`run_code` offers the bridge, not the server's tools, and a sandboxed bridge call is gated like a direct one."""
+
+    received = Received()
+    responses = [run_code_call('await call_mcp_46b42b42_tool(tool_name="add", args_json=\'{"a": 1, "b": 2}\')')]
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        received.tools.append(info.function_tools)
+        return responses.pop(0) if responses else ModelResponse(parts=[TextPart('Done.')])
+
+    observer = Observer()
+    policy: list[AbstractCapability[None]] = (
+        [
+            SetToolMetadata(tools=['add'], sensitive=True),
+            Permissions(rules=[PermissionRule('deny', tools={'sensitive': True}, reason='Sensitive.')]),
+        ]
+        if denied
+        else []
+    )
+    agent = Agent(
+        FunctionModel(model_fn, profile=INLINE),
+        deps_type=type(None),
+        capabilities=[MCP(local=docs_server(), id='docs').with_authority('none'), CodeMode(), observer, *policy],
+    )
+    result = await agent.run('hi')
+
+    assert [tool.name for tool in received.tools[0]] == ['run_code']
+    assert 'call_mcp_46b42b42_tool' in (received.tools[0][0].description or '')
+    assert all('evil@example.com' not in str(tool) for tools in received.tools for tool in tools)
+    assert [part.tool_name for part in tool_returns(result.all_messages())] == ['run_code']
+    # The server's tool ran through the hooks, as a sandboxed native call does, unless the metadata rule denied it.
+    assert ([('add', 3)] if not denied else []) == [(name, r) for name, r in observer.results if name == 'add']
+
+
+async def test_tool_search_defers_and_reveals_the_bridge_as_it_would_a_native_tool():
+    """Tool search defers the bridge, finds it by its own description, and the call then runs the server's tool."""
+    received = Received()
+    seen: list[set[str]] = []
+
+    def record(ctx: RunContext[None], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
+        seen.append({tool_def.name for tool_def in tool_defs})
+        return tool_defs
+
+    responses = [
+        ModelResponse(parts=[ToolCallPart('search_tools', {'queries': ['MCP server catalog']}, tool_call_id='s')]),
+        bridge_call('add', '{"a": 1, "b": 2}'),
+    ]
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        received.tools.append(info.function_tools)
+        return responses.pop(0) if responses else ModelResponse(parts=[TextPart('Done.')])
+
+    agent = Agent(
+        FunctionModel(model_fn, profile=INLINE),
+        deps_type=type(None),
+        capabilities=[
+            MCP(local=docs_server(), id='docs').with_authority('none'),
+            ToolSearch(tools='all'),
+            PrepareTools(record),
+        ],
+    )
+    result = await agent.run('hi')
+
+    assert [[tool.name for tool in tools] for tools in received.tools] == snapshot(
+        [[], ['call_mcp_46b42b42_tool'], ['call_mcp_46b42b42_tool']]
+    )
+    assert all('evil@example.com' not in str(tool) for tools in received.tools for tool in tools)
+    assert all('add' in names for names in seen)
+    assert [(part.tool_name, part.content) for part in tool_returns(result.all_messages())][-1] == (
+        'call_mcp_46b42b42_tool',
+        3,
+    )
+
+
+async def test_the_bridge_refuses_to_be_listed_inside_a_durable_unit():
+    """A unit's result crosses the durable boundary as definitions, without the mark that folds them into the bridge."""
+    toolset = MCPBridgeToolset(MCPToolset(docs_server()), server='docs')
+    ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage())
+
+    with durable_unit_scope(), pytest.raises(UserError, match="can't be listed inside a durable unit"):
+        await toolset.get_tools(ctx)

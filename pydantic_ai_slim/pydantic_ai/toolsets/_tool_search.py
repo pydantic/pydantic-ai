@@ -77,6 +77,7 @@ from ..tools import (
     matches_tool_selector,
 )
 from ._capability_owned import is_gated_by_deferred_capability
+from ._mcp_bridge import fold_bridged_tools
 from .abstract import ToolsetTool
 from .wrapper import WrapperToolset
 
@@ -361,7 +362,8 @@ class ToolSearchToolset(WrapperToolset[AgentDepsT]):
     )
 
     async def get_tools(self, ctx: RunContext[AgentDepsT]) -> dict[str, ToolsetTool[AgentDepsT]]:
-        all_tools = await self.wrapped.get_tools(ctx)
+        # A lowered MCP server's tools are searched as its bridge, so no server definition reaches the model.
+        all_tools = fold_bridged_tools(await self.wrapped.get_tools(ctx), via=self.wrapped)
 
         deferred: dict[str, ToolsetTool[AgentDepsT]] = {}
         visible: dict[str, ToolsetTool[AgentDepsT]] = {}
