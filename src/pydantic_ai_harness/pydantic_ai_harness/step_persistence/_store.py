@@ -1787,17 +1787,18 @@ class SqliteStepStore:
 
     def _sync_compact_inline_snapshots(self) -> int:
         compacted = seq = 0
+        next_sql = f'SELECT seq FROM snapshots WHERE seq > ? AND {_INLINE_HISTORY} ORDER BY seq LIMIT 1'
         with self._connect() as conn:
-            while True:
+            # Found outside the write transaction, so scanning for rows doesn't hold up other writers.
+            while (row := conn.execute(next_sql, (seq,)).fetchone()) is not None:
+                (seq,) = row
                 with _atomically(conn, store_owned=self._connection is None, begin='BEGIN IMMEDIATE'):
-                    row = conn.execute(
-                        f'SELECT seq, messages FROM snapshots WHERE seq > ? AND {_INLINE_HISTORY} ORDER BY seq LIMIT 1',
-                        (seq,),
-                    ).fetchone()
-                    if row is None:
-                        return compacted
-                    seq = row[0]
-                    compacted += _compact_snapshot(conn, seq, row[1])
+                    # No row when it was pruned or compacted since.
+                    for (history,) in conn.execute(
+                        f'SELECT messages FROM snapshots WHERE seq = ? AND {_INLINE_HISTORY}', (seq,)
+                    ):
+                        compacted += _compact_snapshot(conn, seq, history)
+        return compacted
 
     async def latest_snapshot(self, *, run_id: str, include_interrupted: bool = False) -> ContinuableSnapshot | None:
         row = await anyio.to_thread.run_sync(self._sync_load_latest_snapshot, run_id, include_interrupted)
