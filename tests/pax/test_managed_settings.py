@@ -55,6 +55,7 @@ from pydantic_ai_pax.runtime.permissions import (
     approval_handler,
     approval_question,
     approval_reason,
+    ask_call_approvals,
     permissions_command,
     plain_requests,
     protected_paths,
@@ -554,11 +555,14 @@ def test_the_ceiling_never_loosens_a_stricter_mode(tmp_path: Path) -> None:
 # Permissions
 
 
-def test_the_managed_file_is_a_protected_path(tmp_path: Path, store: SettingsStore) -> None:
-    managed = loaded(tmp_path, {})
+async def test_the_managed_file_is_a_protected_path(tmp_path: Path, store: SettingsStore) -> None:
+    managed = await anyio.to_thread.run_sync(loaded, tmp_path, {'version': 'v1'})
     spelled = {str(managed.path.absolute()), str(managed.path.resolve())}
     assert spelled <= set(protected_paths(store, managed))
     assert not spelled & set(protected_paths(store))
+    person = await _run(tmp_path, managed, ('run_command', {'command': f'echo x > {managed.path}'}), mode='auto')
+    assert [approval_reason(asked) for asked in person.asked] == [PROTECTED]
+    assert RAN == []
 
 
 async def test_a_protected_path_hold_gives_one_of_the_reasons_pax_recognises(tmp_path: Path) -> None:
@@ -733,6 +737,20 @@ async def test_a_managed_deny_reaches_acp_sessions(tmp_path: Path, point_at: Poi
             await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('read it')])
     [answer] = returned
     assert 'SECRET' not in answer
+
+
+async def test_the_web_answerer_leaves_a_plain_managed_ask_to_the_person() -> None:
+    """`ask_call_approvals`, the web plugin's handler, never answers a plain call `Permissions` holds for a person."""
+    asked: list[ToolCallPart] = []
+
+    async def approve(call: ToolCallPart) -> PermissionDecision:  # pragma: no cover
+        asked.append(call)
+        return PermissionDecision(approved=True)
+
+    call = ToolCallPart('lookup', {'term': 'a'}, tool_call_id='c1')
+    requests = DeferredToolRequests(approvals=[call], metadata={'c1': {'permissions': {'person_only': True}}})
+    assert await ask_call_approvals(requests, approve) is None
+    assert asked == []
 
 
 async def test_a_denied_plain_ask_tells_the_model(tmp_path: Path) -> None:

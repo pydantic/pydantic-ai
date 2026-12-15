@@ -575,6 +575,8 @@ class TestIPythonCodeModeBehavior:
         for layer in (managed, PrefixTools[None](wrapped=managed, prefix='x')):
             with pytest.raises(UserError, match='managed permission rules'):
                 await agent.run('go', capabilities=[layer])
+        with pytest.raises(UserError, match='current mode: `auto`'):
+            await agent.run('go', capabilities=[Permissions[None]('full', max_mode='auto')])
 
     async def test_plan_mode_denies_ipython_cell_under_full_permissions(self, tmp_path: Path) -> None:
         script = _ScriptedRunner({'go': ['1 + 1']})
