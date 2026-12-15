@@ -185,6 +185,27 @@ in the tool's result; the run warns about skips only once, at its start.
 
 Each skill takes the level of its own file, [`Workspace.authority_of`][pydantic_ai.workspaces.Workspace.authority_of], in the workspace its library is read from. So with a run workspace at `authority='none'`, `Skills('skills', workspace=LocalWorkspaceBackend('/app'))` keeps its skills in the catalog, while `Skills('skills')`, read from the run's workspace, offers its skills through `list_skills`; and a `path_authority` entry such as `{'skills/vendored': 'none'}` moves just those skills.
 
+## Skills from the user's files
+
+A skill whose `SKILL.md` is at `'user'` authority, such as one in the user's own
+workspace (`LocalWorkspace(..., authority='user')` or a `path_authority` entry of
+`'user'`), works without the model calling `list_skills` first. It still stays
+out of the catalog, the instructions and every tool definition, but:
+
+- Each such skill is listed in the conversation as a
+  [`SkillListingPart`][pydantic_ai_harness.skills.SkillListingPart]: its name, description and
+  `when_to_use`, framed on the user channel with a note attributing it to the
+  user's `SKILL.md`. A conversation lists a skill once, again when its listing
+  changes, and again after a compaction drops it.
+- `load_skill` adds the skill's instructions to the conversation right after its
+  result, as a [`SkillPart`][pydantic_ai_harness.skills.SkillPart] framed the same way, rather than returning them as
+  tool output.
+
+`list_skills` lists these skills as well, and `read_skill_file` returns their
+files as tool output, as for any skill below `'operator'`. Like all framing, this
+is [best-effort hardening](../workspace.md#workspace-authority): the model still
+reads the text. Find the parts in a conversation's history by their types.
+
 ## Choose which skills to expose
 
 By default, all discovered skills are included. Use `include` or `exclude` to
@@ -570,3 +591,7 @@ With an `ArtifactScanner`, each flagged skill adds a zero-duration `artifact_sca
 ::: pydantic_ai_harness.skills.SkillCatalog
 
 ::: pydantic_ai_harness.skills.SkippedSkill
+
+::: pydantic_ai_harness.skills.SkillListingPart
+
+::: pydantic_ai_harness.skills.SkillPart

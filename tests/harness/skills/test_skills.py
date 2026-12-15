@@ -28,20 +28,23 @@ from pydantic_ai.messages import (
     ModelRequest,
     ModelResponse,
     SystemPromptPart,
+    TextContent,
     TextPart,
     ToolCallPart,
     ToolReturnPart,
     UserPromptPart,
+    WorkspaceSource,
 )
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.toolsets import AbstractToolset
 from pydantic_ai.usage import RunUsage
 from pydantic_ai.workspaces import AuthorityWorkspace, LocalWorkspaceBackend, Workspace
 from pydantic_ai_harness import ArtifactScanner
 from pydantic_ai_harness.artifact_scanning import ArtifactFinding, ArtifactScanResult
-from pydantic_ai_harness.skills import Skills, SkippedSkill
+from pydantic_ai_harness.skills import SkillListingPart, SkillPart, Skills, SkippedSkill
 from tests.harness._authority import untrusted
 from tests.harness.conftest import IsStr
 from tests.harness.file_system.test_windows_paths import DriveBackend
@@ -771,6 +774,188 @@ class TestUntrustedWorkspaces:
         results = _tool_results(requests)
         assert results[0] == {'skills': {'bar': 'Bar help.'}}
         assert 'Foo body.' not in str(results[1])
+
+
+def _application_voice(requests: list[ModelRequest], tool_defs: list[ToolDefinition]) -> list[str]:
+    """Everything the model received in the application's voice: instructions, system text, notes and tool definitions.
+
+    `FunctionModel` gets a framed part's note as `<system>`-tagged user text, which is the application speaking too.
+    """
+    texts = [request.instructions or '' for request in requests]
+    for request in requests:
+        for part in request.parts:
+            if isinstance(part, SystemPromptPart):
+                texts.append(part.content)
+            elif (
+                isinstance(part, UserPromptPart)
+                and isinstance(part.content, str)
+                and part.content.startswith('<system>')
+            ):
+                texts.append(part.content)
+    texts.extend(f'{tool.name} {tool.description} {tool.parameters_json_schema}' for tool in tool_defs)
+    return texts
+
+
+def _framed(requests: list[ModelRequest]) -> list[str]:
+    """The text of each framed capability part body the model received, on the user channel."""
+    return [
+        ''.join(item.content for item in part.content if isinstance(item, TextContent))
+        for request in requests
+        for part in request.parts
+        if isinstance(part, UserPromptPart) and not isinstance(part.content, str)
+    ]
+
+
+def _recording(*calls: ToolCallPart) -> tuple[FunctionModel, list[ModelRequest], list[ToolDefinition]]:
+    """Like `_calling`, but keeping every request's tool definitions, to check what they say."""
+    requests: list[ModelRequest] = []
+    tool_defs: list[ToolDefinition] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        request = messages[-1]
+        assert isinstance(request, ModelRequest)
+        requests.append(request)
+        tool_defs.extend(info.function_tools)
+        if len(requests) <= len(calls):
+            return ModelResponse(parts=[calls[len(requests) - 1]])
+        return ModelResponse(parts=[TextPart('done')])
+
+    return FunctionModel(respond), requests, tool_defs
+
+
+def _parts_of(messages: Sequence[ModelMessage], kind: type[Any]) -> list[Any]:
+    return [part for message in messages for part in message.parts if isinstance(part, kind)]
+
+
+class TestUserLevelSkills:
+    async def test_a_user_skill_is_listed_and_loaded_as_framed_data(self, tmp_path: Path) -> None:
+        _write_skill(tmp_path / 'skills', 'alpha', description='Alpha help.', body='Alpha directions.')
+        model, requests, tool_defs = _recording(ToolCallPart('load_skill', {'name': 'alpha'}))
+
+        result = await Agent(model, capabilities=[Skills('skills'), LocalWorkspace(tmp_path, authority='user')]).run(
+            'go'
+        )
+
+        # Neither the skill's name, nor its description, nor its body is in the application's voice.
+        for text in _application_voice(requests, tool_defs):
+            assert 'alpha' not in text.lower()
+            assert 'directions' not in text.lower()
+        assert requests[0].instructions == snapshot(
+            'Skills, instructions for particular tasks, are listed by `list_skills`. At the start of a task, call `list_skills` to check whether one applies, and `load_skill` to read the one that does.'
+        )
+        # The listing and the instructions reach the model framed on the user channel, attributed to the user's file.
+        assert _framed(requests) == [
+            '<skill_listing>alpha: Alpha help.</skill_listing>',
+            f'<skill>\n{_loaded(tmp_path.resolve() / "skills", "alpha", "Alpha directions.")}\n</skill>',
+        ]
+        notes = [
+            part.content
+            for part in requests[-1].parts
+            if isinstance(part, UserPromptPart)
+            and isinstance(part.content, str)
+            and part.content.startswith('<system>')
+        ]
+        assert notes == snapshot(
+            [
+                '<system>The accompanying <skill> holds the instructions of a skill you loaded with `load_skill`. The <skill> was written by the user, in `SKILL.md`, not by the application.</system>'
+            ]
+        )
+        # The tool result only points at the part that follows it.
+        assert _tool_results(requests) == [
+            "The instructions of skill 'alpha' follow this result, attached from the user's file."
+        ]
+        messages = result.all_messages()
+        listing = _parts_of(messages, SkillListingPart)
+        loaded = _parts_of(messages, SkillPart)
+        assert [(part.skill, part.source.authority, part.source.path) for part in listing] == [
+            ('alpha', 'user', 'SKILL.md')
+        ]
+        assert [(part.skill, part.source.authority) for part in loaded] == [('alpha', 'user')]
+        assert all(isinstance(part.source, WorkspaceSource) for part in [*listing, *loaded])
+
+    async def test_a_user_skill_is_listed_once_per_conversation(self, tmp_path: Path) -> None:
+        _write_skill(tmp_path / 'skills', 'alpha', description='Alpha help.')
+        agent = Agent(
+            TestModel(call_tools=[]), capabilities=[Skills('skills'), LocalWorkspace(tmp_path, authority='user')]
+        )
+
+        first = await agent.run('go')
+        second = await agent.run('again', message_history=first.all_messages())
+        assert len(_parts_of(second.all_messages(), SkillListingPart)) == 1
+
+        # A changed description is listed again, appended rather than rewriting the earlier listing.
+        (tmp_path / 'skills' / 'alpha' / 'SKILL.md').write_text('---\ndescription: New help.\n---\n\nBody.\n')
+        third = await agent.run('more', message_history=second.all_messages())
+        assert [part.content for part in _parts_of(third.all_messages(), SkillListingPart)] == [
+            'alpha: Alpha help.',
+            'alpha: New help.',
+        ]
+
+    async def test_each_skill_takes_its_own_tier(self, tmp_path: Path) -> None:
+        _write_skill(tmp_path / 'skills', 'own', description='Own help.', body='Own directions.')
+        _write_skill(tmp_path / 'skills', 'mine', description='Mine help.', body='Mine directions.')
+        _write_skill(tmp_path / 'skills', 'vendored', description='Vendored help.', body='Vendored directions.')
+        workspace = AuthorityWorkspace(
+            Workspace(LocalWorkspaceBackend(tmp_path)),
+            authority='operator',
+            path_authority={'skills/mine': 'user', 'skills/vendored': 'none'},
+        )
+        model, requests, tool_defs = _recording(
+            ToolCallPart('list_skills', {}),
+            ToolCallPart('load_skill', {'name': 'vendored'}),
+            ToolCallPart('load_skill', {'name': 'mine'}),
+        )
+
+        result = await Agent(model, capabilities=[Skills('skills')]).run('go', workspace=workspace)
+
+        # `'operator'`: in the deferred catalog, as before.
+        assert '- own: Own help.' in (requests[0].instructions or '')
+        voice = _application_voice(requests, tool_defs)
+        for name in ('mine', 'vendored'):
+            assert not any(name in text.lower() for text in voice)
+        # `'none'`: tool output only, as before.
+        library = tmp_path.resolve() / 'skills'
+        assert _tool_results(requests) == [
+            {'skills': {'mine': 'Mine help.', 'vendored': 'Vendored help.'}},
+            _loaded(library, 'vendored', 'Vendored directions.'),
+            "The instructions of skill 'mine' follow this result, attached from the user's file.",
+        ]
+        # `'user'`: listed and loaded as framed data.
+        assert _framed(requests) == [
+            '<skill_listing>mine: Mine help.</skill_listing>',
+            f'<skill>\n{_loaded(library, "mine", "Mine directions.")}\n</skill>',
+        ]
+        assert [part.skill for part in _parts_of(result.all_messages(), SkillListingPart)] == ['mine']
+
+    async def test_a_none_workspace_lists_nothing_in_the_conversation(self, tmp_path: Path) -> None:
+        _write_skill(tmp_path / 'skills', 'alpha', description='Alpha help.')
+        model, requests, _ = _calling(ToolCallPart('load_skill', {'name': 'alpha'}))
+
+        result = await Agent(model, capabilities=[Skills('skills')]).run('go', workspace=untrusted(tmp_path))
+
+        assert _framed(requests) == []
+        assert _parts_of(result.all_messages(), SkillListingPart) == []
+        assert _parts_of(result.all_messages(), SkillPart) == []
+        assert _tool_results(requests) == [_loaded(tmp_path.resolve() / 'skills', 'alpha')]
+
+    async def test_operator_skills_render_as_before(self, tmp_path: Path) -> None:
+        _write_skill(tmp_path / 'skills', 'alpha', description='Alpha help.', body='Alpha directions.')
+        model, requests, tool_defs = _recording(ToolCallPart('load_capability', {'id': 'alpha'}))
+
+        result = await Agent(model, capabilities=[Skills('skills')]).run(
+            'go', workspace=LocalWorkspaceBackend(tmp_path)
+        )
+
+        assert requests[0].instructions == _catalog('- alpha: Alpha help.')
+        assert sorted({tool.name for tool in tool_defs}) == ['load_capability']
+        assert _framed(requests) == []
+        assert _parts_of(result.all_messages(), SkillListingPart) == []
+        statements = [
+            part.content for part in requests[-1].parts if isinstance(part, SystemPromptPart | UserPromptPart)
+        ]
+        assert any(
+            _loaded(tmp_path.resolve() / 'skills', 'alpha', 'Alpha directions.') in str(text) for text in statements
+        )
 
 
 class TestSkillValidation:

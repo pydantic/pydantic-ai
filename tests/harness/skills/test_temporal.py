@@ -32,6 +32,7 @@ from pydantic_ai.messages import (
     ModelRequest,
     ModelResponse,
     SystemPromptPart,
+    TextContent,
     TextPart,
     ToolCallPart,
     ToolReturnPart,
@@ -122,6 +123,37 @@ class UntrustedSkillsWorkflow:
     @workflow.run
     async def run(self, prompt: str) -> str:
         return (await untrusted_skills_agent.run(prompt)).output
+
+
+def _load_user_reviewer(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    """Load the user's `reviewer` skill, then answer with the framed text the model received after the tool result."""
+    if len(messages) == 1:
+        return ModelResponse(parts=[ToolCallPart('load_skill', {'name': 'reviewer'})])
+    framed = [
+        ''.join(item.content for item in part.content if isinstance(item, TextContent))
+        for part in messages[-1].parts
+        if isinstance(part, UserPromptPart) and not isinstance(part.content, str)
+    ]
+    return ModelResponse(parts=[TextPart('\n---\n'.join(framed))])
+
+
+user_skills_agent = Agent(
+    FunctionModel(_load_user_reviewer),
+    name='user_skills_agent',
+    deps_type=type(None),
+    capabilities=[
+        LocalWorkspace[None](WORK, authority='user'),
+        Skills[None]('skills'),
+        TemporalDurability[None](activity_config=BASE_ACTIVITY_CONFIG),
+    ],
+)
+
+
+@workflow.defn
+class UserSkillsWorkflow:
+    @workflow.run
+    async def run(self, prompt: str) -> str:
+        return (await user_skills_agent.run(prompt)).output
 
 
 def _read_checklist(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -235,3 +267,28 @@ async def test_skill_files_are_read_in_an_activity(client: Client) -> None:
         )
 
     assert output == 'Run the full suite.\n'
+
+
+async def test_a_user_skill_loaded_in_an_activity_reaches_the_conversation(client: Client) -> None:
+    # `load_skill` runs as an activity, and the instructions it enqueues still reach the next request as framed data.
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[UserSkillsWorkflow],
+        plugins=[AgentPlugin(user_skills_agent)],
+        workflow_runner=SandboxedWorkflowRunner(restrictions=_RESTRICTIONS),
+    ):
+        output = await client.execute_workflow(
+            UserSkillsWorkflow.run,
+            'review this',
+            id='test_user_skills_temporal',
+            task_queue=TASK_QUEUE,
+            execution_timeout=timedelta(seconds=25),
+        )
+
+    directory = (WORK / 'skills' / 'reviewer').resolve()
+    assert output == (
+        '<skill>\n'
+        f'# Skill: reviewer\n\nSkill directory: `{directory}`. Relative paths in this skill resolve against it.'
+        '\n\nCheck the tests.\n</skill>'
+    )

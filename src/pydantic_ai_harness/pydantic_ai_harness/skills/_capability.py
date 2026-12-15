@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import warnings
-from collections.abc import Collection, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Annotated, Any, get_args, overload
@@ -14,7 +14,8 @@ from pydantic import Field
 from pydantic_ai._utils import replace_no_init
 from pydantic_ai.capabilities import AbstractCapability, CombinedCapability, Toolset
 from pydantic_ai.exceptions import ModelRetry, ToolFailed, UserError
-from pydantic_ai.messages import Authority
+from pydantic_ai.messages import WorkspaceSource
+from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.toolsets import AgentToolset, CombinedToolset, FunctionToolset
 from pydantic_ai.workspaces import (
@@ -24,6 +25,7 @@ from pydantic_ai.workspaces import (
     Workspace,
     WorkspaceBackend,
 )
+from pydantic_ai_harness._kept_parts import KeptParts
 from pydantic_ai_harness._workspace import innermost_backend, require_workspace, secondary_workspace
 from pydantic_ai_harness.artifact_scanning import ArtifactScanner
 from pydantic_ai_harness.artifact_scanning._scanner import record_flagged
@@ -40,6 +42,7 @@ from pydantic_ai_harness.skills._loader import (
     same_skill,
     skip_duplicate_name,
 )
+from pydantic_ai_harness.skills._parts import SkillListingPart
 from pydantic_ai_harness.skills._toolset import UntrustedSkills, UntrustedSkillsToolset
 
 _MAX_DESCRIPTION_LENGTH = 1024
@@ -118,6 +121,9 @@ class Skills(AbstractCapability[AgentDepsT]):
     workspace its library is read from, such as one in a repository the operator doesn't control, is not in the
     catalog, since the model reads the catalog as the operator's instructions: the model calls `list_skills` for
     such skills' names and descriptions, and `load_skill` for one's instructions, which it receives as tool output.
+    A skill at `'user'` authority, such as one in the user's own workspace, is also listed in the conversation as a
+    `SkillListingPart`, and `load_skill` adds its instructions after its result as a `SkillPart`: framed data
+    attributed to the user's file, never in the instructions, a tool definition or a tool result.
 
     `load` reads the same skills outside a run, for a host that lets a person invoke a skill
     itself; render one with `SkillDefinition.render`.
@@ -178,6 +184,9 @@ class Skills(AbstractCapability[AgentDepsT]):
 
     _lowered_names: frozenset[str] | None = field(default=None, init=False, repr=False, compare=False)
     """The skills below `'operator'` authority this run's copy offers, as `for_run` found them; `None` outside a run."""
+
+    _listings: KeptParts[SkillListingPart] | None = field(default=None, init=False, repr=False, compare=False)
+    """The listing of each skill at `'user'` authority this run's copy offers, kept in the conversation."""
 
     _runs: WeakValueDictionary[str, Skills[AgentDepsT]] = field(init=False, repr=False, compare=False)
     """Each live run's copy by run ID, shared with the copies, so the shared toolset finds the run's lowered names."""
@@ -461,9 +470,12 @@ class Skills(AbstractCapability[AgentDepsT]):
         return self._offer(entries, await _lowered(entries), ctx.run_id)
 
     def _offer(
-        self, entries: dict[str, _Entry], lowered: frozenset[str], run_id: str | None
+        self, entries: dict[str, _Entry], lowered: Mapping[str, WorkspaceSource], run_id: str | None
     ) -> AbstractCapability[AgentDepsT]:
-        """One deferred capability per `'operator'` skill, plus this capability's run copy for the `lowered` ones."""
+        """One deferred capability per `'operator'` skill, plus this capability's run copy for the `lowered` ones.
+
+        The run copy lists the skills at `'user'` authority in the conversation.
+        """
         invocable = [entry for entry in entries.values() if entry.skill.model_invocable]
         trusted = [entry for entry in invocable if entry.skill.name not in lowered]
         offered: list[AbstractCapability[AgentDepsT]] = [_Skill[AgentDepsT](entry.skill) for entry in trusted]
@@ -475,6 +487,18 @@ class Skills(AbstractCapability[AgentDepsT]):
         run = replace_no_init(self)
         run._offers_untrusted = True
         run._lowered_names = frozenset(entry.skill.name for entry in invocable if entry.skill.name in lowered)
+        run._listings = KeptParts(
+            [
+                SkillListingPart(
+                    content=f'{entry.skill.name}: {catalog_description(entry.skill)}',
+                    source=source,
+                    skill=entry.skill.name,
+                )
+                for entry in invocable
+                if (source := lowered.get(entry.skill.name)) is not None and source.authority == 'user'
+            ],
+            key=lambda part: part.skill,
+        )
         if run_id is not None:
             self._runs[run_id] = run
         # Its own id, the one its toolset has: a wrapper such as `PrefixTools` carries this capability's id, and
@@ -512,6 +536,17 @@ class Skills(AbstractCapability[AgentDepsT]):
         """Point at `list_skills` in a run that has skills below `'operator'` authority."""
         return _UNTRUSTED_SKILLS_NOTE if self._offers_untrusted else None
 
+    async def before_model_request(
+        self, ctx: RunContext[AgentDepsT], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        """List the skills at `'user'` authority in the conversation, unless the history the model sees has them.
+
+        A conversation lists a skill once, again when its listing changed, and again after a compaction dropped it.
+        """
+        if self._listings is not None:
+            self._listings.enqueue_missing(ctx)
+        return request_context
+
     async def _untrusted_skills(self, ctx: RunContext[AgentDepsT]) -> UntrustedSkills:
         """The lowered skills, read again for a `list_skills` or `load_skill` call, and what that read skipped.
 
@@ -525,6 +560,7 @@ class Skills(AbstractCapability[AgentDepsT]):
         return UntrustedSkills(
             skills=[entry.skill for name, entry in entries.items() if name in lowered and entry.skill.model_invocable],
             skipped=[entry.message for entry in skipped],
+            user_sources={name: source for name, source in lowered.items() if source.authority == 'user'},
         )
 
     def _run_lowered_names(self, ctx: RunContext[AgentDepsT]) -> frozenset[str] | None:
@@ -687,26 +723,24 @@ def _selection(
     return only - exclude if include is None else include & only
 
 
-async def _lowered(entries: dict[str, _Entry]) -> frozenset[str]:
-    """The names of the skills whose `SKILL.md` is below `'operator'` in the workspace each was read from."""
-    return frozenset(
-        [
-            name
-            for name, entry in entries.items()
-            if await _skill_authority(entry.workspace, entry.skill.path) != 'operator'
-        ]
-    )
+async def _lowered(entries: dict[str, _Entry]) -> dict[str, WorkspaceSource]:
+    """The source of each skill whose `SKILL.md` is below `'operator'` in the workspace it was read from, by name."""
+    sources = {name: await _skill_source(entry.workspace, entry.skill.path) for name, entry in entries.items()}
+    return {name: source for name, source in sources.items() if source.authority != 'operator'}
 
 
-async def _skill_authority(workspace: Workspace, skill_file: str) -> Authority:
-    """The level of the skill whose `SKILL.md` is `skill_file`, with its directory counted as part of `workspace`.
+async def _skill_source(workspace: Workspace, skill_file: str) -> WorkspaceSource:
+    """The source of the skill whose `SKILL.md` is `skill_file`, with its directory counted as part of `workspace`.
 
     `authority_of` puts a path outside the working directory at `'none'` unless a `path_authority` entry covers it,
     but a library is configured by the operator, and a skill directory in it may link elsewhere, such as to skills
     shared between projects. Naming the skill's directory at `'operator'` in a wrapper gives it the level of the entry
     covering it, if any, and otherwise the workspace's own; its link target gets no more than the link's location.
     The wrapper never raises a level, so a plain workspace offers its skills as before and a lowered one lowers them.
+
+    The model is shown the file as `SKILL.md`: a note in the application's voice names the file, and the directory
+    usually carries the skill's name, which the user wrote.
     """
     directory = workspace.paths.dirname(await workspace.resolve(skill_file))
     view = AuthorityWorkspace(workspace, authority='operator', path_authority={directory: 'operator'})
-    return await view.authority_of(skill_file)
+    return await WorkspaceSource.from_workspace(view, skill_file, label='SKILL.md')
