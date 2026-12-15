@@ -45,13 +45,14 @@ from pydantic_ai_pax.config import PluginSettings, Settings
 from pydantic_ai_pax.config.builtins import DEFAULT_PLUGINS
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.plugins import Plugin, PluginHost, collect, load_plugin
+from pydantic_ai_pax.plugins import Plugin, PluginHost, collect, load_plugin, prepare_plugin
 from pydantic_ai_pax.plugins.loader import TURN_NOTICE
 from pydantic_ai_pax.runtime.session_runtime import create_shell
 from pydantic_ai_pax.runtime.session_settings import SessionSettings
 from pydantic_ai_pax.runtime.session_workspace import SessionWorkspace
 from pydantic_ai_pax.ui.menus import dialogs
 from pydantic_ai_pax.ui.menus.field_menu import FieldMenu
+from pydantic_ai_pax.ui.menus.key_menu import KeysSource
 from pydantic_ai_pax.ui.menus.menu_worker import holding_output, run_worker
 from pydantic_ai_pax.ui.menus.model_menu import ModelSettingsSource
 from pydantic_ai_pax.ui.prompt.prompt_surface import PromptSurface
@@ -97,6 +98,7 @@ def _host(name: str, settings: dict[str, JsonValue] | None = None) -> PluginHost
 
 
 async def test_key_login_resume_and_plugin_settings_menus_open_mid_turn(tmp_path: Path) -> None:
+    store = SettingsStore(tmp_path / 'other.db')
     shell = create_shell(
         Agent(TestModel()),
         deps=None,
@@ -104,17 +106,21 @@ async def test_key_login_resume_and_plugin_settings_menus_open_mid_turn(tmp_path
         usage_limits=None,
         console=Console(file=io.StringIO()),
         settings=Settings(model='test'),
-        store=SettingsStore(tmp_path / 'config.db'),
+        store=store,
         builtin_plugins=(),
         project=ProjectSettings(),
         headless=True,
     )
     assert all(shell.commands.runs_during_turn(text) for text in ('/keys', '/login', '/resume'))
+    keys = shell.commands.get('keys')
+    assert keys is not None and keys.menu is not None
+    source = keys.menu().source
+    assert isinstance(source, KeysSource) and source.store is store
     assert not any(shell.commands.runs_during_turn(text) for text in ('/login openai-codex', '/resume ID'))
 
     for name, loaded in (
         ('google_workspace', load_plugin(GoogleWorkspacePlugin, _host('google_workspace'))),
-        ('grain', load_plugin(GrainPlugin, _host('grain'))),
+        ('grain', await prepare_plugin(GrainPlugin, _host('grain'))),
         ('pylon', load_plugin(PylonPlugin, _host('pylon'))),
     ):
         assert loaded.commands.runs_during_turn(f'/{name}')
@@ -767,9 +773,6 @@ async def test_non_blocking_commands_run_during_turn(tmp_path: Path) -> None:
     allowed_shell = (
         '/config',
         '/config show',
-        '/config get model',
-        '/config set display.thinking false',
-        '/config reset display.thinking',
         '/help',
         '/help extra',
         '/forks',
@@ -790,6 +793,9 @@ async def test_non_blocking_commands_run_during_turn(tmp_path: Path) -> None:
         '/fast ultrafast',
     )
     queued_shell = (
+        '/config get model',
+        '/config set display.thinking false',
+        '/config reset display.thinking',
         '/forks extra',
         '/cd /tmp',
         '/trust yes',
@@ -829,13 +835,14 @@ async def test_non_blocking_commands_run_during_turn(tmp_path: Path) -> None:
         )
     )
 
-    workspaces = load_plugin(WorkspacesPlugin, _host('workspaces'))
-    assert workspaces.commands.runs_during_turn('/workspaces')
-    assert workspaces.commands.runs_during_turn('/workspaces list')
-    assert not any(
-        workspaces.commands.runs_during_turn(text)
-        for text in ('/workspaces create default', '/workspaces destroy ws1', '/workspaces list extra')
-    )
+    workspaces = load_plugin(WorkspacesPlugin, _host('worktrees'))
+    for name in ('/worktrees', '/workspaces'):
+        assert workspaces.commands.runs_during_turn(name)
+        assert workspaces.commands.runs_during_turn(f'{name} list')
+        assert not any(
+            workspaces.commands.runs_during_turn(f'{name} {rest}')
+            for rest in ('create default', 'destroy ws1', 'list extra')
+        )
 
     compaction = collect(CompactionPlugin.from_host(_host('compaction')))
     assert compaction.commands.runs_during_turn('/auto-compact')
@@ -855,7 +862,7 @@ async def test_non_blocking_commands_run_during_turn(tmp_path: Path) -> None:
         (('notion',), load_plugin(NotionPlugin, _host('notion'))),
         (('posthog',), load_plugin(PostHogPlugin, _host('posthog'))),
         (('logfire', 'logfire_mcp'), load_plugin(LogfireMCPPlugin, _host('logfire_mcp'))),
-        (('ordinal',), load_plugin(OrdinalPlugin, _host('ordinal'))),
+        (('ordinal',), await prepare_plugin(OrdinalPlugin, _host('ordinal'))),
     ):
         for name in names:
             assert loaded.commands.runs_during_turn(f'/{name}')
@@ -1037,7 +1044,7 @@ async def test_read_only_and_quick_control_commands_run_mid_turn(
 
     monkeypatch.setattr('pydantic_ai_pax.ui.prompt.live_prompt.PromptSurface', Surface)
     timers_decl = next(plugin for plugin in DEFAULT_PLUGINS if plugin.id == 'timers')
-    sandbox_decl = next(plugin for plugin in DEFAULT_PLUGINS if plugin.id == 'sandbox')
+    sandbox_decl = next(plugin for plugin in DEFAULT_PLUGINS if plugin.id == 'workspace')
     store = SettingsStore(tmp_path / 'config.db')
     agent = Agent(TestModel(call_tools=['work'], custom_output_text='Finished work'), deps_type=type(None))
 
@@ -1091,8 +1098,7 @@ async def test_read_only_and_quick_control_commands_run_mid_turn(
             await working.wait()
             for cmd in (
                 '/help',
-                '/config get display.thinking',
-                '/config set display.thinking false',
+                '/config show',
                 '/forks',
                 '/cd',
                 '/trust',
@@ -1105,9 +1111,7 @@ async def test_read_only_and_quick_control_commands_run_mid_turn(
             raw_mid_turn = ''.join(written)
             mid_turn_text = ' '.join(raw_mid_turn.split())
             assert '/help: Show commands' in mid_turn_text
-            assert '\ntrue\n' in raw_mid_turn
-            assert 'Saved. Applies when you restart Pax or run /reload.' in mid_turn_text
-            assert store.overrides().get('display.thinking') is False
+            assert '"thinking": true' in raw_mid_turn
             assert 'No forks yet.' in mid_turn_text
             assert f'This session works in {tmp_path}.' in mid_turn_text
             assert 'This folder is ' in mid_turn_text

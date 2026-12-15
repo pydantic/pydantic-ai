@@ -85,7 +85,7 @@ export interface Dialog {
 /** A tool call `/permissions` holds until the user approves it. */
 export interface ApprovalInfo {
   tool: string
-  action: 'command' | 'write' | 'tool'
+  action: 'command' | 'write' | 'tool' | (string & {})
   /** The command, the path the call writes, or the tool call and its arguments. */
   subject: string
   /** Why the session's permission mode asks. */
@@ -267,7 +267,7 @@ export type ChatMessage =
 /** The orchestrator chat: sent on connect, as a turn starts, and when it starts over. */
 export interface OrchestratorState {
   type: 'orchestrator_state'
-  /** Whether the `workspaces` plugin is on; the orchestrator runs only then. */
+  /** Whether the `worktrees` plugin is on; the orchestrator runs only then. */
   enabled: boolean
   running: boolean
   /** The model its next turn runs on: the saved default a new session starts with, not a session's own choice. */
@@ -289,6 +289,8 @@ export interface LiveEntry {
   busy: boolean
   title: string | null
   workspace: string
+  /** The terminal's, the launch, the default, or one a page shows: archiving or deleting it is refused while idle. */
+  kept: boolean
 }
 
 /** A prompt can steer the running turn; a `/command` or `!` shell line, queued from the terminal, cannot. */
