@@ -272,9 +272,11 @@ async def test_overlapping_plan_calls_of_a_run_recorded_before_the_patch_keep_th
     Not a VCR test: it pins what the durable engine records and replays; the model is a `FunctionModel`.
     """
     real_patched = workflow.patched
-    monkeypatch.setattr(
-        workflow, 'patched', lambda patch_id: patch_id != SEQUENTIAL_PLAN_TOOLS_PATCH and real_patched(patch_id)
-    )
+
+    def patched(patch_id: str) -> bool:
+        return patch_id != SEQUENTIAL_PLAN_TOOLS_PATCH and real_patched(patch_id)
+
+    monkeypatch.setattr(workflow, 'patched', patched)
     output, history = await _run_two_adds('parallel')
 
     assert [batch for batch in _scheduled_together(history) if len(batch) > 1] == [

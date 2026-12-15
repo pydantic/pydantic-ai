@@ -226,7 +226,7 @@ class Planning(AbstractCapability[AgentDepsT]):
         if not self._sequential_plan_tools:
             run_state = ctx._run_state  # pyright: ignore[reportPrivateUsage]
             assert run_state is not None, 'a run has its capability state'
-            run_state.last_writer_wins(self, Planning._run_plan)  # pyright: ignore[reportPrivateUsage]
+            run_state.last_writer_wins(self, Planning._run_plan)
 
     def sequential_plan_tools(self, ctx: RunContext[AgentDepsT]) -> bool:
         """Whether the run's plan tools, with the plan in its capability state, run one call at a time.
