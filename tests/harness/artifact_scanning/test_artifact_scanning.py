@@ -97,6 +97,8 @@ BENIGN = [
 
 
 class TestArtifactScanner:
+    """Unit tests, not VCR: the scanner is a local text function with no provider request to record."""
+
     @pytest.mark.parametrize(('content', 'pattern'), MALICIOUS)
     def test_flags_attack_patterns(self, content: str, pattern: str) -> None:
         result = ArtifactScanner().scan(content, source='fixture')

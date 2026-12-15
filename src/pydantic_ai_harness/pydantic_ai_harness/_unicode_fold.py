@@ -41,8 +41,9 @@ def check_max_added_chars(max_added_chars: int) -> None:
 def adds_past(text: str, max_added_chars: int) -> bool:
     """Whether NFKC adds more than `max_added_chars` characters to `text`, normalizing no further than that.
 
-    The NFKC form is measured in 4,096-character slices. Characters cannot compose across a slice edge, so the
-    count can come out a little high; never low.
+    The NFKC form is measured in 4,096-character slices. It stops early only once the rest of the text could not
+    take the excess back: each composition removes at most one of its characters. Characters cannot compose
+    across a slice edge, so the count can come out high by one per edge; never low.
     """
     if text.isascii():
         return False
@@ -50,9 +51,9 @@ def adds_past(text: str, max_added_chars: int) -> bool:
     for start in range(0, len(text), 4096):
         piece = text[start : start + 4096]
         added += len(unicodedata.normalize('NFKC', piece)) - len(piece)
-        if added > max_added_chars:
+        if added - (len(text) - start - len(piece)) > max_added_chars:
             return True
-    return False
+    return added > max_added_chars
 
 
 def fold(text: str) -> str:

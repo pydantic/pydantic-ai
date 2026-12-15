@@ -317,8 +317,10 @@ def _spans(
 _Compiled = tuple[tuple[str, re.Pattern[str], Callable[[str], bool] | None], ...]
 
 
-def _too_long(max_added_chars: int) -> GuardrailResult:
-    return GuardrailResult.block(f'Text NFKC lengthens by over {max_added_chars:,} characters is not scanned.')
+def _unscanned(max_added_chars: int) -> GuardrailResult:
+    return GuardrailResult.block(
+        f'Not scanned: NFKC normalization would add over {max_added_chars:,} characters to this text.'
+    )
 
 
 def _redact_once(
@@ -377,7 +379,7 @@ def _redactor(compiled: _Compiled, placeholder: str, max_added_chars: int) -> Te
     def detect(text: object) -> GuardrailResult:
         text = cleaned = _require_text(text)
         if adds_past(text, max_added_chars):
-            return _too_long(max_added_chars)
+            return _unscanned(max_added_chars)
         opaque: list[tuple[int, int]] = []
         for _ in compiled:
             redacted, opaque = _redact_once(cleaned, compiled, placeholder, opaque)
@@ -507,7 +509,7 @@ def blocked_keywords(
     def detect(text: object) -> GuardrailResult:
         text = _require_text(text)
         if adds_past(text, max_added_chars):
-            return _too_long(max_added_chars)
+            return _unscanned(max_added_chars)
         folded = fold(text)
         match = _first_match(raw, text) or _first_match(changed_terms if folded == text else folded_terms, folded)
         return (

@@ -138,5 +138,6 @@ Scanning an artifact that nothing flags emits nothing. `ArtifactScanner.scan` ca
 ArtifactScanner(
     threats: Collection[ArtifactThreat] = ...,  # every built-in threat
     extra_patterns: Mapping[str, str] = {},
+    max_added_chars: int = 1_000_000,
 )
 ```

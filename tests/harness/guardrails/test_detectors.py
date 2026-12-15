@@ -650,15 +650,18 @@ class TestUnicodeEvasion:
         assert redact_personal_data('mail ann\u200b@example.com').replacement == 'mail [redacted:email]'
 
 
-class TestMaxChars:
-    """Text NFKC lengthens by over `max_added_chars` is blocked before any pattern runs; other text is scanned."""
+class TestMaxAddedChars:
+    """Text NFKC lengthens by over `max_added_chars` is blocked before any pattern runs; other text is scanned.
+
+    Unit tests, not VCR: the detectors are local text functions with no provider request to record.
+    """
 
     @pytest.mark.parametrize(
         'factory', [secret_data, personal_data, partial(blocked_keywords, ['x'])], ids=['secret', 'pii', 'keywords']
     )
     def test_only_text_lengthened_past_the_bound_is_blocked(self, factory: Callable[..., TextDetector]):
         detector = factory(max_added_chars=18)
-        blocked = GuardrailResult.block('Text NFKC lengthens by over 18 characters is not scanned.')
+        blocked = GuardrailResult.block('Not scanned: NFKC normalization would add over 18 characters to this text.')
 
         assert detector('a' * 10_000 + '\u2026' * 9) == GuardrailResult.allow()
         assert detector('\u4e00' * 10_000) == GuardrailResult.allow()
@@ -666,6 +669,10 @@ class TestMaxChars:
         assert detector('\ufdfa\ufdfa') == blocked
         with pytest.raises(UserError, match='max_added_chars must be positive, got 0'):
             factory(max_added_chars=0)
+
+    def test_growth_a_later_contraction_cancels_is_not_blocked(self):
+        """Each `e` and combining acute compose to one character, taking back what the ellipses added."""
+        assert secret_data(max_added_chars=1000)('\u2026' * 4096 + 'e\u0301' * 8192) == GuardrailResult.allow()
 
     def test_the_nfkc_form_is_summed_over_slices(self):
         text = '\ufdfa' * 5000
