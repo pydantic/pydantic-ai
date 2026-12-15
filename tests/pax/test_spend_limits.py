@@ -176,6 +176,20 @@ async def test_a_conversation_budget_spans_turns_and_a_new_conversation_starts_f
     assert footer(plugin) == 'spend: conversation $0.0101/$0.0200'
 
 
+async def test_a_conversation_reopened_in_a_new_live_session_counts_from_zero() -> None:
+    """Counters belong to one live session, so reopening a conversation after an idle close starts its count again."""
+    assert SpendLimitsPlugin.scope == 'session'
+    session = Session(agent(), deps=None)
+    budgets: list[JsonValue] = [{'usd': '1', 'window': 'conversation'}]
+    first = make_plugin(session, budgets=budgets)
+    await turn(first, session, 'one')
+    assert footer(first) == 'spend: conversation $0.0101/$1.0000'
+    reopened = make_plugin(session, budgets=budgets)
+    assert footer(reopened) == 'spend: conversation $0.0000/$1.0000'
+    await turn(reopened, session, 'two')
+    assert footer(reopened) == 'spend: conversation $0.0101/$1.0000'
+
+
 async def test_unpriced_responses_are_marked_not_silently_zero() -> None:
     session = Session(agent(model_name=None), deps=None)
     budgets: list[JsonValue] = [{'usd': '1', 'window': 'run'}, {'tokens': 5000, 'window': 'conversation'}]

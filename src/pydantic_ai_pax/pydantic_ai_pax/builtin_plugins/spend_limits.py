@@ -172,7 +172,8 @@ def settings_source(host: PluginHost[None]) -> ModelFieldSource[SpendLimitsSetti
 class SpendLimitsPlugin(Plugin[SpendLimitsSettings]):
     """Harness `SpendLimits` over the saved budgets, and their totals in the status row.
 
-    Counters live as long as the plugin: changing its settings or reloading it starts them again.
+    Counters live as long as the plugin, one per live session: changing its settings, reloading it, or reopening the
+    conversation in a new live session starts them again.
     """
 
     def __init__(self, host: PluginHost[None], settings: SpendLimitsSettings) -> None:

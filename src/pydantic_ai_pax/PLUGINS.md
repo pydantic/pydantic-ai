@@ -3148,8 +3148,9 @@ keep every request under one budget.
 
 A budget with neither ceiling only counts. `day`, `month` and `total` windows are refused when you
 save them: Pax keeps the counters in memory, so their counts would start again from zero whenever
-Pax restarts. For the same reason a `conversation` total covers what this Pax process spent on the
-conversation: resuming it after a restart, or changing these settings, starts its count again.
+Pax restarts. For the same reason a `conversation` total covers what this live session spent on the
+conversation: resuming it after a restart or after its session closed idle (an hour with no
+activity), or changing these settings, starts its count again.
 Harness's own checks run when you save, too, so two `usd` ceilings on one counter are refused with
 the reason.
 
