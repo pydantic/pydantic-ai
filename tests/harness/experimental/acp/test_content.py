@@ -120,7 +120,10 @@ def test_mixed_blocks_preserve_order() -> None:
     ],
 )
 def test_v2_diff_patch_names_paths_relative_to_cwd_only(path: str, header: str | None) -> None:
-    """A git patch is labelled relative to the session `cwd`; an edit outside it keeps its real path and no patch."""
+    """A git patch is labelled relative to the session `cwd`; an edit outside it keeps its real path and no patch.
+
+    Not a VCR test: this checks local diff-patch formatting and sends no model request.
+    """
     [diff] = v1_presentation_to_v2_content(
         [schema.FileEditToolCallContent(type='diff', path=path, old_text='a\n', new_text='b\n')], '/home/me/proj'
     )

@@ -1,4 +1,8 @@
-"""Tests for ACP v2 (`PydanticAIACPv2Agent`) and dual-stack v1/v2 routing (`create_acp_router`)."""
+"""Tests for ACP v2 (`PydanticAIACPv2Agent`) and dual-stack v1/v2 routing (`create_acp_router`).
+
+Not VCR tests: `FunctionModel` and `TestModel` drive the runs, and what is pinned is the adapter's ACP wire
+behavior and session state, with no provider request to record.
+"""
 
 from __future__ import annotations
 
