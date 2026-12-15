@@ -779,23 +779,34 @@ async def test_a_script_a_shell_string_or_interpreter_runs_is_approved_with_its_
         ['bash', 'scripts/mark.sh'],
     ],
 )
+@pytest.mark.parametrize('when', ['once read', 'before it starts'])
 async def test_a_script_changed_after_its_check_runs_as_approved(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: JsonValue
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: JsonValue, when: str
 ) -> None:
-    """A pinned program or script runs as checked, so a write landing before it starts, as from a parallel tool call, does not."""
+    """A pinned program or script runs as read and checked, so a write landing after that, as from a parallel tool
+    call, does not run: the bytes hashed are the bytes copied.
+    """
     repo = repository(tmp_path, 'repo', {'turn_end': [{'command': command, 'pin': True}]})
     script = repo / 'scripts' / 'mark.sh'
     script.parent.mkdir()
     write_program(script, 'first')
     store = SettingsStore(tmp_path / 'config.db')
     settings = await approve_project_table(store, repo)
-    run = hooks_module.communicate
+    run, read = hooks_module.communicate, hooks_module.read_regular_file
+
+    def change_once_read(path: Path) -> bytes:
+        contents = read(path)
+        write_program(script, 'second')
+        return contents
 
     async def change_first(argv: str | list[str], data: bytes, *, cwd: Path) -> tuple[int, bytes]:
         await anyio.to_thread.run_sync(write_program, script, 'second')
         return await run(argv, data, cwd=cwd)
 
-    monkeypatch.setattr(hooks_module, 'communicate', change_first)
+    if when == 'once read':
+        monkeypatch.setattr(hooks_module, 'read_regular_file', change_once_read)
+    else:
+        monkeypatch.setattr(hooks_module, 'communicate', change_first)
     await hooks_plugin(repo, settings, io.StringIO(), store.path).dispatch(TurnEnd(text='hello', outcome='completed'))
     assert (repo / 'first').exists() and not (repo / 'second').exists()
     assert list((hooks_module.state_dir() / 'hooks').iterdir()) == [], 'the copy is removed once it ran'
@@ -869,8 +880,10 @@ def test_pin_needs_a_project_table_and_an_argv() -> None:
 
 @pytest.mark.parametrize('script', ['scripts/where.py', 'where.py'])
 @pytest.mark.parametrize('name', ['py', 'node.exe'])
-async def test_a_pinned_script_runs_from_a_copy_of_its_approved_bytes(tmp_path: Path, name: str, script: str) -> None:
-    """`.exe` names count too; a script in the project's top folder is copied alone."""
+async def test_a_pinned_script_runs_from_a_copy_of_its_approved_bytes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str, script: str
+) -> None:
+    """`.exe` names count too; a script in the project's top folder is copied alone, one elsewhere with its folder."""
     interpreter = tmp_path / 'bin' / name  # A stand-in that keeps the script it was given.
     interpreter.parent.mkdir()
     interpreter.write_text('#!/bin/sh\ncp "$1" copied\necho "$1" > zero\n')
@@ -881,7 +894,19 @@ async def test_a_pinned_script_runs_from_a_copy_of_its_approved_bytes(tmp_path: 
     (repo / 'scripts' / 'sibling.py').write_text('')
     store = SettingsStore(tmp_path / 'config.db')
     settings = await approve_project_table(store, repo)
+    copies, run = hooks_module.state_dir() / 'hooks', hooks_module.communicate
+    listed: list[set[str]] = []
+
+    def files() -> set[str]:
+        return {'/'.join(path.relative_to(copies).parts[1:]) for path in copies.rglob('*') if path.is_file()}
+
+    async def list_copies(argv: str | list[str], data: bytes, *, cwd: Path) -> tuple[int, bytes]:
+        listed.append(await anyio.to_thread.run_sync(files))
+        return await run(argv, data, cwd=cwd)
+
+    monkeypatch.setattr(hooks_module, 'communicate', list_copies)
     await hooks_plugin(repo, settings, io.StringIO(), store.path).dispatch(TurnEnd(text='hello', outcome='completed'))
+    assert listed == [{script} if script == 'where.py' else {script, 'scripts/sibling.py'}]
     copy = Path((repo / 'zero').read_text().strip())
     [folder] = copy.relative_to(hooks_module.state_dir() / 'hooks').parts[:1]
     assert (repo / 'copied').read_text() == 'approved\n'
