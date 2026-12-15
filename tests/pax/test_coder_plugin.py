@@ -599,6 +599,9 @@ async def test_instructions_are_edited_over_several_lines() -> None:
     assert await edit(ScriptedDialogs([Back()])) == []
     assert await edit(ScriptedDialogs([Type(text='')])) == ['Reset Instructions.']
     assert host.settings(CoderSettings).instructions is None
+    fresh = ScriptedDialogs([Type(text='Be brief.')])
+    assert await edit(fresh) == ['Saved Instructions.']
+    assert fresh.asked[0].initial == '', 'unset instructions open an empty editor'
 
 
 async def test_another_factory_under_the_coder_id_gets_no_built_in_defaults(tmp_path: Path) -> None:
