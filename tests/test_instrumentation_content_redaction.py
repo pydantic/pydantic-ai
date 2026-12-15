@@ -2397,7 +2397,7 @@ def _relay_result_span_text(relayed: ToolReturn[str], *, capabilities: Sequence[
         return ModelResponse(parts=[TextPart('done')])
 
     all_capabilities: list[AbstractCapability[None]] = [*capabilities, Instrumentation(settings=settings)]
-    Agent(FunctionModel(respond), tools=[relay], capabilities=all_capabilities).run_sync('go')
+    Agent(FunctionModel(respond), deps_type=type(None), tools=[relay], capabilities=all_capabilities).run_sync('go')
     tool_span = next(span for span in exporter.get_finished_spans() if span.name == 'execute_tool relay')
     assert tool_span.attributes is not None
     recorded = tool_span.attributes['gen_ai.tool.call.result']
