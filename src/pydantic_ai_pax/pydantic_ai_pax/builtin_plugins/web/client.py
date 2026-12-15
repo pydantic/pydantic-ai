@@ -10,7 +10,6 @@ The token goes in a header for API calls and in the WebSocket's query, with the 
 the `Host` and `Origin`, as `app.Guard` requires. Nothing here prints or logs it.
 """
 
-from collections import deque
 from collections.abc import AsyncGenerator, AsyncIterator, Collection, Sequence
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass
@@ -222,7 +221,7 @@ class SessionView:
         self.dialogs: dict[str, Dialog] = {}
         self.last_turn: TurnEnded | None = None
         """How the last turn ended, and what it used."""
-        self.notices: deque[Notice] = deque(maxlen=NOTICES)
+        self.notices: list[Notice] = []
         """The latest `/command` results and other lines, oldest first."""
         self.closed = False
         self._log = ItemLog()
@@ -280,6 +279,7 @@ class SessionView:
                 self.dialogs.pop(message.id, None)
             case Notice():
                 self.notices.append(message)
+                del self.notices[:-NOTICES]
             case PluginsChanged():
                 self._dequeue(command=True)  # The page hears this once every command ends.
             case TitleChanged():
