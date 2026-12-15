@@ -98,7 +98,7 @@ class CallCounter(AbstractCapability[None]):
 
 async def test_state_is_typed_and_counts_within_a_run() -> None:
     counter = CallCounter()
-    agent = Agent(FunctionModel(_calls('ping', 3)), capabilities=[counter])
+    agent = Agent(FunctionModel(_calls('ping', 3)), capabilities=[counter], deps_type=type(None))
 
     @agent.tool_plain
     def ping() -> str:
@@ -122,7 +122,7 @@ async def test_concurrent_runs_of_one_agent_have_their_own_state() -> None:
         times = {'short': 2, 'long': 5}[str(prompt.content)]
         return _calls('ping', times)(messages, info)
 
-    agent = Agent(FunctionModel(model_fn), capabilities=[counter])
+    agent = Agent(FunctionModel(model_fn), capabilities=[counter], deps_type=type(None))
 
     @agent.tool_plain
     async def ping() -> str:
@@ -194,7 +194,7 @@ async def test_activation_state_starts_fresh_when_a_capability_is_loaded_again()
         description='A group.',
         defer_loading=True,
     )
-    agent = Agent(FunctionModel(_loads(log, 'group', 'group')), capabilities=[group])
+    agent = Agent(FunctionModel(_loads(log, 'group', 'group')), capabilities=[group], deps_type=type(None))
 
     await agent.run('hi')
 
@@ -218,7 +218,11 @@ async def test_activation_state_starts_fresh_when_a_capability_is_loaded_again()
 
 async def test_a_wrapped_capability_drops_its_activation_state_when_the_wrapper_deactivates() -> None:
     log: list[str] = []
-    agent = Agent(FunctionModel(_loads(log)), capabilities=[WrapperCapability(wrapped=Tally(log=log, id='inner'))])
+    agent = Agent(
+        FunctionModel(_loads(log)),
+        capabilities=[WrapperCapability(wrapped=Tally(log=log, id='inner'))],
+        deps_type=type(None),
+    )
 
     await agent.run('hi')
 
@@ -268,7 +272,7 @@ class Copying(AbstractCapability[None]):
 
 
 async def test_a_for_run_copy_and_the_instance_it_was_made_from_share_state() -> None:
-    agent = Agent(FunctionModel(_calls('requests_seen', 2)), capabilities=[Copying()])
+    agent = Agent(FunctionModel(_calls('requests_seen', 2)), capabilities=[Copying()], deps_type=type(None))
 
     result = await agent.run('hi')
 
@@ -304,7 +308,7 @@ class Registered(AbstractCapability[None]):
 
 async def test_reading_state_through_an_instance_registered_twice_raises_while_two_copies_are_live() -> None:
     registered = Registered()
-    agent = Agent(FunctionModel(_calls('by_original', 1)), capabilities=[registered, registered])
+    agent = Agent(FunctionModel(_calls('by_original', 1)), capabilities=[registered, registered], deps_type=type(None))
 
     @agent.tool
     def by_original(ctx: RunContext[None]) -> str:
@@ -319,7 +323,7 @@ async def test_reading_state_through_an_instance_registered_twice_raises_while_t
 
 async def test_each_copy_of_an_instance_registered_twice_reads_its_own_state() -> None:
     registered = Registered()
-    agent = Agent(FunctionModel(_calls('ping', 1)), capabilities=[registered, registered])
+    agent = Agent(FunctionModel(_calls('ping', 1)), capabilities=[registered, registered], deps_type=type(None))
 
     @agent.tool_plain
     def ping() -> str:
@@ -339,7 +343,11 @@ async def test_a_per_step_capability_copied_again_on_a_later_step_keeps_one_live
         # Dropped on the second step and returned again on the third, so `for_run` copies it twice.
         return None if ctx.run_step == 1 else registered
 
-    agent = Agent(FunctionModel(_calls('ping', 3)), capabilities=[DynamicCapability[None](factory, per_run_step=True)])
+    agent = Agent(
+        FunctionModel(_calls('ping', 3)),
+        capabilities=[DynamicCapability[None](factory, per_run_step=True)],
+        deps_type=type(None),
+    )
 
     @agent.tool
     def ping(ctx: RunContext[None]) -> str:
@@ -352,6 +360,34 @@ async def test_a_per_step_capability_copied_again_on_a_later_step_keeps_one_live
     await agent.run('hi')
 
     # No call raised for two live copies: only one exists at a time.
+    assert len(seen_by_tool) == 3
+
+
+async def test_a_per_step_wrapper_copied_again_on_a_later_step_keeps_one_live_copy_of_what_it_wraps() -> None:
+    registered = Registered(id='registered', description='Counts requests.', defer_loading=True)
+    wrapper = WrapperCapability[None](wrapped=registered)
+    seen_by_tool: list[int] = []
+
+    def factory(ctx: RunContext[None]) -> AbstractCapability[None] | None:
+        # The wrapper is dropped on the second step and returned again on the third, so what it wraps is copied twice.
+        return None if ctx.run_step == 1 else wrapper
+
+    agent = Agent(
+        FunctionModel(_calls('ping', 3)),
+        capabilities=[DynamicCapability[None](factory, per_run_step=True)],
+        deps_type=type(None),
+    )
+
+    @agent.tool
+    def ping(ctx: RunContext[None]) -> str:
+        requests = registered.requests(ctx)
+        requests.seen += 1
+        seen_by_tool.append(requests.seen)
+        return 'pong'
+
+    await agent.run('hi')
+
+    # No call raised for two live copies: the dropped wrapper's copy of `registered` was retired with it.
     assert len(seen_by_tool) == 3
 
 
@@ -372,7 +408,7 @@ async def test_reading_state_after_the_run_ended_raises() -> None:
             contexts.append(ctx)
 
     keeper = Keeper()
-    await Agent(TestModel(), capabilities=[keeper]).run('hi')
+    await Agent(TestModel(), capabilities=[keeper], deps_type=type(None)).run('hi')
 
     with pytest.raises(UserError, match=r'`CallCounter.counts` is only available during an agent run, and this run'):
         keeper.counts(contexts[0])
@@ -474,7 +510,7 @@ async def test_a_tool_call_changes_copy_state_on_its_own_copy() -> None:
     notebook = Capturing()
     seen_by_tool: list[list[str]] = []
     seen_by_run_during_call: list[list[str]] = []
-    agent = Agent(FunctionModel(_calls('write', 2)), capabilities=[notebook])
+    agent = Agent(FunctionModel(_calls('write', 2)), capabilities=[notebook], deps_type=type(None))
 
     @agent.tool
     async def write(ctx: RunContext[None]) -> str:
@@ -495,7 +531,7 @@ async def test_a_tool_call_changes_copy_state_on_its_own_copy() -> None:
 
 async def test_parallel_tool_calls_changing_the_same_copy_state_raise() -> None:
     notebook = Notebook()
-    agent = Agent(FunctionModel(_in_parallel('first', 'second')), capabilities=[notebook])
+    agent = Agent(FunctionModel(_in_parallel('first', 'second')), capabilities=[notebook], deps_type=type(None))
     all_started = _AllStarted(2)
 
     @agent.tool
@@ -519,7 +555,11 @@ async def test_parallel_tool_calls_changing_the_same_copy_state_raise() -> None:
 async def test_parallel_tool_calls_changing_different_states_or_only_reading_dont_conflict() -> None:
     notebook = Notebook()
     read: list[list[str]] = []
-    agent = Agent(FunctionModel(_in_parallel('page', 'margin', 'look', 'tally', 'tally')), capabilities=[notebook])
+    agent = Agent(
+        FunctionModel(_in_parallel('page', 'margin', 'look', 'tally', 'tally')),
+        capabilities=[notebook],
+        deps_type=type(None),
+    )
     all_started = _AllStarted(5)
 
     @agent.tool
@@ -580,7 +620,7 @@ async def test_parallel_sync_tools_reading_state_first_get_one_value() -> None:
             return result
 
     quota = Quota()
-    agent = Agent(FunctionModel(_in_parallel('first', 'second')), capabilities=[quota])
+    agent = Agent(FunctionModel(_in_parallel('first', 'second')), capabilities=[quota], deps_type=type(None))
 
     def take(ctx: RunContext[None], name: str) -> str:
         quota.allowance(ctx).append(name)
@@ -628,7 +668,7 @@ def test_copy_state_needs_a_value_pydantic_can_serialize() -> None:
 
 async def test_copy_state_of_two_capabilities_of_one_class_needs_distinct_ids() -> None:
     def build(*notebooks: Notebook) -> Agent[None, str]:
-        agent = Agent(FunctionModel(_calls('write', 1)), capabilities=list(notebooks))
+        agent = Agent(FunctionModel(_calls('write', 1)), capabilities=list(notebooks), deps_type=type(None))
 
         @agent.tool
         async def write(ctx: RunContext[None]) -> str:

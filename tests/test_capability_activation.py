@@ -159,6 +159,7 @@ async def test_an_always_on_capability_activates_at_the_start_and_deactivates_at
     agent = Agent(
         FunctionModel(_answers(log)),
         capabilities=[Audited(log=log, id='audit')],
+        deps_type=type(None),
     )
 
     await agent.run('hi')
@@ -178,7 +179,9 @@ async def test_an_always_on_capability_activates_at_the_start_and_deactivates_at
 
 async def test_a_deferred_capability_that_is_never_loaded_is_never_activated() -> None:
     log: list[str] = []
-    agent = Agent(FunctionModel(_answers(log)), capabilities=[_recorder('billing', log, deferred=True)])
+    agent = Agent(
+        FunctionModel(_answers(log)), capabilities=[_recorder('billing', log, deferred=True)], deps_type=type(None)
+    )
 
     await agent.run('hi')
 
@@ -187,7 +190,11 @@ async def test_a_deferred_capability_that_is_never_loaded_is_never_activated() -
 
 async def test_a_capability_the_model_loads_activates_at_the_load_and_deactivates_at_the_end() -> None:
     log: list[str] = []
-    agent = Agent(FunctionModel(_loads(log, 'billing')), capabilities=[_recorder('billing', log, deferred=True)])
+    agent = Agent(
+        FunctionModel(_loads(log, 'billing')),
+        capabilities=[_recorder('billing', log, deferred=True)],
+        deps_type=type(None),
+    )
 
     result = await agent.run('hi')
 
@@ -228,7 +235,9 @@ async def test_a_capability_loaded_from_code_activates_before_the_request_that_f
             return ModelResponse(parts=[ToolCallPart('open_case', {})])
         return ModelResponse(parts=[TextPart('done')])
 
-    agent = Agent(FunctionModel(model_fn), capabilities=[_recorder('billing', log, deferred=True), hooks])
+    agent = Agent(
+        FunctionModel(model_fn), capabilities=[_recorder('billing', log, deferred=True), hooks], deps_type=type(None)
+    )
 
     @agent.tool
     def open_case(ctx: RunContext[None]) -> str:
@@ -271,10 +280,12 @@ async def test_a_capability_loaded_from_code_activates_before_the_request_that_f
 async def test_a_capability_loaded_in_the_history_a_run_resumes_from_activates_at_its_start() -> None:
     log: list[str] = []
     capability = _recorder('billing', log, deferred=True)
-    first = await Agent(FunctionModel(_loads(log, 'billing')), capabilities=[capability]).run('hi')
+    first = await Agent(FunctionModel(_loads(log, 'billing')), capabilities=[capability], deps_type=type(None)).run(
+        'hi'
+    )
     log.clear()
 
-    await Agent(FunctionModel(_answers(log)), capabilities=[capability]).run(
+    await Agent(FunctionModel(_answers(log)), capabilities=[capability], deps_type=type(None)).run(
         'again', message_history=first.all_messages()
     )
 
@@ -299,6 +310,7 @@ async def test_capabilities_deactivate_in_reverse_order_of_activation() -> None:
             _recorder('late', log, deferred=True, with_toolset=False),
             _recorder('second', log, with_toolset=False),
         ],
+        deps_type=type(None),
     )
 
     await agent.run('hi')
@@ -323,7 +335,7 @@ async def test_a_deferred_group_activates_and_deactivates_with_its_children() ->
         description='A group.',
         defer_loading=True,
     )
-    agent = Agent(FunctionModel(_loads(log, 'group')), capabilities=[group])
+    agent = Agent(FunctionModel(_loads(log, 'group')), capabilities=[group], deps_type=type(None))
 
     await agent.run('hi')
 
@@ -345,7 +357,7 @@ async def test_a_run_that_fails_still_deactivates() -> None:
     def fails(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         raise RuntimeError('model down')
 
-    agent = Agent(FunctionModel(fails), capabilities=[_recorder('audit', log)])
+    agent = Agent(FunctionModel(fails), capabilities=[_recorder('audit', log)], deps_type=type(None))
 
     with pytest.raises(RuntimeError, match='model down'):
         await agent.run('hi')
@@ -373,6 +385,7 @@ async def test_recovering_a_failed_run_does_not_hide_a_failing_on_deactivate() -
     agent = Agent(
         FunctionModel(fails),
         capabilities=[_RecoversModelDown(), _recorder('audit', log, fail_deactivate=True)],
+        deps_type=type(None),
     )
 
     with pytest.raises(RuntimeError, match='audit cannot deactivate') as exc_info:
@@ -393,7 +406,9 @@ async def test_a_run_whose_metadata_fails_to_resolve_still_deactivates() -> None
             raise RuntimeError('metadata unavailable')
         return {}
 
-    agent = Agent(FunctionModel(_answers(log)), capabilities=[_recorder('audit', log)], metadata=metadata)
+    agent = Agent(
+        FunctionModel(_answers(log)), capabilities=[_recorder('audit', log)], metadata=metadata, deps_type=type(None)
+    )
 
     with pytest.raises(RuntimeError, match='metadata unavailable'):
         await agent.run('hi')
@@ -417,7 +432,9 @@ async def test_a_run_that_is_cancelled_deactivates_shielded_from_the_cancellatio
         await anyio.lowlevel.checkpoint()
         raise NotImplementedError  # pragma: no cover
 
-    agent = Agent(FunctionModel(cancels), capabilities=[Slow(log=log, id='audit', with_toolset=False)])
+    agent = Agent(
+        FunctionModel(cancels), capabilities=[Slow(log=log, id='audit', with_toolset=False)], deps_type=type(None)
+    )
     with scope:
         await agent.run('hi')
 
@@ -460,7 +477,7 @@ async def test_in_flight_work_stops_before_capabilities_deactivate(ending: str) 
             await anyio.lowlevel.checkpoint()
         return ModelResponse(parts=[TextPart('done')])
 
-    agent = Agent(FunctionModel(model_fn), capabilities=[Leasing(log=log, id='audit')])
+    agent = Agent(FunctionModel(model_fn), capabilities=[Leasing(log=log, id='audit')], deps_type=type(None))
 
     with scope:
         if ending == 'fails':
@@ -492,6 +509,7 @@ async def test_a_failing_on_activate_at_the_start_fails_the_run_and_deactivates_
             _recorder('first', log, with_toolset=False),
             _recorder('second', log, fail_activate=1, with_toolset=False),
         ],
+        deps_type=type(None),
     )
 
     with pytest.raises(RuntimeError, match='second cannot activate'):
@@ -503,7 +521,7 @@ async def test_a_failing_on_activate_at_the_start_fails_the_run_and_deactivates_
 async def test_a_failing_on_activate_for_a_load_by_the_model_is_a_readable_load_failure() -> None:
     log: list[str] = []
     capability = _recorder('billing', log, deferred=True, fail_activate=1)
-    agent = Agent(FunctionModel(_loads(log, 'billing')), capabilities=[capability])
+    agent = Agent(FunctionModel(_loads(log, 'billing')), capabilities=[capability], deps_type=type(None))
 
     result = await agent.run('hi')
 
@@ -523,7 +541,7 @@ async def test_a_failed_activation_of_a_group_deactivates_the_children_it_had_ac
         description='A group.',
         defer_loading=True,
     )
-    agent = Agent(FunctionModel(_loads(log, 'group')), capabilities=[group])
+    agent = Agent(FunctionModel(_loads(log, 'group')), capabilities=[group], deps_type=type(None))
 
     result = await agent.run('hi')
 
@@ -549,7 +567,7 @@ async def test_a_failing_rollback_is_raised_with_the_failed_activation() -> None
         # Loaded from code, so the failure reaches the application rather than being reported to the model.
         ctx.load_capability('group')
 
-    agent = Agent(FunctionModel(_answers(log)), capabilities=[group, hooks])
+    agent = Agent(FunctionModel(_answers(log)), capabilities=[group, hooks], deps_type=type(None))
 
     with pytest.raises(ExceptionGroup) as exc_info:
         await agent.run('hi')
@@ -567,6 +585,7 @@ async def test_every_on_deactivate_runs_and_its_failures_are_raised_afterwards()
             _recorder('second', log, with_toolset=False),
             _recorder('third', log, fail_deactivate=True, with_toolset=False),
         ],
+        deps_type=type(None),
     )
 
     with pytest.raises(ExceptionGroup) as exc_info:
@@ -579,7 +598,9 @@ async def test_every_on_deactivate_runs_and_its_failures_are_raised_afterwards()
     assert log[-3:] == ['third: deactivate', 'second: deactivate', 'first: deactivate']
 
     single = Agent(
-        FunctionModel(_answers([])), capabilities=[_recorder('only', [], fail_deactivate=True, with_toolset=False)]
+        FunctionModel(_answers([])),
+        capabilities=[_recorder('only', [], fail_deactivate=True, with_toolset=False)],
+        deps_type=type(None),
     )
     with pytest.raises(RuntimeError, match='only cannot deactivate'):
         await single.run('hi')
@@ -588,7 +609,7 @@ async def test_every_on_deactivate_runs_and_its_failures_are_raised_afterwards()
 async def test_a_load_whose_tool_listing_fails_after_activation_deactivates_it_before_exiting_its_toolsets() -> None:
     log: list[str] = []
     capability = _recorder('billing', log, deferred=True, fail_relisting=True)
-    agent = Agent(FunctionModel(_loads(log, 'billing')), capabilities=[capability])
+    agent = Agent(FunctionModel(_loads(log, 'billing')), capabilities=[capability], deps_type=type(None))
 
     result = await agent.run('hi')
 
@@ -641,6 +662,7 @@ async def test_a_failed_load_does_not_deactivate_a_sibling_load_from_the_same_re
             _Billing(log=log, id='billing', description='The billing.', defer_loading=True, fail_relisting=True),
             _Audit(log=log, id='audit', description='The audit.', defer_loading=True),
         ],
+        deps_type=type(None),
     )
 
     result = await agent.run('hi')
@@ -666,7 +688,7 @@ async def test_a_cancelled_activation_of_a_group_deactivates_the_children_it_had
     def load(ctx: RunContext[None]) -> None:
         ctx.load_capability('group')
 
-    agent = Agent(FunctionModel(_answers(log)), capabilities=[group, hooks])
+    agent = Agent(FunctionModel(_answers(log)), capabilities=[group, hooks], deps_type=type(None))
 
     with pytest.raises(anyio.get_cancelled_exc_class()):
         await agent.run('hi')
@@ -677,7 +699,7 @@ async def test_a_cancelled_activation_of_a_group_deactivates_the_children_it_had
 async def test_a_cancelled_load_by_the_model_exits_the_toolsets_it_entered() -> None:
     log: list[str] = []
     capability = _recorder('billing', log, deferred=True, cancel_activate=True)
-    agent = Agent(FunctionModel(_loads(log, 'billing')), capabilities=[capability])
+    agent = Agent(FunctionModel(_loads(log, 'billing')), capabilities=[capability], deps_type=type(None))
 
     with pytest.raises(anyio.get_cancelled_exc_class()):
         await agent.run('hi')
@@ -699,7 +721,7 @@ async def test_every_on_deactivate_callback_of_one_hooks_runs_when_one_fails() -
         log.append('second')
 
     with pytest.raises(RuntimeError, match='first failed'):
-        await Agent(FunctionModel(_answers([])), capabilities=[hooks]).run('hi')
+        await Agent(FunctionModel(_answers([])), capabilities=[hooks], deps_type=type(None)).run('hi')
 
     assert log == ['first', 'second']
 
@@ -716,7 +738,7 @@ async def test_several_failing_on_deactivate_callbacks_of_one_hooks_are_raised_t
         raise RuntimeError('second failed')
 
     with pytest.raises(ExceptionGroup) as exc_info:
-        await Agent(FunctionModel(_answers([])), capabilities=[hooks]).run('hi')
+        await Agent(FunctionModel(_answers([])), capabilities=[hooks], deps_type=type(None)).run('hi')
 
     assert sorted(str(error) for error in exc_info.value.exceptions) == ['first failed', 'second failed']
 
@@ -737,7 +759,7 @@ async def test_a_load_that_fails_and_cannot_deactivate_what_it_activated_reports
     # The model is only told the first failure's type, so capture the full error the load fails with.
     monkeypatch.setattr(_deferred_capability_loader, '_raise_load_failure', record)
     capability = _recorder('billing', log, deferred=True, fail_relisting=True, fail_deactivate=True)
-    agent = Agent(FunctionModel(_loads(log, 'billing')), capabilities=[capability])
+    agent = Agent(FunctionModel(_loads(log, 'billing')), capabilities=[capability], deps_type=type(None))
 
     result = await agent.run('hi')
 
@@ -765,6 +787,7 @@ async def test_wrappers_and_hooks_receive_the_pair() -> None:
     agent = Agent(
         FunctionModel(_answers(log)),
         capabilities=[WrapperCapability(wrapped=_recorder('audit', log, with_toolset=False)), hooks],
+        deps_type=type(None),
     )
 
     await agent.run('hi')
@@ -783,6 +806,7 @@ async def test_a_capability_loaded_from_a_per_step_dynamic_capability_activates_
     agent = Agent(
         FunctionModel(_loads(log, 'billing')),
         capabilities=[DynamicCapability[None](lambda ctx: billing, per_run_step=True)],
+        deps_type=type(None),
     )
 
     result = await agent.run('hi')
@@ -807,6 +831,7 @@ async def test_a_failing_on_activate_refuses_the_load_from_a_per_step_dynamic_ca
     agent = Agent(
         FunctionModel(_loads(log, 'billing')),
         capabilities=[DynamicCapability[None](lambda ctx: billing, per_run_step=True)],
+        deps_type=type(None),
     )
 
     result = await agent.run('hi')
@@ -836,6 +861,7 @@ async def test_a_capability_a_per_step_dynamic_capability_drops_deactivates_at_t
     agent = Agent(
         FunctionModel(_loads(log, 'billing')),
         capabilities=[DynamicCapability[None](_until_step(billing, 1), per_run_step=True)],
+        deps_type=type(None),
     )
 
     await agent.run('hi')
@@ -873,6 +899,7 @@ async def test_a_capability_loaded_again_after_a_per_step_drop_activates_again()
     agent = Agent(
         FunctionModel(model_fn),
         capabilities=[DynamicCapability[None](_until_step(billing, 1, back_from=3), per_run_step=True)],
+        deps_type=type(None),
     )
 
     @agent.tool_plain
@@ -904,6 +931,7 @@ async def test_capabilities_activated_inside_a_per_step_dynamic_capability_deact
             DynamicCapability[None](lambda ctx: billing, per_run_step=True),
             _recorder('audit', log, with_toolset=False),
         ],
+        deps_type=type(None),
     )
 
     await agent.run('hi')
@@ -924,6 +952,7 @@ async def test_a_failing_on_deactivate_at_a_per_step_drop_fails_the_run_once_and
             DynamicCapability[None](_until_step(billing, 1), per_run_step=True),
             _recorder('audit', log, with_toolset=False),
         ],
+        deps_type=type(None),
     )
 
     with pytest.raises(RuntimeError, match='billing cannot deactivate'):
@@ -938,7 +967,7 @@ async def test_a_failing_on_deactivate_at_a_per_step_drop_fails_the_run_once_and
 async def test_a_single_capability_without_a_combination_is_activated() -> None:
     log: list[str] = []
     capability = _recorder('audit', log, with_toolset=False)
-    agent = Agent(FunctionModel(_answers(log)), capabilities=[capability])
+    agent = Agent(FunctionModel(_answers(log)), capabilities=[capability], deps_type=type(None))
 
     await agent.run('hi')
 
@@ -957,6 +986,7 @@ async def test_a_run_resumed_with_deferred_tool_results_activates_before_it_exec
         FunctionModel(calls_the_tool),
         capabilities=[_recorder('audit', log, with_toolset=False)],
         output_type=[str, DeferredToolRequests],
+        deps_type=type(None),
     )
 
     @agent.tool_plain(requires_approval=True)
@@ -980,8 +1010,8 @@ async def test_a_run_resumed_from_a_suspended_response_activates_before_the_requ
     log: list[str] = []
     suspended = ModelResponse(parts=[TextPart('working')], provider_response_id='job', state='suspended')
 
-    await Agent(FunctionModel(_answers(log)), capabilities=[_recorder('audit', log, with_toolset=False)]).run(
-        message_history=[ModelRequest.user_text_prompt('hi'), suspended]
-    )
+    await Agent(
+        FunctionModel(_answers(log)), capabilities=[_recorder('audit', log, with_toolset=False)], deps_type=type(None)
+    ).run(message_history=[ModelRequest.user_text_prompt('hi'), suspended])
 
     assert log == ['audit: before_run', 'audit: activate (active=True)', 'model request', 'audit: deactivate']
