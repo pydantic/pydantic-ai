@@ -946,6 +946,12 @@ def inherited_managed_permissions(ctx: RunContext[AgentDepsT]) -> list[Permissio
         if (layer := _managed_layer(permissions, ctx, in_unit=in_unit)) is not None
     ]
     carried = _carried.get() if in_unit else None
+    if carried is not None and ctx.agent is None:
+        raise UserError(
+            "A managed permission layer can't be applied here: under the deprecated `TemporalAgent` with a custom "
+            "`temporalize_toolset_func`, the tool's unit has no agent to check it against. Use `TemporalDurability` "
+            'on the agent instead, or no managed permissions for that tool.'
+        )
     return [*(_InheritedPermissions[AgentDepsT].from_spec(**layer) for layer in carried or ()), *own]
 
 
@@ -968,7 +974,7 @@ def _run_capabilities(ctx: RunContext[AgentDepsT]) -> tuple[Iterable[AbstractCap
         except UserError:
             pass
     # Every durable engine's unit carries the live context or one rebuilt with its agent, except the deprecated
-    # `TemporalAgent` with a custom six-argument `temporalize_toolset_func`: there, nothing can be carried.
+    # `TemporalAgent` with a custom six-argument `temporalize_toolset_func`, where a carried layer is refused.
     return (() if ctx.agent is None else leaf_capabilities(ctx.agent.root_capability)), True
 
 
