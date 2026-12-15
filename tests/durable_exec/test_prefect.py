@@ -3842,7 +3842,10 @@ async def test_cache_policy_empty_inputs():
 
 
 def test_cache_key_projects_permission_layers_only_when_set():
-    """A delegation under another managed layer can end differently, so the layer forks the key; none leaves it as it was."""
+    """A delegation under another managed layer can end differently, so the layer forks the key; none leaves it as it was.
+
+    A unit test: no provider response shows a cache key, so the projection is asserted directly.
+    """
     ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage())
     assert '_permission_layers' not in projected_cache_inputs({'ctx': ctx})['ctx']
     layer: list[dict[str, Any]] = [{'max_mode': 'auto', 'managed_rules': [], 'ask_commands': []}]

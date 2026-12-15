@@ -175,7 +175,10 @@ async def test_restore_carries_user_id():
 
 
 async def test_restore_carries_permission_layers_only_for_the_call_that_set_them():
-    """A layer set for one call reaches that call's unit only; every other payload is unchanged."""
+    """A layer set for one call reaches that call's unit only; every other payload is unchanged.
+
+    A unit test: the serialized context never reaches a provider, so no recorded exchange shows it.
+    """
     payloads: list[dict[str, Any]] = []
     layer = [{'max_mode': 'auto', 'managed_rules': [], 'ask_commands': ['rm']}]
 
