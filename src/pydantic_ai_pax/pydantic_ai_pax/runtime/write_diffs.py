@@ -4,7 +4,7 @@ Histories never carry the diffs: the web transcript passes them to `history_entr
 """
 
 import sqlite3
-from collections.abc import Generator, Mapping, Sequence
+from collections.abc import Generator, Iterable, Mapping, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -50,14 +50,27 @@ class SqliteWriteDiffs:
         finally:
             conn.close()
 
+    def _upsert(self, conn: sqlite3.Connection, entries: Mapping[str, WriteDiff]) -> None:
+        conn.executemany(
+            'INSERT OR REPLACE INTO write_diffs (conversation_id, tool_call_id, path, diff, truncated) '
+            'VALUES (?, ?, ?, ?, ?)',
+            [(self.conversation_id, call_id, *entry) for call_id, entry in entries.items()],
+        )
+
     def replace(self, entries: Mapping[str, WriteDiff]) -> None:
         """Store `entries` as this conversation's complete set."""
         with self._connection() as conn:
             conn.execute('DELETE FROM write_diffs WHERE conversation_id = ?', (self.conversation_id,))
+            self._upsert(conn, entries)
+
+    def update(self, entries: Mapping[str, WriteDiff], deleted: Iterable[str]) -> None:
+        """Store `entries` and remove the `deleted` calls' rows, leaving the other rows untouched."""
+        with self._connection() as conn:
             conn.executemany(
-                'INSERT INTO write_diffs (conversation_id, tool_call_id, path, diff, truncated) VALUES (?, ?, ?, ?, ?)',
-                [(self.conversation_id, call_id, *entry) for call_id, entry in entries.items()],
+                'DELETE FROM write_diffs WHERE conversation_id = ? AND tool_call_id = ?',
+                [(self.conversation_id, call_id) for call_id in deleted],
             )
+            self._upsert(conn, entries)
 
     def copy_to(self, conversation_id: str, messages: Sequence[ModelMessage]) -> None:
         """Store this conversation's diffs whose call is still in `messages` as `conversation_id`'s set."""
@@ -82,8 +95,9 @@ class WriteDiffs:
 
     `FileSystem` announces a write's bounded diff in `FileChangeRequestedEvent` and then discards the old
     content; `record` keeps it until `commit` settles it against the saved messages. With a bound store,
-    `sync_store` writes the committed entries when they changed, first adding any rows a store bound without
-    `load` already held, so a conversation rebound under its own ID keeps its earlier writes.
+    `sync_store` writes only the rows committed or dropped since its last sync. After `seed_committed`, or
+    for a store bound without `load`, it rewrites the full set, first adding the rows that store already held,
+    so a conversation rebound under its own ID keeps its earlier writes.
     """
 
     def __init__(self) -> None:
@@ -91,7 +105,14 @@ class WriteDiffs:
         self._committed: dict[str, WriteDiff] = {}
         self._store: SqliteWriteDiffs | None = None
         self._loaded = True
-        self._dirty = False
+        self._full = False
+        self._added: set[str] = set()
+        self._dropped: set[str] = set()
+
+    def _mark_synced(self) -> None:
+        self._full = False
+        self._added = set()
+        self._dropped = set()
 
     def record(self, event: AgentStreamEvent) -> None:
         """Keep an announced write until `commit`."""
@@ -103,13 +124,15 @@ class WriteDiffs:
 
     def seed_committed(self, entries: Mapping[str, WriteDiff]) -> None:
         self._committed = dict(entries)
-        self._dirty = True
+        self._full = True
 
     def retain(self, messages: Sequence[ModelMessage]) -> None:
         """Keep only the committed entries whose call still has a return part in `messages`."""
-        kept = _return_ids(messages)
-        if any(call_id not in kept for call_id in self._committed):
-            self.seed_committed({k: v for k, v in self._committed.items() if k in kept})
+        dropped = self._committed.keys() - _return_ids(messages)
+        for call_id in dropped:
+            del self._committed[call_id]
+        self._added -= dropped
+        self._dropped |= dropped
 
     def commit(self, messages: Sequence[ModelMessage]) -> None:
         """Commit the recorded writes that returned successfully in `messages`, and drop the rest.
@@ -128,7 +151,8 @@ class WriteDiffs:
             part = returns.get(call_id)
             if part is not None and part.outcome == 'success' and not request.cancelled:
                 self._committed[call_id] = (request.path, request.diff, request.truncated)
-                self._dirty = True
+                self._added.add(call_id)
+                self._dropped.discard(call_id)
 
     def bind_store(self, store: SqliteWriteDiffs | None, *, load: bool = False) -> None:
         """Mirror the committed entries into `store`; `load` replaces them with its rows. Blocking."""
@@ -136,14 +160,18 @@ class WriteDiffs:
         self._loaded = load
         if load:
             self._committed = store.load() if store is not None else {}
-            self._dirty = False
+            self._mark_synced()
 
     def sync_store(self) -> None:
-        """Write the committed entries to the bound store if they changed since. Blocking."""
-        if self._store is None or not self._dirty:
+        """Write the entries committed or dropped since the last sync to the bound store. Blocking."""
+        if self._store is None or not (self._full or self._added or self._dropped):
             return
         if not self._loaded:
             self._committed = {**self._store.load(), **self._committed}
             self._loaded = True
-        self._store.replace(self._committed)
-        self._dirty = False
+            self._full = True
+        if self._full:
+            self._store.replace(self._committed)
+        else:
+            self._store.update({call_id: self._committed[call_id] for call_id in self._added}, self._dropped)
+        self._mark_synced()

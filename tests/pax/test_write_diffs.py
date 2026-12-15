@@ -5,7 +5,9 @@ provider request to record.
 """
 
 import json
+import sqlite3
 from collections.abc import AsyncIterator
+from contextlib import closing
 from pathlib import Path
 
 import anyio
@@ -196,3 +198,46 @@ def test_a_store_bound_without_load_keeps_its_earlier_rows(tmp_path: Path) -> No
     recorder.sync_store()
     assert store.load() == {'w1': ('a.py', '-a', False), 'w2': ('b.py', '-b', False)}
     assert recorder.committed_entries() == store.load()
+
+
+def test_sync_writes_only_new_and_dropped_rows(tmp_path: Path) -> None:
+    """After the first sync, a commit inserts only its new row and `retain` deletes only the dropped ones."""
+    database = tmp_path / 'sessions.db'
+    store = SqliteWriteDiffs(database=database, conversation_id='c')
+    store.load()
+    with closing(sqlite3.connect(database)) as conn:
+        conn.executescript(
+            'CREATE TABLE log (op TEXT, call_id TEXT);'
+            "CREATE TRIGGER ins AFTER INSERT ON write_diffs BEGIN INSERT INTO log VALUES ('insert', NEW.tool_call_id); END;"
+            "CREATE TRIGGER del AFTER DELETE ON write_diffs BEGIN INSERT INTO log VALUES ('delete', OLD.tool_call_id); END;"
+        )
+
+    def ops() -> list[tuple[str, str]]:
+        with closing(sqlite3.connect(database)) as conn, conn:
+            rows = conn.execute('SELECT op, call_id FROM log').fetchall()
+            conn.execute('DELETE FROM log')
+        return rows
+
+    def returns(*call_ids: str) -> list[ModelMessage]:
+        parts = [ToolReturnPart(tool_name='write_file', content='ok', tool_call_id=call_id) for call_id in call_ids]
+        return [ModelRequest(parts=parts)]
+
+    recorder = WriteDiffs()
+    recorder.bind_store(store, load=True)
+    recorder.seed_committed({'w1': ('w1.py', '-w1', False), 'w2': ('w2.py', '-w2', False)})
+    recorder.sync_store()
+    assert sorted(ops()) == [('insert', 'w1'), ('insert', 'w2')]
+
+    recorder.record(
+        FileChangeRequestedEvent(
+            path='w3.py', root_dir='.', operation='write', diff='-w3', truncated=False, tool_call_id='w3'
+        )
+    )
+    recorder.commit(returns('w1', 'w2', 'w3'))
+    recorder.sync_store()
+    assert ops() == [('insert', 'w3')]
+
+    recorder.retain(returns('w1', 'w3'))
+    recorder.sync_store()
+    assert ops() == [('delete', 'w2')]
+    assert store.load() == {'w1': ('w1.py', '-w1', False), 'w3': ('w3.py', '-w3', False)}
