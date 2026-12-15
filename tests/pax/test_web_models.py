@@ -156,7 +156,11 @@ async def test_removing_a_model_confirms_and_keeps_the_protected_ones(tmp_path: 
     assert GPT not in context.store.models()
     # Another session made it the saved default since the list was read.
     context.store.set('model', GPT)
-    assert _remove(context, GPT) == (False, f'Kept {GPT}: it became the saved default.')
+    assert _remove(context, GPT) == (False, f'Kept {GPT}: a saved model setting now uses it.')
+    context.store.reset('model')
+    context.store.set('sessions.naming_model', GPT)
+    reason = 'sessions.naming_model uses this model. Change it with /set sessions.naming_model first.'
+    assert await remove_model(context, ScriptedDialogs([Pick(value=GPT)])) == [reason]
 
 
 def test_the_models_menu_follows_models_added_while_it_is_open(tmp_path: Path) -> None:

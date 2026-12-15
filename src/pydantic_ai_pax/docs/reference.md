@@ -986,8 +986,9 @@ before the prompt opens.
 To remove a model you no longer use, highlight it and press **Ctrl+D** or
 **Delete**, then confirm **Delete model**. This removes it from the saved list and
 Tab completion and deletes its per-model settings. Provider credentials are kept.
-The current model and saved default cannot be deleted. Select another model first,
-or use `/set model NAME` to change the saved default. **Keep model** or Esc cancels
+The current model, the saved default, and a model `sessions.naming_model` or
+`run.decision_model` names cannot be deleted. Select another model first, or change
+the setting with `/set KEY VALUE`. **Keep model** or Esc cancels
 without changing anything.
 
 `/model add` opens a searchable provider list, then a model picker for that provider.
@@ -1491,8 +1492,8 @@ picker, under **Fallback chains** below your models (`/model chains` opens it th
   saves it. Enter on a model does nothing. Esc leaves without saving.
 - **Enter** on `chain:NAME` selects it, like any model; `/model chain:NAME` does too.
 - **Ctrl+E** changes a chain's models, **Ctrl+R** renames it, and **Ctrl+D** deletes
-  it, after asking. The model you are using, or your saved default, cannot be renamed
-  or deleted.
+  it, after asking. The model you are using, your saved default, or a chain
+  `sessions.naming_model` names cannot be renamed or deleted.
 
 Outside a turn, such as when compacting a conversation or naming a session, a chain or
 `@*` also moves on when a model refuses a request. A turn streams its responses, and so
@@ -1761,10 +1762,10 @@ hooks are active, without adding a row to the input area. The animation uses the
 cycle and disappears when work finishes, fails, or is cancelled. It is not part
 of your draft or submitted message. Pax starts compact, below what your shell already
 printed, and grows with the session as output arrives. Until then the terminal keeps its
-own scrolling and text selection, and Ctrl+L forgets the transcript but leaves your
-shell's output above it. A slash command or `!` command run between turns prints the
-conversation so far into the terminal's scrollback, where it stays even after `/clear` or
-`/resume`, and the compact editor comes back below the command's output. Once the
+own scrolling and text selection, and Ctrl+L, `/clear`, and `/resume` clear the screen, your
+shell's output on it included. A slash command or `!` command run between turns prints the
+conversation so far into the terminal's scrollback, where what has scrolled off the screen stays,
+and the compact editor comes back below the command's output. Once the
 session fills the terminal, you change the terminal's width or make it shorter, or a
 command, menu, or question takes over the editor during a turn, or you press Ctrl+O while
 command output is already in the terminal's scrollback, the editor sits below a Termflow live
@@ -3560,8 +3561,7 @@ workspace is another folder, such as an ACP session's or an `--agent` agent's ow
 non-local workspace, or a `Skills` you combine with `coder`'s, keeps the launch
 directory's folders.
 
-Folders that do not exist are skipped. Skills need a local workspace, so they
-are off on Windows. The model sees each skill's name and
+Folders that do not exist are skipped. The model sees each skill's name and
 description and loads the instructions it needs, which tell it the skill's
 directory so it can follow references to `scripts/` or `references/`. Without
 any skills, nothing is added to the prompt and the model gets no extra tool.
