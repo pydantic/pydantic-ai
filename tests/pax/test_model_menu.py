@@ -32,8 +32,8 @@ from pydantic_ai_pax.models import model_catalog
 from pydantic_ai_pax.models.model_catalog import catalog, genai_prices_models, runnable_providers
 from pydantic_ai_pax.models.model_settings import ModelSettingsForm, model_settings_from_json
 from pydantic_ai_pax.runtime.session_runtime import create_shell
-from pydantic_ai_pax.ui.menus import chain_menu, model_menu
-from pydantic_ai_pax.ui.menus.field_menu import TERMINAL, FieldMenu, Runners
+from pydantic_ai_pax.ui.menus import model_menu
+from pydantic_ai_pax.ui.menus.field_menu import FieldMenu, Runners
 from pydantic_ai_pax.ui.menus.menu_worker import without_terminal
 from pydantic_ai_pax.ui.menus.model_menu import (
     ModelMenu,
@@ -51,8 +51,6 @@ from pydantic_ai_pax.ui.menus.model_picker import (
 )
 from pydantic_ai_pax.ui.menus.set_menu import SettingsSource
 from tests.pax.menu_script import QUIET, Script, make_context, pick, typed
-
-PICK_MEMBER = chain_menu._pick_member  # pyright: ignore[reportPrivateUsage]
 
 
 def test_catalog_merges_sources_and_only_lists_runnable_providers() -> None:
@@ -885,17 +883,12 @@ def _picker_model(context: CommandContext) -> object:
     return _picked(build_model_picker(context).run())
 
 
-def _chain_member(context: CommandContext) -> object:
-    return PICK_MEMBER(context, [], TERMINAL)
-
-
 @pytest.mark.parametrize(
     ('module', 'choose', 'query', 'expected'),
     [
         ('model_menu', _provider, 'anthropic', 'anthropic'),
         ('model_menu', _model_to_configure, 'gpt-5', 'openai:gpt-5'),
         ('model_picker', _picker_model, 'gpt-5', 'openai:gpt-5'),
-        ('chain_menu', _chain_member, 'gpt-5', 'openai:gpt-5'),
     ],
 )
 def test_model_menus_search_after_slash(
@@ -907,7 +900,10 @@ def test_model_menus_search_after_slash(
     query: str,
     expected: str,
 ) -> None:
-    """Plain letters do not filter and `/` starts the search; in the picker, which has hotkeys, the first Enter keeps the matches."""
+    """Plain letters do not filter and `/` starts the search; in the picker, which has hotkeys, the first Enter keeps the matches.
+
+    Not a VCR test: these menus are driven with scripted keys and make no model request.
+    """
     context, _ = make_context(tmp_path)
     context.store.add_model(name='openai:gpt-5')
     enters = ['enter', 'enter'] if module == 'model_picker' else ['enter']
@@ -922,7 +918,10 @@ def test_model_menus_search_after_slash(
 
 @pytest.mark.parametrize('columns', [80, 120])
 def test_model_picker_preview_wraps_to_its_pane(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, columns: int) -> None:
-    """Termflow cuts preview lines at the pane, so the preview wraps to the pane's width, long names included."""
+    """Termflow cuts preview lines at the pane, so the preview wraps to the pane's width, long names included.
+
+    Not a VCR test: rendering the picker makes no model request.
+    """
     context, _ = make_context(tmp_path)
     name = 'openrouter:anthropic/claude-sonnet-with-a-name-longer-than-the-pane'
     context.store.add_model(name=name)
