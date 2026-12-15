@@ -2133,13 +2133,15 @@ def _unsettled_output_call(response: ModelResponse, request: ModelMessage, outpu
 class _ChildToolCallBudget(AbstractCapability[Any]):
     """Hold a managed child sharing its parent's usage to its own `tool_calls_limit`, counting only its own calls.
 
-    A call counts from when it starts, as the shared limit counts calls in flight, unless it ends without core
-    counting it: core counts a call whose tool ran, even if a later hook fails, and one a hook skipped.
+    A call counts from when it starts, as the shared limit counts calls in flight, and is refunded unless core
+    counted it: core counts a call a hook skipped, and one whose tool returned, even if a later hook fails, but not
+    one whose error a hook recovered. Being the child's last capability, its hooks see the tool's outcome first.
     """
 
     limit: int
     calls: int = 0
     ran: set[str] = dataclass_field(default_factory=set[str])
+    failed: set[str] = dataclass_field(default_factory=set[str])
 
     async def wrap_tool_execute(
         self,
@@ -2153,13 +2155,33 @@ class _ChildToolCallBudget(AbstractCapability[Any]):
         UsageLimits(tool_calls_limit=self.limit).check_before_tool_call(RunUsage(tool_calls=self.calls + 1))
         self.calls += 1
         try:
-            return await handler(args)
+            result = await handler(args)
         except SkipToolExecution:
             raise
         except BaseException:
-            if call.tool_call_id not in self.ran:
-                self.calls -= 1
+            self._refund_unless_counted(call)
             raise
+        self._refund_unless_counted(call)
+        return result
+
+    def _refund_unless_counted(self, call: ToolCallPart) -> None:
+        if call.tool_call_id not in self.ran or call.tool_call_id in self.failed:
+            self.calls -= 1
+
+    async def on_tool_execute_error(
+        self,
+        ctx: RunContext[Any],
+        *,
+        call: ToolCallPart,
+        tool_def: ToolDefinition,
+        args: dict[str, Any],
+        error: Exception,
+    ) -> Any:
+        self.failed.add(call.tool_call_id)
+        try:
+            raise error
+        finally:
+            del error
 
     async def after_tool_execute(
         self, ctx: RunContext[Any], *, call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, Any], result: Any

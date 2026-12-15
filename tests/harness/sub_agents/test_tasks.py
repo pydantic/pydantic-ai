@@ -12,7 +12,6 @@ from dataclasses import replace
 from decimal import Decimal
 from pathlib import Path
 from stat import S_IMODE
-from typing import Any
 from unittest.mock import Mock
 from uuid import uuid4
 
@@ -24,6 +23,7 @@ from typing_extensions import TypedDict
 
 from pydantic_ai import Agent, AgentRunResult, RunContext
 from pydantic_ai.capabilities import AbstractCapability, ReinjectSystemPrompt
+from pydantic_ai.capabilities.abstract import ValidatedToolArgs
 from pydantic_ai.exceptions import ModelRetry, SkipToolExecution
 from pydantic_ai.messages import (
     INTERRUPTED_TOOL_RETURN_CONTENT,
@@ -2021,8 +2021,8 @@ async def test_child_tool_call_budget_does_not_count_failed_calls() -> None:
 
 class _SkipTools(AbstractCapability[object]):
     async def before_tool_execute(
-        self, ctx: RunContext[object], *, call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, Any]
-    ) -> dict[str, Any]:
+        self, ctx: RunContext[object], *, call: ToolCallPart, tool_def: ToolDefinition, args: ValidatedToolArgs
+    ) -> ValidatedToolArgs:
         raise SkipToolExecution('skipped')
 
 
@@ -2033,31 +2033,46 @@ class _RetryAfterFirstRun(AbstractCapability[object]):
         *,
         call: ToolCallPart,
         tool_def: ToolDefinition,
-        args: dict[str, Any],
-        result: Any,
-    ) -> Any:
+        args: ValidatedToolArgs,
+        result: object,
+    ) -> object:
         if call.tool_call_id == 'work_0':
             raise ModelRetry('again')
         return result  # pragma: no cover
 
 
+class _RecoverErrors(AbstractCapability[object]):
+    async def on_tool_execute_error(
+        self,
+        ctx: RunContext[object],
+        *,
+        call: ToolCallPart,
+        tool_def: ToolDefinition,
+        args: ValidatedToolArgs,
+        error: Exception,
+    ) -> object:
+        return 'recovered'
+
+
 @pytest.mark.parametrize(
-    ('capability', 'runs'),
+    ('capability', 'outcome', 'runs'),
     [
-        pytest.param(_SkipTools(), 0, id='skipped'),
-        pytest.param(_RetryAfterFirstRun(), 1, id='hook-failed-after-it-ran'),
+        pytest.param(_SkipTools(), 'budget', 0, id='skipped'),
+        pytest.param(_RetryAfterFirstRun(), 'budget', 1, id='hook-failed-after-it-ran'),
+        pytest.param(_RecoverErrors(), 'ok', 2, id='error-recovered'),
     ],
 )
 async def test_child_tool_call_budget_counts_calls_core_counts(
-    capability: AbstractCapability[object], runs: int
+    capability: AbstractCapability[object], outcome: str, runs: int
 ) -> None:
-    # Core counts a skipped call and one whose tool ran before a later hook failed, so neither is refunded.
+    # Core counts a skipped call and one whose tool ran before a later hook failed, so neither is refunded, but
+    # not one whose error a hook recovered, so that one is: the child's second call still fits its budget of one.
     async def child_stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
         attempts = sum(isinstance(part, ToolCallPart) for message in messages for part in message.parts)
         if attempts < 2:
             yield {0: DeltaToolCall(name='work', json_args='{}', tool_call_id=f'work_{attempts}')}
         else:
-            yield 'worked'  # pragma: no cover
+            yield 'worked'
 
     child = Agent(
         FunctionModel(stream_function=child_stream), deps_type=object, name='worker', capabilities=[capability]
@@ -2067,6 +2082,8 @@ async def test_child_tool_call_budget_counts_calls_core_counts(
     @child.tool_plain
     def work() -> str:
         ran.append(None)
+        if len(ran) == 1 and isinstance(capability, _RecoverErrors):
+            raise RuntimeError('broken')
         return 'done'
 
     owner = DelegationTasks()
@@ -2084,7 +2101,7 @@ async def test_child_tool_call_budget_counts_calls_core_counts(
                 'go', conversation_id='root', usage=RunUsage(), usage_limits=UsageLimits(tool_calls_limit=10)
             )
             (record,) = owner.records.values()
-            assert record.outcome == 'budget'
+            assert record.outcome == outcome
     assert len(ran) == runs
 
 
