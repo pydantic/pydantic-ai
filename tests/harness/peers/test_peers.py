@@ -1046,6 +1046,7 @@ class TestPeers:
 
         assert tool_results(granted.new_messages()) == ['deployed']
         assert calls == ['deploy']
+        assert [len(sent_peer_frames(request)) for request in requests] == [0, 1]
 
     @pytest.mark.skipif(os.name != 'posix', reason='POSIX file modes')
     async def test_local_peer_inbox_file_permissions(self, tmp_path: Path) -> None:
