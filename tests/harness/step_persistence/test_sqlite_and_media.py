@@ -1027,6 +1027,29 @@ class TestSqliteStoresEachMessageOnce:
             assert snap is not None
             assert snap.messages == history
 
+    async def test_compact_inline_snapshots_rolls_back_a_failed_row(self, tmp_path: Path) -> None:
+        db = tmp_path / 'runs.db'
+        store = SqliteStepStore(database=db, media_store=None)
+        (history,) = growing_histories(1)
+        await store.latest_snapshot(run_id='r1')
+        inline = ModelMessagesTypeAdapter.dump_json(history).decode()
+        with closing(sqlite3.connect(db, isolation_level=None)) as conn:
+            conn.execute(
+                'INSERT INTO snapshots (run_id, step_index, timestamp, messages) VALUES (?, ?, ?, ?)',
+                ('r1', 0, '2026-01-01T00:00:00+00:00', inline),
+            )
+            # Fails the row's rewrite after its messages and references are written.
+            conn.execute(
+                "CREATE TRIGGER fail_rewrite BEFORE UPDATE ON snapshots BEGIN SELECT RAISE(ABORT, 'boom'); END"
+            )
+
+        with pytest.raises(sqlite3.IntegrityError, match='boom'):
+            await store.compact_inline_snapshots()
+
+        with closing(sqlite3.connect(db)) as conn:
+            assert conn.execute('SELECT messages FROM snapshots').fetchall() == [(inline,)]
+        assert _count(db, 'snapshot_messages') == _count(db, 'snapshot_message_refs') == 0
+
     async def test_compact_inline_snapshots_on_a_caller_connection(self, tmp_path: Path) -> None:
         db = tmp_path / 'runs.db'
         conn = sqlite3.connect(db, isolation_level=None, check_same_thread=False)
