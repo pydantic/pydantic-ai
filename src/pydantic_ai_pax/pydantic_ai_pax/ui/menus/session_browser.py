@@ -29,6 +29,7 @@ from pydantic_ai_pax.runtime.imported_sessions import (
     source_of,
 )
 from pydantic_ai_pax.runtime.project_identity import MISSING, ProjectIdentity, placements, project_identity
+from pydantic_ai_pax.ui.control_hints import fit_hints
 from pydantic_ai_pax.ui.menus.menu_worker import menu_key
 from pydantic_ai_pax.ui.rendering import theme
 
@@ -62,6 +63,22 @@ ACTIVE = timedelta(days=14)
 """How recently a worktree has a session to be listed on its own, rather than among the older ones."""
 
 SourceFilter = ImportSource | Literal['pax'] | None
+
+_PROJECT_HINTS = ('Enter/Right open project', 'Up/Down move', '/ search', 'f source', 'h archived')
+_SESSION_HINTS = (
+    'Left/Esc projects',
+    'Enter resume',
+    'Up/Down move',
+    'Right preview',
+    '/ search',
+    's sort',
+    'f source',
+    'r rename',
+    'd delete',
+    'a archive',
+    'h archived',
+    'm more',
+)
 
 
 def colored(text: str, *, role: str = theme.INFO, bold: bool = False) -> str:
@@ -321,7 +338,9 @@ class SessionBrowser:
                 list_width=min(30, max(12, width // 3)),
                 focus='left' if self.mode == 'projects' else 'right',
             )[:budget]
-        return [truncate(line, width) for line in [header, '', *body, self.notice, self.footer()]][:height]
+        spacer = [''] if height > 3 else []
+        rows = [*[header, *spacer, *body, self.notice][: height - 1], self.footer(width=width)]
+        return [truncate(line, width) for line in rows]
 
     def _projects_frame(self, *, budget: int) -> list[str]:
         rows = self.rows
@@ -416,19 +435,16 @@ class SessionBrowser:
         while tags and len(' '.join(f'#{t}' for t in tags)) > width // 2:
             tags.pop()
         chips = ' '.join(f'#{t}' for t in tags)
-        detail = (
-            truncate(plain(f'  {entry.subtitle}'), max(1, width - len(chips) - 1)).replace('\x1b[0m', '') + ' ' + chips
-        )
         project, root = self.place(entry.workspace)
         location = self.checkout_label(project, root)
         if self.query:
             location = f'{self.project_label(project)}: {location}' if location else entry.workspace
-        if location:
-            detail = f'  [{location}] ' + detail.lstrip()
+        subtitle = f'[{location}] {entry.subtitle}'.rstrip() if location else entry.subtitle
+        detail = truncate(plain(f'  {subtitle}'), max(1, width - len(chips) - 1)).replace('\x1b[0m', '') + ' ' + chips
         return colored(detail, role=theme.MUTED)
 
-    def footer(self) -> str:
-        """Mode-specific hints, including explicit confirmation of destructive actions."""
+    def footer(self, *, width: int = sys.maxsize) -> str:
+        """Mode-specific hints fitted to `width`, keeping the close hint, and confirmation of destructive actions."""
         if self.confirm is not None:
             return plain(f'Delete saved session: {self.confirm.title}? y confirm - any other key cancel')
         if self.mode in ('search', 'rename'):
@@ -436,11 +452,8 @@ class SessionBrowser:
         if self.mode == 'preview':
             return 'Up/Down scroll - Esc back - Ctrl+C close'
         if self.mode == 'projects':
-            return 'Enter/Right open project - Up/Down move - / search - f source - h archived - Esc/Ctrl+C close'
-        return (
-            'Left/Esc projects - Enter resume - Up/Down move - Right preview - / search - s sort - f source - '
-            'r rename - d delete - a archive - h archived - m more - Ctrl+C close'
-        )
+            return fit_hints(_PROJECT_HINTS, width=width, last='Esc/Ctrl+C close')
+        return fit_hints(_SESSION_HINTS, width=width, last='Ctrl+C close')
 
     def handle_key(self, key: str) -> str | None:
         """Return a session ID on selection, an empty string on close, otherwise continue."""
@@ -480,10 +493,13 @@ class SessionBrowser:
     def _escape_key(self) -> str | None:
         if self.mode == 'projects':
             return ''
+        if self.mode == 'preview':
+            self.mode = 'sessions'
+            return None
         if self.query:
             self.query = ''
             self.reload()
-        self.mode = 'sessions' if self.mode == 'preview' else 'projects'
+        self.mode = 'projects'
         return None
 
     def _move(self, delta: int) -> None:
@@ -587,11 +603,12 @@ class SessionBrowser:
                         return result
                 # Only while no key arrives: a held arrow key must never wait on storage.
                 if not key and time.monotonic() - refreshed >= 0.5:
+                    entries = self.entries
                     try:
                         self.reload()
                     finally:
                         refreshed = time.monotonic()
-                    dirty = True
+                    dirty = self.entries != entries
             except Exception as exc:  # noqa: BLE001 -- storage errors stay inside the alternate screen.
                 self.notice = plain(str(exc))
                 dirty = True
