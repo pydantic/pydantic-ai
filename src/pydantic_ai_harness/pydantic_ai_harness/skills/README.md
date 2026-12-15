@@ -462,7 +462,7 @@ a `reason`, and the `message` a run would warn with, for the host to show:
 | `'skill_package'` | A library path that holds a `SKILL.md` itself, unless `missing_directories='error'` |
 | `'unreadable'` | A skill directory or `SKILL.md` the workspace raises `PermissionError` for, or such a library directory, such as a local one without permission (the library unless `missing_directories='error'`) |
 | `'flagged'` | A skill whose description, `when_to_use` or body the `scanner` flagged; see [Scan skills before loading them](#scan-skills-before-loading-them) |
-| `'over_budget'` | A `SKILL.md` past [`Coder`](../coder/)'s bundled-discovery limit on the number of skills or their total size |
+| `'over_budget'` | A `SKILL.md` past [`Coder`](../coder/)'s bundled-discovery limit on skill directories or total size, or the rest of a library past it |
 
 A skipped library path leaves out every skill it holds, so `SkippedSkill`
 covers library paths as well as single `SKILL.md` files.

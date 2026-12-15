@@ -1091,8 +1091,8 @@ class TestSkillValidation:
 
         Not a VCR test: it loads skill files directly and makes no model request.
         """
-        budget = DiscoveryBudget(skills=1, total_bytes=64, skill_bytes=64, frontmatter_bytes=8)
-        monkeypatch.setattr('pydantic_ai_harness.coder._capability._BUNDLED_SKILLS_BUDGET', budget)
+        budget = DiscoveryBudget(skill_directories=1, total_bytes=64, skill_bytes=64, frontmatter_bytes=8)
+        monkeypatch.setattr('pydantic_ai_harness.coder._capability.BUNDLED_SKILLS_BUDGET', budget)
         _write_skill(tmp_path / '.agents' / 'skills', 'large', description='Large skill.', body='x' * 200)
         _write_skill(tmp_path / '.agents' / 'skills', 'other', description='Other skill.')
         [bundled] = [capability for capability in Coder().capabilities if isinstance(capability, Skills)]
