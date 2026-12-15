@@ -787,10 +787,10 @@ turn starts and ends; see
 [lifecycle hooks](../PLUGINS.md#lifecycle-hooks-commands-from-settings). It is
 listed as the project plugin `project_hooks` and is off until
 `/plugins enable project_hooks`; unlike a plugin's declaration, any change to
-the table, or to a program inside the project that a list command runs, such
-as `["./scripts/check.sh"]` (a string command is approved as written),
-turns it off until you enable it again (Pax checks such a program each time it
-starts it), and removing the table stops
+the table, or to a file inside the project that a command runs, such as
+`["./scripts/check.sh"]` or `"sh scripts/check.sh"`,
+turns it off until you enable it again (Pax checks such a file each time it
+starts the command), and removing the table stops
 its commands (the listing keeps `project_hooks` until you remove it).
 
 The project file is read-only from inside Pax. `/set KEY VALUE` writes your user
@@ -3561,8 +3561,7 @@ workspace is another folder, such as an ACP session's or an `--agent` agent's ow
 non-local workspace, or a `Skills` you combine with `coder`'s, keeps the launch
 directory's folders.
 
-Folders that do not exist are skipped. Skills need a local workspace, so they
-are off on Windows. The model sees each skill's name and
+Folders that do not exist are skipped. The model sees each skill's name and
 description and loads the instructions it needs, which tell it the skill's
 directory so it can follow references to `scripts/` or `references/`. Without
 any skills, nothing is added to the prompt and the model gets no extra tool.
