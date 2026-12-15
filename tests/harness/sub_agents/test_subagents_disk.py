@@ -7,7 +7,7 @@ import warnings
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 import pytest
 from inline_snapshot import snapshot
@@ -18,7 +18,9 @@ from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     ModelMessage,
     ModelRequest,
+    ModelRequestPart,
     ModelResponse,
+    ModelResponsePart,
     SystemPromptPart,
     TextContent,
     TextPart,
@@ -832,7 +834,10 @@ def _delegating(seen: _Seen, agent_name: str | None) -> tuple[FunctionModel, Fun
     return FunctionModel(parent), FunctionModel(child)
 
 
-def _parts_of(messages: Sequence[ModelMessage], kind: type[Any]) -> list[Any]:
+_PartT = TypeVar('_PartT', bound=ModelRequestPart | ModelResponsePart)
+
+
+def _parts_of(messages: Sequence[ModelMessage], kind: type[_PartT]) -> list[_PartT]:
     return [part for message in messages for part in message.parts if isinstance(part, kind)]
 
 

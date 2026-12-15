@@ -8,7 +8,7 @@ import warnings
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 import anyio.to_thread
 import pytest
@@ -26,7 +26,9 @@ from pydantic_ai.messages import (
     InstructionDeltaPart,
     ModelMessage,
     ModelRequest,
+    ModelRequestPart,
     ModelResponse,
+    ModelResponsePart,
     SystemPromptPart,
     TextContent,
     TextPart,
@@ -823,7 +825,10 @@ def _recording(*calls: ToolCallPart) -> tuple[FunctionModel, list[ModelRequest],
     return FunctionModel(respond), requests, tool_defs
 
 
-def _parts_of(messages: Sequence[ModelMessage], kind: type[Any]) -> list[Any]:
+_PartT = TypeVar('_PartT', bound=ModelRequestPart | ModelResponsePart)
+
+
+def _parts_of(messages: Sequence[ModelMessage], kind: type[_PartT]) -> list[_PartT]:
     return [part for message in messages for part in message.parts if isinstance(part, kind)]
 
 
