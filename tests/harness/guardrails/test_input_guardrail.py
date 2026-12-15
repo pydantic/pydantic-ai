@@ -211,7 +211,8 @@ class TestInputGuardrail:
         assert seen == [str(prompt)]
 
     @pytest.mark.parametrize('metadata', [None, 'tag', [], {'origin': 'caller'}])
-    async def test_singleton_textcontent_user_prompt_keeps_legacy_guardrail_behavior(self, metadata: object):
+    async def test_singleton_textcontent_user_prompt_screens_its_text_ignoring_metadata(self, metadata: object):
+        """A lone `TextContent` prompt reaches the guard as its text, ignoring its metadata, but can't be replaced."""
         prompt: list[TextContent] = [TextContent('ordinary user content', metadata=metadata)]
         seen: list[str] = []
 
