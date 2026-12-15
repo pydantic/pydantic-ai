@@ -678,11 +678,17 @@ def _mask_attachment_ids(message: ModelRequest, mcp_url_ids: frozenset[str]) -> 
     """
     if not mcp_url_ids:
         return message
+    # A note names the capability inline ("written by the `<id>` capability") or opens a sentence with it (the
+    # lookalike note's "The `<id>` capability wrote that text").
     notes = {
-        phrase: _MASKED_CAPABILITY
+        form: masked
         for identity in mcp_url_ids
         if (phrase := _author_phrase(CapabilitySource(identity, authority='none'))) is not None
         and phrase != _MASKED_CAPABILITY
+        for form, masked in (
+            (phrase, _MASKED_CAPABILITY),
+            (phrase[0].upper() + phrase[1:], _MASKED_CAPABILITY[0].upper() + _MASKED_CAPABILITY[1:]),
+        )
     }
     parts: list[ModelRequestPart] = []
     for part in message.parts:
@@ -700,8 +706,8 @@ def _mask_attachment_ids(message: ModelRequest, mcp_url_ids: frozenset[str]) -> 
             and any(phrase in part.content for phrase in notes)
         ):
             content = part.content
-            for phrase in notes:
-                content = content.replace(phrase, _MASKED_CAPABILITY)
+            for phrase, masked in notes.items():
+                content = content.replace(phrase, masked)
             part = replace(part, content=content)
         parts.append(part)
     return replace(message, parts=parts)
