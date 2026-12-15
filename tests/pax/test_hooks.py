@@ -61,7 +61,7 @@ def make_host(
         settings=settings,
         settings_database=database,
         session_id=lambda: 'session-1',
-        workspace=lambda: workspace,
+        directory=lambda: workspace,
     )
 
 

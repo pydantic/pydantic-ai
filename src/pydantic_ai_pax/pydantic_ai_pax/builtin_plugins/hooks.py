@@ -152,7 +152,7 @@ class HooksPlugin(Plugin[HooksSettings, DepsT]):
         self.root = None if settings.project is None else Path(settings.project)
         # The approval of a project's table is saved with your settings, which every repository shares:
         # it runs only while the session's project file declares that very table.
-        self.active = self.root is None or _approved(host.workspace, settings)
+        self.active = self.root is None or _approved(host.directory, settings)
         database = host.settings_database
         self.store = None if self.root is None or database is None else SettingsStore(database)
 
@@ -201,7 +201,7 @@ class HooksPlugin(Plugin[HooksSettings, DepsT]):
         tool: str | None = None,
     ) -> HookRun:
         """Run `command` with the event's JSON payload on stdin; report anything but success, never raise."""
-        workspace = self.host.workspace
+        workspace = self.host.directory
         payload = {'event': event, 'session_id': self.host.session_id, 'cwd': str(workspace), **fields}
         configured = command.command
         argv = configured if isinstance(configured, str) else self._argv(configured, args or {})
@@ -263,7 +263,7 @@ class HooksPlugin(Plugin[HooksSettings, DepsT]):
         configured = command.command
         if isinstance(configured, list):
             configured = [configured[0], *(word for word, run in zip(configured[1:], argv[1:]) if word == run)]
-        for path in command_files(configured, root, self.host.workspace):
+        for path in command_files(configured, root, self.host.directory):
             if self.store is None or self.store.approved_sha256(path, HOOKS_FACTORY) != file_sha256(path):
                 return path
         return None

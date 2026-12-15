@@ -360,7 +360,7 @@ def load(
         settings={},
         settings_database=database,
         conversation=conversation or Transcript(),
-        workspace=lambda: directory,
+        directory=lambda: directory,
         setting=(settings or {PERMISSIONS_SETTING: 'full'}).__getitem__,
     )
     return load_plugin(SandboxPlugin, host)

@@ -85,6 +85,15 @@ class MCPStore:
         """The session's directory: project files are found from it, and stdio servers start in it."""
         return self._workspace or Path.cwd()
 
+    def log_path(self, name: str) -> Path:
+        """Where the server's stderr and lifecycle lines go."""
+        return self.logs / f'{name}.log'
+
+    def forget_log(self, name: str) -> None:
+        """Remove the server's log; one a running process still holds open on Windows stays."""
+        with suppress(OSError):
+            self.log_path(name).unlink(missing_ok=True)
+
     def load(self) -> UserFile:
         """The saved file, or an empty one. A malformed file fails loudly with its path."""
         try:
@@ -206,7 +215,7 @@ class MCPStore:
         A server's `command`, and each argument naming a repository file, such as the script `uv run` or an
         interpreter runs, whichever launcher runs it; `command_files` cannot tell a script from a file it writes.
         """
-        root = _root(path)
+        root = project_root(path)
         files = (
             file
             for server in servers.values()
@@ -216,7 +225,7 @@ class MCPStore:
         return list(dict.fromkeys(files))
 
 
-def _root(path: Path) -> Path:
+def project_root(path: Path) -> Path:
     """The folder holding `.pax`/`.clai` for `.pax/mcp_servers.json` (or `.clai/`), or the one holding `.mcp.json`."""
     return path.parent if path.name == CLAUDE_MCP_FILE.name else path.parent.parent
 
@@ -228,7 +237,7 @@ def _servers(path: Path, content: bytes) -> Servers:
         servers = model.model_validate_json(content).servers
     except ValidationError as exc:
         raise ValueError(f'{path}: {exc}') from exc
-    root = _root(path)
+    root = project_root(path)
     return {
         name: server.model_copy(update={'command': project_program(server.command, root)})
         if isinstance(server, StdioServer)
