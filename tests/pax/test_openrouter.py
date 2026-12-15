@@ -9,7 +9,8 @@ from pydantic import SecretStr
 from rich.console import Console
 
 from pydantic_ai.exceptions import UserError
-from pydantic_ai_pax.models import openrouter
+from pydantic_ai_pax.models import connections, openrouter
+from pydantic_ai_pax.models.connections import save_token_connection
 from pydantic_ai_pax.ui.menus.model_menu import open_add_model_menu
 from tests.pax.menu_script import QUIET, make_context
 
@@ -38,7 +39,7 @@ async def test_discovery_failure(status: int) -> None:
 def test_url_and_credentials() -> None:
     with pytest.raises(UserError, match='Connect first'):
         openrouter.model('openrouter:test')
-    openrouter.save_connection(openrouter.Connection(token=SecretStr('test-token')))
+    save_token_connection(openrouter.Connection(token=SecretStr('test-token')), account='openrouter')
     assert openrouter.model('openrouter:my/model').model_name == 'my/model'
 
 
@@ -63,10 +64,10 @@ async def test_connect(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome:
     monkeypatch.setattr(openrouter, 'PromptSession', Prompt)
     monkeypatch.setattr(openrouter, 'discover', discovery)
 
-    def choose(names: list[str]) -> str | None:
+    def choose(names: list[str], *, label: str) -> str | None:
         return None if outcome == 'cancel' else names[0]
 
-    monkeypatch.setattr(openrouter, 'choose', choose)
+    monkeypatch.setattr(connections, 'choose_discovered_model', choose)
     if outcome == 'args':
         with pytest.raises(ValueError, match='Usage'):
             await openrouter.connect(context, ['secret'], console=QUIET)
@@ -84,8 +85,12 @@ async def test_connect(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome:
 async def test_saved_connection(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, action: str | None) -> None:
     context, _ = make_context(tmp_path)
     connection = openrouter.Connection(token=SecretStr('test'))
-    openrouter.save_connection(connection)
-    monkeypatch.setattr(openrouter, 'connection_action', lambda: action)
+    save_token_connection(connection, account='openrouter')
+
+    def pick(provider: str) -> str | None:
+        return action
+
+    monkeypatch.setattr(connections, 'connection_action', pick)
 
     async def prompt(*, console: Console) -> openrouter.Connection:
         assert action == 'configure'
@@ -95,12 +100,12 @@ async def test_saved_connection(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
         assert saved == connection
         return ['my/model']
 
-    def choose(names: list[str]) -> str:
+    def choose(names: list[str], *, label: str) -> str:
         return names[0]
 
     monkeypatch.setattr(openrouter, 'prompt_connection', prompt)
     monkeypatch.setattr(openrouter, 'discover', discovery)
-    monkeypatch.setattr(openrouter, 'choose', choose)
+    monkeypatch.setattr(connections, 'choose_discovered_model', choose)
     assert await openrouter.connect(context, [], console=QUIET) == (
         'Connection cancelled.' if action is None else 'Saved model. Applied.'
     )
@@ -127,7 +132,7 @@ async def test_corrupt_connection_recovery(tmp_path: Path, monkeypatch: pytest.M
     def invalid(*, account: str) -> str:
         return 'invalid'
 
-    monkeypatch.setattr(openrouter, 'load_credentials', invalid)
+    monkeypatch.setattr(connections, 'load_credentials', invalid)
     with pytest.raises(UserError, match='Stored connection'):
         openrouter.model('openrouter:test')
 
@@ -155,6 +160,6 @@ async def test_broken_manifest_recovery(tmp_path: Path, monkeypatch: pytest.Monk
     async def prompt(*, console: Console) -> None:
         return None
 
-    monkeypatch.setattr(openrouter, 'load_credentials', broken)
+    monkeypatch.setattr(connections, 'load_credentials', broken)
     monkeypatch.setattr(openrouter, 'prompt_connection', prompt)
     assert await openrouter.connect(context, [], console=QUIET) == 'Connection cancelled.'
