@@ -192,7 +192,11 @@ async def test_renamed_copies_do_not_collide_down_a_chain_of_delegates() -> None
 
 
 async def test_a_delegate_with_its_own_usage_limits_still_stops_the_parent() -> None:
-    """The delegate's refusal reads as its own budget running out, and the parent's next request is refused."""
+    """The parent's first response exhausts the run budget, so the copy refuses the delegate's first request.
+
+    With `usage_limits` set, `SubAgents` reads that refusal as the delegate's own budget running out, and the
+    parent's next request is refused before its model is called.
+    """
     prompts: list[str] = []
     model = _model('helper', prompts)
     helper: Agent[object, str] = Agent(model, name='helper')
