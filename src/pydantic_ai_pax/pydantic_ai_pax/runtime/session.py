@@ -862,6 +862,27 @@ async def resolve_model_name(resolve: ModelNameResolver, model_id: str) -> Model
     return infer_model(model) if model != model_id else None
 
 
+@dataclass
+class EnteredModels:
+    """A `SessionModels` resolver: what `resolve_model_name` makes of each name, built once and entered on `stack`.
+
+    Unlike `Session`'s per-turn models, each is kept until `stack` closes, so one client serves every turn; a
+    credential changed meanwhile applies from the next session.
+    """
+
+    resolve: ModelNameResolver
+    stack: AsyncExitStack
+    _models: dict[str, Model | None] = field(default_factory=dict[str, Model | None], init=False)
+    _lock: Lock = field(default_factory=Lock, init=False)
+
+    async def __call__(self, _: object, model_id: str) -> Model | None:
+        async with self._lock:
+            if model_id not in self._models:
+                model = await resolve_model_name(self.resolve, model_id)
+                self._models[model_id] = None if model is None else await self.stack.enter_async_context(model)
+            return self._models[model_id]
+
+
 def agent_capabilities(agent: AbstractAgent[DepsT, OutputT]) -> list[AgentCapability[DepsT]] | None:
     """The capabilities the agent was built with, so a sandbox or guardrail configured on it counts too.
 

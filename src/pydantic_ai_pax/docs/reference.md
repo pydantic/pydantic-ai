@@ -157,11 +157,13 @@ Change these with `/set KEY VALUE`, or open `/set` to browse them. See
 |---|---|
 | Provider API keys, such as `OPENAI_API_KEY` or `ANTHROPIC_API_KEY` | Used by models without an account profile. Shell commands the agent runs do not see them. |
 | `PAX_MODEL` | The model for every turn, above saved and project settings, below `-m` (falls back to `CLAI_MODEL`) |
-| `PAX_NO_SPLASH` | `1` skips the animated startup splash (falls back to `CLAI_NO_SPLASH`) |
+| `PAX_NO_SPLASH` | Any non-empty value, even `0`, skips the animated startup splash (falls back to `CLAI_NO_SPLASH`) |
 | `NO_COLOR` | Also skips the splash |
 | `PAX_BLEEDING_URL` | Where the `main` update channel looks for builds; see [Updating](#updating) (falls back to `CLAI_BLEEDING_URL`) |
 | `PYTHON_DOTENV_DISABLED` | `1` turns off `.env` loading; see [Environment variables](#environment-variables) |
 | `XDG_CONFIG_HOME` | Moves Pax's folder to `$XDG_CONFIG_HOME/pydantic-ai-pax/` (default `~/.config/pydantic-ai-pax/`); an empty or relative value is ignored |
+| `XDG_STATE_HOME` | When absolute, moves Pax's state, such as workspaces, to `$XDG_STATE_HOME/pydantic-ai-pax/` (default `~/.local/state/pydantic-ai-pax/`) |
+| `PAX_KUBERNETES_WARM_POOL`, `PAX_KUBERNETES_NAMESPACE` | The warm pool and namespace of the `kubernetes` sandbox, when not saved in `/keys`; see [Sandboxes](#sandboxes-workspace) (fall back to `CLAI_KUBERNETES_*`) |
 | `VISUAL`, `EDITOR` | The editor `/system_prompt` and other text fields open. On Windows only `/mcp` **JSON Configuration** reads them. Write the value as in a POSIX shell, except that a backslash in a path is kept (`C:\Tools\ed.exe --wait`). Quote a path with spaces. A UNC path (`\\server\share\ed.exe`) works only in single quotes |
 | `BROWSER` | The command sign-ins open their page with, instead of the system's browser, as Python's [`webbrowser`](https://docs.python.org/3/library/webbrowser.html) reads it. On Windows, sign-ins Pax opens itself, such as Logfire's, take a program named without a folder, such as `firefox` or `C:firefox`, from absolute `PATH` directories other than Pax's working directory, and try only the first browser: Pax shows the link if that fails. An MCP server or plugin sign-in through FastMCP starts it without that lookup, and stops when any browser `webbrowser` could try is a program named without a folder, such as `firefox` or `C:firefox`, and its file is in the folder Pax runs in |
 | `LOGFIRE_TOKEN` | A Logfire write token for the `observability` plugin; see [Telemetry](#telemetry-and-references) |
@@ -226,7 +228,7 @@ The startup splash adapts Code Puppy's stdlib-only, alternate-screen Pydantic
 pyramid, with Pax lettering. The persistent `Pax` banner uses `ansi_shadow`.
 Below it, Pax prints its version, or the short commit for a `bleeding` build.
 The splash is disabled for redirected output, CLI arguments, small terminals,
-Windows, `NO_COLOR`, or `PAX_NO_SPLASH=1` (or `CLAI_NO_SPLASH=1`).
+Windows, `NO_COLOR`, or a non-empty `PAX_NO_SPLASH` (or `CLAI_NO_SPLASH`).
 
 ### File access and safety
 
@@ -1245,8 +1247,8 @@ downgrade.
 
 Set `api_key` to the name of a `/keys` entry for a model to use that key instead of
 the provider's environment variable. Only the name is saved; the key stays in `/keys`
-and is read each time the model is built, so deleting or renaming the key in `/keys`
-fails the turn until you pick another. The row
+and is read each time the model is built, so deleting the key in `/keys` fails the
+turn until you pick another, and `/keys` refuses to rename it. The row
 shows when the environment variable, such as `OPENAI_API_KEY`, already supplies a key.
 The plain model's `api_key` also applies to its `@default` account, which uses the
 environment's key; a profile such as `openai@work` keeps its own sign-in unless its
@@ -1610,8 +1612,9 @@ the secret on the command line.
 
 Consumers store a key's name, not its value, and look it up each time they
 connect, so replacing a value in `/keys` updates every consumer and a deleted key
-makes them fail with an error. Renaming a key that a compatible server, OpenRouter, or a
-plugin uses is refused until they are pointed at another key; if a third-party
+makes them fail with an error. Renaming a key that a compatible server, OpenRouter, a hosted
+endpoint login (`/login deepinfra` and the like), a model's `api_key`, or a plugin uses is refused
+until they are pointed at another key; if a third-party
 plugin was removed, run `/keys forget SLOT` to clear its orphaned key slot. Several
 consumers can share one entry: name keys with the conventional variable name for
 the service, such as `LINEAR_API_KEY` or `GITHUB_TOKEN`, and every plugin for that
@@ -1630,7 +1633,8 @@ Key values never appear in the picker or confirmation. Names are labels, not
 exported environment variables. Selecting a saved key stores a reference, not a copy. Discovery and each new
 turn resolve its current value. Replacing a key updates connections that reference
 it. Deleting it makes those connections fail until you restore the same name or
-reconfigure them. Keys referenced by saved connections cannot be renamed. A cross-process lock
+reconfigure them. Keys referenced by saved connections, `/model settings`, or plugin settings
+cannot be renamed. A cross-process lock
 serializes key changes and connection saves so concurrent Pax sessions do not
 overwrite each other's key edits. The lock file contains no credentials.
 

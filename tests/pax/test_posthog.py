@@ -256,7 +256,7 @@ async def test_enable_opens_the_menu_and_every_option_saves_immediately(
 
 
 async def test_reopening_repicks_a_saved_key_and_region_without_reinstalling(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, store: SettingsStore
 ) -> None:
     api_keys.save_key(name='SHARED_POSTHOG', value='shared-secret')
     shell = Shell(tmp_path, {'url': EU_URL, 'read_only': False})
@@ -282,7 +282,7 @@ async def test_reopening_repicks_a_saved_key_and_region_without_reinstalling(
     assert bearer() == 'Bearer replaced', 'replacing the key in /keys reaches the next request without a reload'
     assert await async_bearer() == 'Bearer replaced', 'async clients resolve it too, off the event loop'
     with pytest.raises(ValueError, match='used by posthog'):
-        api_keys.rename_key(name='SHARED_POSTHOG', new_name='OTHER')
+        api_keys.rename_key(name='SHARED_POSTHOG', new_name='OTHER', store=store)
 
 
 async def test_custom_region_url_is_validated_as_typed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

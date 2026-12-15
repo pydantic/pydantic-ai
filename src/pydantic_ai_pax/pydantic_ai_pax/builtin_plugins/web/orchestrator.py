@@ -16,6 +16,7 @@ import sys
 import tempfile
 import time
 from collections.abc import Callable, Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -279,9 +280,12 @@ class Orchestrator:
             model = await self.host.default_model()
             if model is None:
                 raise RuntimeError('Choose a model with /model first.')
-            async with self.agent().iter(
-                prompt, message_history=messages, model=model, capabilities=self._compaction()
-            ) as run:
+            async with (
+                nullcontext() if isinstance(model, str) else model,
+                self.agent().iter(
+                    prompt, message_history=messages, model=model, capabilities=self._compaction()
+                ) as run,
+            ):
                 try:
                     async for node in run:
                         if Agent.is_model_request_node(node) or Agent.is_call_tools_node(node):
