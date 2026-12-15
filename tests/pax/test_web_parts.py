@@ -226,6 +226,19 @@ def test_tool_calls_results_shell_output_and_diffs() -> None:
     assert translate(edit_request) == []
 
 
+def test_a_write_diff_follows_its_root_dir() -> None:
+    """One call writing the same relative path under two roots shows each root's diff."""
+    translate = EventTranslator().translate
+    for root in ('/a', '/b'):
+        request = FileChangeRequestedEvent(
+            tool_call_id='w', path='n.py', root_dir=root, operation='write', diff=f'+{root}', truncated=False
+        )
+        assert translate(request) == []
+    assert translate(FileWrittenEvent(tool_call_id='w', path='n.py', root_dir='/a', content_hash='h')) == [
+        DiffAdded(id='w', diff=Diff(path='n.py', diff='+/a'))
+    ]
+
+
 def test_a_run_code_cell_streams_with_its_sandbox_calls() -> None:
     """Code mode runs a cell's calls while the model still writes it, so the cell shows from its first token."""
     translate = EventTranslator().translate

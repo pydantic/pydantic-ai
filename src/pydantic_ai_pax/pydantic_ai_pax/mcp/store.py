@@ -265,7 +265,7 @@ def _regular(path: Path) -> bool:
     return not (path.is_symlink() or path.parent.is_symlink())
 
 
-_OPEN_FLAGS = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
+_OPEN_FLAGS = os.O_RDONLY | getattr(os, 'O_BINARY', 0) | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
 """`O_NONBLOCK` so opening a FIFO a repository ships returns at once instead of waiting for a writer."""
 
 

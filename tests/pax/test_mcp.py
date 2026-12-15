@@ -1,5 +1,6 @@
 """MCP configuration, storage, lifecycle, and core-managed tool execution."""
 
+import importlib.util
 import io
 import json
 import logging
@@ -41,6 +42,7 @@ from pydantic_ai_pax.mcp import (
     SSEServer,
     StdioServer,
     http_client,
+    store as mcp_store,
 )
 from pydantic_ai_pax.plugins import LoadedPlugin, PluginHost, SessionEnd, SessionStart, collect
 from pydantic_ai_pax.plugins.loader import PluginLoader
@@ -686,3 +688,14 @@ async def test_close_releases_every_server_when_one_fails(tmp_path: Path, monkey
     with pytest.raises(RuntimeError, match='cannot stop broken'):
         await servers.close()
     assert released == ['broken', 'later', 'fine']
+
+
+def test_project_files_are_read_in_binary_mode(monkeypatch: pytest.MonkeyPatch) -> None:
+    """On Windows, a text-mode descriptor would turn CRLF into LF and stop at Ctrl+Z, changing the trusted digest."""
+    binary = 1 << 24
+    monkeypatch.setattr(os, 'O_BINARY', binary, raising=False)
+    spec = importlib.util.spec_from_file_location('isolated_mcp_store', mcp_store.__file__)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    assert module._OPEN_FLAGS & binary
