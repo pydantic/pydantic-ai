@@ -20,22 +20,16 @@ from anyio import to_thread
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from pydantic_ai.capabilities import AgentCapability
-from pydantic_ai.tools import RunContext
 from pydantic_ai_harness.day_ai import DayAI
 from pydantic_ai_pax.builtin_plugins.integration_auth import AUTH_FEATURE, older_auth
+from pydantic_ai_pax.builtin_plugins.settings_rows import choose_value, server_instructions_row, sign_in_if_needed
 from pydantic_ai_pax.commands import Command
 from pydantic_ai_pax.config.api_keys import KeyReference, SavedKey, load_keys
 from pydantic_ai_pax.mcp import OAuthSignIn
 from pydantic_ai_pax.plugins import DepsT, Plugin, PluginHost, SessionStart
 from pydantic_ai_pax.plugins.keys import choose_key
-from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, ModelFieldSource, Option, SettingsMenu
-from pydantic_ai_pax.plugins.sign_in import (
-    is_signed_in,
-    sign_in_command,
-    sign_in_now,
-    status as sign_in_status,
-    warn_if_signed_out,
-)
+from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, ModelFieldSource, SettingsMenu
+from pydantic_ai_pax.plugins.sign_in import sign_in_command, status as sign_in_status, warn_if_signed_out
 
 DAY_AI_MCP_URL = 'https://day.ai/api/mcp'
 """The hosted MCP endpoint harness `DayAI` connects to; Day AI has no other."""
@@ -93,7 +87,7 @@ class DayAIPlugin(Plugin[DayAISettings, DepsT]):
 
     def __init__(self, host: PluginHost[DepsT], settings: DayAISettings) -> None:
         super().__init__(host, settings)
-        self._oauth_for_run = SIGN_IN.for_run(
+        self.for_run = SIGN_IN.for_run(
             lambda client: DayAI[DepsT](
                 defer_loading=True, client=client, include_instructions=self.settings.include_instructions
             )
@@ -116,9 +110,6 @@ class DayAIPlugin(Plugin[DayAISettings, DepsT]):
 
     async def _status_command(self) -> str:
         return await to_thread.run_sync(_status, self.current_settings(), abandon_on_cancel=True)
-
-    async def for_run(self, ctx: RunContext[DepsT]) -> DayAI[DepsT] | None:
-        return await self._oauth_for_run(ctx)
 
     def settings_menu(self) -> SettingsMenu:
         source = DayAISource(self.host)
@@ -148,15 +139,7 @@ _AUTH = FieldRow(
     choice_labels={'browser': 'browser sign-in', _KEY: 'choose or enter a key in /keys...'},
     allow_custom=False,
 )
-_INSTRUCTIONS = FieldRow(
-    key='include_instructions',
-    label='Server instructions',
-    description="Whether the Day AI server's own instructions reach the agent.",
-    default='true',
-    choices=('true', 'false'),
-    choice_labels={'true': 'forwarded', 'false': 'left out'},
-    allow_custom=False,
-)
+_INSTRUCTIONS = server_instructions_row("Whether the Day AI server's own instructions reach the agent.")
 
 
 class DayAISource(ModelFieldSource[DayAISettings], Generic[DepsT]):
@@ -204,18 +187,11 @@ def _status(settings: DayAISettings) -> str:
 
 async def _choose_auth(source: DayAISource[DepsT], dialogs: Dialogs) -> list[str]:
     """The Sign-in row: browser sign-in, signing in now if needed, or a key picked or entered in `/keys`."""
-    picked = await dialogs.choose(
-        title=f'Choose {_AUTH.label}',
-        options=[Option(value=choice, label=_AUTH.display(choice)) for choice in _AUTH.choices],
-        current=source.settings.auth,
-    )
+    picked = await choose_value(dialogs, source, _AUTH, current=source.settings.auth)
     if picked is None:
         return []
     if picked == 'browser':
-        saved = await to_thread.run_sync(source.apply, _AUTH, 'browser')
-        if await is_signed_in(SIGN_IN):
-            return [saved]
-        return [saved, await sign_in_now(SIGN_IN, dialogs)]
+        return [await to_thread.run_sync(source.apply, _AUTH, 'browser'), *await sign_in_if_needed(SIGN_IN, dialogs)]
     label = f'Day AI access token (saved in /keys as {KEY_NAME})'
     reference = await choose_key(name=KEY_NAME, label=label, dialogs=dialogs)
     if reference is None:

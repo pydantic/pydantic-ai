@@ -32,6 +32,7 @@ from pydantic_ai.capabilities import AgentCapability
 from pydantic_ai.exceptions import UserError
 from pydantic_ai_harness.github import GITHUB_MCP_URL, GitHub
 from pydantic_ai_pax.builtin_plugins.integration_auth import AUTH_FEATURE, older_auth
+from pydantic_ai_pax.builtin_plugins.settings_rows import read_only_row, server_instructions_row
 from pydantic_ai_pax.commands import Command
 from pydantic_ai_pax.config.api_keys import KeyReference, SavedKey, load_keys
 from pydantic_ai_pax.gh_cli import GhLogin, GhToken, gh_host, gh_token, start_login
@@ -209,15 +210,7 @@ _ENTERPRISE_URL = FieldRow(
 _ROWS = (
     _LOGIN,
     _HOST,
-    FieldRow(
-        key='read_only',
-        label='Tools',
-        description='Read-only keeps the agent from changing repositories, issues, or pull requests.',
-        default='true',
-        choices=('true', 'false'),
-        choice_labels={'true': 'read-only', 'false': 'read and write'},
-        allow_custom=False,
-    ),
+    read_only_row('Read-only keeps the agent from changing repositories, issues, or pull requests.'),
     FieldRow(
         key='toolsets',
         label='Tool groups',
@@ -229,15 +222,7 @@ _ROWS = (
         choices=('default', 'all', 'repos,issues,pull_requests', 'context,repos,issues,pull_requests,users'),
         choice_labels={'default': 'server defaults', 'all': 'every group'},
     ),
-    FieldRow(
-        key='include_instructions',
-        label='Server instructions',
-        description="Whether the GitHub server's own instructions reach the agent.",
-        default='true',
-        choices=('true', 'false'),
-        choice_labels={'true': 'forwarded', 'false': 'left out'},
-        allow_custom=False,
-    ),
+    server_instructions_row("Whether the GitHub server's own instructions reach the agent."),
 )
 
 
