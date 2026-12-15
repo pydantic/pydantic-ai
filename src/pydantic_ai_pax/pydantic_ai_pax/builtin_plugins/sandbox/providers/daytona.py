@@ -106,7 +106,7 @@ class DaytonaProvider(ClientProvider['daytona.AsyncDaytona']):
                 await sandbox.set_labels({**sandbox.labels, SECRET_LABEL: secret.id})
         except BaseException:
             await self._rollback(
-                client, backend, None if secret is None else partial(_delete_secret, client, secret.id)
+                client, backend, delete_secret=None if secret is None else partial(_delete_secret, client, secret.id)
             )
             raise
         self._track(backend, client)

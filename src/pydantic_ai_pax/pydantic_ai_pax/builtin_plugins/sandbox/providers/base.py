@@ -229,14 +229,20 @@ class ClientProvider(ABC, Generic[ClientT]):
             await self._aclose(client)
 
     async def _rollback(
-        self, client: ClientT, backend: SandboxBackend | None, *first: Callable[[], Awaitable[object]] | None
+        self,
+        client: ClientT,
+        backend: SandboxBackend | None,
+        *,
+        delete_secret: Callable[[], Awaitable[object]] | None = None,
     ) -> None:
-        """Undo a failed `create`: `first`, then delete the sandbox `backend` recorded, if any, then close `client`.
+        """Undo a failed `create`: delete the GitHub secret, then the sandbox `backend` recorded, if any, then close `client`.
 
-        A secret holding the GitHub token goes in `first`, so it goes even if deleting the sandbox fails.
+        The secret, which holds the token, goes first, so it goes even if deleting the sandbox fails.
         """
         ref = None if backend is None else backend.ref
-        await undo(*first, None if ref is None else partial(self._destroy, client, ref), partial(self._aclose, client))
+        await undo(
+            delete_secret, None if ref is None else partial(self._destroy, client, ref), partial(self._aclose, client)
+        )
 
     async def close(self, backend: SandboxBackend) -> None:
         if (client := self._clients.pop(backend, None)) is not None:

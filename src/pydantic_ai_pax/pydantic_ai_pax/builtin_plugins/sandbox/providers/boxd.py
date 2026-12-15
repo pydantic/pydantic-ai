@@ -88,7 +88,9 @@ class BoxdProvider(ClientProvider['boxd.AsyncBoxd']):
                 await client.machines.update_spec(machine.id, {'env': {'GH_TOKEN': stand_in}})
         except BaseException:
             await self._rollback(
-                client, backend, None if secret is None else partial(client.secrets.delete, secret, scope=_SCOPE)
+                client,
+                backend,
+                delete_secret=None if secret is None else partial(client.secrets.delete, secret, scope=_SCOPE),
             )
             raise
         return WorkspaceRef(provider=self.name, id=machine.id), backend
