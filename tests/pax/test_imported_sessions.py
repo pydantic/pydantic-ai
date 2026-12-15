@@ -111,6 +111,7 @@ from pydantic_ai_pax.runtime.imported_sessions import (
 from pydantic_ai_pax.runtime.session import Session
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from pydantic_ai_pax.runtime.sessions import Sessions
+from pydantic_ai_pax.runtime.tasks import TaskRouter
 from pydantic_ai_pax.runtime.workspace_trust import WorkspaceTrust
 from pydantic_ai_pax.runtime.worktrees import Worktree
 from pydantic_ai_pax.ui.menus.session_browser import SessionBrowser, SourceFilter
@@ -602,7 +603,8 @@ def test_claude_code_import_keeps_what_the_model_saw(tmp_path: Path) -> None:
     note, listing = closing.parts
     child_id = claude_code_sessions.tasks(path, 'conversation')[1].id
     assert context(note)[1].split("Claude Code's sub-agents")[1] == (
-        " were imported as tasks, by task ID. A report that isn't above, such as one from before a compaction, is its task's output; one that stopped before it reported has none. The list follows."
+        " were imported as tasks, by task ID. A report that isn't above, such as one from before a compaction, is its task's output; one that stopped before it reported has none. "
+        'The accompanying `<claude_code_notice>` lists them.'
     )
     assert context(listing) == (
         'sub_agents',
@@ -783,7 +785,8 @@ def test_claude_code_closing_note_does_not_call_a_compacted_report_stopped(
     assert sorted(tasks) == sorted(present)
     note, listing = claude_code_sessions.messages(path)[-1].parts[:2]
     assert context(note)[1].split("Claude Code's sub-agents")[1] == (
-        " were imported as tasks, by task ID. A report that isn't above, such as one from before a compaction, is its task's output; one that stopped before it reported has none. The list follows."
+        " were imported as tasks, by task ID. A report that isn't above, such as one from before a compaction, is its task's output; one that stopped before it reported has none. "
+        'The accompanying `<claude_code_notice>` lists them.'
     )
     assert context(listing)[1] == '\n'.join(
         [
@@ -843,10 +846,10 @@ async def test_claude_code_sub_agents_become_tasks(tmp_path: Path) -> None:
 async def test_resume_by_id_saves_sub_agents_before_the_task_owner_opens(tmp_path: Path) -> None:
     service, _ = sessions_service(tmp_path)
     # The process's owner, as `--resume-claude` imports before the shell opens it.
-    service.tasks = DelegationTasks(directory=tmp_path / 'tasks')
+    service.tasks = TaskRouter(directory=tmp_path / 'tasks')
     path = claude_agent_session(tmp_path)
     await service.command(['claude', CLAUDE_ID])
-    async with service.tasks.opened() as owner:
+    async with service.tasks.owner.opened() as owner:
         assert {task.id for task in owner.records.values()} == {
             task.id for task in await run_sync(claude_code_sessions.tasks, path, service.session.summary.id)
         }
@@ -1207,7 +1210,15 @@ def test_codex_import_keeps_the_history_compaction_replaced(tmp_path: Path) -> N
     retained = [p for p in requests if imported_kind(p) == 'compaction_retained:user']
     assert len(retained) == 3 and all(isinstance(p, UserPromptPart) for p in retained)
     encrypted, local = [body for kind, body in contexts if kind == 'compaction']
-    assert 'only OpenAI can read' in encrypted and 'the summary that follows, and' in local
+    # They name the summary, not its position, which providers may reorder.
+    assert encrypted == (
+        "Codex compacted the conversation above at this point: from here on, its model saw only Codex's summary of it, "
+        'which only OpenAI can read, the messages Codex kept with it, and the conversation after them.'
+    )
+    assert local == (
+        "Codex compacted the conversation above at this point: from here on, its model saw only Codex's summary of it, "
+        'the messages Codex kept with it, and the conversation after them.'
+    )
     # The readable summaries, of older versions and of compactions Codex ran itself.
     assert [part.content for part in requests if is_summary_part(part)] == [
         'Summary so far',
@@ -1540,7 +1551,7 @@ def test_codex_sub_agents_become_tasks(tmp_path: Path) -> None:
     )
     note, listing = requests[-2:]
     assert context(note)[0] == 'import_end'
-    assert context(note)[1].endswith('before it answered; the list follows.')
+    assert context(note)[1].endswith('before it answered; the accompanying `<codex_context>` lists them.')
     assert (context(listing)[0], isinstance(listing, CodexContextPart)) == ('sub_agents', True)
     assert all(task.id in context(listing)[1] for task in tasks.values())
     assert not any(task.id in context(note)[1] for task in tasks.values())
@@ -1800,7 +1811,7 @@ async def test_resume_browser_lists_imports_beside_saved_sessions(
         browser.mode = 'sessions'
         assert 'Claude Code · imported ·' in '\n'.join(browser.frame(width=140, height=20))
         # An import makes a Pax session, so the Pax filter lists the copy too, but not what is still to import.
-        browser.source = 'clai'
+        browser.source = 'pax'
         assert {entry.id for entry in browser.visible} == {native_id, imported_id}
         return imported_id
 
@@ -1835,10 +1846,10 @@ async def test_resume_browser_leaves_imports_out_when_turned_off(
     monkeypatch.setattr(SessionBrowser, 'run', own_only)
     assert await service.command([]) == ''
     assert seen == [[()], [()]]
-    assert sources == ['clai', None]
+    assert sources == ['pax', None]
 
     def claude_only(browser: SessionBrowser) -> str:
-        assert browser.filters == (None, 'clai', 'claude')
+        assert browser.filters == (None, 'pax', 'claude')
         return next(entry.id for entry in browser.entries if entry.tags == ('claude',))
 
     monkeypatch.setattr(SessionBrowser, 'run', claude_only)
@@ -2119,7 +2130,7 @@ async def test_terminal_resume_moves_into_the_imported_project(
     await shell.loader.load_all()
     copy = await save_import(shell.sessions.store, await run_sync(find_import, source, native_id))
     # A plugin's `host.conversation.resume` continues it here instead, as it documents.
-    await shell.session.resume(copy, allow_other_workspace=True)
+    await shell.session.resume(copy, allow_other_directory=True)
     assert shell.session.workspace == str(other)
     await shell.session.clear()
     monkeypatch.setattr(SessionBrowser, 'run', pick_first)

@@ -469,6 +469,17 @@ async def test_browser_sign_in_is_the_default_and_runs_get_no_tools_until_signed
     assert await shell.run_capability() is shell.capability(), 'signing in applies to the next prompt'
 
 
+async def test_a_key_saved_mid_session_replaces_the_browser_sign_in(tmp_path: Path) -> None:
+    shell = Shell(tmp_path)
+    await shell.loader.enable('logfire_mcp')
+    assert await shell.run_capability() is None, 'signed out'
+    api_keys.save_key(name='LOGFIRE_API_KEY', value='saved-later')
+    capability = await shell.run_capability()
+    assert capability is not None and capability.client is None and capability.auth == 'saved-later'
+    api_keys.delete_key(name='LOGFIRE_API_KEY')
+    assert await shell.run_capability() is None, 'back to the browser sign-in, still signed out'
+
+
 async def test_with_sign_in_off_and_no_key_the_menu_still_loads_and_runs_fail_closed(tmp_path: Path) -> None:
     shell = Shell(tmp_path, {'oauth': False})
     await shell.loader.enable('logfire_mcp')

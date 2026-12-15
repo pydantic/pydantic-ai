@@ -27,12 +27,12 @@ import type {
 
 // The page's token: the server puts it in a meta tag; `npm run dev` serves its own page, so the address has it.
 const token =
-  document.querySelector<HTMLMetaElement>('meta[name="clai-token"]')?.content ??
+  document.querySelector<HTMLMetaElement>('meta[name="pax-token"]')?.content ??
   new URLSearchParams(location.search).get('token') ??
   ''
 
-const RELOADED = 'clai-reloaded-for'
-const RELOADED_FROM = 'clai-reloaded-from'
+const RELOADED = 'pax-reloaded-for'
+const RELOADED_FROM = 'pax-reloaded-from'
 
 /** The version of Pax whose bundle this page loaded again for, after `/update` restarted it; `null` otherwise. */
 export const reloadedFor = sessionStorage.getItem(RELOADED)
@@ -62,7 +62,7 @@ function problem(detail: unknown): { message: string; fields: Record<string, str
 export async function call<T>(method: string, path: string, body?: unknown): Promise<T> {
   const response = await fetch(path, {
     method,
-    headers: { 'x-clai-token': token, ...(body === undefined ? {} : { 'content-type': 'application/json' }) },
+    headers: { 'x-pax-token': token, ...(body === undefined ? {} : { 'content-type': 'application/json' }) },
     body: body === undefined ? undefined : JSON.stringify(body),
   })
   if (!response.ok) {
@@ -84,14 +84,18 @@ export async function call<T>(method: string, path: string, body?: unknown): Pro
   return response.status === 204 ? (undefined as T) : ((await response.json()) as T)
 }
 
-// Fetched images as `data:` URLs, by ID. An ID is the digest of the bytes, so every session shares them.
+// Fetched images as `data:` URLs, by ID, least recently shown first. An ID is the digest of the bytes, so every
+// session shares them.
 const images = new Map<string, Promise<string>>()
+/** The fetched images kept; each can be a `data:` URL of up to about 13 MiB. */
+const MAX_IMAGES = 32
 
 /** An image of a prompt as a `data:` URL, which the page's policy allows where it allows no `blob:` one. */
 function image(base: string, id: string): Promise<string> {
   let found = images.get(id)
-  if (!found) {
-    found = fetch(`${base}/images/${encodeURIComponent(id)}`, { headers: { 'x-clai-token': token } })
+  if (found) images.delete(id)
+  else {
+    found = fetch(`${base}/images/${encodeURIComponent(id)}`, { headers: { 'x-pax-token': token } })
       .then(async (response) => {
         if (!response.ok) throw new ApiError(response.statusText, response.status)
         const blob = await response.blob()
@@ -107,8 +111,9 @@ function image(base: string, id: string): Promise<string> {
         images.delete(id)
         throw error
       })
-    images.set(id, found)
   }
+  images.set(id, found)
+  if (images.size > MAX_IMAGES) images.delete(images.keys().next().value!)
   return found
 }
 
@@ -149,6 +154,8 @@ export function sessionApi(id: string | null) {
     /** The files this session changed in `scope`, each with its diff unless `diffs` is off, for the Changes panel. */
     changes: (scope: ChangeScope, diffs = true) =>
       call<Changes>('GET', `${base}/changes?scope=${scope}${diffs ? '' : '&diffs=false'}`),
+    /** Plugins' side panels as this session shows them. */
+    panels: () => call<PanelInfo[]>('GET', `${base}/panels`),
     complete: (text: string) => call<CompletionInfo[]>('GET', `${base}/complete?text=${encodeURIComponent(text)}`),
     /** The files and folders in the session's folder that best match `query`, the text after an `@`. */
     files: (query: string) => call<CompletionInfo[]>('GET', `${base}/files?q=${encodeURIComponent(query)}`),
@@ -207,11 +214,10 @@ export const api = {
     call<void>('POST', `/api/plugins/${encodeURIComponent(name)}/settings`, { changes, reset }),
   pluginMenu: (name: string) => call<void>('POST', `/api/plugins/${encodeURIComponent(name)}/menu`),
   task: (id: string) => call<TaskTranscript>('GET', `/api/tasks/${id}`),
-  taskAction: (id: string, action: 'stop' | 'background') => call<void>('POST', `/api/tasks/${id}/${action}`),
+  taskAction: (id: string, action: 'stop' | 'background' | 'resume') => call<void>('POST', `/api/tasks/${id}/${action}`),
   steer: (id: string, text: string) => call<{ steered: boolean }>('POST', `/api/tasks/${id}/steer`, { text }),
   /** Run a finished task again with `text` as your message, on its own; it answers once the task runs. */
   promptTask: (id: string, text: string) => call<void>('POST', `/api/tasks/${id}/prompt`, { text }),
-  panels: () => call<PanelInfo[]>('GET', '/api/panels'),
   /** Make a workspace's session live, starting one in its checkout if it has none; it answers its conversation ID. */
   openWorkspace: (id: string) => call<Opened>('POST', `/api/workspaces/${encodeURIComponent(id)}/open`),
 }
@@ -305,7 +311,7 @@ export function connect(
   let timer: number | undefined
   const retry = async () => {
     if (++failures >= 3) {
-      const check = await fetch('/api/state', { headers: { 'x-clai-token': token } }).catch(() => null)
+      const check = await fetch('/api/state', { headers: { 'x-pax-token': token } }).catch(() => null)
       if (check?.status === 403) {
         onState('expired')
         return

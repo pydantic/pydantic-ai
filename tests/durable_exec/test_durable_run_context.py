@@ -36,6 +36,7 @@ from typing_extensions import TypedDict
 from pydantic_ai import Agent, ModelMessage, ModelResponse, RunContext, TextPart, ToolCallPart, ToolReturnPart
 from pydantic_ai._enqueue import recording_unit_side_effects
 from pydantic_ai._instrumentation import record_denied_tool_call
+from pydantic_ai._run_context import permission_layers, set_permission_layers
 from pydantic_ai.capabilities import AbstractCapability, Capability, ValidatedToolArgs
 from pydantic_ai.durable_exec import (
     JSON_CODEC,
@@ -171,6 +172,44 @@ async def test_restore_carries_user_id():
 
     assert DurableRunContext.restore(with_user, deps=None, agent=agent, engine_spec=SPEC).user_id == 'u-42'
     assert DurableRunContext.restore(without_user, deps=None, agent=agent, engine_spec=SPEC).user_id is None
+
+
+async def test_restore_carries_permission_layers_only_for_the_call_that_set_them():
+    """A layer set for one call reaches that call's unit only; every other payload is unchanged.
+
+    A unit test: the serialized context never reaches a provider, so no recorded exchange shows it.
+    """
+    payloads: list[dict[str, Any]] = []
+    layer = [{'max_mode': 'auto', 'managed_rules': [], 'ask_commands': ['rm']}]
+
+    class CarriesALayer(AbstractCapability[None]):
+        async def before_tool_execute(
+            self, ctx: RunContext[None], *, call: ToolCallPart, tool_def: ToolDefinition, args: ValidatedToolArgs
+        ) -> ValidatedToolArgs:
+            if call.tool_name == 'carrying':
+                set_permission_layers(ctx, layer)
+            return args
+
+    agent = Agent(TestModel(), name='example', deps_type=type(None), capabilities=[CarriesALayer()])
+
+    @agent.tool
+    def carrying(ctx: RunContext[None]) -> str:
+        payloads.append(_round_trip(ctx))
+        return 'ok'
+
+    @agent.tool
+    def plain(ctx: RunContext[None]) -> str:
+        payloads.append(_round_trip(ctx))
+        return 'ok'
+
+    await agent.run('hello')
+    with_layer, without_layer = sorted(payloads, key=lambda payload: payload['tool_name'])
+    assert '_permission_layers' not in without_layer
+    assert with_layer['_permission_layers'] == layer
+    restored = DurableRunContext.restore(with_layer, deps=None, agent=agent, engine_spec=SPEC)
+    assert permission_layers(restored) == layer
+    assert permission_layers(replace(restored, retry=1)) == layer
+    assert permission_layers(DurableRunContext.restore(without_layer, deps=None, agent=agent, engine_spec=SPEC)) is None
 
 
 async def test_tool_run_context_scope_provides_user_id_to_nested_runs():

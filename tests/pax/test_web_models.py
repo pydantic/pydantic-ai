@@ -10,7 +10,7 @@ from termflow.tui.menu import MenuResult
 from pydantic_ai import Agent
 from pydantic_ai.models.test import TestModel
 from pydantic_ai_pax.builtin_plugins.web.protocol import PROTOCOL, DialogOpened, SettingsChanged, StatusChanged
-from pydantic_ai_pax.config.credential_store import save_codex_credentials
+from pydantic_ai_pax.config.credential_store import save_credentials
 from pydantic_ai_pax.ui.menus.dialogs import run_settings_menu
 from pydantic_ai_pax.ui.menus.model_menu import add_model
 from pydantic_ai_pax.ui.menus.model_picker import (
@@ -129,8 +129,8 @@ async def test_adding_a_model_asks_provider_model_and_account(tmp_path: Path) ->
     assert dialogs.asked[1].title == 'Add a model: openai'
     assert context.settings.model == ADDED and ADDED in context.store.models()
     # Two signed-in accounts: which one runs it, or every one in turn.
-    save_codex_credentials(account='openai-codex', value=CODEX)
-    save_codex_credentials(account='openai-codex@work', value=CODEX)
+    save_credentials(account='openai-codex', value=CODEX)
+    save_credentials(account='openai-codex@work', value=CODEX)
     model = 'openai-codex:gpt-6-astra'
     every = 'openai-codex@*:gpt-6-astra'
     dialogs = ScriptedDialogs(
@@ -156,7 +156,19 @@ async def test_removing_a_model_confirms_and_keeps_the_protected_ones(tmp_path: 
     assert GPT not in context.store.models()
     # Another session made it the saved default since the list was read.
     context.store.set('model', GPT)
-    assert _remove(context, GPT) == (False, f'Kept {GPT}: it became the saved default.')
+    assert _remove(context, GPT) == (False, f'Kept {GPT}: a saved model setting now uses it.')
+    context.store.reset('model')
+    context.store.set('sessions.naming_model', GPT)
+    reason = 'sessions.naming_model uses this model. Change it with /set sessions.naming_model first.'
+    assert await remove_model(context, ScriptedDialogs([Pick(value=GPT)])) == [reason]
+
+
+def test_the_models_menu_follows_models_added_while_it_is_open(tmp_path: Path) -> None:
+    context, _ = make_context(tmp_path)
+    menu = models_menu(context)
+    context.store.add_model(name=GPT)
+    assert GPT in menu.menus
+    assert set(menu.menus) == set(context.store.models())
 
 
 async def test_a_row_that_opens_a_menu_opens_it_in_the_terminal(tmp_path: Path) -> None:
