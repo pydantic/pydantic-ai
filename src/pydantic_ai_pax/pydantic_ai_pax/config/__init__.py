@@ -72,7 +72,7 @@ https://learn.chatgpt.com/docs/agent-configuration/agents-md and https://code.cl
 CLAUDE_GLOBAL_FILE = '~/.claude/CLAUDE.md'
 """Claude Code's user-global file: only `global_files` loads it, never the walk-up as `~`'s `.claude/CLAUDE.md`."""
 DEFAULT_GLOBAL_INSTRUCTION_FILES: tuple[str, ...] = (
-    CLAUDE_GLOBAL_FILE,
+    '~/.claude/CLAUDE.md',
     '~/.agents/AGENTS.md',
     '~/.codex/AGENTS.md',
 )
