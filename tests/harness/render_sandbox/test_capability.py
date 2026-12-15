@@ -239,6 +239,7 @@ async def test_a_child_run_leaves_the_parent_runs_client_open(
 
     child = Agent(
         TestModel(call_tools=['touch']),
+        deps_type=type(None),
         tools=[touch],
         capabilities=[RenderSandbox(working_dir=str(workspace_harness.root))],
     )
@@ -251,6 +252,7 @@ async def test_a_child_run_leaves_the_parent_runs_client_open(
 
     parent = Agent(
         TestModel(call_tools=['touch', 'delegate']),
+        deps_type=type(None),
         tools=[touch, delegate],
         capabilities=[RenderSandbox(working_dir=str(workspace_harness.root))],
     )
