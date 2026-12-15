@@ -2235,6 +2235,23 @@ async def test_text_drafts_evict_oldest_beyond_limit(page: Page, web_ui: WebUI) 
     assert saved[web_ui.beta] == 'beta newest'
 
 
+async def test_an_evicted_draft_is_gone_from_the_page_too(page: Page, web_ui: WebUI) -> None:
+    """The page's drafts are bounded as saved ones are, so a session whose draft was evicted opens empty."""
+    await page.goto(f'{web_ui.url}/?token={TOKEN}')
+    await _open_draft_session(page, 'Browser Beta')
+    await _seed_drafts(
+        page, [(web_ui.gamma, 'gamma oldest', 1), *[(f'seed-{i}', f'draft {i}', i) for i in range(2, 51)]]
+    )
+    await page.reload()
+
+    await _open_draft_session(page, 'Browser Beta')
+    composer = page.get_by_role('combobox', name='Message Pax')
+    await composer.fill('beta newest')
+    await _open_draft_session(page, 'Browser Gamma')
+    await expect(composer).to_have_value('')
+    assert web_ui.gamma not in await _saved_drafts(page)
+
+
 async def test_stale_and_deleted_session_drafts_are_removed(page: Page, web_ui: WebUI) -> None:
     """Drafts untouched for 30 days are dropped on load, and deleting a session drops its draft."""
     await page.goto(f'{web_ui.url}/?token={TOKEN}')
