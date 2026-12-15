@@ -1074,7 +1074,10 @@ def test_saved_coder_declarations_keep_delegation_off(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize('domains', [[], ['']])
 def test_saved_blank_browser_domains_fail_closed_and_are_kept(tmp_path: Path, domains: list[str]) -> None:
-    """A `browser` saved with no domains, which allowed no host, fails to load with a fix instead of allowing every host."""
+    """A `browser` saved with no domains, which allowed no host, fails to load with a fix instead of allowing every host.
+
+    Not a VCR test: settings persistence and validation make no model request.
+    """
     store = SettingsStore(tmp_path / 'settings.db')
     settings = {'allowed_domains': domains}
     declaration = {'id': 'browser', 'factory': 'pydantic_ai_pax.builtin_plugins.browser', 'settings': settings}
