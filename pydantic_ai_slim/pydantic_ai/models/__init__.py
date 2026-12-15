@@ -414,7 +414,8 @@ class ModelRequestParameters:
     _telemetry_mcp_url_ids: Annotated[set[str] | None, Field(exclude=True)] = field(
         default=None, repr=False, compare=False
     )
-    """URL-derived MCP identities to mask in telemetry; `None` means provenance is unknown."""
+    """URL-derived MCP identities to mask in telemetry, with the ids of history attachments no current capability
+    has (see `unattributed_attachment_ids`); `None` means provenance is unknown."""
     _telemetry_mcp_url_toolset_ids: Annotated[set[str], Field(exclude=True)] = field(
         default_factory=set[str], repr=False, compare=False
     )

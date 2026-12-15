@@ -3,7 +3,7 @@ from __future__ import annotations
 import itertools
 import json
 import sys
-from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Generator, Iterable, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
@@ -275,6 +275,8 @@ class CachedMessageJson:
     answered: bool = False
     """Whether the fragment marks the message's request-scoped system prompts as no longer visible (see
     `message_json_fragment`)."""
+    mcp_names: frozenset[str] = frozenset()
+    """The MCP server ids the message's native tool parts name (see `mcp_telemetry_history_ids`)."""
 
 
 MessageJsonCache: TypeAlias = dict[int, CachedMessageJson]
@@ -952,6 +954,27 @@ def mcp_telemetry_history_ids(messages: Iterable[ModelMessage], known_ids: froze
                     # Trace-only masking is conservative; provider history is left intact.
                     ids.add(part.tool_name.removeprefix('mcp_server:'))
     return frozenset(ids)
+
+
+def unattributed_attachment_ids(messages: Iterable[ModelMessage], capability_ids: Collection[str]) -> set[str]:
+    """The capability ids the attachments of the tool results in `messages` name that aren't any of `capability_ids`.
+
+    An attachment kept in history names the capability that contributed it, which may since have been removed or
+    replaced by another server, and its id may be URL-derived, as an `MCP` capability takes its server's hostname.
+    With no current capability to say whether it is, the trace withholds it, as `mcp_telemetry_history_ids` does for
+    MCP names in history. The history and the request are unchanged.
+    """
+    from pydantic_ai.messages import ModelRequest, ToolReturnPart
+
+    return {
+        attachment.capability_id
+        for message in messages
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, ToolReturnPart)
+        for attachment in part.attachments
+        if attachment.capability_id is not None and attachment.capability_id not in capability_ids
+    }
 
 
 def _redact_model_request_parameters(serialized_parameters: Any) -> dict[str, Any] | None:

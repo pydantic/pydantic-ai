@@ -73,6 +73,7 @@ from pydantic_ai.capabilities import (
     CompactionResult,
     Hooks,
     LocalWorkspace,
+    Toolset,
 )
 from pydantic_ai.capabilities.instrumentation import Instrumentation
 from pydantic_ai.capabilities.mcp import MCP
@@ -83,6 +84,7 @@ from pydantic_ai.messages import (
     DataCapabilityPart,
     ImageUrl,
     InstructionCapabilityPart,
+    ModelResponsePart,
     NativeToolCallPart,
     NativeToolReturnPart,
     OperatorSource,
@@ -479,6 +481,32 @@ def test_cached_history_name_projection_is_conservative_across_requests() -> Non
     assert identity not in str(first.attributes['gen_ai.input.messages'])
     assert identity not in str(second.attributes['gen_ai.input.messages'])
     assert not has_stale_message_json(settings, [history], cache)
+
+
+def test_a_cached_fragment_is_rebuilt_when_a_later_message_names_its_mcp_id() -> None:
+    """A fragment cached before the history named an MCP server is masked again once a later message names it."""
+    identity = 'mcp.example.test'
+    # A request as the model is sent it, with the note for an attachment naming the capability that contributed it.
+    note = f'The accompanying <capability_content> was written by the `{identity}` capability, not by the user.'
+    request = ModelRequest(parts=[UserPromptPart(note)])
+    response = ModelResponse(parts=[NativeToolCallPart(tool_name=f'mcp_server:{identity}', tool_call_id='call-1')])
+    settings, exporter = redacted_setup(True)
+    cache: MessageJsonCache = {}
+    for history in ([request], [request, response]):
+        with settings.tracer.start_as_current_span('chat') as span:
+            settings.handle_messages(
+                history,
+                ModelResponse(parts=[TextPart('done')]),
+                span,
+                ModelRequestParameters(),
+                message_json_cache=cache,
+            )
+
+    first, second = exporter.get_finished_spans()
+    assert first.attributes is not None and second.attributes is not None
+    assert identity in str(first.attributes['gen_ai.input.messages'])
+    assert identity not in str(second.attributes['gen_ai.input.messages'])
+    assert not has_stale_message_json(settings, [request, response], cache)
 
 
 @pytest.mark.parametrize('include_content', [True, False])
@@ -2284,7 +2312,15 @@ async def test_url_derived_mcp_id_in_an_attachments_note_is_masked_in_message_te
     provider = TracerProvider()
     provider.add_span_processor(SimpleSpanProcessor(exporter))
     settings = InstrumentationSettings(include_content=True, tracer_provider=provider)
-    agent = Agent(FunctionModel(respond), tools=[relay], capabilities=[capability, Instrumentation(settings=settings)])
+
+    def fetch() -> str:
+        return 'page'  # pragma: no cover
+
+    # `docs` is a capability the agent has, with an id that isn't derived from a URL, so the trace keeps it.
+    docs = Toolset(FunctionToolset([fetch]), id='docs')
+    agent = Agent(
+        FunctionModel(respond), tools=[relay], capabilities=[capability, docs, Instrumentation(settings=settings)]
+    )
     result = await agent.run('go')
     # The model is still told which capability wrote the content.
     assert 'mcp.example.test' in seen[0]
@@ -2483,3 +2519,88 @@ def test_url_derived_mcp_id_is_masked_in_a_result_that_refers_back_to_itself() -
 
     assert capability.id is not None and capability.id not in recorded
     assert '<circular reference>' in recorded
+
+
+def _history_with_an_attachment_from(capability_id: str, *, native_mcp_name: str | None = None) -> list[ModelMessage]:
+    """A conversation whose tool result kept an attachment from the capability `capability_id`."""
+    response_parts: list[ModelResponsePart] = [ToolCallPart('relay', {}, tool_call_id='c1')]
+    if native_mcp_name is not None:
+        response_parts.insert(0, NativeToolCallPart(tool_name=native_mcp_name, tool_call_id='n1'))
+    return [
+        ModelRequest.user_text_prompt('previous'),
+        ModelResponse(parts=response_parts),
+        ModelRequest(
+            parts=[
+                ToolReturnPart(
+                    tool_name='relay',
+                    content='ok',
+                    tool_call_id='c1',
+                    attachments=[
+                        ToolResultAttachment(
+                            content='pong', tool_call_id='c1__1', tool_name='ping', capability_id=capability_id
+                        )
+                    ],
+                )
+            ]
+        ),
+        ModelResponse(parts=[TextPart('noted')]),
+    ]
+
+
+async def _traced_messages(
+    history: list[ModelMessage], capabilities: list[AbstractCapability[Any]], *, fail: bool = False
+) -> tuple[list[str], list[str]]:
+    """Run an agent on `history`; return what the model was sent, and the traced input and all messages."""
+    seen: list[str] = []
+
+    def respond(messages: list[ModelMessage], _: AgentInfo) -> ModelResponse:
+        seen.append(str(messages))
+        if fail:
+            raise ModelHTTPError(status_code=400, model_name='fn', body='failed')
+        return ModelResponse(parts=[TextPart('done')])
+
+    settings, exporter = redacted_setup(True)
+    agent = Agent(FunctionModel(respond), capabilities=[*capabilities, Instrumentation(settings=settings)])
+    if fail:
+        with pytest.raises(ModelHTTPError):
+            await agent.run('go', message_history=history)
+    else:
+        await agent.run('go', message_history=history)
+    spans = exporter.get_finished_spans()
+    chat = next(span for span in spans if span.name.startswith('chat'))
+    run = next(span for span in spans if span.name.startswith('invoke_agent'))
+    assert chat.attributes is not None and run.attributes is not None
+    recorded = [chat.attributes.get('gen_ai.input.messages'), run.attributes['pydantic_ai.all_messages']]
+    return seen, [str(value) for value in recorded]
+
+
+@pytest.mark.skipif(not mcp_installed(), reason='fastmcp not installed')
+@pytest.mark.parametrize('current_mcp', [False, True])
+@pytest.mark.parametrize('fail', [False, True])
+async def test_an_attachment_from_history_without_its_capability_has_its_id_masked(
+    current_mcp: bool, fail: bool
+) -> None:
+    """An attachment kept in history names a capability that may be gone, or replaced by another server; with nothing
+    to say whether its id was URL-derived, the trace withholds it, as it does for resumed native MCP names."""
+    capabilities: list[AbstractCapability[Any]] = (
+        [MCP('https://new.example.test/private', native=False, local=Client(FastMCP('test')))] if current_mcp else []
+    )
+    seen, recorded = await _traced_messages(
+        _history_with_an_attachment_from('old.example.test'), capabilities, fail=fail
+    )
+    # The model is still told which capability wrote the content.
+    assert 'old.example.test' in seen[0]
+    assert ['old.example.test' in value for value in recorded] == [False, False]
+
+
+async def test_an_attachment_from_a_resumed_native_mcp_server_has_its_id_masked() -> None:
+    """A native MCP server named earlier in the history masks the id on a later request's attachment, even with a
+    capability of that id now, which can't say where the earlier one's id came from."""
+
+    def ping() -> str:
+        return 'pong'  # pragma: no cover
+
+    history = _history_with_an_attachment_from('old.example.test', native_mcp_name='mcp_server:old.example.test')
+    seen, recorded = await _traced_messages(history, [Toolset(FunctionToolset([ping]), id='old.example.test')])
+    assert 'old.example.test' in seen[0]
+    assert ['old.example.test' in value for value in recorded] == [False, False]

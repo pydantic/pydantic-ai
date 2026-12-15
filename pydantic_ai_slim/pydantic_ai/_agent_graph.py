@@ -56,6 +56,7 @@ from pydantic_ai._instrumentation import (
     record_exception,
     set_error_status,
     set_provider_request_id,
+    unattributed_attachment_ids,
     withhold_unowned_toolset_ids,
 )
 from pydantic_ai._model_request_attempts import AttemptStart, carried_attempts, failed_attempt
@@ -2619,7 +2620,8 @@ async def _prepare_request_parameters(
     return models.ModelRequestParameters(
         function_tools=function_tools,
         native_tools=native_tools,
-        _telemetry_mcp_url_ids=mcp_telemetry_url_ids(run_context.capabilities.values(), ctx.deps.tool_manager.toolset),
+        _telemetry_mcp_url_ids=mcp_telemetry_url_ids(run_context.capabilities.values(), ctx.deps.tool_manager.toolset)
+        | unattributed_attachment_ids(ctx.state.message_history, run_context.capabilities),
         _telemetry_mcp_url_tool_names=mcp_telemetry_url_tool_names(ctx.deps.tool_manager.tools),
         _telemetry_mcp_url_toolset_ids=mcp_telemetry_url_toolset_ids(ctx.deps.tool_manager.toolset),
         deferred_capability_ids=deferred_capability_ids,

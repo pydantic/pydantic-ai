@@ -408,8 +408,11 @@ class InstrumentationSettings:
         in the input history are evicted, so the cache (and the `parts` lists it keeps alive) stays
         bounded by the current history even when a history processor prunes or rebuilds messages.
         Without a cache (one-off requests), the whole history is serialized in a single call.
-        Historical MCP names lack their original request provenance, so each cached fragment
-        withholds those names without rescanning every part on subsequent requests.
+        Historical MCP names lack their original request provenance, so the trace withholds them
+        wherever they appear in the history, not only in the message that names them (see
+        `mcp_telemetry_history_ids`). Each cached entry keeps the names its message holds, so they're
+        gathered without rescanning every part, and a fragment is rebuilt when the set of ids it was
+        masked with changes.
         """
         current_request_start = _current_request_start(input_messages)
         if not self.include_message_history:
@@ -423,9 +426,18 @@ class InstrumentationSettings:
                 )
             )
 
+        # The MCP names each message holds, from its cached entry where the message is unchanged.
+        names = [
+            entry.mcp_names
+            if (entry := message_json_cache.get(id(message))) is not None and entry.parts is message.parts
+            else mcp_telemetry_history_ids([message], frozenset())
+            for message in input_messages
+        ]
+        history_ids = mcp_url_ids.union(*names)
+
         fragments: list[bytes] = []
         fresh_entries: MessageJsonCache = {}
-        for index, message in enumerate(input_messages):
+        for index, (message, mcp_names) in enumerate(zip(input_messages, names, strict=True)):
             answered = index < current_request_start
             entry = message_json_cache.get(id(message))
             # A fragment holding a request-scoped system prompt, cached while its request was current, is
@@ -433,9 +445,9 @@ class InstrumentationSettings:
             if (
                 entry is None
                 or entry.parts is not message.parts
+                or entry.mcp_url_ids != history_ids
                 or (entry.request_scoped and entry.answered != answered)
             ):
-                history_ids = mcp_telemetry_history_ids([message], mcp_url_ids)
                 request_scoped = _holds_request_scoped_prompt(message)
                 answered = answered and request_scoped
                 entry = CachedMessageJson(
@@ -445,6 +457,7 @@ class InstrumentationSettings:
                     history_ids,
                     request_scoped=request_scoped,
                     answered=answered,
+                    mcp_names=mcp_names,
                 )
             fresh_entries[id(message)] = entry
             if entry.fragment:
