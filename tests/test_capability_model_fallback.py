@@ -528,6 +528,54 @@ async def test_a_task_cancelled_while_its_stream_is_primed_closes_what_priming_o
     ]
 
 
+@pytest.mark.parametrize('stop', ['cancel_task', 'cancel_run'])
+async def test_a_run_stopped_while_the_next_attempt_is_primed_records_what_it_was_billed(stop: str):
+    """Stopping the run while the stream of the attempt after a rejected response is primed keeps that attempt's usage.
+
+    The rejected response stays out of history, so the attempt that was stopped is the step's only response, recorded
+    as interrupted with what the provider billed for its silent suspended segment, as for a first attempt.
+    """
+
+    async def rejected_stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        yield 'nope'
+
+    continuing = asyncio.Event()
+    agent = Agent(
+        FunctionModel(stream_function=rejected_stream, model_name='primary'),
+        capabilities=[ModelFallback(_SilentlySuspendsThenHangs(continuing), fallback_on=reject_nope)],
+    )
+    contexts: list[RunContext[object]] = []
+
+    @agent.instructions
+    def capture_context(ctx: RunContext[object]) -> None:
+        contexts.append(ctx)
+
+    async def consume(ctx: RunContext[object], events: AsyncIterable[AgentStreamEvent]) -> None:
+        [event async for event in events]  # pragma: no cover
+
+    usage = RunUsage()
+    run = asyncio.create_task(agent.run('x', usage=usage, event_stream_handler=consume))
+    await continuing.wait()
+    if stop == 'cancel_task':
+        run.cancel()
+    else:
+        contexts[-1].cancel()
+    with pytest.raises((asyncio.CancelledError, RunCancelled)) as exc_info:
+        await run
+    stopped = (
+        RunCancelled.from_cancellation(exc_info.value)
+        if isinstance(exc_info.value, asyncio.CancelledError)
+        else exc_info.value
+    )
+    assert stopped is not None
+    assert [(type(message).__name__, getattr(message, 'state', None)) for message in stopped.all_messages()] == [
+        ('ModelRequest', 'complete'),
+        ('ModelResponse', 'interrupted'),
+    ]
+    # The primary's usage and the fallback's billed suspended segment. A response without parts counts no request.
+    assert usage == RunUsage(input_tokens=150, output_tokens=11)
+
+
 async def test_suspended_response_is_pinned_to_the_model_that_served_it():
     """Walking away from a suspended stream leaves it in history pinned to the candidate that started the job."""
     served = ScriptedContinuationModel(

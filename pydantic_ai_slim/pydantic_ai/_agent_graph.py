@@ -4011,6 +4011,11 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             ready_waiter = asyncio.create_task(next_verdict.handed_over.wait())
             try:
                 await _serve_stream_offers(handoff, ready_waiter, wrap.task)
+            except BaseException as exc:
+                self._commit_primed_stream(
+                    ctx, handoff, exc, (_handler_request_context or wrap_request_context).messages
+                )
+                raise
             finally:
                 await cancel_and_drain(ready_waiter)
             handler_verdict.between_attempts = False
@@ -4042,15 +4047,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             # the task was actually cancelled — it's already unwinding. See https://github.com/pydantic/pydantic-ai/issues/6422.
             handler_verdict.attempt.stream_done.set()
             await cancel_and_drain(ready_waiter, wrap.task)
-            if (primed := handoff.priming) is not None:
-                # The consumer stopped the run while a stream was being opened, before anything reached it. Record
-                # the step as one it stopped partway through, rather than leave its request unanswered.
-                # Priming cancels the job of any suspended response it was continuing when it's stopped, so unlike
-                # a stream stopped after it was handed over, there's no job left to cancel here.
-                partial = primed.get()
-                recorded = _interrupted_stream_response(exc, partial)
-                request_messages = (_handler_request_context or wrap_request_context).messages
-                self._commit_interrupted_response(ctx, partial, recorded, request_messages)
+            self._commit_primed_stream(ctx, handoff, exc, (_handler_request_context or wrap_request_context).messages)
             raise
 
         # `_prepare_request` ran in this task before wrap hooks were added. Preserve that
@@ -4260,6 +4257,25 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             # a stream that failed before producing anything doesn't.
             _usage_attribution.record_request(ctx.state.usage)
         ctx.state.appended_messages.append(ctx.state.message_history, recorded)
+
+    def _commit_primed_stream(
+        self,
+        ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[Any, Any]],
+        handoff: _StreamHandoff,
+        error: BaseException,
+        request_messages: Sequence[_messages.ModelMessage],
+    ) -> None:
+        """Record a stream the consumer stopped by raising `error` while it was being primed, if one was.
+
+        The consumer stopped the run while a stream was being opened, before anything reached it, so nothing else
+        answers the request: this records the step as one it stopped partway through, billed usage included, rather
+        than leave its request unanswered. Priming cancels the job of any suspended response it was continuing when
+        it's stopped, so unlike a stream stopped after it was handed over, there's no job left to cancel here.
+        """
+        if (primed := handoff.priming) is None:
+            return
+        partial = primed.get()
+        self._commit_interrupted_response(ctx, partial, _interrupted_stream_response(error, partial), request_messages)
 
     async def _end_step_without_response(
         self,
