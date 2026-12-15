@@ -2501,6 +2501,8 @@ class Session(Generic[DepsT, OutputT]):
     async def _add_local_workspace(self, capabilities: list[AgentCapability[DepsT]]) -> bool:
         """Add Pax's `LocalWorkspace` to a run's `capabilities` unless a configured one supplies it; whether it did.
 
+        A `ConversationWorkspace` that supplies the run's workspace is awaited to `attach` it first.
+
         The agent's own `LocalWorkspace` in the folder Pax picked gets the same setup (`agent_workspace`). With
         `agent_folder` set (`--agent`), Pax adds none of its own and returns `False`. It reads `trust` once: its
         authority goes to the run's `folder_authority`, the agent's own workspace and Pax's.

@@ -229,12 +229,12 @@ class _Sandbox:
                 desktop = self.desktop
                 if (missing := self.provider.missing(desktop=desktop)) is not None:
                     raise UserError(f'This conversation runs in a {self.provider.title} sandbox. {missing}')
-                backend = self.provider.reopen(self.ref, desktop=desktop)
-                # `add_desktop`, on the event loop, doesn't wait for the lock: one it made meanwhile reopens with the desktop.
-                if desktop == self.desktop:
-                    self.backend = backend
-                else:
+                self.backend = backend = self.provider.reopen(self.ref, desktop=desktop)
+                # `add_desktop` doesn't wait for the lock: stored first, so it or this check detaches a backend made
+                # without the desktop it added meanwhile, and the loop reopens with it.
+                if desktop != self.desktop and self.backend is backend:
                     self._detached.append(backend)
+                    self.backend = None
             return self.backend
 
     async def attach(self) -> SandboxBackend:
