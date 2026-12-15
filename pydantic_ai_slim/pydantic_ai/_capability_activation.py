@@ -13,7 +13,11 @@ import anyio
 
 from ._run_context import AgentDepsT, RunContext
 from .capabilities.abstract import AbstractCapability
-from .capabilities.combined import CombinedCapability, _deactivate_in_order  # pyright: ignore[reportPrivateUsage]
+from .capabilities.combined import (
+    CombinedCapability,
+    _deactivate_in_order,  # pyright: ignore[reportPrivateUsage]
+    raise_deactivation_errors,
+)
 
 
 def _dispatcher(ctx: RunContext[AgentDepsT]) -> CombinedCapability[AgentDepsT]:
@@ -40,9 +44,20 @@ async def activate_capabilities(
 
 
 async def deactivate_capabilities(ctx: RunContext[AgentDepsT]) -> None:
-    """Fire `on_deactivate` for every capability the run activated, in reverse order, shielded from cancellation."""
+    """Fire `on_deactivate` for every capability still active, in reverse order of activation, shielded from cancellation.
+
+    Read straight off the activation record, so a capability activated inside a wrapper or a per-step
+    `DynamicCapability` is deactivated at its own place in the order. Every one is deactivated before what they raised
+    is raised.
+    """
+    record = ctx._activated_capabilities  # pyright: ignore[reportPrivateUsage]
+    errors: list[Exception] = []
     with anyio.CancelScope(shield=True):
-        await _dispatcher(ctx).on_deactivate(ctx)
+        for capability in list(reversed(record.values())):
+            # A wrapper deactivated before it passes `on_deactivate` on to what it holds, which may have included this.
+            if id(capability) in record:
+                errors.extend(await _deactivate_in_order([capability], ctx))
+    raise_deactivation_errors(errors)
 
 
 async def roll_back_activation(

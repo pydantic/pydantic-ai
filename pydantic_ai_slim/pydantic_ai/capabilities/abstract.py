@@ -1319,7 +1319,9 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         - when a deferred capability is loaded during the run, by the model's `load_capability` call or from code
           with [`ctx.load_capability()`][pydantic_ai.tools.RunContext.load_capability]: in the `load_capability`
           call for a load by the model, and at the next model request for one from code;
-        - again when a capability is loaded again after it stopped being active.
+        - again when a capability is loaded again after it stopped being active, such as one a
+          [`DynamicCapability(per_run_step=True)`][pydantic_ai.capabilities.DynamicCapability] stopped returning and
+          then returned again.
 
         Capabilities that become active at the same point are activated first to last, in the order their other hooks
         run, so an outer capability is set up before the ones it wraps.
@@ -1357,10 +1359,16 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         the run fails or is cancelled, so cleanup that must always happen belongs here rather than in
         [`after_run`][pydantic_ai.capabilities.AbstractCapability.after_run], which a failed or cancelled run may skip.
 
-        It isn't called for a capability whose `on_activate` raised, or that was never activated.
+        A capability that a [`DynamicCapability(per_run_step=True)`][pydantic_ai.capabilities.DynamicCapability] stops
+        returning stops being active at the step that drops it: this fires for it as that step is prepared, before the
+        step's model request and before the capability's toolsets are exited, and not again when the run ends.
 
-        If it raises, the other capabilities are still deactivated, and the exception is raised once all of them
-        were: several are raised together in an `ExceptionGroup`.
+        It fires once per activation. It isn't called for a capability whose `on_activate` raised, or that was never
+        activated.
+
+        If it raises, the other capabilities deactivated at the same point still are, and the exception is raised once
+        all of them were: several are raised together in an `ExceptionGroup`. At a step that drops a capability, it's
+        raised from that step, so it ends the run as an error from any other hook would.
         """
 
     # --- Node run lifecycle hooks ---
