@@ -234,6 +234,7 @@ class SessionView:
         self._log = ItemLog()
         self._queued: list[_Sent] = []
         """Sent, and neither listed in `queue` nor started yet, oldest first."""
+        self._turn_from: int | None = None
         self._changed = anyio.Event()
         self._ready = anyio.Event()
 
@@ -241,6 +242,11 @@ class SessionView:
     def items(self) -> list[Item]:
         """The session's transcript, its running turn included."""
         return list(self._log.items.values())
+
+    @property
+    def turn_items(self) -> list[Item]:
+        """The items since the last turn this view saw start, or the whole transcript before it saw one."""
+        return self.items[self._turn_from or 0 :]
 
     async def follow(self) -> None:
         """Apply every message until the connection ends; run it in a task while using the view."""
@@ -263,6 +269,7 @@ class SessionView:
             case Snapshot():
                 self.session, self.running, self.queue = message.session, message.running, message.queue
                 self._queued.clear()
+                self._turn_from = None
                 self.questions = {questions.id: questions for questions in message.questions}
                 self.dialogs = {dialog.id: dialog for dialog in message.dialogs}
                 self._log.clear()
@@ -300,7 +307,7 @@ class SessionView:
         self._changed = anyio.Event()
 
     def _start(self, prompt: Item | None) -> None:
-        self.running = True
+        self.running, self._turn_from = True, len(self._log.items)
         self._dequeue(command=False)
         if prompt is not None:
             self._log.items[prompt.id] = prompt

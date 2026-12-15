@@ -442,7 +442,7 @@ class WorkspaceTools:
                 return f'The session of workspace {workspace} closed.'
             return f'Lost track of the session of workspace {workspace}, which is still open. Wait again to follow it.'
         idle = f'Workspace {workspace} is idle; last turn: {_last_turn(view)}.'
-        if answer := _answer_of_last_turn(view.items):
+        if answer := _answer_of_last_turn(view.turn_items):
             return f'{idle} Its final answer:\n{_cut(answer, ANSWER_CHARS)}'
         return f'{idle} It gave no answer.'
 

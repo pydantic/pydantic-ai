@@ -25,6 +25,7 @@ from pydantic_ai_pax.builtin_plugins.web.protocol import (
     DialogOpened,
     DialogShown,
     Item,
+    ItemAdded,
     MenuEdited,
     Option,
     PluginsChanged,
@@ -382,8 +383,12 @@ async def test_messages_without_a_snapshot_or_a_prompt() -> None:
     view = SessionView(WebClient(url='http://127.0.0.1:1/', token='x'))
     view.apply(TitleChanged(title='Early'))
     assert view.session is None
+    answered = [Item(id='u', kind='user', text='Go'), Item(id='a', kind='assistant', text='Done')]
+    for item in answered:
+        view.apply(ItemAdded(item=item))
+    assert view.turn_items == answered
     view.apply(TurnStarted(item=None))  # A turn a finished delegated task woke.
-    assert view.running and view.items == []
+    assert view.running and view.items == answered and view.turn_items == []
 
 
 async def test_unknown_approval_action_does_not_crash_client(tmp_path: Path) -> None:
