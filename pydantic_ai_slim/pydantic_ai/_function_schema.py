@@ -694,8 +694,6 @@ def _stock_secret_leaves(schema: Any) -> set[str] | None:
             return leaves
         case {'type': str(plain_type)} if plain_type in _PLAIN_SCHEMA_TYPES:
             return {plain_type}
-        case {'type': 'lax-or-strict', 'lax_schema': lax, 'strict_schema': strict}:
-            children = [lax, strict]
         case {'type': 'json-or-python', 'json_schema': json_schema, 'python_schema': python_schema}:
             children = [json_schema, python_schema]
         case {'type': 'union', 'choices': choices}:
@@ -726,8 +724,8 @@ def _collect_secret_bytes_modes(schema: Any, mode: _BytesMode, modes: set[_Bytes
 
     `False` where `schema` isn't built only as `_secret_bytes_mode` requires.
     """
-    if not is_str_dict(schema):
-        return False
+    # Every schema `_bytes_mode_children` returns is a core schema, a dict.
+    assert is_str_dict(schema)
     if _is_secret_schema(schema):
         leaves = _stock_secret_leaves(schema)
         if leaves is None:
