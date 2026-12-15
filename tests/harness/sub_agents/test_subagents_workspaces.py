@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator, Callable
 from pathlib import Path
-from typing import Literal, cast
+from typing import Literal
 
 import anyio
 import pytest
@@ -12,7 +12,16 @@ from pydantic import TypeAdapter
 
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.exceptions import ModelRetry, UserError
-from pydantic_ai.messages import Authority, ModelMessage, ModelResponse, TextPart, UserPromptPart
+from pydantic_ai.messages import (
+    Authority,
+    ModelMessage,
+    ModelRequest,
+    ModelResponse,
+    TextPart,
+    ToolCallPart,
+    ToolReturnPart,
+    UserPromptPart,
+)
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.toolsets import AbstractToolset
@@ -33,7 +42,6 @@ from pydantic_ai_harness.sub_agents import (
     SubAgentToolset,
     TaskControl,
 )
-from pydantic_ai_harness.sub_agents._toolset import CountedDelegations
 
 from ..file_system.test_windows_paths import DriveBackend
 
@@ -390,25 +398,46 @@ async def test_rejected_resume_directory_does_not_consume_call_budget(tmp_path: 
         agents=[SubAgent(Agent(TestModel(custom_output_text='finished'), name='worker'), max_calls=2)],
         workspace_resolver=resolve,
     )
-    returned = capability.get_toolset()
-    # `SubAgents` counts the calls that reach its toolset, in the wrapper it returns around the delegate tool.
-    assert isinstance(returned, CountedDelegations)
-    toolset = cast('CountedDelegations[object]', returned)  # `isinstance` can't narrow the deps type argument
-    ctx = RunContext(deps=object(), model=TestModel(), usage=RunUsage(), conversation_id='parent', run_id='one-run')
-    tool = (await toolset.get_tools(ctx))['delegate_task']
-
-    async def delegate(**args: str) -> object:
-        return await toolset.call_tool('delegate_task', {'agent_name': 'worker', **args}, ctx, tool)
+    steps = iter(
+        [
+            ('first', {'working_directory': str(tmp_path)}),
+            ('invalid', {'resume': None, 'working_directory': str(elsewhere)}),
+            ('valid', {'resume': None}),
+        ]
+    )
 
     async with DelegationTasks().opened() as owner:
+
+        def delegate(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            try:
+                task, args = next(steps)
+            except StopIteration:
+                return ModelResponse(parts=[TextPart('done')])
+            if 'resume' in args:
+                (record,) = owner.records.values()
+                args = {**args, 'resume': record.id}
+            return ModelResponse(parts=[ToolCallPart('delegate_task', {'agent_name': 'worker', 'task': task, **args})])
+
+        parent = Agent(FunctionModel(delegate), deps_type=object, capabilities=[capability])
         with owner.bind():
-            await delegate(task='first', working_directory=str(tmp_path))
-            (record,) = owner.records.values()
-            with pytest.raises(ModelRetry, match='cannot change its working directory'):
-                await delegate(task='invalid', resume=record.id, working_directory=str(elsewhere))
-            result = await delegate(task='valid', resume=record.id)
-            assert 'finished' in str(result)
-            assert record.generation == 2
+            result = await parent.run('go', deps=object())
+
+        (record,) = owner.records.values()
+        assert record.generation == 2
+
+    returns = [
+        part
+        for message in result.all_messages()
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, ToolReturnPart)
+    ]
+    first, invalid, valid = returns
+    assert first.outcome == 'success'
+    assert invalid.outcome == 'retried'
+    assert 'cannot change its working directory' in invalid.model_response_str()
+    assert valid.outcome == 'success'
+    assert 'finished' in valid.model_response_str()
 
 
 async def test_directory_requires_resolver_and_old_records_keep_defaults(tmp_path: Path) -> None:
