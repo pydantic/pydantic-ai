@@ -818,6 +818,13 @@ async def test_every_inner_call_has_its_own_tool_span(capfire: CaptureLogfire):
         'call_mcp_46b42b42_tool',
         'call_mcp_46b42b42_tool',
     ]
+    bridge_span_ids = {
+        s['context']['span_id'] for s in spans if s['attributes']['gen_ai.tool.name'] == 'call_mcp_46b42b42_tool'
+    }
+    # Each bridge call's span is the parent of exactly one server call's span.
+    assert sorted(s['parent']['span_id'] for s in spans if s['attributes']['gen_ai.tool.name'] == 'add') == sorted(
+        bridge_span_ids
+    )
 
 
 async def test_a_servers_file_shaped_result_reaches_the_model_as_data():
