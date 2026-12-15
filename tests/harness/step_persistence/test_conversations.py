@@ -356,6 +356,7 @@ async def test_delete_removes_delegated_runs(tmp_path: Path) -> None:
         ('top', gone.id, None),
         ('child', 'task-1', 'top'),
         ('grandchild', 'task-2', 'child'),
+        ('unnamed-child', None, 'top'),
         ('other', kept.id, None),
         ('other-child', 'task-3', 'other'),
         ('kept-below-gone', kept.id, 'child'),
@@ -365,6 +366,7 @@ async def test_delete_removes_delegated_runs(tmp_path: Path) -> None:
     await store.delete(source=gone)
     assert sorted(run.run_id for run in await steps.list_runs()) == ['kept-below-gone', 'other', 'other-child']
     assert await steps.list_events(run_id='grandchild') == []
+    assert await steps.list_events(run_id='unnamed-child') == []
 
 
 async def test_prune_runs_deletes_finished_runs_before_the_cutoff(tmp_path: Path) -> None:
@@ -378,7 +380,10 @@ async def test_prune_runs_deletes_finished_runs_before_the_cutoff(tmp_path: Path
         ModelRequest(parts=[UserPromptPart('hi')]),
         ModelResponse(parts=[TextPart('hello')]),
     ]
-    head = await store.save(summary=ConversationSummary(workspace='/a'), messages=messages)
+    # A completed head's run is pruned; the head stays.
+    head = await store.save(
+        summary=ConversationSummary(workspace='/a', outcome='completed', run_id='old-done'), messages=messages
+    )
     outcomes: tuple[Literal['running', 'failed', 'cancelled'], ...] = ('running', 'failed', 'cancelled')
     for outcome in outcomes:
         await store.save(
