@@ -43,6 +43,7 @@ from pydantic_ai.messages import (
     UserPromptPart,
 )
 from pydantic_ai.usage import RunUsage
+from pydantic_ai_harness._report_delivery import enqueue_while_open, unregister_from_stack
 from pydantic_ai_harness._task_report import TaskOutputPart, TaskQuestionPart, make_task_output, make_task_question
 from pydantic_ai_harness.step_persistence import StepPersistence, StepStore
 from pydantic_ai_harness.step_persistence.conversations import process_running
@@ -311,18 +312,6 @@ def _question_part(record: DelegationTask, question: _Question) -> TaskQuestionP
     return make_task_question(
         question.text, task_id=record.id, agent_name=record.agent_name, question_id=question.question_id
     )
-
-
-_KeyT = TypeVar('_KeyT')
-_ItemT = TypeVar('_ItemT')
-
-
-def _unregister(stacks: dict[_KeyT, list[_ItemT]], key: _KeyT, item: _ItemT) -> None:
-    """Remove `item`, by identity, from the stack under `key`, and the stack once it is empty."""
-    stack = stacks[key]
-    del stack[max(index for index, registered in enumerate(stack) if registered is item)]
-    if not stack:
-        del stacks[key]
 
 
 _ADAPTER = TypeAdapter(DelegationTask)
@@ -1413,9 +1402,9 @@ class DelegationTasks:
         try:
             yield
         finally:
-            _unregister(self._receivers, key, receive)
+            unregister_from_stack(self._receivers, key, receive)
             if steer is not None and parent_id is not None:
-                _unregister(self._steering, parent_id, steer)
+                unregister_from_stack(self._steering, parent_id, steer)
             self._queued = {
                 enqueue_id: identity for enqueue_id, identity in self._queued.items() if enqueue_id not in queued
             }
@@ -1485,7 +1474,7 @@ class DelegationTasks:
         try:
             yield
         finally:
-            _unregister(self._emitters, key, emit)
+            unregister_from_stack(self._emitters, key, emit)
 
     def delegation_of(self, run_id: str | None) -> DelegationTask | None:
         """The child that the run `run_id` runs, or `None` for a run that isn't one of this owner's delegations.
@@ -1620,21 +1609,6 @@ def run_owned(owner: DelegationTasks) -> bool:
     """Whether `owner` was opened by a run for itself, rather than bound by the application."""
     entry = RUN_OWNER.get()
     return entry is not None and entry[1] is owner
-
-
-def enqueue_while_open(
-    ctx: RunContext[object], part: ModelRequestPart, *, priority: Literal['asap', 'when_idle']
-) -> str | None:
-    """Queue `part` on the run of `ctx`, or return `None` once that run takes no more messages.
-
-    A run closes its queue when it reads its last queued messages, but its capabilities still receive until it
-    returns. What it no longer takes stays with the owner, which queues it on the conversation's next run.
-    """
-    try:
-        return ctx.enqueue(part, priority=priority)
-    except UserError:
-        # The only `UserError` a running agent's `enqueue` raises for a part: the run has ended.
-        return None
 
 
 class DelegationReports(AbstractCapability[object]):

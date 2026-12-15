@@ -2226,6 +2226,13 @@ Tool and argument names are pink; argument values and bullet markers are muted g
 Successful file writes and edits also show their diffs, even with `display.tool_output` off.
 A finished shell command always adds one result row under its header, such as
 `⎿ exit 0 · 23 lines`, or `⎿ running in background · log PATH` for a background command.
+When a background shell command started by the model (`shell` in background mode or after a
+foreground timeout, or `start_command`) finishes while Pax is idle, Pax starts one automated
+turn that arrives unprompted and costs tokens, notifying the model to read the output through
+its normal tools (`check_command` or the job's log file). Watches and pending notices stay
+keyed by conversation across `/new` and `/resume` in the same process; restarting Pax or
+running `/reload` drops in-memory watches, after which the model inspects surviving jobs
+itself.
 A nonzero exit is red. The row shows the path of the command's log when the command keeps
 running or its output was cut. A call of any tool that fails or is refused gets a red row with
 the first line of the reason; a file change you refuse says `refused` and why, and a call whose
@@ -3068,7 +3075,7 @@ On a model that compacts on demand (the OpenAI Responses API on OpenAI and Azure
 models that do), core's [`NativeCompaction`](../../../docs/capabilities/compaction.md) comes first: the provider
 compacts the history in one request sent with the conversation's own settings, tools and instructions, so it reads
 the prompt cache, and replaces it with an opaque compaction, keeping only the turn being answered rather than
-`protected_tokens`. Anywhere else, on a provider error, with `/compact` and a focus, with background compaction, or
+`protected_tokens`. Anywhere else, on a provider error, with `/compact` and a focus, or
 with `native` set to `false`, the chain above runs instead.
 
 The chain runs automatically before requests above `threshold` (85% of the context
@@ -3134,10 +3141,8 @@ You can also redeclare the plugin with your own settings;
 | `protected_tokens` | `50000` | tokens of the most recent messages never compacted; `reset` keeps the last two messages instead |
 | `context_window` | unset | overrides the catalog when it is wrong or silent for your model |
 | `summarization_model` | unset | a cheaper model to write the summary; unset uses the one in use |
-| `background_compaction` | `false` | experimental: write the summary in the background before it is due ([below](#background-compaction-experimental)) |
-| `background_start` | `0.85` | experimental: with `background_compaction`, the fraction of the trigger (`threshold`, or `threshold_tokens` when set) at which the background summary starts |
 | `search_history` | `false` | give the model a tool that searches what compaction dropped from this conversation ([below](#searching-what-compaction-dropped)) |
-| `native` | `true` | with `summarization`, a model that compacts on demand (OpenAI Responses, Azure OpenAI, Anthropic) compacts the history itself first, into the provider's opaque compaction instead of a visible summary; off while `background_compaction` is on, and `/compact` with a focus still summarizes |
+| `native` | `true` | with `summarization`, a model that compacts on demand (OpenAI Responses, Azure OpenAI, Anthropic) compacts the history itself first, into the provider's opaque compaction instead of a visible summary; `/compact` with a focus still summarizes |
 
 The status row shows compact used/max context tokens, such as `128k/1m`.
 The maximum comes from the request's model or the `context_window` override.
@@ -3177,7 +3182,7 @@ whether or not `compaction` is on; a task this session is still running logs in 
 Logs hold full tool results, so the folder is owner-only. `pax acp` saves no conversations, so it keeps their logs
 in memory.
 `/compact` resets too, whatever the threshold; words after it are ignored, since there is no summary to focus.
-`protected_tokens`, `summarization_model`, `background_compaction` and `run.decision_model` don't apply to
+`protected_tokens`, `summarization_model` and `run.decision_model` don't apply to
 `reset`. A Pax build without `reset` ignores a saved `reset` and summarizes. The search of saved steps
 [below](#searching-what-compaction-dropped) is available with `reset` too, and still finds the messages a reset
 cleared, beside the work log's tool calls.
@@ -3211,29 +3216,6 @@ conversation has compacted yet, so turning `search_history` on or off changes th
 follow (while `coder`'s `conversation_search` is on, toggling `search_history` leaves requests unchanged).
 It is off by default. A turn that runs more than eight steps keeps only its latest eight checkpoints,
 so what that turn said in earlier steps and then compacted within the same turn may not be found.
-
-#### Background compaction (experimental)
-
-With `background_compaction` set to `true` (in `/plugins configure compaction`), Pax starts the
-summary early instead of waiting for the trigger. Once a request, or the end of a turn, passes
-`background_start` of the trigger (by default 85% of 85%, about 72% of the window; with
-`threshold_tokens`, 85% of that count), the summary is
-written in the background. The turn keeps running, and the summary can finish while you read. A
-turn that ends already over the threshold starts none; the next request compacts as usual.
-
-The summary is held, not applied, so nothing changes until compaction is due. Then the held summary
-replaces the messages it was written from, and everything that came after it is kept word for word,
-with no wait for a model call. When the summary is still being written, compaction waits for it.
-`/compact` without a focus uses a held summary the same way; with a focus, it drops it and writes a
-new one.
-
-Pax drops the held summary and compacts as usual when it no longer fits: the history was changed
-(`/compact`, a rewind), you switched model, the summary failed or was cancelled, or so much arrived
-since it started that the result would still be over the threshold. Leaving the conversation
-(`/new`, `/resume`), exiting Pax, or reloading the plugin cancels it; a delegated task's is dropped
-at the end of the first turn after the task finishes. A summary that is never used still costs its tokens. Like any other summary call,
-it counts toward the usage of the turn that started it, even when it finishes after that turn. It
-only applies with the `summarization` strategy.
 
 ### Loop detection
 
