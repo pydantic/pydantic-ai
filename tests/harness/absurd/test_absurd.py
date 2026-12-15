@@ -266,7 +266,7 @@ class TestDurability:
 
         async with running_task_context(absurd, 'billing') as ctx:
             first = await agent.run('charge it')
-        # The raw tool return value is what is stored.
+        # The raw tool return value is stored under `checkpoint`, next to the hash of the call's arguments.
         stored = await checkpoints(absurd, ctx.task_id)
         assert tool_result(stored['billing__function_toolset__tools.call_tool:charge_card']) == 'charged 42'
         async with reenter_running_task(absurd, ctx.task_id):
