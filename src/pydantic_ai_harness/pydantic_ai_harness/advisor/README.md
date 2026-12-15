@@ -171,9 +171,9 @@ Two `Advisor` capabilities with the same `id` merge into one:
 
 During streaming, the executor stream pauses while an advisor consultation runs and resumes when the completed advice is available. The local fallback does not splice the advisor model's token deltas into the executor stream.
 
-Native advice is compatible with durable execution because it remains part of the executor model request. Local execution cannot yet preserve the same semantics across every durable backend. Temporal and Prefect can checkpoint the returned advice, but changes to the activity-local or task-local `RunUsage` do not merge back into the outer run. DBOS checkpoints each local consultation, so workflow replay reuses the recorded advice.
+Native advice is compatible with durable execution because it remains part of the executor model request. Local execution cannot yet preserve the same semantics across every durable backend. DBOS runs function tools inline and checkpoints each local consultation, so workflow replay reuses the recorded advice and keeps its `RunUsage`. Engines that wrap function toolsets in their own durable unit (such as Temporal activities or Prefect tasks) cannot merge unit-local `RunUsage` changes back into the outer run.
 
-Under Temporal and Prefect, pass `local=False` with a supported provider. Local execution there, including the default fallback, is unsupported. `Advisor` cannot detect durable runs, because Pydantic AI does not yet expose a public durable-context contract, so it does not reject local execution in them.
+Under those engines, pass `local=False` with a supported provider. `Advisor` detects durable engines whose durable units drop its usage and refuses local mode—including the default local fallback—with a `UserError` rather than silently losing consultation usage.
 
 ## Pydantic AI references
 

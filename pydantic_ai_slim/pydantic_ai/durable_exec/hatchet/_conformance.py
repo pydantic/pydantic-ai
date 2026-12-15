@@ -18,6 +18,11 @@ RECOVERY = Recovery()
 """Hatchet recovers a durable task by running it again, which replays its durable events from their record."""
 
 SUPPORT: Mapping[str, Support] = {
+    'Advisor': Support(
+        'refused',
+        'local consultations run in a task, which drops their `RunUsage`; pass `local=False` with a supported provider',
+        match='`Advisor` does not support durable execution with',
+    ),
     'FunctionToolset.returns_file_shaped_data': Support('supported'),
     'Timers': Support(
         'refused',

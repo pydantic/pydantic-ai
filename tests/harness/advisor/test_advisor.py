@@ -1248,3 +1248,109 @@ class TestAdvisorNativeOrLocal:
         with pytest.warns(HarnessDeprecationWarning):
             # TODO(harness 1.0, #12997): drop this deprecated `mode` check.
             assert advisor.mode == 'auto'  # pyright: ignore[reportDeprecated]
+
+    def test_durable_unsupported_reason(self) -> None:
+        from pydantic_ai.durable_exec import DurabilityEngineSpec
+
+        wrapped_spec = DurabilityEngineSpec(
+            engine_name='Temporal',
+            durable_unit_noun='activity',
+            durable_container_noun='workflow',
+        )
+        inline_spec = DurabilityEngineSpec(
+            engine_name='DBOS',
+            durable_unit_noun='step',
+            durable_container_noun='workflow',
+            wrapped_toolset_kinds=frozenset({'mcp', 'dynamic'}),
+            toolset_lifecycles={'mcp': 'enter-in-durable-unit', 'dynamic': 'enter-never'},
+        )
+
+        # Default local fallback and explicit local=True/native=False are refused when function toolsets are wrapped.
+        for advisor in (
+            Advisor[None]('anthropic:claude-opus-4-8'),
+            Advisor[None]('anthropic:claude-opus-4-8', local=True),
+            Advisor[None]('test', native=False),
+        ):
+            reason = advisor.durable_unsupported_reason(wrapped_spec)
+            assert reason is not None
+            assert 'activity' in reason
+            assert 'RunUsage' in reason
+            assert advisor.durable_unsupported_reason(inline_spec) is None
+
+        # Native-only (local=False) and custom local replacement tools are allowed under wrapped engines.
+        def custom_local(prompt: str) -> str:
+            return prompt
+
+        assert Advisor[None]('anthropic:claude-opus-4-8', local=False).durable_unsupported_reason(wrapped_spec) is None
+        assert (
+            Advisor[None]('anthropic:claude-opus-4-8', local=custom_local).durable_unsupported_reason(wrapped_spec)
+            is None
+        )
+
+    def test_refuses_agent_build_on_wrapped_durable_engine(self) -> None:
+        from collections.abc import Awaitable, Callable
+        from typing import Any
+
+        from pydantic_ai.durable_exec import (
+            BaseDurabilityCapability,
+            CallableOperationBackend,
+            DurabilityEngineSpec,
+            DurableOperationId,
+            JournalOperationNamer,
+            OperationConfigRole,
+        )
+
+        class _Config:
+            def base(self, role: OperationConfigRole, *, operation_id: DurableOperationId) -> None:
+                return None  # pragma: no cover
+
+            def for_tool(
+                self,
+                role: OperationConfigRole,
+                *,
+                operation_id: DurableOperationId,
+                tool: object | None,
+                tool_name: str,
+            ) -> None:
+                return None  # pragma: no cover
+
+        class _Backend(CallableOperationBackend[None]):
+            async def execute(
+                self,
+                *,
+                operation_id: DurableOperationId,
+                name: str,
+                body: Callable[[], Awaitable[object]],
+                cache_key: tuple[object, ...],
+                config: None,
+            ) -> object:
+                return await body()  # pragma: no cover
+
+        class WrappedDurability(BaseDurabilityCapability[Any]):
+            engine_spec = DurabilityEngineSpec(
+                engine_name='WrappedEngine',
+                durable_unit_noun='task',
+                durable_container_noun='flow',
+            )
+
+            @property
+            def in_durable_context(self) -> bool:
+                return False
+
+            def get_durable_operation_backend(self) -> _Backend:
+                return _Backend(namer=JournalOperationNamer(self.name), config=_Config())
+
+        with pytest.raises(UserError, match=r'`Advisor` does not support durable execution with WrappedEngine'):
+            Agent(
+                TestModel(),
+                name='advisor_refused',
+                capabilities=[Advisor('anthropic:claude-opus-4-8'), WrappedDurability()],
+            )
+
+        # Native-only (local=False) builds cleanly on the same engine.
+        agent = Agent(
+            TestModel(),
+            name='advisor_native',
+            capabilities=[Advisor('anthropic:claude-opus-4-8', local=False), WrappedDurability()],
+        )
+        assert agent is not None

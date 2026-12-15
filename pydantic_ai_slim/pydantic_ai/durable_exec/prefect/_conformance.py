@@ -17,6 +17,11 @@ RECOVERY = Recovery()
 result."""
 
 SUPPORT: Mapping[str, Support] = {
+    'Advisor': Support(
+        'refused',
+        'local consultations run in a task, which drops their `RunUsage`; pass `local=False` with a supported provider',
+        match='`Advisor` does not support durable execution with',
+    ),
     'IPythonCodeMode': Support(
         'refused',
         "it refuses durable execution, as an engine can't replay a kernel's state",

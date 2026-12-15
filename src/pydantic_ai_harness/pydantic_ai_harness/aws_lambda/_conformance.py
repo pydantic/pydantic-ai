@@ -21,6 +21,11 @@ _FOREGROUND = (
 RECOVERY = Recovery()
 
 SUPPORT: Mapping[str, Support] = {
+    'Advisor': Support(
+        'refused',
+        'local consultations run in a step, which drops their `RunUsage`; pass `local=False` with a supported provider',
+        match='`Advisor` does not support durable execution with',
+    ),
     'FunctionToolset.returns_file_shaped_data': Support('supported'),
     'BackgroundTools.runs_in_background': Support('limited', _FOREGROUND, check=ran_in_foreground, issue=13206),
     'BackgroundTools.survives_approval_wait': Support(

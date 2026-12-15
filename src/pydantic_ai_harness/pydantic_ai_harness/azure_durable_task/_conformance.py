@@ -20,6 +20,11 @@ _WAIT_REFUSED = 'does not support waiting for external events yet'
 RECOVERY = Recovery()
 
 SUPPORT: Mapping[str, Support] = {
+    'Advisor': Support(
+        'refused',
+        'local consultations run in an activity, which drops their `RunUsage`; pass `local=False` with a supported provider',
+        match='`Advisor` does not support durable execution with',
+    ),
     'FunctionToolset.returns_file_shaped_data': Support('supported'),
     'BackgroundTools.runs_in_background': Support('supported'),
     'BackgroundTools.survives_approval_wait': Support('refused', _NO_DURABLE_WAIT, match=_WAIT_REFUSED),

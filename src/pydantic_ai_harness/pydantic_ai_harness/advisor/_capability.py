@@ -6,7 +6,7 @@ import inspect
 import warnings
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
-from typing import Any, ClassVar, Literal, Self, TypeVar, get_args
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, Self, TypeVar, get_args
 
 from typing_extensions import TypeIs, deprecated
 
@@ -25,6 +25,9 @@ from pydantic_ai.toolsets import AbstractToolset
 from pydantic_ai_harness._durable import RetryRequest, raise_retry
 from pydantic_ai_harness._usage import run_with_count_tokens_fallback
 from pydantic_ai_harness._warn import HarnessDeprecationWarning
+
+if TYPE_CHECKING:
+    from pydantic_ai.durable_exec import DurabilityEngineSpec
 
 _LIMIT_REACHED = 'Advisor consultation limit reached for this model request. Continue without further advice.'
 
@@ -508,6 +511,20 @@ class Advisor(NativeOrLocalTool[AgentDepsT]):
             )
             capabilities = [replace_no_init(advisor, max_uses=None) for advisor in advisors]
         return super().combine(capabilities)
+
+    def durable_unsupported_reason(self, spec: DurabilityEngineSpec) -> str | None:
+        """Refuse local mode on engines that wrap function toolsets in their own durable unit.
+
+        Changes to `RunUsage` inside a wrapped unit do not merge back into the outer run, so
+        local consultations would silently drop their usage; pass `local=False` with a
+        supported native provider instead.
+        """
+        if self._declared_local is True and 'function' in spec.wrapped_toolset_kinds:
+            return (
+                f"its {spec.durable_unit_noun} drops the consultation's `RunUsage`; "
+                'pass `local=False` with a supported provider for native advice'
+            )
+        return None
 
     @staticmethod
     def _last_stated(values: Sequence[_T | None]) -> _T | None:

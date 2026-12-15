@@ -16,6 +16,11 @@ RECOVERY = Recovery()
 """Temporal recovers a workflow by replaying its event history."""
 
 SUPPORT: Mapping[str, Support] = {
+    'Advisor': Support(
+        'refused',
+        'local consultations run in an activity, which drops their `RunUsage`; pass `local=False` with a supported provider',
+        match='`Advisor` does not support durable execution with',
+    ),
     'BrowserUse': Support(
         'refused',
         "without `llm`, it needs the run's model, which an activity doesn't carry",
