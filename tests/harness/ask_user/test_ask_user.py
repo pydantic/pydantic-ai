@@ -45,6 +45,7 @@ from pydantic_ai.messages import (
     BinaryContent,
     CachePoint,
     DocumentUrl,
+    FunctionToolResultEvent,
     ImageUrl,
     ModelMessage,
     ModelRequest,
@@ -1527,25 +1528,36 @@ class TestAnswerNotes:
         ]
         assert notes[2] == image_content
 
-    async def test_notes_reach_the_user_channel_when_the_tool_is_renamed(self) -> None:
-        """`AskUser` knows its tool by the capability that contributed it, so a prefix doesn't make its notes data."""
+    @pytest.mark.parametrize('renamed', [False, True])
+    async def test_notes_are_taken_off_the_result_whatever_the_tool_is_called(self, renamed: bool) -> None:
+        """`AskUser` knows its tool by the capability that contributed it, so a prefix or a default `id` doesn't make its notes data.
+
+        The hook is what takes the notes off the result and enqueues them, so the result event carries none.
+        """
         response = AskUserResponse(
             answers=(
                 AskUserAnswer(header='Approach', selected=('Patch',), note=('Keep it',)),
                 AskUserAnswer(header='Targets', custom_answer='all files'),
             )
         )
+        capability = AskUser(answerer=ScriptedAnswerer(response), id='later_ask_user' if renamed else None)
         agent = Agent(
-            calling(raw_questions(), tool_name=f'later_{TOOL_NAME}'),
+            calling(raw_questions(), tool_name=f'later_{TOOL_NAME}' if renamed else TOOL_NAME),
             deps_type=type(None),
-            capabilities=[
-                PrefixTools(AskUser(answerer=ScriptedAnswerer(response), id='later_ask_user'), prefix='later')
-            ],
+            capabilities=[PrefixTools(capability, prefix='later') if renamed else capability],
         )
+        events: list[FunctionToolResultEvent] = []
+        async with agent.run_stream_events('go') as stream:
+            async for event in stream:
+                if isinstance(event, FunctionToolResultEvent):
+                    events.append(event)
+        (event,) = events
+        assert event.content is None
+        assert event.part.attachments == ()
+        # The notes still reach the model, as the user's.
         result = await agent.run('go')
         tool_part, user_part = result.all_messages()[-2].parts
         assert isinstance(tool_part, ToolReturnPart)
-        assert tool_part.attachments == ()
         assert isinstance(user_part, UserPromptPart)
 
     def test_only_answers_with_notes_get_frames_and_multi_select_is_unchanged(self) -> None:

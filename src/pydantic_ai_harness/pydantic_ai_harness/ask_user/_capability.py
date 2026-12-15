@@ -240,7 +240,12 @@ class AskUser(AbstractCapability[AgentDepsT]):
         result keeps the answers. An answer passed to a later run passes none of these hooks, and keeps the user's voice
         as content supplied with a deferred result.
         """
-        if tool_def.name != TOOL_NAME or tool_def.capability_id != self.id or not is_tool_return(result):
+        # Its own tool by the capability that contributed it, so a prefix or a default `id` doesn't hide it: a
+        # wrapper such as `PrefixTools` holds this capability under its own entry, but the tool keeps this `id`.
+        owned = ctx.capabilities.get(tool_def.capability_id or '') is self or (
+            self.id is not None and tool_def.capability_id == self.id
+        )
+        if not owned or not is_tool_return(result):
             return result
         if not result.content:
             return result
