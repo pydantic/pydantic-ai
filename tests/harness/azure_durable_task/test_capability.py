@@ -409,24 +409,25 @@ class TestAzureDurableTaskDurability:
         with registered_agent(durable_worker, agent):
             assert run_agent(durable_worker, agent, 'Hi', deps=None).output == 'done'
 
-    @pytest.mark.parametrize('instrumentation', ['none', 'content-off', 'content-on'])
+    @pytest.mark.parametrize('run_content', [False, True])
+    @pytest.mark.parametrize('worker', ['uninstrumented', 'content-off', 'content-on'])
     def test_tool_activity_traces_with_the_worker_tracer(
-        self, durable_worker: InMemoryWorker, instrumentation: str
+        self, durable_worker: InMemoryWorker, worker: str, run_content: bool
     ) -> None:
         """A tool in an activity gets the worker agent's tracer, a no-op one when it isn't instrumented.
 
-        It records content only if the worker's instrumentation allows it.
+        It records content only if both the run and the worker's instrumentation allow it.
         """
         exporter = InMemorySpanExporter()
         provider = TracerProvider()
         provider.add_span_processor(SimpleSpanProcessor(exporter))
-        capabilities: list[AbstractCapability[object]] = [AzureDurableTaskDurability()]
-        if instrumentation != 'none':
-            settings = InstrumentationSettings(
-                tracer_provider=provider, include_content=instrumentation == 'content-on'
-            )
-            capabilities.insert(0, Instrumentation(settings=settings))
-        agent = Agent(TestModel(custom_output_text='done'), name='traced_tool', capabilities=capabilities)
+        agent = Agent(
+            TestModel(custom_output_text='done'),
+            name=f'traced_tool_{worker.replace("-", "_")}_{run_content}',
+            capabilities=[AzureDurableTaskDurability()],
+        )
+        if worker != 'uninstrumented':
+            agent.instrument = InstrumentationSettings(tracer_provider=provider, include_content=worker == 'content-on')
         include_content: list[bool] = []
 
         @agent.tool
@@ -435,11 +436,20 @@ class TestAzureDurableTaskDurability:
             with ctx.tracer.start_as_current_span('lookup work'):
                 return 'ok'
 
+        def orchestrator(ctx: task.OrchestrationContext, prompt: str) -> Generator[task.Task[object], object, str]:
+            # The run's own spans go to a provider of their own: the test reads only what the activity traces.
+            settings = InstrumentationSettings(include_content=run_content, tracer_provider=TracerProvider())
+            result = yield from run_durable(
+                ctx, lambda: agent.run(prompt, capabilities=[Instrumentation(settings=settings)])
+            )
+            return result.output
+
         with registered_agent(durable_worker, agent):
-            assert run_agent(durable_worker, agent, 'Hi', deps=None).output == 'done'
-        assert set(include_content) == {instrumentation == 'content-on'}
+            durable_worker.add_orchestrator(orchestrator)
+            assert completed(durable_worker, durable_worker.schedule(orchestrator, input='Hi')) == 'done'
+        assert include_content == [run_content and worker == 'content-on']
         traced = 'lookup work' in [span.name for span in exporter.get_finished_spans()]
-        assert traced == (instrumentation != 'none')
+        assert traced == (worker != 'uninstrumented')
 
     def test_parallel_tools_are_scheduled_together(self, durable_worker: InMemoryWorker) -> None:
         calls: list[str] = []
