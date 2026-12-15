@@ -536,7 +536,7 @@ def test_an_update_restart_keeps_the_database_folder_as_typed(tmp_path: Path, mo
     (tmp_path / 'link').symlink_to(tmp_path / 'real', target_is_directory=True)
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr('sys.argv', ['pax', '--database', 'link/config.db'])
-    monkeypatch.delenv('PAX_RELAUNCH_DATABASE_AS_TYPED', raising=False)
+    # Registers the variable `_relaunch` sets for the new build, so it is restored after the test.
     monkeypatch.setenv('PAX_RELAUNCH_DATABASE_AS_TYPED', '')
     monkeypatch.delenv('PAX_RELAUNCH_DATABASE_AS_TYPED')
     stores: list[SettingsStore] = []

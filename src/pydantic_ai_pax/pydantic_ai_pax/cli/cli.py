@@ -326,10 +326,8 @@ def _launch(
     worktree = launched = launch_folder = None
     resumable: list[tuple[str, Path]] = []
     try:
-        store = SettingsStore(args.database)
+        store = SettingsStore(args.database, typed_path=args.database_as_typed)
         store.path = store.path.resolve()
-        if args.database_as_typed is not None:
-            store.typed_path = args.database_as_typed
         if _ran_without_a_session(args, store):
             return
         if args.command:

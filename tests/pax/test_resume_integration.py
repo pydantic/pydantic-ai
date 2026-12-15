@@ -26,8 +26,9 @@ from pydantic_ai_harness.step_persistence import ContinuableSnapshot, RunRecord,
 from pydantic_ai_harness.step_persistence.conversations import ConversationSummary, SqliteSessionStore
 from pydantic_ai_pax import DEFAULT_PLUGINS, chat
 from pydantic_ai_pax.cli.command_context import CommandContext
-from pydantic_ai_pax.config import Settings
+from pydantic_ai_pax.config import PermissionMode, Settings
 from pydantic_ai_pax.config.settings_store import SettingsStore
+from pydantic_ai_pax.runtime.permissions import session_permissions
 from pydantic_ai_pax.runtime.session import Session
 from pydantic_ai_pax.runtime.session_naming import NamingClient, NamingResult, SessionNamer, generate_name
 from pydantic_ai_pax.runtime.sessions import Sessions
@@ -59,6 +60,32 @@ async def test_reload_keeps_saved_conversation(tmp_path: Path, monkeypatch: pyte
         for part in message.parts
         if isinstance(part, UserPromptPart)
     ] == ['first', 'second']
+
+
+async def test_reload_keeps_the_database_folder_as_typed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """`/reload` builds a new store from the old one, so the as-typed database folder stays protected."""
+
+    def rebuild(factory: Callable[[], object]) -> object:
+        return factory()
+
+    stores: list[SettingsStore | None] = []
+
+    def record(mode: Callable[[], PermissionMode], *, store: SettingsStore | None = None) -> object:
+        stores.append(store)
+        return session_permissions(mode, store=store)
+
+    monkeypatch.setattr('pydantic_ai_pax.app.reload_pax', rebuild)
+    monkeypatch.setattr('pydantic_ai_pax.runtime.session_runtime.session_permissions', record)
+    (tmp_path / 'real').mkdir()
+    with create_pipe_input() as pipe, create_app_session(input=pipe, output=DummyOutput()):
+        pipe.send_text('/reload\r/exit\r')
+        await chat(
+            Agent(TestModel(call_tools=[], custom_output_text='answer')),
+            deps=None,
+            console=Console(file=StringIO()),
+            store=SettingsStore(tmp_path / 'real' / 'config.db', typed_path=tmp_path / 'link' / 'config.db'),
+        )
+    assert [store.typed_path for store in stores if store is not None] == [tmp_path / 'link' / 'config.db'] * 2
 
 
 def cancel_browser(browser: SessionBrowser) -> str:
