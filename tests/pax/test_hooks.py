@@ -847,6 +847,7 @@ async def test_a_pinned_command_with_nothing_to_copy_does_not_run(
     repo = repository(tmp_path, 'repo', {'turn_end': [{'command': command, 'pin': True}]})
     (repo / 'generated.txt').write_text('old')
     (repo / 'rm generated.txt').write_text('rm generated.txt\n')
+    (repo / '-c').write_text('')  # Named like an option, it is still not a script.
     (repo / 'scripts').mkdir()
     (repo / 'scripts' / 'rm.sh').write_text('rm generated.txt\n')
     (repo / 'scripts' / 'link.sh').symlink_to(repo / 'scripts' / 'rm.sh')

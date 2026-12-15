@@ -364,6 +364,7 @@ class HooksPlugin(Plugin[HooksSettings, DepsT]):
             index, path = 0, Path(argv[0])
         elif (
             script
+            and not argv[1].startswith(('-', '+'))  # An option, even one a project file is named like.
             and _INTERPRETER.fullmatch(ntpath.basename(argv[0]))
             and self.store is not None
             and self.store.approved_sha256(script, HOOKS_FACTORY) is not None
