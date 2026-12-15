@@ -84,7 +84,9 @@ export function CommandPalette({
     else onRun(command.name)
   }
 
-  const { cursor, setCursor, list, keys: navigate } = useListNavigation(shown, (command) => choose(command))
+  const { cursor, setCursor, list, keys: navigate } = useListNavigation(shown, (command) => choose(command), {
+    followItems: true,
+  })
   const keys = (event: React.KeyboardEvent) => {
     if (event.key !== 'Tab') return navigate(event)
     event.preventDefault()

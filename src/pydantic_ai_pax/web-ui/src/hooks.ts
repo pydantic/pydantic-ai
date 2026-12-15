@@ -66,14 +66,19 @@ export function useSavedFlash(): [string | null, (key: string) => void] {
 
 /** A filterable list's keys: ArrowDown and ArrowUp move the cursor, wrapping, and Enter picks the item under it.
  *
- * `list` holds the options; the selected one scrolls into view as the cursor or the items change. */
-export function useListNavigation<T>(items: readonly T[], onPick: (item: T) => void, initial = 0) {
+ * `list` holds the options; the selected one scrolls into view as the cursor moves, and with `followItems`, as the
+ * items change too. */
+export function useListNavigation<T>(
+  items: readonly T[],
+  onPick: (item: T) => void,
+  { initial = 0, followItems = false }: { initial?: number; followItems?: boolean } = {},
+) {
   const [cursor, setCursor] = useState(initial)
   const list = useRef<HTMLDivElement>(null)
 
   useEffect(() => {
     list.current?.querySelector<HTMLElement>('[aria-selected="true"]')?.scrollIntoView({ block: 'nearest' })
-  }, [cursor, items])
+  }, [cursor, followItems && items])
 
   const keys = (event: React.KeyboardEvent) => {
     if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {

@@ -115,10 +115,7 @@ function Choose({
   const { cursor, setCursor, list, keys } = useListNavigation(
     shown,
     (option) => onAnswer(option.value),
-    Math.max(
-      0,
-      shown.findIndex((option) => option.value === dialog.current),
-    ),
+    { initial: Math.max(0, shown.findIndex((option) => option.value === dialog.current)) },
   )
 
   // React's `autoFocus` focuses form controls only, so the list takes the keys once it opens.
