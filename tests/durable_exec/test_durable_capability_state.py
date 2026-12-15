@@ -441,7 +441,7 @@ async def test_a_tool_call_made_inside_a_unit_records_its_changes_in_that_unit()
     async def run() -> tuple[list[list[str]], list[object]]:
         ledger = Ledger()
         result = await build(ledger).run('Go')
-        queued = [
+        queued: list[object] = [
             part.content
             for message in result.all_messages()
             if isinstance(message, ModelRequest)

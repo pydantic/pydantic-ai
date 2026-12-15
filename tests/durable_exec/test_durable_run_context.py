@@ -142,7 +142,7 @@ async def test_restore_refuses_capability_state():
     """A unit outside the run's process can't reach the state the container holds, so reading it explains why."""
     payloads: list[dict[str, Any]] = []
     counted = _Counted()
-    agent = Agent(TestModel(), name='example', capabilities=[counted])
+    agent = Agent(TestModel(), name='example', capabilities=[counted], deps_type=type(None))
 
     @agent.tool
     def capture(ctx: RunContext[None]) -> str:
@@ -165,7 +165,7 @@ async def test_guarded_run_context_refuses_capability_state():
     """The units of an in-process engine get the run's own context, guarded, so the state is refused there too."""
     guarded: list[RunContext[None]] = []
     counted = _Counted()
-    agent = Agent(TestModel(), name='example', capabilities=[counted])
+    agent = Agent(TestModel(), name='example', capabilities=[counted], deps_type=type(None))
 
     @agent.tool
     def capture(ctx: RunContext[None]) -> str:
@@ -184,7 +184,7 @@ async def test_restore_carries_copy_state_into_the_unit_and_records_its_change()
     """A unit outside the run's process works on a copy of the `tool_access='copy'` state serialized at dispatch."""
     payloads: list[dict[str, Any]] = []
     counted = _Counted()
-    agent = Agent(TestModel(), name='example', capabilities=[counted])
+    agent = Agent(TestModel(), name='example', capabilities=[counted], deps_type=type(None))
 
     @agent.tool
     def capture(ctx: RunContext[None]) -> str:

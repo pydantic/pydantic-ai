@@ -438,9 +438,9 @@ class CapabilityStateValues:
             for copies in self._live_copies.values():
                 copies.pop(id(node), None)
             if isinstance(node, CombinedCapability):
-                pending.extend(node.capabilities)  # pyright: ignore[reportUnknownMemberType]
+                pending.extend(node.capabilities)
             elif isinstance(node, WrapperCapability):
-                pending.append(node.wrapped)  # pyright: ignore[reportUnknownMemberType]
+                pending.append(node.wrapped)
 
     def drop(self, capability: AbstractCapability[Any], scope: CapabilityStateScope) -> None:
         """Drop `capability`'s values of `scope`, so the next read creates them again."""

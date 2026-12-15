@@ -4038,6 +4038,7 @@ _counted_requests_agent = Agent(
     FunctionModel(_counted_requests_model_fn),
     name='counted_requests',
     capabilities=[_CountedRequests(), TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG)],
+    deps_type=type(None),
 )
 
 
@@ -4103,6 +4104,7 @@ _copy_calls_agent = Agent(
     FunctionModel(_copy_calls_model_fn),
     name='copy_calls',
     capabilities=[_CopyCalls(), TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG)],
+    deps_type=type(None),
 )
 
 
