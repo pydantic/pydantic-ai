@@ -90,10 +90,7 @@
       "analyst__function_toolset__findings.call_tool:report_finding",
       0,
       {
-        "__pydantic_ai_harness_tool_args__": {
-          "title": "07d72186e412325267a81d4943c72327a6776b922118c02c20e957d7a7317d48",
-          "severity": "b57c4299afe3cda154124bdb96ceaf618a9d8d9cd8d2c8f6580ff26faa5fe5ca"
-        },
+        "__pydantic_ai_harness_tool_args__": "9be328c64f52c36a916584af14b140b31f3966b3e0dca66011670ed19ff28296",
         "checkpoint": {
           "kind": "tool_return",
           "result": "recorded p99 up (high)"
@@ -104,9 +101,7 @@
       "analyst__function_toolset__metrics.call_tool:query_metrics",
       0,
       {
-        "__pydantic_ai_harness_tool_args__": {
-          "query": "2af1a21f27599575cfde83c5270782de287338d14ee3677f2f1417a16a128847"
-        },
+        "__pydantic_ai_harness_tool_args__": "b22aaa3b2ef8b5dd5edcb4740419c873f19b4ae77f84346447610160e55ac983",
         "checkpoint": {
           "kind": "tool_return",
           "result": {
@@ -146,10 +141,7 @@
       "analyst__mcp_server__calc.call_tool",
       0,
       {
-        "__pydantic_ai_harness_tool_args__": {
-          "a": "d4735e3a265e16eee03f59718b9b5d03019c07d8b6c51f90da3a666eec13ab35",
-          "b": "4e07408562bedb8b60ce05c1decfe3ad16b72230967de01f640b7e4729b49fce"
-        },
+        "__pydantic_ai_harness_tool_args__": "206f7b5543e6f2ef39bf334988fd7097b725caeed16588cd9d785480f2f0f8f6",
         "checkpoint": {
           "kind": "tool_return",
           "result": 5
@@ -160,9 +152,7 @@
       "analyst__function_toolset__knowledge.call_tool:search_knowledge",
       0,
       {
-        "__pydantic_ai_harness_tool_args__": {
-          "term": "254e59f8cc6a308b6e6965d8d9fef785d819b15a41c52809f7b7fd2b060323d3"
-        },
+        "__pydantic_ai_harness_tool_args__": "307e21674fc56ea4583e67afb1ee6e8767cbe2d4a9c587ba75842c560d64bdd1",
         "checkpoint": {
           "kind": "tool_return",
           "result": {
@@ -281,10 +271,7 @@
       "analyst__function_toolset__findings.call_tool:report_finding",
       0,
       {
-        "__pydantic_ai_harness_tool_args__": {
-          "title": "07d72186e412325267a81d4943c72327a6776b922118c02c20e957d7a7317d48",
-          "severity": "8d526cb77a11aa694531c452e38432605d7b01e0ea2075e4dbc7351a889500e6"
-        },
+        "__pydantic_ai_harness_tool_args__": "b2711a1fcd6f8f55963ee21dfdd098275e8df50e412cb4b10a7da251340a0314",
         "checkpoint": {
           "kind": "model_retry",
           "message": "severity must be low or high"
@@ -322,10 +309,7 @@
       "analyst__function_toolset__findings.call_tool:report_finding",
       1,
       {
-        "__pydantic_ai_harness_tool_args__": {
-          "title": "07d72186e412325267a81d4943c72327a6776b922118c02c20e957d7a7317d48",
-          "severity": "b57c4299afe3cda154124bdb96ceaf618a9d8d9cd8d2c8f6580ff26faa5fe5ca"
-        },
+        "__pydantic_ai_harness_tool_args__": "9be328c64f52c36a916584af14b140b31f3966b3e0dca66011670ed19ff28296",
         "checkpoint": {
           "kind": "tool_return",
           "result": "recorded p99 up (high)"
@@ -336,9 +320,7 @@
       "analyst__function_toolset__metrics.call_tool:query_metrics",
       0,
       {
-        "__pydantic_ai_harness_tool_args__": {
-          "query": "2af1a21f27599575cfde83c5270782de287338d14ee3677f2f1417a16a128847"
-        },
+        "__pydantic_ai_harness_tool_args__": "b22aaa3b2ef8b5dd5edcb4740419c873f19b4ae77f84346447610160e55ac983",
         "checkpoint": {
           "kind": "tool_return",
           "result": {
@@ -378,10 +360,7 @@
       "analyst__mcp_server__calc.call_tool",
       0,
       {
-        "__pydantic_ai_harness_tool_args__": {
-          "a": "d4735e3a265e16eee03f59718b9b5d03019c07d8b6c51f90da3a666eec13ab35",
-          "b": "4e07408562bedb8b60ce05c1decfe3ad16b72230967de01f640b7e4729b49fce"
-        },
+        "__pydantic_ai_harness_tool_args__": "206f7b5543e6f2ef39bf334988fd7097b725caeed16588cd9d785480f2f0f8f6",
         "checkpoint": {
           "kind": "tool_return",
           "result": 5
@@ -392,9 +371,7 @@
       "analyst__function_toolset__knowledge.call_tool:search_knowledge",
       0,
       {
-        "__pydantic_ai_harness_tool_args__": {
-          "term": "254e59f8cc6a308b6e6965d8d9fef785d819b15a41c52809f7b7fd2b060323d3"
-        },
+        "__pydantic_ai_harness_tool_args__": "307e21674fc56ea4583e67afb1ee6e8767cbe2d4a9c587ba75842c560d64bdd1",
         "checkpoint": {
           "kind": "tool_return",
           "result": {

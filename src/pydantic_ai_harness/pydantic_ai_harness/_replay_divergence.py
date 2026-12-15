@@ -2,9 +2,8 @@
 
 Absurd and pgtask look a step up by name and encounter order alone, so a replay that reaches a tool call with other
 arguments, after a code change or in a Code Mode snippet that took another branch, would read the recorded result of
-a different call. Each tool step stores its arguments as sent, before validation filled in defaults, as their shape
-with a hash for each value, next to its result, and a replay compares them. A checkpoint written before arguments were
-stored replays unchecked.
+a different call. Each tool step stores a hash of its arguments as sent, before validation filled in defaults, next to
+its result, and a replay compares them. A checkpoint written before that replays unchecked.
 """
 
 from __future__ import annotations
@@ -12,7 +11,7 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Awaitable, Callable, Mapping
-from typing import Any, cast
+from typing import Any
 
 from pydantic_core import to_jsonable_python
 
@@ -30,37 +29,31 @@ class ReplayDivergenceError(RuntimeError):
     """A replayed tool call's arguments differ from those of the call its checkpoint recorded."""
 
 
-def tool_call_args(args_as_sent: Mapping[str, Any] | None) -> object:
-    """A tool call's arguments as sent, their shape with a hash for each value, or `None` if the engine wasn't given them."""
-    return None if args_as_sent is None else _hashed(to_jsonable_python(args_as_sent, serialize_unknown=True))
-
-
-def _hashed(value: object) -> object:
-    """`value`'s objects and arrays, with a hash in place of each other value, so no argument is stored as it is."""
-    if isinstance(value, dict):
-        return {key: _hashed(item) for key, item in cast(dict[str, object], value).items()}
-    if isinstance(value, list):
-        return [_hashed(item) for item in cast(list[object], value)]
+def tool_call_args(args_as_sent: Mapping[str, Any] | None) -> str:
+    """A hash of a tool call's arguments as sent; a call made outside a `ToolManager` has none, the same every time."""
     # JSON keeps `False` and `0` apart, which Python equality doesn't.
-    return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
+    canonical = json.dumps(
+        to_jsonable_python(args_as_sent, serialize_unknown=True), sort_keys=True, separators=(',', ':')
+    )
+    return hashlib.sha256(canonical.encode()).hexdigest()
 
 
-def with_args(args: object, checkpoint: object) -> object:
-    """The checkpoint stored for a tool step: its result with the call's hashed arguments, if it has them."""
-    return checkpoint if args is None else {_ARGS_KEY: args, _CHECKPOINT_KEY: checkpoint}
+def with_args(args: str, checkpoint: object) -> dict[str, object]:
+    """The checkpoint stored for a tool step: its result with the hash of the call's arguments."""
+    return {_ARGS_KEY: args, _CHECKPOINT_KEY: checkpoint}
 
 
 def unwrapped(stored: object) -> object:
-    """The result in a stored tool checkpoint, which may hold the call's hashed arguments too."""
+    """The result in a stored tool checkpoint, which may hold the hash of the call's arguments too."""
     return stored if (record := _record(stored)) is None else record[_CHECKPOINT_KEY]
 
 
-def checked_replay(name: str, args: object, stored: object) -> object:
+def checked_replay(name: str, args: str, stored: object) -> object:
     """The result in a stored tool checkpoint, raising `ReplayDivergenceError` if it recorded other arguments.
 
-    A checkpoint without arguments, written before they were stored, and a call without them replay unchecked.
+    A checkpoint written before arguments were stored replays unchecked.
     """
-    if args is not None and (record := _record(stored)) is not None and record[_ARGS_KEY] != args:
+    if (record := _record(stored)) is not None and record[_ARGS_KEY] != args:
         raise ReplayDivergenceError(
             f'The replayed tool step {name!r} was called with different arguments than the call its checkpoint '
             'recorded, so the replay has diverged from the original run, for instance because the code changed or '
@@ -73,7 +66,7 @@ def _record(stored: object) -> dict[str, object] | None:
     return stored if is_str_dict(stored) and stored.keys() == {_ARGS_KEY, _CHECKPOINT_KEY} else None
 
 
-async def step_checking_args(name: str, body: Callable[[], Awaitable[object]], *, step: Step, args: object) -> object:
+async def step_checking_args(name: str, body: Callable[[], Awaitable[object]], *, step: Step, args: str) -> object:
     """Run `body` as the tool step `name`, recording `args` with its result and checking them on a replay."""
 
     async def recorded() -> object:

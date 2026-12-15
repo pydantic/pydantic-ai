@@ -78,7 +78,7 @@ _REHYDRATORS: tuple[tuple[str, type[Any], TypeAdapter[Any]], ...] = (
 # `_dispatched_tool_name` names a tool in `tool_manager`, so it has nothing to name inside a unit, and
 # `_dispatched_capability` is the live capability that owned it, which a unit doesn't carry either.
 # `_answered_by` is read only by the `Instrumentation` capability's workflow-side `wrap_tool_execute` span, and
-# `_tool_call_args` only by the engine where the call is dispatched, as `args_as_sent`.
+# `_tool_call` only by the engine where the call is dispatched, as `args_as_sent`.
 _NONE_UNLESS_ATTACHED = (
     'agent',
     'root_capability',
@@ -92,7 +92,7 @@ _NONE_UNLESS_ATTACHED = (
     '_dispatched_tool_name',
     '_dispatched_capability',
     '_answered_by',
-    '_tool_call_args',
+    '_tool_call',
 )
 
 # Reading any other omitted field raises instead of returning the `RunContext` dataclass default,

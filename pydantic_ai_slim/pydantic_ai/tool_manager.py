@@ -720,7 +720,7 @@ class ToolManager(Generic[AgentDepsT]):
                 None if tool.tool_def.capability_id is None else self.ctx.capabilities.get(tool.tool_def.capability_id)
             ),
             tool_call_id=call.tool_call_id,
-            _tool_call_args=call.args_as_dict(),
+            _tool_call=call,
             retry=self.ctx.retries.get(call.tool_name, 0),
             max_retries=tool.max_retries,
             tool_call_approved=approved,

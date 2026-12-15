@@ -136,8 +136,8 @@ class CallableOperationBackend(DurableOperationBackend[ConfigT]):
                 with durable_unit_scope():
                     return operation.result_codec.dump(await operation.handler(params))
 
-            as_sent = (
-                params.ctx._tool_call_args  # pyright: ignore[reportPrivateUsage]
+            call = (
+                params.ctx._tool_call  # pyright: ignore[reportPrivateUsage]
                 if isinstance(params, ToolsetCallToolParams | DynamicToolsetCallToolParams)
                 else None
             )
@@ -147,7 +147,11 @@ class CallableOperationBackend(DurableOperationBackend[ConfigT]):
                 body=body,
                 cache_key=cache_key,
                 config=resolved_config,
-                **({'args_as_sent': as_sent} if as_sent is not None and _takes_args_as_sent(type(self)) else {}),
+                **(
+                    {'args_as_sent': call.args_as_dict()}
+                    if call is not None and _takes_args_as_sent(type(self))
+                    else {}
+                ),
             )
             return operation.result_codec.load(payload)
 
@@ -186,7 +190,7 @@ class CallableOperationBackend(DurableOperationBackend[ConfigT]):
             config: Engine-specific durable unit configuration.
             args_as_sent: For a tool call, its arguments as the model or a dispatcher such as Code Mode sent them,
                 before validation filled in defaults, so a journal engine can tell a replayed call that differs
-                from the one it recorded. Store only a hash of them: they can hold secrets. Passed only to an
+                from the one it recorded. They can hold secrets, so store a digest of them, not the arguments. Passed only to an
                 override that declares it.
         """
         ...

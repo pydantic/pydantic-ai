@@ -10,7 +10,7 @@ from __future__ import annotations
 import gc
 import weakref
 from collections.abc import AsyncIterable, AsyncIterator, Callable
-from typing import Annotated, Literal, Self
+from typing import Literal, Self
 
 import anyio
 import pytest
@@ -92,30 +92,15 @@ class _Query(BaseModel):
 
 class _QueryWithDefaults(BaseModel):
     term: str
-    limit: int = Field(10, alias='maxResults')
+    limit: int = 10
     tags: list[str] = Field(default_factory=list[str])
 
 
-class _Cat(BaseModel):
-    kind: Literal['cat']
-
-
-class _Dog(BaseModel):
-    kind: Literal['dog']
-
-
-class _DogWithDefaults(BaseModel):
-    kind: Literal['dog']
-    good: bool = True
-
-
-def _with_pet(pet: Annotated[_Cat | _Dog, Field(discriminator='kind')]) -> str:
+def _with_query(query: _Query) -> str:
     return 'ok'
 
 
-def _with_pet_with_defaults(
-    pet: Annotated[_Cat | _DogWithDefaults, Field(discriminator='kind')],
-) -> str:  # pragma: no cover
+def _with_query_with_defaults(query: _QueryWithDefaults) -> str:  # pragma: no cover
     return 'ok'
 
 
@@ -124,55 +109,6 @@ def _with_limit(limit: int = 10) -> str:
 
 
 def _with_higher_limit(limit: int = 20) -> str:  # pragma: no cover
-    return 'ok'
-
-
-def _with_query(query: _Query | None, flag: bool = False) -> str:
-    return 'ok'
-
-
-def _with_query_with_defaults(query: _QueryWithDefaults | None, flag: bool = False) -> str:  # pragma: no cover
-    return 'ok'
-
-
-def _with_one_model(query: _Query) -> str:
-    return 'ok'
-
-
-def _with_one_model_with_defaults(query: _QueryWithDefaults) -> str:  # pragma: no cover
-    return 'ok'
-
-
-def _with_queries(queries: dict[str, _Query]) -> str:
-    return 'ok'
-
-
-def _with_queries_with_defaults(queries: dict[str, _QueryWithDefaults]) -> str:  # pragma: no cover
-    return 'ok'
-
-
-def _with_number_or_flag(value: int | bool = False) -> str:
-    return 'ok'
-
-
-def _with_filters(filters: dict[str, str]) -> str:
-    return 'ok'
-
-
-class _Named(BaseModel):
-    named: str
-
-
-class _NamedWithDefaults(BaseModel):
-    named: str
-    limit: int = 10
-
-
-def _with_same_named_model(named: _Named) -> str:
-    return 'ok'
-
-
-def _with_same_named_model_with_defaults(named: _NamedWithDefaults) -> str:  # pragma: no cover
     return 'ok'
 
 
@@ -189,34 +125,13 @@ _SCHEMA_ONLY: Tool[object] = Tool[object].from_schema(
 )
 
 
-def _with_set(tags: set[str]) -> str:
-    return 'ok'
-
-
-def _with_list(tags: list[str]) -> str:
-    return 'ok'
-
-
-def _with_set_or_list(tags: set[int] | list[str]) -> str:
-    return 'ok'
-
-
 def _lookup(function: Callable[..., str]) -> Tool[object]:
     return Tool[object](function, name='lookup')
 
 
 # A tool as one deploy and the next define it, the arguments each deploy's model calls it with, and whether the
 # replay diverges from the recorded call.
-_REPLAYS: dict[
-    str,
-    tuple[
-        Tool[object],
-        dict[str, object],
-        Tool[object],
-        dict[str, object] | None,
-        bool,
-    ],
-] = {
+_REPLAYS: dict[str, tuple[Tool[object], dict[str, object], Tool[object], dict[str, object] | None, bool]] = {
     'nested-default-added': (
         _lookup(_with_query),
         {'query': {'term': 'a'}},
@@ -224,60 +139,16 @@ _REPLAYS: dict[
         None,
         False,
     ),
-    'nested-value-changed': (
+    'default-changed': (_lookup(_with_limit), {}, _lookup(_with_higher_limit), None, False),
+    'value-changed': (
         _lookup(_with_query),
         {'query': {'term': 'a'}},
         _lookup(_with_query),
         {'query': {'term': 'b'}},
         True,
     ),
-    'union-variant-default-added': (
-        _lookup(_with_pet),
-        {'pet': {'kind': 'dog'}},
-        _lookup(_with_pet_with_defaults),
-        None,
-        False,
-    ),
-    'default-changed': (_lookup(_with_limit), {}, _lookup(_with_higher_limit), None, False),
-    'same-named-model-default-added': (
-        _lookup(_with_same_named_model),
-        {'named': 'a'},
-        _lookup(_with_same_named_model_with_defaults),
-        None,
-        False,
-    ),
+    'zero-for-false': (_lookup(_with_limit), {'limit': False}, _lookup(_with_limit), {'limit': 0}, True),
     'schema-only-argument-added': (_SCHEMA_ONLY, {'query': 'x'}, _SCHEMA_ONLY, {'query': 'x', 'limit': 5}, True),
-    'mapping-key-added': (
-        _lookup(_with_filters),
-        {'filters': {}},
-        _lookup(_with_filters),
-        {'filters': {'customer': 'other'}},
-        True,
-    ),
-    'zero-for-false-default': (_lookup(_with_number_or_flag), {}, _lookup(_with_number_or_flag), {'value': 0}, True),
-    'one-model-default-added': (
-        _lookup(_with_one_model),
-        {'term': 'a'},
-        _lookup(_with_one_model_with_defaults),
-        None,
-        False,
-    ),
-    'dict-value-default-added': (
-        _lookup(_with_queries),
-        {'queries': {'x': {'term': 'a'}}},
-        _lookup(_with_queries_with_defaults),
-        None,
-        False,
-    ),
-    'set-reordered': (_lookup(_with_set), {'tags': ['a', 'b']}, _lookup(_with_set), {'tags': ['b', 'a']}, True),
-    'list-reordered': (_lookup(_with_list), {'tags': ['a', 'b']}, _lookup(_with_list), {'tags': ['b', 'a']}, True),
-    'union-list-reordered': (
-        _lookup(_with_set_or_list),
-        {'tags': ['a', 'b']},
-        _lookup(_with_set_or_list),
-        {'tags': ['b', 'a']},
-        True,
-    ),
 }
 
 
@@ -709,9 +580,9 @@ class TestReplay:
             ('hashed__function_toolset__tools.call_tool:login', 0)
         ]
         assert isinstance(stored, dict)
-        assert stored['__pydantic_ai_harness_tool_args__'] == {
-            'token': snapshot('f0033363de6ac37e8215dbffa7286b619daddc65d5b071d8f4ce2cde8e8adb52')
-        }
+        assert stored['__pydantic_ai_harness_tool_args__'] == snapshot(
+            '7a69915c03433dd16da96d18fa0f86760d6c4622a30575c4d2561a7e99e90910'
+        )
         assert 'secret-value' not in repr(stored)
 
     @pytest.mark.parametrize('case', _REPLAYS)

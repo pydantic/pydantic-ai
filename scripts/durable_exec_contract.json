@@ -1129,7 +1129,7 @@
         "pydantic_ai_slim/pydantic_ai/durable_exec/_run_context.py::DurableRunContext._expose_field"
       ]
     },
-    "RunContext._tool_call_args": {
+    "RunContext._tool_call": {
       "engines": [
         "durable_exec"
       ],

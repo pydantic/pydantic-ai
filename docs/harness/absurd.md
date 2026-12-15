@@ -192,7 +192,7 @@ with a different step sequence: let them finish on the previous version before u
 - A tool call that a replay reaches with different arguments than the call its saved step recorded, for
   example after a code change or when a Code Mode snippet takes another branch, fails the run with
   `ReplayDivergenceError` instead of returning the other call's saved result. Each saved step keeps a hash of
-  each argument value as the model or the snippet sent it, before defaults are filled in, so adding an optional
+  the call's arguments as the model or the snippet sent them, before defaults are filled in, so adding an optional
   parameter or changing a default doesn't fail in-flight tasks.
 - A checkpointed tool's return value is stored as JSON, so it must be JSON-serializable.
 - A step is checkpointed after it runs, so a crash between a tool's side effect and its checkpoint
