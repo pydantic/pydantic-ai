@@ -84,7 +84,6 @@ class KeySlot:
                 raise TypeError("KeySlot() got multiple values for argument 'account'")
             warnings.warn('Pass `account` to `KeySlot` by keyword.', PydanticAIDeprecationWarning, stacklevel=2)
             account = positional
-        validate_plugin_slot_name(account)
         for name, value in (
             ('account', account),
             ('default_name', default_name),
@@ -92,6 +91,11 @@ class KeySlot:
             ('setup', setup),
         ):
             object.__setattr__(self, name, value)
+        self.__post_init__()
+
+    def __post_init__(self) -> None:
+        # Also run by the generated `__init__` of a `@dataclass` subclass.
+        validate_plugin_slot_name(self.account)
 
     @property
     def storage_account(self) -> str:
@@ -178,6 +182,9 @@ async def choose_key(*, name: str, label: str, dialogs: Dialogs, check: _Check |
         if problem is not None and choice.name in keys and (reason := problem(keys[choice.name].get_secret_value())):
             raise ValueError(reason)
         return choice
+    # A `Dialogs` that ignores `check`, such as a plugin's own, would otherwise let it through.
+    if problem is not None and (reason := problem(choice)):
+        raise ValueError(reason)
     replace = name in keys
     while True:
         if replace and not await dialogs.confirm(

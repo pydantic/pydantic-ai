@@ -1,6 +1,9 @@
 """A plugin settings menu's credential rows: a masked new value saved under the plugin's name, or a saved key's name."""
 
 import asyncio
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import Any
 
 import anyio
 import pytest
@@ -36,6 +39,13 @@ async def choose(dialogs: ScriptedDialogs) -> KeyReference | None:
     reference = await choose_key(name='DEMO_TOKEN', label='Demo token', dialogs=dialogs)
     assert dialogs.unused == []
     return reference
+
+
+class IgnoresCheck(ScriptedDialogs):
+    """A `Dialogs` that accepts any typed text, whatever its `check` says."""
+
+    async def text(self, *, check: Callable[[str], str | None] | None = None, **fields: Any) -> str | None:
+        return await super().text(**fields)
 
 
 def bot_problem(value: str) -> str | None:
@@ -129,6 +139,14 @@ async def test_check_refuses_a_picked_or_typed_value_the_service_would_reject(mo
     typed_bot = ScriptedDialogs([Pick(value='enter'), Type(text='bot-typed')])
     with pytest.raises(AssertionError, match='would not accept'):
         await choose_key(name='DEMO_TOKEN', label='Demo token', dialogs=typed_bot, check=bot_problem)
+    # A `Dialogs` that ignores `check` still cannot save the value.
+    with pytest.raises(ValueError, match='Bot tokens are refused'):
+        await choose_key(
+            name='DEMO_TOKEN',
+            label='Demo token',
+            dialogs=IgnoresCheck([Pick(value='enter'), Type(text='bot-typed')]),
+            check=bot_problem,
+        )
     assert 'DEMO_TOKEN' not in api_keys.load_keys()
     accepted = ScriptedDialogs([Pick(value='enter'), Type(text='user-typed')])
     assert await choose_key(name='DEMO_TOKEN', label='Demo token', dialogs=accepted, check=bot_problem) == KeyReference(
@@ -136,7 +154,10 @@ async def test_check_refuses_a_picked_or_typed_value_the_service_would_reject(mo
     )
     api_keys.delete_key(name='DEMO_TOKEN')
     # A check that raises, as they used to, still refuses the value.
-    with pytest.warns(PydanticAIDeprecationWarning, match='Key check `reject_bots` raises `ValueError`'):
+    with pytest.warns(
+        PydanticAIDeprecationWarning,
+        match='Key check `reject_bots` raises `ValueError`, which is deprecated; return the problem instead',
+    ):
         with pytest.raises(ValueError, match='Bot tokens are refused'):
             await choose_key(
                 name='DEMO_TOKEN', label='Demo token', dialogs=ScriptedDialogs([Pick(value='BOT')]), check=reject_bots
@@ -324,11 +345,18 @@ async def test_a_stopping_menu_worker_cancels_its_flow(monkeypatch: pytest.Monke
     assert cancelled.is_set()
 
 
+@dataclass(frozen=True)
+class Extended(KeySlot):
+    extra: str = ''
+
+
 async def test_key_slot_takes_every_field_by_keyword() -> None:
     fields = {'default_name': 'DEMO_TOKEN', 'service': 'Demo', 'setup': 'Run /demo setup.'}
     slot = KeySlot(account='demo-slot', **fields)
     assert slot.storage_account == 'plugin-key-demo-slot'
     with pytest.warns(PydanticAIDeprecationWarning, match='Pass `account` to `KeySlot` by keyword'):
         assert KeySlot('demo-slot', **fields) == slot  # pyright: ignore[reportDeprecated]
+    with pytest.raises(ValueError, match='Invalid KeySlot account'):
+        Extended(account='Bad Name!', **fields)
     with pytest.raises(TypeError, match="multiple values for argument 'account'"):
         KeySlot('demo-slot', account='demo-slot', **fields)  # pyright: ignore[reportCallIssue]

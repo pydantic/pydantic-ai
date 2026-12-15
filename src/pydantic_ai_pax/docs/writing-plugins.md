@@ -1892,6 +1892,12 @@ assert plugin.capabilities == ()
 declared. A plugin that reads the history gets a `Transcript` by default; pass
 `conversation=Transcript(messages=[...], model=TestModel())` to seed it.
 
+To answer a plugin's terminal dialogs and menus in a test, wrap the code that
+opens them, or a fixture's `yield`, in `with use_runners(runners):` (from
+`pydantic_ai_pax.ui.menus.dialogs`), where `runners` is a
+`pydantic_ai_pax.ui.menus.field_menu.Runners` whose functions return scripted
+results. It applies process-wide, to every task and thread, until the block ends.
+
 `load_plugin` cannot await `prepare`, so it raises `TypeError` for a plugin that
 has one. Load that plugin with `prepare_plugin`, which awaits it:
 

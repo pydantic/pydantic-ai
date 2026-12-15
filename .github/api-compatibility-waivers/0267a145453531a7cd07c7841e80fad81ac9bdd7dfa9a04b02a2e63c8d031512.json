@@ -1,5 +1,5 @@
 {
   "against": "v2.81.0",
-  "reason": "`KeySlot` takes every field by keyword (#18035); a positional `account` still works with a `PydanticAIDeprecationWarning`, and validation moved from `__post_init__` into `__init__`. Instances, fields and equality are unchanged.",
+  "reason": "`KeySlot` takes every field by keyword (#18035); a positional `account` still works with a `PydanticAIDeprecationWarning`, and `__init__` still validates `account` through `__post_init__`. Instances, fields and equality are unchanged.",
   "pull_request": "https://github.com/pydantic/pydantic-ai/pull/18269"
 }
