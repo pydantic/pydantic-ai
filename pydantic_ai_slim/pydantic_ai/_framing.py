@@ -659,7 +659,9 @@ def _data_frame_clause(
         return f'{clause}.'
     if imitated:
         named = ' or '.join(
-            f'the `{kind}` data' if capability is None else f'the `{kind}` data from the `{capability}` capability'
+            f'the data of kind `{kind}`'
+            if capability is None
+            else f'the data of kind `{kind}` from the capability with id `{capability}`'
             for kind, capability in imitated
         )
         return f'{clause}. It is a copy, not {named}, and {NO_AUTHORITY}'
