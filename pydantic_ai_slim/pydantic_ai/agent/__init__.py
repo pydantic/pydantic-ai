@@ -5030,7 +5030,6 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             connect_instructions = session_instructions(request_messages, model_request_parameters) or None
             request_messages, announced_in_seed = _announce_realtime_seed(
                 request_messages,
-                model=model,
                 model_profile=model_profile,
                 model_settings=effective_model_settings,
                 instructions=connect_instructions,
@@ -5803,7 +5802,6 @@ def _carrying_conversation(build: Callable[[], Conversation]) -> Generator[None]
 def _announce_realtime_seed(
     messages: list[_messages.ModelMessage],
     *,
-    model: RealtimeModel,
     model_profile: RealtimeModelProfile,
     model_settings: RealtimeModelSettings | None,
     instructions: str | None,
@@ -5820,7 +5818,7 @@ def _announce_realtime_seed(
     in_instructions = (
         framing_announcement == 'always'
         and instructions is not None
-        and not model._webrtc_attach_ignores_connect_instructions  # pyright: ignore[reportPrivateUsage]
+        and model_profile.get('webrtc_attach_applies_instructions', True)
     )
     if in_instructions:
         return messages, False
