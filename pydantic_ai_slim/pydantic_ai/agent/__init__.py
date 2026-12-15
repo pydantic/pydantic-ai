@@ -476,7 +476,7 @@ class _WrapRunHandoff:
                 run_error.__context__ = wrap_exc  # pragma: lax no cover
 
 
-def _step_context_values(wrap_context: ContextValues) -> RunStepValues:
+def _step_context_values(wrap_context: ContextValues) -> list[tuple[ContextVar[Any], Any]]:
     """The values `wrap_run` and `before_run` set, to apply again for each of the run's steps.
 
     Without the current run context, which each step sets to the run's own explicitly, or the marker of which run's

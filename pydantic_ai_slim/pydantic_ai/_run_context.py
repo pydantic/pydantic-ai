@@ -1943,6 +1943,9 @@ class RunStepValues(list[tuple[ContextVar[Any], Any]]):
     applied: bool = False
     """Whether a step of the run has had these applied, because another run's values were current."""
 
+    open_scopes: int = 0
+    """How many of the run's scopes that applied these are open: scopes nested in one find the step's values current."""
+
 
 RUN_STEP_VALUES_VAR: ContextVar[RunStepValues | None] = ContextVar('pydantic_ai.run_step_values', default=None)
 """The current run's own `RunStepValues`: which run's values the context holds, by the identity of that list."""
@@ -1955,7 +1958,8 @@ def run_step_scope(run_context: RunContext[Any] | None, context_values: ContextV
     `context_values` are the values the run's `wrap_run` and `before_run` set: applied again for a step, never by
     running those hooks again. Where the run is already current, as for a run advanced on its own or a scope nested in
     one of its steps, the context already holds its values and nothing is applied, so a value a step sets stays
-    current after it, as without this scope. Which run's values the context holds is told by the identity of the run's
+    current after it, as without this scope. Once the run's values have been applied over another run's, its own list
+    is the latest, so they are applied again for each step that isn't nested in another of its steps. Which run's values the context holds is told by the identity of the run's
     own list (`RUN_STEP_VALUES_VAR`), not by its `run_id`, which two live runs can share. Where another run is current, as when the caller advances several runs
     from one task, the step gets this run's values, and what was current before is restored after it. Either way, as
     the step ends, the values it leaves current are kept in `context_values` when that's the run's own list and the
@@ -1964,21 +1968,27 @@ def run_step_scope(run_context: RunContext[Any] | None, context_values: ContextV
     Restored by `reset` where possible. A step closed in a different `Context` than it was entered in, as a Temporal
     workflow evicted mid-step is, sets the values that were current before it back instead, where `reset` raises.
     """
-    already_current = RUN_STEP_VALUES_VAR.get()
-    own = already_current if already_current is not None and already_current is context_values else None
-    if own is not None:
+    run_values = context_values if isinstance(context_values, RunStepValues) else None
+    holds_own = run_values is not None and RUN_STEP_VALUES_VAR.get() is run_values
+    # Once this run's values have been applied over another run's, the context can hold its marker with values older
+    # than its list, as when a run opened after it closes and restores what was current before: only a scope nested in
+    # one of its applying scopes finds the latest values current then.
+    if run_values is not None and holds_own and (not run_values.applied or run_values.open_scopes):
         applied: list[tuple[ContextVar[Any], Any]] = []
     else:
         applied = list(context_values)
-        if isinstance(context_values, RunStepValues):
+        if run_values is not None:
             # The run's own values: mark the step as this run's, for scopes nested in it and for keeping its values.
-            context_values.applied = True
-            applied.append((RUN_STEP_VALUES_VAR, context_values))
+            run_values.applied = True
+            run_values.open_scopes += 1
+            applied.append((RUN_STEP_VALUES_VAR, run_values))
     values = [*applied, (_CURRENT_RUN_CONTEXT, run_context)] if run_context is not None else applied
     entered = [(var, _value_before(var), var.set(value)) for var, value in values]
     try:
         yield
     finally:
+        if run_values is not None and applied:
+            run_values.open_scopes -= 1
         # Only where the context still holds this run's values: not in another `Context` the step was closed in.
         if (run_values := RUN_STEP_VALUES_VAR.get()) is not None and run_values is context_values:
             _keep_current_values(run_values)

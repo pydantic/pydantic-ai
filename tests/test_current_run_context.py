@@ -258,7 +258,7 @@ STEP_VAR: ContextVar[str | None] = ContextVar('test_current_run_context.step_var
 @dataclass
 class Seen:
     location: str
-    run_id: str
+    run_id: str | None
     current_run_id: str | None
     step_var: str | None
     deps: str
@@ -544,3 +544,52 @@ def test_a_step_closed_in_a_context_without_its_runs_values_keeps_none_of_that_c
     entered_in.run(STEP_VAR.set, 'changed')
     entered_in.run(step.__exit__, None, None, None)
     assert run_values == [(STEP_VAR, 'changed')]
+
+
+async def test_a_runs_steps_after_a_run_opened_in_it_closes_see_its_latest_values():
+    """A run opened while another is open, and closed before it: the first run's later steps still see the values its
+    own steps last set, not the ones that were current when the second run opened."""
+    seen: list[tuple[str, str | None]] = []
+
+    @dataclass
+    class Counts(StepProbe):
+        async def before_node_run(self, ctx: RunContext[str], *, node: AgentNode[str]) -> AgentNode[str]:
+            seen.append((ctx.deps, STEP_VAR.get()))
+            STEP_VAR.set(f'{ctx.deps}-{len(seen)}')
+            return node
+
+    agent = Agent(TestModel(), deps_type=str, capabilities=[Counts()])
+    async with agent.iter('a', deps='A') as run_a:
+        node_a = await run_a.next(run_a.next_node)
+        async with agent.iter('b', deps='B') as run_b:
+            assert not isinstance(node_a, End)
+            node_a = await run_a.next(node_a)
+            await run_b.next(run_b.next_node)
+        expected = [value for run, value in seen if run == 'A']
+        last_set = f'A-{max(index for index, (run, _) in enumerate(seen, 1) if run == "A")}'
+        assert not isinstance(node_a, End)
+        await run_a.next(node_a)
+    after_b_closed = [value for run, value in seen if run == 'A'][len(expected)]
+    assert after_b_closed == last_set
+
+
+def test_a_scope_nested_in_a_step_that_applied_its_runs_values_keeps_what_the_step_set():
+    """Where a step applied its run's values over another run's, a scope nested in it, like a streamed event's, finds
+    what the step has set so far current, not the values the run's list held when the step began."""
+    run_context = RunContext(deps=None, model=TestModel(), usage=RunUsage())
+    other_values = RunStepValues([(STEP_VAR, 'B')])
+    run_values = RunStepValues([(STEP_VAR, 'A')])
+
+    def step() -> list[str | None]:
+        seen: list[str | None] = []
+        with run_step_scope(run_context, other_values):
+            with run_step_scope(run_context, run_values):
+                STEP_VAR.set('set in the step')
+                with run_step_scope(run_context, run_values):
+                    seen.append(STEP_VAR.get())
+            seen.append(STEP_VAR.get())
+        return seen
+
+    assert copy_context().run(step) == ['set in the step', 'B']
+    assert run_values == [(STEP_VAR, 'set in the step')]
+    assert run_values.open_scopes == 0
