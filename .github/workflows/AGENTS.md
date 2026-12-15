@@ -279,8 +279,8 @@ fences (tracked in #16560). The lane publishes `success` only for a pull request
 a commit status belongs to the commit and would otherwise satisfy the check for the same commit on a PR into `main`;
 any other base stays `pending` with a description saying the check runs against `main`. `area-statuses` also posts
 `pending` on the head before it reads the classification, so an earlier success on the same commit cannot stand
-meanwhile. A final `failure()` step sets any of those statuses this run left `pending` to `error`, so a failed run
-never leaves one pending. A change to `scripts/durable_exec_contract.json` that drops a gating entry is not yet caught
+meanwhile. A final step that runs on failure or cancellation (a timeout counts as a cancellation) sets any of those
+statuses this run left `pending` to `error`, so a failed or cancelled run never leaves one pending. A change to `scripts/durable_exec_contract.json` that drops a gating entry is not yet caught
 (tracked in #16560).
 `Gate: clean douwebot approval` requires a clean douwebot approval for M/L/XL.
 The status fails until exactly one size label matches the shared PR Bots calculation; changing a label cannot
