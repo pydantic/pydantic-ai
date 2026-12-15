@@ -1083,7 +1083,7 @@ class SessionPlugins(Generic[DepsT]):
             await self._load_enabled(entry)
             return
         declaration = entry.declaration.model_copy(update={'enabled': True})
-        self._process.approve(name, declaration)
+        await to_thread.run_sync(lambda: self._process.approve(name, declaration, self._workspace()))
         self._process.store.save_plugin(declaration, requires=self._requirements(entry))
         await self._load_enabled(entry)
 

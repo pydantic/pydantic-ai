@@ -261,11 +261,12 @@ Plugins load and unload while Pax runs. The rules that make that safe:
   own plugin under that id is never replaced.
   `/plugins enable` also records the SHA-256 of each repository file the
   declaration runs (`ProcessPlugins.project_files`: a file plugin's own file,
-  and the programs inside the project a `hooks` table runs) in the store's
+  and the files inside the project a `hooks` table runs, by `command_files`, kept
+  under the hooks plugin's own scope so they never approve a plugin file) in the store's
   `approved_files` table, beside `plugins` so older builds never read it. An
   `APPROVED_AS_WRITTEN` approval whose files differ is stale too, and
   `import_module` refuses a project file whose bytes differ, executing the bytes
-  it checked. `HooksPlugin` compares each program at spawn with the approved
+  it checked. `HooksPlugin` compares each such file at spawn with the approved
   contents (read through `host.settings_database`), stopping a `before_tool`
   call on a mismatch. `approve` refuses a file it cannot read, so an empty
   digest never matches.
