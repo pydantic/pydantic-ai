@@ -2299,7 +2299,7 @@ Pax with a `model` option still load; the option is ignored.
 A local path is checked out from that repository. A URL is cloned once into
 `$XDG_STATE_HOME/pydantic-ai-pax/workspaces/clones/` and fetched again for each new workspace, with
 your own Git credentials; a REF names `origin`'s branch first. Destroying the last workspace checked out
-from a clone deletes the clone, unless a branch, tag or stash there holds commits no remote branch has. The new branch tracks nothing, so the
+from a clone deletes the clone, unless a branch, tag, stash or detached `HEAD` there holds commits no remote branch has, or Git cannot tell. The new branch tracks nothing, so the
 first push names its remote branch.
 
 **The registry.** Each workspace has a folder in `$XDG_STATE_HOME/pydantic-ai-pax/workspaces/registry/`
@@ -3368,7 +3368,7 @@ available only inside a Pax session, since the agent can run `pax` from its shel
 | `/plugins list` | show every plugin and whether it is on |
 | `/plugins add NAME module[:Class] [JSON]` | save it and load it now |
 | `/plugins add GIT_URL` | clone a trusted repository and load its plugin (in a Pax session only); see [where plugins live](#where-plugins-live) |
-| `/plugins remove NAME` | forget an installed declaration, keeping any Git checkout on disk; persistently disable a drop-in (delete its file yourself to remove it); reset a built-in or project-declared plugin to its declaration. Removing a loaded plugin, or a module declaration, also forgets the key choices and sign-ins its `credentials` lists, which `disable` keeps |
+| `/plugins remove NAME` | forget an installed declaration, keeping any Git checkout on disk; persistently disable a drop-in (delete its file yourself to remove it); reset a built-in or project-declared plugin to its declaration. Removing a built-in, a module declaration (loaded or not), or a loaded Git or project plugin also forgets the key choices and sign-ins its `credentials` lists, which `disable` keeps; a drop-in removal is a disable, so it keeps them |
 | `/plugins enable NAME` / `disable NAME` | load or unload, remembered across restarts; enabling (like `add`) opens the plugin's settings menu if it has one |
 | `/plugins configure NAME` | open a loaded plugin's settings menu, if it has one (in a Pax session only); `enable` and `add` open it too |
 | `/plugins reload NAME` | re-import the file and load it again (in a Pax session only; does not fetch Git updates) |
