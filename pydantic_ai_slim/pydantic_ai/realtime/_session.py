@@ -3368,7 +3368,7 @@ class RealtimeSession:
     def _bind_session_step(self) -> Generator[None]:
         """Make the session's user what a run started in the block inherits, and its context and `wrap_run` values current.
 
-        A session without a context of its own leaves whatever context is current as it is.
+        A session without a context of its own leaves the current run context as it is.
         """
         ctx = self._tool_manager.ctx
         with (

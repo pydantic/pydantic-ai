@@ -1900,13 +1900,12 @@ alone."""
 def get_current_run_context() -> RunContext[Any] | None:
     """Get the current run context, so code without a `RunContext` argument can find the run it belongs to.
 
-    It is current during each of the run's steps once `wrap_run` calls its handler: its hooks, tools, model requests,
-    output validation, history processors, event stream handlers and the events a streamed run yields see it, and so
-    does any task they start, which inherits it. Code the caller runs between steps, such as the body of an
-    `async for` over [`agent.iter()`][pydantic_ai.agent.AbstractAgent.iter] or over a stream's events, sees the caller's
-    own context instead: `None` at the top level, or the enclosing run's inside one of its steps. `wrap_run` gets `ctx`
-    as an argument, and before it calls its handler there is no current run context, so a durable operation it calls
-    there without a `RunContext` runs inline. Where a step has a context of its own (a model request, a tool call),
+    It is set for the whole agent run once `wrap_run` calls its handler: the run's other hooks, tools, output
+    validators, history processors and event stream handlers see it, and so does any task they start, which
+    inherits it. Each of the run's steps makes the run's own context current for its duration, so a step sees its own
+    run even when the caller advances several runs from one task. `wrap_run` gets `ctx` as an argument, and before it
+    calls its handler there is no current run context, so a durable operation it calls there without a `RunContext`
+    runs inline. Where a step has a context of its own (a model request, a tool call),
     that step's context is current for its duration. A run started inside another, such as a sub-agent run from a
     tool, sees its own context and restores the outer run's when it ends. Inside a durable execution unit (a Temporal
     activity, a DBOS step, ...) it's the context the unit was given.
@@ -1944,28 +1943,40 @@ def run_step_scope(run_context: RunContext[Any] | None, context_values: ContextV
 
     `context_values` are the values the run's `wrap_run` and `before_run` set, as captured once its `wrap_run` handler
     was called: they're applied again for each step, never by running those hooks again. A step that sets one of these
-    variables itself without restoring it has that change undone as the step ends. Without a `run_context`, whatever
-    is current stays current.
+    variables itself without restoring it has that change undone as the step ends. Without a `run_context`, the
+    current run context is left as it is.
 
     Restored by `reset` where possible. A step closed in a different `Context` than it was entered in, as a Temporal
-    workflow evicted mid-step is, sets the previous values back instead, where `reset` raises.
+    workflow evicted mid-step is, sets the values that were current before it back instead, where `reset` raises.
     """
     values = [*context_values, (_CURRENT_RUN_CONTEXT, run_context)] if run_context is not None else context_values
-    tokens = [(var, var.set(value)) for var, value in values]
+    entered = [(var, _value_before(var), var.set(value)) for var, value in values]
     try:
         yield
     finally:
-        for var, token in reversed(tokens):
-            _restore_context_var(var, token)
+        for var, before, token in reversed(entered):
+            _restore_context_var(var, before, token)
 
 
-def _restore_context_var(var: ContextVar[Any], token: Token[Any]) -> None:
+_NO_VALUE: Any = object()
+"""What `_value_before` returns for a variable with neither a value nor a default."""
+
+
+def _value_before(var: ContextVar[Any]) -> Any:
+    try:
+        return var.get()
+    except LookupError:
+        return _NO_VALUE
+
+
+def _restore_context_var(var: ContextVar[Any], before: Any, token: Token[Any]) -> None:
     try:
         var.reset(token)
     except ValueError:
-        # Created in another `Context`: set the value it replaced back in this one, if there was one.
-        if token.old_value is not Token.MISSING:
-            var.set(token.old_value)
+        # Created in another `Context`: set the value that was current before back in this one. A variable that had
+        # neither a value nor a default can't be unset, so it keeps the step's.
+        if before is not _NO_VALUE:
+            var.set(before)
 
 
 @asynccontextmanager

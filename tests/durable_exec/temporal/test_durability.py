@@ -3782,8 +3782,8 @@ async def test_durability_each_step_sees_its_own_run_with_two_runs_advanced_and_
             StepScopeWorkflow.run, id=f'step-scope-{uuid.uuid4()}', task_queue=TASK_QUEUE
         )
     assert len(outputs) == 2
-    assert {deps for deps, _, _ in seen} == {'A', 'B'}
-    assert [entry for entry in seen if tuple(entry) != (entry[0], entry[0], True)] == []
+    # (deps, value its `wrap_run` set, whether its own run context is current) at every node hook of both runs.
+    assert {tuple(entry) for entry in seen} == {('A', 'A', True), ('B', 'B', True)}
 
 
 _selection_seen: list[tuple[int, str | None, str | None, str | None]] = []

@@ -301,16 +301,11 @@ def _install_run_dispatch(run_capability: AbstractCapability[Any], run_ctx: RunC
 def _changed_context_vars(
     outer_context: contextvars.Context, current_context: contextvars.Context
 ) -> list[tuple[ContextVar[Any], Any]]:
-    """The context vars `current_context` sets to a value other than `outer_context`'s, with that value.
-
-    Except the current run context: each of the run's steps makes the run's own current (see `run_step_scope`), so
-    it isn't carried into the caller's task, where the caller's own code runs between those steps.
-    """
+    """The context vars `current_context` sets to a value other than `outer_context`'s, with that value."""
     return [
         (var, current_context[var])
         for var in current_context
-        if var is not CURRENT_RUN_CONTEXT_VAR
-        and (var not in outer_context or outer_context[var] is not current_context[var])
+        if var not in outer_context or outer_context[var] is not current_context[var]
     ]
 
 
@@ -464,6 +459,14 @@ class _WrapRunHandoff:
                 run_error.__context__ = wrap_exc  # pragma: lax no cover
 
 
+def _step_context_values(wrap_context: ContextValues) -> ContextValues:
+    """The values `wrap_run` and `before_run` set, to apply again for each of the run's steps.
+
+    Without the current run context, which each step sets to the run's own explicitly (see `run_step_scope`).
+    """
+    return [(var, value) for var, value in wrap_context if var is not CURRENT_RUN_CONTEXT_VAR]
+
+
 def _restore_body_context(body_context: contextvars.Context, wrap_context: ContextValues) -> None:
     """Set the run body's latest context variable values in the post-body lifecycle task.
 
@@ -545,7 +548,9 @@ async def _run_lifecycle_hooks(
 
     try:
         try:
-            yield _RunLifecycle(short_circuited=short_circuited, context_values=handoff.wrap_context)
+            yield _RunLifecycle(
+                short_circuited=short_circuited, context_values=_step_context_values(handoff.wrap_context)
+            )
         except BaseException as exc:
             handoff.run_error = handoff.extract(exc)
             # Don't attempt recovery for GeneratorExit/KeyboardInterrupt: the `finally` below cancels

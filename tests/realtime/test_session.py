@@ -11450,7 +11450,7 @@ _SESSION_VAR: ContextVar[str | None] = ContextVar('test_session.session_var', de
 
 async def test_each_step_of_a_realtime_session_sees_its_own_run_context() -> None:
     """Two sessions opened in one task and read in turn: each one's event listeners, stream wrapper and instruction
-    refresh see that session's context and `wrap_run` values, and the reader's code between events sees neither."""
+    refresh see that session's context and `wrap_run` values."""
     seen: list[tuple[str, str, str | None, str | None]] = []
 
     def record(location: str, ctx: RunContext[str]) -> None:
@@ -11490,20 +11490,17 @@ async def test_each_step_of_a_realtime_session_sees_its_own_run_context() -> Non
             ResponseDone(),
         ]
 
-    between: list[tuple[str | None, str | None]] = []
     async with (
         agent.realtime(FakeRealtimeModel(FakeRealtimeConnection(events())), deps='A').session() as session_a,
         agent.realtime(FakeRealtimeModel(FakeRealtimeConnection(events())), deps='B').session() as session_b,
     ):
         for session in (session_a, session_b):
             async for _ in session:
-                current = get_current_run_context()
-                between.append((current.deps if current is not None else None, _SESSION_VAR.get()))
+                pass
 
     assert {location for location, *_ in seen} == {'on_event', 'wrap_run_event_stream', 'instructions'}
     assert {deps for _, deps, *_ in seen} == {'A', 'B'}
     assert [entry for entry in seen if entry[2:] != (entry[1], entry[1])] == []
-    assert between and {current for current, _ in between} == {None}
 
 
 async def test_a_realtime_session_opened_without_a_user_id_inherits_the_runs() -> None:
