@@ -913,7 +913,7 @@ def _carry_layer(ctx: RunContext[Any], call: ToolCallPart) -> None:
 def _delegates(ctx: RunContext[Any], call: ToolCallPart) -> bool:
     """Whether the call starts a delegation: its toolset's own name for the tool, under any renaming wrapper."""
     tool: Any = None if ctx.tool_manager is None else (ctx.tool_manager.tools or {}).get(call.tool_name)
-    if tool is None:
+    if tool is None:  # pragma: no cover -- a call being executed has its tool in the run's manager
         return False
     toolsets: list[object] = []
     tool.toolset.apply(toolsets.append)
