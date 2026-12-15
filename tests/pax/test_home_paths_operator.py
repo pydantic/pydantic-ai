@@ -3,9 +3,8 @@
 import io
 import sys
 from collections.abc import AsyncIterator, Callable, Sequence
-from inspect import isawaitable
 from pathlib import Path
-from typing import NamedTuple
+from typing import ClassVar, NamedTuple
 
 import acp
 import pytest
@@ -18,16 +17,15 @@ from pydantic_ai.messages import Authority, ModelMessage
 from pydantic_ai.models.function import AgentInfo, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.usage import UsageLimits
-from pydantic_ai_harness.experimental.acp import ACPSession
 from pydantic_ai_harness.repo_context import ContextFilePart
 from pydantic_ai_pax.app import DEFAULT_PLUGINS, create_stock_agent
 from pydantic_ai_pax.builtin_plugins.coder import CoderPlugin, CoderSettings, operator_paths
 from pydantic_ai_pax.builtin_plugins.repo_context import RepoContextPlugin
 from pydantic_ai_pax.cli.acp import open_acp_agent
-from pydantic_ai_pax.config import Settings
+from pydantic_ai_pax.config import PluginSettings, Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.plugins import PluginHost, TurnStart, collect
+from pydantic_ai_pax.plugins import Plugin, PluginHost, TurnStart, collect
 from pydantic_ai_pax.runtime.session import Session
 from pydantic_ai_pax.runtime.session_runtime import create_shell
 from pydantic_ai_pax.runtime.workspace_trust import WorkspaceTrust, trust_scope
@@ -389,10 +387,13 @@ class Turn(NamedTuple):
     """The request's own parts, where a change to what a capability says in a later turn arrives."""
 
 
-async def acp_turns(opened: Path, store: SettingsStore, *, between: Callable[[], None] | None = None) -> list[Turn]:
+async def acp_turns(
+    opened: Path, store: SettingsStore, *, between: Callable[[], None] | None = None, stock: bool = False
+) -> list[Turn]:
     """What the model gets from `pax acp` on a prompt in a session the client opens in `opened`, and on a second one.
 
     `between` runs after the first prompt, to change what the second turn reads; without it, one prompt is sent.
+    `stock` is `pax acp --stock`.
     """
     turns: list[Turn] = []
 
@@ -401,7 +402,9 @@ async def acp_turns(opened: Path, store: SettingsStore, *, between: Callable[[],
         yield 'done'
 
     model = FunctionModel(stream_function=stream)
-    async with open_acp_agent(workspace=opened, model=model, store=store, usage_limits=UsageLimits()) as adapter:
+    async with open_acp_agent(
+        workspace=opened, model=model, store=store, usage_limits=UsageLimits(), stock=stock
+    ) as adapter:
         async with wire_agent(adapter, RecordingClientBase()) as (conn, _client):
             await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
             session = await conn.new_session(cwd=str(opened), mcp_servers=[])
@@ -412,9 +415,30 @@ async def acp_turns(opened: Path, store: SettingsStore, *, between: Callable[[],
     return turns
 
 
-async def acp_instructions(opened: Path, store: SettingsStore) -> str:
+async def acp_instructions(opened: Path, store: SettingsStore, *, stock: bool = False) -> str:
     """The instructions the model gets from `pax acp` for a session the client opens in `opened`."""
-    return (await acp_turns(opened, store))[0].instructions
+    return (await acp_turns(opened, store, stock=stock))[0].instructions
+
+
+class AuthorityProbePlugin(Plugin):
+    """Attaches an `AuthorityProbe` to the sessions `pax acp` loads it into, for the paths the test sets."""
+
+    paths: ClassVar[tuple[Path, ...]] = ()
+    probe: ClassVar[AuthorityProbe | None] = None
+
+    def get_capabilities(self) -> Sequence[AgentCapability[None]]:
+        type(self).probe = AuthorityProbe(*type(self).paths)
+        return [type(self).probe]
+
+
+async def acp_authorities(opened: Path, store: SettingsStore, *paths: Path) -> dict[Path, Authority]:
+    """The authority `pax acp`'s session, opened in `opened` and prompted once, gives each of `paths`."""
+    AuthorityProbePlugin.paths = paths
+    AuthorityProbePlugin.probe = None
+    store.save_plugin(PluginSettings(id='authority_probe', factory=f'{__name__}:AuthorityProbePlugin'))
+    await acp_turns(opened, store)
+    assert AuthorityProbePlugin.probe is not None
+    return AuthorityProbePlugin.probe.seen
 
 
 async def test_pax_acp_keeps_your_home_files_yours_in_an_untrusted_folder(repo: Path, tmp_path: Path) -> None:
@@ -432,20 +456,10 @@ async def test_pax_acp_keeps_your_home_agent_folders_yours_in_an_untrusted_folde
 ) -> None:
     """`pax acp` reads your own files from the stock `coder` it loads, whose `agent_folders` name `~/.agents/agents`."""
     agents = home / '.agents' / 'agents'
-    probe = AuthorityProbe(agents / 'helper.md', repo / 'AGENTS.md')
-    acp_session = ACPSession(
-        cwd=str(repo), mcp_servers=[], client_capabilities=None, client=RecordingClientBase(), session_id='sid'
-    )
-    store = SettingsStore(tmp_path / 'config.db')
-    async with open_acp_agent(workspace=repo, model=TestModel(), store=store, usage_limits=UsageLimits()) as adapter:
-        assert adapter._session_config is not None  # pyright: ignore[reportPrivateUsage]
-        result = adapter._session_config(acp_session)  # pyright: ignore[reportPrivateUsage]
-        config = await result if isawaitable(result) else result
-    assert config.capabilities is not None
 
-    await Agent(TestModel(), deps_type=type(None)).run('go', capabilities=[*config.capabilities, probe])
+    seen = await acp_authorities(repo, SettingsStore(tmp_path / 'config.db'), agents / 'helper.md', repo / 'AGENTS.md')
 
-    assert probe.seen == {agents / 'helper.md': 'operator', repo / 'AGENTS.md': 'none'}
+    assert seen == {agents / 'helper.md': 'operator', repo / 'AGENTS.md': 'none'}
 
 
 async def test_pax_acp_trusts_the_whole_folder_you_trusted(repo: Path, tmp_path: Path) -> None:
@@ -598,31 +612,14 @@ async def test_your_global_files_stay_yours_when_you_open_your_home_folder(home:
     assert probe.seen == {home / 'global.md': 'operator'}
 
 
-async def acp_capabilities(opened: Path, store: SettingsStore, *, stock: bool) -> list[AgentCapability[None]]:
-    """The capabilities `pax acp` gives a session the client opens in `opened`, with the user's plugins or `--stock`."""
-    acp_session = ACPSession(
-        cwd=str(opened), mcp_servers=[], client_capabilities=None, client=RecordingClientBase(), session_id='sid'
-    )
-    async with open_acp_agent(
-        workspace=opened, model=TestModel(), store=store, usage_limits=UsageLimits(), stock=stock
-    ) as adapter:
-        assert adapter._session_config is not None  # pyright: ignore[reportPrivateUsage]
-        result = adapter._session_config(acp_session)  # pyright: ignore[reportPrivateUsage]
-        config = await result if isawaitable(result) else result
-    assert config.capabilities is not None
-    return [*config.capabilities]
-
-
 @pytest.mark.parametrize('stock', [False, True], ids=['plugins', 'stock'])
 async def test_pax_acp_reads_your_home_instructions_as_yours_in_an_untrusted_folder(
     repo: Path, home: Path, tmp_path: Path, stock: bool
 ) -> None:
-    probe = AuthorityProbe(home / 'AGENTS.md', repo / 'AGENTS.md')
-    capabilities = await acp_capabilities(repo, SettingsStore(tmp_path / 'config.db'), stock=stock)
+    instructions = await acp_instructions(repo, SettingsStore(tmp_path / 'config.db'), stock=stock)
 
-    await Agent(TestModel(), deps_type=type(None)).run('go', capabilities=[*capabilities, probe])
-
-    assert probe.seen == {home / 'AGENTS.md': 'operator', repo / 'AGENTS.md': 'none'}
+    assert 'Home sentinel.' in instructions
+    assert 'Repository sentinel.' not in instructions
 
 
 @pytest.mark.parametrize('stock', [False, True], ids=['plugins', 'stock'])
@@ -635,13 +632,10 @@ async def test_pax_acp_leaves_your_skills_folder_inside_the_sessions_repository_
     opened = home / '.agents' / 'sub'
     opened.mkdir()
     (home / 'AGENTS.md').write_text('Home sentinel.')
-    skill = home / '.agents' / 'skills' / 'theirs' / 'SKILL.md'
-    probe = AuthorityProbe(skill, home / 'AGENTS.md')
-    capabilities = await acp_capabilities(opened, SettingsStore(tmp_path / 'config.db'), stock=stock)
+    instructions = await acp_instructions(opened, SettingsStore(tmp_path / 'config.db'), stock=stock)
 
-    await Agent(TestModel(), deps_type=type(None)).run('go', capabilities=[*capabilities, probe])
-
-    assert probe.seen == {skill: 'none', home / 'AGENTS.md': 'operator'}
+    assert '- theirs: Their skill.' not in instructions
+    assert 'Home sentinel.' in instructions
 
 
 async def test_pax_acp_reads_your_own_folders_from_the_coder_settings_the_session_loads(
@@ -655,10 +649,7 @@ async def test_pax_acp_reads_your_own_folders_from_the_coder_settings_the_sessio
     coder = next(plugin for plugin in DEFAULT_PLUGINS if plugin.id == 'coder')
     folders: list[JsonValue] = ['~/own', '~/projects/repo/skills']
     store.save_plugin(coder.model_copy(update={'settings': {**coder.settings, 'skill_folders': folders}}))
-    yours, theirs = home / 'own' / 'yours' / 'SKILL.md', inside / 'theirs' / 'SKILL.md'
-    probe = AuthorityProbe(yours, theirs)
-    capabilities = await acp_capabilities(repo, store, stock=False)
+    instructions = await acp_instructions(repo, store)
 
-    await Agent(TestModel(), deps_type=type(None)).run('go', capabilities=[*capabilities, probe])
-
-    assert probe.seen == {yours: 'operator', theirs: 'none'}
+    assert '- yours: Your skill.' in instructions
+    assert '- theirs: Their skill.' not in instructions
