@@ -84,10 +84,12 @@ logfire = ["logfire[httpx]>=4.39.0", "opentelemetry-instrumentation-httpx>=0.65b
 # Models
 # Provider SDKs are capped below the next major we haven't tested (#11919); raise a cap once a new major has been
 # tested.
-# `openai>=3.67.0` is the first release that types `reasoning_deadline_exceeded` in `IncompleteDetails.reason`, which
-# `RESPONSES_FINISH_REASON_MAP` translates; it also types `Response.input_transformations`, which the Responses model
-# reports in `provider_details`. Every extra below that installs `openai` shares this floor, since importing any
-# OpenAI model class imports those types.
+# `openai>=3.67.0` is the first release that has the persistent reasoning types the Responses model names:
+# `ResponseReasoningDeadline`, `ResponseCurrentTimeReminder`, `ResponseClockCall` and `ResponseClockCallOutput` (matched
+# in `_responses_streaming.py`) and the `response_content_part_buffer_*_event` modules (imported in
+# `_responses_websocket.py`). It also types `reasoning_deadline_exceeded` in `IncompleteDetails.reason` and
+# `Response.input_transformations`, which the Responses model reports in `provider_details`. Every extra below that
+# installs `openai` shares this floor, since importing any OpenAI model class imports those types.
 openai = ["openai>=3.67.0,<4", "tiktoken>=0.12.0"]
 cohere = ["cohere>=5.20.6,<8; platform_system != 'Emscripten'"]
 # `google-genai>=2.34.0` is the first release that continues an Interactions API long decode, and raises
