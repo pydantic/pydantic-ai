@@ -332,7 +332,7 @@ The features below are specific to the Responses API and only available on [`Ope
 
 For a long task on GPT-6.3 Astra, set [`openai_reasoning_deadline`][pydantic_ai.models.openai.OpenAIResponsesModelSettings.openai_reasoning_deadline] to `'24h'` to use [persistent reasoning](https://developers.openai.com/api/docs/guides/persistent-reasoning). It's experimental on OpenAI's side (the `reasoning.experimental` field) and may change. The deadline replaces the reasoning effort, so it can't be combined with [`openai_reasoning_effort`][pydantic_ai.models.openai.OpenAIResponsesModelSettings.openai_reasoning_effort], and it overrides the unified [`thinking`](../capabilities/thinking.md) setting. Pydantic AI adds OpenAI's hosted clock tool, which needs no handler of yours.
 
-```python
+```python {run_agent="agent"}
 from pydantic_ai import Agent
 from pydantic_ai.models.openai import OpenAIResponsesModel, OpenAIResponsesModelSettings
 
