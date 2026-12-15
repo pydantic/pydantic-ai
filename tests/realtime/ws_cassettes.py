@@ -5,8 +5,8 @@ the HTTP cassettes capture, so those can't record their traffic. These helpers r
 replay the actual JSON frames exchanged with the provider, letting cassette-backed tests exercise
 the *real* protocol offline:
 
-- OpenAI Realtime and Azure OpenAI connect through the OpenAI realtime module's `websockets`
-  reference; xAI uses its own module reference.
+- Every provider except Gemini dials through `pydantic_ai.realtime._websocket.RealtimeConnect`,
+  which is patched there.
 - Gemini Live connects through the `google-genai` SDK, which itself uses `websockets` under
   `google.genai.live.ws_connect` (patched there). The SDK calls `.send`, `.recv(decode=False)`, and
   `.close` on the returned object, so the same raw-frame engine serves both providers.
