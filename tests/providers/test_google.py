@@ -661,36 +661,3 @@ def test_google_cloud_model_string_uses_adc_from_env(env: TestEnv):
     api_client = model.client._api_client  # pyright: ignore[reportPrivateUsage]
     assert api_client.api_key is None
     assert api_client._credentials is credentials  # pyright: ignore[reportPrivateUsage]
-
-
-async def test_google_cloud_provider_client_accessors():
-    """Exercise `project`, `location`, `credentials`, and `http_client` against a real `google-genai` `Client`.
-
-    These properties read private `google-genai` `_api_client` attributes, so testing against the real SDK
-    ensures the latest-versions canary catches any upstream attribute rename.
-    """
-    credentials = AnonymousCredentials()
-    async with httpx2.AsyncClient(timeout=httpx2.Timeout(5, read=60)) as http_client:
-        provider = GoogleCloudProvider(
-            project='my-project',
-            location='us',
-            credentials=credentials,
-            http_client=http_client,
-        )
-        assert provider.project == 'my-project'
-        assert provider.location == 'us'
-        assert provider.credentials is credentials
-        assert provider.http_client is http_client
-
-        raw_client = Client(
-            vertexai=True,
-            project='other-project',
-            location='eu',
-            credentials=credentials,
-            http_options=HttpOptions(httpx_async_client=http_client),
-        )
-        wrapped = GoogleCloudProvider(client=raw_client)
-        assert wrapped.project == 'other-project'
-        assert wrapped.location == 'eu'
-        assert wrapped.credentials is credentials
-        assert wrapped.http_client is http_client

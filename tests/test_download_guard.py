@@ -85,10 +85,6 @@ REVIEWED_HTTP_CLIENT_SITES: dict[str, str] = {
         'Retrying transport wrappers (`AsyncHTTPX2TenacityTransport`, `HTTPX2TenacityTransport`, and legacy `httpx` '
         'equivalents), configured explicitly by the caller.'
     ),
-    'pydantic_ai/transcription/google.py': (
-        'Speech-to-Text v2 API client targeting Google or a validated HTTPS `base_url=`, or a caller-supplied '
-        '`http_client=`; audio URLs download via `safe_download`.'
-    ),
     'pydantic_ai/ui/_web/app.py': 'The web UI fetches its own static assets from its own base URL, not a model URL.',
     'pydantic_ai_harness/localstack/_container.py': 'Polls the LocalStack container this process started on loopback.',
     'pydantic_ai_harness/localstack/_toolset.py': 'Reads the health endpoint of the LocalStack the tool targets.',

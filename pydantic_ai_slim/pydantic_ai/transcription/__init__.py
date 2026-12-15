@@ -55,10 +55,6 @@ KnownTranscriptionModelName = TypeAliasType(
         'openai:whisper-1',
         'groq:whisper-large-v3-turbo',
         'groq:whisper-large-v3',
-        'mistral:voxtral-mini-transcribe-3-0',
-        'mistral:voxtral-small-transcribe-3-0',
-        'mistral:voxtral-mini-2602',
-        'mistral:voxtral-mini-latest',
         'elevenlabs:scribe_v3',
         'elevenlabs:scribe_v2',
         'elevenlabs:scribe_v2_medical',
@@ -67,8 +63,6 @@ KnownTranscriptionModelName = TypeAliasType(
         'deepgram:nova-3-general',
         'deepgram:nova-3-medical',
         'deepgram:nova-2',
-        'google-cloud:chirp_3',
-        'google-cloud:chirp_2',
         'cohere:cohere-transcribe-2.0',
         'cohere:cohere-transcribe-2.0-nano',
         'cohere:cohere-transcribe-03-2026',
@@ -110,10 +104,6 @@ def infer_transcription_model(
         from .groq import GroqTranscriptionModel
 
         return GroqTranscriptionModel(model_name, provider=provider_factory(provider_name))
-    if model_kind == 'mistral':
-        from .mistral import MistralTranscriptionModel
-
-        return MistralTranscriptionModel(model_name, provider=provider_factory(provider_name))
     if model_kind == 'elevenlabs':
         from .elevenlabs import ElevenLabsTranscriptionModel
 
@@ -122,10 +112,6 @@ def infer_transcription_model(
         from .deepgram import DeepgramTranscriptionModel
 
         return DeepgramTranscriptionModel(model_name, provider=provider_factory(provider_name))
-    if model_kind == 'google-cloud':
-        from .google import GoogleTranscriptionModel
-
-        return GoogleTranscriptionModel(model_name, provider=provider_factory(provider_name))
     if model_kind == 'cohere':
         from .cohere import CohereTranscriptionModel
 

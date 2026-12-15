@@ -2336,7 +2336,6 @@ def test_model_json_schema_with_capabilities():
                                 'google-vertex',
                                 'bedrock',
                                 'xai',
-                                'mistral',
                             ],
                             'title': 'Provider Name',
                             'type': 'string',

@@ -1,6 +1,6 @@
 ---
 title: Transcription
-description: "Transcribe recorded speech to text with Pydantic AI's Transcriber API across OpenAI, Mistral, Groq, ElevenLabs, Deepgram, Google Cloud, Cohere, and OpenAI-compatible providers."
+description: "Transcribe recorded speech to text with Pydantic AI's Transcriber API across OpenAI, Groq, ElevenLabs, Deepgram, Cohere, and OpenAI-compatible providers."
 ---
 
 # Transcription
@@ -49,12 +49,11 @@ _(This example is complete, it can be run "as is" — you'll need to add `asynci
 The audio can be an [`AudioUrl`][pydantic_ai.messages.AudioUrl], a [`VideoUrl`][pydantic_ai.messages.VideoUrl],
 [`BinaryContent`][pydantic_ai.messages.BinaryContent] (including [`BinaryAudio`][pydantic_ai.messages.BinaryAudio])
 holding audio bytes, or an [`UploadedFile`][pydantic_ai.messages.UploadedFile] referencing a file already stored with
-the provider (supported by Mistral and Google Cloud `gs://` URIs). The media type tells the provider how
+the provider (accepted by custom [`TranscriptionModel`][pydantic_ai.transcription.TranscriptionModel] subclasses whose profile enables `supports_uploaded_files`; no built-in provider accepts `UploadedFile` yet). The media type tells the provider how
 the audio is encoded, so `BinaryContent` must carry an audio type, or a video type for containers like MP4 and WebM
 whose audio track is transcribed.
 
-Providers that fetch remote URLs directly (Mistral, Groq, ElevenLabs, Deepgram, and `gs://` URIs on Google
-Cloud) receive `AudioUrl` and `VideoUrl` URLs without downloading them locally unless `force_download=True` is set.
+Providers that fetch remote URLs directly (Groq, ElevenLabs, and Deepgram) receive `AudioUrl` and `VideoUrl` URLs without downloading them locally unless `force_download=True` is set.
 OpenAI and any `force_download=True` URL are downloaded within Pydantic AI's per-request download budget (50 MiB per
 file).
 
@@ -87,11 +86,9 @@ recognizes for autocompletion; any other name is passed through unchanged.
 | Provider | Prefix | Install Extra | Env Var | URL Passthrough | `UploadedFile` | Diarization | Timestamps | Keyterms | Notes |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | [OpenAI](#openai) | `openai:`, `azure:`, `gateway/openai:` | `openai` | `OPENAI_API_KEY` | No | No | No | `whisper-1` (`word`, `segment`) | No | `gpt-transcribe` supports multi-language hints |
-| [Mistral](#mistral) | `mistral:` | `mistral` | `MISTRAL_API_KEY` | Yes | Yes (`file_id`) | Yes | `segment` | Yes | Voxtral models (`voxtral-mini-transcribe-3-0`, `voxtral-mini-2602`) |
 | [Groq](#groq) | `groq:`, `gateway/groq:` | `groq` | `GROQ_API_KEY` | Yes | No | No | `word`, `segment` | No | `whisper-large-v3` also supports `groq_task='translate'` |
 | [ElevenLabs](#elevenlabs) | `elevenlabs:` | _(core)_ | `ELEVENLABS_API_KEY` | Yes | No | Yes | `word` (`character` via provider setting) | Yes | `scribe_v3` supports secondary language hints |
 | [Deepgram](#deepgram) | `deepgram:` | _(core)_ | `DEEPGRAM_API_KEY` | Yes | No | Yes | `word`, `segment` | `nova-3` | `nova-3` supports multi-language code-switching |
-| [Google Cloud](#google-cloud) | `google-cloud:` | `google` | ADC / `GOOGLE_CLOUD_PROJECT` | `gs://` | Yes (`gs://` URI) | `chirp_3` | `word` | Yes | Auto-routes `gs://` URIs to `:batchRecognize` LRO |
 | [Cohere](#cohere) | `cohere:` | `cohere` | `CO_API_KEY` | No | No | No | `2.0` (`word`) | No | `cohere-transcribe-2.0` / `2.0-nano` / `03-2026` |
 
 ### OpenAI
@@ -141,20 +138,6 @@ Providers with a dedicated OpenAI-client provider class, like [`AzureProvider`][
 also take the shorthand syntax, such as `Transcriber('azure:whisper')` with your Azure deployment name. Check that your
 provider serves the transcription model you want to use: a provider that doesn't raises
 [`ModelHTTPError`][pydantic_ai.exceptions.ModelHTTPError].
-
-### Mistral
-
-[`MistralTranscriptionModel`][pydantic_ai.transcription.mistral.MistralTranscriptionModel] supports Mistral's Voxtral
-transcription models (install `pydantic-ai-slim[mistral]`, set `MISTRAL_API_KEY`):
-
-```python {title="mistral_transcription.py" test="skip - requires MISTRAL_API_KEY"}
-from pydantic_ai import Transcriber
-
-transcriber = Transcriber('mistral:voxtral-mini-transcribe-3-0')
-```
-
-It supports remote URL passthrough, [`UploadedFile`][pydantic_ai.messages.UploadedFile] with `provider_name='mistral'`,
-speaker diarization (`diarize=True`), segment timestamps, and `keyterms` (mapped to `context_bias`).
 
 ### Groq
 
@@ -206,28 +189,6 @@ timestamps, `keyterms` (`nova-3`), smart formatting, multichannel billing, and P
     sensitive terms (such as patient or customer names) should strip query strings from HTTP client and proxy logs
     (or raise the `httpx2` logger level above `INFO`) in addition to setting `include_content=False` and
     `deepgram_redact_usage=True`.
-
-### Google Cloud Speech-to-Text {#google-cloud}
-
-[`GoogleTranscriptionModel`][pydantic_ai.transcription.google.GoogleTranscriptionModel] calls Google Cloud
-Speech-to-Text v2 using [`GoogleCloudProvider`][pydantic_ai.providers.google_cloud.GoogleCloudProvider] (install
-`pydantic-ai-slim[google]`, configure Application Default Credentials and `GOOGLE_CLOUD_PROJECT`):
-
-```python {title="google_cloud_transcription.py" test="skip - requires Google Cloud ADC and GOOGLE_CLOUD_PROJECT"}
-from pydantic_ai import Transcriber
-
-transcriber = Transcriber('google-cloud:chirp_3')
-```
-
-Inline audio bytes are sent to `:recognize`; `gs://` URIs (via `AudioUrl`, `VideoUrl`, or
-`UploadedFile(file_id='gs://...', provider_name='google-cloud')`) automatically route to `:batchRecognize` and poll the
-resulting long-running operation. `chirp_3` and `chirp_2` default to automatic language detection when `languages` is
-omitted; legacy models (`long`, `short`) require explicit BCP-47 `languages` such as `['en-US']`.
-
-!!! warning "Cloud Storage authorization"
-    `gs://` URIs are read server-side using your Google Cloud project's service agent credentials. Validate and
-    authorize any caller-supplied `gs://` URI before submitting it — see
-    [user-side download vs. direct file URL](input.md#user-side-download-vs-direct-file-url).
 
 ### Cohere
 

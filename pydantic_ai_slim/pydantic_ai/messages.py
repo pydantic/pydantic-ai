@@ -1053,7 +1053,6 @@ UploadedFileProviderName: TypeAlias = Literal[
     'google-vertex',
     'bedrock',
     'xai',
-    'mistral',
 ]
 """Provider names supported by [`UploadedFile`][pydantic_ai.messages.UploadedFile].
 
