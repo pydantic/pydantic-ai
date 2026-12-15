@@ -603,7 +603,7 @@ Usage is recorded under `pydantic_ai.decision.usage.*` rather than `gen_ai.usage
 
 ### Workspace spans
 
-An instrumented run traces each call a tool or hook makes on its [workspace](workspace.md) as a `workspace {operation}` span: `run`, `read_bytes`, `write_bytes`, `stat`, `list_dir`, `make_dir`, `remove`, `exists` or `realpath`. Text helpers such as `read_text` show as the call they make, and `move` and `copy` show as the file calls they make when the backend has no native move or copy. A `run` with `cwd` shows the `stat` that checks the directory as a child span. Wrappers such as `ReadOnlyWorkspace` add no spans of their own, and on a backend that only runs commands, the shell commands behind a file call are not traced separately.
+An instrumented run traces each call a tool or hook makes on its [workspace](workspace.md) as one `workspace {operation}` span: `run`, `read_bytes`, `write_bytes`, `stat`, `list_dir`, `make_dir`, `remove`, `exists`, `realpath`, `move` or `copy`. Text helpers such as `read_text` show as the call they make. The calls a call makes in turn add no spans: not the checks a `move` or a `run` with `cwd` makes, not the calls through wrappers such as `ReadOnlyWorkspace`, and not the shell commands behind a file call on a backend that only runs commands.
 
 The span goes on the tracer of the run that made the call, also when several runs share one workspace. A call made outside a run, such as on [`result.workspace`][pydantic_ai.run.AgentRunResult.workspace] after it, or before `wrap_run` starts the run, is not traced. Under [Temporal](durable_execution/temporal.md), a call is traced in the activity that runs it, and replaying the workflow doesn't trace it again.
 
@@ -612,7 +612,7 @@ The span goes on the tracer of the run that made the call, also when several run
 | `pydantic_ai.workspace.provider`, `pydantic_ai.workspace.id` | The workspace the call reached, as on the agent run span. Recorded with `include_content=False` too |
 | `process.exit.code` | On `workspace run`. A non-zero exit leaves the status unset |
 | `process.command_line` or `process.command_args` | On `workspace run`, only with `include_content=True`. `env` is never recorded |
-| `file.path` | On file calls, only with `include_content=True` |
+| `file.path` | On file calls, the source for `move` and `copy`, only with `include_content=True` |
 | `file.size` | On `read_bytes` and `write_bytes` |
 
 An exception, a missing file included, sets an error status and `error.type`.

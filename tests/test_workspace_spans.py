@@ -69,6 +69,8 @@ def file_agent(capabilities: Sequence[AbstractCapability[object]] = ()) -> Agent
         await ctx.workspace.make_dir('docs')
         await ctx.workspace.write_text('docs/notes.txt', 'hello')
         text = await ctx.workspace.read_text('docs/notes.txt')
+        await ctx.workspace.copy('docs/notes.txt', 'docs/copy.txt')
+        await ctx.workspace.move('docs/copy.txt', 'docs/moved.txt')
         await ctx.workspace.list_dir('docs')
         await ctx.workspace.realpath('docs')
         assert not await ctx.workspace.exists('missing.txt')
@@ -89,6 +91,8 @@ async def test_operations_are_traced(tmp_path: Path, include_content: bool, inst
         {'name': 'workspace make_dir', 'status': 'UNSET', 'file.path': '<root>/docs'},
         {'name': 'workspace write_bytes', 'status': 'UNSET', 'file.path': '<root>/docs/notes.txt', 'file.size': 5},
         {'name': 'workspace read_bytes', 'status': 'UNSET', 'file.path': '<root>/docs/notes.txt', 'file.size': 5},
+        {'name': 'workspace copy', 'status': 'UNSET', 'file.path': '<root>/docs/notes.txt'},
+        {'name': 'workspace move', 'status': 'UNSET', 'file.path': '<root>/docs/copy.txt'},
         {'name': 'workspace list_dir', 'status': 'UNSET', 'file.path': '<root>/docs'},
         {'name': 'workspace realpath', 'status': 'UNSET', 'file.path': '<root>/docs'},
         {'name': 'workspace exists', 'status': 'UNSET', 'file.path': '<root>/missing.txt'},
@@ -99,6 +103,8 @@ async def test_operations_are_traced(tmp_path: Path, include_content: bool, inst
         {'name': 'workspace make_dir', 'status': 'UNSET'},
         {'name': 'workspace write_bytes', 'status': 'UNSET', 'file.size': 5},
         {'name': 'workspace read_bytes', 'status': 'UNSET', 'file.size': 5},
+        {'name': 'workspace copy', 'status': 'UNSET'},
+        {'name': 'workspace move', 'status': 'UNSET'},
         {'name': 'workspace list_dir', 'status': 'UNSET'},
         {'name': 'workspace realpath', 'status': 'UNSET'},
         {'name': 'workspace exists', 'status': 'UNSET'},
@@ -140,6 +146,28 @@ async def test_wrappers_and_shell_commands_add_no_spans(tmp_path: Path, instrume
     assert all(data[:100] not in str(span.attributes) for span in exporter.get_finished_spans())
 
 
+async def test_copy_and_move_through_file_calls_are_one_span_each(tmp_path: Path, instrumented: Instrumented) -> None:
+    """Without a native copy or move, the checks and file calls they make add no spans of their own."""
+    instrumentation, exporter = instrumented(True)
+    agent = Agent(TestModel(call_tools=['copy_and_move']), capabilities=[instrumentation])
+    (tmp_path / 'notes.txt').write_text('hello')
+
+    @agent.tool
+    async def copy_and_move(ctx: RunContext[object]) -> str:
+        await ctx.workspace.copy('notes.txt', 'copy.txt')
+        await ctx.workspace.move('copy.txt', 'moved.txt')
+        return 'done'
+
+    await agent.run('go', workspace=RunOnlyWorkspaceBackend(LocalWorkspaceBackend(tmp_path)))
+
+    assert workspace_spans(exporter, tmp_path) == snapshot(
+        [
+            {'name': 'workspace copy', 'status': 'UNSET', 'file.path': '<root>/notes.txt'},
+            {'name': 'workspace move', 'status': 'UNSET', 'file.path': '<root>/copy.txt'},
+        ]
+    )
+
+
 async def test_a_failed_call_is_an_error_without_its_message(tmp_path: Path, instrumented: Instrumented) -> None:
     instrumentation, exporter = instrumented(False)
     agent = Agent(TestModel(call_tools=['fail']), capabilities=[LocalWorkspace(tmp_path), instrumentation])
@@ -152,14 +180,12 @@ async def test_a_failed_call_is_an_error_without_its_message(tmp_path: Path, ins
 
     await agent.run('go')
 
-    # The missing `cwd` is found by a `stat` inside the `run` call.
+    # The `stat` that finds the missing `cwd` adds no span of its own.
     assert workspace_spans(exporter, tmp_path) == snapshot(
-        [
-            {'name': 'workspace run', 'status': 'ERROR', 'error.type': 'FileNotFoundError'},
-            {'name': '  workspace stat', 'status': 'ERROR', 'error.type': 'FileNotFoundError'},
-        ]
+        [{'name': 'workspace run', 'status': 'ERROR', 'error.type': 'FileNotFoundError'}]
     )
     for span in exporter.get_finished_spans():
+        assert span.status.description is None
         for event in span.events:
             assert 'exception.message' not in (event.attributes or {})
 
