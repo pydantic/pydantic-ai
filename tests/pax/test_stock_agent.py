@@ -32,6 +32,7 @@ from pydantic_ai_pax.models.resolver import ModelResolver
 from pydantic_ai_pax.plugins.loader import PluginSettingsError
 from pydantic_ai_pax.runtime import stock_agent
 from pydantic_ai_pax.runtime.stock_agent import open_configured_stock_agent
+from tests.pax.function_models import EnteredModel
 
 
 def _answered(messages: list[ModelMessage]) -> str | None:
@@ -224,6 +225,28 @@ async def test_capabilities_reach_delegated_tasks(tmp_path: Path) -> None:
     assert result.output == 'child done'
     assert 'lookup' in tools['parent']
     assert 'lookup' in tools['child']
+
+
+async def test_resolved_models_are_entered_and_closed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A model Pax builds for a name is entered once for the agent's runs and closed with it.
+
+    Not a VCR test: a cassette records the requests sent, not whether the model was entered and closed.
+    """
+    built: list[EnteredModel] = []
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        yield 'done'
+
+    async def resolve(self: object, name: str) -> Model:
+        built.append(EnteredModel(stream_function=stream, model_name=name))
+        return built[-1]
+
+    monkeypatch.setattr(ModelResolver, 'resolve', resolve)
+    async with open_stock_agent(workspace=tmp_path, model='anthropic:claude-sonnet-4-6') as agent:
+        await agent.run('hello')
+        await agent.run('hello')
+        assert [(model.entered, model.open) for model in built] == [(1, 1)]
+    assert [(model.entered, model.open) for model in built] == [(1, 0)]
 
 
 async def test_model_names_resolve_through_clai(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
