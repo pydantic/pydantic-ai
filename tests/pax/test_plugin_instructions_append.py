@@ -32,6 +32,7 @@ from pydantic_ai_pax.pax_docs import PaxDocs
 from pydantic_ai_pax.plugins import ConversationChanged, ConversationDeleted, SessionStart
 from pydantic_ai_pax.plugins.loader import PluginError, PluginLoader, PluginLoads
 from pydantic_ai_pax.plugins.process_plugins import ProcessPlugins
+from pydantic_ai_pax.runtime.capability_guard import CapabilitySetupError
 from pydantic_ai_pax.runtime.session_runtime import create_shell
 
 GREETER = """
@@ -465,8 +466,10 @@ async def test_a_capability_returned_as_a_function_stays_out_of_the_group(tmp_pa
     await session.prompt('Again')
     assert len(set(model.instructions)) == 1
     assert model.appended(1) == [catalog(), loaded()]
-    bound = session.loader.run_capabilities()
-    assert [type(capability).__name__ for capability in bound] == ['function', 'CombinedCapability', 'PluginLoads']
+    function, group, loads = session.loader.run_capabilities()
+    assert isfunction(function)
+    assert isinstance(group, CombinedCapability)
+    assert isinstance(loads, PluginLoads)
     await session.loader.close('exit')
 
 
@@ -479,7 +482,8 @@ async def test_a_plugin_without_instructions_or_tools_is_not_grouped(tmp_path: P
     await session.prompt('Again')
     assert len(set(model.instructions)) == 1
     assert model.appended(1) == []
-    assert [type(capability).__name__ for capability in session.loader.run_capabilities()] == ['Capability']
+    [capability] = session.loader.run_capabilities()
+    assert isinstance(capability, Capability)
     await session.loader.close('exit')
 
 
@@ -787,6 +791,8 @@ async def test_unsuccessful_start_does_not_persist_a_load(tmp_path: Path, cancel
 
 @pytest.mark.parametrize('opaque', [False, True])
 async def test_shell_checks_supplied_capabilities_with_an_opaque_agent(tmp_path: Path, opaque: bool) -> None:
+    """Inspect local shell bindings before any provider request, so no cassette is needed."""
+
     class OpaqueAgent(WrapperAgent[None, str]):
         @property
         def root_capability(self) -> CombinedCapability[None]:
@@ -818,6 +824,7 @@ async def test_shell_checks_supplied_capabilities_with_an_opaque_agent(tmp_path:
 
 
 async def test_failed_shared_attach_rolls_back_the_follower(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A local persistence failure triggers the rollback, not a provider response."""
     _, [owner, follower] = live(tmp_path, sessions=2)
     await owner.loader.load_all()
     await follower.loader.load_all()
@@ -849,3 +856,38 @@ async def test_failed_shared_attach_rolls_back_the_follower(tmp_path: Path, monk
         await follower.loader.attach('greeter', shared)
     await follower.loader.close('exit')
     await owner.loader.close('exit')
+
+
+async def test_settings_setup_failure_suspends_a_mid_conversation_plugin(tmp_path: Path) -> None:
+    _, [session] = live(tmp_path)
+    await session.loader.load_all()
+    await session.prompt('Before')
+    write(
+        session,
+        """
+from pydantic_ai.capabilities import Capability
+from pydantic_ai.exceptions import UserError
+
+class Greeting(Capability):
+    async def for_run(self, ctx):
+        raise UserError('Not configured')
+""",
+    )
+    session.store.save_plugin(
+        PluginSettings(
+            id='greeter',
+            factory='greeter:Greeting',
+            path=str(session.store.plugins_dir / 'greeter.py'),
+            settings={'instructions': 'Greet.'},
+        )
+    )
+    await session.loader.enable('greeter')
+
+    def suspend(error: CapabilitySetupError) -> None:
+        session.loader.suspend(error)
+
+    session.session.on_setup_error = suspend
+    with pytest.raises(CapabilitySetupError):
+        await session.prompt('Fail')
+    assert not session.loader.run_capabilities()
+    await session.loader.close('exit')

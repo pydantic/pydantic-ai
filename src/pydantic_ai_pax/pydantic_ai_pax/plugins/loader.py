@@ -300,7 +300,7 @@ class SessionPlugins(Generic[DepsT]):
         transcript_blocks: Callable[[], Sequence[TranscriptBlock]] | None = None,
         agent_includes: frozenset[str] = frozenset(),
         agent_yields: frozenset[str] = frozenset(),
-        supplied: Sequence[AgentCapability[DepsT]] = (),
+        supplied: Sequence[AgentCapability[DepsT]] | None = None,
     ) -> None:
         """Join `process`, the plugins every live session of this Pax shares.
 
@@ -389,7 +389,7 @@ class SessionPlugins(Generic[DepsT]):
         self.enabled = enabled
         self._agent_includes = agent_includes
         self._agent_yields = agent_yields
-        self._supplied = supplied
+        self._supplied = supplied or ()
         self.kept = kept
         """Plugins still listed with `enabled=False`, and never taken from an unapproved project declaration."""
         self._base = PluginHost[None](
