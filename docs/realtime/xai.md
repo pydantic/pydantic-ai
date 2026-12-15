@@ -24,6 +24,8 @@ Use `provider='xai'` or pass an
 unsupported, and a provider constructed with only `xai_client=` cannot open the WebSocket because
 the connection requires the API key.
 
+Realtime WebSocket connections follow a redirect only to the same host and port, and refuse one to another host.
+
 ## Model names
 
 Use a Grok Voice ID such as `grok-voice-latest` or a pinned `grok-voice-think-*` model.

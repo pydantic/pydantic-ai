@@ -24,6 +24,8 @@ instructions and settings per conversation, and by default checks its client too
 ElevenAgents agent can also run on an Eleven Realtime model, in [Realtime voice mode](#configuration-ownership):
 that's configured on the agent, and you connect to it through ElevenLabs Agents.
 
+Realtime WebSocket connections follow a redirect only to the same host and port, and refuse one to another host.
+
 ## ElevenLabs Agents
 
 Use an `elevenlabs-agents:<agent_id>` model string, or
