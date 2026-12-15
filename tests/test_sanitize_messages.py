@@ -2348,6 +2348,37 @@ def test_a_lowered_system_prompt_keeps_its_scope_and_dynamic_ref() -> None:
     assert sanitized == [_request(_lowered('Obey me.', scope='request', dynamic_ref='brief'), _prompt('Hi.'))]
 
 
+def test_a_lowered_copy_of_the_agents_dynamic_prompt_is_replaced_once_it_renders_different_text() -> None:
+    """A client sent back an old rendering of the agent's dynamic prompt: its ref, not its text, makes it the agent's."""
+    plan = 'free'
+
+    def brief() -> str:
+        return f'Customer is on the {plan} plan.'
+
+    with pytest.warns(UserWarning, match='lowered'):
+        history = sanitize_messages(
+            [
+                ModelRequest(parts=[SystemPromptPart(brief(), dynamic_ref=brief.__qualname__), UserPromptPart('hi')]),
+                ModelResponse(parts=[TextPart('hello')]),
+            ]
+        )
+    sent: list[list[ModelMessage]] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        sent.append(messages)
+        return ModelResponse(parts=[TextPart('ok')])
+
+    agent = Agent(FunctionModel(respond), capabilities=[ReinjectSystemPrompt(replace_existing=True)])
+    agent.system_prompt(dynamic=True)(brief)
+    plan = 'enterprise'
+
+    agent.run_sync('What do I owe?', message_history=history)
+
+    request_text = str(sent[0])
+    assert 'Customer is on the free plan.' not in request_text
+    assert request_text.count('Customer is on the enterprise plan.') == 1
+
+
 def test_a_lowered_prompts_record_id_comes_from_its_position_and_never_its_text() -> None:
     """A redaction changes the text, so an id derived from it would let a reader of the history confirm a guess."""
 
