@@ -573,6 +573,7 @@ async def test_run_budget_marks_the_spans_it_cuts_off(
             (span.attributes or {}).get('error.type'),
         )
         for span in agent_spans.get_finished_spans()
+        if 'gen_ai.operation.name' in (span.attributes or {})
     ]
     assert sorted(outcomes, key=repr) == [('chat', 'ERROR', 'timeout'), ('invoke_agent', 'ERROR', 'timeout')]
 

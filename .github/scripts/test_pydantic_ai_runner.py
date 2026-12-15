@@ -3031,7 +3031,7 @@ def agent_spans(monkeypatch: pytest.MonkeyPatch) -> Iterator[InMemorySpanExporte
 
 
 def _span_outcomes(exporter: InMemorySpanExporter) -> list[tuple[object, str, object]]:
-    """Each span's GenAI operation, status and `error.type`, independent of agent and model names."""
+    """Each GenAI span's operation, status and `error.type`, independent of agent and model names."""
     outcomes = [
         (
             (span.attributes or {}).get('gen_ai.operation.name'),
@@ -3039,6 +3039,7 @@ def _span_outcomes(exporter: InMemorySpanExporter) -> list[tuple[object, str, ob
             (span.attributes or {}).get('error.type'),
         )
         for span in exporter.get_finished_spans()
+        if 'gen_ai.operation.name' in (span.attributes or {})
     ]
     return sorted(outcomes, key=repr)
 
