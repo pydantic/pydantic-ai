@@ -50,7 +50,8 @@ def toolset_of(capability: SubAgents[object]) -> AbstractToolset[object]:
     """The toolset `capability` provides, which is never a toolset function."""
     toolset = capability.get_toolset()
     assert isinstance(toolset, AbstractToolset)
-    return toolset
+    # Pyright can't narrow the toolset function out of `AgentToolset` after an isinstance check.
+    return toolset  # pyright: ignore[reportUnknownVariableType]
 
 
 def delegating(capability: SubAgents[object]) -> SubAgentToolset[object]:
