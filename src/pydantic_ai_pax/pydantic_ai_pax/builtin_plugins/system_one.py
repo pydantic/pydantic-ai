@@ -8,6 +8,7 @@ entry), else `SYSTEM_ONE_BASE_URL` and `SYSTEM_ONE_API_KEY`.
 """
 
 from collections.abc import Sequence
+from contextlib import AsyncExitStack
 from typing import Annotated, TypeVar
 
 from pydantic import Field, TypeAdapter
@@ -29,7 +30,7 @@ from pydantic_ai_harness._judge import claim_request, claimed_request_limits
 from pydantic_ai_harness._usage import has_request_room
 from pydantic_ai_harness.smart_search import SmartSearch
 from pydantic_ai_pax.models.decision_model import decision_model
-from pydantic_ai_pax.plugins import DepsT, NoSettings, Plugin, PluginHost
+from pydantic_ai_pax.plugins import DepsT, NoSettings, Plugin, PluginHost, SessionEnd
 
 _PROBABILITIES = TypeAdapter(dict[str, float])
 OutputT = TypeVar('OutputT')
@@ -99,9 +100,13 @@ class SystemOnePlugin(Plugin[NoSettings, DepsT]):
     def __init__(self, host: PluginHost[DepsT], settings: NoSettings) -> None:
         super().__init__(host, settings)
         self.model: Model | None = None
+        self._models = AsyncExitStack()
 
     async def prepare(self) -> None:
-        self.model = await decision_model(self.host)
+        self.model = await decision_model(self.host, self._models)
+
+    async def on_session_end(self, event: SessionEnd) -> None:
+        await self._models.aclose()
 
     def get_capabilities(self) -> Sequence[AgentCapability[DepsT]]:
         if self.model is None:

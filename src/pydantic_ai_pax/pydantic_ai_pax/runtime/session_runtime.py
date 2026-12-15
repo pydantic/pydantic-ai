@@ -507,13 +507,11 @@ def create_shell(
         context=context,
         launched=launched,
         namer=process.namer,
-        tasks=process.tasks.owner,
+        tasks=process.tasks,
     )
     commands = Commands(workspace=lambda: Path(session.workspace))
     commands.register_many(
-        git_commands(
-            workspace=lambda: Path(session.workspace), model=session.resolved_model, record_usage=session.record_usage
-        )
+        git_commands(workspace=lambda: Path(session.workspace), conversation=session, record_usage=session.record_usage)
     )
     commands.register(
         Command(
@@ -578,7 +576,9 @@ def create_shell(
         name='set',
         description='Change settings; no arguments opens the menu',
         handler=lambda args: set_command(context, args),
-        complete=lambda args: set_completions(args, plugin_models=context.plugin_models()),
+        complete=lambda args: set_completions(
+            args, plugin_models=context.plugin_models(), saved_models=context.models()
+        ),
         during_turn=True,
         menu=lambda: settings_menu(context),
     )
@@ -1576,7 +1576,8 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         """
         if not self.turning:
             self.session.plugins = self.run_plugins()
-        await self.session.prompt_task(agent_name=record.agent_name, task_id=record.id, text=text)
+        with handling(self.loader.live_session):
+            await self.session.prompt_task(agent_name=record.agent_name, task_id=record.id, text=text)
 
     def append_to_draft(self, text: str) -> bool:
         """Append `text` to the editor's draft; `False` without an editor or when the draft is a command line."""

@@ -289,6 +289,8 @@ export interface LiveEntry {
   busy: boolean
   title: string | null
   workspace: string
+  /** The terminal's, the launch, the default, or one a page shows: archiving or deleting it is refused while idle. */
+  kept: boolean
 }
 
 /** A prompt can steer the running turn; a `/command` or `!` shell line, queued from the terminal, cannot. */

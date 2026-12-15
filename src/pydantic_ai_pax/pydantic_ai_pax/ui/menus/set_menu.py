@@ -2,23 +2,10 @@
 
 from collections.abc import Callable, Collection
 
-from pydantic_ai.models import known_model_names
 from pydantic_ai_pax.cli.command_context import CommandContext
-from pydantic_ai_pax.config import (
-    CODE_MODE_BACKENDS,
-    SETTING_FIELDS,
-    TOOL_CALL_DISPLAYS,
-    TRANSCRIPT_DISPLAYS,
-    UPDATE_CHANNELS,
-    Settings,
-)
+from pydantic_ai_pax.commands import setting_choices
+from pydantic_ai_pax.config import SETTING_FIELDS, Settings
 from pydantic_ai_pax.config.api_keys import set_api_key
-from pydantic_ai_pax.config.input_bindings import (
-    BUSY_DELIVERIES,
-    KEYBOARD_LABELS,
-    QUESTION_PLACEMENTS,
-    QUESTION_SUBMITS,
-)
 from pydantic_ai_pax.plugins.menus import ChoicePreview, FieldRow, SettingsMenu
 from pydantic_ai_pax.ui.menus.dialogs import run_settings_menu
 from pydantic_ai_pax.ui.menus.field_menu import FieldMenu, first_error, shown
@@ -26,8 +13,11 @@ from pydantic_ai_pax.ui.menus.footer_menu import FOOTER_SETTING, footer_settings
 from pydantic_ai_pax.ui.menus.menu_worker import run_worker
 from pydantic_ai_pax.ui.menus.tool_calls_preview import tool_calls_preview
 from pydantic_ai_pax.ui.menus.transcript_preview import transcript_preview
-from pydantic_ai_pax.ui.rendering.spinners import BUILTIN_SPINNERS
-from pydantic_ai_pax.ui.rendering.theme import names
+
+_PREVIEWS: dict[str, ChoicePreview] = {
+    'display.transcript': transcript_preview,
+    'display.tool_calls': tool_calls_preview,
+}
 
 
 class SettingsSource:
@@ -46,48 +36,18 @@ class SettingsSource:
         """
         rows: list[FieldRow] = []
         defaults = Settings().model_dump(mode='json')
+        models = (*self._context.plugin_models(), *self._context.models())
         for key, field in SETTING_FIELDS.items():
             if key == 'run.instructions' or (self._keys and key not in self._keys):
                 continue
-            info = Settings.model_fields[field]
-            preview: ChoicePreview | None = None
-            match key:
-                case _ if info.annotation is bool:
-                    choices: tuple[str, ...] = ('true', 'false')
-                case 'display.theme':
-                    choices = names()
-                case 'display.spinner':
-                    choices = tuple(BUILTIN_SPINNERS)
-                case 'model':
-                    choices = tuple(known_model_names())
-                case 'display.transcript':
-                    choices = TRANSCRIPT_DISPLAYS
-                    preview = transcript_preview
-                case 'display.tool_calls':
-                    choices = TOOL_CALL_DISPLAYS
-                    preview = tool_calls_preview
-                case 'run.code_mode_backend':
-                    choices = CODE_MODE_BACKENDS
-                case 'updates.channel':
-                    choices = UPDATE_CHANNELS
-                case 'input.keyboard_labels':
-                    choices = KEYBOARD_LABELS
-                case 'input.busy_delivery':
-                    choices = BUSY_DELIVERIES
-                case 'input.question_submit':
-                    choices = QUESTION_SUBMITS
-                case 'input.questions':
-                    choices = QUESTION_PLACEMENTS
-                case _:
-                    choices = ()
             rows.append(
                 FieldRow(
                     key=key,
-                    description=info.description or '',
+                    description=Settings.model_fields[field].description or '',
                     default=shown(defaults[field]),
-                    choices=choices,
+                    choices=setting_choices(key, models=models),
                     note='project' if self._context.from_project(key) else '',
-                    preview=preview,
+                    preview=_PREVIEWS.get(key),
                 )
             )
         return rows

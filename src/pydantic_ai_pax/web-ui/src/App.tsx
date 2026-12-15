@@ -330,7 +330,7 @@ export function App() {
     const request = ++panelRequest.current
     panelsLoading.current = true
     try {
-      const found = await api.panels()
+      const found = await session.panels()
       if (request === panelRequest.current)
         setPanels((current) => (JSON.stringify(current) === JSON.stringify(found) ? current : found))
     } catch {
@@ -338,7 +338,7 @@ export function App() {
     } finally {
       if (request === panelRequest.current) panelsLoading.current = false
     }
-  }, [])
+  }, [session])
   const shownPanel = panels.find((panel) => panelKey(panel) === sidePanel) ?? null
   const firstPanel = panels[0]
   useEffect(() => {

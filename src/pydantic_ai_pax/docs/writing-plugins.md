@@ -1444,8 +1444,9 @@ and hyphens. It cannot be one Pydantic AI or Pax already runs, aliases included
 wins. Unloading the plugin removes the prefix; a saved model under it stays in
 `/model`, and runs with it fail as an unknown provider until the plugin is enabled
 again. Users can remove an unused model and its saved settings with **Ctrl+D** or **Delete** in
-`/model`, after confirmation. The current model and saved default are protected;
-select another model or change the default with `/set model NAME` first. Deleting
+`/model`, after confirmation. The current model, the saved default, and models
+`sessions.naming_model` or `run.decision_model` names are protected; select another
+model or change the setting with `/set KEY VALUE` first. Deleting
 a model does not unload its plugin or delete provider credentials.
 
 `/model settings` offers generic controls (max tokens, temperature, custom
@@ -1743,7 +1744,9 @@ What changes for a process-scoped plugin:
   end it.
 - **Its contributions join every session.** Its capabilities, commands, status
   segments, and renderers are in every live session. Turning it off, reloading it, or
-  changing its settings applies to all of them at once.
+  changing its settings applies to all of them at once. A session where another plugin
+  already has one of its commands leaves it out: that session reports the error once,
+  and `/plugins` shows the plugin as failed there.
 - **Other moments come once per session.** `on_turn_start`, `on_turn_end`,
   `on_conversation_changed`, `on_command_end`, `on_task_progress`, and the rest reach it
   each time any session fires them. `self.host.live.current()` names that session.
