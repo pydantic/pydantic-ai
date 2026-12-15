@@ -668,7 +668,8 @@ def _mask_attachment_ids(message: ModelRequest, mcp_url_ids: frozenset[str]) -> 
     notes = {
         phrase: _MASKED_CAPABILITY
         for identity in mcp_url_ids
-        if (phrase := _author_phrase(CapabilitySource(identity, authority='none'))) != _MASKED_CAPABILITY
+        if (phrase := _author_phrase(CapabilitySource(identity, authority='none'))) is not None
+        and phrase != _MASKED_CAPABILITY
     }
     parts: list[ModelRequestPart] = []
     for part in message.parts:
