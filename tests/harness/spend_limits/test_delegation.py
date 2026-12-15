@@ -9,7 +9,7 @@ import pytest
 from pydantic_ai import Agent
 from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart, ToolCallPart, UserPromptPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
-from pydantic_ai.usage import RequestUsage
+from pydantic_ai.usage import RequestUsage, UsageLimits
 from pydantic_ai_harness.code_mode import CodeMode
 from pydantic_ai_harness.dynamic_workflow import DynamicWorkflow
 from pydantic_ai_harness.spend_limits import Budget, InMemorySpendStore, SpendLimitExceeded, SpendLimits, Spent
@@ -143,3 +143,47 @@ async def test_a_spend_limits_without_an_id_is_not_passed_on() -> None:
     await _agent('helper', limits).run('parent', run_id='parent-run')
 
     assert await store.get_many(['default|run|*|parent-run']) == {'default|run|*|parent-run': _spent(2)}
+
+
+async def test_renamed_copies_do_not_collide_down_a_chain_of_delegates() -> None:
+    """Each delegate holds its own `SpendLimits` under the default id, so the copies passed down are renamed apart."""
+    stores = [InMemorySpendStore() for _ in range(3)]
+
+    def delegating(to: str | None) -> FunctionModel:
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            usage = RequestUsage(input_tokens=5, output_tokens=5)
+            if to is not None and len(messages) == 1:
+                call = ToolCallPart('delegate_task', {'agent_name': to, 'task': 'go'})
+                return ModelResponse(parts=[call], usage=usage)
+            return ModelResponse(parts=[TextPart('done')], usage=usage)
+
+        return FunctionModel(respond)
+
+    leaf: Agent[object, str] = Agent(delegating(None), name='leaf', capabilities=[_counters(stores[2], 'total')])
+    middle: Agent[object, str] = Agent(
+        delegating('leaf'),
+        name='middle',
+        capabilities=[_counters(stores[1], 'total'), SubAgents[object](agents=[SubAgent(leaf)], agent_folders=None)],
+    )
+    top = Agent(
+        delegating('middle'),
+        capabilities=[_counters(stores[0], 'total'), SubAgents[object](agents=[SubAgent(middle)], agent_folders=None)],
+    )
+    await top.run('go')
+
+    key = 'default|total|*|total'
+    assert [await store.get_many([key]) for store in stores] == [{key: _spent(n)} for n in (5, 3, 1)]
+
+
+async def test_a_delegate_with_its_own_usage_limits_still_stops_the_parent() -> None:
+    """The delegate's refusal reads as its own budget running out, and the parent's next request is refused."""
+    prompts: list[str] = []
+    model = _model('helper', prompts)
+    helper: Agent[object, str] = Agent(model, name='helper')
+    sub_agents = SubAgents[object](
+        agents=[SubAgent(helper, usage_limits=UsageLimits(request_limit=5))], agent_folders=None
+    )
+    limits = SpendLimits(budgets=[Budget[object](tokens=10, window='run')], on_unpriced='zero')
+    with pytest.raises(SpendLimitExceeded, match='used 10 of 10 tokens'):
+        await Agent(model, capabilities=[limits, sub_agents]).run('parent')
+    assert prompts == ['parent']

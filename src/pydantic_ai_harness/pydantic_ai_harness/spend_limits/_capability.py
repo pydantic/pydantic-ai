@@ -10,6 +10,7 @@ from datetime import datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from functools import cache, partial
 from hashlib import sha256
+from itertools import count
 from typing import TYPE_CHECKING, Any, Literal, TypeGuard, cast
 
 from pydantic import TypeAdapter
@@ -881,7 +882,16 @@ def delegated_spend_limits(
     found = [spend for spend in find_capabilities(ctx, SpendLimits) if spend.id is not None]
     if not found or ctx.durability.active:
         return []
-    held: dict[str | None, AbstractCapability[Any]] = {}
+    run = RunIdentity(ctx.run_id, ctx.conversation_id)
+    return [
+        replace_no_init(spend, id=copy_id, _origin=spend._origin or run, _source=spend._source or spend)  # pyright: ignore[reportPrivateUsage]
+        for spend, copy_id in zip(found, _copy_ids(found, _held(agent, shared)))
+    ]
+
+
+def _held(agent: AbstractAgent[Any, Any], shared: Sequence[AgentCapability[Any]]) -> dict[str | None, object]:
+    """What a delegate of `agent` holds under each `id`: its own capabilities, then `shared`, unwrapped."""
+    held: dict[str | None, object] = {}
 
     def hold(capability: AbstractCapability[Any]) -> None:
         held[capability.id] = unwrap(capability)
@@ -890,20 +900,21 @@ def delegated_spend_limits(
     for capability in shared:
         if isinstance(capability, AbstractCapability):
             hold(cast('AbstractCapability[Any]', capability))
-    run = RunIdentity(ctx.run_id, ctx.conversation_id)
-    copies: list[SpendLimits[Any]] = []
+    return held
+
+
+def _copy_ids(found: Sequence[SpendLimits[Any]], held: Mapping[str | None, object]) -> list[str | None]:
+    """Each copy's `id`: its own where the delegate holds nothing or the same one under it, else one nothing holds."""
+    kept = {spend.id for spend in found if held.get(spend.id) in (None, spend._source or spend)}  # pyright: ignore[reportPrivateUsage]
+    taken = {*held, *kept}
+    ids: list[str | None] = []
     for spend in found:
-        source = spend._source or spend  # pyright: ignore[reportPrivateUsage]
-        other = held.get(spend.id) not in (None, source)
-        copies.append(
-            replace_no_init(
-                spend,
-                id=f'{spend.id}.delegated' if other else spend.id,
-                _origin=spend._origin or run,  # pyright: ignore[reportPrivateUsage]
-                _source=source,
-            )
-        )
-    return copies
+        copy_id = spend.id
+        if copy_id not in kept:
+            copy_id = next(name for n in count(1) if (name := f'{spend.id}.delegated{n}') not in taken)
+            taken.add(copy_id)
+        ids.append(copy_id)
+    return ids
 
 
 def _default_price(response: ModelResponse, *, failed_attempt: bool) -> tuple[Decimal, bool, str | None]:
