@@ -13,7 +13,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import timedelta
 from functools import partial
-from typing import Literal
+from typing import Any, Literal
 
 import anyio
 import pytest
@@ -25,6 +25,7 @@ from pydantic_ai import Agent, EndStrategy, ModelRetry, RunCancelled, RunContext
 from pydantic_ai._enqueue import EnqueueGuard
 from pydantic_ai.capabilities import AbstractCapability, HandleDeferredToolCalls, WrapperCapability, WrapRunHandler
 from pydantic_ai.capabilities.instrumentation import Instrumentation
+from pydantic_ai.durable_exec import _patches
 from pydantic_ai.exceptions import ApprovalRequired, UserError
 from pydantic_ai.external_events import ExternalEventWaiter, external_event_scope, wait_for_external_event
 from pydantic_ai.in_flight import (
@@ -1510,6 +1511,49 @@ async def test_a_durable_wait_cancels_cancel_work_and_goes_on_without_waiting_fo
     assert states_when_asked == {'cancel': 'cancelled', 'drain': 'running'}
     assert states_when_approved == {'cancel': 'cancelled', 'drain': 'running'}
     assert seen == snapshot([['go'], ['go'], ['go', 'background result']])
+
+
+async def test_a_run_recorded_before_the_change_still_waits_for_drain_work_after_a_durable_wait(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Replaying a run its engine recorded before the change, the wait goes on only once `'drain'` work has finished."""
+    patches: list[str] = []
+
+    async def recorded_before(ctx: RunContext[Any], patch_id: str) -> bool:
+        patches.append(patch_id)
+        return False
+
+    monkeypatch.setattr(_patches, 'replay_patched', recorded_before)
+    handles: dict[str, InFlightWork[None]] = {}
+    states_when_approved: dict[str, InFlightWorkState] = {}
+    asked = asyncio.Event()
+
+    agent = Agent(
+        _start_then_delete_then_report([]),
+        capabilities=[HandleDeferredToolCalls(_approve_all, timeout=timedelta(minutes=1))],
+    )
+
+    @agent.tool
+    async def start(ctx: RunContext) -> str:
+        async def report() -> None:
+            await asked.wait()
+            await anyio.lowlevel.checkpoint()
+            ctx.enqueue('background result')
+
+        handles['drain'] = ctx.in_flight.start(report, kind='test', name='drain', id='drain')
+        return 'started'
+
+    @agent.tool_plain(requires_approval=True)
+    async def delete() -> str:
+        states_when_approved.update({name: work.state for name, work in handles.items()})
+        return 'deleted'
+
+    with no_leaked_tasks(), external_event_scope(_EngineWaiter(on_asked=asked.set)):
+        result = await agent.run('go')
+
+    assert result.output == 'done'
+    assert patches == ['pydantic_ai.in_flight.no_drain_after_durable_wait']
+    assert states_when_approved == {'drain': 'succeeded'}
 
 
 async def test_drain_work_waiting_on_an_approved_call_lets_the_run_finish():
