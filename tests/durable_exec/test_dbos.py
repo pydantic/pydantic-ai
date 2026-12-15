@@ -11023,6 +11023,76 @@ async def test_dbos_replay_patch_hook_recovers_with_the_answer_the_workflow_reco
     assert await recorded_steps() == steps
 
 
+_DECLARED_PATCH = 'tests:declared_replay_patch'
+
+
+@dataclass
+class _DeclaresReplayPatch(AbstractCapability[None]):
+    """Declares its patch in `replay_patches` and asks it in `for_run`, as `Coder`'s bundled `Skills` does.
+
+    `declares=False` stands in for the code before the patch, which neither declared nor asked it.
+    """
+
+    declares: bool = True
+    answers: list[bool] = field(default_factory=list[bool])
+
+    def durable_traits(self) -> DurableTraits:
+        return DurableTraits(replay_patches=(_DECLARED_PATCH,) if self.declares else ())
+
+    async def for_run(self, ctx: RunContext[None]) -> AbstractCapability[None]:
+        if self.declares:
+            self.answers.append(await replay_patched(ctx, _DECLARED_PATCH))
+        return self
+
+
+_declares_replay_patch = _DeclaresReplayPatch()
+_declared_patch_crash_armed = threading.Event()
+_declared_patch_agent = Agent(
+    FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('done')])),
+    name='dbos_declared_patch',
+    deps_type=type(None),
+    capabilities=[_declares_replay_patch, DBOSDurability[None]()],
+)
+
+
+@DBOS.workflow()
+async def declared_patch_workflow() -> str:
+    output = (await _declared_patch_agent.run('Go.')).output
+    if _declared_patch_crash_armed.is_set():
+        _declared_patch_crash_armed.clear()
+        raise _ProcessCrash
+    return output
+
+
+@pytest.mark.parametrize(
+    'started_with_patch', [True, False], ids=['started with the patch', 'recorded before the patch']
+)
+async def test_dbos_declared_replay_patch_recovers_with_the_answer_the_workflow_recorded(
+    dbos: DBOS, monkeypatch: pytest.MonkeyPatch, started_with_patch: bool
+) -> None:
+    """A patch declared in `replay_patches` is asked before `for_run`, so a workflow recorded without it recovers `False`.
+
+    Not a VCR test: it pins the steps DBOS records and recovers; the model is a `FunctionModel`.
+    """
+    workflow_id = f'declared-patch-{uuid.uuid4()}'
+    _declares_replay_patch.answers.clear()
+    monkeypatch.setattr(_declares_replay_patch, 'declares', started_with_patch)
+    _declared_patch_crash_armed.set()
+    with SetWorkflowID(workflow_id), pytest.raises(_ProcessCrash):
+        await declared_patch_workflow()
+    monkeypatch.undo()
+
+    _declares_replay_patch.answers.clear()
+    handle = await DBOS.resume_workflow_async(workflow_id)
+    assert await handle.get_result() == 'done'
+    assert _declares_replay_patch.answers == [started_with_patch]
+    steps = [step['function_name'] for step in await dbos.list_workflow_steps_async(workflow_id)]
+    assert steps == [
+        *([f'DBOS.patch-{_DECLARED_PATCH}'] if started_with_patch else []),
+        'dbos_declared_patch__model.request',
+    ]
+
+
 async def test_dbos_replay_patch_hook_is_applied_outside_a_workflow(dbos: DBOS) -> None:
     """Outside a workflow nothing recovers the run, so `_patched` is `True` without probing a marker."""
     _asks_replay_patch.answers.clear()

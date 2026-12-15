@@ -957,15 +957,16 @@ CASES: dict[str, CapabilityCase] = {
         calls=CALLS['Coder'],
         durable_steps=DurableSteps(
             streams=True,
-            dbos=_workspace_steps(35),
+            # The bundled `Skills` asks its replay patch, which DBOS records as a step, before its workspace calls.
+            dbos=('DBOS.patch-pydantic_ai_harness.coder.bundled_skills', *_workspace_steps(37)),
             # `write_file` and `edit_file` run in the workflow, so their workspace calls are activities.
             temporal=(
-                *('capability__workspace__call',) * 28,
+                *('capability__workspace__call',) * 30,
                 'toolset__file_system__call_tool',
                 *('capability__workspace__call',) * 4,
             ),
             prefect=(
-                *('Capability: workspace.call',) * 7,
+                *('Capability: workspace.call',) * 9,
                 'Call Tool: write_file',
                 *('Capability: workspace.call',) * 4,
                 'Call Tool: edit_file',

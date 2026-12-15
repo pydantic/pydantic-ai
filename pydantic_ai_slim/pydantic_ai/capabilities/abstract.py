@@ -240,9 +240,11 @@ class DurableTraits:
     _: KW_ONLY
 
     replay_patches: tuple[str, ...] = ()
-    """IDs of the replay patches the capability asks about.
+    """IDs of the replay patches the capability asks about, which a run asks in a fixed order before any is used.
 
-    Not read yet: until a run asks them up front, declaring them has no effect.
+    List only patches first asked at the start of a run, or new ones. Moving an already-released patch that is asked
+    later in a run here changes where a recorded run asked it, so it needs its own change, tested against a run
+    recorded before it.
     """
 
     runs_concurrent_work: bool = False
@@ -484,7 +486,8 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         reaches the provider.
 
         Only reached *within* one layer: a capability supplied for a run overrides its agent-level
-        namesake outright rather than composing with it.
+        namesake outright rather than composing with it, unless it
+        [`is_bundled_default`][pydantic_ai.capabilities.AbstractCapability.is_bundled_default].
 
         Args:
             capabilities: The two or more capabilities sharing an `id`, in application order.
@@ -495,6 +498,17 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
             The single capability the `id` refers to for this run.
         """
         return merge_capability_fields(capabilities)
+
+    def is_bundled_default(self) -> bool:
+        """Whether this is a default a bundle adds on its own, which a namesake from an earlier layer overrides.
+
+        `Coder`'s bundled `Skills`, for example, returns `True`, so an agent-level `Skills` keeps its folders and scanner
+        when a run adds `Coder()`. The default `False` keeps the later layer's override.
+
+        Settled when the run binds its capabilities, before `for_run`, so it sees neither what a capability function
+        returns nor a `DynamicCapability`'s capability.
+        """
+        return False
 
     def _derived_id_source(self) -> str | None:
         """What this capability derived its `id` from, or `None` if it was given one or has none.
