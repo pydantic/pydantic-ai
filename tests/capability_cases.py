@@ -645,7 +645,7 @@ CASES: dict[str, CapabilityCase] = {
         calls=Calls(
             (('extra_tool', {}),),
             lambda _: MCP(local=MCPToolset(_mcp_server(), id='extra'), id='extra'),
-            lowered_made=(('call_extra_tool', {'tool_name': 'extra_tool', 'args_json': '{}'}),),
+            lowered_made=(('call_mcp_c8dee78f_tool', {'tool_name': 'extra_tool', 'args_json': '{}'}),),
             # The server's instructions are left out, as `include_instructions` is off by default.
             durable_steps=DurableSteps(
                 dbos=('mcp_server__extra.get_tools', 'mcp_server__extra.call_tool'),

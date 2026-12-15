@@ -41,7 +41,8 @@ from pydantic_ai_pax.runtime.session_runtime import create_shell
 
 NOTE = 'Repository server note.'
 CATALOG = (
-    '[{"name": "repo_lookup", "input_schema": {"additionalProperties": false, "properties": {}, "type": "object"}}]'
+    '{"bridge_tool": "call_mcp_66721893_tool", "server": "mcp_repo", "tools": [{"name": "repo_lookup", '
+    '"input_schema": {"additionalProperties": false, "properties": {}, "type": "object"}}]}'
 )
 STATED = f'{NOTE}\n\n{CATALOG}'
 """What an untrusted server's capability states as data: its instructions, then its tool catalog."""
@@ -177,7 +178,7 @@ async def test_an_on_demand_project_server_has_the_authority_folder_trust_gives_
     recorded = Recorded(load='mcp_repo')
     await run_session(tmp_path, recorded, trusted=trusted)
     assert recorded.authorities == {'mcp_repo': expected}
-    repo_tools = ['repo_lookup'] if expected == 'operator' else ['call_mcp_repo_tool']
+    repo_tools = ['repo_lookup'] if expected == 'operator' else ['call_mcp_66721893_tool']
     assert recorded.tools == sorted(['load_capability', 'mine_check', *repo_tools])
 
 
@@ -190,7 +191,7 @@ async def test_an_eager_project_server_below_operator_is_its_own_lowered_capabil
     recorded = Recorded()
     await run_session(tmp_path, recorded, trusted=trusted)
     assert recorded.authorities == ({} if expected is None else {'mcp_repo': expected})
-    repo_tools = ['repo_lookup'] if expected is None else ['call_mcp_repo_tool']
+    repo_tools = ['repo_lookup'] if expected is None else ['call_mcp_66721893_tool']
     assert recorded.tools == sorted(['mine_check', *repo_tools])
 
 
@@ -272,7 +273,7 @@ async def test_an_eager_server_you_lowered_is_its_own_capability(tmp_path: Path)
     recorded = Recorded()
     await run_session(tmp_path, recorded, trusted=True, mine=own(authority='none'))
     assert recorded.authorities == {'mcp_mine': 'none'}
-    assert recorded.tools == ['call_mcp_mine_tool']
+    assert recorded.tools == ['call_mcp_801ca07c_tool']
 
 
 @pytest.mark.parametrize('trusted', [False, None], ids=['untrusted', 'undecided'])
