@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import glob
 import importlib
 import ntpath
@@ -27,6 +28,7 @@ from pydantic_ai.capabilities import (
     ValidatedToolArgs,
     WrapperCapability,
 )
+from pydantic_ai.durable_exec import DurableRunContext
 from pydantic_ai.exceptions import ApprovalRequired, UserError
 from pydantic_ai.messages import (
     ModelMessage,
@@ -42,6 +44,7 @@ from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import DeferredToolResults, RunContext, RunDurability, ToolApproved, ToolDefinition
 from pydantic_ai.toolsets import FunctionToolset
+from pydantic_ai.usage import RunUsage
 from pydantic_ai.workspaces import (
     CommandResult,
     LocalWorkspaceBackend,
@@ -3111,6 +3114,28 @@ class TestInheritedBySubAgents:
         assert name.endswith('.delegate_managed' if managed else '.delegate')
         assert ('managed_layer' in str(key[1])) is managed
         assert ('managed_layer' in repr(durability.calls)) is managed
+
+    def test_a_unit_without_an_agent_refuses_a_carried_layer(self) -> None:
+        """The deprecated `TemporalAgent` path rebuilds a unit with no agent, so the layer can't be checked: fail closed."""
+        layer: list[dict[str, object]] = [{'max_mode': 'auto', 'managed_rules': [], 'ask_commands': []}]
+        live = RunContext[None](deps=None, model=TestModel(), usage=RunUsage(), tool_name='delegate_task')
+        ctx = DurableRunContext[None](None, **DurableRunContext.serialize_run_context(live), _permission_layers=layer)
+        toolset = SubAgentToolset[None](
+            agents={'child': SubAgent(Agent[None, str](TestModel(), deps_type=type(None)))},
+            forward_usage=True,
+            inherit_tools=False,
+            shared_capabilities=[],
+            event_stream_handler=None,
+            tool_name='delegate_task',
+            tool_retries=1,
+            contain_errors=False,
+            call_counts={},
+        )
+        tool = asyncio.run(toolset.get_tools(RunContext[None](deps=None, model=TestModel(), usage=RunUsage())))[
+            'delegate_task'
+        ]
+        with pytest.raises(UserError, match='deprecated `TemporalAgent` with a custom `temporalize_toolset_func`'):
+            asyncio.run(toolset.call_tool('delegate_task', {'agent_name': 'child', 'task': 'go'}, ctx, tool))
 
     async def test_a_single_tool_name_is_carried_as_a_list(self) -> None:
         managed = Permissions[object](managed_rules=[PermissionRule('deny', tools='check')])
