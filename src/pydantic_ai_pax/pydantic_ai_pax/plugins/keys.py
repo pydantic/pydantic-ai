@@ -15,7 +15,7 @@ from pydantic import ValidationError
 from pydantic_ai.exceptions import UserError
 from pydantic_ai_pax.config.api_keys import (
     KeyReference,
-    SavedKeyRef,
+    _SavedKeyRef,  # pyright: ignore[reportPrivateUsage] -- same package
     forget_connection,
     load_keys,
     resolve_key,
@@ -63,7 +63,7 @@ class KeySlot:
         if raw is None:
             return None
         try:
-            return SavedKeyRef.model_validate_json(raw).token
+            return _SavedKeyRef.model_validate_json(raw).token
         except ValidationError:
             raise UserError(f'The saved {self.service} key choice is invalid. {self.setup}') from None
 
@@ -80,7 +80,7 @@ class KeySlot:
     def save(self, ref: KeyReference) -> None:
         """Remember `ref` in the credential store under the `/keys` lock so it cannot race a rename. Blocking."""
         setup = None if self._builtin else self.setup
-        payload = SavedKeyRef(token=ref, setup=setup).model_dump_json(exclude_none=True)
+        payload = _SavedKeyRef(token=ref, setup=setup).model_dump_json(exclude_none=True)
         save_key_connection(account=self.storage_account, token=ref, value=payload, setup=setup)
 
     def clear(self) -> None:

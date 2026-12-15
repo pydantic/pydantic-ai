@@ -215,7 +215,7 @@ class _Credential(BaseModel):
     token: SecretStr | KeyReference = Field(default_factory=lambda: SecretStr(''))
 
 
-class SavedKeyRef(BaseModel):
+class _SavedKeyRef(BaseModel):
     """A `KeySlot`'s credential-store JSON, `{"token": {"name": "..."}}`, that `key_users` recognises."""
 
     token: KeyReference
@@ -236,7 +236,7 @@ def _key_user_entry(*, account: str, is_plugin_slot: bool, name: str) -> _KeyUse
         return None
     if is_plugin_slot:
         try:
-            slot_cred = SavedKeyRef.model_validate_json(raw)
+            slot_cred = _SavedKeyRef.model_validate_json(raw)
         except ValidationError:
             # One corrupt or stale third-party slot must not wedge `/keys` for every key;
             # `KeySlot.load()` and `resolve()` still fail closed for that plugin.

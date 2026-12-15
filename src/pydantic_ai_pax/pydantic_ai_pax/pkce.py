@@ -15,9 +15,6 @@ token = await sign_in.token()  # per run: refreshes when close to expiry, raises
 """
 
 import asyncio
-import base64
-import hashlib
-import secrets
 import time
 import webbrowser
 from collections.abc import Callable, Coroutine, Mapping
@@ -41,13 +38,6 @@ from pydantic_ai_pax.ui.browser import open_browser
 
 REFRESH_MARGIN = 300
 """Seconds before expiry at which a token is refreshed, so a run does not start with one about to lapse."""
-
-
-def pkce_pair() -> tuple[str, str]:
-    """A fresh PKCE code verifier and its S256 challenge, for flows that do not use core's `OAuthFlow`."""
-    verifier = secrets.token_urlsafe(64)
-    challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode('ascii')).digest()).rstrip(b'=').decode()
-    return verifier, challenge
 
 
 class PublicClient(BaseModel):
@@ -320,7 +310,7 @@ class PKCESignIn:
         try:
             with fail_after(self.timeout):
                 await _until_listening(flow.redirect_uri, callback)
-                try:  # A plugin's own `open_browser` may raise as `webbrowser.open` can.
+                try:
                     opened = await anyio.to_thread.run_sync(self.open_browser, url, abandon_on_cancel=True)
                 except webbrowser.Error:
                     opened = False

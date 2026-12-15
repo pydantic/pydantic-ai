@@ -41,9 +41,8 @@ from pydantic_ai_pax.config.credential_store import (
     save_credentials,
 )
 from pydantic_ai_pax.mcp.client import EitherAuth, RequestT
-from pydantic_ai_pax.pkce import pkce_pair
 from pydantic_ai_pax.plugins.sign_in import SignInRequiredError
-from pydantic_ai_pax.ui.browser import open_browser
+from pydantic_ai_pax.ui.browser import open_browser, pkce_pair
 from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
 
 ACCOUNT = 'logfire-oauth'

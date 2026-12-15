@@ -19,8 +19,7 @@ from rich.text import Text
 
 from pydantic_ai.exceptions import UserError
 from pydantic_ai_pax.auth import ReadLine, callback_or_paste
-from pydantic_ai_pax.pkce import pkce_pair
-from pydantic_ai_pax.ui.browser import open_browser
+from pydantic_ai_pax.ui.browser import open_browser, pkce_pair
 from pydantic_ai_pax.ui.prompt import line_input
 from pydantic_ai_pax.ui.rendering import theme
 

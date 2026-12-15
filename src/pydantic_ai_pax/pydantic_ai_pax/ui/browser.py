@@ -1,6 +1,9 @@
-"""Open links in the user's browser without letting the opener print over the terminal UI."""
+"""Open links in the user's browser without letting the opener print over the terminal UI, and PKCE for browser sign-ins."""
 
+import base64
 import copy
+import hashlib
+import secrets
 import subprocess
 import sys
 import webbrowser
@@ -62,3 +65,10 @@ def _open(url: str) -> bool:
     # Mirrors `BackgroundBrowser.open` and `GenericBrowser.open`: a background opener counts as opened if it is
     # still running right after launch, a foreground one if it exits cleanly.
     return process.poll() is None if background else process.wait() == 0
+
+
+def pkce_pair() -> tuple[str, str]:
+    """A fresh PKCE code verifier and its S256 challenge, for flows that do not use core's `OAuthFlow`."""
+    verifier = secrets.token_urlsafe(64)
+    challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode('ascii')).digest()).rstrip(b'=').decode()
+    return verifier, challenge

@@ -15,7 +15,10 @@ from pydantic import JsonValue, ValidationError
 
 from pydantic_ai.exceptions import UserError
 from pydantic_ai_pax.config import AccountSettings
-from pydantic_ai_pax.config.api_keys import SavedKeyRef, forget_connection
+from pydantic_ai_pax.config.api_keys import (
+    _SavedKeyRef,  # pyright: ignore[reportPrivateUsage] -- same package
+    forget_connection,
+)
 from pydantic_ai_pax.config.credential_store import has_credentials, load_credentials, profile_accounts
 from pydantic_ai_pax.config.settings_store import SettingsStore, StoredAccount
 from pydantic_ai_pax.models import CONNECTIONS, DEPRECATED_CONNECTIONS, hosted
@@ -197,7 +200,7 @@ def _referenced_key(account: str) -> str | None:
     """The `/keys` entry a saved connection references, if any."""
     try:
         raw = load_credentials(account=account)
-        return SavedKeyRef.model_validate_json(raw).token.name if raw else None
+        return _SavedKeyRef.model_validate_json(raw).token.name if raw else None
     except (UserError, ValidationError):
         return None  # An inline key, or an unreadable connection: nothing in `/keys` to mention.
 
