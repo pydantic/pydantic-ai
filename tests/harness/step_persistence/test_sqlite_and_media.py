@@ -989,6 +989,7 @@ class TestSqliteStoresEachMessageOnce:
     async def test_compact_inline_snapshots_stores_their_messages_once(
         self, tmp_path: Path, caplog: pytest.LogCaptureFixture
     ) -> None:
+        """Not a VCR test: local SQLite state, with no provider request to record."""
         db = tmp_path / 'runs.db'
         store = SqliteStepStore(database=db, media_store=None)
         first, second = growing_histories(2)
@@ -1027,30 +1028,37 @@ class TestSqliteStoresEachMessageOnce:
             assert snap is not None
             assert snap.messages == history
 
-    async def test_compact_inline_snapshots_rolls_back_a_failed_row(self, tmp_path: Path) -> None:
+    async def test_compact_inline_snapshots_commits_each_row_alone(self, tmp_path: Path) -> None:
+        """Not a VCR test: local SQLite state, with no provider request to record."""
         db = tmp_path / 'runs.db'
         store = SqliteStepStore(database=db, media_store=None)
         (history,) = growing_histories(1)
         await store.latest_snapshot(run_id='r1')
         inline = ModelMessagesTypeAdapter.dump_json(history).decode()
         with closing(sqlite3.connect(db, isolation_level=None)) as conn:
-            conn.execute(
+            conn.executemany(
                 'INSERT INTO snapshots (run_id, step_index, timestamp, messages) VALUES (?, ?, ?, ?)',
-                ('r1', 0, '2026-01-01T00:00:00+00:00', inline),
+                [(run_id, 0, '2026-01-01T00:00:00+00:00', inline) for run_id in ('r1', 'r2')],
             )
-            # Fails the row's rewrite after its messages and references are written.
+            # Fails the second row's rewrite after its messages and references are written.
             conn.execute(
-                "CREATE TRIGGER fail_rewrite BEFORE UPDATE ON snapshots BEGIN SELECT RAISE(ABORT, 'boom'); END"
+                'CREATE TRIGGER fail_rewrite BEFORE UPDATE ON snapshots '
+                "WHEN OLD.run_id = 'r2' BEGIN SELECT RAISE(ABORT, 'boom'); END"
             )
 
         with pytest.raises(sqlite3.IntegrityError, match='boom'):
             await store.compact_inline_snapshots()
 
+        # The first row stays compacted; only the failed one rolled back, leaving no references of its own.
         with closing(sqlite3.connect(db)) as conn:
-            assert conn.execute('SELECT messages FROM snapshots').fetchall() == [(inline,)]
-        assert _count(db, 'snapshot_messages') == _count(db, 'snapshot_message_refs') == 0
+            rows = conn.execute('SELECT run_id, messages FROM snapshots ORDER BY seq').fetchall()
+            refs = conn.execute('SELECT DISTINCT snapshot_seq FROM snapshot_message_refs').fetchall()
+        assert rows == [('r1', json.dumps({'stored_messages': len(history)})), ('r2', inline)]
+        assert len(refs) == 1
+        assert _count(db, 'snapshot_messages') == len(history)
 
     async def test_compact_inline_snapshots_on_a_caller_connection(self, tmp_path: Path) -> None:
+        """Not a VCR test: local SQLite state, with no provider request to record."""
         db = tmp_path / 'runs.db'
         conn = sqlite3.connect(db, isolation_level=None, check_same_thread=False)
         store = SqliteStepStore(connection=conn, media_store=None)

@@ -164,6 +164,7 @@ def test_sessions_rejects_ignored_arguments(run_cli: CliRunner, args: list[str])
 
 @pytest.mark.parametrize('settings', [None, 'elsewhere/config.db'])
 def test_sessions_compact_stores_old_checkpoints_once(run_cli: CliRunner, tmp_path: Path, settings: str | None) -> None:
+    """Not a VCR test: local CLI and SQLite state, with no provider request to record."""
     options = [] if settings is None else ['--database', str(tmp_path / settings)]
     database = config_dir() / 'sessions.db' if settings is None else tmp_path / 'elsewhere' / 'sessions.db'
     assert run_cli(*options, 'sessions', 'compact').stdout == 'No step checkpoints to compact.\n'
@@ -195,6 +196,7 @@ def test_sessions_compact_stores_old_checkpoints_once(run_cli: CliRunner, tmp_pa
 def test_sessions_compact_explains_only_a_locked_database(
     monkeypatch: pytest.MonkeyPatch, code: int, raised: type[BaseException], match: str
 ) -> None:
+    """Not a VCR test: local CLI and SQLite state, with no provider request to record."""
     asyncio.run(SqliteStepStore(database=config_dir() / 'sessions.db').latest_snapshot(run_id='r1'))
     error = sqlite3.OperationalError('database is locked' if code == sqlite3.SQLITE_BUSY else 'disk I/O error')
     error.sqlite_errorcode = code
