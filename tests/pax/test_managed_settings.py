@@ -10,7 +10,6 @@ import sys
 import warnings
 from collections.abc import AsyncIterator, Callable, Iterator, Mapping
 from pathlib import Path
-from typing import cast
 
 import acp
 import anyio
@@ -425,10 +424,17 @@ def test_the_context_reports_the_layer_of_each_key(tmp_path: Path, store: Settin
 def test_the_context_adopts_a_project_file_with_the_managed_layers(tmp_path: Path, store: SettingsStore) -> None:
     managed = loaded(tmp_path, {'requirements': {'locked': ['run.tool_retries']}, 'defaults': {'run.tool_retries': 5}})
     applied: list[str] = []
-    shown = CommandContext(
-        settings=Settings(), store=store, apply_setting=lambda key, settings: applied.append(key), managed=managed
+    project = ProjectSettings(
+        path=tmp_path / '.pax' / 'settings.json', pending={'display.shell_lines': 3, 'run.tool_retries': 1}
     )
-    shown._use_project(ProjectSettings(overrides={'display.shell_lines': 3, 'run.tool_retries': 1}))  # pyright: ignore[reportPrivateUsage]
+    shown = CommandContext(
+        settings=Settings(),
+        store=store,
+        apply_setting=lambda key, settings: applied.append(key),
+        managed=managed,
+        project=project,
+    )
+    shown.project_command(['approve', 'all'])
     assert (shown.settings.shell_lines, shown.settings.tool_retries) == (3, 5)
 
 
@@ -577,7 +583,7 @@ async def test_a_shell_session_reads_the_managed_file_itself(tmp_path: Path, poi
     shell.send_input('/exit')
     await shell.run()
     assert RAN == []
-    held = [cast('Permissions[None]', c) for c in shell.permissions if isinstance(c, Permissions)]
+    held: list[Permissions[None]] = [c for c in shell.permissions if isinstance(c, Permissions)]
     assert [permissions.max_mode for permissions in held] == ['read-only']
     assert 'read-only (managed)' in shell.status.text()
     assert f'Managed by your organization ({path})' in output.getvalue()
