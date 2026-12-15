@@ -50,7 +50,7 @@ with try_import() as imports_successful:
     from pydantic_ai.providers import infer_provider
     from pydantic_ai.providers.elevenlabs import ElevenLabsProvider
     from pydantic_ai.providers.openai import OpenAIProvider
-    from pydantic_ai.realtime import elevenlabs as rt_elevenlabs
+    from pydantic_ai.realtime import _websocket
     from pydantic_ai.realtime.codec import ToolResult
     from pydantic_ai.realtime.elevenlabs import (
         ElevenLabsRealtimeConnection,
@@ -333,7 +333,7 @@ async def test_connect_handshake_url_auth_and_session_config(monkeypatch: pytest
     # ElevenLabs announces the conversation between `session.created` and `session.updated`.
     ws = FakeWebSocket([_created(), _conversation_created(), _updated(), transcript])
     fake_connect = FakeConnect(ws)
-    monkeypatch.setattr(rt_elevenlabs.websockets, 'connect', fake_connect)
+    monkeypatch.setattr(_websocket, 'RealtimeConnect', fake_connect)
 
     model = _model(ElevenLabsRealtimeModelSettings(elevenlabs_voice='george'), model='eleven_realtime_v1_max')
     async with _connect(model, 'Be nice') as conn:
@@ -353,7 +353,7 @@ async def test_connect_handshake_url_auth_and_session_config(monkeypatch: pytest
 
 async def test_connect_derives_url_from_residency_base_url(monkeypatch: pytest.MonkeyPatch) -> None:
     fake_connect = FakeConnect(FakeWebSocket([_created(), _updated()]))
-    monkeypatch.setattr(rt_elevenlabs.websockets, 'connect', fake_connect)
+    monkeypatch.setattr(_websocket, 'RealtimeConnect', fake_connect)
     model = ElevenLabsRealtimeModel(
         'eleven_realtime_v1_mini',
         provider=ElevenLabsProvider(api_key='k', base_url='https://api.eu.residency.elevenlabs.io'),
@@ -378,7 +378,7 @@ async def test_connect_surfaces_handshake_error(monkeypatch: pytest.MonkeyPatch)
         }
     )
     monkeypatch.setattr(
-        rt_elevenlabs.websockets, 'connect', FakeConnect(FakeWebSocket([_created(), _conversation_created(), error]))
+        _websocket, 'RealtimeConnect', FakeConnect(FakeWebSocket([_created(), _conversation_created(), error]))
     )
     with pytest.raises(ModelAPIError, match=r"Invalid value for 'session\.model'"):
         async with _connect(_model(model='eleven_realtime_v2'), 'x'):
@@ -485,7 +485,7 @@ async def test_keep_alive_sends_an_empty_append_when_idle(monkeypatch: pytest.Mo
     """
     monkeypatch.setattr(ElevenLabsRealtimeConnection, '_keep_alive_after', 0.0)
     ws = _KeepAliveWebSocket([_created(), _updated()])
-    monkeypatch.setattr(rt_elevenlabs.websockets, 'connect', FakeConnect(ws))
+    monkeypatch.setattr(_websocket, 'RealtimeConnect', FakeConnect(ws))
     async with _connect(_model(), 'x'):
         await asyncio.wait_for(ws.kept_alive.wait(), timeout=5)
         (keep_alive,) = [task for task in asyncio.all_tasks() if task.get_name() == 'elevenlabs-keep-alive']
@@ -495,7 +495,7 @@ async def test_keep_alive_sends_an_empty_append_when_idle(monkeypatch: pytest.Mo
 async def test_keep_alive_can_be_turned_off(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(ElevenLabsRealtimeConnection, '_keep_alive_after', None)
     ws = _KeepAliveWebSocket([_created(), _updated()])
-    monkeypatch.setattr(rt_elevenlabs.websockets, 'connect', FakeConnect(ws))
+    monkeypatch.setattr(_websocket, 'RealtimeConnect', FakeConnect(ws))
     async with _connect(_model(), 'x'):
         await asyncio.sleep(0)
     assert _KEEP_ALIVE not in ws.sent
@@ -914,7 +914,7 @@ async def test_audio_tags_kept_when_stripping_is_off(monkeypatch: pytest.MonkeyP
         }
     )
     ws = FakeWebSocket([_created(), _updated(), transcript_done])
-    monkeypatch.setattr(rt_elevenlabs.websockets, 'connect', FakeConnect(ws))
+    monkeypatch.setattr(_websocket, 'RealtimeConnect', FakeConnect(ws))
     model = _model(ElevenLabsRealtimeModelSettings(elevenlabs_strip_audio_tags=False))
     async with _connect(model, 'x') as conn:
         events = await collect_codec_events(conn)
