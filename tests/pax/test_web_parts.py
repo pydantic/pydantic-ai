@@ -400,7 +400,6 @@ def test_shell_output_is_a_history_item() -> None:
         [
             ModelRequest(
                 parts=[
-                    UserPromptPart('The user ran a local shell command (not an agent tool call):\n$ git status'),
                     ShellOutputPart(
                         command='git status',
                         exit_code=1,
@@ -412,11 +411,10 @@ def test_shell_output_is_a_history_item() -> None:
         ]
     )
     assert [(item.kind, item.name, item.text) for item in items] == [
-        ('user', '', 'The user ran a local shell command (not an agent tool call):\n$ git status'),
         ('tool', 'shell', content[:RESULT_CHARS] + f'\n… {len(content) - RESULT_CHARS} more characters'),
     ]
-    assert json.loads(items[1].args) == {'command': 'git status'}
-    assert items[1].exit_code == 1
+    assert json.loads(items[0].args) == {'command': 'git status'}
+    assert items[0].exit_code == 1
 
 
 def test_a_reloaded_edit_without_a_diff() -> None:
@@ -808,6 +806,24 @@ async def test_forks_that_failed_or_were_cancelled() -> None:
     ]
 
 
+async def test_a_failed_command_shows_a_rejected_header_value_redacted() -> None:
+    """The browser's notice for a failed command hides a rejected header value, as the terminal's line does.
+
+    Not a VCR test: it fires `on_command_end` on a local web plugin and makes no model request.
+    """
+    host = PluginHost[None](name='web', console=Console(file=io.StringIO()), settings={}, conversation=Transcript())
+    plugin = WebPlugin.from_host(host)
+    error = RuntimeError("Client failed to connect: Illegal header value b'Bearer malformedVALUE9f3a2b'")
+    with plugin.service.hub.subscribe() as client:
+        await plugin.on_command_end(CommandEnd(text='/mcp tools web', error=error))
+        messages = [WIRE.validate_json(client.queue.get_nowait()) for _ in range(client.queue.qsize())]
+    assert [message for message in messages if isinstance(message, Notice)] == [
+        Notice(
+            text="Client failed to connect: Illegal header value '[redacted]'", level='error', command='/mcp tools web'
+        )
+    ]
+
+
 def test_the_browser_status_shows_the_known_window_before_a_request_measures_one() -> None:
     status = Status(context_tokens=0, model_window=200_000)
     host = PluginHost[None](
@@ -822,7 +838,7 @@ def test_the_browser_status_shows_the_known_window_before_a_request_measures_one
 def test_the_browser_activity_names_the_subagent_it_belongs_to() -> None:
     child = Status(agent='Explore [abcd1234]', activity='running: run_code')
     shown: list[Status] = [child]
-    status = Status(activity='running: delegate_task', subagent=lambda: shown[0] if shown else None)
+    status = Status(activity='running: delegate_task', sub_agent=lambda: shown[0] if shown else None)
     host = PluginHost[None](
         name='web', console=Console(file=io.StringIO()), settings={}, conversation=Transcript(), status=status
     )
@@ -1564,5 +1580,5 @@ def test_dump_names_the_session_of_a_per_session_message() -> None:
     live = LiveChanged(sessions=[LiveEntry(id='c1', state='queued', busy=True, title=None, workspace='/w')])
     assert json.loads(dump(live)) == {
         'type': 'live',
-        'sessions': [{'id': 'c1', 'state': 'queued', 'busy': True, 'title': None, 'workspace': '/w'}],
+        'sessions': [{'id': 'c1', 'state': 'queued', 'busy': True, 'title': None, 'workspace': '/w', 'kept': False}],
     }

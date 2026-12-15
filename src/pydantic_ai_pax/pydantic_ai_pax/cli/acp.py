@@ -9,7 +9,7 @@ import sys
 from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Sequence
 from contextlib import AsyncExitStack, ExitStack, asynccontextmanager, contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from functools import partial
 from pathlib import Path
 from typing import TextIO
@@ -67,6 +67,7 @@ from pydantic_ai_pax.runtime.permissions import (
     without_interactive_handlers,
 )
 from pydantic_ai_pax.runtime.session import (
+    EnteredModels,
     ModelDefaults,
     SavedContextWindows,
     SelectionFallback,
@@ -74,7 +75,6 @@ from pydantic_ai_pax.runtime.session import (
     StockAgent,
     local_workspace,
     requested_model,
-    resolve_model_name,
     set_folder_authority,
     supplies_workspace,
     workspace_path_authority,
@@ -379,11 +379,13 @@ class _SessionResources:
     loader: SessionPlugins[None]
     stack: AsyncExitStack
     codex: CodexProviderHold
+    models: AsyncExitStack = field(default_factory=AsyncExitStack)
 
     async def close(self, reason: SessionEndReason) -> None:
         """Plugins can still resolve models during session teardown."""
         async with AsyncExitStack() as cleanup:
             cleanup.push_async_callback(self.codex.aclose)
+            cleanup.push_async_callback(self.models.aclose)
             cleanup.push_async_callback(self.loader.close, reason)
             cleanup.push_async_callback(self.stack.aclose)
 
@@ -451,7 +453,7 @@ async def _open_session_agent(
             permissions,
             KeepDelegatesChecked[None](permissions=permissions),
             NON_STRICT_SCHEMAS,
-            SessionModels[None](lambda _, name: resolve_model_name(models.resolve, name)),
+            SessionModels[None](EnteredModels(models.resolve, resources.models)),
             *([] if len(expanded) <= 1 else [SelectionFallback[None](*expanded)]),
             *([] if not effective.instructions else [Capability[None](instructions=effective.instructions)]),
             SavedContextWindows[None](partial(saved_context_window, store)),
