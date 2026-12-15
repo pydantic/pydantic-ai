@@ -9,13 +9,13 @@ from typing import Literal, cast
 import anyio
 import pytest
 from pydantic import TypeAdapter
-from typing_extensions import TypeIs
 
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.exceptions import ModelRetry, UserError
 from pydantic_ai.messages import Authority, ModelMessage, ModelResponse, TextPart, UserPromptPart
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.toolsets import AbstractToolset
 from pydantic_ai.usage import RunUsage
 from pydantic_ai.workspaces import (
     AuthorityWorkspace,
@@ -38,8 +38,13 @@ from pydantic_ai_harness.sub_agents._toolset import CountedDelegations
 from ..file_system.test_windows_paths import DriveBackend
 
 
-def is_toolset(value: object) -> TypeIs[SubAgentToolset[object]]:
-    return isinstance(value, SubAgentToolset)
+def delegating(toolset: object) -> SubAgentToolset[object]:
+    """The `SubAgentToolset` behind `SubAgents.get_toolset()`, which wraps it to count `max_calls`."""
+    assert isinstance(toolset, AbstractToolset)
+    leaves: list[AbstractToolset[object]] = []
+    toolset.apply(leaves.append)
+    (leaf,) = (leaf for leaf in leaves if isinstance(leaf, SubAgentToolset))
+    return leaf
 
 
 @pytest.mark.parametrize('enabled', [False, True])
@@ -215,7 +220,7 @@ async def _assert_delegate_levels(
         return AuthorityWorkspace(resolved, authority=resolver_authority)
 
     toolset = SubAgents[object](agents=[SubAgent(child)], workspace_resolver=resolve).get_toolset()
-    assert is_toolset(toolset)
+    toolset = delegating(toolset)
     ctx = RunContext(deps=object(), model=TestModel(), usage=RunUsage(), workspace=workspace, conversation_id='parent')
     await toolset.delegate_task(ctx, 'worker', 'inspect', working_directory=directory)
     assert levels == [expected, expected]
@@ -272,7 +277,7 @@ async def test_selected_directory_keeps_the_parents_policy(
         task_control=TaskControl() if mode == 'controlled' else None,
     )
     toolset = capability.get_toolset()
-    assert is_toolset(toolset)
+    toolset = delegating(toolset)
     ctx = RunContext(deps=object(), model=TestModel(), usage=RunUsage(), workspace=workspace, conversation_id='parent')
     if mode == 'plain':
         output = await toolset.delegate_task(ctx, 'worker', 'inspect', working_directory='../policy')
@@ -317,7 +322,7 @@ async def test_background_resume_keeps_directory(tmp_path: Path, controlled: boo
         agents=[SubAgent(child)], workspace_resolver=resolve, task_control=TaskControl() if controlled else None
     )
     toolset = capability.get_toolset()
-    assert is_toolset(toolset)
+    toolset = delegating(toolset)
     ctx = RunContext(deps=object(), model=TestModel(), usage=RunUsage(), conversation_id='parent')
     with anyio.fail_after(10):
         async with DelegationTasks(directory=tmp_path / 'tasks').opened() as owner:
@@ -410,7 +415,7 @@ async def test_directory_requires_resolver_and_old_records_keep_defaults(tmp_pat
     child = Agent(TestModel(custom_output_text='done'), name='worker')
     capability = SubAgents[object](agents=[SubAgent(child)])
     toolset = capability.get_toolset()
-    assert is_toolset(toolset)
+    toolset = delegating(toolset)
     ctx = RunContext(deps=object(), model=TestModel(), usage=RunUsage(), conversation_id='parent')
     with pytest.raises(ModelRetry, match='requires'):
         await toolset.delegate_task(ctx, 'worker', 'inspect', working_directory=str(tmp_path))
@@ -435,7 +440,7 @@ async def test_resolver_errors_and_composition(tmp_path: Path) -> None:
 
     capability = SubAgents[object](agents=[SubAgent(Agent(TestModel(), name='worker'))], workspace_resolver=resolve)
     toolset = capability.get_toolset()
-    assert is_toolset(toolset)
+    toolset = delegating(toolset)
     ctx = RunContext(deps=object(), model=TestModel(), usage=RunUsage())
     with pytest.raises(ModelRetry, match='directory refused'):
         await toolset.delegate_task(ctx, 'worker', 'inspect', working_directory='missing')
@@ -452,7 +457,7 @@ async def test_durable_directory_override_is_rejected(tmp_path: Path) -> None:
 
     capability = SubAgents[object](agents=[SubAgent(Agent(TestModel(), name='worker'))], workspace_resolver=resolve)
     toolset = capability.get_toolset()
-    assert is_toolset(toolset)
+    toolset = delegating(toolset)
     with pytest.raises(ModelRetry, match='durable or remote'):
         await toolset.delegate_task(
             TemporalRunContext[object](deps=None, tool_name='delegate_task'),
@@ -473,7 +478,7 @@ async def test_remote_directory_override_is_rejected(tmp_path: Path) -> None:
         workspace_resolver=resolve,
     )
     toolset = capability.get_toolset()
-    assert is_toolset(toolset)
+    toolset = delegating(toolset)
     ctx = RunContext(deps=object(), model=TestModel(), usage=RunUsage())
     async with DelegationTasks().opened() as owner:
         with owner.bind(), pytest.raises(ModelRetry, match='durable or remote'):
@@ -483,7 +488,7 @@ async def test_remote_directory_override_is_rejected(tmp_path: Path) -> None:
 async def test_nested_plain_task_resume_uses_the_parent_conversation() -> None:
     capability = SubAgents[object](agents=[SubAgent(Agent(TestModel(custom_output_text='child'), name='worker'))])
     toolset = capability.get_toolset()
-    assert is_toolset(toolset)
+    toolset = delegating(toolset)
     async with DelegationTasks().opened() as owner:
         with owner.bind():
 

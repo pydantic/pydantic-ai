@@ -336,36 +336,45 @@ class TestInstructions:
         assert 'run_agent' in instructions
 
 
+def _ctx() -> RunContext[object]:
+    return RunContext(deps=object(), model=TestModel(), usage=RunUsage())
+
+
 class TestToolset:
-    def test_get_toolset_exposes_delegate_tool(self) -> None:
+    async def test_get_toolset_exposes_delegate_tool(self) -> None:
         agent = Agent(TestModel(), name='x')
         toolset = SubAgents(agents=[SubAgent(agent)]).get_toolset()
-        assert isinstance(toolset, SubAgentToolset)
-        assert 'delegate_task' in toolset.tools
+        assert isinstance(toolset, AbstractToolset)
+        tools = await toolset.get_tools(_ctx())
+        assert 'delegate_task' in tools
 
-    def test_custom_tool_name(self) -> None:
+    async def test_custom_tool_name(self) -> None:
         agent = Agent(TestModel(), name='x')
         toolset = SubAgents(agents=[SubAgent(agent)], tool_name='run_agent').get_toolset()
-        assert isinstance(toolset, SubAgentToolset)
-        assert 'run_agent' in toolset.tools
+        assert isinstance(toolset, AbstractToolset)
+        tools = await toolset.get_tools(_ctx())
+        assert 'run_agent' in tools
 
-    def test_max_retries_default_is_resilient(self) -> None:
+    async def test_max_retries_default_is_resilient(self) -> None:
         agent = Agent(TestModel(), name='x')
         toolset = SubAgents(agents=[SubAgent(agent)]).get_toolset()
-        assert isinstance(toolset, SubAgentToolset)
-        assert toolset.tools['delegate_task'].max_retries == 2
+        assert isinstance(toolset, AbstractToolset)
+        tools = await toolset.get_tools(_ctx())
+        assert tools['delegate_task'].max_retries == 2
 
-    def test_max_retries_none_inherits_agent_default(self) -> None:
+    async def test_max_retries_none_inherits_agent_default(self) -> None:
         agent = Agent(TestModel(), name='x')
         toolset = SubAgents(agents=[SubAgent(agent)], max_retries=None).get_toolset()
-        assert isinstance(toolset, SubAgentToolset)
-        assert toolset.tools['delegate_task'].max_retries is None
+        assert isinstance(toolset, AbstractToolset)
+        tools = await toolset.get_tools(_ctx())
+        assert tools['delegate_task'].max_retries is None
 
-    def test_max_retries_configures_delegate_tool(self) -> None:
+    async def test_max_retries_configures_delegate_tool(self) -> None:
         agent = Agent(TestModel(), name='x')
         toolset = SubAgents(agents=[SubAgent(agent)], max_retries=3).get_toolset()
-        assert isinstance(toolset, SubAgentToolset)
-        assert toolset.tools['delegate_task'].max_retries == 3
+        assert isinstance(toolset, AbstractToolset)
+        tools = await toolset.get_tools(_ctx())
+        assert tools['delegate_task'].max_retries == 3
 
 
 class TestDelegation:

@@ -3022,6 +3022,26 @@ class TestTaskControlTelemetry:
         [span] = [span for span in exporter.get_finished_spans() if span.name == 'execute_tool delegate_task']
         assert (span.attributes or {}).get('pydantic_ai.sub_agents.agent_name') == 'alpha'
 
+    async def test_max_calls_applies_to_a_delegate_only_the_bound_owner_configures(self) -> None:
+        # `SubAgents` has no delegate with `max_calls` of its own; the budget is on the owner's roster.
+        parent = Agent(
+            scripted(
+                call('delegate_task', agent_name='alpha', task='One.'),
+                call('delegate_task', agent_name='alpha', task='Two.'),
+                lambda messages: text(' | '.join(tool_returns(messages))),
+            ),
+            capabilities=[controlled()],
+        )
+        owner = DelegationTasks(agents={'alpha': researcher(max_calls=1)})
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            async with owner.opened():
+                with owner.bind():
+                    result = await parent.run('Go.')
+
+        first, second = result.output.split(' | ')
+        assert first == 'child output'
+        assert "Delegate budget for 'alpha' is exhausted" in second
+
     async def test_a_remote_task_nobody_picks_up_is_a_span(self) -> None:
         parent, _ = remote_parent(
             InMemoryTransport(),

@@ -839,11 +839,12 @@ class SubAgents(AbstractCapability[AgentDepsT]):
     def _counted(self, toolset: SubAgentToolset[AgentDepsT] | None) -> AbstractToolset[AgentDepsT] | None:
         """`toolset`, counting this run's delegations against `max_calls`, the same wrapper for every step of the run.
 
-        Every per-run copy wraps the toolset built when the agent was, which durable execution registered. A toolset
-        without a delegate that has `max_calls` has nothing to count, and is returned as it is.
+        Every per-run copy wraps the toolset built when the agent was, which durable execution registered. It's always
+        installed, even when no configured delegate has `max_calls`, as a delegate a bound `DelegationTasks` owner
+        resolves at call time may.
         """
-        if toolset is None or not toolset._charged_by_capability:  # pyright: ignore[reportPrivateUsage]
-            return toolset
+        if toolset is None:
+            return None
         counted = self._counted_toolset
         if counted is None or counted.delegates is not toolset or counted.counts is not self._calls:
             counted = self._counted_toolset = CountedDelegations(toolset, delegates=toolset, counts=self._calls)
@@ -874,7 +875,7 @@ class SubAgents(AbstractCapability[AgentDepsT]):
             _record_delegation=self._delegate
             if self.include_self or self.dynamic_agents is not None or self.task_control is not None
             else None,
-            _charged_by_capability=any(sub_agent.max_calls is not None for sub_agent in self._by_name.values()),
+            _charged_by_capability=True,
         )
 
     @durable_operation('delegate')
