@@ -6,15 +6,16 @@ Not VCR tests: `FunctionModel` and `TestModel` drive the runs, and what is pinne
 import io
 import logging
 import sys
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterable, AsyncIterator, Sequence
 from pathlib import Path
 from unittest.mock import patch
 
 import anyio
 import pytest
 from rich.console import Console
+from rich.text import Text
 
-from pydantic_ai import Agent, RunContext
+from pydantic_ai import Agent, AgentStreamEvent, RunContext
 from pydantic_ai.capabilities import AbstractCapability, CombinedCapability
 from pydantic_ai.messages import ModelMessage, ModelRequest, UserPromptPart
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
@@ -39,6 +40,7 @@ from pydantic_ai_pax.runtime.live_registry import (
 from pydantic_ai_pax.runtime.peer_input import NO_MESSAGES, PeerInput, peer_message
 from pydantic_ai_pax.runtime.session import Session
 from pydantic_ai_pax.runtime.session_runtime import create_shell
+from pydantic_ai_pax.ui.rendering.rendering import StreamRenderer
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.pax.test_host_input import remote_shell
 from tests.pax.test_live_runtimes import RECORDER, Fleet, Gate, until
@@ -384,3 +386,39 @@ async def test_a_message_sent_during_a_failed_run_waits_for_the_next_prompt(tmp_
             await until(fleet.live, lambda: peer_parts(runtime.session.messages) != [] and runtime.idle)
     assert peer_parts(runtime.session.messages) == [('bob', 'during')]
     assert not runtime.session.peer_input.pending
+
+
+async def test_the_transcript_shows_each_delivered_message_with_its_sender() -> None:
+    """A message starting a run and one steered into it each print one muted row as they are taken."""
+    peers = PeerInput[None]()
+    peers.put(peer_message('first\nlook', sender='reviewer', recipient='x'), steer=False)
+    calls = 0
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            peers.put(peer_message('then this', sender='bob', recipient='x'), steer=True)
+            yield {0: DeltaToolCall(name='noop', json_args='{}')}
+        else:
+            yield 'ok'
+
+    output = io.StringIO()
+    renderer = StreamRenderer(Console(file=output, width=80), stop_loading=lambda: None, smooth=False)
+
+    async def handler(ctx: RunContext[None], events: AsyncIterable[AgentStreamEvent]) -> None:
+        async for event in events:
+            await renderer.on_stream_event(event)
+
+    agent = Agent(
+        FunctionModel(stream_function=stream), deps_type=type(None), instructions='Be brief.', capabilities=[peers]
+    )
+
+    @agent.tool_plain
+    def noop() -> str:
+        return 'done'
+
+    await agent.run(None, event_stream_handler=handler)
+    await renderer.finish()
+    rows = [line for line in Text.from_ansi(output.getvalue()).plain.splitlines() if line.startswith('message')]
+    assert rows == ['message from reviewer: first look', 'message from bob: then this']

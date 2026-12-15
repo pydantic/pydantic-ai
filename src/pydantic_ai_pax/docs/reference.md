@@ -3694,6 +3694,9 @@ an open question or approval, or carry your approvals. It prints how the session
   messages, as closing the session does, which lists them.
 - `steered`: with `--steer`, the running turn reads it at its next model request.
 
+The transcript shows each message as a muted `message from NAME: ...` row when the session
+takes it, and again after `/resume`.
+
 A line-mode or headless session, and every session while the user-only
 `sessions.accept_messages` is off, refuses messages. Any process running as you can send one,
 as it can type into your terminal. Outside `full`, the agent asks before running it from its shell.
