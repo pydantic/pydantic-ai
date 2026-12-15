@@ -530,10 +530,10 @@ It clamps two kinds of part in each `ModelResponse`:
 - **Tool-call args** (`ToolCallPart`), when `clamp_tool_call_args=True` (the default), such as a
   runaway `write_plan`. The args become `{"_clamped": "<head>...<tail>"}` so they stay valid
   function arguments; the call already executed, so only the history copy shrinks. Set
-  `clamp_tool_call_args=False` to clamp response text only. Core's framework-typed `search_tools`
-  and `load_capability` calls are never clamped: their typed args are validated when persisted
-  history is restored (for example a `StepPersistence` resume), which the `_clamped` object would
-  fail.
+  `clamp_tool_call_args=False` to clamp response text only. A typed call (`run_code`,
+  `search_tools`, `load_capability`, ...) keeps its args' shape with each long string in them
+  clamped, since its args are validated when persisted history is restored (for example a
+  `StepPersistence` resume), which the `_clamped` object would fail.
 
 Request-side parts (user prompts, tool *returns*, system prompts) are out of scope: user input
 should not be rewritten, and oversized tool returns are for

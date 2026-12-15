@@ -66,6 +66,7 @@ from pydantic_ai_pax.plugins import (
 )
 from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, ModelFieldSource, SettingsMenu
 from pydantic_ai_pax.runtime.session import (
+    ClampOversizedParts,
     LocalBackend,
     ModelDefaults,
     SessionModels,
@@ -655,6 +656,7 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
             if has_options
             else []
         )
+        shared.append(ClampOversizedParts[DepsT]())
         if self._cache_monitor is not None:
             shared.append(self._cache_monitor)
         return SubAgents[DepsT](

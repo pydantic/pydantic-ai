@@ -63,6 +63,7 @@ from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai.workspaces import LocalWorkspaceBackend, WindowsWorkspaceBackend, WorkspaceBackend, WorkspaceRef
 from pydantic_ai_harness._workspace import WorkingDirWorkspace
+from pydantic_ai_harness.compaction import ClampOversizedMessages
 from pydantic_ai_harness.shell import ShellJobWatcher
 from pydantic_ai_harness.step_persistence import (
     ContinuableSnapshot,
@@ -334,6 +335,25 @@ LocalBackend = LocalWorkspaceBackend | WindowsWorkspaceBackend
 def local_workspace_backend(directory: str | Path) -> LocalBackend:
     """The folder backend Pax gives runs on this platform, in `directory`."""
     return LocalWorkspaceBackend(directory) if supports_local_workspace() else WindowsWorkspaceBackend(directory)
+
+
+@dataclass
+class ClampOversizedParts(ClampOversizedMessages[DepsT]):
+    """Keep tool-call arguments and response text over OpenAI's per-string limit out of history and requests.
+
+    A longer string is rejected with `string_above_max_length`, so one in the history would fail every later
+    request. The saved history is clamped, and so is the request as earlier hooks left it, keeping their changes.
+    """
+
+    max_part_chars: int | None = 1_048_576
+
+    async def before_model_request(
+        self, ctx: RunContext[DepsT], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        await super().before_model_request(ctx, request_context)
+        # In place: the list mirrors later hooks' appends into history.
+        request_context.messages[:] = await self.compact(list(request_context.messages), ctx)
+        return request_context
 
 
 @dataclass
@@ -2612,7 +2632,7 @@ class Session(Generic[DepsT, OutputT]):
             logging.getLogger(__name__).warning('Dropped %d peer message(s) this run cannot read (#16708)', unread)
         if self.reads_peer_input:
             # Before the workspace, so a sandbox plugin listed earlier still supplies it.
-            capabilities.insert(before_workspace, self.peer_input)
+            capabilities[before_workspace:before_workspace] = [self.peer_input, ClampOversizedParts[DepsT]()]
             if self.shell_jobs is not None:
                 capabilities.append(self.shell_jobs.reports())
             if self.usage_limits is not None:

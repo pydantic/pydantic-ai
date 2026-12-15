@@ -107,6 +107,7 @@ from pydantic_ai.toolsets._tool_search import parse_discovered_tools
 from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
 from pydantic_ai_harness import BackgroundTools, HarnessDeprecationWarning, Memory
 from pydantic_ai_harness.background_tools import BackgroundToolResultPart
+from pydantic_ai_harness.code_mode import RunCodeCallPart
 from pydantic_ai_harness.compaction import (
     ClampOversizedMessages,
     ClearToolResults,
@@ -3835,28 +3836,38 @@ class TestClampOversizedMessages:
         assert '[clamped: removed' in part.args[_CLAMP_ARGS_KEY]
         assert part.tool_call_id == 'c1'
 
-    async def test_preserves_typed_tool_call_subclasses(self):
-        # `ToolSearchCallPart` and `LoadCapabilityCallPart` subclass `ToolCallPart` but narrow
-        # `args` to a typed shape that `ModelMessagesTypeAdapter` validates when persisted
-        # history is restored (e.g. `StepPersistence` resume). Replacing that shape with the
-        # `_clamped` object made the round-trip fail; clamping must skip typed subclasses and
-        # touch only plain tool calls.
+    async def test_typed_tool_call_subclasses_keep_their_args_shape(self):
+        # Typed subclasses narrow `args` to a shape that `ModelMessagesTypeAdapter` validates when
+        # persisted history is restored (e.g. `StepPersistence` resume); the `_clamped` object would
+        # fail that, so only the strings in their args are clamped. A call cut off mid-stream has
+        # args that aren't valid JSON: they are clamped as one raw string.
         search_call = ToolSearchCallPart(args={'queries': ['find tools for ' + 'x' * 5_000]}, tool_call_id='ts1')
         load_call = LoadCapabilityCallPart(args='{"id": "' + 'c' * 5_000 + '"}', tool_call_id='lc1')
+        run_call = RunCodeCallPart('run_code', {'code': 'r' * 5_000, 'restart': True}, tool_call_id='rc1')
+        partial_call = RunCodeCallPart('run_code', '{"code": "' + 'r' * 5_000, tool_call_id='rc2')
+        # Still oversized with each string cut: clamped as one raw string.
+        many_call = ToolSearchCallPart(args={'queries': ['q' * 100] * 20}, tool_call_id='ts2')
+        small_call = RunCodeCallPart('run_code', {'code': 'print(1)'}, tool_call_id='rc3')
         plain_call = ToolCallPart(tool_name='write_plan', args='p' * 5_000, tool_call_id='c1')
-        messages: list[ModelMessage] = [ModelResponse(parts=[search_call, load_call, plain_call])]
+        messages: list[ModelMessage] = [
+            ModelResponse(parts=[search_call, load_call, run_call, partial_call, many_call, small_call, plain_call])
+        ]
         cap = ClampOversizedMessages(max_part_chars=1_000, keep_head_chars=50, keep_tail_chars=50)
         result = await cap.compact(messages, _make_ctx())
 
-        search, load, plain = result[0].parts
-        # Typed subclasses pass through as the same objects; the plain call is still clamped.
-        assert search is search_call
-        assert load is load_call
+        search, load, run, partial, many, small, plain = result[0].parts
+        assert small is small_call
+        assert isinstance(search, ToolSearchCallPart) and search.typed_args is not None
+        assert search.typed_args['queries'][0].startswith('find tools for ')
+        assert isinstance(load, LoadCapabilityCallPart) and load.typed_args is not None
+        assert isinstance(run, RunCodeCallPart) and run.typed_args is not None and run.typed_args.get('restart') is True
+        assert isinstance(partial, RunCodeCallPart) and isinstance(partial.args, str)
+        assert partial.args.startswith('{"code": "')
+        assert all(len(part.args_as_json_str()) < 1_000 for part in (search, load, run, partial))
+        assert isinstance(many, ToolSearchCallPart) and isinstance(many.args, str) and len(many.args) < 1_000
         assert isinstance(plain, ToolCallPart)
         assert plain.args_as_dict().keys() == {_CLAMP_ARGS_KEY}
-        # The real regression: the compacted history survives the round-trip `StepPersistence`
-        # restores through. Equality covers the concrete part classes too, so this also pins
-        # that the typed parts come back typed with their structured args intact.
+        # Equality covers the concrete part classes too: the typed parts come back typed.
         assert ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json(result)) == result
 
     async def test_only_clamped_parts_lose_their_item_id(self):
