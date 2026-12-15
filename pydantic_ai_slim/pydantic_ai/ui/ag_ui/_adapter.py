@@ -23,6 +23,7 @@ from ... import ExternalToolset, ToolDefinition
 from ..._mcp_apps import get_mcp_app_tool_result
 from ..._utils import is_str_dict
 from ...conversation_store import ConversationEntry, ConversationStore
+from ...exceptions import UserError
 from ...messages import (
     ERROR_OUTCOMES,
     AudioUrl,
@@ -91,6 +92,7 @@ from .._adapter import (
     tool_availability_delta_payload,
     warn_dropped_tool_results,
 )
+from .._event_stream import DEFAULT_KEEPALIVE_INTERVAL
 from .._utils import (
     MCP_APPS_UI_TYPE,
     client_error_text,
@@ -480,6 +482,7 @@ class AGUIAdapter(UIAdapter[RunAgentInput, Message, BaseEvent, AgentDepsT, Outpu
         allowed_file_url_force_download: frozenset[ForceDownloadMode] = frozenset(),
         allow_uploaded_files: bool = False,
         allowed_content_types: frozenset[str] | None = DEFAULT_ALLOWED_CONTENT_TYPES,
+        keepalive_interval: float | None = DEFAULT_KEEPALIVE_INTERVAL,
         include_usage: bool = False,
         **kwargs: Any,
     ) -> AGUIAdapter[AgentDepsT, OutputDataT]:
@@ -498,6 +501,7 @@ class AGUIAdapter(UIAdapter[RunAgentInput, Message, BaseEvent, AgentDepsT, Outpu
             allowed_file_url_force_download=allowed_file_url_force_download,
             allow_uploaded_files=allow_uploaded_files,
             allowed_content_types=allowed_content_types,
+            keepalive_interval=keepalive_interval,
             include_usage=include_usage,
             **kwargs,
         )
@@ -583,8 +587,13 @@ class AGUIAdapter(UIAdapter[RunAgentInput, Message, BaseEvent, AgentDepsT, Outpu
         The full mapping, including which payloads raise instead of denying, is documented under
         [Tool approval (interrupts)](../../ui/ag-ui.md#tool-approval-interrupts).
 
-        Raises `UserError` for a payload that fails validation, and for a `ResumeEntry.interrupt_id`
-        that carries no recognizable prefix. Both are resolved inside the run stream (see
+        An `interrupt_id` that appears more than once is accepted when every entry maps to the same
+        approval, so a client that repeats an answer still resumes the run.
+
+        Raises `UserError` for a payload that fails validation, for a `ResumeEntry.interrupt_id`
+        that carries no recognizable prefix, and for an `interrupt_id` whose entries map to
+        different approvals, since no single answer can be taken from them. All three are resolved
+        inside the run stream (see
         [`run_stream_native`][pydantic_ai.ui.UIAdapter.run_stream_native]), so they reach the client
         as a `RunErrorEvent` rather than escaping the streaming response.
 
@@ -596,9 +605,15 @@ class AGUIAdapter(UIAdapter[RunAgentInput, Message, BaseEvent, AgentDepsT, Outpu
         resume: list[ResumeEntry] | None = getattr(self.run_input, 'resume', None)
         if not resume:
             return None
-        approvals: dict[str, DeferredToolApprovalResult | bool] = {
-            interrupt_id_to_tool_call_id(entry.interrupt_id): resume_entry_to_approval(entry) for entry in resume
-        }
+        approvals: dict[str, DeferredToolApprovalResult | bool] = {}
+        for entry in resume:
+            tool_call_id = interrupt_id_to_tool_call_id(entry.interrupt_id)
+            approval = resume_entry_to_approval(entry)
+            if approvals.setdefault(tool_call_id, approval) != approval:
+                raise UserError(
+                    f'ResumeEntry.interrupt_id {entry.interrupt_id!r} appears more than once in `resume` with '
+                    'different answers; each interrupt takes one answer.'
+                )
         return DeferredToolResults(approvals=approvals)
 
     @classmethod
@@ -830,12 +845,12 @@ class AGUIAdapter(UIAdapter[RunAgentInput, Message, BaseEvent, AgentDepsT, Outpu
         - `NativeToolReturnPart.provider_details` is lost.
         - `tool_kind` is lost when `ag_ui_version < '0.1.11'` (before its `encrypted_value` carrier
           existed), so typed tool parts reload as their base classes.
-        - A failed, denied or interrupted (native) tool return keeps its `tool_kind`, but reloads as a
+        - A failed, denied, interrupted or skipped (native) tool return keeps its `tool_kind`, but reloads as a
           plain `ToolReturnPart` / `NativeToolReturnPart`: only successful returns are promoted to typed parts.
         - A non-`'success'` `outcome` on a (native) tool return survives via the `encrypted_value`
           carrier from 0.1.11 (`ToolMessage` has no outcome slot). Below that, `'failed'` survives
           via `ToolMessage.error`, `'denied'` and `'retried'` reload as `'failed'`, and
-          `'interrupted'` reloads as `'success'`.
+          `'interrupted'` and `'skipped'` reload as `'success'`.
         - `RetryFeedbackPart` dumps as a message in the voice the model is shown it in — a
           `UserMessage` for a `'validation_error'` or `'model_retry'`, a `SystemMessage` for
           `'no_output'` feedback in the framework's own words — with the part
@@ -1054,7 +1069,7 @@ def _load_tool_message(tool_msg: ToolMessage, context: _LoadMessagesContext) -> 
     # serializes to the provider.
     encrypted_tool_kind = parse_encrypted_tool_kind(tool_msg.encrypted_value) if context.use_encrypted_value else None
     tool_kind = encrypted_tool_kind or context.tool_kinds.get(tool_call_id)
-    outcome: Literal['success', 'failed', 'denied', 'interrupted', 'retried'] = 'success'
+    outcome: Literal['success', 'failed', 'denied', 'interrupted', 'retried', 'skipped'] = 'success'
     encrypted_outcome = parse_encrypted_outcome(tool_msg.encrypted_value) if context.use_encrypted_value else None
     retry = None
     if encrypted_outcome is not None:

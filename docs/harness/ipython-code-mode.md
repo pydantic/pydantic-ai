@@ -93,7 +93,7 @@ growth
 
 ## Selecting tools
 
-The `tools` field takes the same [`ToolSelector`](../api/tools.md) as Code Mode: `'all'` (the default), a list of tool names, a `(ctx, tool_def)` predicate, or a metadata dictionary. Tools that don't match stay visible to the model as regular tool calls. Framework control tools such as `search_tools`, tools that tool search hasn't revealed yet, native fallbacks, and other code-execution tools such as `Shell`'s `run_command` stay native whatever the selector says.
+The `tools` field takes the same [`ToolSelector`](../api/tools.md) as Code Mode: `'all'` (the default), a list of tool names, a `(ctx, tool_def)` predicate, or a metadata dictionary. Tools that don't match stay visible to the model as regular tool calls. Tools annotated [`model_facing=True`](../tools.md#behavior-annotations) (such as `search_tools`, `load_capability`, and `ComputerUse`'s `computer`, whose results the model has to see itself), tools that tool search hasn't revealed yet, native fallbacks, other code-execution tools such as `Shell`'s `run_command`, and tools whose metadata sets `NATIVE_IN_CODE_MODE` (from `pydantic_ai_harness`), such as `Shell`'s `check_command` and `stop_command`, stay native whatever the selector says. So does every tool of a capability class listed in `native_capabilities`, also behind a wrapper such as `PrefixTools`: `IPythonCodeMode(native_capabilities=[FileSystem])` keeps all of `FileSystem`'s tools native without naming them.
 
 ```python
 from pydantic_ai_harness import IPythonCodeMode
@@ -113,7 +113,7 @@ Tools are defined in the kernel as synchronous functions with keyword-only param
 - Nested calls count toward the run's [`tool_calls_limit`](../agent.md#usage-limits), together with the `run_code` call. A call that would exceed it ends the run with [`UsageLimitExceeded`][pydantic_ai.exceptions.UsageLimitExceeded].
 - When a tool returns a [`ToolReturn`](../tools-advanced.md#advanced-tool-returns), the code gets its `return_value`. Its `content` is sent to the model alongside the `run_code` result, in call order.
 
-The `run_code` return carries every nested call in its metadata, under `tool_calls` and `tool_returns`, in the same shape as Code Mode.
+The `run_code` return carries every nested call in its metadata, under `tool_calls` and `tool_returns`, in the same shape as Code Mode. Once compaction clears a `run_code` result, each of its `tool_returns` entries keeps its keys but its content becomes `[cleared with the enclosing result]`.
 
 ## Return values
 
@@ -128,7 +128,7 @@ The last expression of the code is returned without a `print()`, following Code 
 | Displayed images | A list: the printed text if any, the images, then the result if any |
 | Printed output and an image result | A list: the printed text, then the image |
 
-Printed output combines `stdout`, `stderr`, and the text of non-image displays, in order. It is capped at 10 MiB per call; the rest is dropped and the output says how much.
+Printed output combines `stdout`, `stderr`, and the text of non-image displays, in order. Together with the last expression and any traceback, it is capped at 10,485,760 characters per call. Images are capped at 16 per call and 10 MiB in total. What doesn't fit is dropped, and the output says how much. A long traceback keeps its end, at least 2,000 characters, so the exception message is usually there.
 
 ## Errors, timeouts, and restarts
 
@@ -142,7 +142,7 @@ The model can pass `restart: true` with its code to restart the kernel and clear
 
 ## The kernel
 
-Each agent run starts its own kernel when the model first calls `run_code`, and shuts it down when the run ends. A run that never calls `run_code` starts no kernel. The kernel is a separate `ipykernel` process, launched from the `python3` kernelspec with the agent's own Python interpreter, so the code can import whatever the agent's environment has installed. The agent talks to it over Unix sockets in the temp directory. Windows has no such transport, so there the kernel listens on local TCP ports without transport encryption, and other users of the same machine can connect to them and read the code and its output.
+Each agent run starts its own kernel when the model first calls `run_code`, and shuts it down when the run ends. A run that never calls `run_code` starts no kernel. The kernel is a separate `ipykernel` process, launched from the `python3` kernelspec with the agent's own Python interpreter, so the code can import whatever the agent's environment has installed. The agent talks to it over Unix sockets in a private temporary directory that only the user running the agent can access. Windows has no such transport, so there the kernel listens on local TCP ports without transport encryption, and other users of the same machine can connect to them and read the code and its output.
 
 ### Keep the kernel across runs
 
@@ -167,6 +167,7 @@ A shared kernel runs one cell at a time, so runs that use it wait for each other
 
 - `kernel_name`: the Jupyter kernelspec to launch, for code that should run in a different Python environment. It must be an IPython kernel.
 - `cwd`: the kernel's working directory; unset, it inherits the agent process's.
+- `env`: the kernel process's complete environment, replacing the agent process's; start from `os.environ` to add or remove variables. Unset, it inherits the agent process's.
 - `startup_timeout`: seconds to wait for a new kernel to answer (default 60).
 
 ## What carries over from Code Mode
@@ -174,11 +175,11 @@ A shared kernel runs one cell at a time, so runs that use it wait for each other
 `IPythonCodeMode` takes Code Mode's `tools`, `max_retries`, and `max_tool_calls`, uses the same return shapes and `restart` argument, and records nested calls the same way. Code Mode features that rely on Monty are not available:
 
 - **Eager and speculative execution**: not supported. Both run code while the model is still streaming it, which needs a sandbox that can be stopped at any point.
-- **Durable execution**: not supported. A kernel's state can't be replayed, so a run under Temporal, DBOS, or Prefect durability fails with `UserError` before any code runs.
+- **Durable execution**: not supported. A kernel's state can't be replayed, so building an agent with a durability capability, such as `TemporalDurability`, or wrapping it in a deprecated wrapper agent such as `TemporalAgent`, raises `UserError`, and so does adding `IPythonCodeMode` to a run inside a durable workflow or flow. Used without the capability, `IPythonCodeModeToolset` raises `UserError` when a run inside a durable workflow or flow starts.
 - **`dynamic_catalog`**: not supported. Tool signatures stay in `run_code`'s description, which changes when the toolset does.
 - **`mount`, `os_access`, `resource_limits`**: not needed. The kernel has the host's filesystem, environment, and clock, and `timeout` is its one execution limit.
 
-## Observability
+## Telemetry
 
 `IPythonCodeMode` emits no spans of its own. Core's [instrumentation](../logfire.md) already records the `run_code` call and each tool call made from the kernel, and kernel restarts, timeouts, and crashes are reported to the model in the `run_code` retry, which the `run_code` span records.
 

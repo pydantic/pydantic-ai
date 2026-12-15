@@ -3,30 +3,38 @@
 from __future__ import annotations
 
 import base64
+from collections.abc import Mapping, Sequence
 from copy import deepcopy
-from dataclasses import dataclass, field, replace
-from datetime import UTC, datetime
-from typing import Any, Literal
-from uuid import uuid4
+from dataclasses import KW_ONLY, dataclass, field, fields, is_dataclass, replace
+from datetime import UTC, date, datetime, time, timedelta
+from decimal import Decimal
+from pathlib import Path
+from typing import Any, Literal, cast
+from uuid import UUID, uuid4
 
 import anyio
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError
 
 from pydantic_ai import CallToolsNode, ModelRequestNode
 from pydantic_ai.capabilities import AbstractCapability, durable_operation
 from pydantic_ai.capabilities.abstract import AgentNode, NodeResult, WrapRunHandler, WrapToolExecuteHandler
 from pydantic_ai.exceptions import ModelRetry, ToolFailed, ToolFailedError, ToolRetryError
-from pydantic_ai.messages import ModelMessage, ModelResponse, ToolCallPart
+from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, ToolCallPart
 from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.run import AgentRunResult
 from pydantic_ai.tools import AgentDepsT, RunContext, ToolDefinition
+from pydantic_ai_harness._from_spec import use_default_from_spec
+from pydantic_ai_harness._warn import positional_args_deprecated
+from pydantic_ai_harness._workspace import METADATA_DIR
 from pydantic_ai_harness.step_persistence._context import (
+    IncrementalSaveHint,
     current_run_id,
+    incremental_save_hint,
     live_run_history,
 )
 from pydantic_ai_harness.step_persistence._events import SnapshotSavedEvent
 from pydantic_ai_harness.step_persistence._helpers import is_provider_valid
-from pydantic_ai_harness.step_persistence._store import InMemoryStepStore, StepStore
+from pydantic_ai_harness.step_persistence._store import InMemoryStepStore, SqliteStepStore, StepStore
 from pydantic_ai_harness.step_persistence._types import (
     ContinuableSnapshot,
     EventKind,
@@ -54,6 +62,53 @@ def _has_model_response(messages: list[ModelMessage]) -> bool:
     return any(isinstance(message, ModelResponse) for message in messages)
 
 
+_EXACT_VALUE_TYPES = (str, bytes, int, float, bool, datetime, timedelta, date, time, Decimal, UUID)
+_MISSING = object()
+
+
+def _snapshot_key(snapshot_index: int, step_index: int, state: SnapshotState) -> str:
+    return f'{snapshot_index}:{step_index}:{state}'
+
+
+def _identical(a: object, b: object) -> bool:
+    """Whether `a` and `b` have the same serialized state, including fields equality skips."""
+    if a is b:
+        return True
+    if type(a) is not type(b):
+        return False
+    if type(a) in _EXACT_VALUE_TYPES:
+        return a == b
+    if is_dataclass(a) and not isinstance(a, type):
+        return all(_identical(getattr(a, f.name, _MISSING), getattr(b, f.name, _MISSING)) for f in fields(a))
+    match a:
+        case BaseModel():
+            other = cast(BaseModel, b)
+            return (
+                _identical(a.__dict__, other.__dict__)
+                and _identical(a.__pydantic_extra__, other.__pydantic_extra__)
+                and _identical(a.__pydantic_private__, other.__pydantic_private__)
+            )
+        case list() | tuple():
+            a_items, b_items = cast(Sequence[object], a), cast(Sequence[object], b)
+            return len(a_items) == len(b_items) and all(map(_identical, a_items, b_items))
+        case dict():
+            a_dict, b_dict = cast(Mapping[object, object], a), cast(Mapping[object, object], b)
+            return (
+                len(a_dict) == len(b_dict)
+                and all(map(_identical, a_dict, b_dict))
+                and all(map(_identical, a_dict.values(), b_dict.values()))
+            )
+        case _:
+            return False
+
+
+def _default_store_path(name: str) -> str:
+    """`.pydantic-ai-harness/<name>`, or the old `.<name>` default while only that exists."""
+    path, legacy = f'{METADATA_DIR}/{name}', f'.{name}'
+    return legacy if Path(legacy).exists() and not Path(path).exists() else path
+
+
+@positional_args_deprecated('store', 'agent_name', 'run_id', 'parent_run_id', 'metadata', 'capture_frontier')
 @dataclass
 class StepPersistence(AbstractCapability[AgentDepsT]):
     """Append-only step log + continuable snapshots + tool-effect ledger.
@@ -64,10 +119,14 @@ class StepPersistence(AbstractCapability[AgentDepsT]):
     replay is safe, and saves a `ContinuableSnapshot` at every settled
     `CallToolsNode` boundary -- folding in the pending tool-return request, so
     the point is durable the moment the tool completes -- plus a fallback save
-    at `after_run` when the run ends past that boundary. A run that *fails*
-    saves the live at-failure history (see `on_run_error`), classified by its
-    tool-work state: `complete` when every tool call is resolved,
-    `interrupted` otherwise.
+    at `after_run` when the run ends past that boundary. With
+    `capture_frontier=True`, it also checkpoints accepted request histories
+    before the first model request (and before any later request whose history
+    changed after the preceding `CallToolsNode` save) and the model response
+    before tool execution. A run that *fails* saves the live at-failure history
+    (see `on_run_error`), classified by its tool-work state: `complete` when
+    every tool call is resolved, `interrupted` otherwise. Snapshots whose state
+    and messages match the last saved snapshot are skipped.
 
     A run that crashes between `before_tool_execute` and `after_tool_execute`
     leaves a visible event trail, a `started` tool-effect record (the
@@ -100,6 +159,7 @@ class StepPersistence(AbstractCapability[AgentDepsT]):
     store: StepStore = field(default_factory=InMemoryStepStore)
     """Backend that records events, snapshots, and tool effects."""
 
+    _: KW_ONLY
     agent_name: str | None = None
     """Logical agent name (e.g. `code_librarian`, `reproducer`).
 
@@ -142,51 +202,117 @@ class StepPersistence(AbstractCapability[AgentDepsT]):
     cross-process delegation where `ContextVar`s do not propagate).
     """
 
-    metadata: dict[str, str] = field(default_factory=_empty_metadata)
+    metadata: Mapping[str, str] = field(default_factory=_empty_metadata)
     """Free-form metadata stored on the `RunRecord` and on each event."""
 
     capture_frontier: bool = False
-    """Also checkpoint accepted inputs and model tool-call frontiers before execution.
+    """Also checkpoint accepted request histories and model response frontiers before execution.
 
-    These additional writes make first-request failures and process kills before a
-    settled tool cycle inspectable. They do not make side effects safe to replay.
+    Saves before the first model request, before any later request whose history changed
+    after the preceding `CallToolsNode` save (such as redaction or compaction), and after
+    each model response before tools run. Snapshots matching the last saved state and
+    messages are skipped. These writes make first-request failures and process kills before
+    a settled tool cycle inspectable; they do not make side effects safe to replay.
     """
 
     _event_sequence: int = field(default=0, init=False, repr=False)
     _snapshot_sequence: int = field(default=0, init=False, repr=False)
     _last_snapshot_messages: list[ModelMessage] | None = field(default=None, init=False, repr=False)
+    _last_snapshot_key: str | None = field(default=None, init=False, repr=False)
     _last_snapshot_step: int | None = field(default=None, init=False, repr=False)
+    _last_snapshot_state: SnapshotState | None = field(default=None, init=False, repr=False)
     _open_tool_calls: set[int] = field(default_factory=set[int], init=False, repr=False)
     """`id()` of each call whose `started` effect this run wrote and no terminal hook has finished yet."""
 
     @classmethod
-    def from_spec(cls, *args: Any, **kwargs: Any) -> StepPersistence[Any]:
+    def from_spec(
+        cls,
+        *,
+        backend: Literal['memory', 'file', 'sqlite'] = 'memory',
+        directory: str | Path | None = None,
+        database: str | None = None,
+        max_snapshots_per_run: int | None = None,
+        agent_name: str | None = None,
+        run_id: str | None = None,
+        parent_run_id: str | None = None,
+        metadata: dict[str, str] | None = None,
+        capture_frontier: bool = False,
+        id: str | None = 'step_persistence',
+        description: str | None = None,
+        defer_loading: bool = False,
+        **kwargs: Any,
+    ) -> StepPersistence[Any]:
         """Construct from a serialised spec.
 
         Supports `backend='memory'` (default), `backend='file'` (with
-        `directory`), or `backend='sqlite'` (with `database`). Raises
-        `ValueError` for any other `backend` value -- silently falling
-        back to in-memory storage would turn a typo into accidental
-        non-durability.
+        `directory`), or `backend='sqlite'` (with `database`). Raises `ValueError` for any
+        other `backend` value, or a `directory`/`database` the backend doesn't
+        use -- silently falling back would turn a typo into accidental
+        non-durability or data written somewhere unexpected.
+
+        `directory` and `database` default to `.pydantic-ai-harness/step-persistence`
+        and `.pydantic-ai-harness/step-persistence.db`, which `FileSystem`'s default
+        read-only patterns cover (`Shell` can still write there). A store at the old
+        `.step-persistence` or `.step-persistence.db` default is still used while the
+        new one does not exist.
 
         `max_snapshots_per_run` (default `None`, unbounded) is forwarded to
         the constructed store to bound per-run snapshot growth.
         """
-        backend = kwargs.pop('backend', 'memory')
-        max_snapshots_per_run = kwargs.pop('max_snapshots_per_run', None)
+        return cls._from_store_spec(
+            backend=backend,
+            directory=directory,
+            database=database,
+            max_snapshots_per_run=max_snapshots_per_run,
+            agent_name=agent_name,
+            run_id=run_id,
+            parent_run_id=parent_run_id,
+            metadata=dict(metadata or {}),
+            capture_frontier=capture_frontier,
+            id=id,
+            description=description,
+            defer_loading=defer_loading,
+            **kwargs,
+        )
+
+    @classmethod
+    def _from_store_spec(
+        cls,
+        *,
+        backend: str = 'memory',
+        directory: str | Path | None = None,
+        database: str | None = None,
+        max_snapshots_per_run: int | None = None,
+        **kwargs: Any,
+    ) -> StepPersistence[Any]:
+        """Build the store a spec names, and pass the other arguments on, so a subclass keeps its fields and defaults."""
+        for option, value, owner in (('directory', directory, 'file'), ('database', database, 'sqlite')):
+            if value is not None and backend != owner:
+                raise ValueError(f'`{option}` is only used by `backend: {owner}`, not `backend: {backend!r}`.')
+        store: StepStore
         if backend == 'memory':
-            return cls(store=InMemoryStepStore(max_snapshots_per_run=max_snapshots_per_run), **kwargs)
-        if backend == 'file':
+            store = InMemoryStepStore(max_snapshots_per_run=max_snapshots_per_run)
+        elif backend == 'file':
             from pydantic_ai_harness.step_persistence._store import FileStepStore
 
-            directory = kwargs.pop('directory', '.step-persistence')
-            return cls(store=FileStepStore(directory, max_snapshots_per_run=max_snapshots_per_run), **kwargs)
-        if backend == 'sqlite':
+            store = FileStepStore(
+                _default_store_path('step-persistence') if directory is None else directory,
+                max_snapshots_per_run=max_snapshots_per_run,
+            )
+        elif backend == 'sqlite':
             from pydantic_ai_harness.step_persistence._store import SqliteStepStore
 
-            database = kwargs.pop('database', '.step-persistence.db')
-            return cls(store=SqliteStepStore(database=database, max_snapshots_per_run=max_snapshots_per_run), **kwargs)
-        raise ValueError(f'unknown backend {backend!r}; expected `memory`, `file`, or `sqlite`')
+            store = SqliteStepStore(
+                database=_default_store_path('step-persistence.db') if database is None else database,
+                max_snapshots_per_run=max_snapshots_per_run,
+            )
+        else:
+            raise ValueError(f'unknown backend {backend!r}; expected `memory`, `file`, or `sqlite`')
+        return cls(store=store, **kwargs)
+
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        super().__init_subclass__(**kwargs)
+        use_default_from_spec(cls, StepPersistence, fallback='_from_store_spec')
 
     def compaction_transcript_handle(self) -> str | None:
         """Retrieval handle to this run's transcript, for compaction receipts.
@@ -346,54 +472,61 @@ class StepPersistence(AbstractCapability[AgentDepsT]):
         agent_name: str | None,
         state: SnapshotState = 'complete',
         snapshot_index: int,
+        unchanged_prefix: int = 0,
+        parent_idempotency_key: str | None = None,
     ) -> None:
-        await self.store.save_snapshot(
-            ContinuableSnapshot(
-                run_id=run_id,
-                step_index=step_index,
-                messages=deepcopy(messages),
-                conversation_id=conversation_id,
-                parent_run_id=parent_run_id,
-                agent_name=agent_name,
-                timestamp=datetime.now(UTC),
-                state=state,
-                # The store scopes keys by run id. Within that scope the sequence distinguishes
-                # separate save calls, step_index identifies the graph position, and state keeps
-                # settled and interrupted histories distinct. `for_run` creates the capability
-                # instance that owns this zero-based counter, so each run starts at zero. Replay
-                # executes the same saves in order and regenerates the claimed key; a new save
-                # advances to a key no earlier write has used.
-                idempotency_key=f'{snapshot_index}:{step_index}:{state}',
-            )
-        )
-
-    async def _save_snapshot(
-        self,
-        *,
-        run_id: str,
-        step_index: int,
-        messages: list[ModelMessage],
-        conversation_id: str | None,
-        parent_run_id: str | None,
-        agent_name: str | None,
-        state: SnapshotState = 'complete',
-    ) -> None:
-        snapshot_index = self._snapshot_sequence
-        self._snapshot_sequence += 1
-        await self._persist_snapshot(
+        store = self.store
+        is_sqlite = isinstance(store, SqliteStepStore)
+        snapshot = ContinuableSnapshot(
             run_id=run_id,
             step_index=step_index,
-            messages=messages,
+            # `messages` share their unchanged part with earlier snapshots. `SqliteStepStore` serializes at once,
+            # so it can take them as they are; any other store may keep what it is given and needs its own copy.
+            messages=list(messages) if is_sqlite else deepcopy(messages),
             conversation_id=conversation_id,
             parent_run_id=parent_run_id,
             agent_name=agent_name,
+            timestamp=datetime.now(UTC),
             state=state,
-            snapshot_index=snapshot_index,
+            # The store scopes keys by run id. Within that scope the sequence distinguishes
+            # separate save calls, step_index identifies the graph position, and state keeps
+            # settled and interrupted histories distinct. `for_run` creates the capability
+            # instance that owns this zero-based counter, so each run starts at zero. Replay
+            # executes the same saves in order and regenerates the claimed key; a new save
+            # advances to a key no earlier write has used.
+            idempotency_key=_snapshot_key(snapshot_index, step_index, state),
         )
-        # Rebuilt on durable replay even when the operation body is journaled. Reading
-        # the external store here would make replay take different save branches.
-        self._last_snapshot_messages = deepcopy(messages)
-        self._last_snapshot_step = step_index
+        if not is_sqlite:
+            await store.save_snapshot(snapshot)
+            return
+        token = incremental_save_hint.set(
+            IncrementalSaveHint(
+                store=store,
+                snapshot=snapshot,
+                messages=tuple(snapshot.messages),
+                unchanged_prefix=unchanged_prefix,
+                parent_idempotency_key=parent_idempotency_key,
+            )
+        )
+        try:
+            await store.save_snapshot(snapshot)
+        finally:
+            incremental_save_hint.reset(token)
+
+    def _freeze(self, messages: list[ModelMessage]) -> tuple[list[ModelMessage], int]:
+        """Copy `messages` so later changes to the live history can't reach the saved one.
+
+        Messages identical to the previous snapshot's copy reuse that copy, so a step copies only
+        what changed or was added, and a store can recognize the unchanged prefix by identity. A message
+        the run changed in place (such as one marked interrupted) is copied again from there on.
+        """
+        previous = self._last_snapshot_messages or []
+        shared = 0
+        for old, new in zip(previous, messages):
+            if not _identical(old, new):
+                break
+            shared += 1
+        return [*previous[:shared], *deepcopy(messages[shared:])], shared
 
     @durable_operation('record_tool_effect')
     async def _record_tool_effect(self, run_id: str, tool_call_id: str, tool_name: str) -> None:
@@ -485,7 +618,7 @@ class StepPersistence(AbstractCapability[AgentDepsT]):
         boundary -- leaving `after_run` the only hook that sees the full run.
         """
         messages = result.all_messages()
-        if self._last_snapshot_messages != messages and is_provider_valid(messages):
+        if is_provider_valid(messages):
             step = self._last_snapshot_step if self._last_snapshot_step is not None else ctx.run_step
             await self._save_continuable_snapshot(ctx, list(messages), step)
         await self._record_event(ctx, kind='run_completed')
@@ -520,18 +653,39 @@ class StepPersistence(AbstractCapability[AgentDepsT]):
         step_index: int,
         state: SnapshotState = 'complete',
     ) -> None:
-        await self._save_snapshot(
-            run_id=self._effective_run_id(ctx),
+        """Save and announce a snapshot, unless it repeats the last one saved."""
+        previous = self._last_snapshot_messages
+        frozen, unchanged_prefix = self._freeze(messages)
+        if (
+            previous is not None
+            and state == self._last_snapshot_state
+            and unchanged_prefix == len(messages) == len(previous)
+        ):
+            return
+        run_id = self._effective_run_id(ctx)
+        snapshot_index = self._snapshot_sequence
+        self._snapshot_sequence += 1
+        await self._persist_snapshot(
+            run_id=run_id,
             step_index=step_index,
-            messages=messages,
+            messages=frozen,
             conversation_id=ctx.conversation_id,
             parent_run_id=self.parent_run_id,
             agent_name=self.agent_name,
             state=state,
+            snapshot_index=snapshot_index,
+            unchanged_prefix=unchanged_prefix,
+            parent_idempotency_key=self._last_snapshot_key,
         )
+        # Rebuilt on durable replay even when the operation body is journaled. Reading
+        # the external store here would make replay take different save branches.
+        self._last_snapshot_messages = frozen
+        self._last_snapshot_key = _snapshot_key(snapshot_index, step_index, state)
+        self._last_snapshot_step = step_index
+        self._last_snapshot_state = state
         await ctx.emit(
             SnapshotSavedEvent(
-                persistence_run_id=self._effective_run_id(ctx),
+                persistence_run_id=run_id,
                 conversation_id=ctx.conversation_id,
                 step_index=step_index,
                 state=state,
@@ -547,14 +701,14 @@ class StepPersistence(AbstractCapability[AgentDepsT]):
         """Persist the live at-failure history as the run's last resume point, then emit `run_failed`.
 
         The single error-path save site: reads the list reference stashed by
-        `after_node_run` (see `_stash_live_history`), whose content at this
-        point is the full history the run had built when it failed -- including
-        a failing model request's payload and any partial tool returns captured
-        by the graph during unwind. Nothing is compared against the store:
-        the live history is by definition the newest state, so an earlier
-        boundary snapshot is simply superseded, and a history a sticky
-        processor trimmed is persisted as trimmed -- exactly what the next
-        request would have sent.
+        `after_node_run` or `before_model_request` (see `_stash_live_history`),
+        whose content at this point is the full history the run had built when
+        it failed -- including a failing model request's payload and any
+        partial tool returns captured by the graph during unwind. Nothing is
+        read back from the store, and a snapshot whose history and state match
+        the last save is not written or emitted again; any changed history
+        (including one a sticky processor trimmed) supersedes the previous
+        snapshot.
 
         The history is saved whenever it contains a model response (a bare
         prompt equals restarting the run), classified `complete` when every
@@ -581,7 +735,25 @@ class StepPersistence(AbstractCapability[AgentDepsT]):
         if self.capture_frontier:
             self._stash_live_history(ctx)
             messages = list(ctx.messages)
-            await self._save_continuable_snapshot(ctx, messages, ctx.run_step, _snapshot_state(messages))
+            state = _snapshot_state(messages)
+            saved = self._last_snapshot_messages
+            # The preceding `CallToolsNode` saved the pending request before `_prepare_request` stamped
+            # per-request metadata (`timestamp`, `run_id`, `conversation_id`, `instructions`); skip the
+            # frontier write unless content changed (for example via `ProcessHistory` redaction or compaction).
+            matches_pending = (
+                state == self._last_snapshot_state
+                and saved is not None
+                and len(messages) == len(saved)
+                and bool(messages)
+                and isinstance(messages[-1], ModelRequest)
+                and isinstance(saved[-1], ModelRequest)
+                and _identical(messages[:-1], saved[:-1])
+                and _identical(messages[-1].parts, saved[-1].parts)
+                and _identical(messages[-1].metadata, saved[-1].metadata)
+                and messages[-1].state == saved[-1].state
+            )
+            if not matches_pending:
+                await self._save_continuable_snapshot(ctx, messages, ctx.run_step, state)
         await self._record_event(ctx, kind='model_request_started')
         return request_context
 
@@ -726,7 +898,8 @@ class StepPersistence(AbstractCapability[AgentDepsT]):
         leave no resume point at all (#373). `is_provider_valid` doubles as a
         defense in case a custom node reshapes history. `after_run` compares the
         saved content with the final history, including same-length rewrites
-        by other capabilities.
+        by other capabilities. With `capture_frontier`, the next request's frontier
+        save is skipped unless history is rewritten before the request is sent.
 
         This save is the durable one: it lands in the store while the run is
         still healthy, so it survives a hard kill that fires no hook. The

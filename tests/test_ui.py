@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import warnings
-from collections.abc import AsyncIterator, Awaitable, MutableMapping, Sequence
+from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, MutableMapping, Sequence
 from dataclasses import dataclass, field, replace
 from functools import cached_property
 from typing import Any, Literal
@@ -19,9 +19,12 @@ from pydantic_ai.capabilities import AbstractCapability, HandleDeferredToolCalls
 from pydantic_ai.conversation import Conversation
 from pydantic_ai.conversation_store import InMemoryConversationStore
 from pydantic_ai.exceptions import RunCancelled, UserError
+from pydantic_ai.external_events import resolve_external_event
 from pydantic_ai.messages import (
     BinaryImage,
     CompactionPart,
+    DeferredToolCallsWaitEndEvent,
+    DeferredToolCallsWaitStartEvent,
     DeferredToolRequestsEvent,
     DeferredToolResultsEvent,
     DocumentUrl,
@@ -54,6 +57,7 @@ from pydantic_ai.messages import (
     ToolReturnPart,
     UploadedFile,
     UserPromptPart,
+    sanitize_messages,
 )
 from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.models.function import (
@@ -74,12 +78,17 @@ from pydantic_ai.toolsets import AbstractToolset, ExternalToolset
 from pydantic_ai.workspaces import WorkspaceRef
 
 from ._inline_snapshot import snapshot
+from ._timeouts import READINESS_WAIT_TIMEOUT
 from .conftest import (
     IsDatetime,
     conversation_view,
+    history_with_provider_part_state,
     history_with_server_system_prompts,
+    iter_message_parts,
+    legacy_retry_prompt_part,
     message,
     message_part,
+    provider_part_state_view,
     try_import,
 )
 from .rejected_response_utils import ANNOUNCEMENT, ANSWER, announce_then_answer, reject_announcements
@@ -445,6 +454,109 @@ async def test_event_stream_close_finalizes_on_error_in_the_closing_task():
     await _utils.aclose_if_supported(transformed)
 
     assert finalized_in == [asyncio.current_task()]
+
+
+async def _stream_until_callback_event(
+    callback_name: Literal['on_complete', 'on_cancel'],
+    callback: Callable[[Any], AsyncIterator[str]],
+    *,
+    with_store: bool = False,
+) -> AsyncIterator[str]:
+    """A `DummyUIAdapter` run that calls `callback` as its `callback_name`, consumed up to the callback's `'<callback>'` event.
+
+    `TestModel`, not a recording: no provider response changes how the stream closes its callback.
+    """
+    agent = Agent(model=TestModel())
+
+    @agent.tool
+    async def tool(ctx: RunContext, query: str) -> str:
+        if callback_name == 'on_cancel':
+            ctx.cancel()
+        return 'done'
+
+    request = DummyUIRunInput(messages=[ModelRequest.user_text_prompt('Hello')])
+    adapter = DummyUIAdapter(agent, request, conversation_store=InMemoryConversationStore() if with_store else None)
+    stream = (
+        adapter.run_stream(conversation_id='chat', on_complete=callback)
+        if callback_name == 'on_complete'
+        else adapter.run_stream(on_cancel=callback)
+    )
+    async for event in stream:  # pragma: no branch
+        if event == '<callback>':
+            break
+    return stream
+
+
+@pytest.mark.parametrize(
+    ('callback_name', 'returns_generator', 'with_store'),
+    [
+        pytest.param('on_complete', False, False, id='on_complete'),
+        pytest.param('on_cancel', False, False, id='on_cancel'),
+        pytest.param('on_cancel', True, False, id='on_cancel-def-returning-generator'),
+        pytest.param('on_complete', False, True, id='on_complete-conversation_store'),
+    ],
+)
+async def test_run_stream_close_finalizes_callback_in_the_closing_task(
+    callback_name: Literal['on_complete', 'on_cancel'], returns_generator: bool, with_store: bool
+):
+    """Closing the stream while it's suspended in an `on_complete` or `on_cancel` generator finalizes it before `aclose()` returns. See #15807."""
+    finalized_in: list[asyncio.Task[Any] | None] = []
+
+    async def events(_: Any) -> AsyncIterator[str]:
+        try:
+            yield '<callback>'
+            yield '<unreachable>'  # pragma: no cover
+        finally:
+            finalized_in.append(asyncio.current_task())
+
+    stream = await _stream_until_callback_event(
+        callback_name, (lambda arg: events(arg)) if returns_generator else events, with_store=with_store
+    )
+    await _utils.aclose_if_supported(stream)
+
+    assert finalized_in == [asyncio.current_task()]
+
+
+@pytest.mark.parametrize('callback_name', ['on_complete', 'on_cancel'])
+async def test_run_stream_close_propagates_callback_cleanup_error(callback_name: Literal['on_complete', 'on_cancel']):
+    """An error an `on_complete` or `on_cancel` generator's cleanup raises when the consumer closes the stream propagates from `aclose()`.
+
+    The consumer is gone, so the error can't be sent to it as `on_error`'s events instead.
+    """
+
+    async def events(_: Any) -> AsyncIterator[str]:
+        try:
+            yield '<callback>'
+            yield '<unreachable>'  # pragma: no cover
+        finally:
+            raise ValueError('Could not save the conversation')
+
+    stream = await _stream_until_callback_event(callback_name, events)
+    with pytest.raises(ValueError, match='Could not save the conversation'):
+        await _utils.aclose_if_supported(stream)
+
+
+@pytest.mark.parametrize('callback_name', ['on_complete', 'on_cancel'])
+async def test_run_stream_close_in_cancelled_scope_finishes_callback_cleanup(
+    callback_name: Literal['on_complete', 'on_cancel'],
+):
+    """Closing the stream inside a cancelled `anyio` scope still runs an `on_complete` or `on_cancel` generator's async cleanup to its end."""
+    cleaned_up: list[bool] = []
+
+    async def events(_: Any) -> AsyncIterator[str]:
+        try:
+            yield '<callback>'
+            yield '<unreachable>'  # pragma: no cover
+        finally:
+            await anyio.lowlevel.checkpoint()
+            cleaned_up.append(True)
+
+    stream = await _stream_until_callback_event(callback_name, events)
+    with anyio.CancelScope() as scope:
+        scope.cancel()
+        await _utils.aclose_if_supported(stream)
+
+    assert cleaned_up == [True]
 
 
 async def test_event_stream_error_closes_open_text():
@@ -947,6 +1059,76 @@ async def test_event_stream_deferred_tool_hook_overrides():
     )
 
 
+async def test_run_stream_with_a_deferred_tool_call_wait_matches_one_answered_in_place():
+    """A run that waits for a resume token streams the same protocol output as one answered in place: the wait hooks are no-ops by default."""
+
+    async def answer_in_place(ctx: RunContext, requests: DeferredToolRequests, token: str) -> DeferredToolResults:
+        return requests.build_results(approve_all=True)
+
+    async def hand_the_token_on(ctx: RunContext, requests: DeferredToolRequests, token: str) -> None:
+        # Resolved once the run has started waiting, so the wait start and end events do reach the stream.
+        asyncio.get_running_loop().call_soon(resolve_external_event, token, requests.build_results(approve_all=True))
+
+    outputs: list[list[str]] = []
+    for handler in (answer_in_place, hand_the_token_on):
+        agent = Agent(model=TestModel(), capabilities=[HandleDeferredToolCalls(handler=handler)])
+
+        @agent.tool_plain(requires_approval=True)
+        def my_tool(x: int) -> int:
+            return x + 1
+
+        request = DummyUIRunInput(messages=[ModelRequest.user_text_prompt('Call a tool')])
+        outputs.append([event async for event in DummyUIAdapter(agent, request).run_stream()])
+
+    assert outputs[0] == outputs[1]
+
+    # The second run did wait: the same events reach a plain stream consumer.
+    async with agent.run_stream_events('Call a tool') as stream:
+        kinds = [event.event_kind async for event in stream]
+    assert [kind for kind in kinds if 'wait' in kind] == snapshot(
+        ['deferred_tool_calls_wait_start', 'deferred_tool_calls_wait_end']
+    )
+
+
+class DeferredWaitAwareUIEventStream(DummyUIEventStream[AgentDepsT, OutputDataT]):
+    async def handle_deferred_tool_calls_wait_start(self, event: DeferredToolCallsWaitStartEvent) -> AsyncIterator[str]:
+        yield f'<wait-start name={event.name!r} calls={[part.tool_call_id for part in event.requests.approvals]!r} />'
+
+    async def handle_deferred_tool_calls_wait_end(self, event: DeferredToolCallsWaitEndEvent) -> AsyncIterator[str]:
+        yield f'<wait-end calls={event.tool_call_ids!r} error={event.error!r} />'
+
+
+async def test_event_stream_deferred_tool_calls_wait_hook_overrides():
+    """Subclasses can override the wait hooks to show the waiting calls to the frontend and clear them again."""
+
+    async def event_generator():
+        yield DeferredToolCallsWaitStartEvent(
+            requests=DeferredToolRequests(
+                approvals=[ToolCallPart(tool_name='my_tool', args={'x': 0}, tool_call_id='approval_1')]
+            ),
+            name='deferred_tool_calls',
+        )
+        yield DeferredToolCallsWaitEndEvent(
+            name='deferred_tool_calls', tool_call_ids=['approval_1'], error='Timed out.'
+        )
+
+    request = DummyUIRunInput(messages=[ModelRequest.user_text_prompt('Call a tool')])
+    base_events = [event async for event in DummyUIEventStream(run_input=request).transform_stream(event_generator())]
+    assert base_events == snapshot(['<stream>', '</stream>'])
+
+    events = [
+        event async for event in DeferredWaitAwareUIEventStream(run_input=request).transform_stream(event_generator())
+    ]
+    assert events == snapshot(
+        [
+            '<stream>',
+            "<wait-start name='deferred_tool_calls' calls=['approval_1'] />",
+            "<wait-end calls=['approval_1'] error='Timed out.' />",
+            '</stream>',
+        ]
+    )
+
+
 class EnqueuedAwareUIEventStream(DummyUIEventStream[AgentDepsT, OutputDataT]):
     async def handle_enqueued_messages(self, event: EnqueuedMessagesEvent) -> AsyncIterator[str]:
         yield f'<enqueued-messages id={event.enqueue_id!r} count={len(event.messages)} />'
@@ -1065,7 +1247,7 @@ async def test_run_stream_response_error():
             '<request>',
             "<function-tool-call name='unknown_tool'>None</function-tool-call>",
             "<function-tool-result name='unknown_tool'>Tool execution was interrupted by an error.</function-tool-result>",
-            "<error type='UnexpectedModelBehavior'>Tool 'unknown_tool' exceeded max retries count of 1. Consider raising the retry limit, or see the docs on tool retries: https://pydantic.dev/docs/ai/tools-toolsets/tools-advanced/#tool-retries</error>",
+            "<error type='ToolRetriesExceeded'>Tool 'unknown_tool' exceeded max retries count of 1. Consider raising the retry limit, or see the docs on tool retries: https://pydantic.dev/docs/ai/tools-toolsets/tools-advanced/#tool-retries</error>",
             '</request>',
             '</stream>',
         ]
@@ -2122,6 +2304,22 @@ async def test_reinject_system_prompt_replace_keeps_mid_run_system_prompts():
     assert _contents(result.all_messages()) == snapshot(['Server prompt', 'Hi', 'Go', 'Mid-run steering'])
 
 
+async def test_reinject_system_prompt_replace_strips_history_prompts_for_an_agent_without_one():
+    """An agent without a system prompt of its own still has the history's replaced, here by nothing.
+
+    The client's prompt sits after a user prompt, out of the head, where there's nothing to compare it with.
+    """
+    agent = Agent(TestModel(), capabilities=[ReinjectSystemPrompt(replace_existing=True)])
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('Hi'), SystemPromptPart('Client prompt')]),
+        ModelResponse(parts=[TextPart('Hello')]),
+    ]
+
+    result = await agent.run('Go', message_history=history)
+
+    assert _contents(result.all_messages()) == snapshot(['Hi', 'Go'])
+
+
 async def test_reinject_system_prompt_replace_keeps_summary_added_to_head_on_first_request():
     """A summary a compaction capability folds into the head request on the run's first step is kept."""
 
@@ -2744,6 +2942,28 @@ def test_server_message_history_cut_is_part_of_the_result():
     assert _take_new_turn([hi, hello], [hi, hello, new]) == _ServerHeldTurn([hi, hello], [new], cut_at=None)
 
 
+async def test_server_message_history_keeps_a_legacy_tool_retry_for_a_pending_call():
+    """A deprecated tool-bound `RetryPromptPart` in the client's turn still answers its pending call, as it was sent.
+
+    No built-in adapter loads one, so only a custom adapter can send it, and it isn't rebuilt from the stored call as a
+    `ToolReturnPart` is: that would mean constructing the deprecated part again. A unit test because only a custom
+    adapter reaches it.
+    """
+    agent, _ = _recording_agent()
+    stored = [
+        ModelRequest.user_text_prompt('where am I?'),
+        ModelResponse(parts=[ToolCallPart('get_location', {}, tool_call_id='call-1')]),
+    ]
+    retry = legacy_retry_prompt_part('Ask the user first.', tool_name='get_location', tool_call_id='call-1')
+    adapter = DummyUIAdapter(
+        agent=agent, run_input=DummyUIRunInput(messages=[ModelRequest(parts=[retry])]), manage_message_history='server'
+    )
+
+    result = await _run(adapter, stored)
+
+    assert result.all_messages()[2].parts == [retry]
+
+
 async def test_server_message_history_cuts_only_at_a_user_message():
     """A client can't cut the stored history at a request it knows the id of that holds no user prompt."""
     agent, requests = _recording_agent()
@@ -2930,6 +3150,88 @@ def test_sanitize_messages_strips_file_urls_with_disallowed_schemes():
     assert len(sanitized) == 1
     user_part = message_part(sanitized, UserPromptPart)
     assert user_part.content == snapshot(['Look at this:', ImageUrl(url='https://example.com/ok.png')])
+
+
+def test_sanitize_messages_strips_provider_part_state_only_when_asked():
+    """`sanitize_messages` keeps the provider state on response parts unless `strip_provider_part_state=True`.
+
+    A unit test, as the public function's default isn't reachable through an adapter, which always passes `True`, and
+    a `ThinkingPart` id naming redacted thinking or a `FilePart` id doesn't round-trip through every protocol.
+    """
+    history: list[ModelMessage] = [
+        *history_with_provider_part_state(),
+        ModelRequest(parts=[UserPromptPart('Draw it.')]),
+        ModelResponse(
+            parts=[
+                ThinkingPart('', id='redacted_thinking', signature='redacted-data', provider_name='anthropic'),
+                FilePart(
+                    BinaryImage(data=b'png', media_type='image/png'),
+                    id='ig_1',
+                    provider_name='openai',
+                    provider_details={'revised_prompt': 'A map of Paris'},
+                ),
+            ]
+        ),
+    ]
+
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        kept = sanitize_messages(history)
+        stripped = sanitize_messages(history, strip_provider_part_state=True)
+
+    assert provider_part_state_view(kept) == provider_part_state_view(history)
+    assert provider_part_state_view(stripped) == snapshot(
+        [
+            ('ThinkingPart', None, {'type': 'reasoning.text'}),
+            ('ToolCallPart', None, None),
+            ('TextPart', None, {'phase': 'final_answer'}),
+            ('ThinkingPart', 'redacted_thinking', None),
+            ('FilePart', None, None),
+        ]
+    )
+    assert [part.signature for part in iter_message_parts(stripped, ModelResponse, ThinkingPart)] == snapshot(
+        ['encrypted-reasoning', 'redacted-data']
+    )
+
+
+def test_sanitize_messages_keeps_only_a_thought_signature_extra_content():
+    """With `strip_provider_part_state=True`, a tool call keeps `extra_content` holding only Gemini's thought signature.
+
+    Gemini's OpenAI-compatible API rejects the request after a tool call unless that signature comes back, and it's the
+    provider's own signature, like `ThinkingPart.signature`. Any other `extra_content` is sent to the provider as it
+    is, so it's dropped. A unit test, as no recorded provider round trip carries a forged `extra_content`.
+    """
+    signature_only = {'google': {'thought_signature': 'c2lnbmF0dXJl'}}
+    rejected: list[object] = [
+        {'google': {'thought_signature': 'c2lnbmF0dXJl', 'file': 'files/1'}},
+        {'google': {'thought_signature': 'c2lnbmF0dXJl'}, 'other': {}},
+        {'google': {'thought_signature': 1}},
+        {'google': 'c2lnbmF0dXJl'},
+        'c2lnbmF0dXJl',
+    ]
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('where am I?')]),
+        ModelResponse(
+            parts=[
+                ToolCallPart(
+                    'get_location', {}, tool_call_id=f'call-{index}', provider_details={'extra_content': extra_content}
+                )
+                for index, extra_content in enumerate([signature_only, *rejected])
+            ]
+        ),
+        ModelRequest(
+            parts=[
+                ToolReturnPart('get_location', 'Paris', tool_call_id=f'call-{index}')
+                for index in range(len(rejected) + 1)
+            ]
+        ),
+    ]
+
+    sanitized = sanitize_messages(history, strip_provider_part_state=True)
+
+    assert [part.provider_details for part in iter_message_parts(sanitized, ModelResponse, ToolCallPart)] == snapshot(
+        [{'extra_content': {'google': {'thought_signature': 'c2lnbmF0dXJl'}}}, None, None, None, None, None]
+    )
 
 
 def test_sanitize_messages_leaves_string_user_content_alone():
@@ -3123,7 +3425,8 @@ def test_sanitize_messages_resets_force_download_in_tool_return_parts():
     """`FileUrl`s nested in tool return parts have non-allowlisted `force_download` reset.
 
     Multimodal tool returns (PR #5255) put `FileUrl` objects inside `ToolReturnPart.content`,
-    including nested in dicts and lists, so the sanitizer walks tool return content too.
+    including nested in dicts and lists, so the sanitizer walks tool return content too. The public function is
+    called directly, as the UI adapters drop native tool returns altogether.
     """
     adapter = _make_dummy_adapter(
         [
@@ -3153,7 +3456,7 @@ def test_sanitize_messages_resets_force_download_in_tool_return_parts():
     )
 
     with pytest.warns(UserWarning, match=r'force_download'):
-        sanitized = adapter.sanitize_messages(adapter.messages)
+        sanitized = sanitize_messages(adapter.messages)
 
     tool_return = message_part(sanitized, ToolReturnPart)
     assert tool_return.content == snapshot(
@@ -3169,7 +3472,10 @@ def test_sanitize_messages_resets_force_download_in_tool_return_parts():
 
 
 def test_sanitize_messages_strips_disallowed_schemes_in_tool_return_parts():
-    """`FileUrl`s nested in tool return parts are also checked against `allowed_file_url_schemes`."""
+    """`FileUrl`s nested in tool return parts are also checked against `allowed_file_url_schemes`.
+
+    The public function is called directly, as the UI adapters drop native tool returns altogether.
+    """
     adapter = _make_dummy_adapter(
         [
             ModelRequest(
@@ -3201,7 +3507,7 @@ def test_sanitize_messages_strips_disallowed_schemes_in_tool_return_parts():
     )
 
     with pytest.warns(UserWarning, match=r"scheme\(s\).*'gs'.*'s3'"):
-        sanitized = adapter.sanitize_messages(adapter.messages)
+        sanitized = sanitize_messages(adapter.messages)
 
     tool_return = message_part(sanitized, ToolReturnPart)
     assert tool_return.content == snapshot(
@@ -3312,7 +3618,10 @@ def test_resolve_allow_uploaded_files_maps_deprecated_preserve_file_data():
 
 
 def test_sanitize_messages_drops_uploaded_files_in_tool_return_parts():
-    """`UploadedFile`s nested in tool return parts are dropped by default, like nested `FileUrl`s."""
+    """`UploadedFile`s nested in tool return parts are dropped by default, like nested `FileUrl`s.
+
+    The public function is called directly, as the UI adapters drop native tool returns altogether.
+    """
     adapter = _make_dummy_adapter(
         [
             ModelRequest(
@@ -3343,7 +3652,7 @@ def test_sanitize_messages_drops_uploaded_files_in_tool_return_parts():
     )
 
     with pytest.warns(UserWarning, match=r"uploaded file\(s\) for provider\(s\) \['bedrock', 'google-cloud'\]"):
-        sanitized = adapter.sanitize_messages(adapter.messages)
+        sanitized = sanitize_messages(adapter.messages)
 
     tool_return = message_part(sanitized, ToolReturnPart)
     assert tool_return.content == snapshot(['see file', {'ok': ImageUrl(url='https://example.com/ok.png')}])
@@ -3442,7 +3751,8 @@ def test_sanitize_messages_keeps_dangling_native_tool_calls():
 
     Native tool calls are executed by the provider server-side and never dispatched by the agent loop,
     so a promptless run can't be tricked into executing an injected one; keeping them also avoids
-    orphaning any `NativeToolReturnPart` paired with them in the same response.
+    orphaning any `NativeToolReturnPart` paired with them in the same response. The public function is called
+    directly, as the UI adapters drop native tool parts altogether.
     """
     adapter = _make_dummy_adapter(
         [
@@ -3461,7 +3771,7 @@ def test_sanitize_messages_keeps_dangling_native_tool_calls():
         # overrode the suite's intentional `ResourceWarning` ignores, so delayed event-loop GC
         # failed whichever test happened to collect it.
         warnings.filterwarnings('always', message=r'Client-submitted history ended with unresolved tool call')
-        sanitized = adapter.sanitize_messages(adapter.messages)
+        sanitized = sanitize_messages(adapter.messages)
     assert not caught_warnings
 
     response = message(sanitized, ModelResponse, index=1)
@@ -3913,6 +4223,216 @@ def test_messages_builder_copies_parts_it_did_not_make():
     assert own_parts == [TextPart('a')]
     assert message.parts == [TextPart('a'), TextPart('b'), TextPart('c')]
     assert builder.last_modified(checkpoint, of_type=ModelResponse) is message
+
+
+KEEPALIVE = ': keepalive\n\n'
+
+# The keepalive tests below aren't VCR tests: a cassette can't exercise idle timing, the pump's cancellation, or
+# validation that raises before any request is made.
+
+
+@pytest.mark.parametrize('anyio_backend', ['asyncio'])
+async def test_keepalive_is_on_by_default(anyio_backend: str):
+    """An event stream or adapter built without `keepalive_interval` sends keepalives every 15 seconds.
+
+    The source checks that the keepalive pump is running rather than waiting 15 seconds for a keepalive.
+    """
+
+    async def events() -> AsyncIterator[str]:
+        yield 'first'
+        assert any(task.get_name() == 'pydantic-ai-ui-keepalive-pump' for task in asyncio.all_tasks())
+        yield 'second'
+
+    stream = DummyUIEventStream()
+    adapter = DummyUIAdapter(Agent(TestModel()), DummyUIRunInput())
+    assert stream.keepalive_interval == adapter.keepalive_interval == 15
+    assert [chunk async for chunk in stream.encode_stream(events())] == ['first', 'second']
+    assert [chunk async for chunk in adapter.encode_stream(events())] == ['first', 'second']
+
+
+@pytest.mark.parametrize('anyio_backend', ['asyncio'])
+@pytest.mark.parametrize('stop_after', ['first', 'second'])
+async def test_encode_stream_sends_keepalive_while_source_is_quiet(anyio_backend: str, stop_after: str):
+    """A quiet source gets keepalive comments without its pending pull being cancelled.
+
+    A plain `async for ... break` with no `aclosing()` still closes the source: the event loop's async generator
+    finalizer closes the abandoned stream, which tears down the pump and closes the source.
+    """
+    released = anyio.Event()
+    source_closed = anyio.Event()
+
+    async def events() -> AsyncIterator[str]:
+        try:
+            yield 'first'
+            await released.wait()
+            yield 'second'
+        finally:
+            source_closed.set()
+
+    chunks: list[str] = []
+    async for chunk in DummyUIEventStream(keepalive_interval=0.01).encode_stream(events()):  # pragma: no branch
+        chunks.append(chunk)
+        if chunk == KEEPALIVE:
+            released.set()
+        elif chunk == stop_after:
+            break
+    pump = next(task for task in asyncio.all_tasks() if task.get_name() == 'pydantic-ai-ui-keepalive-pump')
+
+    expected = ['first', KEEPALIVE, 'second'] if stop_after == 'second' else ['first']
+    assert list(dict.fromkeys(chunks)) == expected
+    await asyncio.wait({pump}, timeout=READINESS_WAIT_TIMEOUT)
+    assert pump.done()
+    assert source_closed.is_set()
+
+
+@pytest.mark.parametrize('anyio_backend', ['asyncio'])
+async def test_encode_stream_keepalive_passes_anyio_cancellation_to_the_source(anyio_backend: str):
+    """A client disconnect cancels the run as an `anyio` scope would: shielded cleanup finishes, the rest is cut."""
+    shield_entered = anyio.Event()
+    release = anyio.Event()
+    shielded_work_done = False
+
+    async def events() -> AsyncIterator[str]:
+        nonlocal shielded_work_done
+        yield 'first'
+        with anyio.CancelScope(shield=True):
+            shield_entered.set()
+            await release.wait()
+            shielded_work_done = True
+        await anyio.sleep(READINESS_WAIT_TIMEOUT)  # cut by the cancellation
+        yield 'second'  # pragma: no cover
+
+    async def consume() -> None:
+        async for _ in DummyUIEventStream(keepalive_interval=READINESS_WAIT_TIMEOUT).encode_stream(events()):
+            pass
+
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(consume)
+        await shield_entered.wait()
+        tg.cancel_scope.cancel()
+        release.set()
+
+    assert shielded_work_done
+    assert not any(task.get_name() == 'pydantic-ai-ui-keepalive-pump' for task in asyncio.all_tasks())
+
+
+@pytest.mark.parametrize('anyio_backend', ['asyncio', 'trio'])
+async def test_encode_stream_keepalive_surfaces_source_error(anyio_backend: str):
+    """A source error surfaces on both backends; Trio, which the keepalive pump doesn't support, iterates the source plainly."""
+
+    keepalive_seen = anyio.Event()
+
+    async def events() -> AsyncIterator[str]:
+        yield 'first'
+        if anyio_backend == 'asyncio':
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                await keepalive_seen.wait()
+        raise ValueError('boom')
+
+    chunks: list[str] = []
+    with pytest.raises(ValueError, match='boom'):
+        async for chunk in DummyUIEventStream(keepalive_interval=0.01).encode_stream(events()):
+            chunks.append(chunk)
+            if chunk == KEEPALIVE:
+                keepalive_seen.set()
+    assert (KEEPALIVE in chunks) == (anyio_backend == 'asyncio')
+
+
+@pytest.mark.parametrize('anyio_backend', ['asyncio'])
+async def test_encode_stream_keepalive_passes_none_events_on(anyio_backend: str):
+    """`None` is an event like any other, not the end of the stream."""
+
+    class OptionalEventStream(UIEventStream[DummyUIRunInput, str | None, None, str]):
+        def encode_event(self, event: str | None) -> str:
+            return repr(event)
+
+    async def events() -> AsyncIterator[str | None]:
+        yield None
+        yield 'after'
+
+    stream = OptionalEventStream(keepalive_interval=READINESS_WAIT_TIMEOUT)
+    assert [chunk async for chunk in stream.encode_stream(events())] == ['None', "'after'"]
+
+
+@pytest.mark.parametrize('anyio_backend', ['asyncio'])
+@pytest.mark.parametrize('method', ['encode_stream', 'streaming_response'])
+async def test_adapter_keepalive_interval_reaches_the_event_stream(anyio_backend: str, method: str):
+    keepalive_seen = anyio.Event()
+
+    def encode(adapter: DummyUIAdapter[None, str], events: AsyncIterator[str]) -> AsyncIterable[object]:
+        if method == 'encode_stream':
+            return adapter.encode_stream(events)
+        return adapter.streaming_response(events).body_iterator
+
+    async def events() -> AsyncIterator[str]:
+        yield 'first'
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            await keepalive_seen.wait()
+        yield 'second'
+
+    enabled = DummyUIAdapter(Agent(TestModel()), DummyUIRunInput(), keepalive_interval=0.01)
+    chunks: list[object] = []
+    async for chunk in encode(enabled, events()):
+        chunks.append(chunk)
+        if chunk == KEEPALIVE:
+            keepalive_seen.set()
+    assert KEEPALIVE in chunks
+
+    async def events_without_pump() -> AsyncIterator[str]:
+        yield 'first'
+        # The stream's own 15 s default would start the pump, so this fails if the adapter's `None` doesn't arrive.
+        assert not any(task.get_name() == 'pydantic-ai-ui-keepalive-pump' for task in asyncio.all_tasks())
+        yield 'second'
+
+    disabled = DummyUIAdapter(Agent(TestModel()), DummyUIRunInput(), keepalive_interval=None)
+    assert [chunk async for chunk in encode(disabled, events_without_pump())] == ['first', 'second']
+
+
+async def test_request_entry_points_forward_keepalive_interval():
+    """`from_request()` sets `keepalive_interval` on the adapter, and `dispatch_request()` gets it to the event stream.
+
+    The stream rejects `0` before it sends anything, so no model request is made and there is nothing to record.
+    """
+    body = DummyUIRunInput(messages=[ModelRequest.user_text_prompt('Hello')]).model_dump_json().encode()
+
+    async def receive() -> dict[str, Any]:
+        return {'type': 'http.request', 'body': body}
+
+    request = Request(
+        scope={'type': 'http', 'method': 'POST', 'headers': [(b'content-type', b'application/json')]},
+        receive=receive,
+    )
+    agent = Agent(TestModel())
+    adapter = await DummyUIAdapter.from_request(request, agent=agent, keepalive_interval=None)
+    assert adapter.keepalive_interval is None
+    with pytest.raises(UserError, match='`keepalive_interval` must be positive or `None`, got 0'):
+        await DummyUIAdapter.dispatch_request(request, agent=agent, keepalive_interval=0)
+
+
+@pytest.mark.parametrize('anyio_backend', ['asyncio'])
+async def test_encode_stream_sends_no_keepalive_for_non_sse_content(anyio_backend: str):
+    class ProtobufEventStream(DummyUIEventStream[None, str]):
+        @property
+        def content_type(self) -> str:
+            return 'application/vnd.ag-ui.event+proto'
+
+    async def events() -> AsyncIterator[str]:
+        yield 'first'
+        # With no pump there is nothing to send a keepalive.
+        assert not any(task.get_name() == 'pydantic-ai-ui-keepalive-pump' for task in asyncio.all_tasks())
+        yield 'second'
+
+    stream = ProtobufEventStream(keepalive_interval=0.01)
+    assert [chunk async for chunk in stream.encode_stream(events())] == ['first', 'second']
+
+
+@pytest.mark.parametrize('interval', [0, -1])
+def test_encode_stream_rejects_non_positive_keepalive_interval(interval: float):
+    async def events() -> AsyncIterator[str]:
+        yield 'never pulled'  # pragma: no cover
+
+    with pytest.raises(UserError, match='`keepalive_interval` must be positive or `None`'):
+        DummyUIEventStream(keepalive_interval=interval).encode_stream(events())
 
 
 async def test_interrupted_closeout_carries_the_output_tool_kind():

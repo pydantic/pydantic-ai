@@ -77,6 +77,8 @@ interface Props {
   onPlugins: () => void
   onSettings: () => void
   onError: (message: string) => void
+  /** A session was deleted, so its draft and images go too. */
+  onDeleted: (id: string) => void
   /** The current session's delegated tasks, shown under it. */
   tasks: TaskEntry[]
   /** The worker open in the main pane. */
@@ -152,6 +154,7 @@ export const Sidebar = forwardRef<SidebarHandle, Props>(function Sidebar(
     onPlugins,
     onSettings,
     onError,
+    onDeleted,
     tasks,
     worker,
     onWorker,
@@ -159,16 +162,16 @@ export const Sidebar = forwardRef<SidebarHandle, Props>(function Sidebar(
   ref,
 ) {
   const [query, setQuery] = useState('')
-  const [view, setView] = useState<View>(() => stored('clai-sidebar-view', 'projects', isView))
+  const [view, setView] = useState<View>(() => stored('pax-sidebar-view', 'projects', isView))
   const previous = useRef<View>('projects')
   // The list paints from the last one fetched while it is fetched again.
-  const [projects, setProjects] = useState<Project[]>(() => stored('clai-sidebar-cache', [], isList))
+  const [projects, setProjects] = useState<Project[]>(() => stored('pax-sidebar-cache', [], isList))
   /** The search the listed sessions answer, so Enter never opens a result of an earlier one. */
   const [answered, setAnswered] = useState('')
   /** The search whose first result Enter asked to open before its results arrived. */
   const openFirst = useRef<string | null>(null)
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>(() =>
-    stored('clai-sidebar-collapsed', {}, isFlags),
+    stored('pax-sidebar-collapsed', {}, isFlags),
   )
   const [menu, setMenu] = useState<string | null>(null)
   const [menuUp, setMenuUp] = useState(false)
@@ -179,8 +182,8 @@ export const Sidebar = forwardRef<SidebarHandle, Props>(function Sidebar(
   const aside = useRef<HTMLElement>(null)
   const archived = view === 'archived'
 
-  useEffect(() => keep('clai-sidebar-view', view), [view])
-  useEffect(() => keep('clai-sidebar-collapsed', collapsed), [collapsed])
+  useEffect(() => keep('pax-sidebar-view', view), [view])
+  useEffect(() => keep('pax-sidebar-collapsed', collapsed), [collapsed])
 
   /** The session picked from Attention, which stays listed there while it opens and shows. */
   const pickedHere = useRef<string | null>(null)
@@ -227,7 +230,7 @@ export const Sidebar = forwardRef<SidebarHandle, Props>(function Sidebar(
       if (id !== loading.current) return
       setProjects(found)
       setAnswered(query)
-      if (!query && !archived) keep('clai-sidebar-cache', found)
+      if (!query && !archived) keep('pax-sidebar-cache', found)
     } catch (error) {
       // An Enter waiting on this search's results is dropped with them, so a later refresh opens nothing by itself.
       if (openFirst.current === query) openFirst.current = null
@@ -340,8 +343,16 @@ export const Sidebar = forwardRef<SidebarHandle, Props>(function Sidebar(
     }
   }
 
-  /** Whether a row can be archived: not the open session, nor one running here or elsewhere. */
-  const archivable = (row: Row) => row.id !== shown && !(row.id in live) && !WORKING.includes(states[row.id] ?? null)
+  /** Why a row cannot be archived or deleted, as the server refuses it; `null` when it can, an idle live one closing first. */
+  const refusal = (row: Row, verb: string): string | null =>
+    row.id === shown
+      ? `The open session cannot be ${verb}`
+      : live[row.id]?.kept
+        ? `Pax keeps this session open (the terminal's, the launch, the last-opened, or one another page shows), so it cannot be ${verb}`
+        : WORKING.includes(states[row.id] ?? null)
+          ? `A running session cannot be ${verb}`
+          : null
+  const archivable = (row: Row) => refusal(row, 'archived') === null
   // A search lists only a group's matching sessions, so it cannot archive all of them.
   const archiveAll = (found: Row[]) =>
     act(() => api.archiveAll(found.filter((row) => !row.archived && archivable(row)).map((row) => row.id)))
@@ -459,13 +470,7 @@ export const Sidebar = forwardRef<SidebarHandle, Props>(function Sidebar(
               <>
                 <button
                   disabled={!archivable(session)}
-                  title={
-                    session.id === shown || session.id in live
-                      ? 'A session open in Pax cannot be archived'
-                      : !archivable(session)
-                        ? 'A running session cannot be archived'
-                        : 'Hide it; nothing is deleted'
-                  }
+                  title={refusal(session, 'archived') ?? 'Hide it; nothing is deleted'}
                   onClick={() => void act(() => api.archive(session.id))}
                 >
                   Archive
@@ -483,11 +488,14 @@ export const Sidebar = forwardRef<SidebarHandle, Props>(function Sidebar(
             )}
             <button
               className="danger"
-              disabled={session.id in live || session.id === shown}
-              title={session.id in live || session.id === shown ? 'A session open in Pax cannot be deleted' : undefined}
+              disabled={!archivable(session)}
+              title={refusal(session, 'deleted') ?? undefined}
               onClick={() =>
                 window.confirm(`Delete "${session.title}"? This cannot be undone.`) &&
-                void act(() => api.remove(session.id))
+                void act(async () => {
+                  await api.remove(session.id)
+                  onDeleted(session.id)
+                })
               }
             >
               Delete

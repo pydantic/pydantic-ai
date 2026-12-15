@@ -35,6 +35,7 @@ import {
   type Chat,
 } from './state'
 import { WorkersContext } from './workers'
+import { loadDrafts, saveSessionDraft, setSessionDraft, storedDraft, type Drafts } from './drafts'
 
 type Theme = 'dark' | 'light'
 /** What the main pane shows: the session, or the orchestrator chat. */
@@ -103,7 +104,7 @@ function useRising(count: number, ms: number): number {
 }
 
 function initialTheme(): Theme {
-  const saved = localStorage.getItem('clai-theme')
+  const saved = localStorage.getItem('pax-theme')
   if (saved === 'dark' || saved === 'light') return saved
   return window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark'
 }
@@ -118,15 +119,15 @@ export function App() {
   const session = useMemo(() => sessionApi(shown), [shown])
   const [orchestration, dispatchOrchestrator] = useReducer(reduceOrchestrator, initialOrchestrator)
   const [pane, setPane] = useState<Pane>(() =>
-    localStorage.getItem('clai-pane') === 'orchestrator' ? 'orchestrator' : 'session',
+    localStorage.getItem('pax-pane') === 'orchestrator' ? 'orchestrator' : 'session',
   )
   const [connection, setConnection] = useState<Connection>('connecting')
   const [theme, setTheme] = useState<Theme>(initialTheme)
   const [sidebar, setSidebar] = useState(true)
   // Monty, the Changes panel, and a plugin's side panel share the right-hand column: opening one closes the others.
-  const [changes, setChanges] = useState(() => localStorage.getItem('clai-changes') === 'open')
+  const [changes, setChanges] = useState(() => localStorage.getItem('pax-changes') === 'open')
   const [monty, setMonty] = useState(
-    () => localStorage.getItem('clai-monty') === 'open' && !changes && !localStorage.getItem('clai-side-panel'),
+    () => localStorage.getItem('pax-monty') === 'open' && !changes && !localStorage.getItem('pax-side-panel'),
   )
   const [preview, setPreview] = useState<Saved | null>(null)
   // The session the user picked, until it shows: Pax makes it live, then its snapshot comes.
@@ -166,15 +167,48 @@ export function App() {
   const [choosing, setChoosing] = useState(false)
   const [panels, setPanels] = useState<PanelInfo[]>([])
   // Which plugin side panel is open, and how wide, as this browser last left them.
-  const [sidePanel, setSidePanel] = useState(() => localStorage.getItem('clai-side-panel'))
-  const [panelWidth, setPanelWidth] = useState(() => Number(localStorage.getItem('clai-side-panel-width')) || 440)
+  const [sidePanel, setSidePanel] = useState(() => localStorage.getItem('pax-side-panel'))
+  const [panelWidth, setPanelWidth] = useState(() => Number(localStorage.getItem('pax-side-panel-width')) || 440)
   // The command palette, with every command the registry offers.
   const [commandPalette, setCommandPalette] = useState(false)
   const closeCommandPalette = useCallback(() => setCommandPalette(false), [])
-  // Each session's unsent draft, by conversation ID, so switching away and back keeps it.
-  const [drafts, setDrafts] = useState<Record<string, string>>({})
-  const draft = drafts[shown ?? ''] ?? ''
-  const setDraft = useCallback((text: string) => setDrafts((all) => ({ ...all, [shown ?? '']: text })), [shown])
+  // Each session's unsent text draft, by conversation ID, kept across session switches and reloads.
+  const [drafts, setDrafts] = useState<Drafts>(loadDrafts)
+  const [orchestratorDraft, setOrchestratorDraft] = useState('')
+  const draftRevisions = useRef(new Map<string, number>())
+  const draftKey = shown ?? ''
+  const draft = drafts.get(draftKey) ?? ''
+  const setDraft = useCallback(
+    (text: string) => {
+      draftRevisions.current.set(draftKey, (draftRevisions.current.get(draftKey) ?? 0) + 1)
+      setDrafts((all) => setSessionDraft(all, draftKey, text))
+      if (shown !== null) saveSessionDraft(shown, text)
+    },
+    [draftKey, shown],
+  )
+  const sendDraft = useCallback(
+    async (submitted: string, enter: () => Promise<void>) => {
+      const id = shown
+      const key = draftKey
+      const revision = (draftRevisions.current.get(key) ?? 0) + 1
+      draftRevisions.current.set(key, revision)
+      const stored = id === null ? null : storedDraft(id)
+      // Clear the composer immediately, but keep `localStorage` until the server accepts the send.
+      setDrafts((all) => setSessionDraft(all, key, ''))
+      try {
+        await enter()
+        if (draftRevisions.current.get(key) === revision && id !== null) saveSessionDraft(id, '')
+      } catch (error) {
+        if (draftRevisions.current.get(key) === revision) {
+          setDrafts((all) => setSessionDraft(all, key, submitted))
+          // Another tab may have changed or cleared the stored draft meanwhile; keep its choice.
+          if (id !== null && storedDraft(id) === stored) saveSessionDraft(id, submitted)
+        }
+        throw error
+      }
+    },
+    [draftKey, shown],
+  )
   // Each session's pasted images, kept as its draft is.
   const [attached, setAttached] = useState<Record<string, readonly Attachment[]>>({})
   const attachments = attached[shown ?? ''] ?? NO_ATTACHMENTS
@@ -183,6 +217,13 @@ export function App() {
       setAttached((all) => ({ ...all, [shown ?? '']: update(all[shown ?? ''] ?? NO_ATTACHMENTS) })),
     [shown],
   )
+  /** Drop a deleted session's draft and images, saved or not. */
+  const forgetSession = useCallback((id: string) => {
+    saveSessionDraft(id, '')
+    draftRevisions.current.delete(id)
+    setDrafts((all) => setSessionDraft(all, id, ''))
+    setAttached(({ [id]: _, ...rest }) => rest)
+  }, [])
   const composer = useRef<ComposerHandle>(null)
   // A file dropped beside the composer must not open in the tab, losing every session's draft.
   useEffect(() => {
@@ -258,9 +299,9 @@ export function App() {
     return () => window.clearTimeout(timer)
   }, [awaiting])
 
-  useEffect(() => localStorage.setItem('clai-monty', monty ? 'open' : 'closed'), [monty])
-  useEffect(() => localStorage.setItem('clai-changes', changes ? 'open' : 'closed'), [changes])
-  useEffect(() => localStorage.setItem('clai-pane', pane), [pane])
+  useEffect(() => localStorage.setItem('pax-monty', monty ? 'open' : 'closed'), [monty])
+  useEffect(() => localStorage.setItem('pax-changes', changes ? 'open' : 'closed'), [changes])
+  useEffect(() => localStorage.setItem('pax-pane', pane), [pane])
 
   // A command or the plugins panel may have turned `workspaces` on or off, which the orchestrator needs, or
   // saved another default model, which it runs on.
@@ -274,12 +315,13 @@ export function App() {
       .catch(() => undefined)
   }, [pluginsVersion, settingsVersion])
   useEffect(() => {
-    if (sidePanel) localStorage.setItem('clai-side-panel', sidePanel)
-    else localStorage.removeItem('clai-side-panel')
+    if (sidePanel) localStorage.setItem('pax-side-panel', sidePanel)
+    else localStorage.removeItem('pax-side-panel')
   }, [sidePanel])
 
-  // Panels follow the conversation: ask again on connecting, switching sessions, each turn's start and end, and
-  // every command, which may have changed a plugin; while a turn runs and one is shown, every few seconds too.
+  // Panels follow the conversation: ask again on connecting, switching sessions, each turn's start and end, once the
+  // session saves a turn (catching a turn that starts and ends in one frame), and every command, which may have
+  // changed a plugin; while a turn runs and one is shown, every few seconds too.
   const panelRequest = useRef(0)
   const panelsLoading = useRef(false)
   const loadPanels = useCallback(async (poll = false) => {
@@ -288,7 +330,7 @@ export function App() {
     const request = ++panelRequest.current
     panelsLoading.current = true
     try {
-      const found = await api.panels()
+      const found = await session.panels()
       if (request === panelRequest.current)
         setPanels((current) => (JSON.stringify(current) === JSON.stringify(found) ? current : found))
     } catch {
@@ -296,12 +338,12 @@ export function App() {
     } finally {
       if (request === panelRequest.current) panelsLoading.current = false
     }
-  }, [])
+  }, [session])
   const shownPanel = panels.find((panel) => panelKey(panel) === sidePanel) ?? null
   const firstPanel = panels[0]
   useEffect(() => {
     if (connection === 'open') void loadPanels()
-  }, [connection, chat.session?.id, chat.running, state.pluginsVersion, loadPanels])
+  }, [connection, chat.session?.id, chat.running, state.pluginsVersion, state.sessionsVersion, loadPanels])
   const panelShown = shownPanel !== null
   useEffect(() => {
     if (!chat.running || panels.length === 0) return
@@ -360,7 +402,7 @@ export function App() {
   const painted = useRef<string[]>([])
   useEffect(() => {
     const root = document.documentElement
-    localStorage.setItem('clai-theme', theme)
+    localStorage.setItem('pax-theme', theme)
     for (const name of painted.current) root.style.removeProperty(name)
     const variables = palette ? paletteVariables(palette) : {}
     for (const [name, value] of Object.entries(variables)) root.style.setProperty(name, value)
@@ -696,6 +738,7 @@ export function App() {
       onMenu={openMenu}
       draft={draft}
       onDraft={setDraft}
+      onSend={sendDraft}
       queue={chat.queue}
       history={prompts}
       attachments={attachments}
@@ -738,6 +781,7 @@ export function App() {
           onPlugins={openPlugins}
           onSettings={openSettings}
           onError={showError}
+          onDeleted={forgetSession}
           tasks={chat.tasks}
           worker={workerTask?.id ?? null}
           onWorker={openWorker}
@@ -752,6 +796,8 @@ export function App() {
             onShowSidebar={sidebar ? null : () => setSidebar(true)}
             onOpenSession={show}
             onError={showError}
+            draft={orchestratorDraft}
+            onDraft={setOrchestratorDraft}
           />
         ) : (
           <>
@@ -975,7 +1021,7 @@ export function App() {
           width={panelWidth}
           onResize={(width, done) => {
             setPanelWidth(width)
-            if (done) localStorage.setItem('clai-side-panel-width', String(width))
+            if (done) localStorage.setItem('pax-side-panel-width', String(width))
           }}
           onClose={() => setSidePanel(null)}
           onSettings={(plugin) => {
@@ -995,6 +1041,7 @@ export function App() {
             setPane('session')
             setWorker(null)
             closePreview()
+            composer.current?.clearRecall()
             setDraft(text)
             window.setTimeout(() => composer.current?.focus())
           }}

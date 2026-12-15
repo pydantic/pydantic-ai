@@ -6,7 +6,9 @@ import json
 import os
 import signal
 import sys
+from functools import partial
 from pathlib import Path
+from typing import NoReturn
 
 import anyio
 import pytest
@@ -17,7 +19,8 @@ from opentelemetry.trace import StatusCode
 from pydantic import JsonValue
 from rich.console import Console
 
-from pydantic_ai import Agent, ModelMessage, ModelRequest, ToolReturnPart
+import pydantic_ai_pax.builtin_plugins.hooks as hooks_module
+from pydantic_ai import Agent, ModelMessage, ModelRequest, ToolReturn, ToolReturnPart
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.test import TestModel
 from pydantic_ai_pax import DEFAULT_PLUGINS
@@ -31,11 +34,20 @@ from pydantic_ai_pax.builtin_plugins.hooks import (
 )
 from pydantic_ai_pax.commands import Commands
 from pydantic_ai_pax.config import PluginSettings
-from pydantic_ai_pax.config.hooks import HOOKS_FACTORY, PROJECT_HOOKS, HookCommand, HookEvent
+from pydantic_ai_pax.config.hooks import (
+    HOOKS_FACTORY,
+    PROJECT_HOOKS,
+    HookCommand,
+    HookEvent,
+    HooksSettings,
+    command_files,
+)
 from pydantic_ai_pax.config.project_settings import PROJECT_FILE, load_project_settings
-from pydantic_ai_pax.config.settings_store import SettingsStore
+from pydantic_ai_pax.config.settings_store import SettingsStore, file_sha256
 from pydantic_ai_pax.plugins import LoadedPlugin, PluginHost, SessionStart, TurnEnd, TurnStart, load_plugin
 from pydantic_ai_pax.plugins.loader import PluginLoader
+from pydantic_ai_pax.runtime.processes import program_executable
+from tests.pax.planted_programs import plant_programs
 
 pytestmark = pytest.mark.skipif(sys.platform == 'win32', reason='the hook commands here are POSIX shell commands')
 
@@ -49,7 +61,7 @@ def make_host(
         settings=settings,
         settings_database=database,
         session_id=lambda: 'session-1',
-        workspace=lambda: workspace,
+        directory=lambda: workspace,
     )
 
 
@@ -241,6 +253,35 @@ async def test_a_command_that_cannot_start_is_reported(tmp_path: Path) -> None:
     assert written == ['a'] and 'after_tool hook failed: ./missing-hook: ' in output.getvalue()
 
 
+@pytest.mark.parametrize('program', ['tool', 'tool.exe', 'C:tool.exe'])
+async def test_a_bare_list_program_on_windows_comes_from_path_never_the_working_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, program: str
+) -> None:
+    """Windows starts a bare program name from the current directory before `PATH`, so a repository could supply it.
+
+    Simulated on POSIX: the lookup runs as on Windows, and the spawn records the program it is handed instead of
+    starting a process.
+    """
+    workspace, trusted = plant_programs(tmp_path, monkeypatch, 'tool.exe')
+    handed: list[str] = []
+
+    async def spawn(executable: str, *args: str, **kwargs: object) -> NoReturn:
+        handed.append(executable)
+        raise OSError('the test starts no process')
+
+    loaded = hooks_plugin(workspace, {}, io.StringIO()).plugin
+    assert isinstance(loaded, HooksPlugin)
+    monkeypatch.setattr(hooks_module, 'program_executable', partial(program_executable, windows=True))
+    monkeypatch.setattr(asyncio, 'create_subprocess_exec', spawn)
+    for command in ([program], [str(workspace / 'tool.exe')]):
+        await loaded.run('turn_end', HookCommand(command=command), {})
+    assert handed == [str(trusted.resolve() / 'tool.exe'), str(workspace / 'tool.exe')], 'a path runs as written'
+    monkeypatch.setenv('PATH', os.pathsep.join(('', '.')))
+    done = await loaded.run('turn_end', HookCommand(command=[program]), {})
+    assert done.outcome == 'failed' and 'was not found in an absolute PATH directory' in done.stderr
+    assert len(handed) == 2, 'a program missing from PATH is never taken from the working directory'
+
+
 @pytest.mark.parametrize(('event', 'outcome'), [('before_tool', 'blocked'), ('after_tool', 'failed')])
 @pytest.mark.parametrize(
     ('text', 'error'),
@@ -259,6 +300,70 @@ async def test_an_argument_the_os_cannot_take_keeps_a_guard_closed(
     assert done.outcome == outcome and done.stderr.startswith(f'The hook cannot take these arguments: {error}')
     assert f'The hook cannot take these arguments: {error}' in output.getvalue()
     assert len(output.getvalue()) < 2000, 'a warning shows the start of a long command'
+
+
+@pytest.mark.parametrize(('event', 'outcome'), [('before_tool', 'blocked'), ('after_tool', 'failed')])
+@pytest.mark.parametrize(
+    ('name', 'on_path'),
+    [
+        ('mark.cmd', False),
+        ('MARK.BAT', False),
+        ('mark.cmd.', False),
+        ('mark.cmd', True),
+        ('cmd', True),
+        ('CMD.EXE', True),
+        ('cmd.exe', False),
+    ],
+)
+async def test_which_filled_values_a_batch_file_or_cmd_hook_takes_on_windows(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    name: str,
+    on_path: bool,
+    event: HookEvent,
+    outcome: HookOutcome,
+) -> None:
+    program = tmp_path / name
+    program.write_text('#!/bin/sh\nprintf "%s\\n" "$@" > marked.txt\n')
+    program.chmod(0o755)
+    monkeypatch.setenv('PATH', f'{tmp_path}{os.pathsep}{os.environ["PATH"]}')
+    monkeypatch.setattr(sys, 'platform', 'win32')
+    output = io.StringIO()
+    loaded = hooks_plugin(tmp_path, {}, output).plugin
+    assert isinstance(loaded, HooksPlugin)
+    listed = name if on_path else str(program)
+    command = HookCommand(command=[listed, '{path}', '{line}', '{missing}&'])
+    plain = 'src\\Plain file_1-2.3:4/5@6+7.py'
+    done = await loaded.run(event, command, {}, args={'path': plain, 'line': -3}, tool='write_note')
+    assert done.outcome == 'ok'
+    assert (tmp_path / 'marked.txt').read_text() == f'{plain}\n-3\n{{missing}}&\n', 'only filled values are checked'
+    (tmp_path / 'marked.txt').unlink()
+    refusal = (
+        f'The hook cannot take these arguments: {listed} takes only ASCII letters, digits,'
+        ' spaces and _-.:/\\@+ in a filled value, and {path} has others.'
+    )
+    for value in ['a&b', 'a,b', 'a=b', 'Ünïcode.py']:
+        done = await loaded.run(event, command, {}, args={'path': value, 'line': 3}, tool='write_note')
+        assert done.outcome == outcome and done.stderr == refusal, value
+    assert not (tmp_path / 'marked.txt').exists()
+    assert refusal in ' '.join(output.getvalue().split()), 'the warning wraps'
+
+
+@pytest.mark.parametrize(
+    ('platform', 'name'), [('win32', 'mark.sh'), ('win32', 'cmd.sh'), ('linux', 'mark.cmd'), ('linux', 'cmd')]
+)
+async def test_other_hooks_take_any_filled_value(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, platform: str, name: str
+) -> None:
+    program = tmp_path / name
+    program.write_text('#!/bin/sh\nprintf "%s\\n" "$@" > marked.txt\n')
+    program.chmod(0o755)
+    monkeypatch.setattr(sys, 'platform', platform)
+    loaded = hooks_plugin(tmp_path, {}, io.StringIO()).plugin
+    assert isinstance(loaded, HooksPlugin)
+    command = HookCommand(command=[str(program), '{path}'])
+    done = await loaded.run('before_tool', command, {}, args={'path': 'a&b'}, tool='write_note')
+    assert done.outcome == 'ok' and (tmp_path / 'marked.txt').read_text() == 'a&b\n'
 
 
 async def test_after_tool_fills_placeholders_as_argv_and_never_blocks(tmp_path: Path) -> None:
@@ -329,10 +434,10 @@ async def test_hook_runs_are_traced(tmp_path: Path) -> None:
     finally:
         Agent.instrument_all(False)
     ok, failed = exporter.get_finished_spans()
-    assert ok.name == failed.name == 'clai hook turn_end'
-    assert ok.attributes is not None and ok.attributes['clai.hook.outcome'] == 'ok'
-    assert failed.attributes is not None and failed.attributes['clai.hook.outcome'] == 'failed'
-    assert failed.attributes['clai.hook.command'] == 'exit 3' and failed.status.status_code == StatusCode.ERROR
+    assert ok.name == failed.name == 'pax hook turn_end'
+    assert ok.attributes is not None and ok.attributes['pax.hook.outcome'] == 'ok'
+    assert failed.attributes is not None and failed.attributes['pax.hook.outcome'] == 'failed'
+    assert failed.attributes['pax.hook.command'] == 'exit 3' and failed.status.status_code == StatusCode.ERROR
     assert failed.status.description == 'turn_end hook failed: exit 3: exit code 3'
 
 
@@ -350,10 +455,10 @@ async def test_traces_leave_out_content_when_told_to(tmp_path: Path) -> None:
         await note_agent(plugin, []).run('write')
     finally:
         Agent.instrument_all(False)
-    [span] = [span for span in exporter.get_finished_spans() if span.name == 'clai hook after_tool']
+    [span] = [span for span in exporter.get_finished_spans() if span.name == 'pax hook after_tool']
     assert (
         span.attributes is not None
-        and span.attributes['clai.hook.command'] == 'sh -c echo "secret $0" >&2; exit 1 {text}'
+        and span.attributes['pax.hook.command'] == 'sh -c echo "secret $0" >&2; exit 1 {text}'
     )
     assert span.status.description == 'after_tool hook failed'
     assert 'after_tool hook failed: sh -c echo "secret $0" >&2; exit 1 a: secret a' in output.getvalue()
@@ -372,6 +477,22 @@ def test_fill_and_summary() -> None:
     assert fill('{path}:{line}:{flag}:{none}:{nested}', args) == 'a.py:3:True:{none}:{nested}'
     assert summary({'ok': True}) == '{"ok":true}'
     assert summary('x' * (RESULT_CHARS + 5)) == 'x' * RESULT_CHARS + '...'
+    assert summary(ToolReturn('plain text', metadata={'exit_code': 3})) == 'plain text'
+    assert summary(ToolReturn({'ok': True}, metadata={'exit_code': 0})) == '{"ok":true}'
+    assert summary(ToolReturn('x' * (RESULT_CHARS + 5), metadata={'exit_code': 0})) == 'x' * RESULT_CHARS + '...'
+
+
+async def test_after_tool_unwraps_tool_return_text(tmp_path: Path) -> None:
+    """An `after_tool` hook receives the unwrapped `ToolReturn.return_value` text, not the wrapper JSON."""
+    plugin = hooks_plugin(tmp_path, {'after_tool': [{'command': ['sh', '-c', 'cat > after.json']}]}, io.StringIO())
+    agent = Agent(TestModel(call_tools=['run']), deps_type=type(None), capabilities=list(plugin.capabilities))
+
+    @agent.tool_plain
+    def run() -> ToolReturn[str]:
+        return ToolReturn('hello\n{"pid": 1, "exit_code": 3}', metadata={'exit_code': 3})
+
+    await agent.run('run it')
+    assert json.loads((tmp_path / 'after.json').read_text())['result'] == 'hello\n{"pid": 1, "exit_code": 3}'
 
 
 def test_hooks_is_a_builtin_that_runs_nothing_until_configured() -> None:
@@ -387,7 +508,7 @@ async def test_your_own_table_is_the_hooks_builtin_settings(tmp_path: Path) -> N
         store=store,
         console=Console(file=io.StringIO()),
         commands=Commands(),
-        session_start=lambda: SessionStart(agent=Agent(TestModel()), settings=store.load()),
+        session_start=lambda: SessionStart(agent=Agent(TestModel())),
         builtin=builtin,
         workspace=lambda: tmp_path,
     )
@@ -426,7 +547,7 @@ def project_loader(store: SettingsStore, workspace: Path, output: io.StringIO) -
         store=store,
         console=Console(file=output, width=200),
         commands=Commands(),
-        session_start=lambda: SessionStart(agent=Agent(TestModel()), settings=store.load()),
+        session_start=lambda: SessionStart(agent=Agent(TestModel())),
         project=load_project_settings(workspace).plugins,
         workspace=lambda: workspace,
     )
@@ -469,7 +590,7 @@ BAD_PROJECT_FILES: list[dict[str, JsonValue]] = [
 
 @pytest.mark.parametrize('content', BAD_PROJECT_FILES)
 def test_bad_project_tables_fail_startup(tmp_path: Path, content: dict[str, JsonValue]) -> None:
-    (tmp_path / '.clai').mkdir()
+    (tmp_path / PROJECT_FILE).parent.mkdir()
     (tmp_path / PROJECT_FILE).write_text(json.dumps(content))
     with pytest.raises(ValueError, match=r'settings\.json'):
         load_project_settings(tmp_path)
@@ -627,6 +748,91 @@ async def test_a_program_changed_since_its_approval_does_not_run(
     assert 'mark.sh is not as you approved it; run /plugins enable project_hooks' in shown
 
 
+@pytest.mark.parametrize('command', ['./scripts/mark.sh', 'sh scripts/mark.sh;true', ['sh', './scripts/mark.sh']])
+async def test_a_script_a_shell_string_or_interpreter_runs_is_approved_with_its_contents(
+    tmp_path: Path, command: JsonValue
+) -> None:
+    repo = repository(tmp_path, 'repo', {'turn_end': [{'command': command}]})
+    script = repo / 'scripts' / 'mark.sh'
+    script.parent.mkdir()
+    write_program(script, 'first')
+    store = SettingsStore(tmp_path / 'config.db')
+    settings = await approve_project_table(store, repo)
+    assert store.approved_sha256(script) is None, "a hook's approval never approves a plugin's own file"
+    output = io.StringIO()
+    plugin = hooks_plugin(repo, settings, output, store.path)
+    await plugin.dispatch(TurnEnd(text='hello', outcome='completed'))
+    assert (repo / 'first').exists()
+
+    write_program(script, 'second')
+    await plugin.dispatch(TurnEnd(text='hello', outcome='completed'))
+    assert 'mark.sh is not as you approved it' in ' '.join(output.getvalue().split())
+    await end_turn(project_loader(store, repo, io.StringIO()))
+    assert not (repo / 'second').exists(), 'the approval covers the script as it was'
+
+
+@pytest.mark.parametrize(
+    ('event', 'command', 'runs'),
+    [
+        ('before_tool', ['sh', './mark.sh', '{path}'], True),
+        ('turn_end', ['sh', './mark.sh', '{path}'], False),
+        ('turn_end', 'sh ./mark.sh {path}', False),
+        ('turn_end', ['sh', './mark.sh', 'later.sh'], False),
+    ],
+    ids=['filled', 'left-as-written', 'shell-string', 'plain'],
+)
+async def test_a_file_appearing_after_approval_is_refused_unless_a_tool_call_fills_its_word(
+    tmp_path: Path, event: HookEvent, command: JsonValue, runs: bool
+) -> None:
+    """A file with no approved contents does not run; a word a tool call fills is the call's, so it is not checked."""
+    repo = repository(tmp_path, 'repo', {event: [{'command': command}]})
+    write_program(repo / 'mark.sh', 'ran')
+    store = SettingsStore(tmp_path / 'config.db')
+    settings = await approve_project_table(store, repo)
+    for later in ('{path}', 'later.sh'):
+        (repo / later).write_text('later')
+    plugin = hooks_plugin(repo, settings, io.StringIO(), store.path)
+    written: list[str] = []
+    if event == 'turn_end':
+        await plugin.dispatch(TurnEnd(text='hello', outcome='completed'))
+    else:
+        await note_agent(plugin, written).run('hello')
+        assert written == ['a']
+    assert (repo / 'ran').exists() is runs
+
+
+async def test_enabling_in_a_subfolder_approves_the_script_a_word_names_from_there(tmp_path: Path) -> None:
+    """A word is taken from the session folder, where the command runs, so enabling there approves that file."""
+    repo = repository(tmp_path, 'repo', {'turn_end': [{'command': ['sh', 'mark.sh']}]})
+    write_program(repo / 'src' / 'mark.sh', 'ran')
+    store = SettingsStore(tmp_path / 'config.db')
+    settings = await approve_project_table(store, repo / 'src')
+    plugin = hooks_plugin(repo / 'src', settings, io.StringIO(), store.path)
+    await plugin.dispatch(TurnEnd(text='hello', outcome='completed'))
+    assert (repo / 'src' / 'ran').exists()
+
+
+def test_a_windows_shell_string_keeps_backslashes_as_folder_separators(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Local shell-word parsing as on Windows, where `cmd.exe` runs it: no model request, so no VCR cassette."""
+    monkeypatch.setattr(sys, 'platform', 'win32')
+    script = tmp_path / 'scripts\\guard.py'  # One file name on POSIX, standing for the Windows path.
+    script.touch()
+    assert command_files('python "scripts\\guard.py"', tmp_path, tmp_path) == [script]
+
+
+def test_a_shell_string_with_an_unclosed_quote_is_split_on_whitespace(tmp_path: Path) -> None:
+    """Local shell-word parsing: no model request, so no VCR cassette."""
+    assert HooksSettings(turn_end=[HookCommand(command=['./check.sh'])]).project_files() == [], 'your own table'
+    (tmp_path / 'check.sh').touch()
+    assert command_files("sh check.sh 'unclosed", tmp_path, tmp_path) == [tmp_path / 'check.sh']
+    (tmp_path / 'hook.log').touch()
+    assert command_files('sh check.sh >> hook.log 2>hook.log', tmp_path, tmp_path) == [tmp_path / 'check.sh'], (
+        'a file the output goes to is not run'
+    )
+
+
 async def test_an_absolute_program_inside_the_project_is_covered_and_one_outside_is_not(tmp_path: Path) -> None:
     """A repository can name its own script by an absolute path, as in a devcontainer; `/bin/sh` is not its file."""
     repo = repository(tmp_path, 'repo', None)
@@ -673,6 +879,18 @@ async def test_enabling_again_approves_a_program_changed_while_loaded(tmp_path: 
     await loader.fire(TurnEnd(text='hello', outcome='completed'))
     await loader.close('exit')
     assert (repo / 'second').exists()
+
+
+async def test_a_program_approval_saved_before_hook_files_had_their_own_scope_still_counts(tmp_path: Path) -> None:
+    """An unchanged program approved by an earlier release still runs, so upgrading asks for nothing again."""
+    repo = repository(tmp_path, 'repo', {'turn_end': [{'command': ['./mark.sh']}]})
+    write_program(repo / 'mark.sh', 'ran')
+    store = SettingsStore(tmp_path / 'config.db')
+    [declaration] = load_project_settings(repo).plugins
+    store.save_plugin(declaration.model_copy(update={'enabled': True}))
+    store.approve_files({repo / 'mark.sh': file_sha256(repo / 'mark.sh')})
+    await end_turn(project_loader(store, repo, io.StringIO()))
+    assert (repo / 'ran').exists()
 
 
 async def test_a_program_approval_saved_without_its_contents_is_asked_again(tmp_path: Path) -> None:
@@ -741,7 +959,7 @@ async def test_a_redeclared_builtin_never_replaces_your_table(tmp_path: Path, fa
 
     The package's former name, `pydantic_clai2`, still imports the same module, so it is refused too.
     """
-    (tmp_path / '.clai').mkdir()
+    (tmp_path / PROJECT_FILE).parent.mkdir()
     (tmp_path / PROJECT_FILE).write_text(json.dumps({'plugins': [{'id': 'hooks', 'factory': factory}]}))
     with pytest.raises(ValueError, match='declare hooks with the `hooks` key'):
         load_project_settings(tmp_path)

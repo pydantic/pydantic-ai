@@ -28,7 +28,7 @@ from pydantic_ai_pax.builtin_plugins import notion
 from pydantic_ai_pax.commands import Commands
 from pydantic_ai_pax.config import api_keys
 from pydantic_ai_pax.config.api_keys import KeyReference
-from pydantic_ai_pax.config.credential_store import load_codex_credentials, save_codex_credentials
+from pydantic_ai_pax.config.credential_store import load_credentials, save_credentials
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.mcp import OAuthSignIn, SignIn as MCPSignIn, TokenStore, http_client
 from pydantic_ai_pax.plugins import PluginHost, SessionStart, load_plugin
@@ -106,7 +106,7 @@ class Shell:
             store=self.store,
             console=Console(file=self.output, width=200, force_terminal=True, color_system=None),
             commands=self.commands,
-            session_start=lambda: SessionStart(agent=Agent(TestModel()), settings=self.store.load()),
+            session_start=lambda: SessionStart(agent=Agent(TestModel())),
             builtin=(declaration,),
         )
 
@@ -187,7 +187,7 @@ async def test_enable_opens_the_menu_and_every_option_saves_immediately(
     shown = script(
         monkeypatch,
         lists=[pick('key'), pick('auth'), pick('read_only'), pick('include_instructions')],
-        choices=[pick('key'), pick('true'), pick('false')],
+        choices=[pick('key'), pick('false'), pick('false')],
         texts=[typed(' ntn-new ')],
     )
     shell = Shell(tmp_path)
@@ -203,11 +203,11 @@ async def test_enable_opens_the_menu_and_every_option_saves_immediately(
     )
     assert shown.opened == ['list', 'text', 'list', 'choice', 'list', 'choice', 'list', 'choice', 'list']
     assert api_keys.load_keys()['NOTION_API_KEY'].get_secret_value() == 'ntn-new'
-    assert load_codex_credentials(account='notion') == '{"token":{"name":"NOTION_API_KEY"}}'
-    assert shell.saved() == {'auth': 'key', 'read_only': True, 'include_instructions': False}
+    assert load_credentials(account='notion') == '{"token":{"name":"NOTION_API_KEY"}}'
+    assert shell.saved() == {'auth': 'key', 'read_only': False, 'include_instructions': False}
     assert 'ntn-new' not in repr(shell.store.plugins())
     capability = await shell.built()
-    assert (capability.auth, capability.read_only, capability.include_instructions) == ('ntn-new', True, False)
+    assert (capability.auth, capability.read_only, capability.include_instructions) == ('ntn-new', False, False)
 
 
 async def test_reopening_repicks_a_saved_key_and_resets_options_without_reinstalling(
@@ -215,7 +215,7 @@ async def test_reopening_repicks_a_saved_key_and_resets_options_without_reinstal
 ) -> None:
     api_keys.save_key(name='NOTION_API_KEY', value='ntn-first')
     api_keys.save_key(name='TEAM_NOTION', value='ntn-team')
-    shell = Shell(tmp_path, {'read_only': True})
+    shell = Shell(tmp_path, {'read_only': False})
     script(monkeypatch, lists=[pick('key')], choices=[pick('NOTION_API_KEY')])
     await shell.loader.command(['enable', 'notion'])
     assert (await shell.built()).auth == 'ntn-first'
@@ -223,19 +223,19 @@ async def test_reopening_repicks_a_saved_key_and_resets_options_without_reinstal
     assert await shell.loader.command(['configure', 'notion']) == (
         'Notion uses the saved key TEAM_NOTION. Manage it in /keys.\nReset Tools.'
     )
-    assert shell.saved() == {'auth': 'key', 'read_only': False, 'include_instructions': True}
+    assert shell.saved() == {'auth': 'key', 'read_only': True, 'include_instructions': True}
     assert (await shell.built()).auth == 'ntn-team'
     script(monkeypatch, lists=[reset('key')])
     assert (
         await shell.loader.configure('notion')
         == 'Notion no longer uses a saved key and uses the browser sign-in. The key itself stays in /keys.'
     )
-    assert shell.saved() == {'auth': 'oauth', 'read_only': False, 'include_instructions': True}
+    assert shell.saved() == {'auth': 'oauth', 'read_only': True, 'include_instructions': True}
     assert await shell.capability() is None, 'without a key or a sign-in, the run gets no Notion tools'
     assert set(api_keys.load_keys()) == {'NOTION_API_KEY', 'TEAM_NOTION'}
 
 
-async def test_a_chosen_key_is_resolved_each_run_and_fails_closed(tmp_path: Path) -> None:
+async def test_a_chosen_key_is_resolved_each_run_and_fails_closed(tmp_path: Path, store: SettingsStore) -> None:
     api_keys.save_key(name='NOTION_API_KEY', value='ntn-first')
     notion.select_key(KeyReference(name='NOTION_API_KEY'))
     shell = Shell(tmp_path, {'auth': 'key'})
@@ -243,9 +243,9 @@ async def test_a_chosen_key_is_resolved_each_run_and_fails_closed(tmp_path: Path
     assert (await shell.built()).auth == 'ntn-first'
     api_keys.save_key(name='NOTION_API_KEY', value='ntn-second')
     assert (await shell.built()).auth == 'ntn-second', 'replacing the key in /keys reaches every consumer'
-    assert api_keys.key_users(name='NOTION_API_KEY') == ['notion']
+    assert api_keys.key_users(name='NOTION_API_KEY', store=store) == ['notion']
     with pytest.raises(ValueError, match='used by notion'):
-        api_keys.rename_key(name='NOTION_API_KEY', new_name='OTHER')
+        api_keys.rename_key(name='NOTION_API_KEY', new_name='OTHER', store=store)
     api_keys.delete_key(name='NOTION_API_KEY')
     with pytest.raises(UserError, match='NOTION_API_KEY is missing'):
         await shell.built()
@@ -307,7 +307,7 @@ async def test_entering_a_new_value_asks_before_replacing_a_shared_key(confirm: 
 @pytest.mark.parametrize('entry', [Back(), Type(text='   ')])
 async def test_cancelled_or_blank_entry_changes_nothing(entry: Answer) -> None:
     assert (await act(settings_menu(), 'key', [entry]))[0] == []
-    assert load_codex_credentials(account='notion') is None and api_keys.load_keys() == {}
+    assert load_credentials(account='notion') is None and api_keys.load_keys() == {}
 
 
 async def test_closing_the_terminal_menu_unchanged_says_so(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -392,7 +392,7 @@ async def test_choosing_the_browser_in_the_terminal_menu_signs_in(
     await shell.loader.enable('notion')
     script(monkeypatch, lists=[pick('auth')], choices=[pick('oauth'), UNTIL_CLOSED])
     assert await shell.loader.configure('notion') == 'Saved Sign-in.\nSigned in to Notion.'
-    assert shell.saved() == {'auth': 'oauth', 'read_only': False, 'include_instructions': True}
+    assert shell.saved() == {'auth': 'oauth', 'read_only': True, 'include_instructions': True}
     assert isinstance((await shell.built()).client, Client)
     assert SignIn.attempts == 1
 
@@ -482,14 +482,14 @@ async def test_automatic_saved_by_an_earlier_build_means_the_browser(tmp_path: P
 
 
 async def test_invalid_selection_fails_closed_and_the_menu_offers_a_new_choice(tmp_path: Path) -> None:
-    save_codex_credentials(account='notion', value='{"token": "ntn-inline"}')
+    save_credentials(account='notion', value='{"token": "ntn-inline"}')
     shell = Shell(tmp_path, {'auth': 'key'})
     await shell.loader.enable('notion')
-    with pytest.raises(UserError, match='selection is invalid'):
+    with pytest.raises(UserError, match='key choice is invalid'):
         await shell.built()
     assert shell.output.getvalue() == '', 'the run reports the invalid selection instead'
     menu = source(auth='key')
-    assert [menu.current(row) for row in menu.rows()] == ['(invalid; choose again)', 'key', 'false', 'true']
+    assert [menu.current(row) for row in menu.rows()] == ['(invalid; choose again)', 'key', 'true', 'true']
 
 
 def test_menu_validates_like_saving_would() -> None:
@@ -518,7 +518,7 @@ async def test_settings_cannot_hold_a_secret_or_unknown_options(tmp_path: Path, 
 async def test_plugins_menu_enabling_opens_the_settings_menu(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     await store_sign_in()
     shell = Shell(tmp_path)
-    script(monkeypatch, lists=[pick('read_only')], choices=[pick('true')])
+    script(monkeypatch, lists=[pick('read_only')], choices=[pick('false')])
     notices: list[str | None] = []
 
     def run(menu: PluginMenu[None]) -> MenuResult:
@@ -535,7 +535,7 @@ async def test_plugins_menu_enabling_opens_the_settings_menu(tmp_path: Path, mon
 
     assert await open_plugins_menu(shell.loader, run=run) == 'Saved Tools.'
     assert notices == [None, 'Saved Tools.']
-    assert (await shell.built()).read_only
+    assert not (await shell.built()).read_only
 
 
 async def test_configure_needs_a_loaded_plugin_with_a_menu(tmp_path: Path) -> None:
@@ -584,3 +584,9 @@ async def test_logout_forgets_the_sign_in_and_the_choice(
 class Redraw:
     def replace_items(self, items: object) -> None:
         pass
+
+
+def test_tools_default_to_read_only() -> None:
+    """Not a VCR test: it pins a local settings default and the menu row that shows it."""
+    assert notion.NotionSettings().read_only
+    assert [row.default for row in source().rows() if row.key == 'read_only'] == ['true']

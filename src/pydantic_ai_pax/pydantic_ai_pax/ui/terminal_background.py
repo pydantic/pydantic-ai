@@ -5,6 +5,7 @@ import re
 import select
 import sys
 import time
+from typing import NamedTuple
 
 from prompt_toolkit.application.current import get_app_session
 from prompt_toolkit.input.typeahead import store_typeahead
@@ -29,9 +30,20 @@ _TIMEOUT = 0.5
 """How long to wait for a terminal that answers neither query, such as one behind a slow SSH link."""
 
 
-def terminal_background() -> str | None:
-    """The background as `#RRGGBB`: what the terminal reports, else what `COLORFGBG` says, else `None` (unknown)."""
-    return _reported() or _from_colorfgbg(os.getenv('COLORFGBG', ''))
+class TerminalBackground(NamedTuple):
+    """The terminal's background, and whether the terminal itself said so."""
+
+    colour: str | None
+    """`#RRGGBB`, or `None` when unknown."""
+    reported: bool
+    """Whether `colour` is the terminal's OSC 11 answer, not a guess from `COLORFGBG`, which says only light or dark."""
+
+
+def terminal_background() -> TerminalBackground:
+    """The background: what the terminal reports, else what `COLORFGBG` says, else unknown."""
+    if (reported := _reported()) is not None:
+        return TerminalBackground(colour=reported, reported=True)
+    return TerminalBackground(colour=_from_colorfgbg(os.getenv('COLORFGBG', '')), reported=False)
 
 
 def _reported() -> str | None:
@@ -59,26 +71,32 @@ def _on_a_terminal() -> bool:
 
 
 def _read(*, query: bytes, timeout: float) -> bytes:
-    """Send `query`, then read stdin until the device attributes reply or `timeout`; typed keys go to the prompt."""
-    saved = termios.tcgetattr(0)
-    modes = termios.tcgetattr(0)
-    modes[3] &= ~(termios.ICANON | termios.ECHO)  # The reply is read as it comes, and is not echoed.
-    modes[0] &= ~termios.ICRNL  # Enter typed meanwhile stays Enter for the prompt, not Ctrl+J.
-    termios.tcsetattr(0, termios.TCSANOW, modes)
+    """Send `query`, then read stdin until the device attributes reply or `timeout`; typed keys go to the prompt.
+
+    A terminal that hangs up meanwhile (`EIO`) answers nothing.
+    """
+    received = b''
     try:
-        os.write(1, query)
-        received = b''
-        deadline = time.monotonic() + timeout
-        while (
-            not _ATTRIBUTES_REPLY.search(received)
-            and select.select([0], [], [], max(0, deadline - time.monotonic()))[0]
-            and (chunk := os.read(0, 1024))  # Empty once the terminal is gone.
-        ):
-            received += chunk
-            if timeout and time.monotonic() >= deadline:  # A paste does not extend the wait; a drain reads all.
-                break
-    finally:
-        termios.tcsetattr(0, termios.TCSANOW, saved)  # Not `TCSAFLUSH`, which would drop keys typed meanwhile.
+        saved = termios.tcgetattr(0)
+        modes = termios.tcgetattr(0)
+        modes[3] &= ~(termios.ICANON | termios.ECHO)  # The reply is read as it comes, and is not echoed.
+        modes[0] &= ~termios.ICRNL  # Enter typed meanwhile stays Enter for the prompt, not Ctrl+J.
+        termios.tcsetattr(0, termios.TCSANOW, modes)
+        try:
+            os.write(1, query)
+            deadline = time.monotonic() + timeout
+            while (
+                not _ATTRIBUTES_REPLY.search(received)
+                and select.select([0], [], [], max(0, deadline - time.monotonic()))[0]
+                and (chunk := os.read(0, 1024))  # Empty once the terminal is gone.
+            ):
+                received += chunk
+                if timeout and time.monotonic() >= deadline:  # A paste does not extend the wait; a drain reads all.
+                    break
+        finally:
+            termios.tcsetattr(0, termios.TCSANOW, saved)  # Not `TCSAFLUSH`, which would drop keys typed meanwhile.
+    except (OSError, termios.error):
+        return b''
     if typed := _ATTRIBUTES_REPLY.sub(b'', _ANY_BACKGROUND_REPLY.sub(b'', received)):
         _keep_for_the_prompt(typed)
     return received

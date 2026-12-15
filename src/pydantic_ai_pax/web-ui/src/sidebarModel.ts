@@ -132,7 +132,7 @@ export interface Seen {
   sessions: Record<string, string>
 }
 
-const SEEN_KEY = 'clai-sidebar-seen'
+const SEEN_KEY = 'pax-sidebar-seen'
 const SEEN_LIMIT = 1000
 
 export function loadSeen(): Seen {
