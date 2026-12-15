@@ -271,6 +271,40 @@ print(result.output)
 #> The capital of France is Paris.
 ```
 
+## Sarvam AI
+
+Go to [Sarvam AI](https://dashboard.sarvam.ai/) and create an API key.
+
+Sarvam serves an OpenAI-compatible Chat Completions API, so it works with [`OpenAIProvider`][pydantic_ai.providers.openai.OpenAIProvider]. It authenticates with an `api-subscription-key` header instead of `Authorization`, so the example passes an `httpx` client that sets it.
+
+```python
+import os
+
+import httpx
+from pydantic_ai import Agent
+from pydantic_ai.models.openai import OpenAIChatModel
+from pydantic_ai.providers.openai import OpenAIProvider
+
+provider = OpenAIProvider(
+    base_url='https://api.sarvam.ai/v1',
+    # The OpenAI client requires a non-empty key; Sarvam ignores this one and
+    # reads the real credential from the header below.
+    api_key='unused',
+    http_client=httpx.AsyncClient(
+        headers={'api-subscription-key': os.environ['SARVAM_API_KEY']}
+    ),
+)
+
+model = OpenAIChatModel('sarvam-105b', provider=provider)
+agent = Agent(model)
+
+result = agent.run_sync('Translate to Malayalam: Thank you for your help.')
+print(result.output)
+#> നിങ്ങളുടെ സഹായത്തിന് നന്ദി.
+```
+
+`sarvam-105b` and `sarvam-105b-conversations` are served on `/v1`. Sarvam's open-weight models (GLM, Gemma, DeepSeek, Qwen) are served on `/v2`, so point `base_url` at `https://api.sarvam.ai/v2` to reach them.
+
 ## SambaNova
 
 To use [SambaNova Cloud](https://cloud.sambanova.ai/), you need to obtain an API key from the [SambaNova Cloud dashboard](https://cloud.sambanova.ai/dashboard).
