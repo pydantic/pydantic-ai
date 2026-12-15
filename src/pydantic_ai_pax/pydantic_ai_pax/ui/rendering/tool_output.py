@@ -37,6 +37,15 @@ def color_system(console: Console) -> ColorSystemName | None:
     return name if name in ('standard', '256', 'truecolor', 'windows') else None
 
 
+def render_to_ansi(
+    draw: Callable[[Console], object], *, width: int, colors: ColorSystemName | None, height: int | None = None
+) -> str:
+    """What `draw` prints to an off-screen terminal console at `width`, in `colors`."""
+    output = io.StringIO()
+    draw(Console(file=output, force_terminal=True, color_system=colors, width=width, height=height))
+    return output.getvalue()
+
+
 def terminal_text(text: str, *, keep: str = '\n\t') -> str:
     """Make untrusted control characters inert before terminal rendering, except those in `keep`."""
     return ''.join(char if char.isprintable() or char in keep else f'\\x{ord(char):02x}' for char in text)
@@ -101,9 +110,7 @@ def _shell_header_ansi(*, source: str, width: int, colors: ColorSystemName | Non
 
     `colors` must be the stream console's colour system; see `render_markdown`.
     """
-    output = io.StringIO()
-    _print_shell_header(Console(file=output, force_terminal=True, color_system=colors, width=width), source)
-    return output.getvalue()
+    return render_to_ansi(lambda console: _print_shell_header(console, source), width=width, colors=colors)
 
 
 def _print_shell_header(console: Console, command: str) -> None:
@@ -154,6 +161,24 @@ def shell_text(text: str, decoder: AnsiDecoder) -> Text:
     parts = _SGR.split(text)
     safe = ''.join(part if index % 2 else terminal_text(part) for index, part in enumerate(parts))
     return decoder.decode_line(safe)
+
+
+def print_expanded_shell(console: Console, output: str, *, limit: int | None = None) -> None:
+    """Print shell `output` indented under its row, then how many lines past `limit` were left out."""
+    lines = output.removesuffix('\n').split('\n')
+    decoder = AnsiDecoder()
+    muted = theme.color(theme.MUTED)
+    for line in lines[:limit]:
+        # Printed whole: the transcript wraps it, so a wrapped URL still opens in full.
+        console.print(
+            Text('    ') + shell_text(line.removesuffix('\r'), decoder),
+            style=muted,
+            no_wrap=True,
+            overflow='ignore',
+            crop=False,
+        )
+    if limit is not None and len(lines) > limit:
+        console.print(Text(f'    … +{len(lines) - limit} more lines', style=muted), no_wrap=True)
 
 
 EXPAND_HINT = 'ctrl+o to expand'
@@ -219,21 +244,13 @@ def _row_ansi(
 
     `colors` must be the stream console's colour system; see `render_markdown`.
     """
-    output = io.StringIO()
-    console = Console(file=output, force_terminal=True, color_system=colors, width=width)
-    draw(console, hint=not expanded and bool(source))
-    if expanded and source:
-        decoder = AnsiDecoder()
-        for line in source.removesuffix('\n').split('\n'):
-            # Printed whole: the transcript wraps it, so a wrapped URL still opens in full.
-            console.print(
-                Text('    ') + shell_text(line.removesuffix('\r'), decoder),
-                style=theme.color(theme.MUTED),
-                no_wrap=True,
-                overflow='ignore',
-                crop=False,
-            )
-    return output.getvalue()
+
+    def draw_row(console: Console) -> None:
+        draw(console, hint=not expanded and bool(source))
+        if expanded and source:
+            print_expanded_shell(console, source)
+
+    return render_to_ansi(draw_row, width=width, colors=colors)
 
 
 class DisplayArgs(BaseModel):
