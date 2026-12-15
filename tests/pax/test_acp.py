@@ -37,6 +37,8 @@ from pydantic_ai_pax.config.project_settings import load_project_settings
 from pydantic_ai_pax.config.settings_store import SettingsStore, StoredAccount, file_sha256
 from pydantic_ai_pax.models import SignInCancelled
 from pydantic_ai_pax.models.resolver import ModelResolver
+from pydantic_ai_pax.plugins import SessionEndReason
+from pydantic_ai_pax.plugins.loader import SessionPlugins
 from pydantic_ai_pax.plugins.process_plugins import LiveRuntime, handled_session
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.conftest import IsStr
@@ -1171,6 +1173,32 @@ async def test_v2_resume_during_a_turn_keeps_its_resources_until_the_next_turn(
             await conn.resume_session(session_id=session.session_id, cwd=str(workspace))
             assert [(model.entered, model.open) for model in built] == [(1, 0), (1, 1)]
     assert [(model.entered, model.open) for model in built] == [(1, 0), (1, 0)]
+
+
+async def test_v2_resumes_without_a_prompt_close_the_resources_they_replace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Resources no prompt ran on close at the next resume, so repeated resumes hold none back.
+
+    Not a VCR test: no model request is made.
+    """
+    closed: list[SessionEndReason] = []
+    close = SessionPlugins.close
+
+    async def counting_close(self: SessionPlugins[None], reason: SessionEndReason) -> None:
+        closed.append(reason)
+        await close(self, reason)
+
+    monkeypatch.setattr(SessionPlugins, 'close', counting_close)
+    store = SettingsStore(tmp_path / 'config.db')
+    async with open_acp_router(workspace=tmp_path, model='test', store=store, usage_limits=UsageLimits()) as router:
+        async with wire_router_v2(router) as (conn, _client):
+            await conn.initialize(protocol_version=2, info=v2_schema.Implementation(name='zed', version='1.0.0'))
+            session = await conn.new_session(cwd=str(tmp_path))
+            for _ in range(3):
+                await conn.resume_session(session_id=session.session_id, cwd=str(tmp_path))
+            assert closed == ['exit'] * 3
+    assert closed == ['exit'] * 4
 
 
 async def test_acp_resolves_plugin_model_provider_and_saved_model_settings(tmp_path: Path) -> None:

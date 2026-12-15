@@ -512,6 +512,8 @@ class _SessionResources:
     loader: SessionPlugins[None]
     stack: AsyncExitStack
     models: AsyncExitStack = field(default_factory=AsyncExitStack)
+    prompted: bool = False
+    """Whether a prompt was dispatched on these resources, so a turn may still run on them."""
 
     async def close(self, reason: SessionEndReason) -> None:
         """Plugins can still resolve models during session teardown."""
@@ -527,15 +529,24 @@ class _RetiredResources:
 
     by_session: dict[str, list[_SessionResources]] = field(default_factory=dict[str, list[_SessionResources]])
 
-    def retire(
+    async def retire(
         self,
         session: ACPSession | ACPv2Session,
         sessions: dict[str, tuple[StockAgent[None, str], _SessionResources, _PreviewTarget | None]],
     ) -> bool:
-        """Hold a v2 session's current resources until its next run; `False` when there is nothing to hold."""
+        """Replace a v2 session's current resources, holding them until its next run if a prompt ran on them.
+
+        Ones no prompt ran on close now, so repeated resumes hold back at most one generation per prompt.
+        `False` when there is nothing to replace.
+        """
         if not isinstance(session, ACPv2Session) or (entry := sessions.pop(session.session_id, None)) is None:
             return False
-        self.by_session.setdefault(session.session_id, []).append(entry[1])
+        resources = entry[1]
+        if resources.prompted:
+            self.by_session.setdefault(session.session_id, []).append(resources)
+        else:
+            with CancelScope(shield=True):
+                await resources.close('exit')
         return True
 
     def releasing(self, config: ACPSessionConfig[None], session: ACPSession | ACPv2Session) -> ACPSessionConfig[None]:
@@ -672,6 +683,7 @@ def _lookup_session(
     if entry is None:
         # Same -32002 harness's adapter raises for an unknown session; its helper is private.
         raise acp.RequestError(-32002, 'Resource not found', {'sessionId': session_id})
+    entry[1].prompted = True
     return entry[0], entry[1].loader.live_session, entry[2]
 
 
@@ -815,7 +827,7 @@ async def open_acp_router(
                 await resources.close('exit')
 
     async def build_session(session: ACPSession | ACPv2Session) -> ACPSessionConfig[None]:
-        if not retired.retire(session, sessions):
+        if not await retired.retire(session, sessions):
             await close_session(session.session_id)
         session_agent, resources, config, preview_target = await _open_session_agent(
             session,
