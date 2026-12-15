@@ -13,7 +13,8 @@ from typing import TYPE_CHECKING, ClassVar, Generic, Literal, Never, Protocol, S
 from uuid import uuid4
 
 from anyio import to_thread
-from pydantic import BaseModel, ConfigDict, JsonValue, TypeAdapter, ValidationError
+from pydantic import AliasChoices, BaseModel, ConfigDict, JsonValue, TypeAdapter, ValidationError
+from pydantic.fields import FieldInfo
 from rich.console import Console, RenderableType
 from termflow.tui.completion import CompleteEvent, Completion, Document
 from typing_extensions import TypeVar as DefaultTypeVar, deprecated, get_original_bases
@@ -1695,9 +1696,17 @@ def _as_model(argument: object) -> type[BaseModel] | None:
     return argument if isinstance(argument, type) and issubclass(argument, BaseModel) else None
 
 
+def _alias_choices(info: FieldInfo) -> list[str]:
+    """A field's plain-string `AliasChoices`, such as a renamed setting's old saved key."""
+    choices = info.validation_alias.choices if isinstance(info.validation_alias, AliasChoices) else []
+    return [choice for choice in choices if isinstance(choice, str)]
+
+
 def _validate_requires(model: type[BaseModel], requires: Mapping[str, Iterable[str]]) -> Requirements:
     declared = declared_requirements(requires)
-    known = {name for key, info in model.model_fields.items() for name in (key, info.alias) if name}
+    known = {
+        name for key, info in model.model_fields.items() for name in (key, info.alias, *_alias_choices(info)) if name
+    }
     unknown = declared.keys() - known
     if unknown:
         raise ValueError(f'{model.__name__} has no setting {", ".join(sorted(unknown))} to require features for.')
