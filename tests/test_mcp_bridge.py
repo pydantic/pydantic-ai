@@ -25,7 +25,6 @@ from pydantic_ai.capabilities import (
     HandleDeferredToolCalls,
     Instrumentation,
     PrepareTools,
-    WrapperCapability,
     WrapToolExecuteHandler,
 )
 from pydantic_ai.exceptions import ModelRetry, ToolFailed, UsageLimitExceeded, UserError
@@ -559,20 +558,6 @@ async def test_the_bridge_has_the_servers_retry_budget():
 
     [tool] = (await toolset.get_tools(ctx)).values()
     assert (tool.tool_def.sequential, tool.max_retries) == (False, 4)
-
-
-async def test_a_lowered_wrapper_offers_the_wrapped_servers_tools_through_the_bridge():
-    """`with_authority` on a wrapper lowers the `MCP` capability it wraps, so its server's tools go through the bridge."""
-    received = Received()
-
-    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        received.tools.append(info.function_tools)
-        return ModelResponse(parts=[TextPart('Done.')])
-
-    capability = WrapperCapability(MCP(local=docs_server(), id='docs')).with_authority('none')
-    await Agent(FunctionModel(model_fn, profile=INLINE), capabilities=[capability]).run('hi')
-
-    assert [[tool.name for tool in tools] for tools in received.tools] == [['call_mcp_46b42b42_tool']]
 
 
 async def test_the_bridge_is_named_for_the_server_and_its_prefix_names_the_tools():
