@@ -2659,6 +2659,7 @@ async def test_resuming_a_session_saved_before_imported_parts_sends_its_context_
     old_summary = codex('Summary so far', 'compaction_summary')
     own = imported_context('The user ran /sandbox.', source='clai', kind='sandbox', at=at)
     tagged = UserPromptPart([TextContent('Fix it', metadata={'origin': 'my-plugin'})])
+    noted = UserPromptPart([TextContent('Also this', metadata='a note')])
     legacy: list[ModelMessage] = [
         ModelRequest(
             parts=[
@@ -2667,6 +2668,7 @@ async def test_resuming_a_session_saved_before_imported_parts_sends_its_context_
                 claude('Contents', 'file'),
                 claude('Base directory for this skill: /s', 'meta', [image]),
                 claude('<task-notification>done</task-notification>', 'queued_command:task-notification'),
+                noted,
                 tagged,
             ]
         ),
@@ -2707,6 +2709,7 @@ async def test_resuming_a_session_saved_before_imported_parts_sends_its_context_
         ('ClaudeCodeSkillPart', 'meta'),
         ('ClaudeCodeTaskNotificationPart', 'queued_command:task-notification'),
         ('UserPromptPart', None),
+        ('UserPromptPart', None),
         ('CodexEnvironmentPart', 'environment_context'),
         ('CodexDeveloperPart', 'developer'),
         ('CodexDeveloperPart', 'compaction_retained:developer'),
@@ -2728,7 +2731,7 @@ async def test_resuming_a_session_saved_before_imported_parts_sends_its_context_
     assert skill.model_content() == ['Base directory for this skill: /s', image]
     assert kept.model_content() == ['Kept', image]
     # What the user typed, an old summary, and Pax's own context stay as they were saved.
-    assert first.parts[-1] == tagged and second.parts[6:9] == [typed_before_compaction, old_summary, own]
+    assert first.parts[-2:] == [noted, tagged] and second.parts[6:9] == [typed_before_compaction, old_summary, own]
     # The model receives the harness's context framed as data, and the rest as it was.
     await session.prompt('Continue')
     sent = [part for message in received if isinstance(message, ModelRequest) for part in message.parts]
