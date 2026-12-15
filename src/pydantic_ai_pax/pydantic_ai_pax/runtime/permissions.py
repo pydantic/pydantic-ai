@@ -153,7 +153,7 @@ def protected_paths(store: SettingsStore | None = None) -> tuple[str, ...]:
     folder = config_dir()
     directories = [folder.with_name(DIRECTORY_NAME), folder.with_name(LEGACY_DIRECTORY_NAME)]
     if store is not None:
-        directories += [store.plugins_dir, store.typed_path.parent / 'plugins']
+        directories += [store.plugins_dir, store.typed_plugins_dir]
     # Git reads these too: `core.hooksPath` set in one points every repository's hooks at any folder.
     directories += [Path.home() / '.gitconfig', folder.parent / 'git' / 'config']
     # So an agent can't hide its own process from `pax sessions` with a plain `rm`.

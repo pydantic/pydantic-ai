@@ -537,8 +537,14 @@ def _resolve_paths(args: argparse.Namespace) -> None:
     relaunched_as_typed = os.environ.pop(_RELAUNCH_DATABASE_AS_TYPED, None)
     if args.database is not None:
         # Before `--worktree` changes directory, so a restart after `/update` reopens the same database.
-        args.database_as_typed = Path(relaunched_as_typed) if relaunched_as_typed else args.database.absolute()
-        args.database = args.database.resolve()
+        resolved = args.database.resolve()
+        # `abspath` drops `..`, as the paths of a command are normalized; an `/update` handover counts only when it
+        # names the database being opened, as a value loaded from a dotenv file must not replace the typed spelling.
+        handed = Path(relaunched_as_typed) if relaunched_as_typed else None
+        args.database_as_typed = (
+            handed if handed and handed.resolve() == resolved else Path(os.path.abspath(args.database))
+        )
+        args.database = resolved
     if args.token_file is not None:
         args.token_file = args.token_file.resolve()  # Also before `--worktree` changes directory.
     if args.agent is not None:

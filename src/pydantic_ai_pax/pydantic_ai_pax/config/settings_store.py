@@ -644,6 +644,11 @@ class SettingsStore:
         """Folder scanned for drop-in plugins, next to the settings database."""
         return self.path.parent / 'plugins'
 
+    @property
+    def typed_plugins_dir(self) -> Path:
+        """`plugins_dir` as `typed_path` spells it."""
+        return self.typed_path.parent / 'plugins'
+
 
 def _declared_plugin_id(connection: sqlite3.Connection, plugin_id: str) -> str:
     """The row `plugins()` reads for a plugin: its current ID over the legacy alias new rows are stored under."""
