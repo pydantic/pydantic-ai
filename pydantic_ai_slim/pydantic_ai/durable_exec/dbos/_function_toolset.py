@@ -11,7 +11,6 @@ from dbos._error import DBOSPatchNondeterminismError
 from pydantic_ai.durable_exec._base import (
     CHILD_WORKFLOW_USAGE_PATCH,
     REFUSE_OUTPUT_WHILE_PENDING_PATCH,
-    WRAPPER_RELAYS_LOWERED_INSTRUCTIONS_PATCH,
 )
 from pydantic_ai.durable_exec._toolset import holds_tool_instance_defaults, listing_tools_before_tool_instance_defaults
 from pydantic_ai.tools import AgentDepsT, RunContext
@@ -171,11 +170,3 @@ async def refuses_output_while_pending(*, in_tool: bool) -> bool:
     if in_tool:
         return _refuses_output_while_pending_patched.get(workflow_context()) is True
     return await patch_taken(REFUSE_OUTPUT_WHILE_PENDING_PATCH)
-
-
-async def relays_wrapped_lowered_instructions() -> bool:
-    """Whether a wrapper states the lowered capabilities it wraps in this workflow execution, probing the marker the first time.
-
-    Probed before a model request, when no step of the run runs alongside it.
-    """
-    return await patch_taken(WRAPPER_RELAYS_LOWERED_INSTRUCTIONS_PATCH)

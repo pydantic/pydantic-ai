@@ -631,15 +631,6 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         """
         return True
 
-    async def _relays_wrapped_lowered_instructions(self, ctx: RunContext[AgentDepsT]) -> bool:
-        """Whether a wrapper below operator authority states the lowered capabilities inside what it wraps as their own blocks.
-
-        Asked only when a wrapper the tree holds would otherwise leave them out, as one did before it relayed them,
-        when they were lowered on their own rather than by the wrapper's `with_authority`. A durability capability
-        answers `False` for a run its engine recorded before, so the run replays as recorded.
-        """
-        return True
-
     @property
     def has_wrap_run_event_stream(self) -> bool:
         """Whether this capability (or any sub-capability) overrides wrap_run_event_stream."""
@@ -770,7 +761,7 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         history as one block at its authority (see `LoweredInstructions`). A deferred capability's instructions are
         delivered when it's loaded instead. Without `wrappers_relay`, a wrapper below operator authority that wasn't
         lowered by its own `with_authority` leaves the lowered capabilities inside what it wraps out, as it did
-        before it relayed them (see `_relays_wrapped_lowered_instructions`).
+        before it relayed them (see `WRAPPER_RELAYS_LOWERED_INSTRUCTIONS_PATCH`).
         """
         if self.defer_loading is True or self._effective_authority == 'operator':
             return []

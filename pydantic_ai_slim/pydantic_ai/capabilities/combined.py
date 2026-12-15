@@ -332,12 +332,6 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
                 return False
         return True
 
-    async def _relays_wrapped_lowered_instructions(self, ctx: RunContext[AgentDepsT]) -> bool:
-        for capability in self._dispatch:
-            if not await capability._relays_wrapped_lowered_instructions(ctx):
-                return False
-        return True
-
     @property
     def _can_supply_model(self) -> bool:
         return any(c.defer_loading is not True and c._can_supply_model for c in self._dispatch)

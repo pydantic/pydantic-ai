@@ -211,10 +211,8 @@ try:
     )
 
     import pydantic_ai.durable_exec.temporal._toolset as temporal_toolset
-    from pydantic_ai.durable_exec._base import (
-        MODEL_RESPONSE_STREAM_EVENT_TYPES,
-        WRAPPER_RELAYS_LOWERED_INSTRUCTIONS_PATCH,
-    )
+    from pydantic_ai.durable_exec._base import MODEL_RESPONSE_STREAM_EVENT_TYPES
+    from pydantic_ai.durable_exec._patches import WRAPPER_RELAYS_LOWERED_INSTRUCTIONS_PATCH
     from pydantic_ai.durable_exec._toolset import unwrap_tool_call_result
     from pydantic_ai.durable_exec.temporal import (
         AgentPlugin,

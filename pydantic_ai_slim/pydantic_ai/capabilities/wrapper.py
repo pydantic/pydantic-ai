@@ -255,9 +255,6 @@ class WrapperCapability(AbstractCapability[AgentDepsT]):
     async def _refuses_output_while_pending(self, ctx: RunContext[AgentDepsT]) -> bool:
         return await self.wrapped._refuses_output_while_pending(ctx)
 
-    async def _relays_wrapped_lowered_instructions(self, ctx: RunContext[AgentDepsT]) -> bool:
-        return await self.wrapped._relays_wrapped_lowered_instructions(ctx)
-
     @property
     def has_wrap_run_event_stream(self) -> bool:
         return (

@@ -63,7 +63,6 @@ from ._function_toolset import (
     patch_wrapped_capability_operations,
     patched_replay_stable_workspace_token,
     refuses_output_while_pending,
-    relays_wrapped_lowered_instructions,
     rolls_up_child_workflow_usage,
 )
 from ._operation_backend import DBOSBoundOperation, DBOSOperationBackend, DBOSOperationConfig
@@ -292,9 +291,6 @@ class DBOSDurability(BaseDurabilityCapability[AgentDepsT]):
 
     async def _refuses_output_while_pending(self, ctx: RunContext[AgentDepsT]) -> bool:
         return not self.in_durable_context or await refuses_output_while_pending(in_tool=ctx.tool_call_id is not None)
-
-    async def _relays_wrapped_lowered_instructions(self, ctx: RunContext[AgentDepsT]) -> bool:
-        return not self.in_durable_context or await relays_wrapped_lowered_instructions()
 
     async def _patched(self, patch_id: str) -> bool:
         # `RunDurability._patched` only asks from workflow code. `DBOS.patch_async` looks at the step position the

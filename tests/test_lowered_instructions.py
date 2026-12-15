@@ -23,6 +23,7 @@ import pytest
 from pydantic import TypeAdapter, ValidationError
 
 from pydantic_ai import Agent, RunContext
+from pydantic_ai._run_durability import RunDurability
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
 from pydantic_ai.capabilities import (
     AbstractCapability,
@@ -35,6 +36,7 @@ from pydantic_ai.capabilities import (
     PrefixTools,
     WrapperCapability,
 )
+from pydantic_ai.durable_exec._patches import WRAPPER_RELAYS_LOWERED_INSTRUCTIONS_PATCH
 from pydantic_ai.exceptions import ModelAPIError, UserError
 from pydantic_ai.messages import (
     AgentInstructionSource,
@@ -1018,29 +1020,29 @@ async def test_a_wrapper_relays_a_wrapped_containers_lowered_instructions(
     ]
 
 
-class _RecordedBeforeTheRelay(AbstractCapability[None]):
-    """Answers as a durability capability does for a run its engine recorded before a wrapper relayed lowered instructions."""
+class _RecordedBeforeTheRelay:
+    """Stands in for a durable engine replaying a run it recorded before a wrapper relayed lowered instructions."""
 
-    def __init__(self) -> None:
-        self.asked = 0
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.asked: list[str] = []
 
-    async def _relays_wrapped_lowered_instructions(self, ctx: RunContext[None]) -> bool:
-        self.asked += 1
-        return False
+        async def patched(durability: RunDurability, patch_id: str) -> bool:
+            self.asked.append(patch_id)
+            return False
+
+        monkeypatch.setattr(RunDurability, '_patched', patched)
 
 
-async def test_a_run_recorded_before_the_relay_leaves_a_wrapped_containers_lowered_instructions_out():
+async def test_a_run_recorded_before_the_relay_leaves_a_wrapped_containers_lowered_instructions_out(
+    monkeypatch: pytest.MonkeyPatch,
+):
     """A run recorded while the wrapper dropped them replays that way: no blocks, so no toolset `get_instructions`."""
-    recorded_before = _RecordedBeforeTheRelay()
-    received, messages = await _run_with(
-        CombinedCapability[None](
-            [WrapperCapability[None](_children_with_instructions().with_authority('user')), recorded_before]
-        )
-    )
+    recorded_before = _RecordedBeforeTheRelay(monkeypatch)
+    received, messages = await _run_with(WrapperCapability[None](_children_with_instructions().with_authority('user')))
 
     assert received.instructions == ['Be brief.']
     assert statements(messages) == []
-    assert recorded_before.asked == 1
+    assert recorded_before.asked == [WRAPPER_RELAYS_LOWERED_INSTRUCTIONS_PATCH]
 
 
 @pytest.mark.parametrize(
@@ -1060,13 +1062,13 @@ async def test_a_run_recorded_before_the_relay_leaves_a_wrapped_containers_lower
     ],
 )
 async def test_a_run_recorded_before_the_relay_isnt_asked_about_a_wrapper_that_relayed_then_too(
-    capability: Callable[[], AbstractCapability[None]],
+    capability: Callable[[], AbstractCapability[None]], monkeypatch: pytest.MonkeyPatch
 ):
     """A wrapper whose own `with_authority` lowered the tree, or one at operator authority, stated the same then."""
-    recorded_before = _RecordedBeforeTheRelay()
-    _, messages = await _run_with(CombinedCapability[None]([capability(), recorded_before]))
+    recorded_before = _RecordedBeforeTheRelay(monkeypatch)
+    _, messages = await _run_with(capability())
 
-    assert recorded_before.asked == 0
+    assert recorded_before.asked == []
     assert statements(messages) != []
 
 

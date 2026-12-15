@@ -170,6 +170,7 @@ from ._run_context import (
 from ._telemetry import current_run_span
 from ._unsupported_settings import suppress_warnings as suppress_unsupported_setting_warnings
 from .conversation import Conversation
+from .durable_exec._patches import WRAPPER_RELAYS_LOWERED_INSTRUCTIONS_PATCH, replay_patched
 from .exceptions import RequestLimitApproachingWarning, ToolRetryError
 from .messages import (
     _DEFERRED_PAUSE_KEY,  # pyright: ignore[reportPrivateUsage]
@@ -2449,7 +2450,7 @@ async def _replay_lowered_instruction_sources(
         return sources
     # Resolving the blocks a wrapper relays runs their toolsets' `get_instructions`, in durable units on some
     # engines, which a run recorded before the wrapper relayed them doesn't have.
-    if await root._relays_wrapped_lowered_instructions(run_context):  # pyright: ignore[reportPrivateUsage]
+    if await replay_patched(run_context, WRAPPER_RELAYS_LOWERED_INSTRUCTIONS_PATCH):
         return sources
     return unrelayed
 

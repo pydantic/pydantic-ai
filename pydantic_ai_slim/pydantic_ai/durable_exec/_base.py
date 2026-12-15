@@ -387,16 +387,6 @@ model request. The same units follow, but the request carries a refusal in place
 with a patch primitive (Temporal, DBOS) refuse only where it is set. Probed only when the refusal would apply.
 """
 
-WRAPPER_RELAYS_LOWERED_INSTRUCTIONS_PATCH = 'pydantic_ai:wrapper_relays_lowered_instructions'
-"""Patch ID marking durable histories in which a wrapper states the lowered capabilities inside what it wraps.
-
-A wrapper below operator authority, not lowered by its own `with_authority`, once stated only its own block, leaving
-out those of the lowered capabilities it wraps, such as a lowered container's children. Resolving those blocks runs
-their toolsets' `get_instructions`, such as an MCP server's, in durable units a history recorded before doesn't have,
-so engines with a patch primitive (Temporal, DBOS) relay them only where it is set. Probed only when a wrapper would
-relay them.
-"""
-
 _CONVERSATION_ID_NAMESPACE = uuid.UUID('b4a5470b-7dc5-4744-b6d4-27f7c81a3775')
 """Namespace for the UUID5 a durable run derives its default `conversation_id` from."""
 
