@@ -389,6 +389,8 @@ async def test_resumed_peer_messages_show_with_their_sender() -> None:
         *turn(0),
         ModelRequest(parts=[peer_message('look at\nthis', sender='reviewer', recipient='x')], run_id='peer'),
         ModelResponse(parts=[TextPart('looked')], run_id='peer'),
+        ModelRequest(parts=[peer_message('and this', sender='bob', recipient='x')], run_id='peer'),
     ]
     text = await rendered(messages)
     assert 'message from reviewer: look at this\n\nlooked' in text
+    assert text.count('message from bob: and this') == 1, 'a steer into a shown run still shows'

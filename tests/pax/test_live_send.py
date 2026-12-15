@@ -389,9 +389,9 @@ async def test_a_message_sent_during_a_failed_run_waits_for_the_next_prompt(tmp_
 
 
 async def test_the_transcript_shows_each_delivered_message_with_its_sender() -> None:
-    """A message starting a run and one steered into it each print one muted row as they are taken."""
+    """Messages starting a run, steered into it, or read as it ends each print one muted row, cut to fit."""
     peers = PeerInput[None]()
-    peers.put(peer_message('first\nlook', sender='reviewer', recipient='x'), steer=False)
+    peers.put(peer_message('first\nlook ' + 'x' * 100, sender='reviewer', recipient='x'), steer=False)
     calls = 0
 
     async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
@@ -399,6 +399,7 @@ async def test_the_transcript_shows_each_delivered_message_with_its_sender() -> 
         calls += 1
         if calls == 1:
             peers.put(peer_message('then this', sender='bob', recipient='x'), steer=True)
+            peers.put(peer_message('at the end', sender='carol', recipient='x'), steer=False)
             yield {0: DeltaToolCall(name='noop', json_args='{}')}
         else:
             yield 'ok'
@@ -421,4 +422,8 @@ async def test_the_transcript_shows_each_delivered_message_with_its_sender() -> 
     await agent.run(None, event_stream_handler=handler)
     await renderer.finish()
     rows = [line for line in Text.from_ansi(output.getvalue()).plain.splitlines() if line.startswith('message')]
-    assert rows == ['message from reviewer: first look', 'message from bob: then this']
+    assert rows == [
+        'message from reviewer: first look ' + 'x' * 45 + '…',
+        'message from bob: then this',
+        'message from carol: at the end',
+    ]

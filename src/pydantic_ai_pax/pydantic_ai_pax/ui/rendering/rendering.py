@@ -8,7 +8,7 @@ from functools import partial
 from typing import IO
 
 import anyio
-from rich.console import Console, RenderableType
+from rich.console import Console, Group, RenderableType
 from rich.style import Style
 from rich.syntax import Syntax
 from rich.text import Text
@@ -46,7 +46,6 @@ from pydantic_ai import (
     ThinkingPart,
     ThinkingPartDelta,
 )
-from pydantic_ai.messages import ModelRequest
 from pydantic_ai_harness.peers import PeerMessagePart
 from pydantic_ai_pax.config import ToolCallDisplay
 from pydantic_ai_pax.runtime.sandbox_calls import DelegationToolCallEvent, SandboxCallOrder
@@ -83,14 +82,10 @@ def prompt_line(text: str) -> Text:
     return Text.assemble((PROMPT_MARKER, theme.color(theme.ACCENT) + on), (terminal_text(text), 'bold' + on))
 
 
-def peer_message_row(part: PeerMessagePart) -> Text:
-    """A delivered peer message as one muted row naming its sender."""
-    return Text(
-        f'message from {one_line(part.sender)}: {one_line(part.content)}',
-        style=theme.color(theme.MUTED),
-        no_wrap=True,
-        overflow='ellipsis',
-    )
+def peer_message_row(part: PeerMessagePart) -> Group:
+    """A delivered peer message as one muted row naming its sender; a `Group` keeps `print` from wrapping it."""
+    row = f'message from {one_line(part.sender)}: {one_line(part.content)}'
+    return Group(Text(row, style=theme.color(theme.MUTED), no_wrap=True, overflow='ellipsis'))
 
 
 def print_prompt(console: Console, text: str) -> None:
@@ -579,8 +574,7 @@ class StreamRenderer:
     async def _render_peer_messages(self, event: EnqueuedMessagesEvent) -> None:
         """Print a row for each peer message `event` delivered."""
         for message in event.messages:
-            parts = message.parts if isinstance(message, ModelRequest) else ()
-            for part in parts:
+            for part in message.parts:
                 if isinstance(part, PeerMessagePart):
                     await self.print_renderable(peer_message_row(part))
 
