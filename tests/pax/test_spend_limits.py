@@ -46,6 +46,10 @@ async def reply(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[
     yield REPLY
 
 
+async def short_reply(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+    yield 'ok'
+
+
 async def tool_then_reply(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
     """Call a tool first, so the run makes a second request after the first one was charged."""
     yield REPLY
@@ -137,8 +141,8 @@ async def test_a_fork_leaves_the_shown_conversation_s_run_figure() -> None:
     await turn(plugin, session, 'go')
     shown = footer(plugin)
     assert shown != 'spend: run $0.0000/$1.0000'
-    # A `/fork` runs another conversation through the same plugin.
-    fork = Session(agent(reply), deps=None)
+    # A `/fork` runs another conversation through the same plugin, with a cheaper response than the foreground's.
+    fork = Session(agent(short_reply), deps=None)
     fork.plugins = session.plugins
     await turn(plugin, fork, 'side')
     assert fork.conversation_id != session.conversation_id
@@ -174,11 +178,13 @@ async def test_a_conversation_budget_spans_turns_and_a_new_conversation_starts_f
 
 async def test_unpriced_responses_are_marked_not_silently_zero() -> None:
     session = Session(agent(model_name=None), deps=None)
-    plugin = make_plugin(session, budgets=[{'usd': '1', 'window': 'run'}])
-    # Pax hides library warnings from the terminal, so the status row is where the gap shows.
+    budgets: list[JsonValue] = [{'usd': '1', 'window': 'run'}, {'tokens': 5000, 'window': 'conversation'}]
+    plugin = make_plugin(session, budgets=budgets)
+    # Pax hides library warnings from the terminal, so the status row is where the gap shows. A token count
+    # doesn't depend on a price, so only the USD figure is marked.
     with pytest.warns(UnpricedModelWarning):
         await turn(plugin, session, 'go')
-    assert footer(plugin) == 'spend: run >=$0.0000/$1.0000 (1 unpriced)'
+    assert footer(plugin) == 'spend: run >=$0.0000/$1.0000 (1 unpriced), conversation 1,050/5,000 tokens'
 
 
 async def test_unpriced_responses_can_stop_the_run() -> None:

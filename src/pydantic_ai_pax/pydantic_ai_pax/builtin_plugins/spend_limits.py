@@ -211,13 +211,13 @@ _NOTHING = _Reading(usd=Decimal(0), tokens=0, unpriced=0)
 
 
 def _figure(budget: BudgetSetting, reading: _Reading) -> str:
-    """`run $0.0125/$1.0000`, with `>=` and a count when a response could not be priced."""
+    """`run $0.0125/$1.0000`, a USD figure marked `>=` with a count when a response could not be priced."""
     label = budget.window if budget.name is None else f'{budget.window} {budget.name}'
     parts: list[str] = []
     if budget.usd is not None or budget.tokens is None:
         ceiling = '' if budget.usd is None else f'/{format_cost(budget.usd)}'
-        parts.append(f'{">=" if reading.unpriced else ""}{format_cost(reading.usd)}{ceiling}')
+        lower_bound = f'>={format_cost(reading.usd)}{ceiling} ({reading.unpriced} unpriced)'
+        parts.append(lower_bound if reading.unpriced else f'{format_cost(reading.usd)}{ceiling}')
     if budget.tokens is not None:
         parts.append(f'{reading.tokens:,}/{budget.tokens:,} tokens')
-    unpriced = f' ({reading.unpriced} unpriced)' if reading.unpriced else ''
-    return f'{label} {" ".join(parts)}{unpriced}'
+    return f'{label} {" ".join(parts)}'
