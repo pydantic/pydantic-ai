@@ -118,16 +118,13 @@ def _check_private_directory(path: Path) -> Path:
     return path
 
 
-def discovery_directories() -> tuple[Path, Path, Path] | None:
-    """The folders `pax sessions` finds processes through; `None` off Unix.
-
-    Their records', their control sockets', and the one older builds put their control sockets in.
-    """
+def discovery_directories() -> tuple[Path, Path] | None:
+    """The folders `pax sessions` finds processes through, their records' and their control sockets'; `None` off Unix."""
     if os.name != 'posix':
         return None
     base = os.environ.get('XDG_RUNTIME_DIR') or os.environ.get('TMPDIR')
-    runtime = Path(base).absolute() if base else Path('/tmp')
-    return state_dir() / 'live', runtime / f'pydantic-ai-pax-{os.getuid()}', runtime / f'pydantic-clai2-{os.getuid()}'
+    sockets = (Path(base).absolute() if base else Path('/tmp')) / f'pydantic-clai2-{os.getuid()}'
+    return state_dir() / 'live', sockets
 
 
 def _socket_directory() -> Path:
@@ -202,7 +199,7 @@ def _record_socket(record: LiveRecord) -> Path:
     if (
         not path.is_absolute()
         or path.name != f'{record.pid}.sock'
-        or path.parent.name not in (f'pydantic-ai-pax-{os.getuid()}', f'pydantic-clai2-{os.getuid()}')
+        or path.parent.name != f'pydantic-clai2-{os.getuid()}'
     ):
         raise ValueError('Invalid Pax control socket path')
     _check_private_directory(path.parent)

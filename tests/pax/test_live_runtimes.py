@@ -286,8 +286,8 @@ async def test_unsafe_socket_folder_does_not_stop_chat(tmp_path: Path, monkeypat
     """An unsafe runtime path disables discovery rather than preventing the session from starting."""
     runtime = tmp_path / 'runtime'
     runtime.mkdir(mode=0o700)
-    (runtime / f'pydantic-ai-pax-{os.getuid()}').mkdir(mode=0o755)
-    (runtime / f'pydantic-ai-pax-{os.getuid()}').chmod(0o755)
+    (runtime / f'pydantic-clai2-{os.getuid()}').mkdir(mode=0o755)
+    (runtime / f'pydantic-clai2-{os.getuid()}').chmod(0o755)
     monkeypatch.setenv('XDG_RUNTIME_DIR', str(runtime))
     fleet = Fleet(tmp_path)
     async with fleet.live.serving():
