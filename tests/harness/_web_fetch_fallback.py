@@ -15,13 +15,13 @@ async def fetch_through_core_web_fetch(tool: Tool[object], url: str) -> tuple[li
     sent: list[list[str]] = []
 
     def fetch_once(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        sent.append([tool.name for tool in info.function_tools])
+        sent.append([function_tool.name for function_tool in info.function_tools])
         if len(messages) == 1:
             return ModelResponse(parts=[ToolCallPart('web_fetch', {'url': url})])
         return ModelResponse(parts=[TextPart('done')])
 
     def answer(_messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        sent.append([tool.name for tool in info.function_tools])
+        sent.append([function_tool.name for function_tool in info.function_tools])
         return ModelResponse(parts=[TextPart('done')])
 
     native = FunctionModel(answer, profile=ModelProfile(supported_native_tools=frozenset({WebFetchTool})))
