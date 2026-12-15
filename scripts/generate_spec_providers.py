@@ -53,7 +53,6 @@ PROVIDER_NAMES = (
     'bedrock-mantle',
     'groq',
     'anthropic',
-    'claude-agent',
     'mistral',
     'cerebras',
     'cohere',
@@ -84,8 +83,9 @@ PROVIDER_NAMES = (
 """The provider names a spec takes, in the order the schema lists them.
 
 These are the names `infer_provider` takes, plus `'openai-compatible'`, which only specs take. Left out are deprecated
-providers, `'openai-chatgpt'`, whose provider needs credentials a spec can't hold, and the embedding and voice providers
-(`'elevenlabs'`, `'sentence-transformers'`, `'voyageai'`), since a spec's model is a chat model.
+providers, `'openai-chatgpt'`, whose provider needs credentials a spec can't hold, `'claude-agent'`, which runs the
+user's own Claude Code login and is for their own code rather than a shareable spec, and the embedding and voice
+providers (`'elevenlabs'`, `'sentence-transformers'`, `'voyageai'`), since a spec's model is a chat model.
 """
 
 _HEADER = '''\
