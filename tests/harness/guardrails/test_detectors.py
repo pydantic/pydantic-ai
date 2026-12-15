@@ -750,7 +750,8 @@ class TestMaxAddedChars:
         normalize = unicodedata.normalize
 
         def counting(form: Literal['NFC', 'NFD', 'NFKC', 'NFKD'], text: str) -> str:
-            normalized.append(len(text))
+            if form == 'NFKC':
+                normalized.append(len(text))
             return normalize(form, text)
 
         monkeypatch.setattr(unicodedata, 'normalize', counting)
