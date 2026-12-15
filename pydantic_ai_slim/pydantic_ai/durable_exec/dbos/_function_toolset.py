@@ -8,7 +8,7 @@ from weakref import WeakKeyDictionary
 from dbos import DBOS
 from dbos._error import DBOSPatchNondeterminismError
 
-from pydantic_ai.durable_exec._base import CHILD_WORKFLOW_USAGE_PATCH
+from pydantic_ai.durable_exec._base import CHILD_WORKFLOW_USAGE_PATCH, REFUSE_OUTPUT_WHILE_PENDING_PATCH
 from pydantic_ai.durable_exec._toolset import holds_tool_instance_defaults, listing_tools_before_tool_instance_defaults
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.toolsets import AbstractToolset, FunctionToolset, ToolsetTool, WrapperToolset
@@ -18,10 +18,18 @@ from ._utils import in_workflow_code
 if TYPE_CHECKING:
     from dbos._context import DBOSContext
 
+_patch_results: dict[str, WeakKeyDictionary[DBOSContext, asyncio.Task[bool] | bool]] = {}
+"""Each `DBOS.patch_async()` name's result for each workflow execution, shared by the agent runs in it."""
+
+
+def _results_for(patch_name: str) -> WeakKeyDictionary[DBOSContext, asyncio.Task[bool] | bool]:
+    return _patch_results.setdefault(patch_name, WeakKeyDictionary())
+
+
 TOOL_INSTANCE_DEFAULTS_PATCH = 'pydantic_ai:function_toolset_defaults_on_tool_instances'
 """`DBOS.patch_async()` name marking workflows in which `FunctionToolset` applied its `sequential` and `defer_loading` to `Tool` instances."""
 
-_tool_instance_defaults_patched: WeakKeyDictionary[DBOSContext, asyncio.Task[bool] | bool] = WeakKeyDictionary()
+_tool_instance_defaults_patched = _results_for(TOOL_INSTANCE_DEFAULTS_PATCH)
 """Each workflow execution's `DBOS.patch_async()` result, shared by the agent runs in it like `workflow.patched()`'s."""
 
 
@@ -57,6 +65,16 @@ def gate_tool_instance_defaults(toolset: AbstractToolset[AgentDepsT]) -> Abstrac
     return toolset
 
 
+async def patch_taken(patch_name: str) -> bool:
+    """Whether this workflow execution takes `patch_name`'s branch, probing its marker the first time it's asked.
+
+    The first call for a name must not run concurrently with another step in the workflow: see `_patch`.
+    """
+    results = _results_for(patch_name)
+    await _patch_once(results, patch_name)
+    return results.get(workflow_context()) is True
+
+
 async def _patch_once(cache: WeakKeyDictionary[DBOSContext, asyncio.Task[bool] | bool], patch_name: str) -> None:
     """Probe `patch_name` once per workflow execution, sharing the result between the agent runs in it."""
     context = workflow_context()
@@ -85,7 +103,7 @@ async def _patch(
     return patched
 
 
-_child_workflow_usage_patched: WeakKeyDictionary[DBOSContext, asyncio.Task[bool] | bool] = WeakKeyDictionary()
+_child_workflow_usage_patched = _results_for(CHILD_WORKFLOW_USAGE_PATCH)
 """Each workflow execution's `DBOS.patch_async()` result for the child workflow usage roll-up."""
 
 
@@ -99,6 +117,32 @@ def rolls_up_child_workflow_usage() -> bool:
     return _child_workflow_usage_patched.get(workflow_context()) is True
 
 
+DISPATCH_WRAPPED_CAPABILITY_OPERATIONS_PATCH = 'pydantic_ai:dispatch_wrapped_capability_operations'
+"""`DBOS.patch_async()` name marking workflows in which a capability behind a `WrapperCapability` ran its durable operations in steps."""
+
+_wrapped_capability_operations_patched = _results_for(DISPATCH_WRAPPED_CAPABILITY_OPERATIONS_PATCH)
+"""Each workflow execution's `DBOS.patch_async()` result for dispatching a wrapped capability's durable operations."""
+
+
+async def patch_wrapped_capability_operations() -> None:
+    """Probe the marker for dispatching a wrapped capability's durable operations, as a run resolves its capabilities."""
+    await _patch_once(_wrapped_capability_operations_patched, DISPATCH_WRAPPED_CAPABILITY_OPERATIONS_PATCH)
+
+
+def dispatches_wrapped_capability_operations() -> bool:
+    """Whether `patch_wrapped_capability_operations` found this workflow execution's patch marker."""
+    return _wrapped_capability_operations_patched.get(workflow_context()) is True
+
+
+REPLAY_STABLE_WORKSPACE_TOKEN_PATCH = 'pydantic_ai:replay_stable_workspace_token'
+"""`DBOS.patch_async()` name marking workflows in which an `ensure` that may create an environment drew its create token."""
+
+
+async def patched_replay_stable_workspace_token() -> bool:
+    """Whether this workflow execution draws a workspace create token, probing the patch marker the first time."""
+    return await patch_taken(REPLAY_STABLE_WORKSPACE_TOKEN_PATCH)
+
+
 def workflow_context() -> DBOSContext:
     """The DBOS context of the workflow execution this code runs in."""
     from dbos._context import get_local_dbos_context
@@ -106,3 +150,20 @@ def workflow_context() -> DBOSContext:
     context = get_local_dbos_context()
     assert context is not None
     return context
+
+
+_refuses_output_while_pending_patched = _results_for(REFUSE_OUTPUT_WHILE_PENDING_PATCH)
+"""Each workflow execution's `DBOS.patch_async()` result for refusing an output while work or content is pending."""
+
+
+async def refuses_output_while_pending(*, in_tool: bool) -> bool:
+    """Probe the marker for refusing an output while work or content is pending, once per workflow execution.
+
+    Probed when the refusal would first apply, after the response's tool steps have finished: no step runs alongside
+    it, as no in-flight work runs on DBOS. From inside a tool call (`in_tool`), which `RunContext.submit_output` checks
+    from while sibling tool steps may be starting, it's never probed: only an answer already recorded is used, and
+    otherwise the output isn't refused there, leaving the check after the tool steps to decide.
+    """
+    if in_tool:
+        return _refuses_output_while_pending_patched.get(workflow_context()) is True
+    return await patch_taken(REFUSE_OUTPUT_WHILE_PENDING_PATCH)

@@ -174,6 +174,7 @@ export function App() {
   const closeCommandPalette = useCallback(() => setCommandPalette(false), [])
   // Each session's unsent text draft, by conversation ID, kept across session switches and reloads.
   const [drafts, setDrafts] = useState<Drafts>(loadDrafts)
+  const [orchestratorDraft, setOrchestratorDraft] = useState('')
   const draftRevisions = useRef(new Map<string, number>())
   const draftKey = shown ?? ''
   const draft = drafts.get(draftKey) ?? ''
@@ -216,6 +217,13 @@ export function App() {
       setAttached((all) => ({ ...all, [shown ?? '']: update(all[shown ?? ''] ?? NO_ATTACHMENTS) })),
     [shown],
   )
+  /** Drop a deleted session's draft and images, saved or not. */
+  const forgetSession = useCallback((id: string) => {
+    saveSessionDraft(id, '')
+    draftRevisions.current.delete(id)
+    setDrafts((all) => setSessionDraft(all, id, ''))
+    setAttached(({ [id]: _, ...rest }) => rest)
+  }, [])
   const composer = useRef<ComposerHandle>(null)
   // A file dropped beside the composer must not open in the tab, losing every session's draft.
   useEffect(() => {
@@ -311,8 +319,9 @@ export function App() {
     else localStorage.removeItem('clai-side-panel')
   }, [sidePanel])
 
-  // Panels follow the conversation: ask again on connecting, switching sessions, each turn's start and end, and
-  // every command, which may have changed a plugin; while a turn runs and one is shown, every few seconds too.
+  // Panels follow the conversation: ask again on connecting, switching sessions, each turn's start and end, once the
+  // session saves a turn (catching a turn that starts and ends in one frame), and every command, which may have
+  // changed a plugin; while a turn runs and one is shown, every few seconds too.
   const panelRequest = useRef(0)
   const panelsLoading = useRef(false)
   const loadPanels = useCallback(async (poll = false) => {
@@ -321,7 +330,7 @@ export function App() {
     const request = ++panelRequest.current
     panelsLoading.current = true
     try {
-      const found = await api.panels()
+      const found = await session.panels()
       if (request === panelRequest.current)
         setPanels((current) => (JSON.stringify(current) === JSON.stringify(found) ? current : found))
     } catch {
@@ -329,12 +338,12 @@ export function App() {
     } finally {
       if (request === panelRequest.current) panelsLoading.current = false
     }
-  }, [])
+  }, [session])
   const shownPanel = panels.find((panel) => panelKey(panel) === sidePanel) ?? null
   const firstPanel = panels[0]
   useEffect(() => {
     if (connection === 'open') void loadPanels()
-  }, [connection, chat.session?.id, chat.running, state.pluginsVersion, loadPanels])
+  }, [connection, chat.session?.id, chat.running, state.pluginsVersion, state.sessionsVersion, loadPanels])
   const panelShown = shownPanel !== null
   useEffect(() => {
     if (!chat.running || panels.length === 0) return
@@ -772,6 +781,7 @@ export function App() {
           onPlugins={openPlugins}
           onSettings={openSettings}
           onError={showError}
+          onDeleted={forgetSession}
           tasks={chat.tasks}
           worker={workerTask?.id ?? null}
           onWorker={openWorker}
@@ -786,6 +796,8 @@ export function App() {
             onShowSidebar={sidebar ? null : () => setSidebar(true)}
             onOpenSession={show}
             onError={showError}
+            draft={orchestratorDraft}
+            onDraft={setOrchestratorDraft}
           />
         ) : (
           <>

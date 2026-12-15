@@ -5,21 +5,45 @@ import textwrap
 import threading
 from collections.abc import Awaitable, Callable, Sequence
 from functools import partial
+from itertools import pairwise
 
+import anyio
 from anyio import to_thread
 from termflow.ansi import make_link
 from termflow.tui import MenuBuilder, MenuItem, PagerBuilder, TextInputBuilder, terminal_size
+from termflow.tui.menu import Menu
 from termflow.tui.pager import Pager
+from termflow.tui.textinput import TextInput
 
 from pydantic_ai_pax.plugins.menus import Action, Option, SettingsMenu
+from pydantic_ai_pax.ui.control_hints import ControlAction, ControlHints, HintContext
 from pydantic_ai_pax.ui.menus.field_menu import TERMINAL, FieldMenu, Runners, run_flow_async
 from pydantic_ai_pax.ui.menus.menu_worker import full_terminal, menu_key, run_worker
 from pydantic_ai_pax.ui.prompt.prompt_selection import URL, trim_url
+from pydantic_ai_pax.ui.rendering.cells import cell_breaks
 from pydantic_ai_pax.ui.rendering.rendering import MAX_LINK, markdown_style
 from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
 
 _REDRAW = 'dialogs:changed'
 """A key no keyboard sends and no handler takes: termflow repaints after it, showing the new text."""
+
+
+def _footer(context: HintContext, actions: Sequence[ControlAction]) -> str:
+    """Fit the dialog's controls to the terminal where its widget opens."""
+    # Pager appends a separator and a three-column position (Top, Bot, All or a percentage).
+    position = 6 if context == 'pager' else 0
+    return ControlHints(context=context).footer(actions, width=terminal_size()[0] - 1 - position)
+
+
+def _dialog_key(widget: Menu | TextInput | Pager, context: HintContext, actions: Sequence[ControlAction]) -> str:
+    """Refit hints after polling input, before termflow repaints a resized widget.
+
+    termflow-md 1.0.0 exposes fixed footer strings, so resize fitting updates its
+    `_footer_hint` field. The real-widget resize tests pin this integration.
+    """
+    key = menu_key()
+    widget._footer_hint = _footer(context, actions)  # pyright: ignore[reportPrivateUsage]
+    return key
 
 
 class TerminalDialogs:
@@ -45,8 +69,8 @@ class TerminalDialogs:
             )
             .searchable(len(options) > 8)
             .initial_index(values.index(current) if current in values else 0)
-            .footer_hint('Enter select - Esc back')
-            .key_source(menu_key)
+            .footer_hint(_footer('choice', ('select', 'back')))
+            .key_source(lambda: _dialog_key(menu, 'choice', ('select', 'back')))
         )
         details = {option.value: option.description for option in options}
         if description or any(details.values()):
@@ -83,8 +107,8 @@ class TerminalDialogs:
             .prompt(f'{label}: ')
             .placeholder(placeholder)
             .initial(initial)
-            .footer_hint('Enter save - Esc cancel')
-            .key_source(menu_key)
+            .footer_hint(_footer('text', ('save', 'cancel')))
+            .key_source(lambda: _dialog_key(widget, 'text', ('save', 'cancel')))
         )
         if check is not None:
             builder.validator(partial(_checked, check))
@@ -120,8 +144,8 @@ class TerminalDialogs:
             MenuBuilder(title)
             .style(markdown_style())
             .items([MenuItem(no, value=False), MenuItem(yes, value=True)])
-            .footer_hint('Enter select - Esc back')
-            .key_source(menu_key)
+            .footer_hint(_footer('choice', ('select', 'back')))
+            .key_source(lambda: _dialog_key(menu, 'choice', ('select', 'back')))
         )
         if description:
             builder.preview(lambda item: description)
@@ -144,15 +168,16 @@ class TerminalDialogs:
             # Termflow calls this on the menu's own thread every 50 ms, so a repaint here never races a paint.
             if changed.is_set():
                 changed.clear()
+                screen._footer_hint = _footer('wait', ('cancel',))  # pyright: ignore[reportPrivateUsage]
                 return _REDRAW
-            return menu_key()
+            return _dialog_key(screen, 'wait', ('cancel',))
 
         screen = (
             MenuBuilder(title)
             .style(markdown_style())
             .items([MenuItem('Cancel', value=None)])
-            .preview(lambda item: _linked('\n\n'.join([description, *shown]), width=_preview_width()))
-            .footer_hint('Enter or Esc cancel')
+            .preview(lambda item: _linked('\n\n'.join([description, *shown]), width=preview_width()))
+            .footer_hint(_footer('wait', ('cancel',)))
             .key_source(read_key)
             .build()
         )
@@ -163,7 +188,8 @@ class TerminalDialogs:
         finally:
             running.cancel()
             waiting.cancel()
-            await asyncio.gather(running, waiting, return_exceptions=True)
+            with anyio.CancelScope(shield=True):
+                await asyncio.gather(running, waiting, return_exceptions=True)
         # A screen that failed, rather than one the user closed, says why instead of reading as a cancel.
         if not waiting.cancelled() and (failure := waiting.exception()) is not None:
             raise failure
@@ -173,7 +199,7 @@ class TerminalDialogs:
         return True
 
 
-def _preview_width() -> int:
+def preview_width() -> int:
     """The width of the preview pane termflow lays out beside a list of its default width.
 
     This mirrors `Menu._frame` and `layout.two_columns` in termflow-md 1.0.0, which pass the preview no
@@ -196,9 +222,11 @@ def _linked(text: str, *, width: int) -> str:
             for match in URL.finditer(line)
             if (url := trim_url(match[0])).isprintable() and len(url) <= MAX_LINK
         ]
-        lines += (
-            [_linked_row(line, start, start + width, urls) for start in range(0, len(line), width)] if urls else [line]
-        )
+        if urls:
+            bounds = pairwise([0, *cell_breaks(line, width), len(line)])
+            lines += [_linked_row(line, start, end, urls) for start, end in bounds]
+        else:
+            lines.append(line)
     return '\n'.join(lines)
 
 
@@ -227,14 +255,15 @@ def wrap(text: str, width: int) -> list[str]:
 
 def build_pager(title: str, text: str) -> Pager:
     """A scrollable, read-only view of `text`."""
-    return (
+    pager = (
         PagerBuilder(title)
         .style(markdown_style())
         .reflow(lambda width: wrap(text, width))
-        .footer_hint('↑↓ scroll - q close')
-        .key_source(menu_key)
+        .footer_hint(_footer('pager', ('scroll', 'close')))
+        .key_source(lambda: _dialog_key(pager, 'pager', ('scroll', 'close')))
         .build()
     )
+    return pager
 
 
 def _checked(check: Callable[[str], str | None], text: str) -> str | None:

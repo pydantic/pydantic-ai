@@ -1,4 +1,4 @@
-"""The lowest trust each `/sandbox` sandbox ran with, saved in `sessions.db` beside the history but not in it.
+"""The lowest trust each `/workspace` sandbox ran with, saved in `sessions.db` beside the history but not in it.
 
 Rewinding past the run that recorded a trust can't remove it there, and it only ever goes down.
 """
@@ -35,6 +35,22 @@ class SandboxTrustStore:
         """Lower `ref`'s saved trust to `level`, and return what is saved; `'operator'`, the top, only reads."""
         return await run_sync(self._lower, ref, level)
 
+    async def forget(self, ref: WorkspaceRef) -> None:
+        """Delete `ref`'s saved trust, as once its sandbox is deleted."""
+        await run_sync(self._forget, ref)
+
+    def _forget(self, ref: WorkspaceRef) -> None:
+        if not self.database.exists():
+            return
+        try:
+            with closing(sqlite3.connect(self.database, timeout=30)) as connection, connection:
+                if _has_table(connection):
+                    connection.execute(
+                        'DELETE FROM pax_sandbox_trust WHERE provider = ? AND id = ?', (ref.provider, ref.id)
+                    )
+        except (OSError, sqlite3.Error) as exc:
+            raise UserError(f"Could not delete this sandbox's trust in {self.database}: {exc}") from exc
+
     def _lower(self, ref: WorkspaceRef, level: Authority) -> Authority:
         write = level != 'operator'
         if not write and not self.database.exists():
@@ -53,9 +69,7 @@ class SandboxTrustStore:
                         'ON CONFLICT DO UPDATE SET level = min(level, excluded.level)',
                         (ref.provider, ref.id, TRUST_ORDER.index(level)),
                     )
-                elif not connection.execute(
-                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'pax_sandbox_trust'"
-                ).fetchone():
+                elif not _has_table(connection):
                     return 'operator'
                 row: tuple[object] | None = connection.execute(
                     'SELECT level FROM pax_sandbox_trust WHERE provider = ? AND id = ?', (ref.provider, ref.id)
@@ -67,3 +81,10 @@ class SandboxTrustStore:
         if not isinstance(row[0], int) or not 0 <= row[0] < len(TRUST_ORDER):
             raise UserError(f"This sandbox's saved trust in {self.database} is not a trust level: {row[0]!r}")
         return TRUST_ORDER[row[0]]
+
+
+def _has_table(connection: sqlite3.Connection) -> bool:
+    return (
+        connection.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'pax_sandbox_trust'").fetchone()
+        is not None
+    )

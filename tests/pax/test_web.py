@@ -2,6 +2,7 @@
 
 import asyncio
 import base64
+import functools
 import gc
 import gzip
 import hashlib
@@ -39,13 +40,15 @@ from websockets.asyncio.client import connect
 from websockets.exceptions import InvalidStatus
 from websockets.typing import Origin
 
-from pydantic_ai import Agent
+from pydantic_ai import Agent, AgentStreamEvent, PartDeltaEvent, PartStartEvent
 from pydantic_ai.capabilities import Capability
 from pydantic_ai.messages import (
     BinaryContent,
     FinalResultEvent,
     ModelMessage,
     ModelRequest,
+    ToolCallPart,
+    ToolCallPartDelta,
     UserContent,
     UserPromptPart,
 )
@@ -76,6 +79,7 @@ from pydantic_ai_pax.builtin_plugins.web.app import (
 )
 from pydantic_ai_pax.builtin_plugins.web.protocol import (
     PROTOCOL,
+    ArgsDelta,
     DialogClosed,
     DialogOpened,
     DialogShown,
@@ -87,6 +91,7 @@ from pydantic_ai_pax.builtin_plugins.web.protocol import (
     QuestionAsked,
     QuestionClosed,
     ServerMessage,
+    SessionMessage,
     SessionsChanged,
     Snapshot,
     StatusChanged,
@@ -118,8 +123,11 @@ from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from pydantic_ai_pax.runtime.session_workspace import SessionWorkspace
 from pydantic_ai_pax.ui.menus.menu_worker import require_terminal
 from pydantic_ai_pax.ui.rendering import theme as terminal_theme
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.pax.test_session_browser import git, repository
 from tests.pax.test_tasks import task
+
+pytestmark = pytest.mark.filterwarnings(r'ignore:`\w+` overrides `Plugin\.configure\(\)`')
 
 TOKEN = 'secret-token'
 HOSTS = frozenset({'testserver'})
@@ -467,9 +475,21 @@ def test_theme_slots_match_the_terminal() -> None:
     assert constants['DIFF_TINT'] == terminal_theme._DIFF_TINT  # pyright: ignore[reportPrivateUsage]
 
 
-def test_a_failed_turn(make_web: 'MakeWeb') -> None:
+@pytest.mark.parametrize(
+    ('raised', 'shown'),
+    [
+        ('model unavailable', 'model unavailable'),
+        (
+            "Client failed to connect: Illegal header value b'Bearer malformedVALUE9f3a2b'",
+            "Client failed to connect: Illegal header value '[redacted]'",
+        ),
+    ],
+)
+def test_a_failed_turn(make_web: 'MakeWeb', raised: str, shown: str) -> None:
+    """The error reaches the page, with a header value the transport rejected and echoed redacted."""
+
     async def fail(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
-        raise RuntimeError('model unavailable')
+        raise RuntimeError(raised)
         yield  # pragma: no cover
 
     web_ = make_web(Agent(FunctionModel(stream_function=fail), deps_type=type(None)))
@@ -480,7 +500,7 @@ def test_a_failed_turn(make_web: 'MakeWeb') -> None:
         running = web_.run()
         web_.post('/api/input', {'text': 'try'})
         end = receive_until(socket, TurnEnded)[1]
-        assert (end.outcome, end.error, end.usage) == ('failed', 'model unavailable', None)
+        assert (end.outcome, end.error, end.usage) == ('failed', shown, None)
         web_.post('/api/input', {'text': '/exit'})
         running.result(timeout=10)
 
@@ -731,6 +751,42 @@ def test_a_session_lets_go_of_the_images_its_history_drops(make_web: 'MakeWeb') 
     del held, hidden
     gc.collect()
     assert freed() is None, 'freed once only the session held it'
+
+
+def test_a_session_forgets_a_turns_parts_when_it_ends_or_switches_conversation(
+    make_web: 'MakeWeb', monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Not a VCR test: no provider sends a delta at an ended turn's index, so this drives the events directly."""
+    web_ = make_web(Agent(TestModel()))
+    channel = web_.plugin.service.default()
+    sent: list[SessionMessage] = []
+    monkeypatch.setattr(channel, 'publish', sent.append)
+    cell = PartStartEvent(index=0, part=ToolCallPart('run_code', '', tool_call_id='cell'))
+    args = PartDeltaEvent(index=0, delta=ToolCallPartDelta(args_delta='{'))
+
+    def streams(*events: AgentStreamEvent) -> bool:
+        sent.clear()
+        for event in events:
+            web_.portal.call(functools.partial(channel.observe, event, usage=RunUsage(), messages=[]))
+        return any(isinstance(message, ArgsDelta) for message in sent)
+
+    web_.portal.call(channel.run_started, 'go')
+    assert streams(cell, args)
+    web_.portal.call(functools.partial(channel.conversation_changed, title='Renamed'))
+    assert streams(args), 'a retitle keeps the turn streaming'
+    web_.portal.call(channel.run_ended, 'completed')
+    assert not streams(args)
+    assert streams(cell, args)
+    with web_.client.websocket_connect(
+        f'/ws?token={TOKEN}&protocol={PROTOCOL}', headers={'origin': 'http://testserver'}
+    ) as socket:
+        socket.receive_text()
+        running = web_.run()
+        web_.post('/api/input', {'text': '/new'})
+        receive_until(socket, Snapshot)
+        assert not streams(args)
+        web_.post('/api/input', {'text': '/exit'})
+        running.result(timeout=READINESS_WAIT_TIMEOUT)
 
 
 def test_a_prompt_keeps_its_images_while_it_waits_for_the_terminal(
@@ -2031,6 +2087,31 @@ async def test_a_server_beyond_loopback_warns(tmp_path: Path, monkeypatch: pytes
     await shell.loader.close('exit')
 
 
+async def test_a_launcher_on_loopback_does_not_warn(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Not a VCR test: the command and its warning make no model request."""
+
+    class Served:
+        port = 4321
+
+        @classmethod
+        def serve(cls, app: Callable[[int], ASGIApp], *, host: str, port: int) -> 'Served':
+            return cls()
+
+        async def stop(self) -> None:
+            pass
+
+    monkeypatch.setattr(web, 'WebServer', Served)
+    shell = web_shell(tmp_path, {'host': '[fd00::5]', 'open_browser': False, 'ask_user': False})
+    await shell.loader.load_all()
+    [plugin] = [e.loaded.plugin for e in shell.loader.entries() if e.name == 'web' and e.loaded]
+    assert isinstance(plugin, WebPlugin)
+    plugin.listen = '127.0.0.1'
+    assert (
+        await shell.commands.execute_async('/web') == 'Web UI running at http://127.0.0.1:4321/?token=' + plugin.token
+    )
+    await shell.loader.close('exit')
+
+
 @pytest.mark.parametrize('host', ['0.0.0.0', '::', '[::]', '::0', '0:0:0:0:0:0:0:0', ' '])
 def test_every_interface_is_refused(host: str) -> None:
     with pytest.raises(ValidationError, match='listen on one address'):
@@ -2326,7 +2407,7 @@ def test_sessions_continue_in_their_own_directories(
         assert (snapshot.session.id, snapshot.session.workspace) == (copy, str(other.resolve()))
 
         assert receive_until(socket, Notice)[1].text.startswith('Resumed There (fork)')
-        web_.post('/api/input', {'text': '/workspace'})
+        web_.post('/api/input', {'text': '/cd'})
         assert receive_until(socket, Notice)[1].text == f'This session works in {other.resolve()}.'
         web_.post('/api/input', {'text': '/exit'})
         running.result(timeout=10)
@@ -2375,11 +2456,11 @@ def test_a_session_moves_only_between_turns(
 
 
 def test_a_terminal_session_stays_where_it_started(make_web: 'MakeWeb', tmp_path: Path) -> None:
-    """Without `pax --web`, Pax works where it started: no `/workspace`, and a session saved elsewhere is read-only."""
+    """Without `pax --web`, Pax works where it started: no `/cd`, and a session saved elsewhere is read-only."""
     web_ = make_web(Agent(TestModel()))
     shell = web_.shell
     elsewhere = saved_in(web_, tmp_path, 'Elsewhere')
-    assert not shell.sessions.follows_workspace and 'workspace' not in shell.commands
+    assert not shell.sessions.follows_workspace and 'cd' not in shell.commands
     assert web_.get('/api/state').json()['follows_workspace'] is False
     assert web_.get(f'/api/sessions/{elsewhere}').json() | {'items': []} == {
         'id': elsewhere,
@@ -2398,8 +2479,8 @@ def test_a_terminal_session_stays_where_it_started(make_web: 'MakeWeb', tmp_path
         socket.receive_text()
         running = web_.run()
         first = shell.session.conversation_id
-        web_.post('/api/input', {'text': '/workspace'})
-        assert receive_until(socket, Notice)[1].text == 'Unknown command /workspace. Use /help.'
+        web_.post('/api/input', {'text': '/cd'})
+        assert receive_until(socket, Notice)[1].text == 'Unknown command /cd. Use /help.'
         refused = web_.post('/api/sessions/new', {'workspace': str(tmp_path)})
         assert (refused.status_code, refused.json()['detail']) == (
             400,

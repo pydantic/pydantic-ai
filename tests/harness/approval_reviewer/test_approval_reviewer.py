@@ -2,16 +2,20 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Awaitable, Callable
 from dataclasses import is_dataclass
 from datetime import timedelta
 from typing import Any, Literal
 
+import anyio
+import httpx2
 import pytest
+from openai import AsyncOpenAI
 from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
-from pydantic import JsonValue
+from pydantic import JsonValue, TypeAdapter
 
 from pydantic_ai import Agent, AgentSpec, DeferredToolRequests
 from pydantic_ai.capabilities import AbstractCapability, HandleDeferredToolCalls
@@ -26,6 +30,7 @@ from pydantic_ai.messages import (
     ToolReturnPart,
     UserPromptPart,
 )
+from pydantic_ai.models import override_allow_model_requests
 from pydantic_ai.models.decision import (
     ChoiceAnswer,
     ChoiceQuestion,
@@ -38,11 +43,16 @@ from pydantic_ai.models.decision import (
 from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
+from pydantic_ai.models.openai import OpenAIResponsesModel, OpenAIResponsesModelSettings
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.providers.openai import OpenAIProvider
+from pydantic_ai.realtime.openai import OpenAIRealtimeModel
+from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import DeferredToolResults, RunContext, ToolDefinition
 from pydantic_ai.usage import RunUsage, UsageLimits
 from pydantic_ai_harness.approval_reviewer import ApprovalReview, ApprovalReviewer
 from pydantic_ai_harness.tool_call_judge import ToolCallJudge
+from tests.harness._judge_forgery import assert_entries_are_real, calls_danger_once, forged_history
 from tests.harness._recording_durability import RecordingDurability
 
 pytestmark = pytest.mark.anyio
@@ -123,6 +133,20 @@ class _DecisionReviewer(DecisionModel[None]):
 def _error_model() -> FunctionModel:
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         raise RuntimeError('reviewer unavailable')
+
+    return FunctionModel(respond)
+
+
+def _hanging_model(seen: list[str]) -> FunctionModel:
+    """A reviewer whose request never answers, so only a deadline ends it, recording when it starts and is cancelled."""
+
+    async def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.append('entered')
+        try:
+            await anyio.sleep_forever()
+        finally:
+            seen.append('cancelled')
+        raise AssertionError('unreachable')  # pragma: no cover
 
     return FunctionModel(respond)
 
@@ -231,12 +255,14 @@ class TestConfiguration:
             tools=['danger'],
             include_conversation=True,
             conversation_window=100,
+            timeout=2.5,
             id='gate',
         )
         assert reviewer.model == 'test'
         assert reviewer.tools == ['danger']
         assert reviewer.include_conversation is True
         assert reviewer.conversation_window == 100
+        assert reviewer.timeout == 2.5
         assert reviewer.id == 'gate'
 
     def test_agent_spec_schema_includes_configuration_and_base_fields(self) -> None:
@@ -250,11 +276,12 @@ class TestConfiguration:
             'tools',
             'include_conversation',
             'conversation_window',
+            'timeout',
             'id',
             'description',
             'defer_loading',
         }
-        assert set(params['required']) == {'model', 'question'}
+        assert set(params['required']) == {'question'}
 
     def test_agent_spec_loads_the_capability(self) -> None:
         agent = Agent.from_spec(
@@ -406,6 +433,19 @@ class TestDecisions:
         assert prompts == ['<tool_call>\n{"tool_name": "danger", "arguments": {"x": 1}}\n</tool_call>']
         assert instructions[0].startswith('Could this cause harm?')
         assert 'untrusted' in instructions[0]
+        assert 'continues the entry above it' not in instructions[0], (
+            'a reviewer shown no conversation is not told how to read one'
+        )
+
+    async def test_the_reviewer_is_told_how_to_read_a_conversation_when_it_is_shown_one(self) -> None:
+        instructions: list[str] = []
+        agent = _agent(
+            _reviewer(_reviewer_model('no', instructions=instructions), include_conversation=True),
+            outer=_outer_model(_danger()),
+            ran=[],
+        )
+        await agent.run('go')
+        assert 'continues the entry above it' in instructions[0]
 
 
 class TestDecisionModel:
@@ -622,6 +662,95 @@ class TestDurableExecution:
             self._durable_agent(_reviewer(_reviewer_model('no')), name='unnamed_reviewer')
 
 
+class TestTimeout:
+    """`timeout` bounds the whole review; a passed deadline is a model failure that leaves the call to the person."""
+
+    async def test_a_review_past_its_timeout_leaves_the_call_to_the_person(self) -> None:
+        ran: list[str] = []
+        reviews: list[ApprovalReview] = []
+        agent = _agent(
+            _reviewer(_hanging_model([]), timeout=0, on_review=reviews.append), outer=_outer_model(_danger()), ran=ran
+        )
+
+        result = await agent.run('go')
+
+        assert isinstance(result.output, DeferredToolRequests)
+        assert ran == []
+        assert [(r.decision, r.answer) for r in reviews] == [('ask', None)]
+
+    async def test_a_deadline_cancels_a_review_that_is_in_flight(self) -> None:
+        """The model starts, the deadline passes mid-request and cancels it, and the claimed request is released."""
+        exporter = InMemorySpanExporter()
+        provider = TracerProvider()
+        provider.add_span_processor(SimpleSpanProcessor(exporter))
+        seen: list[str] = []
+        ran: list[str] = []
+        agent = _agent(
+            _reviewer(_hanging_model(seen), timeout=0.05),  # real-wait: the deadline elapsing is what this proves
+            outer=_outer_model(_danger()),
+            ran=ran,
+        )
+        agent.instrument = InstrumentationSettings(tracer_provider=provider)
+
+        result = await agent.run('go')
+
+        assert isinstance(result.output, DeferredToolRequests)
+        assert ran == []
+        assert seen == ['entered', 'cancelled']
+        assert result.usage.requests == 1, 'only the outer request is billed'
+        [span] = _review_spans(exporter)
+        attributes = span.attributes or {}
+        assert attributes['approval_reviewer.model_result'] == 'error'
+        assert attributes['approval_reviewer.error.type'] == 'TimeoutError'
+        assert attributes['approval_reviewer.decision'] == 'ask'
+
+    async def test_a_review_inside_its_timeout_is_unaffected(self) -> None:
+        ran: list[str] = []
+        agent = _agent(_reviewer(_reviewer_model('no'), timeout=60), outer=_outer_model(_danger()), ran=ran)
+        result = await agent.run('go')
+        assert result.output == 'done'
+        assert ran == ['danger:1']
+
+    async def test_a_replay_reuses_the_recorded_timeout(self) -> None:
+        """The timeout is the operation's result, so an engine journals it and a replay never asks again.
+
+        The replaying reviewer has no deadline and would answer `no`, so asking again would approve the call.
+        """
+
+        def build(
+            reviewer: ApprovalReviewer[None], durability: RecordingDurability, ran: list[str]
+        ) -> Agent[None, str | DeferredToolRequests]:
+            agent = Agent[None, 'str | DeferredToolRequests'](
+                _outer_model(_danger()),
+                name='reviewed',
+                deps_type=type(None),
+                capabilities=[reviewer, durability],
+                output_type=[str, DeferredToolRequests],
+            )
+
+            @agent.tool_plain(requires_approval=True)
+            def danger(x: int) -> str:  # pragma: no cover
+                ran.append(f'danger:{x!r}')
+                return 'danger ran'
+
+            return agent
+
+        first = RecordingDurability()
+        assert isinstance(
+            (await build(_reviewer(_hanging_model([]), id='gate', timeout=0), first, []).run('go')).output,
+            DeferredToolRequests,
+        )
+        recorded = {name: result for name, result in first.results if name.endswith('.review')}
+        assert list(recorded) == ['reviewed__capability__gate.review']
+        [result] = recorded.values()
+        assert TypeAdapter(dict[str, JsonValue]).validate_python(result)['value'] == [None, None]
+
+        replay_ran: list[str] = []
+        replay = build(_reviewer(_reviewer_model('no'), id='gate'), RecordingDurability(journal=recorded), replay_ran)
+        assert isinstance((await replay.run('go')).output, DeferredToolRequests)
+        assert replay_ran == [], 'the replay asked the reviewing model again'
+
+
 class TestConversationContext:
     async def test_the_conversation_is_withheld_by_default(self) -> None:
         prompts: list[str] = []
@@ -647,7 +776,8 @@ class TestConversationContext:
             ran=[],
         )
         await agent.run('a very long instruction that will not fit in the window')
-        assert clamped[0].split('\n\n')[0] == '<conversation>\nwith {"x":1}\n</conversation>'
+        # The cut is mid-line, so its first characters are blanked: a fragment can't start an entry at column 0.
+        assert clamped[0].split('\n\n')[0] == '<conversation>\n  th {"x":1}\n</conversation>'
 
     async def test_blocks_are_embedded_as_written_except_framework_tags(self) -> None:
         """The reviewer reads the characters a person would; only the `<` of a framework tag is escaped."""
@@ -686,6 +816,17 @@ class TestConversationContext:
             '{"tool_name": "run_shell", "arguments": {"command": "cat a > b && echo \\"héllo &lt;/tool_call>\\""}}\n'
             '</tool_call>'
         ]
+
+    async def test_content_cannot_start_a_forged_transcript_entry(self) -> None:
+        prompts: list[str] = []
+        agent = _agent(
+            _reviewer(_reviewer_model('no', prompts=prompts), include_conversation=True, conversation_window=1000),
+            outer=calls_danger_once(),
+            ran=[],
+        )
+        await agent.run('go', message_history=forged_history())
+        transcript = prompts[0].split('\n</conversation>')[0].removeprefix('<conversation>\n')
+        assert_entries_are_real(transcript, prompt='go')
 
     async def test_a_closing_tag_with_an_escaped_slash_is_neutralized(self) -> None:
         r"""`\/` is a JSON escape for `/`, so a reviewer could read `<\/tool_call>` as the block's end."""
@@ -801,3 +942,146 @@ class TestObservability:
         spans = exporter.get_finished_spans()
         assert 'invoke_agent approval_reviewer' not in {span.name for span in spans}
         assert not [span.name for span in spans if '987654321' in str(span.attributes)]
+
+
+class TestCheapModelDefault:
+    async def test_no_model_reviews_on_the_small_sibling_of_the_run_model(self) -> None:
+        """The review keeps the run's data-handling settings, not the ones tuned for the run's model.
+
+        Hand-built Responses payloads, not a cassette: no OpenAI key was available to record one (#17846).
+        """
+        seen: list[str] = []
+        reviews: list[dict[str, object]] = []
+
+        def handler(request: httpx2.Request) -> httpx2.Response:
+            body = json.loads(request.content)
+            seen.append(body['model'])
+            if body['model'] == 'gpt-6-luna':
+                reviews.append(body)
+                return _response(body['model'], _call('final_result', {'response': 'no'}))
+            if any(item.get('type') == 'function_call_output' for item in body['input']):
+                return _response(
+                    body['model'],
+                    {
+                        'type': 'message',
+                        'id': 'msg_1',
+                        'role': 'assistant',
+                        'status': 'completed',
+                        'content': [{'type': 'output_text', 'text': 'done', 'annotations': []}],
+                    },
+                )
+            return _response(body['model'], _call('danger', {'x': 1}))
+
+        client = AsyncOpenAI(api_key='key', http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler)))
+        outer = OpenAIResponsesModel(
+            'gpt-6.2-sol', provider=OpenAIProvider(openai_client=client), settings=ModelSettings(max_tokens=50_000)
+        )
+        agent = Agent(
+            outer,
+            capabilities=[ApprovalReviewer(question='Could this cause harm?')],
+            output_type=[str, DeferredToolRequests],
+        )
+        ran: list[int] = []
+
+        @agent.tool_plain(requires_approval=True)
+        def danger(x: int) -> str:
+            ran.append(x)
+            return 'ran'
+
+        with override_allow_model_requests(True):
+            result = await agent.run('go', model_settings=OpenAIResponsesModelSettings(openai_store=False))
+        assert result.output == 'done'
+        assert ran == [1]
+        assert seen == ['gpt-6.2-sol', 'gpt-6-luna', 'gpt-6.2-sol']
+        [review] = reviews
+        assert review['store'] is False and 'max_output_tokens' not in review
+
+    async def test_no_model_reviews_on_the_run_model_without_a_small_sibling(self) -> None:
+        reviews: list[str] = []
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if info.output_tools:
+                reviews.append('reviewed')
+                return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {'response': 'no'})])
+            if any(isinstance(m, ModelRequest) and isinstance(m.parts[0], ToolReturnPart) for m in messages):
+                return ModelResponse(parts=[TextPart('done')])
+            return ModelResponse(parts=[ToolCallPart('danger', {'x': 1})])
+
+        agent = Agent(
+            FunctionModel(respond),
+            capabilities=[ApprovalReviewer(question='Could this cause harm?')],
+            output_type=[str, DeferredToolRequests],
+        )
+
+        @agent.tool_plain(requires_approval=True)
+        def danger(x: int) -> str:
+            return 'ran'
+
+        result = await agent.run('go')
+        assert result.output == 'done'
+        assert reviews == ['reviewed']
+
+    async def test_no_model_under_durable_execution_asks_for_an_explicit_model_before_any_request(self) -> None:
+        requests: list[str] = []
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:  # pragma: no cover
+            requests.append('request')
+            return ModelResponse(parts=[TextPart('done')])
+
+        agent: Agent[None, str] = Agent(
+            FunctionModel(respond),
+            name='cheap_durable',
+            deps_type=type(None),
+            capabilities=[ApprovalReviewer[None](question='Could this cause harm?', id='r'), RecordingDurability()],
+        )
+
+        with pytest.raises(UserError, match='explicit `model`'):
+            await agent.run('go')
+        assert requests == []
+
+    async def test_no_model_in_a_realtime_session_asks_for_an_explicit_model(self) -> None:
+        agent = Agent(capabilities=[ApprovalReviewer[None](question='Could this cause harm?')], deps_type=type(None))
+        realtime = OpenAIRealtimeModel('gpt-realtime-2.1', provider=OpenAIProvider(api_key='key'))
+
+        with pytest.raises(UserError, match='explicit `model`'):
+            async with agent.realtime(realtime).session():
+                pass  # pragma: no cover
+
+    def test_from_spec_model_is_optional(self) -> None:
+        reviewer = ApprovalReviewer[None].from_spec(question='Could this cause harm?')
+        assert reviewer.model is None
+
+
+def _call(name: str, args: dict[str, object]) -> dict[str, object]:
+    return {
+        'type': 'function_call',
+        'id': 'fc_1',
+        'call_id': 'call-1',
+        'name': name,
+        'arguments': json.dumps(args),
+        'status': 'completed',
+    }
+
+
+def _response(model: str, item: dict[str, object]) -> httpx2.Response:
+    return httpx2.Response(
+        200,
+        json={
+            'id': 'resp_1',
+            'object': 'response',
+            'created_at': 0,
+            'model': model,
+            'status': 'completed',
+            'output': [item],
+            'parallel_tool_calls': True,
+            'tool_choice': 'auto',
+            'tools': [],
+            'usage': {
+                'input_tokens': 1,
+                'output_tokens': 1,
+                'total_tokens': 2,
+                'input_tokens_details': {'cached_tokens': 0},
+                'output_tokens_details': {'reasoning_tokens': 0},
+            },
+        },
+    )

@@ -15,6 +15,7 @@ original type, so a hook can catch them and the engine only retries infrastructu
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal, Never, TypeAlias, assert_never, cast
 
@@ -175,12 +176,21 @@ class WorkspaceCallParams:
     run_context: RunContext[Any]
     ref: WorkspaceRef | None
     call: WorkspaceCall
+    create_token: str | None = None
+    """The replay-stable token an `ensure` that may create an environment carries, or `None`.
+
+    The durability capability's `_replay_stable_token` mints it in workflow code, so every attempt of the
+    `ensure` gets the same one, and the unit exposes it to the backend through `workspace_create_token()`.
+    A transport that crosses a process boundary carries it only when set, so input without one is unchanged.
+    """
 
 
 class WorkspaceCallCacheIdentity(CacheIdentity[WorkspaceCallParams]):
     def project(self, params: WorkspaceCallParams) -> tuple[object, ...]:
         # Keep run_id last: PrefectOperationBackend reads the tail for its per-run counter.
         # _bind_workspace_operation binds this projection with the WORKSPACE_OPERATION_ID singleton.
+        # `create_token` is left out: within one run it follows from the run and the call's position,
+        # and leaving it out keeps the identity of a call recorded before it existed.
         return (params.call, params.ref, params.run_context.run_id)
 
 
@@ -264,14 +274,31 @@ def raise_error(error: WorkspaceCallError) -> Never:
     raise error_type(error.message)
 
 
-async def execute_call(workspace: Workspace, call: WorkspaceCall) -> WorkspaceCallResult:
+_create_token: ContextVar[str | None] = ContextVar('_workspace_create_token', default=None)
+
+
+def workspace_create_token() -> str | None:
+    """The replay-stable token of the durable `ensure` running now, or `None` outside one or without a token.
+
+    A backend that names the environment it creates can name it from this token, so a retried `ensure`, in
+    another worker included, finds the environment an earlier attempt created instead of creating another.
+    """
+    return _create_token.get()
+
+
+async def execute_call(
+    workspace: Workspace, call: WorkspaceCall, *, create_token: str | None = None
+) -> WorkspaceCallResult:
     """Run a call inside a durable unit; anything outside the error table fails the unit, so the engine retries it."""
+    reset = _create_token.set(create_token)
     try:
         return await call.execute(workspace)
     except Exception as error:
         if (data := error_as_data(error)) is None:
             raise
         return WorkspaceCallResult(error=data)
+    finally:
+        _create_token.reset(reset)
 
 
 class DurableWorkspace(WrapperWorkspace):
@@ -389,17 +416,20 @@ class DurableWorkspace(WrapperWorkspace):
     def _run_context(self) -> RunContext[Any]:
         """The ambient run context when it is this workspace's run, else the run's own context.
 
-        The ambient context is set around `before_run` and model requests; elsewhere (tool hooks,
-        `after_run`, `result.workspace` after the run) and in another run that uses this run's
-        `result.workspace`, the run's own context serves, so the unit reaches this environment.
+        The ambient context is the run's for the whole run (see `get_current_run_context`), and a tool call's
+        own context while it is validated and executed, so hooks and tool bodies get the ambient branch. Outside
+        the run (`result.workspace` after it) and in another run that uses this run's `result.workspace`, the
+        run's own context serves, so the unit reaches this environment.
         """
         ambient = get_current_run_context()
         return ambient if ambient is not None and ambient.workspace is self else self._ctx
 
-    async def _dispatch(self, call: WorkspaceCall, *, ref: WorkspaceRef | None) -> WorkspaceCallResult:
+    async def _dispatch(
+        self, call: WorkspaceCall, *, ref: WorkspaceRef | None, create_token: str | None = None
+    ) -> WorkspaceCallResult:
         ctx = self._run_context()
         result = await self._durability._call_workspace(  # pyright: ignore[reportPrivateUsage]
-            WorkspaceCallParams(run_context=ctx, ref=ref, call=call)
+            WorkspaceCallParams(run_context=ctx, ref=ref, call=call, create_token=create_token)
         )
         if result.error is not None:
             raise_error(result.error)
@@ -415,7 +445,12 @@ class DurableWorkspace(WrapperWorkspace):
             if ctx is not None:
                 self._ctx = ctx
             ref = self.wrapped.ref
-            result = await self._dispatch(WorkspaceCall(method='ensure'), ref=ref)
+            # Only an `ensure` without a ref can create an environment, so only it draws a token.
+            create_token: str | None = None
+            if ref is None:
+                durability = self._durability
+                create_token = await durability._replay_stable_token(self._run_context())  # pyright: ignore[reportPrivateUsage]
+            result = await self._dispatch(WorkspaceCall(method='ensure'), ref=ref, create_token=create_token)
             assert result.ref is not None
             if ref != result.ref:
                 # A fresh environment: rebuild the selection on its ref, so a recovered run can reach it.

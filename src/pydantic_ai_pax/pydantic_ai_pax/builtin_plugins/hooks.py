@@ -24,9 +24,17 @@ from pydantic_core import to_json
 from pydantic_ai import RunContext
 from pydantic_ai.capabilities import AbstractCapability, AgentCapability, Hooks, ValidatedToolArgs
 from pydantic_ai.exceptions import SkipToolExecution
-from pydantic_ai.messages import ToolCallPart
+from pydantic_ai.messages import ToolCallPart, ToolReturn
 from pydantic_ai.tools import ToolDefinition
-from pydantic_ai_pax.config.hooks import PROJECT_HOOKS, HookCommand, HookEvent, HooksSettings, project_program
+from pydantic_ai_pax.config.hooks import (
+    HOOKS_FACTORY,
+    PROJECT_HOOKS,
+    HookCommand,
+    HookEvent,
+    HooksSettings,
+    command_files,
+    project_program,
+)
 from pydantic_ai_pax.config.project_settings import load_project_settings
 from pydantic_ai_pax.config.settings_store import SettingsStore, file_sha256
 from pydantic_ai_pax.plugins import DepsT, Plugin, PluginHost, TurnEnd, TurnStart
@@ -66,6 +74,8 @@ def fill(part: str, args: Mapping[str, object]) -> str:
 
 def summary(result: object) -> str:
     """A tool result as text, cut to `RESULT_CHARS`."""
+    if isinstance(result, ToolReturn):
+        result = result.return_value
     return _cut(result if isinstance(result, str) else to_json(result, fallback=str).decode(), RESULT_CHARS)
 
 
@@ -143,10 +153,8 @@ class HooksPlugin(Plugin[HooksSettings, DepsT]):
         # The approval of a project's table is saved with your settings, which every repository shares:
         # it runs only while the session's project file declares that very table.
         self.active = self.root is None or _approved(host.workspace, settings)
-        self.programs = {str(path) for path in settings.project_programs()}
-        """Project files this table runs as programs, which run only with the contents `/plugins enable` approved."""
         database = host.settings_database
-        self.store = None if not self.programs or database is None else SettingsStore(database)
+        self.store = None if self.root is None or database is None else SettingsStore(database)
 
     def get_capabilities(self) -> Sequence[AgentCapability[DepsT]]:
         capabilities: list[AgentCapability[DepsT]] = []
@@ -221,15 +229,13 @@ class HooksPlugin(Plugin[HooksSettings, DepsT]):
         """The refusal of a command that does not run as filled, or `None` to run it.
 
         On Windows, a `.bat` or `.cmd` program, or `cmd` itself, takes only filled values that `_BATCH_VALUE`
-        matches whole. A project program runs only with the bytes `/plugins enable` approved. The approval is
-        read each time, so `/plugins enable` takes effect at once. Like an argument the OS cannot take, a
-        refusal stops a `before_tool` call, so editing a guard does not skip it.
+        matches whole. A project file the command runs, by `command_files`, runs only with the bytes
+        `/plugins enable` approved. The approval is read each time, so `/plugins enable` takes effect at once.
+        Like an argument the OS cannot take, a refusal stops a `before_tool` call, so editing a guard does not skip it.
         """
-        if isinstance(argv, str):
-            return None
         refused: HookOutcome = 'blocked' if event == 'before_tool' else 'failed'
         # Windows drops trailing dots and spaces from a file name.
-        base = ntpath.basename(argv[0].rstrip('. ')).lower()
+        base = '' if isinstance(argv, str) else ntpath.basename(argv[0].rstrip('. ')).lower()
         if sys.platform == 'win32' and (ntpath.splitext(base)[1] in ('.bat', '.cmd') or base in ('cmd', 'cmd.exe')):
             for name in _PLACEHOLDER.findall(' '.join(command.command[1:])):
                 value = args.get(name)
@@ -239,16 +245,28 @@ class HooksPlugin(Plugin[HooksSettings, DepsT]):
                         stderr=f'The hook cannot take these arguments: {argv[0]} takes only ASCII letters, digits,'
                         f' spaces and _-.:/\\@+ in a filled value, and {{{name}}} has others.',
                     )
-        program = Path(argv[0])
-        if str(program) not in self.programs:
+        if self.root is None:
             return None
-        approved = None if self.store is None else await anyio.to_thread.run_sync(self.store.approved_sha256, program)
-        if approved is not None and await anyio.to_thread.run_sync(file_sha256, program) == approved:
+        changed = await anyio.to_thread.run_sync(self._changed, command, argv, self.root)
+        if changed is None:
             return None
         return HookRun(
             outcome=refused,
-            stderr=f'{program} is not as you approved it; run /plugins enable {PROJECT_HOOKS} to approve it as it is now.',
+            stderr=f'{changed} is not as you approved it; run /plugins enable {PROJECT_HOOKS} to approve it as it is now.',
         )
+
+    def _changed(self, command: HookCommand, argv: str | list[str], root: Path) -> Path | None:
+        """The first project file `command`, run as `argv`, runs without the contents `/plugins enable` approved.
+
+        A word the tool call filled is the call's, such as a file it edits, so only words left as written count.
+        """
+        configured = command.command
+        if isinstance(configured, list):
+            configured = [configured[0], *(word for word, run in zip(configured[1:], argv[1:]) if word == run)]
+        for path in command_files(configured, root, self.host.workspace):
+            if self.store is None or self.store.approved_sha256(path, HOOKS_FACTORY) != file_sha256(path):
+                return path
+        return None
 
     def _argv(self, argv: list[str], args: Mapping[str, object]) -> list[str]:
         """The arguments after the program with placeholders filled, so tool arguments never choose the program.

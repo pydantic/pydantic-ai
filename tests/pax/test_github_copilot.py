@@ -26,9 +26,9 @@ from pydantic_ai.providers.github_copilot import (
 )
 from pydantic_ai_pax import chat
 from pydantic_ai_pax.auth import CodexAuth, login_command
-from pydantic_ai_pax.config.credential_store import credentials_path, load_codex_credentials, save_codex_credentials
+from pydantic_ai_pax.config.credential_store import credentials_path, load_credentials, save_credentials
 from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.models import github_copilot
+from pydantic_ai_pax.models import SignInCancelled, github_copilot
 from pydantic_ai_pax.models.model_catalog import github_copilot_models
 from pydantic_ai_pax.ui.menus.model_menu import ModelMenu, open_add_model_menu
 from tests.pax.dialog_script import Back, ScriptedDialogs
@@ -79,7 +79,7 @@ async def test_login_and_model(device_flow: None, monkeypatch: pytest.MonkeyPatc
 
         monkeypatch.setattr(keyring, 'get_password', no_keyring)
     else:
-        save_codex_credentials(value='existing-codex-login')
+        save_credentials(value='existing-codex-login')
     output = io.StringIO()
     result = await github_copilot.login(console=Console(file=output))
     assert 'GitHub login saved' in result
@@ -99,7 +99,7 @@ async def test_login_and_model(device_flow: None, monkeypatch: pytest.MonkeyPatc
     if fallback:
         assert credentials_path(account='github-copilot').stat().st_mode & 0o777 == 0o600
     else:
-        assert load_codex_credentials() == 'existing-codex-login'
+        assert load_credentials() == 'existing-codex-login'
 
 
 @pytest.mark.parametrize('client_id', [None, '', '   ', ' custom-client '])
@@ -138,7 +138,7 @@ async def test_default_client_starts_device_flow(monkeypatch: pytest.MonkeyPatch
         await github_copilot.login(console=Console(file=output))
     assert 'https://github.com/login/device' in output.getvalue()
     assert 'Enter code: [FILTERED]' in output.getvalue()
-    assert load_codex_credentials(account='github-copilot') is None
+    assert load_credentials(account='github-copilot') is None
 
 
 async def test_failed_login_preserves_credentials(device_flow: None, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -146,10 +146,10 @@ async def test_failed_login_preserves_credentials(device_flow: None, monkeypatch
         raise UserError('access_denied')
 
     monkeypatch.setattr(GitHubCopilotOAuthFlow, 'wait_for_authorization', denied)
-    save_codex_credentials(account='github-copilot', value='previous')
+    save_credentials(account='github-copilot', value='previous')
     with pytest.raises(UserError, match='access_denied'):
         await github_copilot.login(console=Console(file=io.StringIO()))
-    assert load_codex_credentials(account='github-copilot') == 'previous'
+    assert load_credentials(account='github-copilot') == 'previous'
 
 
 async def test_cancel_stops_polling(device_flow: None, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -164,7 +164,7 @@ async def test_cancel_stops_polling(device_flow: None, monkeypatch: pytest.Monke
         raise AssertionError('unreachable')  # pragma: no cover
 
     monkeypatch.setattr(GitHubCopilotOAuthFlow, 'wait_for_authorization', waiting)
-    save_codex_credentials(account='github-copilot', value='previous')
+    save_credentials(account='github-copilot', value='previous')
 
     async def login() -> None:
         await github_copilot.login(console=Console(file=io.StringIO()))
@@ -175,7 +175,7 @@ async def test_cancel_stops_polling(device_flow: None, monkeypatch: pytest.Monke
             await started.wait()
             tasks.cancel_scope.cancel()
     assert stopped.is_set()
-    assert load_codex_credentials(account='github-copilot') == 'previous'
+    assert load_credentials(account='github-copilot') == 'previous'
 
 
 @pytest.mark.parametrize('variable', ['GITHUB_COPILOT_API_KEY', 'GITHUB_COPILOT_API_TOKEN', 'COPILOT_GITHUB_TOKEN'])
@@ -187,7 +187,7 @@ def test_environment_token(monkeypatch: pytest.MonkeyPatch, variable: str) -> No
     monkeypatch.setenv(variable, 'environment-token')
     assert github_copilot.token() == 'environment-token'
     connection = github_copilot.Connection(credentials=CREDENTIALS, issued_at=time.time())
-    save_codex_credentials(account='github-copilot', value=connection.model_dump_json())
+    save_credentials(account='github-copilot', value=connection.model_dump_json())
     assert github_copilot.token() == 'fake-access'
 
 
@@ -201,7 +201,7 @@ def test_saved_credentials(stored: str) -> None:
         value = connection.model_dump_json()
     else:
         value = stored
-    save_codex_credentials(account='github-copilot', value=value)
+    save_credentials(account='github-copilot', value=value)
     if stored == 'valid':
         assert github_copilot.token() == 'fake-access'
     else:
@@ -347,12 +347,13 @@ async def test_cancelled_login_adds_no_models(
 
     monkeypatch.setattr(GitHubCopilotOAuthFlow, 'wait_for_authorization', never_approved)
     requests = serve_models(monkeypatch)
-    save_codex_credentials(account='github-copilot', value='previous')
+    save_credentials(account='github-copilot', value='previous')
     store = SettingsStore(tmp_path / 'config.db')
     message = await login_command(
         ['github-copilot'], codex=CodexAuth(QUIET), store=store, dialogs=ScriptedDialogs([Back()])
     )
     assert message == github_copilot.CANCELLED
+    assert isinstance(message, SignInCancelled)
     assert requests == []
     assert store.models() == []
 

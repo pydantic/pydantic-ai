@@ -9,13 +9,16 @@ from anyio import to_thread
 from rich.console import Console
 from termflow.tui import MenuBuilder, MenuItem
 from termflow.tui.menu import Menu, MenuResult
+from termflow.tui.terminal import terminal_size
 
 from pydantic_ai_pax.cli.command_context import CommandContext
 from pydantic_ai_pax.commands import set_completions
+from pydantic_ai_pax.config.settings_store import MODEL_PREFERENCES
 from pydantic_ai_pax.models.chains import chain_name
-from pydantic_ai_pax.plugins.menus import Dialogs, Option, SettingsMenu
+from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, Option, SettingsMenu
+from pydantic_ai_pax.ui.control_hints import fit_hints
 from pydantic_ai_pax.ui.menus.chain_menu import ChainChange, chain_details, edit_chain, rename_chain
-from pydantic_ai_pax.ui.menus.field_menu import TERMINAL, FieldRow, Runners, first_error, shown
+from pydantic_ai_pax.ui.menus.field_menu import TERMINAL, Runners, first_error, shown
 from pydantic_ai_pax.ui.menus.menu_worker import menu_key, run_worker
 from pydantic_ai_pax.ui.rendering.rendering import markdown_style
 from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
@@ -61,7 +64,7 @@ _USAGE = (
 _DELETE_DETAILS = (
     'Remove this saved model and its\nper-model settings.\n\nProvider credentials are kept.\nThis cannot be undone.'
 )
-_HINT = 'type to filter - Enter select - Ctrl+E edit chain - Ctrl+R rename chain - Ctrl+D/Del delete - Esc close'
+_HINTS = ('type to filter', 'Enter select', 'Ctrl+E edit chain', 'Ctrl+R rename chain', 'Ctrl+D/Del delete')
 
 
 def model_completions(context: CommandContext, args: list[str]) -> list[str]:
@@ -79,12 +82,19 @@ def _configured(name: str) -> str:
     return f'chain:{name} is set in the models.chains setting; change it there.'
 
 
+_SAVED_DEFAULT = 'This is your saved default model. Choose another with /set model first.'
+
+
 def _protected_models(context: CommandContext) -> dict[str, str]:
-    """Explain why the current model, the saved default, and chains the settings set cannot be deleted."""
+    """Explain why the current model, saved model preferences, and chains the settings set cannot be deleted."""
     protected = {f'chain:{name}': _configured(name) for name in context.settings.chains}
-    saved_default = context.store.overrides().get('model')
-    if isinstance(saved_default, str):
-        protected[saved_default] = 'This is your saved default model. Choose another with /set model first.'
+    overrides = context.store.overrides()
+    # The saved default comes last, so its reason wins.
+    for key in reversed(MODEL_PREFERENCES):
+        if isinstance(model := overrides.get(key), str):
+            protected[model] = (
+                _SAVED_DEFAULT if key == 'model' else f'{key} uses this model. Change it with /set {key} first.'
+            )
     if context.settings.model is not None:
         protected[context.settings.model] = 'Select another model before deleting the current model.'
     return protected
@@ -127,7 +137,7 @@ def build_model_picker(context: CommandContext, *, message: str = '', focus: obj
         .on_key('delete', _delete_key)
         .on_key('ctrl-e', partial(_chain_key, EditChain))
         .on_key('ctrl-r', partial(_chain_key, RenameChain))
-        .footer_hint(_HINT)
+        .footer_hint(fit_hints(_HINTS, width=terminal_size()[0] - 1, last='Esc close'))
         .key_source(menu_key)
         .build()
     )
@@ -138,7 +148,9 @@ def _status(context: CommandContext, name: str, protected: dict[str, str]) -> st
         return ' (current)'
     if chain_name(name) in context.settings.chains:
         return ' (settings)'
-    return ' (saved default)' if name in protected else ''
+    if name not in protected:
+        return ''
+    return ' (saved default)' if protected[name] == _SAVED_DEFAULT else ' (in use)'
 
 
 def _delete_key(menu: Menu, item: MenuItem) -> MenuResult | None:
@@ -229,9 +241,9 @@ def _confirm_delete(context: CommandContext, name: str, runners: Runners, *, mes
 
 
 def _remove(context: CommandContext, name: str) -> tuple[bool, str]:
-    """Delete a saved model and its settings unless another session just made it the saved default; what to say."""
+    """Delete a saved model and its settings unless another session just saved a preference naming it; what to say."""
     if not context.store.remove_model(name=name):
-        return False, f'Kept {name}: it became the saved default.'
+        return False, f'Kept {name}: a saved model setting now uses it.'
     return True, f'Deleted {name}.'
 
 
