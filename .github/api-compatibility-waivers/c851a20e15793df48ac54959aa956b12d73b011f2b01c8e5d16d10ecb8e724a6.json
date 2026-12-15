@@ -1,5 +1,0 @@
-{
-  "against": "v2.81.0",
-  "reason": "False positive: `WrapUpAtLimits` no longer overrides `for_run`, which it still inherits from `AbstractCapability` with the same signature; its per-run state moved to `CapabilityState`, so the copy the override made is no longer needed and `WrapUpAtLimits(...).for_run(ctx)` keeps working.",
-  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/16791"
-}

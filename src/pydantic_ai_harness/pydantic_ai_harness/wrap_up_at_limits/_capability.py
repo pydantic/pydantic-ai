@@ -167,6 +167,10 @@ class WrapUpAtLimits(AbstractCapability[AgentDepsT]):
             ]
         )
 
+    async def for_run(self, ctx: RunContext[AgentDepsT]) -> WrapUpAtLimits[AgentDepsT]:
+        """Return a fresh capability; the measurements themselves are per-run capability state."""
+        return replace(self)
+
     async def after_model_request(
         self, ctx: RunContext[AgentDepsT], *, request_context: ModelRequestContext, response: ModelResponse
     ) -> ModelResponse:
