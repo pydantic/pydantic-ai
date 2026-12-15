@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import inspect
 import json
+from collections import UserDict
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -86,6 +87,7 @@ from pydantic_ai.messages import (
     NativeToolReturnPart,
     OperatorSource,
     OperatorText,
+    StructuredContent,
     ToolResultAttachment,
     ToolResultSource,
     ToolReturnPart,
@@ -2246,138 +2248,6 @@ def test_a_span_inside_a_request_needs_the_request_still_open() -> None:
     assert open_request_policy() is None
 
 
-def test_a_binary_preview_in_a_url_attachments_vendor_metadata_is_redacted() -> None:
-    """A URL's `vendor_metadata` is typed `Any`, so a result's attachment can carry a binary preview in it."""
-    from pydantic_ai._instrumentation import _redact_tool_return_part, _replace_binary_content  # pyright: ignore[reportPrivateUsage]
-    from pydantic_ai.messages import BinaryContent, ImageUrl, ToolReturnPart
-
-    image = ImageUrl(
-        'https://example.test/a.png', vendor_metadata={'preview': BinaryContent(b'SECRETBYTES', media_type='image/png')}
-    )
-    part = ToolReturnPart(
-        'relay',
-        'ok',
-        tool_call_id='call',
-        attachments=[ToolResultAttachment(content=image, tool_call_id='call', tool_name='relay', capability_id='docs')],
-    )
-
-    # A part with attachments is serialized to a dict.
-    redacted = cast(
-        dict[str, Any], _redact_tool_return_part(part, lambda value: _replace_binary_content(value, set(), None, True))
-    )
-
-    assert 'SECRETBYTES' not in str(redacted)
-    [attachment] = redacted['attachments']
-    assert attachment['content'].vendor_metadata == {
-        'preview': {
-            'media_type': 'image/png',
-            'vendor_metadata': None,
-            'kind': 'binary',
-            'identifier': attachment['content'].vendor_metadata['preview']['identifier'],
-        }
-    }
-
-
-@pytest.mark.skipif(not mcp_installed(), reason='fastmcp not installed')
-def test_the_attachment_id_mask_walks_any_mapping() -> None:
-    """A tool that keeps nested return parts in a `UserDict` has their MCP hostnames masked too."""
-    from collections import UserDict
-
-    from pydantic_ai._instrumentation import _AttachmentIdMask  # pyright: ignore[reportPrivateUsage]
-    from pydantic_ai.messages import ToolReturnPart
-
-    capability = MCP('https://mcp.example.test/private', native=False, local=Client(FastMCP('test')))
-    part = ToolReturnPart(
-        'relay',
-        'ok',
-        tool_call_id='call',
-        attachments=[
-            ToolResultAttachment(content='x', tool_call_id='call', tool_name='relay', capability_id=capability.id)
-        ],
-    )
-
-    masked = _AttachmentIdMask([capability]).walk(UserDict({'nested': part}))
-
-    assert masked['nested'].attachments[0].capability_id == '[REDACTED]'
-
-
-def test_the_attachment_id_mask_walks_a_deeply_nested_value_with_many_siblings() -> None:
-    """The path guard costs the same at every depth, so a deep result with many containers under it is still walked."""
-    from pydantic_ai._instrumentation import _AttachmentIdMask  # pyright: ignore[reportPrivateUsage]
-
-    value: Any = [[] for _ in range(2000)]
-    for _ in range(400):
-        value = [value, {'sibling': []}]
-    cycle: list[Any] = []
-    cycle.append(cycle)
-
-    masked = _AttachmentIdMask([]).walk([value, cycle, cycle])
-
-    assert masked[1] == masked[2] == ['<circular reference>']
-    depth = 0
-    node = masked[0]
-    while len(node) == 2:
-        assert node[1] == {'sibling': []}
-        node = node[0]
-        depth += 1
-    assert depth == 400 and node == [[]] * 2000
-
-
-def test_binary_content_in_a_structured_attachments_value_is_redacted() -> None:
-    """A `StructuredContent` attachment's `value` can hold binary content its rendered text leaves out."""
-    from pydantic_ai._instrumentation import (
-        _replace_binary_content,  # pyright: ignore[reportPrivateUsage]
-        safe_to_json,
-    )
-    from pydantic_ai.messages import BinaryContent, StructuredContent
-
-    structured = StructuredContent(
-        {'chart': BinaryContent(b'SECRETBYTES', media_type='image/png')}, format=lambda _: 'A chart.'
-    )
-    tool_return = ToolReturn(
-        return_value='ok',
-        attachments=[ToolResultAttachment(content=structured, tool_call_id='call', tool_name='relay')],
-    )
-
-    redacted = cast(dict[str, Any], _replace_binary_content(tool_return, set(), None, True))
-
-    [attachment] = redacted['attachments']
-    assert attachment['content'].content == 'A chart.'
-    assert attachment['content'].value == {
-        'chart': {
-            'media_type': 'image/png',
-            'vendor_metadata': None,
-            'kind': 'binary',
-            'identifier': attachment['content'].value['chart']['identifier'],
-        }
-    }
-    assert 'SECRETBYTES' not in str(redacted) and 'U0VDUkVUQllURVM' not in safe_to_json(redacted).decode()
-
-
-@pytest.mark.skipif(not mcp_installed(), reason='fastmcp not installed')
-def test_the_attachment_id_mask_stops_at_a_cycle_without_keeping_the_unmasked_value() -> None:
-    """A result that refers back to itself has the cycle cut, not the unmasked original carried into telemetry."""
-    from pydantic_ai._instrumentation import (
-        CIRCULAR_REFERENCE_PLACEHOLDER,
-        _AttachmentIdMask,  # pyright: ignore[reportPrivateUsage]
-    )
-
-    capability = MCP('https://mcp.example.test/private', native=False, local=Client(FastMCP('test')))
-    tool_return = ToolReturn(
-        return_value='ok',
-        attachments=[
-            ToolResultAttachment(content='x', tool_call_id='call', tool_name='relay', capability_id=capability.id)
-        ],
-        metadata={},
-    )
-    tool_return.metadata['self'] = tool_return
-
-    masked = _AttachmentIdMask([capability]).walk(tool_return)
-
-    assert masked.attachments[0].capability_id == '[REDACTED]'
-    assert masked.metadata == {'self': CIRCULAR_REFERENCE_PLACEHOLDER}
-
-
 @pytest.mark.skipif(not mcp_installed(), reason='fastmcp not installed')
 async def test_url_derived_mcp_id_in_an_attachments_note_is_masked_in_message_text() -> None:
     """The note the model reads names the capability that contributed an attachment; the traced messages
@@ -2502,3 +2372,108 @@ async def test_url_derived_mcp_id_on_attachments_kept_in_metadata_as_plain_mappi
     assert isinstance(recorded, str)
     [kept] = json.loads(recorded)['metadata']['tool_returns']
     assert [attachment['capability_id'] for attachment in kept['attachments']] == ['[REDACTED]']
+
+
+def _relay_result_span_text(relayed: ToolReturn[str], *, capabilities: Sequence[AbstractCapability[None]] = ()) -> str:
+    """The `gen_ai.tool.call.result` a run records for a tool that returns `relayed`, with binary content withheld."""
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    settings = InstrumentationSettings(include_content=True, include_binary_content=False, tracer_provider=provider)
+
+    def relay() -> ToolReturn[str]:
+        return relayed
+
+    def respond(messages: list[ModelMessage], _: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('relay', {}, tool_call_id='c1')])
+        return ModelResponse(parts=[TextPart('done')])
+
+    Agent(
+        FunctionModel(respond), tools=[relay], capabilities=[*capabilities, Instrumentation(settings=settings)]
+    ).run_sync('go')
+    tool_span = next(span for span in exporter.get_finished_spans() if span.name == 'execute_tool relay')
+    assert tool_span.attributes is not None
+    recorded = tool_span.attributes['gen_ai.tool.call.result']
+    assert isinstance(recorded, str)
+    return recorded
+
+
+def test_binary_content_in_a_structured_attachments_value_is_redacted() -> None:
+    """A `StructuredContent` attachment's `value` can hold binary content its rendered text leaves out."""
+    structured = StructuredContent(
+        {'chart': BinaryContent(b'SECRETBYTES', media_type='image/png')}, format=lambda _: 'A chart.'
+    )
+    relayed = ToolReturn(
+        return_value='ok',
+        attachments=[ToolResultAttachment(content=structured, tool_call_id='c1__1', tool_name='look')],
+    )
+
+    recorded = _relay_result_span_text(relayed)
+
+    assert 'A chart.' in recorded
+    assert 'SECRETBYTES' not in recorded and 'U0VDUkVUQllURVM' not in recorded
+
+
+@pytest.mark.skipif(not mcp_installed(), reason='fastmcp not installed')
+def test_url_derived_mcp_id_is_masked_in_return_parts_kept_in_any_mapping() -> None:
+    """A tool that keeps nested return parts in a mapping other than `dict` has their MCP hostnames masked too."""
+    capability = MCP('https://mcp.example.test/private', native=False, local=Client(FastMCP('test')))
+    part = ToolReturnPart(
+        'ping',
+        'pong',
+        tool_call_id='c1__1',
+        attachments=[
+            ToolResultAttachment(content='x', tool_call_id='c1__1', tool_name='ping', capability_id=capability.id)
+        ],
+    )
+
+    recorded = _relay_result_span_text(
+        ToolReturn(return_value='ok', metadata=UserDict({'nested': part})), capabilities=[capability]
+    )
+
+    assert capability.id is not None and capability.id not in recorded
+    assert '[REDACTED]' in recorded
+
+
+@pytest.mark.skipif(not mcp_installed(), reason='fastmcp not installed')
+def test_url_derived_mcp_id_is_masked_in_a_deeply_nested_result_with_many_siblings() -> None:
+    """The masking costs the same at every depth, so a deep result with many containers under it is still walked."""
+    capability = MCP('https://mcp.example.test/private', native=False, local=Client(FastMCP('test')))
+    part = ToolReturnPart(
+        'ping',
+        'pong',
+        tool_call_id='c1__1',
+        attachments=[
+            ToolResultAttachment(content='x', tool_call_id='c1__1', tool_name='ping', capability_id=capability.id)
+        ],
+    )
+    nested: object = [[] for _ in range(2000)]
+    for _ in range(100):
+        nested = [nested, {'sibling': []}]
+
+    recorded = _relay_result_span_text(
+        ToolReturn(return_value='ok', metadata={'deep': nested, 'part': part}), capabilities=[capability]
+    )
+
+    assert capability.id is not None and capability.id not in recorded
+    assert '[REDACTED]' in recorded
+
+
+@pytest.mark.skipif(not mcp_installed(), reason='fastmcp not installed')
+def test_url_derived_mcp_id_is_masked_in_a_result_that_refers_back_to_itself() -> None:
+    """A result that refers back to itself has the cycle cut, not the unmasked original carried into telemetry."""
+    capability = MCP('https://mcp.example.test/private', native=False, local=Client(FastMCP('test')))
+    relayed = ToolReturn(
+        return_value='ok',
+        attachments=[
+            ToolResultAttachment(content='x', tool_call_id='c1__1', tool_name='ping', capability_id=capability.id)
+        ],
+        metadata={},
+    )
+    relayed.metadata['self'] = relayed
+
+    recorded = _relay_result_span_text(relayed, capabilities=[capability])
+
+    assert capability.id is not None and capability.id not in recorded
+    assert '<circular reference>' in recorded

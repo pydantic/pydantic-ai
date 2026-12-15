@@ -10116,7 +10116,7 @@ class TestMultipleToolCalls:
 
         interrupted = message(messages, ModelRequest, index=-1)
         assert interrupted.state == 'interrupted'
-        # The completed tool's return part and its user-content part both surface.
+        # The completed tool's return part surfaces, with its content kept as an attachment.
         assert interrupted.parts == snapshot(
             [
                 ToolReturnPart(

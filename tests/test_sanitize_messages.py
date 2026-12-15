@@ -1969,6 +1969,12 @@ def test_sanitize_messages_checks_attachment_files_and_text_metadata() -> None:
             tool_call_id='c1',
             tool_name='fetch',
         ),
+        ToolResultAttachment(
+            content=ImageUrl('https://example.test/a.png', force_download='allow-local'),
+            tool_call_id='c1',
+            tool_name='fetch',
+        ),
+        ToolResultAttachment(content=UploadedFile('file-1', 'anthropic'), tool_call_id='c1', tool_name='fetch'),
     ]
     client: list[ModelMessage] = [
         ModelRequest(parts=[UserPromptPart('hi')]),
@@ -1978,12 +1984,17 @@ def test_sanitize_messages_checks_attachment_files_and_text_metadata() -> None:
     with (
         pytest.warns(UserWarning, match=r"file URLs with scheme\(s\) \['s3'\]"),
         pytest.warns(UserWarning, match=r'`TextContent.metadata` was dropped'),
+        pytest.warns(UserWarning, match=r"`force_download` value\(s\) \['allow-local'\] were reset to `False`"),
+        pytest.warns(UserWarning, match=r"uploaded file\(s\) for provider\(s\) \['anthropic'\] were dropped"),
     ):
         sanitized = sanitize_messages(client)
     tool_return = sanitized[-1].parts[0]
     assert isinstance(tool_return, ToolReturnPart)
     assert tool_return.attachments == [
-        ToolResultAttachment(content=TextContent('kept'), tool_call_id='c1', tool_name='fetch')
+        ToolResultAttachment(content=TextContent('kept'), tool_call_id='c1', tool_name='fetch'),
+        ToolResultAttachment(
+            content=ImageUrl('https://example.test/a.png', force_download=False), tool_call_id='c1', tool_name='fetch'
+        ),
     ]
 
 

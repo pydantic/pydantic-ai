@@ -740,14 +740,14 @@ async def test_output_the_walk_cannot_traverse_does_not_crash_the_run(capfire: C
 async def test_deeply_nested_tool_result_does_not_fail_a_run_whose_tool_succeeded(capfire: CaptureLogfire) -> None:
     """Masking MCP capability IDs walks a tool's result recursively, so a result nested past the recursion limit is
     recorded as a placeholder rather than raising `RecursionError` and failing a run whose tool succeeded."""
-    nested: list[Any] = []
+    nested: list[object] = []
     for _ in range(2000):
         nested = [nested]
 
-    class Shallow(AbstractCapability[Any]):
+    class Shallow(AbstractCapability[None]):
         """Drops the deep metadata before each model request, so only the tool span's own walk sees it."""
 
-        async def process_history(self, ctx: RunContext[Any], messages: list[ModelMessage]) -> list[ModelMessage]:
+        async def process_history(self, ctx: RunContext[None], messages: list[ModelMessage]) -> list[ModelMessage]:
             return [
                 replace(
                     message,
