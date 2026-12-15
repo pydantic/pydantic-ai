@@ -145,6 +145,12 @@ _INTERNAL_CONFIG_KEYS = frozenset(
 )
 
 
+# Frame keys whose string values identify the recording account rather than the conversation: GPT-Live echoes
+# back the `user` id of the project's account and a `prompt_cache_key` derived from its project. Both are
+# replaced with a stable placeholder in either direction, so replay compares like with like.
+_ACCOUNT_IDENTIFIER_PLACEHOLDERS = {'user': 'user-scrubbed', 'prompt_cache_key': 'live:project:scrubbed'}
+
+
 @dataclass
 class CassetteMessage:
     """A single JSON WebSocket frame."""
@@ -278,6 +284,8 @@ def _scrub(value: Any) -> Any:
         scrubbed: dict[str, Any] = {}
         for key, item in cast('dict[str, Any]', value).items():
             item = _SECRET_PLACEHOLDER if key in _INTERNAL_CONFIG_KEYS else _scrub(item)
+            if key in _ACCOUNT_IDENTIFIER_PLACEHOLDERS and isinstance(item, str):
+                item = _ACCOUNT_IDENTIFIER_PLACEHOLDERS[key]
             # A Google Cloud project id or number is often recognizable only next to its key.
             if isinstance(item, str | int):
                 # The key can name a project too, so take both back from the scrubbed pair.

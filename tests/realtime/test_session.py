@@ -9108,15 +9108,21 @@ class _SidebandRealtimeModel(FakeRealtimeModel):
             yield connection
 
 
-@pytest.mark.parametrize('attached', [True, False], ids=['webrtc', 'websocket'])
-async def test_framing_announcement_always_on_a_webrtc_attach_that_ignores_instructions(attached: bool) -> None:
-    """The offer already set the instructions up, so the announcement goes ahead of the first note, once."""
+@pytest.mark.parametrize(
+    ('attached', 'applies_instructions'),
+    [(True, False), (False, False), (True, True)],
+    ids=['webrtc-ignores-instructions', 'websocket', 'webrtc-applies-instructions'],
+)
+async def test_framing_announcement_always_on_a_webrtc_attach_that_ignores_instructions(
+    attached: bool, applies_instructions: bool
+) -> None:
+    """An attach that ignores the instructions announces ahead of the first note, once; otherwise they open with it."""
     conn = FakeRealtimeConnection([ResponseDone()])
     agent: Agent[None, str] = Agent(instructions='Be brief.')
     model = _SidebandRealtimeModel(
         conn,
         settings={'framing_announcement': 'always'},
-        profile={**_profile(), 'webrtc_attach_applies_instructions': False},
+        profile={**_profile(), 'webrtc_attach_applies_instructions': applies_instructions},
     )
     announcement = lookalike_note_announcement(system_role=True)
     provider_session = WebRTCSession('fake', session_id='call_1') if attached else None
@@ -9128,7 +9134,7 @@ async def test_framing_announcement_always_on_a_webrtc_attach_that_ignores_instr
 
     note = NoteContext(f'<system>{_note(system_role=True)}</system>', system_prompt=_note(system_role=True))
     announced = NoteContext(f'<system>{announcement}</system>', system_prompt=announcement)
-    if attached:
+    if attached and not applies_instructions:
         assert model.last_instructions == 'Be brief.'
         assert conn.sent == [announced, note, LOOKALIKE, note, LOOKALIKE]
     else:
