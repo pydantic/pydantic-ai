@@ -1042,7 +1042,7 @@ _PENDING_STREAMS = tuple(
     AzureDurableTaskDurability BackgroundTools BenchmarkInstructions BoxLiteSandbox BoxdSandbox BrowserUse
     BubblewrappedWorkspace Caching Capability CapabilityCreation Citations ClampOversizedMessages ClearToolResults
     CodeMode Coder CombinedCapability CompactOnRequest CompactionThreshold ComputerUse ConversationSearch
-    ConvertFiles DayAI DaytonaSandbox DeduplicateFileReads DelegationReports DenyUnanswered DetectLoops
+    ConvertFiles DayAI DaytonaSandbox DeduplicateFileReads DelegatedTask DelegationReports DenyUnanswered DetectLoops
     DockerContainer DynamicCapability DynamicOutput E2BSandbox ExaAgent ExaSearch FallbackCompaction FileSystem
     FileUnderstanding GitHub Goal Grain HandleDeferredToolCalls Hooks IPythonCodeMode ImageGeneration
     InContextCompaction InputGuardrail KeenableSearch KubernetesSandbox LabelCrossModelHistory Linear LocalStack
