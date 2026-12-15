@@ -310,6 +310,40 @@ async def test_require_approval_container_pauses_then_loads(shape: str) -> None:
     ] == ['edited d1']
 
 
+async def test_require_approval_group_holds_back_a_lowered_members_instructions_until_approved() -> None:
+    """A `'require_approval'` group states a lowered-authority member's instructions only once its load is approved.
+
+    Not a VCR test: the claim is about which requests a `FunctionModel` receives the instructions in, before and after
+    an approval that a recorded provider response can't make.
+    """
+    sent: list[str] = []
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        sent.append(f'{info.instructions!r} {messages!r}')
+        returns = {part.tool_name for part in iter_message_parts(messages, ModelRequest, ToolReturnPart)}
+        if LOAD_CAPABILITY_TOOL_NAME not in returns:
+            return ModelResponse(
+                parts=[ToolCallPart(LOAD_CAPABILITY_TOOL_NAME, {'id': 'notes'}, tool_call_id='load-notes')]
+            )
+        return ModelResponse(parts=[TextPart('done')])
+
+    member = Capability[object](instructions='LOWERED-MEMBER-RULE').with_authority('none')
+    group = CombinedCapability[object]([member], id='notes', description='Notes.', defer_loading='require_approval')
+    agent = Agent(FunctionModel(model), capabilities=[group], output_type=[str, DeferredToolRequests])
+    paused = await agent.run('Take notes.')
+
+    assert isinstance(paused.output, DeferredToolRequests)
+    assert sent and not any('LOWERED-MEMBER-RULE' in request for request in sent)
+
+    result = await agent.run(
+        message_history=paused.all_messages(),
+        deferred_tool_results=paused.output.build_results(approvals={'load-notes': True}),
+    )
+
+    assert result.output == 'done'
+    assert 'LOWERED-MEMBER-RULE' in sent[-1]
+
+
 def test_require_approval_validation_matches_true() -> None:
     """`'require_approval'` is rejected wherever `True` is.
 

@@ -340,13 +340,13 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
     @property
     def _can_wrap_model(self) -> bool:
         return type(self).get_wrapper_model is not CombinedCapability.get_wrapper_model or any(
-            c.defer_loading is not True and c._can_wrap_model for c in self._dispatch
+            not is_deferred(c) and c._can_wrap_model for c in self._dispatch
         )
 
     @property
     def _can_wrap_toolset(self) -> bool:
         return type(self).get_wrapper_toolset is not CombinedCapability.get_wrapper_toolset or any(
-            c.defer_loading is not True and c._can_wrap_toolset for c in self._dispatch
+            not is_deferred(c) and c._can_wrap_toolset for c in self._dispatch
         )
 
     @property
@@ -481,7 +481,7 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
             sources = children
         else:
             sources = [*super()._lowered_instruction_sources(), *self._replace_lowered_instructions(children)]
-        if self.defer_loading is True:
+        if is_deferred(self):
             # A deferred group's members stay classified as lowered, so loading the group never promotes their text to
             # the group's authority, but each states its block only once the group is loaded.
             return [replace(source, gate=self) for source in sources]
