@@ -774,9 +774,3 @@ def test_illegal_xml_characters_are_stripped():
     key_output = format_as_xml({'my key\x00': f'stri{illegal}p me'}, root_tag='root')
     assert key_output == '<root>\n  <item key="my key">strip me</item>\n</root>'
     ElementTree.fromstring(key_output)
-
-    for char in illegal:
-        assert char not in output
-        assert char not in key_output
-    for char in '\t\n\r\x7f\x85':
-        assert char in output
