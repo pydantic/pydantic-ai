@@ -6109,7 +6109,7 @@ def _combine_layer_duplicates(
 async def _ask_replay_patches(ctx: RunContext[AgentDepsT], layers: Sequence[AbstractCapability[AgentDepsT]]) -> None:
     """Ask each capability's replay patches one at a time, before the `for_run` gather, at the same point every run."""
     leaves = [leaf for layer in layers for leaf in leaf_capabilities(layer)]
-    patch_ids = [patch_id for leaf in leaves for patch_id in leaf._replay_patches()]  # pyright: ignore[reportPrivateUsage]
+    patch_ids = [patch_id for leaf in leaves for patch_id in leaf.durable_traits().replay_patches]
     if not patch_ids:
         return
     # Loaded only by a run whose capabilities declare a patch, so the core import graph stays as it was.

@@ -12,7 +12,7 @@ from weakref import WeakValueDictionary
 from pydantic import Field
 
 from pydantic_ai._utils import replace_no_init
-from pydantic_ai.capabilities import AbstractCapability, CombinedCapability, Toolset
+from pydantic_ai.capabilities import AbstractCapability, CombinedCapability, DurableTraits, Toolset
 from pydantic_ai.durable_exec._patches import replay_patched
 from pydantic_ai.exceptions import ModelRetry, ToolFailed, UserError
 from pydantic_ai.messages import Authority
@@ -409,9 +409,9 @@ class Skills(AbstractCapability[AgentDepsT]):
         merged._untrusted_toolset = None
         return merged
 
-    def _replay_patches(self) -> Sequence[str]:
+    def durable_traits(self) -> DurableTraits:
         """Bundled discovery's patch, so a durable run recorded before `Coder` bundled skills replays without them."""
-        return (_BUNDLED_PATCH,) if self.is_bundled_default() else ()
+        return DurableTraits(replay_patches=(_BUNDLED_PATCH,)) if self.is_bundled_default() else DurableTraits()
 
     def is_bundled_default(self) -> bool:
         """Bundled workspace discovery, which an explicit `Skills` from an earlier layer overrides."""

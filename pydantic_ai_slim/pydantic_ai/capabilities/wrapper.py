@@ -336,9 +336,6 @@ class WrapperCapability(AbstractCapability[AgentDepsT]):
     def is_bundled_default(self) -> bool:
         return self.wrapped.is_bundled_default()
 
-    def _replay_patches(self) -> Sequence[str]:
-        return self.wrapped._replay_patches()
-
     def get_instructions(self) -> AgentInstructions[AgentDepsT] | None:
         return self.wrapped.get_instructions()
 

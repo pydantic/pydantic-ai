@@ -20,7 +20,7 @@ from typing_extensions import TypeIs
 
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.agent.spec import AgentSpec
-from pydantic_ai.capabilities import LocalWorkspace
+from pydantic_ai.capabilities import DurableTraits, LocalWorkspace
 from pydantic_ai.exceptions import ModelRetry, UserError
 from pydantic_ai.messages import (
     InstructionDeltaPart,
@@ -2003,3 +2003,9 @@ class TestSkillFiles:
 
     def test_repr_shows_read_files(self) -> None:
         assert repr(Skills('skills', read_files=True)).endswith("unknown_names='error', read_files=True)")
+
+
+def test_only_bundled_skills_declare_the_replay_patch() -> None:
+    [bundled] = [capability for capability in Coder().capabilities if isinstance(capability, Skills)]
+    assert bundled.durable_traits() == DurableTraits(replay_patches=('pydantic_ai_harness.coder.bundled_skills',))
+    assert Skills('skills').durable_traits() == DurableTraits()
