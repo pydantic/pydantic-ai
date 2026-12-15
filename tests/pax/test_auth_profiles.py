@@ -276,7 +276,7 @@ async def test_connection_profiles_reuse_the_connection_prompt(
     assert built.client.api_key == ('or-key' if provider == 'openrouter' else 'lab-key')
 
 
-@pytest.mark.parametrize('provider', ['openrouter', 'openai-compatible'])
+@pytest.mark.parametrize('provider', ['openrouter', 'openai-compatible', 'anthropic-compatible'])
 async def test_a_connection_profiles_typed_key_is_saved_under_its_own_name(
     monkeypatch: pytest.MonkeyPatch, provider: str
 ) -> None:
@@ -297,7 +297,7 @@ async def test_a_connection_profiles_typed_key_is_saved_under_its_own_name(
     assert load_keys()[name].get_secret_value() == 'lab-key'
     build = openrouter.model if provider == 'openrouter' else compatible.model
     built = build(f'{provider}@lab:openai/x')
-    assert isinstance(built.client, AsyncOpenAI)
+    assert isinstance(built.client, AsyncAnthropic if provider == 'anthropic-compatible' else AsyncOpenAI)
     assert built.client.api_key == 'lab-key'
 
 
