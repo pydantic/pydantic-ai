@@ -707,7 +707,7 @@ async def _read_skill(
     workspace: Workspace, skill_file: str, *, size: int | None = None, use: _BudgetUse | None = None
 ) -> SkillDefinition:
     if use is not None:
-        use.check(skill_file, size or 0)
+        use.check(skill_file, 1 if size is None else size)  # A sizeless file reads as at least one byte.
     data = await workspace.read_bytes(skill_file)
     if use is not None:
         # A backend may report no size, or the file may have grown since `stat`: a rejected read still counts.

@@ -600,6 +600,22 @@ async def test_coder_bundled_skills_cap_reads_on_a_backend_without_sizes(
     ]
 
 
+async def test_coder_bundled_skills_read_nothing_more_once_the_total_is_spent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for name in ('first', 'second', 'third'):
+        _write_skill(tmp_path / '.agents' / 'skills', name, 'A skill.')
+    size = (tmp_path / '.agents' / 'skills' / 'first' / 'SKILL.md').stat().st_size
+    bundled = _budgeted_skills(monkeypatch, total_bytes=size * 2)
+    backend = _ReadRecordingBackend(tmp_path, sizes=False)
+
+    catalog = await bundled.load(backend)
+
+    assert [skill.name for skill in catalog.skills] == ['first', 'second']
+    assert [entry.reason for entry in catalog.skipped] == ['over_budget']
+    assert not any(path.endswith('third/SKILL.md') for path in backend.read_paths)
+
+
 async def test_coder_bundled_skills_skip_oversized_frontmatter(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     _write_skill(tmp_path / '.agents' / 'skills', 'short', 'A skill.')
     _write_skill(tmp_path / '.agents' / 'skills', 'wordy', 'x' * 100)
