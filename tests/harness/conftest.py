@@ -74,7 +74,7 @@ pydantic_ai.models.ALLOW_MODEL_REQUESTS = False
 @pytest.fixture(autouse=True)
 def release_temporal_test_state(request: pytest.FixtureRequest) -> Iterator[None]:
     """Apply `release_workflow_references` to the harness tests marked `temporal`."""
-    if request.node.get_closest_marker('temporal'):  # pyright: ignore[reportUnknownMemberType]
+    if request.node.get_closest_marker('temporal'):
         yield from release_workflow_references()
     else:
         yield
@@ -111,6 +111,18 @@ def pixeltable_home(tmp_path_factory: pytest.TempPathFactory) -> Iterator[None]:
     with pytest.MonkeyPatch.context() as monkeypatch:
         monkeypatch.setenv('PIXELTABLE_HOME', str(tmp_path_factory.mktemp('pixeltable')))
         yield
+
+
+@pytest.fixture(scope='session')
+def pixeltable_catalog(pixeltable_home: None) -> None:
+    """Start Pixeltable's catalog, an embedded Postgres server, once per process, outside the per-test time budget.
+
+    The first Pixeltable call in a process starts it, which takes seconds and more on a loaded runner. Started here, it
+    isn't charged to whichever test happens to run first.
+    """
+    import pixeltable as pxt
+
+    pxt.list_tables()
 
 
 @pytest.fixture(scope='session', autouse=True)

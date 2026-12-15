@@ -4,9 +4,11 @@ import asyncio
 import threading
 from collections.abc import AsyncIterator
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from datetime import UTC, datetime
 from uuid import uuid4
 
+import pytest
 from starlette.testclient import WebSocketTestSession
 
 from pydantic_ai import Agent
@@ -16,6 +18,7 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai.usage import RunUsage
 from pydantic_ai_harness.sub_agents import DelegationStartedEvent, DelegationTask, TaskQuestionAskedEvent
 from pydantic_ai_pax.app import create_stock_agent
+from pydantic_ai_pax.builtin_plugins.web import workers as workers_module
 from pydantic_ai_pax.builtin_plugins.web.protocol import (
     PROTOCOL,
     ItemAdded,
@@ -196,7 +199,7 @@ def test_workers_stream_steer_and_control(make_web: MakeWeb) -> None:
         # For HTTP callers, resume still asks the agent, as `/tasks resume` does; the page prompts instead.
         assert web_.post(f'/api/tasks/{task_id}/resume').status_code == 204
         receive_until(socket, TurnEnded)
-        assert prompts(web_.shell.session.messages)[-1] == resume_prompt(owner.records[task_id])
+        assert prompts(web_.shell.session.messages)[-1] == resume_prompt(owner.records[task_id], tool='delegate_task')
 
         assert web_.post('/api/input', {'text': 'stop me'}).json() == {'menu': None}
         messages, _ = receive_until(socket, TaskItems)
@@ -378,3 +381,36 @@ def test_a_resumed_or_joined_run_starts_from_the_tasks_history() -> None:
     assert [item.text for item in workers.items()['t']] == ['look', 'first run', 'more'], (
         'joined midway: its own request'
     )
+
+
+def test_only_the_latest_changed_task_rows_are_remembered(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A row forgotten past `SENT_ROWS`, the least recently changed, is sent again.
+
+    Not a VCR test: what `Workers` keeps is local bookkeeping, which no page sees, with no provider request.
+    """
+    monkeypatch.setattr(workers_module, 'SENT_ROWS', 2)
+    published: list[ServerMessage] = []
+    workers = Workers(publish=published.append, history=lambda task_id: [])
+    now = datetime.now(UTC)
+    first = TaskInfo(
+        id='first',
+        parent_id=None,
+        agent='Explore',
+        model=None,
+        prompt='look',
+        status='finished',
+        outcome='ok',
+        started_at=now,
+        finished_at=now,
+        background=False,
+        backgroundable=False,
+        resumable=False,
+        activity='done',
+        usage=RunUsage(),
+    )
+    second, third = replace(first, id='second'), replace(first, id='third')
+    for task in (first, second, replace(first, activity='reported'), third, second):
+        workers.observe(TaskProgress(task=task))
+    sent = [message.task.id for message in published if isinstance(message, TaskChanged)]
+    assert sent == ['first', 'second', 'first', 'third', 'second']
+    assert list(workers._sent) == ['third', 'second']  # pyright: ignore[reportPrivateUsage]

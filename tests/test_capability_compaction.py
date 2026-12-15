@@ -1268,6 +1268,7 @@ RESUMED_RUN_COMPACTION_NEW_MESSAGES: dict[int, list[ModelMessage]] = {
                 conversation_id=IsStr(),
             ),
             ModelRequest(
+                metadata={'__pydantic_ai__': {'compacted_size': IsInstance(int)}},
                 parts=[
                     ToolReturnPart(
                         tool_name='my_tool', content='tool result', tool_call_id='call_1', timestamp=IsDatetime()
@@ -1323,6 +1324,7 @@ RESUMED_RUN_COMPACTION_NEW_MESSAGES: dict[int, list[ModelMessage]] = {
                 conversation_id=IsStr(),
             ),
             ModelRequest(
+                metadata={'__pydantic_ai__': {'compacted_size': IsInstance(int)}},
                 parts=[
                     ToolReturnPart(
                         tool_name='my_tool', content='tool result', tool_call_id='call_2', timestamp=IsDatetime()
@@ -1587,6 +1589,8 @@ async def test_context_overflow_after_the_retry_falls_back_as_before():
     # The primary's compaction was discarded with its attempt, and the fallback was sent the history as it was.
     assert result.compactions == []
     assert not any(isinstance(part, CompactionPart) for message in result.all_messages() for part in message.parts)
+    # Nor does it leave its size record on the request it would have ended with, which the estimate would read.
+    assert not any('compacted_size' in str(message.metadata) for message in result.all_messages())
 
 
 async def test_context_overflow_of_a_compacted_attempt_compacts_again():
@@ -2784,6 +2788,42 @@ async def test_prepare_model_request_redactions_of_kept_messages_are_sent_not_co
     assert texts(seen[1]) == ['summarize for function:model:', '[redacted]']
     assert 'the password' in texts(result.all_messages())
     assert '[redacted]' not in texts(result.all_messages())
+
+
+async def test_a_substituted_standing_system_prompt_the_compaction_keeps_is_sent_not_committed():
+    """A compaction keeps the standing system prompt in a request of its own: what's committed is the original."""
+
+    async def variant(ctx: RunContext[Any], request_context: ModelRequestContext) -> ModelRequestContext:
+        first, *rest = request_context.messages
+        assert isinstance(first, ModelRequest)
+        parts = [
+            replace(part, content='variant') if isinstance(part, SystemPromptPart) else part for part in first.parts
+        ]
+        request_context.messages = [replace(first, parts=parts), *rest]
+        return request_context
+
+    @dataclass
+    class SummarizeKeepingPrompt(AbstractCapability[Any]):
+        async def compact_history(self, ctx: RunContext[Any], request: CompactionRequest) -> CompactionResult | None:
+            first = request.messages[0]
+            standing = [part for part in first.parts if isinstance(part, SystemPromptPart)]
+            part = CompactionPart(content='summary')
+            messages = [ModelRequest(parts=[*standing, part]), *request.messages[-2:]]
+            return CompactionResult(messages=messages, part=part, handler='summarize', usage=COMPACTION_USAGE)
+
+    seen: list[list[ModelMessage]] = []
+    agent = Agent(
+        no_files(seen), capabilities=[RequestOnce(), Hooks(prepare_model_request=variant), SummarizeKeepingPrompt()]
+    )
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[SystemPromptPart('original'), UserPromptPart('first')]),
+        ModelResponse(parts=[TextPart('ok')]),
+    ]
+    result = await agent.run('next', message_history=history)
+
+    assert texts(seen[0]) == ['variant', 'summary', 'ok', 'next']
+    assert texts(result.all_messages()) == ['original', 'summary', 'ok', 'next', 'done']
+    assert result.all_messages()[0].parts[0] is history[0].parts[0]
 
 
 async def test_what_a_request_leaves_out_is_never_given_to_the_compaction():

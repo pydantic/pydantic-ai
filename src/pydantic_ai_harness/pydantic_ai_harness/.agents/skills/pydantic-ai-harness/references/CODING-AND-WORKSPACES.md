@@ -53,7 +53,7 @@ except UserError as e:
   model's commands). Under `uv run`, `python`/`pytest` resolve from the agent's venv via `PATH`.
 - For a token the sandbox's commands can use but not read (such as `GH_TOKEN` for `git push`/`gh`), use the
   provider's proxy option, which only shapes a new sandbox. Each provider's docs page has a section on it:
-  - E2B: `E2BSandbox(network={'rules': {host: [{'transform': {'headers': {...}}}]}})`; HTTPS only.
+  - E2B: `E2BSandbox(network_options={'rules': {host: [{'transform': {'headers': {...}}}]}})`; HTTPS only.
   - boxd: `BoxdSandbox(secrets=['GH_TOKEN'])`, naming a secret made beforehand with
     `secrets.set(name, value, scope='private-unattached', domains=[...], replace_in=['headers'])`; without
     `domains` the real value is set. Without `replace_in`, boxd also substitutes the URL and body, so a command
@@ -125,6 +125,8 @@ files as the agent reads, inlining up to 32,000 characters of them per conversat
 is passed to `SubAgents(task_control=...)`; it requires `sub_agents=True`, and both `agent_folders` and `task_control`
 are passed on the `SubAgents` instance instead when supplying one), `caching=True`,
 `strict=False`, `max_image_side=1024`, `detect_loops=True`, `wrap_up_at_limits=True`.
+
+- **From a spec:** `Agent.from_file(..., custom_capability_types=[Coder])` sets the same options, lists a workspace capability next to `Coder`, and only turns `repo_context`, `sub_agents`, `detect_loops` and `wrap_up_at_limits` on or off. A configured part or a `task_control` needs Python.
 
 - **Bind `Coder` on the `Agent`**: passing it to `run(capabilities=...)` raises `UserError` unless
   `sub_agents=False`. Delegates re-run the bound agent (same model, workspace, and neighbouring
@@ -333,7 +335,7 @@ Shell(
 Shell(tools=['shell'], default_timeout=270)  # persistent commands
 ```
 
-Tool arguments: `run_command(command, timeout_seconds=None)`, `start_command(command)`,
+Tool arguments: `run_command(command, timeout=None)`, `start_command(command)`,
 `check_command(command_id)`, `stop_command(command_id)`; `shell(command, mode='foreground', timeout=None)`.
 
 Parameters: `denied_commands` (default `rm`, `rmdir`, `mkfs`, `dd`, `format`, `shutdown`, `reboot`,
@@ -358,6 +360,34 @@ model reads with file tools; short values are masked everywhere).
   Clean up with `stop_command` or your own code. They need `mv` and `base64` in the workspace, and
   `setsid` for process-group stops.
 - `persist_cwd` does not apply to `shell`. A read-only workspace gets no Shell tools.
+- Host background-job watching (`pydantic_ai_harness.shell`): `Shell` emits `CommandBackgroundedEvent` (with an in-process `BackgroundShellJob` handle) and `CommandCollectedEvent`. Attach `ShellJobWatcher` (opened around session turns) and `watcher.reports()` to deliver `ShellJobFinishedPart` notices and wake an idle host. `wake()` takes no arguments, is called synchronously, and must schedule a run for the active conversation; `can_wake()` reports whether the host may schedule one now (the watcher calls `wake()` only when it returns `True`). Keep the session loop inside `async with watcher.opened():` and add `watcher.reports()` to each run's capabilities; a notice queued while idle wakes the host and the woken run receives it as `'asap'`. The run's `conversation_id` must match what the watcher's `conversation_id` callable returns, or jobs are not watched.
+
+```python
+from pydantic_ai_harness.shell import ShellJobWatcher
+
+conversation_id = ''  # the host's active conversation id
+
+
+def schedule_run() -> None:
+    """Schedule a run for the active conversation; never start one inline."""
+
+
+watcher = ShellJobWatcher(
+    conversation_id=lambda: conversation_id,
+    can_wake=lambda: True,
+    wake=schedule_run,
+)
+```
+
+| Export (`pydantic_ai_harness.shell`) | Role |
+| --- | --- |
+| `CommandBackgroundedEvent` | Stream event emitted when `shell` or `start_command` leaves a job running (carries in-process `job`). |
+| `CommandCollectedEvent` | Stream event emitted when `check_command` collects a finished job or `stop_command` stops one. |
+| `BackgroundShellJob` | Protocol for a watched job (`job_id`, `command`, `pid`, `launch_tool`, `tool_call_id`, `conversation_id`, `output_path`, `status_path`, `status()`, `is_alive()`). |
+| `ShellJobWatcher` | Host-owned watcher polling `status()` and throttled `is_alive()`, queuing notices per conversation and calling `wake()`. |
+| `ShellJobFinishedPart` | `InstructionCapabilityPart` (`namespace='shell'`, `name='job_finished'`) naming the finished job and where to read its output. |
+| `ShellLaunchTool` | `Literal['shell', 'start_command']` naming the launching tool. |
+| `ShellJobReports` | `ShellJobWatcher.reports()` delivery capability: enqueues job notices as `'asap'` at run start and `'when_idle'` before a run ends, acknowledges them on `EnqueuedMessagesEvent`, settles jobs on `CommandCollectedEvent`. |
 
 ## AnnounceWorkingDirectory
 
@@ -669,7 +699,7 @@ so keys, ports and jump hosts come from `~/.ssh/config` and `ssh-agent`. No extr
 
 ### BubblewrappedWorkspace
 
-`BubblewrappedWorkspace(wrapped_capability, *, network=False, bwrap_args=())` runs the wrapped workspace
+`BubblewrappedWorkspace(wrapped_capability, *, allow_internet_access=False, bwrap_args=())` runs the wrapped workspace
 capability's commands in a Linux `bwrap` wrapper on that workspace's host:
 `BubblewrappedWorkspace(SSHWorkspace('dev@box', working_dir='/srv/app'))` or
 `BubblewrappedWorkspace(LocalWorkspace('.'))`. The host needs `bwrap` and user namespaces.
@@ -680,10 +710,10 @@ capability's commands in a Linux `bwrap` wrapper on that workspace's host:
   microVM-backed sandbox).
 - Read-only host, writable working dir, private `/tmp`, empty `/run` (no daemon sockets), required user
   namespace, no capabilities. `bwrap_args` come after the defaults (`['--bind', p, p]`, `['--tmpfs', p]`).
-- `network=False` (default): no network, plus a Codex-style seccomp filter: no socket connect/bind/listen
+- `allow_internet_access=False` (default): no network, plus a Codex-style seccomp filter: no socket connect/bind/listen
   (host Unix sockets and the wrapper's own loopback included), no Unix datagram sockets, no
   `ptrace`/`io_uring`. Tests that start a local server, and Python 3.14's default `forkserver`
-  multiprocessing (use `get_context('spawn')`), need `network=True`: host network and ports, no filter.
+  multiprocessing (use `get_context('spawn')`), need `allow_internet_access=True`: host network and ports, no filter.
 - File methods (and the `FileSystem`/`Coder` file tools) run in the wrapper as shell commands, so a
   swapped-in symlink can't lead a write outside the working dir.
 - Do **not** set `working_dir` to `~` (or a directory containing it): only the default startup locations
@@ -721,7 +751,7 @@ every activity reattaches to that environment.
 
 Loads one instruction file per directory (the first of `filenames`, `AGENTS.md` then `CLAUDE.md`) into
 instructions at run start (stable within a run; a change between runs of a conversation is appended
-rather than rewritten). With `expose_inventory_tool=True` it exposes `inventory_agent_context()`
+rather than rewritten). With `tools=['inventory_agent_context']` it exposes `inventory_agent_context()`
 (locates `.claude`/`.agents`/`.codex`/`.grok` skills, agents, hooks), which is left out when
 `FileSystem` is on the agent and its asset roots are inside the working directory (the defaults are;
 `unless_tool_kind=READ_FILE_KIND`).
@@ -729,13 +759,12 @@ rather than rewritten). With `expose_inventory_tool=True` it exposes `inventory_
 ```python
 from pydantic_ai_harness import RepoContext
 
-RepoContext(walk_up='repo_root')  # also load the ancestors up to the nearest `.git`
+RepoContext()  # loads the ancestors up to the nearest `.git` too
 ```
 
-`walk_up=None` (the default) scans only the working directory; `'repo_root'` walks up to the nearest
-directory holding one of `root_markers` (`('.git',)`; `Coder` uses this); `'all'` walks every ancestor.
-`home_dir` walks up to that ancestor (and stops `'all'` there); it cannot be combined with
-`walk_up='repo_root'`. It is a workspace path (on E2B, `/home/user`, not `Path.home()`); `~` raises
+`walk_up='repo_root'` (the default) walks up to the nearest directory holding one of `root_markers`
+(`('.git',)`); `None` scans only the working directory; `'all'` walks every ancestor.
+`home_dir` walks up to that ancestor, in place of `walk_up`'s stopping point. It is a workspace path (on E2B, `/home/user`, not `Path.home()`); `~` raises
 `UserError`.
 Use keyword-only `autoload_symlink_roots=()` to authorize shared instruction
 targets for autoload only; the default is empty. Authorize only a directory of
@@ -827,7 +856,7 @@ and write host files (`file://`, `s3 cp`), but gets its own empty AWS config and
 - https://pydantic.dev/docs/ai/harness/shell/
 - https://pydantic.dev/docs/ai/harness/modal-sandbox/
 - https://pydantic.dev/docs/ai/harness/e2b-sandbox/
-- https://pydantic.dev/docs/ai/harness/render-sandbox/
+- https://pydantic.dev/docs/ai/harness/render-sandboxes/
 - https://pydantic.dev/docs/ai/harness/sprites-sandbox/
 - https://pydantic.dev/docs/ai/harness/daytona-sandbox/
 - https://pydantic.dev/docs/ai/harness/boxd-sandbox/

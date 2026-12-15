@@ -163,7 +163,8 @@ Follow the title and template rules in the root `AGENTS.md`.
 
 Put every closing issue reference at the start of the body, immediately after any required
 attribution line. These references are the first non-attribution content; use one `Closes #<issue>`
-line per issue the PR will close. Put related but non-closing issues in the explanation instead.
+line per issue the PR will close. Follow them with the opening explanation that the PR template
+defines. Put related but non-closing issues in the opening explanation instead.
 
 A delta that states or implies a security rule is confirmed before it ships: list each such
 sentence in the body under a `Security claims` heading, and ask the author to confirm them or to
@@ -176,7 +177,7 @@ written. The heading and its list do not count toward the body limit below.
 Keep visible body content within 40 lines. Exclude template lines and collapsed `<details>`
 contents from the count. For a feature or behavior change, use this order:
 
-1. **Why we make these changes** — State the problem and decision in a few sentences. Link the issue.
+1. **Opening explanation** — Keep it to a few sentences. Link the issue.
 2. **New public surface** — List each new maintained symbol. Write `none` when there is none.
 3. **User-visible behavior** — Show the smallest before-and-after example. Replace it with a
    call-path diff when the changed call chain explains the behavior; do not include both.
@@ -186,7 +187,7 @@ contents from the count. For a feature or behavior change, use this order:
 5. **What changes for existing users** — State the effect in one sentence. `Nothing` is valid.
 
 Use one collapsed `<details>` section per goal only when the PR has multiple independent goals.
-For a trivial PR, use the issue link, a short summary, and the test plan.
+For a trivial PR, use the issue link, the opening explanation, and the test plan.
 
 #### User-visible call-path diff
 

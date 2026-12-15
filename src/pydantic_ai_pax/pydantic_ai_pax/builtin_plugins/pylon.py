@@ -3,7 +3,7 @@
 The built-in `pylon` plugin: Pylon's support issues, accounts, and contacts through harness `Pylon`.
 
 The settings menu is declared by `PylonPlugin.settings_menu`, so it opens in the terminal (on enable, `c` in
-`/plugins`, `/plugins configure pylon`, and `/pylon`) and in the web UI's plugins panel. Each edit is saved to the
+`/plugins`, and `/plugins configure pylon`) and in the web UI's plugins panel. Each edit is saved to the
 plugin's settings at once and applies from the next run, because the capability is rebuilt per run from the
 current settings.
 
@@ -18,11 +18,12 @@ prompt; see `pydantic_ai_pax.plugins.sign_in`. Until then, runs get no Pylon too
 """
 
 import json
-from collections.abc import Callable, Sequence
-from typing import Literal
+from collections.abc import Sequence
+from functools import partial
+from typing import Generic, Literal
 
 import anyio
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError
+from pydantic import BaseModel, ConfigDict, Field
 
 from pydantic_ai.capabilities import AgentCapability
 from pydantic_ai.exceptions import UserError
@@ -33,10 +34,9 @@ from pydantic_ai_pax.commands import Command
 from pydantic_ai_pax.config.api_keys import KeyReference
 from pydantic_ai_pax.mcp import OAuthSignIn
 from pydantic_ai_pax.plugins import DepsT, Plugin, PluginHost, SessionStart
-from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, Option, SettingsMenu
+from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, ModelFieldSource, Option, SettingsMenu
 from pydantic_ai_pax.plugins.sign_in import is_signed_in, sign_in_now, sign_in_subcommands, status, warn_if_signed_out
 from pydantic_ai_pax.ui.menus import dialogs as menu_dialogs
-from pydantic_ai_pax.ui.menus.field_menu import first_error
 
 PYLON_MCP_URL = 'https://mcp.usepylon.com'
 """Harness `Pylon`'s endpoint, repeated here because the browser sign-in's client owns its URL."""
@@ -45,7 +45,7 @@ KEY_NAME = 'PYLON_ACCESS_TOKEN'
 """The `/keys` label for a new token: harness `Pylon`'s documented variable name, used as a label only."""
 
 ACCOUNT = 'pylon'
-"""The credential account holding the key reference, beside the `vllm` and `openrouter` connections."""
+"""The credential account holding the key reference, beside the `openai-compatible` and `openrouter` connections."""
 
 TOKEN_ACCOUNT = 'plugin_pylon'
 """Browser tokens are stored as `mcp-plugin_pylon`; `/mcp` server names cannot contain `_`, so none shares them."""
@@ -55,8 +55,8 @@ SIGN_IN = OAuthSignIn(name=TOKEN_ACCOUNT, service='Pylon', setup='/pylon login',
 
 NOT_CHOSEN = '(not chosen)'
 _HELP = (
-    'Usage: /pylon (settings menu), /pylon key (choose the /keys entry), /pylon login or logout (browser sign-in), '
-    'or /pylon status'
+    'Usage: /pylon [status], /pylon key (choose the /keys entry), or /pylon login or logout (browser sign-in); '
+    'settings: /plugins configure pylon'
 )
 _KEY_LABEL = f'{KEY_NAME} (a Pylon OAuth access token; Pylon API keys are not accepted)'
 _KEY_SLOT = builtin_key_slot(
@@ -71,7 +71,7 @@ class PylonSettings(BaseModel):
     auth: Literal['key', 'browser'] = Field(
         default='key', description='Connect with a named key from /keys, or sign in through the browser.'
     )
-    read_only: bool = Field(default=False, description="Keep only the tools Pylon's server labels read-only.")
+    read_only: bool = Field(default=True, description="Keep only the tools Pylon's server labels read-only.")
     include_instructions: bool = Field(default=True, description="Pass Pylon's own server instructions to the agent.")
 
 
@@ -80,15 +80,13 @@ def saved_key() -> KeyReference | None:
     return _KEY_SLOT.load()
 
 
-class PylonSource:
+class PylonSource(ModelFieldSource[PylonSettings], Generic[DepsT]):
     """The settings menu's rows, backed by plugin settings plus the `/keys` reference."""
 
     title = 'Pylon settings'
 
-    def __init__(self, settings: PylonSettings, save: Callable[[PylonSettings], None]) -> None:
-        """`save` persists new settings."""
-        self.settings = settings
-        self._save = save
+    def __init__(self, host: PluginHost[DepsT]) -> None:
+        super().__init__(host, PylonSettings, title=self.title)
 
     def rows(self) -> Sequence[FieldRow]:
         """Sign-in first, the key only when it is used, then the capability's switches."""
@@ -110,15 +108,15 @@ class PylonSource:
             FieldRow(
                 key='read_only',
                 label='Read-only tools',
-                description="Keep only the tools Pylon's server labels read-only.",
-                default='false',
+                description=PylonSettings.model_fields['read_only'].description or '',
+                default='true',
                 choices=('true', 'false'),
                 allow_custom=False,
             ),
             FieldRow(
                 key='include_instructions',
                 label='Server instructions',
-                description="Pass Pylon's own server instructions to the agent.",
+                description=PylonSettings.model_fields['include_instructions'].description or '',
                 default='true',
                 choices=('true', 'false'),
                 allow_custom=False,
@@ -134,36 +132,23 @@ class PylonSource:
             except UserError:
                 return '(invalid; choose again)'
             return NOT_CHOSEN if reference is None else reference.name
-        return _text(getattr(self.settings, row.key))
-
-    def problem(self, row: FieldRow, text: str) -> str | None:
-        """Only choice rows are editable here, so any typed text is checked against the model."""
-        try:
-            self._validated(row, text)
-        except ValidationError as exc:
-            return first_error(exc)
-        return None
+        return super().current(row)
 
     def apply(self, row: FieldRow, raw: str) -> str:
         """Save the new value to plugin settings now; it applies from the next run."""
-        return self._store(self._validated(row, raw), row)
+        super().apply(row, raw)
+        return self._saved(row)
 
     def reset(self, row: FieldRow) -> str:
         """Restore a setting's default, or forget the key reference."""
         if row.key == 'key':
             _KEY_SLOT.clear()
             return 'Pylon no longer uses a /keys entry; runs get no Pylon tools until you choose one.'
-        return self._store(self.settings.model_copy(update={row.key: PylonSettings.model_fields[row.key].default}), row)
+        super().reset(row)
+        return self._saved(row)
 
-    def _validated(self, row: FieldRow, raw: str) -> PylonSettings:
-        value: JsonValue = raw == 'true' if raw in ('true', 'false') and row.key != 'auth' else raw
-        return PylonSettings.model_validate({**self.settings.model_dump(), row.key: value})
-
-    def _store(self, settings: PylonSettings, row: FieldRow) -> str:
-        self._save(settings)
-        self.settings = settings
-        shown = row.display(_text(getattr(settings, row.key)))
-        return f'Pylon {row.label.lower()}: {shown}. Applies from the next run.'
+    def _saved(self, row: FieldRow) -> str:
+        return f'Pylon {row.label.lower()}: {row.display(self.current(row))}. Applies from the next run.'
 
 
 _AUTH = FieldRow(
@@ -178,16 +163,12 @@ _AUTH = FieldRow(
 )
 
 
-def _text(value: object) -> str:
-    return json.dumps(value) if isinstance(value, bool) else str(value)
+def _text(value: bool) -> str:
+    return json.dumps(value)
 
 
 class PylonPlugin(Plugin[PylonSettings, DepsT]):
     """A per-run `Pylon` built from the current settings, its settings menu, and `/pylon`."""
-
-    def __init__(self, host: PluginHost[DepsT], settings: PylonSettings) -> None:
-        super().__init__(host, settings)
-        self.config = PylonSource(settings, host.save_settings)
 
     def get_capabilities(self) -> Sequence[AgentCapability[DepsT]]:
         return (self._for_run,)
@@ -201,30 +182,33 @@ class PylonPlugin(Plugin[PylonSettings, DepsT]):
                 {
                     'key': self._key_command,
                     **sign_in_subcommands(SIGN_IN),
-                    'status': lambda: anyio.to_thread.run_sync(_status, self.config, abandon_on_cancel=True),
+                    'status': lambda: anyio.to_thread.run_sync(
+                        _status, self.current_settings(), abandon_on_cancel=True
+                    ),
                 },
-                default=self.configure,
+                default='status',
                 usage=_HELP,
                 during_turn=True,
             ),
         )
 
     def settings_menu(self) -> SettingsMenu:
-        return SettingsMenu(source=self.config, actions={'auth': self._pick_auth, 'key': pick_key})
+        source = PylonSource(self.host)
+        return SettingsMenu(source=source, actions={'auth': partial(_pick_auth, source), 'key': pick_key})
 
     async def on_session_start(self, event: SessionStart) -> None:
-        if self.config.settings.auth == 'browser':
+        if self.settings.auth == 'browser':
             await warn_if_signed_out(SIGN_IN, self.host.console)
 
     async def _for_run(self, _: RunContext[DepsT]) -> Pylon[DepsT] | None:
-        settings = self.config.settings
+        settings = self.current_settings()
         if settings.auth == 'browser':
             # Checked per run, so signing in from the menu or `/pylon login` applies to the next prompt.
             if not await is_signed_in(SIGN_IN):
                 return None
             client, token = SIGN_IN.client(), None
         else:
-            token = _KEY_SLOT.resolve()
+            token = await anyio.to_thread.run_sync(_KEY_SLOT.resolve)
             if token is None:
                 return None
             client = None
@@ -236,28 +220,27 @@ class PylonPlugin(Plugin[PylonSettings, DepsT]):
             include_instructions=settings.include_instructions,
         )
 
-    async def _pick_auth(self, dialogs: Dialogs) -> list[str]:
-        """Pick how Pylon signs in, and sign in through the browser now when that is picked and needed."""
-        picked = await dialogs.choose(
-            title=f'Choose {_AUTH.label}',
-            options=[Option(value=choice, label=_AUTH.display(choice)) for choice in _AUTH.choices],
-            current=self.config.settings.auth,
-        )
-        if picked is None:
-            return []
-        messages = [await anyio.to_thread.run_sync(self.config.apply, _AUTH, picked)]
-        if picked == 'browser' and not await is_signed_in(SIGN_IN):
-            messages.append(await sign_in_now(SIGN_IN, dialogs))
-        return messages
-
     async def _key_command(self) -> str:
-        # The module's `RUNNERS` is read here, not imported, so tests can script the terminal.
-        messages = await pick_key(menu_dialogs.TerminalDialogs(menu_dialogs.RUNNERS))
+        messages = await pick_key(menu_dialogs.command_dialogs())
         return '\n'.join(messages) or 'Pylon key unchanged.'
 
 
-def _status(config: PylonSource) -> str:
-    settings = config.settings
+async def _pick_auth(source: PylonSource[DepsT], dialogs: Dialogs) -> list[str]:
+    """Pick how Pylon signs in, and sign in through the browser now when that is picked and needed."""
+    picked = await dialogs.choose(
+        title=f'Choose {_AUTH.label}',
+        options=[Option(value=choice, label=_AUTH.display(choice)) for choice in _AUTH.choices],
+        current=await anyio.to_thread.run_sync(source.current, _AUTH),
+    )
+    if picked is None:
+        return []
+    messages = [await anyio.to_thread.run_sync(source.apply, _AUTH, picked)]
+    if picked == 'browser' and not await is_signed_in(SIGN_IN):
+        messages.append(await sign_in_now(SIGN_IN, dialogs))
+    return messages
+
+
+def _status(settings: PylonSettings) -> str:
     options = f'read-only tools {_text(settings.read_only)}, server instructions {_text(settings.include_instructions)}'
     if settings.auth == 'browser':
         return f'{status(SIGN_IN)} Pylon uses the browser sign-in; {options}.'

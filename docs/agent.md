@@ -1278,6 +1278,7 @@ except UsageLimitExceeded as e:
 !!! note
     - Usage limits are especially relevant if you've registered many tools. Use `request_limit` to bound the number of model turns, and `tool_calls_limit` to cap the number of successful tool executions within a run.
     - The `tool_calls_limit` is checked before executing tool calls. If the model returns parallel tool calls that would exceed the limit, no tools will be executed.
+    - When runs share a [`RunUsage`][pydantic_ai.usage.RunUsage], as [delegate agents](multi-agent-applications.md#agent-delegation) do with `usage=ctx.usage`, the check also counts the tool calls the other runs with a `tool_calls_limit` have started but not finished, including the tool call that's running the delegate when the delegating run passes its limits along with `usage_limits=ctx.usage_limits`. Delegates running in parallel can't take the shared count past the limit.
 
 Tools and [capabilities](capabilities/overview.md) can read the run's limits from [`ctx.usage_limits`][pydantic_ai.tools.RunContext.usage_limits] (alongside [`ctx.usage`][pydantic_ai.tools.RunContext.usage] for usage so far), so a budget-aware tool or capability can disclose or adapt to the remaining budget without being configured with a duplicate copy of the limits. It reflects what the run is already enforcing and is read-only by convention.
 
@@ -2071,6 +2072,8 @@ assert changes == ['Todo status: done.']
 ```
 
 The function still runs before each model request, including the request after a tool call. The initial value stays in the prefix. A changed value produces a typed [`InstructionDeltaPart`][pydantic_ai.messages.InstructionDeltaPart] at the end of history containing the complete replacement. Unchanged values add nothing; changing from A to B and back to A emits both replacements. Returning `None` or an empty string withdraws the previous instruction. Removing a contributing source also withdraws its tracked blocks. A block first appearing after the baseline is delivered at the end of history. To take a block out without a withdrawal instead, so the model is sent what a fresh run would get, register the function without `on_change` and have it return `InstructionPart(..., on_change='append')` while the block has text, and an empty `InstructionPart` with the default `on_change='rewrite'` when it doesn't: the instructions are then rewritten without the block. That rewrite moves the cached prefix from that request on, so it's meant for a block whose text depends on the model, where a model switch is cache-cold anyway, as with [instructions for specific models](#model-specific-instructions). A block that empties within a run on the same model, like a todo list running out of items, should keep the withdrawal.
+
+Some smaller models keep following an instruction's first value after it changes; [`RestateChangedInstructions`](harness/system-reminders.md#restating-changed-instructions) repeats the current value at the end of each request for those.
 
 Parts need a unique [instruction identity](#instruction-parts). Use `name=` for agent decorators and an owning `id` for capability/toolset instructions. An unaddressable or ambiguous block warns and falls back to rewriting. This policy does not change `dynamic` or evaluation frequency.
 

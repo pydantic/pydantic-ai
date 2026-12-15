@@ -127,6 +127,7 @@ with try_import() as imports_successful:
     from opentelemetry.sdk.trace.export import SimpleSpanProcessor
     from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
+    from pydantic_ai.durable_exec._capability_operation import CapabilityOperationParams
     from pydantic_ai.durable_exec._operation import (
         DynamicToolsetCallToolParams,
         ModelCancelSuspendedResponseParams,
@@ -991,6 +992,40 @@ def _build_dynamic_retry(hatchet: Hatchet) -> Scenario:
     return _scenario(hatchet, agent, durability)
 
 
+class _PerRunInstructions(AbstractCapability[Any]):
+    def get_instructions(self) -> str:
+        return 'Be brief.'
+
+
+class _PerRunOperation(AbstractCapability[Any]):
+    id = 'per_run_operation'
+
+    @durable_operation('fetch')
+    async def fetch(self, ctx: RunContext[Any]) -> str:  # pragma: no cover
+        return 'fetched'
+
+
+def _build_per_run(hatchet: Hatchet, name: str, capability: AbstractCapability[Any]) -> Scenario:
+    """A capability added for the run, inside the durable task."""
+    durability = HatchetDurability[Any](hatchet)
+    agent = Agent(TestModel(custom_output_text='done'), name=name, capabilities=[durability])
+    return _scenario(hatchet, agent, durability, capabilities=[capability])
+
+
+def _build_registered_model(hatchet: Hatchet) -> Scenario:
+    """A test model registered after the agent was built, selected by key for the run."""
+    calls: list[str] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        calls.append(type(hatchet.current_context).__name__)
+        return ModelResponse(parts=[TextPart('from the registered model')])
+
+    durability = HatchetDurability[Any](hatchet)
+    agent = Agent(TestModel(), name='registered_model', capabilities=[durability])
+    durability.register_model('test', FunctionModel(respond))
+    return _scenario(hatchet, agent, durability, calls, model='test')
+
+
 def _fail_once(calls: list[str], error: Exception) -> FunctionModel:
     """A model whose first request fails with `error`, and whose next one answers."""
 
@@ -1165,6 +1200,9 @@ def _build_scenarios(hatchet: Hatchet, workspace_dir: Path) -> dict[str, Scenari
         'continuation': continuation,
         'construct_in_task': _build_construct_in_task(hatchet),
         'dynamic_retry': _build_dynamic_retry(hatchet),
+        'per_run_instructions': _build_per_run(hatchet, 'per_run_instructions', _PerRunInstructions()),
+        'per_run_operation': _build_per_run(hatchet, 'per_run_operation', _PerRunOperation()),
+        'registered_model': _build_registered_model(hatchet),
         'retry_after': _build_retry_after(hatchet),
         'durable_sleep': _build_durable_sleep(hatchet),
         'anonymous_capability': _build_anonymous_capability(hatchet),
@@ -1567,10 +1605,10 @@ async def test_non_durable_tool_runs_in_the_durable_task(app: App):
     """A tool with `durable=False` runs in the durable task's own code, not in a child task, where `ctx.in_flight` is refused."""
     assert await _result(app.run_inline_tool) == {'ran': True}
     assert app.inline_tool_contexts == ['DurableContext']
-    # Hatchet identifies child tasks by spawn order, so work running alongside the run is refused (#14500).
+    # Hatchet identifies child tasks by spawn order, so work running alongside the run is refused (see #16537).
     assert app.inline_in_flight_errors == snapshot(
         [
-            '`ctx.in_flight` is not supported in Hatchet runs yet: Hatchet identifies each recorded task by the order it starts in, so on recovery work running alongside the run could start its tasks in a different order and read the recorded result of another task (https://github.com/pydantic/pydantic-ai/issues/14500). Run the work in the tool call itself instead.'
+            '`ctx.in_flight` is not supported in Hatchet runs yet: Hatchet identifies each recorded task by the order it starts in, so on recovery work running alongside the run could start its tasks in a different order and read the recorded result of another task (see https://github.com/pydantic/pydantic-ai/issues/16537). Run the work in the tool call itself instead.'
         ]
     )
 
@@ -1698,6 +1736,39 @@ async def test_only_dynamic_tool_call_task_inputs_carry_the_discovered_fingerpri
     assert dynamic_transport.load(dynamic_input, runtime=None).discovered_fingerprint is None
 
 
+async def test_only_capability_operation_task_inputs_after_processed_history_carry_the_flag(app: App):
+    """A capability operation's task input carries the history processed flag only when it's set.
+
+    Any other input is what it was before the flag was carried, and an input without it decodes as unset.
+    """
+
+    class BeforeModelRequest(AbstractCapability[Any]):
+        id = 'before'
+
+        @durable_operation('before_model_request')
+        async def before_model_request(  # pragma: no cover - only its declaration is used
+            self, ctx: RunContext[Any], request_context: ModelRequestContext
+        ) -> ModelRequestContext:
+            return request_context
+
+    durability = HatchetDurability[Any](app.hatchet)
+    agent = Agent(TestModel(), name='history_processed_inputs', capabilities=[BeforeModelRequest(), durability])
+    bound = next(cap for cap in leaf_capabilities(agent.root_capability) if isinstance(cap, HatchetDurability))
+    declaration = bound._capability_declarations[('before', 'before_model_request')]  # pyright: ignore[reportPrivateUsage]
+    transport = HatchetParameterTransports(bound).capability_operation(declaration)
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+
+    unset = transport.dump(CapabilityOperationParams(ctx, arguments={}))
+    assert isinstance(unset.params, dict)
+    assert '_history_processed' not in cast(dict[str, Any], unset.params['serialized_run_context'])
+    assert not transport.load(unset, runtime=None).history_processed
+
+    processed = transport.dump(CapabilityOperationParams(ctx, arguments={}, history_processed=True))
+    assert isinstance(processed.params, dict)
+    assert cast(dict[str, Any], processed.params['serialized_run_context'])['_history_processed'] is True
+    assert transport.load(processed, runtime=None).history_processed
+
+
 async def test_mcp_app_tool_input_crosses_into_its_task(app: App):
     """The task has no message history, and `tool_input` still holds the model's arguments, not the hook's."""
     assert await _run(app, 'mcp_app') == {'output': "{'city': 'a'}"}
@@ -1793,6 +1864,21 @@ async def test_retry_on_model_errors_added_for_the_run_is_refused(app: App):
     output = await _run(app, 'dynamic_retry')
     assert output['error'] == 'UserError'
     assert 'must be one of the capabilities the agent is built with' in output['message']
+
+
+async def test_per_run_capability_adding_only_instructions_is_allowed(app: App):
+    assert await _run(app, 'per_run_instructions') == {'output': 'done'}
+
+
+async def test_per_run_capability_with_durable_operation_is_refused(app: App):
+    output = await _run(app, 'per_run_operation')
+    assert output['error'] == 'UserError'
+    assert 'not supported: _PerRunOperation' in output['message']
+
+
+async def test_model_registered_after_construction_runs_in_the_model_task(app: App):
+    assert await _run(app, 'registered_model') == {'output': 'from the registered model'}
+    assert app.scenarios['registered_model'].calls == ['Context']
 
 
 async def test_tool_with_false_metadata_runs_in_the_durable_task(app: App):

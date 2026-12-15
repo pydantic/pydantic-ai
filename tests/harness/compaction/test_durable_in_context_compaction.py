@@ -132,9 +132,14 @@ async def test_dbos_records_the_record_request_and_replays_it(dbos: DBOS) -> Non
 
     assert _summaries(compacted) == [SUMMARY]
     assert _record_requests == ['explore']
-    # The record request is the run's first model step, and the request it compacted for the second.
+    # The record request is the run's first model step, then the compacted-size patch marker, then the request it
+    # compacted for.
     steps = await _steps(dbos, workflow_id)
-    assert [name for _, name, _ in steps] == ['durable_in_context__model.request', 'durable_in_context__model.request']
+    assert [name for _, name, _ in steps] == [
+        'durable_in_context__model.request',
+        'DBOS.patch-pydantic_ai:compacted_size',
+        'durable_in_context__model.request',
+    ]
     assert SUMMARY in steps[0][2]
 
     # A fork after the last step reads every model step back from the journal: the model isn't asked again.

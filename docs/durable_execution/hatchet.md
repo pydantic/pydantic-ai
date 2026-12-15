@@ -101,7 +101,11 @@ A function tool's arguments reach its durable task as JSON. A `SecretStr`, `Secr
 
 ### Model Selection at Runtime
 
-A [`Model`][pydantic_ai.models.Model] instance can't be serialized into a task. Register the models a run may switch to with `models=` and refer to them by key; model name strings cross as written and are built on the worker.
+A [`Model`][pydantic_ai.models.Model] instance can't be serialized into a task. Register the models a run may switch to with `models=` and refer to them by key; model name strings cross as written and are built on the worker. To use a test model with an agent built at module level, register it in your test setup with `register_model()` on the same `HatchetDurability` instance, which the worker must share, then select it by key with `agent.run(model=...)` or [`agent.override(model=...)`][pydantic_ai.agent.Agent.override].
+
+### Capabilities at Runtime
+
+Hatchet registers its tasks before the worker starts, so a per-run capability (`agent.run(capabilities=[...])`) inside a durable task follows the same rules as on [Temporal](temporal.md#capabilities-at-runtime): one that only adds hooks, instructions or settings is allowed, and one that needs registering (an executing toolset, `@durable_operation` methods, toolset or model wrapping, model choice or a workspace) raises a `UserError`.
 
 ### Dynamic Toolsets
 
@@ -111,7 +115,7 @@ A [`DynamicToolset`][pydantic_ai.toolsets.DynamicToolset]'s factory is re-resolv
 
 `durable=False` on an async function tool runs it in the durable task itself instead of a child task; see [Running a tool outside the durable unit](./overview.md#running-a-tool-outside-the-durable-unit). A tool's `'hatchet'` metadata can also be `False` for the same effect.
 
-[`ctx.in_flight`][pydantic_ai.tools.RunContext.in_flight] raises a [`UserError`][pydantic_ai.exceptions.UserError] in the durable task, including in such a tool or a capability hook, until [#14500](https://github.com/pydantic/pydantic-ai/issues/14500) lands: Hatchet identifies each recorded child task by the order it starts in, so on a replay work running alongside the run could start its child tasks in a different order and read the recorded result of another one. See [Work that outlives a step](../capabilities/custom.md#in-flight-work).
+[`ctx.in_flight`][pydantic_ai.tools.RunContext.in_flight] raises a [`UserError`][pydantic_ai.exceptions.UserError] in the durable task, including in such a tool or a capability hook (see [#16537](https://github.com/pydantic/pydantic-ai/issues/16537)): Hatchet identifies each recorded child task by the order it starts in, so on a replay work running alongside the run could start its child tasks in a different order and read the recorded result of another one. See [Work that outlives a step](../capabilities/custom.md#in-flight-work).
 
 ### Parallel Tool Calls
 

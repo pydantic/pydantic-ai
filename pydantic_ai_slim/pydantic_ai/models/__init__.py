@@ -127,11 +127,13 @@ from .._special_tokens import (
 from .._ssrf import (
     DEFAULT_MAX_DOWNLOAD_BYTES as _MAX_FILE_URL_DOWNLOAD_BYTES,
     DownloadTooLargeError as _DownloadTooLargeError,
+    OutgoingRequest as OutgoingRequest,
+    PerRequestHeadersFunc as PerRequestHeadersFunc,
     safe_download as safe_download,
 )
 from .._tool_status import TOOL_STATUS_TEXTS
 from .._unsupported_settings import (
-    DEPRECATED_MODEL_WARNING_SUPPRESSED,
+    PREPARE_WARNINGS_SUPPRESSED,
     SUPPRESSED_WARNINGS,
     warn_unsupported_settings,
 )
@@ -2178,7 +2180,7 @@ class Model(AbstractModel, Generic[InterfaceClient]):
     def _warn_if_deprecated(self) -> None:
         """Warn when the profile has a `deprecation`, unless framework code prepares the request without sending it."""
         deprecation = self.profile.get('deprecation')
-        if deprecation is None or DEPRECATED_MODEL_WARNING_SUPPRESSED.get():
+        if deprecation is None or PREPARE_WARNINGS_SUPPRESSED.get():
             return
         retirement_date, rerouted_to = deprecation.retirement_date, deprecation.rerouted_to
         retirement = f', with a retirement date of {retirement_date}' if retirement_date else ''

@@ -153,14 +153,26 @@ class DurabilityEngineSpec:
     field existed keeps its default of `True`.
     """
 
-    _steps_identified_by_start_order: bool = False
-    """Private: whether the engine identifies each recorded unit by the order units start in, and a replay returns
-    recorded units without reproducing when they completed.
+    steps_identified_by_start_order: bool = False
+    """Whether the engine identifies each recorded unit by the order units start in, rather than by a name the caller
+    gives it, and a replay returns recorded units without reproducing when they completed.
 
-    Work running alongside such a run, through [`ctx.in_flight`][pydantic_ai.tools.RunContext.in_flight], could then
-    start its units in a different order on recovery than the run's own, and read their recorded results, so
-    `ctx.in_flight` refuses it (#14500). Set on DBOS, Hatchet, AWS Lambda, Absurd and pgtask. The last three also
-    suspend a run by ending it, which would stop such work too (#14493).
+    Set it on such an engine: concurrent work could otherwise start its units in another order on recovery and read
+    another unit's recorded result (#14500). Features then give that work units of their own where the engine can
+    scope them (see [`dispatch_concurrent_unit`][pydantic_ai.durable_exec.BaseDurabilityCapability.dispatch_concurrent_unit]),
+    run it one at a time where it can't, and [`ctx.in_flight`][pydantic_ai.tools.RunContext.in_flight] refuses (#16537).
+    Set on DBOS, Hatchet, AWS Lambda, Absurd and pgtask. The last three also suspend a run by ending it, which would
+    stop in-flight work too (#14493).
+    """
+
+    _suspends_by_ending_run: bool = False
+    """Private: whether the engine parks a run, for a durable sleep or a wait for an external event, by ending it.
+
+    The run is then started again once the wait is over and replays its recorded units up to the wait, so a task it
+    still had running, such as [`ctx.in_flight`][pydantic_ai.tools.RunContext.in_flight] work, is cancelled rather
+    than kept running across the wait, which
+    [`RunDurability.keeps_tasks_across_waits`][pydantic_ai.tools.RunDurability.keeps_tasks_across_waits] reports.
+    Set on AWS Lambda, Absurd and pgtask.
     """
 
     def __post_init__(self) -> None:
