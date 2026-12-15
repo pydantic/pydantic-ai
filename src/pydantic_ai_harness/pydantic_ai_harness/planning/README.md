@@ -192,7 +192,7 @@ Without a `store` or `store_resolver`, a durable agent's run keeps the plan itse
 | DBOS | Nothing changes: plan tools already ran alone |
 | Absurd | As Temporal in `'parallel'` mode; nothing changes in the default `'sequential'` mode |
 | pgtask | In `'parallel'` mode, as Temporal once [#17592](https://github.com/pydantic/pydantic-ai/issues/17592) lands; until then, as the last row. Nothing changes in the default `'sequential'` mode |
-| AWS Lambda | As Temporal, once [#17581](https://github.com/pydantic/pydantic-ai/issues/17581) lands; until then, as the next row |
+| AWS Lambda | As Temporal, once [#17581](https://github.com/pydantic/pydantic-ai/issues/17581) lands; until then, as the last row |
 | Hatchet, Prefect, Azure Durable Task, Render | Limited: a run started before the upgrade replays on the new scheduling ([#17467](https://github.com/pydantic/pydantic-ai/issues/17467)) |
 
 A `store` or `store_resolver` you pass keeps the plan instead, as without durable execution. Every worker that runs a plan tool reads and writes that store, so it needs to be one they can all reach, such as `PostgresPlanStore` or `RedisPlanStore`: an `InMemoryPlanStore` you pass lives in one process's memory.

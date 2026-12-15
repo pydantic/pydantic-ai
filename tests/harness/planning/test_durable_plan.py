@@ -75,6 +75,7 @@ def dbos(tmp_path: Path) -> Generator[DBOS, None, None]:
         DBOS.destroy()
 
 
+@pytest.mark.xdist_group(name='harness-dbos')
 @pytest.mark.skipif(not dbos_imports(), reason='dbos not installed')
 async def test_dbos_plan_survives_tool_calls_and_recovery(dbos: DBOS) -> None:
     workflow_id = str(uuid.uuid4())
@@ -88,6 +89,7 @@ async def test_dbos_plan_survives_tool_calls_and_recovery(dbos: DBOS) -> None:
     assert await handle.get_result(polling_interval_sec=0.01) == output
 
 
+@pytest.mark.xdist_group(name='harness-dbos')
 @pytest.mark.skipif(not dbos_imports(), reason='dbos not installed')
 async def test_dbos_does_not_ask_the_replay_patch_where_plan_tools_already_run_alone(
     dbos: DBOS, monkeypatch: pytest.MonkeyPatch

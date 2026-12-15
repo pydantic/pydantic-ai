@@ -174,7 +174,7 @@ class Planning(AbstractCapability[AgentDepsT]):
     """Whether this run's plan tools run one call at a time, as the run's durable engine answered in `before_run`.
 
     `None` until asked, and for a run that doesn't keep its plan in its capability state, which the answer doesn't
-    concern. See `sequential_plan_tools`.
+    concern. See `_runs_plan_tools_sequentially`.
     """
 
     _toolset: PlanningToolset[AgentDepsT] | None = field(default=None, init=False, repr=False, compare=False)
@@ -228,7 +228,7 @@ class Planning(AbstractCapability[AgentDepsT]):
             assert run_state is not None, 'a run has its capability state'
             run_state.last_writer_wins(self, Planning._run_plan)
 
-    def sequential_plan_tools(self, ctx: RunContext[AgentDepsT]) -> bool:
+    def _runs_plan_tools_sequentially(self, ctx: RunContext[AgentDepsT]) -> bool:
         """Whether the run's plan tools run one call at a time, which they do only with the plan in its capability state.
 
         Asked of the run's copy of the capability, which holds the engine's answer from `before_run`. Elsewhere, such as
