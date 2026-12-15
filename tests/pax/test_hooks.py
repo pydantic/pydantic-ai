@@ -888,19 +888,19 @@ async def test_a_pinned_script_runs_from_a_copy_of_its_approved_bytes(tmp_path: 
     assert copy.relative_to(hooks_module.state_dir() / 'hooks' / folder).as_posix() == script
 
 
-async def test_a_pinned_script_in_the_session_folder_is_copied_alone(tmp_path: Path) -> None:
-    """With the session in a subfolder, that folder is the project for it, so its siblings are not copied."""
+async def test_a_pinned_script_in_the_session_folder_keeps_its_siblings(tmp_path: Path) -> None:
+    """Only the top folder is copied alone: with the session in `scripts/`, a guard there keeps its siblings."""
     repo = repository(tmp_path, 'repo', {'turn_end': [{'command': ['sh', 'guard.sh'], 'pin': True}]})
-    session = repo / 'pkg'
+    session = repo / 'scripts'
     session.mkdir()
-    (session / 'guard.sh').write_text('ls "$(dirname "$0")" > listed\n')
-    (session / 'big.bin').write_text('not copied')
+    (session / 'guard.sh').write_text('. "$(dirname "$0")/policy.sh"\n')
+    (session / 'policy.sh').write_text('touch decided\n')
     store = SettingsStore(tmp_path / 'config.db')
     settings = await approve_project_table(store, session)
     await hooks_plugin(session, settings, io.StringIO(), store.path).dispatch(
         TurnEnd(text='hello', outcome='completed')
     )
-    assert (session / 'listed').read_text() == 'guard.sh\n'
+    assert (session / 'decided').exists()
 
 
 @pytest.mark.parametrize('command', [['./scripts/wait.sh'], ['sh', 'scripts/wait.sh']])
