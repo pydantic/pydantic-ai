@@ -1982,7 +1982,7 @@ class TestWebFetchToolFactory:
         assert exc_info.value.message == "Failed to fetch https://93.184.215.14/: Illegal header value '[redacted]'"
 
     async def test_per_request_headers_value_error_becomes_model_retry(self, monkeypatch: pytest.MonkeyPatch):
-        """A `ValueError` from the function reaches the model as a `ModelRetry`; other exceptions leave the tool.
+        """A `ValueError` or httpx error from the function reaches the model as a `ModelRetry`; other exceptions leave the tool.
 
         Not a VCR test: the error is raised locally before any response exists, so there is no exchange to record.
         """
