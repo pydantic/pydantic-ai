@@ -1132,8 +1132,18 @@ def _refusals(args: argparse.Namespace) -> 'list[tuple[bool, Sequence[str], str]
         (args.update and bool(args.command), (), _UPDATE_ALONE),
         (
             args.update,
-            ('prompt', 'web', 'resume', 'continue_session', 'session_id', 'agent', 'worktree', 'model', 'request_limit')
-            + ('plugin',),
+            (
+                'prompt',
+                'web',
+                'resume',
+                'continue_session',
+                'session_id',
+                'agent',
+                'worktree',
+                'model',
+                'request_limit',
+                'plugin',
+            ),
             _UPDATE_ALONE,
         ),
     ]

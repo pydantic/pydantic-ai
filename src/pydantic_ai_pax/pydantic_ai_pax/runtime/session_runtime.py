@@ -697,7 +697,7 @@ def _register_builtin_commands(
     reset_screen: Callable[[], None],
     shell: Callable[[], 'SessionRuntime[DepsT, OutputT]'],
 ) -> Updates:
-    """Register the commands every session has before its runtime exists, which `shell` returns once it does; `/update`'s `Updates`."""
+    """Register the commands that need no session runtime yet (`shell` returns it later); return `/update`'s `Updates`."""
     store = context.store
 
     def effort_menu() -> SettingsMenu:

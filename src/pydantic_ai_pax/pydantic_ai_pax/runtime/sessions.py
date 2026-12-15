@@ -308,9 +308,10 @@ class Sessions(Generic[DepsT, OutputT]):
         fork: bool = False,
         unattended: bool = False,
     ) -> AsyncGenerator[str]:
-        """Apply the launch options but the browser (`resume=''`) and yield the notice to load plugins in; then `finish_start`.
+        """Apply the launch options, yield their notice while the caller loads plugins, then `finish_start`.
 
-        Restoring first lets plugins start with the conversation the launch names.
+        `resume=''`, the browser, is left to the caller. Restoring first lets plugins start with the conversation
+        the launch names; if the body raises, `finish_start` is skipped.
         """
         notice = ''
         if resume != '' and (resume is not None or session_id is not None):

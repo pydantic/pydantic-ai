@@ -1095,9 +1095,9 @@ async def enter_run_folder(
     resolve_trust: Callable[[Path], Awaitable[WorkspaceTrust]] | None = None,
     working_dir: str | Path | None = None,
 ) -> dict[str, Authority] | None:
-    """Make `folder` the running session's folder (`set_folder_authority`); its `workspace_path_authority`.
+    """Compute `folder`'s `workspace_path_authority` off the event loop, then `set_folder_authority` with it; return it.
 
-    That is worked out, off the event loop with `untrusted`, in `working_dir`, by default `folder`.
+    It is computed in `working_dir`, by default `folder`.
     """
     path_authority = await to_thread.run_sync(
         lambda: workspace_path_authority(
