@@ -221,7 +221,7 @@ class LiveRuntimes(JoinedSessions):
                 raise errors.exceptions[0] from None
             raise  # pragma: no cover -- the block and idle closing never both raise.
 
-    async def open(self, conversation_id: str, /) -> LiveSession:
+    async def open(self, conversation_id: str) -> LiveSession:
         """The live session holding `conversation_id`, else a new one resuming it.
 
         One another process runs continues in the fork of it an earlier open saved, in any Pax, if there is one.
@@ -278,7 +278,7 @@ class LiveRuntimes(JoinedSessions):
             del self._opening[conversation_id], self._switching[holder.id]
             claimed.set()
 
-    async def close(self, live_id: str, /) -> None:
+    async def close(self, live_id: str) -> None:
         live = self._live.get(live_id)
         if live is None or not live.ready:
             raise LookupError(f'No live session {live_id}')

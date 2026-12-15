@@ -34,7 +34,7 @@ from pydantic_ai_pax.ui.menus.field_menu import Runners
 from pydantic_ai_pax.ui.menus.menu_worker import holding_output
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.pax.dialog_script import Back, Pick, ScriptedDialogs, Type
-from tests.pax.menu_script import UNTIL_CLOSED, Script, labels, pick, preview, typed
+from tests.pax.menu_script import UNTIL_CLOSED, Script, labels, pick, preview, show_through, typed
 
 CLOSED = MenuResult(cancelled=True)
 
@@ -520,9 +520,9 @@ def plugin(cls: type[Plugin[Settings]], *, terminal: bool) -> Plugin[BaseModel]:
 async def test_a_declared_menu_is_what_configure_shows(monkeypatch: pytest.MonkeyPatch) -> None:
     declared = plugin(Declared, terminal=True)
     assert declared.settings_menu() is not None
-    monkeypatch.setattr(dialogs, 'RUNNERS', Script([pick('name'), CLOSED], [], [typed('grace')]).runners)
+    show_through(monkeypatch, Script([pick('name'), CLOSED], [], [typed('grace')]).runners)
     assert await declared.configure() == 'Saved Name.'
-    monkeypatch.setattr(dialogs, 'RUNNERS', Script([CLOSED], [], []).runners)
+    show_through(monkeypatch, Script([CLOSED], [], []).runners)
     assert await declared.configure() == 'Sample settings: nothing changed.'
 
 

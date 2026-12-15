@@ -280,7 +280,7 @@ async def _use_sign_in(dialogs: Dialogs, *, connection: GrainConnection) -> list
     chosen = 'Grain uses no /keys entry, so it uses the browser sign-in.'
     if await is_signed_in(SIGN_IN):
         return [chosen]
-    return [chosen, await sign_in_now(SIGN_IN, dialogs)]
+    return [chosen, await sign_in_now(SIGN_IN, dialogs=dialogs)]
 
 
 TOKEN_ROW = 'token'

@@ -81,7 +81,7 @@ class HostSession:
     def waiting_for(self) -> str | None:
         return self._user_waits.current
 
-    def wait_for_user(self, reason: str, /) -> Callable[[], None]:
+    def wait_for_user(self, reason: str) -> Callable[[], None]:
         return self._user_waits.start(reason)
 
     @property
@@ -92,13 +92,13 @@ class HostSession:
     def queue(self) -> list[QueuedInput]:
         return []
 
-    def edit_queued(self, input_id: str, text: str, /) -> None:
+    def edit_queued(self, input_id: str, text: str) -> None:
         raise LookupError(NOT_QUEUED)
 
-    def remove_queued(self, input_id: str, /) -> None:
+    def remove_queued(self, input_id: str) -> None:
         raise LookupError(NOT_QUEUED)
 
-    def steer(self, text: str, /) -> bool:
+    def steer(self, text: str) -> bool:
         return False
 
     @property
@@ -108,22 +108,22 @@ class HostSession:
     def watch(self) -> Callable[[], None]:
         return lambda: None
 
-    def setting(self, key: str, /) -> JsonValue:
+    def setting(self, key: str) -> JsonValue:
         return self._host.setting(key)
 
-    def command_menu(self, name: str, /) -> SettingsMenu | None:
+    def command_menu(self, name: str) -> SettingsMenu | None:
         return self._host.command_menu(name)
 
-    def send_input(self, text: str, /, *, images: Sequence[BinaryContent] = ()) -> None:
+    def send_input(self, text: str, *, images: Sequence[BinaryContent] = ()) -> None:
         self._host.send_input(text, images=images)
 
-    def send_message(self, text: str, /, *, sender: str, steer: bool = False) -> MessageDelivery:
+    def send_message(self, text: str, *, sender: str, steer: bool = False) -> MessageDelivery:
         raise RuntimeError(NO_MESSAGES)
 
     def interrupt(self) -> bool:
         return self._host.interrupt()
 
-    async def complete(self, text: str, /) -> list[Completion]:
+    async def complete(self, text: str) -> list[Completion]:
         return await self._host.complete(text)
 
 
@@ -136,7 +136,7 @@ class HostSessions:
     def listing(self) -> list[LiveSession]:
         return [self._session]
 
-    def get(self, live_id: str, /) -> LiveSession:
+    def get(self, live_id: str) -> LiveSession:
         if live_id != self._session.id:
             raise LookupError(f'No live session {live_id}')
         return self._session
@@ -144,13 +144,13 @@ class HostSessions:
     def current(self) -> LiveSession | None:
         return None
 
-    async def open(self, conversation_id: str, /) -> LiveSession:
+    async def open(self, conversation_id: str) -> LiveSession:
         raise RuntimeError(_OPENS_NONE)
 
     async def new(self, *, directory: Path | None = None) -> LiveSession:
         raise RuntimeError(_OPENS_NONE)
 
-    async def close(self, live_id: str, /) -> None:
+    async def close(self, live_id: str) -> None:
         raise RuntimeError(_OPENS_NONE)
 
     def subscribe(self, listener: Callable[[], None]) -> Callable[[], None]:

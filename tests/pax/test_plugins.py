@@ -353,6 +353,29 @@ def test_plugins_all_exports_curated_public_surface() -> None:
     assert 'NOT_SET' in plugin_menus.__all__
 
 
+@pytest.mark.parametrize(
+    'api',
+    [
+        PluginHost,
+        plugins_module.Conversation,
+        plugins_module.SessionCatalog,
+        plugins_module.PluginCatalog,
+        plugins_module.LiveSession,
+        plugins_module.LiveSessions,
+        plugins_module.TaskCatalog,
+    ],
+)
+def test_the_plugin_api_takes_every_argument_by_name(api: type) -> None:
+    positional_only = [
+        f'{name}({parameter.name})'
+        for name, member in vars(api).items()
+        if inspect.isfunction(member) and not name.startswith('_')
+        for parameter in inspect.signature(member).parameters.values()
+        if parameter.kind is parameter.POSITIONAL_ONLY and parameter.name != 'self'
+    ]
+    assert positional_only == []
+
+
 class Prepared(Plugin):
     prepared = False
 

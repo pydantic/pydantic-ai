@@ -34,12 +34,11 @@ from pydantic_ai_pax.mcp import OAuthSignIn, SignIn as MCPSignIn, TokenStore, ht
 from pydantic_ai_pax.plugins import PluginHost, SessionStart, load_plugin
 from pydantic_ai_pax.plugins.loader import PluginError, PluginLoader
 from pydantic_ai_pax.plugins.menus import Option, SettingsMenu
-from pydantic_ai_pax.ui.menus import dialogs
 from pydantic_ai_pax.ui.menus.field_menu import FieldMenu
 from pydantic_ai_pax.ui.menus.plugin_menu import PluginMenu, open_plugins_menu
 from tests.pax.conftest import stored_accounts
 from tests.pax.dialog_script import Answer, Asked, Back, Confirm, Finish, Pick, ScriptedDialogs, Type
-from tests.pax.menu_script import UNTIL_CLOSED, Script, pick, typed
+from tests.pax.menu_script import UNTIL_CLOSED, Script, pick, show_through, typed
 
 Vault = dict[tuple[str, str], str]
 BUILTIN = next(plugin for plugin in DEFAULT_PLUGINS if plugin.id == 'notion')
@@ -144,7 +143,7 @@ def script(
 ) -> Script:
     """Script the terminal settings menu's widgets, its actions' dialogs included."""
     scripted = Script(lists=[*lists, CLOSE], choices=choices or [], texts=texts or [])
-    monkeypatch.setattr(dialogs, 'RUNNERS', scripted.runners)
+    show_through(monkeypatch, scripted.runners)
     return scripted
 
 
@@ -350,9 +349,7 @@ async def test_signed_out_adds_no_tools_and_says_how_to_sign_in_without_a_browse
 async def test_notion_login_signs_in_and_the_next_run_connects_without_a_reload(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(
-        'pydantic_ai_pax.plugins.sign_in.RUNNERS', Script(lists=[], choices=[UNTIL_CLOSED], texts=[]).runners
-    )
+    show_through(monkeypatch, Script(lists=[], choices=[UNTIL_CLOSED], texts=[]).runners)
     shell = Shell(tmp_path)
     await shell.loader.enable('notion')
     assert await shell.run('/notion') == SIGNED_OUT
@@ -377,7 +374,7 @@ async def test_notion_login_cancelled_or_failed_stays_signed_out(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error: Exception | None, unfinished: bool, message: str
 ) -> None:
     SignIn.error, SignIn.unfinished = error, unfinished
-    monkeypatch.setattr('pydantic_ai_pax.plugins.sign_in.RUNNERS', Script(lists=[], choices=[CLOSE], texts=[]).runners)
+    show_through(monkeypatch, Script(lists=[], choices=[CLOSE], texts=[]).runners)
     shell = Shell(tmp_path)
     await shell.loader.enable('notion')
     with anyio.fail_after(5):

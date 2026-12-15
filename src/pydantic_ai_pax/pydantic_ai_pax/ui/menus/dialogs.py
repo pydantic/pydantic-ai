@@ -3,7 +3,10 @@
 import asyncio
 import textwrap
 import threading
-from collections.abc import Awaitable, Callable, Sequence
+import warnings
+from collections.abc import Awaitable, Callable, Generator, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from functools import partial
 from itertools import pairwise
 
@@ -15,6 +18,7 @@ from termflow.tui.menu import Menu
 from termflow.tui.pager import Pager
 from termflow.tui.textinput import TextInput
 
+from pydantic_ai.exceptions import PydanticAIDeprecationWarning
 from pydantic_ai_pax.plugins.menus import Action, Dialogs, Option, SettingsMenu
 from pydantic_ai_pax.ui.control_hints import ControlAction, ControlHints, HintContext
 from pydantic_ai_pax.ui.menus.field_menu import TERMINAL, FieldMenu, RowHandlers, Runners, run_flow_async
@@ -46,12 +50,56 @@ def _dialog_key(widget: Menu | TextInput | Pager, context: HintContext, actions:
     return key
 
 
+_RUNNERS = ContextVar[Runners]('runners', default=TERMINAL)
+
+
+@contextmanager
+def use_runners(runners: Runners) -> Generator[None]:
+    """Show terminal dialogs and menus through `runners` within the block, such as scripted ones in tests."""
+    token = _RUNNERS.set(runners)
+    try:
+        yield
+    finally:
+        _RUNNERS.reset(token)
+
+
+# TODO(1.0): remove with the module-level `RUNNERS` here and in `plugins.sign_in`.
+_RUNNERS_DEPRECATED = 'Module-level `RUNNERS` is deprecated, use `use_runners` from `pydantic_ai_pax.ui.menus.dialogs`.'
+
+
+def deprecated_runners(namespace: dict[str, object]) -> Runners | None:
+    """Runners a caller assigned to a module's deprecated `RUNNERS`, with a warning."""
+    runners = namespace.get('RUNNERS')
+    # Undoing a `monkeypatch` of it leaves the terminal's, which `use_runners` must still override.
+    if not isinstance(runners, Runners) or runners is TERMINAL:
+        return None
+    warnings.warn(_RUNNERS_DEPRECATED, PydanticAIDeprecationWarning, stacklevel=3)
+    return runners
+
+
+def runners_attribute(module: str, name: str) -> Runners:
+    """A module `__getattr__` for its deprecated `RUNNERS`."""
+    if name != 'RUNNERS':
+        raise AttributeError(f'module {module!r} has no attribute {name!r}')
+    warnings.warn(_RUNNERS_DEPRECATED, PydanticAIDeprecationWarning, stacklevel=3)
+    return current_runners()
+
+
+def current_runners() -> Runners:
+    """The runners `use_runners` set, else the real terminal's."""
+    return deprecated_runners(globals()) or _RUNNERS.get()
+
+
+def __getattr__(name: str) -> object:
+    return runners_attribute(__name__, name)
+
+
 class TerminalDialogs:
     """`Dialogs` as full-screen termflow widgets."""
 
-    def __init__(self, runners: Runners = TERMINAL) -> None:
-        """`runners` shows the widgets; tests pass scripted ones."""
-        self._runners = runners
+    def __init__(self, runners: Runners | None = None) -> None:
+        """`runners` shows the widgets; `None` means `current_runners()`."""
+        self._runners = runners or current_runners()
 
     async def choose(
         self, *, title: str, options: Sequence[Option], current: str | None = None, description: str = ''
@@ -272,13 +320,9 @@ def _checked(check: Callable[[str], str | None], text: str) -> str | None:
     return check(text) if text else None
 
 
-RUNNERS: Runners = TERMINAL
-"""How `run_settings_menu` shows its widgets when a caller passes no runners; tests swap in scripted ones."""
-
-
 def command_dialogs() -> Dialogs:
     """Where a command asks: the web UI's dialogs while it runs the command, else the terminal's."""
-    return remote_dialogs() or TerminalDialogs(RUNNERS)
+    return remote_dialogs() or TerminalDialogs()
 
 
 async def run_settings_menu(menu: SettingsMenu, runners: Runners | None = None) -> list[str]:
@@ -287,7 +331,7 @@ async def run_settings_menu(menu: SettingsMenu, runners: Runners | None = None) 
     The live panel stays off the screen for the whole menu, not only while each widget runs, so
     nothing paints between one dialog and the next, even while an action awaits something.
     """
-    runners = runners or RUNNERS
+    runners = runners or current_runners()
     with full_terminal():
         return await _run_menu(menu, runners, TerminalDialogs(runners))
 

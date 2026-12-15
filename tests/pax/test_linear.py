@@ -38,10 +38,9 @@ from pydantic_ai_pax.mcp import OAuthSignIn, TokenStore, http_client
 from pydantic_ai_pax.plugins import SessionStart
 from pydantic_ai_pax.plugins.loader import PluginError, PluginLoader
 from pydantic_ai_pax.plugins.menus import Option, SettingsMenu
-from pydantic_ai_pax.ui.menus import dialogs
 from tests.pax.conftest import stored_accounts
 from tests.pax.dialog_script import Answer, Back, Confirm, Finish, Pick, ScriptedDialogs, Type
-from tests.pax.menu_script import UNTIL_CLOSED, Script, pick
+from tests.pax.menu_script import UNTIL_CLOSED, Script, pick, show_through
 
 Vault = dict[tuple[str, str], str]
 
@@ -78,7 +77,7 @@ def stub_sign_in(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(SignIn, 'error', None)
     monkeypatch.setattr(SignIn, 'unfinished', False)
     waiting = Script(lists=[], choices=[UNTIL_CLOSED] * 5, texts=[])
-    monkeypatch.setattr('pydantic_ai_pax.plugins.sign_in.RUNNERS', waiting.runners)
+    show_through(monkeypatch, waiting.runners)
 
 
 async def store_sign_in(url: str) -> None:
@@ -215,7 +214,7 @@ async def test_terminal_menu_saves_each_edit_and_reloads(
         choices=[pick('false'), CLOSED, pick('false')],  # Access -> Read and write; Esc; Server instructions -> out
         texts=[],
     )
-    monkeypatch.setattr(dialogs, 'RUNNERS', script.runners)
+    show_through(monkeypatch, script.runners)
     assert (await loader.command(['enable', 'linear'])).splitlines() == [
         'Enabled linear.',
         'Linear Access: Read and write.',
@@ -227,7 +226,7 @@ async def test_terminal_menu_saves_each_edit_and_reloads(
     assert not capability.read_only and not capability.include_instructions, 'reloaded with the new settings'
     assert token(loader) == 'lin'
 
-    monkeypatch.setattr(dialogs, 'RUNNERS', Script(lists=[CLOSED], choices=[], texts=[]).runners)
+    show_through(monkeypatch, Script(lists=[CLOSED], choices=[], texts=[]).runners)
     assert await loader.command(['configure', 'linear']) == 'Linear settings: nothing changed.'
     await loader.close('exit')
 
@@ -237,7 +236,7 @@ async def test_terminal_menu_signs_in_when_browser_sign_in_is_chosen(
 ) -> None:
     loader, _, _ = make(tmp_path, terminal=True)
     script = Script(lists=[pick('auth'), CLOSED], choices=[pick('oauth'), UNTIL_CLOSED], texts=[])
-    monkeypatch.setattr(dialogs, 'RUNNERS', script.runners)
+    show_through(monkeypatch, script.runners)
     with anyio.fail_after(5):
         message = await loader.command(['enable', 'linear'])
     assert message.splitlines() == [

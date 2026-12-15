@@ -264,7 +264,7 @@ class MCPCommand:
         if extra:
             return await sign_out_now(method)
         await to_thread.run_sync(method.sign_out)  # A fresh sign-in, also when the stored one still works.
-        message = await sign_in_now(method, dialogs)
+        message = await sign_in_now(method, dialogs=dialogs)
         if not await to_thread.run_sync(method.signed_in):
             return message
         return f'{message}\n{await self.servers.start(name)}'

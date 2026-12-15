@@ -29,9 +29,8 @@ from pydantic_ai_pax.builtin_plugins.logfire_setup import SIGNING_IN, Setup, Set
 from pydantic_ai_pax.config.api_keys import KeyExistsError, KeyReference, load_keys, save_key
 from pydantic_ai_pax.plugins import PluginHost, SessionEnd, load_plugin
 from pydantic_ai_pax.plugins.menus import Option, SettingsMenu
-from pydantic_ai_pax.ui.menus import dialogs as terminal_dialogs
 from tests.pax.dialog_script import Answer as DialogAnswer, Asked, Back, Finish, Pick, ScriptedDialogs, Type
-from tests.pax.menu_script import UNTIL_CLOSED, Script, pick
+from tests.pax.menu_script import UNTIL_CLOSED, Script, pick, show_through
 from tests.pax.test_logfire import Recorder, observability_loader
 
 US = REGIONS['Logfire US']
@@ -215,7 +214,7 @@ async def test_the_terminal_menu_runs_setup_from_the_project_row(
         choices=[pick('Logfire US'), UNTIL_CLOSED, pick('0')],
         texts=[],
     )
-    monkeypatch.setattr(terminal_dialogs, 'RUNNERS', shown.runners)
+    show_through(monkeypatch, shown.runners)
     host = make_host(terminal=True)
     plugin = load_plugin(logfire_plugin.LogfirePlugin, host)
     try:
@@ -254,7 +253,7 @@ async def test_setup_from_the_web_ui_loads_the_plugin_again_with_the_new_token(
 async def test_the_terminal_menu_closed_unchanged_says_so(monkeypatch: pytest.MonkeyPatch, recorder: Recorder) -> None:
     monkeypatch.setattr(logfire_plugin.logfire, 'configure', recorder.configure)
     shown = Script(lists=[MenuResult(cancelled=True)], choices=[], texts=[])
-    monkeypatch.setattr(terminal_dialogs, 'RUNNERS', shown.runners)
+    show_through(monkeypatch, shown.runners)
     plugin = load_plugin(logfire_plugin.LogfirePlugin, make_host(terminal=True))
     try:
         assert await plugin.plugin.configure() == 'Observability (Logfire): nothing changed.'

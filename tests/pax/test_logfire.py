@@ -52,10 +52,9 @@ from pydantic_ai_pax.plugins.loader import PluginError, PluginLoader
 from pydantic_ai_pax.plugins.process_plugins import ProcessPlugins
 from pydantic_ai_pax.runtime import agent_instrumentation
 from pydantic_ai_pax.ui import telemetry
-from pydantic_ai_pax.ui.menus import dialogs
 from pydantic_ai_pax.ui.telemetry import ContentFreeTracerProvider
 from tests._timeouts import READINESS_WAIT_TIMEOUT
-from tests.pax.menu_script import Script, pick, typed
+from tests.pax.menu_script import Script, pick, show_through, typed
 
 
 class Exporter(InMemorySpanExporter):
@@ -1026,7 +1025,7 @@ async def test_variables_key_is_kept_apart_from_another_builds_settings(
         requires={key: frozenset({'fleet-control'}) for key in leftovers},
     )
     scripted = Script(lists=[pick('variables_key'), MenuResult(cancelled=True)], choices=[], texts=[typed('MY_KEY')])
-    monkeypatch.setattr(dialogs, 'RUNNERS', scripted.runners)
+    show_through(monkeypatch, scripted.runners)
     save_key(name='MY_KEY', value='lf-read-variables-key')
     try:
         await loader.load_all()
@@ -1090,7 +1089,7 @@ async def test_menu_saves_every_option_and_reloads_with_them(
         texts=[typed('my-clai'), typed('LOGFIRE_API_KEY_TEAM')],
     )
     save_key(name='LOGFIRE_API_KEY_TEAM', value='lf-read-variables-key')
-    monkeypatch.setattr(dialogs, 'RUNNERS', scripted.runners)
+    show_through(monkeypatch, scripted.runners)
     loader, store = observability_loader(tmp_path)
     try:
         await loader.load_all()
@@ -1131,7 +1130,7 @@ async def test_closing_the_menu_unchanged_keeps_the_running_plugin(
     tmp_path: Path, recorder: Recorder, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     scripted = Script(lists=[MenuResult(cancelled=True)], choices=[], texts=[])
-    monkeypatch.setattr(dialogs, 'RUNNERS', scripted.runners)
+    show_through(monkeypatch, scripted.runners)
     loader, _ = observability_loader(tmp_path)
     try:
         await loader.load_all()

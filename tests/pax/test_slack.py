@@ -23,12 +23,11 @@ from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import SessionStart, keys as plugin_keys
 from pydantic_ai_pax.plugins.loader import PluginError, PluginLoader
 from pydantic_ai_pax.plugins.menus import Option
-from pydantic_ai_pax.ui.menus import dialogs
 from pydantic_ai_pax.ui.menus.field_menu import FieldMenu, Runners
 from pydantic_ai_pax.ui.menus.menu_worker import worker_stopping
 from pydantic_ai_pax.ui.menus.plugin_menu import PluginMenu, open_plugins_menu
 from tests.pax.dialog_script import Asked, Back, Confirm, Pick, Type
-from tests.pax.menu_script import pick, typed
+from tests.pax.menu_script import pick, show_through, typed
 from tests.pax.slack_shell import BUILTIN, ENABLED, script, shell
 
 LABEL = 'Slack user token (xoxp-); a new one is saved in /keys as SLACK_USER_TOKEN'
@@ -145,18 +144,12 @@ async def test_bot_tokens_are_refused(picked: bool) -> None:
     if picked:
         save_key(name='BOT', value='xoxb-bot')
     app = await shell()
-    messages, asked = await app.act('token', [Pick(value='BOT')] if picked else [Type(text='xoxb-bot')])
-    assert messages == ["That is a bot token (xoxb-). Slack's MCP server accepts only user tokens (xoxp-)."]
-    if not picked:  # With `/keys` empty, the masked input opens straight away.
-        assert asked.asked == [
-            Asked(
-                kind='text',
-                title=LABEL,
-                label='Token',
-                placeholder='Paste the token; it is saved in /keys as SLACK_USER_TOKEN',
-                secret=True,
-            )
-        ]
+    if picked:
+        messages, _ = await app.act('token', [Pick(value='BOT')])
+        assert messages == ["That is a bot token (xoxb-). Slack's MCP server accepts only user tokens (xoxp-)."]
+    else:  # The masked input, open straight away with `/keys` empty, does not accept it.
+        with pytest.raises(AssertionError, match="would not accept 'xoxb-bot': That is a bot token"):
+            await app.act('token', [Type(text='xoxb-bot')])
     assert load_credentials(account='slack') is None
     assert ('SLACK_USER_TOKEN' in load_keys()) is False
     await app.plugins.close('exit')
@@ -287,7 +280,7 @@ async def test_closing_the_menu_mid_pick_cancels_the_key_prompt(monkeypatch: pyt
         return MenuResult(cancelled=True)
 
     shown = script(monkeypatch, lists=[pick('token')])
-    monkeypatch.setattr(dialogs, 'RUNNERS', Runners(run_list=shown.run_list, run_choice=run_choice))
+    show_through(monkeypatch, Runners(run_list=shown.run_list, run_choice=run_choice))
     app = await shell()
     async with anyio.create_task_group() as group:
         group.start_soon(app.plugins.command, ['configure', 'slack'])

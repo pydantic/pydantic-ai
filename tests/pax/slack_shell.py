@@ -23,9 +23,8 @@ from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import PluginHost, SessionStart
 from pydantic_ai_pax.plugins.loader import PluginLoader
 from pydantic_ai_pax.plugins.menus import SettingsMenu
-from pydantic_ai_pax.ui.menus import dialogs
 from tests.pax.dialog_script import Answer, ScriptedDialogs
-from tests.pax.menu_script import Script
+from tests.pax.menu_script import Script, show_through
 
 BUILTIN = next(plugin for plugin in DEFAULT_PLUGINS if plugin.id == 'slack')
 ENABLED = BUILTIN.model_copy(update={'enabled': True})
@@ -118,5 +117,5 @@ def script(
     texts: list[TextInputResult] | None = None,
 ) -> Script:
     scripted = Script(lists=[*lists, CLOSE], choices=choices or [], texts=texts or [])
-    monkeypatch.setattr(dialogs, 'RUNNERS', scripted.runners)
+    show_through(monkeypatch, scripted.runners)
     return scripted

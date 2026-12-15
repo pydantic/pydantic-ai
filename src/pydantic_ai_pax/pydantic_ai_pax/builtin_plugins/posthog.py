@@ -430,7 +430,7 @@ class PostHogSource(ModelFieldSource[PostHogSettings]):
         method = browser(self.settings)
         if picked != 'browser' or await is_signed_in(method):
             return [saved]
-        return [saved, await sign_in_now(method, dialogs)]
+        return [saved, await sign_in_now(method, dialogs=dialogs)]
 
     async def pick_features(self, dialogs: Dialogs) -> list[str]:
         """The Feature groups row: each pick toggles a group and saves it, until Done, every group, or backing out."""

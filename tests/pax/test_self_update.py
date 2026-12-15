@@ -70,13 +70,13 @@ from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import InstallProgress
 from pydantic_ai_pax.plugins.menus import CloseMenu
 from pydantic_ai_pax.runtime import session_runtime
-from pydantic_ai_pax.ui.menus import dialogs, update_menu as update_menu_module
+from pydantic_ai_pax.ui.menus import update_menu as update_menu_module
 from pydantic_ai_pax.ui.menus.field_menu import FieldMenu
 from pydantic_ai_pax.ui.menus.set_menu import SettingsSource
 from pydantic_ai_pax.ui.menus.update_menu import ABOUT_MAX_AGE, VERSION, AboutSource, update_menu
 from pydantic_ai_pax.ui.rendering.welcome import print_welcome
 from tests.pax.dialog_script import Back, Confirm, ScriptedDialogs
-from tests.pax.menu_script import Script, make_context, pick
+from tests.pax.menu_script import Script, make_context, pick, show_through
 from tests.pax.test_app_edges import inputs
 from tests.pax.test_plugin_flag import PROBE
 
@@ -1877,7 +1877,7 @@ async def test_bare_update_opens_the_menu_and_installs_once_it_closes(
 
     monkeypatch.setattr(session_runtime, 'Updates', build)
     shown = Script(lists=[pick(VERSION), MenuResult(cancelled=True)], choices=[pick(confirm)], texts=[])
-    monkeypatch.setattr(dialogs, 'RUNNERS', shown.runners)
+    show_through(monkeypatch, shown.runners)
     inputs(monkeypatch, ['/update', '/exit'])
     output = StringIO()
     await chat(

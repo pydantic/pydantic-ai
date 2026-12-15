@@ -100,7 +100,6 @@ from pydantic_ai_pax.plugins.menus import FieldRow
 from pydantic_ai_pax.runtime.session import agent_capabilities, step_store
 from pydantic_ai_pax.runtime.session_runtime import create_shell
 from pydantic_ai_pax.runtime.sessions import PersistencePlugin
-from pydantic_ai_pax.ui.menus import dialogs
 from pydantic_ai_pax.ui.menus.menu_worker import without_terminal
 from tests.function_model_prefix import COMPACTION_REWRITES_HISTORY
 from tests.pax.compaction_triggers import compacts_past_share
@@ -112,7 +111,7 @@ from tests.pax.decision_models import (
     http_judge,
     load_prepared,
 )
-from tests.pax.menu_script import Script, pick, typed
+from tests.pax.menu_script import Script, pick, show_through, typed
 from tests.pax.test_app_edges import inputs
 from tests.pax.test_plugin_loader import Catalog
 
@@ -1494,7 +1493,7 @@ async def test_configure_shows_the_settings_menu(
         save_settings=saved.append,
     )
     plugin = collect(CompactionPlugin.from_host(host)).plugin
-    monkeypatch.setattr(dialogs, 'RUNNERS', script.runners)
+    show_through(monkeypatch, script.runners)
     assert await plugin.configure() == shown
     assert saved == saves
 
@@ -1656,12 +1655,12 @@ async def test_auto_compact_alone_opens_the_compaction_settings(
     try:
         await plugins.load_all()
         script = Script([pick('compact_at'), MenuResult(cancelled=True)], [pick('70%')], [])
-        monkeypatch.setattr(dialogs, 'RUNNERS', script.runners)
+        show_through(monkeypatch, script.runners)
         assert await commands.execute_async('/auto-compact') == 'Saved Compact at.'
         assert script.opened == ['list', 'choice', 'list']
         assert await compacts_past_share(threshold(), 0.7) and store.plugins()[0].settings == {'threshold': 0.7}
 
-        monkeypatch.setattr(dialogs, 'RUNNERS', Script([MenuResult(cancelled=True)], [], []).runners)
+        show_through(monkeypatch, Script([MenuResult(cancelled=True)], [], []).runners)
         assert await commands.execute_async('/auto-compact') == (
             'Auto-compaction unchanged: it runs above 70% of the context window.'
         )

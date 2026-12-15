@@ -216,7 +216,7 @@ async def test_sign_in_reports_blocked_while_its_screen_waits(tmp_path: Path) ->
 
     # A sign-in runs from a command, which the session handles.
     with handling(shell.loader.live_session):
-        assert await wait_for_sign_in(Example(), ScriptedDialogs([Finish()]))
+        assert await wait_for_sign_in(Example(), dialogs=ScriptedDialogs([Finish()]))
     assert seen == [[IDLE, AUTH]]
     assert reports(output) == [IDLE, AUTH, IDLE]
     await shell.loader.close('exit')
@@ -786,7 +786,7 @@ async def test_progress_pauses_on_approval_and_sign_in(tmp_path: Path, monkeypat
             seen_sign_in.append(progresses(sign_in_output))
 
     with handling(shell.loader.live_session):
-        assert await wait_for_sign_in(Example(), ScriptedDialogs([Finish()]))
+        assert await wait_for_sign_in(Example(), dialogs=ScriptedDialogs([Finish()]))
     assert seen_sign_in[0][-1] == '4'
     assert progresses(sign_in_output)[-1] == '0'
     await shell.loader.close('exit')
@@ -850,7 +850,7 @@ async def test_conversation_switch_resets_failed_status_and_progress(
             pass
 
     with handling(shell.loader.live_session):
-        assert await wait_for_sign_in(Example(), ScriptedDialogs([Finish()]))
+        assert await wait_for_sign_in(Example(), dialogs=ScriptedDialogs([Finish()]))
     assert reports(output)[-2:] == [AUTH, IDLE]
     assert progresses(output)[-2:] == ['4', '0']
 

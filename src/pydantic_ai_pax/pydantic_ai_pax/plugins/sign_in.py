@@ -10,19 +10,20 @@ A `SignInMethod` is one service's sign-in. `pydantic_ai_pax.mcp.OAuthSignIn` is 
 OAuth; `pydantic_ai_pax.pkce.PKCESignIn` and Logfire's device sign-in are others.
 """
 
+import warnings
 from collections.abc import Awaitable, Callable
-from typing import Protocol
+from functools import wraps
+from typing import ParamSpec, Protocol, TypeVar, cast
 
 from anyio import to_thread
 from rich.console import Console
 
-from pydantic_ai.exceptions import UserError
+from pydantic_ai.exceptions import PydanticAIDeprecationWarning, UserError
 from pydantic_ai.models._transport_errors import redact_echoed_header_value
 from pydantic_ai_pax.commands import Command, SubcommandHandler
 from pydantic_ai_pax.plugins.menus import Dialogs
 from pydantic_ai_pax.plugins.process_plugins import handled_session
-from pydantic_ai_pax.ui.menus.dialogs import TerminalDialogs
-from pydantic_ai_pax.ui.menus.field_menu import TERMINAL, Runners
+from pydantic_ai_pax.ui.menus.dialogs import TerminalDialogs, deprecated_runners, runners_attribute
 from pydantic_ai_pax.ui.rendering import theme
 
 __all__ = (
@@ -127,17 +128,51 @@ async def warn_if_signed_out(method: SignInMethod, console: Console) -> bool:
     return bool(signed_in)
 
 
-RUNNERS: Runners = TERMINAL
-"""How the terminal shows the waiting screen when a caller passes no dialogs; tests swap in scripted ones."""
+_P = ParamSpec('_P')
+_R = TypeVar('_R')
+
+_Method = SignInMethod | Callable[[], SignInMethod]
+"""A `SignInMethod`, or a zero-argument callable returning one when it depends on current plugin settings."""
 
 
-async def sign_in_now(method: SignInMethod, dialogs: Dialogs | None = None) -> str:
+def __getattr__(name: str) -> object:
+    return runners_attribute(__name__, name)
+
+
+# TODO(1.0): remove, leaving `dialogs` keyword-only.
+def _keyword_dialogs(position: int) -> Callable[[Callable[_P, Awaitable[_R]]], Callable[_P, Awaitable[_R]]]:
+    """Still accept `dialogs` at its old position, with a deprecation warning."""
+
+    def decorate(function: Callable[_P, Awaitable[_R]]) -> Callable[_P, Awaitable[_R]]:
+        name = getattr(function, '__name__', 'it')
+
+        @wraps(function)
+        async def accept(*args: object, **kwargs: object) -> _R:
+            if len(args) > position:
+                if 'dialogs' in kwargs:
+                    raise TypeError(f"{name}() got multiple values for argument 'dialogs'")
+                warnings.warn(f'Pass `dialogs` to `{name}` by keyword.', PydanticAIDeprecationWarning, stacklevel=2)
+                kwargs['dialogs'] = args[position]
+                args = (*args[:position], *args[position + 1 :])
+            return await cast(Callable[..., Awaitable[_R]], function)(*args, **kwargs)
+
+        return cast(Callable[_P, Awaitable[_R]], accept)
+
+    return decorate
+
+
+def _resolve(method: _Method) -> SignInMethod:
+    return method() if callable(method) else method
+
+
+@_keyword_dialogs(1)
+async def sign_in_now(method: SignInMethod, *, dialogs: Dialogs | None = None) -> str:
     """Sign in behind the waiting screen, and say how it went. Esc cancels; nothing here raises a sign-in failure.
 
     `dialogs` shows the screen, such as the one a settings menu action gets; `None` means the terminal.
     """
     try:
-        finished = await wait_for_sign_in(method, dialogs)
+        finished = await wait_for_sign_in(method, dialogs=dialogs)
     except Exception as exc:  # noqa: BLE001 -- every sign-in fails its own way; each leaves the service signed out.
         reason = redact_echoed_header_value(str(exc)).rstrip('.')
         return f'Could not sign in to {method.service}: {reason}. Run {method.setup} to try again.'
@@ -156,20 +191,16 @@ SUBCOMMANDS = ('login', 'logout', 'status')
 """What `run_subcommand` handles, for a command's completion."""
 
 
-def _sign_in_handlers(
-    method: SignInMethod | Callable[[], SignInMethod],
-    *,
-    dialogs: Dialogs | None = None,
-) -> dict[str, Callable[[], Awaitable[str]]]:
-    resolve = method if callable(method) else lambda: method
+def _sign_in_handlers(method: _Method, *, dialogs: Dialogs | None = None) -> dict[str, Callable[[], Awaitable[str]]]:
     return {
-        'login': lambda: sign_in_now(resolve(), dialogs),
-        'logout': lambda: sign_out_now(resolve()),
-        'status': lambda: to_thread.run_sync(status, resolve(), abandon_on_cancel=True),
+        'login': lambda: sign_in_now(_resolve(method), dialogs=dialogs),
+        'logout': lambda: sign_out_now(_resolve(method)),
+        'status': lambda: to_thread.run_sync(status, _resolve(method), abandon_on_cancel=True),
     }
 
 
-async def run_subcommand(method: SignInMethod, args: list[str], dialogs: Dialogs | None = None) -> str | None:
+@_keyword_dialogs(2)
+async def run_subcommand(method: _Method, args: list[str], *, dialogs: Dialogs | None = None) -> str | None:
     """`login`, `logout`, or `status` (also no arguments); `None` for anything else, so a command can add its own."""
     if len(args) > 1:
         return None
@@ -177,19 +208,12 @@ async def run_subcommand(method: SignInMethod, args: list[str], dialogs: Dialogs
     return None if handler is None else await handler()
 
 
-def sign_in_subcommands(
-    method: SignInMethod | Callable[[], SignInMethod],
-    *,
-    dialogs: Dialogs | None = None,
-) -> dict[str, SubcommandHandler]:
-    """Standard `login`, `logout`, and `status` handlers for `Command.subcommands`.
-
-    Pass a zero-argument callable when the `SignInMethod` depends on current plugin settings.
-    """
+def sign_in_subcommands(method: _Method, *, dialogs: Dialogs | None = None) -> dict[str, SubcommandHandler]:
+    """Standard `login`, `logout`, and `status` handlers for `Command.subcommands`."""
     return dict(_sign_in_handlers(method, dialogs=dialogs))
 
 
-def sign_in_command(name: str, method: SignInMethod, *, status: SubcommandHandler | None = None) -> Command:
+def sign_in_command(name: str, method: _Method, *, status: SubcommandHandler | None = None) -> Command:
     """`/NAME [login | logout | status]`, for a plugin whose command does nothing else.
 
     `status` replaces the sign-in's own, for a plugin that can also connect another way, such as with a key.
@@ -199,21 +223,22 @@ def sign_in_command(name: str, method: SignInMethod, *, status: SubcommandHandle
         handlers['status'] = status
     return Command.subcommands(
         name,
-        f'Sign in to {method.service} in the browser, sign out, or show the sign-in (/{name} login|logout).',
+        f'Sign in to {_resolve(method).service} in the browser, sign out, or show the sign-in (/{name} login|logout).',
         handlers,
         default='status',
         during_turn=True,
     )
 
 
-async def wait_for_sign_in(method: Signing, dialogs: Dialogs | None = None) -> bool:
+@_keyword_dialogs(1)
+async def wait_for_sign_in(method: Signing, *, dialogs: Dialogs | None = None) -> bool:
     """Run `method.sign_in` behind `dialogs`' waiting screen; whether it finished. Esc cancels it; its errors propagate.
 
     The screen closes by itself when the sign-in returns, and shows the latest text the sign-in passed to `show`.
     `None` shows it in the terminal. Meanwhile the session being handled reports `SIGNING_IN` as a user wait.
     """
     if dialogs is None:
-        dialogs = TerminalDialogs(RUNNERS)
+        dialogs = TerminalDialogs(deprecated_runners(globals()))
     session = handled_session()
     finished = (lambda: None) if session is None else session.wait_for_user(SIGNING_IN)
     try:

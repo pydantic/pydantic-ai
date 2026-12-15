@@ -191,7 +191,7 @@ async def _choose_auth(source: DayAISource[DepsT], dialogs: Dialogs) -> list[str
         saved = await to_thread.run_sync(source.apply, _AUTH, 'oauth')
         if await is_signed_in(SIGN_IN):
             return [saved]
-        return [saved, await sign_in_now(SIGN_IN, dialogs)]
+        return [saved, await sign_in_now(SIGN_IN, dialogs=dialogs)]
     label = f'Day AI access token (saved in /keys as {KEY_NAME})'
     reference = await choose_key(name=KEY_NAME, label=label, dialogs=dialogs)
     if reference is None:

@@ -44,11 +44,10 @@ from pydantic_ai_pax.config.builtins import DEFAULT_PLUGINS
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import PluginHost, SessionStart, collect
 from pydantic_ai_pax.plugins.loader import PluginLoader
-from pydantic_ai_pax.ui.menus import dialogs
 from pydantic_ai_pax.ui.menus.field_menu import FieldMenu, run_flow
 from tests.function_model_prefix import REQUEST_SCOPED_PROMPT_DROPPED
 from tests.pax.dialog_script import Back, ScriptedDialogs, Type
-from tests.pax.menu_script import Script, pick, typed
+from tests.pax.menu_script import Script, pick, show_through, typed
 
 
 def test_named_folders_and_explicit_paths_preserve_precedence() -> None:
@@ -193,7 +192,7 @@ async def test_configure_shows_the_declared_menu_in_the_terminal(
     host = PluginHost[object](
         name='coder', console=Console(file=io.StringIO(), force_terminal=True), settings={}, save_settings=saved.append
     )
-    monkeypatch.setattr(dialogs, 'RUNNERS', script.runners)
+    show_through(monkeypatch, script.runners)
     assert await CoderPlugin[object].from_host(host).configure() == shown
     assert saved == saves
 

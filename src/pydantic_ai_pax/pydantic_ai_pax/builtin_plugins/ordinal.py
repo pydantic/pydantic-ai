@@ -276,7 +276,7 @@ class OrdinalSource(ModelFieldSource[OrdinalSettings], Generic[DepsT]):
         saved = await to_thread.run_sync(self.apply, METHOD, picked)
         if picked != 'browser' or await is_signed_in(SIGN_IN):
             return [saved]
-        return [saved, await sign_in_now(SIGN_IN, dialogs)]
+        return [saved, await sign_in_now(SIGN_IN, dialogs=dialogs)]
 
     async def pick_key(self, dialogs: Dialogs) -> list[str]:
         """The `/keys` entry row: pick a saved key or save a new one in `/keys`, then switch Sign-in to the key."""

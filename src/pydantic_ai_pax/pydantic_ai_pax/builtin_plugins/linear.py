@@ -234,7 +234,7 @@ class _Settings(ModelFieldSource[LinearSettings], Generic[DepsT]):
         if settings.auth == 'oauth':
             method = sign_in(settings.read_only)
             if not await is_signed_in(method):
-                messages.append(await sign_in_now(method, dialogs))
+                messages.append(await sign_in_now(method, dialogs=dialogs))
         return messages
 
     def _key_note(self) -> str:

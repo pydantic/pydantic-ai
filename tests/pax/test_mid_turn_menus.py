@@ -50,7 +50,6 @@ from pydantic_ai_pax.plugins.loader import TURN_NOTICE
 from pydantic_ai_pax.runtime.session_runtime import create_shell
 from pydantic_ai_pax.runtime.session_settings import SessionSettings
 from pydantic_ai_pax.runtime.session_workspace import SessionWorkspace
-from pydantic_ai_pax.ui.menus import dialogs
 from pydantic_ai_pax.ui.menus.field_menu import FieldMenu
 from pydantic_ai_pax.ui.menus.key_menu import KeysSource
 from pydantic_ai_pax.ui.menus.menu_worker import holding_output, run_worker
@@ -60,7 +59,7 @@ from pydantic_ai_pax.ui.prompt.prompt_transcript import TranscriptBuffer
 from pydantic_ai_pax.ui.prompt.screen import Screen
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.function_model_prefix import TOOLS_CHANGE_MID_RUN
-from tests.pax.menu_script import Script, pick
+from tests.pax.menu_script import Script, pick, show_through
 from tests.pax.surface_terminal import scrollback
 from tests.pax.test_tasks import task
 
@@ -963,7 +962,7 @@ async def test_auto_compact_menu_reloads_mid_turn_and_args_queue(
 
     monkeypatch.setattr('pydantic_ai_pax.ui.prompt.live_prompt.PromptSurface', Surface)
     script = Script([pick('compact_at'), MenuResult(cancelled=True)], [pick('70%')], [])
-    monkeypatch.setattr(dialogs, 'RUNNERS', script.runners)
+    show_through(monkeypatch, script.runners)
 
     compaction_decl = next(plugin for plugin in DEFAULT_PLUGINS if plugin.id == 'compaction')
     store = SettingsStore(tmp_path / 'config.db')

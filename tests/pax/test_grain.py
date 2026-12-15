@@ -47,11 +47,10 @@ from pydantic_ai_pax.plugins import LoadedPlugin, PluginHost, SessionStart, prep
 from pydantic_ai_pax.plugins.loader import PluginLoader
 from pydantic_ai_pax.plugins.menus import Option
 from pydantic_ai_pax.runtime.session_runtime import create_shell
-from pydantic_ai_pax.ui.menus import dialogs as terminal_dialogs
 from pydantic_ai_pax.ui.menus.field_menu import FieldMenu
 from pydantic_ai_pax.ui.menus.menu_worker import without_terminal
 from tests.pax.dialog_script import Asked, Back, Confirm, Finish, Pick, ScriptedDialogs, Type
-from tests.pax.menu_script import UNTIL_CLOSED, Script, pick, typed
+from tests.pax.menu_script import UNTIL_CLOSED, Script, pick, show_through, typed
 
 RETIRED = 'pydantic_ai_harness.grain:Grain'
 """The raw factory the retired `/plugins` catalog saved under `grain`."""
@@ -90,7 +89,7 @@ def no_grain_token(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(SignIn, 'error', None)
     monkeypatch.setattr(SignIn, 'unfinished', False)
     waiting = Script(lists=[], choices=[UNTIL_CLOSED] * 5, texts=[])
-    monkeypatch.setattr('pydantic_ai_pax.plugins.sign_in.RUNNERS', waiting.runners)
+    show_through(monkeypatch, waiting.runners)
 
 
 async def store_sign_in() -> None:
@@ -109,7 +108,7 @@ def terminal(output: io.StringIO | None = None) -> Console:
 
 def show_menus(monkeypatch: pytest.MonkeyPatch, script: Script) -> None:
     """Show the terminal menu and its dialogs, `/grain key` included, through `script`."""
-    monkeypatch.setattr(terminal_dialogs, 'RUNNERS', script.runners)
+    show_through(monkeypatch, script.runners)
 
 
 async def load_grain(plugin_host: PluginHost[None]) -> LoadedPlugin[None]:
@@ -322,7 +321,7 @@ async def test_a_sign_in_that_does_not_finish_leaves_grain_signed_out(
 ) -> None:
     SignIn.error, SignIn.unfinished = error, unfinished
     escape = Script(lists=[], choices=[MenuResult(cancelled=True)], texts=[])
-    monkeypatch.setattr('pydantic_ai_pax.plugins.sign_in.RUNNERS', escape.runners)
+    show_through(monkeypatch, escape.runners)
     plugin = await load_grain(host())
     with anyio.fail_after(5):
         assert await plugin.commands.execute_async('/grain login') == message

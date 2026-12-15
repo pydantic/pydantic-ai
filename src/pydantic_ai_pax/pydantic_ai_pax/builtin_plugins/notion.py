@@ -250,7 +250,7 @@ class NotionSource(ModelFieldSource[NotionSettings], Generic[DepsT]):
         saved = await anyio.to_thread.run_sync(self.apply, _AUTH, picked)
         if picked != 'oauth' or await is_signed_in(SIGN_IN):
             return [saved]
-        return [saved, await sign_in_now(SIGN_IN, dialogs)]
+        return [saved, await sign_in_now(SIGN_IN, dialogs=dialogs)]
 
     def _uses_key(self) -> bool:
         return self.settings.auth == 'key'

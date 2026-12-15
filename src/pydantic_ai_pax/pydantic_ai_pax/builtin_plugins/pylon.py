@@ -236,7 +236,7 @@ async def _pick_auth(source: PylonSource[DepsT], dialogs: Dialogs) -> list[str]:
         return []
     messages = [await anyio.to_thread.run_sync(source.apply, _AUTH, picked)]
     if picked == 'browser' and not await is_signed_in(SIGN_IN):
-        messages.append(await sign_in_now(SIGN_IN, dialogs))
+        messages.append(await sign_in_now(SIGN_IN, dialogs=dialogs))
     return messages
 
 

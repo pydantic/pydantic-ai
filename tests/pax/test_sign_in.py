@@ -28,7 +28,7 @@ from termflow.ansi import make_link
 from termflow.tui import MenuItem
 from termflow.tui.menu import Menu, MenuResult
 
-from pydantic_ai.exceptions import UserError
+from pydantic_ai.exceptions import PydanticAIDeprecationWarning, UserError
 from pydantic_ai_pax.commands import Command, Commands
 from pydantic_ai_pax.mcp import OAuthSignIn, TokenStore
 from pydantic_ai_pax.mcp.client import Shown
@@ -44,11 +44,11 @@ from pydantic_ai_pax.plugins.sign_in import (
     warn_if_signed_out,
 )
 from pydantic_ai_pax.ui.menus import dialogs
-from pydantic_ai_pax.ui.menus.dialogs import TerminalDialogs
+from pydantic_ai_pax.ui.menus.dialogs import TerminalDialogs, use_runners
 from pydantic_ai_pax.ui.menus.field_menu import Runners
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.pax.dialog_script import Asked, Back, Finish, ScriptedDialogs
-from tests.pax.menu_script import UNTIL_CLOSED, Script
+from tests.pax.menu_script import UNTIL_CLOSED, Script, show_through
 from tests.pax.planted_programs import simulate_windows_webbrowser
 
 pytestmark = pytest.mark.anyio
@@ -105,7 +105,7 @@ async def test_status_has_one_wording_for_each_state() -> None:
 async def test_sign_in_now_reports_success_failure_and_cancellation() -> None:
     service = Service()
     signing_in = ScriptedDialogs([Finish()])
-    assert await sign_in_now(service, signing_in) == 'Signed in to Example.'
+    assert await sign_in_now(service, dialogs=signing_in) == 'Signed in to Example.'
     assert service.state is True
     assert signing_in.asked == [
         Asked(
@@ -118,23 +118,23 @@ async def test_sign_in_now_reports_success_failure_and_cancellation() -> None:
         )
     ]
     failing = Service(error=RuntimeError('Client failed to connect: access_denied.'))
-    assert await sign_in_now(failing, ScriptedDialogs([Finish()])) == (
+    assert await sign_in_now(failing, dialogs=ScriptedDialogs([Finish()])) == (
         'Could not sign in to Example: Client failed to connect: access_denied. Run /example login to try again.'
     )
     waiting = Service(hang=True)
     with anyio.fail_after(5):
-        message = await sign_in_now(waiting, ScriptedDialogs([Back()]))
+        message = await sign_in_now(waiting, dialogs=ScriptedDialogs([Back()]))
     assert message == 'Example sign-in cancelled. Run /example login to try again.'
     assert waiting.state is False
 
 
 async def test_the_terminal_waiting_screen_closes_when_the_sign_in_finishes_or_on_esc() -> None:
     service = Service()
-    assert await wait_for_sign_in(service, TerminalDialogs(runners(UNTIL_CLOSED)))
+    assert await wait_for_sign_in(service, dialogs=TerminalDialogs(runners(UNTIL_CLOSED)))
     assert service.state is True
     waiting = Service(hang=True)
     with anyio.fail_after(5):
-        assert not await wait_for_sign_in(waiting, TerminalDialogs(runners(CLOSE)))
+        assert not await wait_for_sign_in(waiting, dialogs=TerminalDialogs(runners(CLOSE)))
     assert waiting.state is False
 
 
@@ -157,7 +157,7 @@ async def test_the_waiting_screen_shows_the_latest_text_and_repaints_for_it(monk
 
     scripted = Runners(run_list=lambda menu: CLOSE, run_choice=run_choice, run_text=lambda widget: CLOSE)  # pyright: ignore[reportArgumentType]
     with anyio.fail_after(5):
-        assert not await wait_for_sign_in(service, TerminalDialogs(scripted))
+        assert not await wait_for_sign_in(service, dialogs=TerminalDialogs(scripted))
     [(first_key, first), (second_key, second)] = seen
     assert first_key == second_key == dialogs._REDRAW  # pyright: ignore[reportPrivateUsage]
     assert first.splitlines() == [
@@ -191,7 +191,7 @@ async def test_sign_out_and_the_session_start_notice() -> None:
 
 async def test_the_shared_command(monkeypatch: pytest.MonkeyPatch) -> None:
     service = Service()
-    monkeypatch.setattr(sign_in, 'RUNNERS', runners(UNTIL_CLOSED))
+    show_through(monkeypatch, runners(UNTIL_CLOSED))
     command = sign_in_command('example', service)
     commands = Commands()
     commands.register_many([command])
@@ -465,3 +465,38 @@ async def test_oauth_over_sse_and_with_headers() -> None:
 def test_sign_in_required_error_is_a_user_error() -> None:
     assert issubclass(SignInRequiredError, UserError)
     assert not hasattr(sign_in, 'SignInRequired')
+
+
+async def test_dialogs_go_by_keyword_and_the_method_can_follow_settings() -> None:
+    service = Service()
+    with pytest.warns(PydanticAIDeprecationWarning, match='Pass `dialogs` to `wait_for_sign_in` by keyword'):
+        assert await wait_for_sign_in(service, ScriptedDialogs([Finish()]))  # pyright: ignore[reportCallIssue]
+    with pytest.warns(PydanticAIDeprecationWarning, match='Pass `dialogs` to `sign_in_now` by keyword'):
+        assert await sign_in_now(service, ScriptedDialogs([Finish()])) == 'Signed in to Example.'  # pyright: ignore[reportCallIssue]
+    with pytest.warns(PydanticAIDeprecationWarning, match='Pass `dialogs` to `run_subcommand` by keyword'):
+        assert await run_subcommand(service, ['status'], None) == 'Signed in to Example.'  # pyright: ignore[reportCallIssue]
+    with pytest.raises(TypeError, match="multiple values for argument 'dialogs'"):
+        await sign_in_now(service, None, dialogs=None)  # pyright: ignore[reportCallIssue]
+    assert await run_subcommand(lambda: service, ['logout']) == (
+        'Signed out of Example. Run /example login to sign in again.'
+    )
+    commands = Commands()
+    commands.register_many([sign_in_command('example', lambda: service)])
+    assert await commands.execute_async('/example') == 'Not signed in to Example. Run /example login to sign in.'
+
+
+async def test_the_deprecated_runners_still_show_the_waiting_screen() -> None:
+    service = Service()
+    with pytest.warns(PydanticAIDeprecationWarning, match='use `use_runners`'):
+        assert sign_in.RUNNERS is not None
+    sign_in.RUNNERS = runners(UNTIL_CLOSED)  # pyright: ignore[reportAttributeAccessIssue]
+    try:
+        with pytest.warns(PydanticAIDeprecationWarning, match='use `use_runners`'):
+            assert await wait_for_sign_in(service)
+    finally:
+        del sign_in.RUNNERS  # pyright: ignore[reportAttributeAccessIssue]
+    with pytest.raises(AttributeError, match="has no attribute 'MISSING'"):
+        sign_in.MISSING
+    with use_runners(runners(CLOSE)):
+        service.hang = True
+        assert not await wait_for_sign_in(service)
