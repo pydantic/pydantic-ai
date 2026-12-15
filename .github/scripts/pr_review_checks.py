@@ -122,8 +122,8 @@ SPECIALIST_CHECKS: tuple[SpecialistCheck, ...] = (
             r'|src/pydantic_ai_harness/pydantic_ai_harness/logfire/.*'
             r'|src/pydantic_ai_pax/pydantic_ai_pax/runtime/agent_instrumentation\.py'
         ),
-        diff_tokens=re.compile(r'otel_|include_content|gen_ai\.|set_attribute|record_exception|span_name'),
-        token_paths=re.compile(r'pydantic_ai_slim/pydantic_ai/(messages\.py|durable_exec/.*)'),
+        diff_tokens=re.compile(r'otel_|include_content|gen_ai\.|set_attribute|record_exception|span_name|_span\('),
+        token_paths=re.compile(r'pydantic_ai_slim/pydantic_ai/(messages\.py|durable_exec/.*|workspaces/workspace\.py)'),
     ),
     SpecialistCheck(
         name='sandboxes',

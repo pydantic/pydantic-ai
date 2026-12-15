@@ -126,6 +126,11 @@ def test_rename_selects_by_previous_path() -> None:
         ('src/pydantic_ai_harness/pydantic_ai_harness/media/_x.py', "force_download='allow-local'", 'url-fetch'),
         ('pydantic_ai_slim/pydantic_ai/messages.py', '    def otel_events(self):', 'telemetry'),
         ('pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_x.py', 'span.set_attribute(k, v)', 'telemetry'),
+        (
+            'pydantic_ai_slim/pydantic_ai/workspaces/workspace.py',
+            "        with self._span('stat', content={'file.path': path}):",
+            'telemetry',
+        ),
     ],
 )
 def test_diff_token_selects_a_file_outside_the_paths(path: str, line: str, check: str) -> None:
