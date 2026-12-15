@@ -969,14 +969,21 @@ async def test_an_on_activate_that_suspends_durably_suspends_the_load_instead_of
         await agent.run('go')
 
 
-@pytest.mark.moves_cache_prefix(reason='a loaded capability that leaves mid-run takes its tools out of the request')
-async def test_a_per_step_drop_deactivates_at_the_same_step_when_the_run_replays() -> None:
-    """`on_deactivate` for a capability a per-step factory drops fires once, at the step that drops it, on replay too.
+class _JournalCrash(BaseException):
+    """Stands in for the process dying mid-run, so a later run recovers from the journal."""
 
-    Not a VCR test: the replay comes from a journal of the run's durable units, which no recorded provider exchange
-    can reproduce. The hooks run in journal-level code, so a replay runs them again where the original run did.
+
+@pytest.mark.moves_cache_prefix(reason='a loaded capability that leaves mid-run takes its tools out of the request')
+async def test_a_per_step_drop_deactivates_at_the_same_step_when_the_run_recovers_after_it() -> None:
+    """`on_deactivate` for a capability a per-step factory drops fires once per execution, at the step that drops it.
+
+    Not a VCR test: the recovery comes from a journal of the run's durable units, which no recorded provider exchange
+    can reproduce. The run crashes after the drop, in the tool call of the step that dropped the capability; the
+    recovering run takes the model requests from the journal and runs the hooks again, in journal-level code, where
+    the first execution did.
     """
     journal: dict[tuple[str, int], object] = {}
+    crash = [True]
 
     @dataclass
     class Billing(AbstractCapability[None]):
@@ -991,26 +998,34 @@ async def test_a_per_step_drop_deactivates_at_the_same_step_when_the_run_replays
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         if len(messages) == 1:
             return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'billing'})])
+        if len(messages) == 3:
+            return ModelResponse(parts=[ToolCallPart('checkpoint', {})])
         return ModelResponse(parts=[TextPart('done')])
 
-    async def run() -> list[str]:
-        log: list[str] = []
+    async def run(log: list[str]) -> str:
         billing = Billing(log, id='billing', description='Bills.', defer_loading=True)
         factory = DynamicCapability[None](
             lambda ctx: billing if ctx.run_step <= 1 else None, per_run_step=True, id='per-step'
         )
         agent = Agent(FunctionModel(respond), name='drops', capabilities=[factory, ReplayingJournalDurability(journal)])
-        await agent.run('go')
-        return log
 
-    first = await run()
-    recorded = dict(journal)
-    replayed = await run()
+        @agent.tool_plain
+        def checkpoint() -> str:
+            if crash[0]:
+                crash[0] = False
+                raise _JournalCrash
+            return 'saved'
+
+        return (await agent.run('go')).output
+
+    first: list[str] = []
+    with pytest.raises((_JournalCrash, BaseExceptionGroup)):
+        await run(first)
+    recovered: list[str] = []
+    assert await run(recovered) == 'done'
 
     assert first == ['activate at step 1', 'deactivate at step 2']
-    assert replayed == first
-    # The replay ran no unit again: every result came from the journal.
-    assert journal == recorded
+    assert recovered == first
 
 
 async def _ignore_events(ctx: RunContext[None], stream: AsyncIterable[AgentStreamEvent]) -> None:

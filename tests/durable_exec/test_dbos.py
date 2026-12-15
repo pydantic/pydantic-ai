@@ -10858,6 +10858,79 @@ async def test_dbos_durability_activation_hooks_fire_at_the_same_points_when_the
     )
 
 
+_per_step_hook_calls: list[str] = []
+_per_step_crash_armed = threading.Event()
+
+
+@dataclass
+class _DroppedPerStep(AbstractCapability[object]):
+    """A deferred capability whose hooks log the step they fire at."""
+
+    async def on_activate(self, ctx: RunContext[object]) -> None:
+        _per_step_hook_calls.append(f'activate at step {ctx.run_step}')
+
+    async def on_deactivate(self, ctx: RunContext[object]) -> None:
+        _per_step_hook_calls.append(f'deactivate at step {ctx.run_step}')
+
+
+_dropped_per_step = _DroppedPerStep(id='ledger', description='Loaded by the model.', defer_loading=True)
+
+
+def _per_step_drop_model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    if len(messages) == 1:
+        return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'ledger'})])
+    if len(messages) == 3:
+        return ModelResponse(parts=[ToolCallPart('checkpoint', {})])
+    return ModelResponse(parts=[TextPart('done')])
+
+
+per_step_drop_agent = Agent(
+    FunctionModel(_per_step_drop_model_fn),
+    name='per_step_drop_agent',
+    capabilities=[
+        DynamicCapability(
+            lambda ctx: _dropped_per_step if ctx.run_step <= 1 else None, per_run_step=True, id='per_step'
+        ),
+        DBOSDurability(),
+    ],
+)
+
+
+@per_step_drop_agent.tool_plain
+def checkpoint() -> str:
+    if _per_step_crash_armed.is_set():
+        _per_step_crash_armed.clear()
+        raise _ProcessCrash
+    return 'saved'
+
+
+@DBOS.workflow()
+async def _per_step_drop_workflow() -> str:
+    return (await per_step_drop_agent.run('hi')).output
+
+
+@pytest.mark.moves_cache_prefix(reason='a loaded capability that leaves mid-run takes its tools out of the request')
+async def test_dbos_per_step_drop_deactivates_at_the_same_step_when_the_workflow_recovers_after_it(dbos: DBOS) -> None:
+    """A capability a per-step factory drops is deactivated once per execution, at the step that drops it.
+
+    The workflow crashes after the drop, in the tool call of the step that dropped the capability. Recovering it
+    replays the recorded steps and runs the hooks again, in workflow code, at the same steps.
+    """
+    _per_step_hook_calls.clear()
+    workflow_id = f'per-step-drop-recovery-{uuid.uuid4()}'
+    _per_step_crash_armed.set()
+    with SetWorkflowID(workflow_id), pytest.raises((_ProcessCrash, BaseExceptionGroup)):
+        await _per_step_drop_workflow()
+    first = list(_per_step_hook_calls)
+    _per_step_hook_calls.clear()
+
+    handle = await DBOS.resume_workflow_async(workflow_id)
+    assert await handle.get_result() == 'done'
+
+    assert first == ['activate at step 1', 'deactivate at step 2']
+    assert _per_step_hook_calls == first
+
+
 @pytest.mark.parametrize('capability', ['fallback', 'retry'])
 async def test_dbos_failed_attempt_timing_survives_a_replay(
     dbos: DBOS, capability: Literal['fallback', 'retry']

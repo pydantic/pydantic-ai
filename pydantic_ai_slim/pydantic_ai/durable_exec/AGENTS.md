@@ -136,13 +136,15 @@ serialized ref. Expected workspace errors cross as data and are re-raised with t
 Temporal lists `WorkspaceError` as a workflow-failure type; an uncaught builtin error keeps Temporal's
 default and fails the workflow task.
 
-Assume a durable unit may execute more than once if the process fails after the side effect but
-before its checkpoint commits. Document the engine's guarantees and require idempotency or expose
-an engine-native at-most-once option where available. Keep workflow-side code deterministic. Enter
-and close toolset resources according to `engine_spec.toolset_lifecycles`, including failure and cancellation
-paths, and verify that resources created inside a durable unit do not escape it. Test replay,
-teardown, control-flow exceptions, persisted-output upgrades, and behavior outside the durable
-context in the engine's own suite.
+Assume a durable unit may execute more than once if the process fails after the side effect but before
+its checkpoint commits. Document the engine's guarantees and require idempotency or expose an
+engine-native at-most-once option where available. Keep workflow-side code deterministic: capability
+hooks that run there, such as `before_run`, `on_activate` and `on_deactivate` (including at a per-step
+`DynamicCapability` drop), run again on replay at the same points. Enter and close toolset resources
+according to `engine_spec.toolset_lifecycles`, including failure and cancellation paths, and verify that
+resources created inside a durable unit do not escape it. Test replay, teardown, control-flow
+exceptions, persisted-output upgrades, and behavior outside the durable context in the engine's own
+suite.
 
 ### Checking an engine
 
