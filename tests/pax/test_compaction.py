@@ -1095,7 +1095,10 @@ async def test_threshold_and_protected_tokens_reach_every_strategy(strategy: str
 
 
 def test_a_declaration_with_retired_background_settings_still_loads() -> None:
-    """A declaration saved without requirement tags, or written by hand, can still hold them: they're ignored."""
+    """A declaration saved without requirement tags, or written by hand, can still hold them: they're ignored.
+
+    Not a VCR test: it only validates settings, which makes no model request.
+    """
     declared = {'threshold': 0.7, 'background_compaction': True, 'background_start': 0.9}
     settings = CompactionSettings.model_validate(declared)
     assert settings == CompactionSettings(threshold=0.7)

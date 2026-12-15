@@ -39,6 +39,7 @@ from pydantic_ai.workspaces import WorkspaceRef
 from pydantic_ai_harness import HarnessDeprecationWarning
 from pydantic_ai_harness.coder import Coder
 from pydantic_ai_harness.compaction import (
+    DEFAULT_CONTEXT_WINDOW,
     ClearToolResults,
     CompactOnRequest,
     DeduplicateFileReads,
@@ -49,7 +50,6 @@ from pydantic_ai_harness.compaction import (
     SummarizingCompaction,
     TieredCompaction,
 )
-from pydantic_ai_harness.compaction._context_window import DEFAULT_CONTEXT_WINDOW
 from pydantic_ai_harness.memory import MemorySnapshotPart
 from pydantic_ai_harness.work_log import InMemoryWorkLogStore, WorkLog
 
@@ -153,6 +153,7 @@ class TestRemovedTriggerFields:
             FallbackCompaction(fallback_chain=[ClearToolResults()], max_fraction=0.85, background_start=0.85)  # pyright: ignore[reportCallIssue]
 
     def test_fallback_still_accepts_the_removed_fields_unset(self) -> None:
+        """As on main. Not a VCR test: it checks the constructor, which makes no model request."""
         chain = [ClearToolResults()]
         unset = FallbackCompaction(
             fallback_chain=chain,
