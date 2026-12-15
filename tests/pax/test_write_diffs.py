@@ -198,13 +198,20 @@ def test_a_store_bound_without_load_keeps_its_earlier_rows(tmp_path: Path) -> No
     recorder.sync_store()
     assert store.load() == {'w1': ('a.py', '-a', False), 'w2': ('b.py', '-b', False)}
     assert recorder.committed_entries() == store.load()
+    rebound = WriteDiffs()
+    rebound.bind_store(store)
+    rebound.seed_committed({'w1': ('a.py', '-a', False)})
+    rebound.retain([])
+    rebound.sync_store()
+    assert store.load() == {'w2': ('b.py', '-b', False)}
 
 
 def test_sync_writes_only_new_and_dropped_rows(tmp_path: Path) -> None:
     """After the first sync, a commit inserts only its new row and `retain` deletes only the dropped ones."""
     database = tmp_path / 'sessions.db'
     store = SqliteWriteDiffs(database=database, conversation_id='c')
-    store.load()
+    recorder = WriteDiffs()
+    recorder.bind_store(store, load=True)
     with closing(sqlite3.connect(database)) as conn:
         conn.executescript(
             'CREATE TABLE log (op TEXT, call_id TEXT);'
@@ -222,8 +229,6 @@ def test_sync_writes_only_new_and_dropped_rows(tmp_path: Path) -> None:
         parts = [ToolReturnPart(tool_name='write_file', content='ok', tool_call_id=call_id) for call_id in call_ids]
         return [ModelRequest(parts=parts)]
 
-    recorder = WriteDiffs()
-    recorder.bind_store(store, load=True)
     recorder.seed_committed({'w1': ('w1.py', '-w1', False), 'w2': ('w2.py', '-w2', False)})
     recorder.sync_store()
     assert sorted(ops()) == [('insert', 'w1'), ('insert', 'w2')]

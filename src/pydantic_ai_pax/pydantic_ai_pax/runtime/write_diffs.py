@@ -111,8 +111,8 @@ class WriteDiffs:
 
     def _mark_synced(self) -> None:
         self._full = False
-        self._added = set()
-        self._dropped = set()
+        self._added.clear()
+        self._dropped.clear()
 
     def record(self, event: AgentStreamEvent) -> None:
         """Keep an announced write until `commit`."""
@@ -167,7 +167,8 @@ class WriteDiffs:
         if self._store is None or not (self._full or self._added or self._dropped):
             return
         if not self._loaded:
-            self._committed = {**self._store.load(), **self._committed}
+            saved = {k: v for k, v in self._store.load().items() if k not in self._dropped}
+            self._committed = {**saved, **self._committed}
             self._loaded = True
             self._full = True
         if self._full:
