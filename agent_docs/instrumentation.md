@@ -93,7 +93,7 @@ A reviewer of a PR that touches the area verifies:
 
 1. **Content.** Every new attribute, event or status description that can quote run data (messages, tool arguments or results, instructions, settings, paths, errors) is gated on the span's content policy, and the content sweep covers the new channel. Anything recorded regardless of content is an id, count, size, name or outcome, and the PR says why.
 2. **Names.** New keys are released semconv names (the PR cites the semconv version) or start with `pydantic_ai.`; no new bare key. A rename keeps the old key, deprecated.
-3. **Versions.** A change to a value already emitted is behind a new, non-default version, with a test per version that differs.
+3. **Versions.** A fix to a wrong value already emitted applies to every version; a redesign of names or shapes is behind a new, non-default version, with a test per version that differs. The PR says which it is.
 4. **Errors.** Control flow (deferral, approval, skip, retry request, cancellation) leaves the status unset; real errors record only the exception type with content off.
 5. **Behavior.** With a recording tracer, a `NoOpTracer` and no instrumentation, the run returns the same result and raises the same error. Nothing is serialized for a span that isn't recording.
 6. **Usage.** New usage or cost attributes don't double count across the run span and its `chat` spans, or across a delegate's run.
