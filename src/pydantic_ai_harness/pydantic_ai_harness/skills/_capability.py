@@ -60,6 +60,8 @@ _UNTRUSTED_SKILLS_NOTE = (
 
 
 _BUNDLED_PATCH = 'pydantic_ai_harness.coder.bundled_skills'
+_OPERATOR_WINS_PATCH = 'pydantic_ai_harness.skills.operator_wins_name_clash'
+"""Settling a name clash by authority, so a durable run recorded before it replays without asking authority."""
 
 
 @dataclass(frozen=True)
@@ -421,8 +423,13 @@ class Skills(AbstractCapability[AgentDepsT]):
         return merged
 
     def durable_traits(self) -> DurableTraits:
-        """Bundled discovery's patch, so a durable run recorded before `Coder` bundled skills replays without them."""
-        return DurableTraits(replay_patches=(_BUNDLED_PATCH,)) if self.is_bundled_default() else DurableTraits()
+        """The replay patches `for_run` asks: bundled discovery's, if this is it, and the name clash rule's.
+
+        So a durable run recorded before `Coder` bundled skills replays without them, and one recorded before an
+        `'operator'` skill won a name clash replays without asking authority.
+        """
+        bundled = (_BUNDLED_PATCH,) if self.is_bundled_default() else ()
+        return DurableTraits(replay_patches=(*bundled, _OPERATOR_WINS_PATCH))
 
     def is_bundled_default(self) -> bool:
         """Bundled workspace discovery, which an explicit `Skills` from an earlier layer overrides."""
@@ -463,7 +470,7 @@ class Skills(AbstractCapability[AgentDepsT]):
             offset: The character to start at, to continue a file longer than one read returns.
         """
         try:
-            entries, _ = await self._read(ctx.workspace)
+            entries, _ = await self._read(ctx.workspace, operator_wins=await _operator_wins(ctx))
         except ValueError as error:
             raise ToolFailed(f'The skill libraries cannot be read: {error}') from None
         entry = entries.get(skill)
@@ -507,7 +514,7 @@ class Skills(AbstractCapability[AgentDepsT]):
             if self.is_bundled_default() and not ctx.workspace.attached:
                 return CombinedCapability([])  # Leave workspace validation to Coder.
             require_workspace(ctx.workspace, 'Skills', ctx.messages)
-        entries, skipped = await self._read(ctx.workspace)
+        entries, skipped = await self._read(ctx.workspace, operator_wins=await _operator_wins(ctx))
         self._report_skipped(ctx, entries, skipped)
         return self._offer(entries, await _lowered(entries), ctx.run_id)
 
@@ -598,7 +605,9 @@ class Skills(AbstractCapability[AgentDepsT]):
         warnings are errors. Where the run's copy isn't reachable, such as in a durable engine's activity, every
         library is read, and only the skills still below `'operator'` are offered.
         """
-        entries, skipped = await self._read(ctx.workspace, only=self._run_lowered_names(ctx))
+        entries, skipped = await self._read(
+            ctx.workspace, only=self._run_lowered_names(ctx), operator_wins=await _operator_wins(ctx)
+        )
         lowered = await _lowered(entries)
         return UntrustedSkills(
             skills=[entry.skill for name, entry in entries.items() if name in lowered and entry.skill.model_invocable],
@@ -637,9 +646,12 @@ class Skills(AbstractCapability[AgentDepsT]):
         return SkillCatalog(skills=skills, skipped=skipped, advice=tuple(self._advice(skills)))
 
     async def _read(
-        self, run_workspace: Workspace | None, *, only: frozenset[str] | None = None
+        self, run_workspace: Workspace | None, *, only: frozenset[str] | None = None, operator_wins: bool = True
     ) -> tuple[dict[str, _Entry], tuple[SkippedSkill, ...]]:
-        """The selected skills by name, and what was skipped; with `only`, just those of the selected skills."""
+        """The selected skills by name, and what was skipped; with `only`, just those of the selected skills.
+
+        `operator_wins` settles a name clash by authority; see `settle_name_clash`.
+        """
         # Where the `SKILL.md` holding each name is, whether it was kept or flagged.
         claimed: dict[str, tuple[Workspace, str]] = {}
         by_name: dict[str, _Entry] = {}
@@ -658,10 +670,11 @@ class Skills(AbstractCapability[AgentDepsT]):
                 unknown_names=source.unknown_names if only is None else 'skip',
                 confine_to_working_dir=source.confine_to_working_dir,
                 max_skill_bytes=source.max_skill_bytes,
+                operator_wins=operator_wins,
             )
             messages.extend(skipped)
             for skill in skills:
-                if not await _takes_name(skill, workspace, source, claimed, by_name, messages):
+                if not await _takes_name(skill, workspace, source, claimed, by_name, messages, operator_wins):
                     continue
                 claimed[skill.name] = (workspace, skill.path)
                 if (flagged := _flagged(source.scanner, skill)) is not None:
@@ -696,6 +709,14 @@ class Skills(AbstractCapability[AgentDepsT]):
         return advice
 
 
+async def _operator_wins(ctx: RunContext[Any]) -> bool:
+    """Whether this run settles a name clash by authority: not a durable run's replay recorded before that rule.
+
+    `Skills.durable_traits` declares the patch, so the run first asks it before any `for_run`.
+    """
+    return await replay_patched(ctx, _OPERATOR_WINS_PATCH)
+
+
 async def _takes_name(
     skill: SkillDefinition,
     workspace: Workspace,
@@ -703,6 +724,7 @@ async def _takes_name(
     claimed: dict[str, tuple[Workspace, str]],
     by_name: dict[str, _Entry],
     messages: list[SkippedSkill],
+    operator_wins: bool,
 ) -> bool:
     """Whether `skill`, read from `workspace`, takes its name from the `SKILL.md` that `claimed` it first, if any.
 
@@ -715,7 +737,9 @@ async def _takes_name(
         return True
     if await same_skill(previous, (workspace, skill.path)):
         return False
-    replaces, left_out = await settle_name_clash(skill.name, previous, (workspace, skill.path), source.duplicate_names)
+    replaces, left_out = await settle_name_clash(
+        skill.name, previous, (workspace, skill.path), source.duplicate_names, operator_wins=operator_wins
+    )
     if not replaces or by_name.pop(skill.name, None) is not None:
         messages.append(left_out)
     return replaces

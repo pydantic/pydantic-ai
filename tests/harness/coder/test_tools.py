@@ -203,8 +203,13 @@ class TestCoder:
         result = await agent.run('Inspect tools')
         assert result.output == 'done'
         assert [(name, getattr(args[0], 'method', args[0])) for name, args in durability.calls] == [
-            # Asked before any `for_run` or workspace call; the bundled `Skills` asks again, for the same answer.
-            *[('patch', 'pydantic_ai_harness.coder.bundled_skills')] * 2,
+            # Asked before any `for_run` or workspace call; the bundled `Skills` asks again, for the same answer, and
+            # asks the name clash rule's patch before reading its folders, unless the run was recorded before it
+            # bundled skills.
+            ('patch', 'pydantic_ai_harness.coder.bundled_skills'),
+            ('patch', 'pydantic_ai_harness.skills.operator_wins_name_clash'),
+            ('patch', 'pydantic_ai_harness.coder.bundled_skills'),
+            *[('patch', 'pydantic_ai_harness.skills.operator_wins_name_clash')] * (0 if recorded_before_skills else 1),
             ('coder__capability__workspace.call', 'ensure'),
             # `Skills` looks for each of its project folders, `.agents/skills` and `.claude/skills`, as `for_run` starts,
             # unless the run was recorded before `Coder` bundled it.

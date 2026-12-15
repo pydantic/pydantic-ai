@@ -508,7 +508,12 @@ def skip_duplicate_name(name: str, kept: str, skipped: str, duplicate_names: Dup
 
 
 async def settle_name_clash(
-    name: str, kept: tuple[Workspace, str], found: tuple[Workspace, str], duplicate_names: DuplicateNames
+    name: str,
+    kept: tuple[Workspace, str],
+    found: tuple[Workspace, str],
+    duplicate_names: DuplicateNames,
+    *,
+    operator_wins: bool = True,
 ) -> tuple[bool, SkippedSkill]:
     """Settle a clash between two different `SKILL.md` files, each in its workspace, that share `name`.
 
@@ -516,7 +521,12 @@ async def settle_name_clash(
     over one below `'operator'`, whatever order they were found in, so a file the operator doesn't control can't
     displace a skill the operator configured; the other is skipped with a warning. Otherwise the earlier one, `kept`,
     keeps the name, or with `duplicate_names='error'` the clash raises. Authority is asked only here, on a clash.
+
+    Without `operator_wins`, as in a durable run recorded before this rule, authority isn't asked: the earlier one
+    keeps the name as before, so the replay makes the workspace calls the run recorded.
     """
+    if not operator_wins:
+        return False, skip_duplicate_name(name, kept[1], found[1], duplicate_names)
     kept_is_operator = (await skill_source(*kept)).authority == 'operator'
     found_is_operator = (await skill_source(*found)).authority == 'operator'
     if kept_is_operator == found_is_operator:
@@ -593,6 +603,7 @@ async def load_skill_libraries(
     unknown_names: UnknownNames,
     confine_to_working_dir: bool = False,
     max_skill_bytes: int | None = None,
+    operator_wins: bool = True,
 ) -> tuple[list[SkillDefinition], list[SkippedSkill]]:
     """Discover immediate child skill packages under configured directories in `workspace`.
 
@@ -629,7 +640,11 @@ async def load_skill_libraries(
             by_name[skill.name] = skill
         elif not await same_skill((workspace, previous.path), (workspace, skill_file)):
             replaces, left_out = await settle_name_clash(
-                skill.name, (workspace, previous.path), (workspace, skill_file), duplicate_names
+                skill.name,
+                (workspace, previous.path),
+                (workspace, skill_file),
+                duplicate_names,
+                operator_wins=operator_wins,
             )
             skipped.append(left_out)
             if replaces:

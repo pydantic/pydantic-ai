@@ -197,6 +197,8 @@ def _hosted_calls(cls: Callable[..., AbstractCapability[None]], tool: str) -> Ca
 
 
 COMPACTED_SIZE_STEP = 'DBOS.patch-pydantic_ai:compacted_size'
+SKILLS_NAME_CLASH_STEP = 'DBOS.patch-pydantic_ai_harness.skills.operator_wins_name_clash'
+"""Every `Skills` asks its name clash rule's replay patch, which DBOS records as a step, before its workspace calls."""
 """The marker DBOS records the first time a run compacts into a request: see `COMPACTED_SIZE_PATCH`."""
 
 
@@ -487,7 +489,7 @@ CASES: dict[str, CapabilityCase] = {
         build=_skills,
         calls=CALLS['Skills'],
         durable_steps=DurableSteps(
-            dbos=_workspace_steps(22),
+            dbos=(SKILLS_NAME_CLASH_STEP, *_workspace_steps(22)),
             # Under Temporal, the tools' own workspace reads run inside their `call_tool` activities.
             temporal=(*('capability__workspace__call',) * 8, *('toolset__skills_lowered__call_tool',) * 2),
             prefect=(*('Capability: workspace.call',) * 8, 'Call Tool: list_skills', 'Call Tool: load_skill'),
@@ -964,8 +966,8 @@ CASES: dict[str, CapabilityCase] = {
         calls=CALLS['Coder'],
         durable_steps=DurableSteps(
             streams=True,
-            # The bundled `Skills` asks its replay patch, which DBOS records as a step, before its workspace calls.
-            dbos=('DBOS.patch-pydantic_ai_harness.coder.bundled_skills', *_workspace_steps(37)),
+            # The bundled `Skills` asks its replay patches, which DBOS records as steps, before its workspace calls.
+            dbos=('DBOS.patch-pydantic_ai_harness.coder.bundled_skills', SKILLS_NAME_CLASH_STEP, *_workspace_steps(37)),
             # `write_file` and `edit_file` run in the workflow, so their workspace calls are activities.
             temporal=(
                 *('capability__workspace__call',) * 30,

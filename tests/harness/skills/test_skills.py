@@ -21,6 +21,7 @@ from typing_extensions import TypeIs
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.agent.spec import AgentSpec
 from pydantic_ai.capabilities import DurableTraits, LocalWorkspace
+from pydantic_ai.durable_exec._workspace import WorkspaceCall
 from pydantic_ai.exceptions import ModelRetry, UserError
 from pydantic_ai.messages import (
     CompactionPart,
@@ -51,6 +52,7 @@ from pydantic_ai_harness.artifact_scanning import ArtifactFinding, ArtifactScanR
 from pydantic_ai_harness.coder import Coder
 from pydantic_ai_harness.skills import SkillListingPart, SkillPart, Skills, SkippedSkill
 from tests.harness._authority import untrusted
+from tests.harness._recording_durability import RecordingDurability
 from tests.harness.conftest import IsStr
 from tests.harness.file_system.test_windows_paths import DriveBackend
 from tests.workspace_fakes import FakeWorkspace, FilesystemOnlyWorkspaceBackend, RunOnlyWorkspaceBackend
@@ -1003,6 +1005,18 @@ def _configured(libraries: list[str], combine: bool, **options: Any) -> Skills[A
     return Skills(libraries, **options)
 
 
+class _PatchAnswering(RecordingDurability):
+    """Answers every replay patch with `patched`: `False` for a run recorded before the change."""
+
+    def __init__(self, *, patched: bool) -> None:
+        super().__init__()
+        self.patched = patched
+
+    async def _patched(self, patch_id: str) -> bool:
+        self.calls.append(('patch', (patch_id,)))
+        return self.patched
+
+
 class TestNameClashAuthority:
     @pytest.mark.parametrize('combine', [False, True], ids=['one_configuration', 'combined'])
     @pytest.mark.parametrize('libraries', [['mine', 'team'], ['team', 'mine']], ids=['user_first', 'operator_first'])
@@ -1052,6 +1066,36 @@ class TestNameClashAuthority:
             f'Skipping {tmp_path.resolve()}/mine/review/SKILL.md'
         ]
         assert 'an artifact scan flagged it' in str(caught[0].message)
+
+    @pytest.mark.parametrize('recorded_before', [False, True], ids=['new', 'recorded-before'])
+    async def test_a_durable_run_recorded_before_the_rule_replays_without_it(
+        self, tmp_path: Path, recorded_before: bool
+    ) -> None:
+        # Settling by authority adds journaled workspace calls, so a run recorded before it settles a clash as it did.
+        _clashing(tmp_path, {'mine': 'user'})
+        durability = _PatchAnswering(patched=not recorded_before)
+        skills = Skills(['mine', 'team'], duplicate_names='keep_first')
+        workspace = LocalWorkspace(tmp_path, path_authority={'mine': 'user'})
+        agent = Agent(TestModel(call_tools=[]), name='skills', capabilities=[skills, workspace, durability])
+
+        with pytest.warns(UserWarning) as caught:
+            await agent.run('go')
+
+        root = tmp_path.resolve()
+        assert [str(warning.message) for warning in caught] == [
+            f"Skipping {root}/team/review/SKILL.md: skill name 'review' is already taken by {root}/mine/review/SKILL.md."
+            if recorded_before
+            else f"Skipping {root}/mine/review/SKILL.md: skill name 'review' is shadowed by "
+            f"{root}/team/review/SKILL.md, at 'operator' authority."
+        ]
+        assert durability.calls[0] == ('patch', ('pydantic_ai_harness.skills.operator_wins_name_clash',))
+        # Only asking the authority of the skill left out resolves its directory.
+        resolved = [
+            call.path
+            for _, (call, *_) in durability.calls[1:]
+            if isinstance(call, WorkspaceCall) and call.method == 'realpath'
+        ]
+        assert (f'{root}/team/review' in resolved) is not recorded_before
 
     @pytest.mark.parametrize('lowered', ['.agents/skills', '.claude/skills'])
     async def test_an_operator_skill_wins_in_coders_bundled_folders(self, tmp_path: Path, lowered: str) -> None:
@@ -2334,8 +2378,18 @@ class TestSkillFiles:
         assert repr(Skills('skills', read_files=True)).endswith("unknown_names='error', read_files=True)")
 
 
-def test_only_bundled_skills_declare_the_replay_patch() -> None:
-    """Not a VCR test: it checks declared durable traits and makes no model request."""
+def test_skills_declare_their_replay_patches() -> None:
+    """Every `Skills` declares the name clash rule's patch; only bundled discovery declares its own as well.
+
+    Not a VCR test: it checks declared durable traits and makes no model request.
+    """
     [bundled] = [capability for capability in Coder().capabilities if isinstance(capability, Skills)]
-    assert bundled.durable_traits() == DurableTraits(replay_patches=('pydantic_ai_harness.coder.bundled_skills',))
-    assert Skills('skills').durable_traits() == DurableTraits()
+    assert bundled.durable_traits() == DurableTraits(
+        replay_patches=(
+            'pydantic_ai_harness.coder.bundled_skills',
+            'pydantic_ai_harness.skills.operator_wins_name_clash',
+        )
+    )
+    assert Skills('skills').durable_traits() == DurableTraits(
+        replay_patches=('pydantic_ai_harness.skills.operator_wins_name_clash',)
+    )
