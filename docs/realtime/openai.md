@@ -39,8 +39,6 @@ is not used for it. Sessions run over a server-side WebSocket by default; for br
 browser can exchange media directly over [WebRTC](#browser-webrtc) while your backend runs the agent
 (see [Deployment](deployment.md#browser-webrtc-server-sideband)).
 
-Realtime WebSocket connections follow a redirect only to the same host and port, and refuse one to another host.
-
 ## Model names
 
 | Family | Model class | Example model names | Protocol |

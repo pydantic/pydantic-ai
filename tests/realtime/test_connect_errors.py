@@ -546,7 +546,7 @@ def _pinned(server: RedirectServer) -> Callable[..., _websocket.RealtimeConnect]
 def _assert_redirect(server: RedirectServer, target: Target, error: pytest.ExceptionInfo[RealtimeError]) -> None:
     assert server.landed == (['/landed'] if target == 'same host' else [])
     if target == 'another host':
-        assert 'redirects to another host' in str(error.value)
+        assert 'redirects to another scheme, host or port' in str(error.value)
 
 
 @pytest.mark.parametrize('target', ['same host', 'another host'])

@@ -49,8 +49,6 @@ and does not take an `api_version`. Requests authenticate with the resource API 
 with a Microsoft Entra ID token when a `credential` is passed (see
 [Browser WebRTC and Microsoft Entra ID](#browser-webrtc-and-microsoft-entra-id)).
 
-Realtime WebSocket connections follow a redirect only to the same host and port, and refuse one to another host.
-
 ## Model names
 
 Pass the Azure **deployment name**, which is chosen when the model is deployed and need not match

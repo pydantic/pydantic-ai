@@ -9,7 +9,7 @@ from websockets.uri import parse_uri
 
 
 class RealtimeConnect(connect):
-    """`websockets.connect` that refuses a redirect to another host."""
+    """`websockets.connect` that refuses a redirect to another scheme, host or port."""
 
     @override
     def process_redirect(self, exc: Exception) -> Exception | str:
@@ -18,5 +18,5 @@ class RealtimeConnect(connect):
             current = parse_uri(self.uri)
             target = parse_uri(uri_or_exc)
             if (current.secure, current.host, current.port) != (target.secure, target.host, target.port):
-                return SecurityError('WebSocket redirects to another host are not allowed')
+                return SecurityError('WebSocket redirects to another scheme, host or port are not allowed')
         return uri_or_exc
