@@ -54,6 +54,9 @@ RUNTIME_PATTERNS: dict[str, tuple[str, ...]] = {
     'guardrails/detectors.py::_compile': (
         "a `DEFAULT_SECRET_PATTERNS` or `DEFAULT_PII_PATTERNS` entry, or the user's `extra`",
     ),
+    'guardrails/detectors.py::_keyword_patterns.compile_keyword': (
+        'an escaped `blocked_keywords` keyword or its fold, with optional word-boundary lookarounds',
+    ),
     'permissions/_capability.py::Permissions.__post_init__': ("the user's `ask_commands`",),
     'playwright/_toolset.py::_without_endpoint_credentials': (
         'an alternation of the escaped `cdp_url` credential values',

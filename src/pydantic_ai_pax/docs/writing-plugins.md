@@ -114,10 +114,10 @@ Twelve `async` methods fire outside the agent run, in the shell:
 |---|---|---|---|
 | `on_session_start` | Pax has started, before the first prompt, or the plugin loaded mid-session; for a session-scoped plugin, also when a live session opens (`host.live.open` or `new`, as the web UI does) or moves to another folder under `pax --web` ([Several live sessions](#several-live-sessions)); it fires on every load | `agent`, `conversation_chosen`, `reason`: `startup`, `enabled`, `reloaded`, or `requested` | no |
 | `on_session_end` | Pax is quitting, or the plugin is unloading; for a session-scoped plugin, also when its session closes (idle for an hour, or `host.live.close`, with `reason='exit'`) or moves to another folder under `pax --web` ([Several live sessions](#several-live-sessions)) | `reason`: `exit`, `eof`, or `error` | no |
-| `on_turn_start` | you pressed Enter on a prompt, a plugin sent one with `send_input`, or a background task woke the session | `text`, `automated` | yes: edit `event.text`, or `event.cancel()`; after the hook, any `$MODEL[+EFFORT]`/`+EFFORT` word left in `text` applies for that turn and is removed before the model sees the prompt |
+| `on_turn_start` | you pressed Enter on a prompt, a plugin sent one with `send_input`, a background task woke the session, or a resumed session continues a pending approval or question | `text`, `automated` | yes: edit `event.text`, or `event.cancel()`; after the hook, any `$MODEL[+EFFORT]`/`+EFFORT` word left in `text` applies for that turn and is removed before the model sees the prompt |
 | `on_turn_end` | the turn finished, failed, or was interrupted | `text`, `outcome`, `result`, `error` | no |
 | `on_conversation_changed` | the shell switched conversations, or the current one got a new title | `conversation_id`, `title` | no |
-| `on_conversation_deleted` | a saved conversation was deleted, or a new conversation claimed an explicit unused ID | `conversation_id`, `reason`: `deleted` or `reused`, `workspace` | no |
+| `on_conversation_deleted` | a saved conversation was deleted, or a new conversation claimed an explicit unused ID | `conversation_id`, `reason`: `deleted` or `reused`, `workspace`, `repository` | no |
 | `on_command_end` | a `/command` finished | `text`, `output`, `error` | no |
 | `on_plugin_load_failed` | startup loading finished, once per reported plugin failure | `plugin`, `error` | no |
 | `on_task_progress` | a delegated task of the current conversation started, streamed an event, or finished | `task`, `event` | no |
@@ -156,8 +156,9 @@ never for a background `/fork`, and a name from background naming waits until no
 command is running.
 
 `on_conversation_deleted` receives a `ConversationDeleted` event with `conversation_id`,
-`reason`, and `workspace`. The workspace is the deleted conversation's `Path` for `'deleted'`,
-the claiming session's for `'reused'`, or `None` if unknown. Pax sends `'deleted'`
+`reason`, `workspace`, and `repository`. The workspace is the deleted conversation's `Path` for `'deleted'`,
+the claiming session's for `'reused'`, or `None` if unknown. `repository` is the deleted conversation's saved
+common Git directory, or `None`. Pax sends `'deleted'`
 after a saved conversation is deleted in `/resume` (once the browser closes) or through
 `host.sessions.delete`, and `'reused'` when `--session-id`, `Session.clear(id)`, or a fork with an
 explicit ID claims an unused ID (after startup plugins load when `--session-id` ran before them),
@@ -1214,14 +1215,14 @@ Resuming the conversation already held only shows its history again. An in-memor
 `Transcript` has nothing saved, so its `resume` raises `LookupError`.
 
 A captured `!command` runs locally or in the conversation's `/workspace` sandbox. It appends a
-`ModelRequest` with two parts: a `UserPromptPart` with the header and `$ command`, and a
-`ShellOutputPart` (`pax.shell_output`) with the completion status, stdout and stderr. Match
+`ModelRequest` with one `ShellOutputPart` (`pax.shell_output`) holding the completion status,
+stdout and stderr. Match
 `ShellOutputPart` from `pydantic_ai_pax.runtime.shell_parts` to read the output from `host.conversation`. Its `command` and `exit_code`
 fields identify the run, and its source is `ToolResultSource(tool_name='user_shell')`.
 On the next prompt the model receives the output as framed, untrusted data, not user text.
 
 Commands that take over the terminal (`!!command` or a full-screen program such as `!vim`)
-save only the command and completion status in a single `UserPromptPart`. Neither kind of shell
+save the same part with only the completion status. Neither kind of shell
 line starts an agent turn or fires turn hooks.
 
 `host.session_id` is the current saved conversation ID, following `/clear` and
@@ -1443,8 +1444,9 @@ and hyphens. It cannot be one Pydantic AI or Pax already runs, aliases included
 wins. Unloading the plugin removes the prefix; a saved model under it stays in
 `/model`, and runs with it fail as an unknown provider until the plugin is enabled
 again. Users can remove an unused model and its saved settings with **Ctrl+D** or **Delete** in
-`/model`, after confirmation. The current model and saved default are protected;
-select another model or change the default with `/set model NAME` first. Deleting
+`/model`, after confirmation. The current model, the saved default, and models
+`sessions.naming_model` or `run.decision_model` names are protected; select another
+model or change the setting with `/set KEY VALUE` first. Deleting
 a model does not unload its plugin or delete provider credentials.
 
 `/model settings` offers generic controls (max tokens, temperature, custom
@@ -1742,7 +1744,9 @@ What changes for a process-scoped plugin:
   end it.
 - **Its contributions join every session.** Its capabilities, commands, status
   segments, and renderers are in every live session. Turning it off, reloading it, or
-  changing its settings applies to all of them at once.
+  changing its settings applies to all of them at once. A session where another plugin
+  already has one of its commands leaves it out: that session reports the error once,
+  and `/plugins` shows the plugin as failed there.
 - **Other moments come once per session.** `on_turn_start`, `on_turn_end`,
   `on_conversation_changed`, `on_command_end`, `on_task_progress`, and the rest reach it
   each time any session fires them. `self.host.live.current()` names that session.
