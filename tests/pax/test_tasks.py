@@ -42,6 +42,7 @@ from pydantic_ai.messages import (
     UserPromptPart,
 )
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
+from pydantic_ai.models.test import TestModel
 from pydantic_ai.usage import RequestUsage, RunUsage
 from pydantic_ai_harness.coder import Coder
 from pydantic_ai_harness.sub_agents import (
@@ -326,8 +327,6 @@ async def test_presentation_classifies_capability_owned_tool() -> None:
         async for event in stream:
             events.append(event)
 
-    from pydantic_ai.models.test import TestModel
-
     child = Agent(TestModel(custom_output_text='child'), deps_type=object, name='worker')
     parent = Agent(
         FunctionModel(function=respond, stream_function=stream),
@@ -506,8 +505,6 @@ def test_terminal_row_outcomes(success: bool) -> None:
 
 
 async def test_presentation_keeps_ordinary_tool_events() -> None:
-    from pydantic_ai.models.test import TestModel
-
     def ordinary() -> str:
         return 'tool result'
 
@@ -553,6 +550,47 @@ async def test_task_commands_and_plugin_lifetime(tmp_path: Path) -> None:
         )
         assert 'Resume requested' in await shell.tasks_command(['resume', 'aaaa'])
         assert record.id in shell.editor.queued_messages[0]
+    await shell.forks.close()
+
+
+async def test_resume_names_the_configured_delegate_tool(tmp_path: Path) -> None:
+    """`/tasks resume` names a renamed delegate tool; no model is called, so there is nothing to record."""
+    child = Agent(TestModel(), name='worker')
+    agent = Agent(
+        FunctionModel(stream_function=ForkModel().respond),
+        capabilities=[SubAgents(agents=[SubAgent(child)], tool_name='hand_off', agent_folders=None)],
+    )
+    shell = create_shell(
+        agent,
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=Console(file=io.StringIO(), width=200),
+        settings=None,
+        store=SettingsStore(tmp_path / 'config.db'),
+        builtin_plugins=(),
+        project=ProjectSettings(),
+        headless=True,
+    )
+    record = task()
+    record.conversation_id, record.status = shell.session.summary.id, 'finished'
+    shell.tasks.owner.records[record.id] = record
+    entered: list[str] = []
+    shell.tasks.send_input = entered.append
+    async with shell.tasks.owner.opened():
+        assert 'hand_off(resume=' in await shell.tasks_command(['resume', 'aaaa'])
+        await shell.tasks.resume(record.id)
+        shell.editor = LivePrompt(
+            history=InMemoryHistory(),
+            console=shell.console,
+            commands=shell.commands,
+            images=shell.images,
+            interrupts=shell.interrupts,
+            toolbar=lambda: [],
+        )
+        assert 'Resume requested' in await shell.tasks_command(['resume', 'aaaa'])
+    assert entered and 'using hand_off with' in entered[0]
+    assert 'using hand_off with' in shell.editor.queued_messages[0]
     await shell.forks.close()
 
 
@@ -1270,6 +1308,22 @@ async def test_a_task_saved_without_usage_has_its_history_parsed_once_off_the_lo
             assert 'top-secret-value' not in caplog.text
             assert 'secret_key' not in caplog.text
             assert 'messages:' in caplog.text
+
+
+async def test_stopping_a_sessions_prompts_cancels_its_usage_reads(tmp_path: Path) -> None:
+    """Not a VCR test: it checks that local usage-read tasks are cancelled on close, which a cassette cannot show."""
+    task_id = await saved_task(tmp_path)
+    path = tmp_path / f'{task_id}.json'
+    data = json.loads(path.read_text())
+    del data['usage']
+    path.write_text(json.dumps(data))
+    ui = Tasks(console=Console(file=io.StringIO()), conversation_id=lambda: 'root', directory=tmp_path)
+    async with ui.owner.opened():
+        ui.info(ui.owner.records[task_id])
+        (read,) = ui._usage_reads.values()  # pyright: ignore[reportPrivateUsage]
+        await ui.stop_prompts()
+        assert read.cancelled()
+        assert not ui._usage_reads  # pyright: ignore[reportPrivateUsage]
 
 
 async def test_a_session_leaving_cancels_every_task_of_its_own_before_the_last_closes_the_owner(

@@ -1,6 +1,7 @@
 """`/update`: release lookup, install commands, the footer notice, and the shell exit after an install."""
 
 import argparse
+import atexit
 import json
 import os
 import re
@@ -23,6 +24,7 @@ import httpx
 import pytest
 from packaging.requirements import Requirement
 from rich.console import Console
+from termflow.tui import MenuItem
 from termflow.tui.menu import MenuResult
 
 from pydantic_ai import Agent, _display as display, _version_check as version_check
@@ -1986,6 +1988,30 @@ def test_update_flag_reports_a_failed_check(
     assert capsys.readouterr().err == 'Could not check for a newer Pax: offline\n'
 
 
+def test_update_flag_ignores_the_project_file_here(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """`updates.channel` is user-only, so a broken `.pax/settings.json` where `pax --update` runs does not stop it.
+
+    Not a VCR test: what's pinned is which settings pick the channel; the install itself is stubbed.
+    """
+    context, _ = make_context(tmp_path)
+    context.set_setting(['updates.channel', 'main'])
+    (tmp_path / '.pax').mkdir()
+    (tmp_path / '.pax' / 'settings.json').write_text('{"updates": ')
+    channels: list[UpdateChannel] = []
+
+    def build(*, channel: Callable[[], UpdateChannel], locate: Callable[[str], Awaitable[str | None]]) -> Updates:
+        channels.append(channel())
+        return _updates([channel()], codes=[0])[0]
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(self_update, 'Updates', build)
+    monkeypatch.setattr(self_update, 'hold_environment', Mock(return_value=None))
+    monkeypatch.setattr('sys.argv', ['pax', '--update', '--database', str(context.store.path)])
+    with pytest.raises(SystemExit) as exited:
+        cli_module.run()
+    assert (exited.value.code, channels) == (0, ['main'])
+
+
 @pytest.mark.parametrize(
     ('argv', 'error'),
     [
@@ -2126,3 +2152,71 @@ def test_announcement_shows_even_when_it_cannot_be_remembered(
     # Nor does a later launch: with nothing remembered, no banner has announced the check.
     monkeypatch.setattr(version_check, '_announced_here', threading.Event())
     assert checked_latest(transport=transport) is None
+
+
+def test_hold_environment_removes_its_lock_at_exit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A clean exit leaves no `.lock` behind for `/update` to sweep."""
+    hooks: list[tuple[Callable[..., None], tuple[object, ...]]] = []
+
+    def register(hook: Callable[..., None], *args: object) -> None:
+        hooks.append((hook, args))
+
+    monkeypatch.setattr(atexit, 'register', register)
+    (tmp_path / 'uv-receipt.toml').write_text('')
+    held = self_update.hold_environment(tmp_path)
+    assert held is not None
+    [lock] = (tmp_path / self_update.RUNNING).iterdir()
+    assert lock.suffix == '.lock'
+    for hook, args in hooks:
+        hook(*args)
+    assert held.closed and not lock.exists()
+
+
+def test_running_elsewhere_sweeps_pending_files_a_crash_left(tmp_path: Path) -> None:
+    running = tmp_path / self_update.RUNNING
+    running.mkdir()
+    crashed, starting = running / '4242-0-a.pending', running / '4343-0-b.pending'
+    crashed.write_text('')
+    starting.write_text('')
+    crashed_at = time.time() - 3600
+    os.utime(crashed, (crashed_at, crashed_at))
+    assert self_update.running_elsewhere(tmp_path) == []
+    assert not crashed.exists() and starting.exists(), 'a process still starting keeps its file'
+
+
+async def test_a_failed_windows_hand_off_removes_the_overrides_file(monkeypatch: pytest.MonkeyPatch) -> None:
+    write = self_update._write_overrides  # pyright: ignore[reportPrivateUsage]
+    written: list[Path] = []
+
+    def recording(text: str) -> Path:
+        written.append(write(text))
+        return written[-1]
+
+    monkeypatch.setattr(self_update, '_write_overrides', recording)
+    updates, _ = _updates(['main'])
+    updates.windows = True
+    updates.hand_off = Mock(side_effect=OSError('no PowerShell'))
+    with pytest.raises(OSError, match='no PowerShell'):
+        await updates.command([])
+    [overrides] = written
+    assert not overrides.exists()
+
+
+def test_the_about_menu_waits_for_the_check_only_when_it_opens(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Cycling the channel starts a new check; the menu must not stall on it again."""
+    context, _ = make_context(tmp_path)
+    updates = Updates(channel=lambda: context.settings.update_channel, current=TOOL, spawn=lambda check: None)
+    waits: list[float] = []
+    check = updates.check
+
+    def recorded(*, wait: float = 0.0, max_age: float = ABOUT_MAX_AGE) -> UpdateCheck | None:
+        waits.append(wait)
+        return check(wait=0.0, max_age=max_age)
+
+    monkeypatch.setattr(updates, 'check', recorded)
+    menu = FieldMenu(AboutSource(context, updates))
+    built = menu.build()
+    for _ in range(2):
+        menu.cycle(built, MenuItem('Update channel', value=menu.rows[1].key))
+    assert context.settings.update_channel == 'stable'
+    assert waits == [update_menu_module.CHECK_WAIT, 0.0, 0.0, 0.0]

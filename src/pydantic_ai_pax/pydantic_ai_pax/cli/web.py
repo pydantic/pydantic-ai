@@ -20,6 +20,7 @@ from pydantic_ai_pax.config.project_settings import ProjectSettings, load_projec
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import DepsT, SessionEndReason
 from pydantic_ai_pax.plugins.loader import SessionPlugins
+from pydantic_ai_pax.plugins.process_plugins import handling
 from pydantic_ai_pax.runtime.imported_sessions import ImportSource
 from pydantic_ai_pax.runtime.process import PaxProcess
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
@@ -66,7 +67,7 @@ async def run_web(
     moves there, and `/cd DIRECTORY` starts a new session in another one (see `SessionWorkspace`).
 
     `port` replaces the saved port for this launch. `token` replaces the token `web` makes, for a launcher
-    that keeps it, such as the `workspaces` plugin: Pax then listens on 127.0.0.1 whatever the saved
+    that keeps it, such as the `worktrees` plugin: Pax then listens on 127.0.0.1 whatever the saved
     address, prints the address without the token as `Web UI running at http://127.0.0.1:PORT/`, which
     is how a launcher that passed port 0 learns the port, and opens no browser.
 
@@ -233,15 +234,20 @@ async def _serve_web(
                         if token is not None:
                             # A launcher talks to it on this machine alone, whatever address the saved settings name.
                             web.token, web.listen = token, LAUNCHER_HOST
-                        if token is None and restart is None:
-                            console.print(linkify_text(await shell.commands.execute_async(f'/{WEB}')), highlight=False)
-                        else:
-                            url = await web.start()
-                            # A launcher keeps its token, so the address it reads leaves the token out.
-                            console.print(
-                                linkify_text(f'Web UI running at {url if token is None else url.partition("?")[0]}'),
-                                highlight=False,
-                            )
+                        with handling(shell.loader.live_session):
+                            if token is None and restart is None:
+                                console.print(
+                                    linkify_text(await shell.commands.execute_async(f'/{WEB}')), highlight=False
+                                )
+                            else:
+                                url = await web.start()
+                                # A launcher keeps its token, so the address it reads leaves the token out.
+                                console.print(
+                                    linkify_text(
+                                        f'Web UI running at {url if token is None else url.partition("?")[0]}'
+                                    ),
+                                    highlight=False,
+                                )
                         console.print('Prompts entered in the browser run here. Press Ctrl+C to quit.', markup=False)
                         reason = await shell.run()
                 except get_cancelled_exc_class():

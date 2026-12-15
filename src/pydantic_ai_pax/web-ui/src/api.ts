@@ -27,12 +27,12 @@ import type {
 
 // The page's token: the server puts it in a meta tag; `npm run dev` serves its own page, so the address has it.
 const token =
-  document.querySelector<HTMLMetaElement>('meta[name="clai-token"]')?.content ??
+  document.querySelector<HTMLMetaElement>('meta[name="pax-token"]')?.content ??
   new URLSearchParams(location.search).get('token') ??
   ''
 
-const RELOADED = 'clai-reloaded-for'
-const RELOADED_FROM = 'clai-reloaded-from'
+const RELOADED = 'pax-reloaded-for'
+const RELOADED_FROM = 'pax-reloaded-from'
 
 /** The version of Pax whose bundle this page loaded again for, after `/update` restarted it; `null` otherwise. */
 export const reloadedFor = sessionStorage.getItem(RELOADED)
@@ -62,7 +62,7 @@ function problem(detail: unknown): { message: string; fields: Record<string, str
 export async function call<T>(method: string, path: string, body?: unknown): Promise<T> {
   const response = await fetch(path, {
     method,
-    headers: { 'x-clai-token': token, ...(body === undefined ? {} : { 'content-type': 'application/json' }) },
+    headers: { 'x-pax-token': token, ...(body === undefined ? {} : { 'content-type': 'application/json' }) },
     body: body === undefined ? undefined : JSON.stringify(body),
   })
   if (!response.ok) {
@@ -95,7 +95,7 @@ function image(base: string, id: string): Promise<string> {
   let found = images.get(id)
   if (found) images.delete(id)
   else {
-    found = fetch(`${base}/images/${encodeURIComponent(id)}`, { headers: { 'x-clai-token': token } })
+    found = fetch(`${base}/images/${encodeURIComponent(id)}`, { headers: { 'x-pax-token': token } })
       .then(async (response) => {
         if (!response.ok) throw new ApiError(response.statusText, response.status)
         const blob = await response.blob()
@@ -154,12 +154,14 @@ export function sessionApi(id: string | null) {
     /** The files this session changed in `scope`, each with its diff unless `diffs` is off, for the Changes panel. */
     changes: (scope: ChangeScope, diffs = true) =>
       call<Changes>('GET', `${base}/changes?scope=${scope}${diffs ? '' : '&diffs=false'}`),
+    /** Plugins' side panels as this session shows them. */
+    panels: () => call<PanelInfo[]>('GET', `${base}/panels`),
     complete: (text: string) => call<CompletionInfo[]>('GET', `${base}/complete?text=${encodeURIComponent(text)}`),
     /** The files and folders in the session's folder that best match `query`, the text after an `@`. */
     files: (query: string) => call<CompletionInfo[]>('GET', `${base}/files?q=${encodeURIComponent(query)}`),
     selectModel: (name: string) => call<void>('POST', `${base}/model`, { name }),
     answer: (request: string, answers: AnswerBody[] | null) =>
-      call<void>('POST', `${base}/questions/${request}`, { answers }),
+      call<void>('POST', `${base}/questions/${encodeURIComponent(request)}`, { answers }),
     /** Flip a run switch as `/set` typed in the session does; a running turn keeps the tools it started with. */
     setSwitch: (key: Switch, on: boolean) => call<void>('POST', `${base}/switch`, { key, on }),
     /** A command's settings menu as this session sees it, such as `/model`'s; a plugin's is page-wide. */
@@ -177,8 +179,6 @@ export type SessionApi = ReturnType<typeof sessionApi>
 export const SessionContext = createContext<SessionApi>(sessionApi(null))
 
 export const api = {
-  /** Install the newest Pax as `/update` does; the `update` messages and the next snapshot's version report it. */
-  update: () => call<void>('POST', '/api/input', { text: '/update' }),
   models: () => call<string[]>('GET', '/api/models'),
   /** The default session's snapshot: the terminal's, else the one opened last. */
   state: () => call<Snapshot>('GET', '/api/state'),
@@ -188,7 +188,7 @@ export const api = {
   checkouts: () => call<Project[]>('GET', '/api/sessions?include_worktrees=true'),
   /** The directories a typed absolute path completes to, each repository with every worktree Git lists, for New session. */
   directories: (path: string) => call<Project[]>('GET', `/api/directories?path=${encodeURIComponent(path)}`),
-  transcript: (id: string) => call<Transcript>('GET', `/api/sessions/${id}`),
+  transcript: (id: string) => call<Transcript>('GET', `/api/sessions/${encodeURIComponent(id)}`),
   /** Start a live session, in `workspace` when given; it answers the new session's conversation ID. */
   newSession: (workspace?: string) =>
     call<Opened>('POST', '/api/sessions/new', workspace === undefined ? undefined : { workspace }),
@@ -196,27 +196,27 @@ export const api = {
   addWorktree: (repo: string, branch: string, base: string) =>
     call<AddedWorktree>('POST', '/api/worktrees', { repo, branch, base }),
   /** Make a saved session live, or find the live one; it answers its conversation ID. */
-  open: (id: string) => call<Opened>('POST', `/api/sessions/${id}/open`),
-  rename: (id: string, title: string) => call<void>('POST', `/api/sessions/${id}/rename`, { title }),
-  fork: (id: string) => call<{ id: string }>('POST', `/api/sessions/${id}/fork`),
-  archive: (id: string) => call<void>('POST', `/api/sessions/${id}/archive`),
-  unarchive: (id: string) => call<void>('POST', `/api/sessions/${id}/unarchive`),
+  open: (id: string) => call<Opened>('POST', `/api/sessions/${encodeURIComponent(id)}/open`),
+  rename: (id: string, title: string) => call<void>('POST', `/api/sessions/${encodeURIComponent(id)}/rename`, { title }),
+  fork: (id: string) => call<{ id: string }>('POST', `/api/sessions/${encodeURIComponent(id)}/fork`),
+  archive: (id: string) => call<void>('POST', `/api/sessions/${encodeURIComponent(id)}/archive`),
+  unarchive: (id: string) => call<void>('POST', `/api/sessions/${encodeURIComponent(id)}/unarchive`),
   /** Archive several sessions at once, such as every one of a worktree. */
   archiveAll: (ids: string[]) => call<void>('POST', '/api/sessions/archive', { ids }),
-  remove: (id: string) => call<void>('DELETE', `/api/sessions/${id}`),
+  remove: (id: string) => call<void>('DELETE', `/api/sessions/${encodeURIComponent(id)}`),
   /** Answer a settings menu's dialog, which belongs to the page rather than to one session. */
-  answerDialog: (id: string, value: string | null) => call<void>('POST', `/api/dialogs/${id}`, { value }),
+  answerDialog: (id: string, value: string | null) => call<void>('POST', `/api/dialogs/${encodeURIComponent(id)}`, { value }),
   plugins: () => call<PluginRow[]>('GET', '/api/plugins'),
   plugin: (name: string, action: PluginAction) => call<void>('POST', `/api/plugins/${encodeURIComponent(name)}/${action}`),
   pluginSettings: (name: string, changes: Record<string, JsonValue>, reset: string[] = []) =>
     call<void>('POST', `/api/plugins/${encodeURIComponent(name)}/settings`, { changes, reset }),
   pluginMenu: (name: string) => call<void>('POST', `/api/plugins/${encodeURIComponent(name)}/menu`),
-  task: (id: string) => call<TaskTranscript>('GET', `/api/tasks/${id}`),
-  taskAction: (id: string, action: 'stop' | 'background') => call<void>('POST', `/api/tasks/${id}/${action}`),
-  steer: (id: string, text: string) => call<{ steered: boolean }>('POST', `/api/tasks/${id}/steer`, { text }),
+  task: (id: string) => call<TaskTranscript>('GET', `/api/tasks/${encodeURIComponent(id)}`),
+  taskAction: (id: string, action: 'stop' | 'background' | 'resume') =>
+    call<void>('POST', `/api/tasks/${encodeURIComponent(id)}/${action}`),
+  steer: (id: string, text: string) => call<{ steered: boolean }>('POST', `/api/tasks/${encodeURIComponent(id)}/steer`, { text }),
   /** Run a finished task again with `text` as your message, on its own; it answers once the task runs. */
-  promptTask: (id: string, text: string) => call<void>('POST', `/api/tasks/${id}/prompt`, { text }),
-  panels: () => call<PanelInfo[]>('GET', '/api/panels'),
+  promptTask: (id: string, text: string) => call<void>('POST', `/api/tasks/${encodeURIComponent(id)}/prompt`, { text }),
   /** Make a workspace's session live, starting one in its checkout if it has none; it answers its conversation ID. */
   openWorkspace: (id: string) => call<Opened>('POST', `/api/workspaces/${encodeURIComponent(id)}/open`),
 }
@@ -310,7 +310,7 @@ export function connect(
   let timer: number | undefined
   const retry = async () => {
     if (++failures >= 3) {
-      const check = await fetch('/api/state', { headers: { 'x-clai-token': token } }).catch(() => null)
+      const check = await fetch('/api/state', { headers: { 'x-pax-token': token } }).catch(() => null)
       if (check?.status === 403) {
         onState('expired')
         return

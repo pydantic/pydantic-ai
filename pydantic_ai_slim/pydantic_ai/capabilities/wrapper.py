@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import AsyncIterable, Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
@@ -35,6 +35,7 @@ from .abstract import (
     AgentModel,
     AgentNode,
     CapabilityDescription,
+    DurableTraits,
     NodeResult,
     RawOutput,
     RawToolArgs,
@@ -325,6 +326,10 @@ class WrapperCapability(AbstractCapability[AgentDepsT]):
 
     def _durable_container_spec(self) -> DurabilityEngineSpec | None:
         return self.wrapped._durable_container_spec()
+
+    def durable_traits(self) -> DurableTraits:
+        # `safe_at_runtime` covers what the wrapper itself contributes, so a wrapper that is safe overrides this.
+        return replace(self.wrapped.durable_traits(), safe_at_runtime=False)
 
     # --- Get methods ---
 

@@ -1,8 +1,7 @@
 """The engines' support tables: every engine runs `DurableEngineSuite` or is pending, and every cell names a real one.
 
-Each engine that runs the suite declares its cells in its own package (`ENGINE_SUPPORT_MODULES`), and its subclass
-checks them: `TestDBOS` in `tests/harness/test_durable_tool_io.py`, `TestTemporal` in
-`tests/harness/test_durable_temporal_replay.py`. `scripts/durable_exec_support.py` renders them into the docs.
+Each engine that runs the suite declares its cells in its own package (`ENGINE_SUPPORT_MODULES`), and its subclass,
+which `SUITES` names, checks them. `scripts/durable_exec_support.py` renders them into the docs.
 """
 
 from __future__ import annotations
@@ -30,6 +29,7 @@ from .._inline_snapshot import snapshot
 from ..append_only import discover_capabilities
 from ..capability_cases import (
     DURABLE_DBOS,
+    DURABLE_PREFECT,
     DURABLE_TEMPORAL,
     ENGINE_CAPABILITIES,
     ENGINE_SUPPORT_MODULES,
@@ -71,6 +71,7 @@ DURABILITY_PACKAGES = ('pydantic_ai.durable_exec', *HARNESS_CAPABILITY_PACKAGES)
 SUITES: Mapping[Engine, tuple[str, str]] = {
     'dbos': ('tests/harness/test_durable_tool_io.py', 'TestDBOS'),
     'temporal': ('tests/harness/test_durable_temporal_replay.py', 'TestTemporal'),
+    'prefect': ('tests/harness/test_durable_prefect.py', 'TestPrefect'),
 }
 """The `DurableEngineSuite` subclass of each engine that runs the suite: its module and class."""
 
@@ -148,9 +149,7 @@ def test_every_durability_capability_has_a_suite() -> None:
     """
     assert set(SUITES).isdisjoint(PENDING_ENGINES)
     assert {*SUITES, *PENDING_ENGINES} == set(ENGINES) == set(ENGINE_CAPABILITIES)
-    assert PENDING_ENGINES == snapshot(
-        ('prefect', 'aws_lambda', 'absurd', 'pgtask', 'azure_durable_task', 'render', 'hatchet')
-    )
+    assert PENDING_ENGINES == snapshot(('aws_lambda', 'absurd', 'pgtask', 'azure_durable_task', 'render', 'hatchet'))
     assert set(ENGINE_SUPPORT_MODULES) == set(ENGINES)
     for path, class_name in SUITES.values():
         tree = ast.parse((REPO_ROOT / path).read_text())
@@ -180,7 +179,7 @@ def test_measured_cells_only_go_up() -> None:
         {
             'dbos': 68,
             'temporal': 68,
-            'prefect': 1,
+            'prefect': 68,
             'aws_lambda': 1,
             'absurd': 1,
             'pgtask': 1,
@@ -209,7 +208,6 @@ def test_pending_engines_keep_their_measured_scenarios() -> None:
     ]
     assert listed == snapshot(
         {
-            'prefect': every,
             'aws_lambda': every,
             'absurd': every,
             'pgtask': every,
@@ -277,13 +275,16 @@ def test_the_d1_exemptions_are_the_cases_a_table_refuses_or_breaks() -> None:
 
     It reads test tables, docs or source, with no provider exchange to record, so it isn't a VCR test.
     """
-    contracts: dict[Engine, Contract] = {'dbos': DURABLE_DBOS, 'temporal': DURABLE_TEMPORAL}
+    contracts: dict[Engine, Contract] = {'dbos': DURABLE_DBOS, 'temporal': DURABLE_TEMPORAL, 'prefect': DURABLE_PREFECT}
     for engine, contract in contracts.items():
         cells = _table(engine).support
         exempt = {name for name, cell in cells.items() if name in CASES and cell.level in ('refused', 'broken')}
         assert (set(contract.exempt), len(contract.exempt)) == (exempt, len(exempt))
     assert DURABLE_DBOS.exempt['SubAgents'].reason.endswith('https://github.com/pydantic/pydantic-ai/issues/16919')
     assert DURABLE_DBOS.exempt['Timers'].reason == 'in-process timers cannot survive replay or worker restart'
+    assert DURABLE_PREFECT.exempt['ModelFallback'].reason.endswith(
+        'https://github.com/pydantic/pydantic-ai/issues/15912'
+    )
 
 
 _check: Callable[[EngineRun], None] = lambda run: None  # noqa: E731

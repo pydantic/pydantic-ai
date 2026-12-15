@@ -1,0 +1,372 @@
+version: 1
+interactions:
+- request:
+    method: GET
+    uri: >-
+      https://api.openai.com/v1/responses/resp_06c49d6543c17ce9006b20629cce9887d2a4e7d690e3e22b68?stream=false
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, br
+      connection:
+      - keep-alive
+      host:
+      - api.openai.com
+    body:
+      type: none
+  response:
+    status: 200
+    headers:
+      access-control-expose-headers:
+      - X-Request-ID, Server-Timing-Total, X-OpenAI-Inference-Capacity-Reason
+      - CF-Ray
+      - CF-Ray
+      alt-svc:
+      - h3=":443"; ma=86400
+      connection:
+      - keep-alive
+      content-type:
+      - application/json
+      openai-processing-ms:
+      - "59"
+      openai-version:
+      - 2020-10-01
+      strict-transport-security:
+      - max-age=31536000; includeSubDomains; preload
+      transfer-encoding:
+      - chunked
+    body:
+      type: json
+      content:
+        id: resp_06c49d6543c17ce9006b20629cce9887d2a4e7d690e3e22b68
+        object: response
+        created_at: 1797284508
+        status: in_progress
+        access_programs: null
+        background: true
+        completed_at: null
+        error: null
+        frequency_penalty: 0.0
+        image:
+          context_compression: disabled
+        incomplete_details: null
+        input_transformations: []
+        instructions: null
+        max_output_tokens: null
+        max_tool_calls: null
+        model: gpt-6.3-astra
+        moderation: null
+        output: []
+        parallel_tool_calls: true
+        presence_penalty: 0.0
+        previous_response_id: null
+        prompt_cache_key: null
+        prompt_cache_retention: 24h
+        reasoning:
+          context: all_turns
+          effort: null
+          experimental:
+            persistent:
+              deadline: 24h
+          mode: standard
+          summary: null
+        safety_identifier: null
+        service_tier: auto
+        store: true
+        temperature: 1.0
+        text:
+          format:
+            type: text
+          verbosity: medium
+        tool_choice: auto
+        tool_usage:
+          image_gen:
+            input_tokens: 0
+            input_tokens_details:
+              image_tokens: 0
+              text_tokens: 0
+            output_tokens: 0
+            output_tokens_details:
+              image_tokens: 0
+              text_tokens: 0
+            total_tokens: 0
+          web_search:
+            num_requests: 0
+        tools:
+        - type: clock
+        top_logprobs: 0
+        top_p: 1.0
+        truncation: disabled
+        usage: null
+        user: null
+        metadata: {}
+  recorded_at: 2026-12-14T21:41:51.462389+00:00
+- request:
+    method: GET
+    uri: >-
+      https://api.openai.com/v1/responses/resp_06c49d6543c17ce9006b20629cce9887d2a4e7d690e3e22b68?stream=false
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, br
+      connection:
+      - keep-alive
+      host:
+      - api.openai.com
+    body:
+      type: none
+  response:
+    status: 200
+    headers:
+      access-control-expose-headers:
+      - X-Request-ID, Server-Timing-Total, X-OpenAI-Inference-Capacity-Reason
+      - CF-Ray
+      - CF-Ray
+      alt-svc:
+      - h3=":443"; ma=86400
+      connection:
+      - keep-alive
+      content-type:
+      - application/json
+      openai-processing-ms:
+      - "72"
+      openai-version:
+      - 2020-10-01
+      strict-transport-security:
+      - max-age=31536000; includeSubDomains; preload
+      transfer-encoding:
+      - chunked
+    body:
+      type: json
+      content:
+        id: resp_06c49d6543c17ce9006b20629cce9887d2a4e7d690e3e22b68
+        object: response
+        created_at: 1797284508
+        status: completed
+        access_programs: null
+        background: true
+        billing:
+          payer: developer
+        completed_at: 1797284512
+        error: null
+        frequency_penalty: 0.0
+        image:
+          context_compression: disabled
+        incomplete_details: null
+        input_transformations: []
+        instructions: null
+        max_output_tokens: null
+        max_tool_calls: null
+        model: gpt-6.3-astra
+        moderation: null
+        output:
+        - id: rd_06c49d6543c17ce9006b20629ddd0887d2adc4363542b5d382
+          type: reasoning_deadline
+          deadline: 2026-12-15T21:41:48.84647Z
+          reason: activated
+        - id: ctr_06c49d6543c17ce9006b20629e161c87d2b7034b7a82ab2aa4
+          type: current_time_reminder
+          current_time: 2026-12-14T21:41:50.086252Z
+        - id: cc_06c49d6543c17ce9006b20629ee33887d2baec1dd5f18161fd
+          type: clock_call
+          call_id: call_ajzWxRz2LBu6Tx53izbFPP8u
+        - id: cco_06c49d6543c17ce9006b20629ee60887d290c4cbd48e982c82
+          type: clock_call_output
+          call_id: call_ajzWxRz2LBu6Tx53izbFPP8u
+          output: 2026-12-14T21:41:50.898508Z
+        - id: ctr_06c49d6543c17ce9006b20629ee77887d28bd90e90479c33fe
+          type: current_time_reminder
+          current_time: 2026-12-14T21:41:50.904147Z
+        - id: rs_06c49d6543c17ce9006b20629fd85487d2b6b79e73c79dbe36
+          type: reasoning
+          content: []
+          summary: []
+        - id: msg_06c49d6543c17ce9006b2062a091a487d292df2d24e23dc786
+          type: message
+          status: completed
+          content:
+          - type: output_text
+            annotations: []
+            logprobs: []
+            text: "21"
+          phase: final_answer
+          role: assistant
+        parallel_tool_calls: true
+        presence_penalty: 0.0
+        previous_response_id: null
+        prompt_cache_key: null
+        prompt_cache_retention: 24h
+        reasoning:
+          context: all_turns
+          effort: null
+          experimental:
+            persistent:
+              deadline: 24h
+          mode: standard
+          summary: null
+        safety_identifier: null
+        service_tier: default
+        store: true
+        temperature: 1.0
+        text:
+          format:
+            type: text
+          verbosity: medium
+        tool_choice: auto
+        tool_usage:
+          image_gen:
+            input_tokens: 0
+            input_tokens_details:
+              image_tokens: 0
+              text_tokens: 0
+            output_tokens: 0
+            output_tokens_details:
+              image_tokens: 0
+              text_tokens: 0
+            total_tokens: 0
+          web_search:
+            num_requests: 0
+        tools:
+        - type: clock
+        top_logprobs: 0
+        top_p: 1.0
+        truncation: disabled
+        usage:
+          input_tokens: 636
+          input_tokens_details:
+            cache_write_tokens: 0
+            cache_write_tokens_details:
+              ttl_12h_tokens: 0
+              ttl_30m_tokens: 0
+            cached_tokens: 0
+          output_tokens: 52
+          output_tokens_details:
+            reasoning_tokens: 31
+          total_tokens: 688
+        user: null
+        metadata: {}
+  recorded_at: 2026-12-14T21:41:53.614777+00:00
+- request:
+    method: POST
+    uri: https://api.openai.com/v1/responses
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, br
+      connection:
+      - keep-alive
+      content-length:
+      - "345"
+      content-type:
+      - application/json
+      host:
+      - api.openai.com
+    body:
+      type: json
+      content:
+        model: gpt-6.3-astra
+        stream: false
+        background: true
+        include:
+        - reasoning.encrypted_content
+        input:
+        - role: user
+          content: Check the clock, then reply with only the current UTC hour as two digits.
+        reasoning:
+          experimental:
+            persistent:
+              deadline: 24h
+          context: all_turns
+        tool_choice: auto
+        tools:
+        - type: clock
+  response:
+    status: 200
+    headers:
+      access-control-expose-headers:
+      - X-Request-ID, Server-Timing-Total, X-OpenAI-Inference-Capacity-Reason
+      - CF-Ray
+      - CF-Ray
+      alt-svc:
+      - h3=":443"; ma=86400
+      connection:
+      - keep-alive
+      content-type:
+      - application/json
+      openai-processing-ms:
+      - "382"
+      openai-version:
+      - 2020-10-01
+      strict-transport-security:
+      - max-age=31536000; includeSubDomains; preload
+      transfer-encoding:
+      - chunked
+    body:
+      type: json
+      content:
+        id: resp_06c49d6543c17ce9006b20629cce9887d2a4e7d690e3e22b68
+        object: response
+        created_at: 1797284508
+        status: queued
+        access_programs: null
+        background: true
+        completed_at: null
+        error: null
+        frequency_penalty: 0.0
+        image:
+          context_compression: disabled
+        incomplete_details: null
+        input_transformations: []
+        instructions: null
+        max_output_tokens: null
+        max_tool_calls: null
+        model: gpt-6.3-astra
+        moderation: null
+        output: []
+        parallel_tool_calls: true
+        presence_penalty: 0.0
+        previous_response_id: null
+        prompt_cache_key: null
+        prompt_cache_retention: 24h
+        reasoning:
+          context: all_turns
+          effort: null
+          experimental:
+            persistent:
+              deadline: 24h
+          mode: standard
+          summary: null
+        safety_identifier: null
+        service_tier: auto
+        store: true
+        temperature: 1.0
+        text:
+          format:
+            type: text
+          verbosity: medium
+        tool_choice: auto
+        tool_usage:
+          image_gen:
+            input_tokens: 0
+            input_tokens_details:
+              image_tokens: 0
+              text_tokens: 0
+            output_tokens: 0
+            output_tokens_details:
+              image_tokens: 0
+              text_tokens: 0
+            total_tokens: 0
+          web_search:
+            num_requests: 0
+        tools:
+        - type: clock
+        top_logprobs: 0
+        top_p: 1.0
+        truncation: disabled
+        usage: null
+        user: null
+        metadata: {}
+  recorded_at: 2026-12-14T21:41:49.188199+00:00

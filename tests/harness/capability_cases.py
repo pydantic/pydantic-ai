@@ -29,6 +29,7 @@ import importlib.util
 import tempfile
 import warnings
 from collections.abc import Callable
+from dataclasses import replace
 from functools import cache
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -111,6 +112,7 @@ from pydantic_ai_harness.logfire_mcp import LogfireMCP
 from pydantic_ai_harness.notion import Notion
 from pydantic_ai_harness.peers import InMemoryPeerNetwork, Peers
 from pydantic_ai_harness.plan_mode import PlanModeGuard
+from pydantic_ai_harness.shell import ShellJobWatcher
 from pydantic_ai_harness.skills import Skills
 from pydantic_ai_harness.slack import Slack
 from pydantic_ai_harness.step_persistence import InMemoryStepStore
@@ -171,11 +173,19 @@ def _hosted(cls: Callable[..., AbstractCapability[None]]) -> Fixture:
 
 
 def _mcp_steps(toolset_id: str, *, instructions: bool = True) -> DurableSteps:
-    """What one call to a tool of the MCP server `toolset_id` records: its tools, listed once per run and cached, the
-    call, and, when the server's instructions are included, a read of them for each of the run's two requests."""
+    """What one call to the `search` tool of the MCP server `toolset_id` records: its tools, listed once per run and
+    cached, the call, and, when the server's instructions are included, a read of them for each of the run's two
+    requests."""
     reads = ('get_instructions',) if instructions else ()
     operations = ('get_tools', *reads, 'call_tool', *reads)
+    prefect_reads = (f'Get MCP Instructions: {toolset_id}',) if instructions else ()
     return DurableSteps(
+        prefect=(
+            f'Get MCP Tools: {toolset_id}',
+            *prefect_reads,
+            'Call MCP Tool: search',
+            *prefect_reads,
+        ),
         dbos=tuple(f'mcp_server__{toolset_id}.{operation}' for operation in operations),
         temporal=tuple(f'mcp_server__{toolset_id}__{operation}' for operation in operations),
     )
@@ -184,6 +194,10 @@ def _mcp_steps(toolset_id: str, *, instructions: bool = True) -> DurableSteps:
 def _hosted_calls(cls: Callable[..., AbstractCapability[None]], tool: str) -> Calls:
     """A call to the hosted stand-in's one tool, under the name `cls` gives it."""
     return Calls(((tool, {}),), build=lambda _: [cls(client=hosted_server())])
+
+
+COMPACTED_SIZE_STEP = 'DBOS.patch-pydantic_ai:compacted_size'
+"""The marker DBOS records the first time a run compacts into a request: see `COMPACTED_SIZE_PATCH`."""
 
 
 def _workspace_steps(calls: int) -> tuple[str, ...]:
@@ -449,6 +463,15 @@ _EXA_KEY = {'EXA_API_KEY': 'test-key'}
 _YOU_KEY = {'YDC_API_KEY': 'test-key'}
 
 
+_SHELL_JOB_WATCHER_FIRST = ShellJobWatcher(
+    conversation_id=lambda: 'c1', can_wake=lambda: True, wake=lambda: _SHELL_JOB_WATCHER_WAKES.append('first')
+)
+_SHELL_JOB_WATCHER_SECOND = ShellJobWatcher(
+    conversation_id=lambda: 'c1', can_wake=lambda: True, wake=lambda: _SHELL_JOB_WATCHER_WAKES.append('second')
+)
+_SHELL_JOB_WATCHER_WAKES: list[str] = []
+
+
 CASES: dict[str, CapabilityCase] = {
     # -- One per agent: a default `id`, and `combine` says what two of them mean. --
     'Skills': CapabilityCase(
@@ -467,6 +490,7 @@ CASES: dict[str, CapabilityCase] = {
             dbos=_workspace_steps(22),
             # Under Temporal, the tools' own workspace reads run inside their `call_tool` activities.
             temporal=(*('capability__workspace__call',) * 8, *('toolset__skills_lowered__call_tool',) * 2),
+            prefect=(*('Capability: workspace.call',) * 8, 'Call Tool: list_skills', 'Call Tool: load_skill'),
         ),
     ),
     'Memory': CapabilityCase(
@@ -485,6 +509,13 @@ CASES: dict[str, CapabilityCase] = {
                 'capability__memory.delete_memory',
             ),
             temporal=('capability__memory__load_snapshot', *('toolset__memory__call_tool',) * 4),
+            prefect=(
+                'Capability: memory.load_snapshot',
+                'Call Tool: write_memory',
+                'Call Tool: read_memory',
+                'Call Tool: search_memory',
+                'Call Tool: delete_memory',
+            ),
         ),
     ),
     'ModelRouter': CapabilityCase(
@@ -536,6 +567,13 @@ CASES: dict[str, CapabilityCase] = {
                 'toolset__planning__call_tool',
                 'capability__planning__read_plan',
             ),
+            prefect=(
+                'Capability: planning.read_plan',
+                'Call Tool: write_plan',
+                'Capability: planning.read_plan',
+                'Call Tool: add_task',
+                'Capability: planning.read_plan',
+            ),
         ),
     ),
     'SpendLimits': CapabilityCase(
@@ -553,6 +591,11 @@ CASES: dict[str, CapabilityCase] = {
                 *_spend_steps(*_SPEND_REQUEST, separator='__'),
                 'toolset__spend__call_tool',
                 *_spend_steps(*_SPEND_REQUEST, separator='__'),
+            ),
+            prefect=(
+                *(f'Capability: spend_limits.{operation}' for operation in _SPEND_REQUEST),
+                'Call Tool: get_spend',
+                *(f'Capability: spend_limits.{operation}' for operation in _SPEND_REQUEST),
             ),
             requests=('spend.accrue',) * 2,
         ),
@@ -609,6 +652,21 @@ CASES: dict[str, CapabilityCase] = {
                 'capability__step_persistence__save_snapshot',
                 'capability__step_persistence__append_event',
             ),
+            prefect=(
+                'Capability: step_persistence.registration_id',
+                'Capability: step_persistence.register_run',
+                *('Capability: step_persistence.append_event',) * 3,
+                'Capability: step_persistence.record_tool_effect',
+                'Capability: step_persistence.append_event',
+                'Call Tool: echo',
+                'Capability: step_persistence.finish_tool_effect',
+                'Capability: step_persistence.append_event',
+                'Capability: step_persistence.save_snapshot',
+                'Capability: step_persistence.append_event',
+                'Capability: step_persistence.append_event',
+                'Capability: step_persistence.save_snapshot',
+                'Capability: step_persistence.append_event',
+            ),
         ),
     ),
     'RelevanceCompaction': CapabilityCase(
@@ -638,6 +696,7 @@ CASES: dict[str, CapabilityCase] = {
             dbos=('capability__summarizing_compaction.summarize',),
             temporal=('toolset__echo__call_tool', 'capability__summarizing_compaction__summarize'),
             requests=('model.unprompted_request',),
+            prefect=('Call Tool: echo', 'Capability: summarizing_compaction.summarize'),
         ),
     ),
     'InContextCompaction': CapabilityCase(
@@ -673,6 +732,12 @@ CASES: dict[str, CapabilityCase] = {
                 'capability__computer_use__display_size',
                 'capability__computer_use__call',
             ),
+            prefect=(
+                'workspace_create_token',
+                'Capability: workspace.call',
+                'Capability: computer_use.display_size',
+                'Capability: computer_use.call',
+            ),
             requests=('display.act',),
         ),
     ),
@@ -703,6 +768,7 @@ CASES: dict[str, CapabilityCase] = {
         durable_steps=DurableSteps(
             dbos=('capability__summarizing_compaction.summarize',),
             temporal=('toolset__compact_on_request__call_tool', 'capability__summarizing_compaction__summarize'),
+            prefect=('Call Tool: compact_context', 'Capability: summarizing_compaction.summarize'),
         ),
     ),
     'PruneToolResults': CapabilityCase(
@@ -714,7 +780,9 @@ CASES: dict[str, CapabilityCase] = {
         build=lambda _: [PruneToolResults(), _PruneLatestReturn()],
         calls=CALLS['PruneToolResults'],
         moves_cache_prefix=COMPACTION_REWRITES_HISTORY,
-        durable_steps=DurableSteps(temporal=('toolset__prune_tool_results__call_tool',) * 2),
+        durable_steps=DurableSteps(
+            temporal=('toolset__prune_tool_results__call_tool',) * 2, prefect=('Call Tool: prune_tool_result',) * 2
+        ),
     ),
     'ToolOutputLimits': CapabilityCase(
         Combines(
@@ -745,7 +813,11 @@ CASES: dict[str, CapabilityCase] = {
         calls=CALLS['SubAgents'],
         # Under DBOS the delegation runs inline in the workflow, so recovery sends the helper's request again: its
         # cell in DBOS's support table is `broken`, matching exactly that repeat (#16919).
-        durable_steps=DurableSteps(temporal=('toolset__sub_agents__call_tool',), requests=('sub_agents.helper',)),
+        durable_steps=DurableSteps(
+            temporal=('toolset__sub_agents__call_tool',),
+            prefect=('Call Tool: delegate_task',),
+            requests=('sub_agents.helper',),
+        ),
     ),
     'AdaptiveReasoning': CapabilityCase(
         Combines(
@@ -776,6 +848,7 @@ CASES: dict[str, CapabilityCase] = {
             requests=('advisor.model',),
             dbos=('capability__advisor.consult',),
             temporal=('toolset__advisor__call_tool',),
+            prefect=('Call Tool: advisor',),
         ),
     ),
     'SSHWorkspace': CapabilityCase(
@@ -844,6 +917,7 @@ CASES: dict[str, CapabilityCase] = {
         durable_steps=DurableSteps(
             dbos=('capability__convert_files.convert',),
             temporal=('toolset__snapshot__call_tool', 'capability__convert_files__convert'),
+            prefect=('Call Tool: snapshot', 'Capability: convert_files.convert'),
         ),
     ),
     # -- Several of these is the normal case, so they stay anonymous. --
@@ -891,6 +965,15 @@ CASES: dict[str, CapabilityCase] = {
                 'toolset__file_system__call_tool',
                 *('capability__workspace__call',) * 4,
             ),
+            prefect=(
+                *('Capability: workspace.call',) * 7,
+                'Call Tool: write_file',
+                *('Capability: workspace.call',) * 4,
+                'Call Tool: edit_file',
+                *('Capability: workspace.call',) * 4,
+                'Call Tool: read_file',
+                *('Capability: workspace.call',) * 4,
+            ),
         ),
     ),
     'OpenSandbox': CapabilityCase(Anonymous(_SANDBOX), requires='opensandbox'),
@@ -934,8 +1017,19 @@ CASES: dict[str, CapabilityCase] = {
         build=lambda _: ClampOversizedMessages(max_part_chars=100_000),
     ),
     'DelegationReports': CapabilityCase(
-        Anonymous('one per task owner and conversation; each delivers only its own reports, so several coexist'),
-        build=lambda tmp_path: DelegationReports(DelegationTasks(directory=tmp_path / 'tasks'), conversation_id='c'),
+        Anonymous('one per task owner and conversation; each delivers only its own reports'),
+        build=lambda tmp_path: DelegationReports(
+            owner=DelegationTasks(directory=tmp_path / 'tasks'), conversation_id='c'
+        ),
+    ),
+    'ShellJobReports': CapabilityCase(
+        Narrows(
+            'one watcher per id; two different watchers disagree, so each needs its own id',
+            lambda cls: (_SHELL_JOB_WATCHER_FIRST.reports(), _SHELL_JOB_WATCHER_SECOND.reports()),
+        ),
+        build=lambda _: ShellJobWatcher(
+            conversation_id=lambda: 'c', can_wake=lambda: False, wake=lambda: None
+        ).reports(),
     ),
     'TaskLink': CapabilityCase(Anonymous('the abstract base of the links below; never attached itself')),
     'LocalTaskLink': CapabilityCase(
@@ -958,7 +1052,7 @@ CASES: dict[str, CapabilityCase] = {
         build=lambda _: ClearToolResults(keep_pairs=1),
         calls=CALLS['ClearToolResults'],
         moves_cache_prefix=COMPACTION_REWRITES_HISTORY,
-        durable_steps=ECHO_STEPS,
+        durable_steps=replace(ECHO_STEPS, dbos=(COMPACTED_SIZE_STEP,)),
     ),
     'DenyUnanswered': CapabilityCase(Anonymous('a second instance would deny what the first already denied')),
     'DeduplicateFileReads': CapabilityCase(
@@ -967,8 +1061,9 @@ CASES: dict[str, CapabilityCase] = {
         calls=CALLS['DeduplicateFileReads'],
         moves_cache_prefix=COMPACTION_REWRITES_HISTORY,
         durable_steps=DurableSteps(
-            dbos=_workspace_steps(8),
+            dbos=(*_workspace_steps(8), COMPACTED_SIZE_STEP),
             temporal=('capability__workspace__call', *('toolset__file_system__call_tool',) * 2),
+            prefect=('Capability: workspace.call', 'Call Tool: read_file', 'Call Tool: read_file'),
         ),
     ),
     'DynamicWorkflow': CapabilityCase(
@@ -1024,7 +1119,9 @@ CASES: dict[str, CapabilityCase] = {
         calls=CALLS['Permissions'],
         # `write_file` runs in the workflow, and the denied push never reaches its activity.
         durable_steps=DurableSteps(
-            dbos=_workspace_steps(9), temporal=(*('capability__workspace__call',) * 8, 'toolset__shell__call_tool')
+            dbos=_workspace_steps(9),
+            temporal=(*('capability__workspace__call',) * 8, 'toolset__shell__call_tool'),
+            prefect=('Capability: workspace.call', 'Call Tool: write_file', 'Call Tool: run_command'),
         ),
     ),
     'PlanModeGuard': CapabilityCase(
@@ -1034,12 +1131,16 @@ CASES: dict[str, CapabilityCase] = {
             _check_plan_mode_guard,
         ),
         calls=CALLS['PlanModeGuard'],
-        durable_steps=DurableSteps(dbos=(), temporal=('toolset__plan_mode__call_tool',)),
+        durable_steps=DurableSteps(
+            dbos=(), temporal=('toolset__plan_mode__call_tool',), prefect=('Call Tool: exit_plan_mode',)
+        ),
     ),
     'PlanMode': CapabilityCase(
         Anonymous('a packaged harness; composing two is composing their members'),
         calls=CALLS['PlanMode'],
-        durable_steps=DurableSteps(dbos=(), temporal=('toolset__plan_mode__call_tool',)),
+        durable_steps=DurableSteps(
+            dbos=(), temporal=('toolset__plan_mode__call_tool',), prefect=('Call Tool: exit_plan_mode',)
+        ),
     ),
     'ManagedPrompt': CapabilityCase(
         Anonymous(
@@ -1068,6 +1169,11 @@ CASES: dict[str, CapabilityCase] = {
                 *('capability__workspace__call',) * 16,
                 'toolset__file_system__call_tool',
                 *('capability__workspace__call',) * 7,
+            ),
+            prefect=(
+                *('Capability: workspace.call',) * 16,
+                'Call Tool: read_file',
+                *('Capability: workspace.call',) * 7,
             ),
         ),
     ),
@@ -1123,6 +1229,7 @@ CASES: dict[str, CapabilityCase] = {
             dbos=('capability__trajectory_judge.evaluate',),
             temporal=('toolset__echo__call_tool', 'capability__trajectory_judge__evaluate'),
             requests=('trajectory_judge.evaluate',),
+            prefect=('Call Tool: echo', 'Capability: trajectory_judge.evaluate'),
         ),
     ),
     'DetectLoops': CapabilityCase(
@@ -1182,6 +1289,12 @@ CASES: dict[str, CapabilityCase] = {
             dbos=_workspace_steps(17),
             # `write_file` and `edit_file` run in the workflow, so their workspace calls are activities.
             temporal=(*('capability__workspace__call',) * 14, 'toolset__file_system__call_tool'),
+            prefect=(
+                'Capability: workspace.call',
+                'Call Tool: write_file',
+                'Call Tool: edit_file',
+                'Call Tool: read_file',
+            ),
         ),
     ),
     'Goal': CapabilityCase(
@@ -1202,6 +1315,11 @@ CASES: dict[str, CapabilityCase] = {
         durable_steps=DurableSteps(
             dbos=('external_event.ask_user_question', 'external_event.ask_user_question.ask'),
             temporal=('toolset__ask_user__call_tool', 'capability__ask_user__ask'),
+            prefect=(
+                'Call Tool: ask_user_question',
+                'external_event.ask_user_question',
+                'external_event.ask_user_question.ask',
+            ),
             requests=('ask_user.answer',),
         ),
     ),
@@ -1231,7 +1349,9 @@ CASES: dict[str, CapabilityCase] = {
         build=_workspace(Shell),
         calls=CALLS['Shell'],
         durable_steps=DurableSteps(
-            dbos=_workspace_steps(2), temporal=('capability__workspace__call', 'toolset__shell__call_tool')
+            dbos=_workspace_steps(2),
+            temporal=('capability__workspace__call', 'toolset__shell__call_tool'),
+            prefect=('Capability: workspace.call', 'Call Tool: run_command'),
         ),
     ),
     'CapabilityCreation': CapabilityCase(
@@ -1279,6 +1399,24 @@ CASES: dict[str, CapabilityCase] = {
                 'capability__workspace__call',
                 'capability__workspace__call',
                 'toolset__capability_creation__call_tool',
+            ),
+            prefect=(
+                'Capability: workspace.call',
+                'Capability: capability_creation.absolute_directory',
+                'Capability: workspace.call',
+                'Capability: workspace.call',
+                'Capability: capability_creation.absolute_directory',
+                'Capability: workspace.call',
+                'Capability: workspace.call',
+                'Call Tool: author_capability',
+                'Capability: capability_creation.absolute_directory',
+                'Capability: workspace.call',
+                'Capability: workspace.call',
+                'Call Tool: list_authored_capabilities',
+                'Capability: capability_creation.absolute_directory',
+                'Capability: workspace.call',
+                'Capability: workspace.call',
+                'Call Tool: disable_authored_capability',
             ),
         ),
     ),
@@ -1330,6 +1468,26 @@ CASES: dict[str, CapabilityCase] = {
                 'toolset__dynamic_output__call_tool',
                 'capability__dynamic_output__deactivate',
             ),
+            prefect=(
+                'Capability: workspace.call',
+                'Capability: dynamic_output.absolute_directory',
+                'Capability: workspace.call',
+                'Capability: workspace.call',
+                'Capability: dynamic_output.active_record',
+                'Capability: dynamic_output.absolute_directory',
+                'Capability: workspace.call',
+                'Capability: workspace.call',
+                'Call Tool: author_output_schema',
+                'Capability: dynamic_output.absolute_directory',
+                'Capability: workspace.call',
+                'Capability: workspace.call',
+                'Call Tool: list_output_schemas',
+                'Capability: dynamic_output.absolute_directory',
+                'Capability: workspace.call',
+                'Capability: workspace.call',
+                'Call Tool: deactivate_output_schema',
+                'Capability: dynamic_output.deactivate',
+            ),
             requests=('output_store.author', 'output_store.list_all', 'output_store.deactivate'),
         ),
     ),
@@ -1339,10 +1497,11 @@ CASES: dict[str, CapabilityCase] = {
             lambda cls: (cls(), cls(cache=False)),
         ),
         calls=CALLS['PydanticAIDocs'],
-        # Temporal refused it before its run copies shared one toolset, so no earlier history records these names.
+        # Temporal and Prefect refused it before its run copies shared one toolset, so no earlier history records these names.
         durable_steps=DurableSteps(
             dbos=_workspace_steps(2),
             temporal=('capability__workspace__call', 'toolset__pydantic_ai_docs__call_tool'),
+            prefect=('Capability: workspace.call', 'Call Tool: read_pyai_docs'),
         ),
     ),
     'Notion': CapabilityCase(
@@ -1368,7 +1527,9 @@ CASES: dict[str, CapabilityCase] = {
         build=_workspace(Macroscope),
         calls=CALLS['Macroscope'],
         durable_steps=DurableSteps(
-            dbos=_workspace_steps(2), temporal=('capability__workspace__call', 'toolset__macroscope__call_tool')
+            dbos=_workspace_steps(2),
+            temporal=('capability__workspace__call', 'toolset__macroscope__call_tool'),
+            prefect=('Capability: workspace.call', 'Call Tool: run_macroscope_review'),
         ),
     ),
     'LocalStack': CapabilityCase(
@@ -1384,6 +1545,7 @@ CASES: dict[str, CapabilityCase] = {
             requests=('aws_cli',),
             dbos=('capability__localstack.aws_cli',),
             temporal=('toolset__localstack__call_tool',),
+            prefect=('Call Tool: aws_cli',),
         ),
     ),
     'Linear': CapabilityCase(
@@ -1465,14 +1627,16 @@ CASES: dict[str, CapabilityCase] = {
     'BrowserUse': CapabilityCase(
         Collides('its toolset registers its browser tools under fixed names'),
         requires='browser_use',
-        # Only the browser-use CI job installs `browser_use`, so only that job runs both durable suites for this
-        # case. Under DBOS its first run must make the `requests` below, and recovering it makes both again (its DBOS
-        # cell is `broken`, matching the repeat). Temporal refuses it without `llm` (its cell is `refused`), so it
-        # records nothing there.
+        # Only the browser-use CI job installs `browser_use`, so only that job runs the durable suites for this case.
+        # Under DBOS its first run must make the `requests` below, and recovering it makes both again (its DBOS cell
+        # is `broken`, matching the repeat). Temporal refuses it without `llm` (its cell is `refused`), so it records
+        # nothing there. Prefect runs `browse_web` in its task, whose cached result a retry returns.
         calls=Calls((('browse_web', {'task': 'Find the price of the Pro plan.'}),), build=_browser_use),
         # Its stand-in browser agent's two requests, one per step: the suite counts a capability's own run on the
         # run's model as `model.unprompted_request`, numbering each one after the first.
-        durable_steps=DurableSteps(requests=('model.unprompted_request', 'model.unprompted_request.2')),
+        durable_steps=DurableSteps(
+            prefect=('Call Tool: browse_web',), requests=('model.unprompted_request', 'model.unprompted_request.2')
+        ),
     ),
     'SmartSearch': CapabilityCase(
         Narrows(
@@ -1485,6 +1649,7 @@ CASES: dict[str, CapabilityCase] = {
             requests=('smart_search.judge',),
             dbos=(*_workspace_steps(6), 'capability__smart_search.judge'),
             temporal=('capability__workspace__call', 'toolset__smart_search__call_tool'),
+            prefect=('Capability: workspace.call', 'Call Tool: smart_search'),
         ),
     ),
     'PlaywrightBrowser': CapabilityCase(
@@ -1514,6 +1679,7 @@ CASES: dict[str, CapabilityCase] = {
             dbos=('capability__work_log.search', 'capability__work_log.read', 'capability__work_log.append'),
             temporal=(*('toolset__work_log__call_tool',) * 2, 'capability__work_log__append'),
             requests=('work_log.read[1:]', 'work_log.read[1:2]'),
+            prefect=('Call Tool: search_work_log', 'Call Tool: read_work_log', 'Capability: work_log.append'),
         ),
     ),
     'ConversationSearch': CapabilityCase(
@@ -1530,6 +1696,7 @@ CASES: dict[str, CapabilityCase] = {
             requests=('history.list_runs',),
             dbos=('capability__conversation_search.search',),
             temporal=('toolset__conversation-search__call_tool',),
+            prefect=('Call Tool: search_conversation_history',),
         ),
     ),
     'ExaAgent': CapabilityCase(
@@ -1546,6 +1713,7 @@ CASES: dict[str, CapabilityCase] = {
             requests=('exa_agent.create', 'exa_agent.poll'),
             dbos=('capability__exa_agent.create_run', 'capability__exa_agent.resolve_run'),
             temporal=('toolset__exa_agent__call_tool', 'capability__exa_agent__resolve_run'),
+            prefect=('Call Tool: exa_agent', 'Capability: exa_agent.resolve_run'),
         ),
     ),
     'Pixeltable': CapabilityCase(
@@ -1581,6 +1749,7 @@ CASES: dict[str, CapabilityCase] = {
                 'capability__exa_search.deep_search',
             ),
             temporal=('toolset__exa_search__call_tool',) * 3,
+            prefect=('Call Tool: web_search', 'Call Tool: get_page', 'Call Tool: deep_search'),
         ),
     ),
     'GitHub': CapabilityCase(
@@ -1611,6 +1780,7 @@ CASES: dict[str, CapabilityCase] = {
                 'capability__you_research.finance_research',
             ),
             temporal=('toolset__you_research__call_tool',) * 3,
+            prefect=('Call Tool: answer', 'Call Tool: research', 'Call Tool: finance_research'),
         ),
     ),
     'YouSearch': CapabilityCase(
@@ -1628,6 +1798,7 @@ CASES: dict[str, CapabilityCase] = {
             requests=('you.search', 'you.contents'),
             dbos=('capability__you_search.web_search', 'capability__you_search.get_page'),
             temporal=('toolset__you_search__call_tool',) * 2,
+            prefect=('Call Tool: web_search', 'Call Tool: get_page'),
         ),
     ),
     'FirecrawlSearch': CapabilityCase(
@@ -1642,6 +1813,7 @@ CASES: dict[str, CapabilityCase] = {
         durable_steps=DurableSteps(
             dbos=('capability__firecrawl_search.web_search', 'capability__firecrawl_search.get_page'),
             temporal=('toolset__firecrawl_search__call_tool',) * 2,
+            prefect=('Call Tool: web_search', 'Call Tool: get_page'),
             requests=('firecrawl.search', 'firecrawl.scrape'),
         ),
     ),
@@ -1658,6 +1830,7 @@ CASES: dict[str, CapabilityCase] = {
             requests=('keenable.search', 'keenable.fetch'),
             dbos=('capability__keenable_search.web_search', 'capability__keenable_search.get_page'),
             temporal=('toolset__keenable_search__call_tool',) * 2,
+            prefect=('Call Tool: web_search', 'Call Tool: get_page'),
         ),
     ),
     'Slack': CapabilityCase(
