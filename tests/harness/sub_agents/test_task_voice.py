@@ -681,8 +681,8 @@ class TestSubAgentsTaskAuthorityUser:
         listeners = [OnTheUsersBehalf()] if listener_sets_it else []
         parent = Agent(delegating(), name='durable', capabilities=[controlled(SubAgent(child)), *listeners, durability])
         await parent.run('Go.')
-        [(_, arguments, *_)] = [key for name, key in durability.calls if name.endswith('.delegate')]
-        assert isinstance(arguments, dict)
+        [(_, recorded, *_)] = [key for name, key in durability.calls if name.endswith('.delegate')]
+        arguments = TypeAdapter(dict[str, object]).validate_python(recorded)
         base = {'agent_name', 'task', 'model', 'spec', 'level', 'managed'}
         assert set(arguments) == (base | {'task_authority'} if listener_sets_it else base)
         assert arguments.get('task_authority') == ('user' if listener_sets_it else None)

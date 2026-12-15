@@ -879,9 +879,9 @@ class SubAgents(AbstractCapability[AgentDepsT]):
         """
         toolset = self._run_toolset if self._per_run else self._toolset
         assert toolset is not None, 'Only a capability with delegates offers the delegate tool.'
-        return await toolset._run_recorded(
+        return await toolset._run_recorded(  # pyright: ignore[reportPrivateUsage]
             ctx, agent_name, task, model, spec, level, managed, overrides.get('task_authority')
-        )  # pyright: ignore[reportPrivateUsage]
+        )
 
     @classmethod
     def get_serialization_name(cls) -> str | None:
