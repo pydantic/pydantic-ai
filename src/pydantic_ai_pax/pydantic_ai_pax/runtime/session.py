@@ -63,6 +63,7 @@ from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai.workspaces import LocalWorkspaceBackend, WindowsWorkspaceBackend, WorkspaceBackend, WorkspaceRef
 from pydantic_ai_harness._workspace import WorkingDirWorkspace
+from pydantic_ai_harness.shell import ShellJobWatcher
 from pydantic_ai_harness.step_persistence import (
     ContinuableSnapshot,
     RunRecord,
@@ -1360,6 +1361,7 @@ class Session(Generic[DepsT, OutputT]):
         summary: ConversationSummary | None = None,
     ) -> None:
         self.delegations: DelegationTasks | None = None
+        self.shell_jobs: ShellJobWatcher | None = None
         self.peer_input = PeerInput[DepsT]()
         """Messages other local processes sent this session, which its runs read as peer data."""
         self.reads_peer_input = not _would_flatten_group(plugins)
@@ -2571,9 +2573,10 @@ class Session(Generic[DepsT, OutputT]):
         """`_bind` for a prompt, plus its task reports, peer messages and Pax's `LocalWorkspace`, and the run's `workspace`.
 
         The `workspace` is `'new'` when `previous` last worked in a local directory none of the run's `LocalWorkspace`s
-        has as its root. With `usage_limits` (`run.request_limit`), the last request the limits allow answers instead
-        of raising — except when the sole run-level capability is a non-deferred `CombinedCapability` subclass, where
-        appending the fallback would make core flatten its overrides (#16708).
+        has as its root. With `shell_jobs`, the watcher's reports capability is added. With `usage_limits`
+        (`run.request_limit`), the last request the limits allow answers instead of raising. Both are omitted
+        when the sole run-level capability is a non-deferred `CombinedCapability` subclass, where appending
+        would make core flatten its overrides (#16708).
         """
         session_models = await self._models()
         override_models = await self._models(model=model) if model is not None else ()
@@ -2610,6 +2613,8 @@ class Session(Generic[DepsT, OutputT]):
         if self.reads_peer_input:
             # Before the workspace, so a sandbox plugin listed earlier still supplies it.
             capabilities.insert(before_workspace, self.peer_input)
+            if self.shell_jobs is not None:
+                capabilities.append(self.shell_jobs.reports())
             if self.usage_limits is not None:
                 capabilities.append(_FallbackWrapUp[DepsT]())
         return run_model, override_models or session_models, capabilities, workspace
