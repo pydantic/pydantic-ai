@@ -33,6 +33,7 @@ from pydantic_ai.models import Model
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.usage import RunUsage
 from pydantic_ai_pax import Session, StreamRenderer, plugins as plugins_module
+from pydantic_ai_pax.builtin_plugins.web.host_session import HostSession, HostSessions
 from pydantic_ai_pax.commands import Command, CommandOptions
 from pydantic_ai_pax.config import api_keys
 from pydantic_ai_pax.plugins import (
@@ -60,6 +61,8 @@ from pydantic_ai_pax.plugins import (
     sign_in,
 )
 from pydantic_ai_pax.plugins.loader import plugin_handles, plugin_summary
+from pydantic_ai_pax.plugins.process_plugins import JoinedSessions, LiveRuntime
+from pydantic_ai_pax.runtime.live_runtimes import LiveRuntimes
 from pydantic_ai_pax.runtime.session import WorkspacelessCapability
 from pydantic_ai_pax.ui.rendering.spinners import Spinner
 from pydantic_ai_pax.ui.rendering.status import StatusSegment
@@ -363,13 +366,18 @@ def test_plugins_all_exports_curated_public_surface() -> None:
         plugins_module.LiveSession,
         plugins_module.LiveSessions,
         plugins_module.TaskCatalog,
+        JoinedSessions,
+        LiveRuntime,
+        LiveRuntimes,
+        HostSession,
+        HostSessions,
     ],
 )
 def test_the_plugin_api_takes_every_argument_by_name(api: type) -> None:
     positional_only = [
         f'{name}({parameter.name})'
-        for name, member in vars(api).items()
-        if inspect.isfunction(member) and not name.startswith('_')
+        for name, member in inspect.getmembers(api, inspect.isfunction)
+        if not name.startswith('_')
         for parameter in inspect.signature(member).parameters.values()
         if parameter.kind is parameter.POSITIONAL_ONLY and parameter.name != 'self'
     ]

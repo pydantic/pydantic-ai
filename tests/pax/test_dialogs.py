@@ -5,6 +5,7 @@ import io
 import re
 import sys
 import threading
+import warnings
 from collections.abc import Callable, Generator, Sequence
 from contextlib import contextmanager
 from functools import partial
@@ -527,6 +528,18 @@ async def test_the_deprecated_runners_global_still_shows_terminal_dialogs() -> N
     finally:
         del dialogs.RUNNERS  # pyright: ignore[reportAttributeAccessIssue]
     assert dialogs.current_runners() is TERMINAL
+
+
+async def test_an_undone_runners_patch_leaves_use_runners_in_charge() -> None:
+    dialogs.RUNNERS = TERMINAL  # pyright: ignore[reportAttributeAccessIssue]  # What undoing an old `RUNNERS` patch leaves.
+    scripted = Script([], [], []).runners
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter('error')
+            with dialogs.use_runners(scripted):
+                assert dialogs.current_runners() is scripted
+    finally:
+        del dialogs.RUNNERS  # pyright: ignore[reportAttributeAccessIssue]
 
 
 async def test_a_declared_menu_is_what_configure_shows(monkeypatch: pytest.MonkeyPatch) -> None:
