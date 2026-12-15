@@ -8,7 +8,7 @@ from collections.abc import Awaitable, Callable, Generator, Iterable, Iterator, 
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import KW_ONLY, dataclass, field, replace
-from typing import Any, ClassVar, Literal, NamedTuple, Protocol, cast, runtime_checkable
+from typing import Any, ClassVar, Literal, NamedTuple, NotRequired, Protocol, cast, runtime_checkable
 
 from opentelemetry.trace import NoOpTracer, get_current_span
 from pydantic import BaseModel, TypeAdapter, ValidationError
@@ -858,7 +858,16 @@ class CarriedLayer(TypedDict):
     max_mode: PermissionMode
     managed_rules: list[PermissionRuleSpec]
     ask_commands: list[str]
+    uncarriable: NotRequired[bool]
+    """Set on the one layer that stands in for a layer that couldn't be carried: a delegation in the unit refuses."""
 
+
+_UNCARRIABLE_RULE = (
+    'A `managed_rules` rule whose `tools` is a predicate, or a metadata match JSON would change, such as one holding '
+    'a tuple, cannot be carried into a durable unit, such as a `SubAgents` delegation: name the tools, or match '
+    'metadata with JSON values.'
+)
+_UNCARRIABLE = CarriedLayer(max_mode='read-only', managed_rules=[], ask_commands=[], uncarriable=True)
 
 _carried: ContextVar[Sequence[CarriedLayer] | None] = ContextVar('_carried_managed_layer', default=None)
 _CARRIED_LAYERS = TypeAdapter(list[CarriedLayer])
@@ -898,7 +907,7 @@ def carrying_managed_layer(layers: Sequence[CarriedLayer] | None) -> Generator[N
 
 @runtime_checkable
 class _Delegates(Protocol):
-    def delegates(self, tool_name: str) -> bool: ...
+    def _delegates_tool(self, tool_name: str) -> bool: ...
 
 
 def _carry_layer(ctx: RunContext[Any], call: ToolCallPart) -> None:
@@ -907,28 +916,40 @@ def _carry_layer(ctx: RunContext[Any], call: ToolCallPart) -> None:
     Set on the call's own context, which a unit receives only when set, so a durable engine records other calls, and
     every call without a layer, as before. A private core field (waiver, #18151).
     """
-    if ctx.durability.active and _delegates(ctx, call) and (layers := managed_layer_specs(ctx)):
+    if not (ctx.durability.active and (delegation := _delegation(ctx, call))):
+        return
+    try:
+        layers = managed_layer_specs(ctx)
+    except UserError:
+        if delegation == 'known':
+            raise
+        # It may not delegate at all, so refuse only if the unit does.
+        layers = [_UNCARRIABLE]
+    if layers:
         set_permission_layers(ctx, _CARRIED_LAYERS.dump_python(layers))
 
 
-def _delegates(ctx: RunContext[Any], call: ToolCallPart) -> bool:
-    """Whether the call may start a delegation: its toolset's own name for the tool, under any renaming wrapper.
+def _delegation(ctx: RunContext[Any], call: ToolCallPart) -> Literal['known', 'possible'] | None:
+    """Whether the call starts a delegation: its toolset's own name for the tool, under any renaming wrapper.
 
-    A tool a `DynamicToolset` provides may be a delegation its factory builds only inside the durable unit, so it
-    counts too: carrying the layer there costs nothing but a predicate rule's refusal.
+    A tool a `DynamicToolset` provides is a possible one: its factory may build a delegation only inside the unit.
     """
     tool: Any = None if ctx.tool_manager is None else (ctx.tool_manager.tools or {}).get(call.tool_name)
     # A call being executed has its tool in the run's manager.
     if tool is None:  # pragma: no cover
-        return False
+        return None
     toolsets: list[object] = []
     tool.toolset.apply(toolsets.append)
     if any(isinstance(toolset, DynamicToolset) for toolset in toolsets):
-        return True
+        return 'possible'
     while (source := getattr(tool, 'source_tool', None)) is not None:
         tool = source
     name: str = getattr(tool, 'original_name', None) or tool.tool_def.name
-    return any(isinstance(toolset, _Delegates) and toolset.delegates(name) for toolset in toolsets)
+    delegates = (
+        isinstance(toolset, _Delegates) and toolset._delegates_tool(name)  # pyright: ignore[reportPrivateUsage]
+        for toolset in toolsets
+    )
+    return 'known' if any(delegates) else None
 
 
 def _rule_spec(rule: PermissionRule[Any]) -> PermissionRuleSpec:
@@ -944,11 +965,7 @@ def _rule_spec(rule: PermissionRule[Any]) -> PermissionRuleSpec:
     else:
         selector = tools if json.loads(json.dumps(tools, default=repr)) == tools else None
     if selector is None:
-        raise UserError(
-            'A `managed_rules` rule whose `tools` is a predicate, or a metadata match JSON would change, such as one '
-            'holding a tuple, cannot be carried into a durable unit, such as a `SubAgents` delegation: name the tools, '
-            'or match metadata with JSON values.'
-        )
+        raise UserError(_UNCARRIABLE_RULE)
     spec = PermissionRuleSpec(verdict=rule.verdict, tools=selector, args=dict(rule.args))
     if rule.command is not None:
         spec['command'] = rule.command
@@ -983,7 +1000,15 @@ def inherited_managed_permissions(ctx: RunContext[AgentDepsT]) -> list[Permissio
             "`temporalize_toolset_func`, the tool's unit has no agent to check it against. Use `TemporalDurability` "
             'on the agent instead, or no managed permissions for that tool.'
         )
-    return [*(_InheritedPermissions[AgentDepsT].from_spec(**layer) for layer in carried or ()), *own]
+    if carried is not None and any(layer.get('uncarriable') for layer in carried):
+        raise UserError(_UNCARRIABLE_RULE)
+    inherited = [
+        _InheritedPermissions[AgentDepsT].from_spec(
+            max_mode=layer['max_mode'], managed_rules=layer['managed_rules'], ask_commands=layer['ask_commands']
+        )
+        for layer in carried or ()
+    ]
+    return [*inherited, *own]
 
 
 def _permissions(capabilities: Iterable[AbstractCapability[AgentDepsT]]) -> Iterator[Permissions[AgentDepsT]]:
