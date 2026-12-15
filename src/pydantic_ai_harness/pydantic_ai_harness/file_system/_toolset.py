@@ -652,12 +652,19 @@ def _with_walk_notice(lines: list[str], walk_cut: bool, hidden_count: int = 0) -
     return '\n'.join(lines) if lines else 'No matches found.'
 
 
-async def missing_parents(scope: _Scope, resolved: str) -> tuple[FileEntry, list[str]]:
+MAX_PARENTS_TO_CREATE = 64
+"""How many missing directories one write with `create_parents` may create, bounding the walk up to an existing one."""
+
+
+async def missing_parents(
+    scope: _Scope, resolved: str, *, limit: int = MAX_PARENTS_TO_CREATE
+) -> tuple[FileEntry | None, list[str]]:
     """The nearest existing ancestor of `resolved`, and the missing directories below it, innermost first.
 
     The one walk deciding which directories `create_parents` makes, both for creating them and for what
     `Permissions` asks about, which it reaches through `parents_to_create` and
-    `FileSystemToolset._parents_to_create`.
+    `FileSystemToolset._parents_to_create`. It stops once `limit` directories are missing, with `None` for the
+    ancestor, so a deeply nested path costs at most `limit` lookups.
     """
     missing: list[str] = []
     current = scope.paths.dirname(resolved)
@@ -666,6 +673,8 @@ async def missing_parents(scope: _Scope, resolved: str) -> tuple[FileEntry, list
             return await scope.workspace.stat(current), missing
         except (FileNotFoundError, NotADirectoryError):
             missing.append(current)
+            if len(missing) >= limit:
+                return None, missing
             # A root is its own parent, and may be missing too, such as a Windows drive that went away.
             if (parent := scope.paths.dirname(current)) == current:
                 raise FileNotFoundError(
@@ -1368,7 +1377,7 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
         """
         parent = scope.paths.dirname(resolved)
         entry, missing = await missing_parents(scope, resolved)
-        if not entry.is_dir:
+        if entry is not None and not entry.is_dir:
             raise ModelRetry(f'Path {path!r} has a parent that is not a directory.')
         if not missing:
             return None
@@ -1376,6 +1385,11 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
             parent_rel = scope.relative(parent, scope.bounds.root)
             raise FileNotFoundError(
                 f"Parent directory '{parent_rel}' does not exist. Create the parent directory first."
+            )
+        if entry is None:
+            raise ModelRetry(
+                f'Path {path!r} would create more than {MAX_PARENTS_TO_CREATE} missing parent directories. '
+                'Create fewer at once.'
             )
         for directory in missing:
             await self._safe_resolve(scope, directory, write=True)

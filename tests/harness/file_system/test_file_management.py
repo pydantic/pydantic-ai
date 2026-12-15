@@ -35,6 +35,7 @@ from pydantic_ai_harness.file_system import (
     FileSystem,
     FileSystemToolset,
 )
+from pydantic_ai_harness.file_system._toolset import MAX_PARENTS_TO_CREATE
 
 from .._tool_calls import call_tool, call_tools
 
@@ -613,6 +614,26 @@ class TestCreateParents:
         with pytest.raises(ModelRetry, match='No parent directory of the path exists'):
             await _toolset(root, create_parents=True).write_file('out/new.txt', 'x\n', workspace=Vanished(root))
         assert not (root / 'out').exists()
+
+    async def test_a_deeply_nested_path_stops_the_parent_walk(self, root: Path) -> None:
+        stats: list[str] = []
+
+        class Counting(LocalWorkspaceBackend):
+            async def stat(self, path: str) -> FileEntry:
+                stats.append(path)
+                return await super().stat(path)
+
+        deep = '/'.join(['d'] * 500) + '/new.txt'
+        with pytest.raises(ModelRetry, match=f'more than {MAX_PARENTS_TO_CREATE} missing parent directories'):
+            await _toolset(root, create_parents=True).write_file(deep, 'x\n', workspace=Counting(root))
+        assert len(stats) <= MAX_PARENTS_TO_CREATE + 2
+        assert not (root / 'd').exists()
+
+        # Without `create_parents` the walk is bounded the same way, and the missing parent is refused.
+        stats.clear()
+        with pytest.raises(ModelRetry, match='does not exist'):
+            await _toolset(root).write_file(deep, 'x\n', workspace=Counting(root))
+        assert len(stats) <= MAX_PARENTS_TO_CREATE + 2
 
     @pytest.mark.parametrize(
         ('path', 'message', 'created'),
