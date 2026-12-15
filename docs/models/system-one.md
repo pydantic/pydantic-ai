@@ -6,6 +6,8 @@ description: "Run Pydantic AI agents on any decision model behind the /v1/system
 
 A [decision model](decision.md) answers typed questions about a text, each with a probability or a distribution over the options, rather than writing text: the fast, one-look "System 1" judgement, next to a language model's step-by-step "System 2" reasoning. TypeSafe's Jev answers these questions over a `POST /v1/systemone` API, and other decision models are available over the same API, such as [Contrastive Language Models](https://huggingface.co/Contrastive-LM/CLM-v0.1-8B) (CLM) and [Laya](https://huggingface.co/convaiinnovations/laya), and [Ollama](#ollama) runs decision models locally over it.
 
+[Drex](https://console.nace.ai/docs/integrations/pydantic-ai) from Nace is a hosted decision model on this API. Set `SYSTEM_ONE_BASE_URL` to `https://console.nace.ai/v1` and `SYSTEM_ONE_API_KEY` to a Nace API key, then use `system-one:drex-latest`. `SystemOneModel` sends it text only.
+
 [`SystemOneModel`][pydantic_ai.models.system_one.SystemOneModel] is the Pydantic AI model class for any decision model behind this API, and a subclass of [`DecisionModel`][pydantic_ai.models.decision.DecisionModel], like [`TypeSafeModel`](typesafe.md). An agent built for one runs on the other by changing the model. All it needs is the API's URL, and its key if it has one.
 
 As with every model in Pydantic AI, the work is split in two:
@@ -55,12 +57,6 @@ print(result.output)
 ```
 
 Nimble picks one label in one request, and reports how sure it is of each in [`provider_details`](decision.md#confidence-and-thresholds).
-
-## Nace Drex {#nace-drex}
-
-[Drex](https://console.nace.ai/docs/drex/quickstart) decision models use the same API. Set `SYSTEM_ONE_BASE_URL` to `https://console.nace.ai/v1` and `SYSTEM_ONE_API_KEY` to your Nace API key, then use `system-one:drex-max-v1.1` or `system-one:drex-v2.0` in the example above. With an explicit [`SystemOneProvider`][pydantic_ai.providers.system_one.SystemOneProvider], pass the same URL and key as `base_url` and `api_key`; this provider does not read `NACE_API_KEY` automatically.
-
-For Drex, set the [profile](#limits) fields `decision_max_choice_options` and `decision_max_score_levels` to `255`, and `decision_requires_instructions` to `False`. Configure the agent's `extra_headers` model setting to send the `X-Nace-Legend` header with the value `object`, so score answers use the object-shaped [legend](https://console.nace.ai/docs/drex/guides/reading-answers#legend-as-an-array-or-an-object) that `SystemOneModel` expects. See the [Drex limits](https://console.nace.ai/docs/drex/reference/limits) for request and token limits. `SystemOneModel` currently accepts text only, including when the selected Drex model supports images through Nace's API.
 
 ## Configuration
 
