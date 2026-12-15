@@ -3,6 +3,7 @@
 import asyncio
 from collections.abc import AsyncIterator, Callable
 from pathlib import Path
+from unittest.mock import Mock
 
 import anyio
 import pytest
@@ -126,3 +127,15 @@ def test_releasing_memory_does_nothing_where_it_cannot(
     monkeypatch.setattr(memory.sys, 'platform', platform)
     memory.release_freed_memory()
     assert loaded == expected_loads
+
+
+@pytest.mark.parametrize(('platform', 'started'), [('linux', True), ('darwin', False)])
+def test_releasing_memory_soon_starts_a_thread_only_on_linux(
+    platform: str, started: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Not a VCR test: it pins which platforms start a local trimming thread, which no model request shows."""
+    thread = Mock()
+    monkeypatch.setattr(memory.threading, 'Thread', thread)
+    monkeypatch.setattr(memory.sys, 'platform', platform)
+    memory.release_freed_memory_soon()
+    assert thread.return_value.start.called is started

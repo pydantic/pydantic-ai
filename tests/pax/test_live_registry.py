@@ -201,7 +201,12 @@ async def test_large_hello_is_bounded_and_oversize_is_visible(private_runtime: P
         (b'', ValueError, 'Invalid control frame'),
         (b'{}', ValueError, 'Invalid control frame'),
         (b'{}\n', ControlProtocolError, 'Invalid control frame'),
-        (b'{"op":"hello","protocol":1}\n', ControlProtocolError, 'Unexpected hello request reply'),
+        (b'{"op":"hello","protocol":1}\n', ControlProtocolError, 'Unexpected hello reply'),
+        (
+            b'{"op":"send_reply","delivered":"started","status":"idle"}\n',
+            ControlProtocolError,
+            'Unexpected send_reply reply',
+        ),
         (b'{"op":"error","error":"unsupported","message":"no"}\n', ControlProtocolError, 'no'),
     ],
 )
