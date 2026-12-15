@@ -34,6 +34,7 @@ from pydantic_ai.capabilities import (
     AbstractCapability,
     BatchModelRequests,
     CombinedCapability,
+    DurableTraits,
     FileUnderstanding,
     Instrumentation,
     ModelFallback,
@@ -63,6 +64,7 @@ from pydantic_ai.durable_exec._operation import CapabilityOperationId, DurableOp
 from pydantic_ai.durable_exec._operation_backend import CallableOperationBackend, in_durable_unit
 from pydantic_ai.durable_exec._operation_names import JournalOperationNamer
 from pydantic_ai.durable_exec._toolset import ToolConfig
+from pydantic_ai.durable_exec._workspace import RejectWorkspaceInContainer
 from pydantic_ai.exceptions import ModelAPIError, ModelRetry, UserError
 from pydantic_ai.messages import (
     CapabilityEvent,
@@ -91,6 +93,7 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.tools import RunContext, Tool, ToolDefinition
 from pydantic_ai.toolsets import AbstractToolset, CombinedToolset, DynamicToolset, FunctionToolset
+from pydantic_ai.ui._adapter import _DefaultUIVisibility  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai.usage import RequestUsage, RunUsage
 
 from ..batch_utils import FAST_BATCH_SETTINGS
@@ -2456,9 +2459,20 @@ def test_decorated_capability_requires_explicit_stable_id() -> None:
         Agent(TestModel(), name='missing_id', capabilities=[MissingId(), RecordingDurability()])
 
 
+def test_capabilities_added_to_runs_internally_are_safe_at_runtime() -> None:
+    """The wrapper agents' workspace refusal and a UI adapter's default visibility can be added to a run inside one.
+
+    Not a VCR test: it inspects the capabilities' declarations directly, with no provider exchange to record.
+    """
+    refusal = RejectWorkspaceInContainer[None](spec=RecordingDurability.engine_spec, capability='RecordingDurability')
+    assert refusal.durable_traits().safe_at_runtime
+    assert _DefaultUIVisibility[None]('public').durable_traits().safe_at_runtime
+
+
 def test_capability_can_opt_its_id_less_instances_out_of_binding() -> None:
     class OptionalId(AbstractCapability[Any]):
-        _durable_operations_need_id = False
+        def durable_traits(self) -> DurableTraits:
+            return DurableTraits(operations_need_id=False)
 
         @durable_operation('operation')
         async def operation(self, ctx: RunContext[Any]) -> None:

@@ -105,7 +105,7 @@ SPECIALIST_CHECKS: tuple[SpecialistCheck, ...] = (
             r'pydantic_ai_slim/pydantic_ai/ui/.*'
             r'|src/pydantic_ai_pax/(web-ui/.*|pydantic_ai_pax/builtin_plugins/web/.*|pydantic_ai_pax/cli/(web|acp)\.py'
             r'|pydantic_ai_pax/runtime/live_registry\.py'
-            r'|clai2_web_README\.md|scripts/check_web_assets\.py)'
+            r'|WEB_UI\.md|scripts/check_web_assets\.py)'
             r'|docs/(ui/.*|input\.md|web\.md|harness/pax\.md)'
             r'|tests/(test_vercel_ai|test_ag_ui|test_ui|test_ui_web)\.py|tests/pax/(test_web[^/]*\.py|browser/.*)'
         ),
@@ -144,7 +144,7 @@ SPECIALIST_CHECKS: tuple[SpecialistCheck, ...] = (
         security_rubric=False,
         paths=re.compile(
             r'tests/.*|(.*/)?(pyproject\.toml|uv\.lock|package-lock\.json)'
-            r'|\.github/scripts/[^/]*\.lock|\.github/aw/actions-lock\.json'
+            r'|\.github/scripts/[^/]*\.lock|\.github/aw/actions-lock\.json|\.github/workflows/actions\.lock'
         ),
     ),
 )

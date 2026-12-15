@@ -11,6 +11,8 @@ from typing import TypeVar
 
 from pgtask import JSONValue, Task, get_current_task
 
+from .._durable import scoped_step_name
+
 ENGINE_NAME = 'pgtask'
 
 # pgtask suspends a sleeping task by raising this from `Task.sleep_for`, but neither exports it nor declares it in its
@@ -55,10 +57,10 @@ class TaskSteps:
     run_counts: Counter[str]
     patch_answers: PatchAnswers
 
-    async def step(self, name: str, operation: Callable[[], Awaitable[StepT]]) -> StepT:
+    async def step(self, name: str, operation: Callable[[], Awaitable[StepT]], *, scoped: bool = True) -> StepT:
         # Step names are built from the agent, toolset, and tool names, which can hold characters
         # pgtask rejects (the agent's own toolset has the id `<agent>`).
-        name, occurrence = self._occurrence(name)
+        name, occurrence = self._occurrence(name, scoped)
         return await self.task.step(name, operation, occurrence=occurrence)
 
     async def sleep_for(self, name: str, seconds: float) -> None:
@@ -80,8 +82,8 @@ class TaskSteps:
         self.run_counts[agent_name] += 1
         return f'{self.task.id}:{agent_name}:{index}'
 
-    def _occurrence(self, name: str) -> tuple[str, int]:
-        name = _UNSUPPORTED_STEP_NAME_CHAR.sub('_', name)
+    def _occurrence(self, name: str, scoped: bool = True) -> tuple[str, int]:
+        name = _UNSUPPORTED_STEP_NAME_CHAR.sub('_', scoped_step_name(name) if scoped else name)
         occurrence = self.occurrences[name]
         self.occurrences[name] += 1
         return name, occurrence

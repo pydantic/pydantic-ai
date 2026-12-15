@@ -22,6 +22,7 @@ from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.durable_exec._patches import replay_patched
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai_harness.guardrails import GuardrailResult, InputGuardrail
 from pydantic_ai_harness.pgtask import PGTaskDurability
 
 from ._task import PGTaskDatabase, checkpoints, run_in_task
@@ -205,3 +206,32 @@ async def test_the_patch_applies_outside_a_task() -> None:
     capability = _AsksReplayPatch()
     assert (await _agent(capability).run('go')).output == 'done'
     assert capability.answers == [True]
+
+
+async def test_the_marker_is_recorded_outside_the_unit_that_asked(pgtask_db: PGTaskDatabase) -> None:
+    """A concurrent unit that asks first records the marker under the patch's own name, not its unit's.
+
+    Each unit scopes its step names, so a marker named after the asking unit would be one only that unit finds on
+    the retry, and another unit asking first there would record a second, contradicting answer.
+    """
+    answers: list[bool] = []
+
+    async def ask(ctx: RunContext[None], prompt: str) -> GuardrailResult:
+        answers.append(await replay_patched(ctx, PATCH_ID))
+        return GuardrailResult.allow()
+
+    agent = Agent(
+        FunctionModel(_CountingModel().respond, model_name='fn'),
+        name='patched',
+        deps_type=type(None),
+        capabilities=[InputGuardrail(guard=ask, parallel=True, id='guard'), PGTaskDurability()],
+    )
+
+    async def body(attempt: int) -> None:
+        assert (await agent.run('go')).output == 'done'
+
+    task_id = await run_in_task(pgtask_db, body, attempts=2)
+
+    assert answers == [True, True]
+    stored = await checkpoints(pgtask_db, task_id)
+    assert [key for key in stored if key[0].startswith('pydantic_ai:patch:')] == [MARKER]

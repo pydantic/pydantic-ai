@@ -11,18 +11,25 @@ except ImportError as _import_error:
     ) from _import_error
 
 import asyncio
-from collections.abc import Mapping
+from collections.abc import Hashable, Mapping
 from dataclasses import dataclass
 from functools import partial
 from typing import Any, ClassVar, Literal
 
 from pydantic_ai.agent import EventStreamHandler, ParallelExecutionMode
 from pydantic_ai.capabilities import WrapRunHandler
-from pydantic_ai.durable_exec import BaseDurabilityCapability, DurabilityEngineSpec, conversation_id_from_run_id
+from pydantic_ai.durable_exec import (
+    BaseDurabilityCapability,
+    DurabilityEngineSpec,
+    UnitRunner,
+    conversation_id_from_run_id,
+)
 from pydantic_ai.models import Model
 from pydantic_ai.run import AgentRunResult
 from pydantic_ai.tools import AgentDepsT, RunContext
+from pydantic_ai_harness._durable import run_in_unit_scope
 
+from .._replay_divergence import ReplayDivergenceError
 from ._context import ENGINE_NAME, PatchAnswers, RecordingFailed, TaskSteps, TaskSuspended, current_task_steps
 from ._external_events import PGTaskExternalEventWaiter
 from ._operation_backend import PGTaskCodec, PGTaskOperationBackend
@@ -47,7 +54,8 @@ async def _record_patch_answer(steps: TaskSteps, patch_id: str) -> bool:
     async def decide() -> bool:
         return steps.task.attempt == 1
 
-    return await steps.step(f'pydantic_ai:patch:{patch_id}', decide)
+    # Unscoped: the first asker may be in any concurrent unit, and every unit must find the same marker.
+    return await steps.step(f'pydantic_ai:patch:{patch_id}', decide, scoped=False)
 
 
 def _settle_patch_answer(answers: PatchAnswers, patch_id: str, recording: asyncio.Task[bool]) -> None:
@@ -101,9 +109,11 @@ class PGTaskDurability(BaseDurabilityCapability[AgentDepsT]):
         replays_orchestrator_code=True,
         # Steps are numbered as they start, and a durable sleep, like a model error's `retry_after` wait,
         # suspends the task by ending the run.
-        _steps_identified_by_start_order=True,
+        steps_identified_by_start_order=True,
         # A signal wait or a durable sleep raises `TaskSuspended`, which ends the run until pgtask wakes the task.
         _suspends_by_ending_run=True,
+        # A replayed tool step whose arguments differ from the recorded call's fails the run.
+        nondeterminism_error_types=(ReplayDivergenceError,),
     )
     # pgtask has no non-retryable error type, so a serialization failure retries until `max_attempts` runs out.
 
@@ -162,6 +172,21 @@ class PGTaskDurability(BaseDurabilityCapability[AgentDepsT]):
             answer = answers[patch_id] = asyncio.ensure_future(_record_patch_answer(steps, patch_id))
             answer.add_done_callback(partial(_settle_patch_answer, answers, patch_id))
         return await asyncio.shield(answer)
+
+    async def can_scope_concurrent_units(self, ctx: RunContext[AgentDepsT]) -> bool:
+        return True
+
+    def isolates_tool_calls(self, ctx: RunContext[AgentDepsT]) -> bool:
+        return self.in_durable_context
+
+    def _run_scope(self, ctx: RunContext[AgentDepsT]) -> Hashable:
+        # Tasks can each run a run with the same explicit ID.
+        steps = current_task_steps()
+        return (steps.task.id if steps is not None else None, ctx.run_id)
+
+    async def dispatch_concurrent_unit(self, ctx: RunContext[AgentDepsT], key: str) -> UnitRunner | None:
+        """Scope the steps the unit uses under `key`, so they're numbered apart from other concurrent work's."""
+        return partial(run_in_unit_scope, key) if self.in_durable_context else None
 
     def get_default_run_id(self) -> str | None:
         steps = current_task_steps()

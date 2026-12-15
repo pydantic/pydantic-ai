@@ -32,8 +32,10 @@ if TYPE_CHECKING:
 
 KEY_NAME = 'BOXD_API_KEY'
 
-SECRET_PREFIX = 'CLAI_GITHUB_'
+SECRET_PREFIX = 'PAX_GITHUB_'
 """How `delete` tells Pax's GitHub secrets from the user's others."""
+FORMER_SECRET_PREFIX = 'CLAI_GITHUB_'
+"""`SECRET_PREFIX` of secrets made before the `pax` name, which `delete` cleans up too."""
 
 _SCOPE = 'private-unattached'
 
@@ -89,13 +91,16 @@ class BoxdProvider:
                 await client.machines.update_spec(machine.id, {'env': {'GH_TOKEN': stand_in}})
         except BaseException:
             with anyio.CancelScope(shield=True):
+                # The secret, which holds the token, first, so it goes even if deleting the machine fails.
                 try:
-                    if backend is not None and backend.ref is not None:
-                        await self.delete(backend.ref)
-                    elif secret is not None:
+                    if secret is not None:
                         await client.secrets.delete(secret, scope=_SCOPE)
                 finally:
-                    await client.close()
+                    try:
+                        if backend is not None and backend.ref is not None:
+                            await self.delete(backend.ref)
+                    finally:
+                        await client.close()
             raise
         return WorkspaceRef(provider=self.name, id=machine.id), backend
 
@@ -143,7 +148,11 @@ class BoxdProvider:
             # timer. Another `/workspace boxd` caught between making its secret and its machine fails, as boxd
             # refuses a machine naming a missing secret.
             for secret in await client.secrets.list():
-                if secret.name.startswith(SECRET_PREFIX) and secret.scope == _SCOPE and secret.bound_machines == 0:
+                if (
+                    secret.name.startswith((SECRET_PREFIX, FORMER_SECRET_PREFIX))
+                    and secret.scope == _SCOPE
+                    and secret.bound_machines == 0
+                ):
                     await client.secrets.delete(secret.name, scope=_SCOPE)
         finally:
             await client.close()
