@@ -108,6 +108,11 @@ class _UserDefinition(AbstractCapability[object]):
     def __post_init__(self) -> None:
         self._kept = KeptParts([self.part], key=lambda part: part.agent_name)
 
+    @classmethod
+    def get_serialization_name(cls) -> str | None:
+        """Not spec-serializable: `SubAgents` attaches it to the agent it builds from a user-level disk definition."""
+        return None
+
     async def for_run(self, ctx: RunContext[object]) -> _UserDefinition:
         """A copy of its own for each run, since one disk agent serves every delegation to it."""
         return _UserDefinition(self.part)
