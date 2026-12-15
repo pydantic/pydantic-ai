@@ -227,6 +227,7 @@ async def test_parallel_children_tool_call_budgets_start_after_the_delegations_i
     handle = await DBOS.fork_workflow_async(workflow_id, len(steps))
     recovered = await handle.get_result(polling_interval_sec=0.01)
     assert recovered.count('worked') == 2
+    assert works == ['work', 'work'], 'recovery ran the children again'
 
 
 async def test_parent_deny_unanswered_reaches_a_durable_child_in_the_workflow(dbos: DBOS) -> None:
