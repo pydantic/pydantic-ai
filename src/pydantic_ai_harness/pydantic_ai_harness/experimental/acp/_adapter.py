@@ -914,10 +914,10 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
         _add_interrupted_pass_usage(usage, captured, history)
         if not isinstance(exc, ContentFilterError):
             return _committable_history(captured, turn.started)
-        # The model received the prompt and its tools ran, so nothing is trimmed from the front. Only a
-        # refused response this pass produced is dropped: the graph appends it before raising, while
-        # `RaiseContentFilterError` and a raise before the request is built leave `captured` ending in a
-        # request or in an earlier turn's response.
+        # The prompt is committed even when the raise came before the request was built, and the tools that
+        # ran stay, so nothing is trimmed from the front. Only a refused response this pass produced is
+        # dropped: the graph appends it before raising, while `RaiseContentFilterError` and a raise before
+        # the request is built leave `captured` ending in a request or in an earlier turn's response.
         last = captured[-1]
         earlier_runs = {message.run_id for message in history}
         refused = isinstance(last, ModelResponse) and last.finish_reason == 'content_filter'
