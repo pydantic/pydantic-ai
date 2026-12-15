@@ -29,6 +29,7 @@ import importlib.util
 import tempfile
 import warnings
 from collections.abc import Callable
+from dataclasses import replace
 from functools import cache
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -192,6 +193,10 @@ def _mcp_steps(toolset_id: str, *, instructions: bool = True) -> DurableSteps:
 def _hosted_calls(cls: Callable[..., AbstractCapability[None]], tool: str) -> Calls:
     """A call to the hosted stand-in's one tool, under the name `cls` gives it."""
     return Calls(((tool, {}),), build=lambda _: [cls(client=hosted_server())])
+
+
+COMPACTED_SIZE_STEP = 'DBOS.patch-pydantic_ai:compacted_size'
+"""The marker DBOS records the first time a run compacts into a request: see `COMPACTED_SIZE_PATCH`."""
 
 
 def _workspace_steps(calls: int) -> tuple[str, ...]:
@@ -1025,7 +1030,7 @@ CASES: dict[str, CapabilityCase] = {
         build=lambda _: ClearToolResults(keep_pairs=1),
         calls=CALLS['ClearToolResults'],
         moves_cache_prefix=COMPACTION_REWRITES_HISTORY,
-        durable_steps=ECHO_STEPS,
+        durable_steps=replace(ECHO_STEPS, dbos=(COMPACTED_SIZE_STEP,)),
     ),
     'DenyUnanswered': CapabilityCase(Anonymous('a second instance would deny what the first already denied')),
     'DeduplicateFileReads': CapabilityCase(
@@ -1034,7 +1039,7 @@ CASES: dict[str, CapabilityCase] = {
         calls=CALLS['DeduplicateFileReads'],
         moves_cache_prefix=COMPACTION_REWRITES_HISTORY,
         durable_steps=DurableSteps(
-            dbos=_workspace_steps(8),
+            dbos=(*_workspace_steps(8), COMPACTED_SIZE_STEP),
             temporal=('capability__workspace__call', *('toolset__file_system__call_tool',) * 2),
             prefect=('Capability: workspace.call', 'Call Tool: read_file', 'Call Tool: read_file'),
         ),
