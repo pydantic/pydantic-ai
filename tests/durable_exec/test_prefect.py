@@ -7967,3 +7967,64 @@ async def test_prefect_durability_activation_hooks_fire_at_the_same_points_when_
     points = ['audit: activate', 'ledger: activate', 'ledger: deactivate', 'audit: deactivate']
     assert _activation_hook_calls == points * 2
     assert _activation_executions == ['audit: set_up', 'ledger: set_up', 'ledger: tear_down', 'audit: tear_down']
+
+
+@pytest.mark.moves_cache_prefix(reason='a loaded capability that leaves mid-run takes its tools out of the request')
+async def test_prefect_per_step_drop_deactivates_at_the_same_step_when_the_flow_retries_after_it() -> None:
+    """A capability a per-step factory drops is deactivated once per execution, at the step that drops it.
+
+    The flow fails after the drop, in the tool call of the step that dropped the capability. Its retry takes the
+    recorded tasks from the cache and runs the hooks again, in flow code, at the same steps.
+    """
+    hook_calls: list[str] = []
+
+    @dataclass
+    class Dropped(AbstractCapability[None]):
+        async def on_activate(self, ctx: RunContext[None]) -> None:
+            hook_calls.append(f'activate at step {ctx.run_step}')
+
+        async def on_deactivate(self, ctx: RunContext[None]) -> None:
+            hook_calls.append(f'deactivate at step {ctx.run_step}')
+
+    dropped = Dropped(id='ledger', description='Loaded by the model.', defer_loading=True)
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'ledger'})])
+        if len(messages) == 3:
+            return ModelResponse(parts=[ToolCallPart('checkpoint', {})])
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent: Agent[None, str] = Agent(
+        FunctionModel(model_fn),
+        name='prefect_per_step_drop_agent',
+        deps_type=type(None),
+        capabilities=[
+            DynamicCapability(lambda ctx: dropped if ctx.run_step <= 1 else None, per_run_step=True, id='per_step'),
+            PrefectDurability(),
+        ],
+    )
+    attempts = 0
+
+    @agent.tool_plain
+    def checkpoint() -> str:
+        if attempts == 1:
+            raise RuntimeError('crashed after the drop')
+        return 'saved'
+
+    executions: list[list[str]] = []
+
+    @flow(retries=1, name='test_prefect_per_step_drop_retry')
+    async def run_flow() -> str:
+        nonlocal attempts
+        attempts += 1
+        hook_calls.clear()
+        try:
+            return (await agent.run('hi')).output
+        finally:
+            executions.append(list(hook_calls))
+
+    assert await run_flow() == 'done'
+
+    assert attempts == 2
+    assert executions == [['activate at step 1', 'deactivate at step 2']] * 2
