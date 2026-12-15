@@ -4473,9 +4473,9 @@ build that predates it ignores it.
   may use it.
 - **Turning it off**: `/computer-use off` removes the `computer` tool from the next turn. The sandbox
   keeps running until `/workspace delete`.
-- **Permissions**: the model gets the `computer` tool only under `/permissions full`, since the screen can
-  change anything. Under another mode it is told the desktop needs `/permissions full`, and `/computer-use` says so too.
-  Leaving `full` while a turn runs keeps the tool declared for that turn but refuses its calls.
+- **Permissions**: the `computer` tool works only under `/permissions full`, since the screen can change
+  anything. Under another mode the tool stays declared, so the prompt cache holds, but its calls are refused; the
+  model is told the desktop needs `/permissions full`, and `/computer-use` says so too.
 - `local smol` needs `smolmachines` for a desktop (`pydantic-ai-pax[local]`, on macOS Apple silicon
   or Linux), so not on Windows. `opensandbox` has no desktop.
 
