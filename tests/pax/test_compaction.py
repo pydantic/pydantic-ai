@@ -470,7 +470,7 @@ STRATEGY_TAGS = {
 @pytest.mark.parametrize(
     ('strategy', 'switched'), [('summarization', 'reset'), ('sliding_window', 'reset'), ('reset', 'summarization')]
 )
-def test_strategies_older_builds_lack_are_tagged(strategy: str, switched: str) -> None:
+def test_only_reset_is_tagged_for_older_builds(strategy: str, switched: str) -> None:
     """A build without `reset` drops it and summarizes; `sliding_window` is saved as `truncation`, which every build reads."""
     host = PluginHost[None](name='compaction', console=Console(file=io.StringIO()), settings={'strategy': strategy})
     CompactionPlugin.from_host(host)
@@ -484,7 +484,7 @@ def test_strategies_older_builds_lack_are_tagged(strategy: str, switched: str) -
 
 
 def test_truncation_loads_as_sliding_window() -> None:
-    """`truncation`, the strategy's name before #16764, loads as `sliding_window` and saves back as `truncation`.
+    """`truncation`, the strategy's earlier name, loads as `sliding_window` and saves back as `truncation`.
 
     Local settings validation: no model request, so no VCR.
     """

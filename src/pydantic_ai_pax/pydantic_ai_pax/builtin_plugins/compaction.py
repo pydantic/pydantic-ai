@@ -109,7 +109,7 @@ class CompactionSettings(BaseModel):
     @field_validator('strategy', mode='before')
     @classmethod
     def renamed_strategy(cls, value: object) -> object:
-        """Read `truncation`, the name before #16764, as `sliding_window`."""
+        """Read `truncation`, its earlier name, as `sliding_window`."""
         return 'sliding_window' if value == 'truncation' else value
 
     @field_serializer('strategy')
