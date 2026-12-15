@@ -21,7 +21,7 @@ from pydantic_ai.messages import (
     ModelSource,
     UserPromptPart,
 )
-from pydantic_ai_harness.guardrails._capability import InputBlocked
+from pydantic_ai_harness.guardrails._capability import GuardedInputRefusal
 
 if TYPE_CHECKING:
     from pydantic_ai._instructions import AgentInstructions
@@ -203,7 +203,7 @@ class DelegatedTask(AbstractCapability[Any]):
         except SkipModelRequest as skip:
             # An input guardrail, which sits innermost, blocked this request: it is already in history, and loses its
             # task now, however the run is driven, as a streamed run can end on the refusal without another node.
-            if isinstance(skip, InputBlocked):
+            if isinstance(skip, GuardedInputRefusal):
                 # The marker is recorded on the refusal here, so only a sub-agent's run carries it in history.
                 skip.response.metadata = {**(skip.response.metadata or {}), _INPUT_BLOCKED_KEY: 'blocked'}
                 request = ctx.messages[-1]

@@ -70,7 +70,7 @@ if TYPE_CHECKING:
     from pydantic_ai_harness.sub_agents._parent_message import ParentMessagePart
 
 
-class InputBlocked(SkipModelRequest):
+class GuardedInputRefusal(SkipModelRequest):
     """The `SkipModelRequest` an `InputGuardrail` raises to end a run with its refusal of a blocked prompt.
 
     It is the refusal's own type, so a capability around the guard can tell it from any other skip, and record that it
@@ -522,7 +522,7 @@ class InputGuardrail(AbstractCapability[AgentDepsT]):
             case 'block':
                 message = verdict.message or _DEFAULT_INPUT_BLOCK_MESSAGE
                 trace_block(ctx, direction='input', message=message)
-                raise InputBlocked(ModelResponse(parts=[TextPart(content=message)]))
+                raise GuardedInputRefusal(ModelResponse(parts=[TextPart(content=message)]))
             case _:  # pragma: no cover - assert_never exhaustiveness guard
                 assert_never(verdict.action)
 
