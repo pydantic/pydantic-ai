@@ -569,7 +569,15 @@ async def test_a_clone_whose_deletion_fails_does_not_block_the_next_workspace(
         (path / '.git' / 'HEAD').unlink()
         raise PermissionError('in use')
 
+    def open_on_windows(self: Path, target: Path) -> NoReturn:
+        raise PermissionError('in use')
+
     workspaces = workspaces_in(directory, clones=WorktreeKind(repo=repository.as_uri()))
+    with monkeypatch.context() as patched:
+        patched.setattr(Path, 'rename', open_on_windows)
+        await workspaces.destroy((await workspaces.create(kind='clones')).id)
+    [clone] = clones(directory)
+    assert (clone / '.git' / 'HEAD').exists(), 'a clone that cannot be moved aside stays whole'
     monkeypatch.setattr(backend, 'remove_checkout', interrupted)
     await workspaces.destroy((await workspaces.create(kind='clones')).id)
     assert (await workspaces.create(kind='clones')).path.is_dir()
