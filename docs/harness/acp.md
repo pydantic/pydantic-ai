@@ -137,7 +137,7 @@ The factory runs once per session with the client's `ACPSession` setup (its `cwd
 
 Use `capabilities` for session behavior so hooks, instructions, ordering constraints, and capability event ownership are preserved. Keep `toolsets` for bare toolsets such as MCP servers. Session capabilities and toolsets are added to the agent's own configuration.
 
-To access native ACP v2 session fields (`ACPv2Session`, including `ACPv2Client` and v2 `mcp_servers`) alongside a v1 `session_config`, pass `v2_session_config` to `run_acp_stdio` / `run_acp_stdio_sync` or `create_acp_router`:
+Without it, v2 sessions get `session_config` through the bridge. To read native ACP v2 session fields (`ACPv2Session`, with its `ACPv2Client` and v2 `mcp_servers`, including entries the bridge rejects), pass `v2_session_config` to `run_acp_stdio` / `run_acp_stdio_sync` or `create_acp_router`:
 
 ```python
 from pydantic_ai import Agent
@@ -154,14 +154,18 @@ from pydantic_ai_harness.shell import Shell
 agent = Agent('{{ anthropic:medium }}')
 
 
-def session_config(session: ACPSession) -> ACPSessionConfig[None]:
-    workspace = LocalWorkspaceBackend(session.cwd)
+def config_for(cwd: str) -> ACPSessionConfig[None]:
+    workspace = LocalWorkspaceBackend(cwd)
     return ACPSessionConfig(deps=None, capabilities=[FileSystem[None](), Shell[None]()], workspace=workspace)
+
+
+def session_config(session: ACPSession) -> ACPSessionConfig[None]:
+    return config_for(session.cwd)
 
 
 def v2_session_config(session: ACPv2Session) -> ACPSessionConfig[None]:
-    workspace = LocalWorkspaceBackend(session.cwd)
-    return ACPSessionConfig(deps=None, capabilities=[FileSystem[None](), Shell[None]()], workspace=workspace)
+    # `session.client` is the native `ACPv2Client` and `session.mcp_servers` the unbridged v2 list.
+    return config_for(session.cwd)
 
 
 router = create_acp_router(agent, session_config=session_config, v2_session_config=v2_session_config)
