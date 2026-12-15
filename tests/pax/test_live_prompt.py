@@ -444,29 +444,35 @@ async def test_clipboard_images_are_read_off_the_event_loop(monkeypatch: pytest.
         assert live.images.resolve(sent) == ('ab', [image])
 
 
+def _slow_clipboard(monkeypatch: pytest.MonkeyPatch, image: BinaryContent) -> ThreadEvent:
+    """Make the clipboard read wait for the returned event."""
+    release = ThreadEvent()
+
+    def slow() -> list[BinaryContent]:
+        assert release.wait(READINESS_WAIT_TIMEOUT), 'the event loop waited for the clipboard'
+        return [image]
+
+    monkeypatch.setattr('pydantic_ai_pax.ui.prompt.live_prompt.clipboard_images', slow)
+    return release
+
+
 @pytest.mark.parametrize('key', ['ctrl-c', 'escape'])
 async def test_interrupt_and_transcript_keys_pass_a_pending_image_paste(
     monkeypatch: pytest.MonkeyPatch, key: str
 ) -> None:
-    """A slow clipboard read leaves the turn interruptible and the transcript scrollable; the interrupt drops the paste.
+    """A slow clipboard read leaves the turn interruptible and the transcript scrollable, and the image still attaches.
 
     Not a VCR test: key handling during a paste is local and sends no model request.
     """
     async with editor() as (live, _, _):
         image = BinaryContent(data=b'png', media_type='image/png')
-        release = ThreadEvent()
-
-        def slow() -> list[BinaryContent]:
-            assert release.wait(READINESS_WAIT_TIMEOUT), 'the event loop waited for the clipboard'
-            return [image]
-
+        release = _slow_clipboard(monkeypatch, image)
         scrolled: list[str] = []
 
         def transcript_key(key: str, data: str = '') -> None:
             scrolled.append(key)
 
         monkeypatch.setattr(live.output, 'transcript_key', transcript_key)
-        monkeypatch.setattr('pydantic_ai_pax.ui.prompt.live_prompt.clipboard_images', slow)
         started, done = anyio.Event(), anyio.Event()
 
         async def operation() -> None:
@@ -481,24 +487,31 @@ async def test_interrupt_and_transcript_keys_pass_a_pending_image_paste(
             async with anyio.create_task_group() as tasks:
                 tasks.start_soon(run)
                 await started.wait()
-                # The held Ctrl+V starts a second paste as the held keys replay, which the interrupt drops too.
-                for typed in ('ctrl-v', 'a', 'ctrl-v', 'b', 'mouse'):
+                for typed in ('ctrl-v', 'a', 'mouse'):
                     live.feed(typed, typed)
                 assert scrolled == ['mouse']
-                await anyio.wait_all_tasks_blocked()
                 live.feed(key)
-                assert live.buffer.text == 'ab'
-                # A paste started before the dropped ones finish keeps its keys until its own image is read.
-                live.feed('ctrl-v')
-                live.feed('c', 'c')
                 await done.wait()
-                await anyio.wait_all_tasks_blocked()
-                assert live.buffer.text == 'ab'
+                assert live.buffer.text == ''
         finally:
             release.set()
         await _pasted(live)
-        text, images = live.images.resolve(live.buffer.text)
-        assert (text.replace(' ', ''), images) == ('abc', [image])
+        assert live.images.resolve(live.buffer.text) == ('a', [image])
+
+
+async def test_idle_escape_waits_for_a_pending_image_paste(monkeypatch: pytest.MonkeyPatch) -> None:
+    """With no turn to interrupt, Esc keeps its place after the paste, so the image is not lost.
+
+    Not a VCR test: key handling during a paste is local and sends no model request.
+    """
+    async with editor() as (live, _, _):
+        image = BinaryContent(data=b'png', media_type='image/png')
+        release = _slow_clipboard(monkeypatch, image)
+        live.feed('ctrl-v')
+        live.feed('escape')
+        release.set()
+        await _pasted(live)
+        assert live.images.resolve(live.buffer.text) == ('', [image])
 
 
 async def test_empty_paste_reads_the_clipboard_image(monkeypatch: pytest.MonkeyPatch) -> None:

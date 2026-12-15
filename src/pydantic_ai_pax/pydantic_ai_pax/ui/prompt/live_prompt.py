@@ -490,30 +490,22 @@ class LivePrompt:
             self.images.paste_failed(exc, clock=self.clock)
         finally:
             # Also after an unexpected error, so no key typed meanwhile is lost; closing the editor drops them.
-            if asyncio.current_task() is self._paste:
-                self._release_pasted_keys()
-                self.paint()
-
-    def _release_pasted_keys(self) -> None:
-        keys, self._pasted_keys = self._pasted_keys or [], None
-        self.refresh_completions()
-        for key, data in keys:
-            self.feed(key, data)
+            keys, self._pasted_keys = self._pasted_keys or [], None
+            self.refresh_completions()
+            for key, data in keys:
+                self.feed(key, data)
+        self.paint()
 
     def _held_by_paste(self, key: str, data: str) -> bool:
-        """Hold a key that edits the draft while a paste reads its images; Ctrl+C and Esc drop the paste instead."""
-        if self._pasted_keys is None or key in TRANSCRIPT_KEYS:
+        """Hold a key typed while a paste reads its images; transcript keys and an interrupt of running work pass."""
+        if (
+            self._pasted_keys is None
+            or key in TRANSCRIPT_KEYS
+            or (key in ('ctrl-c', 'escape') and self.interrupts.active)
+        ):
             return False
-        if key not in ('ctrl-c', 'escape'):
-            self._pasted_keys.append((key, data))
-            return True
-        # Held keys replay first, in order; a held paste key starts another paste, dropped too.
-        while self._pasted_keys is not None:
-            assert self._paste is not None
-            self._paste.cancel()
-            self._paste = None
-            self._release_pasted_keys()
-        return False
+        self._pasted_keys.append((key, data))
+        return True
 
     def feed(self, key: str, data: str = '') -> None:
         """Route editing, completion and interrupts without rendering a widget tree."""
@@ -1419,7 +1411,7 @@ class LivePrompt:
             self._opened = False
             if self._paste is not None:
                 self._paste.cancel()
-            self._paste, self._pasted_keys = None, None
+            self._pasted_keys = None
             self.keys.stop()
             self._completion_worker.close()
             self.console.file = original
