@@ -220,10 +220,7 @@ def gateway_provider(
     if canonical == 'anthropic':
         from anthropic import AsyncAnthropic
 
-        from .anthropic import (
-            AnthropicProvider,
-            _without_env_custom_headers,  # pyright: ignore[reportPrivateUsage]
-        )
+        from .anthropic import AnthropicProvider
 
         # Narrower than the other routes: `anthropic>=1` rejects a legacy client outright, so the
         # route can't fall back to one the way the OpenAI and Google routes still do.
@@ -232,12 +229,7 @@ def gateway_provider(
 
         def build_anthropic_provider(client: httpx2.AsyncClient) -> AnthropicProvider:
             return AnthropicProvider(
-                anthropic_client=AsyncAnthropic(
-                    auth_token=api_key,
-                    base_url=base_url,
-                    http_client=client,
-                    default_headers=_without_env_custom_headers({'authorization': f'Bearer {api_key}'}),
-                )
+                anthropic_client=AsyncAnthropic(auth_token=api_key, base_url=base_url, http_client=client)
             )
 
         return _build_gateway_provider(

@@ -33,7 +33,6 @@ from .._inline_snapshot import raises, snapshot
 from ..conftest import TestEnv, try_import
 
 with try_import() as imports_successful:
-    from anthropic import AsyncAnthropic
     from google.genai import Client
     from logfire.testing import CaptureLogfire
     from opentelemetry.sdk.trace import TracerProvider
@@ -589,29 +588,6 @@ async def test_anthropic_gateway_provider_rejects_legacy_httpx_client():
                 api_key='foobar',
                 base_url=GATEWAY_BASE_URL,
             )
-
-
-@pytest.mark.vcr(ignore_hosts=['*'])
-async def test_anthropic_gateway_provider_drops_env_custom_headers(monkeypatch: pytest.MonkeyPatch):
-    """`ANTHROPIC_CUSTOM_HEADERS` is meant for Anthropic, so the gateway gets only its own key.
-
-    Not a cassette test: cassettes scrub `authorization` and `x-` headers, so `ignore_hosts` lets the request reach a
-    mock transport that records what was sent.
-    """
-    monkeypatch.setenv('ANTHROPIC_CUSTOM_HEADERS', 'Authorization: Bearer env-token\nX-Tenant: acme')
-    sent: list[httpx2.Headers] = []
-
-    def respond(request: httpx2.Request) -> httpx2.Response:
-        sent.append(request.headers)
-        return httpx2.Response(200, json={'input_tokens': 0})
-
-    async with httpx2.AsyncClient(transport=httpx2.MockTransport(respond)) as http_client:
-        provider = gateway_provider('anthropic', http_client=http_client, api_key='gw-key', base_url=GATEWAY_BASE_URL)
-        client = provider.client
-        assert isinstance(client, AsyncAnthropic)
-        await client.messages.count_tokens(model='claude', messages=[])
-
-    assert (sent[0].get('authorization'), sent[0].get('x-tenant')) == ('Bearer gw-key', None)
 
 
 @pytest.fixture
