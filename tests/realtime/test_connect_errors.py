@@ -7,7 +7,7 @@ and type, the response headers (so a 429's `Retry-After` reaches `retry_after`),
 The upgrades are real: each model dials, through the `websockets` client, a local server that rejects the upgrade
 with the case's response. The HTTP requests are served by an `httpx2.MockTransport`.
 
-The redirect tests check that a dial through `RealtimeConnect` follows a redirect to the same host and refuses one to another host.
+The redirect tests check that a dial through `RealtimeConnect` follows a redirect only to the same scheme, host and port.
 """
 
 from __future__ import annotations as _annotations
@@ -504,7 +504,7 @@ async def test_rejected_upgrade(case: UpgradeCase, rejector: Rejector) -> None:
     assert describe(exc_info.value) == case.expected
 
 
-Target = Literal['same host', 'another host']
+Target = Literal['same host', 'another host', 'another port', 'another scheme']
 
 
 @dataclass
@@ -517,8 +517,13 @@ class RedirectServer:
         if request.path.startswith('/landed'):
             self.landed.append(request.path)
             return None
-        host = '127.0.0.1' if self.target == 'same host' else 'localhost'
-        return Response(307, 'Redirect', Headers([('Location', f'ws://{host}:{self.port}/landed')]), b'')
+        location = {
+            'same host': f'ws://127.0.0.1:{self.port}/landed',
+            'another host': f'ws://localhost:{self.port}/landed',
+            'another port': f'ws://127.0.0.1:{self.port + 1}/landed',
+            'another scheme': f'wss://127.0.0.1:{self.port}/landed',
+        }[self.target]
+        return Response(307, 'Redirect', Headers([('Location', location)]), b'')
 
 
 async def _close(connection: ServerConnection) -> None:
@@ -545,11 +550,11 @@ def _pinned(server: RedirectServer) -> Callable[..., _websocket.RealtimeConnect]
 
 def _assert_redirect(server: RedirectServer, target: Target, error: pytest.ExceptionInfo[RealtimeError]) -> None:
     assert server.landed == (['/landed'] if target == 'same host' else [])
-    if target == 'another host':
+    if target != 'same host':
         assert 'redirects to another scheme, host or port' in str(error.value)
 
 
-@pytest.mark.parametrize('target', ['same host', 'another host'])
+@pytest.mark.parametrize('target', ['same host', 'another host', 'another port', 'another scheme'])
 @pytest.mark.parametrize('model_name', ['openai', 'azure', 'elevenlabs', 'xai', 'openai_live', 'elevenlabs_agents'])
 async def test_dial_follows_a_redirect_only_within_the_same_host(
     model_name: str, target: Target, server: RedirectServer
@@ -564,7 +569,7 @@ async def test_dial_follows_a_redirect_only_within_the_same_host(
     _assert_redirect(server, target, exc_info)
 
 
-@pytest.mark.parametrize('target', ['same host', 'another host'])
+@pytest.mark.parametrize('target', ['same host', 'another host', 'another port', 'another scheme'])
 @pytest.mark.parametrize('model_name', ['openai', 'openai_live'])
 async def test_sideband_follows_a_redirect_only_within_the_same_host(
     model_name: str, target: Target, server: RedirectServer
