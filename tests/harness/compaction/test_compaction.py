@@ -22,7 +22,7 @@ import pytest
 from dirty_equals import IsStr
 from inline_snapshot import snapshot
 from opentelemetry.trace import NoOpTracer, Tracer, get_tracer
-from pydantic import Field
+from pydantic import Field, JsonValue
 from typing_extensions import TypedDict
 
 import pydantic_ai
@@ -6895,6 +6895,15 @@ async def test_clamp_keeps_history_clamped_when_the_request_holds_copies():
     assert not any(isinstance(p, UserPromptPart) and p.content == 'TEMP' for m in stored for p in m.parts)
 
 
+class _WireBlock(TypedDict, total=False):
+    """The fields of an Anthropic content block the wire tests read."""
+
+    type: str
+    id: str
+    tool_use_id: str
+    input: dict[str, JsonValue]
+
+
 def _paired_calls_history(provider_name: str) -> list[ModelMessage]:
     """A small plain call and an oversized typed `run_code` call, each paired with its return."""
     return [
@@ -6984,11 +6993,11 @@ async def test_clamped_call_keeps_its_pairing_and_a_stable_anthropic_wire(allow_
 
     before, after = (kwargs['messages'] for kwargs in get_mock_chat_completion_kwargs(client))
     assert after[: len(before) - 1] == before[:-1]
-    blocks: list[dict[str, Any]] = [block for m in before for block in m['content'] if not isinstance(block, str)]
-    uses = [block for block in blocks if block['type'] == 'tool_use']
-    results = [block['tool_use_id'] for block in blocks if block['type'] == 'tool_result']
-    assert [use['id'] for use in uses] == results == ['call_small', 'call_big']
-    assert uses[0]['input'] == {'a': 1} and uses[1]['input'] == {'code': code}
+    blocks: list[_WireBlock] = [block for m in before for block in m['content'] if not isinstance(block, str)]
+    uses = [block for block in blocks if block.get('type') == 'tool_use']
+    results = [block.get('tool_use_id') for block in blocks if block.get('type') == 'tool_result']
+    assert [use.get('id') for use in uses] == results == ['call_small', 'call_big']
+    assert uses[0].get('input') == {'a': 1} and uses[1].get('input') == {'code': code}
 
 
 # ---------------------------------------------------------------------------

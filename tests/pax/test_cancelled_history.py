@@ -3,13 +3,15 @@
 import signal
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
+from pathlib import Path
 from typing import TypeVar
+from unittest.mock import patch
 
 import anyio
 import pytest
 
 from pydantic_ai import Agent, AgentStreamEvent, ModelRequestContext, PartDeltaEvent, RunContext
-from pydantic_ai.capabilities import AbstractCapability, NativeCompaction
+from pydantic_ai.capabilities import AbstractCapability, CombinedCapability, NativeCompaction
 from pydantic_ai.exceptions import ModelHTTPError
 from pydantic_ai.messages import (
     CompactionPart,
@@ -24,6 +26,7 @@ from pydantic_ai.messages import (
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.profiles import ModelProfile
+from pydantic_ai.workspaces import LocalWorkspaceBackend, WorkspaceBackend, WorkspaceRef
 from pydantic_ai_harness.code_mode import RunCodeCallPart
 from pydantic_ai_pax import Session
 from pydantic_ai_pax.runtime.session import ClampOversizedParts
@@ -213,3 +216,26 @@ async def test_compact_after_oversized_tool_call_arguments() -> None:
     await session.compact_history(capabilities=[NativeCompaction()])
 
     assert sent and max(sent) <= LIMIT
+
+
+async def test_compact_beside_a_sole_group_adds_no_clamp(tmp_path: Path) -> None:
+    """Not a VCR test: it pins the capabilities `/compact` hands core, and no request is sent.
+
+    Beside a sole group, an append makes core flatten it (#16708), so compaction there runs without the clamp,
+    as a turn does.
+    """
+
+    class SandboxGroup(CombinedCapability[None]):
+        def get_workspace(self, ctx: RunContext[None], *, ref: WorkspaceRef | None) -> WorkspaceBackend:
+            return LocalWorkspaceBackend(tmp_path)  # pragma: no cover
+
+    agent = Agent(TestModel(), deps_type=type(None))
+    group = SandboxGroup([AbstractCapability[None]()])
+    session = Session(
+        agent, deps=None, workspace=tmp_path, plugins=[group], message_history=_history(interrupted=False)
+    )
+    with patch.object(agent, 'compact_history', wraps=agent.compact_history) as compact, pytest.warns(UserWarning):
+        await session.compact_history()
+
+    assert compact.call_args is not None
+    assert compact.call_args.kwargs['capabilities'] == [group]

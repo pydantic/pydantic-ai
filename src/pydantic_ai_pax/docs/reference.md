@@ -3725,8 +3725,10 @@ to a fresh session ID; it does not delete the previous session.
 Once a tool call's arguments or a reply pass 1,048,576 characters, each long string in
 them (a `run_code` call's `code`, say) is cut to its first and last 2,000 characters,
 joined by a `[clamped: removed N of M characters]` marker, in the saved session and in
-each request. OpenAI rejects any longer string, so one left in the history would fail
-every later turn of the session.
+each request. A call to a tool Pax doesn't type, such as one from a custom tool or MCP
+server, has its whole arguments cut that way instead, under a `_clamped` key. OpenAI
+rejects any longer string, so one left in the history would fail every later turn of the
+session.
 
 ```bash
 pax --resume                 # browse saved sessions

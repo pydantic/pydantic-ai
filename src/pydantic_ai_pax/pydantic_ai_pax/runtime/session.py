@@ -1882,7 +1882,10 @@ class Session(Generic[DepsT, OutputT]):
                 models = await self._models()
                 run_model, run_capabilities = self._bind(models)
                 await self._add_local_workspace(run_capabilities)
-                run_capabilities.extend([*capabilities, ClampOversizedParts[DepsT]()])
+                run_capabilities.extend(capabilities)
+                # As in `_bind_prompt`: beside a sole group, an append makes core flatten it (#16708).
+                if not _would_flatten_group(run_capabilities):
+                    run_capabilities.append(ClampOversizedParts[DepsT]())
                 result = await self.agent.compact_history(
                     self._messages,
                     focus=focus,
