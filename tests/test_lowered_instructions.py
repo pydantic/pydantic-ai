@@ -1257,14 +1257,13 @@ async def test_holding_a_deferred_groups_sources_back_reads_the_active_capabilit
     fget = original.fget
     original_get = _agent_graph._get_lowered_instructions  # pyright: ignore[reportPrivateUsage]
     reads: list[None] = []
-    walk_reads: list[None] = []
     walks: list[None] = []
     in_walk = False
 
     def counting(self: RunContext[Any]) -> set[str]:
+        # The walk gets the set from its caller, so it never reads it itself.
+        assert not in_walk
         reads.append(None)
-        if in_walk:
-            walk_reads.append(None)
         return fget(self)
 
     async def tracking(*args: Any, **kwargs: Any) -> Any:
@@ -1279,7 +1278,7 @@ async def test_holding_a_deferred_groups_sources_back_reads_the_active_capabilit
     monkeypatch.setattr(RunContext, 'active_capability_ids', property(counting))
     monkeypatch.setattr(_agent_graph, '_get_lowered_instructions', tracking)
 
-    async def reads_per_run(members: int) -> tuple[int, int, int]:
+    async def reads_per_run(members: int) -> tuple[int, int]:
         children = [Capability[None](id=f'member_{i}', instructions=f'Note {i}.') for i in range(members)]
         group = CombinedCapability(children, id='group', description='A group.', defer_loading=True)
         agent = Agent(
@@ -1288,13 +1287,11 @@ async def test_holding_a_deferred_groups_sources_back_reads_the_active_capabilit
             capabilities=[group.with_authority('none')],
         )
         reads.clear()
-        walk_reads.clear()
         walks.clear()
         await agent.run('Hi')
-        return len(walks), len(walk_reads), len(reads)
+        return len(walks), len(reads)
 
-    one_walks, one_walk_reads, one_reads = await reads_per_run(1)
-    many_walks, many_walk_reads, many_reads = await reads_per_run(8)
+    one_walks, one_reads = await reads_per_run(1)
+    many_walks, many_reads = await reads_per_run(8)
     assert one_walks > 0 and many_walks > 0
-    assert one_walk_reads == many_walk_reads == 0
     assert one_reads == many_reads
