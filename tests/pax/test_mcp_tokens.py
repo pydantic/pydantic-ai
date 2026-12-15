@@ -322,7 +322,8 @@ async def test_tokens_an_older_build_kept_move_to_the_plugin_name(vault: Vault, 
     assert stored_accounts() == {'mcp-plugin_x'}
     await TokenStorageAdapter(TokenStore(old), server_url='https://stale.example.com').set_tokens(token())
     assert sign_in.signed_in()
-    assert stored_accounts() == {'mcp-plugin_x'}, 'a newer sign-in wins over one an older build left behind'
+    assert stored_accounts() == {'mcp-plugin_x'}, 'entries an older build left behind join the current ones'
+    assert TokenStore('plugin_x').signed_in(url='https://stale.example.com')
     sign_in.sign_out()
     assert stored_accounts() == set() and not sign_in.signed_in()
 

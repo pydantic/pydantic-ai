@@ -7,7 +7,7 @@ or a private file when no keyring exists. FastMCP keys entries by server URL, so
 
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from contextlib import AbstractContextManager, suppress
+from contextlib import AbstractContextManager, nullcontext, suppress
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, SupportsFloat, TypeVar
 
@@ -102,19 +102,19 @@ class TokenStore:
         prefix = f'{_TOKENS}/' if url is None else _slot(_TOKENS, f'{url.rstrip("/")}/tokens')
         return any(slot.startswith(prefix) and entry.live(now) for slot, entry in bundle.items())
 
-    def forget(self) -> None:
-        """Sign out: drop the tokens and the registered client."""
-        with _lock(self.name):
+    def forget(self, old: str | None = None) -> None:
+        """Sign out: drop the tokens and the registered client, and those an older build kept under the name `old`."""
+        with _lock(self.name), nullcontext() if old is None else _lock(old):
             delete_credentials(account=account(self.name))
+            if old is not None:
+                delete_credentials(account=account(old))
 
     def adopt(self, old: str) -> None:
-        """Move the tokens an older build kept under the store name `old` here, unless this store already has some."""
+        """Move the entries an older build kept under the store name `old` here; this store's own entries win."""
         with _lock(self.name), _lock(old):
-            if (raw := load_credentials(account=account(old))) is None:
-                return
-            if load_credentials(account=account(self.name)) is None:
-                save_credentials(value=raw, account=account(self.name))
-            delete_credentials(account=account(old))
+            if moved := _load(old):
+                _save(self.name, {**moved, **_load(self.name)})
+                delete_credentials(account=account(old))
 
     async def _update(self, change: Callable[[Bundle], int]) -> int:
         return await to_thread.run_sync(self._update_now, change)
@@ -248,9 +248,7 @@ class OAuthSignIn:
 
     def sign_out(self) -> None:
         """Forget the tokens and the registered client, under the older name too."""
-        TokenStore(self.name).forget()
-        if self.renamed_from is not None:
-            TokenStore(self.renamed_from).forget()
+        TokenStore(self.name).forget(self.renamed_from)
 
     def transport(self) -> 'StreamableHttpTransport | SSETransport':
         """A run's transport. Each call holds its own tokens, so a sign-out reaches the next run."""

@@ -1951,7 +1951,7 @@ async def test_saved_task_control_loads_in_builds_with_and_without_the_feature(
         (
             'day_ai',
             {'auth': None},
-            {'auth': 'browser', 'key': {'name': 'DAY_AI_ACCESS_TOKEN'}, 'include_instructions': False},
+            {'auth': 'browser', 'key': None, 'include_instructions': False},
         ),
         (
             'notion',
@@ -2005,6 +2005,7 @@ async def test_automatic_sign_in_saved_by_older_builds_means_the_browser(
         ),
         ('ordinal', OrdinalSettings, {'sign_in': 'environment'}, {'auth': 'environment'}),
         ('github', GitHubSettings, {'login': 'key'}, {'auth': 'key'}),
+        ('github', GitHubSettings, {'login': 'gh', 'auth': 'key'}, {'auth': 'key'}),
         ('logfire_mcp', LogfireMCPSettings, {'oauth': False}, {'auth': 'key'}),
         ('logfire_mcp', LogfireMCPSettings, {'oauth': True}, {'auth': 'browser'}),
     ],

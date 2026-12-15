@@ -60,8 +60,8 @@ class DayAISettings(BaseModel):
     auth: Literal['browser', 'key'] = Field(
         default='browser', description="'browser' (the default) for browser sign-in, or the saved API key `key`."
     )
-    key: KeyReference = Field(
-        default_factory=lambda: KeyReference(name=KEY_NAME), description='The saved API key in /keys to connect with.'
+    key: KeyReference | None = Field(
+        default=None, description=f'The saved API key in /keys to connect with; `None` means {KEY_NAME}.'
     )
     include_instructions: bool = Field(default=True, description="Forward the server's instructions to the agent.")
 
@@ -70,6 +70,11 @@ class DayAISettings(BaseModel):
     def _older_auth(cls, data: object) -> object:
         """Earlier builds saved `oauth`, `null` for an automatic choice, or the key's reference as `auth`."""
         return older_auth(data, values={'oauth': 'browser', None: 'browser'}, key='key')
+
+    @property
+    def key_name(self) -> str:
+        """The `/keys` entry key sign-in uses."""
+        return KEY_NAME if self.key is None else self.key.name
 
 
 class DayAIPlugin(Plugin[DayAISettings, DepsT]):
@@ -88,7 +93,7 @@ class DayAIPlugin(Plugin[DayAISettings, DepsT]):
             return (
                 DayAI[DepsT](
                     defer_loading=True,
-                    auth=SavedKey(name=self.settings.key.name, setup=SETUP),
+                    auth=SavedKey(name=self.settings.key_name, setup=SETUP),
                     include_instructions=self.settings.include_instructions,
                 ),
             )
@@ -110,7 +115,7 @@ class DayAIPlugin(Plugin[DayAISettings, DepsT]):
 
     async def on_session_start(self, event: SessionStart) -> None:
         if self.settings.auth == 'key':
-            name = self.settings.key.name
+            name = self.settings.key_name
             if name not in await to_thread.run_sync(load_keys):
                 # Each run fails closed until the key is saved.
                 self.host.warn(f'Day AI has no token: {name} is not in /keys. {SETUP}')
@@ -155,15 +160,19 @@ class DayAISource(ModelFieldSource[DayAISettings], Generic[DepsT]):
     def rows(self) -> list[FieldRow]:
         """Every option, with a chosen key marked when it is gone from `/keys`."""
         settings = self.settings
-        missing = settings.auth == 'key' and settings.key.name not in load_keys()
+        missing = settings.auth == 'key' and settings.key_name not in load_keys()
         return [replace(_AUTH, note='missing from /keys') if missing else _AUTH, _INSTRUCTIONS]
 
     def current(self, row: FieldRow) -> str:
         """The value as the menu shows it: a key's name or `browser`."""
         if row.key == 'auth':
             settings = self.settings
-            return settings.key.name if settings.auth == 'key' else settings.auth
+            return settings.key_name if settings.auth == 'key' else settings.auth
         return super().current(row)
+
+    def save(self, settings: DayAISettings) -> None:
+        """Browser sign-in keeps no key, so `/keys` can rename the one it used."""
+        super().save(settings if settings.auth == 'key' else settings.model_copy(update={'key': None}))
 
     def parse(self, row: FieldRow, raw: str) -> JsonValue:
         if row.key == 'auth':
@@ -175,7 +184,7 @@ def _status(settings: DayAISettings) -> str:
     """How the next run connects, reading `/keys` or the keyring; call it off the loop."""
     if settings.auth == 'browser':
         return sign_in_status(SIGN_IN)
-    name = settings.key.name
+    name = settings.key_name
     if name in load_keys():
         return f'Day AI uses {name} from /keys.'
     return f'Day AI uses {name}, which is missing from /keys, so runs fail. {SETUP}'

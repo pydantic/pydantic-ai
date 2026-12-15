@@ -232,7 +232,7 @@ async def test_browser_sign_in_is_the_default_even_with_the_conventional_key_sav
     assert source.current(auth) == 'browser' and auth.note == ''
     script(monkeypatch, lists=[pick('auth')], choices=[pick('browser'), UNTIL_CLOSED])
     assert await shell.loader.configure('day_ai') == 'Saved Sign-in.\nSigned in to Day AI.'
-    assert shell.saved() == {'auth': 'browser', 'key': {'name': 'DAY_AI_ACCESS_TOKEN'}, 'include_instructions': True}
+    assert shell.saved() == {'auth': 'browser', 'key': None, 'include_instructions': True}
     assert isinstance(await shell.client(), Client)
     assert SignIn.attempts == 1
     await shell.loader.close('exit')
@@ -274,7 +274,7 @@ async def test_failed_sign_in_is_reported_and_adds_no_capability(
             'Run /day-ai login to try again.',
         ]
     )
-    assert shell.saved() == {'auth': 'browser', 'key': {'name': 'DAY_AI_ACCESS_TOKEN'}, 'include_instructions': True}
+    assert shell.saved() == {'auth': 'browser', 'key': None, 'include_instructions': True}
     assert await shell.run_capability() is None
     await shell.loader.close('exit')
 
@@ -394,7 +394,7 @@ async def test_cancelling_or_resetting_in_the_menu(tmp_path: Path, monkeypatch: 
     assert source.reset(instructions) == 'Reset Server instructions.'
     assert source.apply(auth, 'WORK_DAY_AI') == 'Saved Sign-in.'
     assert source.reset(auth) == 'Reset Sign-in.'
-    assert shell.saved() == {'auth': 'browser', 'key': {'name': 'WORK_DAY_AI'}, 'include_instructions': True}
+    assert shell.saved() == {'auth': 'browser', 'key': None, 'include_instructions': True}
     assert source.current(auth) == 'browser'
     await shell.loader.close('exit')
 
@@ -528,7 +528,7 @@ async def test_the_sign_in_action_signs_in_through_the_dialogs_it_is_given(tmp_p
         'key',
     )
     assert (wait.kind, wait.title) == ('wait', 'Signing in to Day AI')
-    assert shell.saved() == {'auth': 'browser', 'key': {'name': 'GONE'}, 'include_instructions': True}
+    assert shell.saved() == {'auth': 'browser', 'key': None, 'include_instructions': True}
     assert SignIn.attempts == 1
     scripted = ScriptedDialogs([Pick(value='browser')])
     assert await shell.choose_auth(scripted) == ['Saved Sign-in.'], 'already signed in: no browser'
@@ -591,3 +591,7 @@ async def test_configure_without_a_terminal_points_to_one(tmp_path: Path) -> Non
 class Redraw:
     def replace_items(self, items: object) -> None:
         pass
+
+
+def test_key_sign_in_without_a_key_uses_the_conventional_name() -> None:
+    assert DayAISettings(auth='key').key_name == 'DAY_AI_ACCESS_TOKEN'
