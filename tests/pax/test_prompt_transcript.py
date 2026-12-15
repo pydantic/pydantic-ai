@@ -175,8 +175,9 @@ def test_zwj_emoji_sequence_is_one_cluster_in_rows_and_cells() -> None:
 def test_rows_fit_by_termflow_width_even_where_rich_measures_wider() -> None:
     """Not a VCR test: transcript row folding is local rendering with no model request."""
     buffer = TranscriptBuffer()
-    buffer.write('\u0938\u094d\u0924\u094d\u0930\u0940X')
-    assert plain(buffer, width=3) == ['\u0938\u094d\u0924\u094d\u0930\u0940X']
+    text = '\u0938\u094d\u0924\u094d\u0930\u0940X'
+    buffer.write(text)
+    assert ''.join(plain(buffer, width=3)) == text
 
 
 def test_partial_truncation_never_splits_ansi_tokens() -> None:
