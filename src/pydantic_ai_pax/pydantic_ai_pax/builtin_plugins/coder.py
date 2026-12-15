@@ -14,6 +14,7 @@ from typing import Generic
 
 import anyio
 from pydantic import (
+    AliasChoices,
     BaseModel,
     ConfigDict,
     Field,
@@ -36,7 +37,7 @@ from pydantic_ai.exceptions import UserError
 from pydantic_ai.models import Model, ModelResolutionContext
 from pydantic_ai.tools import RunContext
 from pydantic_ai.workspaces import Workspace
-from pydantic_ai_harness.coder import Coder
+from pydantic_ai_harness.coder import MAX_IMAGE_SIDE, Coder
 from pydantic_ai_harness.file_system import FileSystem
 from pydantic_ai_harness.repo_context import RepoContext
 from pydantic_ai_harness.report_stale_files import ReportStaleFiles
@@ -63,7 +64,7 @@ from pydantic_ai_pax.plugins import (
     TurnEnd,
     TurnStart,
 )
-from pydantic_ai_pax.plugins.menus import FieldRow, ModelFieldSource, SettingsMenu
+from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, ModelFieldSource, SettingsMenu
 from pydantic_ai_pax.runtime.session import (
     LocalBackend,
     ModelDefaults,
@@ -101,6 +102,9 @@ REQUIRE_VERIFICATION_FEATURE = 'coder-require-verification'
 
 SESSION_RECALL_FEATURE = 'coder-session-recall'
 """Builds without session recall ignore its saved opt-out."""
+
+_SAVED_KEYS = {'conversation_search': 'session_recall', 'sub_agent_models': 'delegate_models'}
+"""Settings renamed for #16764, by the key they are saved under, which older builds read."""
 
 CACHE_NOTICES_FEATURE = 'coder-cache-notices'
 """Builds without prompt-cache notices ignore its saved preference."""
@@ -176,8 +180,9 @@ class CoderSettings(BaseModel):
         default=True,
         description='With sub-agents, let the model run tasks in the background and steer, answer, or cancel them.',
     )
-    delegate_models: dict[str, DelegateModel] = Field(
+    sub_agent_models: dict[str, DelegateModel] = Field(
         default_factory=dict,
+        validation_alias=AliasChoices('sub_agent_models', 'delegate_models'),
         description=(
             'With Sub-agents enabled, offer named models or saved chains to delegate_task, '
             'in place of the saved /model list.'
@@ -210,8 +215,9 @@ class CoderSettings(BaseModel):
         default=False,
         description='Send the model back to run tests, lint, type checks, or a build when it finishes after editing code.',
     )
-    session_recall: bool = Field(
+    conversation_search: bool = Field(
         default=True,
+        validation_alias=AliasChoices('conversation_search', 'session_recall'),
         description=(
             'Let the model search this conversation and earlier saved sessions in this repository. By default only '
             'sessions held with the current model are searched; once saved, even as true, every unarchived session '
@@ -247,7 +253,7 @@ class CoderSettings(BaseModel):
         # Harness compares skill names after NFKC normalization, so a name typed another way still matches.
         return [unicodedata.normalize('NFKC', value) for value in values]
 
-    @field_validator('delegate_models')
+    @field_validator('sub_agent_models')
     @classmethod
     def valid_delegate_keys(cls, values: dict[str, DelegateModel]) -> dict[str, DelegateModel]:
         for key in values:
@@ -257,9 +263,12 @@ class CoderSettings(BaseModel):
 
     @model_serializer(mode='wrap')
     def _only_chosen(self, handler: SerializerFunctionWrapHandler) -> dict[str, JsonValue]:
-        """Save only the settings someone chose, so menu edits never pin the other defaults."""
+        """Save only the settings someone chose, so menu edits never pin the other defaults.
+
+        Renamed settings keep their saved key, so every build sharing the database still reads them.
+        """
         dumped: dict[str, JsonValue] = handler(self)
-        return {key: value for key, value in dumped.items() if key in self.model_fields_set}
+        return {_SAVED_KEYS.get(key, key): value for key, value in dumped.items() if key in self.model_fields_set}
 
     def folders(self, *, home: Path) -> list[str]:
         """Explicit selections and project names precede automatic personal counterparts."""
@@ -294,6 +303,18 @@ class CoderSettings(BaseModel):
         return list(dict.fromkeys(libraries))
 
 
+def _description(key: str) -> str:
+    return CoderSettings.model_fields[key].description or ''
+
+
+_INSTRUCTIONS = FieldRow(
+    key='instructions',
+    label='Instructions',
+    description=f'{_description("instructions")}\nChoosing it opens a text editor.',
+    default='',
+)
+
+
 class CoderSource(ModelFieldSource[CoderSettings], Generic[DepsT]):
     """File access and delegation settings, saved through the same validated model."""
 
@@ -307,27 +328,14 @@ class CoderSource(ModelFieldSource[CoderSettings], Generic[DepsT]):
         settings = self.settings
         folders, disabled = settings.agent_folders, settings.disabled_skills
         return (
-            FieldRow(
-                key='unrestricted_filesystem',
-                label='Unrestricted filesystem',
-                description=CoderSettings.model_fields['unrestricted_filesystem'].description or '',
-                default='false',
-                choices=('true', 'false'),
-                allow_custom=False,
-            ),
-            FieldRow(
-                key='sub_agents',
-                label='Sub-agents',
-                description='Enable delegation.',
-                default='true',
-                choices=('true', 'false'),
-                allow_custom=False,
-            ),
+            self._toggle('unrestricted_filesystem', 'Unrestricted filesystem'),
+            self._toggle('sub_agents', 'Sub-agents', 'Enable delegation.'),
+            self._toggle('task_control', 'Task control'),
             FieldRow(
                 key='agent_folders',
                 label='Agent folders',
                 description='Manage sub-agent definition folders.\nChoosing it opens the folder list.\nAn empty list turns disk agents off.',
-                default='[]',
+                default=self._default('agent_folders'),
                 choice_labels={
                     '[]': 'None (off)',
                     **({json.dumps(folders): f'{len(folders)} selected'} if folders else {}),
@@ -336,66 +344,81 @@ class CoderSource(ModelFieldSource[CoderSettings], Generic[DepsT]):
             FieldRow(
                 key='skill_folders',
                 label='Skill folders',
-                description=CoderSettings.model_fields['skill_folders'].description or '',
-                default=json.dumps(DEFAULT_SKILL_FOLDERS),
+                description=_description('skill_folders'),
+                default=self._default('skill_folders'),
             ),
             FieldRow(
                 key='disabled_skills',
                 label='Skills',
                 description='Turn each skill on or off.\nChoosing it opens the skill list.',
-                default='[]',
+                default=self._default('disabled_skills'),
                 choice_labels={
                     '[]': 'All on',
                     **({json.dumps(disabled): f'{len(disabled)} off'} if disabled else {}),
                 },
             ),
             FieldRow(
-                key='delegate_models',
-                label='Delegate models',
-                description=CoderSettings.model_fields['delegate_models'].description or '',
-                default='{}',
+                key='sub_agent_models',
+                label='Sub-agent models',
+                description=_description('sub_agent_models'),
+                default=self._default('sub_agent_models'),
             ),
-            FieldRow(
-                key='review_agent',
-                label='Review specialist',
-                description=CoderSettings.model_fields['review_agent'].description or '',
-                default='false',
-                choices=('true', 'false'),
-                allow_custom=False,
-            ),
-            FieldRow(
-                key='require_verification',
-                label='Require verification',
-                description=CoderSettings.model_fields['require_verification'].description or '',
-                default='false',
-                choices=('true', 'false'),
-                allow_custom=False,
-            ),
-            FieldRow(
-                key='session_recall',
-                label='Session recall',
-                description=CoderSettings.model_fields['session_recall'].description or '',
-                default='true',
-                choices=('true', 'false'),
-                allow_custom=False,
-            ),
-            FieldRow(
-                key='cache_notices',
-                label='Cache notices',
-                description=CoderSettings.model_fields['cache_notices'].description or '',
-                default='true',
-                choices=('true', 'false'),
-                allow_custom=False,
-            ),
-            FieldRow(
-                key='report_stale_files',
-                label='Stale file notices',
-                description=CoderSettings.model_fields['report_stale_files'].description or '',
-                default='false',
-                choices=('true', 'false'),
-                allow_custom=False,
-            ),
+            self._toggle('review_agent', 'Review specialist'),
+            self._toggle('require_verification', 'Require verification'),
+            self._toggle('conversation_search', 'Conversation search'),
+            self._toggle('cache_notices', 'Cache notices'),
+            self._toggle('report_stale_files', 'Stale file notices'),
+            _INSTRUCTIONS,
         )
+
+    def _default(self, key: str) -> str:
+        """The value a reset restores, as typed: the shipped declaration's, else the model's."""
+        shipped = self.host.default_settings
+        value = (
+            shipped[key] if key in shipped else CoderSettings.model_fields[key].get_default(call_default_factory=True)
+        )
+        return json.dumps(value)
+
+    def _toggle(self, key: str, label: str, description: str | None = None) -> FieldRow:
+        return FieldRow(
+            key=key,
+            label=label,
+            description=description or _description(key),
+            default=self._default(key),
+            choices=('true', 'false'),
+            allow_custom=False,
+        )
+
+    def current(self, row: FieldRow) -> str:
+        """Instructions show their first line, so several lines never reach the row."""
+        text = super().current(row)
+        if row.key == _INSTRUCTIONS.key and '\n' in text:
+            return f'{text.splitlines()[0]} …'
+        return text
+
+    async def edit_instructions(self, dialogs: Dialogs) -> list[str]:
+        """The Instructions row: edit them over several lines; an empty text resets them."""
+        current = await anyio.to_thread.run_sync(lambda: self.settings.instructions or '')
+        text = await dialogs.text(
+            title='Instructions',
+            label='Instructions',
+            initial=current,
+            multiline=True,
+            description=_description('instructions'),
+        )
+        if text is None or text == current:
+            return []
+        if not text:
+            return [await anyio.to_thread.run_sync(self.reset, _INSTRUCTIONS)]
+        return [await anyio.to_thread.run_sync(self.apply, _INSTRUCTIONS, text)]
+
+    def reset(self, row: FieldRow) -> str:
+        """Restore Pax's built-in value, else the model's default."""
+        shipped = self.host.default_settings
+        if row.key not in shipped:
+            return super().reset(row)
+        self.save(self._with(row.key, shipped[row.key]))
+        return f'Reset {row.label}.'
 
     def _with(self, key: str, value: JsonValue) -> CoderSettings:
         data: dict[str, JsonValue] = self.settings.model_dump(mode='json')
@@ -571,12 +594,12 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
     async def _offered_models(self) -> tuple[str, ...]:
         """What `/model` lists, for delegation to offer, when it holds a model besides the active one.
 
-        Empty when `delegate_models` is configured, so that menu stays the only one, or when sub-agents are off.
+        Empty when `sub_agent_models` is configured, so that menu stays the only one, or when sub-agents are off.
         Read when the plugin loads, so the menu in the tool schema changes only when the saved models do and
         `/reload` or a new session reads them.
         """
         database = self.host.settings_database
-        if self.settings.delegate_models or not self.settings.sub_agents or database is None:
+        if self.settings.sub_agent_models or not self.settings.sub_agents or database is None:
             return ()
         names = await anyio.to_thread.run_sync(SettingsStore(database).models)
         names = [name for name in names if _is_clean_name(name)]
@@ -591,7 +614,7 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
         settings = self.settings
         if not settings.sub_agents:
             return False
-        has_options = bool(settings.delegate_models or self._saved_models or settings.review_agent)
+        has_options = bool(settings.sub_agent_models or self._saved_models or settings.review_agent)
         if not has_options and self._cache_monitor is None:
             return True
         agents: list[SubAgent[object]] = []
@@ -606,14 +629,14 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
                     'Return actionable findings with file paths.'
                 ),
                 capabilities=[
-                    FileSystem[object](read_only=True),
+                    FileSystem[object](read_only=True, max_image_side=MAX_IMAGE_SIDE),
                     RepoContext[object](walk_up='repo_root'),
                     NON_STRICT_SCHEMAS,
                 ],
             )
             agents.append(SubAgent(reviewer, read_only=True, resumable=False, can_ask_questions=False))
         models: dict[str, ModelOption] = {}
-        if settings.delegate_models:
+        if settings.sub_agent_models:
             # Keep `model_settings` unloaded at startup until delegate overrides are configured.
             from pydantic_ai_pax.models.model_settings import ModelSettingsForm
 
@@ -623,7 +646,7 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
                     description=option.description,
                     settings=ModelSettingsForm.model_validate(option.settings).to_model_settings(),
                 )
-                for key, option in settings.delegate_models.items()
+                for key, option in settings.sub_agent_models.items()
             }
         elif self._saved_models:
             models = {name: ModelOption(name) for name in self._saved_models}
@@ -675,9 +698,9 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
                 ),
                 self._skill_commands,
             ]
-        if settings.session_recall:
+        if settings.conversation_search:
             capabilities.extend(
-                recall_capabilities(self.host, cross_model='session_recall' in settings.model_fields_set)
+                recall_capabilities(self.host, cross_model='conversation_search' in settings.model_fields_set)
             )
         return capabilities
 
@@ -768,5 +791,6 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
             actions={
                 'agent_folders': partial(edit_agent_folders, source),
                 'disabled_skills': partial(edit_skills, source, self._skill_definitions),
+                'instructions': source.edit_instructions,
             },
         )

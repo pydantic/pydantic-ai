@@ -49,11 +49,13 @@ from pydantic_ai_pax.plugins import (
     ModelProvider,
     NoSettings,
     Plugin,
+    PluginError,
     PluginHost,
     PluginInfo,
     PluginLoadFailed,
     PluginLogin,
     PluginOrigin,
+    PluginSettingsError,
     PluginStatus,
     Renderer,
     ResultT,
@@ -115,24 +117,6 @@ _LOGGER = logging.getLogger(__name__)
 FAILED_SESSION_END_TIMEOUT = 5.0
 """Seconds a plugin that failed to load may spend in `on_session_end` before loading continues without it."""
 TURN_NOTICE = 'The running turn keeps the plugins it started with; the agent sees the change on the next prompt.'
-
-
-class PluginError(Exception):
-    """A plugin failed while loading or while handling an event."""
-
-    def __init__(self, plugin: str, error: BaseException) -> None:
-        """Name the plugin so the user knows which one to fix."""
-        super().__init__(f'Plugin {plugin!r}: {type(error).__name__}: {error}')
-        self.plugin = plugin
-        self.error = error
-
-
-class PluginSettingsError(PluginError, ValueError):
-    """A plugin rejected its settings while activating, so `/plugins add` does not save them.
-
-    A usage error, like other `ValueError`s from a command, so its message, which can quote a pasted secret, is
-    not recorded as a handled error.
-    """
 
 
 @dataclass(kw_only=True)
@@ -445,7 +429,7 @@ class SessionPlugins(Generic[DepsT]):
     def _entry(self, name: str) -> PluginEntry[DepsT]:
         entry = {entry.name: entry for entry in self.entries()}.get(name)
         if entry is None:
-            raise ValueError(f'Unknown plugin: {name}')
+            raise _UnknownPlugin(f'Unknown plugin: {name}')
         return entry
 
     def loaded_plugins(self) -> tuple[Plugin[BaseModel, DepsT], ...]:
@@ -720,6 +704,8 @@ class SessionPlugins(Generic[DepsT]):
         binding = process_plugins.bind(name, self) if process else HostBinding(self)
 
         overrides = self._settings_overrides.get(name)
+        # Pax's own declaration only: a repository's is not the user's to trust as a default.
+        shipped = self._process.builtin.get(name)
 
         def save(settings: dict[str, JsonValue]) -> None:
             assert host is not None, 'settings are saved once the plugin is built'
@@ -750,6 +736,9 @@ class SessionPlugins(Generic[DepsT]):
             name=entry.name,
             console=self._console,
             settings=declaration.settings,
+            default_settings=shipped.settings
+            if shipped is not None and shipped.factory == declaration.factory
+            else None,
             full_screen=(lambda: here().full_screen()) if process else self._full_screen,
             conversation=self._conversation,
             settings_database=self._process.store.path,
@@ -1306,7 +1295,7 @@ class SessionPlugins(Generic[DepsT]):
 
     def settings_menu(self, name: str) -> SettingsMenu | None:
         """A loaded plugin's declared settings menu, for `host.plugins`; see `PluginCatalog`."""
-        loaded = self._entry(name).loaded
+        loaded = self._loaded.get(name)
         return None if loaded is None else loaded.plugin.settings_menu()
 
     def side_panels(self) -> dict[str, tuple[SidePanel, ...]]:
@@ -1490,6 +1479,10 @@ class _HerePlugins(Generic[DepsT]):
         return await self._here().edit_settings(name, edit)
 
 
+class _UnknownPlugin(LookupError, ValueError):
+    """No plugin has the name: a `LookupError`, as in the other catalogs, and a `ValueError`, as it was."""
+
+
 class _SharedOnly(ValueError):
     """`reload_here` refused a process-scoped plugin, which only the user reloads."""
 
@@ -1646,6 +1639,10 @@ def plugin_summary(loaded: LoadedPlugin[DepsT]) -> str:
         (len(loaded.capabilities), 'capability', 'capabilities'),
         (int(has_render), 'renderer', 'renderers'),
         (len(loaded.status_segments), 'status segment', 'status segments'),
+        (len(loaded.spinners), 'spinner', 'spinners'),
+        (len(loaded.model_providers), 'model provider', 'model providers'),
+        (len(loaded.logins), 'login', 'logins'),
+        (len(loaded.side_panels), 'side panel', 'side panels'),
     )
     parts = [f'{count} {one if count == 1 else many}' for count, one, many in counts if count]
     return ', '.join(parts) or 'nothing yet'
