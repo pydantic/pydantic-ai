@@ -10,8 +10,8 @@ A `SignInMethod` is one service's sign-in. `pydantic_ai_pax.mcp.OAuthSignIn` is 
 OAuth; `pydantic_ai_pax.pkce.PKCESignIn` and Logfire's device sign-in are others.
 """
 
-from collections.abc import Awaitable, Callable
-from typing import Protocol
+from collections.abc import Awaitable, Callable, Mapping
+from typing import Protocol, cast
 
 from anyio import to_thread
 from rich.console import Console
@@ -32,6 +32,7 @@ __all__ = (
     'SignInRequiredError',
     'Signing',
     'is_signed_in',
+    'older_auth',
     'not_signed_in',
     'run_subcommand',
     'sign_in_command',
@@ -95,6 +96,24 @@ class SignInMethod(Protocol):
     def sign_out(self) -> None:
         """Forget the stored sign-in."""
         ...
+
+
+def older_auth(data: object, *, field: str = 'auth', values: Mapping[object, str], key: str | None = None) -> object:
+    """For a settings model's `mode='before'` validator: read the sign-in choice an older build saved as `auth`.
+
+    Older builds saved it under `field`, as one of `values`' keys or, with `key`, as the key reference that field now
+    holds. The next save writes the current shape.
+    """
+    if not isinstance(data, dict):
+        return data
+    saved = dict(cast(dict[str, object], data))
+    if field in saved:
+        value = saved.pop(field)
+        if key is not None and not isinstance(value, str | None):
+            saved |= {'auth': 'key', key: value}
+        else:
+            saved['auth'] = next((new for old, new in values.items() if old == value), value)
+    return saved
 
 
 def not_signed_in(method: SignInMethod) -> str:

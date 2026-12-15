@@ -62,7 +62,7 @@ class Shell:
 
     def login(self) -> JsonValue:
         [declaration] = self.store.plugins()
-        return declaration.settings.get('login')
+        return declaration.settings.get('auth')
 
     async def sign_in(self, *answers: Answer) -> tuple[list[str], ScriptedDialogs]:
         """Run the Sign-in row's action as the web UI does, through scripted dialogs."""
@@ -70,11 +70,11 @@ class Shell:
         return await self.sign_in_through(asked), asked
 
     async def sign_in_through(self, asked: ScriptedDialogs) -> list[str]:
-        return list(await self.loader.edit_settings('github', lambda menu: menu.actions['login'](asked)))
+        return list(await self.loader.edit_settings('github', lambda menu: menu.actions['auth'](asked)))
 
 
 async def test_browser_sign_in_through_gh(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_gh: FakeGh) -> None:
-    shell = Shell(tmp_path, {'login': 'key'})
+    shell = Shell(tmp_path, {'auth': 'key'})
     await shell.loader.enable('github')
     assert 'GITHUB_TOKEN is not in /keys' in shell.output.getvalue()
     messages, asked = await shell.sign_in(Finish())
@@ -95,9 +95,9 @@ async def test_browser_sign_in_through_gh(tmp_path: Path, monkeypatch: pytest.Mo
 async def test_the_terminal_waiting_screen_closes_once_gh_finishes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_gh: FakeGh
 ) -> None:
-    shell = Shell(tmp_path, {'login': 'key'}, terminal=True)
+    shell = Shell(tmp_path, {'auth': 'key'}, terminal=True)
     await shell.loader.enable('github')
-    shown = Script(lists=[pick('login'), CLOSE], choices=[pick('gh'), UNTIL_CLOSED], texts=[])
+    shown = Script(lists=[pick('auth'), CLOSE], choices=[pick('gh'), UNTIL_CLOSED], texts=[])
     monkeypatch.setattr(dialogs, 'RUNNERS', shown.runners)
     with anyio.fail_after(20):
         assert await shell.loader.configure('github') == (
@@ -112,7 +112,7 @@ async def test_an_existing_gh_login_is_used_without_a_browser(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_gh: FakeGh
 ) -> None:
     fake_gh.sign_in('octocorp.ghe.com')
-    shell = Shell(tmp_path, {'login': 'key', 'url': GHE})
+    shell = Shell(tmp_path, {'auth': 'key', 'url': GHE})
     await shell.loader.enable('github')
     assert (await shell.sign_in())[0] == ['GitHub uses your GitHub CLI login for octocorp.ghe.com.']
     assert fake_gh.opened == []
@@ -145,7 +145,7 @@ async def test_a_failed_sign_in_keeps_the_previous_choice(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_gh: FakeGh, mode: str, message: str
 ) -> None:
     fake_gh.next_login(mode)
-    shell = Shell(tmp_path, {'login': 'key'})
+    shell = Shell(tmp_path, {'auth': 'key'})
     await shell.loader.enable('github')
     assert (await shell.sign_in(Finish()))[0] == [message]
     assert shell.login() == 'key'
@@ -156,11 +156,11 @@ async def test_cancelling_sign_in_changes_nothing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_gh: FakeGh, answers: list[Answer]
 ) -> None:
     fake_gh.next_login('hang')
-    shell = Shell(tmp_path, {'login': 'key'})
+    shell = Shell(tmp_path, {'auth': 'key'})
     await shell.loader.enable('github')
     asked = ScriptedDialogs(answers)
     with anyio.fail_after(20):
-        assert await shell.loader.edit_settings('github', lambda menu: menu.actions['login'](asked)) == []
+        assert await shell.loader.edit_settings('github', lambda menu: menu.actions['auth'](asked)) == []
     assert shell.login() == 'key'
     assert not (fake_gh.state / 'github.com').exists()
 
@@ -262,7 +262,7 @@ async def test_a_login_that_shows_no_code_gives_up(
 ) -> None:
     monkeypatch.setattr('pydantic_ai_pax.gh_cli.CODE_TIMEOUT', 0.3)
     fake_gh.next_login('silent')
-    shell = Shell(tmp_path, {'login': 'key'})
+    shell = Shell(tmp_path, {'auth': 'key'})
     await shell.loader.enable('github')
     messages, asked = await shell.sign_in(Finish())
     assert messages == ['gh auth login showed no code within 0.3 seconds.']
@@ -331,7 +331,7 @@ async def test_cancelling_stops_a_silent_login(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_gh: FakeGh
 ) -> None:
     fake_gh.next_login('silent')
-    shell = Shell(tmp_path, {'login': 'key'})
+    shell = Shell(tmp_path, {'auth': 'key'})
     await shell.loader.enable('github')
     await cancel_once_gh_starts(shell, fake_gh)
     assert shell.login() == 'key'
@@ -352,7 +352,7 @@ async def test_cancelling_as_the_code_arrives_still_stops_gh(
         return login
 
     monkeypatch.setattr('pydantic_ai_pax.builtin_plugins.github.start_login', slow_start)
-    shell = Shell(tmp_path, {'login': 'key'})
+    shell = Shell(tmp_path, {'auth': 'key'})
     await shell.loader.enable('github')
     await cancel_once_gh_starts(shell, fake_gh)
     with anyio.fail_after(10):
@@ -374,7 +374,7 @@ async def test_a_stalled_check_after_sign_in_is_reported(
 
     monkeypatch.setattr('pydantic_ai_pax.builtin_plugins.github.gh_token', stalls_after_sign_in)
     fake_gh.next_login('stall-token')
-    shell = Shell(tmp_path, {'login': 'key'})
+    shell = Shell(tmp_path, {'auth': 'key'})
     await shell.loader.enable('github')
     assert (await shell.sign_in(Finish()))[0] == [
         'Signed in to GitHub as octocat.',
@@ -441,7 +441,7 @@ async def test_cancelling_sign_in_kills_a_stubborn_gh_off_the_event_loop(
         return True
 
     monkeypatch.setattr('pydantic_ai_pax.builtin_plugins.github.OPEN_BROWSER', open_browser)
-    shell = Shell(tmp_path, {'login': 'key'})
+    shell = Shell(tmp_path, {'auth': 'key'})
     await shell.loader.enable('github')
     with anyio.fail_after(READINESS_WAIT_TIMEOUT):
         async with anyio.create_task_group() as tasks:

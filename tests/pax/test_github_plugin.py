@@ -107,7 +107,7 @@ async def test_enable_opens_the_menu_and_every_option_saves_immediately(
     monkeypatch.setenv('GITHUB_TOKEN', 'the-environment-is-not-a-source')
     shown = script(
         monkeypatch,
-        lists=[pick('login'), pick('url'), pick('read_only'), pick('toolsets'), pick('include_instructions')],
+        lists=[pick('auth'), pick('url'), pick('read_only'), pick('toolsets'), pick('include_instructions')],
         choices=[pick('key'), pick(ENTERPRISE), pick('false'), pick(CUSTOM), pick('false')],
         texts=[typed(' ghp_new '), typed('octocorp.ghe.com'), typed('repos, issues')],
     )
@@ -125,7 +125,7 @@ async def test_enable_opens_the_menu_and_every_option_saves_immediately(
     assert shown.opened.count('list') == 6
     assert api_keys.load_keys()['GITHUB_TOKEN'].get_secret_value() == 'ghp_new'
     assert shell.saved() == {
-        'login': 'key',
+        'auth': 'key',
         'token': {'name': 'GITHUB_TOKEN'},
         'url': 'https://copilot-api.octocorp.ghe.com/mcp',
         'read_only': False,
@@ -160,7 +160,7 @@ async def test_without_a_terminal_enable_warns_and_says_where_to_configure(tmp_p
 
 async def test_status_names_the_saved_key(tmp_path: Path) -> None:
     api_keys.save_key(name='GITHUB_TOKEN', value='saved')
-    shell = Shell(tmp_path, {'login': 'key', 'token': {'name': 'GITHUB_TOKEN'}}, terminal=False)
+    shell = Shell(tmp_path, {'auth': 'key', 'token': {'name': 'GITHUB_TOKEN'}}, terminal=False)
     await shell.loader.enable('github')
     [entry] = shell.loader.entries()
     assert entry.loaded is not None
@@ -185,11 +185,11 @@ async def test_declares_its_rows_and_the_sign_in_and_host_actions(tmp_path: Path
 
     async def declared(menu: SettingsMenu) -> list[str]:
         assert menu.source.title == 'GitHub' and menu.searchable
-        assert set(menu.actions) == {'login', 'url'}
+        assert set(menu.actions) == {'auth', 'url'}
         return [row.key for row in await anyio.to_thread.run_sync(menu.source.rows)]
 
     keys = await shell.loader.edit_settings('github', declared)
-    assert keys == ['login', 'url', 'read_only', 'toolsets', 'include_instructions']
+    assert keys == ['auth', 'url', 'read_only', 'toolsets', 'include_instructions']
 
 
 async def test_reopening_repicks_a_saved_key_and_host_without_reinstalling(
@@ -201,14 +201,14 @@ async def test_reopening_repicks_a_saved_key_and_host_without_reinstalling(
     await shell.loader.command(['enable', 'github'])
     script(
         monkeypatch,
-        lists=[pick('login'), pick('url')],
+        lists=[pick('auth'), pick('url')],
         choices=[pick('key'), pick('WORK_GITHUB'), pick(GITHUB_MCP_URL)],
     )
     assert await shell.loader.command(['configure', 'github']) == (
         'GitHub uses the saved key WORK_GITHUB. Manage it in /keys.\nSaved GitHub host.'
     )
     assert shell.saved() == {
-        'login': 'key',
+        'auth': 'key',
         'token': {'name': 'WORK_GITHUB'},
         'url': GITHUB_MCP_URL,
         'read_only': False,
@@ -223,7 +223,7 @@ async def test_sign_in_row_asks_where_the_token_comes_from_then_for_a_masked_tok
     shell = Shell(tmp_path, terminal=False)
     await shell.loader.enable('github')
     answers = ScriptedDialogs([Pick(value='key'), Type(text='ghp_typed')])
-    assert await shell.act('login', answers) == ['GitHub uses the saved key GITHUB_TOKEN. Manage it in /keys.']
+    assert await shell.act('auth', answers) == ['GitHub uses the saved key GITHUB_TOKEN. Manage it in /keys.']
     choose, token = answers.asked
     assert (choose.title, choose.current) == ('Choose Sign-in', 'gh')
     assert choose.options == (
@@ -239,7 +239,7 @@ async def test_sign_in_row_asks_where_the_token_comes_from_then_for_a_masked_tok
 async def test_cancelled_or_blank_token_changes_nothing(tmp_path: Path, answers: list[Back | Pick | Type]) -> None:
     shell = Shell(tmp_path, terminal=False)
     await shell.loader.enable('github')
-    assert await shell.act('login', ScriptedDialogs(answers)) == []
+    assert await shell.act('auth', ScriptedDialogs(answers)) == []
     assert api_keys.load_keys() == {}
     assert shell.store.plugins()[0].settings == {}
 
@@ -249,12 +249,12 @@ async def test_replacing_a_shared_key_needs_confirmation(tmp_path: Path) -> None
     shell = Shell(tmp_path, terminal=False)
     await shell.loader.enable('github')
     kept = ScriptedDialogs([Pick(value='key'), Pick(value='enter'), Type(text='other'), Confirm(yes=False)])
-    assert await shell.act('login', kept) == []
+    assert await shell.act('auth', kept) == []
     confirm = kept.asked[-1]
     assert (confirm.title, confirm.no) == ('GITHUB_TOKEN is already in /keys', 'Keep the saved token')
     assert api_keys.load_keys()['GITHUB_TOKEN'].get_secret_value() == 'shared'
     replaced = ScriptedDialogs([Pick(value='key'), Pick(value='enter'), Type(text='other'), Confirm(yes=True)])
-    assert await shell.act('login', replaced) == ['GitHub uses the saved key GITHUB_TOKEN. Manage it in /keys.']
+    assert await shell.act('auth', replaced) == ['GitHub uses the saved key GITHUB_TOKEN. Manage it in /keys.']
     assert api_keys.load_keys()['GITHUB_TOKEN'].get_secret_value() == 'other'
 
 
@@ -327,12 +327,12 @@ def test_enterprise_url_accepts_a_ghe_host_or_a_full_url(typed_url: str, url: st
 
 def test_menu_validates_and_resets_like_saving_would() -> None:
     host = PluginHost[None](
-        name='github', console=Console(file=io.StringIO()), settings={'read_only': False, 'login': 'key'}
+        name='github', console=Console(file=io.StringIO()), settings={'read_only': False, 'auth': 'key'}
     )
     source = GitHubSource(host)
     rows = {row.key: row for row in source.rows()}
-    assert rows['login'].note == 'no token'
-    assert source.current(rows['login']) == 'GITHUB_TOKEN in /keys'
+    assert rows['auth'].note == 'no token'
+    assert source.current(rows['auth']) == 'GITHUB_TOKEN in /keys'
     enterprise = FieldRow(key='enterprise_url', label='Enterprise URL', description='', default=GITHUB_MCP_URL)
     assert source.problem(enterprise, 'http://octocorp.example.com') == 'Value error, Use an https:// URL.'
     assert source.problem(rows['toolsets'], 'Repos') == (
@@ -346,9 +346,9 @@ def test_menu_validates_and_resets_like_saving_would() -> None:
     assert source.current(rows['toolsets']) == 'default'
     assert source.current(rows['url']) == GITHUB_MCP_URL
     api_keys.save_key(name='GITHUB_TOKEN', value='saved')
-    assert {row.key: row for row in source.rows()}['login'].note == ''
-    assert source.reset(rows['login']) == 'Reset Sign-in.'
-    assert source.current(rows['login']) == 'gh'
+    assert {row.key: row for row in source.rows()}['auth'].note == ''
+    assert source.reset(rows['auth']) == 'Reset Sign-in.'
+    assert source.current(rows['auth']) == 'gh'
 
 
 @pytest.mark.parametrize(
@@ -360,7 +360,7 @@ def test_menu_validates_and_resets_like_saving_would() -> None:
         {'toolsets': []},
         {'url': 'http://api.githubcopilot.com/mcp/'},
         {'auth': 'secret'},
-        {'login': 'oauth'},
+        {'auth': 'oauth'},
     ],
 )
 async def test_settings_cannot_hold_a_secret_or_invalid_options(tmp_path: Path, settings: dict[str, JsonValue]) -> None:

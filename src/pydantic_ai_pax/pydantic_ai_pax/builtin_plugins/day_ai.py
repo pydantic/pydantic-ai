@@ -4,7 +4,7 @@ The built-in `day_ai` plugin: harness `DayAI`, with a browser sign-in by default
 
 Settings hold `DayAI`'s non-secret options and at most the name of a `/keys` entry, never a token; the menu that
 `/plugins configure day_ai` opens, also shown in the web UI's plugins panel, edits them. The browser sign-in works the
-way `/mcp` does for an OAuth server: FastMCP's flow, with tokens kept in the keyring under `mcp-day_ai`. `/mcp` server
+way `/mcp` does for an OAuth server: FastMCP's flow, with tokens kept in the keyring under `mcp-plugin_day_ai`. `/mcp` server
 names cannot contain underscores, so that credential never belongs to one of your servers. The environment is not read.
 
 The sign-in runs only from that menu or `/day-ai login`, never while loading or in a prompt; see
@@ -17,7 +17,7 @@ from functools import partial
 from typing import Generic, Literal
 
 from anyio import to_thread
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, model_validator
 
 from pydantic_ai.capabilities import AgentCapability
 from pydantic_ai.tools import RunContext
@@ -30,6 +30,7 @@ from pydantic_ai_pax.plugins.keys import choose_key
 from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, ModelFieldSource, Option, SettingsMenu
 from pydantic_ai_pax.plugins.sign_in import (
     is_signed_in,
+    older_auth,
     sign_in_command,
     sign_in_now,
     status as sign_in_status,
@@ -42,30 +43,33 @@ DAY_AI_MCP_URL = 'https://day.ai/api/mcp'
 KEY_NAME = 'DAY_AI_ACCESS_TOKEN'
 """The conventional `/keys` label, the variable harness `DayAI` documents. Only a label; not read from the environment."""
 
-TOKEN_ACCOUNT = 'day_ai'
-"""The `/mcp` token store name, so the keyring credential is `mcp-day_ai`."""
+TOKEN_ACCOUNT = 'plugin_day_ai'
+"""The token store name, so the keyring credential is `mcp-plugin_day_ai`."""
 
 SETUP = 'Run /plugins configure day_ai to choose a token in /keys or browser sign-in.'
-SIGN_IN = OAuthSignIn(name=TOKEN_ACCOUNT, service='Day AI', setup='/day-ai login', url=DAY_AI_MCP_URL)
-"""The browser sign-in; its tokens are the keyring credential `mcp-day_ai`."""
-
-Auth = KeyReference | Literal['oauth']
+SIGN_IN = OAuthSignIn(
+    name=TOKEN_ACCOUNT, renamed_from='day_ai', service='Day AI', setup='/day-ai login', url=DAY_AI_MCP_URL
+)
+"""The browser sign-in; its tokens are the keyring credential `mcp-plugin_day_ai`."""
 
 
 class DayAISettings(BaseModel):
     """The JSON a `day_ai` declaration may carry: `DayAI`'s non-secret options and the name of its token."""
 
     model_config = ConfigDict(extra='forbid', frozen=True, strict=True)
-    auth: Auth = Field(
-        default='oauth', description="'oauth' (the default) for browser sign-in, or a saved API key in /keys."
+    auth: Literal['browser', 'key'] = Field(
+        default='browser', description="'browser' (the default) for browser sign-in, or the saved API key `key`."
+    )
+    key: KeyReference = Field(
+        default_factory=lambda: KeyReference(name=KEY_NAME), description='The saved API key in /keys to connect with.'
     )
     include_instructions: bool = Field(default=True, description="Forward the server's instructions to the agent.")
 
-    @field_validator('auth', mode='before')
+    @model_validator(mode='before')
     @classmethod
-    def _automatic_is_browser(cls, value: object) -> object:
-        """Earlier builds saved `null` for an automatic choice; it now means the browser sign-in default."""
-        return 'oauth' if value is None else value
+    def _older_auth(cls, data: object) -> object:
+        """Earlier builds saved `oauth`, `null` for an automatic choice, or the key's reference as `auth`."""
+        return older_auth(data, values={'oauth': 'browser', None: 'browser'}, key='key')
 
 
 class DayAIPlugin(Plugin[DayAISettings, DepsT]):
@@ -80,12 +84,11 @@ class DayAIPlugin(Plugin[DayAISettings, DepsT]):
         )
 
     def get_capabilities(self) -> Sequence[AgentCapability[DepsT]]:
-        auth = self.settings.auth
-        if isinstance(auth, KeyReference):
+        if self.settings.auth == 'key':
             return (
                 DayAI[DepsT](
                     defer_loading=True,
-                    auth=SavedKey(name=auth.name, setup=SETUP),
+                    auth=SavedKey(name=self.settings.key.name, setup=SETUP),
                     include_instructions=self.settings.include_instructions,
                 ),
             )
@@ -106,11 +109,11 @@ class DayAIPlugin(Plugin[DayAISettings, DepsT]):
         return SettingsMenu(source=source, actions={'auth': partial(_choose_auth, source)})
 
     async def on_session_start(self, event: SessionStart) -> None:
-        auth = self.settings.auth
-        if isinstance(auth, KeyReference):
-            if auth.name not in await to_thread.run_sync(load_keys):
+        if self.settings.auth == 'key':
+            name = self.settings.key.name
+            if name not in await to_thread.run_sync(load_keys):
                 # Each run fails closed until the key is saved.
-                self.host.warn(f'Day AI has no token: {auth.name} is not in /keys. {SETUP}')
+                self.host.warn(f'Day AI has no token: {name} is not in /keys. {SETUP}')
             return
         await warn_if_signed_out(SIGN_IN, self.host.console)
 
@@ -124,9 +127,9 @@ _AUTH = FieldRow(
         'now if needed, and /day-ai login signs in again later. A key lives in /keys and plugin settings keep only '
         'its name, so any plugin naming the same key shares it.'
     ),
-    default='oauth',
-    choices=('oauth', _KEY),
-    choice_labels={'oauth': 'browser sign-in', _KEY: 'choose or enter a key in /keys...'},
+    default='browser',
+    choices=('browser', _KEY),
+    choice_labels={'browser': 'browser sign-in', _KEY: 'choose or enter a key in /keys...'},
     allow_custom=False,
 )
 _INSTRUCTIONS = FieldRow(
@@ -151,31 +154,31 @@ class DayAISource(ModelFieldSource[DayAISettings], Generic[DepsT]):
 
     def rows(self) -> list[FieldRow]:
         """Every option, with a chosen key marked when it is gone from `/keys`."""
-        auth = self.settings.auth
-        missing = isinstance(auth, KeyReference) and auth.name not in load_keys()
+        settings = self.settings
+        missing = settings.auth == 'key' and settings.key.name not in load_keys()
         return [replace(_AUTH, note='missing from /keys') if missing else _AUTH, _INSTRUCTIONS]
 
     def current(self, row: FieldRow) -> str:
-        """The value as the menu shows it: a key's name or `oauth`."""
+        """The value as the menu shows it: a key's name or `browser`."""
         if row.key == 'auth':
-            auth = self.settings.auth
-            return auth.name if isinstance(auth, KeyReference) else auth
+            settings = self.settings
+            return settings.key.name if settings.auth == 'key' else settings.auth
         return super().current(row)
 
     def parse(self, row: FieldRow, raw: str) -> JsonValue:
         if row.key == 'auth':
-            return raw if raw == 'oauth' else {'name': raw}
+            return raw if raw == 'browser' else {'name': raw}
         return super().parse(row, raw)
 
 
 def _status(settings: DayAISettings) -> str:
     """How the next run connects, reading `/keys` or the keyring; call it off the loop."""
-    auth = settings.auth
-    if not isinstance(auth, KeyReference):
+    if settings.auth == 'browser':
         return sign_in_status(SIGN_IN)
-    if auth.name in load_keys():
-        return f'Day AI uses {auth.name} from /keys.'
-    return f'Day AI uses {auth.name}, which is missing from /keys, so runs fail. {SETUP}'
+    name = settings.key.name
+    if name in load_keys():
+        return f'Day AI uses {name} from /keys.'
+    return f'Day AI uses {name}, which is missing from /keys, so runs fail. {SETUP}'
 
 
 async def _choose_auth(source: DayAISource[DepsT], dialogs: Dialogs) -> list[str]:
@@ -183,12 +186,12 @@ async def _choose_auth(source: DayAISource[DepsT], dialogs: Dialogs) -> list[str
     picked = await dialogs.choose(
         title=f'Choose {_AUTH.label}',
         options=[Option(value=choice, label=_AUTH.display(choice)) for choice in _AUTH.choices],
-        current='oauth' if source.settings.auth == 'oauth' else _KEY,
+        current=source.settings.auth,
     )
     if picked is None:
         return []
-    if picked == 'oauth':
-        saved = await to_thread.run_sync(source.apply, _AUTH, 'oauth')
+    if picked == 'browser':
+        saved = await to_thread.run_sync(source.apply, _AUTH, 'browser')
         if await is_signed_in(SIGN_IN):
             return [saved]
         return [saved, await sign_in_now(SIGN_IN, dialogs)]
@@ -196,5 +199,5 @@ async def _choose_auth(source: DayAISource[DepsT], dialogs: Dialogs) -> list[str
     reference = await choose_key(name=KEY_NAME, label=label, dialogs=dialogs)
     if reference is None:
         return []
-    await to_thread.run_sync(lambda: source.save(source.settings.model_copy(update={'auth': reference})))
+    await to_thread.run_sync(lambda: source.save(source.settings.model_copy(update={'auth': 'key', 'key': reference})))
     return [f'Day AI uses the saved key {reference.name}. Manage it in /keys.']

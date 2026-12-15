@@ -311,3 +311,32 @@ async def test_oauth_sign_in_for_run(vault: Vault, monkeypatch: pytest.MonkeyPat
 
     monkeypatch.setattr(OAuthSignIn, 'signed_in', unreadable)
     assert await per_run(ctx) is None
+
+
+@pytest.mark.parametrize('old', ['linear_plugin', 'day_ai'])
+async def test_tokens_an_older_build_kept_move_to_the_plugin_name(vault: Vault, old: str) -> None:
+    """Sign-ins stored under an older plugin token name move to `mcp-plugin_NAME` once, so nobody signs in again."""
+    await TokenStorageAdapter(TokenStore(old), server_url=URL).set_tokens(token())
+    sign_in = OAuthSignIn(name='plugin_x', renamed_from=old, service='X', setup='/x login', url=URL)
+    assert sign_in.signed_in()
+    assert stored_accounts() == {'mcp-plugin_x'}
+    await TokenStorageAdapter(TokenStore(old), server_url='https://stale.example.com').set_tokens(token())
+    assert sign_in.signed_in()
+    assert stored_accounts() == {'mcp-plugin_x'}, 'a newer sign-in wins over one an older build left behind'
+    sign_in.sign_out()
+    assert stored_accounts() == set() and not sign_in.signed_in()
+
+
+def test_plugin_sign_ins_keep_tokens_under_the_plugin_name() -> None:
+    from pydantic_ai_pax.builtin_plugins import day_ai, grain, linear, notion, ordinal, posthog, pylon
+
+    names = {
+        'day_ai': day_ai.SIGN_IN.name,
+        'grain': grain.SIGN_IN.name,
+        'linear': linear.sign_in(read_only=True).name,
+        'notion': notion.SIGN_IN.name,
+        'ordinal': ordinal.SIGN_IN.name,
+        'posthog': posthog.browser(posthog.PostHogSettings()).name,
+        'pylon': pylon.SIGN_IN.name,
+    }
+    assert names == {plugin: f'plugin_{plugin}' for plugin in names}

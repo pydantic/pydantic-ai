@@ -22,11 +22,13 @@ from pydantic_ai_pax import DEFAULT_PLUGINS, StreamRenderer
 from pydantic_ai_pax.builtin_plugins.aoe import AoePlugin
 from pydantic_ai_pax.builtin_plugins.coder import DEFAULT_SKILL_FOLDERS, CoderSettings
 from pydantic_ai_pax.builtin_plugins.compaction import CompactionPlugin, CompactionSettings
-from pydantic_ai_pax.builtin_plugins.day_ai import DayAISource
+from pydantic_ai_pax.builtin_plugins.day_ai import DayAISettings, DayAISource
+from pydantic_ai_pax.builtin_plugins.github import GitHubSettings
+from pydantic_ai_pax.builtin_plugins.linear import LinearSettings
 from pydantic_ai_pax.builtin_plugins.logfire import LogfireAccount, LogfireSettings, LogfireSource
 from pydantic_ai_pax.builtin_plugins.logfire_mcp import LogfireMCPSettings
 from pydantic_ai_pax.builtin_plugins.notion import NotionSettings, NotionSource
-from pydantic_ai_pax.builtin_plugins.ordinal import OrdinalSource
+from pydantic_ai_pax.builtin_plugins.ordinal import OrdinalSettings, OrdinalSource
 from pydantic_ai_pax.builtin_plugins.pylon import PylonSettings
 from pydantic_ai_pax.builtin_plugins.workspaces import WorkspacesSettings, WorkspacesSource
 from pydantic_ai_pax.cli.cli import _settings_for  # pyright: ignore[reportPrivateUsage]
@@ -1946,13 +1948,17 @@ async def test_saved_task_control_loads_in_builds_with_and_without_the_feature(
 @pytest.mark.parametrize(
     ('name', 'previous', 'saved'),
     [
-        ('day_ai', {'auth': None}, {'auth': 'oauth', 'include_instructions': False}),
+        (
+            'day_ai',
+            {'auth': None},
+            {'auth': 'browser', 'key': {'name': 'DAY_AI_ACCESS_TOKEN'}, 'include_instructions': False},
+        ),
         (
             'notion',
             {'auth': None, 'read_only': True},
-            {'auth': 'oauth', 'read_only': True, 'include_instructions': False},
+            {'auth': 'browser', 'read_only': True, 'include_instructions': False},
         ),
-        ('ordinal', {'sign_in': 'auto'}, {'sign_in': 'browser', 'include_instructions': False}),
+        ('ordinal', {'sign_in': 'auto'}, {'auth': 'browser', 'include_instructions': False}),
     ],
 )
 async def test_automatic_sign_in_saved_by_older_builds_means_the_browser(
@@ -1982,6 +1988,35 @@ async def test_automatic_sign_in_saved_by_older_builds_means_the_browser(
         assert [plugin.settings for plugin in store.plugins()] == [saved]
     finally:
         await loader.close('exit')
+
+
+@pytest.mark.parametrize(
+    ('name', 'model', 'previous', 'loaded'),
+    [
+        ('linear', LinearSettings, {'auth': 'api_key'}, {'auth': 'key'}),
+        ('linear', LinearSettings, {'auth': 'oauth'}, {'auth': 'browser'}),
+        ('notion', NotionSettings, {'auth': 'oauth'}, {'auth': 'browser'}),
+        ('day_ai', DayAISettings, {'auth': 'oauth'}, {'auth': 'browser'}),
+        (
+            'day_ai',
+            DayAISettings,
+            {'auth': {'name': 'DAY_TEAM'}},
+            {'auth': 'key', 'key': KeyReference(name='DAY_TEAM')},
+        ),
+        ('ordinal', OrdinalSettings, {'sign_in': 'environment'}, {'auth': 'environment'}),
+        ('github', GitHubSettings, {'login': 'key'}, {'auth': 'key'}),
+        ('logfire_mcp', LogfireMCPSettings, {'oauth': False}, {'auth': 'key'}),
+        ('logfire_mcp', LogfireMCPSettings, {'oauth': True}, {'auth': 'browser'}),
+    ],
+)
+def test_auth_choices_older_builds_saved_load_as_auth(
+    name: str, model: type[BaseModel], previous: dict[str, JsonValue], loaded: dict[str, object]
+) -> None:
+    """Every integration reads its sign-in choice from `auth`; the field names and values older builds saved still load."""
+    settings = PluginHost[None](name=name, console=Console(), settings=previous).settings(model)
+    assert {field: getattr(settings, field) for field in loaded} == loaded
+    with pytest.raises(ValidationError):
+        model.model_validate('browser')
 
 
 async def test_a_workspace_kind_keeps_the_model_older_builds_saved() -> None:

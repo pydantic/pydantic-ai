@@ -56,8 +56,8 @@ TYPING = Asked(
 AUTH = Asked(
     kind='choose',
     title='Choose Sign-in',
-    options=(Option(value='oauth', label='browser'), Option(value='key', label='key only')),
-    current='oauth',
+    options=(Option(value='browser', label='browser'), Option(value='key', label='key only')),
+    current='browser',
 )
 
 
@@ -230,7 +230,7 @@ async def test_reopening_repicks_a_saved_key_and_resets_options_without_reinstal
         await shell.loader.configure('notion')
         == 'Notion no longer uses a saved key and uses the browser sign-in. The key itself stays in /keys.'
     )
-    assert shell.saved() == {'auth': 'oauth', 'read_only': True, 'include_instructions': True}
+    assert shell.saved() == {'auth': 'browser', 'read_only': True, 'include_instructions': True}
     assert await shell.capability() is None, 'without a key or a sign-in, the run gets no Notion tools'
     assert set(api_keys.load_keys()) == {'NOTION_API_KEY', 'TEAM_NOTION'}
 
@@ -333,7 +333,7 @@ async def test_stored_browser_sign_in_without_a_chosen_key(tmp_path: Path) -> No
     assert SignIn.attempts == 0 and SIGNED_OUT not in shell.output.getvalue()
 
 
-@pytest.mark.parametrize('settings', [{}, {'auth': 'oauth'}])
+@pytest.mark.parametrize('settings', [{}, {'auth': 'browser'}])
 async def test_signed_out_adds_no_tools_and_says_how_to_sign_in_without_a_browser(
     tmp_path: Path, settings: dict[str, JsonValue]
 ) -> None:
@@ -390,15 +390,15 @@ async def test_choosing_the_browser_in_the_terminal_menu_signs_in(
 ) -> None:
     shell = Shell(tmp_path)
     await shell.loader.enable('notion')
-    script(monkeypatch, lists=[pick('auth')], choices=[pick('oauth'), UNTIL_CLOSED])
+    script(monkeypatch, lists=[pick('auth')], choices=[pick('browser'), UNTIL_CLOSED])
     assert await shell.loader.configure('notion') == 'Saved Sign-in.\nSigned in to Notion.'
-    assert shell.saved() == {'auth': 'oauth', 'read_only': True, 'include_instructions': True}
+    assert shell.saved() == {'auth': 'browser', 'read_only': True, 'include_instructions': True}
     assert isinstance((await shell.built()).client, Client)
     assert SignIn.attempts == 1
 
 
 async def test_choosing_the_browser_signs_in_behind_the_waiting_dialog() -> None:
-    messages, asked = await act(settings_menu(auth='key'), 'auth', [Pick(value='oauth'), Finish()])
+    messages, asked = await act(settings_menu(auth='key'), 'auth', [Pick(value='browser'), Finish()])
     assert messages == ['Saved Sign-in.', 'Signed in to Notion.']
     assert asked.asked[0] == replace(AUTH, current='key')
     assert (asked.asked[1].kind, asked.asked[1].title) == ('wait', 'Signing in to Notion')
@@ -422,7 +422,7 @@ async def test_menu_sign_in_cancelled_or_failed_stays_signed_out(
 ) -> None:
     SignIn.error, SignIn.unfinished = error, unfinished
     with anyio.fail_after(5):
-        messages, _ = await act(settings_menu(), 'auth', [Pick(value='oauth'), answer])
+        messages, _ = await act(settings_menu(), 'auth', [Pick(value='browser'), answer])
     assert messages == ['Saved Sign-in.', message]
     assert SignIn.attempts == 1
     assert not notion.SIGN_IN.signed_in()
@@ -434,7 +434,7 @@ async def test_menu_signs_in_only_for_the_browser_when_not_signed_in() -> None:
     messages, asked = await act(menu, 'auth', [Pick(value='key')])
     assert messages == ['Saved Sign-in.'] and asked.asked == [AUTH]
     await store_sign_in()
-    assert (await act(menu, 'auth', [Pick(value='oauth')]))[0] == ['Saved Sign-in.']
+    assert (await act(menu, 'auth', [Pick(value='browser')]))[0] == ['Saved Sign-in.']
     assert SignIn.attempts == 0
 
 
@@ -495,9 +495,9 @@ async def test_invalid_selection_fails_closed_and_the_menu_offers_a_new_choice(t
 def test_menu_validates_like_saving_would() -> None:
     menu = source(read_only=True)
     [key, auth, tools, _] = menu.rows()
-    assert menu.problem(auth, 'browser') is not None
+    assert menu.problem(auth, 'password') is not None
     assert menu.problem(auth, 'auto') is not None, 'automatic is no longer offered'
-    assert menu.current(auth) == 'oauth'
+    assert menu.current(auth) == 'browser'
     assert (
         menu.reset(key)
         == 'Notion no longer uses a saved key and uses the browser sign-in. The key itself stays in /keys.'

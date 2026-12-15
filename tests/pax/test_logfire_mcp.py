@@ -159,8 +159,8 @@ async def test_enable_opens_the_menu_and_every_option_saves_immediately(
 ) -> None:
     shown = script(
         monkeypatch,
-        lists=[pick('key'), pick('url'), pick('read_only'), pick('include_instructions'), pick('oauth')],
-        choices=[pick(OTHER), pick('false'), pick('false'), pick('false')],
+        lists=[pick('key'), pick('url'), pick('read_only'), pick('include_instructions'), pick('auth')],
+        choices=[pick(OTHER), pick('false'), pick('false'), pick('key')],
         texts=[typed(' typed-secret '), typed('logfire.example.com')],
     )
     shell = Shell(tmp_path)
@@ -179,7 +179,7 @@ async def test_enable_opens_the_menu_and_every_option_saves_immediately(
     assert shell.saved() == {
         'key': {'name': 'LOGFIRE_API_KEY'},
         'url': SELF_HOSTED,
-        'oauth': False,
+        'auth': 'key',
         'read_only': False,
         'include_instructions': False,
     }
@@ -229,7 +229,7 @@ async def test_resetting_the_key_clears_the_choice(tmp_path: Path, monkeypatch: 
 
 
 async def test_a_new_key_is_typed_masked_when_no_keys_are_saved(tmp_path: Path) -> None:
-    shell = Shell(tmp_path, {'oauth': False})
+    shell = Shell(tmp_path, {'auth': 'key'})
     await shell.loader.enable('logfire_mcp')
     messages, asked = await shell.act('key', [Type(text='masked-secret')])
     assert messages == ['Logfire uses the saved key LOGFIRE_API_KEY. Manage it in /keys.']
@@ -248,11 +248,11 @@ async def test_a_new_key_is_typed_masked_when_no_keys_are_saved(tmp_path: Path) 
 
 @pytest.mark.parametrize('answer', [Back(), Type(text='   ')], ids=['back', 'blank'])
 async def test_cancelled_or_blank_key_changes_nothing(tmp_path: Path, answer: Answer) -> None:
-    shell = Shell(tmp_path, {'oauth': False})
+    shell = Shell(tmp_path, {'auth': 'key'})
     await shell.loader.enable('logfire_mcp')
     assert (await shell.act('key', [answer]))[0] == []
     assert api_keys.load_keys() == {}
-    assert shell.saved() == {'oauth': False}
+    assert shell.saved() == {'auth': 'key'}
 
 
 async def test_replacing_a_shared_key_needs_confirmation(tmp_path: Path) -> None:
@@ -283,7 +283,7 @@ def test_menu_validates_resets_and_notes_where_the_key_comes_from(monkeypatch: p
 
     rows = {row.key: row for row in source.rows()}
     assert (source.current(rows['key']), note()) == ('(none)', 'browser sign-in, if on')
-    assert rows['oauth'].note == 'signed out: /logfire login signs in'
+    assert rows['auth'].note == 'signed out: /logfire login signs in'
     assert (rows['url'].note, rows['read_only'].note) == ('', '')
     api_keys.save_key(name='LOGFIRE_API_KEY', value='saved')
     assert note() == 'LOGFIRE_API_KEY from /keys'
@@ -481,7 +481,7 @@ async def test_a_key_saved_mid_session_replaces_the_browser_sign_in(tmp_path: Pa
 
 
 async def test_with_sign_in_off_and_no_key_the_menu_still_loads_and_runs_fail_closed(tmp_path: Path) -> None:
-    shell = Shell(tmp_path, {'oauth': False})
+    shell = Shell(tmp_path, {'auth': 'key'})
     await shell.loader.enable('logfire_mcp')
     assert f'Logfire has no credential: LOGFIRE_API_KEY is not in /keys. {SETUP}' in shell.output.getvalue()
     capability = shell.capability()
@@ -738,7 +738,7 @@ async def test_the_same_logfire_remembered_changes_nothing(tmp_path: Path, monke
 async def test_any_saved_setting_keeps_the_logfire_it_has(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Settings given as JSON without `url` chose the default on purpose, so a remembered region does not move it."""
     remember(REGIONS['Logfire EU'])
-    shell = Shell(tmp_path, {'oauth': False})
+    shell = Shell(tmp_path, {'auth': 'key'})
     await shell.loader.enable('logfire_mcp')
     script(monkeypatch, lists=[])
     assert await shell.loader.configure('logfire_mcp') == 'Logfire: nothing changed.'
@@ -789,7 +789,7 @@ async def test_the_logfire_picker_starts_from_the_saved_one_and_esc_keeps_it(
 
 
 async def test_another_logfire_is_typed_and_esc_goes_back_to_the_list(tmp_path: Path) -> None:
-    shell = Shell(tmp_path, {'oauth': False})
+    shell = Shell(tmp_path, {'auth': 'key'})
     await shell.loader.enable('logfire_mcp')
     messages, asked = await shell.act('url', [Pick(value=OTHER), Back(), Pick(value=OTHER), Type(text=''), Back()])
     assert messages == []

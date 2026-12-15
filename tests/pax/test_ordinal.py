@@ -260,7 +260,7 @@ async def test_enable_opens_the_menu_and_every_option_saves_immediately(
 ) -> None:
     shown = script(
         monkeypatch,
-        lists=[pick('sign_in'), pick('key'), pick('include_instructions')],
+        lists=[pick('auth'), pick('key'), pick('include_instructions')],
         choices=[pick('environment'), pick('false')],
         texts=[typed(' ord_new ')],
     )
@@ -276,7 +276,7 @@ async def test_enable_opens_the_menu_and_every_option_saves_immediately(
     )
     assert shown.opened == ['list', 'choice', 'list', 'text', 'list', 'choice', 'list']
     assert load_keys()[KEY_NAME].get_secret_value() == 'ord_new'
-    assert shell.saved() == {'sign_in': 'key', 'include_instructions': False}
+    assert shell.saved() == {'auth': 'key', 'include_instructions': False}
     assert b'ord_new' not in shell.path.read_bytes()
     assert 'ord_new' not in (load_credentials(account=KEY_ACCOUNT) or '')
     ordinal = await shell.next_run()
@@ -287,13 +287,13 @@ async def test_reopening_repicks_a_saved_key_and_options_without_reinstalling(
     vault: Vault, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, store: SettingsStore
 ) -> None:
     save_key(name='SHARED_ORDINAL', value='shared-token')
-    shell = await enabled(tmp_path, monkeypatch, sign_in='environment')
+    shell = await enabled(tmp_path, monkeypatch, auth='environment')
     shown = script(monkeypatch, lists=[pick('key')], choices=[pick('SHARED_ORDINAL')])
     assert await shell.loader.command(['configure', 'ordinal']) == '\n'.join(
         ['Ordinal uses SHARED_ORDINAL from /keys. Manage it there.', 'Saved Sign-in: Saved key from /keys.']
     )
     assert shown.opened == ['list', 'choice', 'list']
-    assert shell.saved() == {'sign_in': 'key', 'include_instructions': True}
+    assert shell.saved() == {'auth': 'key', 'include_instructions': True}
     assert (await shell.next_run()).auth == 'shared-token'
     assert set(load_keys()) == {'SHARED_ORDINAL'}
     with pytest.raises(ValueError, match='used by ordinal'):
@@ -306,7 +306,7 @@ async def test_key_is_resolved_every_run_and_fails_closed(
     monkeypatch.setenv(KEY_NAME, 'from-the-environment')
     save_key(name=KEY_NAME, value='first')
     choose_saved_key(KEY_NAME)
-    shell = await enabled(tmp_path, monkeypatch, sign_in='key')
+    shell = await enabled(tmp_path, monkeypatch, auth='key')
     assert (await shell.next_run()).auth == 'first', 'a chosen key wins over the environment'
     script(monkeypatch, lists=[pick('key')], choices=[pick(KEY_NAME)])
     assert await shell.loader.configure('ordinal') == f'Ordinal uses {KEY_NAME} from /keys. Manage it there.'
@@ -322,14 +322,14 @@ async def test_menu_marks_a_missing_or_invalid_key_and_r_resets(
 ) -> None:
     save_key(name=KEY_NAME, value='token')
     choose_saved_key(KEY_NAME)
-    shell = await enabled(tmp_path, monkeypatch, sign_in='key', include_instructions=False)
+    shell = await enabled(tmp_path, monkeypatch, auth='key', include_instructions=False)
     source = OrdinalSource(plugin_host(shell.saved()))
     assert [row.note for row in source.rows()] == ['', '', '']
     delete_key(name=KEY_NAME)
     assert [row.note for row in source.rows()] == ['', 'missing from /keys', '']
 
     # `/keys` is empty, so the key row goes straight to the masked input.
-    script(monkeypatch, lists=[pick('key'), pick('sign_in')], choices=[CLOSE], texts=[TextInputResult(cancelled=True)])
+    script(monkeypatch, lists=[pick('key'), pick('auth')], choices=[CLOSE], texts=[TextInputResult(cancelled=True)])
     assert await shell.loader.configure('ordinal') == UNCHANGED
 
     menu = FieldMenu(source)
@@ -338,7 +338,7 @@ async def test_menu_marks_a_missing_or_invalid_key_and_r_resets(
     assert await shell.loader.configure('ordinal') == (
         'Ordinal uses no /keys entry.\nReset Server instructions.\nReset Sign-in.'
     )
-    assert shell.saved() == {'sign_in': 'browser', 'include_instructions': True}
+    assert shell.saved() == {'auth': 'browser', 'include_instructions': True}
     assert source.current(KEY) == KEY.default
 
     save_credentials(account=KEY_ACCOUNT, value='{"token": "a raw secret"}')
@@ -392,11 +392,11 @@ async def test_the_menu_declares_its_rows_and_the_rows_that_ask_more(vault: Vaul
     menu = await settings_menu()
     assert menu.source.title == 'Ordinal'
     assert [(row.key, row.label) for row in menu.source.rows()] == [
-        ('sign_in', 'Sign-in'),
+        ('auth', 'Sign-in'),
         ('key', '/keys entry'),
         ('include_instructions', 'Server instructions'),
     ]
-    assert list(menu.actions) == ['sign_in', 'key'] and menu.searchable
+    assert list(menu.actions) == ['auth', 'key'] and menu.searchable
 
 
 async def test_configure_outside_a_terminal_explains_how(vault: Vault) -> None:
@@ -450,20 +450,20 @@ async def test_the_key_action_asks_before_replacing_and_backing_out_changes_noth
 
 async def test_the_sign_in_action_saves_the_choice_and_signs_in_only_when_needed(vault: Vault) -> None:
     menu = await settings_menu()
-    assert await act(menu, 'sign_in', [Back()]) == ([], [METHODS])
-    assert await act(menu, 'sign_in', [Pick(value='environment')]) == (['Saved Sign-in.'], [METHODS])
-    messages, asked = await act(menu, 'sign_in', [Pick(value='browser'), Finish()])
+    assert await act(menu, 'auth', [Back()]) == ([], [METHODS])
+    assert await act(menu, 'auth', [Pick(value='environment')]) == (['Saved Sign-in.'], [METHODS])
+    messages, asked = await act(menu, 'auth', [Pick(value='browser'), Finish()])
     assert messages == ['Saved Sign-in.', 'Signed in to Ordinal.']
     assert asked[0] == replace(METHODS, current='environment')
     assert (asked[1].kind, asked[1].title) == ('wait', 'Signing in to Ordinal')
     assert SignIn.attempts == 1
-    assert await act(menu, 'sign_in', [Pick(value='browser')]) == (['Saved Sign-in.'], [METHODS])
+    assert await act(menu, 'auth', [Pick(value='browser')]) == (['Saved Sign-in.'], [METHODS])
     assert SignIn.attempts == 1, 'already signed in, so the browser stays closed'
 
 
 async def test_backing_out_of_the_sign_in_action_cancels_it(vault: Vault) -> None:
     SignIn.unfinished = True
-    messages, asked = await act(await settings_menu(sign_in='environment'), 'sign_in', [Pick(value='browser'), Back()])
+    messages, asked = await act(await settings_menu(auth='environment'), 'auth', [Pick(value='browser'), Back()])
     assert messages == ['Saved Sign-in.', 'Ordinal sign-in cancelled. Run /ordinal login to try again.']
     assert asked[1].shown == ['https://ordinal.example/authorize']
     assert SignIn.attempts == 1
@@ -474,11 +474,11 @@ async def test_each_sign_in_method_is_used_alone(vault: Vault, tmp_path: Path, m
     choose_saved_key(KEY_NAME)
     monkeypatch.setenv(KEY_NAME, 'from-the-environment')
 
-    environment = await enabled(tmp_path / 'environment', monkeypatch, sign_in='environment')
+    environment = await enabled(tmp_path / 'environment', monkeypatch, auth='environment')
     ordinal = await environment.next_run()
     assert ordinal.auth is None and ordinal.client is None
 
-    browser = await enabled(tmp_path / 'browser', monkeypatch, sign_in='browser')
+    browser = await enabled(tmp_path / 'browser', monkeypatch, auth='browser')
     assert await browser.run_capability() is None, 'no sign-in stored, so no tools and no browser'
     await store_sign_in()
     client = (await browser.next_run()).client
@@ -489,7 +489,7 @@ async def test_each_sign_in_method_is_used_alone(vault: Vault, tmp_path: Path, m
     assert SignIn.attempts == 0
 
     delete_credentials(account=KEY_ACCOUNT)
-    key = await enabled(tmp_path / 'key', monkeypatch, sign_in='key')
+    key = await enabled(tmp_path / 'key', monkeypatch, auth='key')
     with pytest.raises(UserError, match='no /keys entry'):
         await key.next_run()
 
@@ -517,23 +517,23 @@ async def test_status_names_the_credential_in_use(vault: Vault, monkeypatch: pyt
 
     setup = 'Run /plugins configure ordinal to choose how it signs in.'
     assert await status() == NOT_SIGNED_IN
-    assert await status(sign_in='key') == f'Ordinal has no /keys entry, so runs fail. {setup}'
-    assert await status(sign_in='environment') == f'Ordinal uses `{KEY_NAME}`, which is not set, so runs fail. {setup}'
+    assert await status(auth='key') == f'Ordinal has no /keys entry, so runs fail. {setup}'
+    assert await status(auth='environment') == f'Ordinal uses `{KEY_NAME}`, which is not set, so runs fail. {setup}'
     monkeypatch.setenv(KEY_NAME, 'token')
-    assert await status(sign_in='environment') == f'Ordinal uses `{KEY_NAME}` from the environment.'
+    assert await status(auth='environment') == f'Ordinal uses `{KEY_NAME}` from the environment.'
     save_key(name='MINE', value='token')
     choose_saved_key('MINE')
     # The browser is the default; neither the environment nor a chosen key replaces it.
     assert await status() == NOT_SIGNED_IN
-    assert await status(sign_in='key') == 'Ordinal uses MINE from /keys.'
+    assert await status(auth='key') == 'Ordinal uses MINE from /keys.'
     delete_key(name='MINE')
-    assert await status(sign_in='key') == f'Ordinal uses MINE, which is missing from /keys, so runs fail. {setup}'
+    assert await status(auth='key') == f'Ordinal uses MINE, which is missing from /keys, so runs fail. {setup}'
 
 
 async def test_logout_ends_the_browser_session(vault: Vault, monkeypatch: pytest.MonkeyPatch) -> None:
     await store_sign_in()
     terminal(monkeypatch, attached=False)
-    plugin = await load_ordinal(plugin_host({'sign_in': 'browser'}))
+    plugin = await load_ordinal(plugin_host({'auth': 'browser'}))
     assert await run(plugin) == 'Signed in to Ordinal.'
     assert await run(plugin, 'status') == 'Signed in to Ordinal.'
     [auth] = plugin.capabilities
@@ -559,7 +559,7 @@ async def test_unreadable_keyring_is_reported(vault: Vault, monkeypatch: pytest.
 
 async def test_invalid_saved_choice_fails_closed(vault: Vault) -> None:
     save_credentials(account=KEY_ACCOUNT, value='{"token": "a raw secret"}')
-    plugin = await load_ordinal(plugin_host({'sign_in': 'key'}))
+    plugin = await load_ordinal(plugin_host({'auth': 'key'}))
     [auth] = plugin.capabilities
     assert isinstance(auth, OrdinalAuth)
     with pytest.raises(UserError, match='/plugins configure ordinal'):
@@ -591,7 +591,7 @@ async def test_no_credential_and_no_terminal_fails_to_enable(
     vault: Vault, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     terminal(monkeypatch, attached=False)
-    shell = Shell(tmp_path, {'sign_in': 'key'})
+    shell = Shell(tmp_path, {'auth': 'key'})
     with pytest.raises(PluginError, match='/plugins configure ordinal'):
         await shell.loader.enable('ordinal')
     assert shell.loader.capabilities() == []
@@ -607,15 +607,15 @@ async def test_without_a_terminal_only_the_chosen_method_counts(vault: Vault, mo
     terminal(monkeypatch, attached=False)
     monkeypatch.setenv(KEY_NAME, 'token')
     with pytest.raises(UserError, match='sign-in `key`'):
-        await load_ordinal(plugin_host({'sign_in': 'key'}))
-    plugin = await load_ordinal(plugin_host({'sign_in': 'environment'}))
+        await load_ordinal(plugin_host({'auth': 'key'}))
+    plugin = await load_ordinal(plugin_host({'auth': 'environment'}))
     assert len(plugin.capabilities) == 1
     monkeypatch.delenv(KEY_NAME)
     with pytest.raises(UserError, match='sign-in `environment`'):
-        await load_ordinal(plugin_host({'sign_in': 'environment'}))
+        await load_ordinal(plugin_host({'auth': 'environment'}))
 
 
-@pytest.mark.parametrize('settings', [{}, {'sign_in': 'browser'}])
+@pytest.mark.parametrize('settings', [{}, {'auth': 'browser'}])
 async def test_no_sign_in_loads_without_tools_and_says_how_never_opening_the_browser(
     vault: Vault, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, settings: dict[str, JsonValue]
 ) -> None:
@@ -637,7 +637,7 @@ async def test_no_sign_in_loads_without_tools_and_says_how_never_opening_the_bro
 async def test_key_and_environment_print_no_sign_in_notice(
     vault: Vault, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    shell = Shell(tmp_path, {'sign_in': 'environment'})
+    shell = Shell(tmp_path, {'auth': 'environment'})
     await shell.loader.enable('ordinal')
     assert shell.output.getvalue() == ''
     await shell.loader.close('exit')
@@ -647,7 +647,7 @@ async def test_an_invalid_key_choice_is_reported_at_session_start(
     vault: Vault, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     save_credentials(account=KEY_ACCOUNT, value='{"token": "a raw secret"}')
-    shell = Shell(tmp_path, {'sign_in': 'key'})
+    shell = Shell(tmp_path, {'auth': 'key'})
     await shell.loader.enable('ordinal')
     assert 'The saved Ordinal key choice is invalid. Run /plugins configure ordinal' in shell.output.getvalue()
     assert 'a raw secret' not in shell.output.getvalue()
@@ -660,7 +660,7 @@ async def test_ordinal_login_signs_in_and_the_next_run_connects_without_a_reload
     monkeypatch.setattr(
         'pydantic_ai_pax.plugins.sign_in.RUNNERS', Script(lists=[], choices=[UNTIL_CLOSED], texts=[]).runners
     )
-    shell = Shell(tmp_path, {'sign_in': 'browser'})
+    shell = Shell(tmp_path, {'auth': 'browser'})
     await shell.loader.enable('ordinal')
     assert await shell.run_capability() is None
     commands = shell.commands
@@ -680,9 +680,9 @@ async def test_choosing_the_browser_in_the_menu_signs_in(
 ) -> None:
     shell = Shell(tmp_path)
     await shell.loader.enable('ordinal')
-    script(monkeypatch, lists=[pick('sign_in')], choices=[pick('browser'), UNTIL_CLOSED])
+    script(monkeypatch, lists=[pick('auth')], choices=[pick('browser'), UNTIL_CLOSED])
     assert await shell.loader.configure('ordinal') == 'Saved Sign-in.\nSigned in to Ordinal.'
-    assert shell.saved() == {'sign_in': 'browser', 'include_instructions': True}
+    assert shell.saved() == {'auth': 'browser', 'include_instructions': True}
     assert isinstance((await shell.next_run()).client, Client)
     assert SignIn.attempts == 1
     await shell.loader.close('exit')
@@ -694,7 +694,7 @@ async def test_choosing_the_browser_when_already_signed_in_does_not_open_it(
     await store_sign_in()
     shell = Shell(tmp_path)
     await shell.loader.enable('ordinal')
-    shown = script(monkeypatch, lists=[pick('sign_in')], choices=[pick('browser')])
+    shown = script(monkeypatch, lists=[pick('auth')], choices=[pick('browser')])
     assert await shell.loader.configure('ordinal') == 'Saved Sign-in.'
     assert shown.opened == ['list', 'choice', 'list']
     assert SignIn.attempts == 0
@@ -705,7 +705,7 @@ async def test_esc_cancels_an_unfinished_sign_in(vault: Vault, tmp_path: Path, m
     SignIn.unfinished = True
     shell = Shell(tmp_path)
     await shell.loader.enable('ordinal')
-    script(monkeypatch, lists=[pick('sign_in')], choices=[pick('browser'), CLOSE])
+    script(monkeypatch, lists=[pick('auth')], choices=[pick('browser'), CLOSE])
     with anyio.fail_after(5):
         message = await shell.loader.configure('ordinal')
     assert message == 'Saved Sign-in.\nOrdinal sign-in cancelled. Run /ordinal login to try again.'
@@ -720,7 +720,7 @@ async def test_failed_sign_in_is_reported_and_adds_no_tools(
     SignIn.error = RuntimeError('Client failed to connect: authorization denied')
     shell = Shell(tmp_path)
     await shell.loader.enable('ordinal')
-    script(monkeypatch, lists=[pick('sign_in')], choices=[pick('browser'), UNTIL_CLOSED])
+    script(monkeypatch, lists=[pick('auth')], choices=[pick('browser'), UNTIL_CLOSED])
     assert await shell.loader.configure('ordinal') == (
         'Saved Sign-in.\nCould not sign in to Ordinal: Client failed to connect: authorization denied. '
         'Run /ordinal login to try again.'
@@ -762,7 +762,7 @@ async def test_enabling_in_the_plugins_menu_opens_the_settings_menu(
     vault: Vault, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     shell = Shell(tmp_path)
-    script(monkeypatch, lists=[pick('sign_in')], choices=[pick('environment')])
+    script(monkeypatch, lists=[pick('auth')], choices=[pick('environment')])
     notices: list[str | None] = []
 
     def run_menu(menu: PluginMenu[None]) -> MenuResult:
@@ -774,7 +774,7 @@ async def test_enabling_in_the_plugins_menu_opens_the_settings_menu(
 
     assert await open_plugins_menu(shell.loader, run=run_menu) == 'Saved Sign-in.'
     assert notices == [None, 'Saved Sign-in.']
-    assert shell.saved() == {'sign_in': 'environment', 'include_instructions': True}
+    assert shell.saved() == {'auth': 'environment', 'include_instructions': True}
 
 
 async def test_saved_catalog_toggle_becomes_the_built_in(
@@ -827,5 +827,5 @@ async def test_the_no_terminal_check_runs_off_the_event_loop(vault: Vault, monke
 
     monkeypatch.setattr(ordinal, 'missing', missing)
     with pytest.raises(UserError, match='sign-in `key`'):
-        await load_ordinal(plugin_host({'sign_in': 'key'}))
+        await load_ordinal(plugin_host({'auth': 'key'}))
     assert on_loop == [False]

@@ -1057,7 +1057,7 @@ says how to sign in.
 The settings are also plain JSON, for scripts:
 
 ```text
-/plugins add linear pydantic_ai_pax.builtin_plugins.linear '{"auth": "oauth", "read_only": false}'
+/plugins add linear pydantic_ai_pax.builtin_plugins.linear '{"auth": "browser", "read_only": false}'
 ```
 
 ## Notion: workspace tools
@@ -1086,8 +1086,8 @@ the key and the browser sign-in open as dialogs in the page.
 
 Notion's server has one fixed URL, and the workspace is the one the connected
 account belongs to, so there is no URL or workspace row. The settings JSON uses
-`auth` (`"oauth"`, the default, or `"key"`), `read_only`, and `include_instructions`.
-Earlier builds offered an automatic sign-in, saved as `null`; it now means `"oauth"`.
+`auth` (`"browser"`, the default, or `"key"`), `read_only`, and `include_instructions`.
+Earlier builds saved `"oauth"`, or `null` for an automatic sign-in; both now mean `"browser"`.
 For example:
 
 ```text
@@ -1155,7 +1155,7 @@ the plugin loads again with the new settings.
 | Which Logfire | `url` | Logfire US, or the region you last set up | Logfire US, Logfire EU, or another typed in; see [Which Logfire](#which-logfire). Saved as its MCP URL |
 | Tools | `read_only` | read-only | offer only the tools the server marks read-only; "read and write" also allows tools that change Logfire resources |
 | Server instructions | `include_instructions` | forwarded | whether the server's instructions, query guidance, and current UTC time reach the agent |
-| Browser sign-in | `oauth` | when there is no key | use a browser sign-in, made with `/logfire login`, when no key is chosen, set, or saved; the row shows whether you are signed in |
+| Browser sign-in | `auth` | when there is no key (`browser`) | use a browser sign-in, made with `/logfire login`, when no key is chosen, set, or saved; the row shows whether you are signed in |
 
 ### Which Logfire
 
@@ -2484,7 +2484,7 @@ plugins and connections may share it. `GITHUB_TOKEN` is a label in `/keys`, not
 an environment variable. Any plugin that names the same key shares it.
 
 Either way, the plugin's settings hold only which source to use and a key's name,
-such as `{"login": "key", "token": {"name": "GITHUB_TOKEN"}}`. A declaration that
+such as `{"auth": "key", "token": {"name": "GITHUB_TOKEN"}}`. A declaration that
 tries to hold a token is rejected.
 
 The token is looked up on every run. If none is available when the plugin loads
@@ -2674,15 +2674,15 @@ Tokens are kept out of plugin settings, which are stored in plaintext:
   saved keys, searchable by name, so you can pick one, or enter a new token in
   a masked field. A new token is saved in `/keys` as `DAY_AI_ACCESS_TOKEN`, the
   name harness `DayAI` documents, after asking before it replaces a saved one.
-  Settings keep only the name, as `{"auth": {"name": "DAY_AI_ACCESS_TOKEN"}}`.
+  Settings keep only the name, as `{"auth": "key", "key": {"name": "DAY_AI_ACCESS_TOKEN"}}`.
   The name is a `/keys` label only; Pax does not read the environment
   variable. The token is looked up on every run, so replacing it in `/keys`
   reaches the next run, and deleting it makes runs fail with a message until
   you save it again. Replace or delete keys in `/keys`; a key Day AI uses
   cannot be renamed. Plugins that name the same key share one value.
 - **Browser sign-in**, the default. This keeps the tokens in the OS keyring
-  (credential `mcp-day_ai`), the way `/mcp` signs in to an OAuth server, so
-  later sessions reuse and refresh them. It is saved as `{"auth": "oauth"}` and
+  (credential `mcp-plugin_day_ai`), the way `/mcp` signs in to an OAuth server, so
+  later sessions reuse and refresh them. It is saved as `{"auth": "browser"}` and
   keeps using the browser even when `DAY_AI_ACCESS_TOKEN` is saved. Choosing
   **browser sign-in** in the menu signs in: if you are not signed in yet, the
   browser opens right away, behind a waiting screen. Esc
@@ -2692,9 +2692,11 @@ Tokens are kept out of plugin settings, which are stored in plaintext:
   until you sign in, runs have no Day AI tools and the session start says how to
   sign in. Signing in applies to the next prompt, without a reload.
 
-A key named in `auth` that is missing from `/keys` never falls back to the
+A key named in `key` that is missing from `/keys` never falls back to the
 browser, and the menu marks it "missing from /keys". Earlier builds offered an
 **automatic** choice, saved as `{"auth": null}`; it now means browser sign-in.
+Their `{"auth": "oauth"}` and `{"auth": {"name": ...}}` still load, and a sign-in
+they kept under `mcp-day_ai` moves to `mcp-plugin_day_ai` the first time Pax checks it.
 
 If you enabled `day_ai` from the earlier harness catalog, your saved
 `pydantic_ai_harness.day_ai:DayAI` declaration still takes precedence and reads
@@ -2749,8 +2751,8 @@ sign in, runs have no Ordinal tools and the session start says how to sign in.
 With a key or environment variable chosen that is missing and no terminal (a
 headless run from CI, say), the plugin fails to load with a message naming
 `/plugins configure ordinal`, rather than adding tools that cannot connect.
-Earlier builds offered an Automatic sign-in (`"sign_in": "auto"`); it now means
-the browser.
+The choice is saved as `auth`. Earlier builds saved it as `sign_in` and offered an
+Automatic sign-in (`"sign_in": "auto"`); it now means the browser.
 
 `/ordinal` shows which credential the next run uses. `/ordinal logout` forgets the
 browser sign-in; it does not touch a `/keys` entry or the environment variable. Disabling
@@ -2902,8 +2904,9 @@ With browser sign-in, `/posthog login` (or choosing browser sign-in in the menu)
 opens the browser behind a waiting screen that Esc cancels (a dialog, from the web UI). Loading and prompts
 never open the browser: until you sign in, runs have no PostHog tools and the
 session start says how to sign in. The tokens go to the keyring (the
-`mcp-posthog_plugin` entry under `pydantic-ai-pax`), the same storage `/mcp` uses
-for OAuth servers, so the sign-in lasts across turns and launches. Pick the EU
+`mcp-plugin_posthog` entry under `pydantic-ai-pax`), the same storage `/mcp` uses
+for OAuth servers, so the sign-in lasts across turns and launches. A sign-in
+earlier builds kept under `mcp-posthog_plugin` moves there when Pax first checks it. Pick the EU
 region if your account is on the EU instance.
 
 `/posthog` shows the key or sign-in in use; `/posthog logout` forgets the browser
