@@ -4829,7 +4829,7 @@ budget you set, such as `{"budgets": [{"usd": "2", "window": "run"}]}`, and show
 budget's spend in the status row (`spend: run $0.0125/$2.0000`). It keeps its counters in
 memory, one set per live session, so it offers `run` and `conversation` windows and refuses `day`,
 `month` and `total`; a conversation reopened in a new live session counts from zero. A delegated
-task is not charged to the budget of the prompt that started it; see
+task is charged to the budget of the prompt that started it; see
 [`spend_limits`](../PLUGINS.md#spend_limits-a-budget-per-run-or-conversation).
 Hosted integrations such as `github`, `slack`, `linear`, `logfire_mcp`, and
 `web_search`, and the `cdp_browser`, `browser`, `macroscope`, and `pydantic_ai_docs` plugins, load on demand: the model

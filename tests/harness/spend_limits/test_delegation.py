@@ -1,0 +1,117 @@
+"""A delegated task is charged to the budgets of the run that started it."""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime
+
+import pytest
+
+from pydantic_ai import Agent
+from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart, ToolCallPart, UserPromptPart
+from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.usage import RequestUsage
+from pydantic_ai_harness.code_mode import CodeMode
+from pydantic_ai_harness.dynamic_workflow import DynamicWorkflow
+from pydantic_ai_harness.spend_limits import Budget, InMemorySpendStore, SpendLimitExceeded, SpendLimits, Spent
+from pydantic_ai_harness.sub_agents import SubAgent, SubAgents
+
+NOW = datetime(2026, 12, 15, tzinfo=UTC)
+
+
+def _model(delegate_to: str, prompts: list[str] | None = None) -> FunctionModel:
+    """A run delegates once to `delegate_to` (`parent` to `child`, a `self` child to `grandchild`), then answers.
+
+    Every response uses 10 tokens, and each request's prompt is appended to `prompts`.
+    """
+    tasks = {'parent': 'child', 'child': 'grandchild'} if delegate_to == 'self' else {'parent': 'child'}
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        first = messages[0]
+        assert isinstance(first, ModelRequest)
+        prompt = next(part.content for part in first.parts if isinstance(part, UserPromptPart))
+        assert isinstance(prompt, str)
+        if prompts is not None:
+            prompts.append(prompt)
+        usage = RequestUsage(input_tokens=5, output_tokens=5)
+        if prompt in tasks and len(messages) == 1:
+            call = (
+                ToolCallPart('run_workflow', {'code': f'await helper(task="{tasks[prompt]}")'})
+                if delegate_to == 'workflow'
+                else ToolCallPart('delegate_task', {'agent_name': delegate_to, 'task': tasks[prompt]})
+            )
+            return ModelResponse(parts=[call], usage=usage)
+        return ModelResponse(parts=[TextPart('done')], usage=usage)
+
+    return FunctionModel(respond)
+
+
+def _agent(
+    delegate_to: str,
+    *limits: SpendLimits[object],
+    prompts: list[str] | None = None,
+    shared: SpendLimits[object] | None = None,
+) -> Agent[object, str]:
+    model = _model(delegate_to, prompts)
+    if delegate_to == 'self':
+        return Agent(
+            model, capabilities=[*limits, SubAgents[object](include_self=True, max_depth=3, agent_folders=None)]
+        )
+    helper: Agent[object, str] = Agent(model, name='helper')
+    if delegate_to == 'workflow':
+        return Agent(model, capabilities=[*limits, CodeMode[object](), DynamicWorkflow[object](agents=[helper])])
+    sub_agents = SubAgents[object](
+        agents=[SubAgent(helper)], agent_folders=None, shared_capabilities=[shared] if shared is not None else []
+    )
+    return Agent(model, capabilities=[*limits, sub_agents])
+
+
+def _counters(store: InMemorySpendStore, *windows: str, id: str = 'spend_limits') -> SpendLimits[object]:
+    budgets = [Budget[object](window=window) for window in windows]  # pyright: ignore[reportArgumentType]
+    return SpendLimits(budgets=budgets, store=store, clock=lambda: NOW, on_unpriced='zero', id=id)
+
+
+def _spent(requests: int) -> Spent:
+    return Spent(tokens=10 * requests, requests=requests, unpriced_requests=requests)
+
+
+@pytest.mark.parametrize(('delegate_to', 'requests'), [('self', 5), ('helper', 3), ('workflow', 3)])
+async def test_delegated_spend_is_charged_to_the_first_run_once(delegate_to: str, requests: int) -> None:
+    """A `self` delegate also delegates, so its child is charged to the first run too."""
+    store = InMemorySpendStore()
+    limits = _counters(store, 'run', 'conversation', 'day')
+    await _agent(delegate_to, limits).run('parent', run_id='parent-run', conversation_id='parent-conv')
+
+    keys = ['default|run|*|parent-run', 'default|conversation|*|parent-conv', 'default|day|*|2026-12-15']
+    assert await store.get_many(keys) == dict.fromkeys(keys, _spent(requests))
+
+
+@pytest.mark.parametrize('delegate_to', ['self', 'helper', 'workflow'])
+async def test_delegated_spend_counts_against_the_parent_run_ceiling(delegate_to: str) -> None:
+    limits = SpendLimits(budgets=[Budget[object](tokens=15, window='run')], on_unpriced='zero')
+    with pytest.raises(SpendLimitExceeded, match='used 20 of 15 tokens'):
+        await _agent(delegate_to, limits).run('parent')
+
+
+async def test_an_exhausted_parent_budget_refuses_the_delegate_first_request() -> None:
+    prompts: list[str] = []
+    limits = SpendLimits(budgets=[Budget[object](tokens=10, window='run')], on_unpriced='zero')
+    with pytest.raises(SpendLimitExceeded, match='used 10 of 10 tokens'):
+        await _agent('helper', limits, prompts=prompts).run('parent')
+    assert prompts == ['parent']
+
+
+async def test_every_spend_limits_of_the_parent_is_passed_on() -> None:
+    first, second = InMemorySpendStore(), InMemorySpendStore()
+    limits = [_counters(first, 'run'), _counters(second, 'run', id='second')]
+    await _agent('helper', *limits).run('parent', run_id='parent-run')
+
+    for store in (first, second):
+        assert await store.get_many(['default|run|*|parent-run']) == {'default|run|*|parent-run': _spent(3)}
+
+
+async def test_a_shared_spend_limits_under_the_same_id_is_the_delegate_own() -> None:
+    parent, child = InMemorySpendStore(), InMemorySpendStore()
+    await _agent('helper', _counters(parent, 'total'), shared=_counters(child, 'total')).run('parent')
+
+    assert await parent.get_many(['default|total|*|total']) == {'default|total|*|total': _spent(2)}
+    assert await child.get_many(['default|total|*|total']) == {'default|total|*|total': _spent(1)}

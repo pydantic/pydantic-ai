@@ -34,10 +34,11 @@ except ImportError:  # pragma: lax no cover
     pytest.skip('temporalio not installed', allow_module_level=True)
 
 from pydantic_ai import Agent
-from pydantic_ai.messages import ModelRequest, ModelResponse, TextPart
+from pydantic_ai.messages import ModelRequest, ModelResponse, TextPart, ToolCallPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.usage import RequestUsage
 from pydantic_ai_harness.spend_limits import Budget, SpendLimitExceeded, SpendLimits
+from pydantic_ai_harness.sub_agents import SubAgents
 from tests.harness._temporal import ignore_source_reads_left_open
 from tests.temporal_utils import temporal_dev_server_cache_dir
 
@@ -107,6 +108,32 @@ exhausted_agent = Agent(
         TemporalDurability[None](activity_config=BASE_ACTIVITY_CONFIG),
     ],
 )
+
+
+def _delegating_model(messages: list[ModelRequest | ModelResponse], info: AgentInfo) -> ModelResponse:
+    """Delegates to itself once from the first request of the run that starts the workflow."""
+    if len(messages) == 1 and 'child' not in str(messages[0]):
+        return ModelResponse(parts=[ToolCallPart('delegate_task', {'agent_name': 'self', 'task': 'child'})])
+    return _priced_model(messages, info)
+
+
+delegating_agent = Agent(
+    FunctionModel(_delegating_model),
+    name='spend_delegating_agent',
+    deps_type=type(None),
+    capabilities=[
+        SpendLimits[None](budgets=[Budget(usd=Decimal('100'), window='day')], price=_fixed_price),
+        SubAgents[None](include_self=True, agent_folders=None),
+        TemporalDurability[None](activity_config=BASE_ACTIVITY_CONFIG),
+    ],
+)
+
+
+@workflow.defn
+class DelegatingWorkflow:
+    @workflow.run
+    async def run(self, prompt: str) -> str:
+        return (await delegating_agent.run(prompt)).output
 
 
 @workflow.defn
@@ -193,3 +220,23 @@ async def test_the_gate_refuses_a_second_run_inside_a_forced_workflow(client: Cl
         )
 
     assert 'exhausted for this day' in raised
+
+
+async def test_a_self_delegate_in_a_workflow_keeps_its_own_budgets(client: Client) -> None:
+    """A durable run registers its capabilities when the agent is built, so the delegating run's aren't passed on."""
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[DelegatingWorkflow],
+        plugins=[AgentPlugin(delegating_agent)],
+        workflow_runner=SandboxedWorkflowRunner(restrictions=_PASSTHROUGH),
+    ):
+        output = await client.execute_workflow(
+            DelegatingWorkflow.run,
+            'hello',
+            id='test_spend_temporal_delegating',
+            task_queue=TASK_QUEUE,
+            execution_timeout=timedelta(seconds=25),
+        )
+
+    assert output == 'ok'

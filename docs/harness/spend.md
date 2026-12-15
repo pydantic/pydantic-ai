@@ -348,6 +348,8 @@ Under durable execution, `price` and each budget's `scope` and ceiling callables
 
 State outlives a run on purpose, so `for_run` is not overridden: a daily budget that reset every run would not be a daily budget. For per-run isolation use `Budget(window='run')`, whose key carries the run id.
 
+A run `SubAgents` or `DynamicWorkflow` starts locally is charged to the run that started it: it carries each of that run's `SpendLimits`, whose `run` and `conversation` windows count against the delegating run's, so one prompt that fans out shares one `run` budget. As with any shared counter, requests already in flight when it is reached can still finish. Each copy keeps its `id`, so it replaces a delegate's own `SpendLimits` under that `id` (give the delegate's another `id` to keep both), and a `SubAgents.shared_capabilities` entry under the same `id` is used instead. A `SpendLimits` with `id=None`, a remote delegate, and a delegate started inside a durable workflow, whose capabilities are registered when the agent is built, keep only their own budgets.
+
 `defer_loading=True` is refused: a deferred capability's hooks do not run until the model loads it, so an exhausted budget would not stop a request and the requests made meanwhile would go uncounted.
 
 `SpendLimits` accrues every response the provider billed, even one a hook nested inside it rejects or replaces, so its position among capabilities doesn't change what it counts. A cached response, or one supplied with `SkipModelRequest`, never reached the provider and is not charged.

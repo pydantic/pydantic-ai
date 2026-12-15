@@ -25,11 +25,13 @@ from pydantic_ai.models._continuation import (
     resumed_response,
 )
 from pydantic_ai.tools import AgentDepsT, RunContext
+from pydantic_ai_harness._run_capability import find_capabilities
 from pydantic_ai_harness._warn import NO_TOOLS, HarnessDeprecationWarning, positional_args_deprecated, tools_from_flag
 from pydantic_ai_harness.spend_limits._budget import (
     Budget,
     BudgetSpec,
     Ceilings,
+    RunIdentity,
     bucket,
     delimited,
     plain_ceilings,
@@ -179,6 +181,9 @@ class SpendLimits(AbstractCapability[AgentDepsT]):
 
     _store: BatchSpendStore = field(init=False, repr=False, compare=False)
     """`store` as something that takes every window at once, adapting a legacy one."""
+
+    _origin: RunIdentity | None = field(default=None, init=False, repr=False, compare=False)
+    """The run that delegated this one, whose `run` and `conversation` windows it counts against."""
 
     def __post_init__(self) -> None:
         """Validate the configuration and adapt `store` to `BatchSpendStore`."""
@@ -741,7 +746,8 @@ class SpendLimits(AbstractCapability[AgentDepsT]):
         scope: str | None,
     ) -> str:
         """The store key this budget accumulates under right now."""
-        bucket_id = bucket(budget.window, ctx, now)
+        run = None if ctx is None else self._origin or RunIdentity(ctx.run_id, ctx.conversation_id)
+        bucket_id = bucket(budget.window, run, now)
         if bucket_id is None:  # pragma: no cover - callers filter run-scoped windows out first
             raise UserError(f"Budget {budget.name!r} uses window='{budget.window}', which needs a run.")
         return store_key(budget, bucket_id, scope_key(budget, ctx, scope))
@@ -856,6 +862,20 @@ class SpendLimits(AbstractCapability[AgentDepsT]):
                     return Decimal(0), False, f'returned a negative amount ({supplied})'
                 return supplied, True, None
         return _default_price(response, failed_attempt=failed_attempt)
+
+
+def delegated_spend_limits(ctx: RunContext[Any]) -> list[SpendLimits[Any]]:
+    """The run's `SpendLimits`, for a run it delegates to, charging the run that started the delegation.
+
+    Each copy keeps its `id`, so it replaces a delegate's own `SpendLimits` under that `id`: a `self` delegate
+    counts once rather than twice. One without an `id` has nothing to replace, and a durable run registers its
+    capabilities when the agent is built, so neither is passed on.
+    """
+    found = [spend for spend in find_capabilities(ctx, SpendLimits) if spend.id is not None]
+    if not found or ctx.durability.active:
+        return []
+    run = RunIdentity(ctx.run_id, ctx.conversation_id)
+    return [replace_no_init(spend, _origin=spend._origin or run) for spend in found]  # pyright: ignore[reportPrivateUsage]
 
 
 def _default_price(response: ModelResponse, *, failed_attempt: bool) -> tuple[Decimal, bool, str | None]:

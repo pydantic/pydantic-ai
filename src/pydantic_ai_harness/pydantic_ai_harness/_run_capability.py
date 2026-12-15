@@ -1,10 +1,11 @@
-"""Private helper for finding a capability's per-run copy from the toolset it shares."""
+"""Private helpers for finding a run's capabilities."""
 
 from __future__ import annotations
 
 from typing import Any, TypeVar
 
 from pydantic_ai.capabilities import AbstractCapability, WrapperCapability
+from pydantic_ai.exceptions import UserError
 from pydantic_ai.tools import RunContext
 from pydantic_ai.toolsets import AbstractToolset
 
@@ -33,4 +34,23 @@ def find_run_capability(
 
     if ctx.root_capability is not None:
         ctx.root_capability.apply(select)
+    return found
+
+
+def find_capabilities(ctx: RunContext[Any], cls: type[CapabilityT]) -> list[CapabilityT]:
+    """The run's capabilities of type `cls`, unwrapped from any `WrapperCapability` chain."""
+    try:
+        capabilities = ctx.capabilities
+    except UserError:
+        # A durable-run context does not carry capabilities across the engine
+        # boundary, so there is nothing to find inside a durable unit.
+        return []
+    found: list[CapabilityT] = []
+    candidate: AbstractCapability[Any] | None
+    for candidate in capabilities.values():
+        while candidate is not None:
+            if isinstance(candidate, cls):
+                found.append(candidate)
+                break
+            candidate = candidate.wrapped if isinstance(candidate, WrapperCapability) else None
     return found

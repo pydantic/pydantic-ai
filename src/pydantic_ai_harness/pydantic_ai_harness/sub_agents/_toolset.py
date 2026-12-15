@@ -84,6 +84,7 @@ from pydantic_ai_harness._tool_names import tool_name_exposes
 from pydantic_ai_harness._usage import run_with_count_tokens_fallback
 from pydantic_ai_harness._warn import positional_args_deprecated, warn_argument_renamed
 from pydantic_ai_harness.deny_unanswered._capability import find_deny_unanswered
+from pydantic_ai_harness.spend_limits._capability import delegated_spend_limits
 from pydantic_ai_harness.sub_agents._control import (
     DynamicAgents,
     DynamicAgentSpec,
@@ -1722,13 +1723,17 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
     ) -> list[AgentCapability[AgentDepsT]]:
         """The capabilities a child run gets.
 
-        The shared ones, the parent run's `DenyUnanswered`, task control's, then `serving_model` and the extras.
+        The shared ones, the parent run's `DenyUnanswered` and `SpendLimits`, task control's, then `serving_model`
+        and the extras.
         """
         # Interim: a general hook for capabilities to pass themselves on to child runs (#13135) replaces this.
         deny = find_deny_unanswered(ctx)
+        # A shared capability under the same `id` is the one meant for children.
+        shared = {c.id for c in self._shared_capabilities if isinstance(c, AbstractCapability)}
         capabilities: list[AgentCapability[AgentDepsT]] = [
             *self._shared_capabilities,
             *([deny] if deny is not None else []),
+            *(spend for spend in delegated_spend_limits(ctx) if spend.id not in shared),
         ]
         if owner is not None and record is not None:
             capabilities.append(DelegationReports(owner, conversation_id=record.conversation_id, task_id=record.id))
