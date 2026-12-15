@@ -7,6 +7,7 @@ import gzip
 import inspect
 import ipaddress
 import re
+import ssl
 import zlib
 from collections.abc import AsyncIterator, Callable
 from importlib.metadata import version
@@ -325,9 +326,8 @@ class TestIsPrivateIp:
     def test_domain_key_folds_unicode_and_punycode(self, host: str, entry: str) -> None:
         """The two spellings of an internationalized name key the same.
 
-        Asserted on `_domain_key` rather than through `safe_download`, because a raw unicode
-        `Host` header cannot be sent at all (`httpx2.Request` raises `UnicodeEncodeError` on
-        it), so such a URL is unreachable for reasons that have nothing to do with matching.
+        Pins the key function itself. `test_domain_lists_use_the_browser_encoding_of_deviation_characters`
+        drives the same matching through `safe_download`.
         """
         assert _domain_key(host) == _domain_key(entry)
 
@@ -624,6 +624,14 @@ class TestExtractHostAndPort:
         assert port == 443
         assert is_https is True
 
+    def test_semicolon_parameters_preserved(self) -> None:
+        """A `;params` segment is part of the path, so it has to survive the rebuild of the request path."""
+        hostname, path, port, is_https = extract_host_and_port('https://example.com/path;param?x=1#frag')
+        assert hostname == 'example.com'
+        assert path == '/path;param?x=1#frag'
+        assert port == 443
+        assert is_https is True
+
     def test_empty_path(self) -> None:
         hostname, path, port, is_https = extract_host_and_port('https://example.com')
         assert hostname == 'example.com'
@@ -812,10 +820,15 @@ class TestValidateAndResolveUrl:
             await validate_and_resolve_url('http://attacker.example.com/path', allow_local=True)
 
     async def test_zone_scoped_link_local_still_reachable_with_allow_local(self) -> None:
-        """A zone is dropped for classification only; the connection still carries it."""
+        """A zone is dropped for classification only, and reaches the socket layer in the spelling it reads.
+
+        A URL writes the zone identifier's `%` as `%25` (RFC 6874), and `socket` reads the digits after a bare
+        `%` as the zone number, so `%251` names zone 1: the connect URL has to say `%1` or the request goes out
+        of interface 251.
+        """
         resolved = await validate_and_resolve_url('http://[fe80::1%251]/status', allow_local=True)
-        assert resolved.resolved_ip == 'fe80::1%251'
-        assert build_url_with_ip(resolved) == 'http://[fe80::1%251]/status'
+        assert resolved.resolved_ip == 'fe80::1%1'
+        assert build_url_with_ip(resolved) == 'http://[fe80::1%1]/status'
 
     async def test_zone_scoped_private_ip_blocked_by_default(self) -> None:
         with pytest.raises(ValueError, match='Access to private/internal IP address'):
@@ -1708,8 +1721,14 @@ class TestSafeDownload:
         [
             ('/new-path/file.txt', 'https://93.184.215.14/new-path/file.txt'),
             ('file2.txt', 'https://93.184.215.14/old-path/file2.txt'),
+            # A query-only or fragment-only reference keeps the current path, rather than resolving to the
+            # directory index (RFC 3986 §5.3).
+            ('?page=2', 'https://93.184.215.14/old-path/file.txt?page=2'),
+            ('#section', 'https://93.184.215.14/old-path/file.txt?old=1#section'),
+            # A network-path reference keeps the scheme and its `;params` segment.
+            ('//other.example/path;param?x=1', 'https://93.184.215.14/path;param?x=1'),
         ],
-        ids=['absolute-path', 'relative-path'],
+        ids=['absolute-path', 'relative-path', 'query-only', 'fragment-only', 'network-path-with-params'],
     )
     async def test_relative_redirect_resolved(
         self, mock_dns: AsyncMock, mock_ssrf_client: MagicMock, location: str, expected_url: str
@@ -1729,7 +1748,7 @@ class TestSafeDownload:
         mock_client.get.side_effect = [redirect_response, final_response]
         mock_ssrf_client.return_value = mock_client
 
-        response = await safe_download('https://example.com/old-path/file.txt')
+        response = await safe_download('https://example.com/old-path/file.txt?old=1')
         assert response.content == b'final content'
 
         second_call = mock_client.get.call_args_list[1]
@@ -2131,6 +2150,88 @@ class TestSafeDownload:
 
         await safe_download('https://xn--bcher-kva.example/page', allowed_domains=['b\u00fccher.example'])
 
+    @pytest.mark.parametrize(
+        ('entry', 'blocked_url', 'other_url'),
+        [
+            ('fa\u00df.de', 'http://xn--fa-hia.de/', 'http://fass.de/'),
+            ('fa\u00df.de', 'http://fa\u00df.de/', 'http://fass.de/'),
+            ('fass.de', 'http://fass.de/', 'http://fa\u00df.de/'),
+            ('fass.de', 'http://fass.de/', 'http://xn--fa-hia.de/'),
+            ('\u03b1\u03c2.gr', 'http://xn--mxa8a.gr/', 'http://xn--mxa0b.gr/'),  # final sigma
+            ('\u03b1\u03c2.gr', 'http://\u03b1\u03c2.gr/', 'http://\u03b1\u03c3.gr/'),
+            ('\u03b1\u03c3.gr', 'http://xn--mxa0b.gr/', 'http://\u03b1\u03c2.gr/'),
+        ],
+    )
+    async def test_domain_lists_use_the_browser_encoding_of_deviation_characters(
+        self,
+        entry: str,
+        blocked_url: str,
+        other_url: str,
+        mock_dns: AsyncMock,
+        mock_ssrf_client: MagicMock,
+    ) -> None:
+        """`ß` and a final `\u03c2` are different from `ss` and `\u03c3`, as in a browser, and the list and the dial agree.
+
+        The stdlib `idna` codec keyed `faß.de` as `fass.de`, so a blocklist entry missed the punycode
+        spelling and an allowlist entry admitted a different domain.
+        """
+        mock_dns.return_value = [(2, 1, 6, '', ('93.184.215.14', 0))]
+        mock_client = AsyncMock()
+        mock_client.get.return_value = AsyncMock(is_redirect=False, raise_for_status=lambda: None)
+        mock_ssrf_client.return_value = mock_client
+
+        with pytest.raises(ValueError, match='is blocked'):
+            await safe_download(blocked_url, blocked_domains=[entry])
+        await safe_download(other_url, blocked_domains=[entry])
+
+        await safe_download(blocked_url, allowed_domains=[entry])
+        with pytest.raises(ValueError, match='is not in the allowed domains list'):
+            await safe_download(other_url, allowed_domains=[entry])
+
+    @pytest.mark.parametrize(
+        ('url', 'dialed'),
+        [
+            ('http://fa\u00df.de/', 'xn--fa-hia.de'),
+            ('http://\u03b1\u03c2.gr/', 'xn--mxa8a.gr'),
+            ('http://xn--fa-hia.de/', 'xn--fa-hia.de'),
+            ('http://\uff45xample.com/', 'example.com'),  # a fullwidth "e"
+        ],
+    )
+    async def test_unicode_host_is_dialed_in_the_encoding_the_lists_compare(
+        self, url: str, dialed: str, mock_dns: AsyncMock, mock_ssrf_client: MagicMock
+    ) -> None:
+        """A Unicode host is resolved and sent as `Host` in its ASCII form instead of raising `UnicodeEncodeError`."""
+        mock_dns.return_value = [(2, 1, 6, '', ('93.184.215.14', 0))]
+        mock_client = AsyncMock()
+        mock_client.get.return_value = AsyncMock(is_redirect=False, raise_for_status=lambda: None)
+        mock_ssrf_client.return_value = mock_client
+
+        await safe_download(url)
+
+        assert mock_dns.call_args.args[1] == dialed
+        assert mock_client.get.call_args.kwargs['headers']['Host'] == dialed
+
+    async def test_unencodable_unicode_host_is_a_value_error(self, mock_dns: AsyncMock) -> None:
+        """`extract_host_and_port` refuses the host before any request is built, so no recording can reach it."""
+        with pytest.raises(ValueError, match='not a valid internationalized domain name'):
+            await safe_download('http://' + '\u00df' * 64 + '.example/')
+
+    @pytest.mark.parametrize('entry', ['\u2603.net', '\u2603.NET.'])
+    async def test_blocked_entry_uts46_refuses_keys_like_its_punycode_spelling(
+        self, entry: str, mock_dns: AsyncMock
+    ) -> None:
+        """UTS 46 rejects a symbol label, which the stdlib codec encodes: its punycode URL must stay blocked."""
+        with pytest.raises(ValueError, match='is blocked'):
+            await safe_download('http://xn--n3h.net/', blocked_domains=[entry])
+
+    async def test_host_longer_than_a_dns_name_is_not_encoded(self, mock_dns: AsyncMock) -> None:
+        """A host longer than a DNS name is compared as written and refused as a URL, without reaching the encoder."""
+        # UTS 46 ignores a soft hyphen, so without the cap this host would key and dial as `example.com`.
+        host = 'exa' + '\u00ad' * 250 + 'mple.com'
+        assert _domain_key(host) == host
+        with pytest.raises(ValueError, match='not a valid internationalized domain name'):
+            await safe_download(f'http://{host}/')
+
     async def test_domain_key_falls_back_on_unencodable_host(self, mock_dns: AsyncMock) -> None:
         """A label the IDNA codec rejects is compared as-is rather than raising."""
         host = 'a' * 64 + '.example'
@@ -2394,3 +2495,94 @@ class TestDnsRebindingPrevention:
         ]
         with pytest.raises(ValueError, match='Access to private/internal IP address'):
             await validate_and_resolve_url('http://attacker.com/path', allow_local=False)
+
+
+class TestTlsServerNameForIpLiterals:
+    """The TLS server name an HTTPS request sends: none for an IP literal, zone-scoped or not, the hostname for a DNS name."""
+
+    @pytest.mark.parametrize(
+        ('url', 'sni_hostname', 'sends_server_name'),
+        [
+            ('https://93.184.215.14/', '93.184.215.14', False),
+            ('https://[fe80::1%25eth0]/', 'fe80::1', False),
+            ('https://example.com/', 'example.com', True),
+        ],
+        ids=['ipv4-literal', 'zone-scoped-ipv6-literal', 'dns-name'],
+    )
+    async def test_https_server_name_never_carries_a_zone(
+        self, mock_dns: AsyncMock, mock_ssrf_client: MagicMock, url: str, sni_hostname: str, sends_server_name: bool
+    ) -> None:
+        """The ClientHello is built below HTTPX, so no cassette records it: build it from the `sni_hostname` `safe_download` passes.
+
+        The DNS-name case is the control: it shows this capture sees a server name when one is sent.
+        """
+        mock_dns.return_value = [(2, 1, 6, '', ('93.184.215.14', 0))]
+        client = MagicMock()
+
+        async def get(request_url: str, **_: object) -> httpx2.Response:
+            return httpx2.Response(200, content=b'ok', request=httpx2.Request('GET', request_url))
+
+        client.get = AsyncMock(side_effect=get)
+        mock_ssrf_client.return_value = client
+
+        await safe_download(url, allow_local=True)
+
+        extensions = client.get.call_args.kwargs['extensions']
+        assert extensions == {'sni_hostname': sni_hostname}
+
+        # `httpcore2` passes this value to `ssl` as `server_hostname`; only a DNS name ends up in the ClientHello.
+        incoming, outgoing = ssl.MemoryBIO(), ssl.MemoryBIO()
+        connection = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT).wrap_bio(incoming, outgoing, server_hostname=sni_hostname)
+        with pytest.raises(ssl.SSLWantReadError):
+            connection.do_handshake()
+        assert (sni_hostname.encode() in outgoing.read()) is sends_server_name
+
+
+class TestIpv6ZoneIdIsABareInterfaceName:
+    """A zone written in a URL has to decode to a bare interface name."""
+
+    @pytest.mark.parametrize('zone', ['x!y', 'x;y', 'x:y', 'x*y'])
+    async def test_a_zone_must_be_a_bare_interface_name(self, mock_dns: AsyncMock, zone: str) -> None:
+        with pytest.raises(ValueError, match='not a plain token'):
+            await validate_and_resolve_url(f'http://[fe80::1%25{zone}]/', allow_local=True)
+        mock_dns.assert_not_called()
+
+    @pytest.mark.parametrize('zone', ['x%5Dy', 'x%40y', 'x%3Ay', 'x%23y', 'x%2Fy', 'x%20y', '%5D', '%', ''])
+    def test_a_decoded_zone_must_be_a_bare_interface_name(self, zone: str) -> None:
+        """Calls the helper directly: the standard library rejects most of these before `safe_download` sees them."""
+        with pytest.raises(ValueError, match='not a plain token'):
+            _ssrf._decode_zone_id(f'fe80::1%25{zone}')  # pyright: ignore[reportPrivateUsage]
+
+    @pytest.mark.parametrize('zone', ['eth0', 'en0.1', 'eth0.', 'wlan_0', 'a-b~c', '1'])
+    async def test_a_bare_interface_name_is_accepted(self, zone: str) -> None:
+        resolved = await validate_and_resolve_url(f'http://[fe80::1%25{zone}]/', allow_local=True)
+        assert resolved.resolved_ip == f'fe80::1%{zone}'
+        assert build_url_with_ip(resolved) == f'http://[fe80::1%{zone}]/'
+
+    @pytest.mark.parametrize('zone', ['x@y', 'x#y', 'x/y'])
+    def test_the_connect_url_must_name_the_validated_address(self, zone: str) -> None:
+        resolved = ResolvedUrl(resolved_ip=f'fe80::1%{zone}', hostname='host', port=80, is_https=False, path='/')
+        with pytest.raises(ValueError, match='does not name the address it resolved to'):
+            build_url_with_ip(resolved)
+
+    async def test_a_zone_scoped_host_that_cannot_be_used_as_a_request_host_raises_value_error(
+        self, mock_dns: AsyncMock, mock_ssrf_client: MagicMock, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Stands in for a host that `urlparse` of some Python versions accepts but the request layer refuses."""
+        build_url = _ssrf._build_url  # pyright: ignore[reportPrivateUsage]
+
+        def build(resolved: ResolvedUrl, host: str) -> str:
+            return 'http://host:not-a-port/' if host == resolved.hostname else build_url(resolved, host)
+
+        monkeypatch.setattr(_ssrf, '_build_url', build)
+        with pytest.raises(ValueError, match='cannot be used as a request host'):
+            await safe_download('http://[fe80::1%25eth0]/', allow_local=True)
+        mock_ssrf_client.return_value.get.assert_not_called()
+
+    async def test_a_dns_name_containing_a_percent_encoded_percent_is_not_read_as_a_zone(
+        self, mock_dns: AsyncMock
+    ) -> None:
+        mock_dns.side_effect = ValueError('could not resolve')
+        with pytest.raises(ValueError, match='could not resolve'):
+            await validate_and_resolve_url('http://a%25b!c/', allow_local=True)
+        mock_dns.assert_awaited_once()
