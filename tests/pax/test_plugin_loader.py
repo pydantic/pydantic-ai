@@ -2879,8 +2879,8 @@ async def test_a_cancelled_load_wait_leaves_no_lock(tmp_path: Path) -> None:
     assert process._loading == {}  # pyright: ignore[reportPrivateUsage]
 
 
-OWN_SLOT = KeySlot('removed-own', default_name='OWN_KEY', service='Own', setup='Run /own.')
-SHARED_SLOT = KeySlot('removed-shared', default_name='SHARED_KEY', service='Shared', setup='Run /shared.')
+OWN_SLOT = KeySlot(account='removed-own', default_name='OWN_KEY', service='Own', setup='Run /own.')
+SHARED_SLOT = KeySlot(account='removed-shared', default_name='SHARED_KEY', service='Shared', setup='Run /shared.')
 
 
 SIGN_IN = OAuthSignIn(name='removed', service='Removed', setup='/removed login', url='https://example.com/mcp')
@@ -2924,7 +2924,9 @@ class Owner(Plugin):
 
 
 class Sharer(Plugin):
-    credentials = (KeySlot(SHARED_SLOT.account, default_name='OTHER_KEY', service='Other', setup='Run /other.'),)
+    credentials = (
+        KeySlot(account=SHARED_SLOT.account, default_name='OTHER_KEY', service='Other', setup='Run /other.'),
+    )
 
 
 class FailingSharer(Sharer):

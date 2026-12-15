@@ -137,7 +137,7 @@ class KeySlot:
         dialogs: Dialogs,
         *,
         label: str | None = None,
-        check: _Check | None = None,
+        check: Callable[[str], str | None] | None = None,
     ) -> KeyReference | None:
         """Pick a saved key or enter a new masked one, save the reference, and return it; `None` means cancelled."""
         prompt_label = label or f'{self.service} API key (saved in /keys as {self.default_name})'
@@ -153,7 +153,7 @@ class KeySlot:
         label: str,
         chosen: Callable[[KeyReference], str],
         unchanged: Sequence[str] = (),
-        check: _Check | None = None,
+        check: Callable[[str], str | None] | None = None,
     ) -> Action:
         """A settings menu action running `choose`: `[chosen(reference)]`, `unchanged` when cancelled, or the error."""
 
@@ -189,7 +189,9 @@ class KeySlot:
         return '' if reference.name in keys else 'missing from /keys'
 
 
-async def choose_key(*, name: str, label: str, dialogs: Dialogs, check: _Check | None = None) -> KeyReference | None:
+async def choose_key(
+    *, name: str, label: str, dialogs: Dialogs, check: Callable[[str], str | None] | None = None
+) -> KeyReference | None:
     """Pick a saved key, or save a new masked value under `name`; `None` means cancelled.
 
     `check` says why a value would be rejected: a typed one is checked as it is typed, on every edit, so keep it

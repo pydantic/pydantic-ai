@@ -202,16 +202,23 @@ def _sign_in_handlers(method: _Method, *, dialogs: Dialogs | None = None) -> dic
 
 
 @overload
-async def run_subcommand(method: _Method, args: list[str], *, dialogs: Dialogs | None = None) -> str | None: ...
+async def run_subcommand(
+    method: SignInMethod | Callable[[], SignInMethod], args: list[str], *, dialogs: Dialogs | None = None
+) -> str | None: ...
 
 
 @overload
 @deprecated('Pass `dialogs` to `run_subcommand` by keyword.', category=PydanticAIDeprecationWarning)
-async def run_subcommand(method: _Method, args: list[str], dialogs: Dialogs | None, /) -> str | None: ...
+async def run_subcommand(
+    method: SignInMethod | Callable[[], SignInMethod], args: list[str], dialogs: Dialogs | None, /
+) -> str | None: ...
 
 
 async def run_subcommand(
-    method: _Method, args: list[str], *positional: Dialogs | None, dialogs: Dialogs | None = None
+    method: SignInMethod | Callable[[], SignInMethod],
+    args: list[str],
+    *positional: Dialogs | None,
+    dialogs: Dialogs | None = None,
 ) -> str | None:
     """`login`, `logout`, or `status` (also no arguments); `None` for anything else, so a command can add its own."""
     dialogs = _dialogs('run_subcommand', positional, dialogs)
@@ -221,12 +228,16 @@ async def run_subcommand(
     return None if handler is None else await handler()
 
 
-def sign_in_subcommands(method: _Method, *, dialogs: Dialogs | None = None) -> dict[str, SubcommandHandler]:
+def sign_in_subcommands(
+    method: SignInMethod | Callable[[], SignInMethod], *, dialogs: Dialogs | None = None
+) -> dict[str, SubcommandHandler]:
     """Standard `login`, `logout`, and `status` handlers for `Command.subcommands`."""
     return dict(_sign_in_handlers(method, dialogs=dialogs))
 
 
-def sign_in_command(name: str, method: _Method, *, status: SubcommandHandler | None = None) -> Command:
+def sign_in_command(
+    name: str, method: SignInMethod | Callable[[], SignInMethod], *, status: SubcommandHandler | None = None
+) -> Command:
     """`/NAME [login | logout | status]`, for a plugin whose command does nothing else.
 
     `status` replaces the sign-in's own, for a plugin that can also connect another way, such as with a key.

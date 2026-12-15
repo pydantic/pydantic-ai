@@ -176,7 +176,7 @@ def test_an_unknown_scope_is_refused(scope: str) -> None:
 
 
 @pytest.mark.parametrize(
-    'credentials', [KeySlot('bad', default_name='BAD', service='Bad', setup='Run /bad.'), ['token'], 'x']
+    'credentials', [KeySlot(account='bad', default_name='BAD', service='Bad', setup='Run /bad.'), ['token'], 'x']
 )
 def test_credentials_that_are_not_key_slots_or_sign_ins_are_refused(credentials: object) -> None:
     with pytest.raises(TypeError, match=r'^Bad.credentials must be a tuple of `KeySlot`s and sign-ins'):
