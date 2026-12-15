@@ -25,7 +25,7 @@ from ._output import (
     run_output_validate_hooks,
 )
 from ._parts_manager import tool_def_ui_visibility
-from ._run_context import AgentDepsT, RunContext, set_current_run_context
+from ._run_context import AgentDepsT, RunContext, _PermissionLayers, set_current_run_context  # pyright: ignore[reportPrivateUsage]
 from .concurrency import AbstractConcurrencyLimiter, get_concurrency_context
 from .exceptions import (
     ApprovalRequired,
@@ -35,8 +35,8 @@ from .exceptions import (
     SkipToolValidation,
     ToolFailed,
     ToolFailedError,
+    ToolRetriesExceeded,
     ToolRetryError,
-    UnexpectedModelBehavior,
     UserError,
 )
 from .in_flight import external_waits_apply_on_end
@@ -411,6 +411,21 @@ class _ToolUnavailable(ModelRetry):
         self.tool = tool
 
 
+def _retry_cause(error: Exception) -> _messages.ToolRetryCause:
+    """Why a tool call has to be retried, given the error that says so."""
+    if isinstance(error, _UnknownTool):
+        return 'unknown_tool'
+    if isinstance(error, _ToolUnavailable):
+        return 'unavailable_tool'
+    if (
+        isinstance(error, ToolRetryError)
+        and isinstance(part := error.tool_retry, _messages.ToolReturnPart)
+        and part.retry is not None
+    ):
+        return part.retry.cause
+    return 'validation_error' if isinstance(error, ValidationError) else 'model_retry'
+
+
 class _ValidationDeferral(Exception):
     """Internal signal that validation requested approval for or deferred the tool call.
 
@@ -622,7 +637,7 @@ class ToolManager(Generic[AgentDepsT]):
         return tool.tool_def if tool is not None else None
 
     def _check_max_retries(self, name: str, max_retries: int, error: Exception) -> int:
-        """Raise UnexpectedModelBehavior if the tool has exceeded its max retries, else return the attempt.
+        """Raise `ToolRetriesExceeded` if the tool has exceeded its max retries, else return the attempt.
 
         The attempt is 1-based: the retry this failure makes, on the count `max_retries` limits.
         """
@@ -631,9 +646,12 @@ class ToolManager(Generic[AgentDepsT]):
         # `>=` rather than `==` so a negative budget raises immediately instead of looping forever
         # (the count starts at 0 and only ever grows, so it would never equal a negative target).
         if retries >= max_retries:
-            raise UnexpectedModelBehavior(
+            raise ToolRetriesExceeded(
                 f'Tool {name!r} exceeded max retries count of {max_retries}. Consider raising the retry '
-                'limit, or see the docs on tool retries: https://pydantic.dev/docs/ai/tools-toolsets/tools-advanced/#tool-retries'
+                'limit, or see the docs on tool retries: https://pydantic.dev/docs/ai/tools-toolsets/tools-advanced/#tool-retries',
+                tool_name=name,
+                max_retries=max_retries,
+                last_cause=_retry_cause(error),
             ) from error
         return retries + 1
 
@@ -646,14 +664,10 @@ class ToolManager(Generic[AgentDepsT]):
         attempt: int | None,
         max_retries: int | None,
     ) -> ToolRetryError:
-        """Convert a ValidationError or ModelRetry to a ToolRetryError with a retried `ToolReturnPart`."""
-        cause = (
-            'unknown_tool'
-            if isinstance(error, _UnknownTool)
-            else 'unavailable_tool'
-            if isinstance(error, _ToolUnavailable)
-            else None
-        )
+        """Convert a ValidationError or ModelRetry to a ToolRetryError with a retried `ToolReturnPart`.
+
+        Its cause comes from `_retry_cause`, as `ToolRetriesExceeded.last_cause` does, so the two agree.
+        """
         return _record_attempt(
             ToolRetryError(
                 build_retried_tool_return(
@@ -662,7 +676,7 @@ class ToolManager(Generic[AgentDepsT]):
                     tool_call_id=call.tool_call_id,
                     tool_kind=call.tool_kind,
                     ui_visibility=call.ui_visibility,
-                    cause=cause,
+                    cause=_retry_cause(error),
                 )
             ),
             attempt=attempt,
@@ -706,12 +720,15 @@ class ToolManager(Generic[AgentDepsT]):
                 None if tool.tool_def.capability_id is None else self.ctx.capabilities.get(tool.tool_def.capability_id)
             ),
             tool_call_id=call.tool_call_id,
+            _tool_call=call,
             retry=self.ctx.retries.get(call.tool_name, 0),
             max_retries=tool.max_retries,
             tool_call_approved=approved,
             tool_call_metadata=metadata,
             # Who answered an approval is for that call alone, not the calls a wrapper (`run_code`) dispatches inside it.
             _answered_by=None,
+            # Each call's own: a layer `Permissions` sets for one call must not reach another's units.
+            _permission_layers=_PermissionLayers(),
             partial_output=allow_partial,
         )
 

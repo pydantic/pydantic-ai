@@ -163,6 +163,11 @@ Postgres, and the reason not to rename an agent or toolset while its tasks are s
   toolset needs its own `id`. `Agent(...)` raises a `UserError` if either is missing.
 - Don't rename an agent or toolset while tasks that use it are still running. Their steps are saved
   under the old names, so after a crash the renamed calls run again.
+- A tool call that a replay reaches with different arguments than the call its saved step recorded, for
+  example after a code change or when a Code Mode snippet takes another branch, fails the run with
+  `ReplayDivergenceError` instead of returning the other call's saved result. Each saved step keeps a hash of
+  the call's arguments as the model or the snippet sent them, before defaults are filled in, so adding an optional
+  parameter or changing a default doesn't fail in-flight tasks.
 - Tool results are saved as JSON, so tools must return values that can be converted to JSON. A
   result that can't be fails the task, and pgtask retries it until `max_attempts` runs out. If a
   saved result no longer matches the type the call returns, the run fails with
@@ -173,6 +178,12 @@ Postgres, and the reason not to rename an agent or toolset while its tasks are s
 - Inside a task, passing function, MCP, or dynamic toolsets to a single run with
   `run(toolsets=...)` raises a `UserError`. Add them to the agent instead. `ExternalToolset` is
   fine, and so is a `FunctionToolset` whose tools are all async and set `durable=False`.
+- Inside a task, a capability passed to `run(capabilities=[...])` or added by
+  `override(capabilities=...)` whose
+  [`@durable_operation`][pydantic_ai.capabilities.durable_operation] methods the agent didn't bind
+  raises a `UserError`. Attach it to the agent instead; a replacement that keeps the `id` of one of
+  the agent's own capabilities and its implementation of each operation dispatches through that
+  capability's operations. See the [wrapper rules](../capabilities/custom.md#durable-capability-operations).
 - Streaming inside a task isn't live: the whole model response is received and saved first, and
   then its events are sent to you.
 - The waits between checks of a background response or a [`BatchModelRequests`](../batch.md#durable-execution) batch are
@@ -226,6 +237,13 @@ The event key is in the task's steps and isn't a secret: anyone who can write to
 database can send the signal and resolve the wait without going through your approval endpoint, so
 protect the database as you would the tasks themselves, and authorize the approver in your endpoint.
 
+No work keeps running alongside the run across a wait, as the suspension ends the run:
+[`ctx.in_flight`][pydantic_ai.tools.RunContext.in_flight] raises a `UserError` in a task
+([#14500](https://github.com/pydantic/pydantic-ai/issues/14500)), so a wait can't be combined with
+background work, and [`BackgroundTools`](background-tools.md) runs its tools in the foreground, or
+refuses `parallel_execution_mode='parallel_ordered_events'`. See
+[Waiting inside a run](../durable_execution/overview.md#waiting-inside-a-run).
+
 The suspension leaves `agent.run` as pgtask's own signal, as a durable sleep does; let it
 propagate to the worker. Changing a wait's `name`, or adding or removing a wait, changes the task's
 step names, so let in-flight tasks finish on the previous version before deploying it.
@@ -264,9 +282,10 @@ worker, so the run's spans appear in the same trace as the `enqueue` call.
 ## Migrating from `pydantic-ai-pgtask`
 
 Import `PGTaskDurability`, `PGTaskParallelExecutionMode`, and `CheckpointDecodeError` from
-`pydantic_ai_harness.pgtask` instead of `pydantic_ai_pgtask`. Steps are saved under the same names
-and in the same format as [`pydantic-ai-pgtask`](https://github.com/Kludex/pydantic-ai-pgtask) 0.0.3,
-so tasks that are running when you switch continue without repeating work. `DurableTaskContext` and
+`pydantic_ai_harness.pgtask` instead of `pydantic_ai_pgtask`. Tasks that are running when you switch from
+[`pydantic-ai-pgtask`](https://github.com/Kludex/pydantic-ai-pgtask) 0.0.3 continue without repeating work: steps are
+saved under the same names, and its checkpoints replay as they are. New tool steps also store a hash of the call's
+arguments, so downgrading while a task is running isn't supported. `DurableTaskContext` and
 `current_context` were not carried over.
 
 ## Relation to Step Persistence

@@ -4,6 +4,7 @@ import asyncio
 import dataclasses
 import inspect
 import time
+import warnings
 import weakref
 from collections import Counter, deque
 from collections.abc import (
@@ -55,6 +56,7 @@ from pydantic_ai._instrumentation import (
     record_exception,
     set_error_status,
     set_provider_request_id,
+    withhold_unowned_toolset_ids,
 )
 from pydantic_ai._model_request_attempts import AttemptStart, carried_attempts, failed_attempt
 from pydantic_ai._parts_manager import (
@@ -63,7 +65,12 @@ from pydantic_ai._parts_manager import (
     tool_part_kinds,
     ui_visibility_stamps,
 )
-from pydantic_ai._tool_execution import last_response_index, pending_output, process_tool_calls
+from pydantic_ai._tool_execution import (
+    last_response_index,
+    output_tool_retries_exceeded,
+    pending_output,
+    process_tool_calls,
+)
 from pydantic_ai._utils import (
     ScopedTask,
     aclose_if_supported,
@@ -134,6 +141,7 @@ from ._deferred_capabilities import (
     parse_loaded_capabilities,
     registered_loaded_capability_ids,
 )
+from ._durable_replay import in_replay_scope, replaying
 from ._genai_prices import best_effort_price, fill_response_cost
 from ._history_mirroring import HistoryMirroringMessages, MirroredHistory
 from ._instructions import (
@@ -158,7 +166,7 @@ from ._run_context import (
 from ._telemetry import current_run_span
 from ._unsupported_settings import suppress_warnings as suppress_unsupported_setting_warnings
 from .conversation import Conversation
-from .exceptions import ToolRetryError
+from .exceptions import RequestLimitApproachingWarning, ToolRetryError
 from .messages import (
     _DEFERRED_PAUSE_KEY,  # pyright: ignore[reportPrivateUsage]
     _PYDANTIC_AI_METADATA_KEY,  # pyright: ignore[reportPrivateUsage]
@@ -379,6 +387,62 @@ def _apply_context_changes(changes: Sequence[tuple[ContextVar[Any], Any]]) -> No
     """Apply captured task-context values to the current task."""
     for var, value in changes:
         var.set(value)
+
+
+_CANCEL_DELIVERY_PASSES = 8
+"""How many passes of the event loop a stopped stream's cancel gets to reach a handler that runs in another task.
+
+A task hop normally takes one pass, but a wrapper that awaits something before it cancels its handler task, or goes
+through `asyncio.wait`, a task group or a queue, can take more, so this is a heuristic rather than a per-hop guarantee.
+Once the passes run out, `stream_done` is set and the handler is released as it was before the cancel was delivered
+first, which is also what happens when a wrapper shields its handler task.
+
+A deterministic delivery, cancelling the handler's own task and waiting until its stream has closed, was tried and
+rejected: a handler that is a child of a task group the wrapper doesn't own then ends with a bare `CancelledError`,
+which cancels every other run sharing that group, such as a request pool.
+"""
+
+
+def _wrapper_stopped_handler(stream_error: BaseException | None, stream_done: anyio.Event) -> bool:
+    """Whether `wrap_model_request` stopped the handler while the consumer still pulled from the stream.
+
+    A consumer that stopped the stream leaves `stream_done` unset until the request is cancelled, so an unset
+    `stream_done` then isn't `wrap_model_request` stopping the handler.
+    """
+    return stream_error is None and not stream_done.is_set()
+
+
+async def _cancel_stopped_request(
+    wrap_task: asyncio.Task[Any],
+    handler_task: asyncio.Task[Any] | None,
+    handler_left_wait: anyio.Event,
+    stream_done: anyio.Event,
+) -> None:
+    """Cancel the request of a stream its consumer stopped, signal the handler the stream is done, and wait for the end.
+
+    A `wrap_model_request` that runs the handler in a task of its own passes the graph's cancel on to it. If the handler
+    had already resumed from `stream_done`, that cancel would land while it closes the model stream and cut the close
+    short. So when the handler isn't in `wrap_task`, the cancel gets up to `_CANCEL_DELIVERY_PASSES` passes of the event
+    loop to reach the handler where it waits on `stream_done`, and `stream_done` is set after. The wait is bounded, so a
+    handler whose wrapper doesn't pass the cancel on, such as one that shields it, is released as it is when the stream
+    is done, rather than never. The drain doesn't cancel again, since a second cancel would cut the cleanup the first
+    one started.
+    """
+    if handler_task is wrap_task or wrap_task.done():
+        stream_done.set()
+        await cancel_and_drain(wrap_task)
+        return
+    wrap_task.cancel()
+    try:
+        with anyio.CancelScope(shield=True):
+            for _ in range(_CANCEL_DELIVERY_PASSES):
+                if handler_left_wait.is_set() or wrap_task.done():
+                    break
+                await anyio.lowlevel.checkpoint()
+    finally:
+        stream_done.set()
+    with anyio.CancelScope(shield=True):
+        await asyncio.gather(wrap_task, return_exceptions=True)
 
 
 def _interrupted_stream_response(
@@ -1513,7 +1577,7 @@ class GraphAgentState:
     ) -> None:
         """Record one unit of output-retry budget consumption.
 
-        Raises `UnexpectedModelBehavior` when `output_retries_used` would exceed
+        Raises `OutputRetriesExceeded` when `output_retries_used` would exceed
         `max_output_retries`. Called for `ModelRetry`s from output validators (text path)
         and for `ToolRetryError`s from output-tool dispatch / empty-or-non-actionable
         responses; per-tool retry limits are still enforced separately by
@@ -1526,7 +1590,10 @@ class GraphAgentState:
         if self.output_retries_used > max_output_retries:
             self.check_incomplete_tool_call()
             message = f'Exceeded maximum output retries ({max_output_retries})'
-            raise exceptions.UnexpectedModelBehavior(message) from error
+            assert isinstance(feedback, _messages.RetryFeedbackPart)
+            raise exceptions.OutputRetriesExceeded(
+                message, tool_name=None, max_retries=max_output_retries, last_cause=feedback.retry.cause
+            ) from error
         if isinstance(feedback, _messages.RetryFeedbackPart):  # pragma: no branch
             self.stamp_output_retry(max_output_retries, feedback, attempt=self.output_retries_used)
 
@@ -1540,6 +1607,42 @@ class GraphAgentState:
         attempt = self.output_retries_used + 1 if attempt is None else attempt
         if attempt <= max_output_retries:
             feedback.retry = dataclasses.replace(feedback.retry, attempt=attempt, max_retries=max_output_retries)
+
+
+def _warn_near_default_request_limit(deps: GraphAgentDeps[Any, Any], usage: _usage.RunUsage) -> None:
+    """Warn, once per run, when a run with the default `usage_limits` is about to make its request at 80% of the limit.
+
+    There's no `stacklevel` that points at user code: this runs inside the agent graph, possibly in a task
+    the caller didn't start.
+
+    In a durable run, a request the engine replays already warned when it first ran, so it doesn't warn again, where
+    the engine can tell (Temporal can; DBOS, Prefect and AWS Lambda can't, so a resumed run may warn again). And a
+    filter that turns the warning into an error is dropped under Temporal and the harness's AWS Lambda engine (the
+    ones that install `replay_scope()`): an error raised in Temporal workflow code fails the workflow task, which is
+    retried forever, so the run would hang instead of failing. Under DBOS, Prefect and the other engines it's
+    raised as usual.
+    """
+    if not deps.warn_near_request_limit:
+        return
+    request_limit = deps.usage_limits.request_limit
+    assert request_limit is not None, 'The default `UsageLimits` has a `request_limit`'
+    threshold = request_limit * 4 // 5
+    if usage.requests + 1 < threshold:
+        return
+    deps.warn_near_request_limit = False
+    if replaying():
+        return
+    try:
+        warnings.warn(
+            f'This run is about to make model request {usage.requests + 1} of the {request_limit} the default '
+            f'`UsageLimits(request_limit={request_limit})` allows, and will raise `UsageLimitExceeded` at the limit. '
+            'For long agentic runs, pass a higher limit, e.g. `usage_limits=UsageLimits(request_limit=200)`.',
+            RequestLimitApproachingWarning,
+            stacklevel=2,
+        )
+    except RequestLimitApproachingWarning:
+        if not in_replay_scope():
+            raise
 
 
 @dataclasses.dataclass(kw_only=True)
@@ -1562,6 +1665,8 @@ class GraphAgentDeps(Generic[DepsT, OutputDataT]):
     enter_model: Callable[[models.Model], Awaitable[None]]
     get_model_settings: Callable[[RunContext[DepsT]], StepModelSettings]
     usage_limits: _usage.UsageLimits
+    warn_near_request_limit: bool = False
+    """Whether the run has the default `usage_limits` and hasn't yet warned that it's near their `request_limit`."""
     max_output_retries: int
     end_strategy: EndStrategy
     get_instructions: Callable[
@@ -2333,26 +2438,46 @@ async def _get_loaded_instructions(
 async def _get_lowered_instructions(
     ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]],
     run_context: RunContext[DepsT],
-) -> tuple[dict[str, list[_messages.InstructionPart]], dict[str, _messages.Authority]]:
+    loaded: Collection[str],
+    only: Collection[str] | None = None,
+) -> tuple[dict[str, list[_messages.InstructionPart]], dict[str, _messages.Authority], dict[str | None, set[str]]]:
     """Resolve the instructions of the capabilities below operator authority, each as one block, by the block's id.
 
     They reach the model through history, as framed data at their authority, rather than in the prefix: like a loaded
     capability's, they go into `instruction_parts` marked `'via_history'`, and `update_lowered_instruction_history`
-    records their changes. Also returns each block's authority: the lowest of the capabilities stating it.
+    records their changes. Also returns each block's authority: the lowest of the capabilities stating it, and the
+    deferred groups that hold back some of them, by id, with the blocks they hold. A source in a deferred group is
+    left out unless the group is among the `loaded` capabilities. With `only`, just those blocks are resolved, but the
+    authorities and groups are still returned for all of them.
     """
     parts: dict[str, list[_messages.InstructionPart]] = {}
     authorities: dict[str, _messages.Authority] = {}
+    gate_ids: dict[str | None, set[str]] = {}
     for source in ctx.deps.root_capability._lowered_instruction_sources():  # pyright: ignore[reportPrivateUsage]
         capability = source.capability
-        block_id = lowered_block_id(capability)
-        parts.setdefault(block_id, []).extend(
-            await resolve_capability_block_instructions(
-                capability, block_id, ctx.deps.tool_manager.toolset, run_context, own=source.own
+        if source.gate is not None:
+            # By `id` or identity, as `load_capability` resolves a registered capability.
+            gate_id = next(
+                (
+                    capability_id
+                    for capability_id, registered in run_context.capabilities.items()
+                    if registered is source.gate or capability_id == source.gate.id
+                ),
+                None,
             )
-        )
+            gate_ids.setdefault(gate_id, set()).add(lowered_block_id(capability))
+            if gate_id not in loaded:
+                continue  # Held back until the deferred group it belongs to is loaded.
+        block_id = lowered_block_id(capability)
+        if only is None or block_id in only:
+            parts.setdefault(block_id, []).extend(
+                await resolve_capability_block_instructions(
+                    capability, block_id, ctx.deps.tool_manager.toolset, run_context, own=source.own
+                )
+            )
         authority = capability._effective_authority  # pyright: ignore[reportPrivateUsage]
         authorities[block_id] = _messages._lower_authority(authorities.get(block_id, authority), authority)  # pyright: ignore[reportPrivateUsage]
-    return parts, authorities
+    return parts, authorities, gate_ids
 
 
 def _split_loaded_instruction_parts(
@@ -3505,6 +3630,12 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         repr=False, init=False, default_factory=dict[str, _messages.Authority]
     )
     """The capabilities below operator authority whose instructions this request resolved, by their block's id."""
+    _lowered_gate_ids: dict[str | None, set[str]] = field(
+        repr=False, init=False, default_factory=dict[str | None, set[str]]
+    )
+    """The deferred groups that hold back some of the lowered blocks' instructions, by id, with the blocks they hold."""
+    _lowered_loaded_gates: set[str | None] = field(repr=False, init=False, default_factory=set[str | None])
+    """Those of `_lowered_gate_ids` whose groups the lowered blocks were resolved as loaded."""
     _attempt_start: AttemptStart | None = field(default=None, init=False, repr=False)
     """When the attempt whose stream was handed to the consumer started."""
     _attempt_stream: _ContinuationStreamedResponse | None = field(default=None, init=False, repr=False)
@@ -3597,6 +3728,10 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         # 3. This coroutine waits for stream_ready (or early task completion), yields the stream
         #    to the caller, and sets stream_done when the caller is finished consuming it.
         # 4. The handler resumes, the stream context manager closes, and the task completes.
+        # 5. A caller that stops the stream instead cancels the request first, when a `wrap_model_request` runs the
+        #    handler in another task, and sets stream_done after the cancel has had a bounded number of event loop
+        #    passes to reach the handler where it waits. Setting it first would wake the handler ahead of a cancel
+        #    that is passed on a step later, which can cut the close of the model stream short.
         stream_ready = anyio.Event()
         stream_done = anyio.Event()
         # Each attempt's stream is offered to this coroutine to be primed, since its first segment has
@@ -3612,6 +3747,10 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         _stream_cut_short = False
         # Set when the consumer stops the stream by raising, before the graph task cancels the handler.
         stream_error: BaseException | None = None
+        # The task `_streaming_handler` waits for the consumer in, and when it has stopped waiting. A
+        # `wrap_model_request` can run the handler in a task of its own, which only that wrapper cancels.
+        handler_task: asyncio.Task[Any] | None = None
+        handler_left_wait = anyio.Event()
         _interrupted_response: _messages.ModelResponse | None = None
         # The attempts this step's loop moved on from, whose usage was committed when they failed. Attempts the model
         # itself carries on the stream are counted with it.
@@ -3628,6 +3767,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         ) -> _messages.ModelResponse:
             nonlocal _handler_called, _handler_response, _handler_request_context, _handler_usage_recorded
             nonlocal _stream_cut_short, time_to_first_chunk, _interrupted_response, _pending, described_attempts
+            nonlocal handler_task
             if _handler_called:
                 raise exceptions.UserError('`wrap_model_request` may call its handler only once')
             _handler_called = True
@@ -3662,11 +3802,13 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
                         attempt=req_ctx.attempt,
                     )
                     agent_stream_holder.append(agent_stream)
+                    handler_task = asyncio.current_task()
                     stream_ready.set()
                     try:
                         await stream_done.wait()
                     finally:
-                        if not stream_done.is_set():
+                        handler_left_wait.set()
+                        if _wrapper_stopped_handler(stream_error, stream_done):
                             # `wrap_model_request` stopped the handler while the stream is still being consumed,
                             # e.g. a parallel `InputGuardrail` blocking the prompt. Stop the consumer's pull before
                             # the stream closes; it continues with the response `wrap_model_request` returns instead.
@@ -3852,13 +3994,11 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             if isinstance(raw_stream, _ContinuationStreamedResponse):
                 # Close a primed segment the consumer never iterated here, in the task that opened it.
                 await raw_stream.release_primed_segment()
-            stream_done.set()
-
             try:
                 if stream_error is not None:
                     # Graph teardown may already be under cancellation. Drain the wrapper task so its model
                     # stream cleanup finishes before the event iterator is closed below.
-                    await cancel_and_drain(wrap.task)
+                    await _cancel_stopped_request(wrap.task, handler_task, handler_left_wait, stream_done)
                     # Capture the partial response so `capture_run_messages` and `all_messages()`
                     # include what was streamed before the interruption.
                     # We append directly rather than via `_append_response` to skip the usage-limit
@@ -3881,6 +4021,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
                             record_billed_usage=not _handler_usage_recorded,
                         )
                 else:
+                    stream_done.set()
                     try:
                         try:
                             model_response = await wrap.result()
@@ -4490,7 +4631,10 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             ctx, run_context, LoadedInstructionValues.of(ctx.state.message_history).values
         )
         # Instructions below operator authority are delivered through history too, so hooks see them as loaded ones.
-        lowered_parts, self._lowered_authorities = await _get_lowered_instructions(ctx, run_context)
+        lowered_parts, self._lowered_authorities, self._lowered_gate_ids = await _get_lowered_instructions(
+            ctx, run_context, run_context.active_capability_ids
+        )
+        self._lowered_loaded_gates = self._lowered_gate_ids.keys() & run_context.active_capability_ids
         # A lowered block's key is never a loaded capability's (`lowered_block_id`), so neither replaces the other.
         assert not lowered_parts.keys() & self._resolved_loaded_parts.keys()
         self._resolved_loaded_parts |= lowered_parts
@@ -4519,6 +4663,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         # At the start of the step, before `wrap_model_request`: a step a wrapper answers from a
         # cache still counts in `usage.requests`, so it must not get past `request_limit` either.
         ctx.deps.usage_limits.check_before_request(ctx.state.usage)
+        _warn_near_default_request_limit(ctx.deps, ctx.state.usage)
         return request_context, run_context
 
     async def _resolve_step_instructions(
@@ -4634,6 +4779,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         ctx.state.appended_messages.start(ctx.state.message_history)
         # At the start of the step, before `wrap_model_request`, as in `_prepare_request`.
         ctx.deps.usage_limits.check_before_request(ctx.state.usage)
+        _warn_near_default_request_limit(ctx.deps, ctx.state.usage)
         return request_context, run_context
 
     async def _apply_before_model_request(
@@ -4844,6 +4990,33 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         ):
             ctx.deps.resumed_request = located
 
+    async def _resolve_lowered_blocks_of_changed_gates(
+        self,
+        ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]],
+        run_context: RunContext[DepsT],
+        loaded: Collection[str],
+    ) -> list[_messages.InstructionPart]:
+        """Resolve again the lowered blocks held back by a deferred group whose load changed since they were resolved.
+
+        Returns the parts of those blocks that were resolved before. The other blocks stay as they were, so a hook's
+        edits to them aren't discarded.
+        """
+        loaded_gates = self._lowered_gate_ids.keys() & loaded
+        if loaded_gates == self._lowered_loaded_gates:
+            return []
+        held_blocks = {
+            block_id
+            for gate_id in loaded_gates ^ self._lowered_loaded_gates
+            for block_id in self._lowered_gate_ids[gate_id]
+        }
+        lowered_parts, self._lowered_authorities, _ = await _get_lowered_instructions(
+            ctx, run_context, loaded, only=held_blocks
+        )
+        replaced_parts = [part for block_id in lowered_parts for part in self._resolved_loaded_parts.get(block_id, [])]
+        self._resolved_loaded_parts |= lowered_parts
+        self._lowered_loaded_gates = loaded_gates
+        return replaced_parts
+
     async def _record_instructions_and_settings(
         self,
         ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]],
@@ -4870,12 +5043,25 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             run_context,
             [capability_id for capability_id in loaded if capability_id not in self._resolved_loaded_parts],
         )
+        # What a deferred group's members state waits on the processed history loading the group, whichever way it got
+        # there: a hook that loaded it adds its members' instructions, and a history processor that dropped its load
+        # takes them away. A block that's no longer stated stays resolved, so a part a hook saw of it isn't left in the
+        # prefix.
+        # What the hooks were shown of a block that's resolved again: they no longer stand for it.
+        replaced_parts = await self._resolve_lowered_blocks_of_changed_gates(ctx, run_context, loaded.keys())
         # The blocks delivered through history: the loaded capabilities', then those below operator authority.
         loaded_capability_ids = [*loaded, *self._lowered_authorities]
         hook_parameters = request_context.model_request_parameters
         resolved_loaded_parts = [part for parts in self._resolved_loaded_parts.values() for part in parts]
         prefix_parts, loaded_parts = _split_loaded_instruction_parts(
-            hook_parameters, resolved_loaded_parts, loaded_capability_ids
+            replace(
+                hook_parameters,
+                instruction_parts=None
+                if hook_parameters.instruction_parts is None
+                else [part for part in hook_parameters.instruction_parts if part not in replaced_parts],
+            ),
+            resolved_loaded_parts,
+            loaded_capability_ids,
         )
         recording_targets = _history_recording_targets(ctx, messages)
         instructions_before = {id(target): target.instructions for target in [*recording_targets, self.request]}
@@ -4887,16 +5073,19 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         rewrites_outside_prefix = (
             hook_kept_parts and request_context.model._rewrite_instructions_outside_prefix  # pyright: ignore[reportPrivateUsage]
         )
-        request_context.model_request_parameters = replace(
-            hook_parameters,
-            instruction_parts=update_instruction_history(
-                messages,
-                prefix_parts,
-                recording_targets,
-                removed=self._step_removed_instruction_ids,
-                rewrites_outside_prefix=rewrites_outside_prefix,
+        request_context.model_request_parameters = withhold_unowned_toolset_ids(
+            replace(
+                hook_parameters,
+                instruction_parts=update_instruction_history(
+                    messages,
+                    prefix_parts,
+                    recording_targets,
+                    removed=self._step_removed_instruction_ids,
+                    rewrites_outside_prefix=rewrites_outside_prefix,
+                ),
+                instruction_visibility=None,
             ),
-            instruction_visibility=None,
+            prefix_parts,
         )
         instruction_records = [target.parts[start:] for target, start in zip(recording_targets, starts)]
         update_loaded_instruction_history(
@@ -5002,8 +5191,11 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             # Explicitly none rather than unset: unset parts make the model fall back to the instructions recorded
             # on the request it's sent, which may be the step model's. A copy, like `restore` makes, so a hook editing
             # them in place for one attempt doesn't change the next attempt's.
-            request_context.model_request_parameters = replace(
-                request_context.model_request_parameters, instruction_parts=_copy_container(recording.sent or [])
+            request_context.model_request_parameters = withhold_unowned_toolset_ids(
+                replace(
+                    request_context.model_request_parameters, instruction_parts=_copy_container(recording.sent or [])
+                ),
+                resolved,
             )
 
     async def _prepare_and_compact_attempt(
@@ -7454,8 +7646,7 @@ class _GraphOutputSubmitter(Generic[DepsT]):
             self.ctx.state.output_retries_used += 1
             raise
         except exceptions.UnexpectedModelBehavior as e:
-            wrapped = exceptions.UnexpectedModelBehavior(f'Exceeded maximum output retries ({tool.max_retries})')
-            raise wrapped from e.__cause__ or e
+            raise output_tool_retries_exceeded(e, tool_name, tool.max_retries)
 
     async def _output_tool_manager(self) -> ToolManager[DepsT]:
         """The run's tool manager, or before the run's first step, one for the output tools prepared on their own.

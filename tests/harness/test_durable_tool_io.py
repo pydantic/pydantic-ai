@@ -5,14 +5,11 @@ capability routes it through a `durable_operation` or a workspace call. `DBOSEng
 a workflow, and recovers it by forking the workflow from a step, the way recovering a committed run
 re-executes it from after its last recorded step. `pydantic_ai.durable_exec.dbos._conformance` declares
 the cells that aren't `supported`. `tests/harness/test_durable_temporal_replay.py` runs the same suite
-under Temporal.
+under Temporal, and `tests/harness/test_durable_prefect.py` under Prefect.
 
 Planning's tools also run with an event stream handler, whose steps for the events a tool emits must
 replay in their recorded order. Shell's `shell` tool names its job in workflow code, so a recovered
 workflow must report the job it started.
-
-Prefect runs function tools in their own durable unit, which needs the toolset's `id`; until a Prefect
-suite runs the calls, the construction test below checks every case Temporal runs supplies one.
 """
 
 from __future__ import annotations
@@ -31,10 +28,10 @@ import pytest
 
 from pydantic_ai import Agent, AgentStreamEvent, RunContext, ToolDefinition
 from pydantic_ai.capabilities import AbstractCapability, LocalWorkspace, ValidatedToolArgs, durable_operation
-from pydantic_ai.durable_exec.conformance import EngineRun
-from pydantic_ai.exceptions import UserError
+from pydantic_ai.durable_exec.conformance import EngineRun, Recovery, Support
 from pydantic_ai.messages import CapabilityEvent, ModelMessage, ModelRequest, ModelResponse, TextPart, ToolCallPart
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
+from pydantic_ai_harness.conformance import CALLS as HARNESS_CALLS, HarnessDurableEngineSuite
 from pydantic_ai_harness.planning import (
     InMemoryPlanStore,
     PlanCompletedEvent,
@@ -45,19 +42,16 @@ from pydantic_ai_harness.planning import (
 from pydantic_ai_harness.shell import Shell
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 
-from ..append_only import skip_unless_installed
-from ..capability_cases import DURABLE_DBOS, DURABLE_TEMPORAL, engine_table
-from ._contracts import CASES
-from ._durable_cases import BuiltInEngineSuite, build_case, suite_cases
+from ..capability_cases import DURABLE_DBOS, engine_table
+from ._durable_cases import BuiltInEngineSuite, suite_cases
 
 # Module scope registers the DBOS workflows, which DBOS requires before launch.
 try:
     from dbos import DBOS, DBOSConfig, SetWorkflowID
 
     from pydantic_ai.durable_exec.dbos import DBOSDurability
-    from pydantic_ai.durable_exec.prefect import PrefectDurability
 except ImportError:  # pragma: lax no cover
-    pytest.skip('dbos or prefect not installed', allow_module_level=True)
+    pytest.skip('dbos not installed', allow_module_level=True)
 
 
 def _launch(directory: Path, name: str) -> DBOS:
@@ -152,6 +146,70 @@ class TestDBOS(BuiltInEngineSuite):
         finally:
             DBOS.destroy()
             _ENGINE_AGENTS.clear()
+
+
+@dataclass
+class _RestartingDBOSEngine(DBOSEngine):
+    """DBOS, with a recovery that runs the workflow again from its start, repeating every completed step."""
+
+    async def recover(self, run: EngineRun, *, after: int | None = None) -> EngineRun:
+        return await super().recover(run, after=0)
+
+
+class TestTheSuiteCountsTheHarnessStores(HarnessDurableEngineSuite):
+    """A recovery that repeats a public case's store writes fails its cell, with no `count_requests` of the engine's.
+
+    So the check a third-party engine relies on, that a recovery repeats no request, isn't vacuous for the Harness
+    cases whose tools write to a store.
+    """
+
+    cases = {name: HARNESS_CALLS[name] for name in ('Memory', 'Planning')}
+    support = dict.fromkeys(
+        cases,
+        Support('broken', 'its recovery runs the case again', match='recovery made a request again', issue=14514),
+    )
+    test_scenario = None  # pyright: ignore[reportAssignmentType]
+
+    @pytest.fixture(scope='class')
+    @classmethod
+    def engine(cls, tmp_path_factory: pytest.TempPathFactory) -> Generator[DBOSEngine, None, None]:
+        _launch(tmp_path_factory.mktemp('dbos'), 'durable_engine_suite_counts')
+        try:
+            yield _RestartingDBOSEngine()
+        finally:
+            DBOS.destroy()
+            _ENGINE_AGENTS.clear()
+
+    @pytest.fixture
+    def can_fork_mid_run(self) -> bool:
+        return False
+
+
+class TestARestartReadsTheWorkLogOnceMore(HarnessDurableEngineSuite):
+    """A restarting engine passes the `WorkLog` case: its restart reads the log once more, as the first run did.
+
+    The case reads two ranges of the log, which the Harness suite counts by range, so the restart's reads count under
+    the same keys as the first run's, and a correct restart isn't taken for a repeat.
+    """
+
+    cases = {'WorkLog': HARNESS_CALLS['WorkLog']}
+    support = {}
+    recovery = Recovery('restart', 'its recovery runs the case again', issue=14514)
+    test_scenario = None  # pyright: ignore[reportAssignmentType]
+
+    @pytest.fixture(scope='class')
+    @classmethod
+    def engine(cls, tmp_path_factory: pytest.TempPathFactory) -> Generator[DBOSEngine, None, None]:
+        _launch(tmp_path_factory.mktemp('dbos'), 'durable_engine_suite_restarts')
+        try:
+            yield _RestartingDBOSEngine()
+        finally:
+            DBOS.destroy()
+            _ENGINE_AGENTS.clear()
+
+    @pytest.fixture
+    def can_fork_mid_run(self) -> bool:
+        return False
 
 
 def _call_tools(*calls: tuple[str, dict[str, Any]]) -> FunctionModel:
@@ -359,31 +417,3 @@ async def test_dbos_recovery_replays_plan_tool_events_in_recorded_order(
     steps = await dbos.list_workflow_steps_async(workflow_id)
     handle = await DBOS.fork_workflow_async(workflow_id, len(steps))
     assert await handle.get_result(polling_interval_sec=0.01) == 'done'
-
-
-@pytest.mark.parametrize(
-    'name',
-    [name for name, case in sorted(CASES.items()) if DURABLE_TEMPORAL.applies(name, case)],
-)
-def test_prefect_wraps_every_toolset_temporal_does(name: str, tmp_path: Path) -> None:
-    """Prefect, like Temporal, runs each function tool in its own unit, named after the toolset's `id`, so it refuses
-    the same id-less toolsets, which no case has. A case whose capability refuses Prefect is refused when its agent is
-    built, as under Temporal."""
-    skip_unless_installed(name, CASES[name].requires)
-    capabilities = build_case(name, tmp_path)
-    prefect = PrefectDurability[None]()
-    if any(cap.durable_unsupported_reason(prefect.engine_spec) is not None for cap in capabilities):
-        with pytest.raises(UserError, match='does not support durable execution'):
-            Agent(
-                _call_tools(),
-                name=f'wrapped_{uuid.uuid4().hex}',
-                deps_type=type(None),
-                capabilities=[*capabilities, prefect],
-            )
-        return
-    Agent(
-        _call_tools(),
-        name=f'wrapped_{uuid.uuid4().hex}',
-        deps_type=type(None),
-        capabilities=[*capabilities, prefect],
-    )

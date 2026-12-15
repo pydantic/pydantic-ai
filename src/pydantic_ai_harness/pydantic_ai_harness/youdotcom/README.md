@@ -155,8 +155,8 @@ an error when you create the capability.
 Every tool returns a
 [`ToolReturn`](https://pydantic.dev/docs/ai/tools-toolsets/tools-advanced/#advanced-tool-returns).
 Its `return_value` is the text the model sees, with a `Sources:` block added
-when the tool has citations. Its `metadata['sources']` holds the same sources
-as `YouSource` records (`{'url': ..., 'title': ...}`). `web_search` also puts
+when the tool has citations. Its `metadata['sources']` holds those with an
+absolute `http`/`https` URL as `YouSource` records (`{'url': ..., 'title': ...}`). `web_search` also puts
 the response's `search_uuid` and `latency` in metadata, for tracing. The model
 does not see metadata: your application reads it from the `ToolReturnPart` in
 the message history, so you can show citations without parsing any text:
@@ -318,14 +318,16 @@ To use the provider's search where there is one and You.com's elsewhere, either:
   You.com's `web_search` instead, so the filter still holds: on Gemini, whose
   native search takes no domain filters, setting either list means You.com
   searches.
-- Or pass You.com's search as the fallback of core `WebSearch`, to configure the
-  native search with `WebSearch`'s own options:
+- Or pass You.com's search and page reader as the fallbacks of core `WebSearch` and
+  `WebFetch`, to configure the native tools with their own options; the model
+  then sees `web_search` and `web_fetch` on every model:
 
   ```python
-  from pydantic_ai.capabilities import WebSearch
+  from pydantic_ai.capabilities import WebFetch, WebSearch
   from pydantic_ai_harness.youdotcom import YouSearch
 
-  WebSearch(local=YouSearch(max_results=10).web_search_tool())
+  search = YouSearch(max_results=10)
+  capabilities = [WebSearch(local=search.web_search_tool()), WebFetch(local=search.web_fetch_tool())]
   ```
 
 Otherwise, give an agent one web search capability: core `WebSearch`, harness

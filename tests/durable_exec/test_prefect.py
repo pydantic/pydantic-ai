@@ -71,7 +71,7 @@ from pydantic_ai import (
     UserPromptPart,
 )
 from pydantic_ai._instrumentation import include_content_ctx
-from pydantic_ai._run_context import AnchoredEvidence, get_current_run_context
+from pydantic_ai._run_context import AnchoredEvidence, get_current_run_context, set_permission_layers
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
 from pydantic_ai.capabilities import (
     MCP,
@@ -3841,6 +3841,18 @@ async def test_cache_policy_empty_inputs():
     assert result is None
 
 
+def test_cache_key_projects_permission_layers_only_when_set():
+    """A delegation under another managed layer can end differently, so the layer forks the key; none leaves it as it was.
+
+    A unit test: no provider response shows a cache key, so the projection is asserted directly.
+    """
+    ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage())
+    assert '_permission_layers' not in projected_cache_inputs({'ctx': ctx})['ctx']
+    layer: list[dict[str, Any]] = [{'max_mode': 'auto', 'managed_rules': [], 'ask_commands': []}]
+    set_permission_layers(ctx, layer)
+    assert projected_cache_inputs({'ctx': ctx})['ctx']['_permission_layers'] == layer
+
+
 def test_cache_key_run_context_projection_is_exhaustive():
     """Every `RunContext` field must be consciously categorized for Prefect cache-key hashing.
 
@@ -3889,6 +3901,7 @@ def test_cache_key_run_context_projection_is_exhaustive():
         '_dispatched_tool_name',  # only read by `emit` to resolve attribution via the live `tool_manager`
         '_dispatched_capability',  # the live capability that owned the tool, a fallback for that attribution
         '_answered_by',  # read only by the `Instrumentation` span opened by the run's hooks; no input to a task
+        '_tool_call',  # the call's args as sent; the validated args the tool task gets are hashed already
         # Span ids for parenting and linking spans; they differ on every attempt, so in the key every retry would miss
         # the cache and run the task's work again.
         '_run_span',
@@ -3901,6 +3914,7 @@ def test_cache_key_run_context_projection_is_exhaustive():
         '_tool_name_path',  # so keys of toolsets listed outside a name-changing wrapper don't change
         'deadline',  # so keys of runs without a `timeout=` don't change
         'user_id',  # so keys of runs without one don't change
+        '_permission_layers',  # so keys of calls without a managed layer don't change
     }
     ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage())
     projected = set(_replace_run_context({'ctx': ctx})['ctx'])
@@ -5157,6 +5171,53 @@ async def test_prefect_durability_rejects_executing_toolset_from_per_run_capabil
         await run_with_toolset_capability()
 
 
+@dataclass
+class _PerRunAudit(AbstractCapability[object]):
+    id: str | None = 'audit'
+    calls: list[bool] = field(default_factory=list[bool])
+
+    async def before_run(self, ctx: RunContext[object]) -> None:
+        await self.record(ctx)
+
+    @durable_operation(name='record')
+    async def record(self, ctx: RunContext[object]) -> None:
+        self.calls.append(TaskRunContext.get() is not None)
+
+
+@pytest.mark.parametrize('blockbuster_enabled', [False])
+async def test_prefect_durability_rejects_unbound_durable_operations_from_per_run_capability(
+    blockbuster_enabled: bool,
+) -> None:
+    audit = _PerRunAudit()
+    agent = Agent(TestModel(), name='durability_per_run_operation', capabilities=[PrefectDurability()])
+
+    @flow
+    async def run_agent() -> None:
+        await agent.run('Hello', capabilities=[audit])
+
+    with pytest.raises(UserError, match=r'Prefect flow are not supported when they have .* not bind: '):
+        await run_agent()
+    assert audit.calls == []
+
+
+@pytest.mark.parametrize('blockbuster_enabled', [False])
+async def test_prefect_durability_runs_a_per_run_replacement_of_a_bound_operation_in_a_task(
+    blockbuster_enabled: bool,
+) -> None:
+    """A per-run capability replacing the agent's namesake dispatches through the operations bound for it."""
+    agent = Agent(
+        TestModel(), name='durability_per_run_replacement', capabilities=[_PerRunAudit(), PrefectDurability()]
+    )
+    audit = _PerRunAudit()
+
+    @flow
+    async def run_agent() -> None:
+        await agent.run('Hello', capabilities=[audit])
+
+    await run_agent()
+    assert audit.calls == [True]
+
+
 async def test_prefect_durability_allows_per_run_capabilities_outside_flow() -> None:
     """Outside a flow the capability is transparent, so per-run capabilities are fine."""
     agent = Agent(TestModel(), name='durability_per_run_cap_outside_flow', capabilities=[PrefectDurability()])
@@ -5822,6 +5883,23 @@ async def test_prefect_durability_override_registered_model() -> None:
         return result.output
 
     assert await run_agent() == 'alt-response'
+
+
+async def test_prefect_durability_register_model_after_construction() -> None:
+    """A model registered with `register_model` after the agent was built can be selected by key or instance."""
+    durability = PrefectDurability()
+    agent = Agent(_durability_fn_model, name='durability_register_model_later', capabilities=[durability])
+    durability.register_model('test', _prefect_alt_model)
+
+    @flow
+    async def run_agent() -> tuple[str, str]:
+        with agent.override(model='test'):
+            by_key = await agent.run('hello')
+        with agent.override(model=_prefect_alt_model):
+            by_instance = await agent.run('hello')
+        return by_key.output, by_instance.output
+
+    assert await run_agent() == ('alt-response', 'alt-response')
 
 
 async def test_prefect_durability_unregistered_model_instance_errors() -> None:
