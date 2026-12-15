@@ -731,32 +731,10 @@ class RecordingWebSocket:
 
 def _connect_target(provider: ProviderName) -> tuple[Any, str]:
     """The module and attribute name of the `connect` callable to patch for `provider`."""
-    if provider == 'openai':
-        from pydantic_ai.realtime import openai as rt_openai
+    if provider != 'gemini':
+        from pydantic_ai.realtime import _websocket
 
-        return rt_openai.websockets, 'connect'
-    if provider == 'openai_live':
-        # GPT-Live is a separate protocol from the Realtime API, but it dials with the same
-        # `websockets` library, so the raw-frame engine serves it too.
-        from pydantic_ai.realtime import openai_live as rt_openai_live
-
-        return rt_openai_live.websockets, 'connect'
-    if provider == 'xai':
-        # xAI clones the OpenAI Realtime protocol and connects with the `websockets` library directly,
-        # so the same raw-frame engine serves it (patched at its own module reference).
-        from pydantic_ai.realtime import xai as rt_xai
-
-        return rt_xai.websockets, 'connect'
-    if provider == 'elevenlabs':
-        # Same raw-frame engine as xAI: an OpenAI-protocol clone dialed with the `websockets` library.
-        from pydantic_ai.realtime import elevenlabs as rt_elevenlabs
-
-        return rt_elevenlabs.websockets, 'connect'
-    if provider == 'elevenlabs_agents':
-        # ElevenLabs speaks its own agent protocol over the `websockets` library directly.
-        from pydantic_ai.realtime import elevenlabs_agents as rt_elevenlabs_agents
-
-        return rt_elevenlabs_agents.websockets, 'connect'
+        return _websocket, 'RealtimeConnect'
     from google.genai import live
 
     return live, 'ws_connect'

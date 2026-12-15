@@ -28,7 +28,6 @@ from ..conftest import try_import
 
 with try_import() as imports_successful:
     import httpx2
-    import websockets
     from google.genai import live as genai_live
     from websockets.asyncio.client import connect as websocket_connect
     from websockets.asyncio.server import ServerConnection, serve
@@ -40,7 +39,7 @@ with try_import() as imports_successful:
     from pydantic_ai.providers.google import GoogleProvider
     from pydantic_ai.providers.openai import OpenAIProvider
     from pydantic_ai.providers.xai import XaiProvider
-    from pydantic_ai.realtime import RealtimeModel, WebRTCSession
+    from pydantic_ai.realtime import RealtimeModel, WebRTCSession, _websocket
     from pydantic_ai.realtime.azure import AzureRealtimeModel
     from pydantic_ai.realtime.elevenlabs import ElevenLabsRealtimeModel
     from pydantic_ai.realtime.elevenlabs_agents import ElevenLabsAgentsRealtimeModel
@@ -481,7 +480,7 @@ async def rejector() -> AsyncIterator[Rejector]:
             kwargs.pop('ssl', None)
             return websocket_connect(f'ws://{host}:{port}', **kwargs)
 
-        with mock.patch.object(websockets, 'connect', dial), mock.patch.object(genai_live, 'ws_connect', dial):
+        with mock.patch.object(_websocket, 'RealtimeConnect', dial), mock.patch.object(genai_live, 'ws_connect', dial):
             yield rejector
 
 
