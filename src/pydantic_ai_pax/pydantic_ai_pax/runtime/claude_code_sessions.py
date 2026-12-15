@@ -154,19 +154,20 @@ def messages(path: Path) -> list[ModelMessage]:
     for agent_id, task in agents.items():
         line = f'- Claude Code agent {agent_id} is task {task.id} ({_agent_type(task)}: {task.prompt})'
         (stopped if _read(path, agent_id, agents).output is None else reported).append(line)
-    # What the session's files name is data, so the note says only that the list follows.
-    closing = _CLOSING + (
-        "\n\nClaude Code's sub-agents were imported as tasks, by task ID. A report that isn't above, such as one "
-        "from before a compaction, is its task's output; one that stopped before it reported has none. The list follows."
-        if agents
-        else ''
-    )
     sections = [
         *(['These reported:', *reported] if reported else []),
         *(['These stopped before they reported:', *stopped] if stopped else []),
     ]
     listing = (
         ClaudeCodeNoticePart(content='\n'.join(sections), source=CLAUDE_CODE, type='sub_agents') if sections else None
+    )
+    # What the session's files name is data, so the note only names the part that lists them.
+    closing = _CLOSING + (
+        "\n\nClaude Code's sub-agents were imported as tasks, by task ID. A report that isn't above, such as one "
+        "from before a compaction, is its task's output; one that stopped before it reported has none. "
+        f'The accompanying `<{listing.rendering.tag}>` lists them.'
+        if listing
+        else ''
     )
     opening = _OPENING.format(subject='This conversation', source=_source(path.stem))
     return framed(

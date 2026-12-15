@@ -84,6 +84,7 @@ from pydantic_ai_harness.experimental.acp._session import (
     SessionUpdate,
 )
 from pydantic_ai_harness.experimental.acp._store import SessionStore, StoredSession
+from pydantic_ai_harness.permissions import approval_metadata
 from pydantic_ai_harness.permissions._capability import person_only_request
 from pydantic_ai_harness.shell import CommandFinishedEvent, CommandOutputEvent
 from pydantic_ai_harness.shell._limits import parse_exit_code
@@ -1258,6 +1259,8 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
             if isinstance(decision, ToolDenied):
                 turn.denied.add(call.tool_call_id)
             else:
+                # The client's user answered just now, so a call only a person may approve can run.
+                results.metadata[call.tool_call_id] = approval_metadata('person')
                 await self._update_status(turn, call.tool_call_id, 'in_progress')
         return results
 

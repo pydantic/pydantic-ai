@@ -10,17 +10,25 @@ except ImportError as _import_error:
         'you can use the `pgtask` optional group -- `pip install "pydantic-ai-harness[pgtask]"`'
     ) from _import_error
 
-from collections.abc import Mapping
+from collections.abc import Hashable, Mapping
 from dataclasses import dataclass
+from functools import partial
 from typing import Any, ClassVar, Literal
 
 from pydantic_ai.agent import EventStreamHandler, ParallelExecutionMode
 from pydantic_ai.capabilities import WrapRunHandler
-from pydantic_ai.durable_exec import BaseDurabilityCapability, DurabilityEngineSpec, conversation_id_from_run_id
+from pydantic_ai.durable_exec import (
+    BaseDurabilityCapability,
+    DurabilityEngineSpec,
+    UnitRunner,
+    conversation_id_from_run_id,
+)
 from pydantic_ai.models import Model
 from pydantic_ai.run import AgentRunResult
 from pydantic_ai.tools import AgentDepsT, RunContext
+from pydantic_ai_harness._durable import run_in_unit_scope
 
+from .._replay_divergence import ReplayDivergenceError
 from ._context import ENGINE_NAME, TaskSuspended, current_task_steps
 from ._external_events import PGTaskExternalEventWaiter
 from ._operation_backend import PGTaskCodec, PGTaskOperationBackend
@@ -72,9 +80,11 @@ class PGTaskDurability(BaseDurabilityCapability[AgentDepsT]):
         replays_orchestrator_code=True,
         # Steps are numbered as they start, and a durable sleep, like a model error's `retry_after` wait,
         # suspends the task by ending the run.
-        _steps_identified_by_start_order=True,
+        steps_identified_by_start_order=True,
         # A signal wait or a durable sleep raises `TaskSuspended`, which ends the run until pgtask wakes the task.
         _suspends_by_ending_run=True,
+        # A replayed tool step whose arguments differ from the recorded call's fails the run.
+        nondeterminism_error_types=(ReplayDivergenceError,),
     )
     # pgtask has no non-retryable error type, so a serialization failure retries until `max_attempts` runs out.
 
@@ -115,6 +125,21 @@ class PGTaskDurability(BaseDurabilityCapability[AgentDepsT]):
         assert steps is not None
         # pgtask rejects a negative delay.
         await steps.sleep_for(f'{self.name}__sleep', max(seconds, 0))
+
+    async def can_scope_concurrent_units(self, ctx: RunContext[AgentDepsT]) -> bool:
+        return True
+
+    def isolates_tool_calls(self, ctx: RunContext[AgentDepsT]) -> bool:
+        return self.in_durable_context
+
+    def _run_scope(self, ctx: RunContext[AgentDepsT]) -> Hashable:
+        # Tasks can each run a run with the same explicit ID.
+        steps = current_task_steps()
+        return (steps.task.id if steps is not None else None, ctx.run_id)
+
+    async def dispatch_concurrent_unit(self, ctx: RunContext[AgentDepsT], key: str) -> UnitRunner | None:
+        """Scope the steps the unit uses under `key`, so they're numbered apart from other concurrent work's."""
+        return partial(run_in_unit_scope, key) if self.in_durable_context else None
 
     def get_default_run_id(self) -> str | None:
         steps = current_task_steps()
