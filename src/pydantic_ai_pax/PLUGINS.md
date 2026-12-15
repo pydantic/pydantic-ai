@@ -793,7 +793,8 @@ that appeared since, does not start: it is reported as a failed command, or for
 `before_tool` as a blocked one, which stops the call instead of letting it
 through. A list command's program, or else the script a shell, Python, Node,
 Ruby, Perl, PHP, PowerShell or Lua program runs (its first word not starting
-with `-`), runs from a private copy of the bytes checked, so its `$0` or `__file__` is that copy's path. Any other file the
+with `-`), runs from a private copy of the bytes checked, made with the rest of
+its folder unless that is the project's top folder, so its `$0` or `__file__` is that copy's path. Any other file the
 check covers, and every file in a shell string, is checked just before the
 start, so a change landing between the two is not caught. Nor does the approval cover a program outside the project,
 such as `sh` or `/usr/bin/python3`, a file such a program reads without naming

@@ -8,6 +8,7 @@ import asyncio
 import errno
 import hashlib
 import ntpath
+import os
 import re
 import shutil
 import sys
@@ -144,6 +145,24 @@ async def _run(command: str | list[str], *, cwd: Path, stdin: IO[bytes], stderr:
                 await started.wait()
         raise
     return returncode, await anyio.to_thread.run_sync(_read, stderr)
+
+
+def _copy(file: Path, contents: bytes, root: Path, copies: Path) -> Path:
+    """`file` with `contents` in `copies`, with the rest of its folder so a sibling it imports or sources is there.
+
+    A file in the project's top folder is copied alone, as its folder is the whole project.
+    """
+    folder = Path(os.path.normpath(file.parent))
+    if folder == Path(os.path.normpath(root)):
+        copies.mkdir(mode=0o700, parents=True)
+        copy = copies / file.name
+    else:
+        shutil.copytree(folder, copies / folder.name, symlinks=True)
+        copy = copies / folder.name / file.name
+        copy.unlink()  # It may be a symlink, which writing would follow.
+    copy.write_bytes(contents)
+    copy.chmod(0o700)
+    return copy
 
 
 def _approved(workspace: Path, settings: HooksSettings) -> bool:
@@ -305,15 +324,15 @@ class HooksPlugin(Plugin[HooksSettings, DepsT]):
             if self.store is None or self.store.approved_sha256(path, HOOKS_FACTORY) != digest:
                 return path
             approved[path] = contents
-        return argv if isinstance(argv, str) else self._pinned(command, argv, approved, copies)
+        return argv if isinstance(argv, str) else self._pinned(command, argv, approved, root, copies)
 
     def _pinned(
-        self, command: HookCommand, argv: list[str], approved: Mapping[Path, bytes], copies: Path
+        self, command: HookCommand, argv: list[str], approved: Mapping[Path, bytes], root: Path, copies: Path
     ) -> Path | list[str]:
         """`argv` running its program or script from a copy of the `approved` bytes, so a later write does not run.
 
-        The script is an `_INTERPRETER` program's first word as written not starting with `-`, and the copy goes in
-        the new folder `copies`. A script whose approved file was missing at the check is returned to refuse.
+        The script is an `_INTERPRETER` program's first word as written not starting with `-`, and `_copy` puts the
+        copy in the new folder `copies`. A script whose approved file was missing at the check is returned to refuse.
         """
         written = command.command[1:]
         interpreter = _INTERPRETER.fullmatch(ntpath.basename(argv[0]))
@@ -328,11 +347,7 @@ class HooksPlugin(Plugin[HooksSettings, DepsT]):
             if self.store is not None and self.store.approved_sha256(path, HOOKS_FACTORY) is not None:
                 return path
             return argv
-        copies.mkdir(mode=0o700, parents=True)
-        copy = copies / path.name
-        copy.write_bytes(approved[path])
-        copy.chmod(0o700)
-        return [*argv[:index], str(copy), *argv[index + 1 :]]
+        return [*argv[:index], str(_copy(path, approved[path], root, copies)), *argv[index + 1 :]]
 
     def _argv(self, argv: list[str], args: Mapping[str, object]) -> list[str]:
         """The arguments after the program with placeholders filled, so tool arguments never choose the program.
