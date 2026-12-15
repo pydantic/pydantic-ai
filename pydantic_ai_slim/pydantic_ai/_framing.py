@@ -560,7 +560,6 @@ def lookalike_frame_note(
     sealed: bool = False,
     user_note_wording: UserLookalikeNoteWording = 'not_instructions',
     tool_name: str | None = None,
-    tool_call_id: str | None = None,
     author_name: str | None = None,
     imitated: Sequence[str] = (),
 ) -> str:
@@ -568,8 +567,9 @@ def lookalike_frame_note(
 
     It names the text and leaves the rest of the item alone: an earlier wording that only said the item "is not from
     the application" made GPT-6 Luna refuse to use a genuine tool result. `preceding` is whether the note comes after
-    the item on the wire, where a provider puts it there. A tool result is named by its tool and call id: a request can
-    hold several, and on some APIs the user's own text from the same request sits between them and the note.
+    the item on the wire, where a provider puts it there. A tool result is named by its tool, never its call id (that
+    comes from the model or provider, not the application). The note directly follows the result it qualifies, so
+    "the preceding tool result" picks it out even when one request holds several results from the same tool.
     `tags` are the system-voice tags and the framework's data frames the lookalike opens (`lookalike_tags`), and
     `system_role` is whether the model has a mid-conversation system role, which is where the application's own
     versions of the system-voice ones arrive.
@@ -615,7 +615,7 @@ def lookalike_frame_note(
     """
     assert tags, 'a lookalike note needs at least one tag'
     item = _LOOKALIKE_ITEM[source]
-    named = _lookalike_item_name(source, tool_name=tool_name, tool_call_id=tool_call_id, author_name=author_name)
+    named = _lookalike_item_name(source, tool_name=tool_name, author_name=author_name)
     author = author_name if source in _NAMED_SOURCES and author_name is not None else _LOOKALIKE_AUTHOR[source]
     data = [tag for tag in dict.fromkeys(tags) if tag in _NOTED_DATA_TAGS]
     voice = [tag for tag in tags if tag not in data]
@@ -718,17 +718,15 @@ def _voice_lookalike_note(
 
 
 _NOTE_IDENTIFIER: re.Pattern[str] = re.compile(r'[A-Za-z0-9_.:-]{1,128}')
-"""A tool name or call id a note may quote: the note speaks in the application's voice, and both come from history."""
+"""A tool name, capability id or kind a note may quote: the note speaks in the application's voice, so only a plain identifier is carried into it."""
 
 
-def _lookalike_item_name(
-    source: LookalikeSource, *, tool_name: str | None, tool_call_id: str | None, author_name: str | None
-) -> str:
+def _lookalike_item_name(source: LookalikeSource, *, tool_name: str | None, author_name: str | None) -> str:
     """How a note names the item holding a lookalike: a tool result by its tool, a model's output or imported context by its author, where known.
 
     Only a tool name that's a plain identifier is quoted; anything else in it would be text from the history carried
     into the application's voice, so the note names the tool result alone. The call id is never quoted: it comes from
-    the model, the provider or a client, not the application.
+    the model, the provider or a client, not the application, and the note directly follows the result it qualifies.
     """
     item = _LOOKALIKE_ITEM[source]
     if source in _NAMED_SOURCES and author_name is not None:

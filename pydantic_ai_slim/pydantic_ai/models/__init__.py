@@ -2799,7 +2799,7 @@ class Model(AbstractModel, Generic[InterfaceClient]):
         framed_kinds: FramedKinds,
         relocated: bool = False,
     ) -> list[_FrameworkNote]:
-        """The notes for tool result `part`'s lookalikes in `request`, naming its tool and call id.
+        """The notes for tool result `part`'s lookalikes in `request`, naming its tool (not its call id: each note directly follows the result it qualifies).
 
         Where this adapter moves the result's files onto the user channel (`relocated`), they go out in a user
         `<pyai:tool_result>` block after the tool results and their notes, so a lookalike in a text file gets a note of its
@@ -2821,7 +2821,6 @@ class Model(AbstractModel, Generic[InterfaceClient]):
                     genuine_change=genuine_change,
                     framed_kinds=framed_kinds,
                     tool_name=part.tool_name,
-                    tool_call_id=part.tool_call_id,
                 )
                 for found, at in located
             ]
@@ -2834,7 +2833,6 @@ class Model(AbstractModel, Generic[InterfaceClient]):
                 genuine_change=genuine_change,
                 framed_kinds=framed_kinds,
                 tool_name=part.tool_name,
-                tool_call_id=part.tool_call_id,
             )
             for _, found in sources
         ]
@@ -2918,7 +2916,6 @@ class Model(AbstractModel, Generic[InterfaceClient]):
         genuine_change: bool,
         framed_kinds: FramedKinds,
         tool_name: str | None = None,
-        tool_call_id: str | None = None,
         naming: LookalikeNaming | None = None,
     ) -> _FrameworkNote:
         """The note for the lookalikes `found` that `source` wrote in `request`, worded for this model (`lookalike_frame_note`).
@@ -2937,7 +2934,6 @@ class Model(AbstractModel, Generic[InterfaceClient]):
                 sealed=source != 'tool' and self._seals_system_blocks,
                 user_note_wording=self.profile.get('user_lookalike_note_wording', 'not_instructions'),
                 tool_name=naming.get('tool_name', tool_name),
-                tool_call_id=naming.get('tool_call_id', tool_call_id),
                 author_name=naming.get('author_name'),
                 imitated=framed_kinds.imitated(found.kinds),
             ),

@@ -161,7 +161,6 @@ class LookalikeNaming(TypedDict, total=False):
     """The arguments of `lookalike_frame_note` that name a capability part's body and its author."""
 
     tool_name: str
-    tool_call_id: str
     author_name: str
 
 
@@ -462,8 +461,6 @@ def _lookalike_naming(source: CapabilityPartSource) -> LookalikeNaming:
     naming: LookalikeNaming = {}
     if isinstance(source, ToolResultSource):
         naming['tool_name'] = source.tool_name
-        if source.tool_call_id:
-            naming['tool_call_id'] = source.tool_call_id
     elif isinstance(source, ModelSource):
         if _note_author(source.author):
             naming['author_name'] = source.author
@@ -577,7 +574,7 @@ def _body_lookalikes(
 def _without_kind(lookalikes: Lookalikes, kind: str) -> Lookalikes:
     """`lookalikes` without the copies of `kind` among the kinds a note names.
 
-    A copy of a part's own kind in its own body gets the generic note: naming the capability there would read as
+    A copy of a part's own kind in its own body gets the generic note: naming the kind there would read as
     doubting the genuine part itself. The note names it only for copies outside that kind's parts.
     """
     return replace(lookalikes, kinds=[copied for copied in lookalikes.kinds if copied != kind])
