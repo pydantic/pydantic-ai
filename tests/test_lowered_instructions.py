@@ -1247,6 +1247,9 @@ async def test_holding_a_deferred_groups_sources_back_reads_the_active_capabilit
 ):
     """Which capabilities are active is read once per request, not once per held-back source, as it walks the registry.
 
+    The caller reads the set once and hands it to the walk, so the walk reads it zero times; and the reads a run makes
+    don't grow with the number of held-back sources.
+
     Not a VCR test: a cassette records the request sent, not how many times the active-capability set is read to build it.
     """
     original = RunContext.active_capability_ids
@@ -1254,27 +1257,29 @@ async def test_holding_a_deferred_groups_sources_back_reads_the_active_capabilit
     fget = original.fget
     original_get = _agent_graph._get_lowered_instructions  # pyright: ignore[reportPrivateUsage]
     reads: list[None] = []
-    gate_calls: list[None] = []
-    in_gate = False
+    walk_reads: list[None] = []
+    walks: list[None] = []
+    in_walk = False
 
     def counting(self: RunContext[Any]) -> set[str]:
-        if in_gate:
-            reads.append(None)
+        reads.append(None)
+        if in_walk:
+            walk_reads.append(None)
         return fget(self)
 
     async def tracking(*args: Any, **kwargs: Any) -> Any:
-        nonlocal in_gate
-        in_gate = True
-        gate_calls.append(None)
+        nonlocal in_walk
+        in_walk = True
+        walks.append(None)
         try:
             return await original_get(*args, **kwargs)
         finally:
-            in_gate = False
+            in_walk = False
 
     monkeypatch.setattr(RunContext, 'active_capability_ids', property(counting))
     monkeypatch.setattr(_agent_graph, '_get_lowered_instructions', tracking)
 
-    async def reads_per_request(members: int) -> tuple[int, int]:
+    async def reads_per_run(members: int) -> tuple[int, int, int]:
         children = [Capability[None](id=f'member_{i}', instructions=f'Note {i}.') for i in range(members)]
         group = CombinedCapability(children, id='group', description='A group.', defer_loading=True)
         agent = Agent(
@@ -1283,12 +1288,13 @@ async def test_holding_a_deferred_groups_sources_back_reads_the_active_capabilit
             capabilities=[group.with_authority('none')],
         )
         reads.clear()
-        gate_calls.clear()
+        walk_reads.clear()
+        walks.clear()
         await agent.run('Hi')
-        return len(gate_calls), len(reads)
+        return len(walks), len(walk_reads), len(reads)
 
-    # Only the reads made while resolving the lowered instructions count: other callers read the set too.
-    for members in (1, 8):
-        requests, gate_reads = await reads_per_request(members)
-        assert requests > 0
-        assert gate_reads == requests
+    one_walks, one_walk_reads, one_reads = await reads_per_run(1)
+    many_walks, many_walk_reads, many_reads = await reads_per_run(8)
+    assert one_walks > 0 and many_walks > 0
+    assert one_walk_reads == many_walk_reads == 0
+    assert one_reads == many_reads
