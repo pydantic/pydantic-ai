@@ -1513,20 +1513,24 @@ async def test_a_durable_wait_cancels_cancel_work_and_goes_on_without_waiting_fo
     assert seen == snapshot([['go'], ['go'], ['go', 'background result']])
 
 
+@pytest.mark.parametrize('recorded_before', [True, False])
 async def test_a_run_recorded_before_the_change_still_waits_for_drain_work_after_a_durable_wait(
-    monkeypatch: pytest.MonkeyPatch,
+    recorded_before: bool, monkeypatch: pytest.MonkeyPatch
 ):
-    """Replaying a run its engine recorded before the change, the wait goes on only once `'drain'` work has finished."""
+    """Replaying a run its engine recorded before the change, the wait goes on only once `'drain'` work has finished.
+
+    A new run goes on without it, so the approved call runs first.
+    """
     patches: list[str] = []
 
-    async def recorded_before(ctx: RunContext[Any], patch_id: str) -> bool:
+    async def patched(ctx: RunContext[Any], patch_id: str) -> bool:
         patches.append(patch_id)
-        return False
+        return not recorded_before
 
-    monkeypatch.setattr(_patches, 'replay_patched', recorded_before)
-    handles: dict[str, InFlightWork[None]] = {}
-    states_when_approved: dict[str, InFlightWorkState] = {}
+    monkeypatch.setattr(_patches, 'replay_patched', patched)
+    order: list[str] = []
     asked = asyncio.Event()
+    release = asyncio.Event()
 
     agent = Agent(
         _start_then_delete_then_report([]),
@@ -1536,16 +1540,25 @@ async def test_a_run_recorded_before_the_change_still_waits_for_drain_work_after
     @agent.tool
     async def start(ctx: RunContext) -> str:
         async def report() -> None:
-            await asked.wait()
-            await anyio.lowlevel.checkpoint()
-            ctx.enqueue('background result')
+            await release.wait()
+            order.append('drain work finished')
 
-        handles['drain'] = ctx.in_flight.start(report, kind='test', name='drain', id='drain')
+        async def release_later() -> None:
+            # Many turns of the event loop after the approver answered: the approved call runs within them, unless
+            # the wait holds it back for this work.
+            await asked.wait()
+            for _ in range(50):
+                await anyio.lowlevel.checkpoint()
+            release.set()
+
+        ctx.in_flight.start(report, kind='test', name='drain', id='drain')
+        # `'drain'` work too: the wait cancels `'cancel'` work, which would leave the report waiting forever.
+        ctx.in_flight.start(release_later, kind='test', name='release', id='release')
         return 'started'
 
     @agent.tool_plain(requires_approval=True)
     async def delete() -> str:
-        states_when_approved.update({name: work.state for name, work in handles.items()})
+        order.append('approved call ran')
         return 'deleted'
 
     with no_leaked_tasks(), external_event_scope(_EngineWaiter(on_asked=asked.set)):
@@ -1553,7 +1566,10 @@ async def test_a_run_recorded_before_the_change_still_waits_for_drain_work_after
 
     assert result.output == 'done'
     assert patches == ['pydantic_ai.in_flight.no_drain_after_durable_wait']
-    assert states_when_approved == {'drain': 'succeeded'}
+    if recorded_before:
+        assert order == ['drain work finished', 'approved call ran']
+    else:
+        assert order == ['approved call ran', 'drain work finished']
 
 
 async def test_drain_work_waiting_on_an_approved_call_lets_the_run_finish():
