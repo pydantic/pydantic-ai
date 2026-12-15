@@ -448,7 +448,10 @@ async def test_clipboard_images_are_read_off_the_event_loop(monkeypatch: pytest.
 async def test_interrupt_and_transcript_keys_pass_a_pending_image_paste(
     monkeypatch: pytest.MonkeyPatch, key: str
 ) -> None:
-    """A slow clipboard read leaves the turn interruptible and the transcript scrollable; the interrupt drops the paste."""
+    """A slow clipboard read leaves the turn interruptible and the transcript scrollable; the interrupt drops the paste.
+
+    Not a VCR test: key handling during a paste is local and sends no model request.
+    """
     async with editor() as (live, _, _):
         image = BinaryContent(data=b'png', media_type='image/png')
         release = ThreadEvent()
