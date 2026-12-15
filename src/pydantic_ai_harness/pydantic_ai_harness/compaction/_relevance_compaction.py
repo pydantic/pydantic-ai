@@ -40,7 +40,7 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models import KnownModelName, Model
 from pydantic_ai.tools import AgentDepsT, RunContext
-from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
+from pydantic_ai.usage import RequestUsage, RunUsage
 from pydantic_ai_harness._inherited_settings import inherit_run_model_settings
 from pydantic_ai_harness._message_text import CHARS_PER_TOKEN, tool_return_text, user_prompt_text
 from pydantic_ai_harness._usage import reserved_usage_limits
@@ -702,27 +702,25 @@ class RelevanceCompaction(AbstractCapability[AgentDepsT]):
         usage = RunUsage()
         gate = anyio.Semaphore(self.judge_concurrency)
         error: Exception | None = None
-        started = 0
+        retries = 0
 
         async def judge(index: int, cancel: anyio.CancelScope) -> None:
-            nonlocal error, started
+            nonlocal error, retries
+            own = RunUsage()
             try:
                 async with gate:
-                    started += 1
                     with second_model_prompt():
                         result = await self._judge_agent.run(
-                            _judge_prompt(task, context, steps[index]),
-                            conversation_id=ctx.conversation_id,
-                            usage=usage,
-                            # The run's own limits are checked around the whole set; without this, the shared
-                            # usage would hit `Agent.run`'s default 50-request limit on a long history.
-                            usage_limits=UsageLimits(request_limit=None),
+                            _judge_prompt(task, context, steps[index]), conversation_id=ctx.conversation_id, usage=own
                         )
             except Exception as exc:
                 # Stop the other requests and raise this error itself, not an exception group around it.
                 error = error or exc
                 cancel.cancel()
                 return
+            finally:
+                usage.incr(own)
+                retries += max(own.requests - 1, 0)
             answer = result.output
             judgements[index] = _Judgement(answer.needed_verbatim, answer.still_matters, cached=False)
             self._remember(keys[index], (answer.needed_verbatim, answer.still_matters))
@@ -733,7 +731,7 @@ class RelevanceCompaction(AbstractCapability[AgentDepsT]):
         # The set counts as one request of the run, plus each retry, and settles like a summary's usage.
         counted = nested_usage(ctx)
         counted.usage.incr(usage)
-        counted.usage.requests = counted.baseline.requests + 1 + max(usage.requests - started, 0)
+        counted.usage.requests = counted.baseline.requests + 1 + retries
         if error is not None:
             count_failed_nested_usage(ctx, counted)
             raise error

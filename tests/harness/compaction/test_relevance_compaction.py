@@ -6,6 +6,7 @@ import json
 from collections.abc import Callable, Mapping
 from typing import Any, get_type_hints
 
+import anyio
 import httpx2
 import pytest
 from inline_snapshot import snapshot
@@ -14,7 +15,12 @@ from pydantic import TypeAdapter
 from pydantic_ai import Agent, ModelRequestContext
 from pydantic_ai.capabilities import AbstractCapability, CompactionThreshold
 from pydantic_ai.durable_exec._capability_operation import capability_operation_result_type
-from pydantic_ai.exceptions import ModelAPIError, ModelContextWindowExceededError, UsageLimitExceeded
+from pydantic_ai.exceptions import (
+    ModelAPIError,
+    ModelContextWindowExceededError,
+    UnexpectedModelBehavior,
+    UsageLimitExceeded,
+)
 from pydantic_ai.messages import (
     CompactionPart,
     ModelMessage,
@@ -734,6 +740,30 @@ Say more.
         )
 
         assert len(calls) == 2
+        assert usage.requests == 2
+
+    async def test_retries_of_a_failed_judge_count_beside_one_it_stopped(self) -> None:
+        sent: list[str] = []
+
+        async def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            step = _prompt_of(messages[:1]).split('<earlier_step>')[1]
+            sent.append(step)
+            if 'WAIT' in step:
+                await anyio.Event().wait()
+            return ModelResponse(parts=[TextPart('relevant')])
+
+        usage = RunUsage()
+
+        with pytest.raises(UnexpectedModelBehavior):
+            await compact_now(
+                RelevanceCompaction(FunctionModel(respond), keep_tokens=10),
+                _history('WAIT a ', 'text b ', 'last c '),
+                model=TestModel(),
+                usage=usage,
+            )
+
+        # The waiting judge's one request and the other's first count as the set; the other's retry adds one.
+        assert len(sent) == 3
         assert usage.requests == 2
 
     async def test_judges_more_steps_than_a_run_allows_requests(self) -> None:
