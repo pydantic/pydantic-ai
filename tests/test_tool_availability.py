@@ -366,7 +366,8 @@ class TestUnavailableCapabilityToolsAreNotCallable:
 
     Availability is the gate: the capability's instructions and hooks arrive as a bundle when it
     loads, so calling one of its tools earlier would run it without the context the model was meant
-    to have read first. The refusal is a retry the model can act on, not an "unknown tool" dead end.
+    to have read first. The tools aren't listed before the load, so calling one is refused as an unknown
+    tool, with a `load_capability` hint naming the capabilities not loaded yet.
     """
 
     @staticmethod
@@ -584,6 +585,9 @@ async def test_reveal_of_another_capabilitys_tool_does_nothing_until_it_loads():
 
     The tool never becomes callable without its capability, so one capability can't be a route to
     revealing another's tools without activating them.
+
+    Not a VCR test: it pins which tools a `FunctionModel` is offered on each request, which a provider cassette
+    doesn't record.
     """
 
     def other_op() -> str:
