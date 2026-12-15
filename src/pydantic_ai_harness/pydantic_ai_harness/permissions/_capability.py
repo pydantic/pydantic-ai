@@ -31,6 +31,7 @@ from pydantic_ai.tools import (
     ToolDenied,
     matches_tool_selector,
 )
+from pydantic_ai.toolsets import DynamicToolset
 from pydantic_ai_harness._capabilities import wrapper_chain
 from pydantic_ai_harness._ipython_code_mode_kinds import IPYTHON_RUN_CODE_KIND
 from pydantic_ai_harness._judge import SerializableToolSelector
@@ -911,13 +912,19 @@ def _carry_layer(ctx: RunContext[Any], call: ToolCallPart) -> None:
 
 
 def _delegates(ctx: RunContext[Any], call: ToolCallPart) -> bool:
-    """Whether the call starts a delegation: its toolset's own name for the tool, under any renaming wrapper."""
+    """Whether the call may start a delegation: its toolset's own name for the tool, under any renaming wrapper.
+
+    A tool a `DynamicToolset` provides may be a delegation its factory builds only inside the durable unit, so it
+    counts too: carrying the layer there costs nothing but a predicate rule's refusal.
+    """
     tool: Any = None if ctx.tool_manager is None else (ctx.tool_manager.tools or {}).get(call.tool_name)
     # A call being executed has its tool in the run's manager.
     if tool is None:  # pragma: no cover
         return False
     toolsets: list[object] = []
     tool.toolset.apply(toolsets.append)
+    if any(isinstance(toolset, DynamicToolset) for toolset in toolsets):
+        return True
     while (source := getattr(tool, 'source_tool', None)) is not None:
         tool = source
     name: str = getattr(tool, 'original_name', None) or tool.tool_def.name
