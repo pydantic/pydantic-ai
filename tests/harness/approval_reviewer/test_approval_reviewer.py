@@ -979,6 +979,22 @@ class TestCheapModelDefault:
         assert [body['model'] for body in bodies] == ['gpt-6.2-sol', 'gpt-6-luna', 'gpt-6.2-sol']
         review = bodies[1]
         assert review['store'] is False and 'max_output_tokens' not in review
+        assert review['tools'] == snapshot(
+            [
+                {
+                    'name': 'final_result',
+                    'parameters': {
+                        'properties': {'response': {'enum': ['yes', 'no', 'unsure'], 'type': 'string'}},
+                        'required': ['response'],
+                        'type': 'object',
+                        'additionalProperties': False,
+                    },
+                    'type': 'function',
+                    'description': 'The final response which ends this conversation',
+                    'strict': True,
+                }
+            ]
+        )
 
     async def test_no_model_reviews_on_the_run_model_without_a_small_sibling(self) -> None:
         reviews: list[str] = []
