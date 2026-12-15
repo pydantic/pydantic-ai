@@ -55,8 +55,8 @@ class Backend(Protocol):
         """Make the workspace's files: `repo` checked out from `ref` on a new branch; `ValueError` when that fails."""
         ...
 
-    async def destroy(self, workspace: Workspace) -> None:
-        """Remove the workspace's files; `ValueError` when they are not where a workspace's files go."""
+    async def destroy(self, workspace: Workspace, *, branch: bool = False) -> None:
+        """Remove the workspace's files, and its branch with `branch`; `ValueError` when they are not where they go."""
         ...
 
 
@@ -88,11 +88,11 @@ class LocalWorktrees:
         await to_thread.run_sync(check_out)
         return Checkout(path=path.resolve(), root=root.resolve(), branch=branch)
 
-    async def destroy(self, workspace: Workspace) -> None:
+    async def destroy(self, workspace: Workspace, *, branch: bool = False) -> None:
         path, root = workspace.path.resolve(), workspace.root.resolve()
         if path.parent != root or path.name != workspace.id:
             raise ValueError(f'Refusing to remove {path}: it is not the folder of workspace {workspace.id} in {root}.')
         if await to_thread.run_sync(path.exists):
             if not await to_thread.run_sync(lambda: is_linked_worktree(path=path)):
                 raise ValueError(f'Refusing to remove {path}: Git does not list it as a worktree.')
-            await to_thread.run_sync(lambda: remove_worktree(path=path))
+            await to_thread.run_sync(lambda: remove_worktree(path=path, branch=workspace.branch if branch else None))
