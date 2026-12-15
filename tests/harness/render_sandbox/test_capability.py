@@ -212,7 +212,8 @@ async def test_agent_run_works_in_the_sandbox_and_leaves_it_running(workspace_ha
 async def test_a_run_uses_one_client_and_closes_it_when_the_run_ends(
     workspace_harness: WorkspaceHarness, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # As DaytonaSandbox and SpritesSandbox do, rather than a new client for every backend operation.
+    # A run keeps one client open for all its operations, as DaytonaSandbox and SpritesSandbox do, and closes
+    # it when the run ends.
     use_host_credentials(workspace_harness, monkeypatch)
     capability = RenderSandbox(working_dir=str(workspace_harness.root))
     await call_tools(

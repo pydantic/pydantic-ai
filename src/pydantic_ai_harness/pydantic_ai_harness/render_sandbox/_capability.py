@@ -38,8 +38,12 @@ class _SuppliedBackend(RenderSandboxBackend):
     def __init__(self, *, run_id: str | None, **kwargs: Any) -> None:
         super().__init__(**kwargs)
         self.run_id = run_id
+        # Until a run claims it, nothing closes this backend: Temporal builds one per activity and
+        # drops it, so its own client closes after each operation instead.
+        self._close_after_operation = True
 
     def claim(self, owned: bool) -> None:
+        """Keep the client open across operations while the run that closes it is in progress."""
         self._close_after_operation = not owned
 
     async def aclose(self) -> None:
@@ -179,5 +183,6 @@ class RenderSandbox(AbstractCapability[AgentDepsT]):
             return await handler()
         finally:
             if owned is not None:
+                # `result.workspace` outlives the run, with no one left to close it.
                 owned.claim(False)
                 await owned.aclose()
