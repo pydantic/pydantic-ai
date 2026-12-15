@@ -179,7 +179,7 @@ def _ctx(
         messages=messages or [],
     )
     # The context a hook gets: attributed to the capability, which `ctx.instrumentation` requires.
-    return ctx._attributed_to(_judge(_judge_model('no'), id='judge'))  # pyright: ignore[reportPrivateUsage]
+    return ctx.attributed_to(_judge(_judge_model('no'), id='judge'))
 
 
 def _tool_def(name: str = 'danger', *, metadata: dict[str, Any] | None = None) -> ToolDefinition:
