@@ -204,9 +204,9 @@ class GoogleWorkspacePlugin(Plugin[GoogleWorkspaceSettings, DepsT]):
     """Load without a token so `/google_workspace` is available to supply one; every run needs it."""
 
     def get_capabilities(self) -> Sequence[AgentCapability[DepsT]]:
-        def token(ctx: RunContext[DepsT]) -> str:
+        async def token(ctx: RunContext[DepsT]) -> str:
             # `GoogleWorkspace` drops the tools for a run whose token is empty; failing says why instead.
-            return access_token()
+            return await to_thread.run_sync(access_token)
 
         def workspace(ctx: RunContext[DepsT]) -> GoogleWorkspace[DepsT]:
             # Built per run so `/google_workspace` edits apply to the next turn without a reload.
@@ -242,7 +242,7 @@ class GoogleWorkspacePlugin(Plugin[GoogleWorkspaceSettings, DepsT]):
 
     async def on_session_start(self, event: SessionStart) -> None:
         try:
-            access_token()
+            await to_thread.run_sync(access_token, abandon_on_cancel=True)
         except UserError as exc:
             self.host.warn(str(exc))
 

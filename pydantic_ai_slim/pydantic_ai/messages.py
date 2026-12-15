@@ -6477,15 +6477,19 @@ class ModelResponse:
 
     Set by models that continue server-side state, such as
     [`OpenAIResponsesModel`][pydantic_ai.models.openai.OpenAIResponsesModel] with
-    [`openai_previous_response_id`][pydantic_ai.models.openai.OpenAIResponsesModelSettings.openai_previous_response_id]
-    and [`AnthropicModel`][pydantic_ai.models.anthropic.AnthropicModel] with
+    [`openai_previous_response_id`][pydantic_ai.models.openai.OpenAIResponsesModelSettings.openai_previous_response_id],
+    [`AnthropicModel`][pydantic_ai.models.anthropic.AnthropicModel] with
     [`anthropic_previous_message_id`][pydantic_ai.models.anthropic.AnthropicModelSettings.anthropic_previous_message_id],
-    so a later request continues from this response only while it and the messages before it are unchanged.
+    and [`XaiModel`][pydantic_ai.models.xai.XaiModel] with
+    [`xai_store_messages`][pydantic_ai.models.xai.XaiModelSettings.xai_store_messages], so a later request
+    continues from this response only while it and the messages before it are unchanged.
     With `anthropic_previous_message_id`, it also covers the response's `provider_response_id`, which a continue
     request names, and its `'thread_fingerprint'`.
     The `metadata` fields on messages, tool return parts and user prompt `TextContent` are never sent to
-    the model, so they're left out, and changing them doesn't count as a change. A request's `instructions`
-    are left out too: the server doesn't keep them with a response, so each request sends its own.
+    the model, so they're left out, and changing them doesn't count as a change. Each request's `instructions`
+    field is left out too. OpenAI and Anthropic don't keep instructions with a response, so each request sends its
+    own. xAI's stored response does hold them, so `XaiModel` digests the instructions ahead of the history, and
+    changing them counts as a change.
     Not sent to the model.
 
     Unless the model was given a key, it's a plain SHA-256, which anyone holding the stored history
@@ -10211,7 +10215,8 @@ class CapabilityEvent:
     """A typed event emitted by a capability into the agent's event stream.
 
     Capability authors define dataclass subclasses with a namespace shared by their event family.
-    The emitting capability's run id is stamped by [`RunContext.emit`][pydantic_ai.tools.RunContext.emit].
+    When unset, [`RunContext.emit`][pydantic_ai.tools.RunContext.emit] stamps `capability_id` with the emitting
+    capability's run id; it records attribution, not a verified emitter.
 
     Events dispatch at their stream position by default. Decision events can instead pass
     `dispatch='immediate'` as a class argument so listeners run before
@@ -10243,10 +10248,12 @@ class CapabilityEvent:
     """The namespaced event kind, injected as the default on registered subclasses."""
 
     capability_id: str | None = None
-    """The run id of the capability that emitted this event.
+    """The run id of the capability this event is attributed to.
 
     Stamped at emission when unset; a pre-set value is preserved, so a capability re-emitting an
-    event on behalf of another instance can keep the original attribution.
+    event on behalf of another instance can keep the original attribution. That also means any
+    capability can name another one here: it says who the event is on behalf of, not who emitted it, so
+    don't use it to decide what an event is allowed to do.
     """
 
     tool_call_id: str | None = None
