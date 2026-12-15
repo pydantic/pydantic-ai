@@ -23,6 +23,7 @@ from pydantic_ai.agent.spec import AgentSpec
 from pydantic_ai.capabilities import LocalWorkspace
 from pydantic_ai.exceptions import ModelRetry, UserError
 from pydantic_ai.messages import (
+    CompactionPart,
     InstructionDeltaPart,
     ModelMessage,
     ModelRequest,
@@ -36,6 +37,7 @@ from pydantic_ai.messages import (
     ToolReturnPart,
     UserPromptPart,
     WorkspaceSource,
+    post_compaction_window,
 )
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
@@ -895,6 +897,21 @@ class TestUserLevelSkills:
             'alpha: Alpha help.',
             'alpha: New help.',
         ]
+
+    async def test_a_user_skill_is_listed_again_after_a_compaction_drops_it(self, tmp_path: Path) -> None:
+        _write_skill(tmp_path / 'skills', 'alpha', description='Alpha help.')
+        agent = Agent(
+            TestModel(call_tools=[]), capabilities=[Skills('skills'), LocalWorkspace(tmp_path, authority='user')]
+        )
+        first = await agent.run('go')
+        compacted = [*first.all_messages(), ModelRequest(parts=[CompactionPart(content='Earlier turns.')])]
+
+        second = await agent.run('again', message_history=compacted)
+
+        # The summary replaces the listing the model saw, so it's listed again, after the summary.
+        listings = _parts_of(second.all_messages(), SkillListingPart)
+        assert [part.content for part in listings] == ['alpha: Alpha help.', 'alpha: Alpha help.']
+        assert _parts_of(post_compaction_window(second.all_messages()), SkillListingPart) == listings[1:]
 
     async def test_each_skill_takes_its_own_tier(self, tmp_path: Path) -> None:
         _write_skill(tmp_path / 'skills', 'own', description='Own help.', body='Own directions.')
