@@ -3064,3 +3064,12 @@ async def test_removing_each_builtin_forgets_its_credentials(tmp_path: Path) -> 
             'slack',
         ]
     )
+
+
+async def test_removing_a_declaration_that_no_longer_imports_says_so(tmp_path: Path) -> None:
+    """Not a VCR test: a saved declaration and the loader's notice, with no model request."""
+    harness = Harness(tmp_path)
+    harness.store.save_plugin(PluginSettings(id='gone', factory='no_such_module_for_pax:Plugin', enabled=False))
+    await harness.loader.load_all()
+    assert await harness.loader.command(['remove', 'gone']) == 'Removed gone.'
+    assert 'Could not read the sign-ins gone keeps' in harness.output.getvalue()

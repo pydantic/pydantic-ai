@@ -1205,7 +1205,12 @@ class SessionPlugins(Generic[DepsT]):
         try:
             module = self._process.import_module(entry.name, entry.declaration, fresh=False)
             return credentials(module, entry.declaration)
-        except Exception:  # noqa: BLE001 -- a declaration that no longer imports keeps nothing and still goes.
+        except Exception:  # noqa: BLE001 -- a declaration that no longer imports still goes.
+            self._console.print(
+                f'Could not read the sign-ins {entry.name} keeps; sign out of its services yourself.',
+                style=theme.color(theme.WARNING),
+                markup=False,
+            )
             return ()
 
     async def _load_released(self, owner: PluginEntry[DepsT]) -> None:

@@ -18,6 +18,7 @@ import fastmcp.client.transports.stdio as fastmcp_stdio
 import httpx
 import httpx2
 import pytest
+from fastmcp.exceptions import McpError
 from mcp import StdioServerParameters
 from pydantic import HttpUrl, JsonValue, ValidationError
 from rich.console import Console
@@ -707,7 +708,7 @@ async def test_a_large_log_moves_aside_when_its_server_starts(tmp_path: Path) ->
     assert not log.read_text().startswith('x')
     log.write_text('y' * 1_000_001)
     await servers.stop('broken')
-    with pytest.raises(Exception):
+    with pytest.raises(McpError, match='Connection closed'):
         await servers.list_tools('broken')
     assert previous.read_text().startswith('y' * 1_000_001), '`/mcp tools` starts the server too'
     await servers.remove('broken')
