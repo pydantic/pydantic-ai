@@ -20,7 +20,7 @@ from pydantic_ai_pax.ui.menus.chain_menu import ChainChange, chain_details, edit
 from pydantic_ai_pax.ui.menus.dialogs import preview_width, wrap
 from pydantic_ai_pax.ui.menus.field_menu import TERMINAL, RowHandlers, Runners, first_error, shown
 from pydantic_ai_pax.ui.menus.menu_worker import menu_key, run_worker
-from pydantic_ai_pax.ui.menus.slash_search import slash_search
+from pydantic_ai_pax.ui.menus.slash_search import SEARCH_HINT, slash_search
 from pydantic_ai_pax.ui.rendering.rendering import markdown_style
 from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
 
@@ -140,7 +140,7 @@ def build_model_picker(context: CommandContext, *, message: str = '', focus: obj
         'ctrl-e': partial(_chain_key, EditChain),
         'ctrl-r': partial(_chain_key, RenameChain),
     }
-    footer = fit_hints(_HINTS, width=terminal_size()[0] - 1 - len('/ search - '), last='Esc close')
+    footer = fit_hints(_HINTS, width=terminal_size()[0] - 1 - len(SEARCH_HINT), last='Esc close')
     return slash_search(builder, footer=footer, key_source=menu_key, hotkeys=hotkeys)
 
 
