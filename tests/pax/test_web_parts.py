@@ -1328,7 +1328,7 @@ async def test_run_web_serves_an_agent_of_your_own(tmp_path: Path, monkeypatch: 
                 assert (await snapshot()).status.model == 'test'
             # A session opened from the browser is built by `live.build`, here driven in-process.
             [main] = shells
-            opened_session = await main.process.live.new(workspace=tmp_path)
+            opened_session = await main.process.live.new(directory=tmp_path)
             assert len(shells) == 2 and shells[1].agent is agent
             opened_session.send_input('Shout hello')
             await answered.wait()

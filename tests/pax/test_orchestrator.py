@@ -183,7 +183,7 @@ class Parent:
         return self.service.orchestrator
 
     def sessions_in(self, folder: Path) -> list[LiveSession]:
-        return [session for session in self.service.live.listing() if session.workspace == folder]
+        return [session for session in self.service.live.listing() if session.directory == folder]
 
 
 @asynccontextmanager
@@ -645,7 +645,7 @@ async def test_the_orchestrator_runs_a_workspace_and_asks_before_destroying(tmp_
         assert results[7] == f'Destroyed workspace {workspace}; its checkout at {path} was removed, its branch kept.'
         assert made.built == [path] and not path.exists()
         assert made.sessions_in(path) == [], 'its session closed before the checkout went'
-        assert [session.workspace for session in made.service.live.listing()] == [tmp_path / 'home']
+        assert [session.directory for session in made.service.live.listing()] == [tmp_path / 'home']
         assert await made.tools.workspace_list() == 'No workspaces yet.\nKinds: local-worktree.'
 
         # The conversation is saved, so another load of the web UI shows it.
@@ -1113,7 +1113,7 @@ async def test_the_sidebar_and_one_session_per_workspace(tmp_path: Path, reposit
         await tools.disconnect(workspace)
         [session] = made.sessions_in(path)
         await service.live.close(session.id)
-        copy = await service.live.new(workspace=path)
+        copy = await service.live.new(directory=path)
         opened = service.live.open
 
         async def copying(conversation_id: str) -> LiveSession:
@@ -1151,7 +1151,7 @@ async def test_destroying_a_kept_checkout_leaves_its_sessions(tmp_path: Path, re
             kinds={'kept': WorktreeKind(repo=str(repository), teardown='keep')}, directory=tmp_path / 'kept'
         )
         workspace = await kept.create(kind='kept')
-        session = await made.service.live.new(workspace=workspace.path)
+        session = await made.service.live.new(directory=workspace.path)
         assert (await kept.destroy(workspace.id, live=made.service.live)).teardown == 'keep'
         assert workspace.path.exists() and await kept.listing() == []
         assert made.sessions_in(workspace.path) == [session], 'still live'
