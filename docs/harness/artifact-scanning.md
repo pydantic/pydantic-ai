@@ -74,12 +74,14 @@ print(result.summary())
 | `exfiltration` | `curl`/`wget` with a `$..._KEY`/`TOKEN`/`SECRET` variable, a URL interpolating one, `cat ~/.ssh/...` or `.env`, `env \| curl`, appending to `authorized_keys` |
 | `html_comment` | `<!--`, which Markdown renderers hide from a reviewer |
 | `invisible_unicode` | zero-width and invisible format characters such as U+200B and U+2060, bidirectional controls (U+202A to U+202E, U+2066 to U+2069), a byte-order mark inside the text, Unicode tag characters outside the England, Scotland, and Wales flag emoji, Hangul fillers, and variation selectors where text has no use for them, such as two in a row |
+| `oversized` | text longer than `max_chars`, or that NFKC normalization makes longer, which is flagged without being scanned |
 
 The built-in patterns are in `DEFAULT_ARTIFACT_PATTERNS`. Text is NFKC-normalized and stripped of Unicode's default-ignorable characters before the phrase patterns run, so full-width letters or a zero-width character inside a phrase do not hide it. Characters ordinary text needs are not flagged themselves: the zero-width joiner and non-joiner (emoji sequences, Persian and Indic scripts), the left-to-right and right-to-left marks, the soft hyphen, a single variation selector as in an emoji, the tag characters of those three flags, and a byte-order mark at the very start, which is how some editors save UTF-8.
 
 ## Options
 
 - `threats`: the built-in categories to look for, all of them by default. Narrow it where a category matches ordinary content, for example `ArtifactScanner(threats=['injection', 'exfiltration', 'invisible_unicode'])` for skill libraries that use HTML comments for linter directives.
+- `max_chars`: the longest text scanned, 1,000,000 characters by default, also counted after NFKC normalization, which can make text up to 18 times longer. Longer text gets one `oversized` finding, so `Memory` refuses it and `Skills` withholds it.
 - `extra_patterns`: additional `name -> regex` patterns, reported under the `custom` threat and matched case-insensitively against the normalized text, so a pattern containing a default-ignorable character such as an emoji's U+FE0F never matches.
 
 ```python

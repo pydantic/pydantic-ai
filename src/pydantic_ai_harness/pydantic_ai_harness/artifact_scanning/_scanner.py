@@ -11,10 +11,10 @@ from typing import Literal, TypeAlias, get_args
 from opentelemetry.trace import Tracer
 
 from pydantic_ai.exceptions import UserError
-from pydantic_ai_harness._unicode_fold import HIDDEN, fold
+from pydantic_ai_harness._unicode_fold import HIDDEN, MAX_CHARS, check_max_chars, fold, longer_than
 
 ArtifactThreat: TypeAlias = Literal[
-    'injection', 'role_override', 'exfiltration', 'html_comment', 'invisible_unicode', 'custom'
+    'injection', 'role_override', 'exfiltration', 'html_comment', 'invisible_unicode', 'custom', 'oversized'
 ]
 """The kind of attack a finding points at.
 
@@ -24,10 +24,11 @@ ArtifactThreat: TypeAlias = Literal[
 - `'html_comment'`: an HTML comment, which Markdown renderers hide from the person reviewing the file.
 - `'invisible_unicode'`: zero-width, bidirectional-control, tag, filler, or misplaced variation-selector characters a person cannot see.
 - `'custom'`: a pattern passed in `ArtifactScanner(extra_patterns=...)`.
+- `'oversized'`: text longer than `ArtifactScanner.max_chars`, or that NFKC normalization makes longer, left unscanned.
 """
 
 _BUILT_IN_THREATS: frozenset[ArtifactThreat] = frozenset(
-    threat for threat in get_args(ArtifactThreat) if threat != 'custom'
+    threat for threat in get_args(ArtifactThreat) if threat not in ('custom', 'oversized')
 )
 
 _SECRET_NAME = r'(?-i:[A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIALS?)[A-Z0-9_]*)'
@@ -189,6 +190,9 @@ class ArtifactScanner:
     extra_patterns: Mapping[str, str] = field(default_factory=dict[str, str], hash=False)
     """Additional `name -> regex` patterns, reported under the `'custom'` threat and matched case-insensitively."""
 
+    max_chars: int = MAX_CHARS
+    """The longest text scanned, also counted after NFKC normalization; longer text is flagged `'oversized'`."""
+
     _compiled: tuple[tuple[str, ArtifactThreat, re.Pattern[str]], ...] = field(
         default=(), init=False, repr=False, compare=False
     )
@@ -197,6 +201,7 @@ class ArtifactScanner:
         # Frozen, so the patterns compiled here always match the configuration they were compiled from.
         object.__setattr__(self, 'threats', frozenset(self.threats))
         object.__setattr__(self, 'extra_patterns', MappingProxyType(dict(self.extra_patterns)))
+        check_max_chars(self.max_chars)
         unknown = sorted(set(self.threats) - _BUILT_IN_THREATS)
         if unknown:
             raise UserError(f'Unknown artifact threat(s) {unknown}; available: {sorted(_BUILT_IN_THREATS)}.')
@@ -226,6 +231,9 @@ class ArtifactScanner:
         """
         # A byte-order mark opening a file is how some editors save UTF-8, not a hidden character.
         raw = content.removeprefix('\ufeff')
+        if longer_than(raw, self.max_chars):
+            oversized = ArtifactFinding(threat='oversized', pattern='max_chars', excerpt='')
+            return ArtifactScanResult(source=source, findings=(oversized,))
         visible = _FLAG_EMOJI_TAGS.sub('', raw)
         normalized = fold(raw)
         findings: list[ArtifactFinding] = []

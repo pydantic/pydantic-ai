@@ -8,6 +8,8 @@ from array import array
 from bisect import bisect_right
 from functools import lru_cache
 
+from pydantic_ai.exceptions import UserError
+
 HIDDEN = re.compile(
     '[\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180b-\u180f\u200b-\u200f\u202a-\u202e\u2060-\u206f\u3164'
     '\ufe00-\ufe0f\ufeff\uffa0\ufff0-\ufff8\U0001bca0-\U0001bca3\U0001d173-\U0001d17a\U000e0000-\U000e0fff]'
@@ -22,6 +24,41 @@ FILLERS = re.compile('[\u115f\u1160\u3164\uffa0]')
 """Hangul fillers, which fonts draw as blank space, so between two words they read as one."""
 
 _NON_ASCII = re.compile(r'[^\x00-\x7f]+')
+
+MAX_CHARS = 1_000_000
+"""The default `max_chars`: the longest text, or fold of it, that the detectors and `ArtifactScanner` match.
+
+NFKC can make text 18 times longer (U+FDFA), so the fold is bounded as well as the text.
+"""
+
+
+def check_max_chars(max_chars: int) -> None:
+    """Raise `UserError` unless `max_chars` is positive."""
+    if max_chars < 1:
+        raise UserError(f'max_chars must be positive, got {max_chars!r}.')
+
+
+def longer_than(text: str, max_chars: int) -> bool:
+    """Whether `text`, or its NFKC form, is longer than `max_chars`, normalizing no further than that bound.
+
+    The NFKC form is measured in slices of about 4,096 characters, each starting at a character with no combining
+    class so marks stay with their base. A starter that composes with the one before it, as Hangul jamo do, is
+    counted apart at a slice start, so the length can be over by at most one per slice.
+    """
+    if len(text) > max_chars:
+        return True
+    if text.isascii():
+        return False
+    length = start = 0
+    while start < len(text):
+        end = min(start + 4096, len(text))
+        while end < len(text) and unicodedata.combining(text[end]):
+            end += 1
+        length += len(unicodedata.normalize('NFKC', text[start:end]))
+        if length > max_chars:
+            return True
+        start = end
+    return False
 
 
 def fold(text: str) -> str:

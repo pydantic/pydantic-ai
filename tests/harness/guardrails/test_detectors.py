@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import time
 from collections.abc import Callable
+from functools import partial
 
 import pytest
 from pydantic import BaseModel
@@ -645,6 +646,42 @@ class TestUnicodeEvasion:
 
     def test_personal_data_sees_through_a_hidden_character(self):
         assert redact_personal_data('mail ann\u200b@example.com').replacement == 'mail [redacted:email]'
+
+
+class TestMaxChars:
+    """Text, or an NFKC fold of it, longer than `max_chars` is blocked before any pattern runs."""
+
+    @pytest.mark.parametrize(
+        'factory', [secret_data, personal_data, partial(blocked_keywords, ['x'])], ids=['secret', 'pii', 'keywords']
+    )
+    def test_text_over_the_bound_or_folding_past_it_is_blocked(self, factory: Callable[..., TextDetector]):
+        detector = factory(max_chars=18)
+        blocked = GuardrailResult.block('Text over 18 characters, or that NFKC makes longer, is not scanned.')
+
+        assert detector('a' * 18) == GuardrailResult.allow()
+        assert detector('\ufdfa') == GuardrailResult.allow()
+        assert detector('a' * 19) == blocked
+        assert detector('a\ufdfa') == blocked
+        with pytest.raises(UserError, match='max_chars must be positive, got 0'):
+            factory(max_chars=0)
+
+    def test_a_slice_keeps_the_marks_of_its_last_base(self):
+        """The NFKC form is measured in slices, but `e` and its accent compose to one character across the edge."""
+        text = 'a' * 4095 + 'e\u0301' + '\ufdfa'
+
+        assert secret_data(max_chars=4114)(text) == GuardrailResult.allow()
+        assert secret_data(max_chars=4113)(text).action == 'block'
+
+    @pytest.mark.parametrize(
+        'detector', [redact_secrets, redact_personal_data, blocked_keywords(['x'])], ids=['secret', 'pii', 'keywords']
+    )
+    def test_text_folding_18_times_longer_is_blocked_quickly(self, detector: TextDetector):
+        """U+FDFA folds to 18 characters, so a million of them would be matched as 18 million. A time bound."""
+        start = time.perf_counter()
+        result = detector('\ufdfa' * 1_000_000)
+
+        assert time.perf_counter() - start < 0.5
+        assert result.action == 'block'
 
 
 class TestForText:

@@ -1627,7 +1627,7 @@ class TestSkillScanning:
         assert repr(Skills('skills', scanner=ArtifactScanner(threats=['html_comment']))) == (
             "Skills(directories=('skills',), include=None, exclude=frozenset(), "
             "missing_directories='skip', duplicate_names='error', unknown_names='error', "
-            "scanner=ArtifactScanner(threats=frozenset({'html_comment'}), extra_patterns=mappingproxy({})))"
+            "scanner=ArtifactScanner(threats=frozenset({'html_comment'}), extra_patterns=mappingproxy({}), max_chars=1000000))"
         )
 
 

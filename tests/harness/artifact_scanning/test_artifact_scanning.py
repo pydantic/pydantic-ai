@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import re
+import time
 
 import pytest
 
@@ -174,6 +175,7 @@ class TestArtifactScanner:
                 ['injection'], {'html_comment': '<!--'}, "reuses built-in pattern name(s) ['html_comment']", id='clash'
             ),
             pytest.param(['injection'], {'broken': '('}, "`extra_patterns['broken']` is not a valid", id='bad-regex'),
+            pytest.param(['oversized'], {}, "Unknown artifact threat(s) ['oversized']", id='oversized-threat'),
             pytest.param([], {}, 'would never flag anything', id='nothing-to-scan'),
         ],
     )
@@ -182,6 +184,26 @@ class TestArtifactScanner:
     ) -> None:
         with pytest.raises(UserError, match=re.escape(message)):
             ArtifactScanner(threats=threats, extra_patterns=extra_patterns)
+
+    def test_text_over_max_chars_or_folding_past_it_is_flagged_unscanned(self) -> None:
+        scanner = ArtifactScanner(max_chars=18)
+        oversized = (ArtifactFinding(threat='oversized', pattern='max_chars', excerpt=''),)
+
+        assert not scanner.scan('\ufeff' + 'a' * 18).flagged
+        assert not scanner.scan('\ufdfa').flagged
+        assert scanner.scan('a' * 19).findings == oversized
+        assert scanner.scan('a\ufdfa').findings == oversized
+        assert scanner.scan('a' * 19).summary() == 'oversized (max_chars)'
+        with pytest.raises(UserError, match='max_chars must be positive, got 0'):
+            ArtifactScanner(max_chars=0)
+
+    def test_text_folding_18_times_longer_is_flagged_quickly(self) -> None:
+        """U+FDFA folds to 18 characters, so a million of them would be scanned as 18 million. A time bound."""
+        start = time.perf_counter()
+        result = ArtifactScanner().scan('\ufdfa' * 1_000_000)
+
+        assert time.perf_counter() - start < 0.5
+        assert result.threats == ('oversized',)
 
     def test_long_unmatched_artifact_is_not_flagged(self) -> None:
         # Bounded repetition: a long line with a command word but no secret ends the match attempt early.
