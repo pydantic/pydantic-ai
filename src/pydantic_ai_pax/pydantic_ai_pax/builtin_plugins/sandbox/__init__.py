@@ -22,6 +22,7 @@ agent's commands and file tools in a bubblewrap wrapper around this folder (`bub
 import asyncio
 import logging
 import re
+import threading
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from functools import partial
@@ -201,6 +202,8 @@ class _Sandbox:
     """The lowest trust any run of this sandbox had while this session held it, which rewinding the history can't remove."""
     trust_unknown: bool = False
     """Whether `sessions.db` last failed to give this sandbox's saved trust."""
+    _opening: threading.Lock = field(default_factory=threading.Lock, repr=False)
+    """Held by `open`, which runs in worker threads too, so two never attach it at once."""
 
     def hold(self, *levels: Authority) -> Authority:
         """Lower the trust this sandbox is held to by `levels`, and return it; it never rises."""
@@ -221,21 +224,31 @@ class _Sandbox:
             raise UserError(
                 f"This conversation's {self.provider.title} sandbox was deleted. Run /new to start another."
             )
-        if self.backend is None:
-            if (missing := self.provider.missing(desktop=self.desktop)) is not None:
-                raise UserError(f'This conversation runs in a {self.provider.title} sandbox. {missing}')
-            self.backend = self.provider.reopen(self.ref, desktop=self.desktop)
-        return self.backend
+        with self._opening:
+            if self.backend is None:
+                if (missing := self.provider.missing(desktop=self.desktop)) is not None:
+                    raise UserError(f'This conversation runs in a {self.provider.title} sandbox. {missing}')
+                self.backend = self.provider.reopen(self.ref, desktop=self.desktop)
+            return self.backend
+
+    async def attach(self) -> SandboxBackend:
+        """`open`, in a worker thread until attached, as attaching reads the key store."""
+        return self.open() if self.backend is not None else await to_thread.run_sync(self.open)
 
     async def close(self) -> None:
         """Close what the provider opened for the workspace; the next `open` reopens it. A failed close is logged."""
-        backends = [*self._detached, *([self.backend] if self.backend is not None else [])]
-        self.backend, self._detached = None, []
-        for backend in backends:
+        for backend in await to_thread.run_sync(self._take_backends):
             try:
                 await self.provider.close(backend)
             except Exception:
                 logger.warning('Could not close %s sandbox %s', self.provider.title, self.ref.id, exc_info=True)
+
+    def _take_backends(self) -> list[SandboxBackend]:
+        """Forget the open backends, once an `open` still running in a worker has attached its own."""
+        with self._opening:
+            backends = [*self._detached, *([self.backend] if self.backend is not None else [])]
+            self.backend, self._detached = None, []
+            return backends
 
 
 @dataclass
@@ -247,6 +260,10 @@ class _ConversationSandbox(ConversationWorkspace[None]):
 
     def supplies(self, messages: Sequence[ModelMessage]) -> bool:
         return history_sandbox(messages) is not None
+
+    async def attach(self, messages: Sequence[ModelMessage]) -> None:
+        if (ref := _owned(history_sandbox(messages))) is not None:
+            await self.plugin.sandbox(ref, messages).attach()
 
     def get_instructions(self) -> Callable[[RunContext[None]], InstructionPart]:
         """Where the tools run; a change, such as `/workspace bubblewrap` or `/permissions full`, is appended."""
@@ -545,7 +562,7 @@ class SandboxPlugin(Plugin[SandboxSettings]):
             return
         seconds, minted = provider.desktop_link_seconds, monotonic()
         try:
-            url = await provider.desktop_url(sandbox.open())
+            url = await provider.desktop_url(await sandbox.attach())
         except Exception as exc:  # noqa: BLE001 -- the link is extra; the command or turn goes on without it.
             # A link not yet expired keeps showing until it does.
             logger.warning('Could not get the link to watch the %s desktop: %s', provider.title, exc)
@@ -663,7 +680,7 @@ class SandboxPlugin(Plugin[SandboxSettings]):
             case ['bubblewrap', 'off']:
                 return await self._bubblewrap(on=False)
             case ['local']:
-                return _local_choice(desktop=self._armed())
+                return await to_thread.run_sync(partial(_local_choice, desktop=self._armed()))
             case [*words] if (name := ' '.join(words)) in PROVIDERS:
                 return await self._start(PROVIDERS[name])
             case [first, *_] if _is_directory(first):
@@ -738,7 +755,7 @@ class SandboxPlugin(Plugin[SandboxSettings]):
         if not on:
             await self._record_computer_use(sandbox, on=False)
             return f'Computer use is off. {sandbox.provider.title} sandbox {sandbox.ref.id} keeps running.'
-        if (missing := sandbox.provider.missing(desktop=True)) is not None:
+        if (missing := await to_thread.run_sync(partial(sandbox.provider.missing, desktop=True))) is not None:
             raise ValueError(missing)
         if sandbox.provider.desktop_at_create and computer_use_state(self.host.conversation.messages) is None:
             # Replacing the sandbox would lose any work a fork or copy of the conversation did in it.
@@ -747,6 +764,7 @@ class SandboxPlugin(Plugin[SandboxSettings]):
                 f'Run /workspace delete, /new, /computer-use, then /workspace {sandbox.provider.name}.'
             )
         sandbox.add_desktop()
+        await sandbox.attach()
         await self._record_computer_use(sandbox, on=True)
         self._mint_in_background(reached_only=False)
         return 'Computer use is on: the model can see and control the desktop.' + self._needs_full()
@@ -782,7 +800,7 @@ class SandboxPlugin(Plugin[SandboxSettings]):
                 f'Run /new, then /workspace {provider.name}, to start one in {provider.title}.'
             )
         desktop = self._armed()
-        if (missing := provider.missing(desktop=desktop)) is not None:
+        if (missing := await to_thread.run_sync(partial(provider.missing, desktop=desktop))) is not None:
             raise ValueError(missing)
         github = await to_thread.run_sync(_github)
         checkout = await to_thread.run_sync(snapshot, self.host.directory)

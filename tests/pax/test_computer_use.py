@@ -580,6 +580,16 @@ async def test_the_status_row_links_to_the_desktop_while_it_is_on(
     await plugin_of(resumed_loaded).on_session_end(SessionEnd(reason='exit'))
 
 
+async def test_computer_use_reads_the_key_store_off_the_event_loop(checkout: Path, linked: LinkedProvider) -> None:
+    plugin = plugin_of(load(checkout))
+    await plugin.command(['fake'])
+    await plugin.computer_use_command(['on'])
+    await anyio.wait_all_tasks_blocked()
+    assert len(linked.links) == 1
+    assert linked.key_reads_on_loop == [False] * 4
+    await plugin.on_session_end(SessionEnd(reason='exit'))
+
+
 async def test_delete_stops_a_link_still_coming(checkout: Path, linked: LinkedProvider) -> None:
     plugin = plugin_of(load(checkout))
     await plugin.command(['fake'])

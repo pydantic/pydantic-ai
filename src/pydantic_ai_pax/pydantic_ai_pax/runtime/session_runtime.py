@@ -151,6 +151,7 @@ from pydantic_ai_pax.runtime.prompt_overrides import (
 from pydantic_ai_pax.runtime.question_status import QuestionStatus
 from pydantic_ai_pax.runtime.session import (
     Session,
+    ShellLineWorkspace,
     StockAgent,
     agent_capabilities,
     current_session_id,
@@ -2202,6 +2203,11 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             linked=self.session.linked_root(folder),
         )
 
+    def _supplied_shell_line(self, configured: list[AgentCapability[DepsT]]) -> ShellLineWorkspace | None:
+        """The workspace a `ConversationWorkspace` gives `!` lines; in a worker thread, as attaching one can do I/O."""
+        with self.session.shell_line_scope():
+            return shell_line_workspace(configured, self.session.messages)
+
     async def _shell_line(self, command: str) -> list[ModelRequestPart] | None:
         """Run a `!` line where the conversation's runs work, its sandbox, wrapper or this machine; return what to save."""
         session = self.session
@@ -2209,8 +2215,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         run_level = self.run_plugins()
         configured = [*(agent_capabilities(session.agent) or ()), *run_level]
         try:
-            with session.shell_line_scope():
-                place = shell_line_workspace(configured, session.messages)
+            place = await to_thread.run_sync(self._supplied_shell_line, configured)
             if place is None:
                 place = await to_thread.run_sync(
                     partial(
