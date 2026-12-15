@@ -1987,6 +1987,30 @@ def test_update_flag_reports_a_failed_check(
     assert capsys.readouterr().err == 'Could not check for a newer Pax: offline\n'
 
 
+def test_update_flag_ignores_the_project_file_here(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """`updates.channel` is user-only, so a broken `.pax/settings.json` where `pax --update` runs does not stop it.
+
+    Not a VCR test: what's pinned is which settings pick the channel; the install itself is stubbed.
+    """
+    context, _ = make_context(tmp_path)
+    context.set_setting(['updates.channel', 'main'])
+    (tmp_path / '.pax').mkdir()
+    (tmp_path / '.pax' / 'settings.json').write_text('{"updates": ')
+    channels: list[UpdateChannel] = []
+
+    def build(*, channel: Callable[[], UpdateChannel], locate: Callable[[str], Awaitable[str | None]]) -> Updates:
+        channels.append(channel())
+        return _updates([channel()], codes=[0])[0]
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(self_update, 'Updates', build)
+    monkeypatch.setattr(self_update, 'hold_environment', Mock(return_value=None))
+    monkeypatch.setattr('sys.argv', ['pax', '--update', '--database', str(context.store.path)])
+    with pytest.raises(SystemExit) as exited:
+        cli_module.run()
+    assert (exited.value.code, channels) == (0, ['main'])
+
+
 @pytest.mark.parametrize(
     ('argv', 'error'),
     [
