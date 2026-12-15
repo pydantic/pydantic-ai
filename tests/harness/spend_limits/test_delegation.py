@@ -121,7 +121,7 @@ async def test_every_spend_limits_of_the_parent_is_passed_on() -> None:
         assert await store.get_many(['default|run|*|parent-run']) == {'default|run|*|parent-run': _spent(3)}
 
 
-@pytest.mark.parametrize('where', ['agent', 'function', 'shared'])
+@pytest.mark.parametrize('where', ['agent', 'function', 'shared', 'shared-function'])
 async def test_a_delegate_keeps_its_own_spend_limits_under_the_same_id(where: str) -> None:
     parent, child = InMemorySpendStore(), InMemorySpendStore()
     own = SpendLimits(budgets=[Budget[object](tokens=5, window='total')], store=child, on_unpriced='zero')
@@ -129,11 +129,10 @@ async def test_a_delegate_keeps_its_own_spend_limits_under_the_same_id(where: st
     def supply(ctx: RunContext[object]) -> SpendLimits[object]:
         return own
 
-    held = {'agent': [own], 'function': [supply], 'shared': []}[where]
+    held = {'agent': [own], 'function': [supply]}.get(where, [])
+    shared = {'shared': [own], 'shared-function': [supply]}.get(where, [])
     helper: Agent[object, str] = Agent(_model('helper'), name='helper', capabilities=held)
-    sub_agents = SubAgents[object](
-        agents=[SubAgent(helper)], agent_folders=None, shared_capabilities=[own] if where == 'shared' else []
-    )
+    sub_agents = SubAgents[object](agents=[SubAgent(helper)], agent_folders=None, shared_capabilities=shared)
     agent = Agent(_model('helper'), capabilities=[_counters(parent, 'total'), sub_agents])
 
     await agent.run('parent')
@@ -219,3 +218,20 @@ async def test_a_self_delegate_keeps_the_tools_of_the_copy_that_replaces_its_own
     await Agent(_model('self', offered=offered), capabilities=[_tooled(), sub_agents]).run('parent')
 
     assert 'get_spend' in offered['child']
+
+
+@pytest.mark.parametrize('window', ['run', 'day'])
+async def test_a_counter_the_delegate_own_spend_limits_writes_is_charged_once(window: str) -> None:
+    """Each agent has its own `SpendLimits` on one store that applies every entry: the copy leaves shared keys alone."""
+    store = InMemorySpendStore(dedup_retain=None)
+    helper: Agent[object, str] = Agent(_model('helper'), name='helper', capabilities=[_counters(store, window)])
+    sub_agents = SubAgents[object](agents=[SubAgent(helper)], agent_folders=None)
+    agent = Agent(_model('helper'), capabilities=[_counters(store, window), sub_agents])
+    await agent.run('parent', run_id='parent-run')
+
+    if window == 'day':
+        # Both write `default|day|*|<date>`: the helper's own records its request, the parent's copy does not.
+        assert await store.get_many(['default|day|*|2026-12-15']) == {'default|day|*|2026-12-15': _spent(3)}
+    else:
+        # The copy's run counter is the parent's, which the helper's own does not write.
+        assert await store.get_many(['default|run|*|parent-run']) == {'default|run|*|parent-run': _spent(3)}
