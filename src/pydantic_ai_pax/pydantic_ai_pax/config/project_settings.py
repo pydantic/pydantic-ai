@@ -184,6 +184,20 @@ def with_current_approvals(project: ProjectSettings, *, store: SettingsStore | N
     )
 
 
+def opened_project(
+    directory: Path | None, *, launched_in: Path, launch_project: ProjectSettings, store: SettingsStore | None
+) -> tuple[Path, ProjectSettings]:
+    """Where a session opened beside the launch's works, by default `launched_in`, and its project settings.
+
+    In `launched_in`, `launch_project` with what `store` approves now; elsewhere, the project file there.
+    """
+    if directory is None or directory == launched_in:
+        project = with_current_approvals(launch_project, store=store)
+    else:
+        project = load_project_settings(directory, store=store)
+    return directory or launched_in, project
+
+
 def load_project_settings(workspace: Path, *, store: SettingsStore | None = None) -> ProjectSettings:
     """Read and validate the project file for `workspace`.
 
