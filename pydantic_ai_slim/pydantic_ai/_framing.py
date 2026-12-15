@@ -734,10 +734,7 @@ def _lookalike_item_name(
         return f'{item} from the {author_name}'
     if source != 'tool' or tool_name is None or not _NOTE_IDENTIFIER.fullmatch(tool_name):
         return item
-    named = f'{item} from `{tool_name}`'
-    if tool_call_id and _NOTE_IDENTIFIER.fullmatch(tool_call_id):
-        return f'{named} (call `{tool_call_id}`)'
-    return named
+    return f'{item} from `{tool_name}`'
 
 
 def _system_lookalike_note(
