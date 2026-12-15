@@ -7,7 +7,7 @@ from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Se
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Self, Unpack
+from typing import TYPE_CHECKING, Literal, Self, Unpack, get_args, get_origin
 
 from pydantic import JsonValue, TypeAdapter
 from termflow.tui.completion import (
@@ -22,9 +22,6 @@ from pydantic_ai.exceptions import UserError
 from pydantic_ai.models import known_model_names
 from pydantic_ai_pax.config import (
     SETTING_FIELDS,
-    TOOL_CALL_DISPLAYS,
-    TRANSCRIPT_DISPLAYS,
-    UPDATE_CHANNELS,
     PluginSettings,
     Settings,
     parse_setting_text,
@@ -420,37 +417,42 @@ def _session_only(command: str, args: list[str]) -> ValueError:
     )
 
 
-def set_completions(args: list[str], *, plugin_models: Iterable[str] = ()) -> Iterable[str]:
+def setting_choices(key: str, *, models: Iterable[str] = ()) -> tuple[str, ...]:
+    """The values a setting offers: flags, `Literal` options, themes, spinners, and for `model`, every candidate.
+
+    `model` lists Codex and known models, then `models` (plugin, saved, and chain ones): saving a model keeps its place.
+    """
+    if key == 'display.theme':
+        return theme_names()
+    if key == 'display.spinner':
+        return tuple(BUILTIN_SPINNERS)
+    if key == 'model':
+        from pydantic_ai_pax.models.model_catalog import CODEX_MODELS
+
+        return tuple(dict.fromkeys((*CODEX_MODELS, *known_model_names(), *models)))
+    annotation = Settings.model_fields[SETTING_FIELDS[key]].annotation if key in SETTING_FIELDS else None
+    if annotation is bool:
+        return ('true', 'false')
+    return get_args(annotation) if get_origin(annotation) is Literal else ()
+
+
+def set_completions(
+    args: list[str], *, plugin_models: Iterable[str] = (), saved_models: Iterable[str] = ()
+) -> Iterable[str]:
     """Complete setting names and values without network calls or credentials.
 
-    `plugin_models` are `PREFIX:NAME` models that loaded plugins offer, completed beside the built-in ones.
+    `plugin_models` are `PREFIX:NAME` models that loaded plugins offer, and `saved_models` the saved and chain ones,
+    completed beside the built-in ones.
     """
     if len(args) <= 1:
         return (*SETTING_FIELDS, 'api_key')
-    if len(args) == 2 and args[0] == 'display.theme':
-        return theme_names()
-    if len(args) == 2 and args[0] == 'display.spinner':
-        return tuple(BUILTIN_SPINNERS)
-    if len(args) == 2 and args[0] == 'model':
-        from pydantic_ai_pax.models.model_catalog import CODEX_MODELS
-
-        names = (*plugin_models, *known_model_names())
-        providers = sorted({name.partition(':')[0] + ':' for name in names} | {'openai-codex:'})
-        return tuple(dict.fromkeys((*providers, *CODEX_MODELS, *names)))
-    if len(args) == 2 and args[0] in (
-        'display.thinking',
-        'display.diff_blocks',
-        'display.splash',
-        'display.full_screen',
-    ):
-        return ('true', 'false')
-    if len(args) == 2 and args[0] == 'display.transcript':
-        return TRANSCRIPT_DISPLAYS
-    if len(args) == 2 and args[0] == 'display.tool_calls':
-        return TOOL_CALL_DISPLAYS
-    if len(args) == 2 and args[0] == 'updates.channel':
-        return UPDATE_CHANNELS
-    return ()
+    if len(args) != 2:
+        return ()
+    choices = setting_choices(args[0], models=(*plugin_models, *saved_models))
+    if args[0] != 'model':
+        return choices
+    providers = sorted({name.partition(':')[0] + ':' for name in choices if ':' in name})
+    return (*providers, *choices)
 
 
 def config_completions(args: list[str]) -> Iterable[str]:

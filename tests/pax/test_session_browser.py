@@ -747,3 +747,31 @@ def test_an_unbound_key_keeps_the_projects_pane() -> None:
     widget.mode = 'projects'
     assert widget.handle_key('x') is None
     assert widget.mode == 'projects'
+
+
+def test_esc_from_a_preview_keeps_the_search() -> None:
+    widget, _ = browser()
+    widget.mode, widget.query = 'sessions', 'fix'
+    widget.reload()
+    widget.handle_key(Key.RIGHT)
+    assert widget.mode == 'preview'
+    widget.handle_key(Key.ESCAPE)
+    assert (widget.mode, widget.query) == ('sessions', 'fix')
+    widget.handle_key(Key.ESCAPE)
+    assert (widget.mode, widget.query) == ('projects', '')
+
+
+def test_idle_refresh_repaints_only_when_sessions_change(monkeypatch: pytest.MonkeyPatch) -> None:
+    widget, _ = browser(keys=['', '', '', 'ctrl-c'])
+    monkeypatch.setattr(module, 'time', SimpleNamespace(monotonic=count(step=1.0).__next__))
+    assert widget.loop() == ''
+    assert isinstance(widget.output, StringIO)
+    assert widget.output.getvalue().count('Pax > Resume session') == 1
+
+
+@pytest.mark.parametrize('mode', ['projects', 'sessions'])
+def test_footer_fits_the_width_and_keeps_the_close_hint(mode: str) -> None:
+    widget, _ = browser()
+    widget.mode = mode
+    footer = widget.frame(width=81, height=24)[-1]
+    assert visible_length(footer) <= 80 and footer.endswith('close')
