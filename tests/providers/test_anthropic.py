@@ -1,5 +1,6 @@
 from __future__ import annotations as _annotations
 
+import httpx2
 import pytest
 
 from ..conftest import TestEnv, try_import
@@ -57,6 +58,39 @@ def test_anthropic_provider_with_env_base_url(monkeypatch: pytest.MonkeyPatch) -
     monkeypatch.setenv('ANTHROPIC_BASE_URL', custom_base_url)
     provider = AnthropicProvider(api_key='api-key')
     assert provider.base_url.rstrip('/') == custom_base_url.rstrip('/')
+
+
+_ENV_HEADERS = {'x-api-key': 'env-key', 'authorization': 'Bearer env-token', 'x-tenant': 'acme'}
+
+
+@pytest.mark.parametrize(
+    ('base_url', 'expected'),
+    [
+        ('https://llm.example.com', {'x-api-key': 'api-key', 'authorization': None, 'x-tenant': None}),
+        ('https://api.anthropic.com', _ENV_HEADERS),
+        (None, _ENV_HEADERS),
+    ],
+)
+async def test_anthropic_provider_env_custom_headers(
+    monkeypatch: pytest.MonkeyPatch, base_url: str | None, expected: dict[str, str | None]
+) -> None:
+    """`ANTHROPIC_CUSTOM_HEADERS` goes to Anthropic, never to a custom `base_url`, which gets the key passed in."""
+    monkeypatch.setenv(
+        'ANTHROPIC_CUSTOM_HEADERS', 'Authorization: Bearer env-token\nx-api-key: env-key\nX-Tenant: acme'
+    )
+    sent: list[httpx2.Headers] = []
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        sent.append(request.headers)
+        return httpx2.Response(200, json={'input_tokens': 0})
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(respond)) as http_client:
+        provider = AnthropicProvider(api_key='api-key', base_url=base_url, http_client=http_client)
+        client = provider.client
+        assert isinstance(client, AsyncAnthropic)
+        await client.messages.count_tokens(model='claude', messages=[])
+
+    assert {name: sent[0].get(name) for name in expected} == expected
 
 
 @pytest.mark.parametrize(

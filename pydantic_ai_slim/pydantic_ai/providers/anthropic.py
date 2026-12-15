@@ -1,12 +1,13 @@
 from __future__ import annotations as _annotations
 
+import os
 import warnings
 from collections.abc import Iterator, Mapping
 from contextlib import suppress
 from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import timedelta
-from typing import TypeAlias, overload
+from typing import TypeAlias, cast, overload
 
 from pydantic import JsonValue, SecretStr
 
@@ -38,6 +39,7 @@ try:
         AsyncAnthropicBedrockMantle,  # pyright: ignore[reportPrivateImportUsage]
         AsyncAnthropicFoundry,
         AsyncAnthropicVertex,  # pyright: ignore[reportPrivateImportUsage]
+        omit,
     )
 except ImportError as _import_error:
     raise ImportError(
@@ -178,6 +180,18 @@ def _computer_use_profile(model_name: str, profile: ModelProfile | None) -> Anth
     )
 
 
+def _without_env_custom_headers(auth: dict[str, str]) -> dict[str, str]:
+    """`default_headers` that drop the `ANTHROPIC_CUSTOM_HEADERS` the SDK adds, keeping the client's own `auth`.
+
+    Those headers are meant for Anthropic and may hold its or another service's token, so a client pointed elsewhere
+    must not send them.
+    """
+    env = os.environ.get('ANTHROPIC_CUSTOM_HEADERS', '')
+    names = [line.partition(':')[0].strip() for line in env.split('\n') if ':' in line]
+    # The SDK types `default_headers` as `str` values, but drops a header whose value is `omit`.
+    return cast(dict[str, str], {**dict.fromkeys(names, omit), **auth})
+
+
 class AnthropicProvider(Provider[AsyncAnthropicClient]):
     """Provider for Anthropic API."""
 
@@ -293,7 +307,8 @@ class AnthropicProvider(Provider[AsyncAnthropicClient]):
         Args:
             api_key: The API key to use for authentication, if not provided, the `ANTHROPIC_API_KEY` environment variable
                 will be used if available.
-            base_url: The base URL to use for the Anthropic API.
+            base_url: The base URL to use for the Anthropic API. One that isn't Anthropic's doesn't get the headers in the
+                `ANTHROPIC_CUSTOM_HEADERS` environment variable.
             anthropic_client: An existing Anthropic client to use. Accepts
                 [`AsyncAnthropic`](https://github.com/anthropics/anthropic-sdk-python),
                 [`AsyncAnthropicBedrock`](https://platform.claude.com/docs/en/build-with-claude/claude-on-amazon-bedrock-legacy),
@@ -315,13 +330,18 @@ class AnthropicProvider(Provider[AsyncAnthropicClient]):
                     'Set the `ANTHROPIC_API_KEY` environment variable or pass it via `AnthropicProvider(api_key=...)`'
                     ' to use the Anthropic provider.'
                 )
-            if http_client is not None:
-                self._client = AsyncAnthropic(api_key=api_key, base_url=base_url, http_client=http_client)
-            else:
+            if http_client is None:
                 http_client = create_async_httpx2_client()
                 self._own_http_client = http_client
                 self._http_client_factory = create_async_httpx2_client
-                self._client = AsyncAnthropic(api_key=api_key, base_url=base_url, http_client=http_client)
+            default_headers = (
+                None
+                if base_url is None or httpx2.URL(base_url).host == 'api.anthropic.com'
+                else _without_env_custom_headers({'X-Api-Key': api_key})
+            )
+            self._client = AsyncAnthropic(
+                api_key=api_key, base_url=base_url, http_client=http_client, default_headers=default_headers
+            )
 
     def _set_http_client(self, http_client: AsyncHTTPClient) -> None:
         assert isinstance(http_client, httpx2.AsyncClient)
