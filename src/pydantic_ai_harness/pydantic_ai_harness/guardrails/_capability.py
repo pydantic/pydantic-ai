@@ -574,6 +574,40 @@ class InputGuardrail(AbstractCapability[AgentDepsT]):
                 ctx, [part], None if original is part else original, _prompt_text(part.content), prompt_parts=1
             )
 
+    async def _screen_delegated_parts(
+        self,
+        ctx: RunContext[AgentDepsT],
+        request_context: ModelRequestContext,
+        parts: list[_PromptPart],
+        original: _PromptPart | None,
+    ) -> bool:
+        """Screen the delegating agent's messages in this request; `True` when they are the whole prompt."""
+        if _screened_separately(parts):
+            # Messages a delegating agent sent: each is screened, and redacted, on its own.
+            await self._screen_delegated(
+                ctx, request_context.messages, _latest_prompt_parts(ctx.messages, skip_harness_data=ctx.prompt is None)
+            )
+            return True
+        if ctx.prompt is not None:
+            # A user prompt doesn't leave out the delegating agent's messages that enter the same request. A sub-agent
+            # run's task is one of them and is the prompt screened below, so it isn't screened twice.
+            prompt_parts_held = {id(part) for part in (*parts, original) if part is not None}
+            await self._screen_delegated(
+                ctx,
+                request_context.messages,
+                [part for part in _delegated_in_latest_request(ctx.messages) if id(part) not in prompt_parts_held],
+            )
+        return False
+
+    async def _runs_guard_first(
+        self, ctx: RunContext[AgentDepsT], durability: BaseDurabilityCapability[Any] | None
+    ) -> bool:
+        """Whether the guard runs before the model rather than racing it.
+
+        An engine that can't scope the guard's recorded steps apart from the model's runs the guard first.
+        """
+        return not self.parallel or (durability is not None and not await durability.can_scope_concurrent_units(ctx))
+
     async def wrap_model_request(
         self,
         ctx: RunContext[AgentDepsT],
@@ -598,26 +632,12 @@ class InputGuardrail(AbstractCapability[AgentDepsT]):
             content = ctx.prompt
         if content is None:
             return await handler(request_context)
-        if _screened_separately(parts):
-            # Messages a delegating agent sent: each is screened, and redacted, on its own.
-            await self._screen_delegated(
-                ctx, request_context.messages, _latest_prompt_parts(ctx.messages, skip_harness_data=ctx.prompt is None)
-            )
+        if await self._screen_delegated_parts(ctx, request_context, parts, original):
             return await handler(request_context)
-        if ctx.prompt is not None:
-            # A user prompt doesn't leave out the delegating agent's messages that enter the same request. A sub-agent
-            # run's task is one of them and is the prompt screened below, so it isn't screened twice.
-            prompt_parts_held = {id(part) for part in (*parts, original) if part is not None}
-            await self._screen_delegated(
-                ctx,
-                request_context.messages,
-                [part for part in _delegated_in_latest_request(ctx.messages) if id(part) not in prompt_parts_held],
-            )
         prompt = _prompt_text(content)
         durability = BaseDurabilityCapability.from_run_context(ctx)
         durability = durability if durability is not None and durability.in_durable_context else None
-        # An engine that can't scope the guard's recorded steps apart from the model's runs the guard first.
-        if not self.parallel or (durability is not None and not await durability.can_scope_concurrent_units(ctx)):
+        if await self._runs_guard_first(ctx, durability):
             await self._run_guard(ctx, parts, original, prompt, prompt_parts=prompt_parts)
             return await handler(request_context)
 
