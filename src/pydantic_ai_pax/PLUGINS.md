@@ -792,7 +792,7 @@ every time it starts the command, taking a word from the session's folder; a
 word a tool call's argument filled in is the call's, so it is not checked. A
 file passed as a plain argument, such as `["ruff", "check", "src/app.py"]`, needs
 approving again after every edit too: pass a file the agent edits through a
-`{name}` placeholder or name its folder instead. One that changed or went missing, or a file
+`{name}` placeholder or name its folder instead. One that changed, or a file
 that appeared since, does not start: it is reported as a failed command, or for
 `before_tool` as a blocked one, which stops the call instead of letting it
 through. The check runs just before the start, so a change landing between the
@@ -801,7 +801,7 @@ else the script written right after a shell, Python, Node, Ruby, Perl, PHP,
 PowerShell or Lua program, as in `["sh", "scripts/guard.sh"]`, then runs from a
 private copy of the bytes checked, made with the rest of its folder and its
 subfolders (keep a pinned script in a small folder of its own) unless that is
-the project's top folder. Pinning holds or refuses: a pinned command does not
+the session's folder or one above it, such as the project's top folder. Pinning holds or refuses: a pinned command does not
 run, refused like a changed file, when it has no such program or script, as
 with an option before its script (`["bash", "-e", "guard.sh"]`; use `set -e`
 inside instead), or when its program or script is a symlink. The copies are in

@@ -173,15 +173,15 @@ def _changed(path: Path) -> _Refused:
     )
 
 
-def _copy(file: Path, contents: bytes, root: Path, copies: Path) -> Path:
+def _copy(file: Path, contents: bytes, cwd: Path, copies: Path) -> Path:
     """`file` with `contents` in `copies`, with the rest of its folder so a sibling it imports or sources is there.
 
-    A file in the project's top folder is copied alone, as its folder is the whole project. The copied folder is made
+    A file in the session's folder `cwd`, or a folder above it, is copied alone, as that folder is the whole project. The copied folder is made
     writable, so it takes the file and can be removed, and its relative symlinks point where the originals do.
     """
     folder = Path(os.path.normpath(file.parent))
     copies.mkdir(mode=0o700, parents=True)
-    if folder == Path(os.path.normpath(root)):
+    if Path(os.path.normpath(cwd)).is_relative_to(folder):
         copy = copies / file.name
     else:
         copied = copies / folder.name
@@ -348,11 +348,9 @@ class HooksPlugin(Plugin[HooksSettings, DepsT]):
             ):
                 raise _changed(path)
             approved[path] = contents
-        return argv if isinstance(argv, str) or copies is None else self._pinned(command, argv, approved, root, copies)
+        return argv if isinstance(argv, str) or copies is None else self._pinned(command, argv, approved, copies)
 
-    def _pinned(
-        self, command: HookCommand, argv: list[str], approved: Mapping[Path, bytes], root: Path, copies: Path
-    ) -> list[str]:
+    def _pinned(self, command: HookCommand, argv: list[str], approved: Mapping[Path, bytes], copies: Path) -> list[str]:
         """`argv` running its program or script from a copy of the `approved` bytes, so a later write does not run.
 
         The script is the word as written right after an `_INTERPRETER` program, and `_copy` puts the copy in the new
@@ -380,7 +378,7 @@ class HooksPlugin(Plugin[HooksSettings, DepsT]):
         if path.is_symlink():
             # A copy of a link's folder is not its target's, where an interpreter would look for imports.
             raise _Refused(f'The hook is pinned, but {path} is a symlink: pin the file it points to.')
-        return [*argv[:index], str(_copy(path, approved[path], root, copies)), *argv[index + 1 :]]
+        return [*argv[:index], str(_copy(path, approved[path], self.host.directory, copies)), *argv[index + 1 :]]
 
     def _argv(self, argv: list[str], args: Mapping[str, object]) -> list[str]:
         """The arguments after the program with placeholders filled, so tool arguments never choose the program.
