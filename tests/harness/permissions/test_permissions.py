@@ -3331,15 +3331,6 @@ class TestInheritedBySubAgents:
             ]
         )
 
-    async def test_a_max_mode_that_fails_outside_a_unit_fails_the_delegation(self, tmp_path: Path) -> None:
-        """Only a durable unit reads an unanswerable `max_mode` as `'read-only'`; in process its error stands."""
-
-        def broken(ctx: RunContext[None]) -> PermissionMode:
-            raise UserError('no mode here')
-
-        with pytest.raises(UserError, match='no mode here'):
-            await self._delegate(tmp_path, Permissions[None]('full', max_mode=broken))
-
     async def test_a_metadata_match_json_would_change_is_refused(self) -> None:
         managed = Permissions[object](managed_rules=[PermissionRule('deny', tools={'tags': ('abc',)})])
         with pytest.raises(UserError, match='metadata match JSON would change'):

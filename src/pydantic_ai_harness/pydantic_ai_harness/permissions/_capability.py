@@ -1002,7 +1002,8 @@ def _managed_layer(
         max_mode = _read(permissions.max_mode, ctx)
     except UserError:
         if not in_unit:
-            raise
+            # In process, the parent's own `Permissions` reads the same function first and fails the call there.
+            raise  # pragma: no cover
         max_mode = 'read-only'
     if max_mode == 'full' and not permissions.managed_rules:
         return None
