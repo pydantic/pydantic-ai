@@ -7,7 +7,7 @@ and type, the response headers (so a 429's `Retry-After` reaches `retry_after`),
 The upgrades are real: each model dials, through the `websockets` client, a local server that rejects the upgrade
 with the case's response. The HTTP requests are served by an `httpx2.MockTransport`.
 
-The redirect tests check that a dial through `RealtimeConnect` follows a redirect only to the same host and port.
+The redirect tests check that a dial through `RealtimeConnect` follows a redirect to the same host and refuses one to another host.
 """
 
 from __future__ import annotations as _annotations
