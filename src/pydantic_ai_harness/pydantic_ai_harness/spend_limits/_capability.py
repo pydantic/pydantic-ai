@@ -16,6 +16,7 @@ from pydantic import TypeAdapter
 
 from pydantic_ai._utils import replace_no_init
 from pydantic_ai.capabilities import AbstractCapability, CapabilityOrdering, durable_operation
+from pydantic_ai.durable_exec import BaseDurabilityCapability
 from pydantic_ai.exceptions import UsageLimitUnavailableWarning, UserError
 from pydantic_ai.messages import ModelMessagesTypeAdapter, ModelRequestAttempt, ModelResponse
 from pydantic_ai.models._continuation import (
@@ -52,6 +53,7 @@ from pydantic_ai_harness.spend_limits._store import (
 )
 
 if TYPE_CHECKING:
+    from pydantic_ai.agent import AbstractAgent
     from pydantic_ai.capabilities import WrapModelRequestHandler
     from pydantic_ai.models import ModelRequestContext
     from pydantic_ai.toolsets import AgentToolset
@@ -842,16 +844,16 @@ class SpendLimits(AbstractCapability[AgentDepsT]):
         return await self._store.add_many(entries) if entries else {}
 
     @classmethod
-    def _delegated(cls, ctx: RunContext[Any]) -> list[SpendLimits[Any]]:
-        """Copies of the run's `SpendLimits` for a run it delegates to, charging the run that started the delegation.
+    def _delegated(cls, ctx: RunContext[Any], agent: AbstractAgent[Any, Any]) -> list[SpendLimits[Any]]:
+        """Copies of the run's `SpendLimits` for a run of `agent`, charging the run that started the delegation.
 
         A copy takes an `id` of its own, so whatever `SpendLimits` the delegate has, on the agent, by override or
         supplied per run, still applies, and brings no tools, so it leaves the delegate's tool list as it was. It
-        keeps its `id` when passed on again. One without an `id` is not passed on, and a durable run registers its
-        capabilities when the agent is built, so none is passed on from one.
+        keeps its `id` when passed on again. One without an `id` is not passed on. A durable agent registers its
+        durable operations when it is built, so none is passed from a durable run or to a durable delegate.
         """
         found = [spend for spend in find_capabilities(ctx, SpendLimits) if spend.id is not None]
-        if not found or ctx.durability.active:
+        if not found or ctx.durability.active or BaseDurabilityCapability.from_agent(agent) is not None:
             return []
         run = RunIdentity(ctx.run_id, ctx.conversation_id)
         return [
@@ -867,22 +869,27 @@ class SpendLimits(AbstractCapability[AgentDepsT]):
         Only a delegated copy leaves keys to others: to the delegate's own, and to a copy ahead of it in the run,
         so a counter they share is written once whatever the store's deduplication.
         """
-        keyed = await self._keyed(ctx)
+        now = await self._now()
+        keyed = self._keys_at(ctx, now)
         if self._origin is None:
             return keyed
+        # One clock reading for every instance, so a response at a day's turn cannot land on two different days.
         run = find_capabilities(ctx, SpendLimits)
         position = next((i for i, other in enumerate(run) if other.id == self.id), len(run))
         written = {
             key
             for i, other in enumerate(run)
             if other.store is self.store and (other._origin is None or i < position)
-            for _, key in await other._keyed(ctx)
+            for _, key in other._keys_at(ctx, now)
         }
         return [(budget, key) for budget, key in keyed if key not in written]
 
     async def _keyed(self, ctx: RunContext[AgentDepsT]) -> list[tuple[Budget[AgentDepsT], str]]:
         """Each budget paired with the store key it accumulates under right now."""
-        now = await self._now()
+        return self._keys_at(ctx, await self._now())
+
+    def _keys_at(self, ctx: RunContext[AgentDepsT], now: datetime) -> list[tuple[Budget[AgentDepsT], str]]:
+        """Each budget paired with the store key it accumulates under at `now`."""
         return [(budget, self._key(budget, ctx, now, None)) for budget in self.budgets]
 
     def _price_of(self, response: ModelResponse, *, failed_attempt: bool = False) -> tuple[Decimal, bool, str | None]:
@@ -921,9 +928,9 @@ class SpendLimits(AbstractCapability[AgentDepsT]):
         return _default_price(response, failed_attempt=failed_attempt)
 
 
-def delegated_spend_limits(ctx: RunContext[Any]) -> list[SpendLimits[Any]]:
-    """The run's `SpendLimits`, for a run it delegates to, charging the run that started the delegation."""
-    return SpendLimits._delegated(ctx)  # pyright: ignore[reportPrivateUsage]
+def delegated_spend_limits(ctx: RunContext[Any], agent: AbstractAgent[Any, Any]) -> list[SpendLimits[Any]]:
+    """The run's `SpendLimits`, for a run of `agent` it delegates to, charging the run that started the delegation."""
+    return SpendLimits._delegated(ctx, agent)  # pyright: ignore[reportPrivateUsage]
 
 
 def _default_price(response: ModelResponse, *, failed_attempt: bool) -> tuple[Decimal, bool, str | None]:
