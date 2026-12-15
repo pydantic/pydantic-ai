@@ -2263,7 +2263,7 @@ a `Workspace` record. A new backend implements `backend.Backend`: `create` and `
 `configured(host.plugins)` builds that `Workspaces` from the loaded plugin's settings, or returns
 `None` while it is off.
 
-**In the web UI.** While `worktrees` is on, the sidebar lists each workspace's checkout under its
+**In the web UI.** While `worktrees` is on, the sidebar lists each worktree's checkout under its
 repository's project, as a worktree group named after its branch, even before any session ran
 there, so **New session** in that group starts one in the checkout. A search lists sessions only.
 

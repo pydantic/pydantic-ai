@@ -1,5 +1,0 @@
-{
-  "against": "v2.81.0",
-  "reason": "Pax 0.x: `DEFAULT_PLUGINS` lists `compaction` before `coder` (#17532: the first compaction handler to answer wins, and `coder`'s `ClearToolResults` answered first), adds the built-in `current_time` plugin, enabled by default (`/plugins disable current_time` opts out), and renames the `workspaces` and `sandbox` plugins to `worktrees` and `workspace` (#16764). The old ids still resolve, through `_PLUGIN_NAMES` in saved settings, `/plugins` and `--plugin`.",
-  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/18066"
-}

@@ -330,7 +330,7 @@ with `/web` running comes back with it running.
 
 ## Workspaces
 
-The `worktrees` plugin makes workspaces: a checkout of a repository on its own branch, for
+The `worktrees` plugin makes worktrees: a checkout of a repository on its own branch, for
 sessions of their own. Turn it on with `/plugins enable worktrees`, then:
 
 ```text
@@ -343,7 +343,7 @@ the ID. The sidebar lists the checkout under its repository, grouped by that bra
 worktree, so **New session** there starts a session in it, in this same Pax. `destroy ID` closes
 the sessions open in it and removes the checkout, unless the kind's `teardown` is `keep`, keeping
 the branch either way. `/worktrees` lists them all, from any Pax: they are kept in Pax's state
-directory. The kinds of workspace are the plugin's settings (`/plugins configure worktrees`, or
+directory. The kinds of worktree are the plugin's settings (`/plugins configure worktrees`, or
 the web UI's plugins panel); `local-worktree`, a Git worktree on this machine, is the one backend so
 far. See [the plugin guide](PLUGINS.md#worktrees-checkouts-for-sessions-of-their-own).
 
