@@ -1,6 +1,7 @@
 """The `pydantic_ai_docs` built-in: off by default, and once enabled, harness `PydanticAIDocs` as a deferred capability.
 
 It reads the session repository's own `docs/` when that has the Pydantic AI layout, and GitHub otherwise.
+Not VCR tests: GitHub fetches go to a stubbed `httpx2` client and the models are `FunctionModel`s.
 """
 
 import functools
