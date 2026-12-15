@@ -92,10 +92,13 @@ __all__ = (
     'ClaudeCodeSessions',
     'ClaudeCodeTransport',
     'BETAS_HEADER',
+    'CONFIG_DIR_HEADER',
     'CONVERSATION_HEADER',
     'INHERIT_MCP_SERVERS_HEADER',
     'KEEP_TRANSCRIPTS_HEADER',
 )
+
+CONFIG_DIR_HEADER = 'x-pydantic-ai-claude-agent-config-dir'
 
 CONVERSATION_HEADER = 'x-pydantic-ai-conversation-id'
 """Carries the request's `conversation_id` from `ClaudeAgentModel` to the transport. It never leaves the process."""
@@ -322,6 +325,7 @@ class _MessagesRequest(BaseModel):
     stream: bool = False
     inherit_mcp_servers: bool | list[str] = False
     """`claude_agent_inherit_mcp_servers`, from its header: the user's own MCP servers Claude Code may bring."""
+    config_dir: str | None = None
     keep_transcripts: bool = False
     """`claude_agent_keep_transcripts`, from its header."""
     betas: tuple[str, ...] = ()
@@ -352,7 +356,7 @@ class _MessagesRequest(BaseModel):
         return self.inherit_mcp_servers if self.calls_tools else False
 
 
-_HEADER_FIELDS = frozenset({'inherit_mcp_servers', 'keep_transcripts', 'betas'})
+_HEADER_FIELDS = frozenset({'inherit_mcp_servers', 'keep_transcripts', 'betas', 'config_dir'})
 SERVED_REQUEST_FIELDS = frozenset(_MessagesRequest.model_fields) - _HEADER_FIELDS
 """The request body fields a Claude Code session honors; the others on `_MessagesRequest` come from headers."""
 
@@ -386,6 +390,7 @@ class _SessionConfig:
     max_tokens: int
     inherit_mcp_servers: str
     keep_transcripts: bool
+    config_dir: str | None
     betas: tuple[str, ...]
     output_schema: str | None
     web_search: bool
@@ -406,6 +411,7 @@ class _SessionConfig:
             max_tokens=request.max_tokens,
             inherit_mcp_servers=json.dumps(request.inherited_servers),
             keep_transcripts=request.keep_transcripts,
+            config_dir=request.config_dir,
             betas=request.betas,
             output_schema=json.dumps(request.output_schema, sort_keys=True) if request.output_schema else None,
             web_search=request.searches_web,
@@ -729,8 +735,13 @@ class _Session:
             await anyio.Path(self.system_prompt_file).unlink(missing_ok=True)
 
 
+def _base_env(config_dir: str | None) -> dict[str, str]:
+    return {**_ENV, 'CLAUDE_CONFIG_DIR': config_dir} if config_dir is not None else _ENV.copy()
+
+
 def _session_env(config: _SessionConfig) -> dict[str, str]:
-    env = {**_ENV, 'CLAUDE_CODE_MAX_OUTPUT_TOKENS': str(config.max_tokens)}
+    env = _base_env(config.config_dir)
+    env['CLAUDE_CODE_MAX_OUTPUT_TOKENS'] = str(config.max_tokens)
     if config.keep_transcripts:
         del env['CLAUDE_CODE_SKIP_PROMPT_HISTORY']
     if config.betas:
@@ -795,7 +806,7 @@ class ClaudeCodeSessions:
     leases: int = 0
     transport_factory: Callable[[ClaudeAgentOptions], Transport] | None = None
     """Replaces the Claude Code process, for tests."""
-    user_mcp_servers: dict[str, str] | None = None
+    user_mcp_servers: tuple[str | None, dict[str, str]] | None = None
     """The user's own MCP servers and claude.ai connectors, by their names in Claude Code's tool names, once found."""
     _discovery: anyio.Lock = field(default_factory=anyio.Lock, repr=False)
     """Held while the user's servers are found, so concurrent first requests share one discovery."""
@@ -900,14 +911,14 @@ class ClaudeCodeSessions:
             resume_session_at=fork.message_uuid if fork is not None else None,
         )
 
-    async def _find_user_mcp_servers(self) -> dict[str, str]:
-        """The user's own MCP servers, found once from a Claude Code process that's asked for nothing else."""
+    async def _find_user_mcp_servers(self, config_dir: str | None) -> dict[str, str]:
+        """Cache only the most recent directory's servers, never another configuration's connectors."""
         async with self._discovery:
-            if self.user_mcp_servers is None:
-                self.user_mcp_servers = await self._discover_user_mcp_servers()
-        return self.user_mcp_servers
+            if self.user_mcp_servers is None or self.user_mcp_servers[0] != config_dir:
+                self.user_mcp_servers = config_dir, await self._discover_user_mcp_servers(config_dir)
+            return self.user_mcp_servers[1]
 
-    async def _discover_user_mcp_servers(self) -> dict[str, str]:
+    async def _discover_user_mcp_servers(self, config_dir: str | None) -> dict[str, str]:
         options = ClaudeAgentOptions(
             tools=[],
             strict_mcp_config=False,
@@ -916,7 +927,7 @@ class ClaudeCodeSessions:
             cli_path=self.options.cli_path,
             cwd=self.options.cwd,
             client_app=f'pydantic-ai/{__version__}',
-            env=_ENV,
+            env=_base_env(config_dir),
             stderr=_log_stderr,
         )
         transport = self.transport_factory(options) if self.transport_factory is not None else None
@@ -932,7 +943,7 @@ class ClaudeCodeSessions:
         """Set which of the user's own MCP servers the session offers. Returns the tools to disallow for the rest."""
         if not inherit:
             return []
-        session.server_names = servers = await self._find_user_mcp_servers()
+        session.server_names = servers = await self._find_user_mcp_servers(session.config.config_dir)
         if inherit is True:
             session.offered_servers = list(servers.values())
             return []
@@ -1250,6 +1261,7 @@ class ClaudeCodeTransport(httpx2.AsyncBaseTransport):
         if (inherit := request.headers.get(INHERIT_MCP_SERVERS_HEADER)) is not None:
             body.inherit_mcp_servers = _inherit_ta.validate_json(inherit)
         body.keep_transcripts = KEEP_TRANSCRIPTS_HEADER in request.headers
+        body.config_dir = json.loads(request.headers.get(CONFIG_DIR_HEADER, 'null'))
         if betas := request.headers.get(BETAS_HEADER):
             body.betas = tuple(betas.split(','))
 

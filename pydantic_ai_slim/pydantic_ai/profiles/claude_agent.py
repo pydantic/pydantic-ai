@@ -12,9 +12,8 @@ def claude_agent_model_profile(model_name: str) -> ModelProfile:
     session starts, so the request features it doesn't let a client control are turned off: cache breakpoints (it
     places its own), mid-conversation and request-scoped system messages, forced tool choice, Anthropic's server-side
     tools other than web search, which Claude Code's own `WebSearch` tool serves, file and container IDs, and
-    Anthropic's batch, thread, compaction, inference geo and fast mode features. Documents in a user prompt reach the
-    model, but a tool's result reaches Claude Code over MCP, which carries only text and images, so a document a tool
-    returns is replaced by a note.
+    Anthropic's batch, thread, compaction, inference geo and fast mode features. Supported document bytes returned by tools
+    travel beside the tool results, since the live MCP bridge only carries text and images.
 
     Native (JSON schema) output is turned on for every model: Claude Code answers it with its `StructuredOutput` tool.
 
@@ -34,7 +33,6 @@ def claude_agent_model_profile(model_name: str) -> ModelProfile:
             supports_forced_tool_choice_with_thinking=False,
             # Claude Code takes the schema as a flag when it starts, and whatever model it runs can follow it.
             supports_json_schema_output=True,
-            supports_document_input=False,
             supports_compaction_on_demand=False,
             supported_native_tools=frozenset({WebSearchTool}),
             tool_addition_mode=None,

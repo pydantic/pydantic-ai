@@ -5,6 +5,7 @@ import warnings
 from collections.abc import Sequence
 from contextlib import AbstractAsyncContextManager
 from dataclasses import replace
+from pathlib import Path
 from typing import Literal, cast
 
 from typing_extensions import override
@@ -12,7 +13,17 @@ from typing_extensions import override
 from .. import usage
 from .._framing import noting_transport_tags
 from ..exceptions import UnsupportedSettingWarning, UserError
-from ..messages import ImageUrl, ModelMessage, ModelRequest, ModelResponse, ToolReturnPart
+from ..messages import (
+    BinaryContent,
+    DocumentUrl,
+    ImageUrl,
+    ModelMessage,
+    ModelRequest,
+    ModelResponse,
+    ToolReturnPart,
+    UserContent,
+    UserPromptPart,
+)
 from ..native_tools import AbstractNativeTool
 from ..profiles import ModelProfileSpec
 from ..settings import ModelSettings
@@ -25,6 +36,7 @@ try:
 
     from ..providers._claude_agent_sessions import (
         BETAS_HEADER,
+        CONFIG_DIR_HEADER,
         CONVERSATION_HEADER,
         INHERIT_MCP_SERVERS_HEADER,
         KEEP_TRANSCRIPTS_HEADER,
@@ -63,6 +75,12 @@ class ClaudeAgentModelSettings(AnthropicModelSettings, total=False):
     """Settings used for a Claude Agent model request."""
 
     # ALL FIELDS MUST BE `claude_agent_` PREFIXED SO YOU CAN MERGE THEM WITH OTHER MODELS.
+
+    claude_agent_extra_env: dict[str, str]
+    """Set `CLAUDE_CONFIG_DIR` to an absolute directory trusted by the application.
+
+    No other environment overrides are accepted. Changing directories starts a separate Claude Code session.
+    """
 
     claude_agent_inherit_mcp_servers: bool | list[str]
     """Let Claude Code offer the model the MCP servers and claude.ai connectors the user set up for it.
@@ -154,7 +172,7 @@ class ClaudeAgentModel(AnthropicModel):
         # the client's. A copy in text from a user, a tool or a file gets the standard lookalike note naming its author.
         with noting_transport_tags(_CLAUDE_CODE_TAGS):
             prepared = super().prepare_messages(messages, model_request_parameters)
-        return [_with_tool_image_urls_noted(message) for message in prepared]
+        return [_with_tool_files(message) for message in prepared]
 
     @override
     def prepare_request(
@@ -281,6 +299,11 @@ class ClaudeAgentModel(AnthropicModel):
         if conversation_id := next((m.conversation_id for m in reversed(messages) if m.conversation_id), None):
             prepared.extra_headers = {**prepared.extra_headers, CONVERSATION_HEADER: conversation_id}
         claude_agent_settings = cast(ClaudeAgentModelSettings, model_settings)
+        if env := claude_agent_settings.get('claude_agent_extra_env'):
+            directory = env.get('CLAUDE_CONFIG_DIR')
+            if len(env) != 1 or directory is None or '\x00' in directory or not Path(directory).is_absolute():
+                raise UserError('claude_agent_extra_env accepts only CLAUDE_CONFIG_DIR with an absolute path.')
+            prepared.extra_headers = {**prepared.extra_headers, CONFIG_DIR_HEADER: json.dumps(directory)}
         if inherit := claude_agent_settings.get('claude_agent_inherit_mcp_servers'):
             prepared.extra_headers = {**prepared.extra_headers, INHERIT_MCP_SERVERS_HEADER: json.dumps(inherit)}
         if claude_agent_settings.get('claude_agent_keep_transcripts'):
@@ -290,17 +313,22 @@ class ClaudeAgentModel(AnthropicModel):
         return prepared
 
 
-def _with_tool_image_urls_noted(message: ModelMessage) -> ModelMessage:
-    """The message with a note in place of each image its tool results give by URL without `force_download`.
-
-    A tool result reaches Claude Code over MCP, which carries an image only as data. An image marked
-    `force_download` is downloaded and sent as one. Any other URL isn't fetched: a tool result can come from a third
-    party or a client, and its URL is theirs to choose. (A document a tool returns is replaced by a note, as the
-    profile says.)
-    """
+def _with_tool_files(message: ModelMessage) -> ModelMessage:
+    """Keep image-only results on MCP. Send documents after all results with their tool provenance."""
     if not isinstance(message, ModelRequest):
         return message
-    parts = [_tool_return_noted(part) if isinstance(part, ToolReturnPart) else part for part in message.parts]
+    parts = list(message.parts)
+    attachments: list[UserContent] = []
+    for index, part in enumerate(parts):
+        if isinstance(part, ToolReturnPart):
+            result = _tool_return_noted(part)
+            if any(isinstance(file, BinaryContent) and file.is_document for file in result.files):
+                text, files = result.model_response_str_and_user_content(wrap_if_error=False)
+                result = replace(result, content=text)
+                attachments.extend(files)
+            parts[index] = result
+    if attachments:
+        parts.append(UserPromptPart(content=attachments))
     return replace(message, parts=parts)
 
 
@@ -313,6 +341,8 @@ def _tool_return_noted(part: ToolReturnPart) -> ToolReturnPart:
 
 
 def _noted(item: object) -> object:
+    if isinstance(item, DocumentUrl):
+        return f'File {item.identifier} was not sent: return document bytes instead of a URL.'
     if isinstance(item, ImageUrl) and not item.force_download:
         return (
             f'File {item.identifier} was not sent: this model reads an image a tool returns only as data, not by URL.'

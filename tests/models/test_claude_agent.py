@@ -24,6 +24,7 @@ from pydantic_ai import (
     Agent,
     BinaryContent,
     BinaryImage,
+    DocumentUrl,
     ImageUrl,
     ModelRetry,
     NativeOutput,
@@ -740,6 +741,80 @@ async def test_a_document_in_a_tool_return_content_reaches_the_model():
     assert frame_shape(second) == snapshot(
         [('user', ['text'], False), ('assistant', ['tool_use'], True), ('user', ['tool_result', 'document'], True)]
     )
+
+
+async def test_config_directory_scopes_process_and_discovery(tmp_path: Path):
+    model, fake = claude_agent(FakeResponse([text('One')]), FakeResponse([text('Two')]))
+    agent = Agent(model)
+    history: list[ModelMessage] = []
+    paths = [str(tmp_path / 'one'), str(tmp_path / 'twø')]
+    async with agent:
+        for path in paths:
+            settings = ClaudeAgentModelSettings(
+                claude_agent_extra_env={'CLAUDE_CONFIG_DIR': path},
+                claude_agent_keep_transcripts=True,
+                claude_agent_inherit_mcp_servers=True,
+            )
+            result = await agent.run('Hi', model_settings=settings, message_history=history)
+            history = result.all_messages()
+    for processes in (fake.sessions, fake.discoveries):
+        assert [s.options.env.get('CLAUDE_CONFIG_DIR') for s in processes] == paths
+    assert all(s.options.resume is None for s in fake.sessions)
+
+
+@pytest.mark.parametrize('env', [{'PATH': 'invalid'}, {'CLAUDE_CONFIG_DIR': 'relative'}])
+async def test_reject_untrusted_environment(env: dict[str, str]):
+    model, fake = claude_agent()
+    with pytest.raises(UserError, match='CLAUDE_CONFIG_DIR'):
+        await Agent(model).run('Hi', model_settings=ClaudeAgentModelSettings(claude_agent_extra_env=env))
+    assert not fake.sessions
+
+
+async def test_tool_pdf_replays_beside_the_result():
+    model, fake = claude_agent(
+        FakeResponse([tool_use('toolu_1', 'report', {})], stop_reason='tool_use'),
+        FakeResponse([text('Read it.')]),
+        FakeResponse([text('Again.')]),
+    )
+    agent = Agent(model)
+    pdf = BinaryContent(data=b'%PDF-1.4', media_type='application/pdf')
+
+    @agent.tool_plain
+    def report() -> BinaryContent:
+        return pdf
+
+    result = await agent.run('Read it.', model_settings={'citations': True})
+    await agent.run('Again', message_history=result.all_messages(), model_settings={'citations': True})
+    for session in fake.sessions[1:]:
+        assert frame_shape(session)[2][1] == ['tool_result', 'text', 'document', 'text']
+        result_block, opening, document, _ = session.frames[2]['message']['content']
+        assert pdf.identifier in str(result_block)
+        assert all(value in opening['text'] for value in ('report', 'toolu_1', pdf.identifier))
+        assert document['citations']['enabled'] is True
+    assert len(fake.sessions) == 3
+    assert any(isinstance(p, ToolReturnPart) and p.content == pdf for msg in result.all_messages() for p in msg.parts)
+
+
+def test_tool_documents_follow_all_results_without_downloading_urls():
+    model, _ = claude_agent()
+    pdf = BinaryContent(data=b'%PDF-1.4', media_type='application/pdf')
+    url = DocumentUrl(url='https://example.org/untrusted.pdf')
+    word = BinaryContent(data=b'doc', media_type='application/msword')
+    request = ModelRequest(
+        parts=[
+            ToolReturnPart('one', ['intro', pdf, url], tool_call_id='call1'),
+            ToolReturnPart('two', [word, pdf], tool_call_id='call2'),
+        ]
+    )
+    [prepared] = model.prepare_messages([request])
+    assert isinstance(prepared, ModelRequest)
+    first, second, files = prepared.parts
+    assert isinstance(first, ToolReturnPart) and 'intro' in str(first.content) and 'not sent' in str(first.content)
+    assert isinstance(second, ToolReturnPart) and 'not sent' in str(second.content)
+    assert isinstance(files, UserPromptPart) and not isinstance(files.content, str)
+    start, first_pdf, _, next_start, second_pdf, _ = files.content
+    assert 'call1' in str(start) and 'call2' in str(next_start)
+    assert first_pdf == second_pdf == pdf
 
 
 async def test_not_signed_in():
