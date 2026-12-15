@@ -40,6 +40,7 @@ import anyio
 from pydantic_ai.capabilities import (
     AbstractCapability,
     CapabilityOrdering,
+    DurableTraits,
     Instrumentation,
     WrapModelRequestHandler,
     WrapperCapability,
@@ -330,6 +331,10 @@ class InputGuardrail(AbstractCapability[AgentDepsT]):
     def get_serialization_name(cls) -> str | None:
         """Exclude a callable policy from YAML and JSON agent specifications."""
         return None
+
+    def durable_traits(self) -> DurableTraits:
+        # A parallel guard runs alongside the model request.
+        return DurableTraits(runs_concurrent_work=self.parallel)
 
     def get_ordering(self) -> CapabilityOrdering:
         """Sit innermost so message-morphing capabilities run first and the guard sees the final prompt."""

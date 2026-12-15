@@ -34,6 +34,7 @@ from pydantic_ai.capabilities import (
     AbstractCapability,
     BatchModelRequests,
     CombinedCapability,
+    DurableTraits,
     FileUnderstanding,
     Instrumentation,
     ModelFallback,
@@ -2456,7 +2457,8 @@ def test_decorated_capability_requires_explicit_stable_id() -> None:
 
 def test_capability_can_opt_its_id_less_instances_out_of_binding() -> None:
     class OptionalId(AbstractCapability[Any]):
-        _durable_operations_need_id = False
+        def durable_traits(self) -> DurableTraits:
+            return DurableTraits(operations_need_id=False)
 
         @durable_operation('operation')
         async def operation(self, ctx: RunContext[Any]) -> None:

@@ -90,14 +90,15 @@ async def test_concurrent_sub_agents_recover_their_own_steps(
     # Alpha, dispatched first, finished last.
     assert sorted(model_calls) == ['alpha 1', 'alpha 3', 'beta 1', 'beta 3']
     assert model_calls[-1] == 'alpha 3'
-    # Each call ran in a workflow of its own, recorded at a step of the run's reserved in dispatch order
+    # Each call ran in a workflow of its own, the orchestrator's unit workflow as the sub-agent registers none, recorded
+    # at a step of the run's reserved in dispatch order
     # (https://github.com/pydantic/pydantic-ai/issues/14500).
     steps = await dbos.list_workflow_steps_async(workflow_id)
     assert [step['function_name'] for step in steps] == [
         'orchestrator__model.request',
         'DBOS.patch-pydantic_ai:concurrent_units',
-        'summarize__concurrent_unit',
-        'summarize__concurrent_unit',
+        'orchestrator__concurrent_unit',
+        'orchestrator__concurrent_unit',
         'orchestrator__model.request',
     ]
     units = [w.workflow_id for w in await DBOS.list_workflows_async() if w.workflow_id != workflow_id]

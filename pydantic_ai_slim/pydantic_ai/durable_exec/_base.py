@@ -771,7 +771,7 @@ def _operation_capability_id(capability: AbstractCapability[Any]) -> str | None:
     if capability.id is not None:
         return capability.id
     # A capability that rejects its own id-less durable runs opts out, so it keeps building without one.
-    if not capability._durable_operations_need_id:  # pyright: ignore[reportPrivateUsage]
+    if not capability.durable_traits().operations_need_id:
         return None
     raise UserError(
         f'Capability {type(capability).__name__!r} contributes durable operations and needs an explicit '
@@ -1442,7 +1442,9 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         if isinstance(self.get_durable_operation_backend(), RegisteredOperationBackend):
             # A durability capability added by the run validates the run's other additions.
             if names := _type_names(
-                capability for capability in capabilities if capability is not self and not capability._safe_at_runtime
+                capability
+                for capability in capabilities
+                if capability is not self and not capability.durable_traits().safe_at_runtime
             ):
                 raise UserError(
                     f'{prefix}: {names}. {self.engine_name} registers durable {self.durable_unit_plural} when a '
@@ -1470,7 +1472,7 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         declaring = operation_capability(capability)
         operations = collect_capability_operations(declaring)
         if (capability_id := capability.id) is None:
-            if operations and capability._durable_operations_need_id:
+            if operations and capability.durable_traits().operations_need_id:
                 return True
         elif any(
             (bound := self._capability_declarations.get((capability_id, name))) is None

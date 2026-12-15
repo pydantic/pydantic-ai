@@ -3382,18 +3382,6 @@
         "pydantic_ai_slim/pydantic_ai/durable_exec/_workspace.py::RejectWorkspaceInContainer._durable_container_spec"
       ]
     },
-    "AbstractCapability._durable_operations_need_id": {
-      "engines": [
-        "durable_exec"
-      ],
-      "kinds": [
-        "attribute_read"
-      ],
-      "sites": [
-        "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::BaseDurabilityCapability._has_unbound_operations",
-        "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::_operation_capability_id"
-      ]
-    },
     "AbstractCapability._get_default_run_id_for_inputs": {
       "engines": [
         "prefect"
@@ -3502,19 +3490,6 @@
         "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_durability.py::TemporalDurability._refuses_output_while_pending"
       ]
     },
-    "AbstractCapability._safe_at_runtime": {
-      "engines": [
-        "durable_exec"
-      ],
-      "kinds": [
-        "attribute_read",
-        "override"
-      ],
-      "sites": [
-        "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::BaseDurabilityCapability._validate_runtime_capabilities",
-        "pydantic_ai_slim/pydantic_ai/durable_exec/_workspace.py::RejectWorkspaceInContainer._safe_at_runtime"
-      ]
-    },
     "AbstractCapability._validate_override_capabilities": {
       "engines": [
         "durable_exec"
@@ -3594,6 +3569,21 @@
       ],
       "sites": [
         "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::BaseDurabilityCapability.before_run"
+      ]
+    },
+    "AbstractCapability.durable_traits": {
+      "engines": [
+        "durable_exec"
+      ],
+      "kinds": [
+        "attribute_read",
+        "override"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::BaseDurabilityCapability._has_unbound_operations",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::BaseDurabilityCapability._validate_runtime_capabilities",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::_operation_capability_id",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_workspace.py::RejectWorkspaceInContainer.durable_traits"
       ]
     },
     "AbstractCapability.for_agent": {
@@ -3975,6 +3965,41 @@
         "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::BaseDurabilityCapability.get_ordering"
       ]
     },
+    "DurableTraits": {
+      "engines": [
+        "durable_exec"
+      ],
+      "kinds": [
+        "import"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_workspace.py::<module>"
+      ]
+    },
+    "DurableTraits.operations_need_id": {
+      "engines": [
+        "durable_exec"
+      ],
+      "kinds": [
+        "attribute_read"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::BaseDurabilityCapability._has_unbound_operations",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::_operation_capability_id"
+      ]
+    },
+    "DurableTraits.safe_at_runtime": {
+      "engines": [
+        "durable_exec"
+      ],
+      "kinds": [
+        "attribute_read"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::BaseDurabilityCapability._validate_runtime_capabilities",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_workspace.py::RejectWorkspaceInContainer.durable_traits"
+      ]
+    },
     "ValidatedToolArgs": {
       "engines": [
         "durable_exec"
@@ -4112,6 +4137,7 @@
     },
     "CombinedCapability._has_get_workspace": {
       "engines": [
+        "dbos",
         "durable_exec",
         "temporal"
       ],
@@ -4120,6 +4146,7 @@
       ],
       "sites": [
         "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::BaseDurabilityCapability._bind_workspace_operation",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/dbos/_durability.py::DBOSDurability._bind_to_agent",
         "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_durability.py::TemporalDurability.get_default_run_id"
       ]
     },

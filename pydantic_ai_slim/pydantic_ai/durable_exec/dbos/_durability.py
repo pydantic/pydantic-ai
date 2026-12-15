@@ -242,12 +242,20 @@ class DBOSDurability(BaseDurabilityCapability[AgentDepsT]):
             assert isinstance(event, DBOSBoundOperation)
             self._bound_event_operation = event
 
-        @DBOS.workflow(name=f'{self.name}__concurrent_unit')
-        async def concurrent_unit_workflow(run_workflow_id: str) -> Any:
-            # DBOS hashes registered workflow source into the application version, so the body lives elsewhere.
-            return await run_handed_over_unit(run_workflow_id)
+        self._concurrent_unit_workflow = None
+        needs_units: list[bool] = []
+        agent.root_capability.apply(
+            lambda capability: needs_units.append(capability.durable_traits().runs_concurrent_work)
+        )
+        if any(needs_units) or agent.root_capability._has_get_workspace:  # pyright: ignore[reportPrivateUsage]
+            # DBOS hashes registered workflows into the application version, so only agents that run units register one.
 
-        self._concurrent_unit_workflow = concurrent_unit_workflow
+            @DBOS.workflow(name=f'{self.name}__concurrent_unit')
+            async def concurrent_unit_workflow(run_workflow_id: str) -> Any:
+                # DBOS hashes registered workflow source into the application version, so the body lives elsewhere.
+                return await run_handed_over_unit(run_workflow_id)
+
+            self._concurrent_unit_workflow = concurrent_unit_workflow
 
         # --- MCP toolset wrapping ---
         self._register_toolsets(agent)
@@ -560,7 +568,7 @@ class DBOSDurability(BaseDurabilityCapability[AgentDepsT]):
     def isolates_tool_calls(self, ctx: RunContext[AgentDepsT]) -> bool:
         # Only where a tool's steps are known to interleave with another's: workspace calls are steps. Other parallel
         # tools keep running in the run's workflow, as documented.
-        return self.in_durable_context and ctx.workspace.attached
+        return self.in_durable_context and ctx.workspace.attached and self._concurrent_unit_workflow is not None
 
     async def prepare_tools(self, ctx: RunContext[AgentDepsT], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
         """In a workflow recorded before units, with a workspace and child-workflow tools, run other tools alone.
@@ -612,7 +620,19 @@ class DBOSDurability(BaseDurabilityCapability[AgentDepsT]):
         )
 
     async def can_scope_concurrent_units(self, ctx: RunContext[AgentDepsT]) -> bool:
+        if (owner := self._unit_owner(ctx)) is not self:
+            return owner is not None and await owner.can_scope_concurrent_units(ctx)
         return not self.in_durable_context or await self._units_patched()
+
+    def _unit_owner(self, ctx: RunContext[AgentDepsT]) -> DBOSDurability[Any] | None:
+        """The durability whose unit workflow runs this one's units: its own, else that of the run dispatching them.
+
+        A `DynamicWorkflow` delegate built with nothing that needs units dispatches through its orchestrator's.
+        """
+        if self._concurrent_unit_workflow is not None:
+            return self
+        run = DBOSDurability.from_run_context(ctx)
+        return run if run is not None and run is not self and run._concurrent_unit_workflow is not None else None
 
     def _run_scope(self, ctx: RunContext[AgentDepsT]) -> Hashable:
         # Workflows can each run a run with the same explicit ID, as event reservations allow for.
@@ -620,13 +640,17 @@ class DBOSDurability(BaseDurabilityCapability[AgentDepsT]):
 
     async def _units_patched(self) -> bool:
         """Whether this workflow runs concurrent work in units: not one recorded before them, nor a legacy one."""
-        return not self._in_legacy_workflow.get() and await units_patched()
+        return (
+            self._concurrent_unit_workflow is not None and not self._in_legacy_workflow.get() and await units_patched()
+        )
 
     async def dispatch_concurrent_unit(self, ctx: RunContext[AgentDepsT], key: str) -> UnitRunner | None:
         """Reserve the unit's step and run it in a workflow of its own, whose ID is derived from the run's and `key`.
 
         See `run_unit`. In a workflow recorded before units, the unit runs in the run's workflow, as it did then.
         """
+        if (owner := self._unit_owner(ctx)) is not self:
+            return await owner.dispatch_concurrent_unit(ctx, key) if owner is not None else None
         if not self.in_durable_context or not await self._units_patched():
             return None
         workflow = self._concurrent_unit_workflow

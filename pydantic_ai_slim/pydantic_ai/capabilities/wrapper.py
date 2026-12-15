@@ -35,6 +35,7 @@ from .abstract import (
     AgentModel,
     AgentNode,
     CapabilityDescription,
+    DurableTraits,
     NodeResult,
     RawOutput,
     RawToolArgs,
@@ -325,6 +326,9 @@ class WrapperCapability(AbstractCapability[AgentDepsT]):
 
     def _durable_container_spec(self) -> DurabilityEngineSpec | None:
         return self.wrapped._durable_container_spec()
+
+    def durable_traits(self) -> DurableTraits:
+        return self.wrapped.durable_traits()
 
     # --- Get methods ---
 
