@@ -578,7 +578,7 @@ agent = Agent(
 ```
 
 Key parameters: `bands` (largest matching `over` wins; below the smallest passes through),
-`per_tool` (replaces `bands` for named tools), `tool_filter` (which tools are touched at all),
+`per_tool` (replaces `bands` for named tools), `tools` (which tools are touched at all),
 `over_tokens=False` / `tokenizer`, `strip_ansi=False`, `serializer` (`indented_json` or
 `json_lines` so structured spills page by line), `summary_prompt` (must contain `{tool_name}` and
 `{output}`), `store`. `Truncate(strategy=head_tail, max_chars=4_000, then=None, *, keep_tail_lines=0)`,

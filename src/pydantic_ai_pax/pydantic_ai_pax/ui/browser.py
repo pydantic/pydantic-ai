@@ -14,9 +14,9 @@ def open_browser(url: str) -> bool:
     `$BROWSER` and `xdg-open` run as plain commands that share Pax's terminal, so whatever they print lands on
     top of the display: VS Code's remote `$BROWSER` helper, for one, is a Node script that prints deprecation
     warnings. Those commands run here with their streams sent to `os.devnull`; every other browser (macOS,
-    Windows's default, and the GUI browsers `webbrowser` drives itself) opens through `webbrowser.open` as
-    before. On Windows, a browser that `webbrowser` would start by bare name, such as `$BROWSER=microsoft-edge`,
-    gets its program from `PATH` instead.
+    Windows's default, and the GUI browsers `webbrowser` drives itself) opens through `webbrowser`. On Windows,
+    only the first browser in `webbrowser`'s order is tried, and one that `webbrowser` would start by bare name,
+    such as `$BROWSER=microsoft-edge`, gets its program from `PATH`.
 
     Returns whether the browser opened, as `webbrowser.open` does.
     """
@@ -35,7 +35,9 @@ def open_browser(url: str) -> bool:
         except OSError:
             return False
     if not isinstance(browser, webbrowser.GenericBrowser):
-        return webbrowser.open(url)
+        # On Windows, `webbrowser.open` goes on from a failed browser to others by bare name, which Windows
+        # can start from the working directory.
+        return browser.open(url) if sys.platform == 'win32' else webbrowser.open(url)
 
     sys.audit('webbrowser.open', url)
     # Like `webbrowser`'s own check in recent Python releases: a URL that starts with `-` would reach the command

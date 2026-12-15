@@ -1552,9 +1552,8 @@ class GoogleModel(Model[Client]):
     ) -> list[ContentDict]:
         """Map a request to user contents, and add its system prompts to `system_parts`."""
         message_parts: list[PartDict] = []
-        # Held back so the split below can't leave framed tool media sharing a `Content` with
-        # a `function_response`, which Gemini reads as model-authored (#4210) — the opposite
-        # of the attribution the framing exists to give it.
+        # Held back so the media stays together after the last `function_response`, rather than
+        # being interleaved between the returns.
         tool_return_media: list[PartDict] = []
 
         for part in _sendable_request_parts(m.parts):
@@ -1582,8 +1581,6 @@ class GoogleModel(Model[Client]):
             # After the last `function_response`, not after every part: a `ToolReturn.content`
             # user part trails the tool returns in the same request, and appending to the end
             # would put the developer's message between a call and the file it produced.
-            # Anywhere earlier and the split below would leave media sharing a `Content` with
-            # a later `function_response`.
             after_last_response = max(i for i, p in enumerate(message_parts) if 'function_response' in p) + 1
             message_parts[after_last_response:after_last_response] = tool_return_media
 
@@ -2182,7 +2179,7 @@ def _apply_tool_choice(
 
 
 def _split_function_responses(message_parts: list[PartDict]) -> list[ContentDict]:
-    """Split a request's parts into user contents wherever `function_response` parts give way to other parts.
+    """Split a request's parts into user contents at every boundary between `function_response` parts and other parts.
 
     This works around a Gemini bug where content objects containing functionResponse parts are treated as
     role=model even when role=user is explicitly specified.
@@ -2193,7 +2190,7 @@ def _split_function_responses(message_parts: list[PartDict]) -> list[ContentDict
     contents: list[ContentDict] = []
     content_parts: list[PartDict] = []
     for part in message_parts:
-        if content_parts and 'function_response' in content_parts[-1] and 'function_response' not in part:
+        if content_parts and ('function_response' in content_parts[-1]) != ('function_response' in part):
             contents.append({'role': 'user', 'parts': content_parts})
             content_parts = []
 

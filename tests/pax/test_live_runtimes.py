@@ -23,8 +23,10 @@ from pydantic_ai.capabilities import HandleDeferredToolCalls
 from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart, UserPromptPart
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.providers.openai_codex import OpenAICodexProvider
 from pydantic_ai_harness.ask_user import AskUser, AskUserAnswer, AskUserRequest, AskUserResponse
 from pydantic_ai_harness.step_persistence.conversations import ConversationSummary
+from pydantic_ai_pax.auth import CodexAuth
 from pydantic_ai_pax.builtin_plugins.web import WebPlugin
 from pydantic_ai_pax.builtin_plugins.web.app import HEADER
 from pydantic_ai_pax.cli import cli, web as web_module
@@ -34,20 +36,23 @@ from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore, state_dir
 from pydantic_ai_pax.plugins import LiveSession, LiveSessions, Plugin, PluginHost, SessionEnd, SessionEndReason
 from pydantic_ai_pax.plugins.process_plugins import JoinedSessions, LiveRuntime, handling
+from pydantic_ai_pax.runtime import session_runtime
 from pydantic_ai_pax.runtime.live_registry import (
     ControlProtocolError,
     LiveProcess,
     LiveRegistry,
+    discovery_directories,
     listing as live_listing,
 )
 from pydantic_ai_pax.runtime.live_runtimes import LiveRuntimes
 from pydantic_ai_pax.runtime.permissions import TOOL_APPROVAL_WAIT
-from pydantic_ai_pax.runtime.process import ClaiProcess
+from pydantic_ai_pax.runtime.process import PaxProcess
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from pydantic_ai_pax.runtime.workspace_trust import WorkspaceTrust
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.pax.test_permissions import COMMAND, removing_agent
 from tests.pax.test_plugin_flag import PROBE
+from tests.pax.test_tasks import task
 
 
 class Recorder(Plugin):
@@ -96,7 +101,7 @@ class Fleet:
         Recorder.ended.clear()
         self.root = root
         self.load_plugins = load_plugins
-        self.process = ClaiProcess[None].open(SettingsStore(root / 'config.db'), builtin_plugins=builtin)
+        self.process = PaxProcess[None].open(SettingsStore(root / 'config.db'), builtin_plugins=builtin)
         self.agents: dict[str, Agent[None, str]] = {}
         self.projects: dict[str, ProjectSettings] = {}
         self.runtimes: dict[str, SessionRuntime[None, str]] = {}
@@ -304,6 +309,7 @@ async def test_no_unix_sockets_serves_silently(
         assert fleet.live.registry.socket_path is None
         assert not (fleet.live.registry.directory / f'{os.getpid()}.json').exists()
         assert await live_listing(directory=fleet.live.registry.directory) == []
+        assert discovery_directories() is None
     monkeypatch.undo()
     assert caplog.records == []
     assert capsys.readouterr() == ('', '')
@@ -848,6 +854,66 @@ async def test_a_session_runs_as_the_one_being_handled(tmp_path: Path, monkeypat
     assert current == [opener, opened]
 
 
+async def test_a_task_prompt_runs_as_its_session(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Resuming a task, as the browser does from another session, runs it as the session that owns it.
+
+    Not a VCR test: the task run is replaced; what is pinned is the session handled around it.
+    """
+    fleet = Fleet(tmp_path, builtin=())
+    opener, owner = fleet.build(fleet.folder('opener')), fleet.build(fleet.folder('owner'))
+    fleet.live.add(opener)
+    fleet.live.add(owner)
+    current: list[LiveSession | None] = []
+
+    async def prompt_task(**_: object) -> None:
+        current.append(fleet.live.current())
+
+    monkeypatch.setattr(owner.session, 'prompt_task', prompt_task)
+    with handling(opener.live_session):
+        await owner.prompt_task(task(), 'resume')
+    assert current == [owner.live_session]
+    await opener.close('exit')
+    await owner.close('exit')
+
+
+async def test_run_web_starts_the_web_ui_as_its_session(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The startup `/web` runs as the launching session, as the same command typed there would.
+
+    Not a VCR test: it pins the session handled during local web startup; no model request is made.
+    """
+    monkeypatch.setattr('pydantic_ai_pax.builtin_plugins.web.open_browser', list[str]().append)
+    monkeypatch.chdir(tmp_path)
+    shells: list[SessionRuntime[None, str]] = []
+    current: list[LiveSession | None] = []
+    serve, start = web_module._serve_web, WebPlugin.start  # pyright: ignore[reportPrivateUsage]
+
+    async def recorded(shell: SessionRuntime[None, str], **kwargs: object) -> None:
+        shells.append(shell)
+        await serve(shell, **kwargs)  # pyright: ignore[reportArgumentType]
+
+    async def starting(self: WebPlugin) -> str:
+        current.append(shells[0].process.live.current())
+        return await start(self)
+
+    monkeypatch.setattr(web_module, '_serve_web', recorded)
+    monkeypatch.setattr(WebPlugin, 'start', starting)
+    output = _Output()
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        async with anyio.create_task_group() as group:
+            group.start_soon(
+                lambda: run_web(
+                    settings_for=lambda project: Settings(model='test'),
+                    store=SettingsStore(tmp_path / 'config.db'),
+                    project=ProjectSettings(),
+                    console=Console(file=output, force_terminal=False, width=500),
+                    port=0,
+                )
+            )
+            await output.ready.wait()
+            group.cancel_scope.cancel()
+    assert current == [shells[0].live_session]
+
+
 async def test_the_registry_counts_each_session_once(tmp_path: Path) -> None:
     """Adding twice keeps one entry; leaving or removing a session no longer counted does nothing."""
     fleet = Fleet(tmp_path, builtin=())
@@ -1038,3 +1104,155 @@ def test_session_listeners_follow_user_waits_and_a_failing_one_is_logged(caplog:
     finished()
     assert seen == ['a sign-in']
     assert 'A live session listener failed' in caplog.text
+
+
+async def test_run_web_closes_process_codex_providers_on_exit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """`run_web` closes its process's cached Codex providers when the web session fails to start.
+
+    Not a VCR test: tests process-exit cleanup of local HTTP clients without sending model requests.
+    """
+    monkeypatch.setattr('pydantic_ai_pax.builtin_plugins.web.open_browser', lambda url: None)  # pyright: ignore[reportUnknownArgumentType, reportUnknownLambdaType]
+    monkeypatch.chdir(tmp_path)
+    shells: list[SessionRuntime[object, object]] = []
+    providers: list[OpenAICodexProvider] = []
+    serve = web_module._serve_web  # pyright: ignore[reportPrivateUsage]
+
+    async def recorded(shell: SessionRuntime[object, object], **kwargs: object) -> None:
+        shells.append(shell)
+        providers.append(
+            CodexAuth(Console(file=io.StringIO()), providers=shell.process.codex_providers).account_provider(
+                'openai-codex'
+            )
+        )
+
+        async def fail_load(name: str, **kwargs: object) -> None:
+            raise RuntimeError('stop before server')
+
+        monkeypatch.setattr(shell.loader, 'load', fail_load)
+        await serve(shell, **kwargs)  # pyright: ignore[reportArgumentType]
+
+    monkeypatch.setattr(web_module, '_serve_web', recorded)
+    created: list[SessionRuntime[object, object]] = []
+    build = web_module._web_session  # pyright: ignore[reportPrivateUsage]
+
+    def seeded(**kwargs: object) -> SessionRuntime[object, object]:
+        shell = build(**kwargs)  # pyright: ignore[reportArgumentType]
+        created.append(shell)
+        return shell
+
+    monkeypatch.setattr(web_module, '_web_session', seeded)
+    with pytest.RaisesGroup(pytest.raises(RuntimeError, match='stop before server')):
+        await run_web(
+            settings_for=lambda project: Settings(model='test'),
+            store=SettingsStore(tmp_path / 'config.db'),
+            project=ProjectSettings(),
+            console=Console(file=io.StringIO(), force_terminal=False, width=500),
+            token='secret',
+            port=0,
+        )
+    assert len(providers) == 1 and providers[0].client.is_closed()
+    assert len(shells) == 1 and shells == created, 'run_web builds the session it then serves'
+
+
+async def test_a_session_that_fails_to_build_leaves_nothing_registered(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A session failing before `create_shell` returns stays out of the process's live sessions, naming and tasks (#17925).
+
+    Not a VCR test: it fails in local session construction, before any model request.
+    """
+    fleet = Fleet(tmp_path, builtin=(), load_plugins=False)
+
+    def fail(*args: object, **kwargs: object) -> None:
+        raise RuntimeError('no terminal')
+
+    monkeypatch.setattr(session_runtime, '_show_in_terminal', fail)
+    with pytest.raises(RuntimeError, match='no terminal'):
+        create_shell(
+            Agent(TestModel()),
+            deps=None,
+            plugins=(),
+            usage_limits=None,
+            console=Console(file=io.StringIO()),
+            settings=None,
+            store=None,
+            builtin_plugins=(),
+            project=ProjectSettings(),
+            workspace=fleet.folder('failed'),
+            process=fleet.process,
+            signals=False,
+            load_plugins=False,
+        )
+    assert fleet.live.listing() == []
+    assert fleet.process.namer.listeners == [] and fleet.process.tasks.views == []
+
+
+async def test_a_closing_session_forgets_its_naming_and_closes_once_torn_down(tmp_path: Path) -> None:
+    """Closing drops the naming a session queued, and still leaves the live sessions after its parts closed (#17925).
+
+    Not a VCR test: it checks local teardown bookkeeping, which sends no model request.
+    """
+    fleet = Fleet(tmp_path, builtin=(), load_plugins=False)
+    namer = fleet.process.namer
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        async with fleet.live.serving():
+            kept = await fleet.live.new(workspace=fleet.folder('kept'))
+            closed = await fleet.live.new(workspace=fleet.folder('closed'))
+            runtime = fleet.runtimes[closed.id]
+            assert namer.submit('queued', client=runtime.sessions.naming)
+            assert namer.submit('kept', client=fleet.runtimes[kept.id].sessions.naming)
+            runtime.sessions.close()
+            runtime.tasks.close()
+            await fleet.live.close(closed.id)
+            assert list(namer._pending) == ['kept']  # pyright: ignore[reportPrivateUsage]
+            assert [live.id for live in fleet.live.listing()] == [kept.id]
+
+
+async def test_run_web_closes_its_session_once_naming_has_stopped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`pax --web` closes the session it started with only after the naming worker has stopped (#17925).
+
+    Not a VCR test: it checks the order of local shutdown, which fails before any model request.
+    """
+    monkeypatch.setattr('pydantic_ai_pax.builtin_plugins.web.open_browser', lambda url: None)  # pyright: ignore[reportUnknownArgumentType, reportUnknownLambdaType]
+    monkeypatch.chdir(tmp_path)
+    naming: list[str] = []
+    serve = web_module._serve_web  # pyright: ignore[reportPrivateUsage]
+
+    async def recorded(shell: SessionRuntime[object, object], **kwargs: object) -> None:
+        run, close = shell.process.namer.run, shell.close
+        started = anyio.Event()
+
+        async def fail_load(name: str, **kwargs: object) -> None:
+            await started.wait()
+            raise RuntimeError('stop before server')
+
+        async def naming_run() -> None:
+            naming.append('running')
+            started.set()
+            try:
+                await run()
+            finally:
+                naming.append('stopped')
+
+        async def closing(reason: SessionEndReason) -> None:
+            naming.append('closing')
+            await close(reason)
+
+        monkeypatch.setattr(shell.loader, 'load', fail_load)
+        monkeypatch.setattr(shell.process.namer, 'run', naming_run)
+        monkeypatch.setattr(shell, 'close', closing)
+        await serve(shell, **kwargs)  # pyright: ignore[reportArgumentType]
+
+    monkeypatch.setattr(web_module, '_serve_web', recorded)
+    with pytest.RaisesGroup(pytest.raises(RuntimeError, match='stop before server')):
+        await run_web(
+            settings_for=lambda project: Settings(model='test'),
+            store=SettingsStore(tmp_path / 'config.db'),
+            project=ProjectSettings(),
+            console=Console(file=io.StringIO(), force_terminal=False, width=500),
+            token='secret',
+            port=0,
+        )
+    assert naming == ['running', 'stopped', 'closing']
